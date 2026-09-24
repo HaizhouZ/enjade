@@ -14,25 +14,25 @@ from vertex_lab.runtime import Simulation, device
 from vertex_lab.tile_worlds import make_world_stage
 
 
-def run(worlds, repeats, kind="cache"):
+def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
     model = Model.load("data/original-grasp-v3/model.npz")
     native = Path(
         "/home/harper/Documents/moto_sim/build/newton_dat_soft_gripper_2026-09-24/color_0/all-particles.npz"
     )
     with np.load(native) as data:
-        q, v = data["q"][109].copy(), data["v"][109].copy()
+        q, v = data["q"][frame - 1].copy(), data["v"][frame - 1].copy()
     with np.load("data/original-grasp-v3/motion.npz") as data:
         group, targets = data["group"], data["targets"]
     goal = model.rest.copy()
     for side in (1, 2):
-        goal[group == side] += targets[110, side - 1] - targets[0, side - 1]
+        goal[group == side] += targets[frame, side - 1] - targets[0, side - 1]
     sim = Simulation(
         [model.clone() for _ in range(worlds)],
         dt=1 / 480,
         sweeps=50,
         sparse_apply=kind == "sparse",
-        search_reuse=kind in ("collision", "dat"),
-        local_dat=kind in ("collision", "dat"),
+        search_reuse=kind in ("collision", "dat", "local_search"),
+        local_dat=kind in ("collision", "dat", "local_search"),
     )
     for w in sim.worlds:
         w.args[2].copy_(device(q))
@@ -65,8 +65,32 @@ def run(worlds, repeats, kind="cache"):
     prepared = [b.prepare_material for b in sim.runtime_batches]
     caches = [b.search_cache for b in sim.runtime_batches]
     dat_stages = [stages["dat"] for _, _, stages, _ in sim.groups]
+    global_caches = []
+    if kind == "local_search":
+        import importlib.util
+        from importlib import import_module
+
+        source = Path(baseline_source).resolve() / "src" / "vertex_lab"
+        spec = importlib.util.spec_from_file_location(
+            "vertex_lab_global",
+            source / "__init__.py",
+            submodule_search_locations=[str(source)],
+        )
+        package = importlib.util.module_from_spec(spec)
+        sys.modules["vertex_lab_global"] = package
+        spec.loader.exec_module(package)
+        GlobalSearchCache = import_module("vertex_lab_global.search_cache").SearchCache
+        global_caches = [
+            GlobalSearchCache(b, sim.cache_slack, sim.cache_capacity)
+            for b in sim.runtime_batches
+        ]
     graphs = {}
     for enabled in (False, True):
+        if kind == "local_search":
+            for batch, local, global_ in zip(
+                sim.runtime_batches, caches, global_caches
+            ):
+                batch.search_cache = local if enabled else global_
         for batch, prepare in zip(sim.runtime_batches, prepared):
             batch.prepare_material = (
                 prepare if enabled or kind != "cache" else lambda: None
@@ -148,10 +172,11 @@ def run(worlds, repeats, kind="cache"):
                 counts[enabled].append([w.count.cpu().tolist() for w in sim.worlds])
     result = dict(
         worlds=worlds,
+        frame=frame,
         sweeps=50,
         repeats=repeats,
         ablation=kind,
-        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Collision ablation compares original search/DAT with conservative search reuse and prepared DAT geometry; DAT ablation holds reused search fixed. Numerical scatter also measured within repeated baseline runs.",
+        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Collision ablation compares original search/DAT with conservative search reuse and prepared DAT geometry; DAT ablation holds reused search fixed; local_search compares checkpoint whole-world caching with dirty-feature caching using the same core and saved state. Numerical scatter also measured within repeated baseline runs.",
     )
     for enabled in graphs:
         a = np.array(samples[enabled])
@@ -184,9 +209,15 @@ def run(worlds, repeats, kind="cache"):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--worlds", nargs="+", type=int, default=[1, 8])
+    p.add_argument("--frame", type=int, default=110)
+    p.add_argument(
+        "--baseline-source", type=Path, default=Path("/tmp/vertex_lab_global_cache")
+    )
     p.add_argument("--repeats", type=int, default=21)
     p.add_argument(
-        "--kind", choices=["cache", "sparse", "collision", "dat"], default="cache"
+        "--kind",
+        choices=["cache", "sparse", "collision", "dat", "local_search"],
+        default="cache",
     )
     p.add_argument(
         "--output", type=Path, default=Path("results/material-cache-paired.json")
@@ -194,6 +225,6 @@ if __name__ == "__main__":
     a = p.parse_args()
     rows = []
     for n in a.worlds:
-        rows.append(run(n, a.repeats, a.kind))
+        rows.append(run(n, a.repeats, a.kind, a.frame, a.baseline_source))
         a.output.write_text(json.dumps(rows, indent=2) + "\n")
         print(json.dumps(rows[-1]), flush=True)

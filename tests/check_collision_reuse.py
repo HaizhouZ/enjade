@@ -206,6 +206,49 @@ def dat():
     return result
 
 
+def mixed_anchor_lifetimes():
+    m = cloth(5, ground=False)
+    m.contact.capacity = 4096
+    base = Simulation([m], search_reuse=False, local_dat=False)
+    reuse = Simulation([m])
+    cache = reuse.runtime_batches[0].search_cache
+    rng = np.random.default_rng(702)
+    q = m.rest * 0.05
+    q[:, 2] += rng.uniform(-0.001, 0.001, len(q)).astype(np.float32)
+    for sim in (base, reuse):
+        sim.worlds[0].args[2].copy_(device(q))
+        sim.runtime_batches[0].refresh()
+    compare(base.worlds[0], reuse.worlds[0])
+    dirty_nodes = []
+    for iteration in range(30):
+        # Every unchanged anchor can drift to the opposite side of its envelope.
+        q = cache.anchor[0].cpu().numpy() + rng.uniform(
+            -0.00095, 0.00095, q.shape
+        ).astype(np.float32)
+        q[iteration % len(q), iteration % 3] += 0.003 * (-1 if iteration % 2 else 1)
+        for sim in (base, reuse):
+            sim.worlds[0].args[2].copy_(device(q))
+            sim.runtime_batches[0].refresh()
+        compare(base.worlds[0], reuse.worlds[0])
+        assert int(cache.vertex_dirty.sum()) == 1
+        marked = int(cache.node_dirty.sum())
+        assert 0 < marked < cache.node_dirty.numel()
+        dirty_nodes.append(marked)
+        count = int(cache.control[0, 1])
+        bank = int(cache.control[0, 3]) % 2
+        pairs = cache.pairs[0, bank, :count].cpu().numpy()
+        assert len(np.unique(pairs, axis=0)) == len(pairs)
+    return dict(
+        iterations=30,
+        dirty_vertices_per_update=1,
+        marked_nodes_min=min(dirty_nodes),
+        marked_nodes_max=max(dirty_nodes),
+        total_nodes=cache.node_dirty.numel(),
+        exact_geometry=True,
+        no_duplicate_pairs=True,
+    )
+
+
 def dat_branches():
     w = Work(Path("data/native-probes/probe_110/sweep.npz"))
     args = [a.unsqueeze(0).clone() for a in w.args]
@@ -248,6 +291,7 @@ if __name__ == "__main__":
         birth_removal=birth_removal(),
         local_dat=dat(),
         dat_branches=dat_branches(),
+        mixed_anchor_lifetimes=mixed_anchor_lifetimes(),
     )
     Path("results/collision-reuse-check.json").write_text(
         json.dumps(result, indent=2) + "\n"

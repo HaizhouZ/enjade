@@ -25,14 +25,14 @@ def run(a):
     a.output.parent.mkdir(parents=True, exist_ok=True)
     model = Model.load(a.scene / "model.npz")
     with np.load(a.native / "all-particles.npz") as data:
-        q = data["q"][109].copy()
-        v = data["v"][109].copy()
+        q = data["q"][a.frame - 1].copy()
+        v = data["v"][a.frame - 1].copy()
     with np.load(a.scene / "motion.npz") as data:
         group = data["group"]
         targets = data["targets"]
     goal = model.rest.copy()
     for side in (1, 2):
-        goal[group == side] += targets[110, side - 1] - targets[0, side - 1]
+        goal[group == side] += targets[a.frame, side - 1] - targets[0, side - 1]
     rows = []
     for worlds in a.worlds:
         setup_begin = time.perf_counter()
@@ -202,6 +202,7 @@ def run(a):
         rows.append(
             dict(
                 worlds=worlds,
+                frame=a.frame,
                 search_reuse=a.search_reuse,
                 local_dat=a.local_dat,
                 cache_slack=a.cache_slack,
@@ -229,7 +230,7 @@ def run(a):
                 overhead_ratio=instrumented / base,
                 stage_ms=dict(sums),
                 stage_dispatches=dict(counts),
-                scope="Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency.",
+                scope=f"Same frame{a.frame - 1} native incoming q/v with original frame{a.frame} roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency.",
             )
         )
         print(json.dumps(rows[-1]), flush=True)
@@ -248,6 +249,7 @@ if __name__ == "__main__":
         ),
     )
     p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 4, 8])
+    p.add_argument("--frame", type=int, default=110)
     p.add_argument("--repeats", type=int, default=11)
     p.add_argument("--sweeps", type=int, default=10)
     p.add_argument("--search-reuse", action="store_true")

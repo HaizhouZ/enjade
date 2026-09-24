@@ -100,11 +100,11 @@ def cache_pair(
             "int32", init=T.atomic_add(Control[world, 1], 1, return_prev=True)
         )
         if row < cap:
-            Cache[world, row, 0] = kind
-            Cache[world, row, 1] = left
-            Cache[world, row, 2] = right
+            Cache[world, Control[world, 3] % 2, row, 0] = kind
+            Cache[world, Control[world, 3] % 2, row, 1] = left
+            Cache[world, Control[world, 3] % 2, row, 2] = right
             for k in T.unroll(3):
-                Axes[world, row, k] = axis[k]
+                Axes[world, Control[world, 3] % 2, row, k] = axis[k]
         else:
             T.atomic_or(Count[2], 5)
 
@@ -117,62 +117,139 @@ def make_cache_guard(worlds: int, n: int, force: bool = False, tile: int = 256):
         Anchor: T.Tensor((worlds, n, 3), "float32"),
         Settings: T.Tensor((worlds * 14,), "float32"),
         Saved: T.Tensor((worlds, 14), "float32"),
-        Control: T.Tensor((worlds, 4), "int32"),
+        Dirty: T.Tensor((worlds, n), "int32"),
+        Control: T.Tensor((worlds, 6), "int32"),
         slack: T.float32,
     ):
         with T.Kernel(worlds) as world:
+            forced = T.alloc_fragment((tile,), "int32")
+            all_dirty = T.alloc_fragment((1,), "int32")
             dirty = T.alloc_fragment((tile,), "int32")
-            result = T.alloc_fragment((1,), "int32")
+            any_dirty = T.alloc_fragment((1,), "int32")
             for j in T.Parallel(tile):
-                dirty[j] = T.int32(force) | T.int32(Control[world, 2] == 0)
+                forced[j] = T.int32(force) | T.int32(Control[world, 2] == 0)
+                dirty[j] = 0
                 if j < 14:
                     if Settings[world * 14 + j] != Saved[world, j]:
-                        dirty[j] = 1
+                        forced[j] = 1
+            T.reduce_max(forced, all_dirty, dim=0)
             for step in T.serial(T.ceildiv(n, tile)):
                 for j in T.Parallel(tile):
                     v = step * tile + j
                     if v < n:
+                        changed = T.alloc_var("int32", init=all_dirty[0])
                         for k in T.unroll(3):
                             if T.abs(Q[world * n + v, k] - Anchor[world, v, k]) > slack:
-                                dirty[j] = 1
-            T.reduce_max(dirty, result, dim=0)
-            Control[world, 0] = result[0]
-            if force:
-                Control[world, 3] = 0
+                                changed = 1
+                        Dirty[world, v] = changed
+                        dirty[j] = T.max(dirty[j], changed)
+                        if changed != 0:
+                            for k in T.unroll(3):
+                                Anchor[world, v, k] = Q[world * n + v, k]
+            T.reduce_max(dirty, any_dirty, dim=0)
+            for j in T.Parallel(tile):
+                if j < 14 and all_dirty[0] != 0:
+                    Saved[world, j] = Settings[world * 14 + j]
+            Control[world, 0] = any_dirty[0]
+            Control[world, 5] = all_dirty[0]
+            if any_dirty[0] != 0:
+                Control[world, 4] = T.if_then_else(
+                    all_dirty[0] != 0, 0, Control[world, 1]
+                )
+                Control[world, 1] = 0
+                Control[world, 2] = 1
+                Control[world, 3] = T.if_then_else(force, 0, Control[world, 3]) + 1
 
     return main
 
 
+@T.macro
+def pair_dirty(kind, left, right, I, Dirty, world, result):
+    result[0] = 0
+    if kind == 0:
+        result[0] = Dirty[world, left]
+        for j in T.unroll(3):
+            result[0] = T.max(
+                result[0], Dirty[world, I[I[Field.tri_indices] + 3 * right + j]]
+            )
+    else:
+        for j in T.unroll(2):
+            result[0] = T.max(
+                result[0], Dirty[world, I[I[Field.edge_indices] + 4 * left + j + 2]]
+            )
+            result[0] = T.max(
+                result[0], Dirty[world, I[I[Field.edge_indices] + 4 * right + j + 2]]
+            )
+
+
 @jit
-def make_cache_commit(worlds: int, n: int, tile: int = 256):
+def make_cache_commit(
+    worlds: int, n: int, ni: int, cache_cap: int, total_nodes: int, tile: int = 128
+):
+    jobs = max(1, T.ceildiv(n, tile))
+
     @T.prim_func
     def main(
-        Q: T.Tensor((worlds * n, 3), "float32"),
-        Anchor: T.Tensor((worlds, n, 3), "float32"),
-        Settings: T.Tensor((worlds * 14,), "float32"),
-        Saved: T.Tensor((worlds, 14), "float32"),
-        Control: T.Tensor((worlds, 4), "int32"),
+        AllI: T.Tensor((worlds * ni,), "int32"),
+        Dirty: T.Tensor((worlds, n), "int32"),
+        NodeDirty: T.Tensor((worlds, total_nodes), "int32"),
+        Cache: T.Tensor((worlds, 2, cache_cap, 3), "int32"),
+        Axes: T.Tensor((worlds, 2, cache_cap, 3), "float32"),
+        Control: T.Tensor((worlds, 6), "int32"),
     ):
-        with T.Kernel(T.ceildiv(n, tile), worlds) as (bx, world):
-            for j in T.Parallel(tile):
-                v = bx * tile + j
-                if Control[world, 0] != 0:
-                    if v < n:
-                        for k in T.unroll(3):
-                            Anchor[world, v, k] = Q[world * n + v, k]
-                    if v < 14:
-                        Saved[world, v] = Settings[world * 14 + v]
-                    if v == 0:
-                        Control[world, 1] = 0
-                        Control[world, 2] = 1
-                        Control[world, 3] += 1
+        with T.Kernel(jobs, worlds) as (bx, world):
+            I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
+            if Control[world, 0] != 0:
+                for step in T.serial(T.ceildiv(total_nodes, jobs * tile)):
+                    for j in T.Parallel(tile):
+                        node = (step * jobs + bx) * tile + j
+                        if node < total_nodes:
+                            NodeDirty[world, node] = 0
+                for step in T.serial(
+                    T.ceildiv(T.min(Control[world, 4], cache_cap), jobs * tile)
+                ):
+                    for j in T.Parallel(tile):
+                        e = (step * jobs + bx) * tile + j
+                        if e < T.min(Control[world, 4], cache_cap):
+                            old_bank = 1 - Control[world, 3] % 2
+                            new_bank = Control[world, 3] % 2
+                            changed = T.alloc_local((1,), "int32")
+                            kind = Cache[world, old_bank, e, 0]
+                            left = Cache[world, old_bank, e, 1]
+                            right = Cache[world, old_bank, e, 2]
+                            if kind == 0:
+                                pair_dirty(0, left, right, I, Dirty, world, changed)
+                            else:
+                                pair_dirty(1, left, right, I, Dirty, world, changed)
+                            if changed[0] == 0:
+                                row = T.alloc_var(
+                                    "int32",
+                                    init=T.atomic_add(
+                                        Control[world, 1], 1, return_prev=True
+                                    ),
+                                )
+                                for k in T.unroll(3):
+                                    Cache[world, new_bank, row, k] = Cache[
+                                        world, old_bank, e, k
+                                    ]
+                                    Axes[world, new_bank, row, k] = Axes[
+                                        world, old_bank, e, k
+                                    ]
 
     return main
 
 
 @jit
 def make_grow_bounds(
-    worlds: int, n: int, ni: int, nn: int, leaves: int, kind: int, tile: int = 128
+    worlds: int,
+    n: int,
+    ni: int,
+    nn: int,
+    leaves: int,
+    kind: int,
+    total_nodes: int,
+    node_offset: int,
+    tile: int = 128,
 ):
     @T.prim_func
     def main(
@@ -182,7 +259,9 @@ def make_grow_bounds(
         Leaf: T.Tensor((worlds * leaves,), "int32"),
         Parents: T.Tensor((worlds, nn), "int32"),
         Bounds: T.Tensor((worlds * nn, 2, 3), "float32"),
-        Control: T.Tensor((worlds, 4), "int32"),
+        Dirty: T.Tensor((worlds, n), "int32"),
+        NodeDirty: T.Tensor((worlds, total_nodes), "int32"),
+        Control: T.Tensor((worlds, 6), "int32"),
         slack: T.float32,
     ):
         with T.Kernel(T.ceildiv(leaves, tile), worlds) as (bx, world):
@@ -192,33 +271,45 @@ def make_grow_bounds(
                 if item < leaves and Control[world, 0] != 0:
                     node = T.alloc_var("int32", init=Leaf[world * leaves + item])
                     primitive = Tree[world * nn + node, 3]
-                    lo = T.alloc_local((3,), "float32")
-                    hi = T.alloc_local((3,), "float32")
-                    for k in T.unroll(3):
-                        lo[k] = T.infinity("float32")
-                        hi[k] = -T.infinity("float32")
-                        for h in T.unroll(3 if kind == 0 else 2):
-                            v = (
-                                I[I[Field.tri_indices] + primitive * 3 + h]
-                                if kind == 0
-                                else I[I[Field.edge_indices] + primitive * 4 + h + 2]
-                            )
-                            lo[k] = T.min(lo[k], Q[world * n + v, k])
-                            hi[k] = T.max(hi[k], Q[world * n + v, k])
-                    outside = T.alloc_var("int32", init=0)
-                    for k in T.unroll(3):
-                        if (
-                            lo[k] < Bounds[world * nn + node, 0, k]
-                            or hi[k] > Bounds[world * nn + node, 1, k]
-                        ):
-                            outside = 1
-                        lo[k] -= slack
-                        hi[k] += slack
-                    if outside != 0:
+                    changed = T.alloc_var("int32", init=0)
+                    for h in T.unroll(3 if kind == 0 else 2):
+                        v = (
+                            I[I[Field.tri_indices] + primitive * 3 + h]
+                            if kind == 0
+                            else I[I[Field.edge_indices] + primitive * 4 + h + 2]
+                        )
+                        changed = T.max(changed, Dirty[world, v])
+                    if changed != 0:
+                        lo = T.alloc_local((3,), "float32")
+                        hi = T.alloc_local((3,), "float32")
+                        for k in T.unroll(3):
+                            lo[k] = T.infinity("float32")
+                            hi[k] = -T.infinity("float32")
+                            for h in T.unroll(3 if kind == 0 else 2):
+                                v = (
+                                    I[I[Field.tri_indices] + primitive * 3 + h]
+                                    if kind == 0
+                                    else I[
+                                        I[Field.edge_indices] + primitive * 4 + h + 2
+                                    ]
+                                )
+                                lo[k] = T.min(lo[k], Q[world * n + v, k])
+                                hi[k] = T.max(hi[k], Q[world * n + v, k])
+                        outside = T.alloc_var("int32", init=0)
+                        for k in T.unroll(3):
+                            if (
+                                lo[k] < Bounds[world * nn + node, 0, k]
+                                or hi[k] > Bounds[world * nn + node, 1, k]
+                            ):
+                                outside = 1
+                            lo[k] -= slack
+                            hi[k] += slack
                         while node >= 0:
-                            for k in T.unroll(3):
-                                T.atomic_min(Bounds[world * nn + node, 0, k], lo[k])
-                                T.atomic_max(Bounds[world * nn + node, 1, k], hi[k])
+                            T.atomic_or(NodeDirty[world, node_offset + node], 1)
+                            if outside != 0:
+                                for k in T.unroll(3):
+                                    T.atomic_min(Bounds[world * nn + node, 0, k], lo[k])
+                                    T.atomic_max(Bounds[world * nn + node, 1, k], hi[k])
                             node = Parents[world, node]
 
     return main
@@ -279,9 +370,9 @@ def make_cached_emit(
         AllCount: T.Tensor((worlds * 3,), "int32"),
         AllKeys: T.Tensor((worlds * cap, 3), "int32"),
         AllSettings: T.Tensor((worlds * 14,), "float32"),
-        Cache: T.Tensor((worlds, cache_cap, 3), "int32"),
-        Axes: T.Tensor((worlds, cache_cap, 3), "float32"),
-        Control: T.Tensor((worlds, 4), "int32"),
+        Cache: T.Tensor((worlds, 2, cache_cap, 3), "int32"),
+        Axes: T.Tensor((worlds, 2, cache_cap, 3), "float32"),
+        Control: T.Tensor((worlds, 6), "int32"),
         predict: T.int32,
     ):
         with T.Kernel(jobs, worlds) as (bx, world):
@@ -313,15 +404,16 @@ def make_cached_emit(
                         axis = T.alloc_local((3,), "float32")
                         for k in T.unroll(3):
                             axis[k] = T.if_then_else(
-                                T.abs(Axes[world, e, k]) < T.infinity("float32"),
-                                Axes[world, e, k],
+                                T.abs(Axes[world, Control[world, 3] % 2, e, k])
+                                < T.infinity("float32"),
+                                Axes[world, Control[world, 3] % 2, e, k],
                                 0.0,
                             )
-                        if Cache[world, e, 0] == 0:
+                        if Cache[world, Control[world, 3] % 2, e, 0] == 0:
                             emit_cached_pair(
                                 0,
-                                Cache[world, e, 1],
-                                Cache[world, e, 2],
+                                Cache[world, Control[world, 3] % 2, e, 1],
+                                Cache[world, Control[world, 3] % 2, e, 2],
                                 I,
                                 F,
                                 Q,
@@ -336,8 +428,8 @@ def make_cached_emit(
                         else:
                             emit_cached_pair(
                                 1,
-                                Cache[world, e, 1],
-                                Cache[world, e, 2],
+                                Cache[world, Control[world, 3] % 2, e, 1],
+                                Cache[world, Control[world, 3] % 2, e, 2],
                                 I,
                                 F,
                                 Q,
@@ -366,6 +458,8 @@ def make_cached_query(
     worlds: int = 1,
     interleave: bool = False,
     cache_cap: int = 1,
+    total_nodes: int = 1,
+    node_offset: int = 0,
 ):
     jobs = n if kind == 0 else ne
     query_tile = max(1, tile // worlds) if interleave else tile
@@ -382,9 +476,11 @@ def make_cached_query(
         AllSettings: T.Tensor((worlds * (14),), "float32"),
         AllTree: T.Tensor((worlds * (nn), 4), "int32"),
         AllBounds: T.Tensor((worlds * (nn), 2, 3), "float32"),
-        Cache: T.Tensor((worlds, cache_cap, 3), "int32"),
-        Axes: T.Tensor((worlds, cache_cap, 3), "float32"),
-        Control: T.Tensor((worlds, 4), "int32"),
+        Cache: T.Tensor((worlds, 2, cache_cap, 3), "int32"),
+        Axes: T.Tensor((worlds, 2, cache_cap, 3), "float32"),
+        Dirty: T.Tensor((worlds, n), "int32"),
+        NodeDirty: T.Tensor((worlds, total_nodes), "int32"),
+        Control: T.Tensor((worlds, 6), "int32"),
         slack: T.float32,
         predict: T.int32,
     ):
@@ -425,6 +521,14 @@ def make_cached_query(
                 )
                 left = T.alloc_var("int32", init=bx * query_tile + query_index)
                 if left < jobs and Control[world, 0] != 0:
+                    query_dirty = T.alloc_var("int32", init=0)
+                    for h in T.unroll(1 if kind == 0 else 2):
+                        v = (
+                            left
+                            if kind == 0
+                            else I[I[Field.edge_indices] + left * 4 + h + 2]
+                        )
+                        query_dirty = T.max(query_dirty, Dirty[world, v])
                     lo = T.alloc_local((3,), "float32")
                     hi = T.alloc_local((3,), "float32")
                     for k in T.unroll(3):
@@ -450,6 +554,11 @@ def make_cached_query(
                     node = T.alloc_var("int32", init=0)
                     while node < nn:
                         overlap = T.alloc_var("int32", init=1)
+                        if (
+                            query_dirty == 0
+                            and NodeDirty[world, node_offset + node] == 0
+                        ):
+                            overlap = 0
                         for k in T.unroll(3):
                             if lo[k] > Bounds[node, 1, k] + Settings[
                                 1
