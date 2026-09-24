@@ -16,6 +16,7 @@ from .tile_runtime import make_state, make_detect, make_contacts, make_health
 from .spatial import build_tree
 from .tile_spatial import make_refit, make_query
 from .tile_history import make_history_index
+from .runtime_batch import RuntimeBatch, layout
 
 
 def device(x, dtype=None):
@@ -127,6 +128,7 @@ class World:
             self.n, 0, 0, len(model.planes), self.ni, self.nf, self.cap, 2, False
         )
         self.trees = []
+        self.tree_specs = []
         if c.self_contact:
             for kind, primitives in enumerate(
                 (a["tri_indices"], a["edge_indices"][:, 2:])
@@ -150,6 +152,7 @@ class World:
                     self.n, len(a["edge_indices"]), self.ni, self.nf, nn, self.cap, kind
                 )
                 self.trees.append((nodes, bounds, refits, query))
+                self.tree_specs.append((kind, nn, tuple(len(ids) for ids in levels)))
         self.hash_size = 1 << (2 * self.cap - 1).bit_length()
         self.history_table = torch.full(
             (self.hash_size,), self.cap, dtype=torch.int32, device="cuda"
@@ -357,10 +360,12 @@ class Simulation:
     def _group(self):
         buckets = defaultdict(list)
         for w in self.worlds:
-            buckets[(w.n, w.ni, w.nf, w.cap, w.nc, w.blocks)].append(w)
+            buckets[layout(w)].append(w)
         self.graph = None
         self.groups = []
-        for (n, ni, nf, cap, nc, blocks), worlds in buckets.items():
+        self.runtime_batches = []
+        for key, worlds in buckets.items():
+            n, ni, nf, cap, nc, blocks = key[:6]
             for start in range(0, len(worlds), self.group_size):
                 group = worlds[start : start + self.group_size]
                 args = [torch.stack([w.args[i] for w in group]) for i in range(7)]
@@ -373,35 +378,32 @@ class Simulation:
                     for s in ("local", "dat", "apply", "dual")
                 }
                 self.groups.append((group, args, stages, nc))
+                self.runtime_batches.append(RuntimeBatch(group, args))
 
     def _advance(self):
         for _ in range(self.substeps):
-            for group, args, stages, nc in self.groups:
-                for w in group:
-                    w.state("predict")
-                    w.refresh(predict=True)
+            for (_, args, stages, nc), batch in zip(self.groups, self.runtime_batches):
+                batch.state("predict")
+                batch.refresh(predict=True)
                 stages["dat"](*args, 0)
                 stages["apply"](*args, 0)
                 for sweep in range(self.sweeps):
-                    for w in group:
-                        w.state("reference")
-                        w.refresh(first=sweep == 0)
+                    batch.state("reference")
+                    batch.refresh(first=sweep == 0)
                     for color in range(nc):
                         for name in ("local", "dat", "apply"):
                             stages[name](*args, color)
                     stages["dual"](*args, 0)
-                    for w in group:
-                        w.snapshot_history()
-                for w in group:
-                    w.state("velocity")
-                    w.health(w.args[2], w.velocity, w.args[5], w.args[6], w.count)
+                    batch.snapshot_history()
+                batch.state("velocity")
+                batch.health()
 
     def step(self):
         if self.failed:
             raise RuntimeError("Simulation invalid after failed step; reset required")
         begin = time.perf_counter()
-        for w in self.worlds:
-            w.count[2:].zero_()
+        for batch in self.runtime_batches:
+            batch.storage["count"][:, 2:].zero_()
         if self.graph is None:
             self._advance()
         else:
@@ -409,8 +411,13 @@ class Simulation:
         # Public completion boundary; no CPU readback between colors/sweeps.
         torch.cuda.synchronize()
         elapsed = time.perf_counter() - begin
-        for w in self.worlds:
-            status = int(w.count[2].item())
+        statuses = np.concatenate(
+            [
+                batch.storage["count"].cpu().numpy()[:, 2]
+                for batch in self.runtime_batches
+            ]
+        )
+        for status in statuses:
             if status & 1:
                 self.failed = True
                 raise RuntimeError(

@@ -11,20 +11,49 @@ from .tile_history import hash_slot
 
 
 @jit
-def make_state(n: int, ni: int, nf: int, mode: str, tile: int = 256):
+def make_state(n: int, ni: int, nf: int, mode: str, tile: int = 256, worlds: int = 1):
     @T.prim_func
     def main(
-        I: T.Tensor((ni,), "int32"),
-        F: T.Tensor((nf,), "float32"),
-        Q: T.Tensor((n, 3), "float32"),
-        D: T.Tensor((n, 3), "float32"),
-        V: T.Tensor((n, 3), "float32"),
-        Force: T.Tensor((n, 3), "float32"),
-        Target: T.Tensor((n, 3), "float32"),
-        Factors: T.Tensor((n,), "float32"),
-        gravity: T.Tensor((3,), "float32"),
+        AllI: T.Tensor((worlds * (ni),), "int32"),
+        AllF: T.Tensor((worlds * (nf),), "float32"),
+        AllQ: T.Tensor((worlds * (n), 3), "float32"),
+        AllD: T.Tensor((worlds * (n), 3), "float32"),
+        AllV: T.Tensor((worlds * (n), 3), "float32"),
+        AllForce: T.Tensor((worlds * (n), 3), "float32"),
+        AllTarget: T.Tensor((worlds * (n), 3), "float32"),
+        AllFactors: T.Tensor((worlds * (n),), "float32"),
+        Allgravity: T.Tensor((worlds * (3),), "float32"),
     ):
-        with T.Kernel(T.ceildiv(n, tile)) as bx:
+        with T.Kernel(T.ceildiv(n, tile), worlds) as (bx, world):
+            I = T.make_tensor(
+                AllI.access_ptr("rw", offset=world * (ni)), (ni,), "int32"
+            )
+            F = T.make_tensor(
+                AllF.access_ptr("rw", offset=world * (nf)), (nf,), "float32"
+            )
+            Q = T.make_tensor(
+                AllQ.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            D = T.make_tensor(
+                AllD.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            V = T.make_tensor(
+                AllV.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            Force = T.make_tensor(
+                AllForce.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            Target = T.make_tensor(
+                AllTarget.access_ptr("rw", offset=world * ((n) * (3))),
+                (n, 3),
+                "float32",
+            )
+            Factors = T.make_tensor(
+                AllFactors.access_ptr("rw", offset=world * (n)), (n,), "float32"
+            )
+            gravity = T.make_tensor(
+                Allgravity.access_ptr("rw", offset=world * (3)), (3,), "float32"
+            )
             for j in T.Parallel(tile):
                 v = bx * tile + j
                 if v < n:
@@ -211,22 +240,51 @@ def make_detect(
     kind: int,
     self_contact: bool = True,
     tile: int = 128,
+    worlds: int = 1,
 ):
     jobs = n * nt if kind == 0 else ne * ne if kind == 1 else n * np_
 
     @T.prim_func
     def main(
-        I: T.Tensor((ni,), "int32"),
-        F: T.Tensor((nf,), "float32"),
-        Q: T.Tensor((n, 3), "float32"),
-        Rest: T.Tensor((n, 3), "float32"),
-        Planes: T.Tensor((max(np_, 1), 4), "float32"),
-        Count: T.Tensor((3,), "int32"),
-        Keys: T.Tensor((cap, 3), "int32"),
-        Settings: T.Tensor((14,), "float32"),
+        AllI: T.Tensor((worlds * (ni),), "int32"),
+        AllF: T.Tensor((worlds * (nf),), "float32"),
+        AllQ: T.Tensor((worlds * (n), 3), "float32"),
+        AllRest: T.Tensor((worlds * (n), 3), "float32"),
+        AllPlanes: T.Tensor((worlds * (max(np_, 1)), 4), "float32"),
+        AllCount: T.Tensor((worlds * (3),), "int32"),
+        AllKeys: T.Tensor((worlds * (cap), 3), "int32"),
+        AllSettings: T.Tensor((worlds * (14),), "float32"),
         predict: T.int32,
     ):
-        with T.Kernel(T.ceildiv(max(jobs, 1), tile)) as bx:
+        with T.Kernel(T.ceildiv(max(jobs, 1), tile), worlds) as (bx, world):
+            I = T.make_tensor(
+                AllI.access_ptr("rw", offset=world * (ni)), (ni,), "int32"
+            )
+            F = T.make_tensor(
+                AllF.access_ptr("rw", offset=world * (nf)), (nf,), "float32"
+            )
+            Q = T.make_tensor(
+                AllQ.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            Rest = T.make_tensor(
+                AllRest.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            Planes = T.make_tensor(
+                AllPlanes.access_ptr("rw", offset=world * ((max(np_, 1)) * (4))),
+                (max(np_, 1), 4),
+                "float32",
+            )
+            Count = T.make_tensor(
+                AllCount.access_ptr("rw", offset=world * (3)), (3,), "int32"
+            )
+            Keys = T.make_tensor(
+                AllKeys.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "int32",
+            )
+            Settings = T.make_tensor(
+                AllSettings.access_ptr("rw", offset=world * (14)), (14,), "float32"
+            )
             for j in T.Parallel(tile):
                 pair = T.alloc_var("int32", init=bx * tile + j)
                 if pair < jobs:
@@ -304,7 +362,14 @@ def make_detect(
 
 @jit
 def make_contacts(
-    n: int, ni: int, nf: int, cap: int, mode: str, tile: int = 128, hashed: bool = True
+    n: int,
+    ni: int,
+    nf: int,
+    cap: int,
+    mode: str,
+    tile: int = 128,
+    hashed: bool = True,
+    worlds: int = 1,
 ):
     size = 1 << (2 * cap - 1).bit_length()
     scan = 1 << (n + 1).bit_length()
@@ -316,24 +381,79 @@ def make_contacts(
 
     @T.prim_func
     def main(
-        I: T.Tensor((ni,), "int32"),
-        F: T.Tensor((nf,), "float32"),
-        Count: T.Tensor((3,), "int32"),
-        Keys: T.Tensor((cap, 3), "int32"),
-        OldKeys: T.Tensor((cap, 3), "int32"),
-        OldNormals: T.Tensor((cap, 3), "float32"),
-        OldLam: T.Tensor((cap, 3), "float32"),
-        OldK: T.Tensor((cap,), "float32"),
-        OldCount: T.Tensor((1,), "int32"),
-        Lam: T.Tensor((cap, 3), "float32"),
-        K: T.Tensor((cap,), "float32"),
-        Degrees: T.Tensor((n + 1,), "int32"),
-        Cursor: T.Tensor((n,), "int32"),
-        Settings: T.Tensor((14,), "float32"),
+        AllI: T.Tensor((worlds * (ni),), "int32"),
+        AllF: T.Tensor((worlds * (nf),), "float32"),
+        AllCount: T.Tensor((worlds * (3),), "int32"),
+        AllKeys: T.Tensor((worlds * (cap), 3), "int32"),
+        AllOldKeys: T.Tensor((worlds * (cap), 3), "int32"),
+        AllOldNormals: T.Tensor((worlds * (cap), 3), "float32"),
+        AllOldLam: T.Tensor((worlds * (cap), 3), "float32"),
+        AllOldK: T.Tensor((worlds * (cap),), "float32"),
+        AllOldCount: T.Tensor((worlds * (1),), "int32"),
+        AllLam: T.Tensor((worlds * (cap), 3), "float32"),
+        AllK: T.Tensor((worlds * (cap),), "float32"),
+        AllDegrees: T.Tensor((worlds * (n + 1),), "int32"),
+        AllCursor: T.Tensor((worlds * (n),), "int32"),
+        AllSettings: T.Tensor((worlds * (14),), "float32"),
         first: T.int32,
-        Table: T.Tensor((size,), "int32"),
+        AllTable: T.Tensor((worlds * (size),), "int32"),
     ):
-        with T.Kernel(jobs) as bx:
+        with T.Kernel(jobs, worlds) as (bx, world):
+            I = T.make_tensor(
+                AllI.access_ptr("rw", offset=world * (ni)), (ni,), "int32"
+            )
+            F = T.make_tensor(
+                AllF.access_ptr("rw", offset=world * (nf)), (nf,), "float32"
+            )
+            Count = T.make_tensor(
+                AllCount.access_ptr("rw", offset=world * (3)), (3,), "int32"
+            )
+            Keys = T.make_tensor(
+                AllKeys.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "int32",
+            )
+            OldKeys = T.make_tensor(
+                AllOldKeys.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "int32",
+            )
+            OldNormals = T.make_tensor(
+                AllOldNormals.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "float32",
+            )
+            OldLam = T.make_tensor(
+                AllOldLam.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "float32",
+            )
+            OldK = T.make_tensor(
+                AllOldK.access_ptr("rw", offset=world * (cap)), (cap,), "float32"
+            )
+            OldCount = T.make_tensor(
+                AllOldCount.access_ptr("rw", offset=world * (1)), (1,), "int32"
+            )
+            Lam = T.make_tensor(
+                AllLam.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "float32",
+            )
+            K = T.make_tensor(
+                AllK.access_ptr("rw", offset=world * (cap)), (cap,), "float32"
+            )
+            Degrees = T.make_tensor(
+                AllDegrees.access_ptr("rw", offset=world * (n + 1)), (n + 1,), "int32"
+            )
+            Cursor = T.make_tensor(
+                AllCursor.access_ptr("rw", offset=world * (n)), (n,), "int32"
+            )
+            Settings = T.make_tensor(
+                AllSettings.access_ptr("rw", offset=world * (14)), (14,), "float32"
+            )
+            Table = T.make_tensor(
+                AllTable.access_ptr("rw", offset=world * (size)), (size,), "int32"
+            )
             if mode == "prefix":
                 a = T.alloc_fragment((scan,), "int32")
                 b = T.alloc_fragment((scan,), "int32")
@@ -487,16 +607,33 @@ def make_contacts(
 
 
 @jit
-def make_health(n: int, cap: int, tile: int = 256):
+def make_health(n: int, cap: int, tile: int = 256, worlds: int = 1):
     @T.prim_func
     def main(
-        Q: T.Tensor((n, 3), "float32"),
-        V: T.Tensor((n, 3), "float32"),
-        Lam: T.Tensor((cap, 3), "float32"),
-        K: T.Tensor((cap,), "float32"),
-        Count: T.Tensor((3,), "int32"),
+        AllQ: T.Tensor((worlds * (n), 3), "float32"),
+        AllV: T.Tensor((worlds * (n), 3), "float32"),
+        AllLam: T.Tensor((worlds * (cap), 3), "float32"),
+        AllK: T.Tensor((worlds * (cap),), "float32"),
+        AllCount: T.Tensor((worlds * (3),), "int32"),
     ):
-        with T.Kernel(T.ceildiv(max(n, cap), tile)) as bx:
+        with T.Kernel(T.ceildiv(max(n, cap), tile), worlds) as (bx, world):
+            Q = T.make_tensor(
+                AllQ.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            V = T.make_tensor(
+                AllV.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            Lam = T.make_tensor(
+                AllLam.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "float32",
+            )
+            K = T.make_tensor(
+                AllK.access_ptr("rw", offset=world * (cap)), (cap,), "float32"
+            )
+            Count = T.make_tensor(
+                AllCount.access_ptr("rw", offset=world * (3)), (3,), "int32"
+            )
             for j in T.Parallel(tile):
                 i = bx * tile + j
                 if i < n:

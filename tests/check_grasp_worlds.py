@@ -19,7 +19,9 @@ for w in sim.worlds:
     for key in ("reference", "old_q", "inertia"):
         start = w.header[FLOAT[key]]
         w.args[1][start : start + 3 * w.n].copy_(device(a[key].ravel()))
-    w.refresh(first=True)
+for batch in sim.runtime_batches:
+    batch.refresh(first=True)
+for w in sim.worlds:
     count = int(w.count[1])
     start = w.header[INT["contact_ids"]]
     ids = list(

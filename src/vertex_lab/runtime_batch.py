@@ -1,0 +1,191 @@
+"""Batch runtime stages across independent, storage-compatible worlds."""
+
+import torch
+from .tile_runtime import make_state, make_detect, make_contacts, make_health
+from .tile_spatial import make_refit, make_query
+from .tile_history import make_history_index, make_snapshot
+
+
+def layout(w):
+    return (
+        w.n,
+        w.ni,
+        w.nf,
+        w.cap,
+        w.nc,
+        w.blocks,
+        len(w.model.planes),
+        len(w.model.data["edge_indices"]),
+        w.model.contact.swept_prediction,
+        tuple(w.tree_specs),
+    )
+
+
+class RuntimeBatch:
+    def __init__(self, worlds, core_args):
+        self.worlds = worlds
+        self.size = len(worlds)
+        w = worlds[0]
+        n, ni, nf, cap = w.n, w.ni, w.nf, w.cap
+        # Flatten only the world and first logical dimension. Each kernel takes
+        # an explicit world offset; every world's data remain independently owned.
+        self.args = [x.flatten(0, 1) for x in core_args]
+        self.storage = {}
+        for name in (
+            "velocity",
+            "force",
+            "target",
+            "gravity",
+            "rest",
+            "planes",
+            "settings",
+            "count",
+            "keys",
+            "oldkeys",
+            "oldnormals",
+            "oldlam",
+            "oldk",
+            "oldcount",
+            "degrees",
+            "cursor",
+            "history_table",
+        ):
+            all_values = torch.stack([getattr(x, name) for x in worlds])
+            self.storage[name] = all_values
+            for index, item in enumerate(worlds):
+                setattr(item, name, all_values[index])
+            setattr(self, name, all_values.flatten(0, 1))
+        self.state_kernels = {
+            mode: make_state(n, ni, nf, mode, worlds=self.size)
+            for mode in ("predict", "reference", "velocity")
+        }
+        self.trees = []
+        for index, (kind, nn, lengths) in enumerate(w.tree_specs):
+            nodes = torch.stack([x.trees[index][0] for x in worlds])
+            bounds = torch.stack([x.trees[index][1] for x in worlds])
+            levels = [
+                torch.stack([x.trees[index][2][j][1] for x in worlds])
+                for j in range(len(lengths))
+            ]
+            for wi, item in enumerate(worlds):
+                _, _, previous, query = item.trees[index]
+                item.trees[index] = (
+                    nodes[wi],
+                    bounds[wi],
+                    [(fn, levels[j][wi]) for j, (fn, _) in enumerate(previous)],
+                    query,
+                )
+            refits = [
+                (
+                    make_refit(n, ni, nf, nn, count, kind, j == 0, worlds=self.size),
+                    levels[j].flatten(0, 1),
+                )
+                for j, count in enumerate(lengths)
+            ]
+            query = make_query(
+                n,
+                len(w.model.data["edge_indices"]),
+                ni,
+                nf,
+                nn,
+                cap,
+                kind,
+                worlds=self.size,
+            )
+            self.trees.append(
+                (nodes.flatten(0, 1), bounds.flatten(0, 1), refits, query)
+            )
+        self.plane_detector = (
+            make_detect(
+                n, 0, 0, len(w.model.planes), ni, nf, cap, 2, False, worlds=self.size
+            )
+            if len(w.model.planes)
+            else None
+        )
+        self.contacts = {
+            mode: make_contacts(n, ni, nf, cap, mode, worlds=self.size)
+            for mode in ("clear", "history", "prefix", "scatter")
+        }
+        self.snapshot = make_snapshot(ni, nf, cap, w.hash_size, worlds=self.size)
+        self.history_index = make_history_index(cap, w.hash_size, worlds=self.size)
+        self.health_kernel = make_health(n, cap, worlds=self.size)
+        self.swept_prediction = w.model.contact.swept_prediction
+
+    def state(self, mode):
+        i, f, q, d, factors, _, _ = self.args
+        self.state_kernels[mode](
+            i, f, q, d, self.velocity, self.force, self.target, factors, self.gravity
+        )
+
+    def refresh(self, first=False, predict=False):
+        i, f, q, _, _, lam, k = self.args
+        predict = int(predict and self.swept_prediction)
+        self.storage["count"][:, :2].zero_()
+        for nodes, bounds, refits, query in self.trees:
+            for kernel, ids in refits:
+                kernel(i, f, q, nodes, ids, bounds, predict)
+            query(
+                i,
+                f,
+                q,
+                self.rest,
+                self.count,
+                self.keys,
+                self.settings,
+                nodes,
+                bounds,
+                predict,
+            )
+        if self.plane_detector is not None:
+            self.plane_detector(
+                i,
+                f,
+                q,
+                self.rest,
+                self.planes,
+                self.count,
+                self.keys,
+                self.settings,
+                predict,
+            )
+        for mode in ("clear", "history", "prefix", "scatter"):
+            self.contacts[mode](
+                i,
+                f,
+                self.count,
+                self.keys,
+                self.oldkeys,
+                self.oldnormals,
+                self.oldlam,
+                self.oldk,
+                self.oldcount,
+                lam,
+                k,
+                self.degrees,
+                self.cursor,
+                self.settings,
+                int(first),
+                self.history_table,
+            )
+
+    def snapshot_history(self):
+        i, f, _, _, _, lam, k = self.args
+        self.snapshot(
+            i,
+            f,
+            self.keys,
+            lam,
+            k,
+            self.oldkeys,
+            self.oldnormals,
+            self.oldlam,
+            self.oldk,
+            self.oldcount,
+            self.history_table,
+        )
+        self.history_index(self.oldkeys, self.oldcount, self.history_table, self.count)
+
+    def health(self):
+        self.health_kernel(
+            self.args[2], self.velocity, self.args[5], self.args[6], self.count
+        )

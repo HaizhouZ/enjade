@@ -1,7 +1,9 @@
+# ruff: noqa: E741
 """Complete-key hash indexing without backend-specific compare-and-swap."""
 
 import tilelang.language.common as T
 from .tile_backend import jit
+from .fields import Field
 
 
 @T.macro
@@ -17,15 +19,29 @@ def hash_slot(Keys, row, size):
 
 
 @jit
-def make_history_index(cap: int, size: int, tile: int = 128):
+def make_history_index(cap: int, size: int, tile: int = 128, worlds: int = 1):
     @T.prim_func
     def main(
-        Keys: T.Tensor((cap, 3), "int32"),
-        Count: T.Tensor((1,), "int32"),
-        Table: T.Tensor((size,), "int32"),
-        Status: T.Tensor((3,), "int32"),
+        AllKeys: T.Tensor((worlds * (cap), 3), "int32"),
+        AllCount: T.Tensor((worlds * (1),), "int32"),
+        AllTable: T.Tensor((worlds * (size),), "int32"),
+        AllStatus: T.Tensor((worlds * (3),), "int32"),
     ):
-        with T.Kernel(T.ceildiv(cap, tile)) as bx:
+        with T.Kernel(T.ceildiv(cap, tile), worlds) as (bx, world):
+            Keys = T.make_tensor(
+                AllKeys.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "int32",
+            )
+            Count = T.make_tensor(
+                AllCount.access_ptr("rw", offset=world * (1)), (1,), "int32"
+            )
+            Table = T.make_tensor(
+                AllTable.access_ptr("rw", offset=world * (size)), (size,), "int32"
+            )
+            Status = T.make_tensor(
+                AllStatus.access_ptr("rw", offset=world * (3)), (3,), "int32"
+            )
             for j in T.Parallel(tile):
                 row = T.alloc_var("int32", init=bx * tile + j)
                 if row < Count[0]:
@@ -42,5 +58,90 @@ def make_history_index(cap: int, size: int, tile: int = 128):
                         steps += 1
                     if value < cap:
                         T.atomic_or(Status[2], 1)
+
+    return main
+
+
+@jit
+def make_snapshot(
+    ni: int,
+    nf: int,
+    cap: int,
+    size: int,
+    tile: int = 256,
+    worlds: int = 1,
+):
+    @T.prim_func
+    def main(
+        AllI: T.Tensor((worlds * (ni),), "int32"),
+        AllF: T.Tensor((worlds * (nf),), "float32"),
+        AllKeys: T.Tensor((worlds * (cap), 3), "int32"),
+        AllLam: T.Tensor((worlds * (cap), 3), "float32"),
+        AllK: T.Tensor((worlds * (cap),), "float32"),
+        AllOldKeys: T.Tensor((worlds * (cap), 3), "int32"),
+        AllOldNormals: T.Tensor((worlds * (cap), 3), "float32"),
+        AllOldLam: T.Tensor((worlds * (cap), 3), "float32"),
+        AllOldK: T.Tensor((worlds * (cap),), "float32"),
+        AllOldCount: T.Tensor((worlds * (1),), "int32"),
+        AllTable: T.Tensor((worlds * (size),), "int32"),
+    ):
+        with T.Kernel(T.ceildiv(max(size, cap * 3), tile), worlds) as (bx, world):
+            I = T.make_tensor(
+                AllI.access_ptr("rw", offset=world * (ni)), (ni,), "int32"
+            )
+            F = T.make_tensor(
+                AllF.access_ptr("rw", offset=world * (nf)), (nf,), "float32"
+            )
+            Keys = T.make_tensor(
+                AllKeys.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "int32",
+            )
+            Lam = T.make_tensor(
+                AllLam.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "float32",
+            )
+            K = T.make_tensor(
+                AllK.access_ptr("rw", offset=world * (cap)), (cap,), "float32"
+            )
+            OldKeys = T.make_tensor(
+                AllOldKeys.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "int32",
+            )
+            OldNormals = T.make_tensor(
+                AllOldNormals.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "float32",
+            )
+            OldLam = T.make_tensor(
+                AllOldLam.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "float32",
+            )
+            OldK = T.make_tensor(
+                AllOldK.access_ptr("rw", offset=world * (cap)), (cap,), "float32"
+            )
+            OldCount = T.make_tensor(
+                AllOldCount.access_ptr("rw", offset=world * (1)), (1,), "int32"
+            )
+            Table = T.make_tensor(
+                AllTable.access_ptr("rw", offset=world * (size)), (size,), "int32"
+            )
+            for j in T.Parallel(tile):
+                index = bx * tile + j
+                if index < size:
+                    Table[index] = cap
+                if index == 0:
+                    OldCount[0] = I[Field.contact_count]
+                if index < cap:
+                    OldK[index] = K[index]
+                if index < cap * 3:
+                    row = index // 3
+                    k = index % 3
+                    OldKeys[row, k] = Keys[row, k]
+                    OldNormals[row, k] = F[I[Field.contact_normals] + index]
+                    OldLam[row, k] = Lam[row, k]
 
     return main

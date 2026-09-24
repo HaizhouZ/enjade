@@ -16,7 +16,7 @@ The viewer starts paused at localhost:8080. Run, single-step and reset operate o
 
 `Model.mesh` builds membrane/tet/bending reference data and material coloring; tetrahedral boundary surfaces are generated automatically when omitted, with no default surface stiffness on a volume mesh. Per-element coefficients remain independently owned by each world. `Model.save/load` stores a scene NPZ; `--model path.npz` loads it. `Simulation`, `World.set_targets`, `set_forces`, `update_material`, `update_contact` and `Simulation.replace_world` are the runtime interfaces. Targets/forces are held over each public step. Replacement rebuilds topology/coloring/storage and cold-starts contact history in that world; it does not implement a fracture or plasticity law.
 
-The pipeline includes prediction, TileLang VT/EE/static-plane collision detection, contact geometry/history/CSR refresh, original per-color local/DAT/apply and dual, and velocity completion. Compatible worlds batch their solve stages; layouts may differ between worlds. Fixed-capacity graph capture includes detection and evolving contact counts and is invalidated on topology replacement. Device overflow/nonfinite checks remain active.
+The pipeline includes prediction, TileLang VT/EE/static-plane collision detection, contact geometry/history/CSR refresh, original per-color local/DAT/apply and dual, and velocity completion. Compatible worlds batch integration, each BVH refit level, queries, contact preparation/history and solve stages. Topology, materials, settings and state remain independent; incompatible layouts use separate groups. Fixed-capacity graph capture includes detection and evolving contact counts and is invalidated on topology replacement. Device overflow/nonfinite checks remain active.
 
 [Runtime contract](docs/contracts/runtime.md) · [math](docs/math/runtime.md) · [validation and limitations](docs/records/runtime.md)
 
@@ -41,6 +41,7 @@ Original 6603-vertex soft-finger scene, preserved materials/colors/root motion:
 ```sh
 /home/harper/Apps/newton/.venv/bin/python scripts/export_grasp_scene.py --output data/original-grasp-v3
 .venv/bin/python tests/check_runtime_search.py
+.venv/bin/python tests/check_runtime_batch.py
 .venv/bin/python tests/check_grasp_contacts.py
 .venv/bin/python tests/check_grasp_prepared_sweep.py
 .venv/bin/python tests/check_grasp_worlds.py
@@ -50,7 +51,7 @@ Original 6603-vertex soft-finger scene, preserved materials/colors/root motion:
 .venv/bin/python scripts/runtime_resources.py --output results/resources-new.json
 ```
 
-The exporter runs only in the native environment; runtime remains independent of Newton/Warp. Native DAT epsilon/gamma, separate plane coefficients, static prediction queries and root assignment timing are exported explicitly. Generic scenes retain swept prediction by default. Full 204-frame execution is verified, but both TileLang and the recorded local Newton run contain inverted tets and lack bilateral loaded hold; neither is certified successful grasp physics. Complete-step throughput at10 sweeps is approximately150–161 world-substeps/s across1–8 worlds, so multi-world scaling remains unfinished. [Search, dynamics and throughput evidence](docs/records/runtime-search-results.json).
+The exporter runs only in the native environment; runtime remains independent of Newton/Warp. Native DAT epsilon/gamma, separate plane coefficients, static prediction queries and root assignment timing are exported explicitly. Generic scenes retain swept prediction by default. Full 204-frame execution is verified, but both TileLang and the recorded local Newton run contain inverted tets and lack bilateral loaded hold; neither is certified successful grasp physics. The former serial preparation path reached approximately150–161 world-substeps/s across1–8 worlds. Batched preparation and the pre-inversion velocity diagnosis are recorded in [runtime follow-up](docs/records/runtime.md); physical grasp and long-run reproducibility remain unverified. [Original search/dynamics evidence](docs/records/runtime-search-results.json).
 
 ## Earlier kernel experiments
 
@@ -172,6 +173,16 @@ Matched single-sweep medians are118.6/117.0/131.1µs versus118.7/117.4/132.0µs 
 ```
 
 The benchmark pins the previous driver/math at `b2ba1b3`, checks native color states, DAT and dual, and compares manual/previous/current implementations. Existing `check_staged.py` checks the unchanged material/contact laws with the two named math externs normalized to their equivalent language intrinsics. No cross-platform tests are run or claimed.
+
+Runtime follow-up diagnostics (timed runs should execute without other GPU workloads):
+
+```bash
+.venv/bin/python scripts/profile_runtime_worlds.py --output results/runtime-profile-new.json
+.venv/bin/python scripts/trace_grasp_velocity.py --output results/velocity-trace-new.json
+.venv/bin/python scripts/plot_grasp_velocity_trace.py results/velocity-trace-new.json --output results/velocity-pulses-new.png
+```
+
+The velocity trace preserves the original driver and solver. It reports boundary energy jumps, tet/contact forces and a same-input substep replay; it does not introduce a driving correction. `--source` selects a separate repository checkout for reference diagnosis; `VERTEX_LAB_SOURCE` provides the same selection for stage profiling.
 
 ## Independent-world throughput
 

@@ -68,8 +68,8 @@ Complete dynamics:100 sweeps,1 world, median58.22 ms/substep (root upload/assign
 
 | id | severity | finding | evidence | suggested action | done-status | user-action |
 |---|---|---|---|---|---|---|
-| RT4 | P1 | Original soft-grasp physical validation fails in both implementations. |204 frames;0/49 bilateral loaded hold; negative tet volumes; comparison and source hashes in `runtime-search-results.json`. | Diagnose physical failure separately from same-state implementation equivalence. | open | |
-| RT5 | P1 | Complete dynamic multi-world throughput does not scale; long trajectories also diverge across identical worlds. |1–8 worlds:150–161 world-substeps/s at10 sweeps; up to35.9 mm final positional difference; four-world single-sweep reference gate passes. | Measure and batch collision/preparation stages; separately isolate ordering sensitivity before claiming reproducible dynamics. | open | |
+| RT4 | P1 | Original soft-grasp physical validation fails in both implementations. |204 frames;0/49 bilateral loaded hold; negative tet volumes. Follow-up identifies boundary-induced velocity pulses; no physical fix adopted. | Diagnose physical failure separately from same-state implementation equivalence. | open | y |
+| RT5 | P1 | Complete dynamic multi-world scaling remains limited; long trajectories diverge across identical worlds. |Batched preparation improves8-world throughput153→215 world-substeps/s; identical worlds still differ by35.4 mm. Native single-sweep gate passes. | Batch collision/preparation; isolate ordering sensitivity before claiming reproducible dynamics. | open | y |
 
 Compact evidence: [runtime-search-results.json](runtime-search-results.json). Commands in README; `scripts/simulate_grasp.py --worlds N --frames 120 --sweeps 10` reproduces the throughput scope. No new damping, displacement caps, material changes or lowered budget were used to improve a matched comparison. PD/AA/block/AGIPC remain abandoned; external source repositories are unchanged.
 
@@ -86,3 +86,32 @@ Fresh first inverted physical endpoint is frame121/substep2,tet2843. Root displa
 Matched-state profiling uses native frame109 incoming q/v,frame110 roots,one warm substep,then restores state before each of11 timing repeats at10 sweeps. Uninstrumented GPU graph medians for1/2/8 worlds are7.966/12.100/51.634 ms. Instrumented medians are9.984/16.373/63.895 ms (24–35% overhead); last-replay BVH refit+query sums are6.302/10.520/46.225 ms,roughly63/64/72% of instrumented duration. Each world adds341 level-refit dispatches and22 tree-query dispatches per substep;8 worlds have2728+176. Solver local/DAT/apply/dual dispatch counts remain80/81/81/10 across world counts. This confirms collision work dominates these instrumented runs and the per-world serial submissions impede batching; it does not measure occupancy, a hardware throughput ceiling, or the speedup a redesigned batched query will achieve. Profiling shares must not be reported as normal uninstrumented stage latency.
 
 Evidence and reproduction commands: [runtime-diagnosis-results.json](runtime-diagnosis-results.json). New diagnostic scripts pass Ruff and `git diff --check`. RT4/RT5 remain open: this diagnosis neither fixes inversion nor delivers scalable/reproducible multi-world dynamics.
+
+2026-09-25 user authorizes the proposed follow-up: batch collision/preparation across worlds and trace velocity accumulation before inversion, keeping existing laws/settings/budgets.
+
+- [x] Batch compatible worlds through TileLang search, preparation and history; preserve independent topology/material/state and original per-color dependencies.
+- [ ] Validate same-state candidate/history/solver parity, heterogeneous ownership/replacement and complete dynamic behavior; compare 1/2/4/8-world throughput at the same budget. Same-state/ownership checks and throughput comparison pass; physical grasp and long-run reproducibility remain open.
+- [x] Trace pre-inversion root assignment, velocity, tet strain/energy and contact/material forces; distinguish observed stage effects from causal hypotheses. No corrective material, damping, cap or timestep change.
+
+Authority: runtime and runtime-search contracts, runtime/per-color math and vocabulary. RT4/RT5 remain open pending their actual gates; batching alone does not certify grasp or determinism.
+
+`RuntimeBatch` now batches integration, each tree level/query, plane detection, history/CSR, history snapshot/index and health. Each world retains separate topology/settings/state. Layout changes rebuild grouping; compatible layouts do not require equal meshes. History snapshot copies and hash clearing use one TileLang dispatch. No added thread/warp tuning, backend-specific helper or cross-platform runtime claim.8-world10-sweep tree dispatches fall from2728 refits+176 queries to341+22; numerical local/DAT/dual macros are unchanged.
+
+Validation passes:16 batched-versus-independent identity/geometry/history checks with different primitive order/rest geometry/settings; survivor state/history exact after topology replacement; per-world overflow isolation;10-step grouped/separate graph positions exact on the small scene. Runtime analytic/contact/history/overflow,180-step tet,60-step surface, graph/eager and viewer interface gates pass. Three native grasp candidate sets remain205/188/608; regenerated sweep error≤29.8 nm and3.55 µN; four worlds using actual batched preparation pass32 native color comparisons at14.9 nm. Initial direct multidimensional snapshot lowering hit a TileLang vector-legalization error; explicit per-world buffer views resolved it without hardware layout tuning. A diagnostic return-variable typo was also corrected; final tests and changed-file Ruff/diff checks pass.
+
+Paired continuous120-frame runs,h=1/480 s,4 substeps/frame,10 sweeps,baseline=a2443d1; frame throughput includes target construction/upload/assignment and completion, excludes diagnostic readback/rendering:
+
+|worlds|old/new median batch substep ms|old/new world-substeps/s|throughput gain|
+|---|---|---|---|
+|1|6.290 /6.230|156.5 /158.1|1.01×|
+|2|12.217 /10.088|162.0 /196.8|1.22×|
+|4|25.263 /18.783|157.5 /211.5|1.34×|
+|8|52.121 /37.092|152.8 /215.1|1.41×|
+
+Separate matched-state GPU graph medians at8 worlds are51.372→35.728 ms. Instrumented new duration38.185 ms includes6.9% overhead: queries20.507 ms,refits4.379 ms,local solves10.712 ms. These are instrumented stage values, not a hardware saturation/roofline measurement. Scaling is still weak above4 worlds. Final identical-world divergence remains35.4 mm at8 worlds; no deterministic dynamics claim.
+
+Full204-frame100-sweep run: median58.563 ms/substep,first frame-end inversion121,worst J=−2.237,max cloth-finger depth0.228 mm,0/49 bilateral loaded hold. Compared with the prior negative-volume run, the inverted trajectory changes; this is a failed physical gate, not an accuracy or grasp improvement. No driver/material/budget change.
+
+Velocity trace on unmodified a2443d1: frame121/substep1 applies the whole5.789 mm frame displacement, then holds roots for three substeps. In the detailed repeat, tet energy rises0.895 J at fixed free positions (entire increase in root-incident tets); witness free vertical speeds rise to2.361/2.478/2.513 m/s. Same-input replay samples all color-entry/post-DAT states: direct contact force is zero on all four witness vertices, while tet force peaks9.045/15.464/6.121 N on the three free vertices. Replay endpoint difference4.83 µm limits exact trajectory equivalence. The pulse pattern repeats over preceding frames; large witness contact forces appear after inversion in the other trace. This identifies prescribed-position jumps/material response as the local source of high speed, not evidence that root-only driving itself must be removed or that remote contact has no influence. Smoothing/interpolating driver timing is a proposed next experiment, not implemented or claimed to fix inversion.
+
+Compact evidence/commands: [runtime-batch-results.json](runtime-batch-results.json). Raw velocity traces and plot are under ignored `results/`. Reference checkout a2443d1 was used without modifying Moto/Newton. RT4 and long-run reproducibility/limited scaling in RT5 remain open.

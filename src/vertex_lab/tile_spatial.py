@@ -17,18 +17,41 @@ def make_refit(
     kind: int,
     leaf: bool,
     tile: int = 128,
+    worlds: int = 1,
 ):
     @T.prim_func
     def main(
-        I: T.Tensor((ni,), "int32"),
-        F: T.Tensor((nf,), "float32"),
-        Q: T.Tensor((n, 3), "float32"),
-        Tree: T.Tensor((nn, 4), "int32"),
-        Level: T.Tensor((max(count, 1),), "int32"),
-        Bounds: T.Tensor((nn, 2, 3), "float32"),
+        AllI: T.Tensor((worlds * (ni),), "int32"),
+        AllF: T.Tensor((worlds * (nf),), "float32"),
+        AllQ: T.Tensor((worlds * (n), 3), "float32"),
+        AllTree: T.Tensor((worlds * (nn), 4), "int32"),
+        AllLevel: T.Tensor((worlds * (max(count, 1)),), "int32"),
+        AllBounds: T.Tensor((worlds * (nn), 2, 3), "float32"),
         predict: T.int32,
     ):
-        with T.Kernel(T.ceildiv(max(count, 1), tile)) as bx:
+        with T.Kernel(T.ceildiv(max(count, 1), tile), worlds) as (bx, world):
+            I = T.make_tensor(
+                AllI.access_ptr("rw", offset=world * (ni)), (ni,), "int32"
+            )
+            F = T.make_tensor(
+                AllF.access_ptr("rw", offset=world * (nf)), (nf,), "float32"
+            )
+            Q = T.make_tensor(
+                AllQ.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            Tree = T.make_tensor(
+                AllTree.access_ptr("rw", offset=world * ((nn) * (4))), (nn, 4), "int32"
+            )
+            Level = T.make_tensor(
+                AllLevel.access_ptr("rw", offset=world * (max(count, 1))),
+                (max(count, 1),),
+                "int32",
+            )
+            Bounds = T.make_tensor(
+                AllBounds.access_ptr("rw", offset=world * ((nn) * (2) * (3))),
+                (nn, 2, 3),
+                "float32",
+            )
             for j in T.Parallel(tile):
                 index = bx * tile + j
                 if index < count:
@@ -70,24 +93,63 @@ def make_refit(
 
 @jit
 def make_query(
-    n: int, ne: int, ni: int, nf: int, nn: int, cap: int, kind: int, tile: int = 128
+    n: int,
+    ne: int,
+    ni: int,
+    nf: int,
+    nn: int,
+    cap: int,
+    kind: int,
+    tile: int = 128,
+    worlds: int = 1,
 ):
     jobs = n if kind == 0 else ne
 
     @T.prim_func
     def main(
-        I: T.Tensor((ni,), "int32"),
-        F: T.Tensor((nf,), "float32"),
-        Q: T.Tensor((n, 3), "float32"),
-        Rest: T.Tensor((n, 3), "float32"),
-        Count: T.Tensor((3,), "int32"),
-        Keys: T.Tensor((cap, 3), "int32"),
-        Settings: T.Tensor((14,), "float32"),
-        Tree: T.Tensor((nn, 4), "int32"),
-        Bounds: T.Tensor((nn, 2, 3), "float32"),
+        AllI: T.Tensor((worlds * (ni),), "int32"),
+        AllF: T.Tensor((worlds * (nf),), "float32"),
+        AllQ: T.Tensor((worlds * (n), 3), "float32"),
+        AllRest: T.Tensor((worlds * (n), 3), "float32"),
+        AllCount: T.Tensor((worlds * (3),), "int32"),
+        AllKeys: T.Tensor((worlds * (cap), 3), "int32"),
+        AllSettings: T.Tensor((worlds * (14),), "float32"),
+        AllTree: T.Tensor((worlds * (nn), 4), "int32"),
+        AllBounds: T.Tensor((worlds * (nn), 2, 3), "float32"),
         predict: T.int32,
     ):
-        with T.Kernel(T.ceildiv(max(jobs, 1), tile)) as bx:
+        with T.Kernel(T.ceildiv(max(jobs, 1), tile), worlds) as (bx, world):
+            I = T.make_tensor(
+                AllI.access_ptr("rw", offset=world * (ni)), (ni,), "int32"
+            )
+            F = T.make_tensor(
+                AllF.access_ptr("rw", offset=world * (nf)), (nf,), "float32"
+            )
+            Q = T.make_tensor(
+                AllQ.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            Rest = T.make_tensor(
+                AllRest.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+            )
+            Count = T.make_tensor(
+                AllCount.access_ptr("rw", offset=world * (3)), (3,), "int32"
+            )
+            Keys = T.make_tensor(
+                AllKeys.access_ptr("rw", offset=world * ((cap) * (3))),
+                (cap, 3),
+                "int32",
+            )
+            Settings = T.make_tensor(
+                AllSettings.access_ptr("rw", offset=world * (14)), (14,), "float32"
+            )
+            Tree = T.make_tensor(
+                AllTree.access_ptr("rw", offset=world * ((nn) * (4))), (nn, 4), "int32"
+            )
+            Bounds = T.make_tensor(
+                AllBounds.access_ptr("rw", offset=world * ((nn) * (2) * (3))),
+                (nn, 2, 3),
+                "float32",
+            )
             for j in T.Parallel(tile):
                 left = T.alloc_var("int32", init=bx * tile + j)
                 if left < jobs:

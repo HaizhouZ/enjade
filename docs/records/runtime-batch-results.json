@@ -1,0 +1,583 @@
+{
+  "baseline_commit": "a2443d1",
+  "stage_profiles": {
+    "serial-current": [
+      {
+        "worlds": 1,
+        "base_gpu_ms": 7.9779839515686035,
+        "instrumented_gpu_ms": 8.79206371307373,
+        "overhead_ratio": 1.1020407870518547
+      },
+      {
+        "worlds": 2,
+        "base_gpu_ms": 11.978752136230469,
+        "instrumented_gpu_ms": 16.23347282409668,
+        "overhead_ratio": 1.3551889745675219
+      },
+      {
+        "worlds": 4,
+        "base_gpu_ms": 25.673503875732422,
+        "instrumented_gpu_ms": 33.916927337646484,
+        "overhead_ratio": 1.3210868100363216
+      },
+      {
+        "worlds": 8,
+        "base_gpu_ms": 51.372032165527344,
+        "instrumented_gpu_ms": 64.17510223388672,
+        "overhead_ratio": 1.2492225736195568,
+        "stage_ms": {
+          "integration/reference": 0.3975680014118552,
+          "BVH refit": 15.436799973715097,
+          "BVH query": 30.831072106957436,
+          "plane query": 0.6811840087175369,
+          "contact CSR": 2.1767999820876867,
+          "history lookup": 1.1499199969694018,
+          "solver dat": 0.609312005341053,
+          "solver apply": 0.4859520010650158,
+          "solver local": 6.9172800704836845,
+          "solver dual": 0.1085439994931221,
+          "history snapshot/index": 0.9881600188091397,
+          "health": 0.02992000011727214
+        },
+        "stage_dispatches": {
+          "integration/reference": 96,
+          "BVH refit": 2728,
+          "BVH query": 176,
+          "plane query": 88,
+          "contact CSR": 264,
+          "history lookup": 88,
+          "solver dat": 81,
+          "solver apply": 81,
+          "solver local": 80,
+          "solver dual": 10,
+          "history snapshot/index": 80,
+          "health": 8
+        }
+      }
+    ],
+    "batched": [
+      {
+        "worlds": 1,
+        "base_gpu_ms": 7.738368034362793,
+        "instrumented_gpu_ms": 8.720383644104004,
+        "overhead_ratio": 1.126902158876458
+      },
+      {
+        "worlds": 2,
+        "base_gpu_ms": 12.585984230041504,
+        "instrumented_gpu_ms": 12.3504638671875,
+        "overhead_ratio": 0.9812870921694118
+      },
+      {
+        "worlds": 4,
+        "base_gpu_ms": 20.971519470214844,
+        "instrumented_gpu_ms": 19.891199111938477,
+        "overhead_ratio": 0.9484863097397063
+      },
+      {
+        "worlds": 8,
+        "base_gpu_ms": 35.7283821105957,
+        "instrumented_gpu_ms": 38.184959411621094,
+        "overhead_ratio": 1.0687570260926218,
+        "stage_ms": {
+          "integration/reference": 0.1105920011177659,
+          "BVH refit": 4.379135999595746,
+          "BVH query": 20.506687998771667,
+          "plane query": 0.258048003539443,
+          "contact CSR": 0.29961600759997964,
+          "history lookup": 0.32310400158166885,
+          "solver dat": 0.5127040087245405,
+          "solver apply": 0.5678400099277496,
+          "solver local": 10.712191946804523,
+          "solver dual": 0.12313600163906813,
+          "history snapshot/index": 0.3010559994727373,
+          "health": 0.006144000217318535
+        },
+        "stage_dispatches": {
+          "integration/reference": 12,
+          "BVH refit": 341,
+          "BVH query": 22,
+          "plane query": 11,
+          "contact CSR": 33,
+          "history lookup": 11,
+          "solver dat": 81,
+          "solver apply": 81,
+          "solver local": 80,
+          "solver dual": 10,
+          "history snapshot/index": 10,
+          "health": 1
+        }
+      }
+    ]
+  },
+  "dynamic_pairs": [
+    {
+      "worlds": 1,
+      "serial": {
+        "status": "complete",
+        "frames_completed": 120,
+        "dt": 0.0020833333333333333,
+        "substeps": 4,
+        "sweeps": 10,
+        "complete_substep_ms_p50": 6.290384000749327,
+        "world_substeps_per_second": 156.52198978872724,
+        "world_position_difference_m": 0.0,
+        "worst_min_tet_volume_ratio": -0.03382333387196828
+      },
+      "batched": {
+        "status": "complete",
+        "frames_completed": 120,
+        "dt": 0.0020833333333333333,
+        "substeps": 4,
+        "sweeps": 10,
+        "complete_substep_ms_p50": 6.230424500245135,
+        "world_substeps_per_second": 158.08972527457084,
+        "world_position_difference_m": 0.0,
+        "worst_min_tet_volume_ratio": -0.03382333387196828
+      },
+      "throughput_speedup": 1.0100160717862054
+    },
+    {
+      "worlds": 2,
+      "serial": {
+        "status": "complete",
+        "frames_completed": 120,
+        "dt": 0.0020833333333333333,
+        "substeps": 4,
+        "sweeps": 10,
+        "complete_substep_ms_p50": 12.217449497256894,
+        "world_substeps_per_second": 161.95975131790178,
+        "world_position_difference_m": 0.0006650090217590332,
+        "worst_min_tet_volume_ratio": -0.03382333387196828
+      },
+      "batched": {
+        "status": "complete",
+        "frames_completed": 120,
+        "dt": 0.0020833333333333333,
+        "substeps": 4,
+        "sweeps": 10,
+        "complete_substep_ms_p50": 10.088002993143164,
+        "world_substeps_per_second": 196.7949758084686,
+        "world_position_difference_m": 0.00037266314029693604,
+        "worst_min_tet_volume_ratio": -0.03382333387196828
+      },
+      "throughput_speedup": 1.2150856876915717
+    },
+    {
+      "worlds": 4,
+      "serial": {
+        "status": "complete",
+        "frames_completed": 120,
+        "dt": 0.0020833333333333333,
+        "substeps": 4,
+        "sweeps": 10,
+        "complete_substep_ms_p50": 25.263045499741565,
+        "world_substeps_per_second": 157.461384029027,
+        "world_position_difference_m": 0.03449329361319542,
+        "worst_min_tet_volume_ratio": -0.03382333387196828
+      },
+      "batched": {
+        "status": "complete",
+        "frames_completed": 120,
+        "dt": 0.0020833333333333333,
+        "substeps": 4,
+        "sweeps": 10,
+        "complete_substep_ms_p50": 18.782691506203264,
+        "world_substeps_per_second": 211.4927435266914,
+        "world_position_difference_m": 0.03469785302877426,
+        "worst_min_tet_volume_ratio": -0.03382333387196828
+      },
+      "throughput_speedup": 1.34314038220129
+    },
+    {
+      "worlds": 8,
+      "serial": {
+        "status": "complete",
+        "frames_completed": 120,
+        "dt": 0.0020833333333333333,
+        "substeps": 4,
+        "sweeps": 10,
+        "complete_substep_ms_p50": 52.121232998615596,
+        "world_substeps_per_second": 152.79247386497167,
+        "world_position_difference_m": 0.035445574671030045,
+        "worst_min_tet_volume_ratio": -0.03382333387196828
+      },
+      "batched": {
+        "status": "complete",
+        "frames_completed": 120,
+        "dt": 0.0020833333333333333,
+        "substeps": 4,
+        "sweeps": 10,
+        "complete_substep_ms_p50": 37.09163499297574,
+        "world_substeps_per_second": 215.0628363129612,
+        "world_position_difference_m": 0.03537752479314804,
+        "worst_min_tet_volume_ratio": -0.03382333387196828
+      },
+      "throughput_speedup": 1.4075486237824786
+    }
+  ],
+  "full_grasp": {
+    "status": "complete",
+    "frames_completed": 204,
+    "worlds": 1,
+    "vertices": 6603,
+    "dt": 0.0020833333333333333,
+    "substeps": 4,
+    "sweeps": 100,
+    "startup_seconds": 1.596962922005332,
+    "frame_ms_p50": 233.89478301396593,
+    "frame_ms_p95": 357.9174729035003,
+    "world_substeps_per_second": 15.879842999233412,
+    "complete_substep_ms_p50": 58.56304350163555,
+    "worst_min_tet_volume_ratio": -2.2369144486235166,
+    "worst_contact_depth_mm": 0.22809083759784698,
+    "final": {
+      "frame": 204,
+      "cloth_mean_z_mm": 35.886993408203125,
+      "cloth_max_z_mm": 242.51046752929688,
+      "loaded_contacts": [
+        0,
+        5
+      ],
+      "normal_force_sum_N": [
+        0.0,
+        0.9872373342514038
+      ],
+      "max_contact_depth_mm": 0.00463239848613739,
+      "min_tet_volume_ratio": 0.868174824889171,
+      "negative_tets": 0,
+      "max_root_error_m": 0.0,
+      "max_abs_xy_m": 0.4831753373146057,
+      "candidates": 4372,
+      "contacts": 4071,
+      "wall_ms": 359.9933599907672
+    },
+    "scope": "Full evolving physics with BVH refit/query, history hash, preparation, original per-color solves and completion checks. Frame timing includes root target construction/upload/assignment. Diagnostics, saving and rendering excluded. Running/capture completion is not grasp success.",
+    "world_position_difference_m": 0.0,
+    "hold_samples": 49,
+    "bilateral_loaded_hold_samples": 0,
+    "first_frame_endpoint_inversion": 121
+  },
+  "velocity_diagnosis": {
+    "ids": [
+      6212,
+      6412,
+      6352,
+      6115
+    ],
+    "dt": 0.0020833333333333333,
+    "sweeps": 100,
+    "scope": "Unmodified trajectory. Force samples use current stored contact geometry/dual; before/after-drive contact geometry is from the previous solve, not redetected. Boundary energy jump measures prescribed-position work at fixed free state. No claim that endpoint force equals time-integrated impulse.",
+    "replay_endpoint_error_m": 4.827976226806641e-06,
+    "replay_max_contact_force_N": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "replay_max_tet_force_N": [
+      9.045042402170163,
+      15.464211425996186,
+      6.121369556548798,
+      9.932360308932413
+    ],
+    "source_commit": "a2443d1",
+    "raw": "results/velocity-trace-replay.json",
+    "plot": "results/velocity-pulses.png",
+    "frame121_substep1": {
+      "root_displacement_m": 0.005788922309875488,
+      "tet_energy_before_J": 0.006571581511661604,
+      "tet_energy_after_assignment_J": 0.9018125627463555,
+      "root_incident_energy_before_J": 0.001609046982711906,
+      "root_incident_energy_after_assignment_J": 0.8968500282174057,
+      "incoming_witness_velocity_m_s": [
+        [
+          -0.011408328078687191,
+          -0.0052928919903934,
+          0.011361836455762386
+        ],
+        [
+          -0.006787776481360197,
+          -0.0027251241263002157,
+          0.004134178161621094
+        ],
+        [
+          -0.007846355438232422,
+          -0.002603530650958419,
+          0.0013983248500153422
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ]
+      ],
+      "solved_witness_velocity_m_s": [
+        [
+          0.09307622164487839,
+          0.21883247792720795,
+          2.361037492752075
+        ],
+        [
+          0.1368570327758789,
+          0.12546300888061523,
+          2.4780712127685547
+        ],
+        [
+          0.15870092809200287,
+          0.12505531311035156,
+          2.513272523880005
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ]
+      ],
+      "before_assignment_forces_N": [
+        [
+          [
+            -0.00041591879562474787,
+            0.0018409666372463107,
+            8.804554090602323e-05
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            0.0009950379608199,
+            0.0009706011624075472,
+            0.0007512640440836549
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            -0.00016997058992274106,
+            0.00033429317409172654,
+            -2.4190074327634647e-05
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            0.06384068727493286,
+            0.01932581514120102,
+            -0.058127276599407196
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ]
+      ],
+      "after_assignment_forces_N": [
+        [
+          [
+            -2.660254716873169,
+            1.475206732749939,
+            3.791712522506714
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            14.553840637207031,
+            -0.10197887569665909,
+            4.727292060852051
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            5.482091426849365,
+            1.2534302473068237,
+            2.303607225418091
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            6.624923229217529,
+            7.120988368988037,
+            -1.4738408327102661
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ]
+      ],
+      "solved_forces_N": [
+        [
+          [
+            0.006421402096748352,
+            0.012193392030894756,
+            0.11781147867441177
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            -0.0030949986539781094,
+            -0.0019047243986278772,
+            0.01843508891761303
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            0.0024830966722220182,
+            0.0007454558508470654,
+            0.021067863330245018
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        [
+          [
+            0.5244646668434143,
+            0.43867549300193787,
+            -0.10020091384649277
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ]
+      ]
+    }
+  },
+  "limits": [
+    "No timestep, drive, material, damping or sweep budget change.",
+    "Instrumented stage timings include event overhead; normal graph times are separate.",
+    "Physics/grasp validation still fails, and identical worlds still diverge in long trajectories.",
+    "No hardware saturation or cross-platform execution claim.",
+    "Graph durations are medians of 11 restores/replays; instrumented stage sums are from the last replay."
+  ],
+  "validation": {
+    "native_contacts": [
+      {
+        "frame": 56,
+        "native_candidates": 205,
+        "tile_candidates": 205,
+        "missing": 0,
+        "extra": 0,
+        "contact_weights_max_error": 0.0,
+        "contact_normals_max_error": 5.968357436358929e-05,
+        "normal_roundoff_bound_max_ratio": 0.025308929873302237,
+        "contact_params_max_error": 1.829084794735536e-08
+      },
+      {
+        "frame": 110,
+        "native_candidates": 188,
+        "tile_candidates": 188,
+        "missing": 0,
+        "extra": 0,
+        "contact_weights_max_error": 0.0,
+        "contact_normals_max_error": 6.410479545593262e-05,
+        "normal_roundoff_bound_max_ratio": 0.025301278182137035,
+        "contact_params_max_error": 3.6729034036397934e-08
+      },
+      {
+        "frame": 156,
+        "native_candidates": 608,
+        "tile_candidates": 608,
+        "missing": 0,
+        "extra": 0,
+        "contact_weights_max_error": 0.0,
+        "contact_normals_max_error": 0.00012996792793273926,
+        "normal_roundoff_bound_max_ratio": 0.03275213751588262,
+        "contact_params_max_error": 5.62795321457088e-08
+      }
+    ],
+    "native_sweeps": [
+      {
+        "frame": 56,
+        "max_color_position_error_m": 2.0139850676059723e-08,
+        "final_position_error_m": 2.0139850676059723e-08,
+        "dual_error_N": 2.302229404449463e-06
+      },
+      {
+        "frame": 110,
+        "max_color_position_error_m": 1.4901161193847656e-08,
+        "final_position_error_m": 1.4901161193847656e-08,
+        "dual_error_N": 2.9802322387695312e-06
+      },
+      {
+        "frame": 156,
+        "max_color_position_error_m": 2.9802322387695312e-08,
+        "final_position_error_m": 2.9802322387695312e-08,
+        "dual_error_N": 3.546476364135742e-06
+      }
+    ],
+    "native_worlds": {
+      "worlds": 4,
+      "color_comparisons": 32,
+      "max_position_error_m": 1.4901161193847656e-08,
+      "scope": "One regenerated-contact sweep against native; not long-trajectory reproducibility."
+    },
+    "batch": {
+      "identity_geometry_history_checks": 16,
+      "independent_topology": true,
+      "overflow_world_isolation": true,
+      "replacement_survivor_exact": true,
+      "graph_dynamic_max_error_m": 0.0
+    }
+  },
+  "commands": [
+    "git worktree add --detach /tmp/vertexlab-a2443d1 a2443d1",
+    "tests/check_runtime_batch.py",
+    "tests/check_runtime.py --output results/runtime-batched-regression.json",
+    "tests/check_runtime_search.py",
+    "tests/check_runtime_interfaces.py",
+    "tests/check_grasp_contacts.py",
+    "tests/check_grasp_prepared_sweep.py",
+    "tests/check_grasp_worlds.py",
+    "scripts/profile_runtime_worlds.py --output results/runtime-profile-batched.json",
+    "scripts/simulate_grasp.py --worlds N --frames 120 --sweeps 10 --output results/grasp-batched-paired-wN",
+    "scripts/simulate_grasp.py --frames 204 --sweeps 100 --output results/grasp-batched-full",
+    "scripts/trace_grasp_velocity.py --source /tmp/vertexlab-a2443d1 --output results/velocity-trace-replay.json",
+    "VERTEX_LAB_SOURCE=/tmp/vertexlab-a2443d1 .venv/bin/python scripts/profile_runtime_worlds.py --output results/runtime-profile-serial-current.json",
+    ".venv/bin/python /tmp/vertexlab-a2443d1/scripts/simulate_grasp.py --worlds N --frames 120 --sweeps 10 --output results/grasp-serial-paired-wN",
+    "git worktree remove /tmp/vertexlab-a2443d1"
+  ]
+}

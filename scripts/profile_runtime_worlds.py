@@ -4,11 +4,18 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import os
 from collections import defaultdict
 import numpy as np
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(
+    0,
+    str(
+        Path(os.environ.get("VERTEX_LAB_SOURCE", Path(__file__).resolve().parents[1]))
+        / "src"
+    ),
+)
 from vertex_lab.model import Model
 from vertex_lab.runtime import Simulation, device
 
@@ -83,7 +90,8 @@ def run(a):
 
             return call
 
-        for w in s.worlds:
+        owners = getattr(s, "runtime_batches", s.worlds)
+        for w in owners:
             w.state = wrap("integration/reference", w.state)
             w.trees = [
                 (
@@ -94,11 +102,19 @@ def run(a):
                 )
                 for nodes, bounds, refits, query in w.trees
             ]
-            w.plane_detector = wrap("plane query", w.plane_detector)
-            w.contact_kernels = {
-                key: wrap("history lookup" if key == "history" else "contact CSR", fn)
-                for key, fn in w.contact_kernels.items()
-            }
+            if w.plane_detector is not None:
+                w.plane_detector = wrap("plane query", w.plane_detector)
+            contact_name = "contacts" if hasattr(w, "contacts") else "contact_kernels"
+            setattr(
+                w,
+                contact_name,
+                {
+                    key: wrap(
+                        "history lookup" if key == "history" else "contact CSR", fn
+                    )
+                    for key, fn in getattr(w, contact_name).items()
+                },
+            )
             w.snapshot_history = wrap("history snapshot/index", w.snapshot_history)
             w.health = wrap("health", w.health)
         for _, _, stages, _ in s.groups:
@@ -142,7 +158,7 @@ if __name__ == "__main__":
             "/home/harper/Documents/moto_sim/build/newton_dat_soft_gripper_2026-09-24/color_0"
         ),
     )
-    p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 8])
+    p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 4, 8])
     p.add_argument("--repeats", type=int, default=11)
     p.add_argument("--output", type=Path, required=True)
     run(p.parse_args())
