@@ -1,0 +1,91 @@
+"""Compact, device-counted input layout. Capacities are not work counts."""
+
+import numpy as np
+
+INT = {
+    "particle_flags": 4,
+    "particle_colors": 5,
+    "color_offsets": 6,
+    "color_ids": 7,
+    "tri_indices": 8,
+    "tet_indices": 9,
+    "edge_indices": 10,
+    "tri_offsets": 11,
+    "tri_inc": 12,
+    "tet_offsets": 13,
+    "tet_inc": 14,
+    "edge_offsets": 15,
+    "edge_inc": 16,
+    "contact_ids": 17,
+    "contact_offsets": 18,
+    "contact_inc": 19,
+    "dat_candidates": 20,
+}
+FLOAT = {
+    "particle_mass": 32,
+    "old_q": 33,
+    "inertia": 34,
+    "reference": 35,
+    "tri_poses": 36,
+    "tri_materials": 37,
+    "tri_areas": 38,
+    "tet_poses": 39,
+    "tet_materials": 40,
+    "edge_bending_properties": 41,
+    "edge_rest_angle": 42,
+    "edge_rest_length": 43,
+    "contact_weights": 44,
+    "contact_normals": 45,
+    "contact_params": 46,
+    "contact_slip_offset": 47,
+    "dt": 48,
+    "dat_eps": 49,
+    "dat_gamma": 50,
+}
+
+
+def incidence(rows, n):
+    width = rows.shape[1]
+    v = rows.ravel()
+    encoded = np.arange(v.size, dtype=np.int32)
+    valid = v >= 0
+    v = v[valid]
+    encoded = encoded[valid]
+    order = np.argsort(v, kind="stable")
+    counts = np.bincount(v, minlength=n)
+    return np.r_[0, np.cumsum(counts)].astype(np.int32), encoded[order]
+
+
+def pack(a):
+    a = dict(a)
+    n = len(a["reference"])
+    colors = a["particle_colors"]
+    nc = int(colors.max()) + 1
+    a["color_ids"] = np.argsort(colors, kind="stable").astype(np.int32)
+    a["color_offsets"] = np.r_[0, np.cumsum(np.bincount(colors, minlength=nc))].astype(
+        np.int32
+    )
+    for name, key in [
+        ("tri", "tri_indices"),
+        ("tet", "tet_indices"),
+        ("edge", "edge_indices"),
+        ("contact", "contact_ids"),
+    ]:
+        a[name + "_offsets"], a[name + "_inc"] = incidence(a[key], n)
+    header = np.zeros(64, dtype=np.int32)
+    header[:4] = [n, nc, len(a["dat_candidates"]), len(a["contact_ids"])]
+    ints = [header]
+    floats = []
+    ni = 64
+    nf = 0
+    for key, index in INT.items():
+        arr = np.asarray(a[key], dtype=np.int32).ravel()
+        header[index] = ni
+        ints.append(arr)
+        ni += len(arr)
+    for key, index in FLOAT.items():
+        arr = np.asarray(a[key], dtype=np.float32).ravel()
+        header[index] = nf
+        floats.append(arr)
+        nf += len(arr)
+    return np.concatenate(ints), np.concatenate(floats)
