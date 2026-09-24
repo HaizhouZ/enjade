@@ -12,11 +12,24 @@ import torch
 
 def run(a):
     summary = json.loads((a.folder / "summary.json").read_text())
-    configs = {
-        name: (threads, (summary["color_capacity"] + vertices - 1) // vertices)
-        for name, (vertices, adjacency, threads) in summary["configs"].items()
-    }
-    configs.update({"baseline-0": (320, 24), "baseline-4": (320, 24)})
+    if a.resident:
+        configs = {
+            name.replace("/", "-"): (
+                r["threads"],
+                r["blocks"],
+                r["dynamic_shared_bytes"],
+            )
+            for name, r in summary["kernels"].items()
+        }
+    else:
+        configs = {
+            name: (threads, (summary["color_capacity"] + vertices - 1) // vertices)
+            for name, (vertices, adjacency, threads) in summary["configs"].items()
+        }
+        configs = {
+            name: (threads, blocks, 0) for name, (threads, blocks) in configs.items()
+        }
+        configs.update({"baseline-0": (320, 24, 0), "baseline-4": (320, 24, 0)})
     tl = Path(tilelang.__file__).parent
     torch.empty(1, device="cuda")
     driver = C.CDLL("libcuda.so.1")
@@ -28,7 +41,7 @@ def run(a):
 
     call("cuInit", C.c_uint(0))
     rows = {}
-    for name, (threads, blocks) in configs.items():
+    for name, (threads, blocks, shared) in configs.items():
         source = a.folder / f"{name}.cu"
         cubin = a.folder / f"{name}.cubin"
         cmd = [
@@ -55,8 +68,9 @@ def run(a):
         call(
             "cuModuleGetFunction", C.byref(function), module, C.c_char_p(b"main_kernel")
         )
-        row = dict(threads=threads, blocks=blocks, dynamic_shared_bytes=0)
-        assert "extern __shared__" not in source.read_text()
+        row = dict(threads=threads, blocks=blocks, dynamic_shared_bytes=shared)
+        if shared == 0:
+            assert "extern __shared__" not in source.read_text()
         for label, index in [
             ("registers_per_thread", 4),
             ("local_bytes_per_thread", 3),
@@ -71,9 +85,15 @@ def run(a):
             C.byref(value),
             function,
             C.c_int(threads),
-            C.c_size_t(0),
+            C.c_size_t(shared),
         )
         row["resident_blocks_per_SM"] = value.value
+        if a.resident:
+            assert (
+                blocks
+                <= value.value
+                * torch.cuda.get_device_properties(0).multi_processor_count
+            )
         call("cuModuleUnload", module)
         rows[name] = row
     (a.folder / "resources.json").write_text(json.dumps(rows, indent=2))
@@ -83,4 +103,5 @@ def run(a):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(__doc__)
     p.add_argument("folder", type=Path)
+    p.add_argument("--resident", action="store_true")
     run(p.parse_args())

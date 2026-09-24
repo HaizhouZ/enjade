@@ -21,6 +21,14 @@ def determinant(a):
     )
 
 
+def position(Q, v, k, cache=None, base=0, extent=0):
+    if cache is None:
+        return Q[v, k]
+    return T.if_then_else(
+        (v >= base) & (v < base + extent), cache[v - base, k], Q[v, k]
+    )
+
+
 def signed_floor(x):
     return T.call_pure_extern("float32", "copysignf", T.max(T.abs(x), 1e-6), x)
 
@@ -39,7 +47,7 @@ def outer(h, a, b, scale):
 
 
 @T.macro
-def membrane(e, order, I, F, Q, dt, force, h):
+def membrane(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
     p = T.alloc_local((4,), "float32")
     f0 = T.alloc_local((3,), "float32")
     f1 = T.alloc_local((3,), "float32")
@@ -59,8 +67,12 @@ def membrane(e, order, I, F, Q, dt, force, h):
         for k in T.unroll(4):
             p[k] = F[I[36] + 4 * e + k]
         for k in T.unroll(3):
-            e0 = Q[b, k] - Q[a, k]
-            e1 = Q[c, k] - Q[a, k]
+            e0 = position(Q, b, k, cache, base, extent) - position(
+                Q, a, k, cache, base, extent
+            )
+            e1 = position(Q, c, k, cache, base, extent) - position(
+                Q, a, k, cache, base, extent
+            )
             f0[k] = e0 * p[0] + e1 * p[2]
             f1[k] = e0 * p[1] + e1 * p[3]
         aa = dot(f0, f0)
@@ -129,7 +141,7 @@ def membrane(e, order, I, F, Q, dt, force, h):
 
 
 @T.macro
-def tet(e, order, I, F, Q, dt, force, h):
+def tet(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
     p = T.alloc_local((3, 3), "float32")
     edges = T.alloc_local((3, 3), "float32")
     f = T.alloc_local((3, 3), "float32")
@@ -148,7 +160,9 @@ def tet(e, order, I, F, Q, dt, force, h):
         a = I[I[9] + 4 * e]
         for i in T.unroll(3):
             for j in T.unroll(3):
-                edges[i, j] = Q[I[I[9] + 4 * e + i + 1], j] - Q[a, j]
+                edges[i, j] = position(
+                    Q, I[I[9] + 4 * e + i + 1], j, cache, base, extent
+                ) - position(Q, a, j, cache, base, extent)
         for i in T.unroll(3):
             for j in T.unroll(3):
                 f[i, j] = (
@@ -238,7 +252,9 @@ def normalized_skew(length, normal, v, out):
 
 
 @T.macro
-def bend_geometry(e, order, I, F, Q, old, need_grad, grad, theta, valid):
+def bend_geometry(
+    e, order, I, F, Q, old, need_grad, grad, theta, valid, cache=None, base=0, extent=0
+):
     x = T.alloc_local((4, 3), "float32")
     a = T.alloc_local((3,), "float32")
     b = T.alloc_local((3,), "float32")
@@ -257,7 +273,7 @@ def bend_geometry(e, order, I, F, Q, old, need_grad, grad, theta, valid):
             if old:
                 x[i, j] = F[I[33] + 3 * v + j]
             else:
-                x[i, j] = Q[v, j]
+                x[i, j] = position(Q, v, j, cache, base, extent)
     for k in T.unroll(3):
         a[k] = x[2, k] - x[0, k]
         b[k] = x[3, k] - x[0, k]
@@ -312,14 +328,16 @@ def bend_geometry(e, order, I, F, Q, old, need_grad, grad, theta, valid):
 
 
 @T.macro
-def bending(e, order, I, F, Q, dt, force, h):
+def bending(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
     stiff = F[I[41] + 2 * e]
     damp = F[I[41] + 2 * e + 1]
     if stiff > 0 and I[I[10] + 4 * e] >= 0 and I[I[10] + 4 * e + 1] >= 0:
         grad = T.alloc_local((3,), "float32")
         theta = T.alloc_local((1,), "float32")
         valid = T.alloc_local((1,), "int32")
-        bend_geometry(e, order, I, F, Q, False, True, grad, theta, valid)
+        bend_geometry(
+            e, order, I, F, Q, False, True, grad, theta, valid, cache, base, extent
+        )
         if valid[0] != 0:
             k = stiff * F[I[43] + e]
             for j in T.unroll(3):
@@ -329,7 +347,21 @@ def bending(e, order, I, F, Q, dt, force, h):
                 prev = T.alloc_local((1,), "float32")
                 vp = T.alloc_local((1,), "int32")
                 unused = T.alloc_local((3,), "float32")
-                bend_geometry(e, order, I, F, Q, True, False, unused, prev, vp)
+                bend_geometry(
+                    e,
+                    order,
+                    I,
+                    F,
+                    Q,
+                    True,
+                    False,
+                    unused,
+                    prev,
+                    vp,
+                    cache,
+                    base,
+                    extent,
+                )
                 if vp[0] != 0:
                     delta = T.alloc_var("float32")
                     delta = theta[0] - prev[0]
@@ -343,7 +375,9 @@ def bending(e, order, I, F, Q, dt, force, h):
 
 
 @T.macro
-def contact(e, slot, I, F, Q, L, K, dt, force, h, branches):
+def contact(
+    e, slot, I, F, Q, L, K, dt, force, h, branches, cache=None, base=0, extent=0
+):
     x = T.alloc_local((3,), "float32")
     old = T.alloc_local((3,), "float32")
     slip = T.alloc_local((3,), "float32")
@@ -363,7 +397,7 @@ def contact(e, slot, I, F, Q, L, K, dt, force, h, branches):
         if v >= 0:
             weight = F[I[44] + 4 * e + j]
             for k in T.unroll(3):
-                x[k] += Q[v, k] * weight
+                x[k] += position(Q, v, k, cache, base, extent) * weight
                 old[k] += F[I[33] + 3 * v + k] * weight
     for k in T.unroll(3):
         slip[k] = x[k] - old[k] - F[I[47] + 3 * e + k]

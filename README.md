@@ -71,3 +71,15 @@ done
 ```
 
 The local tile requires validated packed adjacency indices and a color capacity covering every color. Partial tiles and CSR tails have explicit masks; compiler-inserted automatic memory checks are disabled because that pass stalled on these indirect expressions. Hardware counters and full dynamic simulation are outside this comparison.
+
+
+## Cross-color residency
+
+`resident.py` keeps owned vertex state in shared memory across all colors, with explicit publication for remote readers and original per-color DAT. Matched uncached/full-publication/boundary-publication variants isolate reuse from the ownership change. Actual global-memory request reduction is verified, but current net gains are small and the existing fusion remains faster; see [evidence](docs/records/resident-results.json).
+
+```sh
+.venv/bin/python scripts/bench_resident.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --plans spatial24 balanced24 balanced48 --trace --samples 201 --batch-rounds 32 --output results/resident-final-v2
+.venv/bin/python scripts/tile_resources.py results/resident-final-v2 --resident
+```
+
+Requires SciPy for the static balanced partition. The benchmark checks native color traces, whole outputs and visibility-mask reset/rebuild before timing. Metadata refresh is charged to `sparse+refresh`; construction, input reordering and upstream collision/contact preparation are outside GPU timings. `profile_resident_admin.sh` separately collects warmed memory counters using the same temporary profiling privileges as prior experiments, without changing driver settings. Generated sources, samples and reports stay under ignored `results/`.
