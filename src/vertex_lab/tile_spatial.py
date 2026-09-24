@@ -102,8 +102,11 @@ def make_query(
     kind: int,
     tile: int = 128,
     worlds: int = 1,
+    interleave: bool = False,
 ):
     jobs = n if kind == 0 else ne
+    query_tile = max(1, tile // worlds) if interleave else tile
+    world_tile = worlds if interleave else 1
 
     @T.prim_func
     def main(
@@ -118,40 +121,47 @@ def make_query(
         AllBounds: T.Tensor((worlds * (nn), 2, 3), "float32"),
         predict: T.int32,
     ):
-        with T.Kernel(T.ceildiv(max(jobs, 1), tile), worlds) as (bx, world):
-            I = T.make_tensor(
-                AllI.access_ptr("rw", offset=world * (ni)), (ni,), "int32"
-            )
-            F = T.make_tensor(
-                AllF.access_ptr("rw", offset=world * (nf)), (nf,), "float32"
-            )
-            Q = T.make_tensor(
-                AllQ.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
-            )
-            Rest = T.make_tensor(
-                AllRest.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
-            )
-            Count = T.make_tensor(
-                AllCount.access_ptr("rw", offset=world * (3)), (3,), "int32"
-            )
-            Keys = T.make_tensor(
-                AllKeys.access_ptr("rw", offset=world * ((cap) * (3))),
-                (cap, 3),
-                "int32",
-            )
-            Settings = T.make_tensor(
-                AllSettings.access_ptr("rw", offset=world * (14)), (14,), "float32"
-            )
-            Tree = T.make_tensor(
-                AllTree.access_ptr("rw", offset=world * ((nn) * (4))), (nn, 4), "int32"
-            )
-            Bounds = T.make_tensor(
-                AllBounds.access_ptr("rw", offset=world * ((nn) * (2) * (3))),
-                (nn, 2, 3),
-                "float32",
-            )
-            for j in T.Parallel(tile):
-                left = T.alloc_var("int32", init=bx * tile + j)
+        with T.Kernel(
+            T.ceildiv(max(jobs, 1), query_tile), 1 if interleave else worlds
+        ) as (bx, batch_world):
+            for query_index, world_index in T.Parallel(query_tile, world_tile):
+                world = world_index if interleave else batch_world
+                I = T.make_tensor(
+                    AllI.access_ptr("rw", offset=world * (ni)), (ni,), "int32"
+                )
+                F = T.make_tensor(
+                    AllF.access_ptr("rw", offset=world * (nf)), (nf,), "float32"
+                )
+                Q = T.make_tensor(
+                    AllQ.access_ptr("rw", offset=world * ((n) * (3))), (n, 3), "float32"
+                )
+                Rest = T.make_tensor(
+                    AllRest.access_ptr("rw", offset=world * ((n) * (3))),
+                    (n, 3),
+                    "float32",
+                )
+                Count = T.make_tensor(
+                    AllCount.access_ptr("rw", offset=world * (3)), (3,), "int32"
+                )
+                Keys = T.make_tensor(
+                    AllKeys.access_ptr("rw", offset=world * ((cap) * (3))),
+                    (cap, 3),
+                    "int32",
+                )
+                Settings = T.make_tensor(
+                    AllSettings.access_ptr("rw", offset=world * (14)), (14,), "float32"
+                )
+                Tree = T.make_tensor(
+                    AllTree.access_ptr("rw", offset=world * ((nn) * (4))),
+                    (nn, 4),
+                    "int32",
+                )
+                Bounds = T.make_tensor(
+                    AllBounds.access_ptr("rw", offset=world * ((nn) * (2) * (3))),
+                    (nn, 2, 3),
+                    "float32",
+                )
+                left = T.alloc_var("int32", init=bx * query_tile + query_index)
                 if left < jobs:
                     lo = T.alloc_local((3,), "float32")
                     hi = T.alloc_local((3,), "float32")

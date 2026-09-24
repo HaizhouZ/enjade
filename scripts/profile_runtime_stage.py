@@ -22,6 +22,10 @@ def run(a):
         sweeps=50,
         sparse_apply=a.sparse_apply,
     )
+    if a.interleave_queries:
+        from check_query_layout import select_query_layout
+
+        select_query_layout(sim)
     for w in sim.worlds:
         w.args[2].copy_(device(data["reference"]))
         for key in ("old_q", "reference", "inertia"):
@@ -96,5 +100,6 @@ if __name__ == "__main__":
     )
     p.add_argument("--worlds", type=int, choices=[1, 8], default=8)
     p.add_argument("--sparse-apply", action="store_true")
+    p.add_argument("--interleave-queries", action="store_true")
     p.add_argument("--output", type=Path)
     run(p.parse_args())

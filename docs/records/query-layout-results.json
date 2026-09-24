@@ -1,0 +1,370 @@
+{
+  "query-layout-heterogeneous": [
+    {
+      "worlds": 8,
+      "kind": 0,
+      "ordinary": {
+        "p50_us": 109.56799983978271,
+        "p95_us": 110.33599823713303,
+        "p99_us": 114.28799703717232
+      },
+      "interleaved": {
+        "p50_us": 104.44799810647964,
+        "p95_us": 105.29599711298943,
+        "p99_us": 107.57439881563187
+      },
+      "exact_geometry": true,
+      "dat_counts": [
+        0,
+        328,
+        0,
+        241,
+        0,
+        259,
+        0,
+        376
+      ]
+    },
+    {
+      "worlds": 8,
+      "kind": 1,
+      "ordinary": {
+        "p50_us": 185.34399569034576,
+        "p95_us": 186.52800470590591,
+        "p99_us": 187.18079924583435
+      },
+      "interleaved": {
+        "p50_us": 186.36800348758698,
+        "p95_us": 191.0879984498024,
+        "p99_us": 205.07200062274933
+      },
+      "exact_geometry": true,
+      "dat_counts": [
+        0,
+        1392,
+        0,
+        1070,
+        0,
+        1128,
+        0,
+        1602
+      ]
+    }
+  ],
+  "query-layout-native": [
+    {
+      "worlds": 8,
+      "kind": 0,
+      "ordinary": {
+        "p50_us": 392.192006111145,
+        "p95_us": 408.57601165771484,
+        "p99_us": 433.6639940738678
+      },
+      "interleaved": {
+        "p50_us": 390.4320001602173,
+        "p95_us": 406.67200088500977,
+        "p99_us": 417.20959544181824
+      },
+      "exact_geometry": true,
+      "dat_counts": [
+        36,
+        36,
+        36,
+        36,
+        36,
+        36,
+        36,
+        36
+      ]
+    },
+    {
+      "worlds": 8,
+      "kind": 1,
+      "ordinary": {
+        "p50_us": 1507.4880123138428,
+        "p95_us": 1537.0240211486816,
+        "p99_us": 1545.2160000801086
+      },
+      "interleaved": {
+        "p50_us": 1570.8160400390625,
+        "p95_us": 1609.2159748077393,
+        "p99_us": 1618.6367630958557
+      },
+      "exact_geometry": true,
+      "dat_counts": [
+        152,
+        152,
+        152,
+        152,
+        152,
+        152,
+        152,
+        152
+      ]
+    }
+  ],
+  "query-layout-ordinary-50": [
+    {
+      "worlds": 1,
+      "sweeps": 50,
+      "base_gpu_ms": 29.230079650878906,
+      "paired_gpu_ms": 29.052640914916992,
+      "complete_step_ms": 29.147269000532106,
+      "complete_step_percentiles_ms": {
+        "p50": 29.147269000532106,
+        "p95": 29.48624699638458,
+        "p99": 29.594054994231556
+      },
+      "setup_warm_capture_seconds": 1.5466527429962298,
+      "complete_world_substeps_per_second": 34.30853161514872,
+      "instrumented_gpu_ms": 41.454593658447266,
+      "overhead_ratio": 1.4182169242635227,
+      "stage_ms": {
+        "integration/reference": 0.18972800229676068,
+        "material prior preparation": 0.005119999870657921,
+        "BVH refit": 8.101119991857558,
+        "BVH query": 16.95840010046959,
+        "plane query": 0.27987200021743774,
+        "contact CSR": 1.1625919996295124,
+        "history lookup": 0.31328000826761127,
+        "solver dat": 2.288607969880104,
+        "solver prediction_apply": 0.004095999989658594,
+        "solver local": 5.881472043693066,
+        "solver apply": 2.020864022662863,
+        "solver dual": 0.27273599710315466,
+        "history snapshot/index": 0.29184000426903367,
+        "health": 0.0033919999841600657
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "material prior preparation": 1,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver prediction_apply": 1,
+        "solver local": 400,
+        "solver apply": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    },
+    {
+      "worlds": 8,
+      "sweeps": 50,
+      "base_gpu_ms": 172.12313842773438,
+      "paired_gpu_ms": 171.2558135986328,
+      "complete_step_ms": 171.37512400222477,
+      "complete_step_percentiles_ms": {
+        "p50": 171.37512400222477,
+        "p95": 173.13590400590328,
+        "p99": 173.57378400483867
+      },
+      "setup_warm_capture_seconds": 4.4492039189935895,
+      "complete_world_substeps_per_second": 46.68122078147203,
+      "instrumented_gpu_ms": 181.6627197265625,
+      "overhead_ratio": 1.0554230034727916,
+      "stage_ms": {
+        "integration/reference": 0.43859200226143,
+        "material prior preparation": 0.029759999364614487,
+        "BVH refit": 21.825375977670774,
+        "BVH query": 107.08444824814796,
+        "plane query": 1.4328960105776787,
+        "contact CSR": 1.600928032072261,
+        "history lookup": 1.743711980059743,
+        "solver dat": 2.8772800671868026,
+        "solver prediction_apply": 0.012415999546647072,
+        "solver local": 37.65910355746746,
+        "solver apply": 2.9880960606969893,
+        "solver dual": 0.9858240224421024,
+        "history snapshot/index": 1.5349760055541992,
+        "health": 0.006144000217318535
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "material prior preparation": 1,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver prediction_apply": 1,
+        "solver local": 400,
+        "solver apply": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    }
+  ],
+  "query-layout-interleaved-50": [
+    {
+      "worlds": 1,
+      "sweeps": 50,
+      "base_gpu_ms": 28.676063537597656,
+      "paired_gpu_ms": 28.810239791870117,
+      "complete_step_ms": 28.95255299517885,
+      "complete_step_percentiles_ms": {
+        "p50": 28.95255299517885,
+        "p95": 29.279656999278814,
+        "p99": 29.378916195128113
+      },
+      "setup_warm_capture_seconds": 3.107980847998988,
+      "complete_world_substeps_per_second": 34.53926844263161,
+      "instrumented_gpu_ms": 41.30611038208008,
+      "overhead_ratio": 1.440438654626461,
+      "stage_ms": {
+        "integration/reference": 0.19526400254108012,
+        "material prior preparation": 0.005119999870657921,
+        "BVH refit": 8.221247985493392,
+        "BVH query": 16.82457610964775,
+        "plane query": 0.2940480010583997,
+        "contact CSR": 1.1534399923402816,
+        "history lookup": 0.3087680069729686,
+        "solver dat": 2.743103970773518,
+        "solver prediction_apply": 0.0030720001086592674,
+        "solver local": 5.390944056212902,
+        "solver apply": 1.710816032718867,
+        "solver dual": 0.4188799918629229,
+        "history snapshot/index": 0.29184000426903367,
+        "health": 0.004191999789327383
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "material prior preparation": 1,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver prediction_apply": 1,
+        "solver local": 400,
+        "solver apply": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    },
+    {
+      "worlds": 8,
+      "sweeps": 50,
+      "base_gpu_ms": 175.93650817871094,
+      "paired_gpu_ms": 176.7034912109375,
+      "complete_step_ms": 176.95074299990665,
+      "complete_step_percentiles_ms": {
+        "p50": 176.95074299990665,
+        "p95": 179.55748250096804,
+        "p99": 179.66813969396753
+      },
+      "setup_warm_capture_seconds": 4.497297410998726,
+      "complete_world_substeps_per_second": 45.21032160912837,
+      "instrumented_gpu_ms": 185.90719604492188,
+      "overhead_ratio": 1.0566720799987859,
+      "stage_ms": {
+        "integration/reference": 1.043808019720018,
+        "material prior preparation": 0.030751999467611313,
+        "BVH refit": 22.289919964270666,
+        "BVH query": 100.7858235836029,
+        "plane query": 1.9548479951918125,
+        "contact CSR": 1.4597760317847133,
+        "history lookup": 2.8939840272068977,
+        "solver dat": 4.084672077093273,
+        "solver prediction_apply": 0.01228800043463707,
+        "solver local": 45.42582371085882,
+        "solver apply": 3.349568038713187,
+        "solver dual": 0.6676480108872056,
+        "history snapshot/index": 1.7469439897686243,
+        "health": 0.006144000217318535
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "material prior preparation": 1,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver prediction_apply": 1,
+        "solver local": 400,
+        "solver apply": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    }
+  ],
+  "interleaved_ee_counters": [
+    {
+      "Metric Name": "SM Frequency",
+      "Metric Unit": "Ghz",
+      "Metric Value": "2.35"
+    },
+    {
+      "Metric Name": "DRAM Throughput",
+      "Metric Unit": "%",
+      "Metric Value": "7.50"
+    },
+    {
+      "Metric Name": "Duration",
+      "Metric Unit": "ms",
+      "Metric Value": "1.32"
+    },
+    {
+      "Metric Name": "L1/TEX Cache Throughput",
+      "Metric Unit": "%",
+      "Metric Value": "89.14"
+    },
+    {
+      "Metric Name": "L2 Cache Throughput",
+      "Metric Unit": "%",
+      "Metric Value": "75.41"
+    },
+    {
+      "Metric Name": "L1/TEX Hit Rate",
+      "Metric Unit": "%",
+      "Metric Value": "70.39"
+    },
+    {
+      "Metric Name": "L2 Hit Rate",
+      "Metric Unit": "%",
+      "Metric Value": "97.90"
+    },
+    {
+      "Metric Name": "No Eligible",
+      "Metric Unit": "%",
+      "Metric Value": "75.60"
+    },
+    {
+      "Metric Name": "Avg. Active Threads Per Warp",
+      "Metric Unit": "",
+      "Metric Value": "15.23"
+    },
+    {
+      "Metric Name": "Avg. Not Predicated Off Threads Per Warp",
+      "Metric Unit": "",
+      "Metric Value": "14.76"
+    },
+    {
+      "Metric Name": "Registers Per Thread",
+      "Metric Unit": "register/thread",
+      "Metric Value": "71"
+    },
+    {
+      "Metric Name": "Achieved Occupancy",
+      "Metric Unit": "%",
+      "Metric Value": "51.26"
+    }
+  ],
+  "generated_cuda_sha256": "6aeef7d7e2986d058141a2ebc9aabd717fe2c00a5c96637f4c70676af508909a",
+  "scope": "Explicit query/world logical tiling only; default scheduling remains ordinary. Kernel-counter timing is perturbed and uses uncontrolled clocks/cache. Counter duration is not substituted for ordinary graph timing. Full-step runs include prediction, 50 sweeps, search, history, material preparation and completion/readback."
+}

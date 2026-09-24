@@ -42,6 +42,10 @@ def run(a):
             sweeps=a.sweeps,
             **({"sparse_apply": True} if a.sparse_apply else {}),
         )
+        if a.interleave_queries:
+            from check_query_layout import select_query_layout
+
+            select_query_layout(s)
         for w in s.worlds:
             w.args[2].copy_(device(q))
             w.velocity.copy_(device(v))
@@ -222,5 +226,6 @@ if __name__ == "__main__":
     p.add_argument("--repeats", type=int, default=11)
     p.add_argument("--sweeps", type=int, default=10)
     p.add_argument("--sparse-apply", action="store_true")
+    p.add_argument("--interleave-queries", action="store_true")
     p.add_argument("--output", type=Path, required=True)
     run(p.parse_args())
