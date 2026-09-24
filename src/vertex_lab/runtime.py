@@ -341,6 +341,10 @@ class Simulation:
         gravity=(0, 0, -9.81),
         group_size=8,
         sparse_apply=False,
+        search_reuse=True,
+        local_dat=True,
+        cache_slack=0.001,
+        cache_capacity=0,
     ):
         if (
             not np.isfinite(dt)
@@ -350,6 +354,12 @@ class Simulation:
             or group_size < 1
         ):
             raise ValueError("Invalid step budget")
+        if not np.isfinite(cache_slack) or cache_slack < 0 or cache_capacity < 0:
+            raise ValueError("Invalid search cache settings")
+        self.local_dat = bool(local_dat)
+        self.search_reuse = bool(search_reuse)
+        self.cache_slack = float(cache_slack)
+        self.cache_capacity = int(cache_capacity)
         self.dt = float(dt)
         self.sweeps = int(sweeps)
         self.substeps = int(substeps)
@@ -397,8 +407,20 @@ class Simulation:
                     )
                     for s in ("local", "dat", "apply", "prediction_apply", "dual")
                 }
+                if self.local_dat:
+                    from .local_dat import LocalDAT
+
+                    stages["dat"] = LocalDAT(len(group), n, ni, nf, cap)
                 self.groups.append((group, args, stages, nc))
-                self.runtime_batches.append(RuntimeBatch(group, args))
+                self.runtime_batches.append(
+                    RuntimeBatch(
+                        group,
+                        args,
+                        self.search_reuse,
+                        self.cache_slack,
+                        self.cache_capacity,
+                    )
+                )
 
     def _advance(self):
         for _ in range(self.substeps):
@@ -439,6 +461,11 @@ class Simulation:
             ]
         )
         for status in statuses:
+            if status & 4:
+                self.failed = True
+                raise RuntimeError(
+                    "Search cache capacity overflow; result invalid. Increase cache_capacity and reset."
+                )
             if status & 1:
                 self.failed = True
                 raise RuntimeError(

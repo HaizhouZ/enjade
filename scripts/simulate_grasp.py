@@ -85,6 +85,9 @@ def run(args):
         [model.clone() for _ in range(args.worlds)],
         dt=(1 / 120) / args.substeps,
         sweeps=args.sweeps,
+        search_reuse=args.search_reuse,
+        local_dat=args.local_dat,
+        cache_capacity=args.cache_capacity,
     )
     sim.enable_graph()
     startup = time.perf_counter() - begin
@@ -131,7 +134,18 @@ def run(args):
         dt=sim.dt,
         substeps=args.substeps,
         sweeps=args.sweeps,
+        search_reuse=args.search_reuse,
+        local_dat=args.local_dat,
         startup_seconds=startup,
+        world_counts=[w.count.cpu().tolist() for w in sim.worlds],
+        search_caches=[
+            dict(
+                control=b.search_cache.control.cpu().tolist(),
+                capacity=b.search_cache.capacity,
+            )
+            for b in sim.runtime_batches
+            if b.search_cache is not None
+        ],
         frame_ms_p50=float(np.median(seconds) * 1000) if seconds else None,
         frame_ms_p95=float(np.percentile(seconds, 95) * 1000) if seconds else None,
         world_substeps_per_second=args.worlds
@@ -178,5 +192,10 @@ if __name__ == "__main__":
     p.add_argument("--frames", type=int, default=204)
     p.add_argument("--sweeps", type=int, default=100)
     p.add_argument("--substeps", type=int, default=4)
+    p.add_argument(
+        "--search-reuse", action=argparse.BooleanOptionalAction, default=True
+    )
+    p.add_argument("--local-dat", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--cache-capacity", type=int, default=0)
     p.add_argument("--worlds", type=int, default=1)
     run(p.parse_args())

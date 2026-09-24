@@ -31,6 +31,8 @@ def run(worlds, repeats, kind="cache"):
         dt=1 / 480,
         sweeps=50,
         sparse_apply=kind == "sparse",
+        search_reuse=kind in ("collision", "dat"),
+        local_dat=kind in ("collision", "dat"),
     )
     for w in sim.worlds:
         w.args[2].copy_(device(q))
@@ -61,12 +63,26 @@ def run(worlds, repeats, kind="cache"):
             x.copy_(y)
 
     prepared = [b.prepare_material for b in sim.runtime_batches]
+    caches = [b.search_cache for b in sim.runtime_batches]
+    dat_stages = [stages["dat"] for _, _, stages, _ in sim.groups]
     graphs = {}
     for enabled in (False, True):
         for batch, prepare in zip(sim.runtime_batches, prepared):
             batch.prepare_material = (
-                prepare if enabled or kind == "sparse" else lambda: None
+                prepare if enabled or kind != "cache" else lambda: None
             )
+        if kind in ("collision", "dat"):
+            for batch, cache in zip(sim.runtime_batches, caches):
+                batch.search_cache = cache if enabled or kind == "dat" else None
+            for (group, _, stages, _), cached_dat in zip(sim.groups, dat_stages):
+                w = group[0]
+                stages["dat"] = (
+                    cached_dat
+                    if enabled
+                    else make_world_stage(
+                        len(group), w.n, w.ni, w.nf, w.cap, w.cap, "dat"
+                    )
+                )
         for group, args, stages, nc in sim.groups:
             w = group[0]
             stages["local"] = make_world_stage(
@@ -78,7 +94,7 @@ def run(worlds, repeats, kind="cache"):
                 w.cap,
                 "local",
                 blocks=w.blocks,
-                prepared=enabled or kind == "sparse",
+                prepared=enabled or kind != "cache",
                 sparse=enabled if kind == "sparse" else False,
                 color_capacity=w.blocks * 40,
             )
@@ -135,7 +151,7 @@ def run(worlds, repeats, kind="cache"):
         sweeps=50,
         repeats=repeats,
         ablation=kind,
-        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Numerical scatter also measured within repeated baseline runs.",
+        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Collision ablation compares original search/DAT with conservative search reuse and prepared DAT geometry; DAT ablation holds reused search fixed. Numerical scatter also measured within repeated baseline runs.",
     )
     for enabled in graphs:
         a = np.array(samples[enabled])
@@ -169,7 +185,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--worlds", nargs="+", type=int, default=[1, 8])
     p.add_argument("--repeats", type=int, default=21)
-    p.add_argument("--kind", choices=["cache", "sparse"], default="cache")
+    p.add_argument(
+        "--kind", choices=["cache", "sparse", "collision", "dat"], default="cache"
+    )
     p.add_argument(
         "--output", type=Path, default=Path("results/material-cache-paired.json")
     )

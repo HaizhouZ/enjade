@@ -131,7 +131,21 @@ def pair_geometry(kind, x, weights, normal, distance, epsilon):
 
 
 @T.macro
-def emit_pair(kind, left, right, I, F, Q, Rest, Count, Keys, Settings, predict, cap):
+def emit_pair(
+    kind,
+    left,
+    right,
+    I,
+    F,
+    Q,
+    Rest,
+    Count,
+    Keys,
+    Settings,
+    predict,
+    cap,
+    rest_checked=False,
+):
     ids = T.alloc_local((4,), "int32")
     x = T.alloc_local((4, 3), "float32")
     xr = T.alloc_local((4, 3), "float32")
@@ -186,7 +200,7 @@ def emit_pair(kind, left, right, I, F, Q, Rest, Count, Keys, Settings, predict, 
         weights = T.alloc_local((4,), "float32")
         normal = T.alloc_local((3,), "float32")
         distance = T.alloc_local((1,), "float32")
-        if Settings[8] > 0:
+        if not rest_checked and Settings[8] > 0:
             pair_geometry(kind, xr, weights, normal, distance, F[I[Field.dat_eps]])
             if distance[0] < Settings[8]:
                 valid = 0

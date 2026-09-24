@@ -25,7 +25,9 @@ def layout(w):
 
 
 class RuntimeBatch:
-    def __init__(self, worlds, core_args):
+    def __init__(
+        self, worlds, core_args, search_reuse=False, cache_slack=0.001, cache_capacity=0
+    ):
         self.worlds = worlds
         self.size = len(worlds)
         w = worlds[0]
@@ -123,6 +125,11 @@ class RuntimeBatch:
         self.history_index = make_history_index(cap, w.hash_size, worlds=self.size)
         self.health_kernel = make_health(n, cap, worlds=self.size)
         self.swept_prediction = w.model.contact.swept_prediction
+        self.search_cache = None
+        if search_reuse and self.trees:
+            from .search_cache import SearchCache
+
+            self.search_cache = SearchCache(self, cache_slack, cache_capacity)
 
     def prepare_material(self):
         self.material_state(*self.args[:3])
@@ -135,23 +142,27 @@ class RuntimeBatch:
 
     def refresh(self, first=False, predict=False):
         i, f, q, _, _, lam, k = self.args
+        force_search = bool(predict)
         predict = int(predict and self.swept_prediction)
         self.storage["count"][:, :2].zero_()
-        for nodes, bounds, refits, query in self.trees:
-            for kernel, ids in refits:
-                kernel(i, f, q, nodes, ids, bounds, predict)
-            query(
-                i,
-                f,
-                q,
-                self.rest,
-                self.count,
-                self.keys,
-                self.settings,
-                nodes,
-                bounds,
-                predict,
-            )
+        if self.search_cache is not None:
+            self.search_cache.refresh(self, predict, force_search)
+        else:
+            for nodes, bounds, refits, query in self.trees:
+                for kernel, ids in refits:
+                    kernel(i, f, q, nodes, ids, bounds, predict)
+                query(
+                    i,
+                    f,
+                    q,
+                    self.rest,
+                    self.count,
+                    self.keys,
+                    self.settings,
+                    nodes,
+                    bounds,
+                    predict,
+                )
         if self.plane_detector is not None:
             self.plane_detector(
                 i,

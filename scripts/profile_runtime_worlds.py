@@ -40,6 +40,9 @@ def run(a):
             [model.clone() for _ in range(worlds)],
             dt=1 / 480,
             sweeps=a.sweeps,
+            search_reuse=a.search_reuse,
+            local_dat=a.local_dat,
+            cache_slack=a.cache_slack,
             **({"sparse_apply": True} if a.sparse_apply else {}),
         )
         if a.interleave_queries:
@@ -156,6 +159,17 @@ def run(a):
                 )
                 for nodes, bounds, refits, query in w.trees
             ]
+            if getattr(w, "search_cache", None) is not None:
+                cache = w.search_cache
+                cache.guards = {
+                    key: wrap("search coverage", fn) for key, fn in cache.guards.items()
+                }
+                cache.commit = wrap("search cache commit", cache.commit)
+                cache.trees = [
+                    (parent, wrap("BVH grow", grow), wrap("cached discovery", query))
+                    for parent, grow, query in cache.trees
+                ]
+                cache.emit = wrap("cached narrow phase", cache.emit)
             if w.plane_detector is not None:
                 w.plane_detector = wrap("plane query", w.plane_detector)
             contact_name = "contacts" if hasattr(w, "contacts") else "contact_kernels"
@@ -188,6 +202,17 @@ def run(a):
         rows.append(
             dict(
                 worlds=worlds,
+                search_reuse=a.search_reuse,
+                local_dat=a.local_dat,
+                cache_slack=a.cache_slack,
+                cache=[
+                    dict(
+                        control=b.search_cache.control.cpu().tolist(),
+                        bytes=b.search_cache.bytes,
+                    )
+                    for b in s.runtime_batches
+                    if b.search_cache is not None
+                ],
                 sweeps=s.sweeps,
                 base_gpu_ms=base,
                 paired_gpu_ms=float(np.median(paired_gpu_samples)),
@@ -225,6 +250,9 @@ if __name__ == "__main__":
     p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 4, 8])
     p.add_argument("--repeats", type=int, default=11)
     p.add_argument("--sweeps", type=int, default=10)
+    p.add_argument("--search-reuse", action="store_true")
+    p.add_argument("--local-dat", action="store_true")
+    p.add_argument("--cache-slack", type=float, default=0.001)
     p.add_argument("--sparse-apply", action="store_true")
     p.add_argument("--interleave-queries", action="store_true")
     p.add_argument("--output", type=Path, required=True)

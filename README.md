@@ -18,6 +18,14 @@ The viewer starts paused at localhost:8080. Run, single-step and reset operate o
 
 The pipeline includes prediction, TileLang VT/EE/static-plane collision detection, contact geometry/history/CSR refresh, original per-color local/DAT/apply and dual, and velocity completion. Compatible worlds batch integration, each BVH refit level, queries, contact preparation/history and solve stages. Topology, materials, settings and state remain independent; incompatible layouts use separate groups. Fixed-capacity graph capture includes detection and evolving contact counts and is invalidated on topology replacement. Device overflow/nonfinite checks remain active.
 
+`Simulation` now defaults to conservative search reuse and prepared DAT reference geometry. Coverage is checked on device every refresh; expired coverage rebuilds before contact evaluation, without limiting motion. Per-color displacement-dependent DAT and per-sweep contact/history updates remain. `search_reuse=False, local_dat=False` selects the original oracle; `cache_slack` controls search coverage only (default1mm), and `cache_capacity` controls a checked per-world pair buffer. The cache is rebuilt at physical prediction and after topology replacement. No cross-platform execution or successful-grasp claim follows.
+
+```bash
+.venv/bin/python tests/check_collision_reuse.py
+.venv/bin/python scripts/compare_material_cache.py --kind collision --worlds 1 8 --output results/collision-paired-new.json
+.venv/bin/python scripts/profile_runtime_worlds.py --worlds 1 8 --sweeps 50 --search-reuse --local-dat --output results/reuse-profile-new.json
+```
+
 [Runtime contract](docs/contracts/runtime.md) · [math](docs/math/runtime.md) · [validation and limitations](docs/records/runtime.md)
 
 ```sh

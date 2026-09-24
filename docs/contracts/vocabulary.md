@@ -7,7 +7,9 @@
 |latency|Time for one stated operation to complete; GPU and host-completion scopes reported separately|
 |fusion|Same numerical update and ordering with fewer kernel boundaries/intermediate global writes|
 |candidate|Full geometric DAT candidate; not synonymous with an active AL contact|
-
 |world|Independent scene topology, material data and evolving simulation/contact state|
 |substep|One physical integration interval, containing prediction, configured sweeps and velocity completion|
 |step|Public runtime call advancing the configured number of substeps; not synonymous with a solver sweep|
+|search cache|Per-world conservative primitive-pair superset, reused only while device-checked spatial coverage/settings remain valid|
+|search slack|Coordinate-wise search coverage allowance in meters; never a motion limit or contact thickness|
+|DAT reference geometry|Closest-point separation, normal/degenerate branch and plane base at fixed collision reference; excludes displacement-dependent plane placement and factors|
