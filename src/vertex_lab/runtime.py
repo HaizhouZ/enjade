@@ -13,6 +13,9 @@ from .packing import pack, FLOAT
 from .model import Model
 from .tile_worlds import make_world_stage
 from .tile_runtime import make_state, make_detect, make_contacts, make_health
+from .spatial import build_tree
+from .tile_spatial import make_refit, make_query
+from .tile_history import make_history_index
 
 
 def device(x, dtype=None):
@@ -31,17 +34,6 @@ class World:
         self.model = model.clone()
         self.model.validate()
         self.n = len(model.rest)
-        if (
-            max(
-                self.n * len(model.data["tri_indices"]),
-                len(model.data["edge_indices"]) ** 2,
-                self.n * len(model.planes),
-            )
-            >= 2**31
-        ):
-            raise ValueError(
-                "Full-pair detector exceeds 32-bit pair indexing; use a spatial detector for this mesh"
-            )
         self.nc = int(model.data["particle_colors"].max()) + 1
         self.cap = model.contact.capacity
         self.blocks = max(
@@ -68,8 +60,8 @@ class World:
             old_q=q.copy(),
             inertia=q.copy(),
             dt=np.float32(dt),
-            dat_eps=np.float32(1e-6),
-            dat_gamma=np.float32(0.9),
+            dat_eps=np.float32(model.contact.dat_epsilon),
+            dat_gamma=np.float32(model.contact.dat_gamma),
             dat_candidates=np.zeros((self.cap, 5), np.int32),
             contact_ids=np.zeros((self.cap, 4), np.int32),
             contact_weights=np.zeros((self.cap, 4), np.float32),
@@ -110,6 +102,11 @@ class World:
                 c.gamma,
                 c.stiffness,
                 c.rest_exclusion,
+                c.radius if c.plane_radius < 0 else c.plane_radius,
+                c.margin if c.plane_margin < 0 else c.plane_margin,
+                c.friction if c.plane_friction < 0 else c.plane_friction,
+                c.damping if c.plane_damping < 0 else c.plane_damping,
+                float(c.plane_frozen),
             ],
             dtype=torch.float32,
         )
@@ -124,22 +121,40 @@ class World:
         self.cursor = torch.zeros(self.n, dtype=torch.int32, device="cuda")
         self.state_kernels = {
             s: make_state(self.n, self.ni, self.nf, s)
-            for s in ("predict", "reference", "velocity")
+            for s in ("predict", "reference", "velocity", "drive")
         }
-        self.detectors = [
-            make_detect(
-                self.n,
-                len(a["tri_indices"]),
-                len(a["edge_indices"]),
-                len(model.planes),
-                self.ni,
-                self.nf,
-                self.cap,
-                k,
-                c.self_contact,
-            )
-            for k in range(3)
-        ]
+        self.plane_detector = make_detect(
+            self.n, 0, 0, len(model.planes), self.ni, self.nf, self.cap, 2, False
+        )
+        self.trees = []
+        if c.self_contact:
+            for kind, primitives in enumerate(
+                (a["tri_indices"], a["edge_indices"][:, 2:])
+            ):
+                if not len(primitives):
+                    continue
+                tree, levels = build_tree(model.rest, primitives)
+                nn = len(tree)
+                nodes = device(tree)
+                bounds = torch.empty((nn, 2, 3), device="cuda")
+                refits = [
+                    (
+                        make_refit(
+                            self.n, self.ni, self.nf, nn, len(ids), kind, i == 0
+                        ),
+                        device(ids),
+                    )
+                    for i, ids in enumerate(levels)
+                ]
+                query = make_query(
+                    self.n, len(a["edge_indices"]), self.ni, self.nf, nn, self.cap, kind
+                )
+                self.trees.append((nodes, bounds, refits, query))
+        self.hash_size = 1 << (2 * self.cap - 1).bit_length()
+        self.history_table = torch.full(
+            (self.hash_size,), self.cap, dtype=torch.int32, device="cuda"
+        )
+        self.history_index = make_history_index(self.cap, self.hash_size)
         self.contact_kernels = {
             s: make_contacts(self.n, self.ni, self.nf, self.cap, s)
             for s in ("clear", "history", "prefix", "scatter")
@@ -155,10 +170,26 @@ class World:
 
     def refresh(self, first=False, predict=False):
         I, F, Q, _, _, Lam, K = self.args
+        predict = predict and self.model.contact.swept_prediction
         # Overflow status is sticky for the full frame, even if later refreshes fit.
         self.count[:2].zero_()
-        for kernel in self.detectors:
-            kernel(
+        for nodes, bounds, refits, query in self.trees:
+            for kernel, ids in refits:
+                kernel(I, F, Q, nodes, ids, bounds, int(predict))
+            query(
+                I,
+                F,
+                Q,
+                self.rest,
+                self.count,
+                self.keys,
+                self.settings,
+                nodes,
+                bounds,
+                int(predict),
+            )
+        if len(self.model.planes):
+            self.plane_detector(
                 I,
                 F,
                 Q,
@@ -185,6 +216,7 @@ class World:
             self.cursor,
             self.settings,
             int(first),
+            self.history_table,
         )
         for mode in ("clear", "history", "prefix", "scatter"):
             self.contact_kernels[mode](*contact_args)
@@ -197,6 +229,8 @@ class World:
         self.oldlam.copy_(Lam)
         self.oldk.copy_(K)
         self.oldcount.copy_(I[3:4])
+        self.history_table.fill_(self.cap)
+        self.history_index(self.oldkeys, self.oldcount, self.history_table, self.count)
 
     def positions(self):
         return self.args[2].detach().cpu().numpy().copy()
@@ -244,6 +278,19 @@ class World:
                     contact.gamma,
                     contact.stiffness,
                     contact.rest_exclusion,
+                    contact.radius
+                    if contact.plane_radius < 0
+                    else contact.plane_radius,
+                    contact.margin
+                    if contact.plane_margin < 0
+                    else contact.plane_margin,
+                    contact.friction
+                    if contact.plane_friction < 0
+                    else contact.plane_friction,
+                    contact.damping
+                    if contact.plane_damping < 0
+                    else contact.plane_damping,
+                    float(contact.plane_frozen),
                 ],
                 dtype=torch.float32,
             )
@@ -397,6 +444,7 @@ class Simulation:
                     w.oldcount,
                     w.degrees,
                     w.cursor,
+                    w.history_table,
                 ]
             )
         saved = [t.clone() for t in tensors]

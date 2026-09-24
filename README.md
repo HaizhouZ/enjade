@@ -34,7 +34,23 @@ Native reference comparison (run the exporter in Newton's environment only):
 .venv/bin/python tests/check_runtime_reference.py --model results/boundary-model.npz --reference results/native-boundary/first-sweep.npz --output results/reference-check.json
 ```
 
-The initial detector exhaustively screens pairs with AABBs; it is not a BVH and costs O(vertices × triangles + edges²). History lookup is currently O(contacts²). These are functional baselines, not the final large-scene throughput design. Planar DAT is not a CCD guarantee. A near-edge test retains a substantial transient contact-thickness violation at 1/240 s even with 50 sweeps; it also occurs in local Newton and remains open. Reference-backed corrections restore directed EE DAT coverage and native VT geometry/order; the matched 10-sweep minimum height now agrees within0.1 µm. Dynamic results do not certify the historical soft-finger grasp, plasticity/tearing, articulated rigid bodies or Metal/WebGPU execution.
+The active detector uses per-world spatial median trees, refitted on the GPU before every query; history lookup uses a complete-identity hash index. Topology replacement rebuilds that world's trees and clears history. Tree construction is currently on the CPU; severe deformation can reduce query efficiency. Full enumeration/linear history remain explicit test oracles only. Planar DAT is not CCD. The near-edge 50-sweep thickness issue also occurs in local Newton and remains open.
+
+Original 6603-vertex soft-finger scene, preserved materials/colors/root motion:
+
+```sh
+/home/harper/Apps/newton/.venv/bin/python scripts/export_grasp_scene.py --output data/original-grasp-v3
+.venv/bin/python tests/check_runtime_search.py
+.venv/bin/python tests/check_grasp_contacts.py
+.venv/bin/python tests/check_grasp_prepared_sweep.py
+.venv/bin/python tests/check_grasp_worlds.py
+.venv/bin/python scripts/simulate_grasp.py --frames 204 --sweeps 100 --output results/grasp-new
+.venv/bin/python scripts/analyze_grasp.py --run results/grasp-new
+.venv/bin/python scripts/bench_runtime_search.py --output results/search-new.json
+.venv/bin/python scripts/runtime_resources.py --output results/resources-new.json
+```
+
+The exporter runs only in the native environment; runtime remains independent of Newton/Warp. Native DAT epsilon/gamma, separate plane coefficients, static prediction queries and root assignment timing are exported explicitly. Generic scenes retain swept prediction by default. Full 204-frame execution is verified, but both TileLang and the recorded local Newton run contain inverted tets and lack bilateral loaded hold; neither is certified successful grasp physics. Complete-step throughput at10 sweeps is approximately150–161 world-substeps/s across1–8 worlds, so multi-world scaling remains unfinished. [Search, dynamics and throughput evidence](docs/records/runtime-search-results.json).
 
 ## Earlier kernel experiments
 

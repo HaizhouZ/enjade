@@ -80,7 +80,7 @@ def diff_product(a, b, c, d, out):
 
 
 @T.macro
-def edge_st(p1, q1, p2, q2, out):
+def edge_st(p1, q1, p2, q2, out, epsilon=1e-6):
     d1 = T.alloc_local((3,), "float32")
     d2 = T.alloc_local((3,), "float32")
     r = T.alloc_local((3,), "float32")
@@ -95,11 +95,11 @@ def edge_st(p1, q1, p2, q2, out):
     f = T.alloc_var("float32", init=dot(d2, r))
     out[0] = 0.0
     out[1] = 0.0
-    if a <= 1e-6 and e <= 1e-6:
+    if a <= epsilon and e <= epsilon:
         pass
-    elif a <= 1e-6:
+    elif a <= epsilon:
         out[1] = clamp(f / e, 0.0, 1.0)
-    elif e <= 1e-6:
+    elif e <= epsilon:
         out[0] = clamp(-dot(d1, r) / a, 0.0, 1.0)
     else:
         c = T.alloc_var("float32", init=dot(d1, r))

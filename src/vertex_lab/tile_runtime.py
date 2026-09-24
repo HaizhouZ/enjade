@@ -7,6 +7,7 @@ from .fields import Field
 from .tile_math import dot
 from .tile_contact import norm, edge_st
 from .tile_geometry import triangle_contact_geometry
+from .tile_history import hash_slot
 
 
 @jit
@@ -47,6 +48,10 @@ def make_state(n: int, ni: int, nf: int, mode: str, tile: int = 256):
                         elif mode == "reference":
                             F[I[Field.reference] + v * 3 + k] = Q[v, k]
                             D[v, k] = 0.0
+                        elif mode == "drive":
+                            if (I[I[Field.particle_flags] + v] & 1) == 0:
+                                Q[v, k] = Target[v, k]
+                                V[v, k] = 0.0
                         elif mode == "velocity":
                             V[v, k] = (Q[v, k] - F[I[Field.old_q] + v * 3 + k]) / dt
 
@@ -54,7 +59,7 @@ def make_state(n: int, ni: int, nf: int, mode: str, tile: int = 256):
 
 
 @T.macro
-def pair_geometry(kind, x, weights, normal, distance):
+def pair_geometry(kind, x, weights, normal, distance, epsilon):
     a = T.alloc_local((3,), "float32")
     b = T.alloc_local((3,), "float32")
     c = T.alloc_local((3,), "float32")
@@ -73,7 +78,7 @@ def pair_geometry(kind, x, weights, normal, distance):
         for j in T.unroll(3):
             weights[j + 1] = -bary[j]
     else:
-        edge_st(a, b, c, d, st)
+        edge_st(a, b, c, d, st, epsilon)
         weights[0] = 1.0 - st[0]
         weights[1] = st[0]
         weights[2] = -(1.0 - st[1])
@@ -85,9 +90,113 @@ def pair_geometry(kind, x, weights, normal, distance):
             normal[k] = 0.0
             for j in T.unroll(4):
                 normal[k] += weights[j] * x[j, k]
-    distance[0] = norm(normal)
+    magnitude = T.alloc_var("float32", init=norm(normal))
+    if kind == 0:
+        distance[0] = magnitude
+    else:
+        for k in T.unroll(3):
+            point[k] = (c[k] + st[1] * (d[k] - c[k])) - (a[k] + st[0] * (b[k] - a[k]))
+        distance[0] = norm(point)
     for k in T.unroll(3):
-        normal[k] /= T.max(distance[0], 1e-30)
+        normal[k] /= T.max(magnitude, 1e-30)
+
+
+@T.macro
+def emit_pair(kind, left, right, I, F, Q, Rest, Count, Keys, Settings, predict, cap):
+    ids = T.alloc_local((4,), "int32")
+    x = T.alloc_local((4, 3), "float32")
+    xr = T.alloc_local((4, 3), "float32")
+    lo = T.alloc_local((4, 3), "float32")
+    hi = T.alloc_local((4, 3), "float32")
+    if kind == 0:
+        ids[0] = left
+        for h in T.unroll(3):
+            ids[h + 1] = I[I[Field.tri_indices] + right * 3 + h]
+    else:
+        ids[0] = I[I[Field.edge_indices] + left * 4 + 2]
+        ids[1] = I[I[Field.edge_indices] + left * 4 + 3]
+        ids[2] = I[I[Field.edge_indices] + right * 4 + 2]
+        ids[3] = I[I[Field.edge_indices] + right * 4 + 3]
+    valid = T.alloc_var("int32", init=1)
+    if kind == 0:
+        for h in T.unroll(1, 4):
+            if ids[0] == ids[h]:
+                valid = 0
+    else:
+        if left == right:
+            valid = 0
+        for a in T.unroll(2):
+            for b in T.unroll(2):
+                if ids[a] == ids[b + 2]:
+                    valid = 0
+    for h in T.unroll(4):
+        for k in T.unroll(3):
+            x[h, k] = Q[ids[h], k]
+            xr[h, k] = Rest[ids[h], k]
+            future = T.if_then_else(
+                predict != 0,
+                F[I[Field.inertia] + ids[h] * 3 + k],
+                x[h, k],
+            )
+            lo[h, k] = T.min(x[h, k], future)
+            hi[h, k] = T.max(x[h, k], future)
+    for k in T.unroll(3):
+        if kind == 0:
+            if (
+                lo[0, k] > T.max(hi[1, k], T.max(hi[2, k], hi[3, k])) + Settings[1]
+                or hi[0, k] < T.min(lo[1, k], T.min(lo[2, k], lo[3, k])) - Settings[1]
+            ):
+                valid = 0
+        else:
+            if (
+                T.min(lo[0, k], lo[1, k]) > T.max(hi[2, k], hi[3, k]) + Settings[1]
+                or T.max(hi[0, k], hi[1, k]) < T.min(lo[2, k], lo[3, k]) - Settings[1]
+            ):
+                valid = 0
+    if valid != 0:
+        weights = T.alloc_local((4,), "float32")
+        normal = T.alloc_local((3,), "float32")
+        distance = T.alloc_local((1,), "float32")
+        if Settings[8] > 0:
+            pair_geometry(kind, xr, weights, normal, distance, F[I[Field.dat_eps]])
+            if distance[0] < Settings[8]:
+                valid = 0
+        if valid != 0:
+            pair_geometry(kind, x, weights, normal, distance, F[I[Field.dat_eps]])
+            # Swept bounds retain distant candidates for prediction DAT.
+            if distance[0] < Settings[1] or predict != 0:
+                row = T.alloc_var(
+                    "int32",
+                    init=T.atomic_add(Count[0], 1, return_prev=True),
+                )
+                if row < cap:
+                    I[I[Field.dat_candidates] + row * 5] = kind
+                    for h in T.unroll(4):
+                        I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
+                else:
+                    T.atomic_or(Count[2], 1)
+                if distance[0] > 1e-12 and (kind == 0 or left < right):
+                    contact = T.alloc_var(
+                        "int32",
+                        init=T.atomic_add(Count[1], 1, return_prev=True),
+                    )
+                    if contact < cap:
+                        Keys[contact, 0] = kind
+                        Keys[contact, 1] = left
+                        Keys[contact, 2] = right
+                        for h in T.unroll(4):
+                            I[I[Field.contact_ids] + contact * 4 + h] = ids[
+                                (h + 1) % 4 if kind == 0 else h
+                            ]
+                            F[I[Field.contact_weights] + contact * 4 + h] = weights[
+                                (h + 1) % 4 if kind == 0 else h
+                            ]
+                        for k in T.unroll(3):
+                            F[I[Field.contact_normals] + contact * 3 + k] = normal[k]
+                            F[I[Field.contact_slip_offset] + contact * 3 + k] = 0.0
+                        F[I[Field.contact_params] + contact * 7 + 5] = Settings[0]
+                    else:
+                        T.atomic_or(Count[2], 1)
 
 
 @jit
@@ -114,7 +223,7 @@ def make_detect(
         Planes: T.Tensor((max(np_, 1), 4), "float32"),
         Count: T.Tensor((3,), "int32"),
         Keys: T.Tensor((cap, 3), "int32"),
-        Settings: T.Tensor((9,), "float32"),
+        Settings: T.Tensor((14,), "float32"),
         predict: T.int32,
     ):
         with T.Kernel(T.ceildiv(max(jobs, 1), tile)) as bx:
@@ -131,9 +240,17 @@ def make_detect(
                             future += (
                                 Planes[plane, k] * F[I[Field.inertia] + vertex * 3 + k]
                             )
-                        if (
+                        if Settings[13] != 0:
+                            dist = -Planes[plane, 3]
+                            for k in T.unroll(3):
+                                dist += (
+                                    Planes[plane, k]
+                                    * F[I[Field.old_q] + vertex * 3 + k]
+                                )
+                            future = dist
+                        if (I[I[Field.particle_flags] + vertex] & 1) != 0 and (
                             T.min(dist, T.if_then_else(predict != 0, future, dist))
-                            < Settings[1]
+                            < Settings[10]
                         ):
                             row = T.alloc_var(
                                 "int32",
@@ -156,7 +273,7 @@ def make_detect(
                                     ]
                                     F[I[Field.contact_slip_offset] + row * 3 + k] = 0.0
                                 F[I[Field.contact_params] + row * 7 + 5] = (
-                                    Settings[0] + Planes[plane, 3]
+                                    Settings[9] + Planes[plane, 3]
                                 )
                             else:
                                 T.atomic_or(Count[2], 1)
@@ -167,141 +284,29 @@ def make_detect(
                         right = T.alloc_var(
                             "int32", init=pair % max(nt if kind == 0 else ne, 1)
                         )
-                        ids = T.alloc_local((4,), "int32")
-                        x = T.alloc_local((4, 3), "float32")
-                        xr = T.alloc_local((4, 3), "float32")
-                        lo = T.alloc_local((4, 3), "float32")
-                        hi = T.alloc_local((4, 3), "float32")
-                        if kind == 0:
-                            ids[0] = left
-                            for h in T.unroll(3):
-                                ids[h + 1] = I[I[Field.tri_indices] + right * 3 + h]
-                        else:
-                            ids[0] = I[I[Field.edge_indices] + left * 4 + 2]
-                            ids[1] = I[I[Field.edge_indices] + left * 4 + 3]
-                            ids[2] = I[I[Field.edge_indices] + right * 4 + 2]
-                            ids[3] = I[I[Field.edge_indices] + right * 4 + 3]
-                        valid = T.alloc_var("int32", init=1)
-                        if kind == 0:
-                            for h in T.unroll(1, 4):
-                                if ids[0] == ids[h]:
-                                    valid = 0
-                        else:
-                            if left == right:
-                                valid = 0
-                            for a in T.unroll(2):
-                                for b in T.unroll(2):
-                                    if ids[a] == ids[b + 2]:
-                                        valid = 0
-                        for h in T.unroll(4):
-                            for k in T.unroll(3):
-                                x[h, k] = Q[ids[h], k]
-                                xr[h, k] = Rest[ids[h], k]
-                                future = T.if_then_else(
-                                    predict != 0,
-                                    F[I[Field.inertia] + ids[h] * 3 + k],
-                                    x[h, k],
-                                )
-                                lo[h, k] = T.min(x[h, k], future)
-                                hi[h, k] = T.max(x[h, k], future)
-                        for k in T.unroll(3):
-                            if kind == 0:
-                                if (
-                                    lo[0, k]
-                                    > T.max(hi[1, k], T.max(hi[2, k], hi[3, k]))
-                                    + Settings[1]
-                                    or hi[0, k]
-                                    < T.min(lo[1, k], T.min(lo[2, k], lo[3, k]))
-                                    - Settings[1]
-                                ):
-                                    valid = 0
-                            else:
-                                if (
-                                    T.min(lo[0, k], lo[1, k])
-                                    > T.max(hi[2, k], hi[3, k]) + Settings[1]
-                                    or T.max(hi[0, k], hi[1, k])
-                                    < T.min(lo[2, k], lo[3, k]) - Settings[1]
-                                ):
-                                    valid = 0
-                        if valid != 0:
-                            weights = T.alloc_local((4,), "float32")
-                            normal = T.alloc_local((3,), "float32")
-                            distance = T.alloc_local((1,), "float32")
-                            if Settings[8] > 0:
-                                pair_geometry(kind, xr, weights, normal, distance)
-                                if distance[0] < Settings[8]:
-                                    valid = 0
-                            if valid != 0:
-                                pair_geometry(kind, x, weights, normal, distance)
-                                # Swept bounds retain distant candidates for prediction DAT.
-                                if distance[0] < Settings[1] or predict != 0:
-                                    row = T.alloc_var(
-                                        "int32",
-                                        init=T.atomic_add(
-                                            Count[0], 1, return_prev=True
-                                        ),
-                                    )
-                                    if row < cap:
-                                        I[I[Field.dat_candidates] + row * 5] = kind
-                                        for h in T.unroll(4):
-                                            I[
-                                                I[Field.dat_candidates]
-                                                + row * 5
-                                                + h
-                                                + 1
-                                            ] = ids[h]
-                                    else:
-                                        T.atomic_or(Count[2], 1)
-                                    if distance[0] > 1e-12 and (
-                                        kind == 0 or left < right
-                                    ):
-                                        contact = T.alloc_var(
-                                            "int32",
-                                            init=T.atomic_add(
-                                                Count[1], 1, return_prev=True
-                                            ),
-                                        )
-                                        if contact < cap:
-                                            Keys[contact, 0] = kind
-                                            Keys[contact, 1] = left
-                                            Keys[contact, 2] = right
-                                            for h in T.unroll(4):
-                                                I[
-                                                    I[Field.contact_ids]
-                                                    + contact * 4
-                                                    + h
-                                                ] = ids[(h + 1) % 4 if kind == 0 else h]
-                                                F[
-                                                    I[Field.contact_weights]
-                                                    + contact * 4
-                                                    + h
-                                                ] = weights[
-                                                    (h + 1) % 4 if kind == 0 else h
-                                                ]
-                                            for k in T.unroll(3):
-                                                F[
-                                                    I[Field.contact_normals]
-                                                    + contact * 3
-                                                    + k
-                                                ] = normal[k]
-                                                F[
-                                                    I[Field.contact_slip_offset]
-                                                    + contact * 3
-                                                    + k
-                                                ] = 0.0
-                                            F[
-                                                I[Field.contact_params]
-                                                + contact * 7
-                                                + 5
-                                            ] = Settings[0]
-                                        else:
-                                            T.atomic_or(Count[2], 1)
+                        emit_pair(
+                            kind,
+                            left,
+                            right,
+                            I,
+                            F,
+                            Q,
+                            Rest,
+                            Count,
+                            Keys,
+                            Settings,
+                            predict,
+                            cap,
+                        )
 
     return main
 
 
 @jit
-def make_contacts(n: int, ni: int, nf: int, cap: int, mode: str, tile: int = 128):
+def make_contacts(
+    n: int, ni: int, nf: int, cap: int, mode: str, tile: int = 128, hashed: bool = True
+):
+    size = 1 << (2 * cap - 1).bit_length()
     scan = 1 << (n + 1).bit_length()
     jobs = (
         1
@@ -324,8 +329,9 @@ def make_contacts(n: int, ni: int, nf: int, cap: int, mode: str, tile: int = 128
         K: T.Tensor((cap,), "float32"),
         Degrees: T.Tensor((n + 1,), "int32"),
         Cursor: T.Tensor((n,), "int32"),
-        Settings: T.Tensor((9,), "float32"),
+        Settings: T.Tensor((14,), "float32"),
         first: T.int32,
+        Table: T.Tensor((size,), "int32"),
     ):
         with T.Kernel(jobs) as bx:
             if mode == "prefix":
@@ -367,15 +373,48 @@ def make_contacts(n: int, ni: int, nf: int, cap: int, mode: str, tile: int = 128
                     else:
                         if e < T.min(Count[1], cap):
                             old = T.alloc_var("int32", init=-1)
-                            p = T.alloc_var("int32", init=0)
-                            while p < OldCount[0] and old < 0:
-                                if (
-                                    Keys[e, 0] == OldKeys[p, 0]
-                                    and Keys[e, 1] == OldKeys[p, 1]
-                                    and Keys[e, 2] == OldKeys[p, 2]
-                                ):
-                                    old = p
-                                p += 1
+                            if hashed:
+                                slot = T.alloc_var(
+                                    "int32", init=hash_slot(Keys, e, size)
+                                )
+                                attempts = T.alloc_var("int32", init=0)
+                                searching = T.alloc_var("int32", init=1)
+                                while searching != 0 and attempts < size:
+                                    p = T.alloc_var("int32", init=Table[slot])
+                                    if p >= cap:
+                                        searching = 0
+                                    else:
+                                        if (
+                                            Keys[e, 0] == OldKeys[p, 0]
+                                            and Keys[e, 1] == OldKeys[p, 1]
+                                            and Keys[e, 2] == OldKeys[p, 2]
+                                        ):
+                                            old = p
+                                            searching = 0
+                                    slot = (slot + 1) & (size - 1)
+                                    attempts += 1
+                            else:
+                                p = T.alloc_var("int32", init=0)
+                                while p < OldCount[0] and old < 0:
+                                    if (
+                                        Keys[e, 0] == OldKeys[p, 0]
+                                        and Keys[e, 1] == OldKeys[p, 1]
+                                        and Keys[e, 2] == OldKeys[p, 2]
+                                    ):
+                                        old = p
+                                    p += 1
+                            friction = T.alloc_var(
+                                "float32",
+                                init=T.if_then_else(
+                                    Keys[e, 0] == 2, Settings[11], Settings[2]
+                                ),
+                            )
+                            damping = T.alloc_var(
+                                "float32",
+                                init=T.if_then_else(
+                                    Keys[e, 0] == 2, Settings[12], Settings[3]
+                                ),
+                            )
                             normal = T.alloc_local((3,), "float32")
                             prev = T.alloc_local((3,), "float32")
                             tangent = T.alloc_local((3,), "float32")
@@ -405,7 +444,7 @@ def make_contacts(n: int, ni: int, nf: int, cap: int, mode: str, tile: int = 128
                                         "float32",
                                         init=T.min(
                                             1.0,
-                                            Settings[2]
+                                            friction
                                             * normal_force
                                             / T.max(norm(tangent), 1e-30),
                                         ),
@@ -438,8 +477,8 @@ def make_contacts(n: int, ni: int, nf: int, cap: int, mode: str, tile: int = 128
                                             * F[I[Field.old_q] + vertex * 3 + k]
                                         )
                             F[I[Field.contact_params] + e * 7] = Settings[7]
-                            F[I[Field.contact_params] + e * 7 + 1] = Settings[2]
-                            F[I[Field.contact_params] + e * 7 + 2] = Settings[3]
+                            F[I[Field.contact_params] + e * 7 + 1] = friction
+                            F[I[Field.contact_params] + e * 7 + 2] = damping
                             F[I[Field.contact_params] + e * 7 + 3] = T.max(depth, 0.0)
                             F[I[Field.contact_params] + e * 7 + 4] = Settings[4]
                             F[I[Field.contact_params] + e * 7 + 6] = Settings[5]

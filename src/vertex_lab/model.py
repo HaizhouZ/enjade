@@ -41,10 +41,26 @@ class ContactSettings:
     rest_exclusion: float = 0.0
     capacity: int = 4096
     self_contact: bool = True
+    # Negative values inherit the self-contact setting; native scene exports supply all four.
+    plane_radius: float = -1.0
+    plane_margin: float = -1.0
+    plane_friction: float = -1.0
+    plane_damping: float = -1.0
+    plane_frozen: bool = False
+    dat_epsilon: float = 1e-6
+    dat_gamma: float = 0.9
+    swept_prediction: bool = True
 
     def validate(self):
+        for key in ("plane_radius", "plane_margin", "plane_friction", "plane_damping"):
+            if getattr(self, key) < 0 and getattr(self, key) != -1:
+                raise ValueError(
+                    "Plane coefficients must be nonnegative or -1 to inherit"
+                )
         if not all(np.isfinite(value) for value in asdict(self).values()):
             raise ValueError("Contact settings must be finite")
+        if self.dat_epsilon <= 0 or not 0 < self.dat_gamma <= 1:
+            raise ValueError("Invalid DAT parameters")
         if not (
             0 <= self.radius <= self.margin
             and 0 <= self.alpha <= 1
@@ -88,7 +104,9 @@ class Model:
                 if len(np.unique(valid)) != len(valid):
                     raise ValueError(f"Repeated vertex in {key}")
                 cs = self.data["particle_colors"][valid]
-                if len(np.unique(cs)) != len(cs):
+                # Native Newton permits equal colors at opposite bending vertices;
+                # the color-local stage reads one completed Q before DAT/apply.
+                if key != "edge_indices" and len(np.unique(cs)) != len(cs):
                     raise ValueError("Material neighbors share a color")
         if np.any(self.data["particle_mass"] < 0):
             raise ValueError("Negative mass")
