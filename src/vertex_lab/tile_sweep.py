@@ -1,14 +1,16 @@
 # ruff: noqa: E741
 """Staged tile assembly with original striped jobs and optional gathered state.
 
-Local math is TileLang. CUDA helpers are confined to the original DAT and dual.
+Local math, DAT and dual are expressed in TileLang without imported device source.
+The source argument is retained for existing benchmark callers and is unused.
 Fragment layouts are inferred by default. Vertex metadata is computed once
 per color and reused by all local stages; no explicit lane selection is needed.
 The existing CUDA launch and cooperative synchronization remain backend-specific.
 """
 
-import tilelang
-import tilelang.language as T
+import tilelang.language.common as T
+from .tile_backend import jit, grid_barrier
+from .tile_contact import candidate, dual
 from .fields import Field
 from .tile_math import membrane, bending, tet, contact, determinant
 
@@ -247,18 +249,10 @@ def update_color(
                         D[v, k] = 0.0
 
 
-@tilelang.jit(
-    compile_flags=["--fmad=true", "-lineinfo"],
-    pass_configs={
-        "tl.disable_safe_memory_legalize": True,
-        "tl.disable_warp_specialized": True,
-        "tl.if_stmt_binding_inline_replayable_binds": False,
-        tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
-    },
-)
+@jit
 def make_staged(
     n: int,
-    source: str,
+    source: str = "",
     blocks: int = 24,
     vertices: int = 40,
     mode: str = "direct",
@@ -297,7 +291,6 @@ def make_staged(
         color: T.int32,
     ):
         with T.Kernel(blocks, threads=threads) as bx:
-            T.import_source(source)
             partial = T.alloc_fragment((vertices, adj, 12), "float32")
             total = T.alloc_fragment((vertices, 12), "float32")
             contacts = T.alloc_fragment((vertices, 12), "float32")
@@ -366,7 +359,7 @@ def make_staged(
                     Branches if diagnostic == 3 else None,
                 )
                 if fused:
-                    T.sync_grid()
+                    grid_barrier()
                     if trace:
                         for i in T.Parallel(threads):
                             v = bx * threads + i
@@ -378,20 +371,12 @@ def make_staged(
                         T.ceildiv(I[Field.candidate_count], blocks * threads)
                     ):
                         for i in T.Parallel(threads):
-                            e = (wave * blocks + bx) * threads + i
+                            e = T.alloc_var(
+                                "int32", init=(wave * blocks + bx) * threads + i
+                            )
                             if e < I[Field.candidate_count]:
-                                T.evaluate(
-                                    T.call_extern(
-                                        "handle",
-                                        "vl::candidate",
-                                        e,
-                                        I.access_ptr("r"),
-                                        F.access_ptr("r"),
-                                        D.access_ptr("rw"),
-                                        Factors.access_ptr("rw"),
-                                    )
-                                )
-                    T.sync_grid()
+                                candidate(e, I, F, D, Factors)
+                    grid_barrier()
                     for j in T.Parallel(threads * 3):
                         v = bx * threads + j // 3
                         k = j % 3
@@ -404,7 +389,7 @@ def make_staged(
                                 Trace[c, v, 7 + k] = delta
                                 if k == 0:
                                     Trace[c, v, 6] = Factors[v]
-                    T.sync_grid()
+                    grid_barrier()
                     if mode == "retain":
                         if c < 7:
                             for i, k in T.Parallel(capacity, 3):
@@ -421,19 +406,10 @@ def make_staged(
                     T.ceildiv(I[Field.contact_count], blocks * threads)
                 ):
                     for i in T.Parallel(threads):
-                        e = (wave * blocks + bx) * threads + i
+                        e = T.alloc_var(
+                            "int32", init=(wave * blocks + bx) * threads + i
+                        )
                         if e < I[Field.contact_count]:
-                            T.evaluate(
-                                T.call_extern(
-                                    "handle",
-                                    "vl::dual",
-                                    e,
-                                    I.access_ptr("r"),
-                                    F.access_ptr("r"),
-                                    Q.access_ptr("rw"),
-                                    Lam.access_ptr("rw"),
-                                    Ks.access_ptr("rw"),
-                                )
-                            )
+                            dual(e, I, F, Q, Lam, Ks)
 
     return main

@@ -6,7 +6,7 @@ Adapted from the attributed Newton expressions in numerics.cuh (Apache-2.0).
 All thread mapping is left to the enclosing tile program and layout inference.
 """
 
-import tilelang.language as T
+import tilelang.language.common as T
 from .fields import Field
 
 
@@ -35,7 +35,7 @@ def position(Q, v, k, cache=None, base=0, extent=0, lookup=None):
 
 
 def signed_floor(x):
-    return T.call_pure_extern("float32", "copysignf", T.max(T.abs(x), 1e-6), x)
+    return T.copysign(T.max(T.abs(x), 1e-6), x)
 
 
 @T.macro
@@ -324,7 +324,7 @@ def bend_geometry(
         cross(n1, n2, cr)
         sn = dot(cr, eh)
         cs = dot(n1, n2)
-        theta[0] = T.call_pure_extern("float32", "atan2f", sn, cs)
+        theta[0] = T.atan2(sn, cs)
         if need_grad:
             ma = T.alloc_local((3, 3), "float32")
             mb = T.alloc_local((3, 3), "float32")

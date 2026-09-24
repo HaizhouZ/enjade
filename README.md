@@ -117,3 +117,16 @@ The staged TileLang experiment now reuses per-color vertex metadata and applies 
 ```
 
 The target probe generates source only. Metal/WebGPU component application lowers, but minimal reduction and actual local assembly fail in this installed wheel due to missing target reduction implementations. DAT/dual helpers and whole-sweep cooperative synchronization remain CUDA-specific. No Metal/WebGPU runtime or complete portable solver is claimed. Further thread/warp/block tuning is outside the current direction.
+
+## CUDA numerical helper replacement
+
+The active staged path now expresses local solving, DAT and dual entirely with TileLang numerical operations. It imports no handwritten CUDA source; the legacy CUDA kernels remain explicit oracles. `tile_backend.py` contains current-device compile options and cooperative synchronization. `tile_contact_stages.py` supplies separate DAT/apply/dual dispatches without a grid barrier. Runtime adaptation to other platforms is outside this change.
+
+Matched single-sweep medians are118.6/117.0/131.1µs versus118.7/117.4/132.0µs before replacement; performance is approximately retained. See [current-GPU evidence](docs/records/contact-tiles-results.json).
+
+```sh
+.venv/bin/python scripts/bench_contact_tiles.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --samples 201 --output results/contact-tiles-repeat
+.venv/bin/python scripts/check_contact_edges.py data/native-probes/probe_56/sweep.npz --output results/contact-edge-repeat
+```
+
+The benchmark pins the previous driver/math at `b2ba1b3`, checks native color states, DAT and dual, and compares manual/previous/current implementations. Existing `check_staged.py` checks the unchanged material/contact laws with the two named math externs normalized to their equivalent language intrinsics. No cross-platform tests are run or claimed.

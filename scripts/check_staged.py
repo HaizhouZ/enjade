@@ -22,7 +22,7 @@ from vertex_lab.tile_gather import prepare_gather, validate_gather
 
 
 def check_formulas():
-    """Normalize only named ABI fields and the new lookup plumbing."""
+    """Normalize field/lookup plumbing and the two equivalent math intrinsics."""
     old = subprocess.check_output(
         ["git", "show", "f9c3e08:src/vertex_lab/tile_math.py"], text=True
     )
@@ -36,6 +36,24 @@ def check_formulas():
 
         def visit_Call(self, node):
             node = self.generic_visit(node)
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "T"
+            ):
+                if (
+                    node.func.attr == "call_pure_extern"
+                    and len(node.args) == 4
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "float32"
+                    and isinstance(node.args[1], ast.Constant)
+                ):
+                    name = {"copysignf": "copysign", "atan2f": "atan2"}.get(
+                        node.args[1].value
+                    )
+                    if name:
+                        node.func.attr = name
+                        node.args = node.args[2:]
             node.args = [
                 a
                 for a in node.args
@@ -58,7 +76,7 @@ def check_formulas():
         }
 
     assert functions(old) == functions(new), (
-        "Numerical expressions changed beyond lookup/field names"
+        "Numerical expressions changed beyond lookup/field names and equivalent math intrinsics"
     )
     return sorted(functions(new))
 
