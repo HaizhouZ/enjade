@@ -2,8 +2,9 @@
 """Staged tile assembly with original striped jobs and optional gathered state.
 
 Local math is TileLang. CUDA helpers are confined to the original DAT and dual.
-Layout hints map one adjacency partition to each of eight neighboring lanes;
-no hand-written shuffle/reduction instructions are used in local computation.
+Fragment layouts are inferred by default. Vertex metadata is computed once
+per color and reused by all local stages; no explicit lane selection is needed.
+The existing CUDA launch and cooperative synchronization remain backend-specific.
 """
 
 import tilelang
@@ -34,17 +35,25 @@ def update_color(
     Output=None,
     Branches=None,
 ):
-    # Materialize each incidence ID below: a plain assignment is inlined into
-    # many addresses by the current lowering, widening/repeating its decode.
-    # Each thread's material accumulator dies before contact assembly starts.
-    T.clear(partial)
-    for i, lane in T.Parallel(vertices, adj):
+    vertex_ids = T.alloc_fragment((vertices,), "int32")
+    enabled = T.alloc_fragment((vertices,), "int32")
+    T.fill(vertex_ids, -1)
+    T.clear(enabled)
+    for i in T.Parallel(vertices):
         idx = I[I[Field.color_offsets] + color] + (i // 4 * blocks + bx) * 4 + i % 4
         if idx < I[I[Field.color_offsets] + color + 1]:
             v = I[I[Field.color_ids] + idx]
-            if (I[I[Field.particle_flags] + v] & 1) != 0 and F[
-                I[Field.particle_mass] + v
-            ] != 0:
+            vertex_ids[i] = v
+            enabled[i] = T.int32(
+                (I[I[Field.particle_flags] + v] & 1) != 0
+                and F[I[Field.particle_mass] + v] != 0
+            )
+    # Each thread's material accumulator dies before contact assembly starts.
+    T.clear(partial)
+    for i, lane in T.Parallel(vertices, adj):
+        if vertex_ids[i] >= 0:
+            v = vertex_ids[i]
+            if enabled[i] != 0:
                 force = T.alloc_local((3,), "float32")
                 hessian = T.alloc_local((3, 3), "float32")
                 for a in T.unroll(3):
@@ -136,12 +145,9 @@ def update_color(
     T.clear(partial)
     if diagnostic == -1 or diagnostic == 3:
         for i, lane in T.Parallel(vertices, adj):
-            idx = I[I[Field.color_offsets] + color] + (i // 4 * blocks + bx) * 4 + i % 4
-            if idx < I[I[Field.color_offsets] + color + 1]:
-                v = I[I[Field.color_ids] + idx]
-                if (I[I[Field.particle_flags] + v] & 1) != 0 and F[
-                    I[Field.particle_mass] + v
-                ] != 0:
+            if vertex_ids[i] >= 0:
+                v = vertex_ids[i]
+                if enabled[i] != 0:
                     force = T.alloc_local((3,), "float32")
                     hessian = T.alloc_local((3, 3), "float32")
                     flags = T.alloc_local((4,), "int32")
@@ -190,16 +196,13 @@ def update_color(
         for k in T.unroll(12):
             values[k] = total[i, k]
             contact_values[k] = contacts[i, k]
-        idx = I[I[Field.color_offsets] + color] + (i // 4 * blocks + bx) * 4 + i % 4
-        if idx < I[I[Field.color_offsets] + color + 1]:
-            v = I[I[Field.color_ids] + idx]
+        if vertex_ids[i] >= 0:
+            v = vertex_ids[i]
             if diagnostic >= 0:
                 for k in T.unroll(12):
                     Output[v, k] = values[k] + contact_values[k]
             else:
-                if (I[I[Field.particle_flags] + v] & 1) != 0 and F[
-                    I[Field.particle_mass] + v
-                ] != 0:
+                if enabled[i] != 0:
                     force = T.alloc_local((3,), "float32")
                     hessian = T.alloc_local((3, 3), "float32")
                     invdt2 = 1.0 / (F[I[Field.dt]] * F[I[Field.dt]])
@@ -249,6 +252,7 @@ def update_color(
     pass_configs={
         "tl.disable_safe_memory_legalize": True,
         "tl.disable_warp_specialized": True,
+        "tl.if_stmt_binding_inline_replayable_binds": False,
         tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
     },
 )
@@ -259,7 +263,7 @@ def make_staged(
     vertices: int = 40,
     mode: str = "direct",
     capacity: int = 1,
-    hinted: bool = True,
+    hinted: bool = False,
     fused: bool = True,
     trace: bool = False,
     diagnostic: int = -1,
@@ -388,18 +392,18 @@ def make_staged(
                                     )
                                 )
                     T.sync_grid()
-                    for i in T.Parallel(threads):
-                        v = bx * threads + i
+                    for j in T.Parallel(threads * 3):
+                        v = bx * threads + j // 3
+                        k = j % 3
                         if v < n:
-                            for k in T.unroll(3):
-                                delta = D[v, k] * Factors[v]
-                                D[v, k] = delta
-                                Q[v, k] = F[I[Field.reference] + 3 * v + k] + delta
-                                if trace:
-                                    Trace[c, v, 3 + k] = Q[v, k]
-                                    Trace[c, v, 7 + k] = delta
+                            delta = D[v, k] * Factors[v]
+                            D[v, k] = delta
+                            Q[v, k] = F[I[Field.reference] + 3 * v + k] + delta
                             if trace:
-                                Trace[c, v, 6] = Factors[v]
+                                Trace[c, v, 3 + k] = Q[v, k]
+                                Trace[c, v, 7 + k] = delta
+                                if k == 0:
+                                    Trace[c, v, 6] = Factors[v]
                     T.sync_grid()
                     if mode == "retain":
                         if c < 7:

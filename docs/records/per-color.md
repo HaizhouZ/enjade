@@ -204,7 +204,7 @@ Resolved implementation failures: inconsistent fragment indexing initially block
 - [x] Compare matched final instructions; distinguish static counts from executed work.
 - [x] Test individual expression changes and validate native color entries before timing.
 - [x] Measure local and complete-sweep consequences; verify components and contact branches.
-- [ ] Match the remaining complete-sweep performance gap (8.3%); its cause is still open.
+- [x] Reduce the former 8.3% complete-sweep gap to approximately parity; see the follow-up below. A robust performance lead remains open.
 
 Identified and adopted in the experimental tile path: four incidence loads now use `T.alloc_var("int32", init=...)`. A plain `e = I[...]` was expanded into downstream addresses; the generated source repeatedly decoded the same incidence and widened embedded arithmetic. Explicit materialization causes the element/order decode to remain local 32-bit values. This changes no visit order, force expression, thread mapping, cache, or synchronization. It is a TileLang expression/lowering deficiency that can be worked around inside TileLang, not evidence of an intrinsic backend ceiling.
 
@@ -228,3 +228,39 @@ The change cuts fused amortized cost 27.1%, removing 83.0% of the prior excess o
 Verification: 72 local native comparisons (three methods ×24 entries), 30 sweep checks including 48 traced color states, 48 component cases and 14,099 contact-incidence branch rows pass. Maximum local displacement error is 0.432nm, completed position 29.8nm, dual 2.98e-6N and DAT factor 3.40e-6; truncation and contact branch membership are exact. Eleven mathematical helper ASTs remain unchanged; adopted experiment AST equals the measured variant. All six external source hashes are unchanged. Component force/Hessian maximum errors 4.78e-6N /0.03125N/m pass the existing absolute+relative gates. No dynamic grasp claim or new hardware-counter attribution. No sanitizer is available.
 
 [Compact results](local-codegen-results.json) include resources, instruction groups, local timings and GPU/host p50/p95/p99. Single GPU times exclude restoration; amortized results include 96 restored prepared inputs, excluding collision/preparation/upload. Unlocked desktop clocks and occasional tail outliers remain limitations. Reproduction is in README. The regression is substantially reduced, not fully resolved; the manual backend remains the recommendation.
+
+2026-09-24 user requests continuing toward parity. Same experimental contract/math, manual backend retained.
+
+- [x] Isolate avoidable address/metadata overhead with matched one-change variants; reduction shuffle count is unchanged.
+- [x] Validate native states and measure complete-sweep latency/throughput against current tile and manual baselines.
+- [x] Adopt verified dataflow improvements in this independent experiment; record remaining gap and resources.
+
+User steers target to exceeding the manual backend. Vertex metadata reuse reduces the prepared-sweep gap to 1.3% in the first matched run. Continue with bounded launch-layout comparisons; preserve native per-color arithmetic and validate cooperative residency before launching grids larger than 24 blocks.
+
+User adds Metal/WebGPU as required backends and asks to minimize low-level thread control. Continue dataflow optimizations; no further launch-shape search. Check inferred metadata layouts and component-contiguous application independently of DAT width tuning. Metal/WebGPU execution remains unverified.
+
+Adopted `apply-inferred`: preserve scalar bindings during guarded-statement lowering, compute vertex identity/active status once per color in one-dimensional fragments, and apply DAT to a parallel contiguous component tile. Fragment layouts are compiler-inferred; no lane-zero guard or new thread/block tuning. Existing CUDA launch dimensions and adjacency partition remain, so this is not yet a portable whole solver. Material/contact expressions, original DAT candidate assignment, dual law and 24 grid barriers are unchanged. No new runtime preparation or allocations.
+
+Matched final 301-sample run (frames56/110/156):
+
+| Variant | Single GPU p50 µs | Amortized µs/prepared sweep |
+|---|---|---:|
+| Manual CUDA fused | 119.81 / 118.78 / 133.12 | 146.34 |
+| Previous incidence-materialized tile | 130.05 / 129.02 / 142.02 | 160.38 |
+| Inferred metadata + component apply | 118.78 / 117.70 / 131.81 | 145.69 |
+
+The adopted path improves its previous median sweep latency 7.2–8.8%, and is 0.85–0.99% below manual single-sweep medians. Its amortized median is 0.44% below manual here, but was 0.65% above manual in the earlier matched repeat: interpret throughput as parity. Final single p99 is 179.20/150.21/172.77 µs versus manual 153.60/149.50/167.87; no tail-latency win. Unlocked desktop clocks limit small differences. Full GPU/host p50/p95/p99 and all color-local timings are in [parity-results.json](parity-results.json).
+
+Local static global loads drop 271→230, LEA 148→135, branches149→138; shuffles stay72. Local registers stay103; fused registers fall140→128 with zero local storage/spills, zero shared bytes, one resident block/SM. These are static code counts, not measured traffic or additive causal timing. Metadata reuse and contiguous application improve the dataflow; synchronization frequency is unchanged.
+
+Verification: 72 native local comparisons, 30 sweep comparisons including48 traced color states, 48 component cases and14,099 contact-incidence branch rows pass. Max completed-position error29.8nm, local displacement0.432nm, dual2.98e-6N, per-color DAT factor3.40e-6; truncation membership and contact branches exact. Component force/Hessian max4.78e-6N/0.03125N/m satisfy existing absolute+relative gates. Eleven math-helper ASTs and all six external source hashes are unchanged. Adopted driver AST matches measured variant after import/docstring normalization. The adopted source also passes the direct/reload/retain/shared-map regression sweep checks; its 3-sample timing is not used as performance evidence. No evolving simulation or grasp claim; no new counters/sanitizer.
+
+Other ablations remain diagnostic only: endpoint binding, CSR bounds, additional scalar binding and delayed reduction did not establish gains. Broad scalar binding stalled compilation and was interrupted; a corrected form remains unmeasured. The48-block experiment regressed. Narrow DAT assignment slightly helped both manual and tile paths, but is not adopted. The earlier explicit-layout + narrow-DAT + component-apply variant beat manual medians by1–3%; it is not the selected implementation under the user's portability constraint. Inferred one-dimensional metadata retains the useful optimization without its explicit lane mapping. Raw failed and exploratory runs remain under ignored `results/`.
+
+Portability checks use the installed TileLang0.1.14 and backend-specific language imports. The component-apply expression generates Metal and WGSL source. Both a minimal fragment reduction and the actual local solver fail lowering with “no reduce implementation is registered” for Metal and WebGPU. Earlier probe failures due to a missing target context were fixed before drawing this conclusion. Source generation is not device compilation/execution; neither target was run. [Official backend table](https://github.com/tile-ai/tilelang#platform-and-backend-support) lists Metal supported and WebGPU experimental, which does not establish support for this operator in this wheel. DAT/dual still need their CUDA helper dependencies removed. [WGSL synchronization](https://www.w3.org/TR/WGSL/#synchronization-builtin-functions) is workgroup-scoped; the current cooperative whole-sweep launch cannot be assumed portable. A portable scheduler needs dispatch boundaries for these global dependencies; command submission need not wait on the CPU after every color.
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+|---|---|---|---|---|---|---|
+| parity-tail | medium | No stable throughput or tail-latency lead | Two matched repeats; compact results | Further algorithm-preserving dataflow work and controlled latency measurements | open | |
+| portable-reduce | high | Local solve cannot currently lower on required targets | `scripts/check_targets.py`; `results/target-features` minimal and actual-local failures | Resolve target reduction lowering; preserve reduction semantics and validate on devices | open | |
+| portable-sweep | high | DAT/dual helpers and cooperative scheduling remain CUDA-specific | `tile_sweep.py`, `numerics.cuh` | Separate backend launch/synchronization policy and port numerical helpers | open | |

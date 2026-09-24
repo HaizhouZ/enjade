@@ -99,9 +99,21 @@ The current driver handles eight colors in one striped work wave; the benchmark 
 
 ## Local code-generation diagnosis
 
-The staged experiment now materializes the four indirect incidence IDs with `T.alloc_var`; numerical helpers and work mapping are unchanged. `diagnose_local.py` reconstructs the prior source from commit `a1f109c` and applies isolated expression edits, preserving an exact old/new comparison. The driver saves generated Python, CUDA, disassembly, correctness checks and interleaved timings. The retained manual backend remains faster on complete sweeps; see [evidence](docs/records/local-codegen-results.json).
+The staged experiment now materializes the four indirect incidence IDs with `T.alloc_var`; numerical helpers and work mapping are unchanged. `diagnose_local.py` reconstructs the prior source from commit `a1f109c` and applies isolated expression edits, preserving an exact old/new comparison. The driver saves generated Python, CUDA, disassembly, correctness checks and interleaved timings. The original result and remaining gap at that point are in [evidence](docs/records/local-codegen-results.json); the parity follow-up below supersedes its performance conclusion.
 
 ```sh
 .venv/bin/python scripts/diagnose_local.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --variants tile bind-incidence --colors 0 1 2 3 4 5 6 7 --samples 301 --sweeps --output results/local-isolate-final
 .venv/bin/python scripts/check_staged.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --modes direct --output results/local-isolate-components
 ```
+
+## Parity and portability follow-up
+
+The staged TileLang experiment now reuses per-color vertex metadata and applies DAT through contiguous component tiles, with compiler-inferred fragment layouts. On the same CUDA workload it reaches approximately manual performance: single-sweep medians118.8/117.7/131.8µs versus119.8/118.8/133.1µs. Prepared-workload throughput is within1% across two matched repeats; no stable p99 advantage. Existing CUDA launch parameters remain fixed. See [results and target limitations](docs/records/parity-results.json).
+
+```sh
+.venv/bin/python scripts/diagnose_local.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --variants bind-incidence apply-inferred --colors 0 1 2 3 4 5 6 7 --samples 301 --sweeps --output results/parity-repeat
+.venv/bin/python scripts/check_staged.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --modes direct --output results/parity-components-repeat
+.venv/bin/python scripts/check_targets.py --output results/target-features-repeat
+```
+
+The target probe generates source only. Metal/WebGPU component application lowers, but minimal reduction and actual local assembly fail in this installed wheel due to missing target reduction implementations. DAT/dual helpers and whole-sweep cooperative synchronization remain CUDA-specific. No Metal/WebGPU runtime or complete portable solver is claimed. Further thread/warp/block tuning is outside the current direction.
