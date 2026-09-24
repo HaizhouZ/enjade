@@ -129,3 +129,30 @@ RTX4060 Laptop,6603 vertices,4096 tets,8 colors,h=1/480 s. Matched-state11-repea
 Evidence: [runtime-target-results.json](runtime-target-results.json). Reproduce with `.venv/bin/python scripts/profile_runtime_worlds.py --worlds 1 8 --sweeps 50 --output results/runtime-target-new.json`. The initial separate GPU/host samples varied; paired event timing was added to compare GPU versus host cost within the same replay. Ruff and `git diff --check` pass. RT4/RT5 remain open.
 
 2026-09-25 user questions why3×3 updates are slow. Source/data audit:6553 active vertices per sweep,32856 enabled membrane-corner contributions,15934 tet-corner contributions and65120 bending-corner contributions,plus dynamic contacts. `update_color` includes gathering, material/contact assembly, two adjacency reductions and the final3×3 solve; its43.55 ms profile is not solve-only timing. `bending` recomputes physical-prior geometry/angle for damping on each evaluation although that geometry is fixed over the substep; membrane damping similarly recomputes prior deformation metrics. Precomputing these fixed quantities is a concrete optimization candidate, not an implemented change or measured saving. Current-state geometry generally changes between colors and cannot be frozen without changing the update. Assembly-versus-solve timing remains unmeasured; current local-stage time is not a hardware lower bound.
+
+2026-09-25 user authorizes component measurements and elimination of fixed-data recomputation.
+
+- [x] Measure pure 3×3 updates and individual material/contact assembly; gathering/reduction probes are diagnostic, not additive production costs.
+- [x] Prepare physical-prior membrane metrics and bending angles/validity once per substep with TileLang.
+- [x] Validate native colors, material/topology updates and runtime transitions; compare complete 50-sweep 1/8-world costs against `fa8f221`.
+
+Authority: runtime/per-color contracts and unchanged numerical laws. No collision-frequency, driver, material, damping, cap or thread-layout changes. RT4/RT5 remain open.
+
+Implementation: `tile_material_state.py` prepares three membrane Gram entries and bending angle/validity after prediction snapshots `old_q`. One batched dispatch per substep, no added host synchronization; 288608 bytes/world for the grasp layout. No current-state or contact term is cached. The uncached formulas remain AST-identical to the historical numerical reference after compile-time branch normalization.
+
+Validation: native frames56/110/156, eight colors each, cached versus uncached force/Hessian values match exactly. Regenerated-contact native position error ≤29.8nm; four worlds × eight colors ≤14.9nm. Two-world20-substep cached/uncached motion matches exactly, including live rest-pose/material edits; NumPy prior-state geometry, collapsed-edge validity and topology replacement pass. Runtime, independent-world and viewer-interface gates pass. Full grasp/long-trajectory discrepancies RT4/RT5 are unchanged open issues.
+
+Measurement: native frame110, one world/eight color dispatches (GPU medians): pure3×3 solve28.67µs; one-dispatch arithmetic probe6.14µs; membrane35.84µs, bending59.39µs, tet50.18µs, contact48.13µs; position-only gather/reduce57.18µs. Components are separate diagnostic kernels and cannot be added/subtracted to assign production fractions. One-dispatch solve is not a valid replacement for sequential VBD colors. Full local kernel107.39→102.14µs (4.9%); preparation7.17µs once per substep. Bending benefits, while membrane alone35.84→37.89µs does not. No thread/layout search.
+
+Complete50-sweep paired replay (21 samples, alternating cache order, exactly restored common q/v/contact history; same packed allocation):
+
+|Worlds|Uncached p50 / p95 / p99 ms|Cached p50 / p95 / p99 ms|Cached world-substeps/s|
+|---|---|---|---|
+|1|30.222 / 32.276 / 32.431|29.999 / 32.232 / 32.394|33.33|
+|8|178.081 / 192.947 / 195.348|179.814 / 191.315 / 191.332|44.49|
+
+Median within-pair savings:0.392ms/0.027ms for1/8worlds; distribution medians need not have that difference. This does not establish a useful eight-world throughput gain. Independent source-baseline runs were29.188→29.858ms and178.186→177.831ms, also showing that tiny full-runtime differences are unstable. The target remains1ms per complete batch. Instrumented preparation adds one dispatch and zero host synchronizations; approximately6.1/29.7µs for1/8worlds (includes profiler effects). Cache storage281.8KiB/world,2.20MiB/eight worlds. Tet prior data are not cached; this grasp's tet damping is zero.
+
+Replay caveat: even repeated uncached complete runs diverge by41.9µm/65.6µm (1/8worlds), with changing final contact/candidate counts; cached-versus-uncached differences are comparable. This independently exposes the existing RT5 contact-order reproducibility issue, not bitwise complete-runtime equivalence. Component/native-color and small dynamic lifecycle gates above remain the numerical cache evidence. These benchmarks do not certify grasp success or repair RT4.
+
+Evidence: [material-cache-results.json](material-cache-results.json). Reproduce: `scripts/profile_local_components.py`, `tests/check_material_state.py`, native/runtime/interface tests, `scripts/profile_runtime_worlds.py --sweeps 50 --worlds 1 8 --output <json>` (also with `VERTEX_LAB_SOURCE` pointing to detached `fa8f221`), and `scripts/compare_material_cache.py`. Setup/capture is excluded from timings and recorded separately; raw local data live under ignored `results/`.

@@ -3,6 +3,7 @@
 import torch
 from .tile_runtime import make_state, make_detect, make_contacts, make_health
 from .tile_spatial import make_refit, make_query
+from .tile_material_state import make_material_state
 from .tile_history import make_history_index, make_snapshot
 
 
@@ -18,6 +19,7 @@ def layout(w):
         len(w.model.data["edge_indices"]),
         w.model.contact.swept_prediction,
         tuple(w.tree_specs),
+        len(w.model.data["tri_indices"]),
     )
 
 
@@ -55,6 +57,14 @@ class RuntimeBatch:
             for index, item in enumerate(worlds):
                 setattr(item, name, all_values[index])
             setattr(self, name, all_values.flatten(0, 1))
+        self.material_state = make_material_state(
+            self.size,
+            n,
+            ni,
+            nf,
+            len(w.model.data["tri_indices"]),
+            len(w.model.data["edge_indices"]),
+        )
         self.state_kernels = {
             mode: make_state(n, ni, nf, mode, worlds=self.size)
             for mode in ("predict", "reference", "velocity")
@@ -110,6 +120,9 @@ class RuntimeBatch:
         self.history_index = make_history_index(cap, w.hash_size, worlds=self.size)
         self.health_kernel = make_health(n, cap, worlds=self.size)
         self.swept_prediction = w.model.contact.swept_prediction
+
+    def prepare_material(self):
+        self.material_state(*self.args[:3])
 
     def state(self, mode):
         i, f, q, d, factors, _, _ = self.args

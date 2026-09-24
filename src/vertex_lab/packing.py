@@ -45,11 +45,12 @@ FLOAT = {
     "dt": 48,
     "dat_eps": 49,
     "dat_gamma": 50,
+    "prior_tri_metric": 51,
+    "prior_edge_angle": 52,
 }
 
 
 def incidence(rows, n):
-    width = rows.shape[1]
     v = rows.ravel()
     encoded = np.arange(v.size, dtype=np.int32)
     valid = v >= 0
@@ -63,6 +64,9 @@ def incidence(rows, n):
 def pack(a):
     a = dict(a)
     n = len(a["reference"])
+    # Derived per-substep state, never loaded from a captured fixture.
+    a["prior_tri_metric"] = np.zeros((len(a["tri_indices"]), 3), np.float32)
+    a["prior_edge_angle"] = np.zeros((len(a["edge_indices"]), 2), np.float32)
     colors = a["particle_colors"]
     nc = int(colors.max()) + 1
     a["color_ids"] = np.argsort(colors, kind="stable").astype(np.int32)

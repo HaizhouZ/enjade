@@ -1,0 +1,152 @@
+"""Alternating complete runtime cache ablation from exactly one saved device state."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import time
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from vertex_lab.model import Model
+from vertex_lab.runtime import Simulation, device
+from vertex_lab.tile_worlds import make_world_stage
+
+
+def run(worlds, repeats):
+    model = Model.load("data/original-grasp-v3/model.npz")
+    native = Path(
+        "/home/harper/Documents/moto_sim/build/newton_dat_soft_gripper_2026-09-24/color_0/all-particles.npz"
+    )
+    with np.load(native) as data:
+        q, v = data["q"][109].copy(), data["v"][109].copy()
+    with np.load("data/original-grasp-v3/motion.npz") as data:
+        group, targets = data["group"], data["targets"]
+    goal = model.rest.copy()
+    for side in (1, 2):
+        goal[group == side] += targets[110, side - 1] - targets[0, side - 1]
+    sim = Simulation([model.clone() for _ in range(worlds)], dt=1 / 480, sweeps=50)
+    for w in sim.worlds:
+        w.args[2].copy_(device(q))
+        w.velocity.copy_(device(v))
+        w.set_targets(goal)
+        w.state("drive")
+    sim.enable_graph()
+    sim.step()
+    tensors = []
+    for w in sim.worlds:
+        tensors += w.args + [
+            w.velocity,
+            w.count,
+            w.keys,
+            w.oldkeys,
+            w.oldnormals,
+            w.oldlam,
+            w.oldk,
+            w.oldcount,
+            w.degrees,
+            w.cursor,
+            w.history_table,
+        ]
+    saved = [x.clone() for x in tensors]
+
+    def restore():
+        for x, y in zip(tensors, saved):
+            x.copy_(y)
+
+    prepared = [b.prepare_material for b in sim.runtime_batches]
+    graphs = {}
+    for enabled in (False, True):
+        for batch, prepare in zip(sim.runtime_batches, prepared):
+            batch.prepare_material = prepare if enabled else lambda: None
+        for group, args, stages, nc in sim.groups:
+            w = group[0]
+            stages["local"] = make_world_stage(
+                len(group),
+                w.n,
+                w.ni,
+                w.nf,
+                w.cap,
+                w.cap,
+                "local",
+                blocks=w.blocks,
+                prepared=enabled,
+            )
+        restore()
+        sim.enable_graph()
+        graphs[enabled] = sim.graph
+
+    class Timed:
+        def __init__(self, g):
+            self.g = g
+            self.begin = torch.cuda.Event(enable_timing=True)
+            self.end = torch.cuda.Event(enable_timing=True)
+
+        def replay(self):
+            self.begin.record()
+            self.g.replay()
+            self.end.record()
+
+    timed = {k: Timed(g) for k, g in graphs.items()}
+    samples = {k: [] for k in graphs}
+    outputs = {k: [] for k in graphs}
+    counts = {k: [] for k in graphs}
+    for sample in range(repeats + 3):
+        for enabled in (False, True) if sample % 2 == 0 else (True, False):
+            restore()
+            torch.cuda.synchronize()
+            sim.graph = timed[enabled]
+            start = time.perf_counter()
+            for w in sim.worlds:
+                w.state("drive")
+            sim.step()
+            complete = (time.perf_counter() - start) * 1000
+            gpu = timed[enabled].begin.elapsed_time(timed[enabled].end)
+            if sample >= 3:
+                samples[enabled].append([complete, gpu])
+                outputs[enabled].append(np.stack([w.positions() for w in sim.worlds]))
+                counts[enabled].append([w.count.cpu().tolist() for w in sim.worlds])
+    result = dict(
+        worlds=worlds,
+        sweeps=50,
+        repeats=repeats,
+        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; uncached graph omits prior preparation. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Numerical scatter also measured within repeated uncached runs.",
+    )
+    for enabled in graphs:
+        a = np.array(samples[enabled])
+        o = np.array(outputs[enabled])
+        result["cached" if enabled else "uncached"] = dict(
+            complete_ms=dict(
+                zip(
+                    ("p50", "p95", "p99"),
+                    map(float, np.percentile(a[:, 0], (50, 95, 99))),
+                )
+            ),
+            gpu_ms_p50=float(np.median(a[:, 1])),
+            world_substeps_per_second=worlds * 1000 / float(np.median(a[:, 0])),
+            max_repeat_position_spread_m=float((o.max(0) - o.min(0)).max()),
+            counts=counts[enabled],
+            samples_ms=samples[enabled],
+        )
+    old, new = np.array(outputs[False]), np.array(outputs[True])
+    result["max_paired_position_difference_m"] = float(abs(old - new).max())
+    result["median_paired_complete_saving_ms"] = float(
+        np.median(np.array(samples[False])[:, 0] - np.array(samples[True])[:, 0])
+    )
+    return result
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--worlds", nargs="+", type=int, default=[1, 8])
+    p.add_argument("--repeats", type=int, default=21)
+    p.add_argument(
+        "--output", type=Path, default=Path("results/material-cache-paired.json")
+    )
+    a = p.parse_args()
+    rows = []
+    for n in a.worlds:
+        rows.append(run(n, a.repeats))
+        a.output.write_text(json.dumps(rows, indent=2) + "\n")
+        print(json.dumps(rows[-1]), flush=True)

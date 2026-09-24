@@ -24,6 +24,7 @@ def make_world_stage(
     vertices: int = 40,
     blocks: int = 24,
     tile: int = 256,
+    prepared: bool = False,
 ):
     assert stage in ("local", "dat", "apply", "dual")
     jobs = (
@@ -52,7 +53,9 @@ def make_world_stage(
             # Explicit world offsets survive lowering; rw on these read-only
             # inputs avoids the current make_tensor const-to-void codegen issue.
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
-            F = T.make_tensor(AllF.access_ptr("rw", offset=world * nf), (nf,), "float32")
+            F = T.make_tensor(
+                AllF.access_ptr("rw", offset=world * nf), (nf,), "float32"
+            )
             Q = T.make_tensor(
                 AllQ.access_ptr("rw", offset=world * n * 3), (n, 3), "float32"
             )
@@ -91,6 +94,7 @@ def make_world_stage(
                     partial,
                     total,
                     contacts,
+                    prepared=prepared,
                 )
             elif stage == "apply":
                 for j in T.Parallel(tile):

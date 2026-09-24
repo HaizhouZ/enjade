@@ -20,6 +20,7 @@ for w in sim.worlds:
         start = w.header[FLOAT[key]]
         w.args[1][start : start + 3 * w.n].copy_(device(a[key].ravel()))
 for batch in sim.runtime_batches:
+    batch.prepare_material()
     batch.refresh(first=True)
 for w in sim.worlds:
     count = int(w.count[1])

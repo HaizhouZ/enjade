@@ -373,7 +373,7 @@ class Simulation:
                     w.args = [a[i] for a in args]
                 stages = {
                     s: make_world_stage(
-                        len(group), n, ni, nf, cap, cap, s, blocks=blocks
+                        len(group), n, ni, nf, cap, cap, s, blocks=blocks, prepared=True
                     )
                     for s in ("local", "dat", "apply", "dual")
                 }
@@ -384,6 +384,7 @@ class Simulation:
         for _ in range(self.substeps):
             for (_, args, stages, nc), batch in zip(self.groups, self.runtime_batches):
                 batch.state("predict")
+                batch.prepare_material()
                 batch.refresh(predict=True)
                 stages["dat"](*args, 0)
                 stages["apply"](*args, 0)

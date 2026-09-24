@@ -52,8 +52,42 @@ def outer(h, a, b, scale):
 
 
 @T.macro
+def prior_membrane_metric(e, I, F, metric):
+    p0 = T.alloc_local((3,), "float32")
+    p1 = T.alloc_local((3,), "float32")
+    a = I[I[Field.tri_indices] + 3 * e]
+    b = I[I[Field.tri_indices] + 3 * e + 1]
+    c = I[I[Field.tri_indices] + 3 * e + 2]
+    for k in T.unroll(3):
+        e0 = F[I[Field.old_q] + 3 * b + k] - F[I[Field.old_q] + 3 * a + k]
+        e1 = F[I[Field.old_q] + 3 * c + k] - F[I[Field.old_q] + 3 * a + k]
+        p0[k] = (
+            e0 * F[I[Field.tri_poses] + 4 * e] + e1 * F[I[Field.tri_poses] + 4 * e + 2]
+        )
+        p1[k] = (
+            e0 * F[I[Field.tri_poses] + 4 * e + 1]
+            + e1 * F[I[Field.tri_poses] + 4 * e + 3]
+        )
+    metric[0] = dot(p0, p0)
+    metric[1] = dot(p0, p1)
+    metric[2] = dot(p1, p1)
+
+
+@T.macro
 def membrane(
-    e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0, lookup=None
+    e,
+    order,
+    I,
+    F,
+    Q,
+    dt,
+    force,
+    h,
+    cache=None,
+    base=0,
+    extent=0,
+    lookup=None,
+    prepared=False,
 ):
     p = T.alloc_local((4,), "float32")
     f0 = T.alloc_local((3,), "float32")
@@ -124,16 +158,22 @@ def membrane(
             v1 = T.alloc_local((3,), "float32")
             v2 = T.alloc_local((3,), "float32")
             for k in T.unroll(3):
-                e0p = F[I[Field.old_q] + 3 * b + k] - F[I[Field.old_q] + 3 * a + k]
-                e1p = F[I[Field.old_q] + 3 * c + k] - F[I[Field.old_q] + 3 * a + k]
-                p0[k] = e0p * p[0] + e1p * p[2]
-                p1[k] = e0p * p[1] + e1p * p[3]
+                if not prepared:
+                    e0p = F[I[Field.old_q] + 3 * b + k] - F[I[Field.old_q] + 3 * a + k]
+                    e1p = F[I[Field.old_q] + 3 * c + k] - F[I[Field.old_q] + 3 * a + k]
+                    p0[k] = e0p * p[0] + e1p * p[2]
+                    p1[k] = e0p * p[1] + e1p * p[3]
                 v0[k] = (2.0 * m0) * f0[k]
                 v1[k] = m0 * f1[k] + m1 * f0[k]
                 v2[k] = (2.0 * m1) * f1[k]
-            r0 = (aa - dot(p0, p0)) / dt
-            r1 = (ab - dot(p0, p1)) / dt
-            r2 = (bb - dot(p1, p1)) / dt
+            if prepared:
+                r0 = (aa - F[I[Field.prior_tri_metric] + 3 * e]) / dt
+                r1 = (ab - F[I[Field.prior_tri_metric] + 3 * e + 1]) / dt
+                r2 = (bb - F[I[Field.prior_tri_metric] + 3 * e + 2]) / dt
+            else:
+                r0 = (aa - dot(p0, p0)) / dt
+                r1 = (ab - dot(p0, p1)) / dt
+                r2 = (bb - dot(p1, p1)) / dt
             for k in T.unroll(3):
                 ff[k] += -damp * (v0[k] * r0 + v1[k] * (2.0 * r1) + v2[k] * r2)
             outer(hh, v0, v0, damp / dt)
@@ -358,7 +398,21 @@ def bend_geometry(
 
 
 @T.macro
-def bending(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0, lookup=None):
+def bending(
+    e,
+    order,
+    I,
+    F,
+    Q,
+    dt,
+    force,
+    h,
+    cache=None,
+    base=0,
+    extent=0,
+    lookup=None,
+    prepared=False,
+):
     stiff = F[I[Field.edge_bending_properties] + 2 * e]
     damp = F[I[Field.edge_bending_properties] + 2 * e + 1]
     if (
@@ -396,22 +450,26 @@ def bending(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0, looku
                 prev = T.alloc_local((1,), "float32")
                 vp = T.alloc_local((1,), "int32")
                 unused = T.alloc_local((3,), "float32")
-                bend_geometry(
-                    e,
-                    order,
-                    I,
-                    F,
-                    Q,
-                    True,
-                    False,
-                    unused,
-                    prev,
-                    vp,
-                    cache,
-                    base,
-                    extent,
-                    lookup,
-                )
+                if prepared:
+                    prev[0] = F[I[Field.prior_edge_angle] + 2 * e]
+                    vp[0] = T.int32(F[I[Field.prior_edge_angle] + 2 * e + 1])
+                else:
+                    bend_geometry(
+                        e,
+                        order,
+                        I,
+                        F,
+                        Q,
+                        True,
+                        False,
+                        unused,
+                        prev,
+                        vp,
+                        cache,
+                        base,
+                        extent,
+                        lookup,
+                    )
                 if vp[0] != 0:
                     delta = T.alloc_var("float32")
                     delta = theta[0] - prev[0]

@@ -47,3 +47,5 @@ class Field:
     dt = 48
     dat_eps = 49
     dat_gamma = 50
+    prior_tri_metric = 51
+    prior_edge_angle = 52

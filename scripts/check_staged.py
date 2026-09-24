@@ -29,6 +29,19 @@ def check_formulas():
     new = Path("src/vertex_lab/tile_math.py").read_text()
 
     class Normalize(ast.NodeTransformer):
+        def visit_If(self, node):
+            # The explicit uncached oracle must remain exactly the original AST.
+            if isinstance(node.test, ast.Name) and node.test.id == "prepared":
+                return [self.visit(n) for n in node.orelse]
+            if (
+                isinstance(node.test, ast.UnaryOp)
+                and isinstance(node.test.op, ast.Not)
+                and isinstance(node.test.operand, ast.Name)
+                and node.test.operand.id == "prepared"
+            ):
+                return [self.visit(n) for n in node.body]
+            return self.generic_visit(node)
+
         def visit_Attribute(self, node):
             if isinstance(node.value, ast.Name) and node.value.id == "Field":
                 return ast.Constant(getattr(Field, node.attr))
@@ -62,7 +75,7 @@ def check_formulas():
             return node
 
         def visit_FunctionDef(self, node):
-            if node.args.args and node.args.args[-1].arg == "lookup":
+            while node.args.args and node.args.args[-1].arg in ("lookup", "prepared"):
                 node.args.args.pop()
                 node.args.defaults.pop()
             return self.generic_visit(node)
@@ -72,7 +85,8 @@ def check_formulas():
         return {
             n.name: ast.dump(n)
             for n in tree.body
-            if isinstance(n, ast.FunctionDef) and n.name != "position"
+            if isinstance(n, ast.FunctionDef)
+            and n.name not in ("position", "prior_membrane_metric")
         }
 
     assert functions(old) == functions(new), (

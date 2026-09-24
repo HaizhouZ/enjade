@@ -20,6 +20,7 @@ for frame in (56, 110, 156):
         for key in ("reference", "old_q", "inertia"):
             start = w.header[FLOAT[key]]
             w.args[1][start : start + 3 * w.n].copy_(device(a[key].ravel()))
+        sim.runtime_batches[0].prepare_material()
         w.refresh(first=True)
         count = int(w.count[1])
         start = w.header[INT["contact_ids"]]

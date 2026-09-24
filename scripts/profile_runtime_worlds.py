@@ -35,6 +35,7 @@ def run(a):
         goal[group == side] += targets[110, side - 1] - targets[0, side - 1]
     rows = []
     for worlds in a.worlds:
+        setup_begin = time.perf_counter()
         s = Simulation(
             [model.clone() for _ in range(worlds)], dt=1 / 480, sweeps=a.sweeps
         )
@@ -45,6 +46,7 @@ def run(a):
             w.state("drive")
         s.enable_graph()
         s.step()
+        setup_seconds = time.perf_counter() - setup_begin
         tensors = []
         for w in s.worlds:
             tensors += w.args + [
@@ -79,6 +81,8 @@ def run(a):
                 samples.append(start.elapsed_time(end))
             return float(np.median(samples))
 
+        warm_q = np.stack([w.positions() for w in s.worlds])
+        warm_v = np.stack([w.velocity.cpu().numpy() for w in s.worlds])
         base = measure(s.graph)
         complete_samples = []
         paired_gpu_samples = []
@@ -106,6 +110,15 @@ def run(a):
             complete_samples.append((time.perf_counter() - begin) * 1000)
             paired_gpu_samples.append(timed_graph.start.elapsed_time(timed_graph.end))
         s.graph = original_graph
+        # Save compact numerical endpoints alongside timings for paired audits.
+        np.savez_compressed(
+            a.output.with_name(a.output.stem + f"-w{worlds}-state.npz"),
+            warm_q=warm_q,
+            warm_v=warm_v,
+            end_q=np.stack([w.positions() for w in s.worlds]),
+            end_v=np.stack([w.velocity.cpu().numpy() for w in s.worlds]),
+            counts=np.stack([w.count.cpu().numpy() for w in s.worlds]),
+        )
         complete = float(np.median(complete_samples))
         events = []
 
@@ -122,6 +135,10 @@ def run(a):
 
         owners = getattr(s, "runtime_batches", s.worlds)
         for w in owners:
+            if hasattr(w, "prepare_material"):
+                w.prepare_material = wrap(
+                    "material prior preparation", w.prepare_material
+                )
             w.state = wrap("integration/reference", w.state)
             w.trees = [
                 (
@@ -168,6 +185,13 @@ def run(a):
                 base_gpu_ms=base,
                 paired_gpu_ms=float(np.median(paired_gpu_samples)),
                 complete_step_ms=complete,
+                complete_step_percentiles_ms=dict(
+                    zip(
+                        ("p50", "p95", "p99"),
+                        map(float, np.percentile(complete_samples, (50, 95, 99))),
+                    )
+                ),
+                setup_warm_capture_seconds=setup_seconds,
                 complete_world_substeps_per_second=worlds * 1000 / complete,
                 instrumented_gpu_ms=instrumented,
                 overhead_ratio=instrumented / base,

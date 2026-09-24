@@ -36,6 +36,7 @@ def update_color(
     diagnostic=-1,
     Output=None,
     Branches=None,
+    prepared=False,
 ):
     vertex_ids = T.alloc_fragment((vertices,), "int32")
     enabled = T.alloc_fragment((vertices,), "int32")
@@ -63,7 +64,7 @@ def update_color(
                     for b in T.unroll(3):
                         hessian[a, b] = 0.0
                 dt = F[I[Field.dt]]
-                if diagnostic == -1 or diagnostic == 0:
+                if diagnostic == -1 or diagnostic == 4 or diagnostic == 0:
                     for step in T.serial(
                         T.ceildiv(
                             I[I[Field.tri_offsets] + v + 1]
@@ -87,8 +88,9 @@ def update_color(
                                 bx,
                                 0,
                                 lookup,
+                                prepared,
                             )
-                if diagnostic == -1 or diagnostic == 1:
+                if diagnostic == -1 or diagnostic == 4 or diagnostic == 1:
                     for step in T.serial(
                         T.ceildiv(
                             I[I[Field.edge_offsets] + v + 1]
@@ -112,8 +114,9 @@ def update_color(
                                 bx,
                                 0,
                                 lookup,
+                                prepared,
                             )
-                if diagnostic == -1 or diagnostic == 2:
+                if diagnostic == -1 or diagnostic == 4 or diagnostic == 2:
                     for step in T.serial(
                         T.ceildiv(
                             I[I[Field.tet_offsets] + v + 1]
@@ -145,7 +148,7 @@ def update_color(
     T.reduce_sum(partial, total, dim=1)
     # Reuse the same large fragment. Only the reduced material tile survives.
     T.clear(partial)
-    if diagnostic == -1 or diagnostic == 3:
+    if diagnostic == -1 or diagnostic == 4 or diagnostic == 3:
         for i, lane in T.Parallel(vertices, adj):
             if vertex_ids[i] >= 0:
                 v = vertex_ids[i]
