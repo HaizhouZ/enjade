@@ -37,16 +37,26 @@ def update_color(
     Output=None,
     Branches=None,
     prepared=False,
+    material_mask=7,
+    work_ids=None,
+    contracted_bending=False,
+    contiguous=False,
 ):
     vertex_ids = T.alloc_fragment((vertices,), "int32")
     enabled = T.alloc_fragment((vertices,), "int32")
     T.fill(vertex_ids, -1)
     T.clear(enabled)
     for i in T.Parallel(vertices):
-        idx = I[I[Field.color_offsets] + color] + (i // 4 * blocks + bx) * 4 + i % 4
-        if idx < I[I[Field.color_offsets] + color + 1]:
-            v = I[I[Field.color_ids] + idx]
-            vertex_ids[i] = v
+        if work_ids is None:
+            idx = I[I[Field.color_offsets] + color] + (
+                bx * vertices + i if contiguous else (i // 4 * blocks + bx) * 4 + i % 4
+            )
+            if idx < I[I[Field.color_offsets] + color + 1]:
+                vertex_ids[i] = I[I[Field.color_ids] + idx]
+        else:
+            vertex_ids[i] = work_ids[color, bx * vertices + i]
+        if vertex_ids[i] >= 0:
+            v = vertex_ids[i]
             enabled[i] = T.int32(
                 (I[I[Field.particle_flags] + v] & 1) != 0
                 and F[I[Field.particle_mass] + v] != 0
@@ -64,7 +74,9 @@ def update_color(
                     for b in T.unroll(3):
                         hessian[a, b] = 0.0
                 dt = F[I[Field.dt]]
-                if diagnostic == -1 or diagnostic == 4 or diagnostic == 0:
+                if material_mask & 1 and (
+                    diagnostic == -1 or diagnostic == 4 or diagnostic == 0
+                ):
                     for step in T.serial(
                         T.ceildiv(
                             I[I[Field.tri_offsets] + v + 1]
@@ -90,7 +102,9 @@ def update_color(
                                 lookup,
                                 prepared,
                             )
-                if diagnostic == -1 or diagnostic == 4 or diagnostic == 1:
+                if material_mask & 2 and (
+                    diagnostic == -1 or diagnostic == 4 or diagnostic == 1
+                ):
                     for step in T.serial(
                         T.ceildiv(
                             I[I[Field.edge_offsets] + v + 1]
@@ -115,8 +129,11 @@ def update_color(
                                 0,
                                 lookup,
                                 prepared,
+                                contracted_bending,
                             )
-                if diagnostic == -1 or diagnostic == 4 or diagnostic == 2:
+                if material_mask & 4 and (
+                    diagnostic == -1 or diagnostic == 4 or diagnostic == 2
+                ):
                     for step in T.serial(
                         T.ceildiv(
                             I[I[Field.tet_offsets] + v + 1]

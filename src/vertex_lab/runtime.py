@@ -345,6 +345,9 @@ class Simulation:
         local_dat=True,
         cache_slack=0.001,
         cache_capacity=0,
+        local_schedule="contracted",
+        fused_history=True,
+        dat_fused=False,
     ):
         if (
             not np.isfinite(dt)
@@ -356,6 +359,13 @@ class Simulation:
             raise ValueError("Invalid step budget")
         if not np.isfinite(cache_slack) or cache_slack < 0 or cache_capacity < 0:
             raise ValueError("Invalid search cache settings")
+        if local_schedule not in ("original", "tiled", "contracted"):
+            raise ValueError("Unknown local schedule")
+        self.local_schedule = local_schedule
+        self.fused_history = bool(fused_history)
+        self.dat_fused = bool(dat_fused)
+        if self.dat_fused and not local_dat:
+            raise ValueError("DAT fusion requires reference geometry preparation")
         self.local_dat = bool(local_dat)
         self.search_reuse = bool(search_reuse)
         self.cache_slack = float(cache_slack)
@@ -368,7 +378,12 @@ class Simulation:
         # Experimental scheduling ablation; measured default remains dense.
         self.sparse_apply = bool(sparse_apply)
         self.worlds = [
-            World(m, dt=self.dt, gravity=gravity, sparse_apply=self.sparse_apply)
+            World(
+                m,
+                dt=self.dt,
+                gravity=gravity,
+                sparse_apply=self.sparse_apply or self.dat_fused,
+            )
             for m in models
         ]
         if not self.worlds:
@@ -407,10 +422,39 @@ class Simulation:
                     )
                     for s in ("local", "dat", "apply", "prediction_apply", "dual")
                 }
+                if self.local_schedule != "original":
+                    extent = max(
+                        int(np.bincount(w.model.data["particle_colors"]).max())
+                        for w in group
+                    )
+                    row = 16
+                    jobs = max(
+                        (extent + row - 1) // row, (n + row * 8 - 1) // (row * 8)
+                    )
+                    stages["local"] = make_world_stage(
+                        len(group),
+                        n,
+                        ni,
+                        nf,
+                        cap,
+                        cap,
+                        "local",
+                        vertices=row,
+                        blocks=jobs,
+                        prepared=True,
+                        inferred=True,
+                        contracted_bending=self.local_schedule == "contracted",
+                    )
                 if self.local_dat:
                     from .local_dat import LocalDAT
 
                     stages["dat"] = LocalDAT(len(group), n, ni, nf, cap)
+                if self.dat_fused:
+                    from .tile_dat_apply import DATApply
+
+                    stages["dat_apply"] = DATApply(
+                        len(group), n, ni, nf, cap, blocks * 40, stages["dat"].geometry
+                    )
                 self.groups.append((group, args, stages, nc))
                 self.runtime_batches.append(
                     RuntimeBatch(
@@ -431,13 +475,21 @@ class Simulation:
                 stages["dat"](*args, 0)
                 stages["prediction_apply"](*args, 0)
                 for sweep in range(self.sweeps):
-                    batch.state("reference")
+                    if sweep == 0 or not self.fused_history:
+                        batch.state("reference")
                     batch.refresh(first=sweep == 0)
                     for color in range(nc):
-                        for name in ("local", "dat", "apply"):
+                        for name in (
+                            ("local", "dat_apply")
+                            if self.dat_fused
+                            else ("local", "dat", "apply")
+                        ):
                             stages[name](*args, color)
-                    stages["dual"](*args, 0)
-                    batch.snapshot_history()
+                    if self.fused_history:
+                        batch.finish_sweep(reference=sweep + 1 < self.sweeps)
+                    else:
+                        stages["dual"](*args, 0)
+                        batch.snapshot_history()
                 batch.state("velocity")
                 batch.health()
 
@@ -526,7 +578,7 @@ class Simulation:
             velocities,
             self.dt,
             self.gravity,
-            sparse_apply=self.sparse_apply,
+            sparse_apply=self.sparse_apply or self.dat_fused,
         )
         self._group()
 
@@ -538,7 +590,7 @@ class Simulation:
                 *w.initial,
                 self.dt,
                 self.gravity,
-                sparse_apply=self.sparse_apply,
+                sparse_apply=self.sparse_apply or self.dat_fused,
             )
             for w in old
         ]

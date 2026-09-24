@@ -43,6 +43,8 @@ def run(a):
             search_reuse=a.search_reuse,
             local_dat=a.local_dat,
             cache_slack=a.cache_slack,
+            local_schedule=a.local_schedule,
+            fused_history=a.fused_history,
             **({"sparse_apply": True} if a.sparse_apply else {}),
         )
         if a.interleave_queries:
@@ -183,7 +185,11 @@ def run(a):
                     for key, fn in getattr(w, contact_name).items()
                 },
             )
-            w.snapshot_history = wrap("history snapshot/index", w.snapshot_history)
+            if s.fused_history:
+                w.finish_kernel = wrap("dual/history snapshot", w.finish_kernel)
+                w.history_index = wrap("history index", w.history_index)
+            else:
+                w.snapshot_history = wrap("history snapshot/index", w.snapshot_history)
             w.health = wrap("health", w.health)
         for _, _, stages, _ in s.groups:
             for key in list(stages):
@@ -205,6 +211,8 @@ def run(a):
                 frame=a.frame,
                 search_reuse=a.search_reuse,
                 local_dat=a.local_dat,
+                local_schedule=a.local_schedule,
+                fused_history=a.fused_history,
                 cache_slack=a.cache_slack,
                 cache=[
                     dict(
@@ -249,6 +257,14 @@ if __name__ == "__main__":
         ),
     )
     p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 4, 8])
+    p.add_argument(
+        "--local-schedule",
+        choices=["original", "tiled", "contracted"],
+        default="contracted",
+    )
+    p.add_argument(
+        "--fused-history", action=argparse.BooleanOptionalAction, default=True
+    )
     p.add_argument("--frame", type=int, default=110)
     p.add_argument("--repeats", type=int, default=11)
     p.add_argument("--sweeps", type=int, default=10)

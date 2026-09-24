@@ -13,3 +13,4 @@
 |search cache|Per-world conservative primitive-pair superset, reused only while device-checked spatial coverage/settings remain valid|
 |search slack|Coordinate-wise search coverage allowance in meters; never a motion limit or contact thickness|
 |DAT reference geometry|Closest-point separation, normal/degenerate branch and plane base at fixed collision reference; excludes displacement-dependent plane placement and factors|
+|contracted bending|Evaluation of the existing normalized-skew transpose products directly as vectors; unchanged bending derivative and constitutive law|

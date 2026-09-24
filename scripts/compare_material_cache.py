@@ -31,8 +31,29 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
         dt=1 / 480,
         sweeps=50,
         sparse_apply=kind == "sparse",
-        search_reuse=kind in ("collision", "dat", "local_search"),
-        local_dat=kind in ("collision", "dat", "local_search"),
+        dat_fused=kind in ("dat_fusion", "full"),
+        search_reuse=kind
+        in (
+            "collision",
+            "dat",
+            "local_search",
+            "engineering",
+            "local",
+            "history",
+            "dat_fusion",
+            "full",
+        ),
+        local_dat=kind
+        in (
+            "collision",
+            "dat",
+            "local_search",
+            "engineering",
+            "local",
+            "history",
+            "dat_fusion",
+            "full",
+        ),
     )
     for w in sim.worlds:
         w.args[2].copy_(device(q))
@@ -86,6 +107,25 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
         ]
     graphs = {}
     for enabled in (False, True):
+        if kind in ("dat_fusion", "full"):
+            sim.dat_fused = enabled
+            from vertex_lab.tile_runtime import make_contacts
+
+            for batch in sim.runtime_batches:
+                w = batch.worlds[0]
+                batch.contacts = {
+                    mode: make_contacts(
+                        w.n,
+                        w.ni,
+                        w.nf,
+                        w.cap,
+                        mode,
+                        worlds=batch.size,
+                        membership=enabled,
+                    )
+                    for mode in ("clear", "history", "prefix", "scatter")
+                }
+        sim.fused_history = enabled and kind in ("engineering", "history", "full")
         if kind == "local_search":
             for batch, local, global_ in zip(
                 sim.runtime_batches, caches, global_caches
@@ -122,6 +162,26 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                 sparse=enabled if kind == "sparse" else False,
                 color_capacity=w.blocks * 40,
             )
+            if enabled and kind in ("engineering", "local", "full"):
+                extent = max(
+                    int(np.bincount(w.model.data["particle_colors"]).max())
+                    for w in group
+                )
+                jobs = max((extent + 15) // 16, (w.n + 127) // 128)
+                stages["local"] = make_world_stage(
+                    len(group),
+                    w.n,
+                    w.ni,
+                    w.nf,
+                    w.cap,
+                    w.cap,
+                    "local",
+                    vertices=16,
+                    blocks=jobs,
+                    prepared=True,
+                    inferred=True,
+                    contracted_bending=True,
+                )
             if kind == "sparse":
                 stages["apply"] = make_world_stage(
                     len(group),
@@ -176,7 +236,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
         sweeps=50,
         repeats=repeats,
         ablation=kind,
-        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Collision ablation compares original search/DAT with conservative search reuse and prepared DAT geometry; DAT ablation holds reused search fixed; local_search compares checkpoint whole-world caching with dirty-feature caching using the same core and saved state. Numerical scatter also measured within repeated baseline runs.",
+        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Collision ablation compares original search/DAT with conservative search reuse and prepared DAT geometry; DAT ablation holds reused search fixed; local_search compares checkpoint whole-world caching with dirty-feature caching using the same core and saved state. Engineering ablation compares original local/dual-history scheduling against inferred local tiles, contracted bending and fused dual-history; local/history modes isolate each. Numerical scatter also measured within repeated baseline runs.",
     )
     for enabled in graphs:
         a = np.array(samples[enabled])
@@ -216,7 +276,18 @@ if __name__ == "__main__":
     p.add_argument("--repeats", type=int, default=21)
     p.add_argument(
         "--kind",
-        choices=["cache", "sparse", "collision", "dat", "local_search"],
+        choices=[
+            "cache",
+            "sparse",
+            "collision",
+            "dat",
+            "local_search",
+            "engineering",
+            "local",
+            "history",
+            "dat_fusion",
+            "full",
+        ],
         default="cache",
     )
     p.add_argument(

@@ -27,6 +27,9 @@ def make_world_stage(
     prepared: bool = False,
     sparse: bool = False,
     color_capacity: int = 0,
+    inferred: bool = False,
+    contracted_bending: bool = False,
+    contiguous: bool = False,
 ):
     assert stage in ("local", "dat", "apply", "prediction_apply", "dual")
     assert not sparse or color_capacity > 0
@@ -55,7 +58,9 @@ def make_world_stage(
         color: T.int32,
     ):
         with T.Kernel(
-            jobs, worlds, threads=vertices * 8 if stage == "local" else None
+            jobs,
+            worlds,
+            threads=vertices * 8 if stage == "local" and not inferred else None,
         ) as (bx, world):
             # Explicit world offsets survive lowering; rw on these read-only
             # inputs avoids the current make_tensor const-to-void codegen issue.
@@ -118,6 +123,8 @@ def make_world_stage(
                     total,
                     contacts,
                     prepared=prepared,
+                    contracted_bending=contracted_bending,
+                    contiguous=contiguous,
                 )
             elif stage == "apply" and sparse:
                 # Every current-color vertex, plus every DAT endpoint of other

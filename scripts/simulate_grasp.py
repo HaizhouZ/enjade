@@ -88,6 +88,9 @@ def run(args):
         search_reuse=args.search_reuse,
         local_dat=args.local_dat,
         cache_capacity=args.cache_capacity,
+        local_schedule=args.local_schedule,
+        fused_history=args.fused_history,
+        dat_fused=args.dat_fused,
     )
     sim.enable_graph()
     startup = time.perf_counter() - begin
@@ -136,6 +139,9 @@ def run(args):
         sweeps=args.sweeps,
         search_reuse=args.search_reuse,
         local_dat=args.local_dat,
+        local_schedule=args.local_schedule,
+        fused_history=args.fused_history,
+        dat_fused=args.dat_fused,
         startup_seconds=startup,
         world_counts=[w.count.cpu().tolist() for w in sim.worlds],
         search_caches=[
@@ -197,5 +203,14 @@ if __name__ == "__main__":
     )
     p.add_argument("--local-dat", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--cache-capacity", type=int, default=0)
+    p.add_argument(
+        "--local-schedule",
+        choices=["original", "tiled", "contracted"],
+        default="contracted",
+    )
+    p.add_argument(
+        "--fused-history", action=argparse.BooleanOptionalAction, default=True
+    )
+    p.add_argument("--dat-fused", action="store_true")
     p.add_argument("--worlds", type=int, default=1)
     run(p.parse_args())

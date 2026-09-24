@@ -324,6 +324,7 @@ def bend_geometry(
     base=0,
     extent=0,
     lookup=None,
+    contracted=False,
 ):
     x = T.alloc_local((4, 3), "float32")
     a = T.alloc_local((3,), "float32")
@@ -366,35 +367,69 @@ def bend_geometry(
         cs = dot(n1, n2)
         theta[0] = T.atan2(sn, cs)
         if need_grad:
-            ma = T.alloc_local((3, 3), "float32")
-            mb = T.alloc_local((3, 3), "float32")
-            va = T.alloc_local((3,), "float32")
-            vb = T.alloc_local((3,), "float32")
-            ca = T.alloc_local((3,), "float32")
-            cb = T.alloc_local((3,), "float32")
-            for i in T.unroll(3):
-                for j in T.unroll(3):
-                    ma[i, j] = 0.0
-                    mb[i, j] = 0.0
-            for k in T.unroll(3):
-                va[k] = T.if_then_else(
-                    order == 0, edge[k], T.if_then_else(order == 2, -b[k], a[k])
-                )
-                vb[k] = T.if_then_else(
-                    order == 1, -edge[k], T.if_then_else(order == 2, c[k], -d[k])
-                )
-            if order != 1:
-                normalized_skew(l1, n1, va, ma)
-            if order != 0:
-                normalized_skew(l2, n2, vb, mb)
-            cross(eh, n1, ca)
-            cross(eh, n2, cb)
-            for k in T.unroll(3):
-                bca = mb[0, k] * ca[0] + mb[1, k] * ca[1] + mb[2, k] * ca[2]
-                acb = ma[0, k] * cb[0] + ma[1, k] * cb[1] + ma[2, k] * cb[2]
-                an2 = ma[0, k] * n2[0] + ma[1, k] * n2[1] + ma[2, k] * n2[2]
-                bn1 = mb[0, k] * n1[0] + mb[1, k] * n1[1] + mb[2, k] * n1[2]
-                grad[k] = (bca - acb) * cs - (an2 + bn1) * sn
+            if contracted:
+                va = T.alloc_local((3,), "float32")
+                vb = T.alloc_local((3,), "float32")
+                ca = T.alloc_local((3,), "float32")
+                cb = T.alloc_local((3,), "float32")
+                wa = T.alloc_local((3,), "float32")
+                wb = T.alloc_local((3,), "float32")
+                pa = T.alloc_local((3,), "float32")
+                pb = T.alloc_local((3,), "float32")
+                ga = T.alloc_local((3,), "float32")
+                gb = T.alloc_local((3,), "float32")
+                cross(eh, n1, ca)
+                cross(eh, n2, cb)
+                for k in T.unroll(3):
+                    va[k] = T.if_then_else(
+                        order == 0, edge[k], T.if_then_else(order == 2, -b[k], a[k])
+                    )
+                    vb[k] = T.if_then_else(
+                        order == 1, -edge[k], T.if_then_else(order == 2, c[k], -d[k])
+                    )
+                    wa[k] = -cb[k] * cs - n2[k] * sn
+                    wb[k] = ca[k] * cs - n1[k] * sn
+                da = dot(n1, wa)
+                db = dot(n2, wb)
+                for k in T.unroll(3):
+                    pa[k] = wa[k] - n1[k] * da
+                    pb[k] = wb[k] - n2[k] * db
+                cross(pa, va, ga)
+                cross(pb, vb, gb)
+                for k in T.unroll(3):
+                    grad[k] = T.if_then_else(
+                        order != 1, ga[k] * (1.0 / l1), 0.0
+                    ) + T.if_then_else(order != 0, gb[k] * (1.0 / l2), 0.0)
+            else:
+                ma = T.alloc_local((3, 3), "float32")
+                mb = T.alloc_local((3, 3), "float32")
+                va = T.alloc_local((3,), "float32")
+                vb = T.alloc_local((3,), "float32")
+                ca = T.alloc_local((3,), "float32")
+                cb = T.alloc_local((3,), "float32")
+                for i in T.unroll(3):
+                    for j in T.unroll(3):
+                        ma[i, j] = 0.0
+                        mb[i, j] = 0.0
+                for k in T.unroll(3):
+                    va[k] = T.if_then_else(
+                        order == 0, edge[k], T.if_then_else(order == 2, -b[k], a[k])
+                    )
+                    vb[k] = T.if_then_else(
+                        order == 1, -edge[k], T.if_then_else(order == 2, c[k], -d[k])
+                    )
+                if order != 1:
+                    normalized_skew(l1, n1, va, ma)
+                if order != 0:
+                    normalized_skew(l2, n2, vb, mb)
+                cross(eh, n1, ca)
+                cross(eh, n2, cb)
+                for k in T.unroll(3):
+                    bca = mb[0, k] * ca[0] + mb[1, k] * ca[1] + mb[2, k] * ca[2]
+                    acb = ma[0, k] * cb[0] + ma[1, k] * cb[1] + ma[2, k] * cb[2]
+                    an2 = ma[0, k] * n2[0] + ma[1, k] * n2[1] + ma[2, k] * n2[2]
+                    bn1 = mb[0, k] * n1[0] + mb[1, k] * n1[1] + mb[2, k] * n1[2]
+                    grad[k] = (bca - acb) * cs - (an2 + bn1) * sn
 
 
 @T.macro
@@ -412,6 +447,7 @@ def bending(
     extent=0,
     lookup=None,
     prepared=False,
+    contracted=False,
 ):
     stiff = F[I[Field.edge_bending_properties] + 2 * e]
     damp = F[I[Field.edge_bending_properties] + 2 * e + 1]
@@ -438,6 +474,7 @@ def bending(
             base,
             extent,
             lookup,
+            contracted,
         )
         if valid[0] != 0:
             k = stiff * F[I[Field.edge_rest_length] + e]

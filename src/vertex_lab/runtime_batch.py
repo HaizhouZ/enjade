@@ -4,7 +4,7 @@ import torch
 from .tile_runtime import make_state, make_detect, make_contacts, make_health
 from .tile_spatial import make_refit, make_query
 from .tile_material_state import make_material_state
-from .tile_history import make_history_index, make_snapshot
+from .tile_history import make_history_index, make_snapshot, make_finish_sweep
 
 
 def layout(w):
@@ -121,6 +121,9 @@ class RuntimeBatch:
             )
             for mode in ("clear", "history", "prefix", "scatter")
         }
+        self.finish_kernel = make_finish_sweep(
+            n, ni, nf, cap, w.hash_size, worlds=self.size
+        )
         self.snapshot = make_snapshot(ni, nf, cap, w.hash_size, worlds=self.size)
         self.history_index = make_history_index(cap, w.hash_size, worlds=self.size)
         self.health_kernel = make_health(n, cap, worlds=self.size)
@@ -209,6 +212,27 @@ class RuntimeBatch:
             self.oldk,
             self.oldcount,
             self.history_table,
+        )
+        self.history_index(self.oldkeys, self.oldcount, self.history_table, self.count)
+
+    def finish_sweep(self, reference=False):
+        i, f, q, d, factors, lam, k = self.args
+        self.finish_kernel(
+            i,
+            f,
+            q,
+            d,
+            factors,
+            self.keys,
+            lam,
+            k,
+            self.oldkeys,
+            self.oldnormals,
+            self.oldlam,
+            self.oldk,
+            self.oldcount,
+            self.history_table,
+            int(reference),
         )
         self.history_index(self.oldkeys, self.oldcount, self.history_table, self.count)
 

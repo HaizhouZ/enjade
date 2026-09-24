@@ -21,6 +21,7 @@ def run(a):
         dt=float(data["dt"]),
         sweeps=50,
         sparse_apply=a.sparse_apply,
+        local_schedule=a.local_schedule,
     )
     if a.interleave_queries:
         from check_query_layout import select_query_layout
@@ -99,6 +100,11 @@ if __name__ == "__main__":
         required=True,
     )
     p.add_argument("--worlds", type=int, choices=[1, 8], default=8)
+    p.add_argument(
+        "--local-schedule",
+        choices=["original", "tiled", "contracted"],
+        default="original",
+    )
     p.add_argument("--sparse-apply", action="store_true")
     p.add_argument("--interleave-queries", action="store_true")
     p.add_argument("--output", type=Path)

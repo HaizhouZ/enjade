@@ -239,3 +239,31 @@ The final search cache costs13,170,032bytes/world; prepared DAT655,360bytes/worl
 Instrumentation confirms the remaining bottleneck: frame110/eight worlds, local assembly/solve41.60ms versus discovery3.43ms, cached narrow phase3.18ms, DAT3.32ms (instrumented graph67.58ms versus separately measured complete60.36ms; not additive production-cost estimates). At frame174, dirty-pair retention5.85ms, growth6.43ms and discovery17.58ms remain substantial. Further overhead elimination must address those measured scans/dispatches and local assembly; search reuse alone cannot reach1ms. Overall overhead-elimination work remains open.
 
 Compact evidence and reproduction: [local-search-results.json](local-search-results.json). Checkpoint measurements remain in [collision-reuse-results.json](collision-reuse-results.json); they describe b83974f, not the final local cache. Source/reference repositories outside vertex_lab remain unchanged. Ruff and diff checks pass.
+
+2026-09-25 user requests kernel fusion, removal of ineffective work/waits and improved utilization, reaching the original throughput target. Continue from ad03e18; no changes to physical laws, per-color DAT or budgets.
+
+- [x] Reduce the measured local assembly bottleneck through TileLang work decomposition and useful fusion; measure resource effects rather than assuming fewer launches is faster.
+- [x] Remove redundant runtime staging/communication with valid producer-consumer dependencies.
+- [x] Validate native per-color states, dynamic lifecycle and independent worlds; compare matched complete50-sweep1/8-world latency, then evolving trajectories. Physical grasp remains failed (RT4).
+- [ ] Reach1ms completed batch at50sweeps (1000 world-substeps/s for1world,8000 aggregate for8); do not substitute prepared-kernel throughput or omit collision work.
+
+Authority: runtime/search/per-color contracts, unchanged per-color/runtime math and vocabulary. Keep TileLang with inferred layouts, avoid manual thread/warp tuning; future mutable topology and independent worlds remain required. RT4/RT5 remain open. Baseline measured33.14→11.75ms /199.99→62.62ms after prior search work; the target is not reached.
+
+Engineering result: default local work now uses16 logical vertex rows with inferred layout/thread assignment. Bending directly contracts the same normalized-skew transpose products, removing two3×3 intermediate matrices; original arithmetic remains an explicit oracle. Default sweep completion fuses dual, live history copies and the next reference reset (except after the final sweep). No extra persistent solver buffers/CPU synchronization;99 dispatches removed per50-sweep batch. No material, damping, cap, timestep or color-order change.
+
+21 alternating matched complete-step pairs, frame110:
+
+|Worlds|ad03e18 schedule p50 ms|Optimized p50 /p95 /p99 ms|World-substeps/s|
+|---|---|---|---|
+|1|11.799|11.300 /11.810 /11.822|88.50|
+|8|62.419|41.559 /42.580 /43.232|192.50|
+
+Static compiled resources: registers100→92/thread; driver residency ceiling320→640threads/SM (old1×320 versus new5×128), no local-memory spills. This is not measured achieved occupancy. Threads/layouts in the optimized path are compiler defaults, not manually selected. The eight-world profile still attributes28.61ms to local assembly/solve and3.68ms to discovery in a48.58ms instrumented graph; uninstrumented complete median41.50ms. Profiler differences are not additive production savings.
+
+Rejected defaults: material-class splitting529µs/eight-color8-world probe versus440µs for unsplit tile16; contiguous tiles have no established complete-step benefit. Exact DAT/apply ownership fusion has no stable frame110 gain and regresses dense frame174 by about1.94/2.13ms (median paired1/8-world losses). Keep it explicit-only; fewer launches alone did not improve throughput. These probes exclude full collision/step costs.
+
+Validation:2000 float64 algebra identities (scaled error≤2.46e−15),24 native bending color states (force error≤1.17e−10N, Hessian≤1.44e−6N/m), exact fused dual/history/reference, native color motion≤29.8nm, independent worlds, overflow/topology/material lifecycle and viewer interfaces pass. Both204-frame50-sweep dynamic runs complete; evolving median substeps12.217/44.063ms and aggregate rates55.63/136.30 world-substeps/s including targets, excluding diagnostics. Both still have negative tets and0/49 bilateral loaded hold; eight-world endpoint divergence0.231m. RT4/RT5 remain open; these are not successful grasp validations.
+
+The target remains **unachieved**. The default graph still has2000 traced GPU kernel events. A lightweight dependent graph with2000 kernels costs1.47–1.56ms without physics (unlocked clocks); this indicts the current dispatch decomposition, not all possible GPU algorithms. Reaching1ms requires substantially fewer execution boundaries and lower assembly cost; the present engineering improvements do not establish that the target is feasible on this hardware. Do not count prepared-sweep timings as complete substeps.
+
+Evidence/source hashes/commands: [engineering-results.json](engineering-results.json). All GPU tests ran sequentially. The first resource audit failed without a bound CUDA context; explicitly binding the primary context fixed the read-only attribute query. Original formula AST remains identical after plumbing normalization. Ruff/diff checks pass; external Moto/Newton sources were not modified.

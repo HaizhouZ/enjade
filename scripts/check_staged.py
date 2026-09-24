@@ -31,7 +31,10 @@ def check_formulas():
     class Normalize(ast.NodeTransformer):
         def visit_If(self, node):
             # The explicit uncached oracle must remain exactly the original AST.
-            if isinstance(node.test, ast.Name) and node.test.id == "prepared":
+            if isinstance(node.test, ast.Name) and node.test.id in (
+                "prepared",
+                "contracted",
+            ):
                 return [self.visit(n) for n in node.orelse]
             if (
                 isinstance(node.test, ast.UnaryOp)
@@ -70,12 +73,16 @@ def check_formulas():
             node.args = [
                 a
                 for a in node.args
-                if not (isinstance(a, ast.Name) and a.id == "lookup")
+                if not (isinstance(a, ast.Name) and a.id in ("lookup", "contracted"))
             ]
             return node
 
         def visit_FunctionDef(self, node):
-            while node.args.args and node.args.args[-1].arg in ("lookup", "prepared"):
+            while node.args.args and node.args.args[-1].arg in (
+                "lookup",
+                "prepared",
+                "contracted",
+            ):
                 node.args.args.pop()
                 node.args.defaults.pop()
             return self.generic_visit(node)

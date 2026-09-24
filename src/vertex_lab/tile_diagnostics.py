@@ -22,6 +22,7 @@ def make_component(
     prepared: bool,
     blocks: int = 24,
     vertices: int = 40,
+    contracted_bending: bool = False,
 ):
     @T.prim_func
     def main(
@@ -56,6 +57,7 @@ def make_component(
                 diagnostic=kind,
                 Output=Out,
                 prepared=prepared,
+                contracted_bending=contracted_bending,
             )
 
     return main

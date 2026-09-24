@@ -26,6 +26,8 @@ The pipeline includes prediction, TileLang VT/EE/static-plane collision detectio
 .venv/bin/python scripts/profile_runtime_worlds.py --worlds 1 8 --sweeps 50 --search-reuse --local-dat --output results/reuse-profile-new.json
 ```
 
+The default local schedule uses inferred logical tiles and directly contracts the original bending matrix-vector products (`local_schedule="contracted"`). Sweep completion fuses dual update, live history copies and the next sweep's reference reset (`fused_history=True`). `local_schedule="original", fused_history=False` selects the prior scheduling oracle. `dat_fused=True` is an explicit slower-in-dense-contact ablation, not the default. No manual thread/warp/layout choice was added to the optimized numerical path. The1ms complete50-sweep batch target remains unmet; see [engineering results](docs/records/engineering-results.json).
+
 [Runtime contract](docs/contracts/runtime.md) · [math](docs/math/runtime.md) · [validation and limitations](docs/records/runtime.md)
 
 ```sh

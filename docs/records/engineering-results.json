@@ -1,0 +1,1018 @@
+{
+  "date": "2026-09-25",
+  "baseline": "ad03e18",
+  "gpu": "RTX4060 Laptop /24SM",
+  "goal": {
+    "sweeps": 50,
+    "complete_batch_ms": 1,
+    "worlds": [
+      1,
+      8
+    ],
+    "achieved": false
+  },
+  "scope": "Complete restored-state substeps: same q/v/material/contact history, alternating order, root assignment/status/submission/completion included. Restoration/render/startup excluded. All paths retain collision refresh, material laws, original per-color DAT and budgets. No other-platform execution claim.",
+  "adopted": [
+    "16-row logical local tiles with inferred layouts/thread assignment",
+    "Exact algebraic contraction of normalized-skew transpose products; original formula remains oracle",
+    "Dual plus live-row history snapshot fusion; next-reference reset fused for49 nonfinal sweeps"
+  ],
+  "complete_paired": [
+    {
+      "worlds": 1,
+      "frame": 110,
+      "sweeps": 50,
+      "repeats": 21,
+      "ablation": "engineering",
+      "median_paired_complete_saving_ms": 0.3371929924469441,
+      "max_paired_position_difference_m": 3.8623809814453125e-05,
+      "uncached": {
+        "complete_ms": {
+          "p50": 11.79941299778875,
+          "p95": 12.0926759991562,
+          "p99": 12.13351919723209
+        },
+        "gpu_ms_p50": 11.506688117980957,
+        "world_substeps_per_second": 84.7499786800753,
+        "max_repeat_position_spread_m": 6.48796558380127e-05
+      },
+      "cached": {
+        "complete_ms": {
+          "p50": 11.29955799842719,
+          "p95": 11.810098003479652,
+          "p99": 11.822446002042852
+        },
+        "gpu_ms_p50": 11.095040321350098,
+        "world_substeps_per_second": 88.49903687730017,
+        "max_repeat_position_spread_m": 6.492435932159424e-05
+      }
+    },
+    {
+      "worlds": 8,
+      "frame": 110,
+      "sweeps": 50,
+      "repeats": 21,
+      "ablation": "engineering",
+      "median_paired_complete_saving_ms": 21.031878000940196,
+      "max_paired_position_difference_m": 6.495416164398193e-05,
+      "uncached": {
+        "complete_ms": {
+          "p50": 62.41887601208873,
+          "p95": 63.29629100218881,
+          "p99": 64.88347659178544
+        },
+        "gpu_ms_p50": 62.044063568115234,
+        "world_substeps_per_second": 128.16635785704682,
+        "max_repeat_position_spread_m": 6.540119647979736e-05
+      },
+      "cached": {
+        "complete_ms": {
+          "p50": 41.55915400770027,
+          "p95": 42.58023499278352,
+          "p99": 43.23182619409636
+        },
+        "gpu_ms_p50": 40.88524627685547,
+        "world_substeps_per_second": 192.49669996934304,
+        "max_repeat_position_spread_m": 6.48796558380127e-05
+      }
+    }
+  ],
+  "early_component_ablations": {
+    "local": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 15,
+        "ablation": "local",
+        "median_paired_complete_saving_ms": 0.2481499977875501,
+        "max_paired_position_difference_m": 4.1037797927856445e-05,
+        "uncached": {
+          "complete_ms": {
+            "p50": 11.585877000470646,
+            "p95": 14.228853804524988,
+            "p99": 14.26209876080975
+          },
+          "gpu_ms_p50": 11.28012752532959,
+          "world_substeps_per_second": 86.31198138555912,
+          "max_repeat_position_spread_m": 3.8430094718933105e-05
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 11.46002099267207,
+            "p95": 12.860821797221432,
+            "p99": 13.656041958311107
+          },
+          "gpu_ms_p50": 11.299839973449707,
+          "world_substeps_per_second": 87.2598750595164,
+          "max_repeat_position_spread_m": 4.1291117668151855e-05
+        }
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 15,
+        "ablation": "local",
+        "median_paired_complete_saving_ms": 18.573259003460407,
+        "max_paired_position_difference_m": 3.892183303833008e-05,
+        "uncached": {
+          "complete_ms": {
+            "p50": 62.67510200268589,
+            "p95": 64.97719780600164,
+            "p99": 65.19196115259547
+          },
+          "gpu_ms_p50": 62.07078552246094,
+          "world_substeps_per_second": 127.64239298178033,
+          "max_repeat_position_spread_m": 6.55055046081543e-05
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 43.04868901090231,
+            "p95": 44.78811439475976,
+            "p99": 44.8679020779673
+          },
+          "gpu_ms_p50": 42.79983901977539,
+          "world_substeps_per_second": 185.83608894510022,
+          "max_repeat_position_spread_m": 6.504356861114502e-05
+        }
+      }
+    ],
+    "history": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 15,
+        "ablation": "history",
+        "median_paired_complete_saving_ms": 0.07123901741579175,
+        "max_paired_position_difference_m": 2.9787421226501465e-05,
+        "uncached": {
+          "complete_ms": {
+            "p50": 11.641680001048371,
+            "p95": 14.993723407678772,
+            "p99": 15.05622388474876
+          },
+          "gpu_ms_p50": 11.461631774902344,
+          "world_substeps_per_second": 85.89825522690425,
+          "max_repeat_position_spread_m": 3.872811794281006e-05
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 11.569252994377166,
+            "p95": 15.294946401263587,
+            "p99": 15.350133289466612
+          },
+          "gpu_ms_p50": 11.296768188476562,
+          "world_substeps_per_second": 86.43600416431512,
+          "max_repeat_position_spread_m": 3.832578659057617e-05
+        }
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 15,
+        "ablation": "history",
+        "median_paired_complete_saving_ms": 2.608542999951169,
+        "max_paired_position_difference_m": 6.535649299621582e-05,
+        "uncached": {
+          "complete_ms": {
+            "p50": 60.166282986756414,
+            "p95": 61.8180834047962,
+            "p99": 62.026861485792324
+          },
+          "gpu_ms_p50": 59.70943832397461,
+          "world_substeps_per_second": 132.96483682997223,
+          "max_repeat_position_spread_m": 6.505846977233887e-05
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 57.5019340030849,
+            "p95": 59.285884897690266,
+            "p99": 59.67485137516633
+          },
+          "gpu_ms_p50": 56.91904067993164,
+          "world_substeps_per_second": 139.1257553106094,
+          "max_repeat_position_spread_m": 6.490945816040039e-05
+        }
+      }
+    ]
+  },
+  "rejected_dat_fusion": {
+    "110": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 15,
+        "ablation": "dat_fusion",
+        "median_paired_complete_saving_ms": -0.05817798955831677,
+        "max_paired_position_difference_m": 3.7297606468200684e-05,
+        "uncached": {
+          "complete_ms": {
+            "p50": 11.484914997708984,
+            "p95": 11.769159397226758,
+            "p99": 11.774478280567564
+          },
+          "gpu_ms_p50": 11.061247825622559,
+          "world_substeps_per_second": 87.07073584780387,
+          "max_repeat_position_spread_m": 3.853440284729004e-05
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 11.571590002859011,
+            "p95": 11.772246110194828,
+            "p99": 11.805491628765594
+          },
+          "gpu_ms_p50": 11.149312019348145,
+          "world_substeps_per_second": 86.41854747298585,
+          "max_repeat_position_spread_m": 3.923475742340088e-05
+        }
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 15,
+        "ablation": "dat_fusion",
+        "median_paired_complete_saving_ms": 0.21490499784704298,
+        "max_paired_position_difference_m": 6.523728370666504e-05,
+        "uncached": {
+          "complete_ms": {
+            "p50": 60.448668999015354,
+            "p95": 61.55619850324001,
+            "p99": 61.62667730532121
+          },
+          "gpu_ms_p50": 59.8210563659668,
+          "world_substeps_per_second": 132.34369147367516,
+          "max_repeat_position_spread_m": 6.553530693054199e-05
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 59.85738500021398,
+            "p95": 61.23609710630262,
+            "p99": 61.378385820717085
+          },
+          "gpu_ms_p50": 59.38380813598633,
+          "world_substeps_per_second": 133.65101064758176,
+          "max_repeat_position_spread_m": 6.540119647979736e-05
+        }
+      }
+    ],
+    "174": [
+      {
+        "worlds": 1,
+        "frame": 174,
+        "sweeps": 50,
+        "repeats": 15,
+        "ablation": "dat_fusion",
+        "median_paired_complete_saving_ms": -1.9365139887668192,
+        "max_paired_position_difference_m": 0.00617921631783247,
+        "uncached": {
+          "complete_ms": {
+            "p50": 25.54036800574977,
+            "p95": 27.067258005263284,
+            "p99": 27.087205190910026
+          },
+          "gpu_ms_p50": 25.35526466369629,
+          "world_substeps_per_second": 39.15370364964495,
+          "max_repeat_position_spread_m": 0.0054602124728262424
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 27.514875997439958,
+            "p95": 29.386086991871707,
+            "p99": 29.406034193816595
+          },
+          "gpu_ms_p50": 27.022335052490234,
+          "world_substeps_per_second": 36.3439762582627,
+          "max_repeat_position_spread_m": 0.004783950746059418
+        }
+      },
+      {
+        "worlds": 8,
+        "frame": 174,
+        "sweeps": 50,
+        "repeats": 15,
+        "ablation": "dat_fusion",
+        "median_paired_complete_saving_ms": -2.1264829847496003,
+        "max_paired_position_difference_m": 0.006411236710846424,
+        "uncached": {
+          "complete_ms": {
+            "p50": 90.81191000586841,
+            "p95": 93.72546590166166,
+            "p99": 93.87373878154904
+          },
+          "gpu_ms_p50": 90.56460571289062,
+          "world_substeps_per_second": 88.09417178300761,
+          "max_repeat_position_spread_m": 0.007388032972812653
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 93.286278002779,
+            "p95": 94.41589050402399,
+            "p99": 94.51429650362115
+          },
+          "gpu_ms_p50": 93.09184265136719,
+          "world_substeps_per_second": 85.75752159135001,
+          "max_repeat_position_spread_m": 0.006232030224055052
+        }
+      }
+    ]
+  },
+  "local_probes": {
+    "classes": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "original",
+        "error_m": 0,
+        "p50_us": 105.3759977221489,
+        "p95_us": 132.60799646377563,
+        "p99_us": 133.12000036239624
+      },
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "tile16",
+        "error_m": 0,
+        "p50_us": 102.39999741315842,
+        "p95_us": 129.02399897575378,
+        "p99_us": 129.74080443382263
+      },
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "material_classes",
+        "error_m": 0,
+        "p50_us": 219.9999988079071,
+        "p95_us": 279.04000878334045,
+        "p99_us": 280.26879727840424
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "original",
+        "error_m": 0,
+        "p50_us": 701.4399766921997,
+        "p95_us": 817.6639974117279,
+        "p99_us": 820.3263878822327
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "tile16",
+        "error_m": 0,
+        "p50_us": 440.3199851512909,
+        "p95_us": 550.4000186920166,
+        "p99_us": 551.6287863254547
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "material_classes",
+        "error_m": 0,
+        "p50_us": 529.4079780578613,
+        "p95_us": 635.3920102119446,
+        "p99_us": 1020.8255827426906
+      }
+    ],
+    "contracted": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "original",
+        "error_m": 0,
+        "p50_us": 104.44799810647964,
+        "p95_us": 131.58399611711502,
+        "p99_us": 132.81279802322388
+      },
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "tile16",
+        "error_m": 0,
+        "p50_us": 102.39999741315842,
+        "p95_us": 116.62399768829346,
+        "p99_us": 127.79519855976105
+      },
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "contracted",
+        "error_m": 1.4551915228366852e-11,
+        "p50_us": 100.35199671983719,
+        "p95_us": 117.18399822711945,
+        "p99_us": 126.054397970438
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "original",
+        "error_m": 0,
+        "p50_us": 677.8879761695862,
+        "p95_us": 870.4000115394592,
+        "p99_us": 870.4000115394592
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "tile16",
+        "error_m": 0,
+        "p50_us": 438.27199935913086,
+        "p95_us": 604.6720147132874,
+        "p99_us": 606.9247901439667
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "contracted",
+        "error_m": 1.4551915228366852e-11,
+        "p50_us": 306.17600679397583,
+        "p95_us": 482.8159958124161,
+        "p99_us": 485.7856035232544
+      }
+    ],
+    "contiguous": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "original",
+        "error_m": 0,
+        "p50_us": 105.27999699115753,
+        "p95_us": 132.60799646377563,
+        "p99_us": 133.83679538965225
+      },
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "tile16",
+        "error_m": 0,
+        "p50_us": 102.24000364542007,
+        "p95_us": 125.95200538635254,
+        "p99_us": 128.81920635700226
+      },
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "contracted",
+        "error_m": 1.4551915228366852e-11,
+        "p50_us": 100.22400319576263,
+        "p95_us": 131.071999669075,
+        "p99_us": 544.9728071689601
+      },
+      {
+        "worlds": 1,
+        "frame": 110,
+        "variant": "contiguous",
+        "error_m": 1.4551915228366852e-11,
+        "p50_us": 102.39999741315842,
+        "p95_us": 130.048006772995,
+        "p99_us": 131.48159682750702
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "original",
+        "error_m": 0,
+        "p50_us": 651.2640118598938,
+        "p95_us": 846.3360071182251,
+        "p99_us": 847.5648164749146
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "tile16",
+        "error_m": 0,
+        "p50_us": 428.0320107936859,
+        "p95_us": 585.7279896736145,
+        "p99_us": 587.7760052680969
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "contracted",
+        "error_m": 1.4551915228366852e-11,
+        "p50_us": 362.4959886074066,
+        "p95_us": 472.57599234580994,
+        "p99_us": 490.29120206832886
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "contiguous",
+        "error_m": 1.4551915228366852e-11,
+        "p50_us": 345.08800506591797,
+        "p95_us": 445.95199823379517,
+        "p99_us": 447.8975921869278
+      }
+    ],
+    "final_reproduction": [
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "original",
+        "error_m": 0,
+        "p50_us": 804.8639893531799,
+        "p95_us": 818.1760013103485,
+        "p99_us": 836.4031851291656
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "tile16",
+        "error_m": 0,
+        "p50_us": 443.3920085430145,
+        "p95_us": 553.9839863777161,
+        "p99_us": 556.1344027519226
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "contracted",
+        "error_m": 1.4551915228366852e-11,
+        "p50_us": 371.71199917793274,
+        "p95_us": 472.0640033483505,
+        "p99_us": 473.8048017024994
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "variant": "contiguous",
+        "error_m": 1.4551915228366852e-11,
+        "p50_us": 353.2800078392029,
+        "p95_us": 447.488009929657,
+        "p99_us": 448.20479452610016
+      }
+    ]
+  },
+  "resources": [
+    {
+      "variant": "original",
+      "compiler_threads_per_block": 320,
+      "max_resident_blocks_per_SM": 1,
+      "max_threads_per_block": 320,
+      "shared_bytes": 0,
+      "local_bytes_per_thread": 0,
+      "registers_per_thread": 100,
+      "source_sha256": "16bc936befe9d8455ad5eff52fa2f3ae7a2b94c64e12113806cb6991d0f7d113"
+    },
+    {
+      "variant": "contracted",
+      "compiler_threads_per_block": 128,
+      "max_resident_blocks_per_SM": 5,
+      "max_threads_per_block": 128,
+      "shared_bytes": 0,
+      "local_bytes_per_thread": 0,
+      "registers_per_thread": 92,
+      "source_sha256": "fb3ecabcac67674b3cc370721d9312027ec70823dc4bad6f7bd0f50efcd74fb3"
+    },
+    {
+      "variant": "tile16",
+      "compiler_threads_per_block": 128,
+      "max_resident_blocks_per_SM": 4,
+      "max_threads_per_block": 128,
+      "shared_bytes": 0,
+      "local_bytes_per_thread": 0,
+      "registers_per_thread": 102,
+      "source_sha256": "1eec0ff6f586e50abeb02b1ae5ac3fbe742759198962cb4e13f2d2279f7f3c36"
+    },
+    {
+      "variant": "contiguous",
+      "compiler_threads_per_block": 128,
+      "max_resident_blocks_per_SM": 5,
+      "max_threads_per_block": 128,
+      "shared_bytes": 0,
+      "local_bytes_per_thread": 0,
+      "registers_per_thread": 92,
+      "source_sha256": "5707ad0ae0ea91c367f2fc0e7b19bc6212f6f82b319d6da07476a6244069be49"
+    }
+  ],
+  "resource_scope": "CUDA driver attributes on the recorded compiled cubins. Static residency limit, not achieved occupancy. No register spills/local-memory allocation reported. Nsight hardware counters unavailable without administrator credentials; no driver policy was changed.",
+  "correctness": {
+    "algebra": {
+      "cases": 2000,
+      "max_scaled_roundoff": 2.453776039019124e-15
+    },
+    "bending": [
+      {
+        "frame": 56,
+        "max_force_error_N": 5.820766091346741e-11,
+        "max_H_error_N_per_m": 1.1920928955078125e-06
+      },
+      {
+        "frame": 110,
+        "max_force_error_N": 8.731149137020111e-11,
+        "max_H_error_N_per_m": 1.430511474609375e-06
+      },
+      {
+        "frame": 156,
+        "max_force_error_N": 1.1641532182693481e-10,
+        "max_H_error_N_per_m": 9.5367431640625e-07
+      }
+    ],
+    "history": {
+      "worlds": 2,
+      "live_contacts": [
+        1051,
+        1051
+      ],
+      "dual_history_exact": true,
+      "next_reference_exact": true
+    }
+  },
+  "dat_fusion_correctness": [
+    {
+      "frame": 56,
+      "worlds": 4,
+      "exact_colors": 8
+    },
+    {
+      "frame": 110,
+      "worlds": 4,
+      "exact_colors": 8
+    },
+    {
+      "frame": 156,
+      "worlds": 4,
+      "exact_colors": 8
+    },
+    {
+      "frame": null,
+      "worlds": 4,
+      "exact_colors": 4
+    }
+  ],
+  "tests": [
+    "Uncontracted formula AST matches original f9c3e08 after only plumbing/intrinsic normalization",
+    "check_engineering.py:2000 float64 identities, native force/Hessian at24 color states, exact dual/history and next reference",
+    "check_grasp_prepared_sweep.py: native frames56/110/156 <=29.8nm",
+    "check_grasp_worlds.py:4 independent worlds",
+    "check_collision_reuse.py: coverage/geometry/lifecycle",
+    "check_runtime.py --output results/engineering-runtime.json",
+    "check_runtime_batch.py",
+    "check_runtime_interfaces.py",
+    "check_dat_fusion.py:28 colors across4 worlds, exact Q/D/factors; not adopted"
+  ],
+  "profiles": [
+    {
+      "worlds": 1,
+      "frame": 110,
+      "search_reuse": true,
+      "local_dat": true,
+      "local_schedule": "contracted",
+      "fused_history": true,
+      "cache_slack": 0.001,
+      "cache": [
+        {
+          "control": [
+            [
+              0,
+              31564,
+              1,
+              1,
+              0,
+              0
+            ]
+          ],
+          "bytes": 13170032
+        }
+      ],
+      "sweeps": 50,
+      "base_gpu_ms": 14.12179183959961,
+      "paired_gpu_ms": 10.721280097961426,
+      "complete_step_ms": 11.125036995508708,
+      "complete_step_percentiles_ms": {
+        "p50": 11.125036995508708,
+        "p95": 11.423287200159393,
+        "p99": 11.493385440553539
+      },
+      "setup_warm_capture_seconds": 2.2515636760072084,
+      "complete_world_substeps_per_second": 89.8873415345684,
+      "instrumented_gpu_ms": 18.970624923706055,
+      "overhead_ratio": 1.3433582040566265,
+      "stage_ms": {
+        "integration/reference": 0.014336000196635723,
+        "material prior preparation": 0.006144000217318535,
+        "search coverage": 0.6686080088838935,
+        "search cache commit": 0.1481600038241595,
+        "BVH refit": 0.1549439993686974,
+        "cached discovery": 0.9951040253508836,
+        "cached narrow phase": 0.5697279972955585,
+        "plane query": 0.28179200179874897,
+        "contact CSR": 1.8727040188387036,
+        "history lookup": 0.31068800715729594,
+        "solver dat": 1.8372479751706123,
+        "solver prediction_apply": 0.004095999989658594,
+        "BVH grow": 1.0188799961470068,
+        "solver local": 6.309312028810382,
+        "solver apply": 1.9604160380549729,
+        "dual/history snapshot": 0.2865920038893819,
+        "history index": 0.18240000074729323,
+        "health": 0.004095999989658594
+      },
+      "stage_dispatches": {
+        "integration/reference": 3,
+        "material prior preparation": 1,
+        "search coverage": 51,
+        "search cache commit": 51,
+        "BVH refit": 31,
+        "cached discovery": 102,
+        "cached narrow phase": 51,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver prediction_apply": 1,
+        "BVH grow": 100,
+        "solver local": 400,
+        "solver apply": 400,
+        "dual/history snapshot": 50,
+        "history index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    },
+    {
+      "worlds": 8,
+      "frame": 110,
+      "search_reuse": true,
+      "local_dat": true,
+      "local_schedule": "contracted",
+      "fused_history": true,
+      "cache_slack": 0.001,
+      "cache": [
+        {
+          "control": [
+            [
+              0,
+              31564,
+              1,
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              31564,
+              1,
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              31564,
+              1,
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              31564,
+              1,
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              31564,
+              1,
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              31564,
+              1,
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              31564,
+              1,
+              1,
+              0,
+              0
+            ],
+            [
+              0,
+              31564,
+              1,
+              1,
+              0,
+              0
+            ]
+          ],
+          "bytes": 105360256
+        }
+      ],
+      "sweeps": 50,
+      "base_gpu_ms": 41.15865707397461,
+      "paired_gpu_ms": 41.04499053955078,
+      "complete_step_ms": 41.49508199770935,
+      "complete_step_percentiles_ms": {
+        "p50": 41.49508199770935,
+        "p95": 41.89187890588073,
+        "p99": 41.92493338458007
+      },
+      "setup_warm_capture_seconds": 5.031921792004141,
+      "complete_world_substeps_per_second": 192.7939315902936,
+      "instrumented_gpu_ms": 48.57855987548828,
+      "overhead_ratio": 1.1802756292115617,
+      "stage_ms": {
+        "integration/reference": 0.040959999430924654,
+        "material prior preparation": 0.03276799991726875,
+        "search coverage": 1.0751679874956608,
+        "search cache commit": 0.17792000249028206,
+        "BVH refit": 0.3750399954151362,
+        "cached discovery": 3.6760959634557366,
+        "cached narrow phase": 2.4000639989972115,
+        "plane query": 1.0454079769551754,
+        "contact CSR": 1.3471680113580078,
+        "history lookup": 0.7710399981588125,
+        "solver dat": 2.0509759802371264,
+        "solver prediction_apply": 0.013311999849975109,
+        "BVH grow": 0.40707199764437973,
+        "solver local": 28.609919868409634,
+        "solver apply": 3.022592040710151,
+        "dual/history snapshot": 1.0132799725979567,
+        "history index": 0.2923840028233826,
+        "health": 0.005119999870657921
+      },
+      "stage_dispatches": {
+        "integration/reference": 3,
+        "material prior preparation": 1,
+        "search coverage": 51,
+        "search cache commit": 51,
+        "BVH refit": 31,
+        "cached discovery": 102,
+        "cached narrow phase": 51,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver prediction_apply": 1,
+        "BVH grow": 100,
+        "solver local": 400,
+        "solver apply": 400,
+        "dual/history snapshot": 50,
+        "history index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    }
+  ],
+  "dynamic": {
+    "one": {
+      "status": "complete",
+      "frames_completed": 204,
+      "worlds": 1,
+      "dt": 0.0020833333333333333,
+      "substeps": 4,
+      "sweeps": 50,
+      "complete_substep_ms_p50": 12.216752002132125,
+      "frame_ms_p95": 141.23774620238692,
+      "world_substeps_per_second": 55.63221656735891,
+      "worst_min_tet_volume_ratio": -1.0916080683834544,
+      "worst_contact_depth_mm": 0.24938973784446716,
+      "world_position_difference_m": 0.0,
+      "local_schedule": "contracted",
+      "fused_history": true,
+      "dat_fused": false,
+      "first_frame_end_inversion": 122,
+      "bilateral_loaded_hold_frames_world0": 0,
+      "hold_frames": 49
+    },
+    "eight": {
+      "status": "complete",
+      "frames_completed": 204,
+      "worlds": 8,
+      "dt": 0.0020833333333333333,
+      "substeps": 4,
+      "sweeps": 50,
+      "complete_substep_ms_p50": 44.06260050018318,
+      "frame_ms_p95": 370.6193171994527,
+      "world_substeps_per_second": 136.29719646263422,
+      "worst_min_tet_volume_ratio": -1.0151680168812616,
+      "worst_contact_depth_mm": 0.24950262904167175,
+      "world_position_difference_m": 0.23116815090179443,
+      "local_schedule": "contracted",
+      "fused_history": true,
+      "dat_fused": false,
+      "first_frame_end_inversion": 123,
+      "bilateral_loaded_hold_frames_world0": 0,
+      "hold_frames": 49
+    }
+  },
+  "dispatch_probe": [
+    {
+      "worlds": 1,
+      "dispatches": 400,
+      "p50_ms": 0.3635199964046478,
+      "p95_ms": 0.8780800104141235
+    },
+    {
+      "worlds": 1,
+      "dispatches": 800,
+      "p50_ms": 0.7239680290222168,
+      "p95_ms": 0.8227840065956116
+    },
+    {
+      "worlds": 1,
+      "dispatches": 1200,
+      "p50_ms": 1.0813440084457397,
+      "p95_ms": 1.1048319935798645
+    },
+    {
+      "worlds": 1,
+      "dispatches": 1600,
+      "p50_ms": 1.2492799758911133,
+      "p95_ms": 1.269216001033783
+    },
+    {
+      "worlds": 1,
+      "dispatches": 2000,
+      "p50_ms": 1.5615999698638916,
+      "p95_ms": 1.5838719606399536
+    },
+    {
+      "worlds": 8,
+      "dispatches": 400,
+      "p50_ms": 0.2969599962234497,
+      "p95_ms": 0.31059201061725616
+    },
+    {
+      "worlds": 8,
+      "dispatches": 800,
+      "p50_ms": 0.5908480286598206,
+      "p95_ms": 0.5923839807510376
+    },
+    {
+      "worlds": 8,
+      "dispatches": 1200,
+      "p50_ms": 0.8847360014915466,
+      "p95_ms": 0.9006080031394958
+    },
+    {
+      "worlds": 8,
+      "dispatches": 1600,
+      "p50_ms": 1.179263949394226,
+      "p95_ms": 1.201151967048645
+    },
+    {
+      "worlds": 8,
+      "dispatches": 2000,
+      "p50_ms": 1.4725120067596436,
+      "p95_ms": 1.4842880368232727
+    }
+  ],
+  "dispatch_count": {
+    "worlds": 1,
+    "sweeps": 50,
+    "colors": 8,
+    "kernel_events": 2000,
+    "scope": "Instrumented full default50-sweep graph from initial scene state; includes collision/refit/history/integration and copies/zeroing implemented as kernels. Timing discarded. Excludes CUDA memcpy/memset events."
+  },
+  "costs": {
+    "extra_persistent_solver_buffer_bytes": 0,
+    "added_host_synchronizations": 0,
+    "removed_dispatches_per_50_sweep_batch": 99,
+    "note": "50 dual/snapshot boundaries and49 reference dispatches removed; work/dependencies remain inside fused completion. Previous13.18MiB/world collision reuse storage unchanged. Diagnostic variants allocate metadata outside the default."
+  },
+  "limitations": [
+    "1ms target NOT reached: matched-state complete11.30/41.56ms, about88.50/192.50 world-substeps/s. Further execution-structure changes are required, not only local launch tuning.",
+    "2000 traced GPU kernel events remain. The lightweight2000-dispatch graph probe takes1.47\u20131.56ms, excluding physics; this is evidence against the current dispatch decomposition, not a universal GPU impossibility bound.",
+    "RT4 physical inversion and failed bilateral loaded hold persist; successful execution is not successful grasp.",
+    "RT5 atomic contact ordering/trajectory divergence persists. Baseline repeat scatter is reported alongside cross-variant differences; full trajectories are not bitwise equivalent.",
+    "DAT/apply ownership fusion loses performance in dense contact and is explicit-only. Material-class kernel splitting is slower than the unsplit tile16 probe; contiguous vertex tiles have no established full-step gain."
+  ],
+  "source_sha256": {
+    "runtime.py": "ddcb718deacefba9c305f5489e9818532b27eb5dd8f9802e6024e69cd21d2b10",
+    "runtime_batch.py": "ae7ca30d33d98ad407a0f67e9bf8784a382efae0ce16fd1835da8a4958436978",
+    "tile_worlds.py": "08b138e0fc574aabc4b7fdda7495e86f1ae11b98fbfe0537f43c49b2e40a5f38",
+    "tile_sweep.py": "bf114c9339c369100b2d94243704592a4ee8f65d063b8f31fd3ee38b04120df0",
+    "tile_math.py": "676ae5cfae076b7ba0cee207508b8bc4945fb6cc817e1377ebd8785b3f1ac6ec",
+    "tile_history.py": "ed9c9b340f0a73d5c5bafaa8cae8ee38de59116a136ff683d70c11303521ffb7",
+    "tile_dat_apply.py": "e446cf858f45af98ef7e2b4d94d170117f4dad09f1204f195ee3579c16664b2e",
+    "local_schedule.py": "4260272fb42f52f068c8716bc5405cc7aa540b50a3d90f984f4091f302b220c9"
+  },
+  "reproduce": [
+    ".venv/bin/python tests/check_engineering.py",
+    ".venv/bin/python tests/check_dat_fusion.py",
+    ".venv/bin/python scripts/bench_local_schedule.py --worlds 1 8 --rows 16 --classes --output results/local-probes-new.json",
+    ".venv/bin/python scripts/compare_material_cache.py --kind engineering --worlds 1 8 --repeats 21 --output results/engineering-paired-new.json",
+    ".venv/bin/python scripts/profile_runtime_worlds.py --worlds 1 8 --sweeps 50 --repeats 7 --search-reuse --local-dat --output results/engineering-profile-new.json",
+    ".venv/bin/python scripts/simulate_grasp.py --worlds 8 --sweeps 50 --output results/engineering-motion-new",
+    ".venv/bin/python scripts/measure_dispatch_chain.py",
+    ".venv/bin/python scripts/audit_runtime_dispatch.py",
+    ".venv/bin/python scripts/audit_kernel_resources.py"
+  ],
+  "reproduction_note": "After adopting defaults, the local-probe constructor explicitly pins local_schedule=original for its baseline. Final 8-world reproduction passed, maximum contracted displacement difference1.46e-11m. Complete-step paired results are unchanged."
+}
