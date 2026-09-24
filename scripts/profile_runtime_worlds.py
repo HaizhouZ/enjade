@@ -1,0 +1,148 @@
+"""Instrument matched complete substeps; report uninstrumented latency separately."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from collections import defaultdict
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from vertex_lab.model import Model
+from vertex_lab.runtime import Simulation, device
+
+
+def run(a):
+    a.output.parent.mkdir(parents=True, exist_ok=True)
+    model = Model.load(a.scene / "model.npz")
+    with np.load(a.native / "all-particles.npz") as data:
+        q = data["q"][109].copy()
+        v = data["v"][109].copy()
+    with np.load(a.scene / "motion.npz") as data:
+        group = data["group"]
+        targets = data["targets"]
+    goal = model.rest.copy()
+    for side in (1, 2):
+        goal[group == side] += targets[110, side - 1] - targets[0, side - 1]
+    rows = []
+    for worlds in a.worlds:
+        s = Simulation([model.clone() for _ in range(worlds)], dt=1 / 480, sweeps=10)
+        for w in s.worlds:
+            w.args[2].copy_(device(q))
+            w.velocity.copy_(device(v))
+            w.set_targets(goal)
+            w.state("drive")
+        s.enable_graph()
+        s.step()
+        tensors = []
+        for w in s.worlds:
+            tensors += w.args + [
+                w.velocity,
+                w.count,
+                w.keys,
+                w.oldkeys,
+                w.oldnormals,
+                w.oldlam,
+                w.oldk,
+                w.oldcount,
+                w.degrees,
+                w.cursor,
+                w.history_table,
+            ]
+        saved = [t.clone() for t in tensors]
+
+        def restore():
+            for t, x in zip(tensors, saved):
+                t.copy_(x)
+
+        def measure(graph):
+            samples = []
+            for _ in range(a.repeats):
+                restore()
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                graph.replay()
+                end.record()
+                end.synchronize()
+                samples.append(start.elapsed_time(end))
+            return float(np.median(samples))
+
+        base = measure(s.graph)
+        events = []
+
+        def wrap(name, fn):
+            def call(*args, **kw):
+                start = torch.cuda.Event(enable_timing=True, external=True)
+                end = torch.cuda.Event(enable_timing=True, external=True)
+                start.record()
+                fn(*args, **kw)
+                end.record()
+                events.append((name, start, end))
+
+            return call
+
+        for w in s.worlds:
+            w.state = wrap("integration/reference", w.state)
+            w.trees = [
+                (
+                    nodes,
+                    bounds,
+                    [(wrap("BVH refit", fn), ids) for fn, ids in refits],
+                    wrap("BVH query", query),
+                )
+                for nodes, bounds, refits, query in w.trees
+            ]
+            w.plane_detector = wrap("plane query", w.plane_detector)
+            w.contact_kernels = {
+                key: wrap("history lookup" if key == "history" else "contact CSR", fn)
+                for key, fn in w.contact_kernels.items()
+            }
+            w.snapshot_history = wrap("history snapshot/index", w.snapshot_history)
+            w.health = wrap("health", w.health)
+        for _, _, stages, _ in s.groups:
+            for key in list(stages):
+                stages[key] = wrap("solver " + key, stages[key])
+        restore()
+        torch.cuda.synchronize()
+        profiled = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(profiled):
+            s._advance()
+        instrumented = measure(profiled)
+        sums = defaultdict(float)
+        counts = defaultdict(int)
+        for name, start, end in events:
+            sums[name] += start.elapsed_time(end)
+            counts[name] += 1
+        rows.append(
+            dict(
+                worlds=worlds,
+                sweeps=s.sweeps,
+                base_gpu_ms=base,
+                instrumented_gpu_ms=instrumented,
+                overhead_ratio=instrumented / base,
+                stage_ms=dict(sums),
+                stage_dispatches=dict(counts),
+                scope="Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency.",
+            )
+        )
+        print(json.dumps(rows[-1]), flush=True)
+        a.output.write_text(json.dumps(rows, indent=2) + "\n")
+    return rows
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(__doc__)
+    p.add_argument("--scene", type=Path, default=Path("data/original-grasp-v3"))
+    p.add_argument(
+        "--native",
+        type=Path,
+        default=Path(
+            "/home/harper/Documents/moto_sim/build/newton_dat_soft_gripper_2026-09-24/color_0"
+        ),
+    )
+    p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 8])
+    p.add_argument("--repeats", type=int, default=11)
+    p.add_argument("--output", type=Path, required=True)
+    run(p.parse_args())

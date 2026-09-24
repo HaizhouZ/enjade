@@ -1,0 +1,498 @@
+{
+  "settings": {
+    "model.npz": {
+      "rest": true,
+      "planes": true,
+      "metadata": true,
+      "particle_mass": true,
+      "particle_flags": true,
+      "particle_colors": true,
+      "tri_indices": true,
+      "tri_poses": true,
+      "tri_materials": true,
+      "tri_areas": true,
+      "edge_indices": true,
+      "edge_rest_angle": true,
+      "edge_rest_length": true,
+      "edge_bending_properties": true,
+      "tet_indices": true,
+      "tet_poses": true,
+      "tet_materials": true
+    },
+    "motion.npz": {
+      "targets": true,
+      "group": true,
+      "roots": true,
+      "tet": true
+    },
+    "manifest_exact": true,
+    "native_saved_settings": {
+      "source": "/home/harper/Documents/moto_sim/build/franka_free_fingers_gs_after_aj2_cleanup_2026-09-20",
+      "mode": "color",
+      "frame_dt_s": 0.008333333333333333,
+      "substeps": 4,
+      "iterations": 100,
+      "young_Pa": 100000.0,
+      "nu": 0.45,
+      "mesh_refinement": 2,
+      "particles": 6603,
+      "tets": 4096,
+      "colors": 8,
+      "root_counts": [
+        25,
+        25
+      ],
+      "group_masses_kg": [
+        0.021904001012444496,
+        0.014999998733401299,
+        0.01499999687075615
+      ],
+      "free_finger_masses_kg": [
+        0.013693216256797314,
+        0.01369321346282959
+      ],
+      "drive": "Original macro-frame translation targets applied only to inactive root vertices. Free tip particles are solved and truncated. No rigid jaw proxies.",
+      "contact": "Native self AL and DAT across cloth and soft-finger surfaces: radius .25mm, margin .5mm, mu 1.6, kd 2. Not identical to previous rigid-soft law.",
+      "target_sha256": "a8b99cf98c345fb069c3d4946222adaa567eb696782583948545450eb91bf1e3",
+      "sources": {
+        "/home/harper/Documents/moto_sim/tests/python/experiment_newton_dat_soft_gripper.py": "6f11c8728c0f70413e22bd5ce2196320243fe49a15ef473af95aadfba2d1d320",
+        "/home/harper/Documents/moto_sim/tests/python/newton_soft_gripper_scene.py": "6e53d0814c6cab95497ae2a1e8d1e28d0d9e8f8535fc42adecd6e1845365ffaf",
+        "/home/harper/Apps/newton/newton/_src/solvers/vbd/soft_avbd.py": "2d99e058b2ed38fb7501d9c01c5253939c0eff6ec3d07c775703452e01280f8a",
+        "/home/harper/Apps/newton/newton/_src/solvers/vbd/solver_vbd.py": "5705f1516419b423f7a6503dec54c57cd809e338d61e7f914abca2c2eaf5e59b",
+        "/home/harper/Apps/newton/newton/_src/solvers/vbd/particle_vbd_kernels.py": "2a99d2efa56d9b91c0a3fbaf48dda080638c82606cb2a82d721459348d1016eb",
+        "/home/harper/Documents/moto_sim/tests/python/newton_dat_sweep.py": "48384dda5f23c0e1f8eb7a78737f4d8534a462094346108e6cdc542d5d904699"
+      }
+    },
+    "export_contact": {
+      "radius": 0.00025,
+      "margin": 0.0005,
+      "friction": 1.6,
+      "damping": 2.0,
+      "alpha": 0.95,
+      "beta": 10.0,
+      "gamma": 0.99,
+      "stiffness": 100.0,
+      "rest_exclusion": 0.001,
+      "capacity": 16384,
+      "self_contact": true,
+      "plane_radius": 0.00044999999494757504,
+      "plane_margin": 0.000949999994947575,
+      "plane_friction": 1.488967776298523,
+      "plane_damping": 2.5,
+      "plane_frozen": true,
+      "swept_prediction": false,
+      "dat_epsilon": 1e-05,
+      "dat_gamma": 0.85
+    },
+    "native_saved_source_hashes_match": {
+      "/home/harper/Documents/moto_sim/tests/python/experiment_newton_dat_soft_gripper.py": true,
+      "/home/harper/Documents/moto_sim/tests/python/newton_soft_gripper_scene.py": true,
+      "/home/harper/Apps/newton/newton/_src/solvers/vbd/soft_avbd.py": true,
+      "/home/harper/Apps/newton/newton/_src/solvers/vbd/solver_vbd.py": true,
+      "/home/harper/Apps/newton/newton/_src/solvers/vbd/particle_vbd_kernels.py": true,
+      "/home/harper/Documents/moto_sim/tests/python/newton_dat_sweep.py": true
+    },
+    "commands": [
+      "/home/harper/Apps/newton/.venv/bin/python scripts/export_grasp_scene.py --output results/settings-audit-native",
+      "Compare every model.npz and motion.npz key with numpy.array_equal; compare parsed manifests; SHA256 source files against saved native settings."
+    ]
+  },
+  "world_profiles": [
+    {
+      "worlds": 1,
+      "sweeps": 10,
+      "base_gpu_ms": 7.96563196182251,
+      "instrumented_gpu_ms": 9.984000205993652,
+      "overhead_ratio": 1.2533845718512642,
+      "stage_ms": {
+        "integration/reference": 0.05120000010356307,
+        "BVH refit": 2.4742399940732867,
+        "BVH query": 3.8280960023403168,
+        "plane query": 0.06579200085252523,
+        "contact CSR": 0.276416004402563,
+        "history lookup": 0.0757760014384985,
+        "solver dat": 0.438655998557806,
+        "solver apply": 0.2958720021415502,
+        "solver local": 1.3777920072898269,
+        "solver dual": 0.05734400078654289,
+        "history snapshot/index": 0.10649599879980087,
+        "health": 0.005119999870657921
+      },
+      "stage_dispatches": {
+        "integration/reference": 12,
+        "BVH refit": 341,
+        "BVH query": 22,
+        "plane query": 11,
+        "contact CSR": 33,
+        "history lookup": 11,
+        "solver dat": 81,
+        "solver apply": 81,
+        "solver local": 80,
+        "solver dual": 10,
+        "history snapshot/index": 10,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency.",
+      "instrumented_bvh_fraction": 0.6312435763603199
+    },
+    {
+      "worlds": 2,
+      "sweeps": 10,
+      "base_gpu_ms": 12.099583625793457,
+      "instrumented_gpu_ms": 16.37273597717285,
+      "overhead_ratio": 1.353165239692219,
+      "stage_ms": {
+        "integration/reference": 0.3423999948427081,
+        "BVH refit": 3.591040007537231,
+        "BVH query": 6.9284800589084625,
+        "plane query": 0.12502400111407042,
+        "contact CSR": 0.6434559992048889,
+        "history lookup": 0.13824000349268317,
+        "solver dat": 0.39535999298095703,
+        "solver apply": 0.8433280079625547,
+        "solver local": 1.745791982859373,
+        "solver dual": 0.06860800134018064,
+        "history snapshot/index": 0.20684800390154123,
+        "health": 0.008191999979317188
+      },
+      "stage_dispatches": {
+        "integration/reference": 24,
+        "BVH refit": 682,
+        "BVH query": 44,
+        "plane query": 22,
+        "contact CSR": 66,
+        "history lookup": 22,
+        "solver dat": 81,
+        "solver apply": 81,
+        "solver local": 80,
+        "solver dual": 10,
+        "history snapshot/index": 20,
+        "health": 2
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency.",
+      "instrumented_bvh_fraction": 0.6425022721377898
+    },
+    {
+      "worlds": 8,
+      "sweeps": 10,
+      "base_gpu_ms": 51.63417434692383,
+      "instrumented_gpu_ms": 63.894527435302734,
+      "overhead_ratio": 1.2374464827500302,
+      "stage_ms": {
+        "integration/reference": 0.39513600268401206,
+        "BVH refit": 15.752127988263965,
+        "BVH query": 30.4732161834836,
+        "plane query": 0.5315200123004615,
+        "contact CSR": 1.9910079804249108,
+        "history lookup": 0.6520960032939911,
+        "solver dat": 0.46345600532367826,
+        "solver apply": 0.49033600091934204,
+        "solver local": 7.3505920842289925,
+        "solver dual": 0.10956799983978271,
+        "history snapshot/index": 0.9768960243090987,
+        "health": 0.030432000057771802
+      },
+      "stage_dispatches": {
+        "integration/reference": 96,
+        "BVH refit": 2728,
+        "BVH query": 176,
+        "plane query": 88,
+        "contact CSR": 264,
+        "history lookup": 88,
+        "solver dat": 81,
+        "solver apply": 81,
+        "solver local": 80,
+        "solver dual": 10,
+        "history snapshot/index": 80,
+        "health": 8
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency.",
+      "instrumented_bvh_fraction": 0.7234632765467067
+    }
+  ],
+  "first_inversion": {
+    "first": {
+      "frame": 121,
+      "substep": 2,
+      "tet": 2843,
+      "min_ratio": -1.1996673127790627,
+      "root_increment_m": 0.0
+    },
+    "dt": 0.0020833333333333333,
+    "sweeps": 100,
+    "rest_min_volume_m3": 1.2260647813887502e-09,
+    "rest_nonpositive": 0,
+    "witness": {
+      "ids": [
+        6212,
+        6412,
+        6352,
+        6115
+      ],
+      "prescribed": [
+        false,
+        false,
+        false,
+        true
+      ],
+      "rest_altitudes_mm": [
+        2.8780653741539335,
+        1.4805769420077382,
+        0.788217618960252,
+        2.7807227799411867
+      ],
+      "velocity_m_s": [
+        [
+          0.14712093770503998,
+          0.2272653430700302,
+          2.3401949405670166
+        ],
+        [
+          0.17435072362422943,
+          0.12622833251953125,
+          2.4464354515075684
+        ],
+        [
+          0.20119427144527435,
+          0.12537002563476562,
+          2.4744985103607178
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ]
+      ],
+      "prediction_displacements_mm": [
+        [
+          0.30650198459625244,
+          0.47346949577331543,
+          4.832826614379883
+        ],
+        [
+          0.36323070526123047,
+          0.26297569274902344,
+          5.054161071777344
+        ],
+        [
+          0.4191547632217407,
+          0.2611875534057617,
+          5.112625598907471
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ]
+      ],
+      "young_Pa": 100000.0,
+      "nu": 0.45,
+      "tet_material": [
+        34482.7578125,
+        310344.8125,
+        0.0
+      ],
+      "masses_kg": [
+        0.00010310446668881923,
+        1.7234620827366598e-05,
+        1.6528641936019994e-05,
+        2.176589987357147e-05
+      ]
+    },
+    "stage_trace": [
+      {
+        "stage": "before_root_assignment",
+        "min_ratio": 0.5523606045507713,
+        "inverted": 0,
+        "witness_ratio": 0.9376222587172308,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "after_root_assignment",
+        "min_ratio": 0.5523606045507713,
+        "inverted": 0,
+        "witness_ratio": 0.9376222587172308,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "inertial_target",
+        "min_ratio": -0.35105820574561086,
+        "inverted": 66,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "after_prediction_DAT",
+        "min_ratio": -0.35105820574561086,
+        "inverted": 67,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color0_tentative",
+        "min_ratio": -0.35105820574561086,
+        "inverted": 57,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color0_DAT",
+        "min_ratio": -0.35105820574561086,
+        "inverted": 57,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color1_tentative",
+        "min_ratio": -0.35105820574561086,
+        "inverted": 57,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color1_DAT",
+        "min_ratio": -0.35105820574561086,
+        "inverted": 57,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color2_tentative",
+        "min_ratio": -0.3619082954319763,
+        "inverted": 50,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color2_DAT",
+        "min_ratio": -0.3619082954319763,
+        "inverted": 50,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color3_tentative",
+        "min_ratio": -0.35105820574561086,
+        "inverted": 33,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color3_DAT",
+        "min_ratio": -0.35105820574561086,
+        "inverted": 33,
+        "witness_ratio": -0.34574478421585836,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color4_tentative",
+        "min_ratio": -1.30337026197177,
+        "inverted": 18,
+        "witness_ratio": -1.0358768320598624,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color4_DAT",
+        "min_ratio": -0.6495525194511489,
+        "inverted": 20,
+        "witness_ratio": -0.5011109522961363,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color5_tentative",
+        "min_ratio": -0.7279531356937327,
+        "inverted": 21,
+        "witness_ratio": -0.5641728238271891,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color5_DAT",
+        "min_ratio": -0.7279531356937327,
+        "inverted": 21,
+        "witness_ratio": -0.5641728238271891,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color6_tentative",
+        "min_ratio": -0.7279531356937327,
+        "inverted": 11,
+        "witness_ratio": 0.4854287021619377,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color6_DAT",
+        "min_ratio": -0.7279531356937327,
+        "inverted": 12,
+        "witness_ratio": -0.49933199351893265,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color7_tentative",
+        "min_ratio": -0.49933199351893265,
+        "inverted": 4,
+        "witness_ratio": -0.49933199351893265,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1_color7_DAT",
+        "min_ratio": -0.6106098622944848,
+        "inverted": 7,
+        "witness_ratio": -0.49933199351893265,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep1",
+        "min_ratio": -0.6106098622944848,
+        "inverted": 7,
+        "witness_ratio": -0.49933199351893265,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep5",
+        "min_ratio": -1.083922229395237,
+        "inverted": 2,
+        "witness_ratio": -1.083922229395237,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep10",
+        "min_ratio": -1.1441819203276644,
+        "inverted": 2,
+        "witness_ratio": -1.1441819203276644,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep20",
+        "min_ratio": -1.1807118164355719,
+        "inverted": 2,
+        "witness_ratio": -1.1807118164355719,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep50",
+        "min_ratio": -1.1994026098295663,
+        "inverted": 2,
+        "witness_ratio": -1.1994026098295663,
+        "witness_tet": 2843
+      },
+      {
+        "stage": "sweep100",
+        "min_ratio": -1.1996668289188421,
+        "inverted": 2,
+        "witness_ratio": -1.1996668289188421,
+        "witness_tet": 2843
+      }
+    ],
+    "scope": "Same incoming physical substep replay with stage readback; no material, damping, cap, budget or driving change. Stage readback may perturb contact ordering; no unique global causal claim."
+  },
+  "commands": [
+    ".venv/bin/python scripts/profile_runtime_worlds.py --output results/runtime-world-stage-profile.json",
+    ".venv/bin/python scripts/audit_runtime_inversion.py --output results/inversion-audit-01"
+  ],
+  "limits": [
+    "No production solver or settings changed.",
+    "Instrumented stages add 24\u201335% overhead; shares identify scheduling costs and are not uninstrumented stage latency.",
+    "Root increment is zero at this failing substep; this does not determine how incoming velocity accumulated.",
+    "Matching the failing local Newton experiment does not validate physical correctness."
+  ]
+}
