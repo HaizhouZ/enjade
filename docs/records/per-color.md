@@ -198,3 +198,33 @@ The local direct tile costs 15.36–17.41 µs versus original 11.65–12.99 µs;
 Retaining positions reduces explicit gather vector loads by 74.1–75.2% versus reloading the same union each color (logical counts, not measured hardware traffic), yet costs more. Each block's union spans 2,056–2,309 vertices, so reuse carries nontrivial indexing, scanning and state costs. CPU plan construction costs 23.10–23.68 ms/state, with ~0.855 MB of metadata; upload plus diagnostic-scratch allocation costs 0.195–0.690 ms. Plans reject changed contact topology and must be rebuilt before use; no GPU metadata builder or dynamic simulation integration is claimed. The prototype is unsuitable for per-sweep high-frequency use even apart from slower kernel time.
 
 Resolved implementation failures: inconsistent fragment indexing initially blocked layout inference and was replaced by uniform component indexing; sliced lookup BufferRegion was not subscriptable and was replaced by an explicit row-indexed buffer. An initial missing block-row argument caused an illegal-address failure; corrected block lookup passes all full/native/component checks. An early shared-map timing label omitted the flag on the fast kernel (trace did use it); only the corrected final run is used above. Failed/preliminary runs remain ignored under results. No race sanitizer or new hardware-counter profiling was available/performed. The experiment is verified but does not meet the acceleration goal; the optimized baseline remains the recommendation. No production adoption or mathematical-law change.
+
+2026-09-24 user authorizes instruction-level isolation of the no-spill local regression, followed by single-change tests. References: existing experiment contract/math/vocabulary; no production adoption or arithmetic change.
+
+- [x] Compare matched final instructions; distinguish static counts from executed work.
+- [x] Test individual expression changes and validate native color entries before timing.
+- [x] Measure local and complete-sweep consequences; verify components and contact branches.
+- [ ] Match the remaining complete-sweep performance gap (8.3%); its cause is still open.
+
+Identified and adopted in the experimental tile path: four incidence loads now use `T.alloc_var("int32", init=...)`. A plain `e = I[...]` was expanded into downstream addresses; the generated source repeatedly decoded the same incidence and widened embedded arithmetic. Explicit materialization causes the element/order decode to remain local 32-bit values. This changes no visit order, force expression, thread mapping, cache, or synchronization. It is a TileLang expression/lowering deficiency that can be worked around inside TileLang, not evidence of an intrinsic backend ceiling.
+
+Controlled local ablation: static global-load instructions fall 330→271, address `LEA` instructions 232→148, and branches 186→149; shuffle count stays 72. Registers fall 144→103 with zero spills in both cases. These are static counts, not executed traffic or additive time attribution. The manual local reference has 220 loads and 128 registers. Initial matched color-3 runs improved 16–20%; isolated local latency is sensitive to measurement schedule, so complete sweeps below are the performance conclusion.
+
+One independent vertex-ID materialization did not materially improve latency. A subsequent per-lane CSR trip-count variant reduced branches another eight but provided small/inconsistent benefit and is not adopted. Its first form hit a compiler range-remapping assertion; explicitly materializing the lane resolved compilation and all native checks passed. Preliminary evidence remains in `results/local-isolate-1`, `local-isolate-2` (failed compilation), and `local-isolate-2b`.
+
+Final 301-sample interleaved run, original frames56/110/156:
+
+| Variant | Single GPU p50 µs: frame56 / 110 / 156 | Amortized µs/prepared sweep |
+|---|---|---:|
+| Manual CUDA fusion | 119.07 / 117.60 / 132.10 | 141.22 |
+| Prior tile fusion | 177.31 / 173.86 / 194.24 | 209.75 |
+| Materialized-incidence tile fusion | 129.73 / 128.00 / 141.38 | 152.87 |
+| Manual CUDA split | 120.61 / 119.52 / 133.12 | 142.70 |
+| Prior tile split | 153.60 / 151.39 / 173.79 | 184.26 |
+| Materialized-incidence tile split | 131.01 / 130.05 / 143.10 | 154.59 |
+
+The change cuts fused amortized cost 27.1%, removing 83.0% of the prior excess over manual fusion; 8.3% remains. Fusion registers fall 168→140, stack 320→0 bytes and ptxas spill stores/loads 376/476→0/0. All variants remain one resident block/SM at the measured 24×320 launch; there is no occupancy increase. Original 24 grid barriers remain, with no new shared memory or runtime preparation. Isolated local measurements alone do not prove full-sweep parity.
+
+Verification: 72 local native comparisons (three methods ×24 entries), 30 sweep checks including 48 traced color states, 48 component cases and 14,099 contact-incidence branch rows pass. Maximum local displacement error is 0.432nm, completed position 29.8nm, dual 2.98e-6N and DAT factor 3.40e-6; truncation and contact branch membership are exact. Eleven mathematical helper ASTs remain unchanged; adopted experiment AST equals the measured variant. All six external source hashes are unchanged. Component force/Hessian maximum errors 4.78e-6N /0.03125N/m pass the existing absolute+relative gates. No dynamic grasp claim or new hardware-counter attribution. No sanitizer is available.
+
+[Compact results](local-codegen-results.json) include resources, instruction groups, local timings and GPU/host p50/p95/p99. Single GPU times exclude restoration; amortized results include 96 restored prepared inputs, excluding collision/preparation/upload. Unlocked desktop clocks and occasional tail outliers remain limitations. Reproduction is in README. The regression is substantially reduced, not fully resolved; the manual backend remains the recommendation.

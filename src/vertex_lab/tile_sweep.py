@@ -34,6 +34,8 @@ def update_color(
     Output=None,
     Branches=None,
 ):
+    # Materialize each incidence ID below: a plain assignment is inlined into
+    # many addresses by the current lowering, widening/repeating its decode.
     # Each thread's material accumulator dies before contact assembly starts.
     T.clear(partial)
     for i, lane in T.Parallel(vertices, adj):
@@ -60,7 +62,7 @@ def update_color(
                     ):
                         p = I[I[Field.tri_offsets] + v] + step * adj + lane
                         if p < I[I[Field.tri_offsets] + v + 1]:
-                            e = I[I[Field.tri_inc] + p]
+                            e = T.alloc_var("int32", init=I[I[Field.tri_inc] + p])
                             membrane(
                                 e // 3,
                                 e % 3,
@@ -85,7 +87,7 @@ def update_color(
                     ):
                         p = I[I[Field.edge_offsets] + v] + step * adj + lane
                         if p < I[I[Field.edge_offsets] + v + 1]:
-                            e = I[I[Field.edge_inc] + p]
+                            e = T.alloc_var("int32", init=I[I[Field.edge_inc] + p])
                             bending(
                                 e // 4,
                                 e % 4,
@@ -110,7 +112,7 @@ def update_color(
                     ):
                         p = I[I[Field.tet_offsets] + v] + step * adj + lane
                         if p < I[I[Field.tet_offsets] + v + 1]:
-                            e = I[I[Field.tet_inc] + p]
+                            e = T.alloc_var("int32", init=I[I[Field.tet_inc] + p])
                             tet(
                                 e // 4,
                                 e % 4,
@@ -156,7 +158,7 @@ def update_color(
                     ):
                         p = I[I[Field.contact_offsets] + v] + step * adj + lane
                         if p < I[I[Field.contact_offsets] + v + 1]:
-                            e = I[I[Field.contact_inc] + p]
+                            e = T.alloc_var("int32", init=I[I[Field.contact_inc] + p])
                             contact(
                                 e // 4,
                                 e % 4,

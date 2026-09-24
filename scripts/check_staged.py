@@ -78,7 +78,7 @@ def run(a):
         expected = torch.empty((nc, 4), dtype=torch.int32, device="cuda")
         oracle_path = a.inputs[wi].with_name("force-oracle.npz")
         oracle = dict(np.load(oracle_path)) if oracle_path.exists() else None
-        for mode in ("direct", "retain", "retain-map"):
+        for mode in a.modes:
             args = ex if mode != "direct" else [ex[0][:, :1].contiguous(), *ex[1:]]
             for kind in range(4) if oracle is not None else [3]:
                 fn = make_staged(
@@ -158,5 +158,11 @@ def run(a):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(__doc__)
     p.add_argument("inputs", nargs="+", type=Path)
+    p.add_argument(
+        "--modes",
+        nargs="+",
+        choices=["direct", "retain", "retain-map"],
+        default=["direct", "retain", "retain-map"],
+    )
     p.add_argument("--output", type=Path, required=True)
     run(p.parse_args())

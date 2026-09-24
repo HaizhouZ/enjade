@@ -96,3 +96,12 @@ Requires SciPy for the static balanced partition. The benchmark checks native co
 ```
 
 The current driver handles eight colors in one striped work wave; the benchmark rejects oversized color counts. Gather plans are tied to the complete material/contact topology and must be rebuilt on changes. CPU plan construction and upload are outside GPU timings and reported separately; their current cost is unsuitable for per-sweep use. Timings separate local color-3 solves, single sweeps, and batches of 96 device-restored inputs. They do not measure dynamic simulation or grasp success. Resource inspection reproduces the recorded ptxas register-usage setting.
+
+## Local code-generation diagnosis
+
+The staged experiment now materializes the four indirect incidence IDs with `T.alloc_var`; numerical helpers and work mapping are unchanged. `diagnose_local.py` reconstructs the prior source from commit `a1f109c` and applies isolated expression edits, preserving an exact old/new comparison. The driver saves generated Python, CUDA, disassembly, correctness checks and interleaved timings. The retained manual backend remains faster on complete sweeps; see [evidence](docs/records/local-codegen-results.json).
+
+```sh
+.venv/bin/python scripts/diagnose_local.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --variants tile bind-incidence --colors 0 1 2 3 4 5 6 7 --samples 301 --sweeps --output results/local-isolate-final
+.venv/bin/python scripts/check_staged.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --modes direct --output results/local-isolate-components
+```
