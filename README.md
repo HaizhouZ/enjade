@@ -130,3 +130,13 @@ Matched single-sweep medians are118.6/117.0/131.1µs versus118.7/117.4/132.0µs 
 ```
 
 The benchmark pins the previous driver/math at `b2ba1b3`, checks native color states, DAT and dual, and compares manual/previous/current implementations. Existing `check_staged.py` checks the unchanged material/contact laws with the two named math externs normalized to their equivalent language intrinsics. No cross-platform tests are run or claimed.
+
+## Independent-world throughput
+
+`tile_worlds.py` batches the unchanged local/DAT/apply/dual stages over independent world buffers, with dispatch dependencies instead of cooperative grid barriers. `bench_worlds.py` compares serial fusion, separate-stream fusion, all-world stage batching, and stage batching in groups of eight worlds. Group size is not a thread/warp setting. All methods are submitted as one CUDA graph per batch; there is no CPU wait between colors.
+
+```sh
+.venv/bin/python scripts/bench_worlds.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --worlds 1 2 4 8 16 32 64 --samples 151 --output results/world-repeat
+```
+
+Scaling uses independent copies of state110; heterogeneous states and group tails are checked against native outputs. These are prepared world-sweeps, not physical timesteps. Reset-inclusive throughput reaches about13k world-sweeps/s at8 worlds; at64 worlds, groups of8 achieve8.66k versus6.12k for separate-stream fusion. Each world currently duplicates immutable input data. [Full metrics, resources and limitations](docs/records/world-throughput-results.json).
