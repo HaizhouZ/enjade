@@ -23,7 +23,7 @@ def run(args):
     call("cuInit", C.c_uint(0))
     device = torch.cuda.get_device_properties(0)
     rows = []
-    for mode in [0, 4]:
+    for mode in args.modes:
         source = args.source / f"kernel-{mode}.cu"
         cubin = args.output / f"kernel-{mode}.cubin"
         command = [
@@ -49,7 +49,12 @@ def run(args):
         call(
             "cuModuleGetFunction", C.byref(function), module, C.c_char_p(b"main_kernel")
         )
-        row = {"mode": mode, "block_threads": args.threads, "grid_blocks": args.blocks}
+        row = {
+            "mode": mode,
+            "block_threads": args.threads,
+            "grid_blocks": args.blocks,
+            "dynamic_shared_bytes": args.dynamic_shared_bytes,
+        }
         for name, index in [
             ("registers_per_thread", 4),
             ("local_bytes_per_thread", 3),
@@ -64,7 +69,7 @@ def run(args):
             C.byref(value),
             function,
             C.c_int(args.threads),
-            C.c_size_t(0),
+            C.c_size_t(args.dynamic_shared_bytes),
         )
         row["resident_blocks_per_SM"] = value.value
         row["cooperative_grid_capacity"] = value.value * device.multi_processor_count
@@ -80,5 +85,7 @@ if __name__ == "__main__":
     p.add_argument("source", type=Path)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--threads", type=int, default=256)
+    p.add_argument("--modes", type=int, nargs="+", default=[0, 4])
+    p.add_argument("--dynamic-shared-bytes", type=int, default=0)
     p.add_argument("--blocks", type=int, default=24)
     run(p.parse_args())

@@ -10,7 +10,9 @@ The first experiment preserves the original material/contact laws and color orde
 
 The prototype uses TileLang for work distribution, color/stage loops and cooperative grid barriers, with inline CUDA helpers preserving the original numerical formulas. Both split and fused paths already retain local force/Hessian intermediates in registers.
 
-On RTX 4060 Laptop, three real 6603-vertex states give **158–170 µs median GPU latency per prepared 8-color sweep**. Across-color fusion saves only **1–2% against the split CUDA Graph**. This excludes prediction, collision detection/refresh, contact preparation/history packing, transfers and rendering. It is not a full timestep or a dynamic grasp validation. See [verified results](docs/records/results.json).
+The current recommended experiment uses **24 blocks × 320 threads, 8 lanes/vertex, with warp groups interleaved across blocks**. On RTX 4060 Laptop, the three real 6603-vertex states give **118–132 µs median GPU latency per prepared 8-color sweep**, versus 158–170 µs for the initial fused layout. Sustained prepared-workload throughput improves **31%**, including device-side work-item restores. This is principally a work-mapping improvement. The original three grid barriers per color remain.
+
+A two-grid-barrier alternative is implemented and verified, including GPU rebuild of candidate endpoint membership. It helps the smaller candidate states but loses on the larger one; it is not the default recommendation. Prediction, collision detection/refresh, contact geometry/history preparation, transfers and rendering remain outside timing. These are not physical-timestep or grasp results. See [current evidence](docs/records/throughput-results.json) and [initial evidence](docs/records/results.json).
 
 ## Reproduce
 
@@ -39,3 +41,17 @@ done
 ```
 
 Generated kernels, captures, raw timings and environments are ignored by Git. Compact verified evidence and source hashes are committed. No remote is configured. Numerical source attribution is in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+## Throughput experiments
+
+After exporting the inputs above:
+
+```sh
+.venv/bin/python tests/check_sparse.py
+.venv/bin/python tests/check_schedules.py
+.venv/bin/python scripts/throughput.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --output results/throughput-final --configs base striped320 --methods split fused owned owned_refresh --batch 32 --repeats 201 --single-repeats 101 --core-repeats 301
+```
+
+Each throughput graph executes 96 prepared real-state work items sequentially, restoring state on the device before each one. The restore cost is included; there is no host synchronization between work items. `core_latency_gpu_us` separately times one sweep with restores outside the interval. `owned_refresh` rebuilds DAT endpoint membership on the GPU every item, matching the original scene's per-sweep candidate refresh requirement. It still excludes collision detection itself.
+
+`scripts/trace_stages.py` supports Nsight Systems CUDA-graph node tracing; `scripts/read_trace.py` summarizes the exported SQLite trace. `scripts/profile_admin.sh` profiles warmed kernels with Nsight Compute; temporary administrator privileges may be needed for counters. It never changes driver settings. Profiling is run separately from throughput timing. The endpoint builder uses 26,412 bytes of **dynamic** shared memory; pass `--dynamic-shared-bytes 26412 --threads 256 --blocks 1 --modes 9` when inspecting its resources. Output directories must be new for each run.

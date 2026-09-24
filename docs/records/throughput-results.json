@@ -1,0 +1,1450 @@
+{
+  "date": "2026-09-24",
+  "scope": "Sustained prepared-sweep workload; never a physical-step throughput claim.\n\nEvery work item restores the exact native color-entry state on device, executes\none complete sweep/dual, and uses the native refreshed inputs. Restores are\nincluded in throughput graphs; no host sync occurs between work items. This\navoids falsely extending frozen contacts into subsequent physical iterations.\n",
+  "final_measurements": {
+    "scope": "Sustained prepared-sweep workload; never a physical-step throughput claim.\n\nEvery work item restores the exact native color-entry state on device, executes\none complete sweep/dual, and uses the native refreshed inputs. Restores are\nincluded in throughput graphs; no host sync occurs between work items. This\navoids falsely extending frozen contacts into subsequent physical iterations.\n",
+    "inputs": [
+      {
+        "path": "/home/harper/Documents/vertex_lab/data/native-probes/probe_56/sweep.npz",
+        "sha256": "29d70ee2fc08c3c31683d23c7a45755b6dcd80459e7e1f57a76a0e4010090a8c"
+      },
+      {
+        "path": "/home/harper/Documents/vertex_lab/data/native-probes/probe_110/sweep.npz",
+        "sha256": "dd396312f8483b959d1ced23c9aa90335a0382304eae0fa0d1f08beebf6d5aeb"
+      },
+      {
+        "path": "/home/harper/Documents/vertex_lab/data/native-probes/probe_156/sweep.npz",
+        "sha256": "1a1212a423f38e815faa99075763c39ce41168846af53a345d3b5f179c7e7b01"
+      }
+    ],
+    "configs": {
+      "base": [
+        24,
+        256,
+        8,
+        false,
+        0
+      ],
+      "striped320": [
+        24,
+        320,
+        8,
+        false,
+        0,
+        true
+      ]
+    },
+    "batch_cycles": 32,
+    "work_items": 96,
+    "repeats": 201,
+    "core_latency_gpu_us": {
+      "base/split@probe_56": {
+        "p50": 159.45599973201752,
+        "p95": 192.51200556755066,
+        "p99": 199.68000054359436
+      },
+      "base/split@probe_110": {
+        "p50": 160.47999262809753,
+        "p95": 191.48799777030945,
+        "p99": 197.63199985027313
+      },
+      "base/split@probe_156": {
+        "p50": 172.03199863433838,
+        "p95": 205.82400262355804,
+        "p99": 215.83999693393707
+      },
+      "base/fused@probe_56": {
+        "p50": 157.50400722026825,
+        "p95": 189.69599902629852,
+        "p99": 198.65599274635315
+      },
+      "base/fused@probe_110": {
+        "p50": 158.39999914169312,
+        "p95": 188.1600022315979,
+        "p99": 197.63199985027313
+      },
+      "base/fused@probe_156": {
+        "p50": 169.98399794101715,
+        "p95": 204.44799959659576,
+        "p99": 211.67999505996704
+      },
+      "base/owned@probe_56": {
+        "p50": 155.45600652694702,
+        "p95": 187.391996383667,
+        "p99": 195.5839991569519
+      },
+      "base/owned@probe_110": {
+        "p50": 155.32800555229187,
+        "p95": 187.48800456523895,
+        "p99": 195.5839991569519
+      },
+      "base/owned@probe_156": {
+        "p50": 183.29599499702454,
+        "p95": 217.95199811458588,
+        "p99": 224.2559939622879
+      },
+      "base/owned_refresh@probe_56": {
+        "p50": 157.4079990386963,
+        "p95": 191.16799533367157,
+        "p99": 201.7280012369156
+      },
+      "base/owned_refresh@probe_110": {
+        "p50": 158.4320068359375,
+        "p95": 191.48799777030945,
+        "p99": 200.70399343967438
+      },
+      "base/owned_refresh@probe_156": {
+        "p50": 187.391996383667,
+        "p95": 223.23200106620789,
+        "p99": 230.3999960422516
+      },
+      "striped320/split@probe_56": {
+        "p50": 121.5360015630722,
+        "p95": 145.21600306034088,
+        "p99": 153.21600437164307
+      },
+      "striped320/split@probe_110": {
+        "p50": 120.54400146007538,
+        "p95": 145.4080045223236,
+        "p99": 153.60000729560852
+      },
+      "striped320/split@probe_156": {
+        "p50": 133.91999900341034,
+        "p95": 159.55199301242828,
+        "p99": 163.83999586105347
+      },
+      "striped320/fused@probe_56": {
+        "p50": 119.48800086975098,
+        "p95": 140.25600254535675,
+        "p99": 146.43199741840363
+      },
+      "striped320/fused@probe_110": {
+        "p50": 118.14399808645248,
+        "p95": 137.2160017490387,
+        "p99": 152.5759994983673
+      },
+      "striped320/fused@probe_156": {
+        "p50": 132.22399353981018,
+        "p95": 148.28799664974213,
+        "p99": 165.0560051202774
+      },
+      "striped320/owned@probe_56": {
+        "p50": 114.3999993801117,
+        "p95": 130.75199723243713,
+        "p99": 147.45600521564484
+      },
+      "striped320/owned@probe_110": {
+        "p50": 112.64000087976456,
+        "p95": 138.08000087738037,
+        "p99": 146.43199741840363
+      },
+      "striped320/owned@probe_156": {
+        "p50": 137.85600662231445,
+        "p95": 162.6880019903183,
+        "p99": 169.98399794101715
+      },
+      "striped320/owned_refresh@probe_56": {
+        "p50": 116.70400202274323,
+        "p95": 141.31200313568115,
+        "p99": 152.28800475597382
+      },
+      "striped320/owned_refresh@probe_110": {
+        "p50": 116.44800007343292,
+        "p95": 139.26400244235992,
+        "p99": 153.60000729560852
+      },
+      "striped320/owned_refresh@probe_156": {
+        "p50": 142.04800128936768,
+        "p95": 170.81600427627563,
+        "p99": 176.12800002098083
+      }
+    },
+    "source_hashes": {
+      "src/vertex_lab/numerics.cuh": "2a328c6eb14babe2dd8390e239c06c9db705195cb33b586065c262b73cc399ba",
+      "src/vertex_lab/__init__.py": "92efc3437e8711673a62ea491bbf699b36f6ec69c053379a2db94232d626b5fd",
+      "src/vertex_lab/packing.py": "8e9b34473d9168271f08572cd9945adcdd3b39450db28d551fde295ca2e2299e",
+      "src/vertex_lab/kernels.py": "75520ecc200f22a73ff9b619058e03d926f285e95eb76fae6de794ed58075ea4",
+      "scripts/summarize.py": "8b03c018c9e73df3e37a4922a8261ca2dd92192d4850a0236716d2cdbc2f441a",
+      "scripts/export_newton_probe.py": "7167f8c4bb72da91c23eaaa5526e4c1e1bf0140766a87024b620796a1c7ac29c",
+      "scripts/inspect_resources.py": "ce333ce29c33710956cb88a0ce9396cd2303476aacc68e6b4415a489db06ba64",
+      "scripts/check_sweep.py": "830e38f2f55c9f43954bdca314585c1b978e88b06b65a4a03a7ef0c910cfd52d",
+      "scripts/trace_stages.py": "dac806346ed99d3deaee410c805df72ab2ad302d72d82c5f6ea3c839f8d5f93a",
+      "scripts/export_force_oracle.py": "e7660fb10848310ad0f2d1f36fab90fb467c3ecd1b41763a201a08e6cb18c5d7",
+      "scripts/smoke_grid.py": "f51e5095446f7e807df5eeda32a1f39445cbc5bc2564de1eb90f6c7e79401c1f",
+      "scripts/throughput.py": "c891604813aaaaa12c747eb736a56080bbcc0534ed1e2d9e67a041f396eff27f",
+      "scripts/benchmark.py": "31052c050dd79d40fc2eb4c5fa81f7d0a03a9a843db898d3c407711a9b0595a7",
+      "scripts/export_dat_oracle.py": "beddd38ee8e59009f30f9d10d060e9ae2747a4050b24c3638878d02dcdc25259",
+      "scripts/read_trace.py": "6861a2817eda805f6fe4f59b2b5c318e6b626ad183a80952372336f5eb6735b8",
+      "tests/check_dat.py": "bb57c15b72c934a2bb918cc43d0dd60de41b449bdfafa0ec4e3012f0120e9299",
+      "tests/check_schedules.py": "57cc5a9971b86cd9765837d8b01c3b03a2efb51b223542d20e4d8ba240d8f5d6",
+      "tests/check_forces.py": "81eb686c8c21cbd704ab4196e2554c5e3a2c5672e7c7f1178cd9bc76e7a2a3fa",
+      "tests/check_sparse.py": "66a75c177360710bb5400eb72a107542c1676e098a6a84f2f33b2980faf562f4"
+    },
+    "builds_s": {
+      "base": 6.319408860988915,
+      "striped320": 5.8732483009953285
+    },
+    "checks": [
+      {
+        "name": "base/split",
+        "max_errors": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        "exact": true
+      },
+      {
+        "name": "base/fused",
+        "max_errors": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        "exact": true
+      },
+      {
+        "name": "base/owned",
+        "max_errors": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        "exact": true
+      },
+      {
+        "name": "base/owned_refresh",
+        "max_errors": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        "exact": true
+      },
+      {
+        "name": "striped320/split",
+        "max_errors": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        "exact": true
+      },
+      {
+        "name": "striped320/fused",
+        "max_errors": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        "exact": true
+      },
+      {
+        "name": "striped320/owned",
+        "max_errors": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        "exact": true
+      },
+      {
+        "name": "striped320/owned_refresh",
+        "max_errors": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        ],
+        "exact": true
+      }
+    ],
+    "summary": {
+      "base/split": {
+        "batch_gpu_us": {
+          "p50": 17813.50326538086,
+          "p95": 18324.480056762695,
+          "p99": 18421.76055908203
+        },
+        "amortized_us_per_sweep": 185.55732568105063,
+        "sweeps_per_s": 5389.170146366911,
+        "single_reset_inclusive_gpu_us": {
+          "p50": 163.455992937088,
+          "p95": 164.86400365829468,
+          "p99": 200.70399343967438
+        }
+      },
+      "base/fused": {
+        "batch_gpu_us": {
+          "p50": 17646.528244018555,
+          "p95": 18235.39161682129,
+          "p99": 18729.984283447266
+        },
+        "amortized_us_per_sweep": 183.81800254185995,
+        "sweeps_per_s": 5440.163564894984,
+        "single_reset_inclusive_gpu_us": {
+          "p50": 160.73599457740784,
+          "p95": 176.12800002098083,
+          "p99": 196.60800695419312
+        }
+      },
+      "base/owned": {
+        "batch_gpu_us": {
+          "p50": 17870.847702026367,
+          "p95": 18449.40757751465,
+          "p99": 18539.520263671875
+        },
+        "amortized_us_per_sweep": 186.15466356277466,
+        "sweeps_per_s": 5371.877238320071,
+        "single_reset_inclusive_gpu_us": {
+          "p50": 158.49600732326508,
+          "p95": 165.8879965543747,
+          "p99": 189.43999707698822
+        }
+      },
+      "base/owned_refresh": {
+        "batch_gpu_us": {
+          "p50": 18233.34312438965,
+          "p95": 18766.847610473633,
+          "p99": 19019.775390625
+        },
+        "amortized_us_per_sweep": 189.9306575457255,
+        "sweeps_per_s": 5265.0794396331285,
+        "single_reset_inclusive_gpu_us": {
+          "p50": 161.43999993801117,
+          "p95": 162.81600296497345,
+          "p99": 191.48799777030945
+        }
+      },
+      "striped320/split": {
+        "batch_gpu_us": {
+          "p50": 13527.039527893066,
+          "p95": 14005.248069763184,
+          "p99": 14303.232192993164
+        },
+        "amortized_us_per_sweep": 140.9066617488861,
+        "sweeps_per_s": 7096.896538377507,
+        "single_reset_inclusive_gpu_us": {
+          "p50": 124.92799758911133,
+          "p95": 139.26400244235992,
+          "p99": 158.720001578331
+        }
+      },
+      "striped320/fused": {
+        "batch_gpu_us": {
+          "p50": 13461.503982543945,
+          "p95": 13786.720275878906,
+          "p99": 13914.112091064453
+        },
+        "amortized_us_per_sweep": 140.2239998181661,
+        "sweeps_per_s": 7131.446837180075,
+        "single_reset_inclusive_gpu_us": {
+          "p50": 122.5920021533966,
+          "p95": 124.76799637079239,
+          "p99": 148.47999811172485
+        }
+      },
+      "striped320/owned": {
+        "batch_gpu_us": {
+          "p50": 13282.303810119629,
+          "p95": 13618.080139160156,
+          "p99": 13749.247550964355
+        },
+        "amortized_us_per_sweep": 138.3573313554128,
+        "sweeps_per_s": 7227.661810209366,
+        "single_reset_inclusive_gpu_us": {
+          "p50": 116.73600226640701,
+          "p95": 136.19199395179749,
+          "p99": 164.86400365829468
+        }
+      },
+      "striped320/owned_refresh": {
+        "batch_gpu_us": {
+          "p50": 13506.560325622559,
+          "p95": 13990.912437438965,
+          "p99": 14124.032020568848
+        },
+        "amortized_us_per_sweep": 140.69333672523499,
+        "sweeps_per_s": 7107.657144793826,
+        "single_reset_inclusive_gpu_us": {
+          "p50": 120.67200243473053,
+          "p95": 137.2160017490387,
+          "p99": 142.33599603176117
+        }
+      }
+    },
+    "environment": {
+      "torch": "2.13.0+cu130",
+      "device": "NVIDIA GeForce RTX 4060 Laptop GPU"
+    }
+  },
+  "selected_experiment": "striped320/fused: 24 blocks x 320 threads, 8 lanes/vertex, warp-interleaved vertex groups, original 3 grid barriers/color",
+  "throughput_gain_percent": 31.088831284390594,
+  "cost_reduction_percent": 23.715850526537196,
+  "membership_incremental_amortized_us": 2.3360053698221748,
+  "checks": {
+    "native_color": [
+      {
+        "frame": 56,
+        "color": 0,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "color": 1,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "color": 2,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "color": 3,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "color": 4,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "color": 5,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "color": 6,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "color": 7,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "membership_sizes_tested": [
+          205,
+          0,
+          1,
+          102,
+          205
+        ],
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "color": 0,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "color": 1,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "color": 2,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "color": 3,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "color": 4,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "color": 5,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "color": 6,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "color": 7,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "membership_sizes_tested": [
+          188,
+          0,
+          1,
+          94,
+          188
+        ],
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "color": 0,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "color": 1,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "color": 2,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "color": 3,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "color": 4,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "color": 5,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "color": 6,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "color": 7,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "membership_sizes_tested": [
+          608,
+          0,
+          1,
+          304,
+          608
+        ],
+        "exact": true
+      }
+    ],
+    "perturbed_DAT_apply": [
+      {
+        "frame": 56,
+        "case": 0,
+        "color": 0,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 0,
+        "color": 1,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 0,
+        "color": 2,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 0,
+        "color": 3,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 0,
+        "color": 4,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 0,
+        "color": 5,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 0,
+        "color": 6,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 0,
+        "color": 7,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 1,
+        "color": 0,
+        "truncated": 53,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 1,
+        "color": 1,
+        "truncated": 54,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 1,
+        "color": 2,
+        "truncated": 52,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 1,
+        "color": 3,
+        "truncated": 53,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 1,
+        "color": 4,
+        "truncated": 52,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 1,
+        "color": 5,
+        "truncated": 53,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 1,
+        "color": 6,
+        "truncated": 53,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 1,
+        "color": 7,
+        "truncated": 53,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 2,
+        "color": 0,
+        "truncated": 61,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 2,
+        "color": 1,
+        "truncated": 61,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 2,
+        "color": 2,
+        "truncated": 61,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 2,
+        "color": 3,
+        "truncated": 61,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 2,
+        "color": 4,
+        "truncated": 61,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 2,
+        "color": 5,
+        "truncated": 61,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 2,
+        "color": 6,
+        "truncated": 61,
+        "exact": true
+      },
+      {
+        "frame": 56,
+        "case": 2,
+        "color": 7,
+        "truncated": 61,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 0,
+        "color": 0,
+        "truncated": 1,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 0,
+        "color": 1,
+        "truncated": 1,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 0,
+        "color": 2,
+        "truncated": 1,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 0,
+        "color": 3,
+        "truncated": 1,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 0,
+        "color": 4,
+        "truncated": 1,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 0,
+        "color": 5,
+        "truncated": 1,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 0,
+        "color": 6,
+        "truncated": 1,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 0,
+        "color": 7,
+        "truncated": 1,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 1,
+        "color": 0,
+        "truncated": 49,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 1,
+        "color": 1,
+        "truncated": 50,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 1,
+        "color": 2,
+        "truncated": 49,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 1,
+        "color": 3,
+        "truncated": 49,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 1,
+        "color": 4,
+        "truncated": 49,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 1,
+        "color": 5,
+        "truncated": 49,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 1,
+        "color": 6,
+        "truncated": 49,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 1,
+        "color": 7,
+        "truncated": 50,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 2,
+        "color": 0,
+        "truncated": 60,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 2,
+        "color": 1,
+        "truncated": 60,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 2,
+        "color": 2,
+        "truncated": 60,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 2,
+        "color": 3,
+        "truncated": 60,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 2,
+        "color": 4,
+        "truncated": 60,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 2,
+        "color": 5,
+        "truncated": 60,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 2,
+        "color": 6,
+        "truncated": 60,
+        "exact": true
+      },
+      {
+        "frame": 110,
+        "case": 2,
+        "color": 7,
+        "truncated": 60,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 0,
+        "color": 0,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 0,
+        "color": 1,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 0,
+        "color": 2,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 0,
+        "color": 3,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 0,
+        "color": 4,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 0,
+        "color": 5,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 0,
+        "color": 6,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 0,
+        "color": 7,
+        "truncated": 0,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 1,
+        "color": 0,
+        "truncated": 98,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 1,
+        "color": 1,
+        "truncated": 98,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 1,
+        "color": 2,
+        "truncated": 98,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 1,
+        "color": 3,
+        "truncated": 97,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 1,
+        "color": 4,
+        "truncated": 97,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 1,
+        "color": 5,
+        "truncated": 98,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 1,
+        "color": 6,
+        "truncated": 98,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 1,
+        "color": 7,
+        "truncated": 98,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 2,
+        "color": 0,
+        "truncated": 108,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 2,
+        "color": 1,
+        "truncated": 108,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 2,
+        "color": 2,
+        "truncated": 108,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 2,
+        "color": 3,
+        "truncated": 108,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 2,
+        "color": 4,
+        "truncated": 108,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 2,
+        "color": 5,
+        "truncated": 108,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 2,
+        "color": 6,
+        "truncated": 108,
+        "exact": true
+      },
+      {
+        "frame": 156,
+        "case": 2,
+        "color": 7,
+        "truncated": 108,
+        "exact": true
+      }
+    ]
+  },
+  "resources": {
+    "base": [
+      {
+        "mode": 0,
+        "block_threads": 256,
+        "grid_blocks": 24,
+        "registers_per_thread": 128,
+        "local_bytes_per_thread": 0,
+        "static_shared_bytes": 0,
+        "resident_blocks_per_SM": 2,
+        "cooperative_grid_capacity": 48
+      },
+      {
+        "mode": 4,
+        "block_threads": 256,
+        "grid_blocks": 24,
+        "registers_per_thread": 162,
+        "local_bytes_per_thread": 48,
+        "static_shared_bytes": 0,
+        "resident_blocks_per_SM": 1,
+        "cooperative_grid_capacity": 24
+      },
+      {
+        "mode": 7,
+        "block_threads": 256,
+        "grid_blocks": 24,
+        "registers_per_thread": 128,
+        "local_bytes_per_thread": 48,
+        "static_shared_bytes": 0,
+        "resident_blocks_per_SM": 2,
+        "cooperative_grid_capacity": 48
+      }
+    ],
+    "striped": [
+      {
+        "mode": 0,
+        "block_threads": 320,
+        "grid_blocks": 24,
+        "registers_per_thread": 128,
+        "local_bytes_per_thread": 0,
+        "static_shared_bytes": 0,
+        "resident_blocks_per_SM": 1,
+        "cooperative_grid_capacity": 24
+      },
+      {
+        "mode": 4,
+        "block_threads": 320,
+        "grid_blocks": 24,
+        "registers_per_thread": 155,
+        "local_bytes_per_thread": 48,
+        "static_shared_bytes": 0,
+        "resident_blocks_per_SM": 1,
+        "cooperative_grid_capacity": 24
+      },
+      {
+        "mode": 7,
+        "block_threads": 320,
+        "grid_blocks": 24,
+        "registers_per_thread": 128,
+        "local_bytes_per_thread": 48,
+        "static_shared_bytes": 0,
+        "resident_blocks_per_SM": 1,
+        "cooperative_grid_capacity": 24
+      }
+    ],
+    "membership-corrected": [
+      {
+        "mode": 9,
+        "block_threads": 256,
+        "grid_blocks": 1,
+        "dynamic_shared_bytes": 26412,
+        "registers_per_thread": 20,
+        "local_bytes_per_thread": 0,
+        "static_shared_bytes": 0,
+        "resident_blocks_per_SM": 3,
+        "cooperative_grid_capacity": 72
+      }
+    ]
+  },
+  "counters": {
+    "base-fused": {
+      "gpu__time_duration.sum": {
+        "value": 232.544,
+        "unit": "us"
+      },
+      "dram__cycles_active.avg.pct_of_peak_sustained_elapsed": {
+        "value": 6.761649,
+        "unit": "%"
+      },
+      "dram__bytes.sum.per_second": {
+        "value": 17.290766,
+        "unit": "Gbyte/s"
+      },
+      "sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+        "value": 10.803077,
+        "unit": "%"
+      },
+      "lts__t_sector_hit_rate.pct": {
+        "value": 87.962567,
+        "unit": "%"
+      },
+      "l1tex__t_sector_hit_rate.pct": {
+        "value": 79.244289,
+        "unit": "%"
+      },
+      "sm__warps_active.avg.pct_of_peak_sustained_active": {
+        "value": 16.65239,
+        "unit": "%"
+      },
+      "smsp__warps_eligible.avg.per_cycle_active": {
+        "value": 0.157834,
+        "unit": "warp"
+      },
+      "smsp__average_warp_latency_per_inst_issued.ratio": {
+        "value": 17.535415,
+        "unit": "cycle"
+      },
+      "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio": {
+        "value": 8.525651,
+        "unit": "inst"
+      },
+      "launch__registers_per_thread": {
+        "value": 162.0,
+        "unit": "register/thread"
+      }
+    },
+    "striped320-fused": {
+      "gpu__time_duration.sum": {
+        "value": 170.816,
+        "unit": "us"
+      },
+      "dram__cycles_active.avg.pct_of_peak_sustained_elapsed": {
+        "value": 11.567247,
+        "unit": "%"
+      },
+      "dram__bytes.sum.per_second": {
+        "value": 29.578868,
+        "unit": "Gbyte/s"
+      },
+      "sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+        "value": 14.374871,
+        "unit": "%"
+      },
+      "lts__t_sector_hit_rate.pct": {
+        "value": 89.032539,
+        "unit": "%"
+      },
+      "l1tex__t_sector_hit_rate.pct": {
+        "value": 77.119305,
+        "unit": "%"
+      },
+      "sm__warps_active.avg.pct_of_peak_sustained_active": {
+        "value": 20.820433,
+        "unit": "%"
+      },
+      "smsp__warps_eligible.avg.per_cycle_active": {
+        "value": 0.216984,
+        "unit": "warp"
+      },
+      "smsp__average_warp_latency_per_inst_issued.ratio": {
+        "value": 17.088561,
+        "unit": "cycle"
+      },
+      "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio": {
+        "value": 7.852618,
+        "unit": "inst"
+      },
+      "launch__registers_per_thread": {
+        "value": 155.0,
+        "unit": "register/thread"
+      }
+    },
+    "striped320-owned": {
+      "gpu__time_duration.sum": {
+        "value": 165.44,
+        "unit": "us"
+      },
+      "dram__cycles_active.avg.pct_of_peak_sustained_elapsed": {
+        "value": 9.199741,
+        "unit": "%"
+      },
+      "dram__bytes.sum.per_second": {
+        "value": 23.514894,
+        "unit": "Gbyte/s"
+      },
+      "sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+        "value": 14.820763,
+        "unit": "%"
+      },
+      "lts__t_sector_hit_rate.pct": {
+        "value": 96.267555,
+        "unit": "%"
+      },
+      "l1tex__t_sector_hit_rate.pct": {
+        "value": 77.026822,
+        "unit": "%"
+      },
+      "sm__warps_active.avg.pct_of_peak_sustained_active": {
+        "value": 20.819178,
+        "unit": "%"
+      },
+      "smsp__warps_eligible.avg.per_cycle_active": {
+        "value": 0.204404,
+        "unit": "warp"
+      },
+      "smsp__average_warp_latency_per_inst_issued.ratio": {
+        "value": 16.706528,
+        "unit": "cycle"
+      },
+      "smsp__average_warps_issue_stalled_barrier_per_issue_active.ratio": {
+        "value": 7.592333,
+        "unit": "inst"
+      },
+      "launch__registers_per_thread": {
+        "value": 128.0,
+        "unit": "register/thread"
+      }
+    }
+  },
+  "stage_trace": {
+    "scope": "Nsight Systems instrumented split Graph; kernel durations exclude between-kernel gaps",
+    "sweeps": 30,
+    "stages": {
+      "local": {
+        "sum_per_sweep_p50_us": 151.485,
+        "mean_kernel_us": 24.2303
+      },
+      "DAT": {
+        "sum_per_sweep_p50_us": 27.838499999999996,
+        "mean_kernel_us": 3.5093625000000004
+      },
+      "apply": {
+        "sum_per_sweep_p50_us": 19.935,
+        "mean_kernel_us": 2.5540666666666665
+      },
+      "dual": {
+        "sum_per_sweep_p50_us": 2.848,
+        "mean_kernel_us": 3.169033333333333
+      }
+    },
+    "all_kernel_sum_p50_us": 202.107
+  },
+  "external_sources_unchanged": {
+    "/home/harper/Documents/moto_sim/tests/python/experiment_newton_dat_soft_gripper.py": "6f11c8728c0f70413e22bd5ce2196320243fe49a15ef473af95aadfba2d1d320",
+    "/home/harper/Documents/moto_sim/tests/python/newton_soft_gripper_scene.py": "6e53d0814c6cab95497ae2a1e8d1e28d0d9e8f8535fc42adecd6e1845365ffaf",
+    "/home/harper/Apps/newton/newton/_src/solvers/vbd/soft_avbd.py": "2d99e058b2ed38fb7501d9c01c5253939c0eff6ec3d07c775703452e01280f8a",
+    "/home/harper/Apps/newton/newton/_src/solvers/vbd/solver_vbd.py": "5705f1516419b423f7a6503dec54c57cd809e338d61e7f914abca2c2eaf5e59b",
+    "/home/harper/Apps/newton/newton/_src/solvers/vbd/particle_vbd_kernels.py": "2a99d2efa56d9b91c0a3fbaf48dda080638c82606cb2a82d721459348d1016eb",
+    "/home/harper/Documents/moto_sim/tests/python/newton_dat_sweep.py": "48384dda5f23c0e1f8eb7a78737f4d8534a462094346108e6cdc542d5d904699"
+  },
+  "resource_inspector_sha256": "3b36291e4bae9eb6a56b63564f172fb48809ee091215c857dba97d5261b4837d",
+  "limitations": [
+    "Prepared real-state work items restored on device; not consecutive physical timesteps or a dynamic grasp result.",
+    "No collision detection/contact geometry/history refresh, predictor, transfers or rendering in timed scope.",
+    "Original scene refreshes candidates every sweep; owned_refresh includes its new endpoint membership rebuild every item.",
+    "Nsight Compute is separate, replayed and unlocked-clock profiling; do not substitute its durations for unprofiled timing.",
+    "Sparse union update and several layouts did not improve throughput; two-barrier ownership is worse on the larger candidate state.",
+    "Desktop clocks/scheduling are unlocked; no hard latency guarantee or quantitative distance to global optimum."
+  ]
+}

@@ -39,3 +39,32 @@ Scope ends at one prepared sweep with original per-color DAT and final dual upda
 - [x] State evidence limits and next measurements. Existing 501-sample tests restore/synchronize outside each timed sweep and measure isolated warm latency, not sustained evolving-state or multi-scene throughput. A 1–2% net gain cannot separate saved communication from increased resource/wait costs, nor bound a redesigned fusion's potential. Need phase timing, cache/traffic/stall counters and sustained execution at fixed physics budget. Independent-scene batching is a separate workload assumption; consecutive steps of one scene remain dependent.
 
 Observed layout inefficiency: each color has 796–875 vertices versus 768 vertex groups/grid pass, leaving a sparse second pass. DAT has 188–608 candidates, assigned to only 1–3 blocks while the cooperative grid has 24. These facts motivate measuring alternatives; neither active-thread fraction nor occupancy alone determines throughput. No kernel, contract or mathematical changes were made for this analysis. References: [TileLang autotuning](https://www.tilelang.com/programming_guides/autotuning.html), [CUDA cooperative groups](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cooperative-groups.html), [CUDA memory hierarchy](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html).
+
+2026-09-24 authorized throughput experiments (same contract/math, no production adoption):
+
+- [x] Measure stage costs and obtain hardware counters where accessible.
+- [x] Compare explicit work layouts, fusion scope and reduced per-color state traffic, preserving the original map.
+- [x] Validate candidates against the original split core and native real-state oracles before timing.
+- [x] Measure sustained prepared-workload throughput and single-sweep latency; distinguish from evolving physical simulation.
+- [x] Record measured tradeoffs, unresolved limits and reproduction commands.
+
+Selected experiment: **24 × 320 threads, 8 lanes/vertex, warp-interleaved groups, original three grid barriers/color**. Each color fits in one grid pass rather than two. Vertex-slot use rises from 53.7% to 86.0% (a mapping count, not measured GPU utilization). Per-warp vertex groups remain intact, preserving local reduction order. Merely spreading DAT candidates or sparsely applying the current-color/endpoint union did not improve throughput; several 4-lane/128-thread alternatives were slower.
+
+Final unprofiled measurements interleave eight variants. Each batch graph executes 96 device-restored prepared inputs (three real states × 32), with 201 samples/variant. Restores are included; collision/preparation/transfers are not. All final variants are bitwise identical on the three states. The proposed layout also passes 24 native color comparisons; sparse/owned apply passes 72 perturbed cases, 56 with truncation; GPU endpoint construction passes 15 shrinking/growing/empty membership cases.
+
+| Variant | Amortized µs/prepared sweep | Prepared sweeps/s | Grid barriers/sweep |
+|---|---:|---:|---:|
+| Initial split Graph | 185.56 | 5,389 | kernel boundaries |
+| Initial fused Graph | 183.82 | 5,440 | 24 |
+| Interleaved 320-thread split Graph | 140.91 | 7,097 | kernel boundaries |
+| Interleaved 320-thread fused Graph | 140.22 | 7,131 | 24 |
+| Interleaved two-barrier ownership | 138.36 | 7,228 | 16 |
+| Same, with endpoint rebuild every item | 140.69 | 7,108 | 16 |
+
+The selected three-barrier layout improves throughput 31.09% and reduces amortized cost 23.72% against initial fusion. Separately, 301 samples/state/variant exclude restores from single-sweep latency: initial fusion p50 is 157.50/158.40/169.98µs; selected fusion is 119.49/118.14/132.22µs (frames56/110/156). Do not interchange these latency and sustained-throughput measurements.
+
+Two-barrier ownership assigns all candidate reads and endpoint writes to one block, separated by a block barrier. Non-candidate current-color vertices can be updated concurrently because DAT never reads them. Final grid synchronization publishes all positions. It saves ~5µs on the smaller candidate states, but the larger state costs 137.86µs versus 132.22µs for three-barrier fusion, before endpoint rebuild. The original scene refreshes candidates every sweep (`particle_collision_detection_interval=1`); its GPU membership rebuild adds ~2.34µs/item in the mixed throughput test. The builder uses one 256-thread block, 20 registers/thread and 26,412 dynamic shared bytes. No adaptive candidate-count threshold is adopted from only these states.
+
+Nsight Systems' separate instrumented split trace attributes roughly 75% of summed kernel time to local solves, 14% to DAT and 10% to apply. Its ~202µs summed median is perturbed and not a replacement for unprofiled timing. Initial counter access was denied; user-authorized administrator profiling succeeded without changing driver policy. Warm Nsight Compute sampling reports achieved occupancy 16.65% → 20.82%, registers/thread 162 → 155 and eligible warps/scheduler 0.158 → 0.217 for initial versus selected fusion. The selected sample has ~89% L2 hit rate, ~12% DRAM utilization and ~14% compute throughput. Barrier stalls remain ~46% of average warp issue latency; this is not 46% of wall time or a promised speedup. There is substantial latency/parallelism inefficiency, but no defensible multiplier to the theoretical optimum yet.
+
+Failures/limitations: the first indirect sparse-update expression stalled a TileLang IR hoisting pass; it was interrupted and replaced with an inline helper. Resource inspection initially omitted dynamic shared memory for the new builder; the corrected occupancy query includes its actual 26,412-byte launch allocation. Raw failed attempts and counter reports are retained outside Git. All six external source hashes remain unchanged. No new dynamic simulation/grasp result is claimed. Reproduction is in [README](../../README.md); verified details and source hashes are in [throughput-results.json](throughput-results.json).

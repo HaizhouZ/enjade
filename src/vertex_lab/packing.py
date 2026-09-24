@@ -20,6 +20,10 @@ INT = {
     "contact_offsets": 18,
     "contact_inc": 19,
     "dat_candidates": 20,
+    "update_offsets": 21,
+    "update_ids": 22,
+    "dat_vertices": 23,
+    "dat_mask": 25,
 }
 FLOAT = {
     "particle_mass": 32,
@@ -72,7 +76,21 @@ def pack(a):
         ("contact", "contact_ids"),
     ]:
         a[name + "_offsets"], a[name + "_inc"] = incidence(a[key], n)
+    a["dat_vertices"] = np.unique(a["dat_candidates"][:, 1:]).astype(np.int32)
+    a["dat_mask"] = np.zeros(n, dtype=np.int32)
+    a["dat_mask"][a["dat_vertices"]] = 1
+    updates = [
+        np.union1d(a["dat_vertices"], np.flatnonzero(colors == c)).astype(np.int32)
+        for c in range(nc)
+    ]
+    a["update_ids"] = np.concatenate(updates)
+    a["update_offsets"] = np.r_[0, np.cumsum([len(v) for v in updates])].astype(
+        np.int32
+    )
     header = np.zeros(64, dtype=np.int32)
+    header[24] = len(a["dat_vertices"])
+    # Reserve room for GPU rebuilds when candidate membership changes.
+    a["dat_vertices"] = np.pad(a["dat_vertices"], (0, n - len(a["dat_vertices"])))
     header[:4] = [n, nc, len(a["dat_candidates"]), len(a["contact_ids"])]
     ints = [header]
     floats = []

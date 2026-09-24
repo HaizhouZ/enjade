@@ -510,5 +510,38 @@ D void dual(int id, const int *I, const float *F, const float *q, float *lam,
   if (dot(f, n) > 0)
     ks[id] += p[6] * fmaxf(depth, 0.f);
 }
+// Index lists are rebuilt whenever collision candidates change. They contain
+// the current color and all candidate endpoints; other state is unchanged.
+D void apply_sparse(int index, int color, const int *I, const float *F,
+                    float *q, float *d, const float *ts) {
+  int begin = I[I[21] + color], end = I[I[21] + color + 1];
+  if (index >= end - begin) return;
+  int v = I[I[22] + begin + index];
+  V delta = load(d, v) * ts[v];
+  store(d, v, delta);
+  store(q, v, load(F + I[35], v) + delta);
+}
+D void apply_dat_vertex(int index, const int *I, const float *F,
+                        float *q, float *d, const float *ts) {
+  if (index >= I[24]) return;
+  int v = I[I[23] + index];
+  V delta = load(d, v) * ts[v];
+  store(d, v, delta);
+  store(q, v, load(F + I[35], v) + delta);
+}
+D void apply_non_candidate(int v, int color, const int *I, const float *F,
+                          float *q, float *d) {
+  if (v >= I[0] || I[I[25] + v] || I[I[5] + v] != color) return;
+  store(q, v, load(F + I[35], v) + load(d, v));
+}
+D void mark_candidate(int id, const int *I, int *mask) {
+  if (id >= I[2]) return;
+  for (int j = 0; j < 4; ++j) atomicExch(mask + I[I[20] + 5*id + 1+j], 1);
+}
+D void emit_member(int v, int n, const int *mask, int *I) {
+  if (v >= n) return;
+  I[I[25] + v] = mask[v];
+  if (mask[v]) I[I[23] + atomicAdd(I+24, 1)] = v;
+}
 #undef D
 } // namespace vl
