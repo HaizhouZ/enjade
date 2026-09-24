@@ -8,7 +8,7 @@ The first experiment preserves the original material/contact laws and color orde
 - [Mathematical interface](docs/math/per-color.md)
 - [Progress and evidence](docs/records/per-color.md)
 
-The prototype uses TileLang for work distribution, color/stage loops and cooperative grid barriers, with inline CUDA helpers preserving the original numerical formulas. Both split and fused paths already retain local force/Hessian intermediates in registers.
+The baseline uses TileLang for work distribution, color/stage loops and cooperative grid barriers, with inline CUDA helpers preserving the original numerical formulas. Both split and fused paths already retain local force/Hessian intermediates in registers. The independent `tile_local.py` experiment expresses all local material/contact math, adjacency reduction and the 3×3 update directly in TileLang; its thread layout is compiler-inferred. DAT and dual still use the validated baseline kernels.
 
 The current recommended experiment uses **24 blocks × 320 threads, 8 lanes/vertex, with warp groups interleaved across blocks**. On RTX 4060 Laptop, the three real 6603-vertex states give **118–132 µs median GPU latency per prepared 8-color sweep**, versus 158–170 µs for the initial fused layout. Sustained prepared-workload throughput improves **31%**, including device-side work-item restores. This is principally a work-mapping improvement. The original three grid barriers per color remain.
 
@@ -55,3 +55,19 @@ After exporting the inputs above:
 Each throughput graph executes 96 prepared real-state work items sequentially, restoring state on the device before each one. The restore cost is included; there is no host synchronization between work items. `core_latency_gpu_us` separately times one sweep with restores outside the interval. `owned_refresh` rebuilds DAT endpoint membership on the GPU every item, matching the original scene's per-sweep candidate refresh requirement. It still excludes collision detection itself.
 
 `scripts/trace_stages.py` supports Nsight Systems CUDA-graph node tracing; `scripts/read_trace.py` summarizes the exported SQLite trace. `scripts/profile_admin.sh` profiles warmed kernels with Nsight Compute; temporary administrator privileges may be needed for counters. It never changes driver settings. Profiling is run separately from throughput timing. The endpoint builder uses 26,412 bytes of **dynamic** shared memory; pass `--dynamic-shared-bytes 26412 --threads 256 --blocks 1 --modes 9` when inspecting its resources. Output directories must be new for each run.
+
+
+## Tile-expression experiment
+
+The current pure TileLang local path passes the captured-state checks but is slower: approximately 184 µs per device-restored prepared sweep, versus 143 µs for matched split and 141 µs for existing fusion. It remains an independent experiment. See [tile evidence](docs/records/tile-results.json).
+
+```sh
+for kind in 0 1 2 3; do
+  .venv/bin/python scripts/check_tile.py data/native-probes/probe_156/sweep.npz --kind "$kind" --output "results/tile-component-final-$kind"
+done
+.venv/bin/python scripts/check_tile_branches.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --output results/tile-branches
+.venv/bin/python scripts/bench_tile.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --samples 201 --output results/tile-final
+.venv/bin/python scripts/tile_resources.py results/tile-final
+```
+
+The local tile requires validated packed adjacency indices and a color capacity covering every color. Partial tiles and CSR tails have explicit masks; compiler-inserted automatic memory checks are disabled because that pass stalled on these indirect expressions. Hardware counters and full dynamic simulation are outside this comparison.

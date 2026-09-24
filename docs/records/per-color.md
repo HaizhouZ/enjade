@@ -68,3 +68,28 @@ Two-barrier ownership assigns all candidate reads and endpoint writes to one blo
 Nsight Systems' separate instrumented split trace attributes roughly 75% of summed kernel time to local solves, 14% to DAT and 10% to apply. Its ~202µs summed median is perturbed and not a replacement for unprofiled timing. Initial counter access was denied; user-authorized administrator profiling succeeded without changing driver policy. Warm Nsight Compute sampling reports achieved occupancy 16.65% → 20.82%, registers/thread 162 → 155 and eligible warps/scheduler 0.158 → 0.217 for initial versus selected fusion. The selected sample has ~89% L2 hit rate, ~12% DRAM utilization and ~14% compute throughput. Barrier stalls remain ~46% of average warp issue latency; this is not 46% of wall time or a promised speedup. There is substantial latency/parallelism inefficiency, but no defensible multiplier to the theoretical optimum yet.
 
 Failures/limitations: the first indirect sparse-update expression stalled a TileLang IR hoisting pass; it was interrupted and replaced with an inline helper. Resource inspection initially omitted dynamic shared memory for the new builder; the corrected occupancy query includes its actual 26,412-byte launch allocation. Raw failed attempts and counter reports are retained outside Git. All six external source hashes remain unchanged. No new dynamic simulation/grasp result is claimed. Reproduction is in [README](../../README.md); verified details and source hashes are in [throughput-results.json](throughput-results.json).
+
+2026-09-24 user requests trying tile-level expression, after questioning manual warp/lane mapping. Scope follows the tile extension in the experiment contract; the preserved mathematical map is unchanged.
+
+- [x] Port local assembly/reduction/update to TileLang without an opaque CUDA local solver.
+- [x] Check components, native color entries, contact branches and complete prepared sweeps.
+- [x] Compare compiler-inferred layouts and bounded tile configurations against the existing core at matched budgets.
+- [x] Record generated resources, timings, failed attempts and practical limitations; commit the experiment.
+
+The pure TileLang path uses a logical vertex × adjacency tile with 12 force/Hessian entries per point, `T.Parallel`, register fragments and `T.reduce_sum`. All membrane, bending, tet, contact and 3×3 solve arithmetic is expressed in TileLang. There are no local CUDA helper calls, thread IDs, warp shuffles or explicit layout hints in that path. Six tile/thread configurations were searched explicitly; this is not automatic tuning. DAT/dual are unchanged baseline kernels, so the experiment isolates local computation, not a new cross-color fusion.
+
+Verification: 32 native component checks, 144 tile/native color-entry checks and 18 tile prepared sweeps pass the original tolerances. Maximum local displacement discrepancy is 0.432 nm; completed positions differ by at most 29.8 nm and dual by 2.98e-6 N. Exact depth/friction-clamp/activation/approach branch comparisons agree for all 98,728 contact rows across 24 color entries. DAT truncation membership agrees exactly. These are captured-state tests, not a dynamic grasp validation.
+
+Final unprofiled, interleaved comparison uses 201 samples/variant and 96 device-restored inputs/batch. Best sustained tile is 8 vertices × 8 adjacency partitions with 64 threads; 16 × 8 with 128 threads is nearly tied. Source hashes, all configurations, GPU/host p50/p95/p99 and correctness checks are in [tile-results.json](tile-results.json).
+
+| Variant | Single GPU p50 µs: frame56 / 110 / 156 | Amortized µs/prepared sweep |
+|---|---|---:|
+| Existing optimized split | 138.94 / 141.31 / 158.62 | 142.81 |
+| Existing optimized fusion | 119.46 / 118.78 / 133.12 | 141.34 |
+| Best tile, same split DAT/dual | 155.65 / 153.60 / 173.92 | 184.43 |
+
+The tile path costs 29.1% more per restored work item than matched split and 30.5% more than fusion. Color-3 local kernel p50 is 16.1–17.3 µs versus 12.3–13.3 µs. Single-sweep tile p99 is 197.6–223.1 µs; clocks were not locked, and these observed percentiles are not latency bounds. The baseline recommendation remains unchanged.
+
+Generated best-tile resources: 110 ordinary blocks × 64 threads, 147 registers/thread, zero local/shared bytes, up to 6 resident blocks/SM by the occupancy API. Matched CUDA local solve uses 24 × 320, 128 registers/thread and zero local/shared bytes. The compiler infers 8-thread adjacency reductions. Tile local kernels use warp reductions and no block/grid barriers; a full split sweep still has 25 ordered kernel nodes (three/color plus dual). It creates no explicit cross-color state residency. These resource/code facts do not isolate a single cause of slowdown or establish a TileLang performance ceiling; new tile hardware counters were not collected.
+
+Compiler failures were resolved: local tile operations inside parallel loops and inconsistent fragment indexing required scalar initialization and uniform fragment accesses. Automatic safe-memory legalization stalled on nested CSR indices; the experiment disables that pass, validates input indices on the host and retains explicit tile/CSR masks. Static small-loop expansion and constant-index tet row selection remove an initial 40-byte local stack, without a material timing gain. Cold complete-kernel compilation takes roughly 7–8 s; cached construction 0.08–0.14 s, outside timings. Six external simulation source hashes remain unchanged. No production adoption or mathematical-law change was made.

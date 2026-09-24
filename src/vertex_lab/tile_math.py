@@ -1,0 +1,410 @@
+# ruff: noqa: E741
+# I is the packed integer input, matching the preserved CUDA oracle.
+"""Original local numerical laws expressed in TileLang, without CUDA helpers.
+
+Adapted from the attributed Newton expressions in numerics.cuh (Apache-2.0).
+All thread mapping is left to the enclosing tile program and layout inference.
+"""
+
+import tilelang.language as T
+
+
+def dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def determinant(a):
+    return (
+        a[0, 0] * (a[1, 1] * a[2, 2] - a[1, 2] * a[2, 1])
+        - a[0, 1] * (a[1, 0] * a[2, 2] - a[1, 2] * a[2, 0])
+        + a[0, 2] * (a[1, 0] * a[2, 1] - a[1, 1] * a[2, 0])
+    )
+
+
+def signed_floor(x):
+    return T.call_pure_extern("float32", "copysignf", T.max(T.abs(x), 1e-6), x)
+
+
+@T.macro
+def cross(a, b, out):
+    for k in T.unroll(3):
+        out[k] = a[(k + 1) % 3] * b[(k + 2) % 3] - a[(k + 2) % 3] * b[(k + 1) % 3]
+
+
+@T.macro
+def outer(h, a, b, scale):
+    for i in T.unroll(3):
+        for j in T.unroll(3):
+            h[i, j] += scale * a[i] * b[j]
+
+
+@T.macro
+def membrane(e, order, I, F, Q, dt, force, h):
+    p = T.alloc_local((4,), "float32")
+    f0 = T.alloc_local((3,), "float32")
+    f1 = T.alloc_local((3,), "float32")
+    g0 = T.alloc_local((3,), "float32")
+    g1 = T.alloc_local((3,), "float32")
+    ff = T.alloc_local((3,), "float32")
+    dj = T.alloc_local((3,), "float32")
+    w = T.alloc_local((3,), "float32")
+    hh = T.alloc_local((3, 3), "float32")
+    mu = F[I[37] + 5 * e]
+    lam = F[I[37] + 5 * e + 1]
+    damp = F[I[37] + 5 * e + 2]
+    if mu > 0 or lam > 0:
+        a = I[I[8] + 3 * e]
+        b = I[I[8] + 3 * e + 1]
+        c = I[I[8] + 3 * e + 2]
+        for k in T.unroll(4):
+            p[k] = F[I[36] + 4 * e + k]
+        for k in T.unroll(3):
+            e0 = Q[b, k] - Q[a, k]
+            e1 = Q[c, k] - Q[a, k]
+            f0[k] = e0 * p[0] + e1 * p[2]
+            f1[k] = e0 * p[1] + e1 * p[3]
+        aa = dot(f0, f0)
+        bb = dot(f1, f1)
+        ab = dot(f0, f1)
+        J = T.sqrt(T.max(aa * bb - ab * ab, 1e-20))
+        invJ = 1.0 / J
+        ln = lam + mu
+        alpha = 1.0 + mu / signed_floor(ln)
+        s = ln * (J - alpha)
+        m0 = (
+            p[0] * T.float32(order == 1)
+            - p[0] * T.float32(order == 0)
+            + p[2] * T.float32(order == 2)
+            - p[2] * T.float32(order == 0)
+        )
+        m1 = (
+            p[1] * T.float32(order == 1)
+            - p[1] * T.float32(order == 0)
+            + p[3] * T.float32(order == 2)
+            - p[3] * T.float32(order == 0)
+        )
+        for k in T.unroll(3):
+            g0[k] = (f0[k] * bb - f1[k] * ab) * invJ
+            g1[k] = (f1[k] * aa - f0[k] * ab) * invJ
+            ff[k] = -((mu * f0[k] + s * g0[k]) * m0 + (mu * f1[k] + s * g1[k]) * m1)
+            dj[k] = g0[k] * m0 + g1[k] * m1
+            w[k] = f1[k] * m0 - f0[k] * m1
+        r = T.max(0.0, s) / J
+        diag = mu * (m0 * m0 + m1 * m1) + r * (
+            m0 * m0 * bb + m1 * m1 * aa - 2.0 * m0 * m1 * ab
+        )
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                hh[i, j] = T.if_then_else(i == j, diag, 0.0)
+        outer(hh, dj, dj, ln - r)
+        outer(hh, w, w, -r)
+        if damp > 0:
+            p0 = T.alloc_local((3,), "float32")
+            p1 = T.alloc_local((3,), "float32")
+            v0 = T.alloc_local((3,), "float32")
+            v1 = T.alloc_local((3,), "float32")
+            v2 = T.alloc_local((3,), "float32")
+            for k in T.unroll(3):
+                e0p = F[I[33] + 3 * b + k] - F[I[33] + 3 * a + k]
+                e1p = F[I[33] + 3 * c + k] - F[I[33] + 3 * a + k]
+                p0[k] = e0p * p[0] + e1p * p[2]
+                p1[k] = e0p * p[1] + e1p * p[3]
+                v0[k] = (2.0 * m0) * f0[k]
+                v1[k] = m0 * f1[k] + m1 * f0[k]
+                v2[k] = (2.0 * m1) * f1[k]
+            r0 = (aa - dot(p0, p0)) / dt
+            r1 = (ab - dot(p0, p1)) / dt
+            r2 = (bb - dot(p1, p1)) / dt
+            for k in T.unroll(3):
+                ff[k] += -damp * (v0[k] * r0 + v1[k] * (2.0 * r1) + v2[k] * r2)
+            outer(hh, v0, v0, damp / dt)
+            outer(hh, v1, v1, 2.0 * damp / dt)
+            outer(hh, v2, v2, damp / dt)
+        area = F[I[38] + e]
+        for k in T.unroll(3):
+            force[k] += ff[k] * area
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                h[i, j] += hh[i, j] * area
+
+
+@T.macro
+def tet(e, order, I, F, Q, dt, force, h):
+    p = T.alloc_local((3, 3), "float32")
+    edges = T.alloc_local((3, 3), "float32")
+    f = T.alloc_local((3, 3), "float32")
+    cof = T.alloc_local((3, 3), "float32")
+    m = T.alloc_local((3,), "float32")
+    cm = T.alloc_local((3,), "float32")
+    mu = F[I[40] + 3 * e]
+    lam = F[I[40] + 3 * e + 1]
+    damp = F[I[40] + 3 * e + 2]
+    ln = lam + mu
+    if mu > 0 or lam > 0:
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                p[i, j] = F[I[39] + 9 * e + 3 * i + j]
+        vol = 1.0 / (determinant(p) * 6.0)
+        a = I[I[9] + 4 * e]
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                edges[i, j] = Q[I[I[9] + 4 * e + i + 1], j] - Q[a, j]
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                f[i, j] = (
+                    edges[0, j] * p[0, i]
+                    + edges[1, j] * p[1, i]
+                    + edges[2, j] * p[2, i]
+                )
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                cof[i, j] = (
+                    f[(i + 1) % 3, (j + 1) % 3] * f[(i + 2) % 3, (j + 2) % 3]
+                    - f[(i + 1) % 3, (j + 2) % 3] * f[(i + 2) % 3, (j + 1) % 3]
+                )
+        J = f[0, 0] * cof[0, 0] + f[0, 1] * cof[0, 1] + f[0, 2] * cof[0, 2]
+        alpha = 1.0 + mu / signed_floor(ln)
+        s = ln * (J - alpha)
+        for k in T.unroll(3):
+            m[k] = T.if_then_else(
+                order == 0,
+                -(p[0, k] + p[1, k] + p[2, k]),
+                T.if_then_else(
+                    order == 1, p[0, k], T.if_then_else(order == 2, p[1, k], p[2, k])
+                ),
+            )
+        for k in T.unroll(3):
+            cm[k] = cof[0, k] * m[0] + cof[1, k] * m[1] + cof[2, k] * m[2]
+        for k in T.unroll(3):
+            force[k] += -vol * (
+                mu * (f[0, k] * m[0] + f[1, k] * m[1] + f[2, k] * m[2]) + s * cm[k]
+            )
+            h[k, k] += vol * mu * dot(m, m)
+        outer(h, cm, cm, vol * ln)
+        if damp > 0:
+            ep = T.alloc_local((3, 3), "float32")
+            fp = T.alloc_local((3, 3), "float32")
+            grad = T.alloc_local((3,), "float32")
+            for i in T.unroll(3):
+                for j in T.unroll(3):
+                    ep[i, j] = (
+                        F[I[33] + 3 * I[I[9] + 4 * e + i + 1] + j]
+                        - F[I[33] + 3 * a + j]
+                    )
+            for i in T.unroll(3):
+                for j in T.unroll(3):
+                    fp[i, j] = (
+                        ep[0, j] * p[0, i] + ep[1, j] * p[1, i] + ep[2, j] * p[2, i]
+                    )
+            for i in T.unroll(3):
+                for j in T.unroll(3):
+                    if j >= i:
+                        for k in T.unroll(3):
+                            grad[k] = f[j, k] * m[i] + f[i, k] * m[j]
+                        rate = (
+                            (f[i, 0] * f[j, 0] + f[i, 1] * f[j, 1] + f[i, 2] * f[j, 2])
+                            - (
+                                fp[i, 0] * fp[j, 0]
+                                + fp[i, 1] * fp[j, 1]
+                                + fp[i, 2] * fp[j, 2]
+                            )
+                        ) / dt
+                        weight = T.if_then_else(i == j, 1.0, 2.0)
+                        for k in T.unroll(3):
+                            force[k] += (-vol * damp * weight * rate) * grad[k]
+                        outer(h, grad, grad, vol * damp * weight / dt)
+
+
+@T.macro
+def normalized_skew(length, normal, v, out):
+    sk = T.alloc_local((3, 3), "float32")
+    col = T.alloc_local((3,), "float32")
+    for i in T.unroll(3):
+        for j in T.unroll(3):
+            sk[i, j] = 0.0
+    sk[0, 1] = -v[2]
+    sk[0, 2] = v[1]
+    sk[1, 0] = v[2]
+    sk[1, 2] = -v[0]
+    sk[2, 0] = -v[1]
+    sk[2, 1] = v[0]
+    for j in T.unroll(3):
+        for i in T.unroll(3):
+            col[i] = sk[i, j]
+        nd = dot(normal, col)
+        inv = 1.0 / length
+        for i in T.unroll(3):
+            out[i, j] = (col[i] - normal[i] * nd) * inv
+
+
+@T.macro
+def bend_geometry(e, order, I, F, Q, old, need_grad, grad, theta, valid):
+    x = T.alloc_local((4, 3), "float32")
+    a = T.alloc_local((3,), "float32")
+    b = T.alloc_local((3,), "float32")
+    c = T.alloc_local((3,), "float32")
+    d = T.alloc_local((3,), "float32")
+    edge = T.alloc_local((3,), "float32")
+    n1 = T.alloc_local((3,), "float32")
+    n2 = T.alloc_local((3,), "float32")
+    eh = T.alloc_local((3,), "float32")
+    cr = T.alloc_local((3,), "float32")
+    valid[0] = 0
+    theta[0] = 0.0
+    for i in T.unroll(4):
+        for j in T.unroll(3):
+            v = I[I[10] + 4 * e + i]
+            if old:
+                x[i, j] = F[I[33] + 3 * v + j]
+            else:
+                x[i, j] = Q[v, j]
+    for k in T.unroll(3):
+        a[k] = x[2, k] - x[0, k]
+        b[k] = x[3, k] - x[0, k]
+        c[k] = x[3, k] - x[1, k]
+        d[k] = x[2, k] - x[1, k]
+        edge[k] = x[3, k] - x[2, k]
+    cross(a, b, n1)
+    cross(c, d, n2)
+    l1 = T.sqrt(dot(n1, n1))
+    l2 = T.sqrt(dot(n2, n2))
+    le = T.sqrt(dot(edge, edge))
+    if l1 >= 1e-6 and l2 >= 1e-6 and le >= 1e-6:
+        valid[0] = 1
+        for k in T.unroll(3):
+            n1[k] *= 1.0 / l1
+            n2[k] *= 1.0 / l2
+            eh[k] = edge[k] * (1.0 / le)
+        cross(n1, n2, cr)
+        sn = dot(cr, eh)
+        cs = dot(n1, n2)
+        theta[0] = T.call_pure_extern("float32", "atan2f", sn, cs)
+        if need_grad:
+            ma = T.alloc_local((3, 3), "float32")
+            mb = T.alloc_local((3, 3), "float32")
+            va = T.alloc_local((3,), "float32")
+            vb = T.alloc_local((3,), "float32")
+            ca = T.alloc_local((3,), "float32")
+            cb = T.alloc_local((3,), "float32")
+            for i in T.unroll(3):
+                for j in T.unroll(3):
+                    ma[i, j] = 0.0
+                    mb[i, j] = 0.0
+            for k in T.unroll(3):
+                va[k] = T.if_then_else(
+                    order == 0, edge[k], T.if_then_else(order == 2, -b[k], a[k])
+                )
+                vb[k] = T.if_then_else(
+                    order == 1, -edge[k], T.if_then_else(order == 2, c[k], -d[k])
+                )
+            if order != 1:
+                normalized_skew(l1, n1, va, ma)
+            if order != 0:
+                normalized_skew(l2, n2, vb, mb)
+            cross(eh, n1, ca)
+            cross(eh, n2, cb)
+            for k in T.unroll(3):
+                bca = mb[0, k] * ca[0] + mb[1, k] * ca[1] + mb[2, k] * ca[2]
+                acb = ma[0, k] * cb[0] + ma[1, k] * cb[1] + ma[2, k] * cb[2]
+                an2 = ma[0, k] * n2[0] + ma[1, k] * n2[1] + ma[2, k] * n2[2]
+                bn1 = mb[0, k] * n1[0] + mb[1, k] * n1[1] + mb[2, k] * n1[2]
+                grad[k] = (bca - acb) * cs - (an2 + bn1) * sn
+
+
+@T.macro
+def bending(e, order, I, F, Q, dt, force, h):
+    stiff = F[I[41] + 2 * e]
+    damp = F[I[41] + 2 * e + 1]
+    if stiff > 0 and I[I[10] + 4 * e] >= 0 and I[I[10] + 4 * e + 1] >= 0:
+        grad = T.alloc_local((3,), "float32")
+        theta = T.alloc_local((1,), "float32")
+        valid = T.alloc_local((1,), "int32")
+        bend_geometry(e, order, I, F, Q, False, True, grad, theta, valid)
+        if valid[0] != 0:
+            k = stiff * F[I[43] + e]
+            for j in T.unroll(3):
+                force[j] += (-k * (theta[0] - F[I[42] + e])) * grad[j]
+            outer(h, grad, grad, k)
+            if damp > 0:
+                prev = T.alloc_local((1,), "float32")
+                vp = T.alloc_local((1,), "int32")
+                unused = T.alloc_local((3,), "float32")
+                bend_geometry(e, order, I, F, Q, True, False, unused, prev, vp)
+                if vp[0] != 0:
+                    delta = T.alloc_var("float32")
+                    delta = theta[0] - prev[0]
+                    if delta > 3.141592653589793:
+                        delta -= 6.283185307179586
+                    elif delta < -3.141592653589793:
+                        delta += 6.283185307179586
+                    for j in T.unroll(3):
+                        force[j] += (-damp * F[I[43] + e] * (delta / dt)) * grad[j]
+                    outer(h, grad, grad, damp * F[I[43] + e] / dt)
+
+
+@T.macro
+def contact(e, slot, I, F, Q, L, K, dt, force, h, branches):
+    x = T.alloc_local((3,), "float32")
+    old = T.alloc_local((3,), "float32")
+    slip = T.alloc_local((3,), "float32")
+    normal = T.alloc_local((3,), "float32")
+    lam = T.alloc_local((3,), "float32")
+    tangent = T.alloc_local((3,), "float32")
+    fc = T.alloc_local((3,), "float32")
+    hc = T.alloc_local((3, 3), "float32")
+    for k in T.unroll(3):
+        x[k] = 0.0
+        old[k] = 0.0
+    for i in T.unroll(3):
+        for j in T.unroll(3):
+            hc[i, j] = 0.0
+    for j in T.unroll(4):
+        v = I[I[17] + 4 * e + j]
+        if v >= 0:
+            weight = F[I[44] + 4 * e + j]
+            for k in T.unroll(3):
+                x[k] += Q[v, k] * weight
+                old[k] += F[I[33] + 3 * v + k] * weight
+    for k in T.unroll(3):
+        slip[k] = x[k] - old[k] - F[I[47] + 3 * e + k]
+        normal[k] = F[I[45] + 3 * e + k]
+        lam[k] = L[e, k]
+    depth = F[I[46] + 7 * e + 5] - dot(normal, x)
+    kn = K[e]
+    mu = F[I[46] + 7 * e + 1]
+    kd = F[I[46] + 7 * e + 2]
+    weight = F[I[44] + 4 * e + slot]
+    eff = T.if_then_else(
+        depth < 0, depth, depth - F[I[46] + 7 * e + 4] * F[I[46] + 7 * e + 3]
+    )
+    oldn = dot(lam, normal)
+    fn = T.max(0.0, oldn + kn * eff)
+    ns = dot(normal, slip)
+    for k in T.unroll(3):
+        tangent[k] = lam[k] - normal[k] * oldn - kn * (slip[k] - normal[k] * ns)
+    length = T.sqrt(dot(tangent, tangent))
+    limit = mu * fn
+    if length > limit and length > 0:
+        for k in T.unroll(3):
+            tangent[k] *= limit / length
+    for k in T.unroll(3):
+        fc[k] = normal[k] * fn + tangent[k]
+    branches[0] = T.int32(depth < 0)
+    branches[1] = T.int32(length > limit and length > 0)
+    branches[2] = T.int32(dot(fc, normal) > 0)
+    branches[3] = T.int32(ns < 0)
+    if dot(fc, normal) > 0:
+        outer(hc, normal, normal, kn)
+        if mu > 0:
+            for k in T.unroll(3):
+                hc[k, k] += kn
+            outer(hc, normal, normal, -kn)
+        if ns < 0:
+            for k in T.unroll(3):
+                fc[k] += (-(kd / dt) * ns) * normal[k]
+            outer(hc, normal, normal, kd / dt)
+    for k in T.unroll(3):
+        force[k] += weight * fc[k]
+    for i in T.unroll(3):
+        for j in T.unroll(3):
+            h[i, j] += weight * weight * hc[i, j]
