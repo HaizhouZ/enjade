@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import json
+import argparse
 import sys
 import numpy as np
 
@@ -9,6 +10,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vertex_lab.model import Model, ContactSettings
 from vertex_lab.runtime import Simulation
 
+parser = argparse.ArgumentParser(__doc__)
+parser.add_argument("--output", type=Path, required=True)
+parser.add_argument("--model-output", type=Path)
+args = parser.parse_args()
+if args.output.exists():
+    raise FileExistsError(args.output)
+if args.model_output and args.model_output.exists():
+    raise FileExistsError(args.model_output)
 rows = []
 for dt, sweeps in [(1 / 240, 10), (1 / 240, 50), (1 / 480, 10)]:
     model = Model.mesh(
@@ -25,6 +34,9 @@ for dt, sweeps in [(1 / 240, 10), (1 / 240, 50), (1 / 480, 10)]:
         mass=0.001,
         contact=ContactSettings(capacity=256),
     )
+    if args.model_output and not rows:
+        args.model_output.parent.mkdir(parents=True, exist_ok=True)
+        model.save(args.model_output)
     sim = Simulation([model], dt=dt, sweeps=sweeps)
     sim.enable_graph()
     minimum = 1.0
@@ -55,7 +67,6 @@ for dt, sweeps in [(1 / 240, 10), (1 / 240, 50), (1 / 480, 10)]:
             final_positions=q.tolist(),
         )
     )
-Path("results/runtime-boundary-diagnostic.json").write_text(
-    json.dumps(rows, indent=2) + "\n"
-)
+args.output.parent.mkdir(parents=True, exist_ok=True)
+args.output.write_text(json.dumps(rows, indent=2) + "\n")
 print(json.dumps(rows, indent=2))

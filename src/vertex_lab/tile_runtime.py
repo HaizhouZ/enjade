@@ -5,7 +5,8 @@ import tilelang.language.common as T
 from .tile_backend import jit
 from .fields import Field
 from .tile_math import dot
-from .tile_contact import norm, closest_triangle, edge_st
+from .tile_contact import norm, edge_st
+from .tile_geometry import triangle_contact_geometry
 
 
 @jit
@@ -59,9 +60,7 @@ def pair_geometry(kind, x, weights, normal, distance):
     c = T.alloc_local((3,), "float32")
     d = T.alloc_local((3,), "float32")
     point = T.alloc_local((3,), "float32")
-    u = T.alloc_local((3,), "float32")
-    v = T.alloc_local((3,), "float32")
-    w = T.alloc_local((3,), "float32")
+    bary = T.alloc_local((3,), "float32")
     st = T.alloc_local((2,), "float32")
     for k in T.unroll(3):
         a[k] = x[0, k]
@@ -69,25 +68,10 @@ def pair_geometry(kind, x, weights, normal, distance):
         c[k] = x[2, k]
         d[k] = x[3, k]
     if kind == 0:
-        closest_triangle(b, c, d, a, point)
-        for k in T.unroll(3):
-            u[k] = c[k] - b[k]
-            v[k] = d[k] - b[k]
-            w[k] = point[k] - b[k]
-        uu = T.alloc_var("float32", init=dot(u, u))
-        vv = T.alloc_var("float32", init=dot(v, v))
-        uv = T.alloc_var("float32", init=dot(u, v))
-        den = T.alloc_var("float32", init=uu * vv - uv * uv)
-        s = T.alloc_var(
-            "float32", init=(vv * dot(u, w) - uv * dot(v, w)) / T.max(den, 1e-30)
-        )
-        t = T.alloc_var(
-            "float32", init=(uu * dot(v, w) - uv * dot(u, w)) / T.max(den, 1e-30)
-        )
+        triangle_contact_geometry(b, c, d, a, point, bary)
         weights[0] = 1.0
-        weights[1] = -(1.0 - s - t)
-        weights[2] = -s
-        weights[3] = -t
+        for j in T.unroll(3):
+            weights[j + 1] = -bary[j]
     else:
         edge_st(a, b, c, d, st)
         weights[0] = 1.0 - st[0]
@@ -95,9 +79,12 @@ def pair_geometry(kind, x, weights, normal, distance):
         weights[2] = -(1.0 - st[1])
         weights[3] = -st[1]
     for k in T.unroll(3):
-        normal[k] = 0.0
-        for j in T.unroll(4):
-            normal[k] += weights[j] * x[j, k]
+        if kind == 0:
+            normal[k] = a[k] - point[k]
+        else:
+            normal[k] = 0.0
+            for j in T.unroll(4):
+                normal[k] += weights[j] * x[j, k]
     distance[0] = norm(normal)
     for k in T.unroll(3):
         normal[k] /= T.max(distance[0], 1e-30)
@@ -200,7 +187,7 @@ def make_detect(
                                 if ids[0] == ids[h]:
                                     valid = 0
                         else:
-                            if left >= right:
+                            if left == right:
                                 valid = 0
                             for a in T.unroll(2):
                                 for b in T.unroll(2):
@@ -265,7 +252,9 @@ def make_detect(
                                             ] = ids[h]
                                     else:
                                         T.atomic_or(Count[2], 1)
-                                    if distance[0] > 1e-12:
+                                    if distance[0] > 1e-12 and (
+                                        kind == 0 or left < right
+                                    ):
                                         contact = T.alloc_var(
                                             "int32",
                                             init=T.atomic_add(
@@ -281,12 +270,14 @@ def make_detect(
                                                     I[Field.contact_ids]
                                                     + contact * 4
                                                     + h
-                                                ] = ids[h]
+                                                ] = ids[(h + 1) % 4 if kind == 0 else h]
                                                 F[
                                                     I[Field.contact_weights]
                                                     + contact * 4
                                                     + h
-                                                ] = weights[h]
+                                                ] = weights[
+                                                    (h + 1) % 4 if kind == 0 else h
+                                                ]
                                             for k in T.unroll(3):
                                                 F[
                                                     I[Field.contact_normals]

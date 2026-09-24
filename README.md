@@ -23,10 +23,18 @@ The pipeline includes prediction, TileLang VT/EE/static-plane collision detectio
 ```sh
 .venv/bin/python tests/check_runtime.py --output results/runtime-check.json
 .venv/bin/python tests/check_runtime_interfaces.py
-.venv/bin/python scripts/diagnose_runtime_boundary.py
+.venv/bin/python scripts/diagnose_runtime_boundary.py --output results/boundary-new.json
 ```
 
-The initial detector exhaustively screens pairs with AABBs; it is not a BVH and costs O(vertices × triangles + edges²). History lookup is currently O(contacts²). These are functional baselines, not the final large-scene throughput design. Planar DAT is not a CCD guarantee. A near-edge test retains a substantial transient contact-thickness violation at 1/240 s even with 50 sweeps; it remains open. Dynamic results do not certify the historical soft-finger grasp, plasticity/tearing, articulated rigid bodies or Metal/WebGPU execution.
+Native reference comparison (run the exporter in Newton's environment only):
+
+```sh
+.venv/bin/python scripts/diagnose_runtime_boundary.py --output results/boundary-reference.json --model-output results/boundary-model.npz
+/home/harper/Apps/newton/.venv/bin/python scripts/export_runtime_newton.py --model results/boundary-model.npz --output results/native-boundary --steps 8
+.venv/bin/python tests/check_runtime_reference.py --model results/boundary-model.npz --reference results/native-boundary/first-sweep.npz --output results/reference-check.json
+```
+
+The initial detector exhaustively screens pairs with AABBs; it is not a BVH and costs O(vertices × triangles + edges²). History lookup is currently O(contacts²). These are functional baselines, not the final large-scene throughput design. Planar DAT is not a CCD guarantee. A near-edge test retains a substantial transient contact-thickness violation at 1/240 s even with 50 sweeps; it also occurs in local Newton and remains open. Reference-backed corrections restore directed EE DAT coverage and native VT geometry/order; the matched 10-sweep minimum height now agrees within0.1 µm. Dynamic results do not certify the historical soft-finger grasp, plasticity/tearing, articulated rigid bodies or Metal/WebGPU execution.
 
 ## Earlier kernel experiments
 
