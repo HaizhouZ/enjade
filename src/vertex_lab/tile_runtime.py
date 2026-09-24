@@ -370,6 +370,7 @@ def make_contacts(
     tile: int = 128,
     hashed: bool = True,
     worlds: int = 1,
+    membership: bool = False,
 ):
     size = 1 << (2 * cap - 1).bit_length()
     scan = 1 << (n + 1).bit_length()
@@ -472,7 +473,35 @@ def make_contacts(
                             Degrees[e] = 0
                         if e < n:
                             Cursor[e] = 0
+                            if membership:
+                                I[I[Field.dat_mask] + e] = 0
+                        if membership and e == 0:
+                            I[Field.dat_vertex_count] = 0
                     elif mode == "scatter":
+                        if membership and e < T.min(Count[0], cap):
+                            for h in T.unroll(4):
+                                vertex = T.alloc_var(
+                                    "int32",
+                                    init=I[I[Field.dat_candidates] + 5 * e + h + 1],
+                                )
+                                was_set = T.alloc_var(
+                                    "int32",
+                                    init=T.atomic_max(
+                                        I[I[Field.dat_mask] + vertex],
+                                        1,
+                                        return_prev=True,
+                                    ),
+                                )
+                                if was_set == 0:
+                                    slot = T.alloc_var(
+                                        "int32",
+                                        init=T.atomic_add(
+                                            I[Field.dat_vertex_count],
+                                            1,
+                                            return_prev=True,
+                                        ),
+                                    )
+                                    I[I[Field.dat_vertices] + slot] = vertex
                         if e < T.min(Count[1], cap):
                             for h in T.unroll(4):
                                 vertex = T.alloc_var(

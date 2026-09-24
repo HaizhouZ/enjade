@@ -20,6 +20,7 @@ def layout(w):
         w.model.contact.swept_prediction,
         tuple(w.tree_specs),
         len(w.model.data["tri_indices"]),
+        w.sparse_apply,
     )
 
 
@@ -113,7 +114,9 @@ class RuntimeBatch:
             else None
         )
         self.contacts = {
-            mode: make_contacts(n, ni, nf, cap, mode, worlds=self.size)
+            mode: make_contacts(
+                n, ni, nf, cap, mode, worlds=self.size, membership=w.sparse_apply
+            )
             for mode in ("clear", "history", "prefix", "scatter")
         }
         self.snapshot = make_snapshot(ni, nf, cap, w.hash_size, worlds=self.size)

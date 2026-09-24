@@ -1,0 +1,704 @@
+{
+  "sparse-baseline-50": [
+    {
+      "worlds": 1,
+      "sweeps": 50,
+      "base_gpu_ms": 29.816831588745117,
+      "paired_gpu_ms": 29.044736862182617,
+      "complete_step_ms": 29.113776006852277,
+      "complete_step_percentiles_ms": {
+        "p50": 29.113776006852277,
+        "p95": 29.753137001534924,
+        "p99": 29.9730249971617
+      },
+      "setup_warm_capture_seconds": 1.5772183910012245,
+      "complete_world_substeps_per_second": 34.3480007459231,
+      "instrumented_gpu_ms": 41.71775817871094,
+      "overhead_ratio": 1.3991345141600502,
+      "stage_ms": {
+        "integration/reference": 0.18704000278376043,
+        "material prior preparation": 0.006144000217318535,
+        "BVH refit": 7.6844160372857,
+        "BVH query": 17.661343976855278,
+        "plane query": 0.2867200034670532,
+        "contact CSR": 1.17190398927778,
+        "history lookup": 0.3167040077969432,
+        "solver dat": 2.2090239678509533,
+        "solver apply": 1.3488000240176916,
+        "solver local": 6.2073920695111156,
+        "solver dual": 0.8144640126265585,
+        "history snapshot/index": 0.2949120029807091,
+        "health": 0.004095999989658594
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "material prior preparation": 1,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver apply": 401,
+        "solver local": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    },
+    {
+      "worlds": 8,
+      "sweeps": 50,
+      "base_gpu_ms": 170.69772338867188,
+      "paired_gpu_ms": 172.85311889648438,
+      "complete_step_ms": 173.03946499305312,
+      "complete_step_percentiles_ms": {
+        "p50": 173.03946499305312,
+        "p95": 175.15226450632326,
+        "p99": 175.95440410659648
+      },
+      "setup_warm_capture_seconds": 4.414937432011357,
+      "complete_world_substeps_per_second": 46.23222800834,
+      "instrumented_gpu_ms": 183.48851013183594,
+      "overhead_ratio": 1.0749323804046287,
+      "stage_ms": {
+        "integration/reference": 0.4477120009250939,
+        "material prior preparation": 0.029791999608278275,
+        "BVH refit": 21.926591986324638,
+        "BVH query": 106.71996787190437,
+        "plane query": 2.615904040634632,
+        "contact CSR": 1.4365120250731707,
+        "history lookup": 1.5893439948558807,
+        "solver dat": 3.5070400242693722,
+        "solver apply": 2.7387840459123254,
+        "solver local": 40.34239947795868,
+        "solver dual": 0.7784320088103414,
+        "history snapshot/index": 1.4448640048503876,
+        "health": 0.006144000217318535
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "material prior preparation": 1,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver apply": 401,
+        "solver local": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    }
+  ],
+  "sparse-prepared-50": [
+    {
+      "worlds": 1,
+      "sweeps": 50,
+      "base_gpu_ms": 29.7574405670166,
+      "paired_gpu_ms": 29.28940773010254,
+      "complete_step_ms": 29.56971099774819,
+      "complete_step_percentiles_ms": {
+        "p50": 29.56971099774819,
+        "p95": 29.933025005448144,
+        "p99": 30.05080500006443
+      },
+      "setup_warm_capture_seconds": 5.191517200990347,
+      "complete_world_substeps_per_second": 33.81838936728711,
+      "instrumented_gpu_ms": 42.12940979003906,
+      "overhead_ratio": 1.4157605287040598,
+      "stage_ms": {
+        "integration/reference": 0.1832960022147745,
+        "material prior preparation": 0.006144000217318535,
+        "BVH refit": 7.690240015508607,
+        "BVH query": 18.063520021736622,
+        "plane query": 0.28803199948742986,
+        "contact CSR": 1.2516799955628812,
+        "history lookup": 0.31760000716894865,
+        "solver dat": 2.1070079621858895,
+        "solver prediction_apply": 0.004095999989658594,
+        "solver local": 6.204928090795875,
+        "solver apply": 1.8556159753352404,
+        "solver dual": 0.25964799616485834,
+        "history snapshot/index": 0.3020800044760108,
+        "health": 0.00431999983265996
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "material prior preparation": 1,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver prediction_apply": 1,
+        "solver local": 400,
+        "solver apply": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    },
+    {
+      "worlds": 8,
+      "sweeps": 50,
+      "base_gpu_ms": 171.82821655273438,
+      "paired_gpu_ms": 173.8257293701172,
+      "complete_step_ms": 174.4655100046657,
+      "complete_step_percentiles_ms": {
+        "p50": 174.4655100046657,
+        "p95": 177.14168499514926,
+        "p99": 177.21482259512413
+      },
+      "setup_warm_capture_seconds": 12.916986008000094,
+      "complete_world_substeps_per_second": 45.85433533416466,
+      "instrumented_gpu_ms": 182.24844360351562,
+      "overhead_ratio": 1.0606432823422995,
+      "stage_ms": {
+        "integration/reference": 0.44032000191509724,
+        "material prior preparation": 0.027807999402284622,
+        "BVH refit": 28.34310397063382,
+        "BVH query": 97.82976016402245,
+        "plane query": 1.2697280161082745,
+        "contact CSR": 1.5549760228022933,
+        "history lookup": 1.6247360073029995,
+        "solver dat": 2.7816960546188056,
+        "solver prediction_apply": 0.013535999692976475,
+        "solver local": 42.90713534504175,
+        "solver apply": 2.370880038011819,
+        "solver dual": 0.684128007851541,
+        "history snapshot/index": 2.2640640269964933,
+        "health": 0.005119999870657921
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "material prior preparation": 1,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver prediction_apply": 1,
+        "solver local": 400,
+        "solver apply": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    }
+  ],
+  "runtime-sparse-check": [
+    {
+      "frame": 56,
+      "membership": "native",
+      "colors": 8,
+      "max_Q_D_factor_error": 0.0
+    },
+    {
+      "frame": 110,
+      "membership": "native",
+      "colors": 8,
+      "max_Q_D_factor_error": 0.0
+    },
+    {
+      "frame": 110,
+      "membership": "all",
+      "colors": 8,
+      "max_Q_D_factor_error": 0.0
+    },
+    {
+      "frame": 110,
+      "membership": "empty",
+      "colors": 8,
+      "max_Q_D_factor_error": 0.0
+    },
+    {
+      "frame": 156,
+      "membership": "native",
+      "colors": 8,
+      "max_Q_D_factor_error": 0.0
+    }
+  ],
+  "runtime-batch-check": {
+    "identity_geometry_history_checks": 16,
+    "independent_topology": true,
+    "overflow_world_isolation": true,
+    "replacement_survivor_exact": true,
+    "graph_dynamic_max_error_m": 0.0
+  },
+  "grasp-world-check": {
+    "worlds": 4,
+    "color_comparisons": 32,
+    "max_position_error_m": 1.4901161193847656e-08,
+    "scope": "One regenerated-contact sweep against native; not long-trajectory reproducibility."
+  },
+  "dense-default-runtime-check": {
+    "analytic_motion_and_world_force_isolation": true,
+    "independent_topology_replacement": true,
+    "prescribed_motion": true,
+    "rest_errors_m": [
+      3.4629179523903986e-09,
+      7.634329612926649e-09
+    ],
+    "VT_EE_geometry_history_and_CSR": {
+      "contacts": 6,
+      "keys": [
+        [
+          0,
+          3,
+          0
+        ],
+        [
+          0,
+          4,
+          0
+        ],
+        [
+          0,
+          5,
+          0
+        ],
+        [
+          1,
+          1,
+          3
+        ],
+        [
+          1,
+          1,
+          4
+        ],
+        [
+          1,
+          1,
+          5
+        ]
+      ]
+    },
+    "swept_prediction_candidates": true,
+    "capacity_overflow_rejected": true,
+    "tet_drop": {
+      "steps": 180,
+      "minimum_z_m": 0.0018172506242990494,
+      "final_min_z_m": 0.001983136171475053,
+      "median_complete_step_ms": 0.79074599489104
+    },
+    "dynamic_surface_contact": {
+      "steps": 60,
+      "minimum_separation_m": 0.0018733842298388481
+    },
+    "elapsed_seconds": 5.785829027008731
+  },
+  "paired_sparse_ablation": [
+    {
+      "worlds": 1,
+      "sweeps": 50,
+      "repeats": 21,
+      "ablation": "sparse",
+      "scope": "Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Numerical scatter also measured within repeated baseline runs.",
+      "dense": {
+        "complete_ms": {
+          "p50": 29.118598002241924,
+          "p95": 29.97701699496247,
+          "p99": 30.585865798639134
+        },
+        "gpu_ms_p50": 29.024255752563477,
+        "world_substeps_per_second": 34.34231276941998,
+        "max_repeat_position_spread_m": 3.001093864440918e-05,
+        "samples_ms": [
+          [
+            28.91913100029342,
+            28.847007751464844
+          ],
+          [
+            28.736286010826007,
+            28.57164764404297
+          ],
+          [
+            29.122159990947694,
+            28.96998405456543
+          ],
+          [
+            28.841956009273417,
+            28.77132797241211
+          ],
+          [
+            29.118598002241924,
+            29.047807693481445
+          ],
+          [
+            28.84076800546609,
+            28.76006317138672
+          ],
+          [
+            28.85620400775224,
+            28.77948760986328
+          ],
+          [
+            29.31094099767506,
+            29.233152389526367
+          ],
+          [
+            29.244450997794047,
+            29.151039123535156
+          ],
+          [
+            29.09722601179965,
+            28.95734405517578
+          ],
+          [
+            28.947626007720828,
+            28.656639099121094
+          ],
+          [
+            29.24207699834369,
+            29.155935287475586
+          ],
+          [
+            28.50357399438508,
+            28.424896240234375
+          ],
+          [
+            29.229017003672197,
+            29.15839958190918
+          ],
+          [
+            28.460831992560998,
+            28.39142417907715
+          ],
+          [
+            29.132846000720747,
+            29.060096740722656
+          ],
+          [
+            30.7380779995583,
+            30.662368774414062
+          ],
+          [
+            29.97701699496247,
+            29.914112091064453
+          ],
+          [
+            29.13759500370361,
+            29.069311141967773
+          ],
+          [
+            29.15184199810028,
+            29.062143325805664
+          ],
+          [
+            29.09247699426487,
+            29.024255752563477
+          ]
+        ]
+      },
+      "sparse": {
+        "complete_ms": {
+          "p50": 29.65288399718702,
+          "p95": 30.872243994963355,
+          "p99": 31.02326880034525
+        },
+        "gpu_ms_p50": 29.522687911987305,
+        "world_substeps_per_second": 33.72353259449785,
+        "max_repeat_position_spread_m": 3.8295984268188477e-05,
+        "samples_ms": [
+          [
+            29.49259799788706,
+            29.420543670654297
+          ],
+          [
+            29.80248400126584,
+            29.72979164123535
+          ],
+          [
+            29.586395001388155,
+            29.522687911987305
+          ],
+          [
+            29.503283003577963,
+            29.217792510986328
+          ],
+          [
+            29.80248400126584,
+            29.73798370361328
+          ],
+          [
+            29.566211000201292,
+            29.40928077697754
+          ],
+          [
+            30.386636004550382,
+            30.267391204833984
+          ],
+          [
+            29.65288399718702,
+            29.57094383239746
+          ],
+          [
+            29.698001002543606,
+            29.418495178222656
+          ],
+          [
+            29.59826799633447,
+            29.471424102783203
+          ],
+          [
+            29.834540997399017,
+            29.672447204589844
+          ],
+          [
+            29.883219991461374,
+            29.72876739501953
+          ],
+          [
+            29.416610006592236,
+            29.338623046875
+          ],
+          [
+            29.806045989971608,
+            29.741056442260742
+          ],
+          [
+            29.517531002056785,
+            29.445119857788086
+          ],
+          [
+            29.994828000781126,
+            29.840383529663086
+          ],
+          [
+            30.872243994963355,
+            30.75472068786621
+          ],
+          [
+            31.061025001690723,
+            30.907392501831055
+          ],
+          [
+            29.538903007050976,
+            29.259775161743164
+          ],
+          [
+            29.180337995057926,
+            29.101055145263672
+          ],
+          [
+            29.300255002453923,
+            29.14508819580078
+          ]
+        ]
+      },
+      "max_paired_position_difference_m": 3.670156002044678e-05,
+      "median_paired_complete_saving_ms": -0.6411429931176826
+    },
+    {
+      "worlds": 8,
+      "sweeps": 50,
+      "repeats": 21,
+      "ablation": "sparse",
+      "scope": "Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Numerical scatter also measured within repeated baseline runs.",
+      "dense": {
+        "complete_ms": {
+          "p50": 172.3809309914941,
+          "p95": 175.26252300012857,
+          "p99": 175.32236620318145
+        },
+        "gpu_ms_p50": 171.7032928466797,
+        "world_substeps_per_second": 46.408845537530766,
+        "max_repeat_position_spread_m": 6.67870044708252e-05,
+        "samples_ms": [
+          [
+            170.62371999782044,
+            170.4970245361328
+          ],
+          [
+            173.65015800169203,
+            173.52365112304688
+          ],
+          [
+            172.3809309914941,
+            171.7032928466797
+          ],
+          [
+            170.63084700203035,
+            170.04339599609375
+          ],
+          [
+            174.30911399424076,
+            174.1905975341797
+          ],
+          [
+            173.00426799920388,
+            172.3443145751953
+          ],
+          [
+            171.6875499987509,
+            171.57017517089844
+          ],
+          [
+            174.6261260122992,
+            174.50291442871094
+          ],
+          [
+            172.16603500128258,
+            171.38893127441406
+          ],
+          [
+            171.02384999452624,
+            170.37721252441406
+          ],
+          [
+            175.26252300012857,
+            175.0364227294922
+          ],
+          [
+            173.7593980069505,
+            173.58615112304688
+          ],
+          [
+            174.27112700534053,
+            174.06434631347656
+          ],
+          [
+            175.33732700394467,
+            175.1262664794922
+          ],
+          [
+            171.57832499651704,
+            170.96397399902344
+          ],
+          [
+            172.7395080088172,
+            172.60818481445312
+          ],
+          [
+            169.61334200459532,
+            169.45050048828125
+          ],
+          [
+            168.58394999871962,
+            168.38861083984375
+          ],
+          [
+            171.12478100170847,
+            170.52774047851562
+          ],
+          [
+            170.65698400256224,
+            170.41920471191406
+          ],
+          [
+            173.10401500435546,
+            172.44876098632812
+          ]
+        ]
+      },
+      "sparse": {
+        "complete_ms": {
+          "p50": 172.55309800384566,
+          "p95": 175.36462399584707,
+          "p99": 175.85284240485635
+        },
+        "gpu_ms_p50": 172.27877807617188,
+        "world_substeps_per_second": 46.362540531272906,
+        "max_repeat_position_spread_m": 6.680190563201904e-05,
+        "samples_ms": [
+          [
+            170.86236900649965,
+            170.63424682617188
+          ],
+          [
+            175.97489700710867,
+            175.2954864501953
+          ],
+          [
+            175.36462399584707,
+            175.1715850830078
+          ],
+          [
+            171.0404670011485,
+            170.9093780517578
+          ],
+          [
+            173.4495070122648,
+            173.3253173828125
+          ],
+          [
+            171.09152299235575,
+            170.9629364013672
+          ],
+          [
+            169.922030007001,
+            169.802490234375
+          ],
+          [
+            173.4518840094097,
+            173.32325744628906
+          ],
+          [
+            173.11706401233096,
+            173.00172424316406
+          ],
+          [
+            173.5694289964158,
+            173.27923583984375
+          ],
+          [
+            175.18416199891362,
+            174.5233917236328
+          ],
+          [
+            170.93836700951215,
+            170.33523559570312
+          ],
+          [
+            172.55309800384566,
+            172.27877807617188
+          ],
+          [
+            174.27825200138614,
+            174.05926513671875
+          ],
+          [
+            173.59199099882971,
+            173.45126342773438
+          ],
+          [
+            174.077600997407,
+            173.7437744140625
+          ],
+          [
+            170.5513110064203,
+            170.35162353515625
+          ],
+          [
+            168.3156200015219,
+            167.72607421875
+          ],
+          [
+            169.50173598888796,
+            169.3737030029297
+          ],
+          [
+            169.4376240047859,
+            169.18016052246094
+          ],
+          [
+            171.1176569951931,
+            170.82879638671875
+          ]
+        ]
+      },
+      "max_paired_position_difference_m": 6.464123725891113e-05,
+      "median_paired_complete_saving_ms": 0.2683299971977249
+    }
+  ]
+}

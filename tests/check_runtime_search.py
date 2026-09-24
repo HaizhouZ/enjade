@@ -20,6 +20,17 @@ def read_rows(w):
     i, f = w.args[:2]
     start = w.header[INT["dat_candidates"]]
     dat = set(map(tuple, i[start : start + 5 * a].cpu().numpy().reshape(a, 5)))
+    # Sparse apply must include every current DAT endpoint, exactly once.
+    if w.sparse_apply:
+        expected_members = {v for row in dat for v in row[1:]}
+        member_count = int(i[24])
+        start = w.header[INT["dat_vertices"]]
+        members = i[start : start + member_count].cpu().tolist()
+        assert len(members) == len(set(members))
+        assert set(members) == expected_members
+        start = w.header[INT["dat_mask"]]
+        mask = i[start : start + w.n].cpu().numpy()
+        assert set(np.flatnonzero(mask)) == expected_members
     keys = list(map(tuple, w.keys[:b].cpu().numpy()))
     assert len(keys) == len(set(keys))
     order = sorted(range(b), key=lambda x: keys[x])
@@ -41,7 +52,7 @@ def read_rows(w):
 def run():
     model = cloth(5)
     model.contact.capacity = 4096
-    w = World(model)
+    w = World(model, sparse_apply=True)
     detectors = [
         make_detect(
             w.n,

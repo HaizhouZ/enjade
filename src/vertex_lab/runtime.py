@@ -31,7 +31,9 @@ class World:
         velocities=None,
         dt=1 / 240,
         gravity=(0, 0, -9.81),
+        sparse_apply=False,
     ):
+        self.sparse_apply = bool(sparse_apply)
         self.model = model.clone()
         self.model.validate()
         self.n = len(model.rest)
@@ -159,7 +161,9 @@ class World:
         )
         self.history_index = make_history_index(self.cap, self.hash_size)
         self.contact_kernels = {
-            s: make_contacts(self.n, self.ni, self.nf, self.cap, s)
+            s: make_contacts(
+                self.n, self.ni, self.nf, self.cap, s, membership=self.sparse_apply
+            )
             for s in ("clear", "history", "prefix", "scatter")
         }
         self.health = make_health(self.n, self.cap)
@@ -336,6 +340,7 @@ class Simulation:
         substeps=1,
         gravity=(0, 0, -9.81),
         group_size=8,
+        sparse_apply=False,
     ):
         if (
             not np.isfinite(dt)
@@ -350,7 +355,12 @@ class Simulation:
         self.substeps = int(substeps)
         self.gravity = gravity
         self.group_size = group_size
-        self.worlds = [World(m, dt=self.dt, gravity=gravity) for m in models]
+        # Experimental scheduling ablation; measured default remains dense.
+        self.sparse_apply = bool(sparse_apply)
+        self.worlds = [
+            World(m, dt=self.dt, gravity=gravity, sparse_apply=self.sparse_apply)
+            for m in models
+        ]
         if not self.worlds:
             raise ValueError("Need at least one world")
         self.time = 0.0
@@ -373,9 +383,19 @@ class Simulation:
                     w.args = [a[i] for a in args]
                 stages = {
                     s: make_world_stage(
-                        len(group), n, ni, nf, cap, cap, s, blocks=blocks, prepared=True
+                        len(group),
+                        n,
+                        ni,
+                        nf,
+                        cap,
+                        cap,
+                        s,
+                        blocks=blocks,
+                        prepared=True,
+                        sparse=self.sparse_apply,
+                        color_capacity=blocks * 40,
                     )
-                    for s in ("local", "dat", "apply", "dual")
+                    for s in ("local", "dat", "apply", "prediction_apply", "dual")
                 }
                 self.groups.append((group, args, stages, nc))
                 self.runtime_batches.append(RuntimeBatch(group, args))
@@ -387,7 +407,7 @@ class Simulation:
                 batch.prepare_material()
                 batch.refresh(predict=True)
                 stages["dat"](*args, 0)
-                stages["apply"](*args, 0)
+                stages["prediction_apply"](*args, 0)
                 for sweep in range(self.sweeps):
                     batch.state("reference")
                     batch.refresh(first=sweep == 0)
@@ -473,12 +493,28 @@ class Simulation:
 
     def replace_world(self, index, model, positions, velocities):
         """Explicit topology/material replacement; history cold-starts in that world."""
-        self.worlds[index] = World(model, positions, velocities, self.dt, self.gravity)
+        self.worlds[index] = World(
+            model,
+            positions,
+            velocities,
+            self.dt,
+            self.gravity,
+            sparse_apply=self.sparse_apply,
+        )
         self._group()
 
     def reset(self):
         old = self.worlds
-        self.worlds = [World(w.model, *w.initial, self.dt, self.gravity) for w in old]
+        self.worlds = [
+            World(
+                w.model,
+                *w.initial,
+                self.dt,
+                self.gravity,
+                sparse_apply=self.sparse_apply,
+            )
+            for w in old
+        ]
         self._group()
         self.failed = False
         self.time = 0.0

@@ -14,7 +14,7 @@ from vertex_lab.runtime import Simulation, device
 from vertex_lab.tile_worlds import make_world_stage
 
 
-def run(worlds, repeats):
+def run(worlds, repeats, kind="cache"):
     model = Model.load("data/original-grasp-v3/model.npz")
     native = Path(
         "/home/harper/Documents/moto_sim/build/newton_dat_soft_gripper_2026-09-24/color_0/all-particles.npz"
@@ -26,7 +26,12 @@ def run(worlds, repeats):
     goal = model.rest.copy()
     for side in (1, 2):
         goal[group == side] += targets[110, side - 1] - targets[0, side - 1]
-    sim = Simulation([model.clone() for _ in range(worlds)], dt=1 / 480, sweeps=50)
+    sim = Simulation(
+        [model.clone() for _ in range(worlds)],
+        dt=1 / 480,
+        sweeps=50,
+        sparse_apply=kind == "sparse",
+    )
     for w in sim.worlds:
         w.args[2].copy_(device(q))
         w.velocity.copy_(device(v))
@@ -59,7 +64,9 @@ def run(worlds, repeats):
     graphs = {}
     for enabled in (False, True):
         for batch, prepare in zip(sim.runtime_batches, prepared):
-            batch.prepare_material = prepare if enabled else lambda: None
+            batch.prepare_material = (
+                prepare if enabled or kind == "sparse" else lambda: None
+            )
         for group, args, stages, nc in sim.groups:
             w = group[0]
             stages["local"] = make_world_stage(
@@ -71,8 +78,24 @@ def run(worlds, repeats):
                 w.cap,
                 "local",
                 blocks=w.blocks,
-                prepared=enabled,
+                prepared=enabled or kind == "sparse",
+                sparse=enabled if kind == "sparse" else False,
+                color_capacity=w.blocks * 40,
             )
+            if kind == "sparse":
+                stages["apply"] = make_world_stage(
+                    len(group),
+                    w.n,
+                    w.ni,
+                    w.nf,
+                    w.cap,
+                    w.cap,
+                    "apply",
+                    blocks=w.blocks,
+                    prepared=True,
+                    sparse=enabled,
+                    color_capacity=w.blocks * 40,
+                )
         restore()
         sim.enable_graph()
         graphs[enabled] = sim.graph
@@ -111,12 +134,17 @@ def run(worlds, repeats):
         worlds=worlds,
         sweeps=50,
         repeats=repeats,
-        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; uncached graph omits prior preparation. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Numerical scatter also measured within repeated uncached runs.",
+        ablation=kind,
+        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Numerical scatter also measured within repeated baseline runs.",
     )
     for enabled in graphs:
         a = np.array(samples[enabled])
         o = np.array(outputs[enabled])
-        result["cached" if enabled else "uncached"] = dict(
+        result[
+            ("sparse" if enabled else "dense")
+            if kind == "sparse"
+            else ("cached" if enabled else "uncached")
+        ] = dict(
             complete_ms=dict(
                 zip(
                     ("p50", "p95", "p99"),
@@ -141,12 +169,13 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--worlds", nargs="+", type=int, default=[1, 8])
     p.add_argument("--repeats", type=int, default=21)
+    p.add_argument("--kind", choices=["cache", "sparse"], default="cache")
     p.add_argument(
         "--output", type=Path, default=Path("results/material-cache-paired.json")
     )
     a = p.parse_args()
     rows = []
     for n in a.worlds:
-        rows.append(run(n, a.repeats))
+        rows.append(run(n, a.repeats, a.kind))
         a.output.write_text(json.dumps(rows, indent=2) + "\n")
         print(json.dumps(rows[-1]), flush=True)

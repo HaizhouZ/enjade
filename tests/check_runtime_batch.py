@@ -22,9 +22,9 @@ def run():
     second.rest[:, 0] *= -1
     second.contact.friction = 0.7
     second.contact.stiffness = 730
-    sim = Simulation([first, second], sweeps=2)
+    sim = Simulation([first, second], sweeps=2, sparse_apply=True)
     assert len(sim.runtime_batches) == 1
-    refs = [World(m) for m in (first, second)]
+    refs = [World(m, sparse_apply=True) for m in (first, second)]
     rng = np.random.default_rng(992)
     checks = 0
     for case in range(4):
@@ -88,8 +88,8 @@ def run():
     # Different per-world forces and contacts survive capture and repeated substeps.
     m = cloth(3)
     m.contact.capacity = 128
-    batched = Simulation([m, m.clone()], sweeps=2)
-    separate = Simulation([m, m.clone()], sweeps=2, group_size=1)
+    batched = Simulation([m, m.clone()], sweeps=2, sparse_apply=True)
+    separate = Simulation([m, m.clone()], sweeps=2, group_size=1, sparse_apply=True)
     for s in (batched, separate):
         force = np.zeros_like(m.rest)
         force[:, 0] = 0.00001
@@ -106,7 +106,7 @@ def run():
     tiny = cloth(3)
     tiny.contact.capacity = 1
     tiny.contact.self_contact = False
-    isolated = Simulation([tiny, tiny.clone()], sweeps=1)
+    isolated = Simulation([tiny, tiny.clone()], sweeps=1, sparse_apply=True)
     low = tiny.rest.copy()
     low[:, 2] = 0.0
     isolated.worlds[0].args[2].copy_(device(low))

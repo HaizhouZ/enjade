@@ -190,7 +190,7 @@ def run():
 
         return call
 
-    for name in ("local", "apply"):
+    for name in ("local", "apply", "prediction_apply"):
         stages[name] = instrument(name, stages[name])
     s._advance()
     replay_error = float(abs(w.positions() - replay_expected).max())

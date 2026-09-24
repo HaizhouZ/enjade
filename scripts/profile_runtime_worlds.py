@@ -37,7 +37,10 @@ def run(a):
     for worlds in a.worlds:
         setup_begin = time.perf_counter()
         s = Simulation(
-            [model.clone() for _ in range(worlds)], dt=1 / 480, sweeps=a.sweeps
+            [model.clone() for _ in range(worlds)],
+            dt=1 / 480,
+            sweeps=a.sweeps,
+            **({"sparse_apply": True} if a.sparse_apply else {}),
         )
         for w in s.worlds:
             w.args[2].copy_(device(q))
@@ -218,5 +221,6 @@ if __name__ == "__main__":
     p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 4, 8])
     p.add_argument("--repeats", type=int, default=11)
     p.add_argument("--sweeps", type=int, default=10)
+    p.add_argument("--sparse-apply", action="store_true")
     p.add_argument("--output", type=Path, required=True)
     run(p.parse_args())

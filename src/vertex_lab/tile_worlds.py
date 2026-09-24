@@ -25,13 +25,20 @@ def make_world_stage(
     blocks: int = 24,
     tile: int = 256,
     prepared: bool = False,
+    sparse: bool = False,
+    color_capacity: int = 0,
 ):
-    assert stage in ("local", "dat", "apply", "dual")
+    assert stage in ("local", "dat", "apply", "prediction_apply", "dual")
+    assert not sparse or color_capacity > 0
     jobs = (
         blocks
         if stage == "local"
         else T.ceildiv(
-            n * 3 if stage == "apply" else candidate_capacity if stage == "dat" else nk,
+            (color_capacity if sparse and stage == "apply" else n) * 3
+            if stage in ("apply", "prediction_apply")
+            else candidate_capacity
+            if stage == "dat"
+            else nk,
             tile,
         )
     )
@@ -75,10 +82,26 @@ def make_world_stage(
                 partial = T.alloc_fragment((vertices, 8, 12), "float32")
                 total = T.alloc_fragment((vertices, 12), "float32")
                 contacts = T.alloc_fragment((vertices, 12), "float32")
-                for j in T.Parallel(vertices * 8):
-                    v = bx * vertices * 8 + j
-                    if v < n:
-                        Factors[v] = 1.0
+                if sparse:
+                    for j in T.Parallel(vertices * 8):
+                        index = bx * vertices * 8 + j
+                        offset = I[I[Field.color_offsets] + color]
+                        if index < I[I[Field.color_offsets] + color + 1] - offset:
+                            Factors[I[I[Field.color_ids] + offset + index]] = 1.0
+                    for step in T.serial(
+                        T.ceildiv(I[Field.dat_vertex_count], blocks * vertices * 8)
+                    ):
+                        for j in T.Parallel(vertices * 8):
+                            index = (step * blocks + bx) * vertices * 8 + j
+                            if index < I[Field.dat_vertex_count]:
+                                v = I[I[Field.dat_vertices] + index]
+                                if I[I[Field.particle_colors] + v] != color:
+                                    Factors[v] = 1.0
+                else:
+                    for j in T.Parallel(vertices * 8):
+                        v = bx * vertices * 8 + j
+                        if v < n:
+                            Factors[v] = 1.0
                 update_color(
                     I,
                     F,
@@ -96,7 +119,31 @@ def make_world_stage(
                     contacts,
                     prepared=prepared,
                 )
-            elif stage == "apply":
+            elif stage == "apply" and sparse:
+                # Every current-color vertex, plus every DAT endpoint of other
+                # colors. The two sets are disjoint, with no cross-block reads.
+                for j in T.Parallel(tile):
+                    index = bx * tile + j
+                    offset = I[I[Field.color_offsets] + color]
+                    if index < (I[I[Field.color_offsets] + color + 1] - offset) * 3:
+                        v = I[I[Field.color_ids] + offset + index // 3]
+                        k = index % 3
+                        delta = D[v, k] * Factors[v]
+                        D[v, k] = delta
+                        Q[v, k] = F[I[Field.reference] + 3 * v + k] + delta
+                for step in T.serial(
+                    T.ceildiv(I[Field.dat_vertex_count] * 3, jobs * tile)
+                ):
+                    for j in T.Parallel(tile):
+                        index = (step * jobs + bx) * tile + j
+                        if index < I[Field.dat_vertex_count] * 3:
+                            v = I[I[Field.dat_vertices] + index // 3]
+                            if I[I[Field.particle_colors] + v] != color:
+                                k = index % 3
+                                delta = D[v, k] * Factors[v]
+                                D[v, k] = delta
+                                Q[v, k] = F[I[Field.reference] + 3 * v + k] + delta
+            elif stage == "apply" or stage == "prediction_apply":
                 for j in T.Parallel(tile):
                     index = bx * tile + j
                     if index < n * 3:

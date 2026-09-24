@@ -14,7 +14,7 @@ rows = []
 model = Model.load("data/original-grasp-v3/model.npz")
 for frame in (56, 110, 156):
     with np.load(f"data/native-probes/probe_{frame}/sweep.npz") as a:
-        sim = Simulation([model], dt=float(a["dt"]), sweeps=1)
+        sim = Simulation([model], dt=float(a["dt"]), sweeps=1, sparse_apply=True)
         w = sim.worlds[0]
         w.args[2].copy_(device(a["reference"]))
         for key in ("reference", "old_q", "inertia"):

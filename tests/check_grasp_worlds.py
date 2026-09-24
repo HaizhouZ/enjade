@@ -13,7 +13,9 @@ from vertex_lab.packing import INT, FLOAT
 model = Model.load("data/original-grasp-v3/model.npz")
 with np.load("data/native-probes/probe_110/sweep.npz") as data:
     a = {k: data[k].copy() for k in data.files}
-sim = Simulation([model.clone() for _ in range(4)], dt=float(a["dt"]), sweeps=1)
+sim = Simulation(
+    [model.clone() for _ in range(4)], dt=float(a["dt"]), sweeps=1, sparse_apply=True
+)
 for w in sim.worlds:
     w.args[2].copy_(device(a["reference"]))
     for key in ("reference", "old_q", "inertia"):
