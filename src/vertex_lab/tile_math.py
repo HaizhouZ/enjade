@@ -7,6 +7,7 @@ All thread mapping is left to the enclosing tile program and layout inference.
 """
 
 import tilelang.language as T
+from .fields import Field
 
 
 def dot(a, b):
@@ -21,9 +22,13 @@ def determinant(a):
     )
 
 
-def position(Q, v, k, cache=None, base=0, extent=0):
+def position(Q, v, k, cache=None, base=0, extent=0, lookup=None):
     if cache is None:
         return Q[v, k]
+    if lookup is not None:
+        if len(lookup.shape) == 1:
+            return cache[lookup[v], k]
+        return cache[lookup[base, v], k]
     return T.if_then_else(
         (v >= base) & (v < base + extent), cache[v - base, k], Q[v, k]
     )
@@ -47,7 +52,9 @@ def outer(h, a, b, scale):
 
 
 @T.macro
-def membrane(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
+def membrane(
+    e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0, lookup=None
+):
     p = T.alloc_local((4,), "float32")
     f0 = T.alloc_local((3,), "float32")
     f1 = T.alloc_local((3,), "float32")
@@ -57,21 +64,21 @@ def membrane(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
     dj = T.alloc_local((3,), "float32")
     w = T.alloc_local((3,), "float32")
     hh = T.alloc_local((3, 3), "float32")
-    mu = F[I[37] + 5 * e]
-    lam = F[I[37] + 5 * e + 1]
-    damp = F[I[37] + 5 * e + 2]
+    mu = F[I[Field.tri_materials] + 5 * e]
+    lam = F[I[Field.tri_materials] + 5 * e + 1]
+    damp = F[I[Field.tri_materials] + 5 * e + 2]
     if mu > 0 or lam > 0:
-        a = I[I[8] + 3 * e]
-        b = I[I[8] + 3 * e + 1]
-        c = I[I[8] + 3 * e + 2]
+        a = I[I[Field.tri_indices] + 3 * e]
+        b = I[I[Field.tri_indices] + 3 * e + 1]
+        c = I[I[Field.tri_indices] + 3 * e + 2]
         for k in T.unroll(4):
-            p[k] = F[I[36] + 4 * e + k]
+            p[k] = F[I[Field.tri_poses] + 4 * e + k]
         for k in T.unroll(3):
-            e0 = position(Q, b, k, cache, base, extent) - position(
-                Q, a, k, cache, base, extent
+            e0 = position(Q, b, k, cache, base, extent, lookup) - position(
+                Q, a, k, cache, base, extent, lookup
             )
-            e1 = position(Q, c, k, cache, base, extent) - position(
-                Q, a, k, cache, base, extent
+            e1 = position(Q, c, k, cache, base, extent, lookup) - position(
+                Q, a, k, cache, base, extent, lookup
             )
             f0[k] = e0 * p[0] + e1 * p[2]
             f1[k] = e0 * p[1] + e1 * p[3]
@@ -117,8 +124,8 @@ def membrane(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
             v1 = T.alloc_local((3,), "float32")
             v2 = T.alloc_local((3,), "float32")
             for k in T.unroll(3):
-                e0p = F[I[33] + 3 * b + k] - F[I[33] + 3 * a + k]
-                e1p = F[I[33] + 3 * c + k] - F[I[33] + 3 * a + k]
+                e0p = F[I[Field.old_q] + 3 * b + k] - F[I[Field.old_q] + 3 * a + k]
+                e1p = F[I[Field.old_q] + 3 * c + k] - F[I[Field.old_q] + 3 * a + k]
                 p0[k] = e0p * p[0] + e1p * p[2]
                 p1[k] = e0p * p[1] + e1p * p[3]
                 v0[k] = (2.0 * m0) * f0[k]
@@ -132,7 +139,7 @@ def membrane(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
             outer(hh, v0, v0, damp / dt)
             outer(hh, v1, v1, 2.0 * damp / dt)
             outer(hh, v2, v2, damp / dt)
-        area = F[I[38] + e]
+        area = F[I[Field.tri_areas] + e]
         for k in T.unroll(3):
             force[k] += ff[k] * area
         for i in T.unroll(3):
@@ -141,28 +148,34 @@ def membrane(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
 
 
 @T.macro
-def tet(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
+def tet(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0, lookup=None):
     p = T.alloc_local((3, 3), "float32")
     edges = T.alloc_local((3, 3), "float32")
     f = T.alloc_local((3, 3), "float32")
     cof = T.alloc_local((3, 3), "float32")
     m = T.alloc_local((3,), "float32")
     cm = T.alloc_local((3,), "float32")
-    mu = F[I[40] + 3 * e]
-    lam = F[I[40] + 3 * e + 1]
-    damp = F[I[40] + 3 * e + 2]
+    mu = F[I[Field.tet_materials] + 3 * e]
+    lam = F[I[Field.tet_materials] + 3 * e + 1]
+    damp = F[I[Field.tet_materials] + 3 * e + 2]
     ln = lam + mu
     if mu > 0 or lam > 0:
         for i in T.unroll(3):
             for j in T.unroll(3):
-                p[i, j] = F[I[39] + 9 * e + 3 * i + j]
+                p[i, j] = F[I[Field.tet_poses] + 9 * e + 3 * i + j]
         vol = 1.0 / (determinant(p) * 6.0)
-        a = I[I[9] + 4 * e]
+        a = I[I[Field.tet_indices] + 4 * e]
         for i in T.unroll(3):
             for j in T.unroll(3):
                 edges[i, j] = position(
-                    Q, I[I[9] + 4 * e + i + 1], j, cache, base, extent
-                ) - position(Q, a, j, cache, base, extent)
+                    Q,
+                    I[I[Field.tet_indices] + 4 * e + i + 1],
+                    j,
+                    cache,
+                    base,
+                    extent,
+                    lookup,
+                ) - position(Q, a, j, cache, base, extent, lookup)
         for i in T.unroll(3):
             for j in T.unroll(3):
                 f[i, j] = (
@@ -202,8 +215,12 @@ def tet(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
             for i in T.unroll(3):
                 for j in T.unroll(3):
                     ep[i, j] = (
-                        F[I[33] + 3 * I[I[9] + 4 * e + i + 1] + j]
-                        - F[I[33] + 3 * a + j]
+                        F[
+                            I[Field.old_q]
+                            + 3 * I[I[Field.tet_indices] + 4 * e + i + 1]
+                            + j
+                        ]
+                        - F[I[Field.old_q] + 3 * a + j]
                     )
             for i in T.unroll(3):
                 for j in T.unroll(3):
@@ -253,7 +270,20 @@ def normalized_skew(length, normal, v, out):
 
 @T.macro
 def bend_geometry(
-    e, order, I, F, Q, old, need_grad, grad, theta, valid, cache=None, base=0, extent=0
+    e,
+    order,
+    I,
+    F,
+    Q,
+    old,
+    need_grad,
+    grad,
+    theta,
+    valid,
+    cache=None,
+    base=0,
+    extent=0,
+    lookup=None,
 ):
     x = T.alloc_local((4, 3), "float32")
     a = T.alloc_local((3,), "float32")
@@ -269,11 +299,11 @@ def bend_geometry(
     theta[0] = 0.0
     for i in T.unroll(4):
         for j in T.unroll(3):
-            v = I[I[10] + 4 * e + i]
+            v = I[I[Field.edge_indices] + 4 * e + i]
             if old:
-                x[i, j] = F[I[33] + 3 * v + j]
+                x[i, j] = F[I[Field.old_q] + 3 * v + j]
             else:
-                x[i, j] = position(Q, v, j, cache, base, extent)
+                x[i, j] = position(Q, v, j, cache, base, extent, lookup)
     for k in T.unroll(3):
         a[k] = x[2, k] - x[0, k]
         b[k] = x[3, k] - x[0, k]
@@ -328,20 +358,39 @@ def bend_geometry(
 
 
 @T.macro
-def bending(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
-    stiff = F[I[41] + 2 * e]
-    damp = F[I[41] + 2 * e + 1]
-    if stiff > 0 and I[I[10] + 4 * e] >= 0 and I[I[10] + 4 * e + 1] >= 0:
+def bending(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0, lookup=None):
+    stiff = F[I[Field.edge_bending_properties] + 2 * e]
+    damp = F[I[Field.edge_bending_properties] + 2 * e + 1]
+    if (
+        stiff > 0
+        and I[I[Field.edge_indices] + 4 * e] >= 0
+        and I[I[Field.edge_indices] + 4 * e + 1] >= 0
+    ):
         grad = T.alloc_local((3,), "float32")
         theta = T.alloc_local((1,), "float32")
         valid = T.alloc_local((1,), "int32")
         bend_geometry(
-            e, order, I, F, Q, False, True, grad, theta, valid, cache, base, extent
+            e,
+            order,
+            I,
+            F,
+            Q,
+            False,
+            True,
+            grad,
+            theta,
+            valid,
+            cache,
+            base,
+            extent,
+            lookup,
         )
         if valid[0] != 0:
-            k = stiff * F[I[43] + e]
+            k = stiff * F[I[Field.edge_rest_length] + e]
             for j in T.unroll(3):
-                force[j] += (-k * (theta[0] - F[I[42] + e])) * grad[j]
+                force[j] += (-k * (theta[0] - F[I[Field.edge_rest_angle] + e])) * grad[
+                    j
+                ]
             outer(h, grad, grad, k)
             if damp > 0:
                 prev = T.alloc_local((1,), "float32")
@@ -361,6 +410,7 @@ def bending(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
                     cache,
                     base,
                     extent,
+                    lookup,
                 )
                 if vp[0] != 0:
                     delta = T.alloc_var("float32")
@@ -370,13 +420,29 @@ def bending(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0):
                     elif delta < -3.141592653589793:
                         delta += 6.283185307179586
                     for j in T.unroll(3):
-                        force[j] += (-damp * F[I[43] + e] * (delta / dt)) * grad[j]
-                    outer(h, grad, grad, damp * F[I[43] + e] / dt)
+                        force[j] += (
+                            -damp * F[I[Field.edge_rest_length] + e] * (delta / dt)
+                        ) * grad[j]
+                    outer(h, grad, grad, damp * F[I[Field.edge_rest_length] + e] / dt)
 
 
 @T.macro
 def contact(
-    e, slot, I, F, Q, L, K, dt, force, h, branches, cache=None, base=0, extent=0
+    e,
+    slot,
+    I,
+    F,
+    Q,
+    L,
+    K,
+    dt,
+    force,
+    h,
+    branches,
+    cache=None,
+    base=0,
+    extent=0,
+    lookup=None,
 ):
     x = T.alloc_local((3,), "float32")
     old = T.alloc_local((3,), "float32")
@@ -393,23 +459,27 @@ def contact(
         for j in T.unroll(3):
             hc[i, j] = 0.0
     for j in T.unroll(4):
-        v = I[I[17] + 4 * e + j]
+        v = I[I[Field.contact_ids] + 4 * e + j]
         if v >= 0:
-            weight = F[I[44] + 4 * e + j]
+            weight = F[I[Field.contact_weights] + 4 * e + j]
             for k in T.unroll(3):
-                x[k] += position(Q, v, k, cache, base, extent) * weight
-                old[k] += F[I[33] + 3 * v + k] * weight
+                x[k] += position(Q, v, k, cache, base, extent, lookup) * weight
+                old[k] += F[I[Field.old_q] + 3 * v + k] * weight
     for k in T.unroll(3):
-        slip[k] = x[k] - old[k] - F[I[47] + 3 * e + k]
-        normal[k] = F[I[45] + 3 * e + k]
+        slip[k] = x[k] - old[k] - F[I[Field.contact_slip_offset] + 3 * e + k]
+        normal[k] = F[I[Field.contact_normals] + 3 * e + k]
         lam[k] = L[e, k]
-    depth = F[I[46] + 7 * e + 5] - dot(normal, x)
+    depth = F[I[Field.contact_params] + 7 * e + 5] - dot(normal, x)
     kn = K[e]
-    mu = F[I[46] + 7 * e + 1]
-    kd = F[I[46] + 7 * e + 2]
-    weight = F[I[44] + 4 * e + slot]
+    mu = F[I[Field.contact_params] + 7 * e + 1]
+    kd = F[I[Field.contact_params] + 7 * e + 2]
+    weight = F[I[Field.contact_weights] + 4 * e + slot]
     eff = T.if_then_else(
-        depth < 0, depth, depth - F[I[46] + 7 * e + 4] * F[I[46] + 7 * e + 3]
+        depth < 0,
+        depth,
+        depth
+        - F[I[Field.contact_params] + 7 * e + 4]
+        * F[I[Field.contact_params] + 7 * e + 3],
     )
     oldn = dot(lam, normal)
     fn = T.max(0.0, oldn + kn * eff)

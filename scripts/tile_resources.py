@@ -59,6 +59,13 @@ def run(a):
             "-o",
             str(cubin),
         ]
+        if a.resident:
+            info = summary["kernels"].get(
+                name, summary["kernels"].get(name.replace("-", "/"), {})
+            )
+            level = info.get("ptxas_register_usage_level")
+            if level is not None:
+                cmd.insert(1, f"--ptxas-options=--register-usage-level={level}")
         result = subprocess.run(cmd, capture_output=True, text=True)
         (a.folder / f"{name}.ptxas.log").write_text(result.stdout + result.stderr)
         result.check_returncode()

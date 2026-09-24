@@ -83,3 +83,16 @@ The local tile requires validated packed adjacency indices and a color capacity 
 ```
 
 Requires SciPy for the static balanced partition. The benchmark checks native color traces, whole outputs and visibility-mask reset/rebuild before timing. Metadata refresh is charged to `sparse+refresh`; construction, input reordering and upstream collision/contact preparation are outside GPU timings. `profile_resident_admin.sh` separately collects warmed memory counters using the same temporary profiling privileges as prior experiments, without changing driver settings. Generated sources, samples and reports stay under ignored `results/`.
+
+
+## Staged tile dataflow
+
+`tile_sweep.py` preserves the original striped vertex jobs, uses named packed fields, and reuses partial storage between material and contact stages. Optional compact gathered position tiles can be reloaded every color or retained with complete current-color/DAT-endpoint refresh. The `-map` variants also stage the index map in shared memory. This remains an experiment; no production default is changed.
+
+```sh
+.venv/bin/python scripts/check_staged.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --output results/staged-components-final
+.venv/bin/python scripts/bench_staged.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --variants direct reload retain reload-map retain-map --trace --samples 201 --batch-rounds 32 --output results/staged-final
+.venv/bin/python scripts/tile_resources.py results/staged-final --resident
+```
+
+The current driver handles eight colors in one striped work wave; the benchmark rejects oversized color counts. Gather plans are tied to the complete material/contact topology and must be rebuilt on changes. CPU plan construction and upload are outside GPU timings and reported separately; their current cost is unsuitable for per-sweep use. Timings separate local color-3 solves, single sweeps, and batches of 96 device-restored inputs. They do not measure dynamic simulation or grasp success. Resource inspection reproduces the recorded ptxas register-usage setting.
