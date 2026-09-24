@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import os
+import time
 from collections import defaultdict
 import numpy as np
 import torch
@@ -34,7 +35,9 @@ def run(a):
         goal[group == side] += targets[110, side - 1] - targets[0, side - 1]
     rows = []
     for worlds in a.worlds:
-        s = Simulation([model.clone() for _ in range(worlds)], dt=1 / 480, sweeps=10)
+        s = Simulation(
+            [model.clone() for _ in range(worlds)], dt=1 / 480, sweeps=a.sweeps
+        )
         for w in s.worlds:
             w.args[2].copy_(device(q))
             w.velocity.copy_(device(v))
@@ -77,6 +80,33 @@ def run(a):
             return float(np.median(samples))
 
         base = measure(s.graph)
+        complete_samples = []
+        paired_gpu_samples = []
+        original_graph = s.graph
+
+        class TimedGraph:
+            def __init__(self):
+                self.start = torch.cuda.Event(enable_timing=True)
+                self.end = torch.cuda.Event(enable_timing=True)
+
+            def replay(self):
+                self.start.record()
+                original_graph.replay()
+                self.end.record()
+
+        timed_graph = TimedGraph()
+        s.graph = timed_graph
+        for _ in range(a.repeats):
+            restore()
+            torch.cuda.synchronize()
+            begin = time.perf_counter()
+            for w in s.worlds:
+                w.state("drive")
+            s.step()
+            complete_samples.append((time.perf_counter() - begin) * 1000)
+            paired_gpu_samples.append(timed_graph.start.elapsed_time(timed_graph.end))
+        s.graph = original_graph
+        complete = float(np.median(complete_samples))
         events = []
 
         def wrap(name, fn):
@@ -136,11 +166,14 @@ def run(a):
                 worlds=worlds,
                 sweeps=s.sweeps,
                 base_gpu_ms=base,
+                paired_gpu_ms=float(np.median(paired_gpu_samples)),
+                complete_step_ms=complete,
+                complete_world_substeps_per_second=worlds * 1000 / complete,
                 instrumented_gpu_ms=instrumented,
                 overhead_ratio=instrumented / base,
                 stage_ms=dict(sums),
                 stage_dispatches=dict(counts),
-                scope="Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency.",
+                scope="Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency.",
             )
         )
         print(json.dumps(rows[-1]), flush=True)
@@ -160,5 +193,6 @@ if __name__ == "__main__":
     )
     p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 4, 8])
     p.add_argument("--repeats", type=int, default=11)
+    p.add_argument("--sweeps", type=int, default=10)
     p.add_argument("--output", type=Path, required=True)
     run(p.parse_args())

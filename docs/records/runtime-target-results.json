@@ -1,0 +1,97 @@
+{
+  "target": {
+    "sweeps_per_physical_substep": 50,
+    "single_world_substeps_per_second": 1000,
+    "eight_world_aggregate_substeps_per_second": 8000,
+    "batch_budget_ms": 1
+  },
+  "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "scene": {
+    "vertices": 6603,
+    "tets": 4096,
+    "colors": 8,
+    "dt_s": 0.0020833333333333333
+  },
+  "profiles": [
+    {
+      "worlds": 1,
+      "sweeps": 50,
+      "base_gpu_ms": 29.8024959564209,
+      "paired_gpu_ms": 29.37548828125,
+      "complete_step_ms": 29.517809991375543,
+      "complete_world_substeps_per_second": 33.87785205922045,
+      "instrumented_gpu_ms": 41.91436767578125,
+      "overhead_ratio": 1.4064046090995566,
+      "stage_ms": {
+        "integration/reference": 0.19180800206959248,
+        "BVH refit": 8.361983990995213,
+        "BVH query": 17.48374405503273,
+        "plane query": 0.28528000228106976,
+        "contact CSR": 1.162271993700415,
+        "history lookup": 0.32835200568661094,
+        "solver dat": 2.6275199581868947,
+        "solver apply": 1.59347201208584,
+        "solver local": 5.7149760806933045,
+        "solver dual": 0.2613759976811707,
+        "history snapshot/index": 0.29081600112840533,
+        "health": 0.004095999989658594
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver apply": 401,
+        "solver local": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    },
+    {
+      "worlds": 8,
+      "sweeps": 50,
+      "base_gpu_ms": 171.0182342529297,
+      "paired_gpu_ms": 172.46412658691406,
+      "complete_step_ms": 172.70402300346177,
+      "complete_world_substeps_per_second": 46.322024587925455,
+      "instrumented_gpu_ms": 182.14093017578125,
+      "overhead_ratio": 1.0650380701884776,
+      "stage_ms": {
+        "integration/reference": 0.4422720014117658,
+        "BVH refit": 24.137823957717046,
+        "BVH query": 102.31088018417358,
+        "plane query": 1.2411520145833492,
+        "contact CSR": 1.408960033673793,
+        "history lookup": 1.4771839939057827,
+        "solver dat": 3.731840041000396,
+        "solver apply": 2.732032049447298,
+        "solver local": 43.54950377345085,
+        "solver dual": 0.6444800142198801,
+        "history snapshot/index": 1.438720004633069,
+        "health": 0.006144000217318535
+      },
+      "stage_dispatches": {
+        "integration/reference": 52,
+        "BVH refit": 1581,
+        "BVH query": 102,
+        "plane query": 51,
+        "contact CSR": 153,
+        "history lookup": 51,
+        "solver dat": 401,
+        "solver apply": 401,
+        "solver local": 400,
+        "solver dual": 50,
+        "history snapshot/index": 50,
+        "health": 1
+      },
+      "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency."
+    }
+  ],
+  "scope": "Matched restored state; 11-replay medians. Complete-step timing includes two GPU timing markers. Per-stage sums use the last fully instrumented replay. No production physics changes.",
+  "raw_first_separate_samples": "results/runtime-target-50-profile.json"
+}
