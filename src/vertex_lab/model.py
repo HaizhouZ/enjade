@@ -1,0 +1,275 @@
+"""Scene construction and per-world material ownership; no Newton/Warp dependency."""
+
+from dataclasses import dataclass, field
+import copy
+import json
+from dataclasses import asdict
+import numpy as np
+
+
+def array(x, width, dtype=np.float32):
+    return np.asarray(x, dtype=dtype).reshape(-1, width).copy()
+
+
+def colors_for(n, elements):
+    neighbors = [set() for _ in range(n)]
+    for rows in elements:
+        for row in rows:
+            ids = [int(v) for v in row if v >= 0]
+            for v in ids:
+                neighbors[v].update(u for u in ids if u != v)
+    colors = np.full(n, -1, np.int32)
+    for v in sorted(range(n), key=lambda v: (-len(neighbors[v]), v)):
+        used = {colors[u] for u in neighbors[v]}
+        c = 0
+        while c in used:
+            c += 1
+        colors[v] = c
+    return colors
+
+
+@dataclass
+class ContactSettings:
+    radius: float = 0.002
+    margin: float = 0.01
+    friction: float = 0.5
+    damping: float = 0.0
+    alpha: float = 0.95
+    beta: float = 1e5
+    gamma: float = 0.99
+    stiffness: float = 1e3
+    rest_exclusion: float = 0.0
+    capacity: int = 4096
+    self_contact: bool = True
+
+    def validate(self):
+        if not all(np.isfinite(value) for value in asdict(self).values()):
+            raise ValueError("Contact settings must be finite")
+        if not (
+            0 <= self.radius <= self.margin
+            and 0 <= self.alpha <= 1
+            and 0 <= self.gamma <= 1
+        ):
+            raise ValueError("Require 0 <= radius <= margin and alpha/gamma in [0,1]")
+        if (
+            min(self.friction, self.damping, self.beta, self.rest_exclusion) < 0
+            or self.stiffness <= 0
+            or self.capacity < 1
+        ):
+            raise ValueError("Invalid contact coefficients/capacity")
+
+
+@dataclass
+class Model:
+    rest: np.ndarray
+    data: dict
+    planes: np.ndarray = field(default_factory=lambda: np.empty((0, 4), np.float32))
+    contact: ContactSettings = field(default_factory=ContactSettings)
+    name: str = "world"
+
+    def clone(self):
+        return copy.deepcopy(self)
+
+    def validate(self):
+        self.contact.validate()
+        n = len(self.rest)
+        if n == 0 or not np.isfinite(self.rest).all():
+            raise ValueError("Expected nonempty finite rest positions")
+        for key, width in (("tri_indices", 3), ("tet_indices", 4), ("edge_indices", 4)):
+            rows = self.data[key]
+            if (
+                rows.shape[1:] != (width,)
+                or np.any(rows >= n)
+                or np.any(rows < (-1 if key == "edge_indices" else 0))
+            ):
+                raise ValueError(f"Invalid {key}")
+            for row in rows:
+                valid = row[row >= 0]
+                if len(np.unique(valid)) != len(valid):
+                    raise ValueError(f"Repeated vertex in {key}")
+                cs = self.data["particle_colors"][valid]
+                if len(np.unique(cs)) != len(cs):
+                    raise ValueError("Material neighbors share a color")
+        if np.any(self.data["particle_mass"] < 0):
+            raise ValueError("Negative mass")
+        for k, v in self.data.items():
+            if not np.isfinite(v).all():
+                raise ValueError(f"Nonfinite {k}")
+        if len(self.planes) and not np.allclose(
+            np.linalg.norm(self.planes[:, :3], axis=1), 1, atol=1e-6
+        ):
+            raise ValueError("Plane normals must be unit length")
+
+    def save(self, path):
+        np.savez_compressed(
+            path,
+            rest=self.rest,
+            planes=self.planes,
+            metadata=np.array(
+                json.dumps(dict(name=self.name, contact=asdict(self.contact)))
+            ),
+            **self.data,
+        )
+
+    @classmethod
+    def load(cls, path):
+        with np.load(path, allow_pickle=False) as data:
+            meta = json.loads(str(data["metadata"]))
+            model = cls(
+                data["rest"].copy(),
+                {
+                    k: data[k].copy()
+                    for k in data.files
+                    if k not in ("rest", "planes", "metadata")
+                },
+                data["planes"].copy(),
+                ContactSettings(**meta["contact"]),
+                meta["name"],
+            )
+        model.validate()
+        return model
+
+    @classmethod
+    def mesh(
+        cls,
+        positions,
+        triangles=(),
+        tets=(),
+        mass=0.001,
+        membrane=None,
+        solid=(1e5, 0.3, 0.0),
+        bending=None,
+        pinned=(),
+        planes=(),
+        contact=None,
+        name="world",
+    ):
+        q = array(positions, 3)
+        tri, tet = array(triangles, 3, np.int32), array(tets, 4, np.int32)
+        if len(tet) and not len(tri):
+            boundary = {}
+            for ids in tet:
+                for local in ((0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)):
+                    face = tuple(int(ids[i]) for i in local)
+                    boundary.setdefault(tuple(sorted(face)), []).append(face)
+            if any(len(faces) > 2 for faces in boundary.values()):
+                raise ValueError("Nonmanifold tetrahedral boundary")
+            tri = array(
+                [faces[0] for faces in boundary.values() if len(faces) == 1],
+                3,
+                np.int32,
+            )
+        if membrane is None:
+            membrane = (0.0, 0.0, 0.0) if len(tet) else (20.0, 20.0, 0.0)
+        if bending is None:
+            bending = (0.0, 0.0) if len(tet) else (1e-4, 0.0)
+        n = len(q)
+        if any(np.any(x < 0) or np.any(x >= n) for x in (tri, tet)):
+            raise ValueError("Mesh index out of range")
+        poses, areas = [], []
+        for a, b, c in tri:
+            u, v = q[b].astype(float) - q[a], q[c].astype(float) - q[a]
+            length, area2 = np.linalg.norm(u), np.linalg.norm(np.cross(u, v))
+            if area2 < 1e-12:
+                raise ValueError("Degenerate rest triangle")
+            dm = np.array([[length, np.dot(u, v) / length], [0, area2 / length]])
+            poses.append(np.linalg.inv(dm))
+            areas.append(area2 * 0.5)
+        tetpose = []
+        for e in tet:
+            dm = (q[e[1:]].astype(float) - q[e[0]]).T
+            if np.linalg.det(dm) <= 1e-12:
+                raise ValueError("Tetrahedra require positive nonzero rest volume")
+            tetpose.append(np.linalg.inv(dm))
+        edges = {}
+        for a, b, c in tri:
+            for u, v, opposite in ((a, b, c), (b, c, a), (c, a, b)):
+                key = tuple(sorted((int(u), int(v))))
+                if key not in edges:
+                    edges[key] = [int(opposite), -1, int(u), int(v)]
+                elif edges[key][1] == -1:
+                    row = edges[key]
+                    if (u, v) != (row[3], row[2]):
+                        raise ValueError("Surface winding must be consistent")
+                    row[1] = int(opposite)
+                else:
+                    raise ValueError("Nonmanifold surface edge")
+        edge = array(list(edges.values()), 4, np.int32)
+        angles, lengths = [], []
+        for a, b, c, d in edge:
+            ev = q[d].astype(float) - q[c]
+            lengths.append(np.linalg.norm(ev))
+            theta = 0.0
+            if a >= 0 and b >= 0:
+                n1 = np.cross(q[c] - q[a], q[d] - q[a]).astype(float)
+                n2 = np.cross(q[d] - q[b], q[c] - q[b]).astype(float)
+                n1 /= np.linalg.norm(n1)
+                n2 /= np.linalg.norm(n2)
+                theta = np.arctan2(
+                    np.dot(np.cross(n1, n2), ev / lengths[-1]),
+                    np.clip(np.dot(n1, n2), -1, 1),
+                )
+            angles.append(theta)
+        E, nu, kd = solid
+        if E < 0 or not -1 < nu < 0.5 or kd < 0:
+            raise ValueError("Invalid isotropic solid coefficients")
+        mu, lam = E / (2 * (1 + nu)), E * nu / ((1 + nu) * (1 - 2 * nu))
+        flags = np.ones(n, np.int32)
+        flags[np.asarray(pinned, dtype=np.int32)] = 0
+        data = dict(
+            particle_mass=np.broadcast_to(mass, (n,)).astype(np.float32).copy(),
+            particle_flags=flags,
+            tri_indices=tri,
+            tri_poses=np.asarray(poses, np.float32).reshape(-1, 2, 2),
+            tri_areas=np.asarray(areas, np.float32),
+            tri_materials=np.tile([*membrane, 0, 0], (len(tri), 1)).astype(np.float32),
+            tet_indices=tet,
+            tet_poses=np.asarray(tetpose, np.float32).reshape(-1, 3, 3),
+            tet_materials=np.tile([mu, lam, kd], (len(tet), 1)).astype(np.float32),
+            edge_indices=edge,
+            edge_rest_angle=np.asarray(angles, np.float32),
+            edge_rest_length=np.asarray(lengths, np.float32),
+            edge_bending_properties=np.tile(bending, (len(edge), 1)).astype(np.float32),
+        )
+        data["particle_colors"] = colors_for(n, [tri, tet, edge])
+        model = cls(q, data, array(planes, 4), contact or ContactSettings(), name)
+        model.validate()
+        return model
+
+
+def cloth(resolution=9, size=0.24, height=0.2, pinned=True, ground=True):
+    x = np.linspace(-size / 2, size / 2, resolution)
+    q = np.array([[a, b, height] for b in x for a in x], np.float32)
+    faces = []
+    for j in range(resolution - 1):
+        for i in range(resolution - 1):
+            a = j * resolution + i
+            faces += [
+                (a, a + 1, a + resolution + 1),
+                (a, a + resolution + 1, a + resolution),
+            ]
+    return Model.mesh(
+        q,
+        faces,
+        mass=0.02 / len(q),
+        pinned=[0, resolution - 1] if pinned else [],
+        planes=[(0, 0, 1, 0)] if ground else [],
+        name="cloth",
+    )
+
+
+def tetrahedron(height=0.15):
+    q = np.array(
+        [[0, 0, height], [0.06, 0, height], [0, 0.06, height], [0, 0, height + 0.06]],
+        np.float32,
+    )
+    return Model.mesh(
+        q,
+        [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)],
+        [(0, 1, 2, 3)],
+        mass=0.005,
+        membrane=(0, 0, 0),
+        bending=(0, 0),
+        planes=[(0, 0, 1, 0)],
+        name="tet",
+    )

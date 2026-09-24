@@ -1,0 +1,428 @@
+# ruff: noqa: E741
+"""Continuous deformable simulation. Numerical device work is TileLang.
+
+Torch owns storage/transfers and stream submission only. No Newton/Warp runtime.
+"""
+
+from collections import defaultdict
+import copy
+import time
+import numpy as np
+import torch
+from .packing import pack, FLOAT
+from .model import Model
+from .tile_worlds import make_world_stage
+from .tile_runtime import make_state, make_detect, make_contacts, make_health
+
+
+def device(x, dtype=None):
+    return torch.as_tensor(np.array(x), dtype=dtype, device="cuda")
+
+
+class World:
+    def __init__(
+        self,
+        model: Model,
+        positions=None,
+        velocities=None,
+        dt=1 / 240,
+        gravity=(0, 0, -9.81),
+    ):
+        self.model = model.clone()
+        self.model.validate()
+        self.n = len(model.rest)
+        if (
+            max(
+                self.n * len(model.data["tri_indices"]),
+                len(model.data["edge_indices"]) ** 2,
+                self.n * len(model.planes),
+            )
+            >= 2**31
+        ):
+            raise ValueError(
+                "Full-pair detector exceeds 32-bit pair indexing; use a spatial detector for this mesh"
+            )
+        self.nc = int(model.data["particle_colors"].max()) + 1
+        self.cap = model.contact.capacity
+        self.blocks = max(
+            1,
+            (np.bincount(model.data["particle_colors"]).max() + 39) // 40,
+            (self.n + 319) // 320,
+        )
+        q = np.array(model.rest if positions is None else positions, dtype=np.float32)
+        vel = (
+            np.zeros_like(q)
+            if velocities is None
+            else np.array(velocities, dtype=np.float32)
+        )
+        if (
+            q.shape != (self.n, 3)
+            or vel.shape != q.shape
+            or not np.isfinite(q).all()
+            or not np.isfinite(vel).all()
+        ):
+            raise ValueError("Invalid initial state")
+        a = copy.deepcopy(model.data)
+        a.update(
+            reference=q.copy(),
+            old_q=q.copy(),
+            inertia=q.copy(),
+            dt=np.float32(dt),
+            dat_eps=np.float32(1e-6),
+            dat_gamma=np.float32(0.9),
+            dat_candidates=np.zeros((self.cap, 5), np.int32),
+            contact_ids=np.zeros((self.cap, 4), np.int32),
+            contact_weights=np.zeros((self.cap, 4), np.float32),
+            contact_normals=np.zeros((self.cap, 3), np.float32),
+            contact_params=np.zeros((self.cap, 7), np.float32),
+            contact_slip_offset=np.zeros((self.cap, 3), np.float32),
+        )
+        ints, floats = pack(a)
+        ints[2:4] = 0
+        self.header = ints[:64].copy()
+        self.ni, self.nf = len(ints), len(floats)
+        self.args = [
+            device(ints),
+            device(floats),
+            device(q),
+            torch.zeros((self.n, 3), device="cuda"),
+            torch.ones(self.n, device="cuda"),
+            torch.zeros((self.cap, 3), device="cuda"),
+            torch.zeros(self.cap, device="cuda"),
+        ]
+        self.velocity = device(vel)
+        self.force = torch.zeros_like(self.velocity)
+        self.target = device(q)
+        self.gravity = device(gravity, dtype=torch.float32)
+        self.rest = device(model.rest)
+        self.planes = device(
+            model.planes if len(model.planes) else np.zeros((1, 4), np.float32)
+        )
+        c = model.contact
+        self.settings = device(
+            [
+                c.radius,
+                c.margin,
+                c.friction,
+                c.damping,
+                c.alpha,
+                c.beta,
+                c.gamma,
+                c.stiffness,
+                c.rest_exclusion,
+            ],
+            dtype=torch.float32,
+        )
+        self.count = torch.zeros(3, dtype=torch.int32, device="cuda")
+        self.keys = torch.full((self.cap, 3), -1, dtype=torch.int32, device="cuda")
+        self.oldkeys = torch.full_like(self.keys, -1)
+        self.oldnormals = torch.zeros((self.cap, 3), device="cuda")
+        self.oldlam = torch.zeros_like(self.oldnormals)
+        self.oldk = torch.zeros(self.cap, device="cuda")
+        self.oldcount = torch.zeros(1, dtype=torch.int32, device="cuda")
+        self.degrees = torch.zeros(self.n + 1, dtype=torch.int32, device="cuda")
+        self.cursor = torch.zeros(self.n, dtype=torch.int32, device="cuda")
+        self.state_kernels = {
+            s: make_state(self.n, self.ni, self.nf, s)
+            for s in ("predict", "reference", "velocity")
+        }
+        self.detectors = [
+            make_detect(
+                self.n,
+                len(a["tri_indices"]),
+                len(a["edge_indices"]),
+                len(model.planes),
+                self.ni,
+                self.nf,
+                self.cap,
+                k,
+                c.self_contact,
+            )
+            for k in range(3)
+        ]
+        self.contact_kernels = {
+            s: make_contacts(self.n, self.ni, self.nf, self.cap, s)
+            for s in ("clear", "history", "prefix", "scatter")
+        }
+        self.health = make_health(self.n, self.cap)
+        self.initial = (q.copy(), vel.copy())
+
+    def state(self, mode):
+        I, F, Q, D, Factors, _, _ = self.args
+        self.state_kernels[mode](
+            I, F, Q, D, self.velocity, self.force, self.target, Factors, self.gravity
+        )
+
+    def refresh(self, first=False, predict=False):
+        I, F, Q, _, _, Lam, K = self.args
+        # Overflow status is sticky for the full frame, even if later refreshes fit.
+        self.count[:2].zero_()
+        for kernel in self.detectors:
+            kernel(
+                I,
+                F,
+                Q,
+                self.rest,
+                self.planes,
+                self.count,
+                self.keys,
+                self.settings,
+                int(predict),
+            )
+        contact_args = (
+            I,
+            F,
+            self.count,
+            self.keys,
+            self.oldkeys,
+            self.oldnormals,
+            self.oldlam,
+            self.oldk,
+            self.oldcount,
+            Lam,
+            K,
+            self.degrees,
+            self.cursor,
+            self.settings,
+            int(first),
+        )
+        for mode in ("clear", "history", "prefix", "scatter"):
+            self.contact_kernels[mode](*contact_args)
+
+    def snapshot_history(self):
+        I, F, _, _, _, Lam, K = self.args
+        self.oldkeys.copy_(self.keys)
+        start = int(self.header[FLOAT["contact_normals"]])
+        self.oldnormals.copy_(F[start : start + self.cap * 3].view(self.cap, 3))
+        self.oldlam.copy_(Lam)
+        self.oldk.copy_(K)
+        self.oldcount.copy_(I[3:4])
+
+    def positions(self):
+        return self.args[2].detach().cpu().numpy().copy()
+
+    def set_forces(self, forces):
+        x = np.asarray(forces, dtype=np.float32)
+        if x.shape != (self.n, 3) or not np.isfinite(x).all():
+            raise ValueError("Invalid external force")
+        self.force.copy_(device(x))
+
+    def set_targets(self, positions):
+        x = np.asarray(positions, dtype=np.float32)
+        if x.shape != (self.n, 3) or not np.isfinite(x).all():
+            raise ValueError("Invalid targets")
+        self.target.copy_(device(x))
+
+    def update_contact(self, **values):
+        """Update coefficients in place; capacity/topology changes require replacement."""
+        allowed = {
+            "radius",
+            "margin",
+            "friction",
+            "damping",
+            "alpha",
+            "beta",
+            "gamma",
+            "stiffness",
+            "rest_exclusion",
+        }
+        if not set(values) <= allowed:
+            raise ValueError("Capacity/self-contact changes require replace_world")
+        contact = copy.deepcopy(self.model.contact)
+        for key, value in values.items():
+            setattr(contact, key, float(value))
+        contact.validate()
+        self.settings.copy_(
+            device(
+                [
+                    contact.radius,
+                    contact.margin,
+                    contact.friction,
+                    contact.damping,
+                    contact.alpha,
+                    contact.beta,
+                    contact.gamma,
+                    contact.stiffness,
+                    contact.rest_exclusion,
+                ],
+                dtype=torch.float32,
+            )
+        )
+        self.model.contact = contact
+
+    def update_material(self, key, values):
+        allowed = {
+            "tri_materials",
+            "tet_materials",
+            "edge_bending_properties",
+            "tri_poses",
+            "tet_poses",
+            "edge_rest_angle",
+            "edge_rest_length",
+            "tri_areas",
+        }
+        if key not in allowed:
+            raise ValueError(
+                "Topology changes require replace_world; unsupported material field"
+            )
+        x = np.asarray(values, np.float32)
+        if x.shape != self.model.data[key].shape or not np.isfinite(x).all():
+            raise ValueError("Invalid material field shape/value")
+        if key in ("tri_poses", "tet_poses") and np.any(np.linalg.det(x) <= 0):
+            raise ValueError("Reference matrices must have positive determinant")
+        if key not in ("tri_poses", "tet_poses", "edge_rest_angle") and np.any(x < 0):
+            raise ValueError("Negative material coefficient")
+        start = int(self.header[FLOAT[key]])
+        self.args[1][start : start + x.size].copy_(device(x.ravel()))
+        self.model.data[key] = x.copy()
+
+
+class Simulation:
+    def __init__(
+        self,
+        models,
+        dt=1 / 240,
+        sweeps=10,
+        substeps=1,
+        gravity=(0, 0, -9.81),
+        group_size=8,
+    ):
+        if (
+            not np.isfinite(dt)
+            or dt <= 0
+            or sweeps < 1
+            or substeps < 1
+            or group_size < 1
+        ):
+            raise ValueError("Invalid step budget")
+        self.dt = float(dt)
+        self.sweeps = int(sweeps)
+        self.substeps = int(substeps)
+        self.gravity = gravity
+        self.group_size = group_size
+        self.worlds = [World(m, dt=self.dt, gravity=gravity) for m in models]
+        if not self.worlds:
+            raise ValueError("Need at least one world")
+        self.time = 0.0
+        self.failed = False
+        self._group()
+
+    def _group(self):
+        buckets = defaultdict(list)
+        for w in self.worlds:
+            buckets[(w.n, w.ni, w.nf, w.cap, w.nc, w.blocks)].append(w)
+        self.graph = None
+        self.groups = []
+        for (n, ni, nf, cap, nc, blocks), worlds in buckets.items():
+            for start in range(0, len(worlds), self.group_size):
+                group = worlds[start : start + self.group_size]
+                args = [torch.stack([w.args[i] for w in group]) for i in range(7)]
+                for i, w in enumerate(group):
+                    w.args = [a[i] for a in args]
+                stages = {
+                    s: make_world_stage(
+                        len(group), n, ni, nf, cap, cap, s, blocks=blocks
+                    )
+                    for s in ("local", "dat", "apply", "dual")
+                }
+                self.groups.append((group, args, stages, nc))
+
+    def _advance(self):
+        for _ in range(self.substeps):
+            for group, args, stages, nc in self.groups:
+                for w in group:
+                    w.state("predict")
+                    w.refresh(predict=True)
+                stages["dat"](*args, 0)
+                stages["apply"](*args, 0)
+                for sweep in range(self.sweeps):
+                    for w in group:
+                        w.state("reference")
+                        w.refresh(first=sweep == 0)
+                    for color in range(nc):
+                        for name in ("local", "dat", "apply"):
+                            stages[name](*args, color)
+                    stages["dual"](*args, 0)
+                    for w in group:
+                        w.snapshot_history()
+                for w in group:
+                    w.state("velocity")
+                    w.health(w.args[2], w.velocity, w.args[5], w.args[6], w.count)
+
+    def step(self):
+        if self.failed:
+            raise RuntimeError("Simulation invalid after failed step; reset required")
+        begin = time.perf_counter()
+        for w in self.worlds:
+            w.count[2:].zero_()
+        if self.graph is None:
+            self._advance()
+        else:
+            self.graph.replay()
+        # Public completion boundary; no CPU readback between colors/sweeps.
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - begin
+        for w in self.worlds:
+            status = int(w.count[2].item())
+            if status & 1:
+                self.failed = True
+                raise RuntimeError(
+                    "Contact/candidate capacity overflow; result invalid. Increase capacity and reset."
+                )
+            if status & 2:
+                self.failed = True
+                raise FloatingPointError("Nonfinite dynamic state; result invalid")
+        self.time += self.dt * self.substeps
+        return {
+            "advance_seconds": elapsed,
+            "complete_seconds": time.perf_counter() - begin,
+            "world_substeps": len(self.worlds) * self.substeps,
+            "physical_time": self.time,
+        }
+
+    def enable_graph(self):
+        """Capture fixed-capacity complete steps; preserve state during warmup/capture."""
+        tensors = []
+        for w in self.worlds:
+            tensors.extend(
+                w.args
+                + [
+                    w.velocity,
+                    w.count,
+                    w.keys,
+                    w.oldkeys,
+                    w.oldnormals,
+                    w.oldlam,
+                    w.oldk,
+                    w.oldcount,
+                    w.degrees,
+                    w.cursor,
+                ]
+            )
+        saved = [t.clone() for t in tensors]
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            self._advance()
+        torch.cuda.current_stream().wait_stream(stream)
+        for t, x in zip(tensors, saved):
+            t.copy_(x)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self._advance()
+        for t, x in zip(tensors, saved):
+            t.copy_(x)
+        self.graph = graph
+
+    def replace_world(self, index, model, positions, velocities):
+        """Explicit topology/material replacement; history cold-starts in that world."""
+        self.worlds[index] = World(model, positions, velocities, self.dt, self.gravity)
+        self._group()
+
+    def reset(self):
+        old = self.worlds
+        self.worlds = [World(w.model, *w.initial, self.dt, self.gravity) for w in old]
+        self._group()
+        self.failed = False
+        self.time = 0.0

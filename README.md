@@ -1,18 +1,36 @@
 # vertex_lab
 
-Independent TileLang experiments for low-latency vertex-based dynamics with per-color DAT.
+Independent TileLang deformable simulation with per-color DAT. Numerical device work uses TileLang; Python constructs scenes and schedules work, Torch owns device storage, and viser displays/controls the simulation. No Newton or Warp runtime dependency. Moto/Newton production repositories are unchanged.
 
-The first experiment preserves the original material/contact laws and color order while comparing split and fused execution. Collision detection remains external. This is not Moto production or a replacement Newton implementation.
+## Continuous simulation
 
-- [Experiment contract](docs/contracts/per-color.md)
-- [Mathematical interface](docs/math/per-color.md)
-- [Progress and evidence](docs/records/per-color.md)
+```sh
+.venv/bin/python scripts/simulate.py --scene cloth --viser
+.venv/bin/python scripts/simulate.py --scene tet --steps 180 --output results/tet-run
+.venv/bin/python scripts/simulate.py --scene cloth --worlds 8 --steps 240 --output results/cloth-worlds-run
+```
 
-The baseline uses TileLang for work distribution, color/stage loops and cooperative grid barriers, with inline CUDA helpers preserving the original numerical formulas. Both split and fused paths already retain local force/Hessian intermediates in registers. The independent `tile_local.py` experiment expresses all local material/contact math, adjacency reduction and the 3×3 update directly in TileLang; its thread layout is compiler-inferred. DAT and dual still use the validated baseline kernels.
+`--dt` is the physical substep duration; `--substeps` and `--sweeps` are explicit budgets. The default is 1/240 s, one substep, ten sweeps. `--no-graph` runs the same complete pipeline without graph capture. `--capacity` bounds both geometric candidates and contacts per world; overflow raises and invalidates the step, never silently discards contacts. Output directories must be new. Install the optional `viewer` dependency if viser is unavailable.
 
-The current recommended experiment uses **24 blocks × 320 threads, 8 lanes/vertex, with warp groups interleaved across blocks**. On RTX 4060 Laptop, the three real 6603-vertex states give **118–132 µs median GPU latency per prepared 8-color sweep**, versus 158–170 µs for the initial fused layout. Sustained prepared-workload throughput improves **31%**, including device-side work-item restores. This is principally a work-mapping improvement. The original three grid barriers per color remain.
+The viewer starts paused at localhost:8080. Run, single-step and reset operate on real dynamic state. Select a world/free vertex, enable drag and move the transform handle to apply an explicit spring force; the GUI also changes material stiffness. Physics advances independently of the 30 Hz mesh publication rate. Interactive forces are optional and absent in headless tests.
 
-A two-grid-barrier alternative is implemented and verified, including GPU rebuild of candidate endpoint membership. It helps the smaller candidate states but loses on the larger one; it is not the default recommendation. Prediction, collision detection/refresh, contact geometry/history preparation, transfers and rendering remain outside timing. These are not physical-timestep or grasp results. See [current evidence](docs/records/throughput-results.json) and [initial evidence](docs/records/results.json).
+`Model.mesh` builds membrane/tet/bending reference data and material coloring; tetrahedral boundary surfaces are generated automatically when omitted, with no default surface stiffness on a volume mesh. Per-element coefficients remain independently owned by each world. `Model.save/load` stores a scene NPZ; `--model path.npz` loads it. `Simulation`, `World.set_targets`, `set_forces`, `update_material`, `update_contact` and `Simulation.replace_world` are the runtime interfaces. Targets/forces are held over each public step. Replacement rebuilds topology/coloring/storage and cold-starts contact history in that world; it does not implement a fracture or plasticity law.
+
+The pipeline includes prediction, TileLang VT/EE/static-plane collision detection, contact geometry/history/CSR refresh, original per-color local/DAT/apply and dual, and velocity completion. Compatible worlds batch their solve stages; layouts may differ between worlds. Fixed-capacity graph capture includes detection and evolving contact counts and is invalidated on topology replacement. Device overflow/nonfinite checks remain active.
+
+[Runtime contract](docs/contracts/runtime.md) · [math](docs/math/runtime.md) · [validation and limitations](docs/records/runtime.md)
+
+```sh
+.venv/bin/python tests/check_runtime.py --output results/runtime-check.json
+.venv/bin/python tests/check_runtime_interfaces.py
+.venv/bin/python scripts/diagnose_runtime_boundary.py
+```
+
+The initial detector exhaustively screens pairs with AABBs; it is not a BVH and costs O(vertices × triangles + edges²). History lookup is currently O(contacts²). These are functional baselines, not the final large-scene throughput design. Planar DAT is not a CCD guarantee. A near-edge test retains a substantial transient contact-thickness violation at 1/240 s even with 50 sweeps; it remains open. Dynamic results do not certify the historical soft-finger grasp, plasticity/tearing, articulated rigid bodies or Metal/WebGPU execution.
+
+## Earlier kernel experiments
+
+The following recipes/evidence concern prepared native states and progressively replaced implementations. They exclude collision/time integration unless explicitly stated. Current active numerical helpers are TileLang; handwritten CUDA remains only as a legacy oracle. [Per-color contract](docs/contracts/per-color.md) and [kernel record](docs/records/per-color.md).
 
 ## Reproduce
 
@@ -139,4 +157,4 @@ The benchmark pins the previous driver/math at `b2ba1b3`, checks native color st
 .venv/bin/python scripts/bench_worlds.py data/native-probes/probe_56/sweep.npz data/native-probes/probe_110/sweep.npz data/native-probes/probe_156/sweep.npz --worlds 1 2 4 8 16 32 64 --samples 151 --output results/world-repeat
 ```
 
-Scaling uses independent copies of state110; heterogeneous states and group tails are checked against native outputs. These are prepared world-sweeps, not physical timesteps. Reset-inclusive throughput reaches about13k world-sweeps/s at8 worlds; at64 worlds, groups of8 achieve8.66k versus6.12k for separate-stream fusion. Each world currently duplicates immutable input data. [Full metrics, resources and limitations](docs/records/world-throughput-results.json).
+Scaling uses independent copies of state110; heterogeneous states and group tails are checked against native outputs. These are prepared world-sweeps, not physical timesteps. Reset-inclusive throughput reaches about13k world-sweeps/s at8 worlds; at64 worlds, groups of8 achieve8.66k versus6.12k for separate-stream fusion. Each world currently has separate input data, read-only during the measured sweep; this does not imply unchanged topology or material state over a simulation. [Full metrics, resources and limitations](docs/records/world-throughput-results.json).

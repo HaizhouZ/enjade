@@ -9,6 +9,10 @@ description = "Independent TileLang per-color VBD/DAT latency experiments"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.23.5", "torch>=2.4", "tilelang==0.1.14"]
 
+[project.optional-dependencies]
+viewer = ["viser>=1.0,<2"]
+test = ["scipy>=1.10"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
