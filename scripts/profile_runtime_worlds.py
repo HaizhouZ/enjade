@@ -280,8 +280,16 @@ if __name__ == "__main__":
     p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 4, 8])
     p.add_argument(
         "--local-schedule",
-        choices=["original", "tiled", "contracted"],
-        default="contracted",
+        choices=[
+            "original",
+            "tiled",
+            "contracted",
+            "indexed",
+            "soa",
+            "positions",
+            "contiguous",
+        ],
+        default="contiguous",
     )
     p.add_argument(
         "--fused-history", action=argparse.BooleanOptionalAction, default=True

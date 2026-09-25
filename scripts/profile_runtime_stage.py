@@ -36,6 +36,9 @@ def run(a):
     batch.prepare_material()
     batch.refresh(first=True)
     group, args, stages, nc = sim.groups[0]
+    if "local_prepare" in stages:
+        stages["local_prepare"](*args)
+        stages["local"].prepare_positions(args[2])
     w = group[0]
     i, f, q, *_ = batch.args
     if a.stage in ("vt", "ee"):
@@ -109,7 +112,15 @@ if __name__ == "__main__":
     p.add_argument("--worlds", type=int, choices=[1, 8], default=8)
     p.add_argument(
         "--local-schedule",
-        choices=["original", "tiled", "contracted"],
+        choices=[
+            "original",
+            "tiled",
+            "contracted",
+            "indexed",
+            "soa",
+            "positions",
+            "contiguous",
+        ],
         default="original",
     )
     p.add_argument("--sparse-apply", action="store_true")

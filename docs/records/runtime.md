@@ -286,7 +286,32 @@ The1ms target allows at most20µs/sweep before prediction and integration.2000de
 
 | id | severity | finding | evidence | suggested action | done-status | user-action |
 | --- | --- | --- | --- | --- | --- | --- |
-| RT7 | P1 | Local assembly has repeated global predicate reads and uncoalesced position/parameter access. | Current-kernel source/counter audit above;67.2% excessive sectors, repeated guard sites20.5% of sectors. | First test explicit stable index/predicate reuse and a material/position access layout matching logical tiles; preserve per-color states and mutable-topology invalidation. Require lower sectors/stalls and complete-step gains. | open | |
-| RT8 | P1 | Current stage boundaries and dense state traffic exceed the latency budget. |2000kernel events;1.47–1.56ms tiny-chain probe; native110dense apply52,824visits versus7163required union. | Reduce redundant apply/reset and empty guarded launches with explicit ownership; fuse only where dependencies and resource residency permit. Earlier slower DAT fusion is not a default. | open | |
+| RT7 | P1 | Local assembly has repeated global predicate reads and uncoalesced position/parameter access. | Current-kernel source/counter audit above;67.2% excessive sectors, repeated guard sites20.5% of sectors. | First test explicit stable index/predicate reuse and a material/position access layout matching logical tiles; preserve per-color states and mutable-topology invalidation. Require lower sectors/stalls and complete-step gains. | open | y |
+| RT8 | P1 | Current stage boundaries and dense state traffic exceed the latency budget. |2000kernel events;1.47–1.56ms tiny-chain probe; native110dense apply52,824visits versus7163required union. | Reduce redundant apply/reset and empty guarded launches with explicit ownership; fuse only where dependencies and resource residency permit. Earlier slower DAT fusion is not a default. | open | y |
 
 Priority: RT7's repeated loads and access layout first; address sparse contact work and RT8's repeated traffic/boundaries using complete-step checks. Merely increasing world count or enlarging a fused kernel does not fix the observed access pattern. RT4/RT5 and the1ms target remain open. Solver source is unchanged during this diagnosis. Diagnostic scripts pass Ruff; compact counters, source correlations, forward/reverse timing and work counts: [bottleneck-results.json](bottleneck-results.json).
+
+2026-09-25 user authorizes implementing the diagnosed bottleneck fixes, starting from f50cda4. RT7/RT8 actions accepted; overall throughput target and physical tickets remain open.
+
+- [x] Remove measured repeated predicate/index loads; validate unchanged native outputs and inspect generated code/counters.
+- [x] Compare access-layout changes and complete-step throughput with preparation included; retain only measured improvements.
+- [x] Recheck native/color/runtime lifecycle and evolving dynamics for adopted changes; report actual remaining target gap.
+
+Adopted result: bind stable bending-entry predicates/corner indices once per local invocation and use contiguous logical vertex tiles. Original coefficient/geometry branches, arithmetic/reduction order and per-color DAT remain. Threads/layouts are compiler inferred. Default adds no persistent buffers, dispatches or CPU synchronization; eight-world register count remains92. The prior contracted striped schedule remains an explicit oracle.
+
+21 alternating matched complete50-sweep pairs (native110, h=1/480, same restored incoming state; unlocked clocks):
+
+| Worlds | Prior p50 ms | Adopted p50 ms | Median paired saving ms | Faster pairs |
+| --- | --- | --- | --- | --- |
+| 1 | 10.194 | 10.046 | 0.167 | 14/21 |
+| 8 | 36.973 | 35.192 | 1.697 | 21/21 |
+
+Only the eight-world gain is established, about5% and227world-substeps/s; one-world differences remain within noise. The1ms target remains roughly10×/35× away. Dense failed-physics frame174 gives22.458→22.633ms /64.329→63.601ms; modest eight-world benefit only. Baseline repeated endpoints scatter about65µm at frame110, similar to cross-variant differences; full trajectories are not bitwise-equivalent. Do not compare these unlocked-clock values with older turns as causal speedups.
+
+Native110/color0/eight-world hardware counters: global load sectors2,284,858→1,936,159 (−15.3%), ideal sectors748,801→676,467; useful bytes per32-byte sector6.780→6.931. Sampled DRAM reads11.855→11.522MB (−2.8%). Much eliminated traffic was cache-served; fewer sector visits are not proportional time savings. Reference transpose plus position copies lowers sectors further to1,542,807 but DRAM reads remain12.158MB, and complete eight-world steps regress. Retain these as explicit diagnostics only. Their339,076/418,308bytes per world and one preparation dispatch/substep are included; the position copy additionally publishes254,189,088logical bytes per eight-world50-sweep batch. Sparse apply with its membership construction also provides no established complete-step gain and remains nondefault. The adopted default still has the prior2000dispatch structure; this turn does not remove RT8's boundary cost.
+
+Validation: original numerical AST oracle matches f9c3e08; access alternatives give exact local displacements across frames56/110/156 and material-reference edits. Two-world initial/edit/topology replacement/reset lifecycle checks are exact for all four new options. Native regenerated-contact color sweeps agree within29.8nm; adopted four-world test within14.9nm. Runtime batching, material/viewer interfaces and collision reuse gates pass. Ruff, shell syntax and diff checks pass. GPU jobs were sequential; profiling used temporary authorized counter access without changing clock/driver policy. Source import into Nsight reports warned because temporary compiler files had expired; generated source was exported separately.
+
+Both204-frame dynamic runs finish, but physical validation still fails. One/eight-world median batch10.106/34.157ms, evolving aggregate66.73/167.05world-substeps/s including target updates. First frame-end inversion123 in both; minimum volume ratios−0.651/−0.680, worst contact depths0.277/0.252mm, bilateral loaded hold0/49. Eight-world position divergence reaches0.051m. Completion is not successful grasp, and these different evolving trajectories do not establish causal dynamic speedup. RT4/RT5 remain open. RT7/RT8 also remain open: measured access improvement is partial and the1ms target is unmet.
+
+Compact evidence, source hashes and reproduction commands: [access-results.json](access-results.json). Moto/Newton sources and numerical laws are unchanged.

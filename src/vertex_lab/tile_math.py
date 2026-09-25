@@ -25,6 +25,8 @@ def determinant(a):
 def position(Q, v, k, cache=None, base=0, extent=0, lookup=None):
     if cache is None:
         return Q[v, k]
+    if len(cache.shape) == 1:
+        return cache[k * Q.shape[0] + v]
     if lookup is not None:
         if len(lookup.shape) == 1:
             return cache[lookup[v], k]
@@ -88,6 +90,8 @@ def membrane(
     extent=0,
     lookup=None,
     prepared=False,
+    rest_soa=None,
+    rest_counts=(0, 0),
 ):
     p = T.alloc_local((4,), "float32")
     f0 = T.alloc_local((3,), "float32")
@@ -106,7 +110,11 @@ def membrane(
         b = I[I[Field.tri_indices] + 3 * e + 1]
         c = I[I[Field.tri_indices] + 3 * e + 2]
         for k in T.unroll(4):
-            p[k] = F[I[Field.tri_poses] + 4 * e + k]
+            p[k] = (
+                rest_soa[k * rest_counts[0] + e]
+                if rest_soa is not None
+                else F[I[Field.tri_poses] + 4 * e + k]
+            )
         for k in T.unroll(3):
             e0 = position(Q, b, k, cache, base, extent, lookup) - position(
                 Q, a, k, cache, base, extent, lookup
@@ -188,7 +196,22 @@ def membrane(
 
 
 @T.macro
-def tet(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0, lookup=None):
+def tet(
+    e,
+    order,
+    I,
+    F,
+    Q,
+    dt,
+    force,
+    h,
+    cache=None,
+    base=0,
+    extent=0,
+    lookup=None,
+    rest_soa=None,
+    rest_counts=(0, 0),
+):
     p = T.alloc_local((3, 3), "float32")
     edges = T.alloc_local((3, 3), "float32")
     f = T.alloc_local((3, 3), "float32")
@@ -202,7 +225,11 @@ def tet(e, order, I, F, Q, dt, force, h, cache=None, base=0, extent=0, lookup=No
     if mu > 0 or lam > 0:
         for i in T.unroll(3):
             for j in T.unroll(3):
-                p[i, j] = F[I[Field.tet_poses] + 9 * e + 3 * i + j]
+                p[i, j] = (
+                    rest_soa[4 * rest_counts[0] + (3 * i + j) * rest_counts[1] + e]
+                    if rest_soa is not None
+                    else F[I[Field.tet_poses] + 9 * e + 3 * i + j]
+                )
         vol = 1.0 / (determinant(p) * 6.0)
         a = I[I[Field.tet_indices] + 4 * e]
         for i in T.unroll(3):
@@ -325,6 +352,7 @@ def bend_geometry(
     extent=0,
     lookup=None,
     contracted=False,
+    reuse_indices=False,
 ):
     x = T.alloc_local((4, 3), "float32")
     a = T.alloc_local((3,), "float32")
@@ -339,8 +367,10 @@ def bend_geometry(
     valid[0] = 0
     theta[0] = 0.0
     for i in T.unroll(4):
+        if reuse_indices:
+            corner = T.alloc_var("int32", init=I[I[Field.edge_indices] + 4 * e + i])
         for j in T.unroll(3):
-            v = I[I[Field.edge_indices] + 4 * e + i]
+            v = corner if reuse_indices else I[I[Field.edge_indices] + 4 * e + i]
             if old:
                 x[i, j] = F[I[Field.old_q] + 3 * v + j]
             else:
@@ -448,13 +478,27 @@ def bending(
     lookup=None,
     prepared=False,
     contracted=False,
+    reuse_indices=False,
 ):
     stiff = F[I[Field.edge_bending_properties] + 2 * e]
     damp = F[I[Field.edge_bending_properties] + 2 * e + 1]
+    if reuse_indices:
+        entry = T.alloc_var(
+            "int32",
+            init=T.int32(
+                stiff > 0
+                and I[I[Field.edge_indices] + 4 * e] >= 0
+                and I[I[Field.edge_indices] + 4 * e + 1] >= 0
+            ),
+        )
     if (
-        stiff > 0
-        and I[I[Field.edge_indices] + 4 * e] >= 0
-        and I[I[Field.edge_indices] + 4 * e + 1] >= 0
+        entry != 0
+        if reuse_indices
+        else (
+            stiff > 0
+            and I[I[Field.edge_indices] + 4 * e] >= 0
+            and I[I[Field.edge_indices] + 4 * e + 1] >= 0
+        )
     ):
         grad = T.alloc_local((3,), "float32")
         theta = T.alloc_local((1,), "float32")
@@ -475,6 +519,7 @@ def bending(
             extent,
             lookup,
             contracted,
+            reuse_indices,
         )
         if valid[0] != 0:
             k = stiff * F[I[Field.edge_rest_length] + e]

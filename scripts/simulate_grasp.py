@@ -205,8 +205,16 @@ if __name__ == "__main__":
     p.add_argument("--cache-capacity", type=int, default=0)
     p.add_argument(
         "--local-schedule",
-        choices=["original", "tiled", "contracted"],
-        default="contracted",
+        choices=[
+            "original",
+            "tiled",
+            "contracted",
+            "indexed",
+            "soa",
+            "positions",
+            "contiguous",
+        ],
+        default="contiguous",
     )
     p.add_argument(
         "--fused-history", action=argparse.BooleanOptionalAction, default=True

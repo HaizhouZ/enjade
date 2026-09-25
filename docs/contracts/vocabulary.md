@@ -14,3 +14,7 @@
 |search slack|Coordinate-wise search coverage allowance in meters; never a motion limit or contact thickness|
 |DAT reference geometry|Closest-point separation, normal/degenerate branch and plane base at fixed collision reference; excludes displacement-dependent plane placement and factors|
 |contracted bending|Evaluation of the existing normalized-skew transpose products directly as vectors; unchanged bending derivative and constitutive law|
+|indexed|Diagnostic local schedule that binds bending entry predicates and corner indices once per invocation|
+|soa|Diagnostic component-major reference-matrix layout, rebuilt once per physical substep|
+|positions|Diagnostic `soa` layout plus a position copy published by each dense apply|
+|contiguous|Default logical vertex ordering within each color, with indexed contracted bending and compiler-inferred thread layouts|

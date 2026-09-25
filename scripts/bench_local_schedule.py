@@ -80,7 +80,29 @@ def run(worlds, frame, rows, classes=False):
         inferred=True,
         contracted_bending=True,
         contiguous=True,
+        reuse_indices=True,
     )
+    fns["indexed"] = make_world_stage(
+        worlds,
+        w.n,
+        len(w.args[0]),
+        len(w.args[1]),
+        w.cap,
+        w.cap,
+        "local",
+        vertices=row,
+        blocks=blocks,
+        prepared=True,
+        inferred=True,
+        contracted_bending=True,
+        reuse_indices=True,
+    )
+    from vertex_lab.local_access import RestLocal
+
+    fns["soa"] = RestLocal(group)
+    fns["soa"].prepare(*args)
+    fns["positions"] = RestLocal(group, positions=True)
+    fns["positions"].prepare(*args)
     if classes:
         from vertex_lab.local_schedule import MaterialLocal
 
@@ -98,11 +120,16 @@ def run(worlds, frame, rows, classes=False):
             args[2].copy_(device(a["trace_q"][color]).expand(worlds, -1, -1))
             args[3].zero_()
             args[4].zero_()
+            if hasattr(fn, "prepare_positions"):
+                fn.prepare_positions(args[2])
             fn(*args, color)
             error = max(error, float((args[3] - baseline[color]).abs().max()))
             assert error < 1e-7, (name, color, error)
             assert bool((args[4] == 1).all()), name
         args[2].copy_(device(a["reference"]).expand(worlds, -1, -1))
+
+        if hasattr(fn, "prepare_positions"):
+            fn.prepare_positions(args[2])
 
         def call():
             for c in range(nc):

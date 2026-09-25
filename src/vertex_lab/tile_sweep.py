@@ -41,6 +41,9 @@ def update_color(
     work_ids=None,
     contracted_bending=False,
     contiguous=False,
+    reuse_indices=False,
+    rest_soa=None,
+    rest_counts=(0, 0),
 ):
     vertex_ids = T.alloc_fragment((vertices,), "int32")
     enabled = T.alloc_fragment((vertices,), "int32")
@@ -101,6 +104,8 @@ def update_color(
                                 0,
                                 lookup,
                                 prepared,
+                                rest_soa,
+                                rest_counts,
                             )
                 if material_mask & 2 and (
                     diagnostic == -1 or diagnostic == 4 or diagnostic == 1
@@ -130,6 +135,7 @@ def update_color(
                                 lookup,
                                 prepared,
                                 contracted_bending,
+                                reuse_indices,
                             )
                 if material_mask & 4 and (
                     diagnostic == -1 or diagnostic == 4 or diagnostic == 2
@@ -157,6 +163,8 @@ def update_color(
                                 bx,
                                 0,
                                 lookup,
+                                rest_soa,
+                                rest_counts,
                             )
                 for k in T.unroll(12):
                     partial[i, lane, k] = T.if_then_else(

@@ -1,5 +1,6 @@
 """One native sweep with regenerated runtime geometry and native incoming duals."""
 
+import argparse
 import json
 from pathlib import Path
 import sys
@@ -10,11 +11,20 @@ from vertex_lab.model import Model
 from vertex_lab.runtime import Simulation, device
 from vertex_lab.packing import INT, FLOAT
 
+parser = argparse.ArgumentParser()
+parser.add_argument("--local-schedule", default="contiguous")
+options = parser.parse_args()
 rows = []
 model = Model.load("data/original-grasp-v3/model.npz")
 for frame in (56, 110, 156):
     with np.load(f"data/native-probes/probe_{frame}/sweep.npz") as a:
-        sim = Simulation([model], dt=float(a["dt"]), sweeps=1, sparse_apply=True)
+        sim = Simulation(
+            [model],
+            dt=float(a["dt"]),
+            sweeps=1,
+            sparse_apply=True,
+            local_schedule=options.local_schedule,
+        )
         w = sim.worlds[0]
         w.args[2].copy_(device(a["reference"]))
         for key in ("reference", "old_q", "inertia"):
@@ -34,6 +44,9 @@ for frame in (56, 110, 156):
         w.args[5][:count].copy_(device(a["contact_lam"][order]))
         w.args[6][:count].copy_(device(a["contact_params"][order, 0]))
         _, args, stages, nc = sim.groups[0]
+        if "local_prepare" in stages:
+            stages["local_prepare"](*args)
+            stages["local"].prepare_positions(args[2])
         errors = []
         for color in range(nc):
             for name in ("local", "dat", "apply"):

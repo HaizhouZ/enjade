@@ -34,6 +34,7 @@ def check_formulas():
             if isinstance(node.test, ast.Name) and node.test.id in (
                 "prepared",
                 "contracted",
+                "reuse_indices",
             ):
                 return [self.visit(n) for n in node.orelse]
             if (
@@ -43,6 +44,17 @@ def check_formulas():
                 and node.test.operand.id == "prepared"
             ):
                 return [self.visit(n) for n in node.body]
+            return self.generic_visit(node)
+
+        def visit_IfExp(self, node):
+            if (
+                isinstance(node.test, ast.Compare)
+                and isinstance(node.test.left, ast.Name)
+                and node.test.left.id == "rest_soa"
+            ):
+                return self.visit(node.orelse)
+            if isinstance(node.test, ast.Name) and node.test.id == "reuse_indices":
+                return self.visit(node.orelse)
             return self.generic_visit(node)
 
         def visit_Attribute(self, node):
@@ -73,7 +85,17 @@ def check_formulas():
             node.args = [
                 a
                 for a in node.args
-                if not (isinstance(a, ast.Name) and a.id in ("lookup", "contracted"))
+                if not (
+                    isinstance(a, ast.Name)
+                    and a.id
+                    in (
+                        "lookup",
+                        "contracted",
+                        "reuse_indices",
+                        "rest_soa",
+                        "rest_counts",
+                    )
+                )
             ]
             return node
 
@@ -82,6 +104,9 @@ def check_formulas():
                 "lookup",
                 "prepared",
                 "contracted",
+                "reuse_indices",
+                "rest_counts",
+                "rest_soa",
             ):
                 node.args.args.pop()
                 node.args.defaults.pop()

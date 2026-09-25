@@ -345,7 +345,7 @@ class Simulation:
         local_dat=True,
         cache_slack=0.001,
         cache_capacity=0,
-        local_schedule="contracted",
+        local_schedule="contiguous",
         fused_history=True,
         dat_fused=False,
     ):
@@ -359,11 +359,23 @@ class Simulation:
             raise ValueError("Invalid step budget")
         if not np.isfinite(cache_slack) or cache_slack < 0 or cache_capacity < 0:
             raise ValueError("Invalid search cache settings")
-        if local_schedule not in ("original", "tiled", "contracted"):
+        if local_schedule not in (
+            "original",
+            "tiled",
+            "contracted",
+            "indexed",
+            "soa",
+            "positions",
+            "contiguous",
+        ):
             raise ValueError("Unknown local schedule")
         self.local_schedule = local_schedule
         self.fused_history = bool(fused_history)
         self.dat_fused = bool(dat_fused)
+        if self.dat_fused and local_schedule == "positions":
+            raise ValueError(
+                "Position-layout publication requires the separate apply stage"
+            )
         if self.dat_fused and not local_dat:
             raise ValueError("DAT fusion requires reference geometry preparation")
         self.local_dat = bool(local_dat)
@@ -443,8 +455,22 @@ class Simulation:
                         blocks=jobs,
                         prepared=True,
                         inferred=True,
-                        contracted_bending=self.local_schedule == "contracted",
+                        contracted_bending=self.local_schedule
+                        in ("contracted", "indexed", "soa", "positions", "contiguous"),
+                        reuse_indices=self.local_schedule
+                        in ("indexed", "soa", "positions", "contiguous"),
+                        contiguous=self.local_schedule == "contiguous",
                     )
+                if self.local_schedule in ("soa", "positions"):
+                    from .local_access import RestLocal
+
+                    stages["local"] = RestLocal(
+                        group, positions=self.local_schedule == "positions"
+                    )
+                    if self.local_schedule == "positions":
+                        stages["apply"] = stages["local"].apply
+                        stages["prediction_apply"] = stages["local"].apply
+                    stages["local_prepare"] = stages["local"].prepare
                 if self.local_dat:
                     from .local_dat import LocalDAT
 
@@ -471,6 +497,8 @@ class Simulation:
             for (_, args, stages, nc), batch in zip(self.groups, self.runtime_batches):
                 batch.state("predict")
                 batch.prepare_material()
+                if "local_prepare" in stages:
+                    stages["local_prepare"](*args)
                 batch.refresh(predict=True)
                 stages["dat"](*args, 0)
                 stages["prediction_apply"](*args, 0)
