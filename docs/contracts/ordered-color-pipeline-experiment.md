@@ -49,6 +49,8 @@ Do not cross sweep search/history/dual boundaries in that experiment. Longer int
 
 ## Verification before implementation adoption
 
-Require permutation inverse/round-trip, preserved element corner order and color labels, restored public IDs and stable contact identities. Check native56/110/156 color-entry reads under arbitrary current-color publication, including same-color bending and remote DAT writes. Compare proposed component-local factors and all color outputs to original DAT/native oracles. Test zero/dense/no DAT, multiple and oversized components, prescribed endpoints, topology/material edits and independent worlds. CPU trace checks establish the read-version argument only, not a fused GPU implementation.
+User follow-up2026-09-25: stop CPU validation. Subsequent implementation evidence must come from actual TileLang GPU execution; do not extend CPU trace replay, topology/address proxies or CPU numerical prototypes as acceptance gates or performance results.
+
+On GPU, compare reordered/fused and original paths from identical native56/110/156 inputs, mapping results back to stable IDs. Check per-color positions/displacements, DAT factors, force/branch behavior and contact identities, including same-color bending and remote DAT writes. Exercise zero/dense/no DAT, multiple and oversized components, prescribed endpoints, topology/material edits and independent worlds through the GPU path. Historical CPU design checks do not establish GPU implementation correctness or speed.
 
 Then compare complete50-sweep1/8world latency, issued work, resource use and actual memory counters with all plan preparation included; retain physical motion/contact/hold checks. Default adoption requires measured benefit and numerical validation. No performance claim follows solely from this design.
