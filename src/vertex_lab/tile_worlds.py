@@ -31,6 +31,7 @@ def make_world_stage(
     contracted_bending: bool = False,
     contiguous: bool = False,
     reuse_indices: bool = False,
+    static_layout: tuple = None,
 ):
     assert stage in ("local", "dat", "apply", "prediction_apply", "dual")
     assert not sparse or color_capacity > 0
@@ -127,6 +128,7 @@ def make_world_stage(
                     contracted_bending=contracted_bending,
                     contiguous=contiguous,
                     reuse_indices=reuse_indices,
+                    static_layout=static_layout,
                 )
             elif stage == "apply" and sparse:
                 # Every current-color vertex, plus every DAT endpoint of other

@@ -21,6 +21,8 @@ def layout(w):
         tuple(w.tree_specs),
         len(w.model.data["tri_indices"]),
         w.sparse_apply,
+        tuple(int(x) for x in w.header[4:24]),
+        tuple(int(x) for x in w.header[25:]),
     )
 
 

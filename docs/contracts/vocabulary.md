@@ -18,3 +18,8 @@
 |soa|Diagnostic component-major reference-matrix layout, rebuilt once per physical substep|
 |positions|Diagnostic `soa` layout plus a position copy published by each dense apply|
 |contiguous|Default logical vertex ordering within each color, with indexed contracted bending and compiler-inferred thread layouts|
+|deferred apply|Explicit pipeline storing intermediate colors as reference, proposed displacement and DAT factors, with separate read/write banks and final canonical publication|
+|neighborhood|Explicit material-only shared position read sets per logical color tile; dynamic contacts are not part of the plan|
+|offsets|Explicit pipeline specialization of immutable packed-field addresses, with evolving values still read from the device|
+|cooperative|Explicit supported-backend whole-color-interval scheduling with three grid publication barriers per color and verified residency|
+|stream|Explicit element-ordered material contributions written to per-color scratch and gathered in original vertex incidence order|

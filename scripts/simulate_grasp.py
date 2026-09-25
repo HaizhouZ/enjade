@@ -89,6 +89,7 @@ def run(args):
         local_dat=args.local_dat,
         cache_capacity=args.cache_capacity,
         local_schedule=args.local_schedule,
+        pipeline=args.pipeline,
         fused_history=args.fused_history,
         dat_fused=args.dat_fused,
     )
@@ -140,6 +141,7 @@ def run(args):
         search_reuse=args.search_reuse,
         local_dat=args.local_dat,
         local_schedule=args.local_schedule,
+        pipeline=args.pipeline,
         fused_history=args.fused_history,
         dat_fused=args.dat_fused,
         startup_seconds=startup,
@@ -203,6 +205,19 @@ if __name__ == "__main__":
     )
     p.add_argument("--local-dat", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--cache-capacity", type=int, default=0)
+    p.add_argument(
+        "--pipeline",
+        choices=(
+            "split",
+            "offsets",
+            "deferred",
+            "neighborhood",
+            "deferred_neighborhood",
+            "cooperative",
+            "stream",
+        ),
+        default="split",
+    )
     p.add_argument(
         "--local-schedule",
         choices=[

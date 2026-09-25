@@ -13,6 +13,11 @@ from vertex_lab.packing import INT, FLOAT
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--local-schedule", default="contiguous")
+parser.add_argument(
+    "--pipeline",
+    choices=("split", "neighborhood", "offsets", "stream"),
+    default="split",
+)
 options = parser.parse_args()
 rows = []
 model = Model.load("data/original-grasp-v3/model.npz")
@@ -22,7 +27,8 @@ for frame in (56, 110, 156):
             [model],
             dt=float(a["dt"]),
             sweeps=1,
-            sparse_apply=True,
+            sparse_apply=options.pipeline == "split",
+            pipeline=options.pipeline,
             local_schedule=options.local_schedule,
         )
         w = sim.worlds[0]

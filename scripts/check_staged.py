@@ -64,6 +64,14 @@ def check_formulas():
 
         def visit_Call(self, node):
             node = self.generic_visit(node)
+            if isinstance(node.func, ast.Name) and node.func.id == "packed_offset":
+                return ast.Subscript(
+                    value=node.args[0], slice=node.args[1], ctx=ast.Load()
+                )
+            if isinstance(node.func, ast.Name) and node.func.id == "corner_position":
+                node.func.id = "position"
+                node.args = node.args[2:]
+            node.keywords = [k for k in node.keywords if k.arg != "static_layout"]
             if (
                 isinstance(node.func, ast.Attribute)
                 and isinstance(node.func.value, ast.Name)
@@ -94,6 +102,8 @@ def check_formulas():
                         "reuse_indices",
                         "rest_soa",
                         "rest_counts",
+                        "element_positions",
+                        "static_layout",
                     )
                 )
             ]
@@ -107,6 +117,8 @@ def check_formulas():
                 "reuse_indices",
                 "rest_counts",
                 "rest_soa",
+                "element_positions",
+                "static_layout",
             ):
                 node.args.args.pop()
                 node.args.defaults.pop()
@@ -118,7 +130,13 @@ def check_formulas():
             n.name: ast.dump(n)
             for n in tree.body
             if isinstance(n, ast.FunctionDef)
-            and n.name not in ("position", "prior_membrane_metric")
+            and n.name
+            not in (
+                "position",
+                "prior_membrane_metric",
+                "corner_position",
+                "packed_offset",
+            )
         }
 
     assert functions(old) == functions(new), (

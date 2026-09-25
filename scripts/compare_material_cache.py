@@ -45,6 +45,12 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "contiguous",
             "local_access",
             "sparse_access",
+            "pipeline",
+            "neighborhood",
+            "deferred_neighborhood",
+            "offsets",
+            "cooperative",
+            "stream",
             "local",
             "history",
             "dat_fusion",
@@ -63,6 +69,12 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "contiguous",
             "local_access",
             "sparse_access",
+            "pipeline",
+            "neighborhood",
+            "deferred_neighborhood",
+            "offsets",
+            "cooperative",
+            "stream",
             "local",
             "history",
             "dat_fusion",
@@ -147,6 +159,12 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "contiguous",
             "local_access",
             "sparse_access",
+            "pipeline",
+            "neighborhood",
+            "deferred_neighborhood",
+            "offsets",
+            "cooperative",
+            "stream",
         ) or (enabled and kind in ("engineering", "history", "full"))
         if kind == "local_search":
             for batch, local, global_ in zip(
@@ -192,6 +210,12 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                 "contiguous",
                 "local_access",
                 "sparse_access",
+                "pipeline",
+                "neighborhood",
+                "deferred_neighborhood",
+                "offsets",
+                "cooperative",
+                "stream",
             ) or (enabled and kind in ("engineering", "local", "full")):
                 extent = max(
                     int(np.bincount(w.model.data["particle_colors"]).max())
@@ -214,11 +238,35 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                     reuse_indices=(
                         enabled and kind in ("access", "memory", "local_access")
                     )
-                    or kind in ("rest", "positions", "contiguous", "sparse_access"),
-                    contiguous=kind == "sparse_access"
+                    or kind
+                    in (
+                        "rest",
+                        "positions",
+                        "contiguous",
+                        "sparse_access",
+                        "pipeline",
+                        "neighborhood",
+                        "deferred_neighborhood",
+                        "offsets",
+                        "cooperative",
+                        "stream",
+                    ),
+                    contiguous=kind
+                    in (
+                        "sparse_access",
+                        "pipeline",
+                        "neighborhood",
+                        "deferred_neighborhood",
+                        "offsets",
+                        "cooperative",
+                        "stream",
+                    )
                     or (enabled and kind in ("contiguous", "local_access")),
                     sparse=enabled and kind == "sparse_access",
                     color_capacity=w.blocks * 40,
+                    static_layout=tuple(int(x) for x in w.header)
+                    if kind == "offsets" and enabled
+                    else None,
                 )
             if (kind in ("rest", "memory") and enabled) or kind == "positions":
                 from vertex_lab.local_access import RestLocal
@@ -244,6 +292,31 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                     sparse=enabled,
                     color_capacity=w.blocks * 40,
                 )
+        if kind in ("pipeline", "deferred_neighborhood") and enabled:
+            from vertex_lab.deferred_apply import DeferredSweep
+
+            for group, _, stages, _ in sim.groups:
+                stages["sweep"] = DeferredSweep(
+                    group,
+                    stages["dat"],
+                    stages["apply"],
+                    neighborhood=kind == "deferred_neighborhood",
+                )
+        if kind == "neighborhood" and enabled:
+            from vertex_lab.material_neighborhood import NeighborhoodLocal
+
+            for group, _, stages, _ in sim.groups:
+                stages["local"] = NeighborhoodLocal(group)
+        if kind == "cooperative" and enabled:
+            from vertex_lab.cooperative_sweep import CooperativeSweep
+
+            for group, _, stages, _ in sim.groups:
+                stages["sweep"] = CooperativeSweep(group)
+        if kind == "stream" and enabled:
+            from vertex_lab.material_stream import StreamLocal
+
+            for group, _, stages, _ in sim.groups:
+                stages["local"] = StreamLocal(group)
         restore()
         sim.enable_graph()
         graphs[enabled] = sim.graph
@@ -284,7 +357,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
         sweeps=50,
         repeats=repeats,
         ablation=kind,
-        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Collision ablation compares original search/DAT with conservative search reuse and prepared DAT geometry; DAT ablation holds reused search fixed; local_search compares checkpoint whole-world caching with dirty-feature caching using the same core and saved state. Engineering ablation compares original local/dual-history scheduling against inferred local tiles, contracted bending and fused dual-history; local/history modes isolate each. Access compares contracted to indexed; rest compares indexed to soa including preparation; positions compares soa to component-major positions including publication; memory compares contracted to the combined layout. Contiguous compares indexed striped to indexed contiguous; local_access compares contracted to indexed contiguous. Sparse_access compares dense to sparse on indexed contiguous, charging endpoint membership only to the sparse graph. Numerical scatter also measured within repeated baseline runs.",
+        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Collision ablation compares original search/DAT with conservative search reuse and prepared DAT geometry; DAT ablation holds reused search fixed; local_search compares checkpoint whole-world caching with dirty-feature caching using the same core and saved state. Engineering ablation compares original local/dual-history scheduling against inferred local tiles, contracted bending and fused dual-history; local/history modes isolate each. Access compares contracted to indexed; rest compares indexed to soa including preparation; positions compares soa to component-major positions including publication; memory compares contracted to the combined layout. Contiguous compares indexed striped to indexed contiguous; local_access compares contracted to indexed contiguous. Sparse_access compares dense to sparse on indexed contiguous, charging endpoint membership only to the sparse graph. Pipeline compares the adopted split path to two-bank deferred apply with final canonical publication. Neighborhood stages only material positions in shared storage; deferred_neighborhood combines both. Offsets specializes packed-field addresses, leaving all physical values live. Cooperative executes all colors with supported grid barriers and a checked residency limit. Stream evaluates material corners in element order into component-major per-color scratch before the original local contact/inertia solve. Numerical scatter also measured within repeated baseline runs.",
     )
     for enabled in graphs:
         a = np.array(samples[enabled])
@@ -338,6 +411,12 @@ if __name__ == "__main__":
             "contiguous",
             "local_access",
             "sparse_access",
+            "pipeline",
+            "neighborhood",
+            "deferred_neighborhood",
+            "offsets",
+            "cooperative",
+            "stream",
             "local",
             "history",
             "dat_fusion",

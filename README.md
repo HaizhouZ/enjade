@@ -28,6 +28,8 @@ The pipeline includes prediction, TileLang VT/EE/static-plane collision detectio
 
 The default local schedule uses contiguous logical vertex tiles, stable bending-entry/corner bindings and the original contracted bending products (`local_schedule="contiguous"`). `local_schedule="contracted"` selects the preceding striped schedule. The `indexed`, `soa` and `positions` schedules are explicit access diagnostics; the last two add reference/position copies and are not adopted defaults. Sweep completion fuses dual update, live history copies and the next sweep's reference reset (`fused_history=True`). `local_schedule="original", fused_history=False` selects the prior scheduling oracle. `dat_fused=True` is an explicit slower-in-dense-contact ablation, not the default. Thread and fragment layouts remain compiler inferred. The1ms complete50-sweep batch target remains unmet; see [access results](docs/records/access-results.json).
 
+Pipeline redesign options (`pipeline="deferred"`, `"neighborhood"`, `"deferred_neighborhood"`, `"offsets"`, `"cooperative"`, `"stream"`) are explicit diagnostics; default remains `"split"`. Only `offsets` has a small matched complete-step gain. Cooperative scheduling requires a supported backend and checks actual compiled residency; it is not a Metal/WebGPU portability claim. None reaches1ms, and physical grasp/reproducibility failures remain open. See [pipeline measurements](docs/records/pipeline-results.json).
+
 [Runtime contract](docs/contracts/runtime.md) · [math](docs/math/runtime.md) · [validation and limitations](docs/records/runtime.md)
 
 ```sh

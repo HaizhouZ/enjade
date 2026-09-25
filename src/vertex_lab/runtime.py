@@ -348,6 +348,7 @@ class Simulation:
         local_schedule="contiguous",
         fused_history=True,
         dat_fused=False,
+        pipeline="split",
     ):
         if (
             not np.isfinite(dt)
@@ -369,6 +370,25 @@ class Simulation:
             "contiguous",
         ):
             raise ValueError("Unknown local schedule")
+        if pipeline not in (
+            "split",
+            "deferred",
+            "neighborhood",
+            "deferred_neighborhood",
+            "offsets",
+            "cooperative",
+            "stream",
+        ):
+            raise ValueError("Unknown color pipeline")
+        if pipeline != "split" and (
+            local_schedule != "contiguous" or sparse_apply or dat_fused
+        ):
+            raise ValueError(
+                "Reorganized pipeline requires contiguous local and separate dense DAT/apply"
+            )
+        if pipeline == "cooperative" and not local_dat:
+            raise ValueError("Cooperative pipeline requires prepared DAT geometry")
+        self.pipeline = pipeline
         self.local_schedule = local_schedule
         self.fused_history = bool(fused_history)
         self.dat_fused = bool(dat_fused)
@@ -460,6 +480,9 @@ class Simulation:
                         reuse_indices=self.local_schedule
                         in ("indexed", "soa", "positions", "contiguous"),
                         contiguous=self.local_schedule == "contiguous",
+                        static_layout=tuple(int(x) for x in group[0].header)
+                        if self.pipeline == "offsets"
+                        else None,
                     )
                 if self.local_schedule in ("soa", "positions"):
                     from .local_access import RestLocal
@@ -481,6 +504,27 @@ class Simulation:
                     stages["dat_apply"] = DATApply(
                         len(group), n, ni, nf, cap, blocks * 40, stages["dat"].geometry
                     )
+                if self.pipeline == "neighborhood":
+                    from .material_neighborhood import NeighborhoodLocal
+
+                    stages["local"] = NeighborhoodLocal(group)
+                if self.pipeline in ("deferred", "deferred_neighborhood"):
+                    from .deferred_apply import DeferredSweep
+
+                    stages["sweep"] = DeferredSweep(
+                        group,
+                        stages["dat"],
+                        stages["apply"],
+                        neighborhood=self.pipeline == "deferred_neighborhood",
+                    )
+                if self.pipeline == "stream":
+                    from .material_stream import StreamLocal
+
+                    stages["local"] = StreamLocal(group)
+                if self.pipeline == "cooperative":
+                    from .cooperative_sweep import CooperativeSweep
+
+                    stages["sweep"] = CooperativeSweep(group)
                 self.groups.append((group, args, stages, nc))
                 self.runtime_batches.append(
                     RuntimeBatch(
@@ -506,13 +550,16 @@ class Simulation:
                     if sweep == 0 or not self.fused_history:
                         batch.state("reference")
                     batch.refresh(first=sweep == 0)
-                    for color in range(nc):
-                        for name in (
-                            ("local", "dat_apply")
-                            if self.dat_fused
-                            else ("local", "dat", "apply")
-                        ):
-                            stages[name](*args, color)
+                    if "sweep" in stages:
+                        stages["sweep"](*args, nc)
+                    else:
+                        for color in range(nc):
+                            for name in (
+                                ("local", "dat_apply")
+                                if self.dat_fused
+                                else ("local", "dat", "apply")
+                            ):
+                                stages[name](*args, color)
                     if self.fused_history:
                         batch.finish_sweep(reference=sweep + 1 < self.sweeps)
                     else:

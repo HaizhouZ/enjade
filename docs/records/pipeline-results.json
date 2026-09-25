@@ -1,0 +1,1220 @@
+{
+  "date": "2026-09-25",
+  "baseline": "65518eb",
+  "goal_ms_per_complete_50_sweep_batch": 1,
+  "goal_achieved": false,
+  "default_pipeline": "split (unchanged)",
+  "adopted_new_default": false,
+  "scope": "Complete50-sweep h=1/480 batches, frame110 setup followed by baseline warm step then same restored incoming state per pair. Alternating order; root assignment, submission/completion and checks included; restore/render/compilation excluded. GPU jobs serial; unlocked clocks. Frame174 is a failed-physics stress state.",
+  "comparisons": {
+    "deferred": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "repeats": 11,
+        "before_complete_ms": {
+          "p50": 8.946748013840988,
+          "p95": 11.448511999333277,
+          "p99": 11.511204793350771
+        },
+        "after_complete_ms": {
+          "p50": 8.915876009268686,
+          "p95": 11.075680988142267,
+          "p99": 11.102277791360393
+        },
+        "median_paired_saving_ms": 0.2066000015474856,
+        "faster_pairs": 7,
+        "baseline_repeat_position_spread_m": 6.498396396636963e-05,
+        "cross_variant_position_difference_m": 6.343424320220947e-05
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "repeats": 11,
+        "before_complete_ms": {
+          "p50": 31.22750998591073,
+          "p95": 31.45429449796211,
+          "p99": 31.45904451084789
+        },
+        "after_complete_ms": {
+          "p50": 31.554031011182815,
+          "p95": 32.116244998178445,
+          "p99": 32.191760998102836
+        },
+        "median_paired_saving_ms": -0.2481580013409257,
+        "faster_pairs": 1,
+        "baseline_repeat_position_spread_m": 6.540119647979736e-05,
+        "cross_variant_position_difference_m": 6.532669067382812e-05
+      }
+    ],
+    "neighborhood": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "repeats": 11,
+        "before_complete_ms": {
+          "p50": 8.94775299821049,
+          "p95": 11.413846485083923,
+          "p99": 11.421445285668597
+        },
+        "after_complete_ms": {
+          "p50": 9.45593201322481,
+          "p95": 12.122091502533294,
+          "p99": 12.23750070494134
+        },
+        "median_paired_saving_ms": -0.5544850137084723,
+        "faster_pairs": 0,
+        "baseline_repeat_position_spread_m": 3.7476420402526855e-05,
+        "cross_variant_position_difference_m": 3.7163496017456055e-05
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "repeats": 11,
+        "before_complete_ms": {
+          "p50": 31.19957898161374,
+          "p95": 31.538562005152926,
+          "p99": 31.66821880149655
+        },
+        "after_complete_ms": {
+          "p50": 35.373056976823136,
+          "p95": 35.7007629936561,
+          "p99": 35.707412590272725
+        },
+        "median_paired_saving_ms": -4.182978009339422,
+        "faster_pairs": 0,
+        "baseline_repeat_position_spread_m": 6.543099880218506e-05,
+        "cross_variant_position_difference_m": 6.309151649475098e-05
+      }
+    ],
+    "deferred-neighborhood": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "repeats": 11,
+        "before_complete_ms": {
+          "p50": 10.228877974441275,
+          "p95": 11.322412989102304,
+          "p99": 11.50763698387891
+        },
+        "after_complete_ms": {
+          "p50": 10.52927499404177,
+          "p95": 11.308164990623482,
+          "p99": 11.581726596341468
+        },
+        "median_paired_saving_ms": -0.4583110276143998,
+        "faster_pairs": 1,
+        "baseline_repeat_position_spread_m": 6.468594074249268e-05,
+        "cross_variant_position_difference_m": 3.5256147384643555e-05
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "repeats": 11,
+        "before_complete_ms": {
+          "p50": 31.197179021546617,
+          "p95": 32.53174098790623,
+          "p99": 32.945881789783016
+        },
+        "after_complete_ms": {
+          "p50": 35.7114200014621,
+          "p95": 36.581140011548996,
+          "p99": 37.00620480813086
+        },
+        "median_paired_saving_ms": -4.250651982147247,
+        "faster_pairs": 0,
+        "baseline_repeat_position_spread_m": 6.689131259918213e-05,
+        "cross_variant_position_difference_m": 6.490945816040039e-05
+      }
+    ],
+    "offsets": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "repeats": 15,
+        "before_complete_ms": {
+          "p50": 8.897822990547866,
+          "p95": 11.293372185900807,
+          "p99": 11.35454323142767
+        },
+        "after_complete_ms": {
+          "p50": 8.536876004654914,
+          "p95": 10.942992387572303,
+          "p99": 11.052700873697177
+        },
+        "median_paired_saving_ms": 0.376381998648867,
+        "faster_pairs": 13,
+        "baseline_repeat_position_spread_m": 3.5256147384643555e-05,
+        "cross_variant_position_difference_m": 3.854930400848389e-05
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "repeats": 15,
+        "before_complete_ms": {
+          "p50": 30.80635899095796,
+          "p95": 32.33777167624794,
+          "p99": 33.206135117216036
+        },
+        "after_complete_ms": {
+          "p50": 29.82681500725448,
+          "p95": 31.245432200375944,
+          "p99": 32.20688164932653
+        },
+        "median_paired_saving_ms": 1.1422069801483303,
+        "faster_pairs": 15,
+        "baseline_repeat_position_spread_m": 6.529688835144043e-05,
+        "cross_variant_position_difference_m": 5.675852298736572e-05
+      }
+    ],
+    "cooperative": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "repeats": 15,
+        "before_complete_ms": {
+          "p50": 9.028362983372062,
+          "p95": 11.389107108698227,
+          "p99": 11.389771828544326
+        },
+        "after_complete_ms": {
+          "p50": 8.921505010221153,
+          "p95": 11.234281002543867,
+          "p99": 11.336010601371527
+        },
+        "median_paired_saving_ms": 0.14603999443352222,
+        "faster_pairs": 11,
+        "baseline_repeat_position_spread_m": 3.923475742340088e-05,
+        "cross_variant_position_difference_m": 3.838539123535156e-05
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "repeats": 15,
+        "before_complete_ms": {
+          "p50": 29.91683699656278,
+          "p95": 30.87227178912144,
+          "p99": 31.40352474001702
+        },
+        "after_complete_ms": {
+          "p50": 37.09773297305219,
+          "p95": 37.777947896393016,
+          "p99": 38.119039974408224
+        },
+        "median_paired_saving_ms": -6.7012200015597045,
+        "faster_pairs": 0,
+        "baseline_repeat_position_spread_m": 6.55055046081543e-05,
+        "cross_variant_position_difference_m": 6.534159183502197e-05
+      }
+    ],
+    "stream": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "repeats": 15,
+        "before_complete_ms": {
+          "p50": 8.951166993938386,
+          "p95": 11.413064014050178,
+          "p99": 11.462932018912397
+        },
+        "after_complete_ms": {
+          "p50": 11.376851005479693,
+          "p95": 14.41673310182523,
+          "p99": 14.523781029856764
+        },
+        "median_paired_saving_ms": -2.6429620338603854,
+        "faster_pairs": 0,
+        "baseline_repeat_position_spread_m": 3.223121166229248e-05,
+        "cross_variant_position_difference_m": 3.819167613983154e-05
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "repeats": 15,
+        "before_complete_ms": {
+          "p50": 31.791540008271113,
+          "p95": 32.56068218033761,
+          "p99": 32.81733242794871
+        },
+        "after_complete_ms": {
+          "p50": 48.15630000666715,
+          "p95": 49.65682841720991,
+          "p99": 49.75390329840593
+        },
+        "median_paired_saving_ms": -16.451433999463916,
+        "faster_pairs": 0,
+        "baseline_repeat_position_spread_m": 6.566941738128662e-05,
+        "cross_variant_position_difference_m": 6.562471389770508e-05
+      }
+    ],
+    "stream-soa": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "repeats": 15,
+        "before_complete_ms": {
+          "p50": 8.914352976717055,
+          "p95": 11.405338704935275,
+          "p99": 11.445232538389973
+        },
+        "after_complete_ms": {
+          "p50": 8.936913014622405,
+          "p95": 11.067428384558298,
+          "p99": 11.072747267899103
+        },
+        "median_paired_saving_ms": 0.17690903041511774,
+        "faster_pairs": 8,
+        "baseline_repeat_position_spread_m": 6.48796558380127e-05,
+        "cross_variant_position_difference_m": 6.501376628875732e-05
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "repeats": 15,
+        "before_complete_ms": {
+          "p50": 31.70246898662299,
+          "p95": 33.393322792835534,
+          "p99": 33.471115762367845
+        },
+        "after_complete_ms": {
+          "p50": 37.026385019999,
+          "p95": 38.22046659770422,
+          "p99": 38.49240932962857
+        },
+        "median_paired_saving_ms": -5.1838130166288465,
+        "faster_pairs": 0,
+        "baseline_repeat_position_spread_m": 6.476044654846191e-05,
+        "cross_variant_position_difference_m": 6.490945816040039e-05
+      }
+    ],
+    "offsets-stress": [
+      {
+        "worlds": 1,
+        "frame": 174,
+        "repeats": 11,
+        "before_complete_ms": {
+          "p50": 19.591908989241347,
+          "p95": 20.043089010869153,
+          "p99": 20.072534601786174
+        },
+        "after_complete_ms": {
+          "p50": 18.807092012139037,
+          "p95": 19.2309644917259,
+          "p99": 19.433283296530135
+        },
+        "median_paired_saving_ms": 0.7444479851983488,
+        "faster_pairs": 11,
+        "baseline_repeat_position_spread_m": 0.012197345495223999,
+        "cross_variant_position_difference_m": 0.012197345495223999
+      },
+      {
+        "worlds": 8,
+        "frame": 174,
+        "repeats": 11,
+        "before_complete_ms": {
+          "p50": 56.092387007083744,
+          "p95": 57.11763548606541,
+          "p99": 57.658576683024876
+        },
+        "after_complete_ms": {
+          "p50": 55.10454101022333,
+          "p95": 57.279703512904234,
+          "p99": 58.14217032457236
+        },
+        "median_paired_saving_ms": 1.1362610093783587,
+        "faster_pairs": 9,
+        "baseline_repeat_position_spread_m": 0.03244933485984802,
+        "cross_variant_position_difference_m": 0.03244933485984802
+      }
+    ]
+  },
+  "resources": [
+    {
+      "pipeline": "split",
+      "worlds": 1,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 80,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        }
+      ],
+      "extra_buffer_bytes": 0
+    },
+    {
+      "pipeline": "offsets",
+      "worlds": 1,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 96,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        }
+      ],
+      "extra_buffer_bytes": 0
+    },
+    {
+      "pipeline": "deferred",
+      "worlds": 1,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 80,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        },
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 80,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        }
+      ],
+      "extra_buffer_bytes": 105648
+    },
+    {
+      "pipeline": "neighborhood",
+      "worlds": 1,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 80,
+          "dynamic_shared_bytes": 2808,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        }
+      ],
+      "extra_buffer_bytes": 1337456,
+      "plan_seconds": 0.04131039397907443,
+      "shared_position_capacity": 234,
+      "gathered_positions_per_sweep": 61004
+    },
+    {
+      "pipeline": "deferred_neighborhood",
+      "worlds": 1,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 80,
+          "dynamic_shared_bytes": 2808,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        },
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 80,
+          "dynamic_shared_bytes": 2808,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        }
+      ],
+      "extra_buffer_bytes": 1443104,
+      "plan_seconds": 0.04124746500747278,
+      "shared_position_capacity": 234,
+      "gathered_positions_per_sweep": 61004
+    },
+    {
+      "pipeline": "cooperative",
+      "worlds": 1,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 168,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 3
+        }
+      ],
+      "extra_buffer_bytes": 655364,
+      "grid": {
+        "max_threads_per_block": 128,
+        "shared_bytes": 0,
+        "local_bytes_per_thread": 0,
+        "registers_per_thread": 168,
+        "dynamic_shared_bytes": 0,
+        "compiler_threads_per_block": 128,
+        "max_resident_blocks_per_SM": 3,
+        "blocks_per_world": 55,
+        "worlds": 1,
+        "multiprocessors": 24
+      }
+    },
+    {
+      "pipeline": "stream",
+      "worlds": 1,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 66,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 7
+        },
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 91,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        }
+      ],
+      "extra_buffer_bytes": 2228416,
+      "plan_seconds": 0.005104283976834267
+    },
+    {
+      "pipeline": "split",
+      "worlds": 8,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 92,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        }
+      ],
+      "extra_buffer_bytes": 0
+    },
+    {
+      "pipeline": "offsets",
+      "worlds": 8,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 96,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        }
+      ],
+      "extra_buffer_bytes": 0
+    },
+    {
+      "pipeline": "deferred",
+      "worlds": 8,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 92,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        },
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 96,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        }
+      ],
+      "extra_buffer_bytes": 845184
+    },
+    {
+      "pipeline": "neighborhood",
+      "worlds": 8,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 89,
+          "dynamic_shared_bytes": 2808,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        }
+      ],
+      "extra_buffer_bytes": 10699648,
+      "plan_seconds": 0.33242909697582945,
+      "shared_position_capacity": 234,
+      "gathered_positions_per_sweep": 488032
+    },
+    {
+      "pipeline": "deferred_neighborhood",
+      "worlds": 8,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 89,
+          "dynamic_shared_bytes": 2808,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        },
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 92,
+          "dynamic_shared_bytes": 2808,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        }
+      ],
+      "extra_buffer_bytes": 11544832,
+      "plan_seconds": 0.33172737498534843,
+      "shared_position_capacity": 234,
+      "gathered_positions_per_sweep": 488032
+    },
+    {
+      "pipeline": "cooperative",
+      "worlds": 8,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 168,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 3
+        }
+      ],
+      "extra_buffer_bytes": 5242912,
+      "grid": {
+        "max_threads_per_block": 128,
+        "shared_bytes": 0,
+        "local_bytes_per_thread": 0,
+        "registers_per_thread": 168,
+        "dynamic_shared_bytes": 0,
+        "compiler_threads_per_block": 128,
+        "max_resident_blocks_per_SM": 3,
+        "blocks_per_world": 9,
+        "worlds": 8,
+        "multiprocessors": 24
+      }
+    },
+    {
+      "pipeline": "stream",
+      "worlds": 8,
+      "kernels": [
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 66,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 7
+        },
+        {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 84,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 5
+        }
+      ],
+      "extra_buffer_bytes": 17827328,
+      "plan_seconds": 0.040574242011643946
+    }
+  ],
+  "dispatches": [
+    {
+      "pipeline": "split",
+      "worlds": 1,
+      "kernel_events": 2000
+    },
+    {
+      "pipeline": "deferred",
+      "worlds": 1,
+      "kernel_events": 1650
+    },
+    {
+      "pipeline": "cooperative",
+      "worlds": 1,
+      "kernel_events": 850
+    },
+    {
+      "pipeline": "stream",
+      "worlds": 1,
+      "kernel_events": 2400
+    }
+  ],
+  "dispatch_scope": "Instrumented initial-scene full50-sweep graph, timing discarded. Counts kernel events, excludes memcpy/memset. Cooperative preserves24grid barriers per sweep; deferred keeps dispatch dependencies and no in-kernel grid barrier.",
+  "counters": {
+    "split": [
+      {
+        "id": "0",
+        "gpu__time_duration.sum": {
+          "value": 45.76,
+          "unit": "us"
+        },
+        "dram__bytes_read.sum": {
+          "value": 424.32,
+          "unit": "Kbyte"
+        },
+        "dram__bytes_write.sum": {
+          "value": 129.28,
+          "unit": "Kbyte"
+        },
+        "sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+          "value": 43.52627,
+          "unit": "%"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 3478597.0,
+          "unit": "inst"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 46.935679,
+          "unit": "%"
+        },
+        "sm__warps_active.avg.pct_of_peak_sustained_active": {
+          "value": 36.937304,
+          "unit": "%"
+        },
+        "memory_l2_theoretical_sectors_global": {
+          "value": 1936301.0,
+          "unit": "sectors"
+        },
+        "memory_l2_theoretical_sectors_global_ideal": {
+          "value": 676467.0,
+          "unit": "sectors"
+        },
+        "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": {
+          "value": 6.931471,
+          "unit": "byte/sector"
+        },
+        "launch__registers_per_thread": {
+          "value": 92.0,
+          "unit": "register/thread"
+        }
+      }
+    ],
+    "offsets": [
+      {
+        "id": "0",
+        "gpu__time_duration.sum": {
+          "value": 42.976,
+          "unit": "us"
+        },
+        "dram__bytes_read.sum": {
+          "value": 463.744,
+          "unit": "Kbyte"
+        },
+        "dram__bytes_write.sum": {
+          "value": 108.8,
+          "unit": "Kbyte"
+        },
+        "sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+          "value": 44.382494,
+          "unit": "%"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 3285909.0,
+          "unit": "inst"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 50.187873,
+          "unit": "%"
+        },
+        "sm__warps_active.avg.pct_of_peak_sustained_active": {
+          "value": 37.050557,
+          "unit": "%"
+        },
+        "memory_l2_theoretical_sectors_global": {
+          "value": 1868407.0,
+          "unit": "sectors"
+        },
+        "memory_l2_theoretical_sectors_global_ideal": {
+          "value": 608801.0,
+          "unit": "sectors"
+        },
+        "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": {
+          "value": 7.067147,
+          "unit": "byte/sector"
+        },
+        "launch__registers_per_thread": {
+          "value": 96.0,
+          "unit": "register/thread"
+        }
+      }
+    ],
+    "neighborhood": [
+      {
+        "id": "0",
+        "gpu__time_duration.sum": {
+          "value": 40.0,
+          "unit": "us"
+        },
+        "dram__bytes_read.sum": {
+          "value": 288.896,
+          "unit": "Kbyte"
+        },
+        "dram__bytes_write.sum": {
+          "value": 85.888,
+          "unit": "Kbyte"
+        },
+        "sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+          "value": 41.431082,
+          "unit": "%"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 3798818.0,
+          "unit": "inst"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 45.213085,
+          "unit": "%"
+        },
+        "sm__warps_active.avg.pct_of_peak_sustained_active": {
+          "value": 37.74361,
+          "unit": "%"
+        },
+        "memory_l2_theoretical_sectors_global": {
+          "value": 1419117.0,
+          "unit": "sectors"
+        },
+        "memory_l2_theoretical_sectors_global_ideal": {
+          "value": 484225.0,
+          "unit": "sectors"
+        },
+        "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": {
+          "value": 7.263862,
+          "unit": "byte/sector"
+        },
+        "launch__registers_per_thread": {
+          "value": 89.0,
+          "unit": "register/thread"
+        }
+      }
+    ],
+    "stream": [
+      {
+        "id": "0",
+        "gpu__time_duration.sum": {
+          "value": 24.064,
+          "unit": "us"
+        },
+        "dram__bytes_read.sum": {
+          "value": 143.744,
+          "unit": "Kbyte"
+        },
+        "dram__bytes_write.sum": {
+          "value": 215.68,
+          "unit": "Kbyte"
+        },
+        "sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+          "value": 48.654699,
+          "unit": "%"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 2124344.0,
+          "unit": "inst"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 52.698095,
+          "unit": "%"
+        },
+        "sm__warps_active.avg.pct_of_peak_sustained_active": {
+          "value": 50.882835,
+          "unit": "%"
+        },
+        "memory_l2_theoretical_sectors_global": {
+          "value": 1588708.0,
+          "unit": "sectors"
+        },
+        "memory_l2_theoretical_sectors_global_ideal": {
+          "value": 727458.0,
+          "unit": "sectors"
+        },
+        "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": {
+          "value": 8.305634,
+          "unit": "byte/sector"
+        },
+        "launch__registers_per_thread": {
+          "value": 66.0,
+          "unit": "register/thread"
+        }
+      },
+      {
+        "id": "1",
+        "gpu__time_duration.sum": {
+          "value": 22.304,
+          "unit": "us"
+        },
+        "dram__bytes_read.sum": {
+          "value": 102.016,
+          "unit": "Kbyte"
+        },
+        "dram__bytes_write.sum": {
+          "value": 4.736,
+          "unit": "Kbyte"
+        },
+        "sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+          "value": 47.205193,
+          "unit": "%"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 1492478.0,
+          "unit": "inst"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 34.231024,
+          "unit": "%"
+        },
+        "sm__warps_active.avg.pct_of_peak_sustained_active": {
+          "value": 35.724669,
+          "unit": "%"
+        },
+        "memory_l2_theoretical_sectors_global": {
+          "value": 882837.0,
+          "unit": "sectors"
+        },
+        "memory_l2_theoretical_sectors_global_ideal": {
+          "value": 394523.0,
+          "unit": "sectors"
+        },
+        "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": {
+          "value": 11.526632,
+          "unit": "byte/sector"
+        },
+        "launch__registers_per_thread": {
+          "value": 84.0,
+          "unit": "register/thread"
+        }
+      }
+    ]
+  },
+  "counter_scope": "Native110/color0,8worlds; ten same-local-stage warm calls, with no intervening collision/other-stage cache traffic. These are warm diagnostic kernels, not a full graph cache/DRAM profile. Source-counter replays, unlocked clocks; durations cannot be added to predict production times or compared causally with older cold/cache-disturbed profiling campaigns.",
+  "issue_estimate": {
+    "pipeline": "offsets",
+    "worlds": 8,
+    "warp_instructions_by_color": [
+      3285909.0,
+      2725868.0,
+      3247768.0,
+      2819376.0,
+      2823398.0,
+      2811288.0,
+      2817905.0,
+      2808184.0
+    ],
+    "total_warp_instructions_per_sweep": 23339696.0,
+    "sms": 24,
+    "max_issue_per_sm_per_cycle": 4,
+    "nominal_clock_hz": 1890000000.0,
+    "ideal_issue_ms_for_50_repeats": 6.431794532627865,
+    "scope": "One valid native110 color interval with original DAT/apply between local kernels. Estimate repeats this measured work50times, assumes all schedulers issue at peak every cycle at stated frequency, zero stalls, unchanged instruction count. Excludes detection/DAT/history/integration. It is a current-code work estimate, not a measured dynamic50-sweep instruction total and not a lower bound for every possible implementation."
+  },
+  "validation": {
+    "deferred_colors": [
+      {
+        "frame": 56,
+        "colors": 8,
+        "worlds": 2,
+        "max_q_d_factor_errors": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "truncated_vertex_colors": 16
+      },
+      {
+        "frame": 110,
+        "colors": 8,
+        "worlds": 2,
+        "max_q_d_factor_errors": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "truncated_vertex_colors": 8
+      },
+      {
+        "frame": 156,
+        "colors": 8,
+        "worlds": 2,
+        "max_q_d_factor_errors": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "truncated_vertex_colors": 68
+      }
+    ],
+    "deferred_neighborhood_colors": [
+      {
+        "frame": 56,
+        "colors": 8,
+        "worlds": 2,
+        "max_q_d_factor_errors": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "truncated_vertex_colors": 16
+      },
+      {
+        "frame": 110,
+        "colors": 8,
+        "worlds": 2,
+        "max_q_d_factor_errors": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "truncated_vertex_colors": 8
+      },
+      {
+        "frame": 156,
+        "colors": 8,
+        "worlds": 2,
+        "max_q_d_factor_errors": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "truncated_vertex_colors": 68
+      }
+    ],
+    "cooperative_colors": [
+      {
+        "frame": 56,
+        "worlds": 2,
+        "max_errors": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "resources": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 158,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 3,
+          "blocks_per_world": 36,
+          "worlds": 2,
+          "multiprocessors": 24
+        }
+      },
+      {
+        "frame": 110,
+        "worlds": 2,
+        "max_errors": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "resources": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 158,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 3,
+          "blocks_per_world": 36,
+          "worlds": 2,
+          "multiprocessors": 24
+        }
+      },
+      {
+        "frame": 156,
+        "worlds": 2,
+        "max_errors": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "resources": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 158,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 3,
+          "blocks_per_world": 36,
+          "worlds": 2,
+          "multiprocessors": 24
+        }
+      },
+      {
+        "frame": 110,
+        "worlds": 8,
+        "max_errors": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "resources": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 160,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 3,
+          "blocks_per_world": 9,
+          "worlds": 8,
+          "multiprocessors": 24
+        }
+      }
+    ],
+    "lifecycle": [
+      {
+        "pipeline": "deferred",
+        "phases": 4,
+        "max_position_error_m": 0.0
+      },
+      {
+        "pipeline": "neighborhood",
+        "phases": 4,
+        "max_position_error_m": 0.0
+      },
+      {
+        "pipeline": "deferred_neighborhood",
+        "phases": 4,
+        "max_position_error_m": 0.0
+      },
+      {
+        "pipeline": "offsets",
+        "phases": 4,
+        "max_position_error_m": 0.0
+      },
+      {
+        "pipeline": "cooperative",
+        "phases": 4,
+        "max_position_error_m": 0.0
+      },
+      {
+        "pipeline": "stream",
+        "phases": 4,
+        "max_position_error_m": 0.0
+      }
+    ],
+    "native_offsets_and_stream_max_color_position_error_m": 2.9802322387695312e-08,
+    "other_gates": [
+      "Original numerical AST remains identical to f9c3e08 after explicit representation-plumbing normalization",
+      "Runtime batch, replacement survivor, graph, material/viewer interfaces and collision reuse gates pass",
+      "Ruff, shell syntax and diff checks pass"
+    ],
+    "prototype_corrections": [
+      "Offset-layout key fields initially displaced existing grouping dimensions; moved to the end and reran native/runtime/lifecycle checks",
+      "Initial transposed scratch used an inconsistent tensor-view shape; corrected before final native and matched measurements"
+    ],
+    "adoption_limits": "Streamed per-corner force regrouping is an explicit diagnostic; no broader floating-point branch-equivalence or successful grasp certification is claimed."
+  },
+  "dynamic": {
+    "one": {
+      "status": "complete",
+      "frames_completed": 204,
+      "worlds": 1,
+      "dt": 0.0020833333333333333,
+      "substeps": 4,
+      "sweeps": 50,
+      "pipeline": "offsets",
+      "complete_substep_ms_p50": 9.413656007382087,
+      "world_substeps_per_second": 69.05310142435704,
+      "worst_min_tet_volume_ratio": -1.0672009004562943,
+      "worst_contact_depth_mm": 0.3408604860305786,
+      "world_position_difference_m": 0.0,
+      "first_frame_end_inversion": 123,
+      "hold_frames": 49,
+      "bilateral_loaded_hold_frames_world0": 0
+    },
+    "eight": {
+      "status": "complete",
+      "frames_completed": 204,
+      "worlds": 8,
+      "dt": 0.0020833333333333333,
+      "substeps": 4,
+      "sweeps": 50,
+      "pipeline": "offsets",
+      "complete_substep_ms_p50": 32.824007008457556,
+      "world_substeps_per_second": 179.19497359443804,
+      "worst_min_tet_volume_ratio": -1.599763597725203,
+      "worst_contact_depth_mm": 0.4726061224937439,
+      "world_position_difference_m": 0.04971536993980408,
+      "first_frame_end_inversion": 122,
+      "hold_frames": 49,
+      "bilateral_loaded_hold_frames_world0": 0
+    }
+  },
+  "conclusions": [
+    "No redesigned pipeline reaches1ms. Only offsets shows a consistent small complete-step gain; default remains split.",
+    "Deferred publication removes350kernel events but adds reconstructed-position gathers; no8world gain.",
+    "Material neighborhood staging reduces warm global sectors but increases executed instructions and does not improve complete steps.",
+    "Cooperative fusion cuts2000kernel events to850, but8world register use rises92to168 and residency ceiling drops5to3blocks/SM; whole-step timing regresses.",
+    "Element-order material streaming has denser writes after SoA conversion and better first-stage occupancy, but scratch/reduction and400extra dispatches outweigh gains. AoS prototype is recorded separately; final stream code usesSoA.",
+    "At measured current-code instruction volume, memory-wait elimination alone with unchanged instruction count does not establish1ms; a substantial instruction/work reduction is required.",
+    "RT4/RT5 physical/reproducibility failures remain. RT7/RT8 and target remain open."
+  ],
+  "source_sha256": {
+    "runtime.py": "fa3d2f91700328a9091a4a9e100412765b0ab6d0b8c2f0be65d637b061e28ff9",
+    "runtime_batch.py": "e3cc5b408a4793f4aea52a3eeae86803ca1ad2e8aac30f43e6fac0cbe7dead3d",
+    "tile_backend.py": "3bf5afd8b0c5630ae4b713c558f40773f4bb653d8e1efa1a143ce647db75c353",
+    "tile_math.py": "b4aa52b985200643598f15aa33abdc82644cddd1ba99373bd6e6ead60e9e952a",
+    "tile_sweep.py": "2090be284dfaeeee29eefce87dbf04cb69485b54699dc8172ce671ef9a732ba9",
+    "tile_worlds.py": "ff3d55661dc7d0c245a614ca9c230f01c16d373e1813865ba7991511dd38ea92",
+    "deferred_apply.py": "a2ef0905aa85d35f0c8fd1f56a85a17bbb928ceeb812087b691dbcde882ea139",
+    "material_neighborhood.py": "15d908ac4cab7812a2e39e1db28674f0d15f789ce9c92ac4938500acc2d15ddc",
+    "cooperative_sweep.py": "c7a68f444267c3b22cd09707239840891a46c096d7dae937fbecbe6dd5220dab",
+    "material_stream.py": "3d3b111ddbd51910d3b9ac5c1a277563f7b89597bbfe19ce71090557c6bfa4dd"
+  },
+  "stream_aos_prototype_sha256": "51c23cbd1d9db43edd08822aa67892068b1b79233aaa7f981dd9dea5625fd180",
+  "reproduce": [
+    ".venv/bin/python tests/check_deferred.py",
+    ".venv/bin/python tests/check_deferred.py --neighborhood",
+    ".venv/bin/python tests/check_cooperative.py --worlds 8 --frames 110",
+    ".venv/bin/python tests/check_pipeline_lifecycle.py",
+    ".venv/bin/python scripts/compare_material_cache.py --kind offsets --worlds 1 8 --repeats 15 --output results/offsets-new.json",
+    ".venv/bin/python scripts/compare_material_cache.py --kind cooperative --worlds 1 8 --repeats 15 --output results/cooperative-new.json",
+    ".venv/bin/python scripts/audit_pipeline_resources.py --worlds 1 --pipelines split deferred cooperative stream --dispatch --output results/pipeline-dispatch-new.json",
+    "sudo bash scripts/profile_pipeline_counters.sh (existing counter authorization required)",
+    ".venv/bin/python scripts/simulate_grasp.py --pipeline offsets --worlds 8 --sweeps 50 --output results/pipeline-motion-new"
+  ]
+}
