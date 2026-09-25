@@ -32,6 +32,8 @@ parser.add_argument(
         "offsets",
         "cooperative",
         "stream",
+        "assembly",
+        "bound",
     ],
 )
 options = parser.parse_args()

@@ -30,20 +30,37 @@ def check_formulas():
 
     class Normalize(ast.NodeTransformer):
         def visit_If(self, node):
+            if (
+                isinstance(node.test, ast.BoolOp)
+                and isinstance(node.test.op, ast.Or)
+                and isinstance(node.test.values[0], ast.UnaryOp)
+                and isinstance(node.test.values[0].operand, ast.Name)
+                and node.test.values[0].operand.id == "symmetric"
+            ):
+                return self.generic_visit(
+                    ast.Module(body=node.body, type_ignores=[])
+                ).body
             # The explicit uncached oracle must remain exactly the original AST.
             if isinstance(node.test, ast.Name) and node.test.id in (
                 "prepared",
                 "contracted",
+                "compact",
+                "bind_scalars",
+                "symmetric",
                 "reuse_indices",
             ):
-                return [self.visit(n) for n in node.orelse]
+                return self.generic_visit(
+                    ast.Module(body=node.orelse, type_ignores=[])
+                ).body
             if (
                 isinstance(node.test, ast.UnaryOp)
                 and isinstance(node.test.op, ast.Not)
                 and isinstance(node.test.operand, ast.Name)
-                and node.test.operand.id == "prepared"
+                and node.test.operand.id in ("prepared", "compact")
             ):
-                return [self.visit(n) for n in node.body]
+                return self.generic_visit(
+                    ast.Module(body=node.body, type_ignores=[])
+                ).body
             return self.generic_visit(node)
 
         def visit_IfExp(self, node):
@@ -71,7 +88,14 @@ def check_formulas():
             if isinstance(node.func, ast.Name) and node.func.id == "corner_position":
                 node.func.id = "position"
                 node.args = node.args[2:]
-            node.keywords = [k for k in node.keywords if k.arg != "static_layout"]
+            if isinstance(node.func, ast.Name) and node.func.id == "bound_scalar":
+                return node.args[0]
+            node.keywords = [
+                k
+                for k in node.keywords
+                if k.arg
+                not in ("static_layout", "compact", "bind_scalars", "symmetric")
+            ]
             if (
                 isinstance(node.func, ast.Attribute)
                 and isinstance(node.func.value, ast.Name)
@@ -99,6 +123,9 @@ def check_formulas():
                     in (
                         "lookup",
                         "contracted",
+                        "compact",
+                        "bind_scalars",
+                        "symmetric",
                         "reuse_indices",
                         "rest_soa",
                         "rest_counts",
@@ -114,6 +141,9 @@ def check_formulas():
                 "lookup",
                 "prepared",
                 "contracted",
+                "compact",
+                "bind_scalars",
+                "symmetric",
                 "reuse_indices",
                 "rest_counts",
                 "rest_soa",
@@ -136,6 +166,7 @@ def check_formulas():
                 "prior_membrane_metric",
                 "corner_position",
                 "packed_offset",
+                "bound_scalar",
             )
         }
 

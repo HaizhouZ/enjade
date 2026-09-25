@@ -32,6 +32,7 @@ class World:
         dt=1 / 240,
         gravity=(0, 0, -9.81),
         sparse_apply=False,
+        compact_assembly=False,
     ):
         self.sparse_apply = bool(sparse_apply)
         self.model = model.clone()
@@ -72,7 +73,7 @@ class World:
             contact_params=np.zeros((self.cap, 7), np.float32),
             contact_slip_offset=np.zeros((self.cap, 3), np.float32),
         )
-        ints, floats = pack(a)
+        ints, floats = pack(a, tet_state=compact_assembly)
         ints[2:4] = 0
         self.header = ints[:64].copy()
         self.ni, self.nf = len(ints), len(floats)
@@ -376,6 +377,13 @@ class Simulation:
             "neighborhood",
             "deferred_neighborhood",
             "offsets",
+            "assembly",
+            "bound",
+            "serial",
+            "contact_serial",
+            "symmetric",
+            "four",
+            "four_symmetric",
             "cooperative",
             "stream",
         ):
@@ -415,6 +423,7 @@ class Simulation:
                 dt=self.dt,
                 gravity=gravity,
                 sparse_apply=self.sparse_apply or self.dat_fused,
+                compact_assembly=self.pipeline in ("assembly", "bound", "serial"),
             )
             for m in models
         ]
@@ -459,7 +468,13 @@ class Simulation:
                         int(np.bincount(w.model.data["particle_colors"]).max())
                         for w in group
                     )
-                    row = 16
+                    row = (
+                        128
+                        if self.pipeline == "serial"
+                        else 32
+                        if self.pipeline in ("four", "four_symmetric")
+                        else 16
+                    )
                     jobs = max(
                         (extent + row - 1) // row, (n + row * 8 - 1) // (row * 8)
                     )
@@ -481,8 +496,28 @@ class Simulation:
                         in ("indexed", "soa", "positions", "contiguous"),
                         contiguous=self.local_schedule == "contiguous",
                         static_layout=tuple(int(x) for x in group[0].header)
-                        if self.pipeline == "offsets"
+                        if self.pipeline
+                        in (
+                            "offsets",
+                            "assembly",
+                            "bound",
+                            "serial",
+                            "contact_serial",
+                            "symmetric",
+                            "four",
+                            "four_symmetric",
+                        )
                         else None,
+                        compact_assembly=self.pipeline
+                        in ("assembly", "bound", "serial"),
+                        bind_assembly=self.pipeline in ("bound", "serial"),
+                        adjacency=1
+                        if self.pipeline == "serial"
+                        else 4
+                        if self.pipeline in ("four", "four_symmetric")
+                        else 8,
+                        serial_contacts=self.pipeline == "contact_serial",
+                        symmetric=self.pipeline in ("symmetric", "four_symmetric"),
                     )
                 if self.local_schedule in ("soa", "positions"):
                     from .local_access import RestLocal
@@ -533,6 +568,8 @@ class Simulation:
                         self.search_reuse,
                         self.cache_slack,
                         self.cache_capacity,
+                        compact_assembly=self.pipeline
+                        in ("assembly", "bound", "serial"),
                     )
                 )
 
@@ -654,6 +691,7 @@ class Simulation:
             self.dt,
             self.gravity,
             sparse_apply=self.sparse_apply or self.dat_fused,
+            compact_assembly=self.pipeline in ("assembly", "bound", "serial"),
         )
         self._group()
 
@@ -666,6 +704,7 @@ class Simulation:
                 self.dt,
                 self.gravity,
                 sparse_apply=self.sparse_apply or self.dat_fused,
+                compact_assembly=self.pipeline in ("assembly", "bound", "serial"),
             )
             for w in old
         ]

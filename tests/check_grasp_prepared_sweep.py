@@ -15,7 +15,19 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--local-schedule", default="contiguous")
 parser.add_argument(
     "--pipeline",
-    choices=("split", "neighborhood", "offsets", "stream"),
+    choices=(
+        "split",
+        "neighborhood",
+        "offsets",
+        "stream",
+        "assembly",
+        "bound",
+        "serial",
+        "contact_serial",
+        "symmetric",
+        "four",
+        "four_symmetric",
+    ),
     default="split",
 )
 options = parser.parse_args()

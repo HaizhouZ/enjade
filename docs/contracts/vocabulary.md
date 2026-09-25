@@ -23,3 +23,10 @@
 |offsets|Explicit pipeline specialization of immutable packed-field addresses, with evolving values still read from the device|
 |cooperative|Explicit supported-backend whole-color-interval scheduling with three grid publication barriers per color and verified residency|
 |stream|Explicit element-ordered material contributions written to per-color scratch and gathered in original vertex incidence order|
+|assembly|Explicit direct bending-gradient evaluation and substep-prepared tet invariants, preserving the original force/Hessian map|
+|bound|Assembly pipeline with stable per-invocation scalar/index values explicitly materialized|
+|serial|Diagnostic per-vertex serial incidence accumulation inside a128-vertex TileLang tile; worlds and vertices still execute in parallel|
+|contact_serial|Diagnostic per-vertex contact accumulation with unchanged parallel material assembly|
+|symmetric|Explicit six-entry symmetric local Hessian assembly; original full-nine-entry calculation remains the oracle|
+|four|Diagnostic32-vertex ×4-incidence logical assembly grouping with inferred hardware layout|
+|four_symmetric|Diagnostic combination of four-way incidence accumulation and six-entry Hessian storage|

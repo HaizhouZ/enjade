@@ -141,7 +141,19 @@ if __name__ == "__main__":
     )
     p.add_argument(
         "--pipeline",
-        choices=("split", "offsets", "neighborhood", "stream"),
+        choices=(
+            "split",
+            "offsets",
+            "assembly",
+            "bound",
+            "serial",
+            "contact_serial",
+            "symmetric",
+            "four",
+            "four_symmetric",
+            "neighborhood",
+            "stream",
+        ),
         default="split",
     )
     p.add_argument("--worlds", type=int, choices=[1, 8], default=8)

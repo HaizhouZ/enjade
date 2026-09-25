@@ -23,6 +23,22 @@ from .tile_math import (
 )
 
 
+def assembly_entry(k, force, hessian, symmetric):
+    if symmetric:
+        row = T.if_then_else(k < 6, 0, T.if_then_else(k < 8, 1, 2))
+        col = T.if_then_else(k < 6, k - 3, T.if_then_else(k < 8, k - 5, 2))
+        return T.if_then_else(k < 3, force[k % 3], hessian[row, col])
+    return T.if_then_else(k < 3, force[k % 3], hessian[(k - 3) // 3, (k - 3) % 3])
+
+
+def assembly_index(k, symmetric):
+    if symmetric:
+        a, b = (k - 3) // 3, (k - 3) % 3
+        i, j = T.min(a, b), T.max(a, b)
+        return T.if_then_else(k < 3, k, 3 + i * 3 - i * (i - 1) // 2 + j - i)
+    return k
+
+
 @T.macro
 def update_color(
     I,
@@ -59,6 +75,10 @@ def update_color(
     static_layout=None,
     material_values=None,
     material_maps=None,
+    compact_assembly=False,
+    bind_assembly=False,
+    serial_contacts=False,
+    symmetric=False,
 ):
     vertex_ids = T.alloc_fragment((vertices,), "int32")
     enabled = T.alloc_fragment((vertices,), "int32")
@@ -159,6 +179,8 @@ def update_color(
                                     if material_positions is None
                                     else (material_positions, corner_maps[0], p, 3),
                                     static_layout=static_layout,
+                                    symmetric=symmetric,
+                                    bind_scalars=bind_assembly,
                                 )
                 if material_mask & 2 and (
                     diagnostic == -1 or diagnostic == 4 or diagnostic == 1
@@ -224,6 +246,9 @@ def update_color(
                                     if material_positions is None
                                     else (material_positions, corner_maps[1], p, 4),
                                     static_layout=static_layout,
+                                    symmetric=symmetric,
+                                    bind_scalars=bind_assembly,
+                                    compact=compact_assembly,
                                 )
                 if material_mask & 4 and (
                     diagnostic == -1 or diagnostic == 4 or diagnostic == 2
@@ -286,19 +311,19 @@ def update_color(
                                     if material_positions is None
                                     else (material_positions, corner_maps[2], p, 4),
                                     static_layout=static_layout,
+                                    symmetric=symmetric,
+                                    bind_scalars=bind_assembly,
+                                    compact=compact_assembly,
                                 )
-                for k in T.unroll(12):
-                    partial[i, lane, k] = T.if_then_else(
-                        k < 3, force[k % 3], hessian[(k - 3) // 3, (k - 3) % 3]
-                    )
+                for k in T.unroll(9 if symmetric else 12):
+                    partial[i, lane, k] = assembly_entry(k, force, hessian, symmetric)
     T.reduce_sum(partial, total, dim=1)
-    # Reuse the same large fragment. Only the reduced material tile survives.
-    T.clear(partial)
-    if diagnostic == -1 or diagnostic == 4 or diagnostic == 3:
-        for i, lane in T.Parallel(vertices, adj):
-            if vertex_ids[i] >= 0:
-                v = vertex_ids[i]
-                if enabled[i] != 0:
+    if serial_contacts:
+        T.clear(contacts)
+        if diagnostic == -1 or diagnostic == 4 or diagnostic == 3:
+            for i in T.Parallel(vertices):
+                if vertex_ids[i] >= 0 and enabled[i] != 0:
+                    v = vertex_ids[i]
                     force = T.alloc_local((3,), "float32")
                     hessian = T.alloc_local((3, 3), "float32")
                     flags = T.alloc_local((4,), "int32")
@@ -306,75 +331,146 @@ def update_color(
                         force[a] = 0.0
                         for b in T.unroll(3):
                             hessian[a, b] = 0.0
-                    for step in T.serial(
-                        T.ceildiv(
-                            I[
-                                packed_offset(I, Field.contact_offsets, static_layout)
-                                + v
-                                + 1
-                            ]
-                            - I[
-                                packed_offset(I, Field.contact_offsets, static_layout)
-                                + v
+                    begin = T.alloc_var(
+                        "int32",
+                        init=I[
+                            packed_offset(I, Field.contact_offsets, static_layout) + v
+                        ],
+                    )
+                    end = T.alloc_var(
+                        "int32",
+                        init=I[
+                            packed_offset(I, Field.contact_offsets, static_layout)
+                            + v
+                            + 1
+                        ],
+                    )
+                    for p in T.serial(begin, end):
+                        e = T.alloc_var(
+                            "int32",
+                            init=I[
+                                packed_offset(I, Field.contact_inc, static_layout) + p
                             ],
-                            adj,
                         )
-                    ):
-                        p = (
-                            I[
-                                packed_offset(I, Field.contact_offsets, static_layout)
-                                + v
-                            ]
-                            + step * adj
-                            + lane
+                        contact(
+                            e // 4,
+                            e % 4,
+                            I,
+                            F,
+                            Q,
+                            Lam,
+                            Ks,
+                            F[packed_offset(I, Field.dt, static_layout)],
+                            force,
+                            hessian,
+                            flags,
+                            cached,
+                            bx,
+                            0,
+                            lookup,
+                            static_layout=static_layout,
+                            symmetric=symmetric,
                         )
-                        if (
-                            p
-                            < I[
-                                packed_offset(I, Field.contact_offsets, static_layout)
-                                + v
-                                + 1
-                            ]
-                        ):
-                            e = T.alloc_var(
-                                "int32",
-                                init=I[
-                                    packed_offset(I, Field.contact_inc, static_layout)
-                                    + p
+                        if Branches is not None:
+                            for a in T.unroll(4):
+                                Branches[e, a] = flags[a]
+                    for k in T.unroll(9 if symmetric else 12):
+                        contacts[i, k] = assembly_entry(k, force, hessian, symmetric)
+    else:
+        # Reuse the same large fragment. Only the reduced material tile survives.
+        T.clear(partial)
+        if diagnostic == -1 or diagnostic == 4 or diagnostic == 3:
+            for i, lane in T.Parallel(vertices, adj):
+                if vertex_ids[i] >= 0:
+                    v = vertex_ids[i]
+                    if enabled[i] != 0:
+                        force = T.alloc_local((3,), "float32")
+                        hessian = T.alloc_local((3, 3), "float32")
+                        flags = T.alloc_local((4,), "int32")
+                        for a in T.unroll(3):
+                            force[a] = 0.0
+                            for b in T.unroll(3):
+                                hessian[a, b] = 0.0
+                        for step in T.serial(
+                            T.ceildiv(
+                                I[
+                                    packed_offset(
+                                        I, Field.contact_offsets, static_layout
+                                    )
+                                    + v
+                                    + 1
+                                ]
+                                - I[
+                                    packed_offset(
+                                        I, Field.contact_offsets, static_layout
+                                    )
+                                    + v
                                 ],
+                                adj,
                             )
-                            contact(
-                                e // 4,
-                                e % 4,
-                                I,
-                                F,
-                                Q,
-                                Lam,
-                                Ks,
-                                F[packed_offset(I, Field.dt, static_layout)],
-                                force,
-                                hessian,
-                                flags,
-                                cached,
-                                bx,
-                                0,
-                                lookup,
-                                static_layout=static_layout,
+                        ):
+                            p = (
+                                I[
+                                    packed_offset(
+                                        I, Field.contact_offsets, static_layout
+                                    )
+                                    + v
+                                ]
+                                + step * adj
+                                + lane
                             )
-                            if Branches is not None:
-                                for a in T.unroll(4):
-                                    Branches[e, a] = flags[a]
-                    for k in T.unroll(12):
-                        partial[i, lane, k] = T.if_then_else(
-                            k < 3, force[k % 3], hessian[(k - 3) // 3, (k - 3) % 3]
-                        )
-    T.reduce_sum(partial, contacts, dim=1)
+                            if (
+                                p
+                                < I[
+                                    packed_offset(
+                                        I, Field.contact_offsets, static_layout
+                                    )
+                                    + v
+                                    + 1
+                                ]
+                            ):
+                                e = T.alloc_var(
+                                    "int32",
+                                    init=I[
+                                        packed_offset(
+                                            I, Field.contact_inc, static_layout
+                                        )
+                                        + p
+                                    ],
+                                )
+                                contact(
+                                    e // 4,
+                                    e % 4,
+                                    I,
+                                    F,
+                                    Q,
+                                    Lam,
+                                    Ks,
+                                    F[packed_offset(I, Field.dt, static_layout)],
+                                    force,
+                                    hessian,
+                                    flags,
+                                    cached,
+                                    bx,
+                                    0,
+                                    lookup,
+                                    static_layout=static_layout,
+                                    symmetric=symmetric,
+                                )
+                                if Branches is not None:
+                                    for a in T.unroll(4):
+                                        Branches[e, a] = flags[a]
+                        for k in T.unroll(9 if symmetric else 12):
+                            partial[i, lane, k] = assembly_entry(
+                                k, force, hessian, symmetric
+                            )
+        T.reduce_sum(partial, contacts, dim=1)
     for i in T.Parallel(vertices):
         values = T.alloc_local((12,), "float32")
         contact_values = T.alloc_local((12,), "float32")
         for k in T.unroll(12):
-            values[k] = total[i, k]
-            contact_values[k] = contacts[i, k]
+            values[k] = total[i, assembly_index(k, symmetric)]
+            contact_values[k] = contacts[i, assembly_index(k, symmetric)]
         if vertex_ids[i] >= 0:
             v = vertex_ids[i]
             if diagnostic >= 0:

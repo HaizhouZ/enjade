@@ -210,6 +210,13 @@ if __name__ == "__main__":
         choices=(
             "split",
             "offsets",
+            "assembly",
+            "bound",
+            "serial",
+            "contact_serial",
+            "symmetric",
+            "four",
+            "four_symmetric",
             "deferred",
             "neighborhood",
             "deferred_neighborhood",

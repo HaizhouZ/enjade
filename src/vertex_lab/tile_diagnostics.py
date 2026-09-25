@@ -23,6 +23,12 @@ def make_component(
     blocks: int = 24,
     vertices: int = 40,
     contracted_bending: bool = False,
+    compact_assembly: bool = False,
+    bind_assembly: bool = False,
+    serial_contacts: bool = False,
+    symmetric: bool = False,
+    adjacency: int = 8,
+    inferred: bool = False,
 ):
     @T.prim_func
     def main(
@@ -35,10 +41,12 @@ def make_component(
         Out: T.Tensor((n, 12), "float32"),
         color: T.int32,
     ):
-        with T.Kernel(blocks, threads=vertices * 8) as bx:
-            partial = T.alloc_fragment((vertices, 8, 12), "float32")
-            total = T.alloc_fragment((vertices, 12), "float32")
-            contacts = T.alloc_fragment((vertices, 12), "float32")
+        with T.Kernel(blocks, threads=None if inferred else vertices * 8) as bx:
+            partial = T.alloc_fragment(
+                (vertices, adjacency, 9 if symmetric else 12), "float32"
+            )
+            total = T.alloc_fragment((vertices, 9 if symmetric else 12), "float32")
+            contacts = T.alloc_fragment((vertices, 9 if symmetric else 12), "float32")
             update_color(
                 I,
                 F,
@@ -50,7 +58,7 @@ def make_component(
                 bx,
                 blocks,
                 vertices,
-                8,
+                adjacency,
                 partial,
                 total,
                 contacts,
@@ -58,6 +66,10 @@ def make_component(
                 Output=Out,
                 prepared=prepared,
                 contracted_bending=contracted_bending,
+                compact_assembly=compact_assembly,
+                bind_assembly=bind_assembly,
+                serial_contacts=serial_contacts,
+                symmetric=symmetric,
             )
 
     return main

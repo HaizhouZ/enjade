@@ -43,7 +43,17 @@ for worlds in options.worlds:
         )
         stages = sim.groups[0][2]
         stage = stages.get("sweep", stages["local"])
-        if pipeline in ("split", "offsets"):
+        if pipeline in (
+            "split",
+            "offsets",
+            "assembly",
+            "bound",
+            "serial",
+            "contact_serial",
+            "symmetric",
+            "four",
+            "four_symmetric",
+        ):
             kernels = [stage]
         elif pipeline == "neighborhood":
             kernels = stage.kernel
@@ -71,6 +81,11 @@ for worlds in options.worlds:
             if hasattr(stage, "bytes")
             else (stage.geometry.numel() + stage.trace.numel()) * 4
             if pipeline == "cooperative"
+            else 0
+        )
+        row["tet_invariant_bytes"] = (
+            worlds * len(model.data["tet_indices"]) * 19 * 4
+            if pipeline in ("assembly", "bound", "serial")
             else 0
         )
         if hasattr(plan, "plan_seconds"):

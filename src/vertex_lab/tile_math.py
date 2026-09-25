@@ -14,6 +14,10 @@ def packed_offset(I, field, static_layout=None):
     return I[field] if static_layout is None else static_layout[field]
 
 
+def bound_scalar(value, enabled, dtype):
+    return T.alloc_var(dtype, init=value) if enabled else value
+
+
 def dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
@@ -66,10 +70,11 @@ def cross(a, b, out):
 
 
 @T.macro
-def outer(h, a, b, scale):
+def outer(h, a, b, scale, symmetric=False):
     for i in T.unroll(3):
         for j in T.unroll(3):
-            h[i, j] += scale * a[i] * b[j]
+            if not symmetric or j >= i:
+                h[i, j] += scale * a[i] * b[j]
 
 
 @T.macro
@@ -120,6 +125,8 @@ def membrane(
     rest_counts=(0, 0),
     element_positions=None,
     static_layout=None,
+    bind_scalars=False,
+    symmetric=False,
 ):
     p = T.alloc_local((4,), "float32")
     f0 = T.alloc_local((3,), "float32")
@@ -130,13 +137,37 @@ def membrane(
     dj = T.alloc_local((3,), "float32")
     w = T.alloc_local((3,), "float32")
     hh = T.alloc_local((3, 3), "float32")
-    mu = F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e]
-    lam = F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e + 1]
-    damp = F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e + 2]
+    mu = bound_scalar(
+        F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e],
+        bind_scalars,
+        "float32",
+    )
+    lam = bound_scalar(
+        F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e + 1],
+        bind_scalars,
+        "float32",
+    )
+    damp = bound_scalar(
+        F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e + 2],
+        bind_scalars,
+        "float32",
+    )
     if mu > 0 or lam > 0:
-        a = I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e]
-        b = I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 1]
-        c = I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 2]
+        a = bound_scalar(
+            I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e],
+            bind_scalars,
+            "int32",
+        )
+        b = bound_scalar(
+            I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 1],
+            bind_scalars,
+            "int32",
+        )
+        c = bound_scalar(
+            I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 2],
+            bind_scalars,
+            "int32",
+        )
         for k in T.unroll(4):
             p[k] = (
                 rest_soa[k * rest_counts[0] + e]
@@ -156,25 +187,31 @@ def membrane(
             )
             f0[k] = e0 * p[0] + e1 * p[2]
             f1[k] = e0 * p[1] + e1 * p[3]
-        aa = dot(f0, f0)
-        bb = dot(f1, f1)
-        ab = dot(f0, f1)
-        J = T.sqrt(T.max(aa * bb - ab * ab, 1e-20))
-        invJ = 1.0 / J
-        ln = lam + mu
-        alpha = 1.0 + mu / signed_floor(ln)
-        s = ln * (J - alpha)
-        m0 = (
+        aa = bound_scalar(dot(f0, f0), bind_scalars, "float32")
+        bb = bound_scalar(dot(f1, f1), bind_scalars, "float32")
+        ab = bound_scalar(dot(f0, f1), bind_scalars, "float32")
+        J = bound_scalar(
+            T.sqrt(T.max(aa * bb - ab * ab, 1e-20)), bind_scalars, "float32"
+        )
+        invJ = bound_scalar(1.0 / J, bind_scalars, "float32")
+        ln = bound_scalar(lam + mu, bind_scalars, "float32")
+        alpha = bound_scalar(1.0 + mu / signed_floor(ln), bind_scalars, "float32")
+        s = bound_scalar(ln * (J - alpha), bind_scalars, "float32")
+        m0 = bound_scalar(
             p[0] * T.float32(order == 1)
             - p[0] * T.float32(order == 0)
             + p[2] * T.float32(order == 2)
-            - p[2] * T.float32(order == 0)
+            - p[2] * T.float32(order == 0),
+            bind_scalars,
+            "float32",
         )
-        m1 = (
+        m1 = bound_scalar(
             p[1] * T.float32(order == 1)
             - p[1] * T.float32(order == 0)
             + p[3] * T.float32(order == 2)
-            - p[3] * T.float32(order == 0)
+            - p[3] * T.float32(order == 0),
+            bind_scalars,
+            "float32",
         )
         for k in T.unroll(3):
             g0[k] = (f0[k] * bb - f1[k] * ab) * invJ
@@ -182,15 +219,18 @@ def membrane(
             ff[k] = -((mu * f0[k] + s * g0[k]) * m0 + (mu * f1[k] + s * g1[k]) * m1)
             dj[k] = g0[k] * m0 + g1[k] * m1
             w[k] = f1[k] * m0 - f0[k] * m1
-        r = T.max(0.0, s) / J
-        diag = mu * (m0 * m0 + m1 * m1) + r * (
-            m0 * m0 * bb + m1 * m1 * aa - 2.0 * m0 * m1 * ab
+        r = bound_scalar(T.max(0.0, s) / J, bind_scalars, "float32")
+        diag = bound_scalar(
+            mu * (m0 * m0 + m1 * m1)
+            + r * (m0 * m0 * bb + m1 * m1 * aa - 2.0 * m0 * m1 * ab),
+            bind_scalars,
+            "float32",
         )
         for i in T.unroll(3):
             for j in T.unroll(3):
                 hh[i, j] = T.if_then_else(i == j, diag, 0.0)
-        outer(hh, dj, dj, ln - r)
-        outer(hh, w, w, -r)
+        outer(hh, dj, dj, ln - r, symmetric=symmetric)
+        outer(hh, w, w, -r, symmetric=symmetric)
         if damp > 0:
             p0 = T.alloc_local((3,), "float32")
             p1 = T.alloc_local((3,), "float32")
@@ -213,41 +253,60 @@ def membrane(
                 v1[k] = m0 * f1[k] + m1 * f0[k]
                 v2[k] = (2.0 * m1) * f1[k]
             if prepared:
-                r0 = (
-                    aa
-                    - F[packed_offset(I, Field.prior_tri_metric, static_layout) + 3 * e]
-                ) / dt
-                r1 = (
-                    ab
-                    - F[
-                        packed_offset(I, Field.prior_tri_metric, static_layout)
-                        + 3 * e
-                        + 1
-                    ]
-                ) / dt
-                r2 = (
-                    bb
-                    - F[
-                        packed_offset(I, Field.prior_tri_metric, static_layout)
-                        + 3 * e
-                        + 2
-                    ]
-                ) / dt
+                r0 = bound_scalar(
+                    (
+                        aa
+                        - F[
+                            packed_offset(I, Field.prior_tri_metric, static_layout)
+                            + 3 * e
+                        ]
+                    )
+                    / dt,
+                    bind_scalars,
+                    "float32",
+                )
+                r1 = bound_scalar(
+                    (
+                        ab
+                        - F[
+                            packed_offset(I, Field.prior_tri_metric, static_layout)
+                            + 3 * e
+                            + 1
+                        ]
+                    )
+                    / dt,
+                    bind_scalars,
+                    "float32",
+                )
+                r2 = bound_scalar(
+                    (
+                        bb
+                        - F[
+                            packed_offset(I, Field.prior_tri_metric, static_layout)
+                            + 3 * e
+                            + 2
+                        ]
+                    )
+                    / dt,
+                    bind_scalars,
+                    "float32",
+                )
             else:
-                r0 = (aa - dot(p0, p0)) / dt
-                r1 = (ab - dot(p0, p1)) / dt
-                r2 = (bb - dot(p1, p1)) / dt
+                r0 = bound_scalar((aa - dot(p0, p0)) / dt, bind_scalars, "float32")
+                r1 = bound_scalar((ab - dot(p0, p1)) / dt, bind_scalars, "float32")
+                r2 = bound_scalar((bb - dot(p1, p1)) / dt, bind_scalars, "float32")
             for k in T.unroll(3):
                 ff[k] += -damp * (v0[k] * r0 + v1[k] * (2.0 * r1) + v2[k] * r2)
-            outer(hh, v0, v0, damp / dt)
-            outer(hh, v1, v1, 2.0 * damp / dt)
-            outer(hh, v2, v2, damp / dt)
+            outer(hh, v0, v0, damp / dt, symmetric=symmetric)
+            outer(hh, v1, v1, 2.0 * damp / dt, symmetric=symmetric)
+            outer(hh, v2, v2, damp / dt, symmetric=symmetric)
         area = F[packed_offset(I, Field.tri_areas, static_layout) + e]
         for k in T.unroll(3):
             force[k] += ff[k] * area
         for i in T.unroll(3):
             for j in T.unroll(3):
-                h[i, j] += hh[i, j] * area
+                if not symmetric or j >= i:
+                    h[i, j] += hh[i, j] * area
 
 
 @T.macro
@@ -268,6 +327,9 @@ def tet(
     rest_counts=(0, 0),
     element_positions=None,
     static_layout=None,
+    compact=False,
+    bind_scalars=False,
+    symmetric=False,
 ):
     p = T.alloc_local((3, 3), "float32")
     edges = T.alloc_local((3, 3), "float32")
@@ -275,10 +337,22 @@ def tet(
     cof = T.alloc_local((3, 3), "float32")
     m = T.alloc_local((3,), "float32")
     cm = T.alloc_local((3,), "float32")
-    mu = F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e]
-    lam = F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e + 1]
-    damp = F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e + 2]
-    ln = lam + mu
+    mu = bound_scalar(
+        F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e],
+        bind_scalars,
+        "float32",
+    )
+    lam = bound_scalar(
+        F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e + 1],
+        bind_scalars,
+        "float32",
+    )
+    damp = bound_scalar(
+        F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e + 2],
+        bind_scalars,
+        "float32",
+    )
+    ln = bound_scalar(lam + mu, bind_scalars, "float32")
     if mu > 0 or lam > 0:
         for i in T.unroll(3):
             for j in T.unroll(3):
@@ -292,8 +366,19 @@ def tet(
                         + j
                     ]
                 )
-        vol = 1.0 / (determinant(p) * 6.0)
-        a = I[packed_offset(I, Field.tet_indices, static_layout) + 4 * e]
+        if compact:
+            vol = bound_scalar(
+                F[packed_offset(I, Field.prior_tet_state, static_layout) + 19 * e],
+                bind_scalars,
+                "float32",
+            )
+        else:
+            vol = bound_scalar(1.0 / (determinant(p) * 6.0), bind_scalars, "float32")
+        a = bound_scalar(
+            I[packed_offset(I, Field.tet_indices, static_layout) + 4 * e],
+            bind_scalars,
+            "int32",
+        )
         for i in T.unroll(3):
             for j in T.unroll(3):
                 edges[i, j] = corner_position(
@@ -327,17 +412,33 @@ def tet(
                     f[(i + 1) % 3, (j + 1) % 3] * f[(i + 2) % 3, (j + 2) % 3]
                     - f[(i + 1) % 3, (j + 2) % 3] * f[(i + 2) % 3, (j + 1) % 3]
                 )
-        J = f[0, 0] * cof[0, 0] + f[0, 1] * cof[0, 1] + f[0, 2] * cof[0, 2]
-        alpha = 1.0 + mu / signed_floor(ln)
-        s = ln * (J - alpha)
-        for k in T.unroll(3):
-            m[k] = T.if_then_else(
-                order == 0,
-                -(p[0, k] + p[1, k] + p[2, k]),
-                T.if_then_else(
-                    order == 1, p[0, k], T.if_then_else(order == 2, p[1, k], p[2, k])
-                ),
-            )
+        J = bound_scalar(
+            f[0, 0] * cof[0, 0] + f[0, 1] * cof[0, 1] + f[0, 2] * cof[0, 2],
+            bind_scalars,
+            "float32",
+        )
+        alpha = bound_scalar(1.0 + mu / signed_floor(ln), bind_scalars, "float32")
+        s = bound_scalar(ln * (J - alpha), bind_scalars, "float32")
+        if compact:
+            for k in T.unroll(3):
+                m[k] = F[
+                    packed_offset(I, Field.prior_tet_state, static_layout)
+                    + 19 * e
+                    + 1
+                    + 3 * order
+                    + k
+                ]
+        else:
+            for k in T.unroll(3):
+                m[k] = T.if_then_else(
+                    order == 0,
+                    -(p[0, k] + p[1, k] + p[2, k]),
+                    T.if_then_else(
+                        order == 1,
+                        p[0, k],
+                        T.if_then_else(order == 2, p[1, k], p[2, k]),
+                    ),
+                )
         for k in T.unroll(3):
             cm[k] = cof[0, k] * m[0] + cof[1, k] * m[1] + cof[2, k] * m[2]
         for k in T.unroll(3):
@@ -345,49 +446,89 @@ def tet(
                 mu * (f[0, k] * m[0] + f[1, k] * m[1] + f[2, k] * m[2]) + s * cm[k]
             )
             h[k, k] += vol * mu * dot(m, m)
-        outer(h, cm, cm, vol * ln)
+        outer(h, cm, cm, vol * ln, symmetric=symmetric)
         if damp > 0:
             ep = T.alloc_local((3, 3), "float32")
             fp = T.alloc_local((3, 3), "float32")
             grad = T.alloc_local((3,), "float32")
-            for i in T.unroll(3):
-                for j in T.unroll(3):
-                    ep[i, j] = (
-                        F[
-                            packed_offset(I, Field.old_q, static_layout)
-                            + 3
-                            * I[
-                                packed_offset(I, Field.tet_indices, static_layout)
-                                + 4 * e
-                                + i
-                                + 1
+            if not compact:
+                for i in T.unroll(3):
+                    for j in T.unroll(3):
+                        ep[i, j] = (
+                            F[
+                                packed_offset(I, Field.old_q, static_layout)
+                                + 3
+                                * I[
+                                    packed_offset(I, Field.tet_indices, static_layout)
+                                    + 4 * e
+                                    + i
+                                    + 1
+                                ]
+                                + j
                             ]
-                            + j
-                        ]
-                        - F[packed_offset(I, Field.old_q, static_layout) + 3 * a + j]
-                    )
-            for i in T.unroll(3):
-                for j in T.unroll(3):
-                    fp[i, j] = (
-                        ep[0, j] * p[0, i] + ep[1, j] * p[1, i] + ep[2, j] * p[2, i]
-                    )
+                            - F[
+                                packed_offset(I, Field.old_q, static_layout) + 3 * a + j
+                            ]
+                        )
+                for i in T.unroll(3):
+                    for j in T.unroll(3):
+                        fp[i, j] = (
+                            ep[0, j] * p[0, i] + ep[1, j] * p[1, i] + ep[2, j] * p[2, i]
+                        )
             for i in T.unroll(3):
                 for j in T.unroll(3):
                     if j >= i:
                         for k in T.unroll(3):
                             grad[k] = f[j, k] * m[i] + f[i, k] * m[j]
-                        rate = (
-                            (f[i, 0] * f[j, 0] + f[i, 1] * f[j, 1] + f[i, 2] * f[j, 2])
-                            - (
-                                fp[i, 0] * fp[j, 0]
-                                + fp[i, 1] * fp[j, 1]
-                                + fp[i, 2] * fp[j, 2]
+                        if compact:
+                            # Upper-triangle order: 00,01,02,11,12,22.
+                            metric_index = i * 3 - i * (i - 1) // 2 + j - i
+                            rate = bound_scalar(
+                                (
+                                    (
+                                        f[i, 0] * f[j, 0]
+                                        + f[i, 1] * f[j, 1]
+                                        + f[i, 2] * f[j, 2]
+                                    )
+                                    - F[
+                                        packed_offset(
+                                            I, Field.prior_tet_state, static_layout
+                                        )
+                                        + 19 * e
+                                        + 13
+                                        + metric_index
+                                    ]
+                                )
+                                / dt,
+                                bind_scalars,
+                                "float32",
                             )
-                        ) / dt
-                        weight = T.if_then_else(i == j, 1.0, 2.0)
+                        else:
+                            rate = bound_scalar(
+                                (
+                                    (
+                                        f[i, 0] * f[j, 0]
+                                        + f[i, 1] * f[j, 1]
+                                        + f[i, 2] * f[j, 2]
+                                    )
+                                    - (
+                                        fp[i, 0] * fp[j, 0]
+                                        + fp[i, 1] * fp[j, 1]
+                                        + fp[i, 2] * fp[j, 2]
+                                    )
+                                )
+                                / dt,
+                                bind_scalars,
+                                "float32",
+                            )
+                        weight = bound_scalar(
+                            T.if_then_else(i == j, 1.0, 2.0), bind_scalars, "float32"
+                        )
                         for k in T.unroll(3):
                             force[k] += (-vol * damp * weight * rate) * grad[k]
-                        outer(h, grad, grad, vol * damp * weight / dt)
+                        outer(
+                            h, grad, grad, vol * damp * weight / dt, symmetric=symmetric
+                        )
 
 
 @T.macro
@@ -432,6 +573,8 @@ def bend_geometry(
     reuse_indices=False,
     element_positions=None,
     static_layout=None,
+    compact=False,
+    bind_scalars=False,
 ):
     x = T.alloc_local((4, 3), "float32")
     a = T.alloc_local((3,), "float32")
@@ -471,9 +614,9 @@ def bend_geometry(
         edge[k] = x[3, k] - x[2, k]
     cross(a, b, n1)
     cross(c, d, n2)
-    l1 = T.sqrt(dot(n1, n1))
-    l2 = T.sqrt(dot(n2, n2))
-    le = T.sqrt(dot(edge, edge))
+    l1 = bound_scalar(T.sqrt(dot(n1, n1)), bind_scalars, "float32")
+    l2 = bound_scalar(T.sqrt(dot(n2, n2)), bind_scalars, "float32")
+    le = bound_scalar(T.sqrt(dot(edge, edge)), bind_scalars, "float32")
     if l1 >= 1e-6 and l2 >= 1e-6 and le >= 1e-6:
         valid[0] = 1
         for k in T.unroll(3):
@@ -481,11 +624,29 @@ def bend_geometry(
             n2[k] *= 1.0 / l2
             eh[k] = edge[k] * (1.0 / le)
         cross(n1, n2, cr)
-        sn = dot(cr, eh)
-        cs = dot(n1, n2)
+        sn = bound_scalar(dot(cr, eh), bind_scalars, "float32")
+        cs = bound_scalar(dot(n1, n2), bind_scalars, "float32")
         theta[0] = T.atan2(sn, cs)
         if need_grad:
-            if contracted:
+            if compact:
+                # Same dihedral derivative: normals are perpendicular to edge.
+                # n2 = cs*n1 + sn*(eh x n1); cs^2 + sn^2 = 1.
+                # Arithmetic masks keep mixed element corners on one path.
+                u = T.alloc_var(
+                    "float32",
+                    init=dot(eh, b) * T.float32(order == 2)
+                    - dot(eh, a) * T.float32(order == 3)
+                    - le * T.float32(order == 0),
+                )
+                v = T.alloc_var(
+                    "float32",
+                    init=dot(eh, c) * T.float32(order == 2)
+                    - dot(eh, d) * T.float32(order == 3)
+                    - le * T.float32(order == 1),
+                )
+                for k in T.unroll(3):
+                    grad[k] = n1[k] * (u / l1) + n2[k] * (v / l2)
+            elif contracted:
                 va = T.alloc_local((3,), "float32")
                 vb = T.alloc_local((3,), "float32")
                 ca = T.alloc_local((3,), "float32")
@@ -569,9 +730,20 @@ def bending(
     reuse_indices=False,
     element_positions=None,
     static_layout=None,
+    compact=False,
+    bind_scalars=False,
+    symmetric=False,
 ):
-    stiff = F[packed_offset(I, Field.edge_bending_properties, static_layout) + 2 * e]
-    damp = F[packed_offset(I, Field.edge_bending_properties, static_layout) + 2 * e + 1]
+    stiff = bound_scalar(
+        F[packed_offset(I, Field.edge_bending_properties, static_layout) + 2 * e],
+        bind_scalars,
+        "float32",
+    )
+    damp = bound_scalar(
+        F[packed_offset(I, Field.edge_bending_properties, static_layout) + 2 * e + 1],
+        bind_scalars,
+        "float32",
+    )
     if reuse_indices:
         entry = T.alloc_var(
             "int32",
@@ -613,9 +785,15 @@ def bending(
             reuse_indices,
             element_positions,
             static_layout,
+            compact=compact,
+            bind_scalars=bind_scalars,
         )
         if valid[0] != 0:
-            k = stiff * F[packed_offset(I, Field.edge_rest_length, static_layout) + e]
+            k = bound_scalar(
+                stiff * F[packed_offset(I, Field.edge_rest_length, static_layout) + e],
+                bind_scalars,
+                "float32",
+            )
             for j in T.unroll(3):
                 force[j] += (
                     -k
@@ -624,7 +802,7 @@ def bending(
                         - F[packed_offset(I, Field.edge_rest_angle, static_layout) + e]
                     )
                 ) * grad[j]
-            outer(h, grad, grad, k)
+            outer(h, grad, grad, k, symmetric=symmetric)
             if damp > 0:
                 prev = T.alloc_local((1,), "float32")
                 vp = T.alloc_local((1,), "int32")
@@ -681,6 +859,7 @@ def bending(
                         damp
                         * F[packed_offset(I, Field.edge_rest_length, static_layout) + e]
                         / dt,
+                        symmetric=symmetric,
                     )
 
 
@@ -702,6 +881,7 @@ def contact(
     extent=0,
     lookup=None,
     static_layout=None,
+    symmetric=False,
 ):
     x = T.alloc_local((3,), "float32")
     old = T.alloc_local((3,), "float32")
@@ -769,17 +949,18 @@ def contact(
     branches[2] = T.int32(dot(fc, normal) > 0)
     branches[3] = T.int32(ns < 0)
     if dot(fc, normal) > 0:
-        outer(hc, normal, normal, kn)
+        outer(hc, normal, normal, kn, symmetric=symmetric)
         if mu > 0:
             for k in T.unroll(3):
                 hc[k, k] += kn
-            outer(hc, normal, normal, -kn)
+            outer(hc, normal, normal, -kn, symmetric=symmetric)
         if ns < 0:
             for k in T.unroll(3):
                 fc[k] += (-(kd / dt) * ns) * normal[k]
-            outer(hc, normal, normal, kd / dt)
+            outer(hc, normal, normal, kd / dt, symmetric=symmetric)
     for k in T.unroll(3):
         force[k] += weight * fc[k]
     for i in T.unroll(3):
         for j in T.unroll(3):
-            h[i, j] += weight * weight * hc[i, j]
+            if not symmetric or j >= i:
+                h[i, j] += weight * weight * hc[i, j]

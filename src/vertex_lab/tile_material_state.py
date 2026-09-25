@@ -3,13 +3,20 @@
 
 import tilelang.language.common as T
 from .tile_backend import jit
-from .tile_math import prior_membrane_metric, bend_geometry
+from .tile_math import prior_membrane_metric, bend_geometry, determinant
 from .fields import Field
 
 
 @jit
 def make_material_state(
-    worlds: int, n: int, ni: int, nf: int, nt: int, ne: int, tile: int = 256
+    worlds: int,
+    n: int,
+    ni: int,
+    nf: int,
+    nt: int,
+    ne: int,
+    tile: int = 256,
+    nz: int = 0,
 ):
     @T.prim_func
     def main(
@@ -17,7 +24,7 @@ def make_material_state(
         AllF: T.Tensor((worlds * nf,), "float32"),
         AllQ: T.Tensor((worlds * n, 3), "float32"),
     ):
-        with T.Kernel(T.ceildiv(max(nt, ne, 1), tile), worlds) as (bx, world):
+        with T.Kernel(T.ceildiv(max(nt, ne, nz, 1), tile), worlds) as (bx, world):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
             F = T.make_tensor(
                 AllF.access_ptr("rw", offset=world * nf), (nf,), "float32"
@@ -32,6 +39,54 @@ def make_material_state(
                     prior_membrane_metric(e, I, F, metric)
                     for k in T.unroll(3):
                         F[I[Field.prior_tri_metric] + 3 * e + k] = metric[k]
+                if e < nz:
+                    p = T.alloc_local((3, 3), "float32")
+                    ep = T.alloc_local((3, 3), "float32")
+                    fp = T.alloc_local((3, 3), "float32")
+                    for i in T.unroll(3):
+                        for k in T.unroll(3):
+                            p[i, k] = F[I[Field.tet_poses] + 9 * e + 3 * i + k]
+                            ep[i, k] = (
+                                F[
+                                    I[Field.old_q]
+                                    + 3 * I[I[Field.tet_indices] + 4 * e + i + 1]
+                                    + k
+                                ]
+                                - F[
+                                    I[Field.old_q]
+                                    + 3 * I[I[Field.tet_indices] + 4 * e]
+                                    + k
+                                ]
+                            )
+                    F[I[Field.prior_tet_state] + 19 * e] = 1.0 / (determinant(p) * 6.0)
+                    for order in T.unroll(4):
+                        for k in T.unroll(3):
+                            F[I[Field.prior_tet_state] + 19 * e + 1 + 3 * order + k] = (
+                                -(p[0, k] + p[1, k] + p[2, k])
+                                if order == 0
+                                else p[order - 1, k]
+                            )
+                    for i in T.unroll(3):
+                        for k in T.unroll(3):
+                            fp[i, k] = (
+                                ep[0, k] * p[0, i]
+                                + ep[1, k] * p[1, i]
+                                + ep[2, k] * p[2, i]
+                            )
+                    for i in T.unroll(3):
+                        for j in T.unroll(3):
+                            if j >= i:
+                                metric_index = i * 3 - i * (i - 1) // 2 + j - i
+                                F[
+                                    I[Field.prior_tet_state]
+                                    + 19 * e
+                                    + 13
+                                    + metric_index
+                                ] = (
+                                    fp[i, 0] * fp[j, 0]
+                                    + fp[i, 1] * fp[j, 1]
+                                    + fp[i, 2] * fp[j, 2]
+                                )
                 if e < ne:
                     theta = T.alloc_local((1,), "float32")
                     valid = T.alloc_local((1,), "int32")

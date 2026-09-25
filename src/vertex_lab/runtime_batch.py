@@ -28,7 +28,13 @@ def layout(w):
 
 class RuntimeBatch:
     def __init__(
-        self, worlds, core_args, search_reuse=False, cache_slack=0.001, cache_capacity=0
+        self,
+        worlds,
+        core_args,
+        search_reuse=False,
+        cache_slack=0.001,
+        cache_capacity=0,
+        compact_assembly=False,
     ):
         self.worlds = worlds
         self.size = len(worlds)
@@ -69,6 +75,7 @@ class RuntimeBatch:
             nf,
             len(w.model.data["tri_indices"]),
             len(w.model.data["edge_indices"]),
+            nz=len(w.model.data["tet_indices"]) if compact_assembly else 0,
         )
         self.state_kernels = {
             mode: make_state(n, ni, nf, mode, worlds=self.size)

@@ -288,7 +288,7 @@ The1ms target allows at most20µs/sweep before prediction and integration.2000de
 | --- | --- | --- | --- | --- | --- | --- |
 | RT7 | P1 | Local assembly has repeated global predicate reads and uncoalesced position/parameter access. | Current-kernel source/counter audit above;67.2% excessive sectors, repeated guard sites20.5% of sectors. | First test explicit stable index/predicate reuse and a material/position access layout matching logical tiles; preserve per-color states and mutable-topology invalidation. Require lower sectors/stalls and complete-step gains. | open | y |
 | RT8 | P1 | Current stage boundaries and dense state traffic exceed the latency budget. |2000kernel events;1.47–1.56ms tiny-chain probe; native110dense apply52,824visits versus7163required union. | Reduce redundant apply/reset and empty guarded launches with explicit ownership; fuse only where dependencies and resource residency permit. Earlier slower DAT fusion is not a default. | open | y |
-| RT9 | P1 | Current local instruction volume also exceeds the1ms budget at ideal issue throughput, under the measured-state work assumption. | Offset-specialized native110 eight-color interval:23,339,696warp instructions;50repetitions at24SM×4issue/cycle×1.89GHz imply6.432ms before any stalls or other stages. | Reduce material/address/control instruction work with numerical equivalence checks; profile remaining full-runtime cache traffic. This is not proof that all implementations are infeasible. | open | |
+| RT9 | P1 | Current local instruction volume also exceeds the1ms budget at ideal issue throughput, under the measured-state work assumption. | Offset-specialized native110 eight-color interval:23,339,696warp instructions;50repetitions at24SM×4issue/cycle×1.89GHz imply6.432ms before any stalls or other stages. | Reduce material/address/control instruction work with numerical equivalence checks; profile remaining full-runtime cache traffic. This is not proof that all implementations are infeasible. | open | y |
 
 Priority: RT7's repeated loads and access layout first; address sparse contact work and RT8's repeated traffic/boundaries using complete-step checks. Merely increasing world count or enlarging a fused kernel does not fix the observed access pattern. RT4/RT5 and the1ms target remain open. Solver source is unchanged during this diagnosis. Diagnostic scripts pass Ruff; compact counters, source correlations, forward/reverse timing and work counts: [bottleneck-results.json](bottleneck-results.json).
 
@@ -350,3 +350,32 @@ Validation: deferred and deferred-neighborhood paths exactly match split positio
 Fastest candidate `offsets` completes204frames in1/8worlds: evolving median batches9.414/32.824ms and aggregate69.05/179.19world-substeps/s including targets. Physics still fails: first inversion123/122, worst volume ratio−1.067/−1.600, worst contact depth0.341/0.473mm, bilateral loaded hold0/49, eight-world divergence0.0497m. Completion is not grasp success; no causal motion comparison is inferred from different atomic-order trajectories. RT4/RT5, RT7/RT8/RT9 and the1ms goal remain open. This turn has not fulfilled the throughput request.
 
 Compact matched measurements, counters with units, resource costs, source hashes and commands: [pipeline-results.json](pipeline-results.json). GPU jobs ran serially; temporary existing counter authorization was used without driver/clock changes. Ruff, shell syntax and diff checks pass. Moto/Newton sources remain unchanged.
+
+## Assembly work reduction — 2026-09-25
+
+User: “那你就想办法大幅减少装配总量 不能让这些非计算核心占用大部分时间”.
+
+- [ ] Reduce repeated material/address/control assembly work, preserving the original local numerical map and per-color DAT.
+- [ ] Validate components, native colors, independent-world mutation/reset/replacement before measuring complete 50-sweep batches.
+- [x] Report instruction/work reduction, preparation/storage cost and matched1/8world latency; keep the1ms target and physical failures open until verified.
+
+Inspect `contracts/per-color.md`, `contracts/runtime.md`, `contracts/vocabulary.md`, `math/per-color.md`, `math/runtime.md`. First evaluate an equivalent direct bending gradient and per-substep tet invariants; preserve the existing formulas as explicit oracle. No change to current-state evaluation, material parameters, sweep budget or contacts.
+
+First assembly candidate: direct-gradient float64 identity2000cases (max6.54e-13), finite-difference max1.61e-8; original float32 bending force/Hessian max2.33e-10N/1.91e-6N/m and native tet exact on56/110/156. Native all-color positions stay within29.8nm. Matched11pair frame110 full steps: offset baseline→assembly9.754→9.971ms at1world,29.758→29.895ms at8world; median paired savings−0.152/−0.033ms. No adoption or acceleration claim. Raw `results/assembly-paired-v1.json`.
+
+Final evidence: [assembly-results.json](assembly-results.json). Seven explicit assembly variants were tested; default remains unchanged and allocates no new tet cache. No new thread/warp hint or scheduling barrier. Complete paired50-sweep frame110 medians, each row with its own alternating baseline:
+
+|Candidate (baseline)|1world before→after ms|8world before→after ms|Result|
+|---|---:|---:|---|
+|Direct bending + tet preparation (`offsets`, branchless v2)|8.556→8.783|30.673→30.203|No useful general gain|
+|Per-vertex serial (`bound`)|8.634→21.558|33.539→43.088|Rejected: insufficient parallelism|
+|Serial contacts (`offsets`)|8.404→10.460|29.510→31.975|Rejected|
+|Six-entry Hessian (`offsets`)|9.167→9.223|29.762→29.615|About1% paired gain only|
+|Four-way grouping (`offsets`)|8.375→10.076|29.510→28.186|8world improves4.5%;1world regresses|
+|Four-way + six-entry Hessian (`offsets`)|8.437→10.093|29.592→28.375|No further gain; not adopted|
+
+Actual8world native110 sweep: offset baseline23.339M issued warp instructions; symmetric22.034M; four17.788M; combined17.052M (−26.9%); serial16.036M (−31.3%). Combined global request sectors rise13.580M→15.407M (+13.5%); this is requested cache-line traffic, not DRAM bytes. It keeps96registers and compiler128threads, reducing local grid440→224blocks. Serial drops to56blocks and requests24.745M sectors despite fewer instructions. Thus arithmetic/reduction deletion is real but does not establish proportional latency savings. Baseline issued instruction categories: floating53.6%, integer18.8%, control10.9%, load/store7.1%, movement6.8%, other2.8%; these are not time fractions, and non-floating work is not all removable.
+
+Native56/110/156 all-color maximum position error remains29.8nm for every candidate. Component tests cover all four force/Hessian classes; retained numeric tolerances pass for symmetric/four/combined, including worst absolute tet Hessian difference0.0078125N/m under the existing relative tolerance. Two-world damped-tet and cloth material/rest edits, replacement (including odd colors), reset and captured execution pass for symmetric/four/combined; original batched identity/history/overflow/replacement checks pass. The `bound` tet-cache path fails the strict dynamic position gate:1.655e-7m at rtol1e-5/atol1e-7; it remains diagnostic-only, with no relaxed threshold or adoption. Timings of rejected paths are diagnostic evidence, not eligible production results.
+
+Tet preparation would own311296bytes/world and extend the existing once-per-substep preparation dispatch; its full cost is included in paired timings. Early pairs used that common allocation in both variants; final default/symmetric/four paths omit it entirely. Four/symmetric add no persistent buffers or dispatches. Full dynamic grasp was not re-certified because no candidate qualifies for adoption; existing RT4/RT5 failures and the1ms target remain open. No claim of major throughput improvement. An asynchronous mathematical-scope question asks whether material Hessians may be reused across sweeps; no answer has arrived and that approximation has not been implemented.

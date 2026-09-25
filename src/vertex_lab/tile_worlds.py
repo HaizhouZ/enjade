@@ -32,6 +32,11 @@ def make_world_stage(
     contiguous: bool = False,
     reuse_indices: bool = False,
     static_layout: tuple = None,
+    compact_assembly: bool = False,
+    bind_assembly: bool = False,
+    adjacency: int = 8,
+    serial_contacts: bool = False,
+    symmetric: bool = False,
 ):
     assert stage in ("local", "dat", "apply", "prediction_apply", "dual")
     assert not sparse or color_capacity > 0
@@ -86,9 +91,13 @@ def make_world_stage(
                 AllKs.access_ptr("rw", offset=world * nk), (nk,), "float32"
             )
             if stage == "local":
-                partial = T.alloc_fragment((vertices, 8, 12), "float32")
-                total = T.alloc_fragment((vertices, 12), "float32")
-                contacts = T.alloc_fragment((vertices, 12), "float32")
+                partial = T.alloc_fragment(
+                    (vertices, adjacency, 9 if symmetric else 12), "float32"
+                )
+                total = T.alloc_fragment((vertices, 9 if symmetric else 12), "float32")
+                contacts = T.alloc_fragment(
+                    (vertices, 9 if symmetric else 12), "float32"
+                )
                 if sparse:
                     for j in T.Parallel(vertices * 8):
                         index = bx * vertices * 8 + j
@@ -120,7 +129,7 @@ def make_world_stage(
                     bx,
                     blocks,
                     vertices,
-                    8,
+                    adjacency,
                     partial,
                     total,
                     contacts,
@@ -129,6 +138,10 @@ def make_world_stage(
                     contiguous=contiguous,
                     reuse_indices=reuse_indices,
                     static_layout=static_layout,
+                    compact_assembly=compact_assembly,
+                    bind_assembly=bind_assembly,
+                    serial_contacts=serial_contacts,
+                    symmetric=symmetric,
                 )
             elif stage == "apply" and sparse:
                 # Every current-color vertex, plus every DAT endpoint of other

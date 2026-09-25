@@ -30,6 +30,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
         [model.clone() for _ in range(worlds)],
         dt=1 / 480,
         sweeps=50,
+        pipeline="assembly" if kind in ("assembly", "bound", "serial") else "split",
         sparse_apply=kind in ("sparse", "sparse_access"),
         dat_fused=kind in ("dat_fusion", "full"),
         search_reuse=kind
@@ -51,6 +52,13 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "offsets",
             "cooperative",
             "stream",
+            "assembly",
+            "bound",
+            "serial",
+            "contact_serial",
+            "symmetric",
+            "four",
+            "four_symmetric",
             "local",
             "history",
             "dat_fusion",
@@ -75,12 +83,42 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "offsets",
             "cooperative",
             "stream",
+            "assembly",
+            "bound",
+            "serial",
+            "contact_serial",
+            "symmetric",
+            "four",
+            "four_symmetric",
             "local",
             "history",
             "dat_fusion",
             "full",
         ),
     )
+    if kind in ("assembly", "bound", "serial"):
+        # Allocate optional tet storage, but preserve the original warm-step map.
+        for group, _, stages, _ in sim.groups:
+            w = group[0]
+            extent = max(
+                int(np.bincount(x.model.data["particle_colors"]).max()) for x in group
+            )
+            stages["local"] = make_world_stage(
+                len(group),
+                w.n,
+                w.ni,
+                w.nf,
+                w.cap,
+                w.cap,
+                "local",
+                vertices=16,
+                blocks=max((extent + 15) // 16, (w.n + 127) // 128),
+                prepared=True,
+                inferred=True,
+                contracted_bending=True,
+                contiguous=True,
+                reuse_indices=True,
+            )
     for w in sim.worlds:
         w.args[2].copy_(device(q))
         w.velocity.copy_(device(v))
@@ -165,12 +203,35 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "offsets",
             "cooperative",
             "stream",
+            "assembly",
+            "bound",
+            "serial",
+            "contact_serial",
+            "symmetric",
+            "four",
+            "four_symmetric",
         ) or (enabled and kind in ("engineering", "history", "full"))
         if kind == "local_search":
             for batch, local, global_ in zip(
                 sim.runtime_batches, caches, global_caches
             ):
                 batch.search_cache = local if enabled else global_
+        if kind in ("assembly", "bound", "serial"):
+            from vertex_lab.tile_material_state import make_material_state
+
+            for batch in sim.runtime_batches:
+                w = batch.worlds[0]
+                batch.material_state = make_material_state(
+                    batch.size,
+                    w.n,
+                    w.ni,
+                    w.nf,
+                    len(w.model.data["tri_indices"]),
+                    len(w.model.data["edge_indices"]),
+                    nz=len(w.model.data["tet_indices"])
+                    if enabled or kind in ("bound", "serial")
+                    else 0,
+                )
         for batch, prepare in zip(sim.runtime_batches, prepared):
             batch.prepare_material = (
                 prepare if enabled or kind != "cache" else lambda: None
@@ -216,12 +277,26 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                 "offsets",
                 "cooperative",
                 "stream",
+                "assembly",
+                "bound",
+                "serial",
+                "contact_serial",
+                "symmetric",
+                "four",
+                "four_symmetric",
             ) or (enabled and kind in ("engineering", "local", "full")):
                 extent = max(
                     int(np.bincount(w.model.data["particle_colors"]).max())
                     for w in group
                 )
-                jobs = max((extent + 15) // 16, (w.n + 127) // 128)
+                row = (
+                    128
+                    if enabled and kind == "serial"
+                    else 32
+                    if enabled and kind in ("four", "four_symmetric")
+                    else 16
+                )
+                jobs = max((extent + row - 1) // row, (w.n + row * 8 - 1) // (row * 8))
                 stages["local"] = make_world_stage(
                     len(group),
                     w.n,
@@ -230,7 +305,14 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                     w.cap,
                     w.cap,
                     "local",
-                    vertices=16,
+                    vertices=row,
+                    adjacency=1
+                    if enabled and kind == "serial"
+                    else 4
+                    if enabled and kind in ("four", "four_symmetric")
+                    else 8,
+                    serial_contacts=enabled and kind == "contact_serial",
+                    symmetric=enabled and kind in ("symmetric", "four_symmetric"),
                     blocks=jobs,
                     prepared=True,
                     inferred=True,
@@ -250,6 +332,13 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                         "offsets",
                         "cooperative",
                         "stream",
+                        "assembly",
+                        "bound",
+                        "serial",
+                        "contact_serial",
+                        "symmetric",
+                        "four",
+                        "four_symmetric",
                     ),
                     contiguous=kind
                     in (
@@ -260,12 +349,32 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                         "offsets",
                         "cooperative",
                         "stream",
+                        "assembly",
+                        "bound",
+                        "serial",
+                        "contact_serial",
+                        "symmetric",
+                        "four",
+                        "four_symmetric",
                     )
                     or (enabled and kind in ("contiguous", "local_access")),
                     sparse=enabled and kind == "sparse_access",
                     color_capacity=w.blocks * 40,
+                    compact_assembly=(enabled and kind == "assembly")
+                    or kind in ("bound", "serial"),
+                    bind_assembly=(enabled and kind == "bound") or kind == "serial",
                     static_layout=tuple(int(x) for x in w.header)
-                    if kind == "offsets" and enabled
+                    if (kind == "offsets" and enabled)
+                    or kind
+                    in (
+                        "assembly",
+                        "bound",
+                        "serial",
+                        "contact_serial",
+                        "symmetric",
+                        "four",
+                        "four_symmetric",
+                    )
                     else None,
                 )
             if (kind in ("rest", "memory") and enabled) or kind == "positions":
@@ -357,7 +466,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
         sweeps=50,
         repeats=repeats,
         ablation=kind,
-        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Collision ablation compares original search/DAT with conservative search reuse and prepared DAT geometry; DAT ablation holds reused search fixed; local_search compares checkpoint whole-world caching with dirty-feature caching using the same core and saved state. Engineering ablation compares original local/dual-history scheduling against inferred local tiles, contracted bending and fused dual-history; local/history modes isolate each. Access compares contracted to indexed; rest compares indexed to soa including preparation; positions compares soa to component-major positions including publication; memory compares contracted to the combined layout. Contiguous compares indexed striped to indexed contiguous; local_access compares contracted to indexed contiguous. Sparse_access compares dense to sparse on indexed contiguous, charging endpoint membership only to the sparse graph. Pipeline compares the adopted split path to two-bank deferred apply with final canonical publication. Neighborhood stages only material positions in shared storage; deferred_neighborhood combines both. Offsets specializes packed-field addresses, leaving all physical values live. Cooperative executes all colors with supported grid barriers and a checked residency limit. Stream evaluates material corners in element order into component-major per-color scratch before the original local contact/inertia solve. Numerical scatter also measured within repeated baseline runs.",
+        scope="Alternating order; exact same saved q/v, packed inputs and contact history restored before each complete step. Same packed allocation for both; cache ablation omits prior preparation in its uncached graph; sparse ablation retains common endpoint-list rebuilding in both variants. Status/root assignment, graph submission, completion and health readback included; restoration/render excluded. Collision ablation compares original search/DAT with conservative search reuse and prepared DAT geometry; DAT ablation holds reused search fixed; local_search compares checkpoint whole-world caching with dirty-feature caching using the same core and saved state. Engineering ablation compares original local/dual-history scheduling against inferred local tiles, contracted bending and fused dual-history; local/history modes isolate each. Access compares contracted to indexed; rest compares indexed to soa including preparation; positions compares soa to component-major positions including publication; memory compares contracted to the combined layout. Contiguous compares indexed striped to indexed contiguous; local_access compares contracted to indexed contiguous. Sparse_access compares dense to sparse on indexed contiguous, charging endpoint membership only to the sparse graph. Pipeline compares the adopted split path to two-bank deferred apply with final canonical publication. Neighborhood stages only material positions in shared storage; deferred_neighborhood combines both. Offsets specializes packed-field addresses, leaving all physical values live. Cooperative executes all colors with supported grid barriers and a checked residency limit. Stream evaluates material corners in element order into component-major per-color scratch before the original local contact/inertia solve. Assembly compares offset-specialized baseline to direct bending plus prepared tet invariants; bound compares that assembly to explicit scalar binding. Serial compares bound to complete per-vertex incidence accumulation; contact_serial compares offset baseline to per-vertex contact accumulation only. Symmetric stores six Hessian entries; four groups32 vertices with four incidence accumulators; four_symmetric combines both, each against offset baseline. Numerical scatter also measured within repeated baseline runs.",
     )
     for enabled in graphs:
         a = np.array(samples[enabled])
@@ -417,6 +526,13 @@ if __name__ == "__main__":
             "offsets",
             "cooperative",
             "stream",
+            "assembly",
+            "bound",
+            "serial",
+            "contact_serial",
+            "symmetric",
+            "four",
+            "four_symmetric",
             "local",
             "history",
             "dat_fusion",
