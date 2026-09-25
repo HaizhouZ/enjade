@@ -1,0 +1,845 @@
+{
+  "date": "2026-09-25",
+  "solver_commit": "736740b75d45fdb359d8541ab59914932e98188a",
+  "hardware": "RTX4060 Laptop /24SM",
+  "scope": "Diagnosis only; no production solver/math/contract changes. Current contracted local kernel sampled on native frame110/color0. Full-step scaling restores native frame109 input, frame110 roots, then one warm substep. Sample events restricted to sweep24 (zero-based). Clocks and caches uncontrolled; counters do not determine an additive time split.",
+  "counters": [
+    {
+      "worlds": 1,
+      "metrics": [
+        {
+          "Section Name": "GPU Speed Of Light Throughput",
+          "Metric Name": "Memory Throughput",
+          "Metric Unit": "%",
+          "Metric Value": "26.40"
+        },
+        {
+          "Section Name": "GPU Speed Of Light Throughput",
+          "Metric Name": "DRAM Throughput",
+          "Metric Unit": "%",
+          "Metric Value": "26.40"
+        },
+        {
+          "Section Name": "GPU Speed Of Light Throughput",
+          "Metric Name": "Duration",
+          "Metric Unit": "us",
+          "Metric Value": "22.82"
+        },
+        {
+          "Section Name": "GPU Speed Of Light Throughput",
+          "Metric Name": "Compute (SM) Throughput",
+          "Metric Unit": "%",
+          "Metric Value": "10.41"
+        },
+        {
+          "Section Name": "Memory Workload Analysis",
+          "Metric Name": "Memory Throughput",
+          "Metric Unit": "Gbyte/s",
+          "Metric Value": "67.30"
+        },
+        {
+          "Section Name": "Memory Workload Analysis",
+          "Metric Name": "L1/TEX Hit Rate",
+          "Metric Unit": "%",
+          "Metric Value": "78.17"
+        },
+        {
+          "Section Name": "Memory Workload Analysis",
+          "Metric Name": "L2 Hit Rate",
+          "Metric Unit": "%",
+          "Metric Value": "37.19"
+        },
+        {
+          "Section Name": "Scheduler Statistics",
+          "Metric Name": "No Eligible",
+          "Metric Unit": "%",
+          "Metric Value": "86.46"
+        },
+        {
+          "Section Name": "Warp State Statistics",
+          "Metric Name": "Avg. Active Threads Per Warp",
+          "Metric Unit": "",
+          "Metric Value": "25.48"
+        },
+        {
+          "Section Name": "Launch Statistics",
+          "Metric Name": "Block Size",
+          "Metric Unit": "",
+          "Metric Value": "128"
+        },
+        {
+          "Section Name": "Launch Statistics",
+          "Metric Name": "Grid Size",
+          "Metric Unit": "",
+          "Metric Value": "55"
+        },
+        {
+          "Section Name": "Launch Statistics",
+          "Metric Name": "Registers Per Thread",
+          "Metric Unit": "register/thread",
+          "Metric Value": "84"
+        },
+        {
+          "Section Name": "Occupancy",
+          "Metric Name": "Theoretical Occupancy",
+          "Metric Unit": "%",
+          "Metric Value": "41.67"
+        },
+        {
+          "Section Name": "Occupancy",
+          "Metric Name": "Achieved Occupancy",
+          "Metric Unit": "%",
+          "Metric Value": "18.23"
+        }
+      ],
+      "access_metrics": {
+        "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": "6.815212",
+        "memory_l2_theoretical_sectors_global": "283942",
+        "memory_l2_theoretical_sectors_global_ideal": "93616",
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "280971.000000",
+        "smsp__pcsamp_warps_issue_stalled_long_scoreboard": "874",
+        "device__attribute_l2_cache_size": "33554432"
+      }
+    },
+    {
+      "worlds": 8,
+      "metrics": [
+        {
+          "Section Name": "GPU Speed Of Light Throughput",
+          "Metric Name": "Memory Throughput",
+          "Metric Unit": "%",
+          "Metric Value": "75.24"
+        },
+        {
+          "Section Name": "GPU Speed Of Light Throughput",
+          "Metric Name": "DRAM Throughput",
+          "Metric Unit": "%",
+          "Metric Value": "75.24"
+        },
+        {
+          "Section Name": "GPU Speed Of Light Throughput",
+          "Metric Name": "Duration",
+          "Metric Unit": "us",
+          "Metric Value": "88.67"
+        },
+        {
+          "Section Name": "GPU Speed Of Light Throughput",
+          "Metric Name": "Compute (SM) Throughput",
+          "Metric Unit": "%",
+          "Metric Value": "17.72"
+        },
+        {
+          "Section Name": "Memory Workload Analysis",
+          "Metric Name": "Memory Throughput",
+          "Metric Unit": "Gbyte/s",
+          "Metric Value": "192.41"
+        },
+        {
+          "Section Name": "Memory Workload Analysis",
+          "Metric Name": "L1/TEX Hit Rate",
+          "Metric Unit": "%",
+          "Metric Value": "77.82"
+        },
+        {
+          "Section Name": "Memory Workload Analysis",
+          "Metric Name": "L2 Hit Rate",
+          "Metric Unit": "%",
+          "Metric Value": "32.50"
+        },
+        {
+          "Section Name": "Scheduler Statistics",
+          "Metric Name": "No Eligible",
+          "Metric Unit": "%",
+          "Metric Value": "80.61"
+        },
+        {
+          "Section Name": "Warp State Statistics",
+          "Metric Name": "Avg. Active Threads Per Warp",
+          "Metric Unit": "",
+          "Metric Value": "25.33"
+        },
+        {
+          "Section Name": "Launch Statistics",
+          "Metric Name": "Block Size",
+          "Metric Unit": "",
+          "Metric Value": "128"
+        },
+        {
+          "Section Name": "Launch Statistics",
+          "Metric Name": "Grid Size",
+          "Metric Unit": "",
+          "Metric Value": "440"
+        },
+        {
+          "Section Name": "Launch Statistics",
+          "Metric Name": "Registers Per Thread",
+          "Metric Unit": "register/thread",
+          "Metric Value": "92"
+        },
+        {
+          "Section Name": "Occupancy",
+          "Metric Name": "Theoretical Occupancy",
+          "Metric Unit": "%",
+          "Metric Value": "41.67"
+        },
+        {
+          "Section Name": "Occupancy",
+          "Metric Name": "Achieved Occupancy",
+          "Metric Unit": "%",
+          "Metric Value": "35.66"
+        }
+      ],
+      "access_metrics": {
+        "smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio": "6.779883",
+        "memory_l2_theoretical_sectors_global": "2284944",
+        "memory_l2_theoretical_sectors_global_ideal": "748801",
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "2253334.000000",
+        "smsp__pcsamp_warps_issue_stalled_long_scoreboard": "3994",
+        "device__attribute_l2_cache_size": "33554432"
+      }
+    }
+  ],
+  "source_access": {
+    "total_sectors": 2284944.0,
+    "repeated_bending_guards": [
+      {
+        "line": 270,
+        "source": "if (((0x0p+0f/*0.000000e+00*/ < stiff) && (0 <= ((int*)I)[((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10]))])) && (0 <= ((int*)I)[(((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10])) + (int64_t)1)])) {",
+        "sectors": 119296.0,
+        "ideal_sectors": 27176.0,
+        "excess_sectors": 92120.0,
+        "long_scoreboard_samples": 406.0
+      },
+      {
+        "line": 273,
+        "source": "if (((0x0p+0f/*0.000000e+00*/ < stiff) && (0 <= ((int*)I)[((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10]))])) && (0 <= ((int*)I)[(((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10])) + (int64_t)1)])) {",
+        "sectors": 58116.0,
+        "ideal_sectors": 12056.0,
+        "excess_sectors": 46060.0,
+        "long_scoreboard_samples": 47.0
+      },
+      {
+        "line": 276,
+        "source": "if (((0x0p+0f/*0.000000e+00*/ < stiff) && (0 <= ((int*)I)[((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10]))])) && (0 <= ((int*)I)[(((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10])) + (int64_t)1)])) {",
+        "sectors": 58116.0,
+        "ideal_sectors": 12056.0,
+        "excess_sectors": 46060.0,
+        "long_scoreboard_samples": 3.0
+      },
+      {
+        "line": 286,
+        "source": "if (((0x0p+0f/*0.000000e+00*/ < stiff) && (0 <= ((int*)I)[((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10]))])) && (0 <= ((int*)I)[(((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10])) + (int64_t)1)])) {",
+        "sectors": 58116.0,
+        "ideal_sectors": 12056.0,
+        "excess_sectors": 46060.0,
+        "long_scoreboard_samples": 11.0
+      },
+      {
+        "line": 296,
+        "source": "if (((0x0p+0f/*0.000000e+00*/ < stiff) && (0 <= ((int*)I)[((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10]))])) && (0 <= ((int*)I)[(((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10])) + (int64_t)1)])) {",
+        "sectors": 58116.0,
+        "ideal_sectors": 12056.0,
+        "excess_sectors": 46060.0,
+        "long_scoreboard_samples": 12.0
+      },
+      {
+        "line": 302,
+        "source": "if (((0x0p+0f/*0.000000e+00*/ < stiff) && (0 <= ((int*)I)[((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10]))])) && (0 <= ((int*)I)[(((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10])) + (int64_t)1)])) {",
+        "sectors": 58116.0,
+        "ideal_sectors": 12056.0,
+        "excess_sectors": 46060.0,
+        "long_scoreboard_samples": 11.0
+      },
+      {
+        "line": 308,
+        "source": "if (((0x0p+0f/*0.000000e+00*/ < stiff) && (0 <= ((int*)I)[((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10]))])) && (0 <= ((int*)I)[(((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10])) + (int64_t)1)])) {",
+        "sectors": 58116.0,
+        "ideal_sectors": 12056.0,
+        "excess_sectors": 46060.0,
+        "long_scoreboard_samples": 10.0
+      }
+    ],
+    "guard_sector_share": 0.2048155228311941,
+    "top_accesses": [
+      {
+        "line": 282,
+        "source": "x[((i_8 * 3) + j_7)] = ((float*)Q)[((((int64_t)v_2) * (int64_t)3) + ((int64_t)j_7))];",
+        "sectors": 452847.0,
+        "ideal_sectors": 168784.0,
+        "excess_sectors": 284063.0,
+        "long_scoreboard_samples": 78.0
+      },
+      {
+        "line": 464,
+        "source": "p_1[((i_11 * 3) + j_12)] = ((float*)F)[((((((int64_t)e_6) * (int64_t)9) + (((int64_t)i_11) * (int64_t)3)) + ((int64_t)((int*)I)[(int64_t)39])) + ((int64_t)j_12))];",
+        "sectors": 140256.0,
+        "ideal_sectors": 19224.0,
+        "excess_sectors": 121032.0,
+        "long_scoreboard_samples": 0.0
+      },
+      {
+        "line": 270,
+        "source": "if (((0x0p+0f/*0.000000e+00*/ < stiff) && (0 <= ((int*)I)[((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10]))])) && (0 <= ((int*)I)[(((((int64_t)e_5) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)10])) + (int64_t)1)])) {",
+        "sectors": 119296.0,
+        "ideal_sectors": 27176.0,
+        "excess_sectors": 92120.0,
+        "long_scoreboard_samples": 406.0
+      },
+      {
+        "line": 473,
+        "source": "edges[((i_12 * 3) + j_13)] = (((float*)Q)[((((int64_t)((int*)I)[((((((int64_t)e_6) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)9])) + ((int64_t)i_12)) + (int64_t)1)]) * (int64_t)3) + ((int64_t)j_13))] - ((float*)Q)[((((int64_t)a_3) * (int64_t)3) + ((int64_t)j_13))]);",
+        "sectors": 118884.0,
+        "ideal_sectors": 29904.0,
+        "excess_sectors": 88980.0,
+        "long_scoreboard_samples": 57.0
+      },
+      {
+        "line": 148,
+        "source": "p[k] = ((float*)F)[(((((int64_t)e_4) * (int64_t)4) + ((int64_t)((int*)I)[(int64_t)36])) + ((int64_t)k))];",
+        "sectors": 102352.0,
+        "ideal_sectors": 23840.0,
+        "excess_sectors": 78512.0,
+        "long_scoreboard_samples": 211.0
+      },
+      {
+        "line": 152,
+        "source": "float e0 = (((float*)Q)[((((int64_t)b_2) * (int64_t)3) + ((int64_t)k_1))] - ((float*)Q)[((((int64_t)a_2) * (int64_t)3) + ((int64_t)k_1))]);",
+        "sectors": 86064.0,
+        "ideal_sectors": 35760.0,
+        "excess_sectors": 50304.0,
+        "long_scoreboard_samples": 1.0
+      }
+    ],
+    "generated_source_sha256": "fb3ecabcac67674b3cc370721d9312027ec70823dc4bad6f7bd0f50efcd74fb3"
+  },
+  "scaling": [
+    {
+      "source": "bottleneck-sampled.json",
+      "rows": [
+        {
+          "worlds": 1,
+          "complete_step_ms": 12.495332979597151,
+          "paired_gpu_ms": 12.253984451293945,
+          "instrumented_gpu_ms": 9.8406400680542,
+          "stage_ms": {
+            "search coverage": 0.013311999849975109,
+            "search cache commit": 0.002047999994829297,
+            "BVH grow": 0.004095999989658594,
+            "cached discovery": 0.006464000092819333,
+            "cached narrow phase": 0.011264000087976456,
+            "plane query": 0.006144000217318535,
+            "contact CSR": 0.022527999710291624,
+            "history lookup": 0.006144000217318535,
+            "solver local": 0.09340800158679485,
+            "solver dat": 0.034815999679267406,
+            "solver apply": 0.026752000441774726,
+            "dual/history snapshot": 0.005183999892324209,
+            "history index": 0.004095999989658594
+          },
+          "stage_dispatches": {
+            "search coverage": 1,
+            "search cache commit": 1,
+            "BVH grow": 2,
+            "cached discovery": 2,
+            "cached narrow phase": 1,
+            "plane query": 1,
+            "contact CSR": 3,
+            "history lookup": 1,
+            "solver local": 8,
+            "solver dat": 8,
+            "solver apply": 8,
+            "dual/history snapshot": 1,
+            "history index": 1
+          },
+          "sampled_sweep": 24
+        },
+        {
+          "worlds": 2,
+          "complete_step_ms": 11.374504014384001,
+          "paired_gpu_ms": 11.263839721679688,
+          "instrumented_gpu_ms": 11.66643238067627,
+          "stage_ms": {
+            "search coverage": 0.011264000087976456,
+            "search cache commit": 0.0030720001086592674,
+            "BVH grow": 0.006144000217318535,
+            "cached discovery": 0.006144000217318535,
+            "cached narrow phase": 0.015359999611973763,
+            "plane query": 0.0071680000983178616,
+            "contact CSR": 0.022527999710291624,
+            "history lookup": 0.0071680000983178616,
+            "solver local": 0.10854400042444468,
+            "solver dat": 0.03667199984192848,
+            "solver apply": 0.02793600014410913,
+            "dual/history snapshot": 0.0071680000983178616,
+            "history index": 0.004095999989658594
+          },
+          "stage_dispatches": {
+            "search coverage": 1,
+            "search cache commit": 1,
+            "BVH grow": 2,
+            "cached discovery": 2,
+            "cached narrow phase": 1,
+            "plane query": 1,
+            "contact CSR": 3,
+            "history lookup": 1,
+            "solver local": 8,
+            "solver dat": 8,
+            "solver apply": 8,
+            "dual/history snapshot": 1,
+            "history index": 1
+          },
+          "sampled_sweep": 24
+        },
+        {
+          "worlds": 4,
+          "complete_step_ms": 18.01517201238312,
+          "paired_gpu_ms": 17.906368255615234,
+          "instrumented_gpu_ms": 18.082687377929688,
+          "stage_ms": {
+            "search coverage": 0.01228800043463707,
+            "search cache commit": 0.0030720001086592674,
+            "BVH grow": 0.006432000081986189,
+            "cached discovery": 0.0071680000983178616,
+            "cached narrow phase": 0.02457600086927414,
+            "plane query": 0.01228800043463707,
+            "contact CSR": 0.024575999937951565,
+            "history lookup": 0.009216000325977802,
+            "solver local": 0.17817600071430206,
+            "solver dat": 0.03993599954992533,
+            "solver apply": 0.035327999386936426,
+            "dual/history snapshot": 0.011264000087976456,
+            "history index": 0.005119999870657921
+          },
+          "stage_dispatches": {
+            "search coverage": 1,
+            "search cache commit": 1,
+            "BVH grow": 2,
+            "cached discovery": 2,
+            "cached narrow phase": 1,
+            "plane query": 1,
+            "contact CSR": 3,
+            "history lookup": 1,
+            "solver local": 8,
+            "solver dat": 8,
+            "solver apply": 8,
+            "dual/history snapshot": 1,
+            "history index": 1
+          },
+          "sampled_sweep": 24
+        },
+        {
+          "worlds": 8,
+          "complete_step_ms": 37.09655301645398,
+          "paired_gpu_ms": 36.69401550292969,
+          "instrumented_gpu_ms": 37.208065032958984,
+          "stage_ms": {
+            "search coverage": 0.020479999482631683,
+            "search cache commit": 0.004095999989658594,
+            "BVH grow": 0.008223999757319689,
+            "cached discovery": 0.010240000206977129,
+            "cached narrow phase": 0.04915200173854828,
+            "plane query": 0.021503999829292297,
+            "contact CSR": 0.02764800051227212,
+            "history lookup": 0.016383999958634377,
+            "solver local": 0.3720959946513176,
+            "solver dat": 0.04220800008624792,
+            "solver apply": 0.05120000150054693,
+            "dual/history snapshot": 0.020479999482631683,
+            "history index": 0.006144000217318535
+          },
+          "stage_dispatches": {
+            "search coverage": 1,
+            "search cache commit": 1,
+            "BVH grow": 2,
+            "cached discovery": 2,
+            "cached narrow phase": 1,
+            "plane query": 1,
+            "contact CSR": 3,
+            "history lookup": 1,
+            "solver local": 8,
+            "solver dat": 8,
+            "solver apply": 8,
+            "dual/history snapshot": 1,
+            "history index": 1
+          },
+          "sampled_sweep": 24
+        }
+      ]
+    },
+    {
+      "source": "bottleneck-sampled-reverse.json",
+      "rows": [
+        {
+          "worlds": 8,
+          "complete_step_ms": 37.842148973140866,
+          "paired_gpu_ms": 37.45484924316406,
+          "instrumented_gpu_ms": 36.89574432373047,
+          "stage_ms": {
+            "search coverage": 0.02252800017595291,
+            "search cache commit": 0.0030720001086592674,
+            "BVH grow": 0.008191999979317188,
+            "cached discovery": 0.010592000093311071,
+            "cached narrow phase": 0.048128001391887665,
+            "plane query": 0.021503999829292297,
+            "contact CSR": 0.028672000858932734,
+            "history lookup": 0.015359999611973763,
+            "solver local": 0.3728639967739582,
+            "solver dat": 0.04217599891126156,
+            "solver apply": 0.04944000067189336,
+            "dual/history snapshot": 0.021503999829292297,
+            "history index": 0.006144000217318535
+          },
+          "stage_dispatches": {
+            "search coverage": 1,
+            "search cache commit": 1,
+            "BVH grow": 2,
+            "cached discovery": 2,
+            "cached narrow phase": 1,
+            "plane query": 1,
+            "contact CSR": 3,
+            "history lookup": 1,
+            "solver local": 8,
+            "solver dat": 8,
+            "solver apply": 8,
+            "dual/history snapshot": 1,
+            "history index": 1
+          },
+          "sampled_sweep": 24
+        },
+        {
+          "worlds": 4,
+          "complete_step_ms": 19.312888995045796,
+          "paired_gpu_ms": 19.195775985717773,
+          "instrumented_gpu_ms": 18.380800247192383,
+          "stage_ms": {
+            "search coverage": 0.01228800043463707,
+            "search cache commit": 0.0030720001086592674,
+            "BVH grow": 0.0071680000983178616,
+            "cached discovery": 0.006144000217318535,
+            "cached narrow phase": 0.02457600086927414,
+            "plane query": 0.01228800043463707,
+            "contact CSR": 0.024576000403612852,
+            "history lookup": 0.009216000325977802,
+            "solver local": 0.18067199923098087,
+            "solver dat": 0.03823999920859933,
+            "solver apply": 0.0342399999499321,
+            "dual/history snapshot": 0.011264000087976456,
+            "history index": 0.004095999989658594
+          },
+          "stage_dispatches": {
+            "search coverage": 1,
+            "search cache commit": 1,
+            "BVH grow": 2,
+            "cached discovery": 2,
+            "cached narrow phase": 1,
+            "plane query": 1,
+            "contact CSR": 3,
+            "history lookup": 1,
+            "solver local": 8,
+            "solver dat": 8,
+            "solver apply": 8,
+            "dual/history snapshot": 1,
+            "history index": 1
+          },
+          "sampled_sweep": 24
+        },
+        {
+          "worlds": 2,
+          "complete_step_ms": 11.959836992900819,
+          "paired_gpu_ms": 11.805695533752441,
+          "instrumented_gpu_ms": 12.435456275939941,
+          "stage_ms": {
+            "search coverage": 0.01228800043463707,
+            "search cache commit": 0.0030720001086592674,
+            "BVH grow": 0.006144000217318535,
+            "cached discovery": 0.006144000217318535,
+            "cached narrow phase": 0.015359999611973763,
+            "plane query": 0.0071680000983178616,
+            "contact CSR": 0.02271999977529049,
+            "history lookup": 0.008191999979317188,
+            "solver local": 0.1066240007057786,
+            "solver dat": 0.03900799946859479,
+            "solver apply": 0.027871999889612198,
+            "dual/history snapshot": 0.007360000163316727,
+            "history index": 0.004095999989658594
+          },
+          "stage_dispatches": {
+            "search coverage": 1,
+            "search cache commit": 1,
+            "BVH grow": 2,
+            "cached discovery": 2,
+            "cached narrow phase": 1,
+            "plane query": 1,
+            "contact CSR": 3,
+            "history lookup": 1,
+            "solver local": 8,
+            "solver dat": 8,
+            "solver apply": 8,
+            "dual/history snapshot": 1,
+            "history index": 1
+          },
+          "sampled_sweep": 24
+        },
+        {
+          "worlds": 1,
+          "complete_step_ms": 9.979393013054505,
+          "paired_gpu_ms": 9.862112045288086,
+          "instrumented_gpu_ms": 10.890239715576172,
+          "stage_ms": {
+            "search coverage": 0.01228800043463707,
+            "search cache commit": 0.0030720001086592674,
+            "BVH grow": 0.006144000217318535,
+            "cached discovery": 0.006144000217318535,
+            "cached narrow phase": 0.013311999849975109,
+            "plane query": 0.005119999870657921,
+            "contact CSR": 0.023552000056952238,
+            "history lookup": 0.006144000217318535,
+            "solver local": 0.09318400081247091,
+            "solver dat": 0.03583999956026673,
+            "solver apply": 0.02784000034444034,
+            "dual/history snapshot": 0.006144000217318535,
+            "history index": 0.003135999897494912
+          },
+          "stage_dispatches": {
+            "search coverage": 1,
+            "search cache commit": 1,
+            "BVH grow": 2,
+            "cached discovery": 2,
+            "cached narrow phase": 1,
+            "plane query": 1,
+            "contact CSR": 3,
+            "history lookup": 1,
+            "solver local": 8,
+            "solver dat": 8,
+            "solver apply": 8,
+            "dual/history snapshot": 1,
+            "history index": 1
+          },
+          "sampled_sweep": 24
+        }
+      ]
+    }
+  ],
+  "work": {
+    "vertices": 6603,
+    "active_vertices": 6553,
+    "colors": [
+      874,
+      874,
+      875,
+      796,
+      796,
+      796,
+      796,
+      796
+    ],
+    "material_components": {
+      "membrane": {
+        "elements": 11976,
+        "coefficient_enabled_elements": 10952,
+        "active_corner_calls_per_sweep": 35634,
+        "calls_passing_coefficient_gate": 32856,
+        "lane_slots_per_sweep": 48728,
+        "adjacency_lane_fraction": 0.731283861434904,
+        "nominal_current_position_vectors_per_sweep": 98568,
+        "degree_percentiles": [
+          0.0,
+          4.0,
+          8.0,
+          8.0
+        ]
+      },
+      "bending": {
+        "elements": 18112,
+        "coefficient_enabled_elements": 16280,
+        "active_corner_calls_per_sweep": 71564,
+        "calls_passing_coefficient_gate": 65120,
+        "lane_slots_per_sweep": 74864,
+        "adjacency_lane_fraction": 0.9559200683906818,
+        "nominal_current_position_vectors_per_sweep": 260480,
+        "degree_percentiles": [
+          0.0,
+          8.0,
+          16.0,
+          16.0
+        ]
+      },
+      "tet": {
+        "elements": 4096,
+        "coefficient_enabled_elements": 4096,
+        "active_corner_calls_per_sweep": 15934,
+        "calls_passing_coefficient_gate": 15934,
+        "lane_slots_per_sweep": 18768,
+        "adjacency_lane_fraction": 0.848998294970162,
+        "nominal_current_position_vectors_per_sweep": 63736,
+        "degree_percentiles": [
+          0.0,
+          0.0,
+          22.0,
+          34.0
+        ]
+      }
+    },
+    "native_states": [
+      {
+        "frame": 56,
+        "contacts": 5689,
+        "active_contact_corner_calls": 6046,
+        "contact_lane_slots": 45328,
+        "contact_adjacency_lane_fraction": 0.1333833392163784,
+        "dat_candidates": 205,
+        "dat_unique_endpoints": 82,
+        "sparse_apply_vertex_visits_per_sweep": 7177,
+        "dense_apply_vertex_visits_per_sweep": 52824,
+        "apply_union_per_color": [
+          943,
+          943,
+          951,
+          867,
+          865,
+          871,
+          868,
+          869
+        ]
+      },
+      {
+        "frame": 110,
+        "contacts": 5601,
+        "active_contact_corner_calls": 5937,
+        "contact_lane_slots": 44680,
+        "contact_adjacency_lane_fraction": 0.13287824529991046,
+        "dat_candidates": 188,
+        "dat_unique_endpoints": 80,
+        "sparse_apply_vertex_visits_per_sweep": 7163,
+        "dense_apply_vertex_visits_per_sweep": 52824,
+        "apply_union_per_color": [
+          942,
+          941,
+          950,
+          866,
+          863,
+          869,
+          866,
+          866
+        ]
+      },
+      {
+        "frame": 156,
+        "contacts": 1051,
+        "active_contact_corner_calls": 2116,
+        "contact_lane_slots": 7568,
+        "contact_adjacency_lane_fraction": 0.2795983086680761,
+        "dat_candidates": 608,
+        "dat_unique_endpoints": 135,
+        "sparse_apply_vertex_visits_per_sweep": 7548,
+        "dense_apply_vertex_visits_per_sweep": 52824,
+        "apply_union_per_color": [
+          991,
+          994,
+          1002,
+          907,
+          908,
+          915,
+          916,
+          915
+        ]
+      }
+    ],
+    "fifty_sweep_batch": {
+      "1": {
+        "vertex_solves": 327650,
+        "material_corner_calls": 6156600,
+        "enabled_material_corner_calls": 5695500,
+        "dense_apply_min_logical_bytes": 137685756,
+        "dense_factor_reset_logical_bytes": 10564800,
+        "matrix_solves_per_second_at_target": 327650000
+      },
+      "8": {
+        "vertex_solves": 2621200,
+        "material_corner_calls": 49252800,
+        "enabled_material_corner_calls": 45564000,
+        "dense_apply_min_logical_bytes": 1101486048,
+        "dense_factor_reset_logical_bytes": 84518400,
+        "matrix_solves_per_second_at_target": 2621200000
+      }
+    },
+    "scope": "CPU counts on original-grasp-v3 and native fixtures. Coefficient gates match entry branches; later geometric gates may skip work. Lane-slot fractions ignore warp grouping, divergence and compiler scheduling, and are not hardware utilization. Logical load/store bytes may be served from caches and are not measured DRAM bytes. Sparse apply is an opportunity count, not a recommendation or new solver path."
+  },
+  "prior_dispatch": [
+    {
+      "worlds": 1,
+      "dispatches": 400,
+      "p50_ms": 0.3635199964046478,
+      "p95_ms": 0.8780800104141235
+    },
+    {
+      "worlds": 1,
+      "dispatches": 800,
+      "p50_ms": 0.7239680290222168,
+      "p95_ms": 0.8227840065956116
+    },
+    {
+      "worlds": 1,
+      "dispatches": 1200,
+      "p50_ms": 1.0813440084457397,
+      "p95_ms": 1.1048319935798645
+    },
+    {
+      "worlds": 1,
+      "dispatches": 1600,
+      "p50_ms": 1.2492799758911133,
+      "p95_ms": 1.269216001033783
+    },
+    {
+      "worlds": 1,
+      "dispatches": 2000,
+      "p50_ms": 1.5615999698638916,
+      "p95_ms": 1.5838719606399536
+    },
+    {
+      "worlds": 8,
+      "dispatches": 400,
+      "p50_ms": 0.2969599962234497,
+      "p95_ms": 0.31059201061725616
+    },
+    {
+      "worlds": 8,
+      "dispatches": 800,
+      "p50_ms": 0.5908480286598206,
+      "p95_ms": 0.5923839807510376
+    },
+    {
+      "worlds": 8,
+      "dispatches": 1200,
+      "p50_ms": 0.8847360014915466,
+      "p95_ms": 0.9006080031394958
+    },
+    {
+      "worlds": 8,
+      "dispatches": 1600,
+      "p50_ms": 1.179263949394226,
+      "p95_ms": 1.201151967048645
+    },
+    {
+      "worlds": 8,
+      "dispatches": 2000,
+      "p50_ms": 1.4725120067596436,
+      "p95_ms": 1.4842880368232727
+    }
+  ],
+  "limitations": [
+    "Sampled sweep timings are not full-step stage totals; dense all-stage event instrumentation perturbs timing substantially.",
+    "Fresh full-step medians vary with clock/order: about9.98-12.50ms/world1 and37.10-37.84ms/world8. No solver code changed, so these are not optimization gains over prior41.56ms.",
+    "Excess-sector metrics assume ideal coalescing of the measured instructions; neither67% runtime saving nor a3x speedup follows. Guard-site counts include necessary initial reads and correlated instructions.",
+    "Native kernel replay/cache effects influence DRAM bytes; no exact full-step DRAM traffic or universal1ms hardware impossibility claimed.",
+    "L2 hit rates37.19%/32.50% alone do not prove a cache-capacity cliff.",
+    "The first administrator profiling attempt lacked nvcc in PATH and failed before sampling; corrected explicit compiler PATH enabled collection without driver-policy changes.",
+    "RT4/RT5 remain open; no new successful grasp validation."
+  ],
+  "reproduce": [
+    ".venv/bin/python scripts/audit_bottleneck_work.py",
+    "sudo bash scripts/profile_bottleneck_counters.sh (only with existing GPU-counter permission)",
+    ".venv/bin/python scripts/profile_runtime_worlds.py --worlds 1 2 4 8 --sweeps 50 --repeats 11 --search-reuse --local-dat --sample-sweep 24 --output results/bottleneck-sampled.json",
+    ".venv/bin/python scripts/profile_runtime_worlds.py --worlds 8 4 2 1 --sweeps 50 --repeats 21 --search-reuse --local-dat --sample-sweep 24 --output results/bottleneck-sampled-reverse.json"
+  ]
+}

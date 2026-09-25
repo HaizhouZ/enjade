@@ -22,6 +22,8 @@ from vertex_lab.runtime import Simulation, device
 
 
 def run(a):
+    if a.sample_sweep is not None and not 0 <= a.sample_sweep < a.sweeps:
+        raise ValueError("Sample sweep must be within the original step budget")
     a.output.parent.mkdir(parents=True, exist_ok=True)
     model = Model.load(a.scene / "model.npz")
     with np.load(a.native / "all-particles.npz") as data:
@@ -133,9 +135,12 @@ def run(a):
         )
         complete = float(np.median(complete_samples))
         events = []
+        selected = {"sweep": -1}
 
         def wrap(name, fn):
             def call(*args, **kw):
+                if a.sample_sweep is not None and selected["sweep"] != a.sample_sweep:
+                    return fn(*args, **kw)
                 start = torch.cuda.Event(enable_timing=True, external=True)
                 end = torch.cuda.Event(enable_timing=True, external=True)
                 start.record()
@@ -147,6 +152,21 @@ def run(a):
 
         owners = getattr(s, "runtime_batches", s.worlds)
         for w in owners:
+            if a.sample_sweep is not None:
+                if len(owners) != 1:
+                    raise ValueError("Sampled profiling requires one compatible batch")
+                original_refresh = w.refresh
+
+                def sampled_refresh(first=False, predict=False):
+                    if predict:
+                        selected["sweep"] = -1
+                    elif first:
+                        selected["sweep"] = 0
+                    else:
+                        selected["sweep"] += 1
+                    return original_refresh(first=first, predict=predict)
+
+                w.refresh = sampled_refresh
             if hasattr(w, "prepare_material"):
                 w.prepare_material = wrap(
                     "material prior preparation", w.prepare_material
@@ -238,7 +258,8 @@ def run(a):
                 overhead_ratio=instrumented / base,
                 stage_ms=dict(sums),
                 stage_dispatches=dict(counts),
-                scope=f"Same frame{a.frame - 1} native incoming q/v with original frame{a.frame} roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency.",
+                sampled_sweep=a.sample_sweep,
+                scope=f"Same frame{a.frame - 1} native incoming q/v with original frame{a.frame} roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency. Sampled-sweep selection, when set, reports only that zero-based sweep; do not treat it as a complete-step stage total.",
             )
         )
         print(json.dumps(rows[-1]), flush=True)
@@ -268,6 +289,7 @@ if __name__ == "__main__":
     p.add_argument("--frame", type=int, default=110)
     p.add_argument("--repeats", type=int, default=11)
     p.add_argument("--sweeps", type=int, default=10)
+    p.add_argument("--sample-sweep", type=int)
     p.add_argument("--search-reuse", action="store_true")
     p.add_argument("--local-dat", action="store_true")
     p.add_argument("--cache-slack", type=float, default=0.001)

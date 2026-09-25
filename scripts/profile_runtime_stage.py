@@ -84,7 +84,14 @@ def run(a):
         vertices=w.n,
         colors=nc,
         contact_capacity=w.cap,
-        local_blocks_per_world=int(w.blocks),
+        local_blocks_per_world=(
+            int(w.blocks)
+            if a.local_schedule == "original"
+            else max(
+                (int(np.bincount(model.data["particle_colors"]).max()) + 15) // 16,
+                (w.n + 127) // 128,
+            )
+        ),
         color_counts=np.bincount(model.data["particle_colors"]).tolist(),
         refit_level_counts=[[int(x) for x in t[2]] for t in w.tree_specs],
         counts=batch.storage["count"].cpu().tolist(),
