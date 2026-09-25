@@ -386,6 +386,7 @@ class Simulation:
             "four_symmetric",
             "cooperative",
             "stream",
+            "linearized",
         ):
             raise ValueError("Unknown color pipeline")
         if pipeline != "split" and (
@@ -552,6 +553,11 @@ class Simulation:
                         stages["apply"],
                         neighborhood=self.pipeline == "deferred_neighborhood",
                     )
+                if self.pipeline == "linearized":
+                    from .linearized_material import LinearizedLocal
+
+                    stages["local"] = LinearizedLocal(group, compact=True)
+                    stages["sweep_prepare"] = stages["local"].prepare
                 if self.pipeline == "stream":
                     from .material_stream import StreamLocal
 
@@ -587,6 +593,8 @@ class Simulation:
                     if sweep == 0 or not self.fused_history:
                         batch.state("reference")
                     batch.refresh(first=sweep == 0)
+                    if "sweep_prepare" in stages:
+                        stages["sweep_prepare"](*args)
                     if "sweep" in stages:
                         stages["sweep"](*args, nc)
                     else:

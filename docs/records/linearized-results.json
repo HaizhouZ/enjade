@@ -1,0 +1,1377 @@
+{
+  "algorithm": "Element material force and approximate tangent refreshed every sweep; factored full coupling through colors, only vertex diagonal assembled. Original current contact and per-color DAT. Independent experimental path, not default.",
+  "sources": {
+    "src/vertex_lab/linearized_material.py": "51d97d1fccddf8d8e4b70f90911f4b0e9e1470f27e990356fae24683f83f5cbd",
+    "src/vertex_lab/tile_linearized.py": "50a21e4226bc5b8bce2e4b348ca46e9e01a198b724160bfcadcfc11fff3b28ab",
+    "src/vertex_lab/tile_sweep.py": "2b257ba72c1e58651ebd26fdfeef3e18c1c61101b77c3906ff04ade7be2a9698",
+    "src/vertex_lab/runtime.py": "927bcff6eb271759ffcbfa87012f573a6d3155ae870c36f9fa77bc2ce1a97799",
+    "scripts/profile_linearized.py": "99f4244c292ec67d821cfbce0c653a26831ffb6e40ed38ebca88d0c8fe428315",
+    "scripts/summarize_linearized.py": "34b731efce7625de240de4e2aa63e669e247537ff1ce0da93024158368edf6a4",
+    "tests/check_linearized.py": "982473075d66413dd591af1387f9144b0dde4d75da63db9c84c368a3f75f88ef",
+    "tests/check_linearized_small.py": "aa6e6d32a0bfa9b2581963829628bae505d1f45a8024ce665e09a1310a8e0beb",
+    "tests/check_linearized_lifecycle.py": "1fc1a40dcc0cdf2a13bf802f36fa86b58d6b1de23bfa2c6ce7a08a6df108b404",
+    "tests/linearized_reference.py": "2e156c886cbc3b75447c528802781414adcedf1354ec84aa3c680dced4fe9348",
+    "scripts/evaluate_linearized.py": "93b941f17d3a413caa875e6da19f748c3d8a2309f9b8d05d1124041eda7b3569",
+    "scripts/compare_material_cache.py": "e883b06a4cbb61c40c56ebff7c90c5690a562844c3060e74c3f503a2963a68d6",
+    "scripts/simulate_grasp.py": "4cdd4d70656bc7d89fc03eef41a17dcebaa633712e83711cc6dc874891e91a9a"
+  },
+  "validation": {
+    "native": [
+      {
+        "frame": 56,
+        "dat_remote_vertex_changes": 0,
+        "max_cpu_color_displacement_error_m": 2.6830093702301383e-11,
+        "force_error_N": 3.546476364135742e-06,
+        "diagonal_error_N_per_m": 0.02734375,
+        "cpu_block_max_abs": 0.031861813222349156,
+        "translation_error": 2.2737367544323206e-12,
+        "symmetry_error": 3.637978807091713e-12,
+        "affine_force_error_N": 6.556510925292969e-07,
+        "storage_bytes": 6093800,
+        "nnz": 6603
+      },
+      {
+        "frame": 110,
+        "dat_remote_vertex_changes": 1,
+        "max_cpu_color_displacement_error_m": 2.9103830456733704e-11,
+        "force_error_N": 5.133915692567825e-06,
+        "diagonal_error_N_per_m": 0.0234375,
+        "cpu_block_max_abs": 0.038201249451958574,
+        "translation_error": 2.2737367544323206e-12,
+        "symmetry_error": 3.637978807091713e-12,
+        "affine_force_error_N": 5.364418029785156e-07,
+        "storage_bytes": 6093800,
+        "nnz": 6603
+      },
+      {
+        "frame": 156,
+        "dat_remote_vertex_changes": 0,
+        "max_cpu_color_displacement_error_m": 4.4565240386873484e-11,
+        "force_error_N": 3.975699655711651e-06,
+        "diagonal_error_N_per_m": 0.0234375,
+        "cpu_block_max_abs": 0.055513983374112286,
+        "translation_error": 2.2737367544323206e-12,
+        "symmetry_error": 2.7284841053187847e-12,
+        "affine_force_error_N": 4.172325134277344e-07,
+        "storage_bytes": 6093800,
+        "nnz": 6603
+      }
+    ],
+    "small": {
+      "finite_difference_error": 5.7830476407616516e-08,
+      "cases": [
+        {
+          "kind": "cloth",
+          "max_block_error": 0.00011741153389266401
+        },
+        {
+          "kind": "tet",
+          "max_block_error": 0.00018654454061106662
+        }
+      ]
+    },
+    "lifecycle": [
+      {
+        "kind": "cloth",
+        "phases": 5,
+        "max_position_error_m": 0.0
+      },
+      {
+        "kind": "tet",
+        "phases": 5,
+        "max_position_error_m": 0.0
+      }
+    ]
+  },
+  "same_state": [
+    {
+      "frame": 56,
+      "rows": [
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45303598046302795,
+          "cloth_max_z_mm": 4.996039867401123,
+          "loaded_contacts": [
+            0,
+            26
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.5016965866088867
+          ],
+          "max_contact_depth_mm": 0.14799867570400238,
+          "min_tet_volume_ratio": 0.5746989523498572,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.570019543170929,
+          "candidates": 118,
+          "contacts": 5676,
+          "mode": "native",
+          "sweeps": 5,
+          "complete_ms_p50": 2.894664998166263,
+          "force_residual_max_N": 0.7385739088058472,
+          "force_residual_rms_N": 0.026180919259786606,
+          "max_speed_m_per_s": 0.45427805185317993,
+          "kinetic_energy_J": 0.0007543516112491488,
+          "paired_max_position_difference_m": 1.710112155706156e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45266130566596985,
+          "cloth_max_z_mm": 4.994826316833496,
+          "loaded_contacts": [
+            0,
+            26
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.501847743988037
+          ],
+          "max_contact_depth_mm": 0.14792397618293762,
+          "min_tet_volume_ratio": 0.5747214784004988,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.570019543170929,
+          "candidates": 118,
+          "contacts": 5676,
+          "mode": "linearized",
+          "sweeps": 5,
+          "complete_ms_p50": 3.129751974483952,
+          "force_residual_max_N": 0.7328730821609497,
+          "force_residual_rms_N": 0.026093050837516785,
+          "max_speed_m_per_s": 0.4568078815937042,
+          "kinetic_energy_J": 0.0007539120852015913,
+          "paired_max_position_difference_m": 1.710112155706156e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45276039838790894,
+          "cloth_max_z_mm": 4.9886794090271,
+          "loaded_contacts": [
+            0,
+            26
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.637892961502075
+          ],
+          "max_contact_depth_mm": 0.1425238400697708,
+          "min_tet_volume_ratio": 0.6844752919698768,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700185298919678,
+          "candidates": 116,
+          "contacts": 5675,
+          "mode": "native",
+          "sweeps": 10,
+          "complete_ms_p50": 4.223266994813457,
+          "force_residual_max_N": 0.43135884404182434,
+          "force_residual_rms_N": 0.015817716717720032,
+          "max_speed_m_per_s": 0.3928063213825226,
+          "kinetic_energy_J": 0.0006602460634894669,
+          "paired_max_position_difference_m": 1.634067484701518e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45254820585250854,
+          "cloth_max_z_mm": 4.9891581535339355,
+          "loaded_contacts": [
+            0,
+            26
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.638115882873535
+          ],
+          "max_contact_depth_mm": 0.1424889713525772,
+          "min_tet_volume_ratio": 0.6835616004846612,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700185894966125,
+          "candidates": 116,
+          "contacts": 5675,
+          "mode": "linearized",
+          "sweeps": 10,
+          "complete_ms_p50": 4.846605006605387,
+          "force_residual_max_N": 0.430275559425354,
+          "force_residual_rms_N": 0.01582637056708336,
+          "max_speed_m_per_s": 0.39296746253967285,
+          "kinetic_energy_J": 0.0006597641622647643,
+          "paired_max_position_difference_m": 1.634067484701518e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45335447788238525,
+          "cloth_max_z_mm": 4.97150993347168,
+          "loaded_contacts": [
+            0,
+            27
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.7859489917755127
+          ],
+          "max_contact_depth_mm": 0.13723550736904144,
+          "min_tet_volume_ratio": 0.7671148832983339,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700196027755737,
+          "candidates": 116,
+          "contacts": 5675,
+          "mode": "native",
+          "sweeps": 20,
+          "complete_ms_p50": 5.390393984271213,
+          "force_residual_max_N": 0.22132790088653564,
+          "force_residual_rms_N": 0.007676832377910614,
+          "max_speed_m_per_s": 0.32765668630599976,
+          "kinetic_energy_J": 0.0005900624673813581,
+          "paired_max_position_difference_m": 2.8165146432002075e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45306405425071716,
+          "cloth_max_z_mm": 4.972651958465576,
+          "loaded_contacts": [
+            0,
+            27
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.785529136657715
+          ],
+          "max_contact_depth_mm": 0.13721448183059692,
+          "min_tet_volume_ratio": 0.7666901197912555,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700192451477051,
+          "candidates": 116,
+          "contacts": 5675,
+          "mode": "linearized",
+          "sweeps": 20,
+          "complete_ms_p50": 6.640631996560842,
+          "force_residual_max_N": 0.22121919691562653,
+          "force_residual_rms_N": 0.007682202849537134,
+          "max_speed_m_per_s": 0.3276878595352173,
+          "kinetic_energy_J": 0.0005895820213481784,
+          "paired_max_position_difference_m": 2.8165146432002075e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.4534000754356384,
+          "cloth_max_z_mm": 4.923050403594971,
+          "loaded_contacts": [
+            0,
+            27
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.873325824737549
+          ],
+          "max_contact_depth_mm": 0.13266941905021667,
+          "min_tet_volume_ratio": 0.7850247536548397,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700193643569946,
+          "candidates": 114,
+          "contacts": 5674,
+          "mode": "native",
+          "sweeps": 50,
+          "complete_ms_p50": 11.543040978722274,
+          "force_residual_max_N": 0.048574842512607574,
+          "force_residual_rms_N": 0.00259214430116117,
+          "max_speed_m_per_s": 0.30385658144950867,
+          "kinetic_energy_J": 0.0005812476738356054,
+          "paired_max_position_difference_m": 1.0476853276486509e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45309320092201233,
+          "cloth_max_z_mm": 4.923111915588379,
+          "loaded_contacts": [
+            0,
+            27
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.8730103969573975
+          ],
+          "max_contact_depth_mm": 0.13262414932250977,
+          "min_tet_volume_ratio": 0.785049596754347,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700191855430603,
+          "candidates": 114,
+          "contacts": 5674,
+          "mode": "linearized",
+          "sweeps": 50,
+          "complete_ms_p50": 14.721473009558395,
+          "force_residual_max_N": 0.0485067218542099,
+          "force_residual_rms_N": 0.0025938167236745358,
+          "max_speed_m_per_s": 0.3037794828414917,
+          "kinetic_energy_J": 0.0005806483095511794,
+          "paired_max_position_difference_m": 1.0476853276486509e-05
+        }
+      ],
+      "extra_bytes": 6093800,
+      "scope": "Identical saved state after one native warm substep, same dt and budgets. Force residual uses the original nonlinear material/current clamp and last solve contact geometry; not a re-detected endpoint KKT certificate. Timings include preparation, search, DAT, history, integration, drive and completion; exclude restores and diagnostics."
+    },
+    {
+      "frame": 110,
+      "rows": [
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.4920465350151062,
+          "cloth_max_z_mm": 8.602320671081543,
+          "loaded_contacts": [
+            0,
+            22
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.634186029434204
+          ],
+          "max_contact_depth_mm": 0.05888425186276436,
+          "min_tet_volume_ratio": 0.6088673505883251,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700068473815918,
+          "candidates": 97,
+          "contacts": 5595,
+          "mode": "native",
+          "sweeps": 5,
+          "complete_ms_p50": 1.631365972571075,
+          "force_residual_max_N": 0.2975880801677704,
+          "force_residual_rms_N": 0.01870093122124672,
+          "max_speed_m_per_s": 0.2397439032793045,
+          "kinetic_energy_J": 0.00018462736625224352,
+          "paired_max_position_difference_m": 1.7950302208191715e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.49171772599220276,
+          "cloth_max_z_mm": 8.600960731506348,
+          "loaded_contacts": [
+            0,
+            22
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.6339534521102905
+          ],
+          "max_contact_depth_mm": 0.0589006245136261,
+          "min_tet_volume_ratio": 0.6089866720024563,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700076818466187,
+          "candidates": 97,
+          "contacts": 5595,
+          "mode": "linearized",
+          "sweeps": 5,
+          "complete_ms_p50": 1.9044469809159636,
+          "force_residual_max_N": 0.2964931130409241,
+          "force_residual_rms_N": 0.018696965649724007,
+          "max_speed_m_per_s": 0.2386745661497116,
+          "kinetic_energy_J": 0.0001849718828452751,
+          "paired_max_position_difference_m": 1.7950302208191715e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.4918908178806305,
+          "cloth_max_z_mm": 8.621496200561523,
+          "loaded_contacts": [
+            0,
+            23
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.6954796314239502
+          ],
+          "max_contact_depth_mm": 0.05821981281042099,
+          "min_tet_volume_ratio": 0.598221160377441,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700072050094604,
+          "candidates": 100,
+          "contacts": 5597,
+          "mode": "native",
+          "sweeps": 10,
+          "complete_ms_p50": 2.826987998560071,
+          "force_residual_max_N": 0.15173552930355072,
+          "force_residual_rms_N": 0.009028731845319271,
+          "max_speed_m_per_s": 0.19599087536334991,
+          "kinetic_energy_J": 0.000145831290865317,
+          "paired_max_position_difference_m": 2.4442684662062675e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.49171584844589233,
+          "cloth_max_z_mm": 8.622844696044922,
+          "loaded_contacts": [
+            0,
+            23
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.695288896560669
+          ],
+          "max_contact_depth_mm": 0.05817321687936783,
+          "min_tet_volume_ratio": 0.5984814692702763,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700080990791321,
+          "candidates": 100,
+          "contacts": 5597,
+          "mode": "linearized",
+          "sweeps": 10,
+          "complete_ms_p50": 3.1036319851409644,
+          "force_residual_max_N": 0.15209615230560303,
+          "force_residual_rms_N": 0.009062286466360092,
+          "max_speed_m_per_s": 0.19611242413520813,
+          "kinetic_energy_J": 0.00014611361257266253,
+          "paired_max_position_difference_m": 2.4442684662062675e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.492593377828598,
+          "cloth_max_z_mm": 8.62865924835205,
+          "loaded_contacts": [
+            0,
+            23
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.7423779964447021
+          ],
+          "max_contact_depth_mm": 0.05412613973021507,
+          "min_tet_volume_ratio": 0.5910324209207864,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700066089630127,
+          "candidates": 102,
+          "contacts": 5598,
+          "mode": "native",
+          "sweeps": 20,
+          "complete_ms_p50": 4.077227000379935,
+          "force_residual_max_N": 0.08756998181343079,
+          "force_residual_rms_N": 0.004076408687978983,
+          "max_speed_m_per_s": 0.1595320850610733,
+          "kinetic_energy_J": 0.0001271656947210431,
+          "paired_max_position_difference_m": 1.9840445020236075e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.4923875033855438,
+          "cloth_max_z_mm": 8.631974220275879,
+          "loaded_contacts": [
+            0,
+            23
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.7417795658111572
+          ],
+          "max_contact_depth_mm": 0.054155245423316956,
+          "min_tet_volume_ratio": 0.5911310648875842,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700069665908813,
+          "candidates": 102,
+          "contacts": 5598,
+          "mode": "linearized",
+          "sweeps": 20,
+          "complete_ms_p50": 5.386831995565444,
+          "force_residual_max_N": 0.08728097379207611,
+          "force_residual_rms_N": 0.004072550684213638,
+          "max_speed_m_per_s": 0.15922148525714874,
+          "kinetic_energy_J": 0.00012740728561766446,
+          "paired_max_position_difference_m": 1.9840445020236075e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.49287867546081543,
+          "cloth_max_z_mm": 8.658285140991211,
+          "loaded_contacts": [
+            0,
+            22
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.6852840185165405
+          ],
+          "max_contact_depth_mm": 0.054929304867982864,
+          "min_tet_volume_ratio": 0.5844953758391531,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700072050094604,
+          "candidates": 93,
+          "contacts": 5593,
+          "mode": "native",
+          "sweeps": 50,
+          "complete_ms_p50": 9.371447988087311,
+          "force_residual_max_N": 0.031021319329738617,
+          "force_residual_rms_N": 0.0017326123779639602,
+          "max_speed_m_per_s": 0.14507043361663818,
+          "kinetic_energy_J": 0.00014208175707608461,
+          "paired_max_position_difference_m": 3.774016659008339e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.49261346459388733,
+          "cloth_max_z_mm": 8.662971496582031,
+          "loaded_contacts": [
+            0,
+            22
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.6884324550628662
+          ],
+          "max_contact_depth_mm": 0.05410262197256088,
+          "min_tet_volume_ratio": 0.5846991126821299,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700067281723022,
+          "candidates": 91,
+          "contacts": 5592,
+          "mode": "linearized",
+          "sweeps": 50,
+          "complete_ms_p50": 12.673361983615905,
+          "force_residual_max_N": 0.030940597876906395,
+          "force_residual_rms_N": 0.0017214998370036483,
+          "max_speed_m_per_s": 0.14511846005916595,
+          "kinetic_energy_J": 0.00014225915947463363,
+          "paired_max_position_difference_m": 3.774016659008339e-05
+        }
+      ],
+      "extra_bytes": 6093800,
+      "scope": "Identical saved state after one native warm substep, same dt and budgets. Force residual uses the original nonlinear material/current clamp and last solve contact geometry; not a re-detected endpoint KKT certificate. Timings include preparation, search, DAT, history, integration, drive and completion; exclude restores and diagnostics."
+    },
+    {
+      "frame": 156,
+      "rows": [
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.01659393310547,
+          "cloth_max_z_mm": 242.42481994628906,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.32723748683929443
+          ],
+          "max_contact_depth_mm": 0.00878146942704916,
+          "min_tet_volume_ratio": 0.7105726397184835,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.533858597278595,
+          "candidates": 484,
+          "contacts": 982,
+          "mode": "native",
+          "sweeps": 5,
+          "complete_ms_p50": 3.18793099722825,
+          "force_residual_max_N": 0.09785248339176178,
+          "force_residual_rms_N": 0.0058160931803286076,
+          "max_speed_m_per_s": 0.9875136017799377,
+          "kinetic_energy_J": 0.0049188099801540375,
+          "paired_max_position_difference_m": 1.9672568669193424e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.0176010131836,
+          "cloth_max_z_mm": 242.42481994628906,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.32725581526756287
+          ],
+          "max_contact_depth_mm": 0.008810631930828094,
+          "min_tet_volume_ratio": 0.7106461313465359,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338477492332458,
+          "candidates": 484,
+          "contacts": 982,
+          "mode": "linearized",
+          "sweeps": 5,
+          "complete_ms_p50": 3.812455979641527,
+          "force_residual_max_N": 0.0978970006108284,
+          "force_residual_rms_N": 0.005809451919049025,
+          "max_speed_m_per_s": 0.9866564273834229,
+          "kinetic_energy_J": 0.004921228624880314,
+          "paired_max_position_difference_m": 1.9672568669193424e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.0196762084961,
+          "cloth_max_z_mm": 242.42330932617188,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.3295680284500122
+          ],
+          "max_contact_depth_mm": 0.00823591835796833,
+          "min_tet_volume_ratio": 0.7032855984439997,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338436961174011,
+          "candidates": 484,
+          "contacts": 982,
+          "mode": "native",
+          "sweeps": 10,
+          "complete_ms_p50": 4.882223991444334,
+          "force_residual_max_N": 0.04429939389228821,
+          "force_residual_rms_N": 0.0027267022524029016,
+          "max_speed_m_per_s": 0.9866154193878174,
+          "kinetic_energy_J": 0.0049359844997525215,
+          "paired_max_position_difference_m": 3.8152033084770665e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02106475830078,
+          "cloth_max_z_mm": 242.42323303222656,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.32961907982826233
+          ],
+          "max_contact_depth_mm": 0.008241098374128342,
+          "min_tet_volume_ratio": 0.7033835590948281,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338367819786072,
+          "candidates": 484,
+          "contacts": 982,
+          "mode": "linearized",
+          "sweeps": 10,
+          "complete_ms_p50": 5.03538700286299,
+          "force_residual_max_N": 0.044488344341516495,
+          "force_residual_rms_N": 0.002755601890385151,
+          "max_speed_m_per_s": 0.9854177236557007,
+          "kinetic_energy_J": 0.004936245270073414,
+          "paired_max_position_difference_m": 3.8152033084770665e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02349090576172,
+          "cloth_max_z_mm": 242.4200439453125,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.3330512046813965
+          ],
+          "max_contact_depth_mm": 0.007879862561821938,
+          "min_tet_volume_ratio": 0.6978725293788577,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.533821165561676,
+          "candidates": 483,
+          "contacts": 981,
+          "mode": "native",
+          "sweeps": 20,
+          "complete_ms_p50": 7.759080006508157,
+          "force_residual_max_N": 0.0736854150891304,
+          "force_residual_rms_N": 0.0016829702071845531,
+          "max_speed_m_per_s": 0.9853097200393677,
+          "kinetic_energy_J": 0.00496052298694849,
+          "paired_max_position_difference_m": 3.155157173750922e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02472686767578,
+          "cloth_max_z_mm": 242.4200439453125,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.33308035135269165
+          ],
+          "max_contact_depth_mm": 0.007870607078075409,
+          "min_tet_volume_ratio": 0.6978760845123952,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338353514671326,
+          "candidates": 483,
+          "contacts": 981,
+          "mode": "linearized",
+          "sweeps": 20,
+          "complete_ms_p50": 9.187414980260655,
+          "force_residual_max_N": 0.07366770505905151,
+          "force_residual_rms_N": 0.0017033397452905774,
+          "max_speed_m_per_s": 0.9840121865272522,
+          "kinetic_energy_J": 0.00495953019708395,
+          "paired_max_position_difference_m": 3.155157173750922e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02680969238281,
+          "cloth_max_z_mm": 242.41920471191406,
+          "loaded_contacts": [
+            0,
+            7
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.33887404203414917
+          ],
+          "max_contact_depth_mm": 0.007721246220171452,
+          "min_tet_volume_ratio": 0.692827311836712,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338079333305359,
+          "candidates": 440,
+          "contacts": 956,
+          "mode": "native",
+          "sweeps": 50,
+          "complete_ms_p50": 15.052734001073986,
+          "force_residual_max_N": 0.03075253963470459,
+          "force_residual_rms_N": 0.000653530121780932,
+          "max_speed_m_per_s": 0.9839090704917908,
+          "kinetic_energy_J": 0.004996017552912235,
+          "paired_max_position_difference_m": 2.1326199203031138e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02705383300781,
+          "cloth_max_z_mm": 242.4192352294922,
+          "loaded_contacts": [
+            0,
+            7
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.33887654542922974
+          ],
+          "max_contact_depth_mm": 0.007726368494331837,
+          "min_tet_volume_ratio": 0.6928010113452882,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.533821165561676,
+          "candidates": 440,
+          "contacts": 956,
+          "mode": "linearized",
+          "sweeps": 50,
+          "complete_ms_p50": 18.00320198526606,
+          "force_residual_max_N": 0.0067614479921758175,
+          "force_residual_rms_N": 0.00044841214548796415,
+          "max_speed_m_per_s": 0.9835414290428162,
+          "kinetic_energy_J": 0.004994808230549097,
+          "paired_max_position_difference_m": 2.1326199203031138e-05
+        }
+      ],
+      "extra_bytes": 6093800,
+      "scope": "Identical saved state after one native warm substep, same dt and budgets. Force residual uses the original nonlinear material/current clamp and last solve contact geometry; not a re-detected endpoint KKT certificate. Timings include preparation, search, DAT, history, integration, drive and completion; exclude restores and diagnostics."
+    }
+  ],
+  "paired": [
+    {
+      "worlds": 1,
+      "frame": 110,
+      "sweeps": 50,
+      "repeats": 21,
+      "uncached": {
+        "complete_ms": {
+          "p50": 9.094806999200955,
+          "p95": 11.84105797437951,
+          "p99": 12.334030016791075
+        },
+        "gpu_ms_p50": 9.005056381225586,
+        "world_substeps_per_second": 109.95285552380136,
+        "max_repeat_position_spread_m": 3.9070844650268555e-05,
+        "samples_ms": [
+          [
+            12.457273027393967,
+            12.383232116699219
+          ],
+          [
+            11.84105797437951,
+            11.774720191955566
+          ],
+          [
+            9.352453023893759,
+            9.281375885009766
+          ],
+          [
+            8.869217010214925,
+            8.803327560424805
+          ],
+          [
+            8.923834015149623,
+            8.835071563720703
+          ],
+          [
+            9.517489990685135,
+            9.445055961608887
+          ],
+          [
+            9.094806999200955,
+            8.940544128417969
+          ],
+          [
+            9.072248009033501,
+            9.005056381225586
+          ],
+          [
+            9.37976100249216,
+            9.302751541137695
+          ],
+          [
+            8.838347013806924,
+            8.770560264587402
+          ],
+          [
+            8.80747800692916,
+            8.282112121582031
+          ],
+          [
+            9.49611800024286,
+            9.432064056396484
+          ],
+          [
+            9.342954988824204,
+            9.069343566894531
+          ],
+          [
+            8.844283991493285,
+            8.7805757522583
+          ],
+          [
+            9.071060980204493,
+            9.00607967376709
+          ],
+          [
+            9.573293005814776,
+            8.98038387298584
+          ],
+          [
+            8.323054003994912,
+            8.25926399230957
+          ],
+          [
+            9.246783010894433,
+            9.186976432800293
+          ],
+          [
+            9.50205500703305,
+            9.440256118774414
+          ],
+          [
+            8.87277998845093,
+            8.785920143127441
+          ],
+          [
+            8.835973014356568,
+            8.778752326965332
+          ]
+        ]
+      },
+      "cached": {
+        "complete_ms": {
+          "p50": 12.34566597850062,
+          "p95": 12.952382006915286,
+          "p99": 15.802879590773957
+        },
+        "gpu_ms_p50": 12.15283203125,
+        "world_substeps_per_second": 81.00008551514772,
+        "max_repeat_position_spread_m": 3.860890865325928e-05,
+        "samples_ms": [
+          [
+            16.515503986738622,
+            16.4454402923584
+          ],
+          [
+            12.952382006915286,
+            12.873727798461914
+          ],
+          [
+            12.428778019966558,
+            12.146495819091797
+          ],
+          [
+            12.045276002027094,
+            11.967488288879395
+          ],
+          [
+            12.318357999902219,
+            12.236800193786621
+          ],
+          [
+            12.779034004779533,
+            12.70355224609375
+          ],
+          [
+            12.167570006567985,
+            12.100255966186523
+          ],
+          [
+            12.17350599472411,
+            11.636735916137695
+          ],
+          [
+            12.72441798937507,
+            12.65014362335205
+          ],
+          [
+            12.643680995097384,
+            12.577568054199219
+          ],
+          [
+            12.098704988602549,
+            12.030752182006836
+          ],
+          [
+            12.64249297673814,
+            12.484607696533203
+          ],
+          [
+            11.969287996180356,
+            11.900927543640137
+          ],
+          [
+            11.718764988472685,
+            11.56710433959961
+          ],
+          [
+            12.60924999951385,
+            12.538880348205566
+          ],
+          [
+            12.667428003624082,
+            12.602144241333008
+          ],
+          [
+            11.971662985160947,
+            11.911168098449707
+          ],
+          [
+            12.219811003888026,
+            12.15283203125
+          ],
+          [
+            12.18893998884596,
+            12.041055679321289
+          ],
+          [
+            12.34566597850062,
+            11.578368186950684
+          ],
+          [
+            12.604499992448837,
+            12.530688285827637
+          ]
+        ]
+      },
+      "max_paired_position_difference_m": 3.769993782043457e-05,
+      "median_paired_complete_saving_ms": -3.1760589918121696,
+      "extra_bytes": 6093800,
+      "plan_seconds": 0.20004300499567762,
+      "setup_seconds": 0.5225951930042356
+    },
+    {
+      "worlds": 8,
+      "frame": 110,
+      "sweeps": 50,
+      "repeats": 21,
+      "uncached": {
+        "complete_ms": {
+          "p50": 38.25043098186143,
+          "p95": 40.37928002071567,
+          "p99": 40.49421279341914
+        },
+        "gpu_ms_p50": 38.05388641357422,
+        "world_substeps_per_second": 209.14797022270534,
+        "max_repeat_position_spread_m": 6.686151027679443e-05,
+        "samples_ms": [
+          [
+            38.25043098186143,
+            38.1317138671875
+          ],
+          [
+            35.57897900464013,
+            35.46499252319336
+          ],
+          [
+            39.33919599512592,
+            39.22022247314453
+          ],
+          [
+            35.19072901690379,
+            35.079166412353516
+          ],
+          [
+            38.72654298902489,
+            38.05388641357422
+          ],
+          [
+            36.02897099335678,
+            35.915775299072266
+          ],
+          [
+            39.91029199096374,
+            39.78752136230469
+          ],
+          [
+            35.941109992563725,
+            35.82976150512695
+          ],
+          [
+            40.01358800451271,
+            39.3175048828125
+          ],
+          [
+            35.80456899362616,
+            35.690494537353516
+          ],
+          [
+            40.37928002071567,
+            39.69638442993164
+          ],
+          [
+            35.67990200826898,
+            35.03206253051758
+          ],
+          [
+            38.44396199565381,
+            38.33446502685547
+          ],
+          [
+            36.241499008610845,
+            35.904510498046875
+          ],
+          [
+            39.727446011966094,
+            39.42707061767578
+          ],
+          [
+            36.29967800225131,
+            36.187137603759766
+          ],
+          [
+            39.04117998899892,
+            38.92927932739258
+          ],
+          [
+            36.6891160083469,
+            35.98847961425781
+          ],
+          [
+            39.523229002952576,
+            39.232513427734375
+          ],
+          [
+            35.35695301252417,
+            35.24195098876953
+          ],
+          [
+            40.522945986595005,
+            40.39372634887695
+          ]
+        ]
+      },
+      "cached": {
+        "complete_ms": {
+          "p50": 73.08496697805822,
+          "p95": 75.251809990732,
+          "p99": 76.13516919664107
+        },
+        "gpu_ms_p50": 72.9710693359375,
+        "world_substeps_per_second": 109.46163528269477,
+        "max_repeat_position_spread_m": 2.498924732208252e-05,
+        "samples_ms": [
+          [
+            74.32808200246654,
+            74.20722961425781
+          ],
+          [
+            70.41470299009234,
+            70.28495788574219
+          ],
+          [
+            75.251809990732,
+            75.13394927978516
+          ],
+          [
+            71.76348799839616,
+            71.64697265625
+          ],
+          [
+            73.1858880026266,
+            73.06336212158203
+          ],
+          [
+            71.66969098034315,
+            71.04409790039062
+          ],
+          [
+            76.35600899811834,
+            76.21836853027344
+          ],
+          [
+            70.86113200057298,
+            70.74610900878906
+          ],
+          [
+            73.6525010142941,
+            73.52934265136719
+          ],
+          [
+            69.72368800779805,
+            69.60844421386719
+          ],
+          [
+            73.08496697805822,
+            72.9710693359375
+          ],
+          [
+            70.66285100881942,
+            70.55564880371094
+          ],
+          [
+            74.53823598916642,
+            74.32498931884766
+          ],
+          [
+            70.44438598677516,
+            70.33241271972656
+          ],
+          [
+            74.1998519806657,
+            74.07001495361328
+          ],
+          [
+            70.65453901304863,
+            70.5433578491211
+          ],
+          [
+            74.08349600154907,
+            73.78329467773438
+          ],
+          [
+            70.58923700242303,
+            70.30989074707031
+          ],
+          [
+            74.19035298516974,
+            73.93689727783203
+          ],
+          [
+            70.34465199103579,
+            70.22592163085938
+          ],
+          [
+            73.91371001722291,
+            73.79138946533203
+          ]
+        ]
+      },
+      "max_paired_position_difference_m": 5.8978796005249023e-05,
+      "median_paired_complete_saving_ms": -34.835723985452205,
+      "extra_bytes": 48750400,
+      "plan_seconds": 1.662438090017531,
+      "setup_seconds": 2.043404829018982
+    }
+  ],
+  "stage_diagnostics": [
+    {
+      "worlds": 1,
+      "complete_ms": 21.894034987781197,
+      "stage_ms": {
+        "local": 6.261824029497802,
+        "assembly": 2.6541440337896347,
+        "element_0": 0.4003840028308332,
+        "element_1": 0.5406719958409667,
+        "element_2": 0.2995200059376657,
+        "dat": 2.8084799558855593,
+        "apply": 1.5289920035284013
+      },
+      "resources": {
+        "local": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 80,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        },
+        "assemble": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 56,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 9
+        },
+        "element_0": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 54,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 9
+        },
+        "element_1": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 48,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 10
+        },
+        "element_2": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 79,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        }
+      },
+      "extra_bytes": 6093800,
+      "scope": "Instrumented CUDA graph50sweeps; events add graph nodes. Per-stage totals locate bottlenecks, not standalone timings or guaranteed additive speedup. Snapshot restoration/capture excluded."
+    },
+    {
+      "worlds": 8,
+      "complete_ms": 78.08001901139505,
+      "stage_ms": {
+        "local": 30.942144233733416,
+        "assembly": 19.34995213150978,
+        "element_0": 2.8213440254330635,
+        "element_1": 2.5776639617979527,
+        "element_2": 1.6301119979470968,
+        "dat": 2.5166720445267856,
+        "apply": 3.548960038460791
+      },
+      "resources": {
+        "local": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 80,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        },
+        "assemble": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 56,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 9
+        },
+        "element_0": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 56,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 9
+        },
+        "element_1": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 54,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 9
+        },
+        "element_2": {
+          "max_threads_per_block": 128,
+          "shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "registers_per_thread": 79,
+          "dynamic_shared_bytes": 0,
+          "compiler_threads_per_block": 128,
+          "max_resident_blocks_per_SM": 6
+        }
+      },
+      "extra_bytes": 48750400,
+      "scope": "Instrumented CUDA graph50sweeps; events add graph nodes. Per-stage totals locate bottlenecks, not standalone timings or guaranteed additive speedup. Snapshot restoration/capture excluded."
+    }
+  ],
+  "dynamic": [
+    {
+      "folder": "linearized-dynamic-native",
+      "status": "complete",
+      "frames": 204,
+      "worlds": 1,
+      "batch_ms_p50": 10.362856497522444,
+      "aggregate_world_substeps_s": 68.39141319107263,
+      "first_inversion_frame": 122,
+      "worst_volume_ratio": -1.412325735588412,
+      "worst_depth_mm": 0.24602757394313812,
+      "bilateral_loaded_frames": 0,
+      "hold_frames": 49,
+      "world_position_difference_m": 0.0
+    },
+    {
+      "folder": "linearized-dynamic-1",
+      "status": "complete",
+      "frames": 204,
+      "worlds": 1,
+      "batch_ms_p50": 14.235274502425455,
+      "aggregate_world_substeps_s": 49.869458858104515,
+      "first_inversion_frame": 123,
+      "worst_volume_ratio": -1.1921362295968323,
+      "worst_depth_mm": 0.2443224936723709,
+      "bilateral_loaded_frames": 0,
+      "hold_frames": 49,
+      "world_position_difference_m": 0.0
+    },
+    {
+      "folder": "linearized-dynamic-8",
+      "status": "complete",
+      "frames": 204,
+      "worlds": 8,
+      "batch_ms_p50": 78.39523200527765,
+      "aggregate_world_substeps_s": 90.48300885129007,
+      "first_inversion_frame": 122,
+      "worst_volume_ratio": -1.4964840259466692,
+      "worst_depth_mm": 0.24979473650455475,
+      "bilateral_loaded_frames": 0,
+      "hold_frames": 49,
+      "world_position_difference_m": 0.24062097072601318
+    }
+  ],
+  "limits": [
+    "Default remains native;1ms full50-sweep batch target is unmet.",
+    "No same-trajectory claim: this is a different iteration; dynamic atomic-order divergence remains.",
+    "Paired final timing temporarily suspends the existing Viser example, then resumes it; desktop graphics and unlocked clocks remain. Same-state timing and earlier prototype timings had the viewer live.",
+    "Stage events add graph nodes and substantially perturb latency; use only as bottleneck attribution, not complete-performance measurements.",
+    "Endpoint force residual uses original nonlinear material plus the last solve contact geometry, not newly detected endpoint contact or a certified KKT solution.",
+    "Numerical completion/capture is not successful grasp."
+  ],
+  "commands": [
+    ".venv/bin/python tests/check_linearized.py",
+    ".venv/bin/python tests/check_linearized_small.py",
+    ".venv/bin/python tests/check_linearized_lifecycle.py",
+    ".venv/bin/python scripts/evaluate_linearized.py",
+    ".venv/bin/python scripts/compare_material_cache.py --kind linearized --worlds 1 8 --repeats 21 --output results/linearized-paired-quiet.json",
+    ".venv/bin/python scripts/profile_linearized.py --output results/linearized-stages-final.json",
+    ".venv/bin/python scripts/simulate_grasp.py --pipeline linearized --sweeps 50 --worlds 1 --output results/linearized-dynamic-1",
+    ".venv/bin/python scripts/simulate_grasp.py --pipeline linearized --sweeps 50 --worlds 8 --output results/linearized-dynamic-8"
+  ]
+}

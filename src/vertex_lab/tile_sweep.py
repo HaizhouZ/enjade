@@ -12,6 +12,7 @@ import tilelang.language.common as T
 from .tile_backend import jit, grid_barrier
 from .tile_contact import candidate, dual
 from .fields import Field
+from .tile_linearized import frozen_response
 from .tile_math import (
     membrane,
     bending,
@@ -79,6 +80,8 @@ def update_color(
     bind_assembly=False,
     serial_contacts=False,
     symmetric=False,
+    linearized=None,
+    frozen_elements=None,
 ):
     vertex_ids = T.alloc_fragment((vertices,), "int32")
     enabled = T.alloc_fragment((vertices,), "int32")
@@ -118,7 +121,10 @@ def update_color(
                         hessian[a, b] = 0.0
                 dt = F[packed_offset(I, Field.dt, static_layout)]
                 if material_mask & 1 and (
-                    diagnostic == -1 or diagnostic == 4 or diagnostic == 0
+                    frozen_elements is not None
+                    or diagnostic == -1
+                    or diagnostic == 4
+                    or diagnostic == 0
                 ):
                     for step in T.serial(
                         T.ceildiv(
@@ -150,7 +156,19 @@ def update_color(
                                     packed_offset(I, Field.tri_inc, static_layout) + p
                                 ],
                             )
-                            if material_values is not None:
+                            if frozen_elements is not None:
+                                frozen_response(
+                                    e // 3,
+                                    e % 3,
+                                    I,
+                                    Q,
+                                    frozen_elements[0],
+                                    frozen_elements[1],
+                                    0,
+                                    force,
+                                    static_layout,
+                                )
+                            elif material_values is not None:
                                 row = material_maps[0][p]
                                 for k in T.unroll(3):
                                     force[k] += material_values[k, row]
@@ -183,7 +201,10 @@ def update_color(
                                     bind_scalars=bind_assembly,
                                 )
                 if material_mask & 2 and (
-                    diagnostic == -1 or diagnostic == 4 or diagnostic == 1
+                    frozen_elements is not None
+                    or diagnostic == -1
+                    or diagnostic == 4
+                    or diagnostic == 1
                 ):
                     for step in T.serial(
                         T.ceildiv(
@@ -217,7 +238,19 @@ def update_color(
                                     packed_offset(I, Field.edge_inc, static_layout) + p
                                 ],
                             )
-                            if material_values is not None:
+                            if frozen_elements is not None:
+                                frozen_response(
+                                    e // 4,
+                                    e % 4,
+                                    I,
+                                    Q,
+                                    frozen_elements[0],
+                                    frozen_elements[2],
+                                    1,
+                                    force,
+                                    static_layout,
+                                )
+                            elif material_values is not None:
                                 row = material_maps[1][p]
                                 for k in T.unroll(3):
                                     force[k] += material_values[k, row]
@@ -251,7 +284,10 @@ def update_color(
                                     compact=compact_assembly,
                                 )
                 if material_mask & 4 and (
-                    diagnostic == -1 or diagnostic == 4 or diagnostic == 2
+                    frozen_elements is not None
+                    or diagnostic == -1
+                    or diagnostic == 4
+                    or diagnostic == 2
                 ):
                     for step in T.serial(
                         T.ceildiv(
@@ -283,7 +319,19 @@ def update_color(
                                     packed_offset(I, Field.tet_inc, static_layout) + p
                                 ],
                             )
-                            if material_values is not None:
+                            if frozen_elements is not None:
+                                frozen_response(
+                                    e // 4,
+                                    e % 4,
+                                    I,
+                                    Q,
+                                    frozen_elements[0],
+                                    frozen_elements[3],
+                                    2,
+                                    force,
+                                    static_layout,
+                                )
+                            elif material_values is not None:
                                 row = material_maps[2][p]
                                 for k in T.unroll(3):
                                     force[k] += material_values[k, row]
@@ -315,6 +363,25 @@ def update_color(
                                     bind_scalars=bind_assembly,
                                     compact=compact_assembly,
                                 )
+                if linearized is not None:
+                    ref, offsets, columns, matrix, values = linearized
+                    if lane == 0:
+                        for k in T.unroll(3):
+                            force[k] += values[k, v]
+                            for j in T.unroll(3):
+                                hessian[k, j] = values[3 + 3 * k + j, v]
+                    if frozen_elements is None:
+                        for step in T.serial(
+                            T.ceildiv(offsets[v + 1] - offsets[v], adj)
+                        ):
+                            p = offsets[v] + step * adj + lane
+                            if p < offsets[v + 1]:
+                                u = columns[p]
+                                for k in T.unroll(3):
+                                    for j in T.unroll(3):
+                                        force[k] -= matrix[3 * k + j, p] * (
+                                            Q[u, j] - ref[u, j]
+                                        )
                 for k in T.unroll(9 if symmetric else 12):
                     partial[i, lane, k] = assembly_entry(k, force, hessian, symmetric)
     T.reduce_sum(partial, total, dim=1)

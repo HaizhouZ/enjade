@@ -59,6 +59,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "symmetric",
             "four",
             "four_symmetric",
+            "linearized",
             "local",
             "history",
             "dat_fusion",
@@ -90,6 +91,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "symmetric",
             "four",
             "four_symmetric",
+            "linearized",
             "local",
             "history",
             "dat_fusion",
@@ -210,6 +212,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "symmetric",
             "four",
             "four_symmetric",
+            "linearized",
         ) or (enabled and kind in ("engineering", "history", "full"))
         if kind == "local_search":
             for batch, local, global_ in zip(
@@ -284,6 +287,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                 "symmetric",
                 "four",
                 "four_symmetric",
+                "linearized",
             ) or (enabled and kind in ("engineering", "local", "full")):
                 extent = max(
                     int(np.bincount(w.model.data["particle_colors"]).max())
@@ -339,6 +343,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                         "symmetric",
                         "four",
                         "four_symmetric",
+                        "linearized",
                     ),
                     contiguous=kind
                     in (
@@ -356,6 +361,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                         "symmetric",
                         "four",
                         "four_symmetric",
+                        "linearized",
                     )
                     or (enabled and kind in ("contiguous", "local_access")),
                     sparse=enabled and kind == "sparse_access",
@@ -374,6 +380,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                         "symmetric",
                         "four",
                         "four_symmetric",
+                        "linearized",
                     )
                     else None,
                 )
@@ -421,6 +428,12 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
 
             for group, _, stages, _ in sim.groups:
                 stages["sweep"] = CooperativeSweep(group)
+        if kind == "linearized" and enabled:
+            from vertex_lab.linearized_material import LinearizedLocal
+
+            for group, _, stages, _ in sim.groups:
+                stages["local"] = LinearizedLocal(group, compact=True)
+                stages["sweep_prepare"] = stages["local"].prepare
         if kind == "stream" and enabled:
             from vertex_lab.material_stream import StreamLocal
 
@@ -493,6 +506,19 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
     result["median_paired_complete_saving_ms"] = float(
         np.median(np.array(samples[False])[:, 0] - np.array(samples[True])[:, 0])
     )
+    if kind == "linearized":
+        result["scope"] += (
+            " Linearized is a changed numerical iteration: once-per-sweep element preparation and full sparse material blocks, original current contacts and per-color DAT. All preparation is timed; baseline uses offset specialization. No identical-trajectory claim."
+        )
+        result["extra_bytes"] = sum(
+            stages["local"].bytes for _, _, stages, _ in sim.groups
+        )
+        result["plan_seconds"] = sum(
+            stages["local"].plan_seconds for _, _, stages, _ in sim.groups
+        )
+        result["setup_seconds"] = sum(
+            stages["local"].setup_seconds for _, _, stages, _ in sim.groups
+        )
     return result
 
 
@@ -533,6 +559,7 @@ if __name__ == "__main__":
             "symmetric",
             "four",
             "four_symmetric",
+            "linearized",
             "local",
             "history",
             "dat_fusion",

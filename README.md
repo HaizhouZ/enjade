@@ -205,3 +205,15 @@ The velocity trace preserves the original driver and solver. It reports boundary
 ```
 
 Scaling uses independent copies of state110; heterogeneous states and group tails are checked against native outputs. These are prepared world-sweeps, not physical timesteps. Reset-inclusive throughput reaches about13k world-sweeps/s at8 worlds; at64 worlds, groups of8 achieve8.66k versus6.12k for separate-stream fusion. Each world currently has separate input data, read-only during the measured sweep; this does not imply unchanged topology or material state over a simulation. [Full metrics, resources and limitations](docs/records/world-throughput-results.json).
+
+## Experimental material linearization
+
+`Simulation(..., pipeline="linearized")` prepares each element once per sweep and applies the full material coupling through factored element operators across colors. Contact/inertia and per-color DAT remain current. This changes the nonlinear iteration; the default remains native VBD. See the [experiment](docs/contracts/linearized-material-experiment.md), [equation](docs/math/linearized-material.md) and [evidence](docs/records/runtime.md).
+
+```sh
+.venv/bin/python tests/check_linearized.py
+.venv/bin/python tests/check_linearized_small.py
+.venv/bin/python tests/check_linearized_lifecycle.py
+.venv/bin/python scripts/evaluate_linearized.py
+.venv/bin/python scripts/compare_material_cache.py --kind linearized --worlds 1 8 --repeats 15 --output results/linearized-paired.json
+```

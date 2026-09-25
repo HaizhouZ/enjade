@@ -172,7 +172,7 @@ def run(args):
             (r["max_contact_depth_mm"] for r in rows), default=None
         ),
         final=rows[-1] if rows else None,
-        scope="Full evolving physics with BVH refit/query, history hash, preparation, original per-color solves and completion checks. Frame timing includes root target construction/upload/assignment. Diagnostics, saving and rendering excluded. Running/capture completion is not grasp success.",
+        scope="Full evolving physics with BVH refit/query, history hash, all preparation, selected per-color solver and completion checks. Linearized freezes the material model within each sweep; other pipelines preserve native nonlinear material evaluation. Frame timing includes root target construction/upload/assignment. Diagnostics, saving and rendering excluded. Running/capture completion is not grasp success.",
     )
     if rows:
         report["world_position_difference_m"] = max(
@@ -222,6 +222,7 @@ if __name__ == "__main__":
             "deferred_neighborhood",
             "cooperative",
             "stream",
+            "linearized",
         ),
         default="split",
     )
