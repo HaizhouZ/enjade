@@ -32,3 +32,6 @@
 |four_symmetric|Diagnostic combination of four-way incidence accumulation and six-entry Hessian storage|
 |linearized|Independent experimental pipeline: refresh full element material linearization each sweep, use affine material force through colors, retain original current contact and per-color DAT; not equivalent to native nonlinear VBD|
 |element_assembly|Experimental Moto-style fixed element contribution slots and numerical-only reduction into force/diagonal, retaining full factored response; same equation and single vertex update as linearized. FullElementAssembly is the explicit full-matrix comparison|
+|physical vertex ordering|Bijection between stable external vertex identities and reordered storage of every vertex field and reference; sorting only a color index list is insufficient|
+|DAT component|Connected component of the current candidate-endpoint hypergraph; one candidate cannot span two components|
+|endpoint bank|Compact immutable color-entry or distinct next-color position/displacement storage for the complete DAT endpoint set|
