@@ -14,7 +14,15 @@ from vertex_lab.runtime import Simulation, device
 from vertex_lab.tile_worlds import make_world_stage
 
 
-def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
+def run(
+    worlds,
+    repeats,
+    kind="cache",
+    frame=110,
+    baseline_source=None,
+    material_baseline="native",
+    assembly_full=False,
+):
     model = Model.load("data/original-grasp-v3/model.npz")
     native = Path(
         "/home/harper/Documents/moto_sim/build/newton_dat_soft_gripper_2026-09-24/color_0/all-particles.npz"
@@ -60,6 +68,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "four",
             "four_symmetric",
             "linearized",
+            "element_assembly",
             "local",
             "history",
             "dat_fusion",
@@ -92,6 +101,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "four",
             "four_symmetric",
             "linearized",
+            "element_assembly",
             "local",
             "history",
             "dat_fusion",
@@ -143,6 +153,23 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             w.cursor,
             w.history_table,
         ]
+    if kind in ("linearized", "element_assembly"):
+
+        def keep(value):
+            if isinstance(value, torch.Tensor):
+                tensors.append(value)
+            elif isinstance(value, dict):
+                for item in value.values():
+                    keep(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    keep(item)
+
+        for batch in sim.runtime_batches:
+            keep(batch.storage)
+            keep(batch.trees)
+            if batch.search_cache is not None:
+                keep(vars(batch.search_cache))
     saved = [x.clone() for x in tensors]
 
     def restore():
@@ -172,6 +199,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             for b in sim.runtime_batches
         ]
     graphs = {}
+    graph_owners = []
     for enabled in (False, True):
         if kind in ("dat_fusion", "full", "sparse_access"):
             sim.dat_fused = enabled and kind != "sparse_access"
@@ -213,6 +241,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
             "four",
             "four_symmetric",
             "linearized",
+            "element_assembly",
         ) or (enabled and kind in ("engineering", "history", "full"))
         if kind == "local_search":
             for batch, local, global_ in zip(
@@ -288,6 +317,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                 "four",
                 "four_symmetric",
                 "linearized",
+                "element_assembly",
             ) or (enabled and kind in ("engineering", "local", "full")):
                 extent = max(
                     int(np.bincount(w.model.data["particle_colors"]).max())
@@ -344,6 +374,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                         "four",
                         "four_symmetric",
                         "linearized",
+                        "element_assembly",
                     ),
                     contiguous=kind
                     in (
@@ -362,6 +393,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                         "four",
                         "four_symmetric",
                         "linearized",
+                        "element_assembly",
                     )
                     or (enabled and kind in ("contiguous", "local_access")),
                     sparse=enabled and kind == "sparse_access",
@@ -381,6 +413,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
                         "four",
                         "four_symmetric",
                         "linearized",
+                        "element_assembly",
                     )
                     else None,
                 )
@@ -428,6 +461,22 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
 
             for group, _, stages, _ in sim.groups:
                 stages["sweep"] = CooperativeSweep(group)
+        if kind == "element_assembly":
+            from vertex_lab.element_assembly import ElementAssembly, FullElementAssembly
+            from vertex_lab.linearized_material import LinearizedLocal
+
+            for group, _, stages, _ in sim.groups:
+                if enabled or material_baseline == "linearized":
+                    stages["local"] = (
+                        (
+                            FullElementAssembly(group)
+                            if assembly_full
+                            else ElementAssembly(group)
+                        )
+                        if enabled
+                        else LinearizedLocal(group, compact=True)
+                    )
+                    stages["sweep_prepare"] = stages["local"].prepare
         if kind == "linearized" and enabled:
             from vertex_lab.linearized_material import LinearizedLocal
 
@@ -439,6 +488,7 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
 
             for group, _, stages, _ in sim.groups:
                 stages["local"] = StreamLocal(group)
+        graph_owners.extend(stages["local"] for _, _, stages, _ in sim.groups)
         restore()
         sim.enable_graph()
         graphs[enabled] = sim.graph
@@ -506,9 +556,11 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
     result["median_paired_complete_saving_ms"] = float(
         np.median(np.array(samples[False])[:, 0] - np.array(samples[True])[:, 0])
     )
-    if kind == "linearized":
+    if kind in ("linearized", "element_assembly"):
+        result["material_baseline"] = material_baseline
+        result["assembly_storage"] = "full" if assembly_full else "diagonal"
         result["scope"] += (
-            " Linearized is a changed numerical iteration: once-per-sweep element preparation and full sparse material blocks, original current contacts and per-color DAT. All preparation is timed; baseline uses offset specialization. No identical-trajectory claim."
+            " Sweep-linearized materials are a changed iteration relative to native VBD. Element assembly preserves the previous linearized equation, with different reduction order. All preparation, original current contacts and per-color DAT are timed. Native baseline uses offset specialization; material_baseline identifies any linearized baseline. Search/BVH buffers are restored as well as state/history. No identical-trajectory claim."
         )
         result["extra_bytes"] = sum(
             stages["local"].bytes for _, _, stages, _ in sim.groups
@@ -525,6 +577,10 @@ def run(worlds, repeats, kind="cache", frame=110, baseline_source=None):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--worlds", nargs="+", type=int, default=[1, 8])
+    p.add_argument(
+        "--material-baseline", choices=("native", "linearized"), default="native"
+    )
+    p.add_argument("--assembly-full", action="store_true")
     p.add_argument("--frame", type=int, default=110)
     p.add_argument(
         "--baseline-source", type=Path, default=Path("/tmp/vertex_lab_global_cache")
@@ -560,6 +616,7 @@ if __name__ == "__main__":
             "four",
             "four_symmetric",
             "linearized",
+            "element_assembly",
             "local",
             "history",
             "dat_fusion",
@@ -573,6 +630,16 @@ if __name__ == "__main__":
     a = p.parse_args()
     rows = []
     for n in a.worlds:
-        rows.append(run(n, a.repeats, a.kind, a.frame, a.baseline_source))
+        rows.append(
+            run(
+                n,
+                a.repeats,
+                a.kind,
+                a.frame,
+                a.baseline_source,
+                a.material_baseline,
+                a.assembly_full,
+            )
+        )
         a.output.write_text(json.dumps(rows, indent=2) + "\n")
         print(json.dumps(rows[-1]), flush=True)

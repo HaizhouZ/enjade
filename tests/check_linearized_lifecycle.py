@@ -1,5 +1,6 @@
 """Changed iteration: compare batching/capture against its own isolated worlds."""
 
+import os
 import json
 from pathlib import Path
 import sys
@@ -8,6 +9,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vertex_lab.runtime import Simulation, device
 from vertex_lab.model import cloth, tetrahedron
+
+
+PIPELINE = os.environ.get("VERTEX_TEST_PIPELINE", "linearized")
 
 
 def model(kind):
@@ -23,10 +27,8 @@ def model(kind):
 rows = []
 for kind in ("cloth", "tet"):
     m = model(kind)
-    batch = Simulation([m.clone(), m.clone()], sweeps=5, pipeline="linearized")
-    singles = [
-        Simulation([m.clone()], sweeps=5, pipeline="linearized") for _ in range(2)
-    ]
+    batch = Simulation([m.clone(), m.clone()], sweeps=5, pipeline=PIPELINE)
+    singles = [Simulation([m.clone()], sweeps=5, pipeline=PIPELINE) for _ in range(2)]
     error = 0.0
     for phase in ("deformed", "material", "zero", "replacement", "reset"):
         for sim in (batch, *singles):
@@ -71,4 +73,4 @@ for kind in ("cloth", "tet"):
     row = dict(kind=kind, phases=5, max_position_error_m=error)
     print(row, flush=True)
     rows.append(row)
-Path("results/linearized-lifecycle.json").write_text(json.dumps(rows, indent=2) + "\n")
+Path(f"results/{PIPELINE}-lifecycle.json").write_text(json.dumps(rows, indent=2) + "\n")

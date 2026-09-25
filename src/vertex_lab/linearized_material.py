@@ -202,8 +202,15 @@ def make_local(
     diagnostic: bool = False,
     compact: bool = False,
     counts: tuple = (0, 0, 0),
+    canonical: bool = False,
+    nentries: int = 0,
+    element_strides: tuple = (0, 0, 0),
 ):
     st, sz = (28, 43) if compact else (48, 102)
+    sb = 14
+    if element_strides[0]:
+        st, sb, sz = element_strides
+    entries = nentries if canonical else nnz
 
     @T.prim_func
     def main(
@@ -216,12 +223,15 @@ def make_local(
         AllKs: T.Tensor((worlds, cap), "float32"),
         Ref: T.Tensor((worlds, n, 3), "float32"),
         Offsets: T.Tensor((worlds, n + 1), "int32"),
-        Columns: T.Tensor((worlds, nnz), "int32"),
-        Matrix: T.Tensor((worlds, 9, nnz), "float32"),
+        Columns: T.Tensor((worlds, entries), "int32"),
+        Matrix: T.Tensor(
+            (worlds, nnz, 9) if canonical else (worlds, 9, nnz), "float32"
+        ),
         Values: T.Tensor((worlds, 12, n), "float32"),
         Tri: T.Tensor((worlds, st, max(1, counts[0])), "float32"),
-        Bend: T.Tensor((worlds, 14, max(1, counts[1])), "float32"),
+        Bend: T.Tensor((worlds, sb, max(1, counts[1])), "float32"),
         Tet: T.Tensor((worlds, sz, max(1, counts[2])), "float32"),
+        BlockRefs: T.Tensor((worlds, entries if canonical else 1), "int32"),
         Out: T.Tensor((worlds, n, 12), "float32"),
         color: T.int32,
     ):
@@ -249,10 +259,12 @@ def make_local(
                 Offsets.access_ptr("rw", offset=world * (n + 1)), (n + 1,), "int32"
             )
             C = T.make_tensor(
-                Columns.access_ptr("rw", offset=world * nnz), (nnz,), "int32"
+                Columns.access_ptr("rw", offset=world * entries), (entries,), "int32"
             )
             A = T.make_tensor(
-                Matrix.access_ptr("rw", offset=world * 9 * nnz), (9, nnz), "float32"
+                Matrix.access_ptr("rw", offset=world * 9 * nnz),
+                (nnz, 9) if canonical else (9, nnz),
+                "float32",
             )
             V = T.make_tensor(
                 Values.access_ptr("rw", offset=world * 12 * n), (12, n), "float32"
@@ -266,14 +278,21 @@ def make_local(
                 "float32",
             )
             bend = T.make_tensor(
-                Bend.access_ptr("rw", offset=world * 14 * max(1, counts[1])),
-                (14, max(1, counts[1])),
+                Bend.access_ptr("rw", offset=world * sb * max(1, counts[1])),
+                (sb, max(1, counts[1])),
                 "float32",
             )
             tet = T.make_tensor(
                 Tet.access_ptr("rw", offset=world * sz * max(1, counts[2])),
                 (sz, max(1, counts[2])),
                 "float32",
+            )
+            B = T.make_tensor(
+                BlockRefs.access_ptr(
+                    "rw", offset=world * (entries if canonical else 1)
+                ),
+                (entries if canonical else 1,),
+                "int32",
             )
             partial = T.alloc_fragment((16, 8, 12), "float32")
             total = T.alloc_fragment((16, 12), "float32")
@@ -303,6 +322,7 @@ def make_local(
                 material_mask=7 if compact else 0,
                 frozen_elements=(R, tri, bend, tet) if compact else None,
                 linearized=(R, O, C, A, V),
+                canonical_refs=B if canonical else None,
                 diagnostic=0 if diagnostic else -1,
                 Output=output,
             )
@@ -365,6 +385,7 @@ class LinearizedLocal:
         self.ref = torch.empty((nw, w.n, 3), device=dev)
         self.matrix = torch.empty((nw, 9, nnz), device=dev)
         self.values = torch.empty((nw, 12, w.n), device=dev)
+        self.block_refs = torch.zeros((nw, 1), dtype=torch.int32, device=dev)
         self.out = torch.empty((nw, w.n, 12), device=dev)
         self.plan_seconds = time.perf_counter() - start
         header = tuple(int(x) for x in w.header)
@@ -440,6 +461,7 @@ class LinearizedLocal:
             self.matrix,
             self.values,
             *self.elements,
+            self.block_refs,
             self.out,
             color,
         )
@@ -454,6 +476,7 @@ class LinearizedLocal:
             self.matrix,
             self.values,
             *self.elements,
+            self.block_refs,
             self.out,
             color,
         )
@@ -472,6 +495,7 @@ class LinearizedLocal:
                 self.matrix,
                 self.values,
                 self.out,
+                self.block_refs,
                 *self.elements,
             ]
         )

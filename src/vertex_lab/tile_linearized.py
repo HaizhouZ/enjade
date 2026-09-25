@@ -5,6 +5,7 @@ import tilelang.language.common as T
 from .tile_backend import jit
 from .tile_math import cross, dot, determinant, signed_floor
 from .fields import Field
+from .tile_element_contributions import write_contributions
 
 
 @jit
@@ -17,10 +18,21 @@ def make_prepare(
     kind: int,
     layout: tuple,
     compact: bool = False,
+    contributions: bool = False,
+    diagonal_contributions: bool = False,
 ):
+    assert not (contributions or diagonal_contributions) or compact
+    assert not (contributions and diagonal_contributions)
     dim = 2 if kind == 0 else 3
     degree = 3 if kind == 0 else 4
     stride = ((28, 14, 43) if compact else (48, 14, 102))[kind]
+    output_stride = (
+        stride + 9 * degree
+        if diagonal_contributions
+        else (54 if kind == 0 else 90)
+        if contributions
+        else stride
+    )
     index_field = (Field.tri_indices, Field.edge_indices, Field.tet_indices)[kind]
 
     @T.prim_func
@@ -28,7 +40,7 @@ def make_prepare(
         AllI: T.Tensor((worlds, ni), "int32"),
         AllF: T.Tensor((worlds, nf), "float32"),
         Q: T.Tensor((worlds, n, 3), "float32"),
-        E: T.Tensor((worlds, stride, max(1, ne)), "float32"),
+        E: T.Tensor((worlds, output_stride, max(1, ne)), "float32"),
     ):
         with T.Kernel(T.ceildiv(max(1, ne), 64), worlds) as (bx, world):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
@@ -38,8 +50,9 @@ def make_prepare(
             for lane in T.Parallel(64):
                 e = bx * 64 + lane
                 if e < ne:
+                    value = T.alloc_local((stride,), "float32")
                     for k in T.serial(stride):
-                        E[world, k, e] = 0.0
+                        value[k] = 0.0
                     dt = F[layout[Field.dt]]
                     if kind != 1:
                         mu = T.alloc_var(
@@ -231,32 +244,24 @@ def make_prepare(
                                                         )
                             for i in T.unroll(degree):
                                 for j in T.unroll(dim):
-                                    E[world, dim * i + j, e] = shape[i, j]
+                                    value[dim * i + j] = shape[i, j]
                             for u in T.unroll(dim * 3):
-                                E[world, degree * dim + u, e] = (
-                                    -measure * p[u // 3, u % 3]
-                                )
+                                value[degree * dim + u] = -measure * p[u // 3, u % 3]
                                 if compact:
-                                    E[world, degree * dim + dim * 3 + u, e] = f[
-                                        u // 3, u % 3
-                                    ]
-                                    E[world, degree * dim + dim * 6 + u, e] = g[
-                                        u // 3, u % 3
-                                    ]
+                                    value[degree * dim + dim * 3 + u] = f[u // 3, u % 3]
+                                    value[degree * dim + dim * 6 + u] = g[u // 3, u % 3]
                                 else:
                                     for v in T.unroll(dim * 3):
-                                        E[
-                                            world,
-                                            degree * dim + dim * 3 + u * dim * 3 + v,
-                                            e,
+                                        value[
+                                            degree * dim + dim * 3 + u * dim * 3 + v
                                         ] = measure * h[u, v]
                             if compact:
-                                E[world, degree * dim + dim * 9, e] = measure * mu
-                                E[world, degree * dim + dim * 9 + 1, e] = measure * ln
-                                E[world, degree * dim + dim * 9 + 2, e] = (
+                                value[degree * dim + dim * 9] = measure * mu
+                                value[degree * dim + dim * 9 + 1] = measure * ln
+                                value[degree * dim + dim * 9 + 2] = (
                                     measure * T.max(s, 0.0) / J if kind == 0 else 0.0
                                 )
-                                E[world, degree * dim + dim * 9 + 3, e] = (
+                                value[degree * dim + dim * 9 + 3] = (
                                     measure * T.max(damp, 0.0) / dt
                                 )
                     else:
@@ -346,11 +351,21 @@ def make_prepare(
                                         else 0.0,
                                     )
                                     for k in T.unroll(3):
-                                        E[world, 3 * i + k, e] = n1[k] * (u / l1) + n2[
-                                            k
-                                        ] * (v / l2)
-                                E[world, 12, e] = fc
-                                E[world, 13, e] = hc
+                                        value[3 * i + k] = n1[k] * (u / l1) + n2[k] * (
+                                            v / l2
+                                        )
+                                value[12] = fc
+                                value[13] = hc
+
+                    if contributions:
+                        write_contributions(value, E, world, e, kind)
+                    else:
+                        for k in T.unroll(stride):
+                            E[world, k, e] = value[k]
+                    if diagonal_contributions:
+                        write_contributions(
+                            value, E, world, e, kind, diagonal_only=True
+                        )
 
     return main
 

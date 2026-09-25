@@ -17,7 +17,7 @@ from vertex_lab.fields import Field
 from simulate_grasp import metrics, volumes
 
 
-def run(frame, repeats):
+def run(frame, repeats, pipeline="linearized"):
     model = Model.load("data/original-grasp-v3/model.npz")
     motion = dict(np.load("data/original-grasp-v3/motion.npz"))
     native = Path(
@@ -41,7 +41,13 @@ def run(frame, repeats):
     sim.step()
     group, args, stages, nc = sim.groups[0]
     original = stages["local"]
-    candidate = LinearizedLocal(group, compact=True)
+    from vertex_lab.element_assembly import ElementAssembly
+
+    candidate = (
+        ElementAssembly(group)
+        if pipeline == "element_assembly"
+        else LinearizedLocal(group, compact=True)
+    )
     tensors = []
 
     def keep(x):
@@ -75,7 +81,7 @@ def run(frame, repeats):
     for budget in (5, 10, 20, 50):
         sim.sweeps = budget
         graphs = {}
-        for mode in ("native", "linearized"):
+        for mode in ("native", pipeline):
             stages["local"] = original if mode == "native" else candidate
             if mode == "native":
                 stages.pop("sweep_prepare", None)
@@ -88,9 +94,7 @@ def run(frame, repeats):
         endpoints = {}
         for repeat in range(repeats + 2):
             for mode in (
-                ("native", "linearized")
-                if repeat % 2 == 0
-                else ("linearized", "native")
+                ("native", pipeline) if repeat % 2 == 0 else (pipeline, "native")
             ):
                 restore()
                 torch.cuda.synchronize()
@@ -132,13 +136,11 @@ def run(frame, repeats):
                     )
                     rows.append(row)
                     states[f"{mode}_{budget}"] = endpoints[mode]
-        difference = np.linalg.norm(
-            endpoints["native"] - endpoints["linearized"], axis=1
-        )
+        difference = np.linalg.norm(endpoints["native"] - endpoints[pipeline], axis=1)
         for row in rows[-2:]:
             row["paired_max_position_difference_m"] = float(difference.max())
         print(json.dumps(rows[-2:]), flush=True)
-    np.savez_compressed(f"results/linearized-state-{frame}.npz", **states)
+    np.savez_compressed(f"results/{pipeline}-state-{frame}.npz", **states)
     return dict(
         frame=frame,
         rows=rows,
@@ -150,6 +152,9 @@ def run(frame, repeats):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--frames", nargs="+", type=int, default=[56, 110, 156])
+    p.add_argument(
+        "--pipeline", choices=("linearized", "element_assembly"), default="linearized"
+    )
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument(
         "--output", type=Path, default=Path("results/linearized-states.json")
@@ -157,5 +162,5 @@ if __name__ == "__main__":
     a = p.parse_args()
     results = []
     for f in a.frames:
-        results.append(run(f, a.repeats))
+        results.append(run(f, a.repeats, a.pipeline))
         a.output.write_text(json.dumps(results, indent=2) + "\n")

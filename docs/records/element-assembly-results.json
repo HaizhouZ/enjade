@@ -1,0 +1,4102 @@
+{
+  "algorithm": "Moto-style final element force/diagonal contributions; corner source lists shared across components, compensated numerical-only reduction directly into vertex force/diagonal. Original full factored neighbor response, same equation and one vertex update as prior linearized. Full canonical matrix and scalar-index prototypes are separate comparisons. No strong-local iterations; not native nonlinear VBD equivalence.",
+  "sources": {
+    "src/vertex_lab/element_assembly.py": "382bca58aa61184639362842f36c3e2f5fbd20e2bbbbaf88d3314a3cb1dd330b",
+    "src/vertex_lab/tile_element_contributions.py": "ff539eb1d111f882a14a84867dda8e83a6006b044655a41ed29be5624ab46264",
+    "src/vertex_lab/tile_linearized.py": "b22b06a85d4ccd8053e1df880b2906173d81d5e4389d0874e8a3632f9e2bf694",
+    "src/vertex_lab/linearized_material.py": "ae1035a0f30652d78a7a3e41767bff96bd7c55a5392873550036e2798e2a6baf",
+    "src/vertex_lab/tile_sweep.py": "00c075e1efa0cd05dc773ab7407c53331ecc1fe2dbf2354946ccaf04427dddc5",
+    "src/vertex_lab/runtime.py": "f72d7b61d87f389f0ac8ebaaef21e97f02a67f34d0a6fa1062cb948c6a7f7d5f",
+    "scripts/compare_material_cache.py": "1095d3a140da9358d5d2a07c4520fc1231af85b1429165335051b17beb725b85",
+    "scripts/evaluate_linearized.py": "f8687fc4aa2b2ba494d290b96885ba97f6d9917724a2d5f3647752f773147a0a",
+    "scripts/profile_element_assembly.py": "3b70f5a7612a348a64653e219fc9144bdbc46545477dfe2e2db17b5bdfc76823",
+    "scripts/simulate_grasp.py": "7777fbde3b48161232ace5a174ad696518a940c59480ec7cb2a7caa2bdc4db29",
+    "scripts/summarize_element_assembly.py": "41bf0701c823526938bb34d27e1ec1973bd9ee2b0183f6fd486737726c5129d7",
+    "tests/check_linearized.py": "b52978c85a7e295a4f720cb666f59fb061eb7937977329da78bb32de3b36bc47",
+    "tests/check_linearized_small.py": "283e67c9f4cf660c12ea48697b3d440c3985179d5a12acee3e9769c39296d71d",
+    "tests/check_linearized_lifecycle.py": "a37c48719e3db7d4c039f9f0c4ad22faf7577a0793b59c17737ec1a9a661bf20",
+    "tests/check_element_assembly_worlds.py": "9c49be653364f34cdb7752502d86c3fa6eab5a4d4c6372d3c2307d3ffc2d5054",
+    "tests/linearized_reference.py": "2e156c886cbc3b75447c528802781414adcedf1354ec84aa3c680dced4fe9348"
+  },
+  "validation": {
+    "small": {
+      "finite_difference_error": 5.7830476407616516e-08,
+      "cases": [
+        {
+          "kind": "cloth",
+          "max_block_error": 0.00011741153389266401
+        },
+        {
+          "kind": "tet",
+          "max_block_error": 0.00018654454061106662
+        }
+      ]
+    },
+    "lifecycle": [
+      {
+        "kind": "cloth",
+        "phases": 5,
+        "max_position_error_m": 0.0
+      },
+      {
+        "kind": "tet",
+        "phases": 5,
+        "max_position_error_m": 0.0
+      }
+    ],
+    "worlds": {
+      "canonical_block_counts": [
+        70,
+        71
+      ],
+      "max_position_error_m": 0.0,
+      "steps": 3,
+      "corner_counts": [
+        138,
+        138
+      ]
+    }
+  },
+  "native_validation": [
+    {
+      "frame": 56,
+      "dat_remote_vertex_changes": 0,
+      "max_cpu_color_displacement_error_m": 2.6830093702301383e-11,
+      "force_error_N": 3.7550926208496094e-06,
+      "diagonal_error_N_per_m": 0.02734375,
+      "cpu_block_max_abs": 0.031861813222349156,
+      "translation_error": 2.2737367544323206e-12,
+      "symmetry_error": 3.637978807091713e-12,
+      "affine_force_error_N": 6.556510925292969e-07,
+      "storage_bytes": 8811760,
+      "nnz": 1
+    },
+    {
+      "frame": 110,
+      "dat_remote_vertex_changes": 1,
+      "max_cpu_color_displacement_error_m": 2.9103830456733704e-11,
+      "force_error_N": 5.109701305627823e-06,
+      "diagonal_error_N_per_m": 0.021484375,
+      "cpu_block_max_abs": 0.038201249451958574,
+      "translation_error": 2.2737367544323206e-12,
+      "symmetry_error": 3.637978807091713e-12,
+      "affine_force_error_N": 5.364418029785156e-07,
+      "storage_bytes": 8811760,
+      "nnz": 1
+    },
+    {
+      "frame": 156,
+      "dat_remote_vertex_changes": 0,
+      "max_cpu_color_displacement_error_m": 4.547473508864641e-11,
+      "force_error_N": 3.9737788029015064e-06,
+      "diagonal_error_N_per_m": 0.0234375,
+      "cpu_block_max_abs": 0.055513983374112286,
+      "translation_error": 2.2737367544323206e-12,
+      "symmetry_error": 2.7284841053187847e-12,
+      "affine_force_error_N": 4.172325134277344e-07,
+      "storage_bytes": 8811760,
+      "nnz": 1
+    }
+  ],
+  "paired_native": [
+    {
+      "worlds": 1,
+      "frame": 110,
+      "sweeps": 50,
+      "repeats": 21,
+      "ablation": "element_assembly",
+      "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+      "uncached": {
+        "complete_ms": {
+          "p50": 9.236729994881898,
+          "p95": 12.399538012687117,
+          "p99": 12.458425189834088
+        },
+        "gpu_ms_p50": 9.072640419006348,
+        "world_substeps_per_second": 108.26342228841844,
+        "max_repeat_position_spread_m": 6.535649299621582e-05,
+        "samples_ms": [
+          [
+            12.399538012687117,
+            12.315648078918457
+          ],
+          [
+            11.816603015176952,
+            11.74118423461914
+          ],
+          [
+            11.817791004432365,
+            11.6079683303833
+          ],
+          [
+            12.473146984120831,
+            12.403712272644043
+          ],
+          [
+            9.076451999135315,
+            9.010175704956055
+          ],
+          [
+            9.065768012078479,
+            9.000960350036621
+          ],
+          [
+            9.197551000397652,
+            9.135104179382324
+          ],
+          [
+            8.911426004488021,
+            8.845312118530273
+          ],
+          [
+            8.891242992831394,
+            8.822431564331055
+          ],
+          [
+            9.645140991779044,
+            8.9749116897583
+          ],
+          [
+            8.854437997797504,
+            8.78377628326416
+          ],
+          [
+            9.26641098340042,
+            9.196191787719727
+          ],
+          [
+            9.275909018469974,
+            9.091008186340332
+          ],
+          [
+            9.148873999947682,
+            9.072640419006348
+          ],
+          [
+            9.242665983038023,
+            9.166848182678223
+          ],
+          [
+            8.871060010278597,
+            8.80128002166748
+          ],
+          [
+            9.06695399316959,
+            8.992768287658691
+          ],
+          [
+            9.236729994881898,
+            9.026559829711914
+          ],
+          [
+            10.116474993992597,
+            9.950112342834473
+          ],
+          [
+            10.897679982008412,
+            10.82367992401123
+          ],
+          [
+            9.220108011504635,
+            9.063199996948242
+          ]
+        ]
+      },
+      "cached": {
+        "complete_ms": {
+          "p50": 12.746212974889204,
+          "p95": 16.173774987692013,
+          "p99": 16.192771011264995
+        },
+        "gpu_ms_p50": 12.675071716308594,
+        "world_substeps_per_second": 78.45467528041932,
+        "max_repeat_position_spread_m": 2.473592758178711e-05,
+        "samples_ms": [
+          [
+            16.19752001715824,
+            16.090112686157227
+          ],
+          [
+            16.173774987692013,
+            15.952896118164062
+          ],
+          [
+            16.03843001066707,
+            15.830016136169434
+          ],
+          [
+            13.324397994438186,
+            13.253631591796875
+          ],
+          [
+            12.600182002643123,
+            12.53171157836914
+          ],
+          [
+            12.505203019827604,
+            12.349184036254883
+          ],
+          [
+            12.246383994352072,
+            11.984512329101562
+          ],
+          [
+            12.889867997728288,
+            12.82630443572998
+          ],
+          [
+            12.851876992499456,
+            12.782591819763184
+          ],
+          [
+            12.930235010571778,
+            12.86451244354248
+          ],
+          [
+            12.295060994802043,
+            12.221440315246582
+          ],
+          [
+            12.746212974889204,
+            12.675071716308594
+          ],
+          [
+            12.437530007446185,
+            12.365823745727539
+          ],
+          [
+            12.498078984208405,
+            12.3340482711792
+          ],
+          [
+            12.895805004518479,
+            12.825599670410156
+          ],
+          [
+            12.365109025267884,
+            12.261088371276855
+          ],
+          [
+            12.89224301581271,
+            12.814335823059082
+          ],
+          [
+            12.961102998815477,
+            12.875776290893555
+          ],
+          [
+            12.680915009696037,
+            12.577792167663574
+          ],
+          [
+            12.742651015287265,
+            12.670783996582031
+          ],
+          [
+            12.564564007334411,
+            12.501664161682129
+          ]
+        ]
+      },
+      "max_paired_position_difference_m": 4.684925079345703e-05,
+      "median_paired_complete_saving_ms": -3.4798019914887846,
+      "material_baseline": "native",
+      "assembly_storage": "diagonal",
+      "extra_bytes": 8811760,
+      "plan_seconds": 0.0036614460113923997,
+      "setup_seconds": 6.584469206020003
+    },
+    {
+      "worlds": 8,
+      "frame": 110,
+      "sweeps": 50,
+      "repeats": 21,
+      "ablation": "element_assembly",
+      "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+      "uncached": {
+        "complete_ms": {
+          "p50": 38.330123003106564,
+          "p95": 42.606564005836844,
+          "p99": 45.69814880378544
+        },
+        "gpu_ms_p50": 37.5623664855957,
+        "world_substeps_per_second": 208.71313142803166,
+        "max_repeat_position_spread_m": 6.526708602905273e-05,
+        "samples_ms": [
+          [
+            42.21121201408096,
+            41.89491271972656
+          ],
+          [
+            37.196300021605566,
+            36.95596694946289
+          ],
+          [
+            42.606564005836844,
+            42.29939270019531
+          ],
+          [
+            36.302305990830064,
+            35.348480224609375
+          ],
+          [
+            39.566038991324604,
+            39.384063720703125
+          ],
+          [
+            35.15068499837071,
+            34.99212646484375
+          ],
+          [
+            40.66186401178129,
+            40.377342224121094
+          ],
+          [
+            35.493798000970855,
+            34.676734924316406
+          ],
+          [
+            38.251762016443536,
+            37.513214111328125
+          ],
+          [
+            34.26856399164535,
+            33.503231048583984
+          ],
+          [
+            38.67204597918317,
+            38.46963119506836
+          ],
+          [
+            34.439526993082836,
+            34.26611328125
+          ],
+          [
+            38.330123003106564,
+            37.5623664855957
+          ],
+          [
+            34.481083013815805,
+            34.31526565551758
+          ],
+          [
+            39.00685199187137,
+            38.20518493652344
+          ],
+          [
+            38.412043009884655,
+            37.60639953613281
+          ],
+          [
+            46.47104500327259,
+            45.65913772583008
+          ],
+          [
+            34.13797097164206,
+            33.146881103515625
+          ],
+          [
+            38.472592015750706,
+            37.7209587097168
+          ],
+          [
+            33.98718999233097,
+            33.214080810546875
+          ],
+          [
+            38.33012701943517,
+            37.5838737487793
+          ]
+        ]
+      },
+      "cached": {
+        "complete_ms": {
+          "p50": 86.23772399732843,
+          "p95": 92.07182499812916,
+          "p99": 93.43477940419689
+        },
+        "gpu_ms_p50": 85.38931274414062,
+        "world_substeps_per_second": 92.76682673406168,
+        "max_repeat_position_spread_m": 2.4691224098205566e-05,
+        "samples_ms": [
+          [
+            92.07182499812916,
+            91.831298828125
+          ],
+          [
+            88.45073598786257,
+            88.1797103881836
+          ],
+          [
+            93.77551800571382,
+            93.31507110595703
+          ],
+          [
+            82.46822300134227,
+            82.2261734008789
+          ],
+          [
+            87.91292301611975,
+            87.70150756835938
+          ],
+          [
+            80.68380400072783,
+            79.89965057373047
+          ],
+          [
+            86.23772399732843,
+            85.38931274414062
+          ],
+          [
+            80.57101600570604,
+            80.3529281616211
+          ],
+          [
+            85.31523699639365,
+            85.05548858642578
+          ],
+          [
+            80.7016130129341,
+            80.39116668701172
+          ],
+          [
+            84.69668301404454,
+            84.32742309570312
+          ],
+          [
+            80.83339800941758,
+            80.00819396972656
+          ],
+          [
+            87.23382800235413,
+            86.54847717285156
+          ],
+          [
+            80.50810001441278,
+            79.70098876953125
+          ],
+          [
+            87.8108280012384,
+            86.85977935791016
+          ],
+          [
+            88.89477999764495,
+            88.61901092529297
+          ],
+          [
+            88.77130699693225,
+            87.74553680419922
+          ],
+          [
+            80.76929301023483,
+            80.55680084228516
+          ],
+          [
+            86.36357900104485,
+            86.12249755859375
+          ],
+          [
+            78.95281398668885,
+            78.76777648925781
+          ],
+          [
+            87.19228298286907,
+            86.42867279052734
+          ]
+        ]
+      },
+      "max_paired_position_difference_m": 4.729628562927246e-05,
+      "median_paired_complete_saving_ms": -46.63132203859277,
+      "material_baseline": "native",
+      "assembly_storage": "diagonal",
+      "extra_bytes": 70494080,
+      "plan_seconds": 0.02053570601856336,
+      "setup_seconds": 11.033872497006087
+    }
+  ],
+  "paired_linearized": [
+    {
+      "worlds": 1,
+      "frame": 110,
+      "sweeps": 50,
+      "repeats": 21,
+      "ablation": "element_assembly",
+      "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+      "uncached": {
+        "complete_ms": {
+          "p50": 12.112254975363612,
+          "p95": 15.524392016232014,
+          "p99": 15.925205615349114
+        },
+        "gpu_ms_p50": 12.041215896606445,
+        "world_substeps_per_second": 82.56100965790475,
+        "max_repeat_position_spread_m": 1.7330050468444824e-05,
+        "samples_ms": [
+          [
+            15.390232991194353,
+            15.310591697692871
+          ],
+          [
+            15.513705991907045,
+            15.441920280456543
+          ],
+          [
+            15.524392016232014,
+            15.454208374023438
+          ],
+          [
+            16.02540901512839,
+            15.373184204101562
+          ],
+          [
+            11.391598003683612,
+            11.321120262145996
+          ],
+          [
+            12.45892999577336,
+            12.389375686645508
+          ],
+          [
+            12.090884003555402,
+            12.021568298339844
+          ],
+          [
+            11.61598801263608,
+            11.547648429870605
+          ],
+          [
+            12.171618000138551,
+            12.089344024658203
+          ],
+          [
+            12.100382999051362,
+            11.94700813293457
+          ],
+          [
+            11.843937973026186,
+            11.757311820983887
+          ],
+          [
+            11.403470998629928,
+            11.328512191772461
+          ],
+          [
+            12.396006000926718,
+            12.318719863891602
+          ],
+          [
+            12.112254975363612,
+            12.035072326660156
+          ],
+          [
+            11.909235996427014,
+            11.844608306884766
+          ],
+          [
+            12.108692986657843,
+            12.041215896606445
+          ],
+          [
+            12.409065995598212,
+            12.331007957458496
+          ],
+          [
+            11.819006002042443,
+            11.750368118286133
+          ],
+          [
+            12.470802990719676,
+            12.395423889160156
+          ],
+          [
+            12.264221993973479,
+            12.195743560791016
+          ],
+          [
+            11.934169015148655,
+            11.847519874572754
+          ]
+        ]
+      },
+      "cached": {
+        "complete_ms": {
+          "p50": 12.834099004976451,
+          "p95": 16.007600002922118,
+          "p99": 16.01804718375206
+        },
+        "gpu_ms_p50": 12.742655754089355,
+        "world_substeps_per_second": 77.91742915589538,
+        "max_repeat_position_spread_m": 2.4393200874328613e-05,
+        "samples_ms": [
+          [
+            16.007600002922118,
+            15.937536239624023
+          ],
+          [
+            16.020658978959545,
+            15.947775840759277
+          ],
+          [
+            15.931617002934217,
+            15.850496292114258
+          ],
+          [
+            15.979106014128774,
+            15.90783977508545
+          ],
+          [
+            15.413979010190815,
+            15.343615531921387
+          ],
+          [
+            12.834099004976451,
+            12.761088371276855
+          ],
+          [
+            12.739119003526866,
+            12.670975685119629
+          ],
+          [
+            12.333082006080076,
+            12.241920471191406
+          ],
+          [
+            12.908894976135343,
+            12.812064170837402
+          ],
+          [
+            12.917204992845654,
+            12.853055953979492
+          ],
+          [
+            13.076297007501125,
+            12.984224319458008
+          ],
+          [
+            12.860218004789203,
+            12.628576278686523
+          ],
+          [
+            12.821039999835193,
+            12.742655754089355
+          ],
+          [
+            12.143123021814972,
+            11.987968444824219
+          ],
+          [
+            12.466052983654663,
+            12.393471717834473
+          ],
+          [
+            12.5562839966733,
+            12.339200019836426
+          ],
+          [
+            12.88396297604777,
+            12.815360069274902
+          ],
+          [
+            11.98521998594515,
+            11.912192344665527
+          ],
+          [
+            12.657200015382841,
+            12.449631690979004
+          ],
+          [
+            12.619207991519943,
+            12.55014419555664
+          ],
+          [
+            12.67619599821046,
+            12.523520469665527
+          ]
+        ]
+      },
+      "max_paired_position_difference_m": 2.3439526557922363e-05,
+      "median_paired_complete_saving_ms": -0.5069529870525002,
+      "material_baseline": "linearized",
+      "assembly_storage": "diagonal",
+      "extra_bytes": 8811760,
+      "plan_seconds": 0.0035308609949424863,
+      "setup_seconds": 0.3837454720051028
+    },
+    {
+      "worlds": 8,
+      "frame": 110,
+      "sweeps": 50,
+      "repeats": 21,
+      "ablation": "element_assembly",
+      "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+      "uncached": {
+        "complete_ms": {
+          "p50": 73.61032100743614,
+          "p95": 78.67986100609414,
+          "p99": 81.2034665781539
+        },
+        "gpu_ms_p50": 73.2252197265625,
+        "world_substeps_per_second": 108.68041180246772,
+        "max_repeat_position_spread_m": 2.5272369384765625e-05,
+        "samples_ms": [
+          [
+            73.62456902046688,
+            72.8094711303711
+          ],
+          [
+            72.39339701482095,
+            71.69535827636719
+          ],
+          [
+            76.61167401238345,
+            76.25625610351562
+          ],
+          [
+            73.61032100743614,
+            73.48633575439453
+          ],
+          [
+            73.40017901151441,
+            72.52684783935547
+          ],
+          [
+            74.49363201158121,
+            73.2252197265625
+          ],
+          [
+            81.83436797116883,
+            81.52371215820312
+          ],
+          [
+            78.67986100609414,
+            77.63763427734375
+          ],
+          [
+            75.14068501768634,
+            74.26764678955078
+          ],
+          [
+            73.10100001632236,
+            72.32614135742188
+          ],
+          [
+            74.21107302070595,
+            73.37062072753906
+          ],
+          [
+            72.23906100261956,
+            71.49056243896484
+          ],
+          [
+            73.27434400212951,
+            72.5032958984375
+          ],
+          [
+            72.39103398751467,
+            71.59398651123047
+          ],
+          [
+            73.82403800147586,
+            73.6552963256836
+          ],
+          [
+            72.33404699945822,
+            72.1233901977539
+          ],
+          [
+            74.65867101564072,
+            74.52467346191406
+          ],
+          [
+            72.55487400107086,
+            72.26982116699219
+          ],
+          [
+            73.39070001034997,
+            73.231201171875
+          ],
+          [
+            73.12831899616867,
+            72.8616943359375
+          ],
+          [
+            74.04249699902721,
+            73.93049621582031
+          ]
+        ]
+      },
+      "cached": {
+        "complete_ms": {
+          "p50": 87.93085999786854,
+          "p95": 90.22818499943241,
+          "p99": 92.56278820103034
+        },
+        "gpu_ms_p50": 87.05741119384766,
+        "world_substeps_per_second": 90.98057269306727,
+        "max_repeat_position_spread_m": 2.504885196685791e-05,
+        "samples_ms": [
+          [
+            85.70002799388021,
+            85.58386993408203
+          ],
+          [
+            87.0273670007009,
+            86.72870635986328
+          ],
+          [
+            89.98954101116396,
+            89.87513732910156
+          ],
+          [
+            85.8294380013831,
+            85.70662689208984
+          ],
+          [
+            87.93085999786854,
+            87.05741119384766
+          ],
+          [
+            85.66678798524663,
+            84.92851257324219
+          ],
+          [
+            89.55382998101413,
+            89.33683013916016
+          ],
+          [
+            88.24430001550354,
+            88.0005111694336
+          ],
+          [
+            90.22818499943241,
+            90.11167907714844
+          ],
+          [
+            87.06061699194834,
+            86.2402572631836
+          ],
+          [
+            88.21936798631214,
+            87.4065933227539
+          ],
+          [
+            85.66442198934965,
+            85.32991790771484
+          ],
+          [
+            86.39933000085875,
+            86.14399719238281
+          ],
+          [
+            86.59047598484904,
+            86.46451568603516
+          ],
+          [
+            93.14643900142983,
+            92.96691131591797
+          ],
+          [
+            88.12202099943534,
+            87.4065933227539
+          ],
+          [
+            88.57198600890115,
+            87.75167846679688
+          ],
+          [
+            85.00550899771042,
+            84.81791687011719
+          ],
+          [
+            88.0899730254896,
+            87.74246215820312
+          ],
+          [
+            86.5441809874028,
+            86.40921783447266
+          ],
+          [
+            89.18461200664751,
+            89.06524658203125
+          ]
+        ]
+      },
+      "max_paired_position_difference_m": 2.4810433387756348e-05,
+      "median_paired_complete_saving_ms": -13.913314993260428,
+      "material_baseline": "linearized",
+      "assembly_storage": "diagonal",
+      "extra_bytes": 70494080,
+      "plan_seconds": 0.02040753699839115,
+      "setup_seconds": 0.391164842993021
+    }
+  ],
+  "same_state": [
+    {
+      "frame": 56,
+      "rows": [
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45303580164909363,
+          "cloth_max_z_mm": 4.995161533355713,
+          "loaded_contacts": [
+            0,
+            26
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.501405954360962
+          ],
+          "max_contact_depth_mm": 0.1480085253715515,
+          "min_tet_volume_ratio": 0.5746989523498572,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.570019543170929,
+          "candidates": 118,
+          "contacts": 5676,
+          "mode": "native",
+          "sweeps": 5,
+          "complete_ms_p50": 3.274426009738818,
+          "force_residual_max_N": 0.7385739088058472,
+          "force_residual_rms_N": 0.026182178407907486,
+          "max_speed_m_per_s": 0.45427805185317993,
+          "kinetic_energy_J": 0.0007543456158600748,
+          "paired_max_position_difference_m": 1.7106305676861666e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.4526609182357788,
+          "cloth_max_z_mm": 4.993869304656982,
+          "loaded_contacts": [
+            0,
+            26
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.5015487670898438
+          ],
+          "max_contact_depth_mm": 0.14794254302978516,
+          "min_tet_volume_ratio": 0.5747005418190295,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.570019543170929,
+          "candidates": 118,
+          "contacts": 5676,
+          "mode": "element_assembly",
+          "sweeps": 5,
+          "complete_ms_p50": 3.48694299464114,
+          "force_residual_max_N": 0.7329965829849243,
+          "force_residual_rms_N": 0.02609296143054962,
+          "max_speed_m_per_s": 0.4568078815937042,
+          "kinetic_energy_J": 0.0007539067883044481,
+          "paired_max_position_difference_m": 1.7106305676861666e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45275989174842834,
+          "cloth_max_z_mm": 4.987052917480469,
+          "loaded_contacts": [
+            0,
+            26
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.6375250816345215
+          ],
+          "max_contact_depth_mm": 0.142523854970932,
+          "min_tet_volume_ratio": 0.6844752919698768,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700185298919678,
+          "candidates": 116,
+          "contacts": 5675,
+          "mode": "native",
+          "sweeps": 10,
+          "complete_ms_p50": 4.211163002764806,
+          "force_residual_max_N": 0.43135884404182434,
+          "force_residual_rms_N": 0.01581704616546631,
+          "max_speed_m_per_s": 0.3928063213825226,
+          "kinetic_energy_J": 0.000660239951685071,
+          "paired_max_position_difference_m": 1.621055525902193e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.4525461196899414,
+          "cloth_max_z_mm": 4.987497806549072,
+          "loaded_contacts": [
+            0,
+            26
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.637744903564453
+          ],
+          "max_contact_depth_mm": 0.14249061048030853,
+          "min_tet_volume_ratio": 0.6835541790644755,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700185894966125,
+          "candidates": 116,
+          "contacts": 5675,
+          "mode": "element_assembly",
+          "sweeps": 10,
+          "complete_ms_p50": 5.004243983421475,
+          "force_residual_max_N": 0.4297553300857544,
+          "force_residual_rms_N": 0.015822021290659904,
+          "max_speed_m_per_s": 0.39296746253967285,
+          "kinetic_energy_J": 0.0006597560713998973,
+          "paired_max_position_difference_m": 1.621055525902193e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45335328578948975,
+          "cloth_max_z_mm": 4.966823577880859,
+          "loaded_contacts": [
+            0,
+            27
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.7857325077056885
+          ],
+          "max_contact_depth_mm": 0.13732066750526428,
+          "min_tet_volume_ratio": 0.7671445109540251,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700196027755737,
+          "candidates": 116,
+          "contacts": 5675,
+          "mode": "native",
+          "sweeps": 20,
+          "complete_ms_p50": 5.538503988645971,
+          "force_residual_max_N": 0.22132790088653564,
+          "force_residual_rms_N": 0.007677075918763876,
+          "max_speed_m_per_s": 0.32765668630599976,
+          "kinetic_energy_J": 0.0005900547839701176,
+          "paired_max_position_difference_m": 2.8041275072610006e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.45306065678596497,
+          "cloth_max_z_mm": 4.967717170715332,
+          "loaded_contacts": [
+            0,
+            26
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.785106897354126
+          ],
+          "max_contact_depth_mm": 0.13729019463062286,
+          "min_tet_volume_ratio": 0.766701705384778,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700192451477051,
+          "candidates": 116,
+          "contacts": 5675,
+          "mode": "element_assembly",
+          "sweeps": 20,
+          "complete_ms_p50": 6.895527010783553,
+          "force_residual_max_N": 0.22153818607330322,
+          "force_residual_rms_N": 0.007688846439123154,
+          "max_speed_m_per_s": 0.3276882469654083,
+          "kinetic_energy_J": 0.0005895675276406109,
+          "paired_max_position_difference_m": 2.8041275072610006e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.4533945322036743,
+          "cloth_max_z_mm": 4.916894435882568,
+          "loaded_contacts": [
+            0,
+            27
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.8731019496917725
+          ],
+          "max_contact_depth_mm": 0.13263441622257233,
+          "min_tet_volume_ratio": 0.7850410455643675,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700193643569946,
+          "candidates": 114,
+          "contacts": 5674,
+          "mode": "native",
+          "sweeps": 50,
+          "complete_ms_p50": 11.179113003890961,
+          "force_residual_max_N": 0.048574842512607574,
+          "force_residual_rms_N": 0.0025938304606825113,
+          "max_speed_m_per_s": 0.30385658144950867,
+          "kinetic_energy_J": 0.000581244588829577,
+          "paired_max_position_difference_m": 1.0481451681698672e-05
+        },
+        {
+          "frame": 56,
+          "cloth_mean_z_mm": 0.4530874490737915,
+          "cloth_max_z_mm": 4.916837215423584,
+          "loaded_contacts": [
+            0,
+            27
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            2.8726017475128174
+          ],
+          "max_contact_depth_mm": 0.13261838257312775,
+          "min_tet_volume_ratio": 0.7850580081339796,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700191855430603,
+          "candidates": 114,
+          "contacts": 5674,
+          "mode": "element_assembly",
+          "sweeps": 50,
+          "complete_ms_p50": 15.124333003768697,
+          "force_residual_max_N": 0.04802391678094864,
+          "force_residual_rms_N": 0.002593174809589982,
+          "max_speed_m_per_s": 0.30377963185310364,
+          "kinetic_energy_J": 0.0005806399858556688,
+          "paired_max_position_difference_m": 1.0481451681698672e-05
+        }
+      ],
+      "extra_bytes": 8811760,
+      "scope": "Identical saved state after one native warm substep, same dt and budgets. Force residual uses the original nonlinear material/current clamp and last solve contact geometry; not a re-detected endpoint KKT certificate. Timings include preparation, search, DAT, history, integration, drive and completion; exclude restores and diagnostics."
+    },
+    {
+      "frame": 110,
+      "rows": [
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.49204641580581665,
+          "cloth_max_z_mm": 8.602200508117676,
+          "loaded_contacts": [
+            0,
+            22
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.634228229522705
+          ],
+          "max_contact_depth_mm": 0.05887934938073158,
+          "min_tet_volume_ratio": 0.6088673505883251,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700068473815918,
+          "candidates": 97,
+          "contacts": 5595,
+          "mode": "native",
+          "sweeps": 5,
+          "complete_ms_p50": 1.6407750081270933,
+          "force_residual_max_N": 0.2975880801677704,
+          "force_residual_rms_N": 0.018701422959566116,
+          "max_speed_m_per_s": 0.2397439032793045,
+          "kinetic_energy_J": 0.00018462701700627804,
+          "paired_max_position_difference_m": 1.7950074834516272e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.4917176067829132,
+          "cloth_max_z_mm": 8.600913047790527,
+          "loaded_contacts": [
+            0,
+            22
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.6339863538742065
+          ],
+          "max_contact_depth_mm": 0.058905817568302155,
+          "min_tet_volume_ratio": 0.6089865516284729,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700076818466187,
+          "candidates": 97,
+          "contacts": 5595,
+          "mode": "element_assembly",
+          "sweeps": 5,
+          "complete_ms_p50": 1.9613309996202588,
+          "force_residual_max_N": 0.296561062335968,
+          "force_residual_rms_N": 0.018699338659644127,
+          "max_speed_m_per_s": 0.23867356777191162,
+          "kinetic_energy_J": 0.00018497282871976495,
+          "paired_max_position_difference_m": 1.7950074834516272e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.49186840653419495,
+          "cloth_max_z_mm": 8.617908477783203,
+          "loaded_contacts": [
+            0,
+            23
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.6923598051071167
+          ],
+          "max_contact_depth_mm": 0.06596319377422333,
+          "min_tet_volume_ratio": 0.598221160377441,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700072050094604,
+          "candidates": 102,
+          "contacts": 5598,
+          "mode": "native",
+          "sweeps": 10,
+          "complete_ms_p50": 2.5786990008782595,
+          "force_residual_max_N": 0.15173552930355072,
+          "force_residual_rms_N": 0.009071223437786102,
+          "max_speed_m_per_s": 0.19637608528137207,
+          "kinetic_energy_J": 0.0001459291233913973,
+          "paired_max_position_difference_m": 3.654115425888449e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.49169299006462097,
+          "cloth_max_z_mm": 8.619033813476562,
+          "loaded_contacts": [
+            0,
+            23
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.6922158002853394
+          ],
+          "max_contact_depth_mm": 0.06584794074296951,
+          "min_tet_volume_ratio": 0.5984945558187297,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700080990791321,
+          "candidates": 102,
+          "contacts": 5598,
+          "mode": "element_assembly",
+          "sweeps": 10,
+          "complete_ms_p50": 3.5427440016064793,
+          "force_residual_max_N": 0.1520192176103592,
+          "force_residual_rms_N": 0.009104049764573574,
+          "max_speed_m_per_s": 0.19656610488891602,
+          "kinetic_energy_J": 0.00014620950969401747,
+          "paired_max_position_difference_m": 3.654115425888449e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.4925975799560547,
+          "cloth_max_z_mm": 8.62993049621582,
+          "loaded_contacts": [
+            0,
+            23
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.7434954643249512
+          ],
+          "max_contact_depth_mm": 0.05400208383798599,
+          "min_tet_volume_ratio": 0.5910324209207864,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700066089630127,
+          "candidates": 102,
+          "contacts": 5598,
+          "mode": "native",
+          "sweeps": 20,
+          "complete_ms_p50": 4.217098990920931,
+          "force_residual_max_N": 0.08748466521501541,
+          "force_residual_rms_N": 0.0040758270770311356,
+          "max_speed_m_per_s": 0.15911400318145752,
+          "kinetic_energy_J": 0.00012715930643025786,
+          "paired_max_position_difference_m": 2.0107439922867343e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.49238938093185425,
+          "cloth_max_z_mm": 8.631168365478516,
+          "loaded_contacts": [
+            0,
+            23
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.7425097227096558
+          ],
+          "max_contact_depth_mm": 0.05413235351443291,
+          "min_tet_volume_ratio": 0.591113640501612,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700069665908813,
+          "candidates": 102,
+          "contacts": 5598,
+          "mode": "element_assembly",
+          "sweeps": 20,
+          "complete_ms_p50": 6.328023999230936,
+          "force_residual_max_N": 0.08733286708593369,
+          "force_residual_rms_N": 0.004073132295161486,
+          "max_speed_m_per_s": 0.15886816382408142,
+          "kinetic_energy_J": 0.00012740251258946955,
+          "paired_max_position_difference_m": 2.0107439922867343e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.4928808808326721,
+          "cloth_max_z_mm": 8.657565116882324,
+          "loaded_contacts": [
+            0,
+            22
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.6892061233520508
+          ],
+          "max_contact_depth_mm": 0.05414290353655815,
+          "min_tet_volume_ratio": 0.584507230934462,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700072050094604,
+          "candidates": 100,
+          "contacts": 5597,
+          "mode": "native",
+          "sweeps": 50,
+          "complete_ms_p50": 9.252212999854237,
+          "force_residual_max_N": 0.03165416792035103,
+          "force_residual_rms_N": 0.0017451423918828368,
+          "max_speed_m_per_s": 0.14507043361663818,
+          "kinetic_energy_J": 0.00014208076754584908,
+          "paired_max_position_difference_m": 3.629440470831469e-05
+        },
+        {
+          "frame": 110,
+          "cloth_mean_z_mm": 0.4926223158836365,
+          "cloth_max_z_mm": 8.661493301391602,
+          "loaded_contacts": [
+            0,
+            22
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            1.6903064250946045
+          ],
+          "max_contact_depth_mm": 0.05494782701134682,
+          "min_tet_volume_ratio": 0.5846659802740631,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5700067281723022,
+          "candidates": 100,
+          "contacts": 5597,
+          "mode": "element_assembly",
+          "sweeps": 50,
+          "complete_ms_p50": 12.835324014304206,
+          "force_residual_max_N": 0.030737392604351044,
+          "force_residual_rms_N": 0.0017283187480643392,
+          "max_speed_m_per_s": 0.1451166719198227,
+          "kinetic_energy_J": 0.000142253702506423,
+          "paired_max_position_difference_m": 3.629440470831469e-05
+        }
+      ],
+      "extra_bytes": 8811760,
+      "scope": "Identical saved state after one native warm substep, same dt and budgets. Force residual uses the original nonlinear material/current clamp and last solve contact geometry; not a re-detected endpoint KKT certificate. Timings include preparation, search, DAT, history, integration, drive and completion; exclude restores and diagnostics."
+    },
+    {
+      "frame": 156,
+      "rows": [
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.01659393310547,
+          "cloth_max_z_mm": 242.42481994628906,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.3272363245487213
+          ],
+          "max_contact_depth_mm": 0.008792310953140259,
+          "min_tet_volume_ratio": 0.7105812813427625,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.533858597278595,
+          "candidates": 484,
+          "contacts": 982,
+          "mode": "native",
+          "sweeps": 5,
+          "complete_ms_p50": 3.159262996632606,
+          "force_residual_max_N": 0.09784327447414398,
+          "force_residual_rms_N": 0.005812059156596661,
+          "max_speed_m_per_s": 0.9875136017799377,
+          "kinetic_energy_J": 0.0049188099801540375,
+          "paired_max_position_difference_m": 1.9672563212225214e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.0176010131836,
+          "cloth_max_z_mm": 242.42481994628906,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.3272557854652405
+          ],
+          "max_contact_depth_mm": 0.008782604709267616,
+          "min_tet_volume_ratio": 0.7106415125526179,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338477492332458,
+          "candidates": 484,
+          "contacts": 982,
+          "mode": "element_assembly",
+          "sweeps": 5,
+          "complete_ms_p50": 3.52374798967503,
+          "force_residual_max_N": 0.0978148803114891,
+          "force_residual_rms_N": 0.0058083008043468,
+          "max_speed_m_per_s": 0.9866564273834229,
+          "kinetic_energy_J": 0.0049212281592190266,
+          "paired_max_position_difference_m": 1.9672563212225214e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.0196762084961,
+          "cloth_max_z_mm": 242.42324829101562,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.32962316274642944
+          ],
+          "max_contact_depth_mm": 0.008236296474933624,
+          "min_tet_volume_ratio": 0.7032975795404326,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338436961174011,
+          "candidates": 484,
+          "contacts": 982,
+          "mode": "native",
+          "sweeps": 10,
+          "complete_ms_p50": 4.868897987762466,
+          "force_residual_max_N": 0.044267553836107254,
+          "force_residual_rms_N": 0.0027274589519947767,
+          "max_speed_m_per_s": 0.9866154193878174,
+          "kinetic_energy_J": 0.004935983568429947,
+          "paired_max_position_difference_m": 3.8152033084770665e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02106475830078,
+          "cloth_max_z_mm": 242.42323303222656,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.3296024203300476
+          ],
+          "max_contact_depth_mm": 0.00822705589234829,
+          "min_tet_volume_ratio": 0.7033683285043023,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338367819786072,
+          "candidates": 484,
+          "contacts": 982,
+          "mode": "element_assembly",
+          "sweeps": 10,
+          "complete_ms_p50": 5.6465450034011155,
+          "force_residual_max_N": 0.044442880898714066,
+          "force_residual_rms_N": 0.002756544156000018,
+          "max_speed_m_per_s": 0.9854177236557007,
+          "kinetic_energy_J": 0.004936247132718563,
+          "paired_max_position_difference_m": 3.8152033084770665e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02349090576172,
+          "cloth_max_z_mm": 242.42007446289062,
+          "loaded_contacts": [
+            0,
+            7
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.3330942988395691
+          ],
+          "max_contact_depth_mm": 0.007852097041904926,
+          "min_tet_volume_ratio": 0.6978776010743267,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.533821165561676,
+          "candidates": 483,
+          "contacts": 981,
+          "mode": "native",
+          "sweeps": 20,
+          "complete_ms_p50": 7.752722012810409,
+          "force_residual_max_N": 0.07390288263559341,
+          "force_residual_rms_N": 0.0016845313366502523,
+          "max_speed_m_per_s": 0.9853097200393677,
+          "kinetic_energy_J": 0.004960521589964628,
+          "paired_max_position_difference_m": 3.155157173750922e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02472686767578,
+          "cloth_max_z_mm": 242.42005920410156,
+          "loaded_contacts": [
+            0,
+            6
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.3330860435962677
+          ],
+          "max_contact_depth_mm": 0.007858849130570889,
+          "min_tet_volume_ratio": 0.6979201429070693,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338353514671326,
+          "candidates": 483,
+          "contacts": 981,
+          "mode": "element_assembly",
+          "sweeps": 20,
+          "complete_ms_p50": 9.007640997879207,
+          "force_residual_max_N": 0.07371978461742401,
+          "force_residual_rms_N": 0.0017049085581675172,
+          "max_speed_m_per_s": 0.9840121865272522,
+          "kinetic_energy_J": 0.004959528334438801,
+          "paired_max_position_difference_m": 3.155157173750922e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02680969238281,
+          "cloth_max_z_mm": 242.41925048828125,
+          "loaded_contacts": [
+            0,
+            7
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.3389098644256592
+          ],
+          "max_contact_depth_mm": 0.007713169790804386,
+          "min_tet_volume_ratio": 0.692836572964947,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.5338079333305359,
+          "candidates": 440,
+          "contacts": 956,
+          "mode": "native",
+          "sweeps": 50,
+          "complete_ms_p50": 14.7966560034547,
+          "force_residual_max_N": 0.030752291902899742,
+          "force_residual_rms_N": 0.0006556702428497374,
+          "max_speed_m_per_s": 0.9839081764221191,
+          "kinetic_energy_J": 0.004996021743863821,
+          "paired_max_position_difference_m": 2.1326206478988752e-05
+        },
+        {
+          "frame": 156,
+          "cloth_mean_z_mm": 69.02705383300781,
+          "cloth_max_z_mm": 242.41917419433594,
+          "loaded_contacts": [
+            0,
+            7
+          ],
+          "normal_force_sum_N": [
+            0.0,
+            0.3388453722000122
+          ],
+          "max_contact_depth_mm": 0.007686219643801451,
+          "min_tet_volume_ratio": 0.692810707023455,
+          "negative_tets": 0,
+          "max_root_error_m": 0.0,
+          "max_abs_xy_m": 0.533821165561676,
+          "candidates": 440,
+          "contacts": 956,
+          "mode": "element_assembly",
+          "sweeps": 50,
+          "complete_ms_p50": 18.700323009397835,
+          "force_residual_max_N": 0.006705580744892359,
+          "force_residual_rms_N": 0.000448920123744756,
+          "max_speed_m_per_s": 0.9835398197174072,
+          "kinetic_energy_J": 0.004994799382984638,
+          "paired_max_position_difference_m": 2.1326206478988752e-05
+        }
+      ],
+      "extra_bytes": 8811760,
+      "scope": "Identical saved state after one native warm substep, same dt and budgets. Force residual uses the original nonlinear material/current clamp and last solve contact geometry; not a re-detected endpoint KKT certificate. Timings include preparation, search, DAT, history, integration, drive and completion; exclude restores and diagnostics."
+    }
+  ],
+  "stages": [
+    {
+      "worlds": 1,
+      "results": {
+        "linearized": {
+          "preparation_50_ms": 3.3802239894866943,
+          "reduction_50_ms": 2.496511936187744,
+          "element_50_ms": [
+            0.2199999988079071,
+            0.3665919899940491,
+            0.14739200472831726
+          ],
+          "bytes": 6093804,
+          "plan_seconds": 0.2003178950108122,
+          "setup_seconds": 0.5906282220093999,
+          "resources": {
+            "local": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 80,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 6
+            },
+            "reduce": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 56,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 9
+            },
+            "element_0": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 64,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 8
+            },
+            "element_1": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 54,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 9
+            },
+            "element_2": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 96,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 5
+            }
+          }
+        },
+        "element_assembly": {
+          "preparation_50_ms": 3.79801607131958,
+          "reduction_50_ms": 2.6900479793548584,
+          "element_50_ms": [
+            0.3123199939727783,
+            0.5805760025978088,
+            0.1945600062608719
+          ],
+          "bytes": 8811760,
+          "plan_seconds": 0.003116517997113988,
+          "setup_seconds": 0.31874322600197047,
+          "resources": {
+            "local": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 80,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 6
+            },
+            "reduce": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 26,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 12
+            },
+            "element_0": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 64,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 8
+            },
+            "element_1": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 56,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 9
+            },
+            "element_2": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 91,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 5
+            }
+          }
+        }
+      },
+      "scope": "50 repeated preparations at fixed native109 positions. Events outside each graph only. Isolated stage times are not an additive model of evolving complete-step time; no complete-step throughput claim."
+    },
+    {
+      "worlds": 8,
+      "results": {
+        "linearized": {
+          "preparation_50_ms": 27.002880096435547,
+          "reduction_50_ms": 20.06425666809082,
+          "element_50_ms": [
+            1.273535966873169,
+            1.4551039934158325,
+            0.6963199973106384
+          ],
+          "bytes": 48750432,
+          "plan_seconds": 1.626012416993035,
+          "setup_seconds": 2.0019050849950872,
+          "resources": {
+            "local": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 80,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 6
+            },
+            "reduce": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 56,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 9
+            },
+            "element_0": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 72,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 7
+            },
+            "element_1": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 54,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 9
+            },
+            "element_2": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 92,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 5
+            }
+          }
+        },
+        "element_assembly": {
+          "preparation_50_ms": 38.986751556396484,
+          "reduction_50_ms": 24.94361686706543,
+          "element_50_ms": [
+            2.642944097518921,
+            8.573951721191406,
+            0.9953280091285706
+          ],
+          "bytes": 70494080,
+          "plan_seconds": 0.02163755299989134,
+          "setup_seconds": 0.336879799986491,
+          "resources": {
+            "local": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 80,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 6
+            },
+            "reduce": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 28,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 12
+            },
+            "element_0": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 67,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 7
+            },
+            "element_1": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 56,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 9
+            },
+            "element_2": {
+              "max_threads_per_block": 128,
+              "shared_bytes": 0,
+              "local_bytes_per_thread": 0,
+              "registers_per_thread": 92,
+              "dynamic_shared_bytes": 0,
+              "compiler_threads_per_block": 128,
+              "max_resident_blocks_per_SM": 5
+            }
+          }
+        }
+      },
+      "scope": "50 repeated preparations at fixed native109 positions. Events outside each graph only. Isolated stage times are not an additive model of evolving complete-step time; no complete-step throughput claim."
+    }
+  ],
+  "scalar_prototype": {
+    "paired_native": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 21,
+        "ablation": "element_assembly",
+        "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+        "uncached": {
+          "complete_ms": {
+            "p50": 10.150308982701972,
+            "p95": 12.396698992233723,
+            "p99": 12.398598191794008
+          },
+          "gpu_ms_p50": 10.07801628112793,
+          "world_substeps_per_second": 98.51916840208385,
+          "max_repeat_position_spread_m": 3.7983059883117676e-05,
+          "samples_ms": [
+            [
+              12.396698992233723,
+              12.310527801513672
+            ],
+            [
+              12.3397080169525,
+              12.266495704650879
+            ],
+            [
+              12.39907299168408,
+              12.327936172485352
+            ],
+            [
+              12.281530012842268,
+              12.212224006652832
+            ],
+            [
+              10.150308982701972,
+              10.07801628112793
+            ],
+            [
+              10.012581013143063,
+              9.937919616699219
+            ],
+            [
+              9.447422024095431,
+              9.359359741210938
+            ],
+            [
+              10.40558100794442,
+              10.333855628967285
+            ],
+            [
+              9.461669978918508,
+              9.392095565795898
+            ],
+            [
+              10.21205002325587,
+              10.14681625366211
+            ],
+            [
+              9.167217009235173,
+              9.101311683654785
+            ],
+            [
+              10.292786988429725,
+              10.127360343933105
+            ],
+            [
+              10.177617019508034,
+              10.112000465393066
+            ],
+            [
+              9.999520989367738,
+              9.936863899230957
+            ],
+            [
+              9.947279002517462,
+              9.878527641296387
+            ],
+            [
+              9.846357977949083,
+              9.769920349121094
+            ],
+            [
+              9.32631699834019,
+              9.259008407592773
+            ],
+            [
+              8.895323000615463,
+              8.82755184173584
+            ],
+            [
+              10.497003007913008,
+              10.414912223815918
+            ],
+            [
+              9.291883994592354,
+              9.21996784210205
+            ],
+            [
+              10.213236993877217,
+              10.154687881469727
+            ]
+          ]
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 15.23080701008439,
+            "p95": 18.18127100705169,
+            "p99": 18.68753979797475
+          },
+          "gpu_ms_p50": 15.158143997192383,
+          "world_substeps_per_second": 65.6564027984791,
+          "max_repeat_position_spread_m": 1.7374753952026367e-05,
+          "samples_ms": [
+            [
+              18.814106995705515,
+              18.734079360961914
+            ],
+            [
+              18.020984018221498,
+              17.948543548583984
+            ],
+            [
+              18.18127100705169,
+              18.1114559173584
+            ],
+            [
+              15.361410012701526,
+              15.293120384216309
+            ],
+            [
+              14.999281003838405,
+              14.826496124267578
+            ],
+            [
+              15.336476993979886,
+              15.266816139221191
+            ],
+            [
+              15.27236300171353,
+              15.172608375549316
+            ],
+            [
+              15.095452981768176,
+              15.024127960205078
+            ],
+            [
+              14.84255600371398,
+              14.772224426269531
+            ],
+            [
+              15.437397989444435,
+              15.369215965270996
+            ],
+            [
+              14.976723003201187,
+              14.89577579498291
+            ],
+            [
+              15.329353016568348,
+              15.259648323059082
+            ],
+            [
+              15.11801200103946,
+              15.048704147338867
+            ],
+            [
+              15.417214017361403,
+              15.345664024353027
+            ],
+            [
+              15.120386000489816,
+              15.049728393554688
+            ],
+            [
+              15.23080701008439,
+              15.158143997192383
+            ],
+            [
+              14.677521015983075,
+              14.602239608764648
+            ],
+            [
+              15.673673013225198,
+              15.589376449584961
+            ],
+            [
+              14.821183984167874,
+              14.751744270324707
+            ],
+            [
+              14.913795021129772,
+              14.758912086486816
+            ],
+            [
+              14.485176012385637,
+              14.278656005859375
+            ]
+          ]
+        },
+        "max_paired_position_difference_m": 3.790855407714844e-05,
+        "median_paired_complete_saving_ms": -5.3512040176428854,
+        "material_baseline": "native",
+        "extra_bytes": 29825484,
+        "plan_seconds": 2.362959594000131,
+        "setup_seconds": 10.52430072199786
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 21,
+        "ablation": "element_assembly",
+        "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+        "uncached": {
+          "complete_ms": {
+            "p50": 38.82621199591085,
+            "p95": 40.888570016250014,
+            "p99": 42.4330220092088
+          },
+          "gpu_ms_p50": 38.13888168334961,
+          "world_substeps_per_second": 206.04636890259997,
+          "max_repeat_position_spread_m": 6.471574306488037e-05,
+          "samples_ms": [
+            [
+              38.82621199591085,
+              38.13888168334961
+            ],
+            [
+              34.51627801405266,
+              34.387840270996094
+            ],
+            [
+              39.69651000807062,
+              39.58457565307617
+            ],
+            [
+              34.9247129925061,
+              34.6695671081543
+            ],
+            [
+              40.3044129780028,
+              39.98003387451172
+            ],
+            [
+              34.772737009916455,
+              34.155521392822266
+            ],
+            [
+              40.36971501773223,
+              39.56940841674805
+            ],
+            [
+              34.782236005412415,
+              34.546592712402344
+            ],
+            [
+              42.819135007448494,
+              42.43251037597656
+            ],
+            [
+              35.079063003649935,
+              34.904991149902344
+            ],
+            [
+              39.90310299559496,
+              39.764991760253906
+            ],
+            [
+              34.39279799931683,
+              34.27840042114258
+            ],
+            [
+              39.96246700990014,
+              39.23148727416992
+            ],
+            [
+              34.919964004075155,
+              34.160640716552734
+            ],
+            [
+              40.37446400616318,
+              40.25747299194336
+            ],
+            [
+              36.680744000477716,
+              35.83795166015625
+            ],
+            [
+              40.78527301317081,
+              40.67123031616211
+            ],
+            [
+              34.662316989852116,
+              34.548736572265625
+            ],
+            [
+              39.73331701126881,
+              39.3779182434082
+            ],
+            [
+              35.04938099649735,
+              34.937599182128906
+            ],
+            [
+              40.888570016250014,
+              40.01996612548828
+            ]
+          ]
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 124.14628299302422,
+            "p95": 125.810891011497,
+            "p99": 129.47350302129053
+          },
+          "gpu_ms_p50": 124.02381134033203,
+          "world_substeps_per_second": 64.44010893543644,
+          "max_repeat_position_spread_m": 2.5153160095214844e-05,
+          "samples_ms": [
+            [
+              124.46566901053302,
+              124.23270416259766
+            ],
+            [
+              122.62059000204317,
+              121.92153930664062
+            ],
+            [
+              130.3891560237389,
+              129.6732177734375
+            ],
+            [
+              120.60097500216216,
+              120.30668640136719
+            ],
+            [
+              125.13649900211021,
+              125.00272369384766
+            ],
+            [
+              120.05243898602203,
+              119.81209564208984
+            ],
+            [
+              124.14628299302422,
+              124.02381134033203
+            ],
+            [
+              119.76273599429987,
+              119.50080108642578
+            ],
+            [
+              125.810891011497,
+              125.39904022216797
+            ],
+            [
+              119.87790497369133,
+              119.7557144165039
+            ],
+            [
+              125.52593697910197,
+              125.23212432861328
+            ],
+            [
+              120.25190799613483,
+              119.61650848388672
+            ],
+            [
+              124.9607770005241,
+              124.80892944335938
+            ],
+            [
+              122.68945400137454,
+              122.41715240478516
+            ],
+            [
+              125.43095299042761,
+              125.25875091552734
+            ],
+            [
+              120.18423099652864,
+              120.05990600585938
+            ],
+            [
+              125.23029599105939,
+              125.10822296142578
+            ],
+            [
+              120.8681220014114,
+              120.26675415039062
+            ],
+            [
+              125.34902797779068,
+              124.63104248046875
+            ],
+            [
+              121.22668902156875,
+              120.99993896484375
+            ],
+            [
+              125.10206698789261,
+              124.98738861083984
+            ]
+          ]
+        },
+        "max_paired_position_difference_m": 4.67449426651001e-05,
+        "median_paired_complete_saving_ms": -85.27970197610557,
+        "material_baseline": "native",
+        "extra_bytes": 238603872,
+        "plan_seconds": 18.810340088995872,
+        "setup_seconds": 28.290121605998138
+      }
+    ],
+    "paired_linearized": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 21,
+        "ablation": "element_assembly",
+        "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+        "uncached": {
+          "complete_ms": {
+            "p50": 13.38573099928908,
+            "p95": 14.00550699327141,
+            "p99": 14.223972614854574
+          },
+          "gpu_ms_p50": 13.31993579864502,
+          "world_substeps_per_second": 74.70641685934898,
+          "max_repeat_position_spread_m": 1.741945743560791e-05,
+          "samples_ms": [
+            [
+              13.714617001824081,
+              13.530048370361328
+            ],
+            [
+              13.84997001150623,
+              13.730688095092773
+            ],
+            [
+              13.85946900700219,
+              13.784768104553223
+            ],
+            [
+              13.922395999543369,
+              13.843328475952148
+            ],
+            [
+              13.795353996101767,
+              13.710335731506348
+            ],
+            [
+              14.00550699327141,
+              13.895359992980957
+            ],
+            [
+              12.852629995904863,
+              12.741632461547852
+            ],
+            [
+              13.706305006053299,
+              13.341376304626465
+            ],
+            [
+              13.994821987580508,
+              13.922207832336426
+            ],
+            [
+              14.278589020250365,
+              14.215167999267578
+            ],
+            [
+              13.38573099928908,
+              13.31993579864502
+            ],
+            [
+              13.459345005685464,
+              13.35910415649414
+            ],
+            [
+              11.642761004623026,
+              11.574239730834961
+            ],
+            [
+              12.689968018094078,
+              12.622847557067871
+            ],
+            [
+              13.020041020354256,
+              12.95359992980957
+            ],
+            [
+              12.281533010536805,
+              12.214240074157715
+            ],
+            [
+              12.821759999496862,
+              12.606464385986328
+            ],
+            [
+              12.965423986315727,
+              12.892160415649414
+            ],
+            [
+              12.896559986984357,
+              12.815327644348145
+            ],
+            [
+              12.439445999916643,
+              12.361408233642578
+            ],
+            [
+              12.687593000009656,
+              12.624896049499512
+            ]
+          ]
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 15.622623992385343,
+            "p95": 17.581685009645298,
+            "p99": 19.427240203367546
+          },
+          "gpu_ms_p50": 15.544320106506348,
+          "world_substeps_per_second": 64.00973360732564,
+          "max_repeat_position_spread_m": 6.029411451891065e-06,
+          "samples_ms": [
+            [
+              19.888629001798108,
+              18.512895584106445
+            ],
+            [
+              17.210057005286217,
+              16.17286491394043
+            ],
+            [
+              15.712859021732584,
+              15.630016326904297
+            ],
+            [
+              16.917979024583474,
+              16.81100845336914
+            ],
+            [
+              15.838713996345177,
+              15.739904403686523
+            ],
+            [
+              17.581685009645298,
+              17.482751846313477
+            ],
+            [
+              15.040842001326382,
+              14.859999656677246
+            ],
+            [
+              16.834867012221366,
+              16.756736755371094
+            ],
+            [
+              16.280393989291042,
+              16.19148826599121
+            ],
+            [
+              16.743445012252778,
+              16.682720184326172
+            ],
+            [
+              15.885019005509093,
+              15.822527885437012
+            ],
+            [
+              15.622623992385343,
+              15.395456314086914
+            ],
+            [
+              14.55998100573197,
+              14.044095993041992
+            ],
+            [
+              15.613124996889383,
+              15.544320106506348
+            ],
+            [
+              15.158385009272024,
+              15.077376365661621
+            ],
+            [
+              14.821189019130543,
+              14.734335899353027
+            ],
+            [
+              14.505365979857743,
+              14.438400268554688
+            ],
+            [
+              15.204691007966176,
+              15.13759994506836
+            ],
+            [
+              14.77250998141244,
+              14.702591896057129
+            ],
+            [
+              15.128703002119437,
+              14.916607856750488
+            ],
+            [
+              15.356666990555823,
+              15.285247802734375
+            ]
+          ]
+        },
+        "max_paired_position_difference_m": 1.722574234008789e-05,
+        "median_paired_complete_saving_ms": -2.499288006220013,
+        "material_baseline": "linearized",
+        "extra_bytes": 29825484,
+        "plan_seconds": 2.3954867809952702,
+        "setup_seconds": 2.6790425080107525
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 21,
+        "ablation": "element_assembly",
+        "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+        "uncached": {
+          "complete_ms": {
+            "p50": 73.4517459932249,
+            "p95": 76.99230400612578,
+            "p99": 79.36312478268519
+          },
+          "gpu_ms_p50": 73.29894256591797,
+          "world_substeps_per_second": 108.91504200237677,
+          "max_repeat_position_spread_m": 2.460181713104248e-05,
+          "samples_ms": [
+            [
+              76.99230400612578,
+              76.77030181884766
+            ],
+            [
+              74.53575899126008,
+              73.80681610107422
+            ],
+            [
+              73.44224699772894,
+              73.29894256591797
+            ],
+            [
+              72.82840699190274,
+              72.5739517211914
+            ],
+            [
+              74.07864500419237,
+              73.92752075195312
+            ],
+            [
+              71.90468101180159,
+              71.67561340332031
+            ],
+            [
+              75.97003001137637,
+              75.82614135742188
+            ],
+            [
+              72.89608498103917,
+              72.24114990234375
+            ],
+            [
+              73.05281001026742,
+              72.89651489257812
+            ],
+            [
+              72.27512099780142,
+              72.13875579833984
+            ],
+            [
+              74.52151298639365,
+              74.36390686035156
+            ],
+            [
+              74.00740700541064,
+              73.86815643310547
+            ],
+            [
+              74.0442130190786,
+              73.35826873779297
+            ],
+            [
+              71.53780199587345,
+              70.87513732910156
+            ],
+            [
+              74.3802220094949,
+              74.08332824707031
+            ],
+            [
+              72.58857099805027,
+              71.8551025390625
+            ],
+            [
+              73.39594201766886,
+              73.24877166748047
+            ],
+            [
+              73.4517459932249,
+              73.19551849365234
+            ],
+            [
+              73.56810197234154,
+              73.40850830078125
+            ],
+            [
+              73.23684298899025,
+              72.91494750976562
+            ],
+            [
+              79.95582997682504,
+              79.16236877441406
+            ]
+          ]
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 124.02283999836072,
+            "p95": 126.9436230068095,
+            "p99": 128.1613286002539
+          },
+          "gpu_ms_p50": 123.74015808105469,
+          "world_substeps_per_second": 64.5042477668286,
+          "max_repeat_position_spread_m": 2.5257468223571777e-05,
+          "samples_ms": [
+            [
+              123.09792599990033,
+              122.77760314941406
+            ],
+            [
+              124.70316898543388,
+              123.84870147705078
+            ],
+            [
+              125.03086699871346,
+              124.8563232421875
+            ],
+            [
+              121.62684800568968,
+              121.46073913574219
+            ],
+            [
+              124.02283999836072,
+              123.74015808105469
+            ],
+            [
+              123.77825399744324,
+              123.62035369873047
+            ],
+            [
+              125.37637402419932,
+              125.12665557861328
+            ],
+            [
+              126.9436230068095,
+              126.60838317871094
+            ],
+            [
+              123.6737709841691,
+              123.46470642089844
+            ],
+            [
+              122.17538600089028,
+              122.03388977050781
+            ],
+            [
+              124.5131999894511,
+              124.33586883544922
+            ],
+            [
+              124.39921800978482,
+              124.25933074951172
+            ],
+            [
+              124.19856199994683,
+              123.95193481445312
+            ],
+            [
+              123.53248099680059,
+              123.28345489501953
+            ],
+            [
+              123.14304400933906,
+              122.90048217773438
+            ],
+            [
+              124.69248397974297,
+              124.41395568847656
+            ],
+            [
+              128.465754998615,
+              127.6968994140625
+            ],
+            [
+              122.81178499688394,
+              122.6608657836914
+            ],
+            [
+              123.93616701592691,
+              123.59235382080078
+            ],
+            [
+              123.32351598888636,
+              123.17183685302734
+            ],
+            [
+              125.00237202038988,
+              124.73958587646484
+            ]
+          ]
+        },
+        "max_paired_position_difference_m": 2.4393200874328613e-05,
+        "median_paired_complete_saving_ms": -50.154348980868235,
+        "material_baseline": "linearized",
+        "extra_bytes": 238603872,
+        "plan_seconds": 18.820027785986895,
+        "setup_seconds": 19.11296328197932
+      }
+    ],
+    "stages": [
+      {
+        "worlds": 1,
+        "results": {
+          "linearized": {
+            "preparation_50_ms": 3.482624053955078,
+            "reduction_50_ms": 2.569216012954712,
+            "element_50_ms": [
+              0.22089600563049316,
+              0.36748799681663513,
+              0.14847999811172485
+            ],
+            "bytes": 6093800,
+            "plan_seconds": 0.20624999798019417,
+            "setup_seconds": 0.5425959279818926,
+            "resources": {
+              "local": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 80,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 6
+              },
+              "reduce": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 56,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 9
+              },
+              "element_0": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 64,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 8
+              },
+              "element_1": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 54,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 9
+              },
+              "element_2": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 96,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              }
+            }
+          },
+          "element_assembly": {
+            "preparation_50_ms": 7.429120063781738,
+            "reduction_50_ms": 5.56441593170166,
+            "element_50_ms": [
+              0.4678080081939697,
+              0.8119360208511353,
+              0.21094399690628052
+            ],
+            "bytes": 29825484,
+            "plan_seconds": 2.3693127630103845,
+            "setup_seconds": 2.685836554999696,
+            "resources": {
+              "local": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 80,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 6
+              },
+              "reduce": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 23,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 12
+              },
+              "element_0": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 95,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              },
+              "element_1": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 128,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 4
+              },
+              "element_2": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 95,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              }
+            }
+          }
+        },
+        "scope": "50 repeated preparations at fixed native109 positions. Events outside each graph only. Isolated stage times are not an additive model of evolving complete-step time; no complete-step throughput claim."
+      },
+      {
+        "worlds": 8,
+        "results": {
+          "linearized": {
+            "preparation_50_ms": 26.480640411376953,
+            "reduction_50_ms": 20.160512924194336,
+            "element_50_ms": [
+              1.2718080282211304,
+              1.4561280012130737,
+              0.6727679967880249
+            ],
+            "bytes": 48750400,
+            "plan_seconds": 1.64623386200401,
+            "setup_seconds": 1.96654992600088,
+            "resources": {
+              "local": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 80,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 6
+              },
+              "reduce": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 56,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 9
+              },
+              "element_0": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 72,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 7
+              },
+              "element_1": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 54,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 9
+              },
+              "element_2": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 92,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              }
+            }
+          },
+          "element_assembly": {
+            "preparation_50_ms": 90.25843048095703,
+            "reduction_50_ms": 68.27315521240234,
+            "element_50_ms": [
+              3.118079900741577,
+              15.313920021057129,
+              1.0800000429153442
+            ],
+            "bytes": 238603872,
+            "plan_seconds": 19.02412185902358,
+            "setup_seconds": 19.31739813502645,
+            "resources": {
+              "local": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 76,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 6
+              },
+              "reduce": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 28,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 12
+              },
+              "element_0": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 96,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              },
+              "element_1": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 128,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 4
+              },
+              "element_2": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 93,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              }
+            }
+          }
+        },
+        "scope": "50 repeated preparations at fixed native109 positions. Events outside each graph only. Isolated stage times are not an additive model of evolving complete-step time; no complete-step throughput claim."
+      }
+    ]
+  },
+  "full_matrix_prototype": {
+    "paired_native": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 21,
+        "ablation": "element_assembly",
+        "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+        "uncached": {
+          "complete_ms": {
+            "p50": 9.462865011300892,
+            "p95": 12.336157000390813,
+            "p99": 12.406445009401068
+          },
+          "gpu_ms_p50": 9.396096229553223,
+          "world_substeps_per_second": 105.67624063174992,
+          "max_repeat_position_spread_m": 4.1618943214416504e-05,
+          "samples_ms": [
+            [
+              11.909911991097033,
+              11.313152313232422
+            ],
+            [
+              12.336157000390813,
+              12.26035213470459
+            ],
+            [
+              12.424017011653632,
+              12.351167678833008
+            ],
+            [
+              11.351875989930704,
+              11.272192001342773
+            ],
+            [
+              9.581595979398116,
+              9.507840156555176
+            ],
+            [
+              9.462865011300892,
+              9.396096229553223
+            ],
+            [
+              9.338197996839881,
+              9.259008407592773
+            ],
+            [
+              9.740695008076727,
+              9.672608375549316
+            ],
+            [
+              9.503234003204852,
+              9.43616008758545
+            ],
+            [
+              9.496109996689484,
+              9.429984092712402
+            ],
+            [
+              8.841900998959318,
+              8.773632049560547
+            ],
+            [
+              9.214717021677643,
+              8.950783729553223
+            ],
+            [
+              8.910764998290688,
+              8.732288360595703
+            ],
+            [
+              10.04583400208503,
+              9.979904174804688
+            ],
+            [
+              9.462864982197061,
+              9.395008087158203
+            ],
+            [
+              9.345320984721184,
+              9.278464317321777
+            ],
+            [
+              9.26695900852792,
+              9.201408386230469
+            ],
+            [
+              8.863272989401594,
+              8.803327560424805
+            ],
+            [
+              8.833590982249007,
+              8.767487525939941
+            ],
+            [
+              9.853489988017827,
+              9.590335845947266
+            ],
+            [
+              8.777785988058895,
+              8.71731185913086
+            ]
+          ]
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 13.005799002712592,
+            "p95": 16.70902199111879,
+            "p99": 17.009173217229545
+          },
+          "gpu_ms_p50": 12.942336082458496,
+          "world_substeps_per_second": 76.88877859725743,
+          "max_repeat_position_spread_m": 1.7389655113220215e-05,
+          "samples_ms": [
+            [
+              16.342143004294485,
+              16.167936325073242
+            ],
+            [
+              16.514302988070995,
+              16.43929672241211
+            ],
+            [
+              17.084211023757234,
+              16.491519927978516
+            ],
+            [
+              16.70902199111879,
+              16.529407501220703
+            ],
+            [
+              15.325804997701198,
+              15.138815879821777
+            ],
+            [
+              12.713720992906019,
+              12.643327713012695
+            ],
+            [
+              12.689975003013387,
+              12.625920295715332
+            ],
+            [
+              13.126906007528305,
+              12.963839530944824
+            ],
+            [
+              13.13640401349403,
+              13.065183639526367
+            ],
+            [
+              12.55699698231183,
+              12.489727973937988
+            ],
+            [
+              12.919125991174951,
+              12.851200103759766
+            ],
+            [
+              13.005799002712592,
+              12.942336082458496
+            ],
+            [
+              12.617550004506484,
+              12.557151794433594
+            ],
+            [
+              12.489320011809468,
+              12.419072151184082
+            ],
+            [
+              12.263729993719608,
+              12.194815635681152
+            ],
+            [
+              12.961869011633098,
+              12.803775787353516
+            ],
+            [
+              13.09484799276106,
+              13.026304244995117
+            ],
+            [
+              13.122156000463292,
+              13.047807693481445
+            ],
+            [
+              13.071102002868429,
+              13.009920120239258
+            ],
+            [
+              12.872821011114866,
+              12.806143760681152
+            ],
+            [
+              12.437077995855361,
+              12.369919776916504
+            ]
+          ]
+        },
+        "max_paired_position_difference_m": 5.748867988586426e-05,
+        "median_paired_complete_saving_ms": -3.706785006215796,
+        "material_baseline": "native",
+        "extra_bytes": 15592476,
+        "plan_seconds": 0.026295365998521447,
+        "setup_seconds": 3.6843611559888814
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 21,
+        "ablation": "element_assembly",
+        "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+        "uncached": {
+          "complete_ms": {
+            "p50": 38.57097099535167,
+            "p95": 40.9752749837935,
+            "p99": 41.474895807914436
+          },
+          "gpu_ms_p50": 38.165504455566406,
+          "world_substeps_per_second": 207.4098679279842,
+          "max_repeat_position_spread_m": 6.696581840515137e-05,
+          "samples_ms": [
+            [
+              37.830088986083865,
+              37.65350341796875
+            ],
+            [
+              34.28952899412252,
+              34.0766716003418
+            ],
+            [
+              40.467105980496854,
+              40.188926696777344
+            ],
+            [
+              35.109960997942835,
+              34.960384368896484
+            ],
+            [
+              40.40655298740603,
+              40.248321533203125
+            ],
+            [
+              34.64809601427987,
+              34.43404769897461
+            ],
+            [
+              39.03402198920958,
+              38.80847930908203
+            ],
+            [
+              35.63356399536133,
+              35.51232147216797
+            ],
+            [
+              38.57097099535167,
+              38.165504455566406
+            ],
+            [
+              34.70508800819516,
+              34.35801696777344
+            ],
+            [
+              39.174124016426504,
+              38.92736053466797
+            ],
+            [
+              40.9752749837935,
+              40.71308898925781
+            ],
+            [
+              40.55496701039374,
+              39.774017333984375
+            ],
+            [
+              35.041097027715296,
+              34.40537643432617
+            ],
+            [
+              39.417522988514975,
+              38.741920471191406
+            ],
+            [
+              36.61072099930607,
+              35.978111267089844
+            ],
+            [
+              39.577810006449,
+              39.32160186767578
+            ],
+            [
+              34.82381900539622,
+              34.64499282836914
+            ],
+            [
+              41.59980101394467,
+              41.39388656616211
+            ],
+            [
+              34.649284003535286,
+              33.872894287109375
+            ],
+            [
+              40.17977701732889,
+              39.453697204589844
+            ]
+          ]
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 104.96893900563009,
+            "p95": 111.62500301725231,
+            "p99": 118.17800700082444
+          },
+          "gpu_ms_p50": 104.78591918945312,
+          "world_substeps_per_second": 76.21302144981111,
+          "max_repeat_position_spread_m": 2.5093555450439453e-05,
+          "samples_ms": [
+            [
+              106.58130698720925,
+              106.21849822998047
+            ],
+            [
+              99.70796699053608,
+              99.46383666992188
+            ],
+            [
+              104.96893900563009,
+              104.78591918945312
+            ],
+            [
+              104.0689579967875,
+              103.92473602294922
+            ],
+            [
+              107.16546399635263,
+              106.79193878173828
+            ],
+            [
+              100.749238015851,
+              100.6039047241211
+            ],
+            [
+              107.01467501348816,
+              106.84518432617188
+            ],
+            [
+              102.71067498251796,
+              102.38361358642578
+            ],
+            [
+              104.65073998784646,
+              103.87353515625
+            ],
+            [
+              101.20160301448777,
+              100.87731170654297
+            ],
+            [
+              109.46766001870856,
+              109.2410888671875
+            ],
+            [
+              111.62500301725231,
+              110.96678161621094
+            ],
+            [
+              105.4699849919416,
+              104.80127716064453
+            ],
+            [
+              101.83443999267183,
+              101.70038604736328
+            ],
+            [
+              106.33315902668983,
+              106.18572998046875
+            ],
+            [
+              101.24672102392651,
+              100.97459411621094
+            ],
+            [
+              105.9365980036091,
+              105.64505767822266
+            ],
+            [
+              104.14375900290906,
+              103.92166137695312
+            ],
+            [
+              119.81625799671747,
+              118.80550384521484
+            ],
+            [
+              101.22416200465523,
+              101.00736236572266
+            ],
+            [
+              106.53025298961438,
+              106.37689971923828
+            ]
+          ]
+        },
+        "max_paired_position_difference_m": 5.905330181121826e-05,
+        "median_paired_complete_saving_ms": -66.7589110089466,
+        "material_baseline": "native",
+        "extra_bytes": 124739808,
+        "plan_seconds": 0.1741606480209157,
+        "setup_seconds": 5.344927802012535
+      }
+    ],
+    "paired_linearized": [
+      {
+        "worlds": 1,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 21,
+        "ablation": "element_assembly",
+        "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+        "uncached": {
+          "complete_ms": {
+            "p50": 12.220988020999357,
+            "p95": 17.07471298868768,
+            "p99": 17.159249813994393
+          },
+          "gpu_ms_p50": 12.112895965576172,
+          "world_substeps_per_second": 81.82644466075061,
+          "max_repeat_position_spread_m": 2.4765729904174805e-05,
+          "samples_ms": [
+            [
+              16.209163994062692,
+              15.976448059082031
+            ],
+            [
+              17.18038402032107,
+              16.745471954345703
+            ],
+            [
+              17.07471298868768,
+              16.962560653686523
+            ],
+            [
+              16.80281898006797,
+              16.343040466308594
+            ],
+            [
+              13.784676004434004,
+              13.399040222167969
+            ],
+            [
+              12.19011700595729,
+              12.112895965576172
+            ],
+            [
+              12.672165990807116,
+              12.594176292419434
+            ],
+            [
+              12.850261991843581,
+              12.781375885009766
+            ],
+            [
+              12.343280977802351,
+              12.27673625946045
+            ],
+            [
+              11.843423009850085,
+              11.773951530456543
+            ],
+            [
+              12.192492024041712,
+              11.918272018432617
+            ],
+            [
+              12.546311016194522,
+              12.4835844039917
+            ],
+            [
+              12.044077971950173,
+              11.973631858825684
+            ],
+            [
+              12.150936003308743,
+              12.078080177307129
+            ],
+            [
+              11.989461985649541,
+              11.916288375854492
+            ],
+            [
+              12.359902990283445,
+              12.089280128479004
+            ],
+            [
+              11.822050990303978,
+              11.758367538452148
+            ],
+            [
+              11.875480995513499,
+              11.803296089172363
+            ],
+            [
+              12.220988020999357,
+              12.15078353881836
+            ],
+            [
+              11.92772199283354,
+              11.86406421661377
+            ],
+            [
+              12.101069005439058,
+              12.039168357849121
+            ]
+          ]
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 13.06753998505883,
+            "p95": 19.311607000418007,
+            "p99": 19.37809579540044
+          },
+          "gpu_ms_p50": 12.886015892028809,
+          "world_substeps_per_second": 76.52549761801995,
+          "max_repeat_position_spread_m": 1.7374753952026367e-05,
+          "samples_ms": [
+            [
+              19.39471799414605,
+              19.280895233154297
+            ],
+            [
+              19.311607000418007,
+              19.067903518676758
+            ],
+            [
+              18.930480000562966,
+              18.729984283447266
+            ],
+            [
+              16.55110900173895,
+              16.45859146118164
+            ],
+            [
+              13.489036005921662,
+              13.066047668457031
+            ],
+            [
+              12.30647400370799,
+              12.229632377624512
+            ],
+            [
+              13.06753998505883,
+              12.886015892028809
+            ],
+            [
+              12.736281001707539,
+              12.667903900146484
+            ],
+            [
+              12.789708998752758,
+              12.720767974853516
+            ],
+            [
+              12.500006007030606,
+              12.410528182983398
+            ],
+            [
+              12.727969005936757,
+              12.171263694763184
+            ],
+            [
+              12.968992989044636,
+              12.897024154663086
+            ],
+            [
+              12.889442994492128,
+              12.808192253112793
+            ],
+            [
+              13.0853489972651,
+              12.568575859069824
+            ],
+            [
+              12.85382398054935,
+              12.784640312194824
+            ],
+            [
+              13.109096005791798,
+              13.028351783752441
+            ],
+            [
+              13.084161997539923,
+              13.015775680541992
+            ],
+            [
+              13.081787998089567,
+              13.010944366455078
+            ],
+            [
+              13.08297601644881,
+              13.011679649353027
+            ],
+            [
+              12.970179988769814,
+              12.761823654174805
+            ],
+            [
+              12.463199003832415,
+              12.403712272644043
+            ]
+          ]
+        },
+        "max_paired_position_difference_m": 2.0265579223632812e-05,
+        "median_paired_complete_saving_ms": -0.7491930155083537,
+        "material_baseline": "linearized",
+        "extra_bytes": 15592476,
+        "plan_seconds": 0.027228593011386693,
+        "setup_seconds": 0.3454860050114803
+      },
+      {
+        "worlds": 8,
+        "frame": 110,
+        "sweeps": 50,
+        "repeats": 21,
+        "ablation": "element_assembly",
+        "scope": "Matched saved state, dt=1/480, 50 sweeps, complete physical substep including preparation/search/DAT/history/integration/status/completion. Restore/render/compile excluded. All state, history and search/BVH buffers restored; contact atomic ordering may still differ.",
+        "uncached": {
+          "complete_ms": {
+            "p50": 73.2380659901537,
+            "p95": 74.62365800165571,
+            "p99": 75.8432627946604
+          },
+          "gpu_ms_p50": 72.65382385253906,
+          "world_substeps_per_second": 109.23281345353301,
+          "max_repeat_position_spread_m": 2.5063753128051758e-05,
+          "samples_ms": [
+            [
+              72.88662201608531,
+              72.21651458740234
+            ],
+            [
+              74.5916000159923,
+              73.92345428466797
+            ],
+            [
+              73.62275398918428,
+              72.93952178955078
+            ],
+            [
+              71.57701801043004,
+              70.92921447753906
+            ],
+            [
+              73.2380659901537,
+              72.44185638427734
+            ],
+            [
+              71.98426601826213,
+              71.33993530273438
+            ],
+            [
+              76.14816399291158,
+              75.3438720703125
+            ],
+            [
+              74.0644350007642,
+              73.94099426269531
+            ],
+            [
+              73.38054399588145,
+              72.68351745605469
+            ],
+            [
+              72.06500301253982,
+              71.8222427368164
+            ],
+            [
+              72.80469700344838,
+              72.12627410888672
+            ],
+            [
+              70.97149000037462,
+              70.21228790283203
+            ],
+            [
+              74.17485400219448,
+              74.06079864501953
+            ],
+            [
+              71.30512499134056,
+              71.1915512084961
+            ],
+            [
+              74.62365800165571,
+              74.34649658203125
+            ],
+            [
+              71.8785960052628,
+              71.74143981933594
+            ],
+            [
+              73.39241699082777,
+              73.07571411132812
+            ],
+            [
+              73.42684801551513,
+              73.28358459472656
+            ],
+            [
+              72.7726400073152,
+              72.65382385253906
+            ],
+            [
+              73.0469090049155,
+              72.51123046875
+            ],
+            [
+              73.23925397940911,
+              72.68863677978516
+            ]
+          ]
+        },
+        "cached": {
+          "complete_ms": {
+            "p50": 107.52403401420452,
+            "p95": 110.05181801738217,
+            "p99": 111.69030679157004
+          },
+          "gpu_ms_p50": 106.83904266357422,
+          "world_substeps_per_second": 74.40197043707602,
+          "max_repeat_position_spread_m": 3.866851329803467e-05,
+          "samples_ms": [
+            [
+              106.4566409913823,
+              106.33932495117188
+            ],
+            [
+              109.36673899414018,
+              108.68838500976562
+            ],
+            [
+              108.76477300189435,
+              107.93164825439453
+            ],
+            [
+              108.78377000335604,
+              108.66893005371094
+            ],
+            [
+              105.33819400006905,
+              105.21804809570312
+            ],
+            [
+              105.68726499332115,
+              105.4392318725586
+            ],
+            [
+              107.09185199812055,
+              106.90953826904297
+            ],
+            [
+              107.56796397618018,
+              107.45037078857422
+            ],
+            [
+              106.8330190028064,
+              106.57244873046875
+            ],
+            [
+              106.31178997573443,
+              106.09756469726562
+            ],
+            [
+              107.60358301922679,
+              107.34668731689453
+            ],
+            [
+              106.15625200443901,
+              106.044189453125
+            ],
+            [
+              110.05181801738217,
+              109.24441528320312
+            ],
+            [
+              108.4988150105346,
+              106.81549072265625
+            ],
+            [
+              107.52403401420452,
+              106.83904266357422
+            ],
+            [
+              105.39637299370952,
+              105.0439682006836
+            ],
+            [
+              107.17496500001289,
+              106.49164581298828
+            ],
+            [
+              107.71875199861825,
+              107.4155502319336
+            ],
+            [
+              108.23642098694108,
+              108.11186981201172
+            ],
+            [
+              107.33525099931285,
+              106.68134307861328
+            ],
+            [
+              112.099928985117,
+              111.22994995117188
+            ]
+          ]
+        },
+        "max_paired_position_difference_m": 3.769993782043457e-05,
+        "median_paired_complete_saving_ms": -34.28834199439734,
+        "material_baseline": "linearized",
+        "extra_bytes": 124739808,
+        "plan_seconds": 0.167775295994943,
+        "setup_seconds": 0.47357782200560905
+      }
+    ],
+    "stages": [
+      {
+        "worlds": 1,
+        "results": {
+          "linearized": {
+            "preparation_50_ms": 3.239936113357544,
+            "reduction_50_ms": 2.347007989883423,
+            "element_50_ms": [
+              0.21907199919223785,
+              0.36556801199913025,
+              0.14643199741840363
+            ],
+            "bytes": 6093804,
+            "plan_seconds": 0.2017988699954003,
+            "setup_seconds": 0.5947796789987478,
+            "resources": {
+              "local": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 80,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 6
+              },
+              "reduce": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 56,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 9
+              },
+              "element_0": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 64,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 8
+              },
+              "element_1": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 54,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 9
+              },
+              "element_2": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 96,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              }
+            }
+          },
+          "element_assembly": {
+            "preparation_50_ms": 5.939199924468994,
+            "reduction_50_ms": 4.171775817871094,
+            "element_50_ms": [
+              0.43804800510406494,
+              0.78438401222229,
+              0.20057600736618042
+            ],
+            "bytes": 15592476,
+            "plan_seconds": 0.025260032998630777,
+            "setup_seconds": 0.382623899000464,
+            "resources": {
+              "local": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 80,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 6
+              },
+              "reduce": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 29,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 12
+              },
+              "element_0": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 95,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              },
+              "element_1": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 128,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 4
+              },
+              "element_2": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 95,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              }
+            }
+          }
+        },
+        "scope": "50 repeated preparations at fixed native109 positions. Events outside each graph only. Isolated stage times are not an additive model of evolving complete-step time; no complete-step throughput claim."
+      },
+      {
+        "worlds": 8,
+        "results": {
+          "linearized": {
+            "preparation_50_ms": 28.112895965576172,
+            "reduction_50_ms": 21.522432327270508,
+            "element_50_ms": [
+              1.2431360483169556,
+              1.4417920112609863,
+              0.6707199811935425
+            ],
+            "bytes": 48750432,
+            "plan_seconds": 1.7167727639898658,
+            "setup_seconds": 2.037029613973573,
+            "resources": {
+              "local": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 80,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 6
+              },
+              "reduce": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 56,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 9
+              },
+              "element_0": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 72,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 7
+              },
+              "element_1": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 54,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 9
+              },
+              "element_2": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 92,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              }
+            }
+          },
+          "element_assembly": {
+            "preparation_50_ms": 81.21139526367188,
+            "reduction_50_ms": 59.19232177734375,
+            "element_50_ms": [
+              2.7791359424591064,
+              17.679359436035156,
+              0.9492480158805847
+            ],
+            "bytes": 124739808,
+            "plan_seconds": 0.1772108559962362,
+            "setup_seconds": 0.5422103189921472,
+            "resources": {
+              "local": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 76,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 6
+              },
+              "reduce": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 35,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 12
+              },
+              "element_0": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 96,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              },
+              "element_1": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 128,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 4
+              },
+              "element_2": {
+                "max_threads_per_block": 128,
+                "shared_bytes": 0,
+                "local_bytes_per_thread": 0,
+                "registers_per_thread": 93,
+                "dynamic_shared_bytes": 0,
+                "compiler_threads_per_block": 128,
+                "max_resident_blocks_per_SM": 5
+              }
+            }
+          }
+        },
+        "scope": "50 repeated preparations at fixed native109 positions. Events outside each graph only. Isolated stage times are not an additive model of evolving complete-step time; no complete-step throughput claim."
+      }
+    ]
+  },
+  "dynamic": [
+    {
+      "folder": "linearized-dynamic-native",
+      "status": "complete",
+      "frames": 204,
+      "worlds": 1,
+      "batch_ms_p50": 10.362856497522444,
+      "world_substeps_per_second": 68.39141319107263,
+      "first_inversion_frame": 122,
+      "worst_volume_ratio": -1.412325735588412,
+      "worst_depth_mm": 0.24602757394313812,
+      "bilateral_loaded_frames": 0,
+      "hold_frames": 49,
+      "world_position_difference_m": 0.0
+    },
+    {
+      "folder": "element-assembly-dynamic-1",
+      "status": "complete",
+      "frames": 204,
+      "worlds": 1,
+      "batch_ms_p50": 14.181076490785927,
+      "world_substeps_per_second": 53.29498200581651,
+      "first_inversion_frame": 123,
+      "worst_volume_ratio": -1.1689946573076941,
+      "worst_depth_mm": 0.22915296256542206,
+      "bilateral_loaded_frames": 0,
+      "hold_frames": 49,
+      "world_position_difference_m": 0.0
+    },
+    {
+      "folder": "element-assembly-dynamic-8",
+      "status": "complete",
+      "frames": 204,
+      "worlds": 8,
+      "batch_ms_p50": 91.87781298533082,
+      "world_substeps_per_second": 78.38375303044157,
+      "first_inversion_frame": 123,
+      "worst_volume_ratio": -0.9349108164385201,
+      "worst_depth_mm": 0.292493611574173,
+      "bilateral_loaded_frames": 0,
+      "hold_frames": 49,
+      "world_position_difference_m": 0.2431228905916214
+    }
+  ],
+  "limits": [
+    "Native dynamics reference is a previous recorded run; fresh dynamic timing is not a paired speed comparison.",
+    "Existing viewer temporarily suspended during measurements and resumed; shared desktop graphics and unlocked clocks remain.",
+    "Isolated fixed-state stage timings are not additive explanations of evolving complete-step times.",
+    "Original nonlinear residual uses last-solve contact geometry, not a re-detected endpoint KKT certificate.",
+    "Material assembly consistency does not resolve contact-order trajectory divergence, inversions or grasp failure.",
+    "Native default and open throughput/physics/reproducibility tickets remain unchanged."
+  ],
+  "commands": [
+    "VERTEX_TEST_PIPELINE=element_assembly .venv/bin/python tests/check_linearized.py",
+    "VERTEX_TEST_PIPELINE=element_assembly .venv/bin/python tests/check_linearized_small.py",
+    "VERTEX_TEST_PIPELINE=element_assembly .venv/bin/python tests/check_linearized_lifecycle.py",
+    ".venv/bin/python tests/check_element_assembly_worlds.py",
+    ".venv/bin/python scripts/compare_material_cache.py --kind element_assembly --material-baseline native --worlds 1 8 --repeats 21 --output results/element-assembly-paired-native.json",
+    ".venv/bin/python scripts/compare_material_cache.py --kind element_assembly --material-baseline linearized --worlds 1 8 --repeats 21 --output results/element-assembly-paired-linearized.json",
+    ".venv/bin/python scripts/profile_element_assembly.py",
+    ".venv/bin/python scripts/evaluate_linearized.py --pipeline element_assembly --repeats 5 --output results/element-assembly-states.json",
+    ".venv/bin/python scripts/simulate_grasp.py --pipeline element_assembly --sweeps 50 --substeps 4 --frames 204 --worlds 1 --output results/element-assembly-dynamic-1",
+    ".venv/bin/python scripts/simulate_grasp.py --pipeline element_assembly --sweeps 50 --substeps 4 --frames 204 --worlds 8 --output results/element-assembly-dynamic-8"
+  ]
+}

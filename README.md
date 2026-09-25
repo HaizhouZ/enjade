@@ -217,3 +217,13 @@ Scaling uses independent copies of state110; heterogeneous states and group tail
 .venv/bin/python scripts/evaluate_linearized.py
 .venv/bin/python scripts/compare_material_cache.py --kind linearized --worlds 1 8 --repeats 15 --output results/linearized-paired.json
 ```
+
+`pipeline="element_assembly"` keeps that same affine material equation and one vertex update. It generates final force/diagonal contributions while each element's geometry is local, then performs only indexed compensated summation into vertex outputs. Full neighbor coupling remains factored. Topology replacement rebuilds independent world plans. The explicit `FullElementAssembly` comparison emits the whole canonical matrix; `--assembly-full` selects it in the paired benchmark. Neither changes the native default or adds strong local iterations. See the [assembly contract](docs/contracts/element-assembly-experiment.md) and [measurements](docs/records/element-assembly-results.json).
+
+```sh
+VERTEX_TEST_PIPELINE=element_assembly .venv/bin/python tests/check_linearized.py
+VERTEX_TEST_PIPELINE=element_assembly .venv/bin/python tests/check_linearized_small.py
+VERTEX_TEST_PIPELINE=element_assembly .venv/bin/python tests/check_linearized_lifecycle.py
+.venv/bin/python tests/check_element_assembly_worlds.py
+.venv/bin/python scripts/compare_material_cache.py --kind element_assembly --material-baseline linearized --worlds 1 8 --repeats 21 --output results/element-assembly-paired-linearized.json
+```

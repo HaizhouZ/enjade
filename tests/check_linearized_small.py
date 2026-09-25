@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import sys
+import os
 import json
 import numpy as np
 
@@ -10,6 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vertex_lab.model import cloth, tetrahedron
 from vertex_lab.runtime import Simulation, device
 from linearized_reference import element
+
+
+PIPELINE = os.environ.get("VERTEX_TEST_PIPELINE", "linearized")
 
 
 def finite_difference():
@@ -42,7 +46,7 @@ def small(kind):
     m.data[key][:, 2] = 0.2
     m.contact.self_contact = False
     m.contact.capacity = 128
-    s = Simulation([m], pipeline="linearized", sweeps=1)
+    s = Simulation([m], pipeline=PIPELINE, sweeps=1)
     w = s.worlds[0]
     group, args, stages, _ = s.groups[0]
     from vertex_lab.linearized_material import LinearizedLocal
@@ -80,6 +84,11 @@ def small(kind):
                         3 * i : 3 * i + 3, 3 * j : 3 * j + 3
                     ]
     np.testing.assert_allclose(A, expected, atol=5e-3, rtol=1e-5)
+    if PIPELINE == "element_assembly" and hasattr(compact, "pairs"):
+        canonical = compact.matrix[0].cpu().numpy().reshape(-1, 3, 3)
+        selected = np.array([idx[tuple(p)] for p in compact.pairs[0]])
+        np.testing.assert_allclose(canonical, expected[selected], rtol=1e-5, atol=5e-3)
+
     np.testing.assert_allclose(
         local.values[0, :3].cpu().numpy().T, force, atol=1e-5, rtol=1e-4
     )
@@ -112,6 +121,7 @@ def small(kind):
     assert np.count_nonzero(local.values.cpu().numpy()) == 0
     compact.prepare(*args)
     assert np.count_nonzero(compact.values.cpu().numpy()) == 0
+    assert np.count_nonzero(compact.matrix.cpu().numpy()) == 0
     return dict(kind=kind, max_block_error=float(abs(A - expected).max()))
 
 
@@ -121,6 +131,6 @@ if __name__ == "__main__":
         cases=[small("cloth"), small("tet")],
     )
     print(result)
-    Path("results/linearized-small.json").write_text(
+    Path(f"results/{PIPELINE}-small.json").write_text(
         json.dumps(result, indent=2) + "\n"
     )

@@ -82,6 +82,7 @@ def update_color(
     symmetric=False,
     linearized=None,
     frozen_elements=None,
+    canonical_refs=None,
 ):
     vertex_ids = T.alloc_fragment((vertices,), "int32")
     enabled = T.alloc_fragment((vertices,), "int32")
@@ -377,11 +378,30 @@ def update_color(
                             p = offsets[v] + step * adj + lane
                             if p < offsets[v + 1]:
                                 u = columns[p]
-                                for k in T.unroll(3):
-                                    for j in T.unroll(3):
-                                        force[k] -= matrix[3 * k + j, p] * (
-                                            Q[u, j] - ref[u, j]
-                                        )
+                                if canonical_refs is not None:
+                                    block_ref = T.alloc_var(
+                                        "int32", init=canonical_refs[p]
+                                    )
+                                    block = T.alloc_var(
+                                        "int32",
+                                        init=T.if_then_else(
+                                            block_ref < 0, -block_ref - 1, block_ref
+                                        ),
+                                    )
+                                    for k in T.unroll(3):
+                                        for j in T.unroll(3):
+                                            component = T.if_then_else(
+                                                block_ref < 0, 3 * j + k, 3 * k + j
+                                            )
+                                            force[k] -= matrix[block, component] * (
+                                                Q[u, j] - linearized[0][u, j]
+                                            )
+                                else:
+                                    for k in T.unroll(3):
+                                        for j in T.unroll(3):
+                                            force[k] -= matrix[3 * k + j, p] * (
+                                                Q[u, j] - ref[u, j]
+                                            )
                 for k in T.unroll(9 if symmetric else 12):
                     partial[i, lane, k] = assembly_entry(k, force, hessian, symmetric)
     T.reduce_sum(partial, total, dim=1)

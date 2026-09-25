@@ -1,6 +1,7 @@
 # ruff: noqa: E402, E741
 """Native snapshot checks and off-diagonal affine/DAT response oracle."""
 
+import os
 import json
 from pathlib import Path
 import sys
@@ -13,6 +14,9 @@ sys.path[:0] = [
 ]
 from throughput import Work
 from vertex_lab.linearized_material import LinearizedLocal
+from vertex_lab.element_assembly import ElementAssembly, FullElementAssembly
+
+PIPELINE = os.environ.get("VERTEX_TEST_PIPELINE", "linearized")
 from vertex_lab.tile_material_state import make_material_state
 from vertex_lab.tile_diagnostics import make_component
 from vertex_lab.tile_worlds import make_world_stage
@@ -34,7 +38,15 @@ def run(frame):
         header=header,
     )
     reference = LinearizedLocal([fake])
-    local = LinearizedLocal([fake], compact=True)
+    local = (
+        (
+            FullElementAssembly([fake])
+            if os.environ.get("VERTEX_TEST_FULL")
+            else ElementAssembly([fake])
+        )
+        if PIPELINE == "element_assembly"
+        else LinearizedLocal([fake], compact=True)
+    )
     args = [x.unsqueeze(0) for x in w.args]
     make_material_state(
         1,
@@ -77,6 +89,11 @@ def run(frame):
                 for cj, u in enumerate(ids):
                     expected[pair_index[int(v), int(u)]] += h[ci, :, cj, :]
     np.testing.assert_allclose(matrix, expected, rtol=3e-4, atol=0.05)
+    if PIPELINE == "element_assembly" and hasattr(local, "pairs"):
+        canonical = local.matrix[0].cpu().numpy().reshape(-1, 3, 3)
+        selected = np.array([pair_index[tuple(p)] for p in local.pairs[0]])
+        np.testing.assert_allclose(canonical, expected[selected], rtol=3e-4, atol=0.05)
+
     active = (w.a["particle_flags"] & 1) != 0
     native = torch.zeros((w.n, 12), device="cuda")
     parts = []
@@ -168,6 +185,6 @@ def run(frame):
 
 if __name__ == "__main__":
     results = [run(f) for f in (56, 110, 156)]
-    Path("results/linearized-check.json").write_text(
+    Path(f"results/{PIPELINE}-check.json").write_text(
         json.dumps(results, indent=2) + "\n"
     )

@@ -432,3 +432,107 @@ Earlier same-state/prototype timings had the viewer live; final paired figures a
 Fresh204-frame dynamics,4physical substeps/frame and50sweeps/substep: native1world and linearized1/8world all complete but fail physical acceptance. First inversion122/123/122; worst volume ratio−1.412/−1.192/−1.496; peak cloth-finger penetration0.246/0.244/0.250mm; bilateral loaded hold0/49 in each run. Linearized8world final position spread0.2406m remains an open reproducibility/physics issue; isolated deterministic lifecycle tests do not certify contact-rich identical trajectories. Evolving complete batch medians10.363/14.235/78.395ms respectively; aggregate rates including target handling68.39/49.87/90.48world-substeps/s. Do not attribute differing dynamic shapes or inversion extrema solely to the algorithm amid atomic-order divergence. Visual comparison: `results/linearized-motion.png`.
 
 Decision: implementation and experiment delivered; no default adoption, no successful-grasp claim, no throughput-goal completion. RT4/RT5 and RT7/RT8/RT9 remain open. Moto/Newton files untouched. Evidence commands, source hashes, checks, stage resources, matched samples and dynamic summaries are consolidated in [linearized-results.json](linearized-results.json).
+
+### Regression explanation — 2026-09-25
+
+User: “怎么还更慢了呢？？”
+
+- [x] Trace actual old/new work and explain the regression without changing the algorithm. Inspected the experimental contract/math above, `runtime._advance`, `LinearizedLocal.prepare`, compact diagonal gather and `tile_sweep.update_color`, plus Moto `local.cuh:115–175` and `solver.hpp:8`.
+
+Native colors partition vertices: each active vertex is updated once per sweep, not once per color. Native material evaluation and local accumulation are fused. The candidate removes repeated nonlinear element evaluation, but introduces element-factor preparation, a separate incidence gather for reference force/diagonal, then another incidence traversal to apply the full frozen operator during vertex updates. Fifty sweeps rebuild the model fifty times; there is no fifty-use setup amortization. Moto's local loop reuses an already computed bulk row residual and diagonal for eight local vertex iterations (sixteen for robot blocks); the candidate retains one update per vertex and does not obtain that reuse. Those local iterations are not full propagation sweeps, and copying their count is not an established remedy.
+
+The matched complete timings establish the regression. Additional200dispatches and48.75MB of eight-world owned buffers establish extra work/storage, not a measured bandwidth or cache-miss cause. Instrumented preparation/gather times locate expensive new stages but cannot additively explain the34.835ms matched eight-world regression: their graph is perturbed and lacks a matched native stage breakdown. This implementation failed to make saved nonlinear work exceed setup plus operator-application costs; it does not establish a TileLang limitation or invalidate material linearization generally. No new GPU run or numerical change for this explanation; throughput and RT8/RT9 remain open.
+
+### Moto assembly port — 2026-09-25
+
+User: “你可以直接按照moto的来吗 不要耽误时间”, clarified: “我说的是让你学习moto如何做装配 不是让你学习moto的strong local solve”. The initial strong-local interpretation was incorrect; its uncommitted code/docs were removed. Keep one original local update per vertex; do not increase the solve budget.
+
+- [x] Trace Moto element contribution generation, destination indexing and reduction.
+- [x] Port the assembly workflow in TileLang while preserving the experimental linearized material equations, current neighbor coupling, original update count and per-color DAT.
+- [x] Verify assembly against the existing independent oracle and measure matched complete1/8world50-sweep costs, including preparation.
+
+User then requested workflow analysis first: “特别是都需要哪些量 能不能并行 如何归并 如何同步”. Implementation paused; no assembly or solver numerical change in this follow-up.
+
+Verified Moto static assembly:
+
+- `src/assembly/layout.hpp:21`: source slot is `offset + component * element_count + element`; triangle54scalars, hinge/tet90scalars include force plus unique symmetric Hessian entries.
+- `src/world/bulk.cu:625,809` and `src/world/volume.cu:661`: per-element kinematics/constitutive calculation produces final force/block contributions. Diagonal3×3 blocks emit6entries, off-diagonal blocks9entries, one block triangle only. Moto's constitutive formulas are not interchangeable with vertex_lab's.
+- `device_scalar_assembly.cuh:54,109`: static contributions write owned slots; they do not atomically scatter numeric FEM contributions. Dynamic/contact assembly has separate atomic paths.
+- `src/linear_system/device_linear_system.cu:1067–1151`: structural compilation sorts destination keys and builds groups/row/block maps. `:294` numeric group reduction reads source values in slot order using compensated summation; groups run independently. `:447` publishes canonical block/row storage; `:1197–1230` refreshes numeric values with the compiled structure.
+- This path is invoked through outer approximation preparation. Its reuse is not evidence that a material matrix can remain valid across arbitrary nonlinear VBD sweeps.
+
+Required data and lifetime:
+
+|Phase|Required inputs/outputs|Parallel ownership / reduction|Required dependency|
+|---|---|---|---|
+|Structural preparation|Element vertex IDs, colors, source-slot→force/matrix destination, group source lists, canonical blocks and transpose-aware adjacency|Independent worlds; sorting/group construction on structural changes. Rest/material coefficient changes refresh numeric invariants; tearing/reindexing rebuild structure|Complete plan publication before numeric consumers; no plan mutation while in flight|
+|Physical substep|Prior positions/velocities, targets, timestep, masses, rest gradients/measures, damping prior metrics/angles; predicted inertial targets|Vertex and element work across worlds; invariant material data is reused only until edited|Prediction/prior publication before dependent material/contact stages|
+|Element contribution generation|Current reference positions and material data → element force and selected tangent blocks|Elements×worlds independently write component-major unique slots; no shared destination write or FEM atomic add|All relevant producers complete before group reduction|
+|Numeric reduction|Precomputed source lists and already-computed scalar contributions → force vector and canonical matrix entries|Groups×worlds independent; one writer per destination. Moto uses compensated serial summation inside each group|Completed sums before local solves; output may directly target final storage if ownership is verified|
+|Current color|Material force/diagonal, inertia, current neighbor positions and contact projections/dual/stiffness → one3×3vertex update|Vertices×worlds independent with Q read-only; reduce incidences per vertex|All proposed displacements complete before DAT|
+|DAT and apply|Current complete candidate set and proposed displacements → minimum vertex factors → all affected positions|Candidates independent until endpoint min-reduction; apply has unique vertex writers, including vertices outside current color|DAT reduction complete before apply; apply complete before next color|
+|Sweep end|Published positions and current contact state → original dual/history|Independent contacts/worlds subject to original history construction|Complete before next sweep contact/material consumers|
+
+Native VBD only needs three force components and six independent local Hessian entries per vertex (current code often stores nine). It does not need an assembled global tangent. However the current frozen-within-sweep experiment needs full neighbor response `f_i(x)=f_i(ref)-sum_j K_ij*(x_j-ref_j)`; a stored sparse implementation must retain off-diagonal blocks, or an element-factor implementation must recompute their action. Caching only the diagonal is not the same equation. Prescribed vertices skip local solves but their motion still enters neighboring material/contact forces. A block `K_ij` is generally not symmetric; only `K_ji=transpose(K_ij)` permits one-sided storage.
+
+Candidate assembly organization, not yet implemented: calculate final contributions while element geometry is local, write fixed component-major slots, then perform only pre-indexed numerical reduction. Avoid the existing reduction-time shape/tangent contraction. Where possible map each group directly to final canonical storage and force/diagonal outputs, eliminating a separate publish copy. This follows Moto's assembly separation; performance is not established and full sparse output can increase bytes versus factored storage.
+
+Synchronization: ordinary same-queue dispatch dependencies suffice between producer/reduction/solve stages; no CPU wait or device-wide host synchronization is needed per color. A workgroup barrier cannot synchronize different element producers. A persistent fused kernel would need supported device-wide coordination, so it is not assumed for portability. Worlds can batch each phase; different colors remain ordered by DAT/apply. Contact refresh and material preparation could overlap only with an identical read-only position snapshot and disjoint writes; no overlap is presently measured or promised. Separate tri/hinge/tet launches on one queue are ordered, although elements within each launch execute in parallel. Contact refresh/search and history retain their own additional dependencies.
+
+The new strong-local files/options were removed; original update counts remain. No fresh performance measurements for this analysis. Assembly-port verification and RT8/RT9 remain pending.
+
+User: “做吧”. Proceed with the analyzed assembly organization under `contracts/element-assembly-experiment.md`; existing `math/linearized-material.md` remains unchanged. Compare against native and prior linearized complete steps. No strong-local work is authorized by this implementation request.
+
+Implementation follows the analyzed separation in three measured representations. The initial scalar-source full-matrix port passed block/force/affine/DAT oracles but cost15.23/124.15ms at1/8world versus10.15/38.83ms native. Fixed-state eight-world50-preparation reduction alone cost68.27ms (isolated graph, not additive physical-step attribution). Shared block source-base lists plus contiguous canonical blocks reduced allocation29.83→15.59MB/world and plan preparation2.36s→0.026s/world; complete8world still104.97ms versus38.57ms native, and107.52ms versus73.24ms prior linearized. It remains an explicit full-matrix comparison, not the active `element_assembly` path.
+
+The retained compact representation emits only force/diagonal contributions and the existing full element factors: triangle55, bending50, tet79floats. It keeps the same neighbor response and removes constitutive/shape contraction from the reducer. The material equation, original local3×3update, DAT and budgets are unchanged. Compensated source summation may change FP32 ordering. Additional storage8,811,760bytes/world; full matrices are not secretly retained by this path.
+
+Validation: native56/110/156 force/diagonal and full factored affine response pass unchanged gates; maximum CPU color-displacement difference4.55e-11m, including one remote DAT change at110. Damped small cloth/tet and zero refresh pass. Full-matrix variants additionally passed every canonical block against float64 and sparse oracles before representation trimming. A benchmark harness lifetime bug in the first linearized-baseline comparison released a captured baseline's owned buffers; retained graph owners fix the illegal access before accepting measurements. The failed run is not used as timing evidence.
+
+Final21 alternating paired complete50-sweep substeps (frame110, h=1/480): native→compact element assembly9.237→12.746ms at1world and38.330→86.238ms at8worlds. Separate prior-linearized pairs12.112→12.834ms and73.610→87.931ms. No speedup or default adoption. Isolated fixed-state50-preparation graphs: prior→new3.380→3.798ms /27.003→38.987ms; numerical reduction2.497→2.690ms /20.064→24.944ms. These isolated times are not an additive complete-step partition. Extra storage8,811,760bytes/world; measured host plan/upload3.1/21.6ms for1/8world, excluding JIT. Preparation adds200dispatches per50sweeps, as did prior linearized; no added host synchronization. Compiler chooses128threads, local80registers, no local spills. Lower reducer registers26/28 versus56 did not improve throughput.
+
+Lifecycle/rest/material/zero/reset/replacement and captured independent worlds pass; different bending connectivity with the same packed layout also matches independent execution exactly. Same-state5/10/20/50-sweep probes give at most38.152µm native-versus-candidate position difference; they do not establish general convergence improvement. Both204-frame dynamic runs finish but fail physical acceptance: first inversion123, worst tet-volume ratios−1.169/−0.935, bilateral loaded hold0/49, eight-world final position spread0.243m. Complete evolving batch medians14.181/91.878ms. Original formula audit, Ruff and diff checks pass. RT4/RT5/RT7/RT8/RT9 and target remain open. Reproduction, source hashes, all paired samples and validation: [element-assembly-results.json](element-assembly-results.json).
+
+### Algorithm work diagnosis — 2026-09-25
+
+User requests the actual algorithmic bottleneck behind the order-of-magnitude throughput gap, rather than another implementation excuse. Diagnosis only; freeze solver and pipeline changes.
+
+- [x] Quantify native per-substep numerical work and dependency depth, distinguishing local3×3 inversion from nonlinear material/contact evaluation.
+- [x] Identify dominant material work by fixed-state counterfactuals using the same compiled native kernel; separate these diagnostic timings from complete-step latency.
+- [x] Reconcile measured hardware limits and algorithmic reuse opportunities; do not present compiled-instruction estimates or logical byte counts as universal lower bounds.
+
+Authority inspected: runtime/per-color contracts and math; existing bottleneck/access/pipeline/assembly records. Existing source counters and the2000-dispatch empty-chain probe are retained as evidence, not repeated unnecessarily. The previous assembly experiment remains nondefault and is not the baseline for this diagnosis.
+
+Native work is a nonlinear sparse-neighborhood update, not a supplied3×3 system: each vertex first accumulates current material/contact forces and local blocks, then adds inertia and solves. One sweep visits113,910enabled material corners for6553active vertices (17.38corners/solve). At8worlds×50sweeps:13,142,400membrane,26,048,000bending and6,373,600tet evaluations, plus2,621,200local solves and contacts. All16,280enabled hinges pass the native110 geometric gate: the fixed-state budget includes26.05M current-angle atan2 evaluations and78.14M normal/edge square roots before gradient/curvature/damping. Bending is57.2% of enabled corner calls, not57.2% of total time.
+
+Fresh21-round interleaved ablations, **same compiled native kernel/grid** and fixed native110 Q/contact state;50×8local dispatches, no physical advance:
+
+|Work retained|1world ms|8world ms|
+|---|---:|---:|
+|Full native local update|4.067|17.916|
+|Skip membrane evaluation at coefficient gate|3.687|15.604|
+|Skip bending evaluation at coefficient gate|3.489|14.038|
+|Skip tet evaluation at coefficient gate|3.934|16.168|
+|Skip all material evaluation; keep traversal/gates/contact|3.032|10.642|
+|Keep materials; omit contact incidence|3.530|15.402|
+|Material traversal/gates and solve; omit contact incidence|1.933|8.198|
+|No incidences; original solve/mapping/reductions/factor reset|1.243|5.980|
+
+These are cost counterfactuals, never simulation settings: each measurement restores inputs; no ablated trajectory is advanced. Removing work changes dynamic branches/cache behavior, so differences do not add to a production time partition. Bending is the largest material sensitivity, but skipping **all** material evaluation does not explain away the full cost. The5.980ms residual still includes generic assembly scheduling/resources and is not the minimum cost of3×3 solves. Q/dual remain unchanged; restored baseline displacement is bitwise exact.
+
+Separate supplied-system diagnostic: assemble actual native110 local systems once, add inertia outside timing, then apply the existing standalone TileLang determinant/cofactor solve to fixed systems50times. Every variant passes the same float64 oracle (max absolute displacement error5.27e-11m). Compiler-inferred layout; no hardware tuning.
+
+|Given-system organization|1world ms|8world ms|
+|---|---:|---:|
+|400color dispatches, original indexed vertex order|1.332|1.974|
+|50dispatches, same color-ordered index list|0.221|1.232|
+|50dispatches, identity index list|0.132|0.245|
+|50dispatches, direct contiguous IDs|0.108|0.223|
+
+The two50-dispatch indexed cases have identical compiled source and launch size; changing only index order produces a5.03× eight-world difference. Indirection alone is not the whole penalty: identity-indexed/direct differs by about10%. Splitting the original index order into400color dispatches adds about0.742ms in this microbenchmark. The all-vertex cases deliberately remove color dependencies, valid only for supplied fixed matrices; they are not legal fused nonlinear VBD sweeps. Matrix/RHS input is2.536MB/8worlds and reused; this does not measure full-runtime DRAM traffic. All variants perform the same2.621M active solves. This rules out3×3 arithmetic as the explanation for tens of milliseconds and shows that ordering/organization can themselves cause large factors.
+
+Algorithmic dependencies remain:50sweeps×8colors=400sequential color updates per world, with local proposals→complete DAT factor reduction→position publication before the next color. Independent worlds batch each phase; they do not eliminate this chain. The1ms target allows2.5µs/color including all dependent work on average, with less available after search/preparation/integration. Logical dependency boundaries do not imply a universal kernel-launch lower bound; current2000dispatches and their empty-chain timing describe the current decomposition only.
+
+Reuse limit: native element deformation/angle changes when an earlier color moves an incident vertex (DAT can also change remote vertices). Reusing a previous nonlinear force/block unchanged changes the finite-budget iteration. Rest/topology/prior data is reusable; exact incremental deformation updates are possible in principle but must publish all affected element state and still evaluate its nonlinear response. A frozen-sweep model reduces31328enabled element geometries from113910corner evaluations, a3.64× **count ratio**, not a complete-step speedup bound; it also needs setup/reduction and off-diagonal neighbor response. Merely moving assembly into another kernel does not remove this dependency or workload.
+
+Conclusion supported by evidence: repeated nonlinear material work plus irregular neighborhood access and the colored update chain are the work structure to address. It is unsupported to call the current30–40ms native batch an algorithmic lower bound, or to promise1ms from memory fusion alone. Prior6.432ms ideal-issue estimate holds only for its compiled instruction count; logical payload is not compulsory DRAM traffic. Default remains unchanged; performance and physical tickets remain open. Raw samples, work counts, source hashes and reproduction: [native-work-diagnosis.json](native-work-diagnosis.json). Viewer was resumed; GPU jobs ran serially, with no new counter-privilege or clock changes.

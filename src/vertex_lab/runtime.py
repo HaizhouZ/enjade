@@ -387,6 +387,7 @@ class Simulation:
             "cooperative",
             "stream",
             "linearized",
+            "element_assembly",
         ):
             raise ValueError("Unknown color pipeline")
         if pipeline != "split" and (
@@ -553,6 +554,11 @@ class Simulation:
                         stages["apply"],
                         neighborhood=self.pipeline == "deferred_neighborhood",
                     )
+                if self.pipeline == "element_assembly":
+                    from .element_assembly import ElementAssembly
+
+                    stages["local"] = ElementAssembly(group)
+                    stages["sweep_prepare"] = stages["local"].prepare
                 if self.pipeline == "linearized":
                     from .linearized_material import LinearizedLocal
 
