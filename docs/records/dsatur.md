@@ -72,3 +72,17 @@ depth按已有contact法则中的params[5]−n·ΣwQ计算，仅是固定接触�
 独立位掩码回溯枚举：只固定一个真实K4的颜色为0/1/2/3以消除颜色重命名，对每个剩余顶点遍历全部合法颜色，不依赖原DSATUR标签；29顶点搜索175个递归状态，恰1个解；30顶点搜索179个递归状态，0个解。此前全夹爪6色标签在该子图逐边合法。该反例只用tet边，不涉及接触或弯曲额外约束。
 
 证据dsatur-five-obstruction.json包含30点/120边、每条边所属tet ID、固定K4、唯一染法和邻居颜色。复核`.venv/bin/python scripts/check_five_color_obstruction.py`，验证fixture哈希和每条真实tet边后完整枚举，输出results/dsatur-five-obstruction-verified.json；一次检查约24ms。无GPU运行、无物理求解、未改生产代码。这里只证明这份实际网格；五环下界为5，30点反例才把下界提高到6。
+
+## 结论交叉复核（用户：确定吗，是否染色错了）
+
+- [x] 直接从原始tet重新构图，核对保存的120边、固定点排除和正式场景拓扑。
+- [x] 使用不同求解器/编码且不固定任何颜色，检查完整30点5色/6色及删点29点5色；UNKNOWN不当作不可能。
+- [x] 核对先前固定K4只是颜色重命名，独立复查唯一染法与6色上界；报告任何发现的错误。
+
+交叉复核未发现此前构图/颜色固定/搜索漏解错误：
+
+- 不调用原conflict_graph，直接遍历原始tet重建30点诱导边，恰为保存的120条；fixture与正式original-grasp-v3/model.npz的tet_indices逐项相同。30点全部flags&1且mass>0，排除将不参与local的固定点错误算入反例。
+- 完全不固定任何顶点颜色，原独立枚举器得到30点0解（27686递归状态）；29点120解（29726状态），每个解中P的5个邻居都用满5色，120恰为5!颜色重命名。此前固定真实K4为0..3只消除颜色标签对称，没有排除合法解。
+- 不使用Z3/DSATUR/回溯求解结果作为约束，独立构造SciPy HiGHS 0–1整数规划：每顶点颜色变量之和为1；每边同一颜色的两个变量之和≤1；所有变量为0/1，没有预设颜色。30点5色返回infeasible，30点6色返回可行，29点5色返回可行；返回颜色另逐边验证。每次20s上限，超时或unknown会使检查失败。
+
+所以按当前tet顶点冲突规则，5色不可行、6色最优仍成立；DSATUR输出7是非最优上界，不是最小色数证明。证据dsatur-independent-results.json；复现`OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python scripts/audit_dsatur_independent.py`。这是拓扑验证，未运行物理模拟或改动正式路径。
