@@ -1,0 +1,381 @@
+{
+  "timing": {
+    "scope": "fixed-state response+local, generic first; 1/2/4 independently allocated 8-world groups. Response launches scale per group; local grid.y scales with groups. No DAT/apply/dual/search/integration. resident1 keeps original 8 worlds and changes compiler residency hint only.",
+    "checks": {
+      "AllD": {
+        "max_abs": 0.0,
+        "peak": 0.0008622077293694019,
+        "tolerance": 1e-06
+      },
+      "ContactH": {
+        "max_abs": 0.0,
+        "peak": 8079.5234375,
+        "tolerance": 0.08079523437500001
+      },
+      "ContactPrevious": {
+        "max_abs": 0.0,
+        "peak": 1199.9998779296875,
+        "tolerance": 0
+      },
+      "Factors": {
+        "max_abs": 0.0,
+        "peak": 1.0,
+        "tolerance": 0
+      }
+    },
+    "baseline_resource": {
+      "uniform": {
+        "registers": 111,
+        "local_bytes": 0,
+        "static_shared_bytes": 0,
+        "source_sha256": "58f7902d69985632c551bf577d33b481e2732f91626b006755c20e3e1c64d0ba",
+        "cubin_sha256": "c240a91210a6cf41ddcb8b4b7fc3de7bde321e884e8b6eeccb6bac5cebb9956b",
+        "threads": 128,
+        "max_blocks_per_sm": 4,
+        "max_warps_per_sm": 16,
+        "dynamic_shared_bytes": 12288
+      },
+      "local-generic": {
+        "registers": 96,
+        "local_bytes": 0,
+        "static_shared_bytes": 0,
+        "source_sha256": "d80c7159de534c0690808bf1c46b55176ae810e727d03e4b8dee87d212bbab19",
+        "cubin_sha256": "a3834fcabb2d259f3d275f060e6f63091d00a1102b816545a6bf679cd1107dc8",
+        "threads": 128,
+        "max_blocks_per_sm": 5,
+        "max_warps_per_sm": 20,
+        "dynamic_shared_bytes": 12288
+      }
+    },
+    "resident_resource": {
+      "uniform": {
+        "registers": 80,
+        "local_bytes": 40,
+        "static_shared_bytes": 0,
+        "source_sha256": "825c85e44633c0bd4e6a873cdd9af6f535b3e010b82b76b357d889d9822dd1e3",
+        "cubin_sha256": "835261a73880683cfae961ead0ffbc61ddfab4b1a5c655d4091b15aaae55b1eb",
+        "threads": 128,
+        "max_blocks_per_sm": 6,
+        "max_warps_per_sm": 24,
+        "dynamic_shared_bytes": 12288
+      },
+      "local-generic": {
+        "registers": 80,
+        "local_bytes": 48,
+        "static_shared_bytes": 0,
+        "source_sha256": "3e6d1945fa6667def7c224ad68a2eb3849ab7b049b90807e85817a555b7e5556",
+        "cubin_sha256": "6cbdb3bb6b592f4e74427c4602518d63c312540b02e1b72e1247e0e039543b20",
+        "threads": 128,
+        "max_blocks_per_sm": 6,
+        "max_warps_per_sm": 24,
+        "dynamic_shared_bytes": 12288
+      }
+    },
+    "samples_us": {
+      "baseline1": [
+        266.11711502075195,
+        271.0527992248535,
+        259.95264053344727,
+        263.16736221313477,
+        255.5014419555664,
+        271.1903953552246
+      ],
+      "baseline2": [
+        412.9177474975586,
+        456.4940643310547,
+        419.5110321044922,
+        511.63135528564453,
+        417.7920150756836,
+        460.1241683959961
+      ],
+      "baseline4": [
+        951.5213012695312,
+        966.0774230957031,
+        957.9468536376953,
+        975.1347351074219,
+        958.5664367675781,
+        967.8848266601562
+      ],
+      "resident1": [
+        253.76768112182617,
+        250.75008392333984,
+        254.21823501586914,
+        247.53536224365234,
+        252.00639724731445,
+        249.2416000366211
+      ]
+    },
+    "clocks_mhz": {
+      "baseline1": [
+        2100,
+        2100,
+        2100,
+        2175,
+        2175,
+        2175
+      ],
+      "baseline2": [
+        2100,
+        2100,
+        2100,
+        2175,
+        2175,
+        2175
+      ],
+      "baseline4": [
+        2100,
+        2100,
+        2100,
+        2175,
+        2175,
+        2175
+      ],
+      "resident1": [
+        2100,
+        2100,
+        2100,
+        2100,
+        2175,
+        2175
+      ]
+    },
+    "median_us": {
+      "baseline1": 264.64223861694336,
+      "baseline2": 438.00254821777344,
+      "baseline4": 962.3219299316406,
+      "resident1": 251.37824058532715
+    },
+    "vertex_updates_per_second": {
+      "baseline1": 199605324.81914252,
+      "baseline2": 241204076.16321027,
+      "baseline4": 219568933.66756132,
+      "resident1": 210137519.7670284
+    }
+  },
+  "counters": {
+    "saturation": {
+      "report": "results/history-compact2_generic_first.ncu-rep",
+      "metrics": {
+        "dram__throughput.avg.pct_of_peak_sustained_elapsed": {
+          "value": 1.0299870763671921,
+          "unit": "%"
+        },
+        "gpu__time_duration.avg": {
+          "value": 5371680.0,
+          "unit": "ns"
+        },
+        "gpu__time_duration.max": {
+          "value": 5371680.0,
+          "unit": "ns"
+        },
+        "gpu__time_duration.min": {
+          "value": 5371680.0,
+          "unit": "ns"
+        },
+        "gpu__time_duration.sum": {
+          "value": 5371680.0,
+          "unit": "ns"
+        },
+        "l1tex__throughput.avg.pct_of_peak_sustained_elapsed": {
+          "value": 12.409955360287482,
+          "unit": "%"
+        },
+        "lts__throughput.avg.pct_of_peak_sustained_elapsed": {
+          "value": 5.0896203014075985,
+          "unit": "%"
+        },
+        "sm__cycles_elapsed.avg.per_second": {
+          "value": 1464140703.3429642,
+          "unit": "hz"
+        },
+        "sm__cycles_elapsed.sum.per_second": {
+          "value": 35139376880.23114,
+          "unit": "hz"
+        },
+        "sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_elapsed": {
+          "value": 10.94795243301818,
+          "unit": "%"
+        },
+        "sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+          "value": 22.362333646864386,
+          "unit": "%"
+        },
+        "sm__warps_active.avg.pct_of_peak_sustained_active": {
+          "value": 26.434887358895722,
+          "unit": "%"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 40.86409891574614,
+          "unit": "%"
+        },
+        "smsp__maximum_warps_avg_per_active_cycle": {
+          "value": 1.0,
+          "unit": "warp"
+        },
+        "smsp__warp_issue_stalled_barrier_per_warp_active.pct": {
+          "value": 13.636922420256598,
+          "unit": "%"
+        },
+        "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": {
+          "value": 24.096252669503453,
+          "unit": "%"
+        },
+        "smsp__warps_active.avg.per_cycle_active": {
+          "value": 3.224287179516769,
+          "unit": "warp"
+        },
+        "smsp__warps_active.sum.per_cycle_active": {
+          "value": 309.5315692336098,
+          "unit": "warp"
+        },
+        "smsp__warps_eligible.avg.per_cycle_active": {
+          "value": 0.7632473744541427,
+          "unit": "warp"
+        },
+        "smsp__warps_eligible.sum.per_cycle_active": {
+          "value": 73.2717479475977,
+          "unit": "warp"
+        }
+      }
+    },
+    "baseline1": {
+      "report": "results/saturation-baseline1.ncu-rep",
+      "metrics": {
+        "gpu__time_duration.avg": {
+          "value": 5541408.0,
+          "unit": "ns"
+        },
+        "gpu__time_duration.max": {
+          "value": 5541408.0,
+          "unit": "ns"
+        },
+        "gpu__time_duration.min": {
+          "value": 5541408.0,
+          "unit": "ns"
+        },
+        "gpu__time_duration.sum": {
+          "value": 5541408.0,
+          "unit": "ns"
+        },
+        "smsp__inst_executed.avg": {
+          "value": 1750562.6041666667,
+          "unit": "inst"
+        },
+        "smsp__inst_executed.max": {
+          "value": 2370258.0,
+          "unit": "inst"
+        },
+        "smsp__inst_executed.min": {
+          "value": 1156514.0,
+          "unit": "inst"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 168054010.0,
+          "unit": "inst"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 39.70614524870161,
+          "unit": "%"
+        },
+        "smsp__maximum_warps_avg_per_active_cycle": {
+          "value": 1.0,
+          "unit": "warp"
+        },
+        "smsp__warp_issue_stalled_barrier_per_warp_active.pct": {
+          "value": 13.333738929831945,
+          "unit": "%"
+        },
+        "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": {
+          "value": 23.56784390524891,
+          "unit": "%"
+        },
+        "smsp__warps_active.avg.per_cycle_active": {
+          "value": 3.2210746822009964,
+          "unit": "warp"
+        },
+        "smsp__warps_active.sum.per_cycle_active": {
+          "value": 309.22316949129566,
+          "unit": "warp"
+        },
+        "smsp__warps_eligible.avg.per_cycle_active": {
+          "value": 0.741148099363995,
+          "unit": "warp"
+        },
+        "smsp__warps_eligible.sum.per_cycle_active": {
+          "value": 71.15021753894352,
+          "unit": "warp"
+        }
+      }
+    },
+    "resident1": {
+      "report": "results/saturation-resident1.ncu-rep",
+      "metrics": {
+        "gpu__time_duration.avg": {
+          "value": 4411072.0,
+          "unit": "ns"
+        },
+        "gpu__time_duration.max": {
+          "value": 4411072.0,
+          "unit": "ns"
+        },
+        "gpu__time_duration.min": {
+          "value": 4411072.0,
+          "unit": "ns"
+        },
+        "gpu__time_duration.sum": {
+          "value": 4411072.0,
+          "unit": "ns"
+        },
+        "smsp__inst_executed.avg": {
+          "value": 1880744.4791666667,
+          "unit": "inst"
+        },
+        "smsp__inst_executed.max": {
+          "value": 2373964.0,
+          "unit": "inst"
+        },
+        "smsp__inst_executed.min": {
+          "value": 1378821.0,
+          "unit": "inst"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 180551470.0,
+          "unit": "inst"
+        },
+        "smsp__issue_active.avg.pct_of_peak_sustained_active": {
+          "value": 43.983950752989095,
+          "unit": "%"
+        },
+        "smsp__maximum_warps_avg_per_active_cycle": {
+          "value": 1.0,
+          "unit": "warp"
+        },
+        "smsp__warp_issue_stalled_barrier_per_warp_active.pct": {
+          "value": 14.782753051337465,
+          "unit": "%"
+        },
+        "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": {
+          "value": 26.946394941873898,
+          "unit": "%"
+        },
+        "smsp__warps_active.avg.per_cycle_active": {
+          "value": 4.075386103627195,
+          "unit": "warp"
+        },
+        "smsp__warps_active.sum.per_cycle_active": {
+          "value": 391.23706594821067,
+          "unit": "warp"
+        },
+        "smsp__warps_eligible.avg.per_cycle_active": {
+          "value": 0.8326787104274757,
+          "unit": "warp"
+        },
+        "smsp__warps_eligible.sum.per_cycle_active": {
+          "value": 79.93715620103767,
+          "unit": "warp"
+        }
+      }
+    }
+  },
+  "compiler_log": "ptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'main_kernel' for 'sm_89'\nptxas info    : Function properties for main_kernel\n    40 bytes stack frame, 40 bytes spill stores, 44 bytes spill loads\nptxas info    : Used 80 registers, used 1 barriers, 40 bytes cumulative stack size, 740 bytes cmem[0]\nptxas info    : Compile time = 68.755 ms\nptxas info    : 0 bytes gmem\nptxas info    : Compiling entry function 'main_kernel' for 'sm_89'\nptxas info    : Function properties for main_kernel\n    48 bytes stack frame, 44 bytes spill stores, 44 bytes spill loads\nptxas info    : Used 80 registers, used 1 barriers, 48 bytes cumulative stack size, 684 bytes cmem[0]\nptxas info    : Compile time = 68.849 ms\n"
+}

@@ -101,3 +101,44 @@ NCU app-range、相同response+local、每图10轮：
 旧接触缓存兼容性已由同一response、ContactPrevious增量和ContactH复用证实；当前无需再用“缓存丢失”解释该固定状态回退。正式动态路径的稀疏任务列表问题CP2仍独立存在。换序仅在诊断脚本中，生产代码未改；未验证全流程/长程动态收益，CP1和150μs目标保持未完成。
 
 证据：compact-history-diagnosis.json（原始六组样本、同状态检查、NCU计数、Nsight摘要）。复现普通计时/数值检查：`bash scripts/check_compact_static.sh uniform-coop --coop-historical`，加载已有二进制、无JIT。NCU复现：`bash scripts/profile_compact_history.sh compact2`（也支持compact_direct、old_contact_cache、direct_local_only、coop2_local_only）。Nsight使用同入口加`--historical-profile scheduling`、cudaProfilerApi范围及`--cuda-graph-trace=node:host-only`，依次捕获direct含/不含response、coop2含/不含response四张图，原始报告在results/history-scheduling.nsys-rep。
+
+## 饱和度与增加warp（用户：确定饱和没有；没饱和则增加warp）
+
+- [x] 测换序版本的计算/访存吞吐、实际驻留warp、可执行warp和指令发出比例，区分硬件饱和与资源驻留限制。
+- [x] 复用相同算子做独立工作量1/2/4倍对照；仅用于吞吐诊断，不作为固定8world提速。
+- [x] 固定原8world，依据资源限制尝试增加同时驻留/可执行warp；保留两worker、表和原数值方程，验证GPU结果及净耗时。
+
+结论：当前8world没有达到计算或带宽饱和，寄存器占用限制了同时驻留的warp。换序版NCU采样：SM吞吐22.36%、FMA管线活跃10.95%、L1TEX吞吐12.41%、L2吞吐5.09%、DRAM吞吐1.03%；平均occupancy26.43%，每scheduler活跃warp3.224、eligible warp0.763、issue-active40.86%。FMA活跃不是实际有效FLOP/峰值，NCU采样会改变时钟及调度，不能把这些百分比直接当成未插桩238μs图的精确占比，更不能用它们倒推速度上限。
+
+同原TileLang数值body，仅把编译器launch-bounds最少block提示从1改为6，线程数128不变（独立实验契约compact-residency-experiment.md）。保留每vertex/world两个worker、原小表与generic先提交，不改正式路径。固定8world真实GPU输出AllD/ContactH/ContactPrevious/Factors最大差均0，无CPU求解。
+
+|资源/计数|原两线程|驻留提示6|
+|---|---:|---:|
+|uniform/generic寄存器每线程|111 / 96|80 / 80|
+|最大驻留warp/SM，分别运行两分支|16 / 20|24 / 24|
+|每线程local-memory字节|0 / 0|40 / 48|
+|实际活跃warp/scheduler（NCU）|3.221|4.075|
+|eligible warp/scheduler（NCU）|0.741|0.833|
+|issue-active%（NCU）|39.71|43.98|
+|warp指令M/轮（NCU）|16.805|18.055|
+|同批response+local中位μs|264.642|251.378|
+
+实际活跃warp增加26.5%，eligible增加12.3%，指令增加7.4%；普通计时耗时减少5.0%。每SM有4个scheduler，对应平均约12.9→16.3个活跃warp。编译器减少寄存器时产生spill（uniform40字节store/44字节load、generic44/44，ptxas静态报告，非动态流量），不能称为无代价增加warp。寄存器硬限制确实能提高实际warp数，但新内存读写和指令抵消部分收益；没有达到硬件饱和，不能报告问题已解决。
+
+工作量诊断，同二进制、独立分配8world组，local通过grid.y增加工作量，response按组调用并全部计时。六组交错：
+
+|独立8world组数|总顶点数|μs/轮|百万顶点更新/s|
+|---|---:|---:|---:|
+|1|52824|264.642|199.605|
+|2|105648|438.003|241.204|
+|4|211296|962.322|219.569|
+
+2组吞吐比1组高20.8%，支持8world仍有可利用空闲；4组吞吐回落，不能据此断言4组已饱和，因为缓存工作集和response调用数也增加，本次未为4组采集硬件计数。全部状态独立，无跨world数值共享。组数增加不是原8world的优化。
+
+本次普通计时采样频率2100–2175MHz，前次历史对比2460–2475MHz，264.6μs不与前次238.3μs作跨批回退比较。固定8world的新候选六组均快于同组原版本；未锁频，精确百分比仍依赖运行条件。NCU报告内耗时不用来代替普通计时，不将warp stall%当墙钟分解。
+
+保留证据：compact-saturation-results.json（普通样本、GPU输出检查、资源、原始NCU计数和报告路径）。复现：`bash scripts/build_compact_residency.sh`；`bash scripts/check_compact_static.sh uniform-coop --coop-saturation --coop-components 4`；`bash scripts/profile_compact_saturation.sh baseline1`与`resident1`。建立全局饱和度基线：`bash scripts/profile_compact_history.sh compact2_generic_first saturation`。均受既有1.5GiB/150s/保留2.5GiB保护。
+
+|id|severity|finding|evidence|suggested action|done-status|user-action|
+|---|---|---|---|---|---|---|
+|CP4|P1|计算/带宽未饱和，寄存器限制驻留warp；硬压寄存器引入spill|实际warp3.221→4.075/scheduler，但指令+7.4%，普通耗时仅下降5%|减少同时存活的局部临时量，保留两worker及数值方程；先确认无spill，再测固定工作量和完整动态路径|open|用户要求未饱和则增加warp|

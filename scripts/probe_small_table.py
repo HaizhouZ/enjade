@@ -30,12 +30,17 @@ def main():
     parser.add_argument("--coop-components", type=int, choices=(1, 4), default=1)
     parser.add_argument("--coop-check-only", action="store_true")
     parser.add_argument("--coop-historical", action="store_true")
+    parser.add_argument("--coop-saturation", action="store_true")
+    parser.add_argument(
+        "--saturation-profile", choices=("baseline1", "baseline4", "resident1")
+    )
     parser.add_argument(
         "--historical-profile",
         choices=(
             "old_contact_cache",
             "compact_direct",
             "compact2",
+            "compact2_generic_first",
             "direct_local_only",
             "coop2_local_only",
             "scheduling",

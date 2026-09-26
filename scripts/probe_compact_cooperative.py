@@ -104,7 +104,13 @@ def run(
         d.call("cuEventCreate", C.byref(done), C.c_uint(2))
         branches[base] = (stream, done)
 
-    def local_pass(threads, before=None, reverse=False):
+    def local_pass(
+        threads,
+        before=None,
+        reverse=False,
+        active_components=None,
+        kernel_override=None,
+    ):
         main = d.stream
         for color in range(8):
             if before is not None:
@@ -117,12 +123,14 @@ def run(
                 try:
                     args[threads][base]["color"].value = color
                     d.launch(
-                        kernels[threads][base],
+                        (kernel_override or kernels[threads])[base],
                         args[threads][base],
                         manifest["kernels"][base]["metadata"]["active_blocks"][color]
                         * splits(threads),
                         smem=shared[threads][base],
-                        packs=components,
+                        packs=components
+                        if active_components is None
+                        else active_components,
                     )
                     d.call("cuEventRecord", done, stream)
                 finally:
@@ -207,6 +215,26 @@ def run(
         json.dumps(cache_check, indent=2) + "\n"
     )
     print("COOP_CONTACT_CHECK", cache_check, flush=True)
+    if historical is not None and historical.get("saturation"):
+        from benchmark_compact_saturation import run as saturation_run
+
+        saturation_run(
+            d,
+            historical,
+            args[2]["uniform"],
+            local_pass,
+            manifest,
+            root,
+            components,
+            shared[2],
+            res[2],
+        )
+        for stream, done in branches.values():
+            d.call("cuEventDestroy", done)
+            d.call("cuStreamDestroy_v2", stream)
+        d.call("cuEventDestroy", fork)
+        print("VERTEX_GPU_EXECUTION_END", flush=True)
+        return
     if historical is not None:
         if components != 1 or profile or check_only:
             raise ValueError(

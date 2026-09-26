@@ -118,8 +118,10 @@ def run(d, states, kernels, plan, reset, p, i, args):
                 response=response,
                 response_blocks=(contact_jobs.shape[1] + 15) // 16,
                 profile=args.historical_profile,
+                saturation=args.coop_saturation,
+                saturation_profile=args.saturation_profile,
             )
-            if args.coop_historical
+            if args.coop_historical or args.coop_saturation
             else None
         ),
     )
