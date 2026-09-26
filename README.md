@@ -23,7 +23,7 @@ The pipeline includes prediction, TileLang VT/EE/static-plane collision detectio
 ```bash
 .venv/bin/python tests/check_collision_reuse.py
 .venv/bin/python scripts/compare_material_cache.py --kind collision --worlds 1 8 --output results/collision-paired-new.json
-.venv/bin/python scripts/profile_runtime_worlds.py --worlds 1 8 --sweeps 50 --search-reuse --local-dat --output results/reuse-profile-new.json
+bash scripts/profile_runtime_worlds.sh results/reuse-profile-new --worlds 1 8 --sweeps 50
 ```
 
 `Simulation` and both simulation CLIs now default to `pipeline="compact2"`: two workers per vertex/world, compact FP16 geometry/parameter storage, FP32 arithmetic and original per-color DAT. Material values, positions and contacts remain independent per world. Dynamic contact caches refresh every sweep; material edits, reset and topology replacement rebuild affected plans/graphs. The runtime binds its existing FP32 world-major state directly, so earlier standalone local-only performance is not a complete-runtime speed claim. See the [component contract](docs/contracts/compact-local.md) and [integration evidence](docs/records/compact-runtime-results.json).
@@ -188,10 +188,10 @@ Matched single-sweep medians are118.6/117.0/131.1µs versus118.7/117.4/132.0µs 
 
 The benchmark pins the previous driver/math at `b2ba1b3`, checks native color states, DAT and dual, and compares manual/previous/current implementations. Existing `check_staged.py` checks the unchanged material/contact laws with the two named math externs normalized to their equivalent language intrinsics. No cross-platform tests are run or claimed.
 
-Runtime follow-up diagnostics (timed runs should execute without other GPU workloads):
+Runtime timing uses Nsight Systems only: no per-stage CUDA timing events. The guarded wrapper captures matched NVTX samples, exports SQLite, and summarizes GPU activity spans and overlapping kernel statistics. Kernel names may be identical; resource signatures are reported for explicit stage attribution. Historical CUDA-event reports remain evidence only. Run without other GPU workloads:
 
 ```bash
-.venv/bin/python scripts/profile_runtime_worlds.py --output results/runtime-profile-new.json
+bash scripts/profile_runtime_worlds.sh results/runtime-profile-new --worlds 8 --sweeps 50
 .venv/bin/python scripts/trace_grasp_velocity.py --output results/velocity-trace-new.json
 .venv/bin/python scripts/plot_grasp_velocity_trace.py results/velocity-trace-new.json --output results/velocity-pulses-new.png
 ```
