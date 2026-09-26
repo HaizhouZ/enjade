@@ -1,0 +1,414 @@
+{
+  "default": {
+    "rows": [
+      {
+        "step": 0,
+        "max_position_error_m": 0.0,
+        "contacts": [
+          16,
+          16
+        ]
+      },
+      {
+        "step": 1,
+        "max_position_error_m": 0.0,
+        "contacts": [
+          16,
+          16
+        ]
+      },
+      {
+        "step": 2,
+        "max_position_error_m": 0.0,
+        "contacts": [
+          16,
+          16
+        ]
+      },
+      {
+        "phase": "remove",
+        "max_position_error_m": 0.0,
+        "contacts": [
+          0,
+          0
+        ]
+      },
+      {
+        "phase": "birth",
+        "max_position_error_m": 0.0,
+        "contacts": [
+          16,
+          16
+        ]
+      },
+      {
+        "phase": "material",
+        "max_position_error_m": 0.0,
+        "contacts": [
+          16,
+          16
+        ]
+      },
+      {
+        "phase": "replacement",
+        "max_position_error_m": 0.0,
+        "contacts": [
+          16,
+          16
+        ]
+      },
+      {
+        "phase": "reset",
+        "max_position_error_m": 0.0,
+        "contacts": [
+          16,
+          16
+        ]
+      }
+    ],
+    "worlds": 2,
+    "tet": false,
+    "hashes": [
+      {
+        "tables": "48474c1208876700b08c979782db9b2340b85f8fcd7d57077dac7806f184beee",
+        "prior": "04b13cdcfb812c22a80e8d7228ffe40d254616a13dc9aa3f6108562f1621adc0",
+        "apply": "c7e7545971863ce3c5f2389fe65b2c3c7b3105230747fe70388f6b948f6c1fc9",
+        "contact_prepare": "002ac14483199224b1a25f14dbc1a38e6f661a010dede33cd50057f4d664d555",
+        "contact_response": "6b31c5cd71df0831fa125458df42d2a65dd1bb65f69ee3c2fbf8dde4454b1ee8",
+        "uniform": "85a0657619566831a6b7dd1b5436621fef22600d09390c3b3492179df3cca4b3"
+      },
+      {
+        "tables": "48474c1208876700b08c979782db9b2340b85f8fcd7d57077dac7806f184beee",
+        "prior": "04b13cdcfb812c22a80e8d7228ffe40d254616a13dc9aa3f6108562f1621adc0",
+        "apply": "c7e7545971863ce3c5f2389fe65b2c3c7b3105230747fe70388f6b948f6c1fc9",
+        "contact_prepare": "002ac14483199224b1a25f14dbc1a38e6f661a010dede33cd50057f4d664d555",
+        "contact_response": "6b31c5cd71df0831fa125458df42d2a65dd1bb65f69ee3c2fbf8dde4454b1ee8",
+        "uniform": "85a0657619566831a6b7dd1b5436621fef22600d09390c3b3492179df3cca4b3"
+      }
+    ]
+  },
+  "tet": {
+    "rows": [
+      {
+        "step": 0,
+        "max_position_error_m": 0.0,
+        "contacts": [
+          3
+        ]
+      },
+      {
+        "step": 1,
+        "max_position_error_m": 0.0,
+        "contacts": [
+          3
+        ]
+      },
+      {
+        "step": 2,
+        "max_position_error_m": 0.0,
+        "contacts": [
+          3
+        ]
+      }
+    ],
+    "worlds": 1,
+    "tet": true,
+    "hashes": [
+      {
+        "tables": "bc47b5aadcbc85df5c715f4b6152e96c0cefeef175519e515c8096e75561e10b",
+        "prior": "edb12158b87166ebcc093212e30a49360b8863c2708f85114bb00f777e61f0c1",
+        "apply": "517cc0243ffcb9b065c77102bca5806bb98121539ff3942371ba6060869c8374",
+        "contact_prepare": "1746cbe7a140cdf51b9ae7915d6ceaa2106a4d41ef69b53a4767b94064dbb0c4",
+        "contact_response": "7e2056862db337feb63f860f92a43650b3b9269a235023e538960b006788b9e0",
+        "uniform": "ff8f3378af937396a2c957a666842e417c2f627fe662c5bc5650941c645d0d19"
+      }
+    ]
+  },
+  "grasp": {
+    "pipeline": "compact2",
+    "worlds": 8,
+    "sweeps": 50,
+    "dt": 0.0020833333333333333,
+    "source_frame": 109,
+    "target_frame": 110,
+    "rows": [
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5248145461082458,
+        "cloth_max_z_mm": 9.868779182434082,
+        "loaded_contacts": [
+          0,
+          43
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.603963613510132
+        ],
+        "max_contact_depth_mm": 0.07929958403110504,
+        "min_tet_volume_ratio": 0.22546332351010107,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5702793598175049,
+        "candidates": 167,
+        "contacts": 5593,
+        "step": 0,
+        "complete_ms": 38.56308499962324,
+        "world_position_difference_m": 0.00038373470306396484
+      },
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5269796848297119,
+        "cloth_max_z_mm": 10.03918170928955,
+        "loaded_contacts": [
+          0,
+          36
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.4908177852630615
+        ],
+        "max_contact_depth_mm": 0.21114441752433777,
+        "min_tet_volume_ratio": 0.22373509315459592,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5705016851425171,
+        "candidates": 162,
+        "contacts": 5589,
+        "step": 1,
+        "complete_ms": 38.179578999915975,
+        "world_position_difference_m": 0.0008171647787094116
+      },
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5284327268600464,
+        "cloth_max_z_mm": 9.975174903869629,
+        "loaded_contacts": [
+          0,
+          33
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.0312578678131104
+        ],
+        "max_contact_depth_mm": 0.09923624992370605,
+        "min_tet_volume_ratio": 0.40127969084363424,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5704664587974548,
+        "candidates": 159,
+        "contacts": 5586,
+        "step": 2,
+        "complete_ms": 44.63387100076943,
+        "world_position_difference_m": 0.001398518681526184
+      }
+    ],
+    "scope": "Three evolving substeps from recorded contact state; not a full grasp-success test."
+  },
+  "grasp-direct": {
+    "pipeline": "direct",
+    "worlds": 8,
+    "sweeps": 50,
+    "dt": 0.0020833333333333333,
+    "source_frame": 109,
+    "target_frame": 110,
+    "rows": [
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5248240828514099,
+        "cloth_max_z_mm": 9.843536376953125,
+        "loaded_contacts": [
+          0,
+          45
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.6649413108825684
+        ],
+        "max_contact_depth_mm": 0.06773149967193604,
+        "min_tet_volume_ratio": 0.3694659661605597,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5702793598175049,
+        "candidates": 171,
+        "contacts": 5594,
+        "step": 0,
+        "complete_ms": 44.143482999061234,
+        "world_position_difference_m": 0.0003617703914642334
+      },
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5268588066101074,
+        "cloth_max_z_mm": 9.934778213500977,
+        "loaded_contacts": [
+          0,
+          40
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.3836216926574707
+        ],
+        "max_contact_depth_mm": 0.0973299890756607,
+        "min_tet_volume_ratio": 0.42083980792534514,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5705016851425171,
+        "candidates": 163,
+        "contacts": 5591,
+        "step": 1,
+        "complete_ms": 44.33464200155868,
+        "world_position_difference_m": 0.0009653568267822266
+      },
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5287673473358154,
+        "cloth_max_z_mm": 10.068313598632812,
+        "loaded_contacts": [
+          0,
+          38
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.0566768646240234
+        ],
+        "max_contact_depth_mm": 0.1179068386554718,
+        "min_tet_volume_ratio": 0.2914813446837494,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5705564618110657,
+        "candidates": 160,
+        "contacts": 5588,
+        "step": 2,
+        "complete_ms": 46.23673300011433,
+        "world_position_difference_m": 0.001286342740058899
+      }
+    ],
+    "scope": "Three evolving substeps from recorded contact state; not a full grasp-success test."
+  },
+  "grasp-split": {
+    "pipeline": "split",
+    "worlds": 8,
+    "sweeps": 50,
+    "dt": 0.0020833333333333333,
+    "source_frame": 109,
+    "target_frame": 110,
+    "rows": [
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5246577262878418,
+        "cloth_max_z_mm": 9.835391998291016,
+        "loaded_contacts": [
+          0,
+          37
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.5896129608154297
+        ],
+        "max_contact_depth_mm": 0.03250556066632271,
+        "min_tet_volume_ratio": 0.566631680782755,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5700206756591797,
+        "candidates": 173,
+        "contacts": 5596,
+        "step": 0,
+        "complete_ms": 33.56325899949297,
+        "world_position_difference_m": 4.03672456741333e-05
+      },
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5263535976409912,
+        "cloth_max_z_mm": 9.92764949798584,
+        "loaded_contacts": [
+          0,
+          37
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.6577377319335938
+        ],
+        "max_contact_depth_mm": 0.033639561384916306,
+        "min_tet_volume_ratio": 0.5846631423075288,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5700194239616394,
+        "candidates": 171,
+        "contacts": 5595,
+        "step": 1,
+        "complete_ms": 33.305609998933505,
+        "world_position_difference_m": 0.00010071694850921631
+      },
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5277178883552551,
+        "cloth_max_z_mm": 10.052462577819824,
+        "loaded_contacts": [
+          0,
+          37
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.5529088973999023
+        ],
+        "max_contact_depth_mm": 0.11830421537160873,
+        "min_tet_volume_ratio": 0.5946131569044072,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5700205564498901,
+        "candidates": 172,
+        "contacts": 5594,
+        "step": 2,
+        "complete_ms": 32.79624799870362,
+        "world_position_difference_m": 0.0007383078336715698
+      }
+    ],
+    "scope": "Three evolving substeps from recorded contact state; not a full grasp-success test."
+  },
+  "grasp-paired": {
+    "pipeline": "paired",
+    "worlds": 8,
+    "sweeps": 2,
+    "dt": 0.0020833333333333333,
+    "same_state_local_max_error_m": 2.3283064365386963e-10,
+    "same_state_local_calls": 16,
+    "source_frame": 109,
+    "target_frame": 110,
+    "rows": [
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.523286759853363,
+        "cloth_max_z_mm": 9.587307929992676,
+        "loaded_contacts": [
+          0,
+          37
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          0.25147420167922974
+        ],
+        "max_contact_depth_mm": 0.10033214092254639,
+        "min_tet_volume_ratio": 0.0901470558239836,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5700343251228333,
+        "candidates": 176,
+        "contacts": 5598,
+        "step": 0,
+        "complete_ms": 25.491798998700688,
+        "world_position_difference_m": 2.9103830456733704e-11
+      }
+    ],
+    "scope": "Three evolving substeps from recorded contact state; not a full grasp-success test."
+  },
+  "fp32_position_difference_m": [
+    0.00046139955520629883,
+    0.0006458759307861328,
+    0.001210033893585205
+  ],
+  "limitations": [
+    "Grasp check: 3 evolving substeps from frame109, target110, 8worlds, 50sweeps, dt1/480; not full grasp success.",
+    "Paired local: 16 calls over 2 sweeps, same incoming D restored before direct oracle, no graph timing.",
+    "Identical worlds can diverge with atomic contact ordering and FP16 branch sensitivity; compact2 reached1.40mm max inter-world difference after3steps, split0.738mm.",
+    "Preliminary public-step samples are not matched stable performance measurements; see separate profile."
+  ]
+}

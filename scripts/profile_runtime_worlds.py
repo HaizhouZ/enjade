@@ -19,6 +19,7 @@ sys.path.insert(
 )
 from vertex_lab.model import Model
 from vertex_lab.runtime import Simulation, device
+from benchmark_inplace import save_state
 
 
 def run(a):
@@ -47,6 +48,7 @@ def run(a):
             cache_slack=a.cache_slack,
             local_schedule=a.local_schedule,
             fused_history=a.fused_history,
+            pipeline=a.pipeline,
             **({"sparse_apply": True} if a.sparse_apply else {}),
         )
         if a.interleave_queries:
@@ -61,26 +63,9 @@ def run(a):
         s.enable_graph()
         s.step()
         setup_seconds = time.perf_counter() - setup_begin
-        tensors = []
-        for w in s.worlds:
-            tensors += w.args + [
-                w.velocity,
-                w.count,
-                w.keys,
-                w.oldkeys,
-                w.oldnormals,
-                w.oldlam,
-                w.oldk,
-                w.oldcount,
-                w.degrees,
-                w.cursor,
-                w.history_table,
-            ]
-        saved = [t.clone() for t in tensors]
-
-        def restore():
-            for t, x in zip(tensors, saved):
-                t.copy_(x)
+        restore = save_state(s)
+        print("VERTEX_GPU_EXECUTION_BEGIN", flush=True)
+        last_begin = {}
 
         def measure(graph):
             samples = []
@@ -93,11 +78,19 @@ def run(a):
                 end.record()
                 end.synchronize()
                 samples.append(start.elapsed_time(end))
+                last_begin["event"] = start
             return float(np.median(samples))
 
         warm_q = np.stack([w.positions() for w in s.worlds])
         warm_v = np.stack([w.velocity.cpu().numpy() for w in s.worlds])
         base = measure(s.graph)
+        if a.nsight:
+            restore()
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStart()
+            s.graph.replay()
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStop()
         complete_samples = []
         paired_gpu_samples = []
         original_graph = s.graph
@@ -212,6 +205,17 @@ def run(a):
                 w.snapshot_history = wrap("history snapshot/index", w.snapshot_history)
             w.health = wrap("health", w.health)
         for _, _, stages, _ in s.groups:
+            if a.pipeline == "compact2":
+                local = stages["local"]
+                original_run = local._run
+
+                def make_run(fn):
+                    def call(name, color=0):
+                        return wrap("compact " + name, fn)(name, color)
+
+                    return call
+
+                local._run = make_run(original_run)
             for key in list(stages):
                 stages[key] = wrap("solver " + key, stages[key])
         restore()
@@ -225,9 +229,21 @@ def run(a):
         for name, start, end in events:
             sums[name] += start.elapsed_time(end)
             counts[name] += 1
+        timeline = [
+            dict(
+                stage=name,
+                start_us=last_begin["event"].elapsed_time(start) * 1000,
+                duration_us=start.elapsed_time(end) * 1000,
+            )
+            for name, start, end in events
+        ]
+        a.output.with_name(a.output.stem + f"-w{worlds}-timeline.json").write_text(
+            json.dumps(timeline, indent=2) + "\n"
+        )
         rows.append(
             dict(
                 worlds=worlds,
+                pipeline=a.pipeline,
                 frame=a.frame,
                 search_reuse=a.search_reuse,
                 local_dat=a.local_dat,
@@ -264,6 +280,7 @@ def run(a):
         )
         print(json.dumps(rows[-1]), flush=True)
         a.output.write_text(json.dumps(rows, indent=2) + "\n")
+        print("VERTEX_GPU_EXECUTION_END", flush=True)
     return rows
 
 
@@ -273,11 +290,11 @@ if __name__ == "__main__":
     p.add_argument(
         "--native",
         type=Path,
-        default=Path(
-            "/home/harper/Documents/moto_sim/build/newton_dat_soft_gripper_2026-09-24/color_0"
-        ),
+        default=Path("data/native-probes"),
     )
-    p.add_argument("--worlds", type=int, nargs="+", default=[1, 2, 4, 8])
+    p.add_argument("--worlds", type=int, nargs="+", default=[8])
+    p.add_argument("--pipeline", choices=("compact2", "split"), default="compact2")
+    p.add_argument("--nsight", action="store_true")
     p.add_argument(
         "--local-schedule",
         choices=[
@@ -295,8 +312,8 @@ if __name__ == "__main__":
         "--fused-history", action=argparse.BooleanOptionalAction, default=True
     )
     p.add_argument("--frame", type=int, default=110)
-    p.add_argument("--repeats", type=int, default=11)
-    p.add_argument("--sweeps", type=int, default=10)
+    p.add_argument("--repeats", type=int, default=5)
+    p.add_argument("--sweeps", type=int, default=50)
     p.add_argument("--sample-sweep", type=int)
     p.add_argument("--search-reuse", action="store_true")
     p.add_argument("--local-dat", action="store_true")

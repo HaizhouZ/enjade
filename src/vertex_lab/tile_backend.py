@@ -24,6 +24,14 @@ def grid_barrier():
     CUDA.sync_grid()
 
 
+def component_exchange(value, coordinate, mask):
+    """Materialize a collective before any lane-dependent consumer branch."""
+    scalar = CUDA.alloc_var(
+        value.dtype, init=CUDA.shfl_sync(value, coordinate, width=4, mask=mask)
+    )
+    return scalar[0]
+
+
 def kernel_resources(kernel, dynamic_shared_bytes=0):
     """Read actual compiled CUDA residency; never select/tune thread layouts."""
     import ctypes

@@ -1,0 +1,63 @@
+{
+  "scope": "probe_110, 6603 vertices, original colors, topology-only counts; no CPU physics or GPU timing",
+  "notes": [
+    "Current measured index-only plan uses topology_plan count sorting, not compact_plan.locality_order; prior general description conflated available grouping with active path.",
+    "Width16 approximates block maximum loop slots; width4 is a warp group degree imbalance proxy, not actual baseline loop iterations (material loop limits are block-wide).",
+    "Each column independently sorted within each color gives an optimistic degree-only lower slot budget; all column minima cannot generally be achieved by one order.",
+    "Counts ignore material arithmetic weights, dynamic branches, table fill/reuse, SM critical path, regroup cost and Q cache-locality effects. Slot reductions are not speedup percentages."
+  ],
+  "counts": {
+    "4": {
+      "baseline_loop_slots": [
+        36052,
+        72400,
+        17364,
+        7088
+      ],
+      "valid_incidences": [
+        35928,
+        71264,
+        16384,
+        5937
+      ],
+      "independent_count_sorted_min_slots": [
+        36000,
+        72304,
+        16768,
+        6232
+      ],
+      "ideal_count_grouping_slot_reduction_pct": [
+        0.1442361034061923,
+        0.13259668508287525,
+        3.4323888504952826,
+        12.076749435665912
+      ]
+    },
+    "16": {
+      "baseline_loop_slots": [
+        36656,
+        73632,
+        20736,
+        10672
+      ],
+      "valid_incidences": [
+        35928,
+        71264,
+        16384,
+        5937
+      ],
+      "independent_count_sorted_min_slots": [
+        36416,
+        73168,
+        18528,
+        7680
+      ],
+      "ideal_count_grouping_slot_reduction_pct": [
+        0.6547359231776517,
+        0.630160799652324,
+        10.64814814814815,
+        28.035982008995497
+      ]
+    }
+  }
+}

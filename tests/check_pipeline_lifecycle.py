@@ -36,11 +36,22 @@ parser.add_argument(
         "bound",
     ],
 )
+parser.add_argument(
+    "--vertex-order", default="original", choices=["original", "color_spatial"]
+)
+parser.add_argument(
+    "--output", type=Path, default=Path("results/pipeline-lifecycle.json")
+)
 options = parser.parse_args()
 rows = []
 for pipeline in options.pipelines:
-    base = Simulation([scene(4), scene(4)], sweeps=3)
-    fast = Simulation([scene(4), scene(4)], sweeps=3, pipeline=pipeline)
+    base = Simulation([scene(4), scene(4)], sweeps=3, pipeline="split")
+    fast = Simulation(
+        [scene(4), scene(4)],
+        sweeps=3,
+        pipeline=pipeline,
+        vertex_order=options.vertex_order,
+    )
     error = 0.0
     for phase in ("initial", "material", "replacement", "reset"):
         for sim in (base, fast):
@@ -48,6 +59,16 @@ for pipeline in options.pipelines:
                 w = sim.worlds[1]
                 w.update_material("tri_poses", w.model.data["tri_poses"] * 1.01)
                 w.update_material("tri_materials", w.model.data["tri_materials"] * 0.9)
+                w.update_material(
+                    "edge_bending_properties",
+                    w.model.data["edge_bending_properties"] * 1.1,
+                )
+                w.update_material(
+                    "edge_rest_angle", w.model.data["edge_rest_angle"] + 0.01
+                )
+                w.update_material(
+                    "edge_rest_length", w.model.data["edge_rest_length"] * 1.02
+                )
             elif phase == "replacement":
                 m = scene(5, odd=True)
                 sim.replace_world(1, m, m.rest, np.zeros_like(m.rest))
@@ -60,9 +81,9 @@ for pipeline in options.pipelines:
             qa, qb = a.positions(), b.positions()
             np.testing.assert_allclose(qa, qb, rtol=1e-5, atol=1e-7)
             np.testing.assert_allclose(
-                a.velocity.cpu(), b.velocity.cpu(), rtol=1e-5, atol=1e-5
+                a.velocities(), b.velocities(), rtol=1e-5, atol=1e-5
             )
             error = max(error, float(abs(qa - qb).max()))
     rows.append(dict(pipeline=pipeline, phases=4, max_position_error_m=error))
     print(rows[-1], flush=True)
-Path("results/pipeline-lifecycle.json").write_text(json.dumps(rows, indent=2) + "\n")
+options.output.write_text(json.dumps(rows, indent=2) + "\n")

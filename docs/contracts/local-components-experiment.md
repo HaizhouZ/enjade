@@ -1,0 +1,17 @@
+# Cooperative local components experiment
+
+Authorized2026-09-25: implement the latency-hiding proposal. Explicit experimental `components` pipeline; original split remains default/oracle until correctness and complete-step performance are established. No backend migration or numerical-law change.
+
+One batched local dispatch per original color owns disjoint vertex tiles across independent worlds. Distribute material geometry and force/Hessian components across cooperating lanes rather than retaining every vector/matrix temporary in each incidence lane. Preserve the eight incidence partial sums, their within-partition material order and reduction order. Logical tile size may change to provide component parallelism; this is internal block work, not separately dispatched material tasks. Any hardware layout or thread count selected for this resource experiment is reported explicitly.
+
+Retain all membrane, bending, tet, contact, inertia and original determinant branches. Current positions are the original color-entry values. Finish local proposals before unchanged per-color DAT/apply; dual, collision refresh, timestep and sweep budget remain unchanged. Temporary values may move between registers and shared storage within the local dispatch; no global material-contribution buffers or frozen nonlinear geometry.
+
+Topology metadata and bounded address prefetch may remove dependent index reads. Float coefficients remain per element. Topology replacement invalidates descriptors; material/rest edits remain visible. Preparation and refresh costs count in full timing. No capacity truncation, omitted contacts or added physical damping.
+
+Resource goal on the current Ada GPU:128threads/block,≤40 allocated registers/thread and≤7KiB explicit shared/block, sufficient for a100% theoretical occupancy ceiling subject to compiler/driver resource checks. This is a target, not an implementation fact. Never force spills to reach it; disclose if not attained. Single-world/tail work limits achieved occupancy. Prefetch depth must respect register/shared budgets and demonstrate improvement over no-prefetch.
+
+The register-exchange candidate uses4vertices×8incidences×4component lanes per128-thread block. It retains the original incidence reduction tree with strides16,8,4 replacing4,2,1. Subgroup exchanges are backend-specific and explicit; no Metal/WebGPU capability is claimed. Each collective result and participation mask must be materialized before any lane-dependent consumer branch; nested material/degeneracy branches use narrowed masks. No collective may name a lane that cannot execute it. Experimental GPU checks run in child processes with a hard execution watchdog, separate from JIT setup time.
+
+`components_prefetch` keeps one next-incidence entry and its distributed corner IDs ahead of current arithmetic. It uses the existing per-world topology arrays; no duplicated floating records or extra preparation dispatch. Compare with `components` using identical arithmetic. Current positions remain current-color reads.
+
+Validate on GPU against original local proposals and completed colors for native56/110/156, heterogeneous8worlds, dense contacts, empty material classes and lifecycle edits/replacement. No CPU numerical validation. Measure paired complete50sweep1/8world substeps and NCU issue/eligible-warps/traffic/stalls/resources. A higher occupancy without lower complete time is not acceptance. Do not claim dynamic grasp success from captured-state checks.

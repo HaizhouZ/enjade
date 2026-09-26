@@ -7,11 +7,19 @@ All thread mapping is left to the enclosing tile program and layout inference.
 """
 
 import tilelang.language.common as T
+from .private_payload import request_payload
 from .fields import Field
 
 
 def packed_offset(I, field, static_layout=None):
     return I[field] if static_layout is None else static_layout[field]
+
+
+def incidence_read(original, record, bank, component):
+    """Select an exact prepared incidence copy, with no numerical transform."""
+    if record is None:
+        return original
+    return record[bank][component, record[2 + bank]]
 
 
 def bound_scalar(value, enabled, dtype):
@@ -34,6 +42,25 @@ def position(Q, v, k, cache=None, base=0, extent=0, lookup=None):
     if cache is None:
         return Q[v, k]
     if isinstance(cache, tuple):
+        if len(cache) == 7:
+            packed, header, previous, begin, end, layout, _ = cache
+            return T.if_then_else(
+                (header[layout[Field.dat_mask] + v] != 0) | (v < begin) | (v >= end),
+                previous[v, k],
+                packed[layout[Field.reference] + 3 * v + k],
+            )
+        if len(cache) == 5:
+            packed, header, previous, color, layout = cache
+            return T.if_then_else(
+                header[packed_offset(header, Field.dat_mask, layout) + v] != 0,
+                previous[v, k],
+                T.if_then_else(
+                    header[packed_offset(header, Field.particle_colors, layout) + v]
+                    == color,
+                    packed[packed_offset(header, Field.reference, layout) + 3 * v + k],
+                    Q[v, k],
+                ),
+            )
         packed, header, displacement, factors = cache
         return (
             packed[header[Field.reference] + 3 * v + k]
@@ -54,6 +81,8 @@ def corner_position(
     corner, element_positions, Q, v, k, cache=None, base=0, extent=0, lookup=None
 ):
     if element_positions is not None:
+        if len(element_positions) == 1:
+            return element_positions[0][corner, k]
         positions, corners, incidence, degree = element_positions
         return positions[corners[incidence * degree + corner], k]
     return position(Q, v, k, cache, base, extent, lookup)
@@ -127,6 +156,10 @@ def membrane(
     static_layout=None,
     bind_scalars=False,
     symmetric=False,
+    record=None,
+    material_record=False,
+    pipeline=None,
+    material_flags=None,
 ):
     p = T.alloc_local((4,), "float32")
     f0 = T.alloc_local((3,), "float32")
@@ -138,33 +171,63 @@ def membrane(
     w = T.alloc_local((3,), "float32")
     hh = T.alloc_local((3, 3), "float32")
     mu = bound_scalar(
-        F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e],
+        incidence_read(
+            F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e],
+            record,
+            1,
+            0 + (0),
+        ),
         bind_scalars,
         "float32",
     )
     lam = bound_scalar(
-        F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e + 1],
+        incidence_read(
+            F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e + 1],
+            record,
+            1,
+            0 + (1),
+        ),
         bind_scalars,
         "float32",
     )
     damp = bound_scalar(
-        F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e + 2],
+        incidence_read(
+            F[packed_offset(I, Field.tri_materials, static_layout) + 5 * e + 2],
+            record,
+            1,
+            0 + (2),
+        ),
         bind_scalars,
         "float32",
     )
-    if mu > 0 or lam > 0:
+    if (mu > 0 or lam > 0) if material_flags is None else ((material_flags & 1) != 0):
         a = bound_scalar(
-            I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e],
+            incidence_read(
+                I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e],
+                record,
+                0,
+                0 + (0),
+            ),
             bind_scalars,
             "int32",
         )
         b = bound_scalar(
-            I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 1],
+            incidence_read(
+                I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 1],
+                record,
+                0,
+                0 + (1),
+            ),
             bind_scalars,
             "int32",
         )
         c = bound_scalar(
-            I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 2],
+            incidence_read(
+                I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 2],
+                record,
+                0,
+                0 + (2),
+            ),
             bind_scalars,
             "int32",
         )
@@ -172,7 +235,12 @@ def membrane(
             p[k] = (
                 rest_soa[k * rest_counts[0] + e]
                 if rest_soa is not None
-                else F[packed_offset(I, Field.tri_poses, static_layout) + 4 * e + k]
+                else incidence_read(
+                    F[packed_offset(I, Field.tri_poses, static_layout) + 4 * e + k],
+                    record,
+                    1,
+                    3 + (k),
+                )
             )
         for k in T.unroll(3):
             e0 = corner_position(
@@ -187,6 +255,8 @@ def membrane(
             )
             f0[k] = e0 * p[0] + e1 * p[2]
             f1[k] = e0 * p[1] + e1 * p[3]
+        if pipeline is not None:
+            request_payload(pipeline)
         aa = bound_scalar(dot(f0, f0), bind_scalars, "float32")
         bb = bound_scalar(dot(f1, f1), bind_scalars, "float32")
         ab = bound_scalar(dot(f0, f1), bind_scalars, "float32")
@@ -194,8 +264,18 @@ def membrane(
             T.sqrt(T.max(aa * bb - ab * ab, 1e-20)), bind_scalars, "float32"
         )
         invJ = bound_scalar(1.0 / J, bind_scalars, "float32")
-        ln = bound_scalar(lam + mu, bind_scalars, "float32")
-        alpha = bound_scalar(1.0 + mu / signed_floor(ln), bind_scalars, "float32")
+        ln = bound_scalar(
+            record[1][19, record[3]] if material_record else lam + mu,
+            bind_scalars,
+            "float32",
+        )
+        alpha = bound_scalar(
+            record[1][20, record[3]]
+            if material_record
+            else 1.0 + mu / signed_floor(ln),
+            bind_scalars,
+            "float32",
+        )
         s = bound_scalar(ln * (J - alpha), bind_scalars, "float32")
         m0 = bound_scalar(
             p[0] * T.float32(order == 1)
@@ -231,7 +311,7 @@ def membrane(
                 hh[i, j] = T.if_then_else(i == j, diag, 0.0)
         outer(hh, dj, dj, ln - r, symmetric=symmetric)
         outer(hh, w, w, -r, symmetric=symmetric)
-        if damp > 0:
+        if (damp > 0) if material_flags is None else ((material_flags & 2) != 0):
             p0 = T.alloc_local((3,), "float32")
             p1 = T.alloc_local((3,), "float32")
             v0 = T.alloc_local((3,), "float32")
@@ -256,10 +336,15 @@ def membrane(
                 r0 = bound_scalar(
                     (
                         aa
-                        - F[
-                            packed_offset(I, Field.prior_tri_metric, static_layout)
-                            + 3 * e
-                        ]
+                        - incidence_read(
+                            F[
+                                packed_offset(I, Field.prior_tri_metric, static_layout)
+                                + 3 * e
+                            ],
+                            record,
+                            1,
+                            8 + (0),
+                        )
                     )
                     / dt,
                     bind_scalars,
@@ -268,11 +353,16 @@ def membrane(
                 r1 = bound_scalar(
                     (
                         ab
-                        - F[
-                            packed_offset(I, Field.prior_tri_metric, static_layout)
-                            + 3 * e
-                            + 1
-                        ]
+                        - incidence_read(
+                            F[
+                                packed_offset(I, Field.prior_tri_metric, static_layout)
+                                + 3 * e
+                                + 1
+                            ],
+                            record,
+                            1,
+                            8 + (1),
+                        )
                     )
                     / dt,
                     bind_scalars,
@@ -281,11 +371,16 @@ def membrane(
                 r2 = bound_scalar(
                     (
                         bb
-                        - F[
-                            packed_offset(I, Field.prior_tri_metric, static_layout)
-                            + 3 * e
-                            + 2
-                        ]
+                        - incidence_read(
+                            F[
+                                packed_offset(I, Field.prior_tri_metric, static_layout)
+                                + 3 * e
+                                + 2
+                            ],
+                            record,
+                            1,
+                            8 + (2),
+                        )
                     )
                     / dt,
                     bind_scalars,
@@ -300,7 +395,9 @@ def membrane(
             outer(hh, v0, v0, damp / dt, symmetric=symmetric)
             outer(hh, v1, v1, 2.0 * damp / dt, symmetric=symmetric)
             outer(hh, v2, v2, damp / dt, symmetric=symmetric)
-        area = F[packed_offset(I, Field.tri_areas, static_layout) + e]
+        area = incidence_read(
+            F[packed_offset(I, Field.tri_areas, static_layout) + e], record, 1, 7 + (0)
+        )
         for k in T.unroll(3):
             force[k] += ff[k] * area
         for i in T.unroll(3):
@@ -330,6 +427,14 @@ def tet(
     compact=False,
     bind_scalars=False,
     symmetric=False,
+    record=None,
+    state_record=None,
+    reconstruct_gradient=False,
+    prepared_record=False,
+    material_record=False,
+    early_gradient=False,
+    pipeline=None,
+    material_flags=None,
 ):
     p = T.alloc_local((3, 3), "float32")
     edges = T.alloc_local((3, 3), "float32")
@@ -338,37 +443,67 @@ def tet(
     m = T.alloc_local((3,), "float32")
     cm = T.alloc_local((3,), "float32")
     mu = bound_scalar(
-        F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e],
+        incidence_read(
+            F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e],
+            record,
+            1,
+            0,
+        ),
         bind_scalars,
         "float32",
     )
     lam = bound_scalar(
-        F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e + 1],
+        incidence_read(
+            F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e + 1],
+            record,
+            1,
+            1,
+        ),
         bind_scalars,
         "float32",
     )
     damp = bound_scalar(
-        F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e + 2],
+        incidence_read(
+            F[packed_offset(I, Field.tet_materials, static_layout) + 3 * e + 2],
+            record,
+            1,
+            2,
+        ),
         bind_scalars,
         "float32",
     )
-    ln = bound_scalar(lam + mu, bind_scalars, "float32")
-    if mu > 0 or lam > 0:
+    ln = bound_scalar(
+        record[1][19, record[3]] if material_record else lam + mu,
+        bind_scalars,
+        "float32",
+    )
+    if (mu > 0 or lam > 0) if material_flags is None else ((material_flags & 1) != 0):
         for i in T.unroll(3):
             for j in T.unroll(3):
                 p[i, j] = (
                     rest_soa[4 * rest_counts[0] + (3 * i + j) * rest_counts[1] + e]
                     if rest_soa is not None
-                    else F[
-                        packed_offset(I, Field.tet_poses, static_layout)
-                        + 9 * e
-                        + 3 * i
-                        + j
-                    ]
+                    else incidence_read(
+                        F[
+                            packed_offset(I, Field.tet_poses, static_layout)
+                            + 9 * e
+                            + 3 * i
+                            + j
+                        ],
+                        record,
+                        1,
+                        3 + 3 * i + j,
+                    )
                 )
         if compact:
             vol = bound_scalar(
-                F[packed_offset(I, Field.prior_tet_state, static_layout) + 19 * e],
+                record[1][12, record[3]]
+                if prepared_record
+                else (
+                    F[packed_offset(I, Field.prior_tet_state, static_layout) + 19 * e]
+                    if state_record is None
+                    else state_record[0][state_record[2], e, state_record[3]]
+                ),
                 bind_scalars,
                 "float32",
             )
@@ -379,6 +514,27 @@ def tet(
             bind_scalars,
             "int32",
         )
+        if early_gradient:
+            if compact and not reconstruct_gradient:
+                for k in T.unroll(3):
+                    m[k] = F[
+                        packed_offset(I, Field.prior_tet_state, static_layout)
+                        + 19 * e
+                        + 1
+                        + 3 * order
+                        + k
+                    ]
+            else:
+                for k in T.unroll(3):
+                    m[k] = T.if_then_else(
+                        order == 0,
+                        -(p[0, k] + p[1, k] + p[2, k]),
+                        T.if_then_else(
+                            order == 1,
+                            p[0, k],
+                            T.if_then_else(order == 2, p[1, k], p[2, k]),
+                        ),
+                    )
         for i in T.unroll(3):
             for j in T.unroll(3):
                 edges[i, j] = corner_position(
@@ -406,6 +562,8 @@ def tet(
                     + edges[1, j] * p[1, i]
                     + edges[2, j] * p[2, i]
                 )
+        if pipeline is not None:
+            request_payload(pipeline)
         for i in T.unroll(3):
             for j in T.unroll(3):
                 cof[i, j] = (
@@ -417,28 +575,35 @@ def tet(
             bind_scalars,
             "float32",
         )
-        alpha = bound_scalar(1.0 + mu / signed_floor(ln), bind_scalars, "float32")
+        alpha = bound_scalar(
+            record[1][20, record[3]]
+            if material_record
+            else 1.0 + mu / signed_floor(ln),
+            bind_scalars,
+            "float32",
+        )
         s = bound_scalar(ln * (J - alpha), bind_scalars, "float32")
-        if compact:
-            for k in T.unroll(3):
-                m[k] = F[
-                    packed_offset(I, Field.prior_tet_state, static_layout)
-                    + 19 * e
-                    + 1
-                    + 3 * order
-                    + k
-                ]
-        else:
-            for k in T.unroll(3):
-                m[k] = T.if_then_else(
-                    order == 0,
-                    -(p[0, k] + p[1, k] + p[2, k]),
-                    T.if_then_else(
-                        order == 1,
-                        p[0, k],
-                        T.if_then_else(order == 2, p[1, k], p[2, k]),
-                    ),
-                )
+        if not early_gradient:
+            if compact and not reconstruct_gradient:
+                for k in T.unroll(3):
+                    m[k] = F[
+                        packed_offset(I, Field.prior_tet_state, static_layout)
+                        + 19 * e
+                        + 1
+                        + 3 * order
+                        + k
+                    ]
+            else:
+                for k in T.unroll(3):
+                    m[k] = T.if_then_else(
+                        order == 0,
+                        -(p[0, k] + p[1, k] + p[2, k]),
+                        T.if_then_else(
+                            order == 1,
+                            p[0, k],
+                            T.if_then_else(order == 2, p[1, k], p[2, k]),
+                        ),
+                    )
         for k in T.unroll(3):
             cm[k] = cof[0, k] * m[0] + cof[1, k] * m[1] + cof[2, k] * m[2]
         for k in T.unroll(3):
@@ -447,7 +612,7 @@ def tet(
             )
             h[k, k] += vol * mu * dot(m, m)
         outer(h, cm, cm, vol * ln, symmetric=symmetric)
-        if damp > 0:
+        if (damp > 0) if material_flags is None else ((material_flags & 2) != 0):
             ep = T.alloc_local((3, 3), "float32")
             fp = T.alloc_local((3, 3), "float32")
             grad = T.alloc_local((3,), "float32")
@@ -490,14 +655,39 @@ def tet(
                                         + f[i, 1] * f[j, 1]
                                         + f[i, 2] * f[j, 2]
                                     )
-                                    - F[
-                                        packed_offset(
-                                            I, Field.prior_tet_state, static_layout
+                                    - (
+                                        record[1][13 + metric_index, record[3]]
+                                        if prepared_record
+                                        else (
+                                            F[
+                                                packed_offset(
+                                                    I,
+                                                    Field.prior_tet_state,
+                                                    static_layout,
+                                                )
+                                                + 19 * e
+                                                + 13
+                                                + metric_index
+                                            ]
+                                            if state_record is None
+                                            else (
+                                                T.float32(
+                                                    state_record[1][
+                                                        state_record[2],
+                                                        state_record[4]
+                                                        + 6 * e
+                                                        + metric_index,
+                                                        state_record[3],
+                                                    ]
+                                                )
+                                                + (
+                                                    T.float32(i == j)
+                                                    if state_record[5]
+                                                    else 0.0
+                                                )
+                                            )
                                         )
-                                        + 19 * e
-                                        + 13
-                                        + metric_index
-                                    ]
+                                    )
                                 )
                                 / dt,
                                 bind_scalars,
@@ -575,6 +765,7 @@ def bend_geometry(
     static_layout=None,
     compact=False,
     bind_scalars=False,
+    record=None,
 ):
     x = T.alloc_local((4, 3), "float32")
     a = T.alloc_local((3,), "float32")
@@ -592,13 +783,23 @@ def bend_geometry(
         if reuse_indices:
             corner = T.alloc_var(
                 "int32",
-                init=I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e + i],
+                init=incidence_read(
+                    I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e + i],
+                    record,
+                    0,
+                    0 + (i),
+                ),
             )
         for j in T.unroll(3):
             v = (
                 corner
                 if reuse_indices
-                else I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e + i]
+                else incidence_read(
+                    I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e + i],
+                    record,
+                    0,
+                    0 + (i),
+                )
             )
             if old:
                 x[i, j] = F[packed_offset(I, Field.old_q, static_layout) + 3 * v + j]
@@ -712,6 +913,62 @@ def bend_geometry(
 
 
 @T.macro
+def streamed_compact_bend_geometry(x, order, grad, theta, valid, pipeline=None):
+    """Same compact derivative; finish edge-vector uses before angle evaluation."""
+    edge = T.alloc_local((3,), "float32")
+    eh = T.alloc_local((3,), "float32")
+    a = T.alloc_local((3,), "float32")
+    b = T.alloc_local((3,), "float32")
+    c = T.alloc_local((3,), "float32")
+    d = T.alloc_local((3,), "float32")
+    n1 = T.alloc_local((3,), "float32")
+    n2 = T.alloc_local((3,), "float32")
+    cr = T.alloc_local((3,), "float32")
+    valid[0] = 0
+    theta[0] = 0.0
+    for k in T.unroll(3):
+        edge[k] = x[3, k] - x[2, k]
+    le = T.alloc_var("float32", init=T.sqrt(dot(edge, edge)))
+    if le >= 1e-6:
+        for k in T.unroll(3):
+            eh[k] = edge[k] * (1.0 / le)
+            a[k] = x[2, k] - x[0, k]
+            b[k] = x[3, k] - x[0, k]
+        cross(a, b, n1)
+        u = T.alloc_var(
+            "float32",
+            init=dot(eh, b) * T.float32(order == 2)
+            - dot(eh, a) * T.float32(order == 3)
+            - le * T.float32(order == 0),
+        )
+        for k in T.unroll(3):
+            c[k] = x[3, k] - x[1, k]
+            d[k] = x[2, k] - x[1, k]
+        cross(c, d, n2)
+        v = T.alloc_var(
+            "float32",
+            init=dot(eh, c) * T.float32(order == 2)
+            - dot(eh, d) * T.float32(order == 3)
+            - le * T.float32(order == 1),
+        )
+        if pipeline is not None:
+            request_payload(pipeline)
+        l1 = T.alloc_var("float32", init=T.sqrt(dot(n1, n1)))
+        l2 = T.alloc_var("float32", init=T.sqrt(dot(n2, n2)))
+        if l1 >= 1e-6 and l2 >= 1e-6:
+            valid[0] = 1
+            for k in T.unroll(3):
+                n1[k] *= 1.0 / l1
+                n2[k] *= 1.0 / l2
+            cross(n1, n2, cr)
+            sn = T.alloc_var("float32", init=dot(cr, eh))
+            cs = T.alloc_var("float32", init=dot(n1, n2))
+            theta[0] = T.atan2(sn, cs)
+            for k in T.unroll(3):
+                grad[k] = n1[k] * (u / l1) + n2[k] * (v / l2)
+
+
+@T.macro
 def bending(
     e,
     order,
@@ -733,14 +990,32 @@ def bending(
     compact=False,
     bind_scalars=False,
     symmetric=False,
+    record=None,
+    stream_geometry=False,
+    pipeline=None,
+    material_flags=None,
 ):
     stiff = bound_scalar(
-        F[packed_offset(I, Field.edge_bending_properties, static_layout) + 2 * e],
+        incidence_read(
+            F[packed_offset(I, Field.edge_bending_properties, static_layout) + 2 * e],
+            record,
+            1,
+            0 + (0),
+        ),
         bind_scalars,
         "float32",
     )
     damp = bound_scalar(
-        F[packed_offset(I, Field.edge_bending_properties, static_layout) + 2 * e + 1],
+        incidence_read(
+            F[
+                packed_offset(I, Field.edge_bending_properties, static_layout)
+                + 2 * e
+                + 1
+            ],
+            record,
+            1,
+            0 + (1),
+        ),
         bind_scalars,
         "float32",
     )
@@ -748,9 +1023,20 @@ def bending(
         entry = T.alloc_var(
             "int32",
             init=T.int32(
-                stiff > 0
-                and I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e] >= 0
-                and I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e + 1]
+                ((stiff > 0) if material_flags is None else ((material_flags & 1) != 0))
+                and incidence_read(
+                    I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e],
+                    record,
+                    0,
+                    0 + (0),
+                )
+                >= 0
+                and incidence_read(
+                    I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e + 1],
+                    record,
+                    0,
+                    0 + (1),
+                )
                 >= 0
             ),
         )
@@ -758,39 +1044,63 @@ def bending(
         entry != 0
         if reuse_indices
         else (
-            stiff > 0
-            and I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e] >= 0
-            and I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e + 1] >= 0
+            ((stiff > 0) if material_flags is None else ((material_flags & 1) != 0))
+            and incidence_read(
+                I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e],
+                record,
+                0,
+                0 + (0),
+            )
+            >= 0
+            and incidence_read(
+                I[packed_offset(I, Field.edge_indices, static_layout) + 4 * e + 1],
+                record,
+                0,
+                0 + (1),
+            )
+            >= 0
         )
     ):
         grad = T.alloc_local((3,), "float32")
         theta = T.alloc_local((1,), "float32")
         valid = T.alloc_local((1,), "int32")
-        bend_geometry(
-            e,
-            order,
-            I,
-            F,
-            Q,
-            False,
-            True,
-            grad,
-            theta,
-            valid,
-            cache,
-            base,
-            extent,
-            lookup,
-            contracted,
-            reuse_indices,
-            element_positions,
-            static_layout,
-            compact=compact,
-            bind_scalars=bind_scalars,
-        )
+        if stream_geometry:
+            streamed_compact_bend_geometry(
+                element_positions[0], order, grad, theta, valid, pipeline
+            )
+        else:
+            bend_geometry(
+                e,
+                order,
+                I,
+                F,
+                Q,
+                False,
+                True,
+                grad,
+                theta,
+                valid,
+                cache,
+                base,
+                extent,
+                lookup,
+                contracted,
+                reuse_indices,
+                element_positions,
+                static_layout,
+                compact=compact,
+                bind_scalars=bind_scalars,
+                record=record,
+            )
         if valid[0] != 0:
             k = bound_scalar(
-                stiff * F[packed_offset(I, Field.edge_rest_length, static_layout) + e],
+                stiff
+                * incidence_read(
+                    F[packed_offset(I, Field.edge_rest_length, static_layout) + e],
+                    record,
+                    1,
+                    2 + (0),
+                ),
                 bind_scalars,
                 "float32",
             )
@@ -799,24 +1109,43 @@ def bending(
                     -k
                     * (
                         theta[0]
-                        - F[packed_offset(I, Field.edge_rest_angle, static_layout) + e]
+                        - incidence_read(
+                            F[
+                                packed_offset(I, Field.edge_rest_angle, static_layout)
+                                + e
+                            ],
+                            record,
+                            1,
+                            3 + (0),
+                        )
                     )
                 ) * grad[j]
             outer(h, grad, grad, k, symmetric=symmetric)
-            if damp > 0:
+            if (damp > 0) if material_flags is None else ((material_flags & 2) != 0):
                 prev = T.alloc_local((1,), "float32")
                 vp = T.alloc_local((1,), "int32")
                 unused = T.alloc_local((3,), "float32")
                 if prepared:
-                    prev[0] = F[
-                        packed_offset(I, Field.prior_edge_angle, static_layout) + 2 * e
-                    ]
-                    vp[0] = T.int32(
+                    prev[0] = incidence_read(
                         F[
                             packed_offset(I, Field.prior_edge_angle, static_layout)
                             + 2 * e
-                            + 1
-                        ]
+                        ],
+                        record,
+                        1,
+                        4 + (0),
+                    )
+                    vp[0] = T.int32(
+                        incidence_read(
+                            F[
+                                packed_offset(I, Field.prior_edge_angle, static_layout)
+                                + 2 * e
+                                + 1
+                            ],
+                            record,
+                            1,
+                            4 + (1),
+                        )
                     )
                 else:
                     bend_geometry(
@@ -835,6 +1164,7 @@ def bending(
                         extent,
                         lookup,
                         static_layout=static_layout,
+                        record=record,
                     )
                 if vp[0] != 0:
                     delta = T.alloc_var("float32")
@@ -846,10 +1176,17 @@ def bending(
                     for j in T.unroll(3):
                         force[j] += (
                             -damp
-                            * F[
-                                packed_offset(I, Field.edge_rest_length, static_layout)
-                                + e
-                            ]
+                            * incidence_read(
+                                F[
+                                    packed_offset(
+                                        I, Field.edge_rest_length, static_layout
+                                    )
+                                    + e
+                                ],
+                                record,
+                                1,
+                                2 + (0),
+                            )
                             * (delta / dt)
                         ) * grad[j]
                     outer(
@@ -857,7 +1194,15 @@ def bending(
                         grad,
                         grad,
                         damp
-                        * F[packed_offset(I, Field.edge_rest_length, static_layout) + e]
+                        * incidence_read(
+                            F[
+                                packed_offset(I, Field.edge_rest_length, static_layout)
+                                + e
+                            ],
+                            record,
+                            1,
+                            2 + (0),
+                        )
                         / dt,
                         symmetric=symmetric,
                     )

@@ -32,6 +32,7 @@ def metrics(w, motion, rest_volume, frame):
     ints, floats = w.args[0].cpu().numpy(), w.args[1].cpu().numpy()
     start = w.header[INT["contact_ids"]]
     ids = ints[start : start + 4 * count].reshape(count, 4)
+    ids = np.where(ids >= 0, w.storage_order[np.maximum(ids, 0)], -1)
 
     def get(key, width):
         return floats[
@@ -65,7 +66,10 @@ def metrics(w, motion, rest_volume, frame):
         min_tet_volume_ratio=float(ratios.min()),
         negative_tets=int(np.sum(ratios <= 0)),
         max_root_error_m=float(
-            abs(q[motion["roots"]] - w.target.cpu().numpy()[motion["roots"]]).max()
+            abs(
+                q[motion["roots"]]
+                - w.target.cpu().numpy()[w.public_order][motion["roots"]]
+            ).max()
         ),
         max_abs_xy_m=float(abs(q[:, :2]).max()),
         candidates=int(w.count[0].item()),
@@ -90,6 +94,7 @@ def run(args):
         cache_capacity=args.cache_capacity,
         local_schedule=args.local_schedule,
         pipeline=args.pipeline,
+        vertex_order=args.vertex_order,
         fused_history=args.fused_history,
         dat_fused=args.dat_fused,
     )
@@ -142,6 +147,7 @@ def run(args):
         local_dat=args.local_dat,
         local_schedule=args.local_schedule,
         pipeline=args.pipeline,
+        vertex_order=args.vertex_order,
         fused_history=args.fused_history,
         dat_fused=args.dat_fused,
         startup_seconds=startup,
@@ -208,6 +214,7 @@ if __name__ == "__main__":
     p.add_argument(
         "--pipeline",
         choices=(
+            "compact2",
             "split",
             "offsets",
             "assembly",
@@ -224,8 +231,10 @@ if __name__ == "__main__":
             "stream",
             "linearized",
             "element_assembly",
+            "inplace",
+            "inplace_split",
         ),
-        default="split",
+        default="compact2",
     )
     p.add_argument(
         "--local-schedule",
@@ -245,4 +254,7 @@ if __name__ == "__main__":
     )
     p.add_argument("--dat-fused", action="store_true")
     p.add_argument("--worlds", type=int, default=1)
+    p.add_argument(
+        "--vertex-order", choices=("original", "color_spatial"), default="original"
+    )
     run(p.parse_args())

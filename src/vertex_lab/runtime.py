@@ -33,10 +33,18 @@ class World:
         gravity=(0, 0, -9.81),
         sparse_apply=False,
         compact_assembly=False,
+        vertex_order="original",
     ):
         self.sparse_apply = bool(sparse_apply)
+        self.material_revision = 0
         self.model = model.clone()
         self.model.validate()
+        from .vertex_ordering import reorder_model
+
+        self.vertex_order = vertex_order
+        model, self.storage_order, self.public_order = reorder_model(
+            model, vertex_order
+        )
         self.n = len(model.rest)
         self.nc = int(model.data["particle_colors"].max()) + 1
         self.cap = model.contact.capacity
@@ -45,19 +53,23 @@ class World:
             (np.bincount(model.data["particle_colors"]).max() + 39) // 40,
             (self.n + 319) // 320,
         )
-        q = np.array(model.rest if positions is None else positions, dtype=np.float32)
-        vel = (
-            np.zeros_like(q)
+        q_public = np.array(
+            self.model.rest if positions is None else positions, dtype=np.float32
+        )
+        v_public = (
+            np.zeros_like(q_public)
             if velocities is None
             else np.array(velocities, dtype=np.float32)
         )
         if (
-            q.shape != (self.n, 3)
-            or vel.shape != q.shape
-            or not np.isfinite(q).all()
-            or not np.isfinite(vel).all()
+            q_public.shape != (self.n, 3)
+            or v_public.shape != q_public.shape
+            or not np.isfinite(q_public).all()
+            or not np.isfinite(v_public).all()
         ):
             raise ValueError("Invalid initial state")
+        q = q_public[self.storage_order].copy()
+        vel = v_public[self.storage_order].copy()
         a = copy.deepcopy(model.data)
         a.update(
             reference=q.copy(),
@@ -168,7 +180,7 @@ class World:
             for s in ("clear", "history", "prefix", "scatter")
         }
         self.health = make_health(self.n, self.cap)
-        self.initial = (q.copy(), vel.copy())
+        self.initial = (q_public.copy(), vel[self.public_order].copy())
 
     def state(self, mode):
         I, F, Q, D, Factors, _, _ = self.args
@@ -241,19 +253,35 @@ class World:
         self.history_index(self.oldkeys, self.oldcount, self.history_table, self.count)
 
     def positions(self):
-        return self.args[2].detach().cpu().numpy().copy()
+        return self.args[2].detach().cpu().numpy()[self.public_order].copy()
+
+    def velocities(self):
+        return self.velocity.detach().cpu().numpy()[self.public_order].copy()
+
+    def set_kinematics(self, positions, velocities):
+        """Set public-ID state before stepping; internal device arrays use storage IDs."""
+        q, v = np.asarray(positions, np.float32), np.asarray(velocities, np.float32)
+        if (
+            q.shape != (self.n, 3)
+            or v.shape != q.shape
+            or not np.isfinite(q).all()
+            or not np.isfinite(v).all()
+        ):
+            raise ValueError("Invalid kinematics")
+        self.args[2].copy_(device(q[self.storage_order]))
+        self.velocity.copy_(device(v[self.storage_order]))
 
     def set_forces(self, forces):
         x = np.asarray(forces, dtype=np.float32)
         if x.shape != (self.n, 3) or not np.isfinite(x).all():
             raise ValueError("Invalid external force")
-        self.force.copy_(device(x))
+        self.force.copy_(device(x[self.storage_order]))
 
     def set_targets(self, positions):
         x = np.asarray(positions, dtype=np.float32)
         if x.shape != (self.n, 3) or not np.isfinite(x).all():
             raise ValueError("Invalid targets")
-        self.target.copy_(device(x))
+        self.target.copy_(device(x[self.storage_order]))
 
     def update_contact(self, **values):
         """Update coefficients in place; capacity/topology changes require replacement."""
@@ -330,6 +358,7 @@ class World:
         start = int(self.header[FLOAT[key]])
         self.args[1][start : start + x.size].copy_(device(x.ravel()))
         self.model.data[key] = x.copy()
+        self.material_revision += 1
 
 
 class Simulation:
@@ -349,7 +378,8 @@ class Simulation:
         local_schedule="contiguous",
         fused_history=True,
         dat_fused=False,
-        pipeline="split",
+        pipeline="compact2",
+        vertex_order="original",
     ):
         if (
             not np.isfinite(dt)
@@ -373,6 +403,7 @@ class Simulation:
             raise ValueError("Unknown local schedule")
         if pipeline not in (
             "split",
+            "compact2",
             "deferred",
             "neighborhood",
             "deferred_neighborhood",
@@ -388,6 +419,14 @@ class Simulation:
             "stream",
             "linearized",
             "element_assembly",
+            "incidence",
+            "incidence_expanded",
+            "element_access",
+            "local_staged",
+            "components",
+            "components_prefetch",
+            "inplace",
+            "inplace_split",
         ):
             raise ValueError("Unknown color pipeline")
         if pipeline != "split" and (
@@ -396,9 +435,22 @@ class Simulation:
             raise ValueError(
                 "Reorganized pipeline requires contiguous local and separate dense DAT/apply"
             )
-        if pipeline == "cooperative" and not local_dat:
-            raise ValueError("Cooperative pipeline requires prepared DAT geometry")
+        if pipeline in ("cooperative", "inplace", "inplace_split") and not local_dat:
+            raise ValueError("Selected pipeline requires prepared DAT geometry")
         self.pipeline = pipeline
+        if vertex_order != "original" and pipeline not in (
+            "split",
+            "compact2",
+            "offsets",
+            "inplace",
+            "inplace_split",
+        ):
+            raise ValueError(
+                "Physical ordering currently supports compact2/split/offsets/inplace/inplace_split"
+            )
+        if vertex_order != "original" and local_schedule != "contiguous":
+            raise ValueError("Physical ordering requires the contiguous local schedule")
+        self.vertex_order = vertex_order
         self.local_schedule = local_schedule
         self.fused_history = bool(fused_history)
         self.dat_fused = bool(dat_fused)
@@ -424,8 +476,12 @@ class Simulation:
                 m,
                 dt=self.dt,
                 gravity=gravity,
-                sparse_apply=self.sparse_apply or self.dat_fused,
-                compact_assembly=self.pipeline in ("assembly", "bound", "serial"),
+                sparse_apply=self.sparse_apply
+                or self.dat_fused
+                or self.pipeline in ("inplace", "inplace_split"),
+                compact_assembly=self.pipeline
+                in ("assembly", "bound", "serial", "compact2"),
+                vertex_order=self.vertex_order,
             )
             for m in models
         ]
@@ -438,14 +494,34 @@ class Simulation:
     def _group(self):
         buckets = defaultdict(list)
         for w in self.worlds:
-            buckets[layout(w)].append(w)
+            key = layout(w)
+            if self.pipeline == "compact2":
+                import hashlib
+
+                digest = hashlib.sha256()
+                for name in (
+                    "tri_indices",
+                    "edge_indices",
+                    "tet_indices",
+                    "particle_colors",
+                ):
+                    digest.update(w.model.data[name].tobytes())
+                key += (digest.digest(),)
+            buckets[key].append(w)
         self.graph = None
         self.groups = []
         self.runtime_batches = []
         for key, worlds in buckets.items():
             n, ni, nf, cap, nc, blocks = key[:6]
-            for start in range(0, len(worlds), self.group_size):
-                group = worlds[start : start + self.group_size]
+            batches = []
+            start = 0
+            while start < len(worlds):
+                size = min(self.group_size, len(worlds) - start)
+                if self.pipeline == "compact2":
+                    size = 1 << (min(size, 8).bit_length() - 1)
+                batches.append(worlds[start : start + size])
+                start += size
+            for group in batches:
                 args = [torch.stack([w.args[i] for w in group]) for i in range(7)]
                 for i, w in enumerate(group):
                     w.args = [a[i] for a in args]
@@ -464,8 +540,9 @@ class Simulation:
                         color_capacity=blocks * 40,
                     )
                     for s in ("local", "dat", "apply", "prediction_apply", "dual")
+                    if s != "local" or self.pipeline != "compact2"
                 }
-                if self.local_schedule != "original":
+                if self.local_schedule != "original" and self.pipeline != "compact2":
                     extent = max(
                         int(np.bincount(w.model.data["particle_colors"]).max())
                         for w in group
@@ -511,7 +588,7 @@ class Simulation:
                         )
                         else None,
                         compact_assembly=self.pipeline
-                        in ("assembly", "bound", "serial"),
+                        in ("assembly", "bound", "serial", "compact2"),
                         bind_assembly=self.pipeline in ("bound", "serial"),
                         adjacency=1
                         if self.pipeline == "serial"
@@ -541,6 +618,29 @@ class Simulation:
                     stages["dat_apply"] = DATApply(
                         len(group), n, ni, nf, cap, blocks * 40, stages["dat"].geometry
                     )
+                if self.pipeline in (
+                    "incidence",
+                    "incidence_expanded",
+                    "element_access",
+                ):
+                    from .incidence_local import IncidenceLocal
+
+                    stages["local"] = IncidenceLocal(
+                        group,
+                        expanded=self.pipeline == "incidence_expanded",
+                        element_corners=self.pipeline == "element_access",
+                    )
+                    stages["local_prepare"] = stages["local"].prepare
+                if self.pipeline in ("components", "components_prefetch"):
+                    from .local_components import ComponentsLocal
+
+                    stages["local"] = ComponentsLocal(
+                        group, prefetch=self.pipeline == "components_prefetch"
+                    )
+                if self.pipeline == "local_staged":
+                    from .local_staged import StagedLocal
+
+                    stages["local"] = StagedLocal(group)
                 if self.pipeline == "neighborhood":
                     from .material_neighborhood import NeighborhoodLocal
 
@@ -572,6 +672,15 @@ class Simulation:
                     from .cooperative_sweep import CooperativeSweep
 
                     stages["sweep"] = CooperativeSweep(group)
+                if self.pipeline == "inplace":
+                    from .inplace_color import InplaceSweep
+
+                    stages["sweep"] = InplaceSweep(group, stages["dat"].geometry)
+                    stages["sweep_prepare"] = stages["sweep"].prepare
+                if self.pipeline == "inplace_split":
+                    from .inplace_split import InplaceSplitSweep
+
+                    stages["sweep"] = InplaceSplitSweep(group, stages["dat"].geometry)
                 self.groups.append((group, args, stages, nc))
                 self.runtime_batches.append(
                     RuntimeBatch(
@@ -581,15 +690,34 @@ class Simulation:
                         self.cache_slack,
                         self.cache_capacity,
                         compact_assembly=self.pipeline
-                        in ("assembly", "bound", "serial"),
+                        in ("assembly", "bound", "serial", "compact2"),
                     )
                 )
+
+                if self.pipeline == "compact2":
+                    from .compact_local import CompactLocal
+
+                    local = CompactLocal(
+                        group,
+                        args,
+                        self.runtime_batches[-1].storage["count"],
+                        oracle=getattr(self, "_compact_oracle", False),
+                    )
+                    self.runtime_batches[-1].compact_local = local
+                    stages["local"] = local
+                    stages["material_prepare"] = local.prepare
+                    stages["contact_prepare"] = local.refresh
+                    stages["apply"] = local.apply
+                    stages["prediction_apply"] = local.apply
 
     def _advance(self):
         for _ in range(self.substeps):
             for (_, args, stages, nc), batch in zip(self.groups, self.runtime_batches):
                 batch.state("predict")
-                batch.prepare_material()
+                if "material_prepare" in stages:
+                    stages["material_prepare"](*args)
+                else:
+                    batch.prepare_material()
                 if "local_prepare" in stages:
                     stages["local_prepare"](*args)
                 batch.refresh(predict=True)
@@ -599,6 +727,8 @@ class Simulation:
                     if sweep == 0 or not self.fused_history:
                         batch.state("reference")
                     batch.refresh(first=sweep == 0)
+                    if "contact_prepare" in stages:
+                        stages["contact_prepare"](*args)
                     if "sweep_prepare" in stages:
                         stages["sweep_prepare"](*args)
                     if "sweep" in stages:
@@ -622,6 +752,15 @@ class Simulation:
     def step(self):
         if self.failed:
             raise RuntimeError("Simulation invalid after failed step; reset required")
+        if self.pipeline == "compact2" and any(
+            batch.compact_local.material_revisions
+            != tuple(w.material_revision for w in batch.worlds)
+            for batch in self.runtime_batches
+        ):
+            recapture = self.graph is not None
+            self._group()
+            if recapture:
+                self.enable_graph()
         begin = time.perf_counter()
         for batch in self.runtime_batches:
             batch.storage["count"][:, 2:].zero_()
@@ -704,8 +843,12 @@ class Simulation:
             velocities,
             self.dt,
             self.gravity,
-            sparse_apply=self.sparse_apply or self.dat_fused,
-            compact_assembly=self.pipeline in ("assembly", "bound", "serial"),
+            sparse_apply=self.sparse_apply
+            or self.dat_fused
+            or self.pipeline in ("inplace", "inplace_split"),
+            compact_assembly=self.pipeline
+            in ("assembly", "bound", "serial", "compact2"),
+            vertex_order=self.vertex_order,
         )
         self._group()
 
@@ -717,8 +860,12 @@ class Simulation:
                 *w.initial,
                 self.dt,
                 self.gravity,
-                sparse_apply=self.sparse_apply or self.dat_fused,
-                compact_assembly=self.pipeline in ("assembly", "bound", "serial"),
+                sparse_apply=self.sparse_apply
+                or self.dat_fused
+                or self.pipeline in ("inplace", "inplace_split"),
+                compact_assembly=self.pipeline
+                in ("assembly", "bound", "serial", "compact2"),
+                vertex_order=self.vertex_order,
             )
             for w in old
         ]

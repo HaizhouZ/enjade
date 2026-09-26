@@ -26,6 +26,7 @@ def main():
     p.add_argument("--viser", action="store_true")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--no-graph", action="store_true")
+    p.add_argument("--pipeline", choices=("compact2", "split"), default="compact2")
     p.add_argument("--output", type=Path)
     args = p.parse_args()
     model = (
@@ -40,7 +41,11 @@ def main():
         p.error("steps and worlds must be positive")
     begin = time.perf_counter()
     sim = Simulation(
-        [model.clone() for _ in range(args.worlds)], args.dt, args.sweeps, args.substeps
+        [model.clone() for _ in range(args.worlds)],
+        args.dt,
+        args.sweeps,
+        args.substeps,
+        pipeline=args.pipeline,
     )
     if not args.no_graph:
         sim.enable_graph()
@@ -64,6 +69,7 @@ def main():
     report = dict(
         scene=args.scene,
         worlds=args.worlds,
+        pipeline=sim.pipeline,
         vertices=len(model.rest),
         dt=args.dt,
         substeps=args.substeps,

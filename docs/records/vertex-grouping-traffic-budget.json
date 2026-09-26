@@ -1,0 +1,67 @@
+{
+  "baseline": {
+    "geometry_fills": [
+      2881,
+      5538,
+      13903
+    ],
+    "material_fills": [
+      408,
+      3736,
+      270
+    ],
+    "windows": 1109,
+    "global_parameter_payload_bytes": 2757312,
+    "template_index_slots": 131024,
+    "uniform_step_packets": 2290,
+    "uniform_valid_incidences": 35380,
+    "valid_incidences": 123576,
+    "uniform_packet_logical_shared_saving_bytes": 6686352,
+    "uniform_packet_logical_index_saving_bytes": 132360,
+    "warp_unique_parameter_bytes": 8006656
+  },
+  "material": {
+    "geometry_fills": [
+      2788,
+      5668,
+      13840
+    ],
+    "material_fills": [
+      398,
+      3486,
+      263
+    ],
+    "windows": 1125,
+    "global_parameter_payload_bytes": 2726240,
+    "template_index_slots": 131264,
+    "uniform_step_packets": 3478,
+    "uniform_valid_incidences": 53982,
+    "valid_incidences": 123576,
+    "uniform_packet_logical_shared_saving_bytes": 8698368,
+    "uniform_packet_logical_index_saving_bytes": 202016,
+    "warp_unique_parameter_bytes": 7604256
+  },
+  "material_geometry": {
+    "geometry_fills": [
+      2205,
+      4539,
+      12968
+    ],
+    "material_fills": [
+      398,
+      3996,
+      242
+    ],
+    "windows": 1117,
+    "global_parameter_payload_bytes": 2547184,
+    "template_index_slots": 135264,
+    "uniform_step_packets": 3626,
+    "uniform_valid_incidences": 54195,
+    "valid_incidences": 123576,
+    "uniform_packet_logical_shared_saving_bytes": 9098448,
+    "uniform_packet_logical_index_saving_bytes": 202276,
+    "warp_unique_parameter_bytes": 7561952
+  },
+  "logical_shared_parameter_read_bytes": 20444800,
+  "scope": "Static traffic accounting only; original colors and incidence order, 16 vertices/block, 8 independent worlds. Candidate orders are illustrative lexicographic grouping, not an optimum or performance test. Logical bytes exclude sector/cache effects. warp_unique_parameter_bytes merges equal addresses within each 4vertex x8world warp for each incidence step: a payload-demand proxy, not measured shared transactions or LDS instruction savings. Block-level logical reuse counts are optimistic and require a new consumer; they do not subtract free existing hardware broadcasts twice."
+}

@@ -83,13 +83,38 @@ def update_color(
     linearized=None,
     frozen_elements=None,
     canonical_refs=None,
+    endpoint_list=None,
+    endpoint_start=0,
+    endpoint_count=0,
+    skip_endpoints=False,
+    publish=False,
+    publish_endpoints=True,
+    direct_color_ids=False,
+    material_records=None,
+    expanded_records=False,
+    element_corners=False,
+    assembled_material=None,
+    skip_contact=False,
+    compact_color_output=False,
 ):
     vertex_ids = T.alloc_fragment((vertices,), "int32")
     enabled = T.alloc_fragment((vertices,), "int32")
     T.fill(vertex_ids, -1)
     T.clear(enabled)
     for i in T.Parallel(vertices):
-        if work_ids is None:
+        if endpoint_list is not None:
+            idx = endpoint_start + bx * vertices + i
+            if idx < endpoint_start + endpoint_count:
+                endpoint_vertex = T.alloc_var("int32", init=endpoint_list[idx])
+                if (
+                    I[
+                        packed_offset(I, Field.particle_colors, static_layout)
+                        + endpoint_vertex
+                    ]
+                    == color
+                ):
+                    vertex_ids[i] = endpoint_vertex
+        elif work_ids is None:
             idx = I[packed_offset(I, Field.color_offsets, static_layout) + color] + (
                 bx * vertices + i if contiguous else (i // 4 * blocks + bx) * 4 + i % 4
             )
@@ -97,315 +122,374 @@ def update_color(
                 idx
                 < I[packed_offset(I, Field.color_offsets, static_layout) + color + 1]
             ):
-                vertex_ids[i] = I[
-                    packed_offset(I, Field.color_ids, static_layout) + idx
-                ]
+                if direct_color_ids:
+                    vertex_ids[i] = idx
+                else:
+                    vertex_ids[i] = I[
+                        packed_offset(I, Field.color_ids, static_layout) + idx
+                    ]
         else:
             vertex_ids[i] = work_ids[color, bx * vertices + i]
+        if skip_endpoints:
+            if vertex_ids[i] >= 0:
+                if (
+                    I[packed_offset(I, Field.dat_mask, static_layout) + vertex_ids[i]]
+                    != 0
+                ):
+                    vertex_ids[i] = -1
         if vertex_ids[i] >= 0:
             v = vertex_ids[i]
             enabled[i] = T.int32(
                 (I[packed_offset(I, Field.particle_flags, static_layout) + v] & 1) != 0
                 and F[packed_offset(I, Field.particle_mass, static_layout) + v] != 0
             )
-    # Each thread's material accumulator dies before contact assembly starts.
-    T.clear(partial)
-    for i, lane in T.Parallel(vertices, adj):
-        if vertex_ids[i] >= 0:
-            v = vertex_ids[i]
-            if enabled[i] != 0:
-                force = T.alloc_local((3,), "float32")
-                hessian = T.alloc_local((3, 3), "float32")
-                for a in T.unroll(3):
-                    force[a] = 0.0
-                    for b in T.unroll(3):
-                        hessian[a, b] = 0.0
-                dt = F[packed_offset(I, Field.dt, static_layout)]
-                if material_mask & 1 and (
-                    frozen_elements is not None
-                    or diagnostic == -1
-                    or diagnostic == 4
-                    or diagnostic == 0
-                ):
-                    for step in T.serial(
-                        T.ceildiv(
-                            I[
-                                packed_offset(I, Field.tri_offsets, static_layout)
-                                + v
-                                + 1
-                            ]
-                            - I[packed_offset(I, Field.tri_offsets, static_layout) + v],
-                            adj,
-                        )
+    if assembled_material is None:
+        # Each thread's material accumulator dies before contact assembly starts.
+        T.clear(partial)
+        for i, lane in T.Parallel(vertices, adj):
+            if vertex_ids[i] >= 0:
+                v = vertex_ids[i]
+                if enabled[i] != 0:
+                    force = T.alloc_local((3,), "float32")
+                    hessian = T.alloc_local((3, 3), "float32")
+                    for a in T.unroll(3):
+                        force[a] = 0.0
+                        for b in T.unroll(3):
+                            hessian[a, b] = 0.0
+                    dt = F[packed_offset(I, Field.dt, static_layout)]
+                    if material_mask & 1 and (
+                        frozen_elements is not None
+                        or diagnostic == -1
+                        or diagnostic == 4
+                        or diagnostic == 0
                     ):
-                        p = (
-                            I[packed_offset(I, Field.tri_offsets, static_layout) + v]
-                            + step * adj
-                            + lane
-                        )
-                        if (
-                            p
-                            < I[
-                                packed_offset(I, Field.tri_offsets, static_layout)
-                                + v
-                                + 1
-                            ]
-                        ):
-                            e = T.alloc_var(
-                                "int32",
-                                init=I[
-                                    packed_offset(I, Field.tri_inc, static_layout) + p
-                                ],
-                            )
-                            if frozen_elements is not None:
-                                frozen_response(
-                                    e // 3,
-                                    e % 3,
-                                    I,
-                                    Q,
-                                    frozen_elements[0],
-                                    frozen_elements[1],
-                                    0,
-                                    force,
-                                    static_layout,
-                                )
-                            elif material_values is not None:
-                                row = material_maps[0][p]
-                                for k in T.unroll(3):
-                                    force[k] += material_values[k, row]
-                                    for j in T.unroll(3):
-                                        hessian[k, j] += material_values[
-                                            3 + 3 * k + j, row
-                                        ]
-                            else:
-                                membrane(
-                                    e // 3,
-                                    e % 3,
-                                    I,
-                                    F,
-                                    Q,
-                                    dt,
-                                    force,
-                                    hessian,
-                                    cached,
-                                    bx,
-                                    0,
-                                    lookup,
-                                    prepared,
-                                    rest_soa,
-                                    rest_counts,
-                                    None
-                                    if material_positions is None
-                                    else (material_positions, corner_maps[0], p, 3),
-                                    static_layout=static_layout,
-                                    symmetric=symmetric,
-                                    bind_scalars=bind_assembly,
-                                )
-                if material_mask & 2 and (
-                    frozen_elements is not None
-                    or diagnostic == -1
-                    or diagnostic == 4
-                    or diagnostic == 1
-                ):
-                    for step in T.serial(
-                        T.ceildiv(
-                            I[
-                                packed_offset(I, Field.edge_offsets, static_layout)
-                                + v
-                                + 1
-                            ]
-                            - I[
-                                packed_offset(I, Field.edge_offsets, static_layout) + v
-                            ],
-                            adj,
-                        )
-                    ):
-                        p = (
-                            I[packed_offset(I, Field.edge_offsets, static_layout) + v]
-                            + step * adj
-                            + lane
-                        )
-                        if (
-                            p
-                            < I[
-                                packed_offset(I, Field.edge_offsets, static_layout)
-                                + v
-                                + 1
-                            ]
-                        ):
-                            e = T.alloc_var(
-                                "int32",
-                                init=I[
-                                    packed_offset(I, Field.edge_inc, static_layout) + p
-                                ],
-                            )
-                            if frozen_elements is not None:
-                                frozen_response(
-                                    e // 4,
-                                    e % 4,
-                                    I,
-                                    Q,
-                                    frozen_elements[0],
-                                    frozen_elements[2],
-                                    1,
-                                    force,
-                                    static_layout,
-                                )
-                            elif material_values is not None:
-                                row = material_maps[1][p]
-                                for k in T.unroll(3):
-                                    force[k] += material_values[k, row]
-                                    for j in T.unroll(3):
-                                        hessian[k, j] += material_values[
-                                            3 + 3 * k + j, row
-                                        ]
-                            else:
-                                bending(
-                                    e // 4,
-                                    e % 4,
-                                    I,
-                                    F,
-                                    Q,
-                                    dt,
-                                    force,
-                                    hessian,
-                                    cached,
-                                    bx,
-                                    0,
-                                    lookup,
-                                    prepared,
-                                    contracted_bending,
-                                    reuse_indices,
-                                    None
-                                    if material_positions is None
-                                    else (material_positions, corner_maps[1], p, 4),
-                                    static_layout=static_layout,
-                                    symmetric=symmetric,
-                                    bind_scalars=bind_assembly,
-                                    compact=compact_assembly,
-                                )
-                if material_mask & 4 and (
-                    frozen_elements is not None
-                    or diagnostic == -1
-                    or diagnostic == 4
-                    or diagnostic == 2
-                ):
-                    for step in T.serial(
-                        T.ceildiv(
-                            I[
-                                packed_offset(I, Field.tet_offsets, static_layout)
-                                + v
-                                + 1
-                            ]
-                            - I[packed_offset(I, Field.tet_offsets, static_layout) + v],
-                            adj,
-                        )
-                    ):
-                        p = (
-                            I[packed_offset(I, Field.tet_offsets, static_layout) + v]
-                            + step * adj
-                            + lane
-                        )
-                        if (
-                            p
-                            < I[
-                                packed_offset(I, Field.tet_offsets, static_layout)
-                                + v
-                                + 1
-                            ]
-                        ):
-                            e = T.alloc_var(
-                                "int32",
-                                init=I[
-                                    packed_offset(I, Field.tet_inc, static_layout) + p
-                                ],
-                            )
-                            if frozen_elements is not None:
-                                frozen_response(
-                                    e // 4,
-                                    e % 4,
-                                    I,
-                                    Q,
-                                    frozen_elements[0],
-                                    frozen_elements[3],
-                                    2,
-                                    force,
-                                    static_layout,
-                                )
-                            elif material_values is not None:
-                                row = material_maps[2][p]
-                                for k in T.unroll(3):
-                                    force[k] += material_values[k, row]
-                                    for j in T.unroll(3):
-                                        hessian[k, j] += material_values[
-                                            3 + 3 * k + j, row
-                                        ]
-                            else:
-                                tet(
-                                    e // 4,
-                                    e % 4,
-                                    I,
-                                    F,
-                                    Q,
-                                    dt,
-                                    force,
-                                    hessian,
-                                    cached,
-                                    bx,
-                                    0,
-                                    lookup,
-                                    rest_soa,
-                                    rest_counts,
-                                    None
-                                    if material_positions is None
-                                    else (material_positions, corner_maps[2], p, 4),
-                                    static_layout=static_layout,
-                                    symmetric=symmetric,
-                                    bind_scalars=bind_assembly,
-                                    compact=compact_assembly,
-                                )
-                if linearized is not None:
-                    ref, offsets, columns, matrix, values = linearized
-                    if lane == 0:
-                        for k in T.unroll(3):
-                            force[k] += values[k, v]
-                            for j in T.unroll(3):
-                                hessian[k, j] = values[3 + 3 * k + j, v]
-                    if frozen_elements is None:
                         for step in T.serial(
-                            T.ceildiv(offsets[v + 1] - offsets[v], adj)
+                            T.ceildiv(
+                                I[
+                                    packed_offset(I, Field.tri_offsets, static_layout)
+                                    + v
+                                    + 1
+                                ]
+                                - I[
+                                    packed_offset(I, Field.tri_offsets, static_layout)
+                                    + v
+                                ],
+                                adj,
+                            )
                         ):
-                            p = offsets[v] + step * adj + lane
-                            if p < offsets[v + 1]:
-                                u = columns[p]
-                                if canonical_refs is not None:
-                                    block_ref = T.alloc_var(
-                                        "int32", init=canonical_refs[p]
+                            p = (
+                                I[
+                                    packed_offset(I, Field.tri_offsets, static_layout)
+                                    + v
+                                ]
+                                + step * adj
+                                + lane
+                            )
+                            if (
+                                p
+                                < I[
+                                    packed_offset(I, Field.tri_offsets, static_layout)
+                                    + v
+                                    + 1
+                                ]
+                            ):
+                                e = T.alloc_var(
+                                    "int32",
+                                    init=I[
+                                        packed_offset(I, Field.tri_inc, static_layout)
+                                        + p
+                                    ],
+                                )
+                                if frozen_elements is not None:
+                                    frozen_response(
+                                        e // 3,
+                                        e % 3,
+                                        I,
+                                        Q,
+                                        frozen_elements[0],
+                                        frozen_elements[1],
+                                        0,
+                                        force,
+                                        static_layout,
                                     )
-                                    block = T.alloc_var(
-                                        "int32",
-                                        init=T.if_then_else(
-                                            block_ref < 0, -block_ref - 1, block_ref
+                                elif material_values is not None:
+                                    row = material_maps[0][p]
+                                    for k in T.unroll(3):
+                                        force[k] += material_values[k, row]
+                                        for j in T.unroll(3):
+                                            hessian[k, j] += material_values[
+                                                3 + 3 * k + j, row
+                                            ]
+                                else:
+                                    membrane(
+                                        e // 3,
+                                        e % 3,
+                                        I,
+                                        F,
+                                        Q,
+                                        dt,
+                                        force,
+                                        hessian,
+                                        cached,
+                                        bx,
+                                        0,
+                                        lookup,
+                                        prepared,
+                                        rest_soa,
+                                        rest_counts,
+                                        None
+                                        if material_positions is None
+                                        else (material_positions, corner_maps[0], p, 3),
+                                        static_layout=static_layout,
+                                        symmetric=symmetric,
+                                        bind_scalars=bind_assembly,
+                                        record=None
+                                        if material_records is None
+                                        else (
+                                            material_records[0],
+                                            material_records[1],
+                                            e // 3 if element_corners else p,
+                                            p if expanded_records else e // 3,
                                         ),
                                     )
+                    if material_mask & 2 and (
+                        frozen_elements is not None
+                        or diagnostic == -1
+                        or diagnostic == 4
+                        or diagnostic == 1
+                    ):
+                        for step in T.serial(
+                            T.ceildiv(
+                                I[
+                                    packed_offset(I, Field.edge_offsets, static_layout)
+                                    + v
+                                    + 1
+                                ]
+                                - I[
+                                    packed_offset(I, Field.edge_offsets, static_layout)
+                                    + v
+                                ],
+                                adj,
+                            )
+                        ):
+                            p = (
+                                I[
+                                    packed_offset(I, Field.edge_offsets, static_layout)
+                                    + v
+                                ]
+                                + step * adj
+                                + lane
+                            )
+                            if (
+                                p
+                                < I[
+                                    packed_offset(I, Field.edge_offsets, static_layout)
+                                    + v
+                                    + 1
+                                ]
+                            ):
+                                e = T.alloc_var(
+                                    "int32",
+                                    init=I[
+                                        packed_offset(I, Field.edge_inc, static_layout)
+                                        + p
+                                    ],
+                                )
+                                if frozen_elements is not None:
+                                    frozen_response(
+                                        e // 4,
+                                        e % 4,
+                                        I,
+                                        Q,
+                                        frozen_elements[0],
+                                        frozen_elements[2],
+                                        1,
+                                        force,
+                                        static_layout,
+                                    )
+                                elif material_values is not None:
+                                    row = material_maps[1][p]
                                     for k in T.unroll(3):
+                                        force[k] += material_values[k, row]
                                         for j in T.unroll(3):
-                                            component = T.if_then_else(
-                                                block_ref < 0, 3 * j + k, 3 * k + j
-                                            )
-                                            force[k] -= matrix[block, component] * (
-                                                Q[u, j] - linearized[0][u, j]
-                                            )
+                                            hessian[k, j] += material_values[
+                                                3 + 3 * k + j, row
+                                            ]
                                 else:
+                                    bending(
+                                        e // 4,
+                                        e % 4,
+                                        I,
+                                        F,
+                                        Q,
+                                        dt,
+                                        force,
+                                        hessian,
+                                        cached,
+                                        bx,
+                                        0,
+                                        lookup,
+                                        prepared,
+                                        contracted_bending,
+                                        reuse_indices,
+                                        None
+                                        if material_positions is None
+                                        else (material_positions, corner_maps[1], p, 4),
+                                        static_layout=static_layout,
+                                        symmetric=symmetric,
+                                        bind_scalars=bind_assembly,
+                                        compact=compact_assembly,
+                                        record=None
+                                        if material_records is None
+                                        else (
+                                            material_records[2],
+                                            material_records[3],
+                                            e // 4 if element_corners else p,
+                                            p if expanded_records else e // 4,
+                                        ),
+                                    )
+                    if material_mask & 4 and (
+                        frozen_elements is not None
+                        or diagnostic == -1
+                        or diagnostic == 4
+                        or diagnostic == 2
+                    ):
+                        for step in T.serial(
+                            T.ceildiv(
+                                I[
+                                    packed_offset(I, Field.tet_offsets, static_layout)
+                                    + v
+                                    + 1
+                                ]
+                                - I[
+                                    packed_offset(I, Field.tet_offsets, static_layout)
+                                    + v
+                                ],
+                                adj,
+                            )
+                        ):
+                            p = (
+                                I[
+                                    packed_offset(I, Field.tet_offsets, static_layout)
+                                    + v
+                                ]
+                                + step * adj
+                                + lane
+                            )
+                            if (
+                                p
+                                < I[
+                                    packed_offset(I, Field.tet_offsets, static_layout)
+                                    + v
+                                    + 1
+                                ]
+                            ):
+                                e = T.alloc_var(
+                                    "int32",
+                                    init=I[
+                                        packed_offset(I, Field.tet_inc, static_layout)
+                                        + p
+                                    ],
+                                )
+                                if frozen_elements is not None:
+                                    frozen_response(
+                                        e // 4,
+                                        e % 4,
+                                        I,
+                                        Q,
+                                        frozen_elements[0],
+                                        frozen_elements[3],
+                                        2,
+                                        force,
+                                        static_layout,
+                                    )
+                                elif material_values is not None:
+                                    row = material_maps[2][p]
                                     for k in T.unroll(3):
+                                        force[k] += material_values[k, row]
                                         for j in T.unroll(3):
-                                            force[k] -= matrix[3 * k + j, p] * (
-                                                Q[u, j] - ref[u, j]
-                                            )
-                for k in T.unroll(9 if symmetric else 12):
-                    partial[i, lane, k] = assembly_entry(k, force, hessian, symmetric)
-    T.reduce_sum(partial, total, dim=1)
-    if serial_contacts:
+                                            hessian[k, j] += material_values[
+                                                3 + 3 * k + j, row
+                                            ]
+                                else:
+                                    tet(
+                                        e // 4,
+                                        e % 4,
+                                        I,
+                                        F,
+                                        Q,
+                                        dt,
+                                        force,
+                                        hessian,
+                                        cached,
+                                        bx,
+                                        0,
+                                        lookup,
+                                        rest_soa,
+                                        rest_counts,
+                                        None
+                                        if material_positions is None
+                                        else (material_positions, corner_maps[2], p, 4),
+                                        static_layout=static_layout,
+                                        symmetric=symmetric,
+                                        bind_scalars=bind_assembly,
+                                        compact=compact_assembly,
+                                    )
+                    if linearized is not None:
+                        ref, offsets, columns, matrix, values = linearized
+                        if lane == 0:
+                            for k in T.unroll(3):
+                                force[k] += values[k, v]
+                                for j in T.unroll(3):
+                                    hessian[k, j] = values[3 + 3 * k + j, v]
+                        if frozen_elements is None:
+                            for step in T.serial(
+                                T.ceildiv(offsets[v + 1] - offsets[v], adj)
+                            ):
+                                p = offsets[v] + step * adj + lane
+                                if p < offsets[v + 1]:
+                                    u = columns[p]
+                                    if canonical_refs is not None:
+                                        block_ref = T.alloc_var(
+                                            "int32", init=canonical_refs[p]
+                                        )
+                                        block = T.alloc_var(
+                                            "int32",
+                                            init=T.if_then_else(
+                                                block_ref < 0, -block_ref - 1, block_ref
+                                            ),
+                                        )
+                                        for k in T.unroll(3):
+                                            for j in T.unroll(3):
+                                                component = T.if_then_else(
+                                                    block_ref < 0, 3 * j + k, 3 * k + j
+                                                )
+                                                force[k] -= matrix[block, component] * (
+                                                    Q[u, j] - linearized[0][u, j]
+                                                )
+                                    else:
+                                        for k in T.unroll(3):
+                                            for j in T.unroll(3):
+                                                force[k] -= matrix[3 * k + j, p] * (
+                                                    Q[u, j] - ref[u, j]
+                                                )
+                    for k in T.unroll(9 if symmetric else 12):
+                        partial[i, lane, k] = assembly_entry(
+                            k, force, hessian, symmetric
+                        )
+        T.reduce_sum(partial, total, dim=1)
+    else:
+        T.clear(total)
+        for i, k in T.Parallel(vertices, 12):
+            if vertex_ids[i] >= 0:
+                total[i, k] = (
+                    assembled_material[k, bx * vertices + i]
+                    if compact_color_output
+                    else assembled_material[vertex_ids[i], k]
+                )
+    if skip_contact:
+        T.clear(contacts)
+    elif serial_contacts:
         T.clear(contacts)
         if diagnostic == -1 or diagnostic == 4 or diagnostic == 3:
             for i in T.Parallel(vertices):
@@ -562,7 +646,10 @@ def update_color(
             v = vertex_ids[i]
             if diagnostic >= 0:
                 for k in T.unroll(12):
-                    Output[v, k] = values[k] + contact_values[k]
+                    if compact_color_output:
+                        Output[k, bx * vertices + i] = values[k] + contact_values[k]
+                    else:
+                        Output[v, k] = values[k] + contact_values[k]
             else:
                 if displacement_input is not None:
                     for k in T.unroll(3):
@@ -620,6 +707,20 @@ def update_color(
                 else:
                     for k in T.unroll(3):
                         D[v, k] = 0.0
+                if publish:
+                    if (
+                        publish_endpoints
+                        or I[packed_offset(I, Field.dat_mask, static_layout) + v] == 0
+                    ):
+                        for k in T.unroll(3):
+                            Q[v, k] = (
+                                F[
+                                    packed_offset(I, Field.reference, static_layout)
+                                    + 3 * v
+                                    + k
+                                ]
+                                + D[v, k]
+                            )
 
 
 @jit

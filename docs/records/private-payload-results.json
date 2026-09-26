@@ -1,0 +1,289 @@
+{
+  "scope": "8 worlds, 6603 vertices/world, 50 sweeps. Includes shared-table/cache refresh and per-color response/local/DAT/apply; excludes collision search, dual and integration. No CPU physics validation.",
+  "decision": "No adoption. Private payload pipeline did not beat verified index-only baseline. Remaining throughput/latency target open.",
+  "variants": {
+    "payload-v1": {
+      "resources": {
+        "local": {
+          "registers": 157,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "b277b464d925a7377d14a914243e75745fdb8b06f8cdd376dcaeffd09485c84f",
+          "cubin_sha256": "326ae90db4dd2366e661ef8317d0063035ccc99556ebe4541f6b0f7e87c24be4",
+          "threads": 128,
+          "resident_blocks_per_sm": 3
+        },
+        "baseline": {
+          "registers": 138,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "e82696d0fc35b8be0b20be2e094ed102b38a09af175b06a8f01739ea78002ce4",
+          "cubin_sha256": "b0628a32b5f76a465ebde98f32af1c4ce2a8615dafa096b0fe4745099d0aca31",
+          "threads": 128,
+          "resident_blocks_per_sm": 3
+        },
+        "prepare": {
+          "registers": 39,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "35a7e0c7e59c31c3f8113fc6f95c4760cbcbf1a3bc8d1e706833245fa8bebe7a",
+          "cubin_sha256": "29584b25999032c653b3068aaff368c7d28f5a21f85c1f9be564b6f1edc80fae",
+          "threads": 128
+        },
+        "response": {
+          "registers": 39,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "986f050a1a8d799111e0938edb85b49d02e98d88aa73936571978d2ea8386377",
+          "cubin_sha256": "c64b1237ddc400f1cdea8e26fff754046935e1183371701aef25a8a12c28b941",
+          "threads": 128
+        },
+        "candidate_response": {
+          "registers": 39,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "986f050a1a8d799111e0938edb85b49d02e98d88aa73936571978d2ea8386377",
+          "cubin_sha256": "c64b1237ddc400f1cdea8e26fff754046935e1183371701aef25a8a12c28b941",
+          "threads": 128
+        }
+      },
+      "timing": {
+        "fixed_local": {
+          "samples_ms": {
+            "global": [
+              16.19148826599121,
+              15.295488357543945,
+              15.385600090026855,
+              14.766079902648926,
+              15.381216049194336
+            ],
+            "table": [
+              17.473535537719727,
+              17.372159957885742,
+              17.330175399780273,
+              16.580608367919922,
+              16.307199478149414
+            ]
+          },
+          "median_ms": {
+            "global": 15.381216049194336,
+            "table": 17.330175399780273
+          },
+          "median_paired_change_pct": 12.288491442779502,
+          "slower_pairs": 5
+        },
+        "evolving_dat_apply": {
+          "samples_ms": {
+            "global": [
+              17.605632781982422,
+              17.39468765258789,
+              17.478656768798828,
+              17.106943130493164,
+              16.935935974121094
+            ],
+            "table": [
+              19.507200241088867,
+              19.388416290283203,
+              19.299327850341797,
+              19.056640625,
+              19.487743377685547
+            ]
+          },
+          "median_ms": {
+            "global": 17.39468765258789,
+            "table": 19.388416290283203
+          },
+          "median_paired_change_pct": 11.39711215285153,
+          "slower_pairs": 5
+        }
+      },
+      "quality_colors": 400,
+      "max_differences": {
+        "proposals": 0.0,
+        "factors": 0.0,
+        "positions": 0.0
+      },
+      "oracle": {
+        "force_abs": 5.960464477539063e-08,
+        "force_relative": 5.960464477539063e-08,
+        "H_abs": 0.000732421875,
+        "H_relative": 8.931484444474336e-06,
+        "branch_mismatches": 0.0,
+        "active_count": 2178242.0,
+        "damping_count": 296159.0,
+        "incidence_count": 2374800.0
+      },
+      "generated_cta_sync_sites": 6,
+      "dynamic_shared_bytes": 20480
+    },
+    "payload": {
+      "resources": {
+        "local": {
+          "registers": 157,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "1e00209cc03f69c5f0ad101ee53fdee1f6c2b1c65e0d675a97dd596451f5342e",
+          "cubin_sha256": "1b6399a5f854b869083ae1a60a2e89c5030b6f65282df50e5e08289ec476f8bd",
+          "threads": 128,
+          "resident_blocks_per_sm": 3
+        },
+        "baseline": {
+          "registers": 138,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "e82696d0fc35b8be0b20be2e094ed102b38a09af175b06a8f01739ea78002ce4",
+          "cubin_sha256": "b0628a32b5f76a465ebde98f32af1c4ce2a8615dafa096b0fe4745099d0aca31",
+          "threads": 128,
+          "resident_blocks_per_sm": 3
+        },
+        "prepare": {
+          "registers": 39,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "35a7e0c7e59c31c3f8113fc6f95c4760cbcbf1a3bc8d1e706833245fa8bebe7a",
+          "cubin_sha256": "29584b25999032c653b3068aaff368c7d28f5a21f85c1f9be564b6f1edc80fae",
+          "threads": 128
+        },
+        "response": {
+          "registers": 39,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "986f050a1a8d799111e0938edb85b49d02e98d88aa73936571978d2ea8386377",
+          "cubin_sha256": "c64b1237ddc400f1cdea8e26fff754046935e1183371701aef25a8a12c28b941",
+          "threads": 128
+        },
+        "candidate_response": {
+          "registers": 39,
+          "local_bytes": 0,
+          "static_shared_bytes": 0,
+          "source_sha256": "986f050a1a8d799111e0938edb85b49d02e98d88aa73936571978d2ea8386377",
+          "cubin_sha256": "c64b1237ddc400f1cdea8e26fff754046935e1183371701aef25a8a12c28b941",
+          "threads": 128
+        }
+      },
+      "timing": {
+        "fixed_local": {
+          "samples_ms": {
+            "global": [
+              14.013440132141113,
+              14.935040473937988,
+              15.035391807556152,
+              14.810111999511719,
+              15.06713581085205
+            ],
+            "table": [
+              16.715776443481445,
+              17.080320358276367,
+              16.732160568237305,
+              16.683008193969727,
+              17.03424072265625
+            ]
+          },
+          "median_ms": {
+            "global": 14.935040473937988,
+            "table": 16.732160568237305
+          },
+          "median_paired_change_pct": 13.055599527996552,
+          "slower_pairs": 5
+        },
+        "evolving_dat_apply": {
+          "samples_ms": {
+            "global": [
+              18.521087646484375,
+              24.540159225463867,
+              18.83238410949707,
+              17.064960479736328,
+              17.120256423950195
+            ],
+            "table": [
+              20.45747184753418,
+              19.788799285888672,
+              20.07142448425293,
+              20.141056060791016,
+              19.26246452331543
+            ]
+          },
+          "median_ms": {
+            "global": 18.521087646484375,
+            "table": 20.07142448425293
+          },
+          "median_paired_change_pct": 10.45502422973179,
+          "slower_pairs": 4
+        }
+      },
+      "quality_colors": 400,
+      "max_differences": {
+        "proposals": 0.0,
+        "factors": 0.0,
+        "positions": 0.0
+      },
+      "oracle": {
+        "force_abs": 5.960464477539063e-08,
+        "force_relative": 5.960464477539063e-08,
+        "H_abs": 0.000732421875,
+        "H_relative": 8.931484444474336e-06,
+        "branch_mismatches": 0.0,
+        "active_count": 2178242.0,
+        "damping_count": 296159.0,
+        "incidence_count": 2374800.0
+      },
+      "generated_cta_sync_sites": 6,
+      "dynamic_shared_bytes": 20480
+    }
+  },
+  "v1_ncu": {
+    "global": {
+      "gpu__time_duration.sum": 26276064.0,
+      "sm__cycles_elapsed.avg.per_second": 1485375308.366834,
+      "smsp__inst_issued.sum": 760114226.0,
+      "smsp__cycles_elapsed.sum": 3746862400.0,
+      "smsp__cycles_active.sum": 2448191808.0,
+      "smsp__issue_active.sum": 760114226.0,
+      "smsp__warps_eligible.avg.per_cycle_active": 0.41498213362210545,
+      "smsp__warps_active.avg.per_cycle_active": 2.3405508572798883,
+      "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": 36.060884029683066,
+      "smsp__warp_issue_stalled_short_scoreboard_per_warp_active.pct": 3.5903199948990223,
+      "smsp__warp_issue_stalled_barrier_per_warp_active.pct": 2.29319514810258,
+      "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": 120145033.0,
+      "lts__t_sectors_srcunit_tex_op_read.sum": 71302746.0,
+      "dram__bytes_read.sum": 92198272.0,
+      "empty_pct": 34.660215758123385,
+      "resident_without_issue_pct": 45.05309781325303,
+      "issue_pct": 20.286686428623586,
+      "sweep_us": 525.52128,
+      "warp_instructions_per_sweep": 15202284.52,
+      "L2_read_MB_per_sweep": 45.63375744,
+      "global_read_MB_per_sweep": 76.89282112000001
+    },
+    "table": {
+      "gpu__time_duration.sum": 29520800.0,
+      "sm__cycles_elapsed.avg.per_second": 1453869068.588927,
+      "smsp__inst_issued.sum": 821107644.0,
+      "smsp__cycles_elapsed.sum": 4120260288.0,
+      "smsp__cycles_active.sum": 2622411864.0,
+      "smsp__issue_active.sum": 821107644.0,
+      "smsp__warps_eligible.avg.per_cycle_active": 0.4164373819352123,
+      "smsp__warps_active.avg.per_cycle_active": 2.2974493464234875,
+      "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": 32.705026685404654,
+      "smsp__warp_issue_stalled_short_scoreboard_per_warp_active.pct": 4.581468154442639,
+      "smsp__warp_issue_stalled_barrier_per_warp_active.pct": 2.4031638062609457,
+      "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": 120096333.0,
+      "lts__t_sectors_srcunit_tex_op_read.sum": 71444463.0,
+      "dram__bytes_read.sum": 102207744.0,
+      "empty_pct": 36.3532475936627,
+      "resident_without_issue_pct": 43.71821424112903,
+      "issue_pct": 19.928538165208266,
+      "sweep_us": 590.416,
+      "warp_instructions_per_sweep": 16422152.88,
+      "L2_read_MB_per_sweep": 45.72445632,
+      "global_read_MB_per_sweep": 76.86165312
+    }
+  },
+  "ncu_limit": "Counters belong to payload-v1 only. SASS static instruction counts include warmup/drain/fallback paths and are not dynamic cost attribution. Stall shares are active-warp metrics, not deletable wall time.",
+  "v2_sass_examples": {
+    "membrane": "Next Q LDG R48 at 0x2250; current material continues, loopback 0x3750 -> 0x1790; next-iteration corner consumer FSEL at 0x1f70. This is a schedule example, not measured cycle latency.",
+    "bend": "Next Q LDG R122 at 0x5860; next-iteration consumer at 0x5300.",
+    "tet": "Next Q LDG R132 at 0x91b0; next-iteration consumer at 0x8ec0."
+  },
+  "early_control": "Source implemented; compilation stopped by 2.5 GiB host memory guard. No accepted binary, numerical or performance result; do not infer cutpoint effect independently."
+}

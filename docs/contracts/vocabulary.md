@@ -3,6 +3,7 @@
 |Term|Meaning|
 |---|---|
 |per-color DAT|Original divide-and-truncate after each color, including all affected vertices|
+|compact2|Default runtime local: two disjoint incidence workers per vertex/world, compact FP16 parameter/geometry storage and FP32 arithmetic; original per-color DAT|
 |sweep|One ordered traversal of all vertex colors; not a physical timestep|
 |latency|Time for one stated operation to complete; GPU and host-completion scopes reported separately|
 |fusion|Same numerical update and ordering with fewer kernel boundaries/intermediate global writes|
@@ -35,3 +36,10 @@
 |physical vertex ordering|Bijection between stable external vertex identities and reordered storage of every vertex field and reference; sorting only a color index list is insufficient|
 |DAT component|Connected component of the current candidate-endpoint hypergraph; one candidate cannot span two components|
 |endpoint bank|Compact immutable color-entry or distinct next-color position/displacement storage for the complete DAT endpoint set|
+|inplace|Experimental one-dispatch color pipeline with immutable endpoint Q banks and complete DAT component workgroup ownership|
+|inplace_split|Experimental two-dispatch color pipeline: parallel local proposals/in-place ordinary writes, then endpoint-only DAT/apply|
+|incidence|Experimental local access: exact per-incidence corner IDs with component-major per-element material/prior records|
+|incidence_expanded|Explicit comparison duplicating material/prior values per incidence; not default|
+|element_access|Explicit component-major per-element corner/material/prior storage comparison|
+|local_staged|Experimental original material reduction followed by dense vertex contact/inertia/solve with compact color-local scratch|
+|DSATUR|User-requested graph coloring: choose maximum distinct neighboring-color count, break ties by static degree then vertex ID; experimental heap implementation|
