@@ -64,4 +64,9 @@ fig.suptitle(
 )
 (root / "figures").mkdir(exist_ok=True)
 for suffix in ("png", "svg"):
-    fig.savefig(root / "figures" / ("compact-runtime-profile." + suffix), dpi=160)
+    path = root / "figures" / ("compact-runtime-profile." + suffix)
+    fig.savefig(path, dpi=160)
+    if suffix == "svg":
+        path.write_text(
+            "\n".join(line.rstrip() for line in path.read_text().splitlines()) + "\n"
+        )
