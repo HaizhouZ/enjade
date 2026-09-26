@@ -84,7 +84,11 @@ def run(a):
             args[3].copy_(proposal)
 
         def apply(*args):
-            local.apply()
+            local.apply(*args)
+            oracle.values["Q16"].copy_(local.values["Q16"])
+
+        def prediction_apply(*args):
+            local.prediction_apply(*args)
             oracle.values["Q16"].copy_(local.values["Q16"])
 
         stages.update(
@@ -92,7 +96,7 @@ def run(a):
             contact_prepare=refresh,
             local=compare,
             apply=apply,
-            prediction_apply=apply,
+            prediction_apply=prediction_apply,
         )
     for w in sim.worlds:
         w.set_kinematics(q, v)

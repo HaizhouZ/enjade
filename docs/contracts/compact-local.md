@@ -11,3 +11,5 @@
 7. GPU验证：同状态与同编码对照；逐色演化并保留原FP32误差量；动态接触新增/删除/材料编辑/替换/reset；至少包含cloth和tet及异构world。之后原抓布预算下运行完整substep并统计timing，不以capture成功代表抓取成功。
 
 用户追加保留增加驻留warp：正式两线程local采用当前CUDA后端的最少6 blocks/SM编译提示，通过TileLang官方annotation表达；每vertex/world仍两worker，数值body与线程布局不变。两独立local分支先提交generic，再提交uniform，汇合后执行原DAT/apply。提示不承诺实际达到6个驻留block或特定提速；后端设置集中管理，不改变数值宏。
+
+用户批准apply优化：FP32主状态在tile内按world连续读取和写回，片上转布局后向量写入跨world的Q16。预测apply更新全部顶点；每色apply更新集合为该色全部顶点与当前DAT全部候选端点之并集，候选成员集合随每次接触刷新清零/重建，不依赖AL接触是否激活。集合外顶点已满足Q=reference+D且Factors=1，保持原值。DAT全部贡献完成后才能apply；更新后D、Q、Q16一致并重置Factors。错误检查不依赖顶点0是否属于更新集合。材料/拓扑/reset仍走原失效规则。

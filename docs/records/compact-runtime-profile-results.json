@@ -6,211 +6,27 @@
   "pipeline": "compact2",
   "dt": 0.0020833333333333333,
   "date": "2026-09-26",
-  "measurement": "Nsight Systems kernel timestamps; no added CUDA timing events",
-  "source": "results/compact-local-paired.nsys-rep",
-  "source_sqlite": "results/compact-local-paired.sqlite",
-  "gpu_activity_span_ms": 31.562198,
-  "nvtx_host_ms": 34.168401,
-  "kernel_union_ms": 31.459733,
-  "kernel_gap_ms": 0.1024649999999987,
+  "measurement": "Nsight Systems, sparse tile apply; no added CUDA timing events",
+  "source": "results/apply-paired-final.nsys-rep",
+  "source_sqlite": "results/apply-paired-final.sqlite",
+  "sample": "runtime/w8/tile_sparse/sample1",
+  "gpu_activity_span_ms": 34.782904,
+  "nvtx_host_ms": 36.645997,
+  "kernel_union_ms": 34.085322,
+  "kernel_gap_ms": 0.6975820000000041,
   "kernel_count": 2851,
   "nonoverlapping_stage_ms": {
-    "integration / health": 0.035554,
-    "zeroing": 0.045725999999999954,
-    "material tables / prior": 0.091618,
-    "search / geometry / CSR / history": 8.444141000000021,
-    "per-color DAT": 1.385564000000002,
-    "apply incl Q16": 5.879350000000011,
-    "contact cache refresh": 0.8038489999999999,
-    "dual / snapshot / index": 0.9626699999999992,
-    "local incl response / joins": 13.841054
+    "integration / health": 0.038304,
+    "zeroing": 0.04844399999999999,
+    "material tables / prior": 0.09456,
+    "search / geometry / CSR / history": 10.753745000000007,
+    "per-color DAT": 1.4539800000000016,
+    "apply incl Q16": 2.3532989999999985,
+    "contact cache refresh": 0.8788149999999999,
+    "dual / snapshot / index": 1.1382970000000001,
+    "local incl response / joins": 17.356054
   },
-  "unwrapped_gpu_ms": 0.07267199999996521,
-  "matched_local": {
-    "dynamic_normal": {
-      "us_per_sweep": {
-        "response_us": 34.905780000000064,
-        "core_span_us": 241.39047999999988,
-        "overlap_us": 215.3097999999999,
-        "local_span_us": 276.82108
-      },
-      "each_sweep_us": [
-        301.63899999999995,
-        280.935,
-        274.565,
-        274.662,
-        275.431,
-        274.951,
-        277.447,
-        275.11,
-        275.52600000000007,
-        275.174,
-        279.04699999999997,
-        275.68699999999995,
-        276.391,
-        275.49300000000005,
-        273.79799999999994,
-        274.823,
-        278.02299999999997,
-        278.823,
-        275.397,
-        274.91700000000003,
-        274.50300000000004,
-        277.28700000000003,
-        276.16700000000003,
-        275.205,
-        279.07899999999995,
-        276.45500000000004,
-        279.42900000000003,
-        277.318,
-        276.711,
-        274.887,
-        277.35,
-        275.013,
-        277.669,
-        278.183,
-        276.423,
-        273.19100000000003,
-        276.709,
-        276.455,
-        274.15099999999995,
-        276.67900000000003,
-        279.783,
-        274.246,
-        275.751,
-        277.863,
-        274.597,
-        276.39,
-        277.191,
-        276.263,
-        276.03799999999995,
-        276.229
-      ],
-      "kernel_span_ms": 31.562198
-    },
-    "frozen_plain": {
-      "us_per_sweep": {
-        "response_us": 36.868520000000046,
-        "core_span_us": 237.44242000000006,
-        "overlap_us": 214.0081199999998,
-        "local_span_us": 274.8626200000003
-      },
-      "each_sweep_us": [
-        342.82399999999996,
-        260.93399999999997,
-        261.094,
-        260.326,
-        260.07,
-        257.76599999999996,
-        259.046,
-        261.126,
-        259.59,
-        260.294,
-        258.982,
-        263.04600000000005,
-        260.358,
-        259.046,
-        260.166,
-        261.03000000000003,
-        268.198,
-        280.23,
-        279.175,
-        279.046,
-        280.551,
-        279.334,
-        279.558,
-        279.33500000000004,
-        280.326,
-        281.063,
-        281.766,
-        281.447,
-        277.926,
-        278.599,
-        279.206,
-        280.87000000000006,
-        282.759,
-        279.558,
-        279.943,
-        278.726,
-        279.367,
-        279.526,
-        279.23900000000003,
-        283.398,
-        280.519,
-        278.95,
-        279.078,
-        278.342,
-        277.86199999999997,
-        279.047,
-        278.56600000000003,
-        278.182,
-        278.27900000000005,
-        279.462
-      ],
-      "kernel_span_ms": 13.760764
-    },
-    "frozen_compact_jobs": {
-      "us_per_sweep": {
-        "response_us": 52.05993999999999,
-        "core_span_us": 238.67378000000008,
-        "overlap_us": 215.6197000000001,
-        "local_span_us": 291.31550000000016
-      },
-      "each_sweep_us": [
-        379.881,
-        295.27000000000004,
-        293.47900000000004,
-        293.35099999999994,
-        292.455,
-        293.44599999999997,
-        294.823,
-        292.87100000000004,
-        292.007,
-        293.574,
-        294.247,
-        294.34299999999996,
-        292.93499999999995,
-        291.398,
-        295.43100000000004,
-        288.263,
-        287.59000000000003,
-        288.871,
-        288.29499999999996,
-        287.84599999999995,
-        289.991,
-        288.55099999999993,
-        289.542,
-        287.111,
-        287.71799999999996,
-        288.807,
-        287.36699999999996,
-        287.654,
-        288.263,
-        287.527,
-        287.59,
-        286.695,
-        287.046,
-        285.991,
-        288.71099999999996,
-        287.62199999999996,
-        288.39099999999996,
-        287.911,
-        287.39799999999997,
-        287.015,
-        287.622,
-        288.39099999999996,
-        288.51899999999995,
-        288.038,
-        287.847,
-        288.07,
-        287.687,
-        287.719,
-        286.69399999999996,
-        287.91099999999994
-      ],
-      "kernel_span_ms": 14.583567
-    }
-  },
+  "unwrapped_gpu_ms": 0.6674059999999997,
   "kernel_statistics": [
     {
       "name": "main_kernel",
@@ -229,8 +45,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.022881,
-      "median_us": 22.881
+      "sum_ms": 0.022624,
+      "median_us": 22.624
     },
     {
       "name": "void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<int>, std::array<char *, (unsigned long)1>>(int, T2, T3)",
@@ -249,8 +65,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.001376,
-      "median_us": 1.376
+      "sum_ms": 0.000895,
+      "median_us": 0.895
     },
     {
       "name": "main_kernel",
@@ -269,8 +85,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.009408,
-      "median_us": 9.408
+      "sum_ms": 0.009312,
+      "median_us": 9.312
     },
     {
       "name": "main_kernel",
@@ -289,8 +105,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.08221,
-      "median_us": 82.21
+      "sum_ms": 0.085248,
+      "median_us": 85.248
     },
     {
       "name": "void at::native::elementwise_kernel<(int)128, (int)2, void at::native::gpu_kernel_impl_nocast<at::native::FillFunctor<int>>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)",
@@ -309,8 +125,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 0.04435,
-      "median_us": 0.864
+      "sum_ms": 0.047549,
+      "median_us": 0.928
     },
     {
       "name": "main_kernel",
@@ -329,8 +145,8 @@
       "dynamic_shared_bytes": 512,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.020193,
-      "median_us": 20.193
+      "sum_ms": 0.021536,
+      "median_us": 21.536
     },
     {
       "name": "main_kernel",
@@ -349,8 +165,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 0.065408,
-      "median_us": 1.216
+      "sum_ms": 0.070495,
+      "median_us": 1.312
     },
     {
       "name": "main_kernel",
@@ -369,8 +185,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.031392,
-      "median_us": 31.392
+      "sum_ms": 0.033888,
+      "median_us": 33.888
     },
     {
       "name": "main_kernel",
@@ -389,8 +205,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.025985,
-      "median_us": 25.985
+      "sum_ms": 0.027423,
+      "median_us": 27.423
     },
     {
       "name": "main_kernel",
@@ -409,8 +225,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 2,
-      "sum_ms": 0.050337,
-      "median_us": 25.1685
+      "sum_ms": 0.053824,
+      "median_us": 26.912
     },
     {
       "name": "main_kernel",
@@ -429,8 +245,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 2,
-      "sum_ms": 0.028864,
-      "median_us": 14.432
+      "sum_ms": 0.03104,
+      "median_us": 15.52
     },
     {
       "name": "main_kernel",
@@ -449,8 +265,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 2,
-      "sum_ms": 0.01648,
-      "median_us": 8.24
+      "sum_ms": 0.017728,
+      "median_us": 8.864
     },
     {
       "name": "main_kernel",
@@ -469,8 +285,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 2,
-      "sum_ms": 0.009024,
-      "median_us": 4.512
+      "sum_ms": 0.00976,
+      "median_us": 4.88
     },
     {
       "name": "main_kernel",
@@ -489,8 +305,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 2,
-      "sum_ms": 0.006592,
-      "median_us": 3.296
+      "sum_ms": 0.007136,
+      "median_us": 3.568
     },
     {
       "name": "main_kernel",
@@ -509,8 +325,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 16,
-      "sum_ms": 0.033281,
-      "median_us": 1.952
+      "sum_ms": 0.035133,
+      "median_us": 2.08
     },
     {
       "name": "main_kernel",
@@ -529,8 +345,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 0.553515,
-      "median_us": 1.536
+      "sum_ms": 0.59526,
+      "median_us": 1.632
     },
     {
       "name": "main_kernel",
@@ -549,8 +365,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 0.16109,
-      "median_us": 2.144
+      "sum_ms": 0.166624,
+      "median_us": 2.272
     },
     {
       "name": "main_kernel",
@@ -569,8 +385,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.015936,
-      "median_us": 15.936
+      "sum_ms": 0.017696,
+      "median_us": 17.696
     },
     {
       "name": "main_kernel",
@@ -589,8 +405,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.035969,
-      "median_us": 35.969
+      "sum_ms": 0.037664,
+      "median_us": 37.664
     },
     {
       "name": "main_kernel",
@@ -609,8 +425,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 1.870503,
-      "median_us": 3.328
+      "sum_ms": 2.058614,
+      "median_us": 3.552
     },
     {
       "name": "main_kernel",
@@ -629,8 +445,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 2.212465,
-      "median_us": 43.489
+      "sum_ms": 2.78092,
+      "median_us": 45.824
     },
     {
       "name": "main_kernel",
@@ -649,8 +465,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 0.856532,
-      "median_us": 16.769
+      "sum_ms": 0.931067,
+      "median_us": 18.08
     },
     {
       "name": "main_kernel",
@@ -669,8 +485,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 0.060795,
-      "median_us": 1.184
+      "sum_ms": 0.092575,
+      "median_us": 1.792
     },
     {
       "name": "main_kernel",
@@ -689,8 +505,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 0.622862,
-      "median_us": 11.873
+      "sum_ms": 0.691168,
+      "median_us": 12.672
     },
     {
       "name": "main_kernel",
@@ -709,8 +525,8 @@
       "dynamic_shared_bytes": 32768,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 0.693649,
-      "median_us": 13.569
+      "sum_ms": 0.744766,
+      "median_us": 14.496
     },
     {
       "name": "main_kernel",
@@ -724,13 +540,13 @@
         1,
         1
       ],
-      "registers": 20,
+      "registers": 22,
       "static_shared_bytes": 0,
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 51,
-      "sum_ms": 0.172516,
-      "median_us": 3.361
+      "sum_ms": 0.628702,
+      "median_us": 5.248
     },
     {
       "name": "main_kernel",
@@ -749,13 +565,13 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 401,
-      "sum_ms": 1.385564,
-      "median_us": 3.296
+      "sum_ms": 1.45398,
+      "median_us": 3.2
     },
     {
       "name": "main_kernel",
       "grid": [
-        413,
+        207,
         1,
         1
       ],
@@ -766,11 +582,11 @@
       ],
       "registers": 26,
       "static_shared_bytes": 0,
-      "dynamic_shared_bytes": 0,
+      "dynamic_shared_bytes": 3072,
       "local_bytes_per_thread": 0,
       "calls": 401,
-      "sum_ms": 5.87935,
-      "median_us": 14.528
+      "sum_ms": 2.353299,
+      "median_us": 5.568
     },
     {
       "name": "main_kernel",
@@ -789,8 +605,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.005024,
-      "median_us": 5.024
+      "sum_ms": 0.005632,
+      "median_us": 5.632
     },
     {
       "name": "main_kernel",
@@ -809,8 +625,8 @@
       "dynamic_shared_bytes": 512,
       "local_bytes_per_thread": 0,
       "calls": 50,
-      "sum_ms": 0.816177,
-      "median_us": 16.1925
+      "sum_ms": 1.610744,
+      "median_us": 18.848
     },
     {
       "name": "main_kernel",
@@ -829,8 +645,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 50,
-      "sum_ms": 0.084576,
-      "median_us": 1.696
+      "sum_ms": 0.089982,
+      "median_us": 1.792
     },
     {
       "name": "main_kernel",
@@ -849,8 +665,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 50,
-      "sum_ms": 0.803849,
-      "median_us": 16.064
+      "sum_ms": 0.878815,
+      "median_us": 17.216
     },
     {
       "name": "main_kernel",
@@ -869,8 +685,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 400,
-      "sum_ms": 1.745289,
-      "median_us": 4.352
+      "sum_ms": 1.955609,
+      "median_us": 4.7675
     },
     {
       "name": "main_kernel",
@@ -889,8 +705,8 @@
       "dynamic_shared_bytes": 12288,
       "local_bytes_per_thread": 0,
       "calls": 400,
-      "sum_ms": 11.994318,
-      "median_us": 29.152
+      "sum_ms": 15.329085,
+      "median_us": 32.544
     },
     {
       "name": "main_kernel",
@@ -909,8 +725,8 @@
       "dynamic_shared_bytes": 12288,
       "local_bytes_per_thread": 0,
       "calls": 400,
-      "sum_ms": 10.840696,
-      "median_us": 27.2165
+      "sum_ms": 13.90583,
+      "median_us": 29.808
     },
     {
       "name": "main_kernel",
@@ -929,8 +745,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 50,
-      "sum_ms": 0.79576,
-      "median_us": 15.9675
+      "sum_ms": 0.958557,
+      "median_us": 17.136
     },
     {
       "name": "main_kernel",
@@ -949,8 +765,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 50,
-      "sum_ms": 0.16691,
-      "median_us": 3.3275
+      "sum_ms": 0.17974,
+      "median_us": 3.552
     },
     {
       "name": "main_kernel",
@@ -969,8 +785,8 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.004385,
-      "median_us": 4.385
+      "sum_ms": 0.004544,
+      "median_us": 4.544
     },
     {
       "name": "main_kernel",
@@ -989,211 +805,211 @@
       "dynamic_shared_bytes": 0,
       "local_bytes_per_thread": 0,
       "calls": 1,
-      "sum_ms": 0.003264,
-      "median_us": 3.264
+      "sum_ms": 0.005504,
+      "median_us": 5.504
     }
   ],
-  "scope": "One matched Nsight trace, same production instance; full dynamic substep and frozen sweep26 input. GPU span is first through last kernel, excluding pre/post host work. Local interval is response start through final material/local branch completion; branch times overlap and are not added. No kernel start/stop timing events. Nsight itself can perturb execution. Former event-derived figures are superseded, not rescaled.",
   "sweep26_timeline": [
     {
       "stage": "compact contact_response",
       "start_us": 0.0,
-      "duration_us": 4.192
-    },
-    {
-      "stage": "compact generic",
-      "start_us": 4.256,
-      "duration_us": 37.857
-    },
-    {
-      "stage": "compact uniform",
-      "start_us": 4.576,
-      "duration_us": 30.945
-    },
-    {
-      "stage": "solver dat",
-      "start_us": 41.985,
-      "duration_us": 4.448
-    },
-    {
-      "stage": "compact apply",
-      "start_us": 46.465,
-      "duration_us": 15.488
-    },
-    {
-      "stage": "compact contact_response",
-      "start_us": 61.985,
-      "duration_us": 4.416
-    },
-    {
-      "stage": "compact generic",
-      "start_us": 66.465,
-      "duration_us": 25.793
-    },
-    {
-      "stage": "compact uniform",
-      "start_us": 66.753,
-      "duration_us": 19.841
-    },
-    {
-      "stage": "solver dat",
-      "start_us": 92.29,
-      "duration_us": 4.544
-    },
-    {
-      "stage": "compact apply",
-      "start_us": 96.898,
-      "duration_us": 14.496
-    },
-    {
-      "stage": "compact contact_response",
-      "start_us": 111.426,
-      "duration_us": 4.16
-    },
-    {
-      "stage": "compact generic",
-      "start_us": 115.65,
-      "duration_us": 29.441
-    },
-    {
-      "stage": "compact uniform",
-      "start_us": 115.97,
-      "duration_us": 30.465
-    },
-    {
-      "stage": "solver dat",
-      "start_us": 146.467,
-      "duration_us": 2.88
-    },
-    {
-      "stage": "compact apply",
-      "start_us": 149.411,
-      "duration_us": 14.273
-    },
-    {
-      "stage": "compact contact_response",
-      "start_us": 163.716,
-      "duration_us": 4.352
-    },
-    {
-      "stage": "compact generic",
-      "start_us": 168.132,
-      "duration_us": 29.344
-    },
-    {
-      "stage": "compact uniform",
-      "start_us": 168.452,
-      "duration_us": 27.68
-    },
-    {
-      "stage": "solver dat",
-      "start_us": 197.54,
-      "duration_us": 4.64
-    },
-    {
-      "stage": "compact apply",
-      "start_us": 202.212,
-      "duration_us": 14.561
-    },
-    {
-      "stage": "compact contact_response",
-      "start_us": 216.805,
-      "duration_us": 4.352
-    },
-    {
-      "stage": "compact generic",
-      "start_us": 221.221,
-      "duration_us": 31.297
-    },
-    {
-      "stage": "compact uniform",
-      "start_us": 221.541,
-      "duration_us": 26.976
-    },
-    {
-      "stage": "solver dat",
-      "start_us": 252.55,
       "duration_us": 5.024
     },
     {
-      "stage": "compact apply",
-      "start_us": 257.606,
-      "duration_us": 14.528
-    },
-    {
-      "stage": "compact contact_response",
-      "start_us": 272.166,
-      "duration_us": 4.32
-    },
-    {
       "stage": "compact generic",
-      "start_us": 276.55,
-      "duration_us": 28.065
+      "start_us": 5.088,
+      "duration_us": 41.248
     },
     {
       "stage": "compact uniform",
-      "start_us": 276.87,
-      "duration_us": 27.521
+      "start_us": 5.408,
+      "duration_us": 35.36
     },
     {
       "stage": "solver dat",
-      "start_us": 304.647,
-      "duration_us": 4.64
+      "start_us": 46.592,
+      "duration_us": 4.128
     },
     {
       "stage": "compact apply",
-      "start_us": 309.319,
-      "duration_us": 14.56
+      "start_us": 50.784,
+      "duration_us": 4.96
     },
     {
       "stage": "compact contact_response",
-      "start_us": 323.943,
+      "start_us": 55.808,
+      "duration_us": 4.96
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 60.832,
+      "duration_us": 27.264
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 61.152,
+      "duration_us": 22.016
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 88.16,
+      "duration_us": 3.136
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 91.328,
+      "duration_us": 4.832
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 96.192,
+      "duration_us": 4.511
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 100.767,
+      "duration_us": 32.448
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 101.087,
+      "duration_us": 32.928
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 134.079,
+      "duration_us": 2.944
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 137.087,
+      "duration_us": 4.768
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 141.887,
+      "duration_us": 4.608
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 146.559,
+      "duration_us": 32.224
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 146.879,
+      "duration_us": 31.392
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 178.815,
+      "duration_us": 3.104
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 181.983,
+      "duration_us": 5.44
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 187.455,
+      "duration_us": 4.608
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 192.127,
+      "duration_us": 36.928
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 192.479,
+      "duration_us": 30.432
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 229.087,
       "duration_us": 4.352
     },
     {
-      "stage": "compact generic",
-      "start_us": 328.359,
-      "duration_us": 30.049
-    },
-    {
-      "stage": "compact uniform",
-      "start_us": 328.679,
-      "duration_us": 26.561
-    },
-    {
-      "stage": "solver dat",
-      "start_us": 358.44,
-      "duration_us": 4.608
-    },
-    {
       "stage": "compact apply",
-      "start_us": 363.08,
-      "duration_us": 14.272
+      "start_us": 233.471,
+      "duration_us": 5.408
     },
     {
       "stage": "compact contact_response",
-      "start_us": 377.416,
-      "duration_us": 4.353
+      "start_us": 238.943,
+      "duration_us": 4.64
     },
     {
       "stage": "compact generic",
-      "start_us": 381.833,
-      "duration_us": 28.256
+      "start_us": 243.647,
+      "duration_us": 33.248
     },
     {
       "stage": "compact uniform",
-      "start_us": 382.153,
-      "duration_us": 25.952
+      "start_us": 243.967,
+      "duration_us": 30.144
     },
     {
       "stage": "solver dat",
-      "start_us": 410.121,
-      "duration_us": 4.608
+      "start_us": 276.959,
+      "duration_us": 3.04
     },
     {
       "stage": "compact apply",
-      "start_us": 414.761,
-      "duration_us": 14.177
+      "start_us": 280.063,
+      "duration_us": 5.632
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 285.727,
+      "duration_us": 4.8
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 290.591,
+      "duration_us": 32.864
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 290.943,
+      "duration_us": 27.872
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 323.519,
+      "duration_us": 4.032
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 327.583,
+      "duration_us": 5.792
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 333.439,
+      "duration_us": 4.768
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 338.271,
+      "duration_us": 30.111
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 338.591,
+      "duration_us": 29.503
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 368.446,
+      "duration_us": 4.096
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 372.606,
+      "duration_us": 5.664
     }
-  ]
+  ],
+  "scope": "Selected median of five sparse-tile complete-substep samples. Actual dynamic membership construction included. GPU span excludes host work; no event-derived timings. Interleaved legacy/dense/sparse comparison is in compact-apply-results.json; do not compare absolute timings across sessions."
 }

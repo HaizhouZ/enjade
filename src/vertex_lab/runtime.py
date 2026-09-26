@@ -469,7 +469,7 @@ class Simulation:
         self.substeps = int(substeps)
         self.gravity = gravity
         self.group_size = group_size
-        # Experimental scheduling ablation; measured default remains dense.
+        # Legacy pipeline option; compact2 always builds DAT endpoint membership.
         self.sparse_apply = bool(sparse_apply)
         self.worlds = [
             World(
@@ -478,7 +478,7 @@ class Simulation:
                 gravity=gravity,
                 sparse_apply=self.sparse_apply
                 or self.dat_fused
-                or self.pipeline in ("inplace", "inplace_split"),
+                or self.pipeline in ("inplace", "inplace_split", "compact2"),
                 compact_assembly=self.pipeline
                 in ("assembly", "bound", "serial", "compact2"),
                 vertex_order=self.vertex_order,
@@ -708,7 +708,7 @@ class Simulation:
                     stages["material_prepare"] = local.prepare
                     stages["contact_prepare"] = local.refresh
                     stages["apply"] = local.apply
-                    stages["prediction_apply"] = local.apply
+                    stages["prediction_apply"] = local.prediction_apply
 
     def _advance(self):
         for _ in range(self.substeps):
@@ -845,7 +845,7 @@ class Simulation:
             self.gravity,
             sparse_apply=self.sparse_apply
             or self.dat_fused
-            or self.pipeline in ("inplace", "inplace_split"),
+            or self.pipeline in ("inplace", "inplace_split", "compact2"),
             compact_assembly=self.pipeline
             in ("assembly", "bound", "serial", "compact2"),
             vertex_order=self.vertex_order,
@@ -862,7 +862,7 @@ class Simulation:
                 self.gravity,
                 sparse_apply=self.sparse_apply
                 or self.dat_fused
-                or self.pipeline in ("inplace", "inplace_split"),
+                or self.pipeline in ("inplace", "inplace_split", "compact2"),
                 compact_assembly=self.pipeline
                 in ("assembly", "bound", "serial", "compact2"),
                 vertex_order=self.vertex_order,

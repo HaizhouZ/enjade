@@ -22,7 +22,7 @@ def make_oracle(sim):
             material_prepare=local.prepare,
             contact_prepare=local.refresh,
             apply=local.apply,
-            prediction_apply=local.apply,
+            prediction_apply=local.prediction_apply,
         )
 
 

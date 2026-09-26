@@ -89,13 +89,41 @@ class CompactLocal:
             dtype=torch.uint32,
             device="cuda",
         )
-        for stage in ("tables", "prior", "apply"):
+        for stage in ("tables", "prior"):
             source = stage_source(
                 self.plan, self.ni, self.nf, self.cap, self.layout, stage
             )
-            if stage == "apply":
-                source = apply_status(source, self.worlds)
             self._add(stage, world_major(source, self.worlds))
+        if oracle:
+            source = stage_source(
+                self.plan, self.ni, self.nf, self.cap, self.layout, "apply"
+            )
+            self._add(
+                "apply", world_major(apply_status(source, self.worlds), self.worlds)
+            )
+        else:
+            from .tile_compact_apply import make_compact_apply
+
+            apply_kernel = make_compact_apply(
+                self.worlds, self.n, self.ni, self.nf, self.layout
+            )
+            self.kernels["apply"] = (
+                apply_kernel,
+                (
+                    "AllI",
+                    "AllF",
+                    "AllQ",
+                    "AllD",
+                    "Factors",
+                    "Q16",
+                    "Error",
+                    "Status",
+                    "color",
+                ),
+            )
+            self.hashes["apply"] = hashlib.sha256(
+                apply_kernel.get_kernel_source().encode()
+            ).hexdigest()
         for stage in ("prepare", "response"):
             self._add(
                 "contact_" + stage,
@@ -189,7 +217,10 @@ class CompactLocal:
             main.wait_event(event)
 
     def apply(self, *args):
-        self._run("apply")
+        self._run("apply", args[-1])
+
+    def prediction_apply(self, *args):
+        self._run("apply", -1)
 
     @property
     def bytes(self):

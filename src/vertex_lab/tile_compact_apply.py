@@ -1,0 +1,81 @@
+"""Tile publication of FP32 state and compact Q16 after completed DAT."""
+
+import tilelang.language.common as T
+from .tile_backend import jit
+from .fields import Field
+
+
+@jit
+def make_compact_apply(
+    worlds, n, ni, nf, layout, sparse=True, vertices=32, world_tile=8
+):
+    @T.prim_func
+    def main(
+        AllI: T.Tensor((worlds, ni), "int32"),
+        AllF: T.Tensor((worlds, nf), "float32"),
+        AllQ: T.Tensor((worlds, n * 3), "float32"),
+        AllD: T.Tensor((worlds, n * 3), "float32"),
+        Factors: T.Tensor((worlds, n), "float32"),
+        Q16: T.Tensor((n, worlds, 4), "float16"),
+        Error: T.Tensor((1,), "int32"),
+        Status: T.Tensor((worlds, 3), "int32"),
+        color: T.int32,
+    ):
+        with T.Kernel(T.ceildiv(n, vertices), T.ceildiv(worlds, world_tile)) as (
+            bv,
+            bw,
+        ):
+            enabled = T.alloc_shared((world_tile, vertices), "int32")
+            scale = T.alloc_fragment((world_tile, vertices), "float32")
+            encoded = T.alloc_shared((vertices, world_tile, 4), "float16")
+            for w, v in T.Parallel(world_tile, vertices):
+                world = bw * world_tile + w
+                vertex = bv * vertices + v
+                enabled[w, v] = 0
+                scale[w, v] = 1.0
+                if world < worlds and vertex < n:
+                    if (
+                        not sparse
+                        or color < 0
+                        or AllI[world, layout[Field.particle_colors] + vertex] == color
+                        or AllI[world, layout[Field.dat_mask] + vertex] != 0
+                    ):
+                        enabled[w, v] = 1
+                        scale[w, v] = Factors[world, vertex]
+            # Coordinates/vertices of each world are adjacent for FP32 traffic.
+            for w, v, k in T.Parallel(world_tile, vertices, 4):
+                world = bw * world_tile + w
+                vertex = bv * vertices + v
+                if enabled[w, v] != 0:
+                    if k < 3:
+                        delta = AllD[world, vertex * 3 + k] * scale[w, v]
+                        value = (
+                            AllF[world, layout[Field.reference] + vertex * 3 + k]
+                            + delta
+                        )
+                        AllD[world, vertex * 3 + k] = delta
+                        AllQ[world, vertex * 3 + k] = value
+                        half = T.Cast("float16", value)
+                        # An all-ones half exponent covers both infinity and NaN;
+                        # avoid comparison simplification losing the NaN case.
+                        if (
+                            T.reinterpret(half, "uint16") & T.uint16(0x7C00)
+                        ) == T.uint16(0x7C00):
+                            T.atomic_max(Error[0], 1)
+                            T.atomic_or(Status[world, 2], 2)
+                        encoded[v, w, k] = half
+                    else:
+                        encoded[v, w, k] = T.float16(0)
+            # Change tile layout once in shared memory; each record is eight bytes.
+            for v, w in T.Parallel(vertices, world_tile):
+                world = bw * world_tile + w
+                vertex = bv * vertices + v
+                if enabled[w, v] != 0:
+                    for k in T.vectorized(4):
+                        Q16[vertex, world, k] = encoded[v, w, k]
+                    Factors[world, vertex] = 1.0
+                if bv == 0 and v == 0 and world < worlds:
+                    if Error[0] != 0:
+                        T.atomic_or(Status[world, 2], 2)
+
+    return main
