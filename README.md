@@ -28,6 +28,8 @@ The pipeline includes prediction, TileLang VT/EE/static-plane collision detectio
 
 `Simulation` and both simulation CLIs now default to `pipeline="compact2"`: two workers per vertex/world, compact FP16 geometry/parameter storage, FP32 arithmetic and original per-color DAT. Material values, positions and contacts remain independent per world. Dynamic contact caches refresh every sweep; material edits, reset and topology replacement rebuild affected plans/graphs. The runtime binds its existing FP32 world-major state directly, so earlier standalone local-only performance is not a complete-runtime speed claim. See the [component contract](docs/contracts/compact-local.md) and [integration evidence](docs/records/compact-runtime-results.json).
 
+The selected CUDA local kernels use TileLang’s six-block residency hint and submit the generic branch first. Coloring remains unchanged; the verified six-color bound and lightweight certificate test are documented in [coloring results](docs/records/dsatur.md).
+
 `pipeline="split"` explicitly selects the original FP32 oracle. Older scheduling/fusion diagnostics require this or their explicit pipeline and are not defaults. `fused_history=True` retains fused dual/history/next-reference completion. Complete 50-sweep latency and long-run grasp quality remain separate validation targets; see [current profile record](docs/records/full-pipeline-profile.md).
 
 [Runtime contract](docs/contracts/runtime.md) · [math](docs/math/runtime.md) · [validation and limitations](docs/records/runtime.md)

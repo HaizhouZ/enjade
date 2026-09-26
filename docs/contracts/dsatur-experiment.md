@@ -1,11 +1,9 @@
-# DSATUR coloring experiment
+# DSATUR离线染色检查
 
-User authorizes a heap/library DSATUR implementation and checking color count and speed. Independent experiment; no default adoption. Reuse the current material conflict rules explicitly: strict graph joins all distinct vertices of triangles, tetrahedra and valid bending stencils; native-compatible graph joins triangle/tetrahedron vertices, retaining the existing simultaneous bending/contact color-entry snapshot semantics. Compare graphs separately, never attribute a relaxed graph's gain to DSATUR. Contacts/DAT retain original refresh/update semantics and are not frozen into a supposedly permanent topology coloring.
+用户授权研究颜色数与性能；默认染色未切换。保留确定性heap DSATUR和均衡工具，不保留未采用的专用GPU求解路径。
 
-Use deterministic maximum saturation, then original degree, then vertex ID; lazy heap invalidation. Validate every graph edge and full vertex coverage. No numeric sharing across worlds. Rebuild colors and all dependent jobs/ranges/table windows/contact-color jobs/packed offsets when topology changes. Do not reorder materials, quantize new fields, change physics, or use the failed assembly lookahead path.
+兼容图连接每个triangle/tet的不同顶点，保留现有同色弯曲/接触入口快照语义。严格图额外连接完整弯曲stencil，必须分别分析。动态接触不加入永久拓扑图。验证每条图边和顶点覆盖，不把放松约束的收益归因于染色算法。
 
-Audit native fixture color count/load/construction cost and the existing static-degree greedy on the same graph. GPU speed comparison uses the contact-cache baseline, same physical inputs/world count/50sweep budget, original local→per-color DAT→apply. Coloring changes finite-budget iteration order and number of DAT calls: report resulting position/displacement/contact/volume diagnostics separately, not bitwise parity to a different coloring. Fixed-state local-only timing and complete prepared sweep timing must be labeled separately; no claim of dynamic grasp success from a capture.
+DSATUR依次按最大饱和度、最大静态度、最小顶点ID选择，heap过期项惰性丢弃。均衡只移动到合法已有颜色，源色人数至少多2，颜色人数平方和严格下降；不能将它称为最小色数算法。
 
-No CPU physics validation or tuning scan. Host graph construction/edge validation is necessary topology work. Serialized compilation/GPU checks retain1500MiB process cap,2.5GiB host reserve and bounded watchdogs.
-
-Additional comparison: after raw DSATUR, move a vertex only to an already existing nonconflicting color whose current size is at least two smaller. Pick lowest target population then color ID, visit vertices in ID order until no move. Sum of squared class sizes strictly decreases, so this terminates. Report raw DSATUR separately; balancing changes order again and its construction/runtime costs are not attributed to the heap itself. Retain packed buffer capacities/offsets from the8color baseline when7colors fit; rebuild contents and validate capacity instead of recompiling unchanged dynamic-header kernels.
+离线证书用于证明当前拓扑的色数下界和上界，不作为在线算法，也不改变材料、接触、DAT或颜色间状态更新。未来采用新颜色须重建所有依赖布局/任务并验证动态行为。撕裂后的增量更新未实现。

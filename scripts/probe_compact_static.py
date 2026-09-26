@@ -111,18 +111,4 @@ def run(d, states, kernels, plan, reset, p, i, args):
         coop_profile=args.coop_profile,
         coop_components=args.coop_components,
         check_only=args.coop_check_only,
-        historical=(
-            dict(
-                state=states["table"],
-                blocks=plan[0].shape[1],
-                response=response,
-                response_blocks=(contact_jobs.shape[1] + 15) // 16,
-                profile=args.historical_profile,
-                saturation=args.coop_saturation,
-                double_vertices=args.double_vertices,
-                saturation_profile=args.saturation_profile,
-            )
-            if args.coop_historical or args.coop_saturation
-            else None
-        ),
     )

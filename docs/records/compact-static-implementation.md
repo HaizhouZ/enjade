@@ -1,6 +1,6 @@
-# 两线程local：当前实现
+# 两线程local：独立数值对照
 
-2026-09-26，按用户选择仅保留2线程/vertex-world。direct保留为生成和GPU校验基准；独立测试记录保留在此；正式运行时现已默认采用compact2，见[接入合同](../contracts/compact-local.md)。原独立测试约束见[实验合同](../contracts/static-schedule-storage-experiment.md)，数学仍采用原材料/接触公式。
+2026-09-26，按用户选择仅保留2线程/vertex-world。direct保留为生成和GPU校验基准；独立测试记录保留在此；正式运行时现已默认采用compact2，见[接入合同](../contracts/compact-local.md)。正式路径已保留最少6 blocks/SM提示及generic先提交顺序，资源与性能见[当前记录](full-pipeline-profile.md)。下文保留原独立基准用于数值对照，不代表正式路径计时。原独立测试约束见[实验合同](../contracts/static-schedule-storage-experiment.md)，数学仍采用原材料/接触公式。
 
 128线程/block组织为8vertex×2worker×8world，两个worker分别装配偶数/奇数关联项，shared归并后只做一次3×3求解。每关联计算一次，FP32求和分组改变。材料表和几何紧凑FP16存储、消费处FP32运算、world数值独立；uniform邻点half4缓存由两个worker共享，generic共享中心坐标。每色uniform/generic两个分支并行，跨色顺序不变。
 

@@ -23,7 +23,6 @@ def run(
     *,
     coop_components=1,
     check_only=False,
-    historical=None,
 ):
     names = ("uniform", "local-generic")
     variants = (128, 2)
@@ -104,33 +103,23 @@ def run(
         d.call("cuEventCreate", C.byref(done), C.c_uint(2))
         branches[base] = (stream, done)
 
-    def local_pass(
-        threads,
-        before=None,
-        reverse=False,
-        active_components=None,
-        kernel_override=None,
-    ):
+    def local_pass(threads):
         main = d.stream
         for color in range(8):
-            if before is not None:
-                before(color)
             d.call("cuEventRecord", fork, main)
-            for base in names[::-1] if reverse else names:
+            for base in names:
                 stream, done = branches[base]
                 d.call("cuStreamWaitEvent", stream, fork, C.c_uint(0))
                 d.stream = stream
                 try:
                     args[threads][base]["color"].value = color
                     d.launch(
-                        (kernel_override or kernels[threads])[base],
+                        kernels[threads][base],
                         args[threads][base],
                         manifest["kernels"][base]["metadata"]["active_blocks"][color]
                         * splits(threads),
                         smem=shared[threads][base],
-                        packs=components
-                        if active_components is None
-                        else active_components,
+                        packs=components,
                     )
                     d.call("cuEventRecord", done, stream)
                 finally:
@@ -215,54 +204,6 @@ def run(
         json.dumps(cache_check, indent=2) + "\n"
     )
     print("COOP_CONTACT_CHECK", cache_check, flush=True)
-    if historical is not None and historical.get("saturation"):
-        from benchmark_compact_saturation import run as saturation_run
-
-        saturation_run(
-            d,
-            historical,
-            args[2]["uniform"],
-            local_pass,
-            manifest,
-            root,
-            components,
-            shared[2],
-            res[2],
-        )
-        for stream, done in branches.values():
-            d.call("cuEventDestroy", done)
-            d.call("cuStreamDestroy_v2", stream)
-        d.call("cuEventDestroy", fork)
-        print("VERTEX_GPU_EXECUTION_END", flush=True)
-        return
-    if historical is not None:
-        if components != 1 or profile or check_only:
-            raise ValueError(
-                "Historical comparison requires one component and normal timing"
-            )
-        from benchmark_compact_history import run as compare_history
-
-        historical["mutable_sizes"] = {
-            "Batch" + buf: math.prod(desc["shape"]) * np.dtype(desc["dtype"]).itemsize
-            for buf in ("AllD", "ContactH", "ContactPrevious", "Factors")
-            for desc in [manifest["kernels"]["scale-uniform"]["component_buffers"][buf]]
-        }
-        compare_history(
-            d,
-            historical,
-            {"compact_direct": args[128]["uniform"], "compact2": args[2]["uniform"]},
-            lambda label, fn: local_pass(
-                128 if label == "compact_direct" else 2,
-                fn,
-                reverse=label == "compact2_generic_first",
-            ),
-        )
-        for stream, done in branches.values():
-            d.call("cuEventDestroy", done)
-            d.call("cuStreamDestroy_v2", stream)
-        d.call("cuEventDestroy", fork)
-        print("VERTEX_GPU_EXECUTION_END", flush=True)
-        return
     if check_only:
         report = dict(
             scope="GPU same-state local check; not full dynamics",

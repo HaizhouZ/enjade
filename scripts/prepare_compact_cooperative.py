@@ -23,7 +23,6 @@ def run(
     coop_profile=None,
     coop_components=1,
     check_only=False,
-    historical=None,
 ):
     names = ("uniform", "local-generic")
     for color in range(8):
@@ -83,5 +82,4 @@ def run(
         coop_profile,
         coop_components=coop_components,
         check_only=check_only,
-        historical=historical,
     )

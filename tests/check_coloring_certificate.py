@@ -4,9 +4,13 @@ import hashlib
 import itertools
 import json
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from vertex_lab.coloring import conflict_graph, dsatur
 
 
 def enumerate_five(vertices, edges, fixed, neighbor_ids=()):
@@ -75,7 +79,7 @@ def enumerate_five(vertices, edges, fixed, neighbor_ids=()):
 
 def main():
     started = time.perf_counter()
-    record = json.loads(Path("docs/records/dsatur-five-obstruction.json").read_text())
+    record = json.loads(Path("docs/records/dsatur-certificate.json").read_text())
     fixture = Path("data/native-probes/probe_110/sweep.npz")
     assert hashlib.sha256(fixture.read_bytes()).hexdigest() == record["fixture_sha256"]
     p = dict(np.load(fixture))
@@ -84,15 +88,26 @@ def main():
     assert len(set(vertices)) == 30 and len({tuple(e) for e in edges}) == 120
     for (u, v), ti in zip(edges, record["edge_tetrahedra"], strict=True):
         assert {u, v} <= set(map(int, p["tet_indices"][ti]))
-    fixed = record["enumeration"]["fixed_clique"]
+    subset = set(vertices)
+    rebuilt = {
+        tuple(sorted((int(u), int(v))))
+        for tet in p["tet_indices"]
+        for u, v in itertools.combinations(tet, 2)
+        if int(u) in subset and int(v) in subset
+    }
+    assert rebuilt == {tuple(e) for e in edges}
+    assert all(
+        p["particle_flags"][v] & 1 and p["particle_mass"][v] > 0 for v in vertices
+    )
+    fixed = record["fixed_clique"]
     edge_set = {tuple(e) for e in edges}
     assert len(fixed) == 4
     assert all(tuple(sorted(e)) in edge_set for e in itertools.combinations(fixed, 2))
     # Any five-color solution can rename these four distinct colors to 0..3.
     # This removes color-name symmetry, never a valid coloring possibility.
-    omitted = record["enumeration"]["omitted_vertex"]
+    omitted = record["omitted_vertex"]
     neighbors = sorted(v if u == omitted else u for u, v in edges if omitted in (u, v))
-    assert neighbors == record["enumeration"]["neighbors"]
+    assert neighbors == record["neighbors"]
     rest = enumerate_five(
         [v for v in vertices if v != omitted], edges, fixed, neighbors
     )
@@ -100,20 +115,39 @@ def main():
     assert rest["solutions"] == 1 and full["solutions"] == 0
     pattern = next(iter(rest["neighbor_patterns"]))
     assert len(set(pattern.split(","))) == 5
-    # Independently check the previously obtained six-color upper bound.
-    six = json.loads(Path("docs/records/dsatur-minimum-results.json").read_text())[
-        "exact"
-    ]["6"]["colors"]
-    assert all(six[u - 5625] != six[v - 5625] for u, v in edges)
+    # Also enumerate without assigning any colors in advance.
+    unpinned_full = enumerate_five(vertices, edges, [])
+    unpinned_rest = enumerate_five(
+        [v for v in vertices if v != omitted], edges, [], neighbors
+    )
+    assert unpinned_full["solutions"] == 0 and unpinned_rest["solutions"] == 120
+    assert all(
+        len(set(pattern.split(","))) == 5
+        for pattern in unpinned_rest["neighbor_patterns"]
+    )
+    # Validate the six-color upper bound against every real triangle/tetrahedron.
+    cloth_n = record["finger_offsets"][0]
+    cloth_tri = p["tri_indices"][np.all(p["tri_indices"] < cloth_n, axis=1)]
+    cloth_colors, _ = dsatur(conflict_graph(cloth_n, [cloth_tri]))
+    assert cloth_colors.max() == 2
+    six = np.full(len(p["reference"]), -1, np.int32)
+    six[:cloth_n] = cloth_colors
+    for offset in record["finger_offsets"]:
+        six[offset : offset + len(record["finger_colors"])] = record["finger_colors"]
+    assert np.all((six >= 0) & (six < 6))
+    for rows in (p["tri_indices"], p["tet_indices"]):
+        assert all(len(set(six[row])) == len(row) for row in rows)
     result = dict(
         omitted_vertex=omitted,
         neighbors=neighbors,
         remainder=rest,
         full=full,
         six_color_witness_valid=True,
+        unpinned_full_solutions=unpinned_full["solutions"],
+        unpinned_remainder_solutions=unpinned_rest["solutions"],
         seconds=time.perf_counter() - started,
     )
-    Path("results/dsatur-five-obstruction-verified.json").write_text(
+    Path("results/coloring-certificate.json").write_text(
         json.dumps(result, indent=2) + "\n"
     )
     print(json.dumps(result, indent=2))
