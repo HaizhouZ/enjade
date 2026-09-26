@@ -54,10 +54,50 @@ compact2默认用于Simulation和两个仿真CLI，split显式保留FP32对照�
 
 |id|severity|finding|evidence|suggested action|done-status|user-action|
 |---|---|---|---|---|---|---|
-|CP1|P1|新local相对旧接触缓存版有净回退|同批response+local慢4.645%|保留旧版基线；分离材料访问/程序分组与两worker调度的成本，不再只比较新结构direct|open|用户要求判断兼容性|
+|CP1|P1|新local相对旧接触缓存版有净回退|同批response+local慢4.645%|已定位两分支重叠损失；换序诊断238.312μs，正式动态路径尚未采用/验证|open|用户要求判断兼容性|
 |CP2|P2|动态接触response未保留按色紧凑任务列表|扫描16384容量；response插桩2.606ms/400次|刷新时GPU生成独立world的按色任务列表，计入列表构建和失效成本|open|用户要求判断能否接回|
 |CP3|P2|apply成为显著成本，布局与原独立测试不同|插桩7.511ms；Q/D/F world-major、Q16 world-contiguous|优先审查/调整apply合并访存；Q16已融合，不再加转置kernel。DAT完成前不能写正在被读取的端点|open||
 
 后续合并依据：接触静态缓存/任务列表可与刷新阶段的接触几何或scatter结合，但CSR全局prefix的依赖仍须保留；末色apply与速度完成/健康统计有合并机会，须保持末轮dual读取完成状态的顺序。当前材料准备仅0.101ms，继续优化它不是主要收益来源。没有新增优化提速承诺；任务列表恢复不足以自动消除CP1。
 
-用户进一步指出：同一旧local的单线程应保持约300μs，双线程应在此基础上争取约150μs。认同基线要求：当前保留旧接触缓存数学，不等于保留旧local执行路径；新结构单线程→两线程改善不能替代旧版→新版的净收益。后续应以旧小表/接触缓存local为基底，保持原材料表示/访问/调度后只改变顶点内关联工作分区，旧单线程必须同批保留。150μs为目标，当前未达到，不通过更换基线宣称达成。此处是兼容性与路线判断，尚未实现该旧版两线程候选。
+用户进一步指出：同一旧local的单线程应保持约300μs，双线程应在此基础上争取约150μs。认同基线要求：当前保留旧接触缓存数学，不等于保留旧local执行路径；新结构单线程→两线程改善不能替代旧版→新版的净收益。旧单线程必须同批保留。150μs为目标，当前未达到，不通过更换基线宣称达成。随后诊断发现新单线程底座本身未变慢，不能据此认定必须重写旧版两线程。
+
+## 回退定位（用户：查）
+
+- [x] 同输入/同计时范围，旧单线程、新单线程、新双线程六组交错；复用二进制，不改生产算法。
+- [x] 核对访问、任务填充和同步；NCU计数、Nsight Systems时间线与仅交换分支提交顺序的因果检查。
+- [x] 候选捕获图从相同输入执行50轮，AllD、ContactH、ContactPrevious、Factors逐位相同；记录未验证范围。
+
+最新六组中位数，8world×6603、八色、固定Q、response+local。各版使用同一个旧response及按色ContactJobs，采样频率2460–2475MHz；不含准备/DAT/apply/dual/搜索/积分。旧版保留原编码，新版保留已采用的FP16编码。
+
+|版本|μs/轮|
+|---|---:|
+|旧接触缓存单线程|279.417|
+|新单线程direct|270.909|
+|新两线程，当前提交顺序|292.627|
+|新两线程，仅先提交generic分支|238.312|
+
+最后一行相对当前两线程耗时减少18.6%，相对旧版减少14.7%。前次同样六组为279.255/272.056/292.729/237.684μs。**“新单线程底座变慢”的先前判断错误**。历史576.717μs是去掉response后的另一张local-only图，不能代替真实response+local序列中的单线程基线。本次去掉response的direct为466.111μs，反而比包含response慢；时间线证实图调度/重叠不同，不能把独立阶段时间相加或相减来归因。
+
+Nsight Systems同进程、每图10轮。两个分支处理按材料程序划分的不同顶点，颜色间依赖保留，检测到的跨色提前执行为0：
+
+|response+local图|uniform累计μs/轮|generic累计μs/轮|两者重叠μs/轮|整轮跨度μs|
+|---|---:|---:|---:|---:|
+|新单线程|217.710|252.912|215.210|272.296|
+|新两线程，当前顺序|139.828|188.450|50.606|293.540|
+
+分支累计时间减少142.343μs，但重叠减少164.605μs，解释了净回退。单线程generic通常在uniform开始后0.3–0.5μs开始；两线程推迟到约9–15μs。交换提交顺序后的正常计时恢复净收益，说明提交顺序是可操作的原因；尚未对换序图重新采集时间线，不能给出其重叠量，也未确定CUDA内部的具体SM准入策略。
+
+NCU app-range、相同response+local、每图10轮：
+
+|版本|warp指令M/轮|L2读取MB/轮|barrier stall%|long scoreboard stall%|
+|---|---:|---:|---:|---:|
+|旧单线程|13.615|32.746|3.22|33.42|
+|新单线程|15.944|24.532|1.12|27.71|
+|新两线程|16.805|30.339|13.58|24.23|
+
+两线程相对新单线程：指令+5.4%、L2读取+23.7%，barrier占比升高。源码中每个16顶点任务拆成两个8顶点CTA，uniform两半重复准备父任务表，增加shared部分和的存取及归并同步；总CTA从528增至1056/轮。静态syncthreads代码点uniform/generic由1/0增为3/3，不能当作动态执行次数。上述计数支持额外成本存在，不能从stall百分比推算其墙钟耗时。NCU改变频率和并发，报告内的耗时不用于正常速度排序。
+
+旧接触缓存兼容性已由同一response、ContactPrevious增量和ContactH复用证实；当前无需再用“缓存丢失”解释该固定状态回退。正式动态路径的稀疏任务列表问题CP2仍独立存在。换序仅在诊断脚本中，生产代码未改；未验证全流程/长程动态收益，CP1和150μs目标保持未完成。
+
+证据：compact-history-diagnosis.json（原始六组样本、同状态检查、NCU计数、Nsight摘要）。复现普通计时/数值检查：`bash scripts/check_compact_static.sh uniform-coop --coop-historical`，加载已有二进制、无JIT。NCU复现：`bash scripts/profile_compact_history.sh compact2`（也支持compact_direct、old_contact_cache、direct_local_only、coop2_local_only）。Nsight使用同入口加`--historical-profile scheduling`、cudaProfilerApi范围及`--cuda-graph-trace=node:host-only`，依次捕获direct含/不含response、coop2含/不含response四张图，原始报告在results/history-scheduling.nsys-rep。

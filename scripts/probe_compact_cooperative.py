@@ -104,13 +104,13 @@ def run(
         d.call("cuEventCreate", C.byref(done), C.c_uint(2))
         branches[base] = (stream, done)
 
-    def local_pass(threads, before=None):
+    def local_pass(threads, before=None, reverse=False):
         main = d.stream
         for color in range(8):
             if before is not None:
                 before(color)
             d.call("cuEventRecord", fork, main)
-            for base in names:
+            for base in names[::-1] if reverse else names:
                 stream, done = branches[base]
                 d.call("cuStreamWaitEvent", stream, fork, C.c_uint(0))
                 d.stream = stream
@@ -214,7 +214,21 @@ def run(
             )
         from benchmark_compact_history import run as compare_history
 
-        compare_history(d, historical, args[2]["uniform"], lambda fn: local_pass(2, fn))
+        historical["mutable_sizes"] = {
+            "Batch" + buf: math.prod(desc["shape"]) * np.dtype(desc["dtype"]).itemsize
+            for buf in ("AllD", "ContactH", "ContactPrevious", "Factors")
+            for desc in [manifest["kernels"]["scale-uniform"]["component_buffers"][buf]]
+        }
+        compare_history(
+            d,
+            historical,
+            {"compact_direct": args[128]["uniform"], "compact2": args[2]["uniform"]},
+            lambda label, fn: local_pass(
+                128 if label == "compact_direct" else 2,
+                fn,
+                reverse=label == "compact2_generic_first",
+            ),
+        )
         for stream, done in branches.values():
             d.call("cuEventDestroy", done)
             d.call("cuStreamDestroy_v2", stream)

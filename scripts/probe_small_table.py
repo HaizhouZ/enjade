@@ -30,6 +30,17 @@ def main():
     parser.add_argument("--coop-components", type=int, choices=(1, 4), default=1)
     parser.add_argument("--coop-check-only", action="store_true")
     parser.add_argument("--coop-historical", action="store_true")
+    parser.add_argument(
+        "--historical-profile",
+        choices=(
+            "old_contact_cache",
+            "compact_direct",
+            "compact2",
+            "direct_local_only",
+            "coop2_local_only",
+            "scheduling",
+        ),
+    )
     parser.add_argument("--profile", choices=("table", "global"))
     parser.add_argument("--profile-pc", action="store_true")
     parser.add_argument("--profile-tag", default="")

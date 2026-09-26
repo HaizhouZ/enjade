@@ -1,0 +1,373 @@
+{
+  "timing": {
+    "scope": "8worlds x6603, original8colors, fixedQ; variants include response+local unless named *_local_only. Preparation/DAT/apply/dual/search/integration excluded everywhere. Compact variants use their authorized FP16 state/parameter encoding; old version preserves its prior encoding. Not dynamic equivalence or complete substep timing.",
+    "branch_order_same_state_50_sweeps": {
+      "BatchAllD": {
+        "bitwise_equal": true,
+        "max_abs": 0.0,
+        "values": 158472
+      },
+      "BatchContactH": {
+        "bitwise_equal": true,
+        "max_abs": 0.0,
+        "values": 316944
+      },
+      "BatchContactPrevious": {
+        "bitwise_equal": true,
+        "max_abs": 0.0,
+        "values": 358464
+      },
+      "BatchFactors": {
+        "bitwise_equal": true,
+        "max_abs": 0.0,
+        "values": 52824
+      }
+    },
+    "samples_us": {
+      "old_contact_cache": [
+        279.4700813293457,
+        279.4655990600586,
+        276.66431427001953,
+        279.4259262084961,
+        276.74047470092773,
+        279.40799713134766
+      ],
+      "compact_direct": [
+        271.8720054626465,
+        270.31551361083984,
+        271.5776062011719,
+        270.37696838378906,
+        271.4419174194336,
+        270.35648345947266
+      ],
+      "compact2": [
+        292.5132751464844,
+        292.82304763793945,
+        292.20096588134766,
+        292.94591903686523,
+        292.1676826477051,
+        292.74112701416016
+      ],
+      "old_local_only": [
+        265.1750373840332,
+        265.031681060791,
+        264.9407958984375,
+        264.9286460876465,
+        265.0111961364746,
+        264.9849510192871
+      ],
+      "direct_local_only": [
+        469.749755859375,
+        463.2102584838867,
+        469.17633056640625,
+        463.0732727050781,
+        469.01248931884766,
+        462.95040130615234
+      ],
+      "coop2_local_only": [
+        286.3104057312012,
+        268.61568450927734,
+        285.8598327636719,
+        268.43135833740234,
+        286.0851287841797,
+        268.34943771362305
+      ],
+      "compact2_generic_first": [
+        239.44448471069336,
+        237.8335952758789,
+        238.7481689453125,
+        237.7849578857422,
+        239.0015983581543,
+        237.87519454956055
+      ]
+    },
+    "clocks_mhz": {
+      "old_contact_cache": [
+        2475,
+        2475,
+        2475,
+        2460,
+        2460,
+        2460
+      ],
+      "compact_direct": [
+        2475,
+        2475,
+        2475,
+        2460,
+        2460,
+        2460
+      ],
+      "compact2": [
+        2475,
+        2475,
+        2475,
+        2460,
+        2460,
+        2460
+      ],
+      "old_local_only": [
+        2475,
+        2475,
+        2475,
+        2460,
+        2460,
+        2460
+      ],
+      "direct_local_only": [
+        2475,
+        2475,
+        2460,
+        2460,
+        2460,
+        2460
+      ],
+      "coop2_local_only": [
+        2475,
+        2475,
+        2460,
+        2460,
+        2460,
+        2460
+      ],
+      "compact2_generic_first": [
+        2475,
+        2475,
+        2460,
+        2460,
+        2460,
+        2460
+      ]
+    },
+    "median_us": {
+      "old_contact_cache": 279.4169616699219,
+      "compact_direct": 270.9094429016113,
+      "compact2": 292.62720108032227,
+      "old_local_only": 264.99807357788086,
+      "direct_local_only": 466.1113739013672,
+      "coop2_local_only": 277.2377586364746,
+      "compact2_generic_first": 238.31168174743652
+    },
+    "historical_binary_resource": {
+      "registers": 133,
+      "local_bytes": 0,
+      "static_shared_bytes": 0,
+      "source_sha256": "1e6dfb8b2b543358af8c54f6b5c30a8789c4c663fbeba9c7b2d75edd2de13e45",
+      "cubin_sha256": "cdee24fdb6bef8ce98f6682d4d659bd931547ea88ce5d698fd8f0aa8b962ed2a",
+      "threads": 128
+    }
+  },
+  "nsys": {
+    "summary": {
+      "direct_response": {
+        "span_us": 272.2964,
+        "uniform_us": 217.7095,
+        "generic_us": 252.91170000000002,
+        "overlap_us": 215.2104,
+        "gap_us": 1.174400000000014,
+        "color_dependency_violations": 0
+      },
+      "direct_only": {
+        "span_us": 441.53450000000004,
+        "uniform_us": 266.601,
+        "generic_us": 234.99540000000002,
+        "overlap_us": 91.4909,
+        "gap_us": 31.428999999999995,
+        "color_dependency_violations": 0
+      },
+      "coop2_response": {
+        "span_us": 293.5403,
+        "uniform_us": 139.82819999999998,
+        "generic_us": 188.4501,
+        "overlap_us": 50.605900000000005,
+        "gap_us": 0.8894999999999982,
+        "color_dependency_violations": 0
+      },
+      "coop2_only": {
+        "span_us": 259.1481,
+        "uniform_us": 223.96550000000002,
+        "generic_us": 166.5119,
+        "overlap_us": 163.2319,
+        "gap_us": 31.902600000000028,
+        "color_dependency_violations": 0
+      }
+    },
+    "raw_report": "results/history-scheduling.nsys-rep",
+    "raw_sqlite": "results/history-scheduling.sqlite",
+    "raw_analysis": "results/history-scheduling-analysis.json"
+  },
+  "ncu": {
+    "repeats": 10,
+    "raw": {
+      "old_contact_cache": {
+        "gpu__time_duration.sum": {
+          "value": 5644864.0,
+          "unit": "ns"
+        },
+        "sm__cycles_elapsed.avg.per_second": {
+          "value": 1542747058.8012986,
+          "unit": "hz"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 136146020.0,
+          "unit": "inst"
+        },
+        "smsp__thread_inst_executed.sum": {
+          "value": 4279877360.0,
+          "unit": "inst"
+        },
+        "lts__t_sectors_srcunit_tex_op_read.sum": {
+          "value": 10233121.0,
+          "unit": "sector"
+        },
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": {
+          "value": 19730890.0,
+          "unit": "sector"
+        },
+        "dram__bytes_read.sum": {
+          "value": 18070784.0,
+          "unit": "byte"
+        },
+        "smsp__warp_issue_stalled_barrier_per_warp_active.pct": {
+          "value": 3.222204709287296,
+          "unit": "%"
+        },
+        "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": {
+          "value": 33.4171857239913,
+          "unit": "%"
+        },
+        "smsp__warps_active.avg.per_cycle_active": {
+          "value": 1.8983532156122533,
+          "unit": "warp"
+        }
+      },
+      "compact_direct": {
+        "gpu__time_duration.sum": {
+          "value": 6902720.0,
+          "unit": "ns"
+        },
+        "sm__cycles_elapsed.avg.per_second": {
+          "value": 1543860246.3956237,
+          "unit": "hz"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 159436720.0,
+          "unit": "inst"
+        },
+        "smsp__thread_inst_executed.sum": {
+          "value": 4330872240.0,
+          "unit": "inst"
+        },
+        "lts__t_sectors_srcunit_tex_op_read.sum": {
+          "value": 7666170.0,
+          "unit": "sector"
+        },
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": {
+          "value": 15205260.0,
+          "unit": "sector"
+        },
+        "dram__bytes_read.sum": {
+          "value": 23373568.0,
+          "unit": "byte"
+        },
+        "smsp__warp_issue_stalled_barrier_per_warp_active.pct": {
+          "value": 1.121790459379069,
+          "unit": "%"
+        },
+        "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": {
+          "value": 27.714483793676997,
+          "unit": "%"
+        },
+        "smsp__warps_active.avg.per_cycle_active": {
+          "value": 1.788504000762932,
+          "unit": "warp"
+        }
+      },
+      "compact2": {
+        "gpu__time_duration.sum": {
+          "value": 5031264.0,
+          "unit": "ns"
+        },
+        "sm__cycles_elapsed.avg.per_second": {
+          "value": 1542829661.360114,
+          "unit": "hz"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 168054010.0,
+          "unit": "inst"
+        },
+        "smsp__thread_inst_executed.sum": {
+          "value": 4854696400.0,
+          "unit": "inst"
+        },
+        "lts__t_sectors_srcunit_tex_op_read.sum": {
+          "value": 9481050.0,
+          "unit": "sector"
+        },
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": {
+          "value": 16376330.0,
+          "unit": "sector"
+        },
+        "dram__bytes_read.sum": {
+          "value": 19211904.0,
+          "unit": "byte"
+        },
+        "smsp__warp_issue_stalled_barrier_per_warp_active.pct": {
+          "value": 13.578929011851043,
+          "unit": "%"
+        },
+        "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": {
+          "value": 24.22581106128167,
+          "unit": "%"
+        },
+        "smsp__warps_active.avg.per_cycle_active": {
+          "value": 3.2160836809890756,
+          "unit": "warp"
+        }
+      },
+      "direct_local_only": {
+        "gpu__time_duration.sum": {
+          "value": 5639456.0,
+          "unit": "ns"
+        },
+        "sm__cycles_elapsed.avg.per_second": {
+          "value": 1544975555.5618603,
+          "unit": "hz"
+        },
+        "smsp__inst_executed.sum": {
+          "value": 155925670.0,
+          "unit": "inst"
+        },
+        "smsp__thread_inst_executed.sum": {
+          "value": 4219553520.0,
+          "unit": "inst"
+        },
+        "lts__t_sectors_srcunit_tex_op_read.sum": {
+          "value": 6461804.0,
+          "unit": "sector"
+        },
+        "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": {
+          "value": 13672430.0,
+          "unit": "sector"
+        },
+        "dram__bytes_read.sum": {
+          "value": 21361280.0,
+          "unit": "byte"
+        },
+        "smsp__warp_issue_stalled_barrier_per_warp_active.pct": {
+          "value": 1.2567080182402166,
+          "unit": "%"
+        },
+        "smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct": {
+          "value": 28.06852763136394,
+          "unit": "%"
+        },
+        "smsp__warps_active.avg.per_cycle_active": {
+          "value": 1.7426957179699443,
+          "unit": "warp"
+        }
+      }
+    },
+    "warning": "NCU app-range profiling changes timing/concurrency; use CUDA-event timings above for ranking. Stall percentages are not wall-time fractions."
+  }
+}

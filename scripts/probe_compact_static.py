@@ -117,6 +117,7 @@ def run(d, states, kernels, plan, reset, p, i, args):
                 blocks=plan[0].shape[1],
                 response=response,
                 response_blocks=(contact_jobs.shape[1] + 15) // 16,
+                profile=args.historical_profile,
             )
             if args.coop_historical
             else None
