@@ -79,11 +79,13 @@ def run(a):
                 end.synchronize()
                 samples.append(start.elapsed_time(end))
                 last_begin["event"] = start
+            last_begin["samples_ms"] = samples
             return float(np.median(samples))
 
         warm_q = np.stack([w.positions() for w in s.worlds])
         warm_v = np.stack([w.velocity.cpu().numpy() for w in s.worlds])
         base = measure(s.graph)
+        base_samples = last_begin["samples_ms"]
         if a.nsight:
             restore()
             torch.cuda.synchronize()
@@ -260,8 +262,11 @@ def run(a):
                 ],
                 sweeps=s.sweeps,
                 base_gpu_ms=base,
+                base_gpu_samples_ms=base_samples,
                 paired_gpu_ms=float(np.median(paired_gpu_samples)),
+                paired_gpu_samples_ms=paired_gpu_samples,
                 complete_step_ms=complete,
+                complete_step_samples_ms=complete_samples,
                 complete_step_percentiles_ms=dict(
                     zip(
                         ("p50", "p95", "p99"),
@@ -271,6 +276,8 @@ def run(a):
                 setup_warm_capture_seconds=setup_seconds,
                 complete_world_substeps_per_second=worlds * 1000 / complete,
                 instrumented_gpu_ms=instrumented,
+                instrumented_gpu_samples_ms=last_begin["samples_ms"],
+                stage_replay_gpu_ms=last_begin["samples_ms"][-1],
                 overhead_ratio=instrumented / base,
                 stage_ms=dict(sums),
                 stage_dispatches=dict(counts),

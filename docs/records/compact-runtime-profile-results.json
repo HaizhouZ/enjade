@@ -12,7 +12,15 @@
       "control": [
         [
           0,
-          33026,
+          32890,
+          1,
+          2,
+          32805,
+          0
+        ],
+        [
+          0,
+          32896,
           1,
           1,
           0,
@@ -20,7 +28,7 @@
         ],
         [
           0,
-          32796,
+          32964,
           1,
           1,
           0,
@@ -28,7 +36,7 @@
         ],
         [
           0,
-          32904,
+          32701,
           1,
           1,
           0,
@@ -36,7 +44,7 @@
         ],
         [
           0,
-          32721,
+          32806,
           1,
           1,
           0,
@@ -44,7 +52,7 @@
         ],
         [
           0,
-          32786,
+          32837,
           1,
           1,
           0,
@@ -52,7 +60,7 @@
         ],
         [
           0,
-          32770,
+          32993,
           1,
           1,
           0,
@@ -60,15 +68,7 @@
         ],
         [
           0,
-          32804,
-          1,
-          1,
-          0,
-          0
-        ],
-        [
-          0,
-          32832,
+          32707,
           1,
           1,
           0,
@@ -79,44 +79,73 @@
     }
   ],
   "sweeps": 50,
-  "base_gpu_ms": 37.945343017578125,
-  "paired_gpu_ms": 31.303680419921875,
-  "complete_step_ms": 31.438883001101203,
+  "base_gpu_ms": 34.86412811279297,
+  "base_gpu_samples_ms": [
+    40.86067199707031,
+    39.69126510620117,
+    34.86412811279297,
+    32.379905700683594,
+    32.83865737915039
+  ],
+  "paired_gpu_ms": 32.80384063720703,
+  "paired_gpu_samples_ms": [
+    32.81612777709961,
+    32.79872131347656,
+    32.76185607910156,
+    32.80384063720703,
+    33.079166412353516
+  ],
+  "complete_step_ms": 32.90520700102206,
+  "complete_step_samples_ms": [
+    32.96694600066985,
+    32.90401800040854,
+    32.871961000637384,
+    32.90520700102206,
+    33.18066299834754
+  ],
   "complete_step_percentiles_ms": {
-    "p50": 31.438883001101203,
-    "p95": 31.601294999563834,
-    "p99": 31.608133399422513
+    "p50": 32.90520700102206,
+    "p95": 33.137919598812005,
+    "p99": 33.172114318440435
   },
-  "setup_warm_capture_seconds": 7.842845211998792,
-  "complete_world_substeps_per_second": 254.46196672190248,
-  "instrumented_gpu_ms": 40.006656646728516,
-  "overhead_ratio": 1.0543232308690815,
+  "setup_warm_capture_seconds": 7.502674234001461,
+  "complete_world_substeps_per_second": 243.12261581431514,
+  "instrumented_gpu_ms": 41.401344299316406,
+  "instrumented_gpu_samples_ms": [
+    41.33366394042969,
+    41.54572677612305,
+    41.373695373535156,
+    41.401344299316406,
+    41.49657440185547
+  ],
+  "stage_replay_gpu_ms": 41.49657440185547,
+  "overhead_ratio": 1.1875055118365254,
   "stage_ms": {
-    "integration/reference": 0.056319999508559704,
-    "compact tables": 0.013311999849975109,
-    "compact prior": 0.08396799862384796,
-    "solver material_prepare": 0.1013759970664978,
-    "search coverage": 0.8477760041132569,
-    "search cache commit": 0.18124800315126777,
-    "BVH refit": 0.3602560004219413,
-    "cached discovery": 2.6098879885394126,
-    "cached narrow phase": 2.2560640051960945,
-    "plane query": 0.9540480077266693,
-    "contact CSR": 1.2415679872501642,
-    "history lookup": 0.7526400024071336,
-    "solver dat": 2.195935997646302,
-    "compact apply": 6.609919985756278,
+    "integration/reference": 0.05632000043988228,
+    "compact tables": 0.01228800043463707,
+    "compact prior": 0.08294399827718735,
+    "solver material_prepare": 0.10035199671983719,
+    "search coverage": 0.8538879966363311,
+    "search cache commit": 0.1914880028925836,
+    "BVH refit": 0.36121600051410496,
+    "cached discovery": 2.864960017381236,
+    "cached narrow phase": 2.267456006258726,
+    "plane query": 0.9585920013487339,
+    "contact CSR": 1.2324479876551777,
+    "history lookup": 0.7434240048751235,
+    "solver dat": 2.1920639942400157,
+    "compact apply": 6.618047994561493,
     "solver prediction_apply": 0.02457600086927414,
-    "BVH grow": 0.3664000011049211,
-    "compact contact_prepare": 0.894976019859314,
-    "solver contact_prepare": 1.0065919682383537,
-    "compact contact_response": 2.6058240542188287,
-    "compact uniform": 9.440256100147963,
-    "compact generic": 11.472159991040826,
-    "solver local": 16.07897613197565,
-    "solver apply": 7.486464120447636,
-    "dual/history snapshot": 0.9123840294778347,
-    "history index": 0.27331199729815125,
+    "BVH grow": 0.440224003046751,
+    "compact contact_prepare": 0.8994880188256502,
+    "solver contact_prepare": 1.0076159685850143,
+    "compact contact_response": 2.6448320504277945,
+    "compact generic": 12.948063997551799,
+    "compact uniform": 11.733568036928773,
+    "solver local": 17.11734399944544,
+    "solver apply": 7.496704103425145,
+    "dual/history snapshot": 0.9205760229378939,
+    "history index": 0.26303999638184905,
     "health": 0.005119999870657921
   },
   "stage_dispatches": {
@@ -139,8 +168,8 @@
     "compact contact_prepare": 50,
     "solver contact_prepare": 50,
     "compact contact_response": 400,
-    "compact uniform": 400,
     "compact generic": 400,
+    "compact uniform": 400,
     "solver local": 400,
     "solver apply": 400,
     "dual/history snapshot": 50,
@@ -150,16 +179,359 @@
   "sampled_sweep": null,
   "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency. Sampled-sweep selection, when set, reports only that zero-based sweep; do not treat it as a complete-step stage total. compact uniform/generic overlap; never sum their times as critical path. Parent solver spans include nested instrumentation events. Timings are not stall or pure-arithmetic measurements.",
   "nonoverlapping_stage_ms": {
-    "local incl response / joins": 16.07897613197565,
-    "apply incl Q16": 7.51104012131691,
-    "search / geometry / CSR / history": 9.569887999910861,
-    "per-color DAT": 2.195935997646302,
-    "contact cache refresh": 1.0065919682383537,
-    "dual / snapshot / index": 1.185696026775986,
-    "material tables / prior": 0.1013759970664978,
-    "integration / health": 0.061439999379217625
+    "local incl response / joins": 17.11734399944544,
+    "apply incl Q16": 7.521280104294419,
+    "search / geometry / CSR / history": 9.913696020608768,
+    "per-color DAT": 2.1920639942400157,
+    "contact cache refresh": 1.0076159685850143,
+    "dual / snapshot / index": 1.183616019319743,
+    "material tables / prior": 0.10035199671983719,
+    "integration / health": 0.0614400003105402
   },
-  "local_core_span_per_sweep_us": 240.54348725825548,
-  "local_core_overlap_per_sweep_us": 177.7048345655203,
-  "uninstrumented_warning": "Early base GPU batch37.945ms versus later public-step paired GPU31.304ms; warm clocks/background differ. Use paired31.304/31.439ms for public-step scope, instrumented40.007ms only for stage breakdown. Not an interleaved split/compact benchmark."
+  "unwrapped_gpu_ms": 2.399166298331693,
+  "local_core_span_per_sweep_us": 261.5123978257179,
+  "local_core_overlap_per_sweep_us": 232.1202428638935,
+  "local_response_per_sweep_us": 52.89664100855589,
+  "local_other_span_per_sweep_us": 27.937841154634953,
+  "uninstrumented_warning": "Initial GPU samples vary 32.380\u201340.861 ms; paired public-step GPU samples are 32.762\u201333.079 ms. Use paired GPU and public-step medians for latency. Stage sums and timeline belong to the final instrumented replay (41.496574 ms), not the instrumented median. Do not normalize instrumented stages into production timings. Not an interleaved historical comparison.",
+  "provenance": {
+    "date": "2026-09-26",
+    "implementation_commit": "1379469",
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "vertices_per_world": 6603,
+    "colors": 8,
+    "dt_seconds": 0.0020833333333333333,
+    "command": "scripts/profile_runtime_worlds.py --pipeline compact2 --worlds 8 --sweeps 50 --repeats 5 --search-reuse --local-dat --output results/compact-runtime-profile.json",
+    "configuration": "two workers per vertex/world; minimum 6 blocks/SM annotation; generic submitted first"
+  },
+  "sweep26_timeline": [
+    {
+      "stage": "compact contact_response",
+      "start_us": 22579.200744628906,
+      "duration_us": 7.168000098317862
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 22587.392807006836,
+      "duration_us": 37.88800165057182
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 22588.415145874023,
+      "duration_us": 32.76799991726875
+    },
+    {
+      "stage": "solver local",
+      "start_us": 22578.176498413086,
+      "duration_us": 48.128001391887665
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 22628.35121154785,
+      "duration_us": 5.119999870657921
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 22635.520935058594,
+      "duration_us": 16.383999958634377
+    },
+    {
+      "stage": "solver apply",
+      "start_us": 22634.496688842773,
+      "duration_us": 19.45599913597107
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 22656.0001373291,
+      "duration_us": 6.144000217318535
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 22663.16795349121,
+      "duration_us": 26.623999699950218
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 22664.19219970703,
+      "duration_us": 21.503999829292297
+    },
+    {
+      "stage": "solver local",
+      "start_us": 22654.97589111328,
+      "duration_us": 35.840000957250595
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 22692.86346435547,
+      "duration_us": 5.119999870657921
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 22700.031280517578,
+      "duration_us": 16.448000445961952
+    },
+    {
+      "stage": "solver apply",
+      "start_us": 22699.00894165039,
+      "duration_us": 18.432000651955605
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 22719.4881439209,
+      "duration_us": 6.144000217318535
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 22726.655960083008,
+      "duration_us": 32.76799991726875
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 22728.70445251465,
+      "duration_us": 31.74399957060814
+    },
+    {
+      "stage": "solver local",
+      "start_us": 22718.463897705078,
+      "duration_us": 44.03200000524521
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 22763.519287109375,
+      "duration_us": 4.095999989658594
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 22770.687103271484,
+      "duration_us": 20.479999482631683
+    },
+    {
+      "stage": "solver apply",
+      "start_us": 22769.664764404297,
+      "duration_us": 22.52800017595291
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 22794.240951538086,
+      "duration_us": 7.168000098317862
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 22802.431106567383,
+      "duration_us": 30.719999223947525
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 22803.455352783203,
+      "duration_us": 31.007999554276466
+    },
+    {
+      "stage": "solver local",
+      "start_us": 22793.216705322266,
+      "duration_us": 43.007999658584595
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 22837.247848510742,
+      "duration_us": 5.119999870657921
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 22844.41566467285,
+      "duration_us": 16.383999958634377
+    },
+    {
+      "stage": "solver apply",
+      "start_us": 22843.39141845703,
+      "duration_us": 18.432000651955605
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 22863.872528076172,
+      "duration_us": 6.144000217318535
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 22871.04034423828,
+      "duration_us": 33.85600075125694
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 22873.088836669922,
+      "duration_us": 28.672000393271446
+    },
+    {
+      "stage": "solver local",
+      "start_us": 22862.84828186035,
+      "duration_us": 43.007999658584595
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 22906.879425048828,
+      "duration_us": 5.119999870657921
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 22914.047241210938,
+      "duration_us": 17.40800030529499
+    },
+    {
+      "stage": "solver apply",
+      "start_us": 22913.02490234375,
+      "duration_us": 19.45599913597107
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 22934.528350830078,
+      "duration_us": 6.3680000603199005
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 22942.720413208008,
+      "duration_us": 30.719999223947525
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 22943.744659423828,
+      "duration_us": 28.672000393271446
+    },
+    {
+      "stage": "solver local",
+      "start_us": 22933.504104614258,
+      "duration_us": 40.95999896526337
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 22975.488662719727,
+      "duration_us": 6.144000217318535
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 22983.680725097656,
+      "duration_us": 16.383999958634377
+    },
+    {
+      "stage": "solver apply",
+      "start_us": 22982.656478881836,
+      "duration_us": 18.432000651955605
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 23003.135681152344,
+      "duration_us": 6.144000217318535
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 23010.303497314453,
+      "duration_us": 31.90400078892708
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 23011.327743530273,
+      "duration_us": 29.69600073993206
+    },
+    {
+      "stage": "solver local",
+      "start_us": 23002.111434936523,
+      "duration_us": 41.98399931192398
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 23045.120239257812,
+      "duration_us": 6.144000217318535
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 23053.312301635742,
+      "duration_us": 16.383999958634377
+    },
+    {
+      "stage": "solver apply",
+      "start_us": 23052.288055419922,
+      "duration_us": 18.432000651955605
+    },
+    {
+      "stage": "compact contact_response",
+      "start_us": 23072.76725769043,
+      "duration_us": 6.144000217318535
+    },
+    {
+      "stage": "compact generic",
+      "start_us": 23079.93507385254,
+      "duration_us": 30.719999223947525
+    },
+    {
+      "stage": "compact uniform",
+      "start_us": 23081.98356628418,
+      "duration_us": 32.76799991726875
+    },
+    {
+      "stage": "solver local",
+      "start_us": 23071.744918823242,
+      "duration_us": 44.03200000524521
+    },
+    {
+      "stage": "solver dat",
+      "start_us": 23116.80030822754,
+      "duration_us": 5.119999870657921
+    },
+    {
+      "stage": "compact apply",
+      "start_us": 23123.96812438965,
+      "duration_us": 16.383999958634377
+    },
+    {
+      "stage": "solver apply",
+      "start_us": 23122.943878173828,
+      "duration_us": 18.432000651955605
+    }
+  ],
+  "endpoint_check": {
+    "warm_q": true,
+    "warm_v": true,
+    "end_q": true,
+    "end_v": true,
+    "counts": [
+      [
+        178,
+        5600,
+        0
+      ],
+      [
+        179,
+        5599,
+        0
+      ],
+      [
+        175,
+        5597,
+        0
+      ],
+      [
+        180,
+        5600,
+        0
+      ],
+      [
+        174,
+        5597,
+        0
+      ],
+      [
+        179,
+        5598,
+        0
+      ],
+      [
+        181,
+        5601,
+        0
+      ],
+      [
+        163,
+        5589,
+        0
+      ]
+    ]
+  }
 }
