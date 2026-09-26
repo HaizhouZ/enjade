@@ -80,15 +80,18 @@ def run(
     # Same-state GPU comparison, using existing tolerances. Readback only compares
     # outputs; there is no CPU physics implementation.
     mutable = ("AllD", "ContactH", "ContactPrevious", "Factors")
+    check_components = 2 if old.get("double_vertices") else 1
     backups = {}
     for key in mutable:
         ptr = C.c_uint64()
-        d.call("cuMemAlloc_v2", C.byref(ptr), C.c_size_t(strides[key]))
+        d.call(
+            "cuMemAlloc_v2", C.byref(ptr), C.c_size_t(strides[key] * check_components)
+        )
         d.call(
             "cuMemcpyDtoDAsync_v2",
             ptr,
             buffers["Batch" + key],
-            C.c_size_t(strides[key]),
+            C.c_size_t(strides[key] * check_components),
             d.stream,
         )
         backups[key] = ptr
@@ -99,18 +102,18 @@ def run(
                 "cuMemcpyDtoDAsync_v2",
                 buffers["Batch" + key],
                 ptr,
-                C.c_size_t(strides[key]),
+                C.c_size_t(strides[key] * check_components),
                 d.stream,
             )
 
     outputs = {}
     for label, override in (("baseline", None), ("resident6", candidate)):
         restore()
-        sweep(1, override)
+        sweep(check_components, override)
         d.call("cuStreamSynchronize", d.stream)
         outputs[label] = {}
         for key in mutable:
-            out = np.empty(strides[key] // 4, np.float32)
+            out = np.empty(strides[key] * check_components // 4, np.float32)
             d.call(
                 "cuMemcpyDtoH_v2",
                 C.c_void_p(out.ctypes.data),
@@ -146,6 +149,13 @@ def run(
         "baseline4": (4, None),
         "resident1": (1, candidate),
     }
+    if old.get("double_vertices"):
+        variants = {
+            "baseline1": (1, None),
+            "baseline2": (2, None),
+            "resident1": (1, candidate),
+            "resident2": (2, candidate),
+        }
     profile = old.get("saturation_profile")
     repeats = 10 if profile else 50
     graphs = {}
@@ -190,8 +200,13 @@ def run(
                 samples[label].append(elapsed.value * 1000 / repeats)
                 clocks[label].append(clock.value)
         medians = {k: statistics.median(v) for k, v in samples.items()}
+        scope = "fixed-state response+local, generic first; 1/2/4 independently allocated 8-world groups. Response launches scale per group; local grid.y scales with groups. No DAT/apply/dual/search/integration. resident1 keeps original 8 worlds and changes compiler residency hint only."
+        if old.get("double_vertices"):
+            scope = "8 worlds, 6603 versus 13206 vertices/world, using two disconnected copies per world to preserve eight colors and incidence-degree distribution. Independent state per component; no new cross-component contacts. Local grid.y grows; response runs once per component/color. Fixed-state response+local only; excludes DAT/apply/dual/search/integration. Same two workers and 128 threads/block."
         report = dict(
-            scope="fixed-state response+local, generic first; 1/2/4 independently allocated 8-world groups. Response launches scale per group; local grid.y scales with groups. No DAT/apply/dual/search/integration. resident1 keeps original 8 worlds and changes compiler residency hint only.",
+            scope=scope,
+            worlds=8,
+            vertices_per_world={k: 6603 * v[0] for k, v in variants.items()},
             checks=checks,
             baseline_resource=baseline_resource,
             resident_resource=resources,
@@ -202,9 +217,12 @@ def run(
                 k: 6603 * 8 * variants[k][0] * 1e6 / v for k, v in medians.items()
             },
         )
-        Path("results/compact-saturation.json").write_text(
-            json.dumps(report, indent=2) + "\n"
+        output = (
+            "results/compact-double-vertices.json"
+            if old.get("double_vertices")
+            else "results/compact-saturation.json"
         )
+        Path(output).write_text(json.dumps(report, indent=2) + "\n")
         print("SATURATION_RESULT", json.dumps(report), flush=True)
         d.call("cuEventDestroy", start)
         d.call("cuEventDestroy", end)

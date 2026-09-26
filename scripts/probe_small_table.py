@@ -31,8 +31,10 @@ def main():
     parser.add_argument("--coop-check-only", action="store_true")
     parser.add_argument("--coop-historical", action="store_true")
     parser.add_argument("--coop-saturation", action="store_true")
+    parser.add_argument("--double-vertices", action="store_true")
     parser.add_argument(
-        "--saturation-profile", choices=("baseline1", "baseline4", "resident1")
+        "--saturation-profile",
+        choices=("baseline1", "baseline2", "baseline4", "resident1", "resident2"),
     )
     parser.add_argument(
         "--historical-profile",
