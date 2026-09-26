@@ -1,0 +1,165 @@
+{
+  "worlds": 8,
+  "pipeline": "compact2",
+  "frame": 110,
+  "search_reuse": true,
+  "local_dat": true,
+  "local_schedule": "contiguous",
+  "fused_history": true,
+  "cache_slack": 0.001,
+  "cache": [
+    {
+      "control": [
+        [
+          0,
+          33026,
+          1,
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          32796,
+          1,
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          32904,
+          1,
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          32721,
+          1,
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          32786,
+          1,
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          32770,
+          1,
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          32804,
+          1,
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          32832,
+          1,
+          1,
+          0,
+          0
+        ]
+      ],
+      "bytes": 105360256
+    }
+  ],
+  "sweeps": 50,
+  "base_gpu_ms": 37.945343017578125,
+  "paired_gpu_ms": 31.303680419921875,
+  "complete_step_ms": 31.438883001101203,
+  "complete_step_percentiles_ms": {
+    "p50": 31.438883001101203,
+    "p95": 31.601294999563834,
+    "p99": 31.608133399422513
+  },
+  "setup_warm_capture_seconds": 7.842845211998792,
+  "complete_world_substeps_per_second": 254.46196672190248,
+  "instrumented_gpu_ms": 40.006656646728516,
+  "overhead_ratio": 1.0543232308690815,
+  "stage_ms": {
+    "integration/reference": 0.056319999508559704,
+    "compact tables": 0.013311999849975109,
+    "compact prior": 0.08396799862384796,
+    "solver material_prepare": 0.1013759970664978,
+    "search coverage": 0.8477760041132569,
+    "search cache commit": 0.18124800315126777,
+    "BVH refit": 0.3602560004219413,
+    "cached discovery": 2.6098879885394126,
+    "cached narrow phase": 2.2560640051960945,
+    "plane query": 0.9540480077266693,
+    "contact CSR": 1.2415679872501642,
+    "history lookup": 0.7526400024071336,
+    "solver dat": 2.195935997646302,
+    "compact apply": 6.609919985756278,
+    "solver prediction_apply": 0.02457600086927414,
+    "BVH grow": 0.3664000011049211,
+    "compact contact_prepare": 0.894976019859314,
+    "solver contact_prepare": 1.0065919682383537,
+    "compact contact_response": 2.6058240542188287,
+    "compact uniform": 9.440256100147963,
+    "compact generic": 11.472159991040826,
+    "solver local": 16.07897613197565,
+    "solver apply": 7.486464120447636,
+    "dual/history snapshot": 0.9123840294778347,
+    "history index": 0.27331199729815125,
+    "health": 0.005119999870657921
+  },
+  "stage_dispatches": {
+    "integration/reference": 3,
+    "compact tables": 1,
+    "compact prior": 1,
+    "solver material_prepare": 1,
+    "search coverage": 51,
+    "search cache commit": 51,
+    "BVH refit": 31,
+    "cached discovery": 102,
+    "cached narrow phase": 51,
+    "plane query": 51,
+    "contact CSR": 153,
+    "history lookup": 51,
+    "solver dat": 401,
+    "compact apply": 401,
+    "solver prediction_apply": 1,
+    "BVH grow": 100,
+    "compact contact_prepare": 50,
+    "solver contact_prepare": 50,
+    "compact contact_response": 400,
+    "compact uniform": 400,
+    "compact generic": 400,
+    "solver local": 400,
+    "solver apply": 400,
+    "dual/history snapshot": 50,
+    "history index": 50,
+    "health": 1
+  },
+  "sampled_sweep": null,
+  "scope": "Same frame109 native incoming q/v with original frame110 roots, one warm substep then restored matched state. Complete step includes root assignment, graph submission, status reset, device completion and health readback; excludes state restoration, target construction/upload and rendering. CUDA events add overhead. Stage sums from final instrumented replay, not normal production latency. Sampled-sweep selection, when set, reports only that zero-based sweep; do not treat it as a complete-step stage total. compact uniform/generic overlap; never sum their times as critical path. Parent solver spans include nested instrumentation events. Timings are not stall or pure-arithmetic measurements.",
+  "nonoverlapping_stage_ms": {
+    "local incl response / joins": 16.07897613197565,
+    "apply incl Q16": 7.51104012131691,
+    "search / geometry / CSR / history": 9.569887999910861,
+    "per-color DAT": 2.195935997646302,
+    "contact cache refresh": 1.0065919682383537,
+    "dual / snapshot / index": 1.185696026775986,
+    "material tables / prior": 0.1013759970664978,
+    "integration / health": 0.061439999379217625
+  },
+  "local_core_span_per_sweep_us": 240.54348725825548,
+  "local_core_overlap_per_sweep_us": 177.7048345655203,
+  "uninstrumented_warning": "Early base GPU batch37.945ms versus later public-step paired GPU31.304ms; warm clocks/background differ. Use paired31.304/31.439ms for public-step scope, instrumented40.007ms only for stage breakdown. Not an interleaved split/compact benchmark."
+}

@@ -1,0 +1,52 @@
+{
+  "scope": "8worlds x6603, original8colors, fixedQ; response+local, preparation/DAT/apply/dual/search/integration excluded in BOTH variants. Compact2 uses its authorized FP16 state/parameter encoding; old version preserves its prior encoding. Not dynamic equivalence or complete substep timing.",
+  "samples_us": {
+    "old_contact_cache": [
+      279.2038345336914,
+      279.8796844482422,
+      277.4630355834961,
+      279.736328125,
+      277.62304306030273,
+      279.9616050720215
+    ],
+    "compact2": [
+      292.96640396118164,
+      291.93599700927734,
+      293.06495666503906,
+      291.8400001525879,
+      293.0892753601074,
+      291.7375946044922
+    ]
+  },
+  "clocks_mhz": {
+    "old_contact_cache": [
+      1890,
+      1890,
+      1890,
+      1890,
+      1890,
+      1890
+    ],
+    "compact2": [
+      1890,
+      1890,
+      1890,
+      1890,
+      1890,
+      1890
+    ]
+  },
+  "median_us": {
+    "old_contact_cache": 279.4700813293457,
+    "compact2": 292.4512004852295
+  },
+  "historical_binary_resource": {
+    "registers": 133,
+    "local_bytes": 0,
+    "static_shared_bytes": 0,
+    "source_sha256": "1e6dfb8b2b543358af8c54f6b5c30a8789c4c663fbeba9c7b2d75edd2de13e45",
+    "cubin_sha256": "cdee24fdb6bef8ce98f6682d4d659bd931547ea88ce5d698fd8f0aa8b962ed2a",
+    "threads": 128
+  },
+  "regression_percent": 4.644904776259762
+}

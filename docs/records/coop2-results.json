@@ -568,5 +568,7 @@
       }
     }
   },
-  "production_runtime_integrated": false
+  "production_runtime_integrated": true,
+  "runtime_evidence": "compact-runtime-results.json",
+  "runtime_scope_note": "Original normal_timing remains frozen-state evidence; current dynamic layout and full timing are separate."
 }
