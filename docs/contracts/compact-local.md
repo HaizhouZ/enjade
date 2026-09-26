@@ -9,3 +9,5 @@
 5. 直接使用运行时主状态视图，不增加每色全状态转置。材料Q16和参数表仍跨world连续；主FP32状态/接触输入按现有运行时布局读取。此布局适配与原独立测试不同，需重新测量，不能继承单算子性能倍率。
 6. 材料/rest修改、拓扑替换和reset使对应plan/编码失效并重建，CUDA graph同步失效。不同拓扑不得共用binding。编码非有限/溢出使step失败，不静默clamp。
 7. GPU验证：同状态与同编码对照；逐色演化并保留原FP32误差量；动态接触新增/删除/材料编辑/替换/reset；至少包含cloth和tet及异构world。之后原抓布预算下运行完整substep并统计timing，不以capture成功代表抓取成功。
+
+用户追加保留增加驻留warp：正式两线程local采用当前CUDA后端的最少6 blocks/SM编译提示，通过TileLang官方annotation表达；每vertex/world仍两worker，数值body与线程布局不变。两独立local分支先提交generic，再提交uniform，汇合后执行原DAT/apply。提示不承诺实际达到6个驻留block或特定提速；后端设置集中管理，不改变数值宏。

@@ -8,6 +8,21 @@ from .fields import Field
 CORE = ("AllI", "AllF", "AllQ", "AllD", "Factors", "AllLam", "AllKs")
 
 
+def local_residency(source):
+    """Attach the selected backend policy using TileLang's official annotation."""
+    tree = ast.parse(source)
+    tree.body.insert(
+        0,
+        ast.parse("from vertex_lab.tile_backend import compact_local_residency").body[
+            0
+        ],
+    )
+    factory = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
+    main = next(n for n in factory.body if isinstance(n, ast.FunctionDef))
+    main.body[0].body.insert(0, ast.parse("compact_local_residency()").body[0])
+    return ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+
+
 def world_major(source, worlds):
     """Bind primary runtime arrays directly; compact auxiliary arrays stay SoA."""
     tree = ast.parse(source)

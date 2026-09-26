@@ -162,3 +162,14 @@ NCU app-range、相同response+local、每图10轮：
 翻倍方式为每个world放两份不连接的原网格；颜色数、关联度及材料/接触分布保留，各组件状态独立、不新增跨组件接触，布局按组件分段、world间距仍8。此前将同样组件轴称为独立world组；对这个无跨组件作用的local计时，两种解释计算等价。这里明确不是连接布网格加密，不能推广其拓扑/缓存特征。response每色按组件调用，两份时由1次变2次；该成本已包含，local分支数量不变，grid.y从1变2。未改正式路径。
 
 证据compact-double-vertices-results.json；复现`bash scripts/check_compact_static.sh uniform-coop --coop-saturation --coop-components 4 --double-vertices`。组件分配最多4份是复用既有准备器，计时仅1/2份，其余不访问，不把多余分配计成有效工作。
+
+## 保留增加驻留warp（用户：就这样吧，保留增加驻留warp）
+
+- [x] 通过TileLang官方annotate_min_blocks_per_sm(6)将已选驻留提示用于正式两线程local，并保留先提交generic的顺序；不改数值body。
+- [x] 运行必要GPU数值/真实状态检查，记录生成代码与边界，不继续参数扫描。
+
+正式CompactLocal两分支使用后端macro封装的官方CUDA.annotate_min_blocks_per_sm(6)，不patch生成CUDA或依赖fixture cubin；先提交generic，汇合/DAT/apply规则保留。真实8world×6603生成__launch_bounds__(128,6)，实际两分支均80registers、48字节local-memory、12KiB共享内存，最多6 blocks/SM。保留已披露spill成本，不宣称消除该问题。
+
+原抓布frame109→目标110，GPU同状态16次local对同编码direct最大更新差2.3283064e−10m。随后默认compact2连续3个dt1/480、50sweep子步均有限、根部误差0、负tet0，最小体积比0.31856/0.42776/0.43423。相同输入各world最大位置差0.378/0.714/1.631mm，仍不宣称动态逐位等价或完整抓取成功。本次39.79/42.12/44.05ms为验证运行的公开step读数，不是配对性能benchmark，不据此重算提速。完整状态与实际编译资源在compact-residency-runtime-results.json。
+
+初次检查因systemd环境没有CUDA_HOME/toolchain PATH而未找到编译target；补齐环境后通过，没有改物理或验证阈值。数值body、默认颜色和材料/接触模型未变。CP4关于spill与未饱和的后续优化仍开放，按用户要求停止当前参数探索。

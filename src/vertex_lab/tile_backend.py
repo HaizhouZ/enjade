@@ -24,6 +24,12 @@ def grid_barrier():
     CUDA.sync_grid()
 
 
+@CUDA.macro
+def compact_local_residency():
+    """Selected compact2 CUDA compiler hint; numerical work/layout is unchanged."""
+    CUDA.annotate_min_blocks_per_sm(6)
+
+
 def component_exchange(value, coordinate, mask):
     """Materialize a collective before any lane-dependent consumer branch."""
     scalar = CUDA.alloc_var(

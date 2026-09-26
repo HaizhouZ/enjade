@@ -1,0 +1,157 @@
+{
+  "paired": {
+    "pipeline": "paired",
+    "worlds": 8,
+    "sweeps": 2,
+    "dt": 0.0020833333333333333,
+    "same_state_local_max_error_m": 2.3283064365386963e-10,
+    "same_state_local_calls": 16,
+    "source_frame": 109,
+    "target_frame": 110,
+    "rows": [
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.523286759853363,
+        "cloth_max_z_mm": 9.587307929992676,
+        "loaded_contacts": [
+          0,
+          37
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          0.25147420167922974
+        ],
+        "max_contact_depth_mm": 0.10033214092254639,
+        "min_tet_volume_ratio": 0.0901470558239836,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5700343251228333,
+        "candidates": 176,
+        "contacts": 5598,
+        "step": 0,
+        "complete_ms": 608.0322429988883,
+        "world_position_difference_m": 4.656612873077393e-10
+      }
+    ],
+    "scope": "Three evolving substeps from recorded contact state; not a full grasp-success test."
+  },
+  "dynamic": {
+    "pipeline": "compact2",
+    "worlds": 8,
+    "sweeps": 50,
+    "dt": 0.0020833333333333333,
+    "same_state_local_max_error_m": null,
+    "same_state_local_calls": 0,
+    "source_frame": 109,
+    "target_frame": 110,
+    "rows": [
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5248990058898926,
+        "cloth_max_z_mm": 9.834047317504883,
+        "loaded_contacts": [
+          0,
+          47
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.6715023517608643
+        ],
+        "max_contact_depth_mm": 0.1328982561826706,
+        "min_tet_volume_ratio": 0.3185554757167631,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5702793598175049,
+        "candidates": 177,
+        "contacts": 5598,
+        "step": 0,
+        "complete_ms": 39.78905500116525,
+        "world_position_difference_m": 0.0003784000873565674
+      },
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5269455313682556,
+        "cloth_max_z_mm": 9.878518104553223,
+        "loaded_contacts": [
+          0,
+          42
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.550957679748535
+        ],
+        "max_contact_depth_mm": 0.06880316138267517,
+        "min_tet_volume_ratio": 0.42775776447679803,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5705016851425171,
+        "candidates": 167,
+        "contacts": 5591,
+        "step": 1,
+        "complete_ms": 42.12218400061829,
+        "world_position_difference_m": 0.0007139742374420166
+      },
+      {
+        "frame": 110,
+        "cloth_mean_z_mm": 0.5283051133155823,
+        "cloth_max_z_mm": 9.884325981140137,
+        "loaded_contacts": [
+          0,
+          40
+        ],
+        "normal_force_sum_N": [
+          0.0,
+          2.2409543991088867
+        ],
+        "max_contact_depth_mm": 0.12523412704467773,
+        "min_tet_volume_ratio": 0.43422679019534455,
+        "negative_tets": 0,
+        "max_root_error_m": 0.0,
+        "max_abs_xy_m": 0.5704664587974548,
+        "candidates": 193,
+        "contacts": 5607,
+        "step": 2,
+        "complete_ms": 44.05280400169431,
+        "world_position_difference_m": 0.0016312003135681152
+      }
+    ],
+    "local_metadata": [
+      {
+        "order": [
+          "generic",
+          "uniform"
+        ],
+        "hashes": {
+          "tables": "9d7722f7f219bb707a67807dc6901ce2d6222b1de6e06e5d29332834f974abb3",
+          "prior": "faf731db64e20c1b04f4b99ed028d62f1509e4ec8f70de50fa00bc326ece7c6e",
+          "apply": "183cd056d66a6e76938f68148745b1035f452873aea16d61a72d613ce094fa39",
+          "contact_prepare": "951f388d9a61aa6cbcde460ae7b88aebde04fe7c598f806e3196a516a2ce09e6",
+          "contact_response": "faff057fc3f897d49f2e2afe930cf5865fcd55757e3e6ec5a75809332ff0171e",
+          "uniform": "01b78de4043b68b6a5c3ccb8043f2ec6b24a7dd8d0f07ffcc267e98a704bcc16",
+          "generic": "dc88c2322c0a65f491602eafaa7e12072f8c1b4f676d8f8c8afb580acc4cdf17"
+        },
+        "resources": {
+          "generic": {
+            "max_threads_per_block": 128,
+            "shared_bytes": 0,
+            "local_bytes_per_thread": 48,
+            "registers_per_thread": 80,
+            "dynamic_shared_bytes": 12288,
+            "compiler_threads_per_block": 128,
+            "max_resident_blocks_per_SM": 6
+          },
+          "uniform": {
+            "max_threads_per_block": 128,
+            "shared_bytes": 0,
+            "local_bytes_per_thread": 48,
+            "registers_per_thread": 80,
+            "dynamic_shared_bytes": 12288,
+            "compiler_threads_per_block": 128,
+            "max_resident_blocks_per_SM": 6
+          }
+        }
+      }
+    ],
+    "scope": "Three evolving substeps from recorded contact state; not a full grasp-success test."
+  }
+}

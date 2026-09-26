@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 
 import numpy as np
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from vertex_lab.model import Model
 from vertex_lab.runtime import Simulation
 from vertex_lab.compact_local import CompactLocal
+from vertex_lab.tile_backend import kernel_resources
 from check_compact_runtime import make_oracle
 from simulate_grasp import metrics, volumes
 
@@ -36,6 +38,23 @@ def run(a):
     )
     if a.pipeline == "direct":
         make_oracle(sim)
+    local_metadata = []
+    if a.pipeline in ("compact2", "paired"):
+        for batch in sim.runtime_batches:
+            local = batch.compact_local
+            resources = {}
+            for name in local.local_names:
+                kernel = local.kernels[name][0]
+                assert re.search(
+                    r"__launch_bounds__\(\d+, 6\)", kernel.get_kernel_source()
+                )
+                # This fixture's shared partial-sum array determines its allocation.
+                resources[name] = kernel_resources(
+                    kernel, 24 * 8 * 2 * local.worlds * 4
+                )
+            local_metadata.append(
+                dict(order=local.local_names, hashes=local.hashes, resources=resources)
+            )
     comparisons = []
     if a.pipeline == "paired":
         assert len(sim.groups) == 1
@@ -112,6 +131,7 @@ def run(a):
                 source_frame=a.frame - 1,
                 target_frame=a.frame,
                 rows=rows,
+                local_metadata=local_metadata,
                 scope="Three evolving substeps from recorded contact state; not a full grasp-success test.",
             ),
             indent=2,

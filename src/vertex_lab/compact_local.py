@@ -13,7 +13,12 @@ from .compact_static_plan import build_compact_static_plan, merge_static_groups
 from .compact_static_codegen import arguments, local_source, stage_source
 from .compact_uniform_codegen import uniform_source
 from .compact_cooperative_codegen import cooperative_source
-from .compact_runtime_codegen import apply_status, contact_source, world_major
+from .compact_runtime_codegen import (
+    apply_status,
+    contact_source,
+    local_residency,
+    world_major,
+)
 from .fields import Field
 from .vertex_ordering import reorder_model
 
@@ -135,6 +140,7 @@ class CompactLocal:
                     counts=counts,
                     aliases=grouping.counts[1],
                 )
+                source = local_residency(source)
             self._add(name, world_major(source, self.worlds))
             self.bindings[name] = {
                 k: torch.as_tensor(v, device="cuda") for k, v in grouping.arrays.items()
@@ -144,6 +150,8 @@ class CompactLocal:
                     counts, dtype=torch.int32, device="cuda"
                 )
             self.local_names.append(name)
+        # Independent branches retain the color-entry snapshot and join before DAT.
+        self.local_names.sort(key=lambda name: name != "generic")
         self.fork = torch.cuda.Event()
         self.streams = {name: torch.cuda.Stream() for name in self.local_names}
         self.done = {name: torch.cuda.Event() for name in self.local_names}
