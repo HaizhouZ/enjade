@@ -4,6 +4,7 @@
 import numpy as np
 import torch
 from .tile_search_guard import CacheGuard
+from .tile_types import GeometryState
 
 
 class SearchCache:
@@ -160,16 +161,9 @@ class SearchCache:
                 predict,
             )
         self.emit(
-            i,
-            f,
-            q,
-            batch.rest,
-            batch.count,
-            batch.keys,
-            batch.settings,
-            self.pairs,
-            self.axes,
-            self.control,
+            GeometryState(
+                i, f, q, batch.count, batch.keys, batch.settings, self.grouped.geometry
+            ),
             predict,
         )
 

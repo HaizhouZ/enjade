@@ -230,11 +230,11 @@ class CompactLocal:
 
     def _register(self, name, kernel):
         function = kernel.prim_func
+        # Buffer aliases inside macros may rename buffer_map entries. Bind the
+        # stable entry-point handles instead of those internal view names.
         names = tuple(
-            (
-                function.buffer_map[p].name if p in function.buffer_map else p.name
-                for p in function.params
-            )
+            p.name.removesuffix("_handle") if p in function.buffer_map else p.name
+            for p in function.params
         )
         self.kernels[name] = (kernel, names)
         self.hashes[name] = hashlib.sha256(

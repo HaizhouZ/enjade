@@ -4,7 +4,7 @@
 import tilelang.language.common as T
 from .tile_backend import jit
 from .tile_math import signed_floor
-from .tile_math import prior_membrane_metric, bend_geometry
+from .tile_math import prior_membrane_metric, prior_bending_angle
 from .world_pack import prepare_tet
 from .fields import Field
 
@@ -197,12 +197,6 @@ def make_material_prior(
                         "float32",
                         strides=(1,),
                     )
-                    Q = T.make_tensor(
-                        AllQ.access_ptr("rw", offset=w * (3 * n)),
-                        (n, 3),
-                        "float32",
-                        strides=(3, 1),
-                    )
                     if v < element_counts[0]:
                         metric = T.alloc_local((3,), "float32")
                         prior_membrane_metric(v, I, F, metric)
@@ -218,16 +212,13 @@ def make_material_prior(
                     if v < element_counts[1]:
                         theta = T.alloc_local((1,), "float32")
                         valid = T.alloc_local((1,), "int32")
-                        unused = T.alloc_local((3,), "float32")
                         theta[0] = 0.0
                         valid[0] = 0
                         if (
                             I[I[Field.edge_indices] + v * 4] >= 0
                             and I[I[Field.edge_indices] + v * 4 + 1] >= 0
                         ):
-                            bend_geometry(
-                                v, 0, I, F, Q, True, False, unused, theta, valid
-                            )
+                            prior_bending_angle(v, I, F, theta, valid)
                         AllF[w, layout[Field.prior_edge_angle] + v * 2] = theta[0]
                         AllF[w, layout[Field.prior_edge_angle] + v * 2 + 1] = T.float32(
                             valid[0]

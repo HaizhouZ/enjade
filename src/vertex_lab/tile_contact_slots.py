@@ -6,6 +6,7 @@ from .tile_backend import jit
 from .fields import Field
 from .tile_math import dot
 from .precompute_math import sym_index
+from .tile_types import ContactModel, ContactSlots
 
 
 @T.macro
@@ -21,16 +22,17 @@ def slot_hash(kind, left, right, size):
 
 
 @T.macro
-def slot_contact(
-    e, corner, p, wp, w, F, layout, Data, Response, Previous, force, h, Weights
-):
+def slot_contact(e, corner, p, w, contacts, system):
+    Data, Response = contacts.data, contacts.response
+    Previous, Weights = contacts.previous, contacts.weights
+    force, h = system.force, system.hessian
     weight = Weights[w, corner, e]
     for k in T.unroll(3):
         force[k] += weight * Response[w, k, e]
     alpha = weight * weight * Response[w, 3, e]
     beta = weight * weight * Response[w, 4, e]
-    da = alpha - Previous[wp, p, 0, w]
-    db = beta - Previous[wp, p, 1, w]
+    da = alpha - Previous[0, p, 0, w]
+    db = beta - Previous[0, p, 1, w]
     if da != 0:
         for a in T.unroll(3):
             h[a, a] += da
@@ -40,33 +42,16 @@ def slot_contact(
                 if b >= a:
                     h[a, b] += db * Data[w, 6 + sym_index(a, b, 3), e]
     if da != 0 or db != 0:
-        Previous[wp, p, 0, w] = alpha
-        Previous[wp, p, 1, w] = beta
+        Previous[0, p, 0, w] = alpha
+        Previous[0, p, 1, w] = beta
 
 
 @T.macro
-def publish_geometry(
-    world,
-    normal,
-    ids,
-    weights,
-    rho,
-    slot,
-    new,
-    first,
-    I,
-    F,
-    Settings,
-    Keys,
-    Ids,
-    Weights,
-    Data,
-    State,
-    Mask,
-    Degrees,
-    colors,
-    layout,
-):
+def publish_geometry(world, normal, ids, weights, rho, slot, new, first, model, slots):
+    I, F, Settings = model.integers, model.scalars, model.settings
+    colors, layout = model.colors, model.layout
+    Ids, Weights, Data, State = slots.ids, slots.weights, slots.data, slots.state
+    Mask, Degrees = slots.mask, slots.degrees
     tangent = T.alloc_local((3,), "float32")
     old = T.alloc_local((3,), "float32")
     weighted_old = T.alloc_local((3,), "float32")
@@ -140,25 +125,9 @@ def publish_geometry(
 
 
 @T.macro
-def publish_slot(
-    world,
-    row,
-    slot,
-    new,
-    first,
-    I,
-    F,
-    Settings,
-    Keys,
-    Ids,
-    Weights,
-    Data,
-    State,
-    Mask,
-    Degrees,
-    colors,
-    layout,
-):
+def publish_slot(world, row, slot, new, first, model, slots):
+    I, F = model.integers, model.scalars
+    layout = model.layout
     normal = T.alloc_local((3,), "float32")
     ids = T.alloc_local((4,), "int32")
     weights = T.alloc_local((4,), "float32")
@@ -176,18 +145,8 @@ def publish_slot(
         slot,
         new,
         first,
-        I,
-        F,
-        Settings,
-        Keys,
-        Ids,
-        Weights,
-        Data,
-        State,
-        Mask,
-        Degrees,
-        colors,
-        layout,
+        model,
+        slots,
     )
 
 
@@ -227,6 +186,21 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
         first: T.int32,
         reference: T.int32,
     ):
+        model = ContactModel(I, F, Settings, colors, layout)
+        slots = ContactSlots(
+            Keys,
+            Ids,
+            Weights,
+            Data,
+            State,
+            Seen,
+            Control,
+            Rows,
+            Births,
+            Table,
+            Mask,
+            Degrees,
+        )
         with T.Kernel(
             T.ceildiv(n * worlds, tile) if mode == "clear" else jobs,
             1 if mode == "clear" else worlds,
@@ -282,25 +256,7 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
                                 Seen[world, slot] = Control[world, 0]
                                 for k in T.unroll(3):
                                     Keys[world, k, slot] = InputKeys[world, row, k]
-                                publish_slot(
-                                    world,
-                                    row,
-                                    slot,
-                                    1,
-                                    first,
-                                    I,
-                                    F,
-                                    Settings,
-                                    Keys,
-                                    Ids,
-                                    Weights,
-                                    Data,
-                                    State,
-                                    Mask,
-                                    Degrees,
-                                    colors,
-                                    layout,
-                                )
+                                publish_slot(world, row, slot, 1, first, model, slots)
                             else:
                                 T.atomic_or(Counts[world, 2], 1)
             if mode == "finish":

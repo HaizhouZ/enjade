@@ -3,7 +3,7 @@
 
 import tilelang.language.common as T
 from .tile_backend import jit
-from .tile_math import prior_membrane_metric, bend_geometry, determinant
+from .tile_math import prior_membrane_metric, prior_bending_angle, determinant
 from .fields import Field
 
 
@@ -28,9 +28,6 @@ def make_material_state(
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
             F = T.make_tensor(
                 AllF.access_ptr("rw", offset=world * nf), (nf,), "float32"
-            )
-            Q = T.make_tensor(
-                AllQ.access_ptr("rw", offset=world * n * 3), (n, 3), "float32"
             )
             for j in T.Parallel(tile):
                 e = bx * tile + j
@@ -90,14 +87,13 @@ def make_material_state(
                 if e < ne:
                     theta = T.alloc_local((1,), "float32")
                     valid = T.alloc_local((1,), "int32")
-                    unused = T.alloc_local((3,), "float32")
                     theta[0] = 0.0
                     valid[0] = 0
                     if (
                         I[I[Field.edge_indices] + 4 * e] >= 0
                         and I[I[Field.edge_indices] + 4 * e + 1] >= 0
                     ):
-                        bend_geometry(e, 0, I, F, Q, True, False, unused, theta, valid)
+                        prior_bending_angle(e, I, F, theta, valid)
                     F[I[Field.prior_edge_angle] + 2 * e] = theta[0]
                     F[I[Field.prior_edge_angle] + 2 * e + 1] = T.float32(valid[0])
 

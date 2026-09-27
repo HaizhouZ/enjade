@@ -9,48 +9,41 @@ from .precompute_math import sym_index
 from .tile_contact_slots import slot_contact
 from .tile_plane_store import plane_force
 from .tile_backend import compact_local_residency
+from .tile_types import (
+    LocalSystem,
+    ElementState,
+    ElasticMaterial,
+    BendingMaterial,
+    MaterialTables,
+    MaterialHistory,
+    WorldState,
+    LocalContacts,
+    LocalBatch,
+    PlaneContacts,
+)
 
 
 @T.macro
-def load_generic_corners(
-    count, Generic, Q16, qcenter, color, bx, step, vv, w, order, corners, x
-):
+def load_generic_corners(Generic, Q16, qcenter, color, bx, step, vv, w, element, kind):
     qtmp = T.alloc_local((4,), "float16")
-    for h in T.unroll(count):
-        corners[h, 0] = T.int32(Generic[color, bx, step, vv, 5 + h])
-        if order == h:
-            for k in T.unroll(3):
-                x[h, k] = T.float32(qcenter[k])
-        else:
-            for j in T.vectorized(4):
-                qtmp[j] = Q16[corners[h, 0], w, j]
-            for k in T.unroll(3):
-                x[h, k] = T.float32(qtmp[k])
+    for h in T.unroll(4):
+        if h < 3 or kind != 0:
+            element.vertices[h, 0] = T.int32(Generic[color, bx, step, vv, 5 + h])
+            if element.corner == h:
+                for k in T.unroll(3):
+                    element.positions[h, k] = T.float32(qcenter[k])
+            else:
+                for j in T.vectorized(4):
+                    qtmp[j] = Q16[element.vertices[h, 0], w, j]
+                for k in T.unroll(3):
+                    element.positions[h, k] = T.float32(qtmp[k])
 
 
 @T.macro
-def finish_local(
-    worlds,
-    subgroup,
-    Jobs,
-    color,
-    bx,
-    AllI,
-    AllF,
-    AllQ,
-    AllD,
-    ni,
-    nf,
-    n,
-    layout,
-    ContactH,
-    partial,
-    PlaneState,
-    PlaneActive,
-    PlaneDepth,
-    PlaneTable,
-    planes,
-):
+def finish_local(batch, planes, ContactH, partial, Jobs, color, bx, subgroup):
+    AllI, AllF = batch.integers, batch.scalars
+    AllQ, AllD, layout = batch.positions, batch.displacement, batch.layout
+    worlds, nf, n = AllF.shape[0], AllF.shape[1], AllQ.shape[1] // 3
     for local_v, w in T.Parallel(8, worlds):
         vv = local_v + subgroup * 8
         vertex = Jobs[color, bx, vv]
@@ -59,9 +52,6 @@ def finish_local(
                 AllI[w, layout[Field.particle_flags] + vertex] & 1 != 0
                 and AllF[w, layout[Field.particle_mass] + vertex] != 0
             ):
-                T.make_tensor(
-                    AllI.access_ptr("rw", offset=w * ni), (ni,), "int32", strides=(1,)
-                )
                 F = T.make_tensor(
                     AllF.access_ptr("rw", offset=w * nf), (nf,), "float32", strides=(1,)
                 )
@@ -94,20 +84,7 @@ def finish_local(
                             ContactH[0, vertex, sym_index(j, k, 3), w] = ch[j, k]
                         else:
                             ch[j, k] = ch[k, j]
-                plane_force(
-                    vertex,
-                    w,
-                    planes,
-                    F,
-                    Q,
-                    layout,
-                    PlaneState,
-                    PlaneActive,
-                    PlaneDepth,
-                    PlaneTable,
-                    cf,
-                    ch,
-                )
+                plane_force(vertex, w, planes, F, Q, layout, LocalSystem(cf, ch))
                 mass = F[layout[Field.particle_mass] + vertex]
                 invdt2 = 1.0 / (F[layout[Field.dt]] * F[layout[Field.dt]])
                 for j in T.unroll(3):
@@ -139,20 +116,8 @@ def finish_local(
 
 
 @T.macro
-def assemble_contacts(
-    I,
-    F,
-    layout,
-    vertex,
-    part,
-    w,
-    ContactData,
-    ContactResponse,
-    ContactPrevious,
-    cf,
-    ch,
-    SlotWeights,
-):
+def assemble_contacts(state, contacts, system, vertex, part, w):
+    I, layout = state.integers, state.layout
     for batch_contact in T.serial(
         T.ceildiv(
             I[layout[Field.contact_offsets] + vertex + 1]
@@ -163,90 +128,7 @@ def assemble_contacts(
         p = I[layout[Field.contact_offsets] + vertex] + batch_contact * 2 + part
         if p < I[layout[Field.contact_offsets] + vertex + 1]:
             entry = I[layout[Field.contact_inc] + p]
-            slot_contact(
-                entry // 4,
-                entry % 4,
-                p,
-                0,
-                w,
-                F,
-                layout,
-                ContactData,
-                ContactResponse,
-                ContactPrevious,
-                cf,
-                ch,
-                SlotWeights,
-            )
-
-
-@T.macro
-def assemble_membrane(e, order, I, F, Q, ff, hh, layout, x, corners, numbers, flags):
-    membrane(
-        e,
-        order,
-        I,
-        F,
-        Q,
-        F[layout[Field.dt]],
-        ff,
-        hh,
-        static_layout=layout,
-        bind_scalars=True,
-        element_positions=(x,),
-        record=(corners, numbers, 0, 0),
-        material_flags=flags,
-        prepared=True,
-        material_record=True,
-    )
-
-
-@T.macro
-def assemble_bending(e, order, I, F, Q, ff, hh, layout, x, corners, numbers, flags):
-    bending(
-        e,
-        order,
-        I,
-        F,
-        Q,
-        F[layout[Field.dt]],
-        ff,
-        hh,
-        static_layout=layout,
-        bind_scalars=True,
-        element_positions=(x,),
-        record=(corners, numbers, 0, 0),
-        material_flags=flags,
-        prepared=True,
-        contracted=True,
-        compact=True,
-        reuse_indices=True,
-        stream_geometry=True,
-    )
-
-
-@T.macro
-def assemble_tet(e, order, I, F, Q, ff, hh, layout, x, corners, numbers, flags):
-    tet(
-        e,
-        order,
-        I,
-        F,
-        Q,
-        F[layout[Field.dt]],
-        ff,
-        hh,
-        static_layout=layout,
-        bind_scalars=True,
-        element_positions=(x,),
-        record=(corners, numbers, 0, 0),
-        material_flags=flags,
-        compact=True,
-        prepared_record=True,
-        material_record=True,
-        reconstruct_gradient=True,
-        early_gradient=True,
-    )
+            slot_contact(entry // 4, entry % 4, p, w, contacts, system)
 
 
 def table_component(table, row, world, component):
@@ -259,121 +141,125 @@ def table_tail(table, row, world):
     return table[row, world] if len(table.shape) == 2 else table[0]
 
 
+def constant_at(values, index):
+    """Index a compile-time tuple; unrolled component loops fold this selection."""
+    value = values[-1]
+    for component in range(len(values) - 2, -1, -1):
+        value = T.if_then_else(index == component, values[component], value)
+    return value
+
+
 @T.macro
-def assemble_record(
-    kind,
-    e,
-    order,
-    I,
-    F,
-    Q,
-    ff,
-    hh,
-    layout,
-    x,
-    corners,
-    g,
-    mat,
-    w,
-    cg,
-    cgt,
-    cm,
-    cmt,
-    Prior0,
-    Prior1,
-    Prior2,
-    Prior2Tail,
-    geometry_scales,
-    material_scales,
-):
-    numbers = T.alloc_local((21, 1), "float32")
+def assemble_record(kind, element, state, system, tables, history, g, mat, w):
+    """Decode one compact record, then assemble its named material law."""
+    e = element.index
+    dt = state.scalars[state.layout[Field.dt]]
+    coefficients = T.alloc_local((5,), "float32")
+    rest = T.alloc_local((9,), "float32")
+    metric = T.alloc_local((6,), "float32")
     prior4 = T.alloc_local((4,), "float16")
     prior2 = T.alloc_local((2,), "float16")
+    # Each branch is a material law, not a separate copy of the worker loop.
     if kind == 0:
-        for j in T.unroll(21):
-            numbers[j, 0] = 0.0
-        numbers[0, 0] = (
-            T.float32(table_component(cm, mat, w, 0)) * material_scales[0][0]
+        decode_elastic_coefficients(tables, 0, mat, w, coefficients)
+        membrane_flags = T.int32(
+            T.reinterpret(table_component(tables.coefficient_tail, mat, w, 1), "uint16")
         )
-        numbers[1, 0] = (
-            T.float32(table_component(cm, mat, w, 1)) * material_scales[0][1]
-        )
-        numbers[2, 0] = (
-            T.float32(table_component(cm, mat, w, 2)) * material_scales[0][2]
-        )
-        numbers[19, 0] = (
-            T.float32(table_component(cm, mat, w, 3)) * material_scales[0][3]
-        )
-        numbers[20, 0] = (
-            1.0 + T.float32(table_component(cmt, mat, w, 0)) * material_scales[0][4]
-        )
-        flags = T.int32(T.reinterpret(table_component(cmt, mat, w, 1), "uint16"))
         for j in T.unroll(4):
-            numbers[3 + j, 0] = (
-                T.float32(table_component(cg, g, w, j)) * geometry_scales[0]
+            rest[j] = (
+                T.float32(table_component(tables.geometry, g, w, j))
+                * tables.geometry_scales[0]
             )
-        numbers[7, 0] = T.float32(table_tail(cgt, g, w)) * geometry_scales[1]
-        if flags & 2 != 0:
+        area = (
+            T.float32(table_tail(tables.geometry_tail, g, w))
+            * tables.geometry_scales[1]
+        )
+        if membrane_flags & 2 != 0:
             for vc in T.vectorized(4):
-                prior4[vc] = Prior0[e, w, vc]
+                prior4[vc] = history.membrane[e, w, vc]
             for j in T.unroll(3):
-                numbers[8 + j, 0] = T.float32(prior4[j]) + T.float32(j != 1)
-        assemble_membrane(e, order, I, F, Q, ff, hh, layout, x, corners, numbers, flags)
+                metric[j] = T.float32(prior4[j]) + T.float32(j != 1)
+        membrane(
+            element,
+            ElasticMaterial(coefficients, rest, metric, area, membrane_flags),
+            dt,
+            system,
+        )
     elif kind == 1:
-        for j in T.unroll(21):
-            numbers[j, 0] = 0.0
-        numbers[0, 0] = (
-            T.float32(table_component(cm, mat, w, 0)) * material_scales[1][0]
+        for j in T.unroll(2):
+            coefficients[j] = T.float32(
+                table_component(tables.coefficients, mat, w, j)
+            ) * constant_at(tables.material_scales[1], j)
+            rest[j] = T.float32(
+                table_component(tables.geometry, g, w, j)
+            ) * constant_at(tables.geometry_scales[2:4], j)
+        bending_flags = T.int32(
+            T.reinterpret(table_component(tables.coefficient_tail, mat, w, 0), "uint16")
         )
-        numbers[1, 0] = (
-            T.float32(table_component(cm, mat, w, 1)) * material_scales[1][1]
-        )
-        flags = T.int32(T.reinterpret(table_component(cmt, mat, w, 0), "uint16"))
-        numbers[2, 0] = T.float32(table_component(cg, g, w, 0)) * geometry_scales[2]
-        numbers[3, 0] = T.float32(table_component(cg, g, w, 1)) * geometry_scales[3]
-        if flags & 2 != 0:
+        metric[0] = 0.0
+        metric[1] = 0.0
+        if bending_flags & 2 != 0:
             for vc in T.vectorized(2):
-                prior2[vc] = Prior1[e, w, vc]
-            numbers[4, 0] = T.float32(prior2[0]) + numbers[3, 0]
-            numbers[5, 0] = T.float32(T.reinterpret(prior2[1], "uint16"))
-        assemble_bending(e, order, I, F, Q, ff, hh, layout, x, corners, numbers, flags)
+                prior2[vc] = history.bending[e, w, vc]
+            metric[0] = T.float32(prior2[0]) + rest[1]
+            metric[1] = T.float32(T.reinterpret(prior2[1], "uint16"))
+        bending(
+            element,
+            BendingMaterial(
+                coefficients[0],
+                coefficients[1],
+                rest[0],
+                rest[1],
+                metric[0],
+                metric[1],
+                bending_flags,
+            ),
+            dt,
+            system,
+        )
     elif kind == 2:
-        for j in T.unroll(21):
-            numbers[j, 0] = 0.0
-        numbers[0, 0] = (
-            T.float32(table_component(cm, mat, w, 0)) * material_scales[2][0]
+        decode_elastic_coefficients(tables, 2, mat, w, coefficients)
+        tet_flags = T.int32(
+            T.reinterpret(table_component(tables.coefficient_tail, mat, w, 1), "uint16")
         )
-        numbers[1, 0] = (
-            T.float32(table_component(cm, mat, w, 1)) * material_scales[2][1]
-        )
-        numbers[2, 0] = (
-            T.float32(table_component(cm, mat, w, 2)) * material_scales[2][2]
-        )
-        numbers[19, 0] = (
-            T.float32(table_component(cm, mat, w, 3)) * material_scales[2][3]
-        )
-        numbers[20, 0] = (
-            1.0 + T.float32(table_component(cmt, mat, w, 0)) * material_scales[2][4]
-        )
-        flags = T.int32(T.reinterpret(table_component(cmt, mat, w, 1), "uint16"))
         for j in T.unroll(8):
-            numbers[3 + j, 0] = (
-                T.float32(table_component(cg, g, w, j)) * geometry_scales[4]
+            rest[j] = (
+                T.float32(table_component(tables.geometry, g, w, j))
+                * tables.geometry_scales[4]
             )
-        numbers[11, 0] = T.float32(table_tail(cgt, g, w)) * geometry_scales[4]
-        numbers[12, 0] = F[layout[Field.prior_tet_state] + e * 19]
-        if flags & 2 != 0:
+        rest[8] = (
+            T.float32(table_tail(tables.geometry_tail, g, w))
+            * tables.geometry_scales[4]
+        )
+        volume = state.scalars[state.layout[Field.prior_tet_state] + e * 19]
+        if tet_flags & 2 != 0:
             for vc in T.vectorized(4):
-                prior4[vc] = Prior2[e, w, vc]
+                prior4[vc] = history.tet[e, w, vc]
             for vc in T.vectorized(2):
-                prior2[vc] = Prior2Tail[e, w, vc]
-            numbers[13, 0] = T.float32(prior4[0]) + 1.0
-            numbers[14, 0] = T.float32(prior4[1]) + 0.0
-            numbers[15, 0] = T.float32(prior4[2]) + 0.0
-            numbers[16, 0] = T.float32(prior4[3]) + 1.0
-            numbers[17, 0] = T.float32(prior2[0]) + 0.0
-            numbers[18, 0] = T.float32(prior2[1]) + 1.0
-        assemble_tet(e, order, I, F, Q, ff, hh, layout, x, corners, numbers, flags)
+                prior2[vc] = history.tet_tail[e, w, vc]
+            for j in T.unroll(4):
+                metric[j] = T.float32(prior4[j]) + T.float32(j == 0 or j == 3)
+            for j in T.unroll(2):
+                metric[4 + j] = T.float32(prior2[j]) + T.float32(j == 1)
+        tet(
+            element,
+            ElasticMaterial(coefficients, rest, metric, volume, tet_flags),
+            dt,
+            system,
+        )
+
+
+@T.macro
+def decode_elastic_coefficients(tables, kind, row, world, out):
+    for j in T.unroll(4):
+        out[j] = T.float32(
+            table_component(tables.coefficients, row, world, j)
+        ) * constant_at(tables.material_scales[kind], j)
+    out[4] = (
+        1.0
+        + T.float32(table_component(tables.coefficient_tail, row, world, 0))
+        * tables.material_scales[kind][4]
+    )
 
 
 @jit
@@ -449,6 +335,14 @@ def make_uniform_local(
         PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
     ):
+        batch_state = LocalBatch(AllI, AllF, AllQ, AllD, layout)
+        plane_contacts = PlaneContacts(
+            PlaneState, PlaneActive, PlaneDepth, PlaneTable, planes
+        )
+        history = MaterialHistory(Prior0, Prior1, Prior2, Prior2Tail)
+        contacts = LocalContacts(
+            ContactData, ContactResponse, ContactPrevious, SlotWeights
+        )
         with T.Kernel(2 * blocks, threads=128) as physical_bx:
             compact_local_residency()
             bx = physical_bx // 2
@@ -460,6 +354,7 @@ def make_uniform_local(
             cgt = T.alloc_shared((geos, worlds), "float16")
             cm = T.alloc_shared((mats, worlds, 4), "float16")
             cmt = T.alloc_shared((mats, worlds, 2), "float16")
+            tables = MaterialTables(cg, cgt, cm, cmt, geometry_scales, material_scales)
             gs = T.alloc_shared((gslots, 16), id_dtype)
             ms = T.alloc_shared((mslots, 16), id_dtype)
             T.copy(GSlots[color, bx, 0:gslots, 0:16], gs)
@@ -527,6 +422,9 @@ def make_uniform_local(
                 qtmp = T.alloc_local((4,), "float16")
                 cf = T.alloc_local((3,), "float32")
                 ch = T.alloc_local((3, 3), "float32")
+                state = WorldState(I, F, Q, layout)
+                material_system = LocalSystem(ff, hh)
+                contact_system = LocalSystem(cf, ch)
                 for j in T.unroll(3):
                     ff[j] = 0.0
                     cf[j] = 0.0
@@ -538,10 +436,6 @@ def make_uniform_local(
                         AllI[w, layout[Field.particle_flags] + vertex] & 1 != 0
                         and AllF[w, layout[Field.particle_mass] + vertex] != 0
                     ):
-                        for j in T.unroll(3):
-                            ff[j] = 0.0
-                            for k in T.unroll(3):
-                                hh[j, k] = 0.0
                         for batch in T.serial(T.ceildiv(Steps[program], 2)):
                             step = batch * 2 + part
                             if step < Steps[program]:
@@ -571,43 +465,17 @@ def make_uniform_local(
                                             x[h, k] = T.float32(qtmp[k])
                                 assemble_record(
                                     kind,
-                                    e,
-                                    order,
-                                    I,
-                                    F,
-                                    Q,
-                                    ff,
-                                    hh,
-                                    layout,
-                                    x,
-                                    corners,
+                                    ElementState(e, order, x, corners),
+                                    state,
+                                    material_system,
+                                    tables,
+                                    history,
                                     g,
                                     mat,
                                     w,
-                                    cg,
-                                    cgt,
-                                    cm,
-                                    cmt,
-                                    Prior0,
-                                    Prior1,
-                                    Prior2,
-                                    Prior2Tail,
-                                    geometry_scales,
-                                    material_scales,
                                 )
                         assemble_contacts(
-                            I,
-                            F,
-                            layout,
-                            vertex,
-                            part,
-                            w,
-                            ContactData,
-                            ContactResponse,
-                            ContactPrevious,
-                            cf,
-                            ch,
-                            SlotWeights,
+                            state, contacts, contact_system, vertex, part, w
                         )
                 for j in T.unroll(3):
                     partial[j, local_v, part, w] = ff[j]
@@ -617,26 +485,14 @@ def make_uniform_local(
                         partial[15 + j * 3 + k, local_v, part, w] = ch[j, k]
             T.sync_threads()
             finish_local(
-                worlds,
-                subgroup,
+                batch_state,
+                plane_contacts,
+                ContactH,
+                partial,
                 Jobs,
                 color,
                 bx,
-                AllI,
-                AllF,
-                AllQ,
-                AllD,
-                ni,
-                nf,
-                n,
-                layout,
-                ContactH,
-                partial,
-                PlaneState,
-                PlaneActive,
-                PlaneDepth,
-                PlaneTable,
-                planes,
+                subgroup,
             )
 
     return main
@@ -698,6 +554,14 @@ def make_generic_local(
         PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
     ):
+        batch_state = LocalBatch(AllI, AllF, AllQ, AllD, layout)
+        plane_contacts = PlaneContacts(
+            PlaneState, PlaneActive, PlaneDepth, PlaneTable, planes
+        )
+        history = MaterialHistory(Prior0, Prior1, Prior2, Prior2Tail)
+        contacts = LocalContacts(
+            ContactData, ContactResponse, ContactPrevious, SlotWeights
+        )
         with T.Kernel(2 * blocks, threads=128) as physical_bx:
             compact_local_residency()
             bx = physical_bx // 2
@@ -734,9 +598,15 @@ def make_generic_local(
                 gttmp = T.alloc_local((1,), "float16")
                 mtmp = T.alloc_local((1, 4), "float16")
                 mttmp = T.alloc_local((1, 2), "float16")
+                tables = MaterialTables(
+                    gtmp, gttmp, mtmp, mttmp, geometry_scales, material_scales
+                )
                 qcenter = T.alloc_local((4,), "float16")
                 cf = T.alloc_local((3,), "float32")
                 ch = T.alloc_local((3, 3), "float32")
+                state = WorldState(I, F, Q, layout)
+                material_system = LocalSystem(ff, hh)
+                contact_system = LocalSystem(cf, ch)
                 for j in T.unroll(3):
                     ff[j] = 0.0
                     cf[j] = 0.0
@@ -748,10 +618,6 @@ def make_generic_local(
                         AllI[w, layout[Field.particle_flags] + vertex] & 1 != 0
                         and AllF[w, layout[Field.particle_mass] + vertex] != 0
                     ):
-                        for j in T.unroll(3):
-                            ff[j] = 0.0
-                            for k in T.unroll(3):
-                                hh[j, k] = 0.0
                         for vc in T.vectorized(4):
                             qcenter[vc] = center[local_v, w, vc]
                         for batch in T.serial((steps + 1) // 2):
@@ -763,21 +629,19 @@ def make_generic_local(
                                     order = T.int32(Generic[color, bx, step, vv, 2])
                                     g = T.int32(Generic[color, bx, step, vv, 3])
                                     m = T.int32(Generic[color, bx, step, vv, 4])
+                                    load_generic_corners(
+                                        Generic,
+                                        Q16,
+                                        qcenter,
+                                        color,
+                                        bx,
+                                        step,
+                                        vv,
+                                        w,
+                                        ElementState(e, order, x, corners),
+                                        kind,
+                                    )
                                     if kind == 0:
-                                        load_generic_corners(
-                                            3,
-                                            Generic,
-                                            Q16,
-                                            qcenter,
-                                            color,
-                                            bx,
-                                            step,
-                                            vv,
-                                            w,
-                                            order,
-                                            corners,
-                                            x,
-                                        )
                                         for vc in T.vectorized(4):
                                             gtmp[0, vc] = Geo0[g, w, vc]
                                         for vc in T.vectorized(4):
@@ -785,47 +649,7 @@ def make_generic_local(
                                         for vc in T.vectorized(2):
                                             mttmp[0, vc] = Mat0Tail[m, w, vc]
                                         gttmp[0] = Geo0Tail[g, w]
-                                        assemble_record(
-                                            kind,
-                                            e,
-                                            order,
-                                            I,
-                                            F,
-                                            Q,
-                                            ff,
-                                            hh,
-                                            layout,
-                                            x,
-                                            corners,
-                                            0,
-                                            0,
-                                            w,
-                                            gtmp,
-                                            gttmp,
-                                            mtmp,
-                                            mttmp,
-                                            Prior0,
-                                            Prior1,
-                                            Prior2,
-                                            Prior2Tail,
-                                            geometry_scales,
-                                            material_scales,
-                                        )
                                     elif kind == 1:
-                                        load_generic_corners(
-                                            4,
-                                            Generic,
-                                            Q16,
-                                            qcenter,
-                                            color,
-                                            bx,
-                                            step,
-                                            vv,
-                                            w,
-                                            order,
-                                            corners,
-                                            x,
-                                        )
                                         for vc in T.vectorized(2):
                                             gtmp[0, vc] = Geo1[g, w, vc]
                                         for vc in T.vectorized(2):
@@ -833,47 +657,7 @@ def make_generic_local(
                                         mttmp[0, 0] = T.reinterpret(
                                             Mat1Tail[m, w, 0], "float16"
                                         )
-                                        assemble_record(
-                                            kind,
-                                            e,
-                                            order,
-                                            I,
-                                            F,
-                                            Q,
-                                            ff,
-                                            hh,
-                                            layout,
-                                            x,
-                                            corners,
-                                            0,
-                                            0,
-                                            w,
-                                            gtmp,
-                                            gttmp,
-                                            mtmp,
-                                            mttmp,
-                                            Prior0,
-                                            Prior1,
-                                            Prior2,
-                                            Prior2Tail,
-                                            geometry_scales,
-                                            material_scales,
-                                        )
                                     elif kind == 2:
-                                        load_generic_corners(
-                                            4,
-                                            Generic,
-                                            Q16,
-                                            qcenter,
-                                            color,
-                                            bx,
-                                            step,
-                                            vv,
-                                            w,
-                                            order,
-                                            corners,
-                                            x,
-                                        )
                                         for vc in T.vectorized(8):
                                             gtmp[0, vc] = Geo2[g, w, vc]
                                         for vc in T.vectorized(4):
@@ -881,45 +665,19 @@ def make_generic_local(
                                         for vc in T.vectorized(2):
                                             mttmp[0, vc] = Mat2Tail[m, w, vc]
                                         gttmp[0] = Geo2Tail[g, w]
-                                        assemble_record(
-                                            kind,
-                                            e,
-                                            order,
-                                            I,
-                                            F,
-                                            Q,
-                                            ff,
-                                            hh,
-                                            layout,
-                                            x,
-                                            corners,
-                                            0,
-                                            0,
-                                            w,
-                                            gtmp,
-                                            gttmp,
-                                            mtmp,
-                                            mttmp,
-                                            Prior0,
-                                            Prior1,
-                                            Prior2,
-                                            Prior2Tail,
-                                            geometry_scales,
-                                            material_scales,
-                                        )
+                                    assemble_record(
+                                        kind,
+                                        ElementState(e, order, x, corners),
+                                        state,
+                                        material_system,
+                                        tables,
+                                        history,
+                                        0,
+                                        0,
+                                        w,
+                                    )
                         assemble_contacts(
-                            I,
-                            F,
-                            layout,
-                            vertex,
-                            part,
-                            w,
-                            ContactData,
-                            ContactResponse,
-                            ContactPrevious,
-                            cf,
-                            ch,
-                            SlotWeights,
+                            state, contacts, contact_system, vertex, part, w
                         )
                 for j in T.unroll(3):
                     partial[j, local_v, part, w] = ff[j]
@@ -929,26 +687,14 @@ def make_generic_local(
                         partial[15 + j * 3 + k, local_v, part, w] = ch[j, k]
             T.sync_threads()
             finish_local(
-                worlds,
-                subgroup,
+                batch_state,
+                plane_contacts,
+                ContactH,
+                partial,
                 Jobs,
                 color,
                 bx,
-                AllI,
-                AllF,
-                AllQ,
-                AllD,
-                ni,
-                nf,
-                n,
-                layout,
-                ContactH,
-                partial,
-                PlaneState,
-                PlaneActive,
-                PlaneDepth,
-                PlaneTable,
-                planes,
+                subgroup,
             )
 
     return main

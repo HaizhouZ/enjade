@@ -11,3 +11,5 @@ GPU local 使用既有两分支调度、六 block 驻留编译提示和 generic 
 [总流程](runtime.md) · [接触存储](contact-storage.md) · [数学](../math/per-color.md)
 
 禁止运行时手写 codegen、AST 改写与源码拼接。各阶段直接定义参数化 TileLang `@jit` / `@T.prim_func` / `@T.macro`；拓扑规划只生成数据，不生成程序文本。保留上述数值、布局及顺序，参数化必须覆盖换模型、材料编辑和各 batch 尺寸，不以固定场景快照替代实现。
+
+源码接口：材料宏接收具名的单元、材料和局部方程结构，不再携带废弃缓存/装配模式参数。结构仅用于 TileLang 构建期组织 buffer；不增加设备打包、拷贝或改变 GPU 存储布局。

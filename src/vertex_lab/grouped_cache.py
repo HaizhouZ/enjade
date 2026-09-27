@@ -9,6 +9,8 @@ from .tile_search_cache import (
 )
 from .tile_contact_geometry import make_prediction_geometry, make_slot_geometry
 import torch
+from dataclasses import fields
+from .tile_types import ContactSlots
 from .tile_grouped_cache import (
     make_group_commit,
     make_group_prefix,
@@ -128,6 +130,14 @@ class GroupedCache:
 
     def build_geometry(self, dat_geometry, store):
         self.geometry, self.store = (dat_geometry, store)
+        self.slots = ContactSlots(
+            **{
+                field.name: store.tensors[field.name]
+                for field in fields(ContactSlots)
+                if field.name != "degrees"
+            },
+            degrees=self.batch.storage["degrees"],
+        )
         self.kernels = {}
         b = self.batch
         w = b.worlds[0]
@@ -161,7 +171,7 @@ class GroupedCache:
             c.control,
         )
 
-    def __call__(self, *args):
+    def __call__(self, state, predict):
         c = self.cache
         self.prefix(c.control, self.counts, self.offsets, self.ordinals)
         self.scatter(
@@ -176,21 +186,39 @@ class GroupedCache:
             self.sizes,
         )
         self.filter_kernel(
-            args[0],
-            args[2],
-            args[6],
+            state.integers,
+            state.positions,
+            state.settings,
             c.control,
             self.canonical,
             self.headers,
             self.tiles,
             self.queue,
             self.sizes,
-            args[10],
+            predict,
         )
-        extra = [] if self.prediction else self.store.geometry.extra + [int(self.first)]
+        # Flatten only at the kernel ABI boundary. All callers use named views.
+        slot_args = (
+            ()
+            if self.prediction
+            else (
+                *(getattr(self.slots, field.name) for field in fields(ContactSlots)),
+                int(self.first),
+            )
+        )
         for kind in (0, 1):
             self.kernels[self.prediction, kind](
-                *args, self.queue, self.sizes, *extra, self.geometry
+                state.integers,
+                state.scalars,
+                state.positions,
+                state.count,
+                state.keys,
+                state.settings,
+                predict,
+                self.queue,
+                self.sizes,
+                *slot_args,
+                state.dat_geometry,
             )
 
     @property

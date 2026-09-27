@@ -24,3 +24,13 @@
 源码共 11,217 → 10,379 行（减少 838 行），未新增源码生成工具。小场景拓扑替换检查曾因测试指定的 256 候选容量不足而正常报错，替换模型改用默认容量后通过。
 
 小批次编译出现共享内存同步分析告警；检查对应 uniform 生成代码：参数/坐标表与 partial 使用互不重叠的 shared 区域，装配前和归并前均有块级 barrier，装配区内 shared 只写每 worker 独立的 partial。没有通过不成立的 assume 或屏蔽告警绕过检查。
+
+## 结构化接口与可维护源码
+
+用户指出直接源码仍保留生成器式长参数链和重复展开。材料宏现为 `membrane/tet/bending(element, material, dt, system)`；单元、材料表、历史、局部方程和接触状态使用 [具名 dataclass](../../src/vertex_lab/tile_types.py)。只在 kernel ABI 边界展开 buffer，不增加设备打包。接触预测与 slot 发布共用几何计算；删除旧缓存模式、未使用梯度分支和重复加载/装配调用，不保留兼容层。
+
+- [x] 同状态 GPU 对照：FP16 表逐位相同；D、ContactH、ContactPrevious、ContactResponse 最大差均为 0。
+- [x] 8×6603、50 sweeps 完整 GPU 子步：capture 恢复、有限性、容量状态 0、根部误差 0、负体积 0。
+- [x] GPU 生命周期：无 plane、零 tet、2+1 尾批次、异构材料、材料编辑、拓扑替换和 graph replay 通过。
+
+材料公式 1304→380 行，local 954→700 行，接触几何 584→296 行，新增结构声明 141 行。绑定改用 kernel 入口 handle 名，避免 TileLang 宏内 buffer 别名改变外部绑定。公式和线程调度不变；没有 CPU 物理验证、计时插桩或新的性能结论。

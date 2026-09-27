@@ -9,10 +9,11 @@ from .precompute_math import sym_index
 
 
 @T.macro
-def plane_force(
-    vertex, world, planes, F, Q, layout, State, Active, Depth, Table, force, h
-):
-    for plane in T.serial(planes):
+def plane_force(vertex, world, planes, F, Q, layout, system):
+    State, Active = planes.state, planes.active
+    Depth, Table = planes.depth, planes.table
+    force, h = system.force, system.hessian
+    for plane in T.serial(planes.count):
         if Active[plane, vertex, world] != 0:
             normal = T.alloc_local((3,), "float32")
             x = T.alloc_local((3,), "float32")

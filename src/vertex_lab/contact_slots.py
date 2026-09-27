@@ -128,22 +128,6 @@ class ContactSlots:
         if b.search_cache is not None:
             if b.search_cache.grouped is not None:
                 self.geometry = b.search_cache.grouped
-                self.geometry.extra = [
-                    self.tensors[key]
-                    for key in (
-                        "keys",
-                        "ids",
-                        "weights",
-                        "data",
-                        "state",
-                        "seen",
-                        "control",
-                        "rows",
-                        "births",
-                        "table",
-                        "mask",
-                    )
-                ] + [b.storage["degrees"]]
                 return
 
     def begin(self, first, prediction):
