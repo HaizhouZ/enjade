@@ -12,6 +12,7 @@ from .tile_backend import compact_local_residency
 from .tile_types import (
     LocalSystem,
     ElementState,
+    GenericAccess,
     ElasticMaterial,
     BendingMaterial,
     MaterialTables,
@@ -24,19 +25,22 @@ from .tile_types import (
 
 
 @T.macro
-def load_generic_corners(Generic, Q16, qcenter, color, bx, step, vv, w, element, kind):
+def load_generic_corners(source, element, kind):
     qtmp = T.alloc_local((4,), "float16")
-    for h in T.unroll(4):
-        if h < 3 or kind != 0:
-            element.vertices[h, 0] = T.int32(Generic[color, bx, step, vv, 5 + h])
-            if element.corner == h:
-                for k in T.unroll(3):
-                    element.positions[h, k] = T.float32(qcenter[k])
-            else:
-                for j in T.vectorized(4):
-                    qtmp[j] = Q16[element.vertices[h, 0], w, j]
-                for k in T.unroll(3):
-                    element.positions[h, k] = T.float32(qtmp[k])
+    for h in T.unroll(3 if kind == 0 else 4):
+        element.vertices[h, 0] = T.int32(
+            source.records[
+                source.color, source.block, source.step, source.vertex_lane, 5 + h
+            ]
+        )
+        if element.corner == h:
+            for k in T.unroll(3):
+                element.positions[h, k] = T.float32(source.center[k])
+        else:
+            for j in T.vectorized(4):
+                qtmp[j] = source.positions[element.vertices[h, 0], source.world, j]
+            for k in T.unroll(3):
+                element.positions[h, k] = T.float32(qtmp[k])
 
 
 @T.macro
@@ -629,19 +633,13 @@ def make_generic_local(
                                     order = T.int32(Generic[color, bx, step, vv, 2])
                                     g = T.int32(Generic[color, bx, step, vv, 3])
                                     m = T.int32(Generic[color, bx, step, vv, 4])
-                                    load_generic_corners(
-                                        Generic,
-                                        Q16,
-                                        qcenter,
-                                        color,
-                                        bx,
-                                        step,
-                                        vv,
-                                        w,
-                                        ElementState(e, order, x, corners),
-                                        kind,
+                                    element = ElementState(e, order, x, corners)
+                                    access = GenericAccess(
+                                        Generic, Q16, qcenter, color, bx, step, vv, w
                                     )
+                                    # Keep each kind's loads and arithmetic in one branch.
                                     if kind == 0:
+                                        load_generic_corners(access, element, 0)
                                         for vc in T.vectorized(4):
                                             gtmp[0, vc] = Geo0[g, w, vc]
                                         for vc in T.vectorized(4):
@@ -649,7 +647,19 @@ def make_generic_local(
                                         for vc in T.vectorized(2):
                                             mttmp[0, vc] = Mat0Tail[m, w, vc]
                                         gttmp[0] = Geo0Tail[g, w]
+                                        assemble_record(
+                                            0,
+                                            element,
+                                            state,
+                                            material_system,
+                                            tables,
+                                            history,
+                                            0,
+                                            0,
+                                            w,
+                                        )
                                     elif kind == 1:
+                                        load_generic_corners(access, element, 1)
                                         for vc in T.vectorized(2):
                                             gtmp[0, vc] = Geo1[g, w, vc]
                                         for vc in T.vectorized(2):
@@ -657,7 +667,19 @@ def make_generic_local(
                                         mttmp[0, 0] = T.reinterpret(
                                             Mat1Tail[m, w, 0], "float16"
                                         )
+                                        assemble_record(
+                                            1,
+                                            element,
+                                            state,
+                                            material_system,
+                                            tables,
+                                            history,
+                                            0,
+                                            0,
+                                            w,
+                                        )
                                     elif kind == 2:
+                                        load_generic_corners(access, element, 2)
                                         for vc in T.vectorized(8):
                                             gtmp[0, vc] = Geo2[g, w, vc]
                                         for vc in T.vectorized(4):
@@ -665,17 +687,17 @@ def make_generic_local(
                                         for vc in T.vectorized(2):
                                             mttmp[0, vc] = Mat2Tail[m, w, vc]
                                         gttmp[0] = Geo2Tail[g, w]
-                                    assemble_record(
-                                        kind,
-                                        ElementState(e, order, x, corners),
-                                        state,
-                                        material_system,
-                                        tables,
-                                        history,
-                                        0,
-                                        0,
-                                        w,
-                                    )
+                                        assemble_record(
+                                            2,
+                                            element,
+                                            state,
+                                            material_system,
+                                            tables,
+                                            history,
+                                            0,
+                                            0,
+                                            w,
+                                        )
                         assemble_contacts(
                             state, contacts, contact_system, vertex, part, w
                         )

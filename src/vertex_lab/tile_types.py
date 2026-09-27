@@ -139,3 +139,17 @@ class PlaneContacts:
     depth: Any
     table: Any
     count: int
+
+
+@dataclass(frozen=True)
+class GenericAccess:
+    """One incidence's input location in the generic schedule."""
+
+    records: Any
+    positions: Any
+    center: Any
+    color: Any
+    block: Any
+    step: Any
+    vertex_lane: Any
+    world: Any
