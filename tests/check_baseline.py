@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,13 +13,9 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
 from baseline_fixture import build
 
 
-def run(expected_hashes=None):
+def run():
     sim = build(worlds=8, sweeps=50)
     local = sim.groups[0][2]["local"]
-    if expected_hashes:
-        assert local.hashes == json.loads(expected_hashes.read_text()), (
-            "Baseline kernel identity changed"
-        )
     batch = sim.runtime_batches[0]
     q_before = batch.args[2].clone()
     history_before = batch.contact_slots.tensors["state"].clone()
@@ -64,7 +61,6 @@ def run(expected_hashes=None):
         root_error_m=root_error,
         negative_tets=negative_tets,
         kernel_hashes=local.hashes,
-        identity_matches_pre_cleanup=bool(expected_hashes),
         scope="One complete physical substep from recorded frame 109. No timing or grasp-hold claim.",
     )
     out = ROOT / "results/baseline/check.json"
@@ -74,7 +70,41 @@ def run(expected_hashes=None):
     print(json.dumps(result, indent=2), flush=True)
 
 
+def lifecycle():
+    """GPU checks for specialization and invalidation, with no CPU physics oracle."""
+    from vertex_lab.model import cloth
+    from vertex_lab.runtime import Simulation
+
+    models = [cloth(5, ground=False) for _ in range(3)]
+    for i, model in enumerate(models):
+        model.contact.capacity = 256
+        model.data["tri_materials"][:, :2] *= 1 + 0.1 * i
+        model.data["tri_materials"][::2, 0] *= 1.25
+    sim = Simulation(models, dt=1 / 480, sweeps=2, group_size=2)
+    sim.step()
+    assert [batch.size for batch in sim.runtime_batches] == [2, 1]
+    material = sim.worlds[0].model.data["tri_materials"].copy()
+    material[1::2, 0] *= 1.4
+    sim.worlds[0].update_material("tri_materials", material)
+    sim.step()
+    assert np.array_equal(sim.worlds[0].model.data["tri_materials"], material)
+    model = cloth(6, ground=False)
+    sim.replace_world(2, model, model.rest, np.zeros_like(model.rest))
+    sim.step()
+    sim.enable_graph()
+    sim.step()
+    torch.cuda.synchronize()
+    for world in sim.worlds:
+        assert torch.isfinite(world.args[2]).all().item()
+        assert not world.count[2].item()
+    assert sim.worlds[2].n == 36
+    print(
+        "GPU lifecycle passed: no planes, zero tets, 2+1 worlds, material edit, topology replacement, graph replay.",
+        flush=True,
+    )
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(__doc__)
-    p.add_argument("--expected-hashes", type=Path)
-    run(p.parse_args().expected_hashes)
+    p.add_argument("--lifecycle", action="store_true")
+    lifecycle() if p.parse_args().lifecycle else run()

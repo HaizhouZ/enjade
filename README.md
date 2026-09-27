@@ -2,7 +2,7 @@
 
 TileLang VBD/AVBD baseline：**compact2 双线程 local＋slots 接触＋nonlocal 流水线**。只保留这一套实现；megakernel 和其他实验分支、对照开关及历史生成结果已删除。
 
-每个子步执行预测、搜索、接触更新，以及逐色 local → DAT → apply；末色合并顶点完成，之后更新 self dual。材料在当前迭代位置非线性装配；FP16 参数存储、FP32 计算，各输入独立拥有材料与状态。Newton/Moto 只提供历史参考，不参与运行。
+每个子步执行预测、搜索、接触更新，以及逐色 local → DAT → apply；末色合并顶点完成，之后更新 self dual。材料在当前迭代位置非线性装配；FP16 参数存储、FP32 计算，各输入独立拥有材料与状态。各 kernel 直接使用参数化 TileLang 和共用 `T.macro`，拓扑规划只产生数据，无手写源码生成器。Newton/Moto 只提供历史参考，不参与运行。
 
 ## 运行
 
@@ -22,6 +22,8 @@ TileLang VBD/AVBD baseline：**compact2 双线程 local＋slots 接触＋nonloca
 .venv/bin/python scripts/guard_gpu_check.py --timeout 60 --setup-timeout 240 --min-available-gib 2.5 .venv/bin/python tests/check_baseline.py
 nsys profile --trace=cuda,nvtx --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop --output=results/baseline/profile .venv/bin/python scripts/profile_baseline.py
 ```
+
+`tests/check_baseline.py --lifecycle` 额外检查尾批次、无 plane、材料编辑和拓扑替换。
 
 性能只用 Nsight。`profile_baseline.py` 的样本是连续动态子步，不是同状态恢复样本，不能直接与历史配对测试混用。
 

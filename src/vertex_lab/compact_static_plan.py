@@ -22,7 +22,7 @@ class StaticGroup:
 
 
 def alias_schedule(program, capacity=8):
-    """Compile replacement offline; slot numbers/loads become source constants."""
+    """Plan alias slots and load descriptors as topology data."""
     live, result = {}, []
     for step, op in enumerate(program):
         aliases = op[4]

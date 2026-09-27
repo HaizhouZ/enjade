@@ -1,47 +1,8 @@
+# ruff: noqa: E741
 """Runtime ownership of direct plane state and the compact local adapter."""
 
-import ast
 import torch
-from .tile_plane_store import (
-    make_plane_table,
-    make_plane_refresh,
-    make_plane_dual,
-    make_plane_count,
-)
-
-
-def plane_local_source(source, worlds, n, planes, layout):
-    tree = ast.parse(source)
-    tree.body[:0] = ast.parse(
-        "from vertex_lab.tile_plane_store import plane_force"
-    ).body
-    factory = next(x for x in tree.body if isinstance(x, ast.FunctionDef))
-    main = next(x for x in factory.body if isinstance(x, ast.FunctionDef))
-    extra = (
-        ast.parse(
-            f"""def args(PlaneState:T.Tensor(({planes},{n},4,{worlds}),"float32"),PlaneActive:T.Tensor(({planes},{n},{worlds}),"int32"),PlaneDepth:T.Tensor(({planes},{n},{worlds}),"float32"),PlaneTable:T.Tensor(({worlds},{planes},22),"float32")):pass"""
-        )
-        .body[0]
-        .args.args
-    )
-    main.args.args += extra
-    hits = []
-
-    class Insert(ast.NodeTransformer):
-        def visit_Assign(self, node):
-            if ast.unparse(node.targets[0]) == "mass":
-                hits.append(1)
-                return [
-                    *ast.parse(
-                        f"plane_force(vertex,w,{planes},F,Q,{layout!r},PlaneState,PlaneActive,PlaneDepth,PlaneTable,cf,ch)"
-                    ).body,
-                    node,
-                ]
-            return self.generic_visit(node)
-
-    tree = Insert().visit(tree)
-    assert len(hits) == 1, hits
-    return ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+from .tile_plane_store import make_plane_table, make_plane_count
 
 
 class PlaneStore:
@@ -95,51 +56,7 @@ class PlaneStore:
         self.prepare_table = make_plane_table(
             batch.size, self.planes, w.ni, w.nf, self.layout
         )
-        self.update = make_plane_refresh(
-            batch.size, w.n, w.ni, w.nf, w.cap, self.planes, self.layout
-        )
-        self.dual = make_plane_dual(
-            batch.size, w.n, w.ni, w.nf, self.planes, self.layout
-        )
         self.publish = make_plane_count(batch.size)
-
-    def refresh(self, first, predict, swept):
-        b = self.batch
-        i, f, q = self.i, self.f, self.q
-        self.prepare_table(
-            f,
-            b.storage["planes"],
-            b.storage["settings"],
-            self.plane_old_normals,
-            self.table,
-            self.counts,
-        )
-        self.update(
-            i,
-            f,
-            q,
-            self.plane_state,
-            self.plane_active,
-            self.plane_depth,
-            self.table,
-            self.counts,
-            self.status,
-            int(predict),
-            int(swept),
-            int(first),
-        )
-
-    def finish(self):
-        self.dual(
-            self.f,
-            self.q,
-            self.plane_state,
-            self.plane_active,
-            self.plane_depth,
-            self.table,
-            self.plane_old_normals,
-            self.status,
-        )
 
     def bind(self, local):
         local.values.update(
@@ -152,13 +69,15 @@ class PlaneStore:
     @property
     def bytes(self):
         return sum(
-            t.numel() * t.element_size()
-            for t in (
-                self.plane_state,
-                self.plane_active,
-                self.plane_depth,
-                self.plane_old_normals,
-                self.table,
-                self.counts,
+            (
+                t.numel() * t.element_size()
+                for t in (
+                    self.plane_state,
+                    self.plane_active,
+                    self.plane_depth,
+                    self.plane_old_normals,
+                    self.table,
+                    self.counts,
+                )
             )
         )

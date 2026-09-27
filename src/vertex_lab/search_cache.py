@@ -1,3 +1,4 @@
+# ruff: noqa: E741
 """Per-world search cache storage and ordered TileLang dispatches."""
 
 import numpy as np
@@ -62,8 +63,7 @@ class SearchCache:
                 None if not self.trees else self.trees[0][2].sizes,
             )
             grow = self.grouped.query_initializer(
-                "tile_search_cache.py",
-                "make_grow_bounds",
+                "grow",
                 dict(
                     worlds=batch.size,
                     n=w.n,
@@ -78,8 +78,7 @@ class SearchCache:
                 query.sizes,
             )
             last_refit = self.grouped.query_initializer(
-                "tile_spatial.py",
-                "make_refit",
+                "refit",
                 dict(
                     worlds=batch.size,
                     n=w.n,

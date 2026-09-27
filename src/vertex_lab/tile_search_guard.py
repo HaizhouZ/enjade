@@ -1,7 +1,9 @@
+# ruff: noqa: E741
 """Parallel coverage checks followed by publication of per-world control."""
 
 import tilelang.language.common as T
 from .tile_backend import jit
+from .fields import Field
 
 
 @jit
@@ -49,8 +51,18 @@ def make_guard_tiles(worlds, n, force=False, tile=256):
     return main
 
 
+class CacheGuard:
+    def __init__(self, worlds, n, partial, force=False, tile=256):
+        self.partial = partial
+        self.tiles = make_guard_tiles(worlds, n, force, tile)
+
+    def __call__(self, q, anchor, settings, saved, dirty, control, slack):
+        self.tiles(q, anchor, settings, saved, dirty, control, self.partial, slack)
+        self.publish(settings, saved, control, self.partial)
+
+
 @jit
-def make_guard_publish(worlds, n, force=False, tile=256):
+def make_coverage_publish(force, groups, n, ni, tile, worlds):
     blocks = (n + tile - 1) // tile
     extent = 1 << (max(16, blocks) - 1).bit_length()
 
@@ -60,6 +72,11 @@ def make_guard_publish(worlds, n, force=False, tile=256):
         Saved: T.Tensor((worlds, 14), "float32"),
         Control: T.Tensor((worlds, 6), "int32"),
         Partial: T.Tensor((worlds, blocks, 2), "int32"),
+        GroupCounts: T.Tensor((worlds, groups), "int32"),
+        SlotControl: T.Tensor((worlds, 4), "int32"),
+        Count: T.Tensor((worlds, 3), "int32"),
+        I: T.Tensor((worlds, ni), "int32"),
+        prepared: T.int32,
     ):
         with T.Kernel(worlds) as world:
             changed = T.alloc_fragment((extent,), "int32")
@@ -69,12 +86,10 @@ def make_guard_publish(worlds, n, force=False, tile=256):
                 if j < blocks:
                     changed[j] = Partial[world, j, 0]
             T.reduce_max(changed, any_changed, dim=0)
-            # All tiles read the same immutable settings/control before publication.
             forced = Partial[world, 0, 1]
             for j in T.Parallel(14):
                 if forced != 0:
                     Saved[world, j] = Settings[world * 14 + j]
-            # Scalar state transitions have one logical owner, even after reduction.
             for owner in T.Parallel(1):
                 Control[world, 0] = any_changed[0]
                 Control[world, 5] = forced
@@ -85,16 +100,22 @@ def make_guard_publish(worlds, n, force=False, tile=256):
                     Control[world, 1] = 0
                     Control[world, 2] = 1
                     Control[world, 3] = T.if_then_else(force, 0, Control[world, 3]) + 1
+            if any_changed[0] != 0:
+                for chunk in T.serial(T.ceildiv(groups, 256)):
+                    for j in T.Parallel(256):
+                        g = chunk * 256 + j
+                        if g < groups:
+                            GroupCounts[world, g] = 0
+            for owner in T.Parallel(1):
+                if prepared != 0:
+                    Count[world, 0] = 0
+                    Count[world, 1] = 0
+                    if SlotControl[world, 0] < 2147483647:
+                        SlotControl[world, 0] += 1
+                    else:
+                        T.atomic_or(Count[world, 2], 2)
+                    SlotControl[world, 2] = 0
+                    SlotControl[world, 3] = 0
+                    I[world, Field.dat_vertex_count] = 0
 
     return main
-
-
-class CacheGuard:
-    def __init__(self, worlds, n, partial, force=False, tile=256):
-        self.partial = partial
-        self.tiles = make_guard_tiles(worlds, n, force, tile)
-        self.publish = make_guard_publish(worlds, n, force, tile)
-
-    def __call__(self, q, anchor, settings, saved, dirty, control, slack):
-        self.tiles(q, anchor, settings, saved, dirty, control, self.partial, slack)
-        self.publish(settings, saved, control, self.partial)

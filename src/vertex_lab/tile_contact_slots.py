@@ -1,6 +1,6 @@
+# ruff: noqa: E741
 """Stable self-contact slots; scalar state is updated in place."""
 
-# ruff: noqa: E741
 import tilelang.language.common as T
 from .tile_backend import jit
 from .fields import Field
@@ -135,7 +135,7 @@ def publish_geometry(
                 if vertex >= 0:
                     pc = I[world, layout[Field.particle_colors] + vertex]
                     if pc // 32 == word:
-                        mask = mask | (T.uint32(1) << (pc % 32))
+                        mask = mask | T.uint32(1) << pc % 32
             Mask[word, slot, world] = mask
 
 
@@ -252,70 +252,6 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
                         I[w, layout[Field.dat_mask] + v] = 0
                         for k in T.unroll(6):
                             H[0, v, k, w] = 0.0
-            if mode == "match":
-                for step in T.serial(
-                    T.ceildiv(T.min(Counts[world, 1], cap), jobs * tile)
-                ):
-                    for j in T.Parallel(tile):
-                        row = (step * jobs + bx) * tile + j
-                        if row < T.min(Counts[world, 1], cap):
-                            location = T.alloc_var(
-                                "int32",
-                                init=slot_hash(
-                                    InputKeys[world, row, 0],
-                                    InputKeys[world, row, 1],
-                                    InputKeys[world, row, 2],
-                                    size,
-                                ),
-                            )
-                            slot = T.alloc_var("int32", init=-1)
-                            searching = T.alloc_var("int32", init=1)
-                            attempts = T.alloc_var("int32", init=0)
-                            while searching != 0 and attempts < size:
-                                found = Table[world, location]
-                                if found >= cap:
-                                    searching = 0
-                                else:
-                                    if (
-                                        Keys[world, 0, found]
-                                        == InputKeys[world, row, 0]
-                                        and Keys[world, 1, found]
-                                        == InputKeys[world, row, 1]
-                                        and Keys[world, 2, found]
-                                        == InputKeys[world, row, 2]
-                                    ):
-                                        slot = found
-                                        searching = 0
-                                location = (location + 1) & (size - 1)
-                                attempts += 1
-                            Rows[world, row] = slot
-                            if slot >= 0:
-                                Seen[world, slot] = Control[world, 0]
-                                publish_slot(
-                                    world,
-                                    row,
-                                    slot,
-                                    0,
-                                    first,
-                                    I,
-                                    F,
-                                    Settings,
-                                    Keys,
-                                    Ids,
-                                    Weights,
-                                    Data,
-                                    State,
-                                    Mask,
-                                    Degrees,
-                                    colors,
-                                    layout,
-                                )
-                            else:
-                                birth = T.atomic_add(
-                                    Control[world, 2], 1, return_prev=True
-                                )
-                                Births[world, birth] = row
-                                T.atomic_or(Control[world, 3], 1)
             if mode == "retire":
                 for step in T.serial(T.ceildiv(Control[world, 1], jobs * tile)):
                     for j in T.Parallel(tile):
@@ -367,86 +303,6 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
                                 )
                             else:
                                 T.atomic_or(Counts[world, 2], 1)
-            if mode == "hash_clear":
-                if Control[world, 3] != 0:
-                    for step in T.serial(T.ceildiv(size, jobs * tile)):
-                        for j in T.Parallel(tile):
-                            index = (step * jobs + bx) * tile + j
-                            if index < size:
-                                Table[world, index] = cap
-            if mode == "scatter":
-                for step in T.serial(
-                    T.ceildiv(
-                        T.max(
-                            T.min(Counts[world, 0], cap), T.min(Counts[world, 1], cap)
-                        ),
-                        jobs * tile,
-                    )
-                ):
-                    for j in T.Parallel(tile):
-                        row = (step * jobs + bx) * tile + j
-                        if row < T.min(Counts[world, 0], cap):
-                            for h in T.unroll(4):
-                                vertex = I[
-                                    world,
-                                    layout[Field.dat_candidates] + 5 * row + h + 1,
-                                ]
-                                was_set = T.atomic_max(
-                                    I[world, layout[Field.dat_mask] + vertex],
-                                    1,
-                                    return_prev=True,
-                                )
-                                if was_set == 0:
-                                    item = T.atomic_add(
-                                        I[world, Field.dat_vertex_count],
-                                        1,
-                                        return_prev=True,
-                                    )
-                                    I[world, layout[Field.dat_vertices] + item] = vertex
-                        if row < T.min(Counts[world, 1], cap):
-                            slot = Rows[world, row]
-                            if slot >= 0:
-                                for h in T.unroll(4):
-                                    vertex = Ids[world, h, slot]
-                                    if vertex >= 0:
-                                        target = T.atomic_add(
-                                            Cursor[world, vertex], 1, return_prev=True
-                                        )
-                                        inc = (
-                                            I[
-                                                world,
-                                                layout[Field.contact_offsets] + vertex,
-                                            ]
-                                            + target
-                                        )
-                                        I[world, layout[Field.contact_inc] + inc] = (
-                                            4 * slot + h
-                                        )
-                                        IncPrevious[0, inc, 0, world] = 0.0
-                                        IncPrevious[0, inc, 1, world] = 0.0
-                                if Control[world, 3] != 0:
-                                    value = T.alloc_var("int32", init=slot)
-                                    location = T.alloc_var(
-                                        "int32",
-                                        init=slot_hash(
-                                            Keys[world, 0, slot],
-                                            Keys[world, 1, slot],
-                                            Keys[world, 2, slot],
-                                            size,
-                                        ),
-                                    )
-                                    attempts = T.alloc_var("int32", init=0)
-                                    while value < cap and attempts < size:
-                                        previous = T.atomic_min(
-                                            Table[world, location],
-                                            value,
-                                            return_prev=True,
-                                        )
-                                        value = T.max(value, previous)
-                                        location = (location + 1) & (size - 1)
-                                        attempts += 1
-                                    if value < cap:
-                                        T.atomic_or(Counts[world, 2], 1)
             if mode == "finish":
                 if reference != 0:
                     for j in T.Parallel(tile):
@@ -521,5 +377,97 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
                                     "float32"
                                 ):
                                     T.atomic_or(Counts[world, 2], 2)
+
+    return main
+
+
+@jit
+def make_slot_response(n, worlds, ni, cap, colors):
+    storage_pack = worlds
+    response_blocks = max(1, (n + 127) // 128)
+    packs = T.ceildiv(worlds, storage_pack)
+
+    @T.prim_func
+    def main(
+        AllI: T.Tensor((worlds, ni), "int32"),
+        AllQ: T.Tensor((worlds, 3 * n), "float32"),
+        ContactData: T.Tensor((worlds, 16, cap), "float32"),
+        ContactResponse: T.Tensor((worlds, 5, cap), "float32"),
+        ColorMask: T.Tensor((max(1, (colors + 31) // 32), cap, worlds), "uint32"),
+        color: T.int32,
+        SlotRows: T.Tensor((worlds, cap), "int32"),
+        SlotIds: T.Tensor((worlds, 4, cap), "int32"),
+        SlotState: T.Tensor((worlds, 4, cap), "float32"),
+        SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
+    ):
+        with T.Kernel(response_blocks, packs) as (bx, wp):
+            live_extent = T.alloc_var("int32", init=0)
+            for scan_world in T.unroll(worlds):
+                live_extent = T.max(live_extent, AllI[scan_world, 3])
+            for iteration in T.serial(T.ceildiv(live_extent, response_blocks * 16)):
+                for v, w in T.Parallel(16, storage_pack):
+                    idx = (iteration * response_blocks + bx) * 16 + v
+                    if wp * storage_pack + w < worlds:
+                        if idx < AllI[w, 3]:
+                            e = SlotRows[w, idx]
+                            if (
+                                ColorMask[color // 32, e, w] & T.uint32(1) << color % 32
+                                != 0
+                            ):
+                                x = T.alloc_local((3,), "float32")
+                                slip = T.alloc_local((3,), "float32")
+                                normal = T.alloc_local((3,), "float32")
+                                lam = T.alloc_local((3,), "float32")
+                                tangent = T.alloc_local((3,), "float32")
+                                fc = T.alloc_local((3,), "float32")
+                                for k in T.unroll(3):
+                                    x[k] = 0.0
+                                for j in T.unroll(4):
+                                    vertex = SlotIds[w, j, e]
+                                    if vertex >= 0:
+                                        weight = SlotWeights[w, j, e]
+                                        for k in T.unroll(3):
+                                            x[k] += weight * AllQ[w, 3 * vertex + k]
+                                for k in T.unroll(3):
+                                    slip[k] = x[k] - ContactData[w, k, e] - 0.0
+                                    normal[k] = ContactData[w, 3 + k, e]
+                                    lam[k] = SlotState[w, (3 * e + k) % 3, e]
+                                depth = ContactData[w, 15, e] - dot(normal, x)
+                                kn = SlotState[w, 3, e]
+                                mu = ContactData[w, 12, e]
+                                eta = ContactData[w, 13, e]
+                                eff = T.if_then_else(
+                                    depth < 0, depth, depth - ContactData[w, 14, e]
+                                )
+                                oldn = dot(lam, normal)
+                                fn = T.max(0.0, oldn + kn * eff)
+                                ns = dot(normal, slip)
+                                for k in T.unroll(3):
+                                    tangent[k] = (
+                                        lam[k]
+                                        - normal[k] * oldn
+                                        - kn * (slip[k] - normal[k] * ns)
+                                    )
+                                length = T.sqrt(dot(tangent, tangent))
+                                limit = mu * fn
+                                if length > limit and length > 0:
+                                    for k in T.unroll(3):
+                                        tangent[k] *= limit / length
+                                for k in T.unroll(3):
+                                    fc[k] = normal[k] * fn + tangent[k]
+                                active = dot(fc, normal) > 0
+                                ContactResponse[w, 3, e] = T.if_then_else(
+                                    active and mu > 0, kn, 0.0
+                                )
+                                ContactResponse[w, 4, e] = T.if_then_else(
+                                    active,
+                                    T.if_then_else(mu > 0, 0.0, kn)
+                                    + T.if_then_else(ns < 0, eta, 0.0),
+                                    0.0,
+                                )
+                                for k in T.unroll(3):
+                                    if active and ns < 0:
+                                        fc[k] += -eta * ns * normal[k]
+                                    ContactResponse[w, k, e] = fc[k]
 
     return main

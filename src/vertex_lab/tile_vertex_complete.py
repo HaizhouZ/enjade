@@ -1,13 +1,18 @@
-"""Template for vertex-owned final-color publication and next-sweep preparation."""
+# ruff: noqa: E741
+"""Direct TileLang kernels for vertex complete."""
 
-# ruff: noqa: E741, F821
 import tilelang.language.common as T
 from .tile_backend import jit
 from .fields import Field
+from .tile_plane_store import (
+    plane_dual_point,
+    plane_refresh_point,
+    plane_prediction_point,
+)
 
 
 @jit
-def make_vertex_complete(worlds, n, ni, nf, planes, layout, mode, tile=256):
+def make_vertex_complete(layout, mode, n, nf, ni, planes, tile, worlds):
     blocks = T.ceildiv(n, tile)
 
     @T.prim_func
@@ -77,9 +82,9 @@ def make_vertex_complete(worlds, n, ni, nf, planes, layout, mode, tile=256):
                                 D[world, vertex, k] = delta
                             Q[world, vertex, k] = position[k]
                             encoded[k] = T.Cast("float16", position[k])
-                            if (
-                                T.reinterpret(encoded[k], "uint16") & T.uint16(0x7C00)
-                            ) == T.uint16(0x7C00):
+                            if T.reinterpret(encoded[k], "uint16") & T.uint16(
+                                31744
+                            ) == T.uint16(31744):
                                 T.atomic_max(Error[0], 1)
                                 T.atomic_or(Status[world, 2], 2)
                         encoded[3] = T.float16(0)
@@ -127,8 +132,10 @@ def make_vertex_complete(worlds, n, ni, nf, planes, layout, mode, tile=256):
                                 layout,
                                 mode == "prediction",
                             )
-                        if (mode != "prediction" and was_active != 0) or (
-                            mode != "final" and Active[plane, vertex, world] != 0
+                        if (
+                            mode != "prediction"
+                            and was_active != 0
+                            or (mode != "final" and Active[plane, vertex, world] != 0)
                         ):
                             for k in T.unroll(4):
                                 State[plane, vertex, k, world] = st[k]
@@ -172,5 +179,87 @@ def make_vertex_complete(worlds, n, ni, nf, planes, layout, mode, tile=256):
                         T.atomic_add(PlaneCounts[world], plane_sum[world])
                     Partial[world, bx, 0] = any_changed[world]
                     Partial[world, bx, 1] = forced[world]
+
+    return main
+
+
+@jit
+def make_predict_planes(layout, n, nf, ni, planes, swept, tile, worlds):
+
+    @T.prim_func
+    def main(
+        AllI: T.Tensor((worlds * ni,), "int32"),
+        AllF: T.Tensor((worlds * nf,), "float32"),
+        AllQ: T.Tensor((worlds * n, 3), "float32"),
+        AllD: T.Tensor((worlds * n, 3), "float32"),
+        AllV: T.Tensor((worlds * n, 3), "float32"),
+        AllForce: T.Tensor((worlds * n, 3), "float32"),
+        AllTarget: T.Tensor((worlds * n, 3), "float32"),
+        AllFactors: T.Tensor((worlds * n,), "float32"),
+        Allgravity: T.Tensor((worlds * 3,), "float32"),
+        Table: T.Tensor((worlds, planes, 22), "float32"),
+        PlaneCounts: T.Tensor((worlds,), "int32"),
+    ):
+        with T.Kernel(T.ceildiv(n, tile), worlds) as (bx, world):
+            BI = T.make_tensor(AllI.access_ptr("rw"), (worlds, ni), "int32")
+            BF = T.make_tensor(AllF.access_ptr("rw"), (worlds, nf), "float32")
+            I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
+            F = T.make_tensor(
+                AllF.access_ptr("rw", offset=world * nf), (nf,), "float32"
+            )
+            Q = T.make_tensor(
+                AllQ.access_ptr("rw", offset=world * (n * 3)), (n, 3), "float32"
+            )
+            D = T.make_tensor(
+                AllD.access_ptr("rw", offset=world * (n * 3)), (n, 3), "float32"
+            )
+            V = T.make_tensor(
+                AllV.access_ptr("rw", offset=world * (n * 3)), (n, 3), "float32"
+            )
+            Force = T.make_tensor(
+                AllForce.access_ptr("rw", offset=world * (n * 3)), (n, 3), "float32"
+            )
+            Target = T.make_tensor(
+                AllTarget.access_ptr("rw", offset=world * (n * 3)), (n, 3), "float32"
+            )
+            Factors = T.make_tensor(
+                AllFactors.access_ptr("rw", offset=world * n), (n,), "float32"
+            )
+            gravity = T.make_tensor(
+                Allgravity.access_ptr("rw", offset=world * 3), (3,), "float32"
+            )
+            for j in T.Parallel(tile):
+                v = bx * tile + j
+                if v < n:
+                    Factors[v] = 1.0
+                    for k in T.unroll(3):
+                        dt = F[I[Field.dt]]
+                        F[I[Field.old_q] + v * 3 + k] = Q[v, k]
+                        F[I[Field.reference] + v * 3 + k] = Q[v, k]
+                        value = T.alloc_var("float32", init=Target[v, k])
+                        mass = F[I[Field.particle_mass] + v]
+                        if I[I[Field.particle_flags] + v] & 1 != 0 and mass > 0:
+                            value = (
+                                Q[v, k]
+                                + dt * V[v, k]
+                                + dt * dt * (gravity[k] + Force[v, k] / mass)
+                            )
+                        F[I[Field.inertia] + v * 3 + k] = value
+                        D[v, k] = value - Q[v, k]
+                    point = T.alloc_local((3,), "float32")
+                    for axis in T.unroll(3):
+                        point[axis] = Q[v, axis]
+                    plane_prediction_point(
+                        v,
+                        world,
+                        point,
+                        BI,
+                        BF,
+                        Table,
+                        PlaneCounts,
+                        layout,
+                        planes,
+                        swept,
+                    )
 
     return main

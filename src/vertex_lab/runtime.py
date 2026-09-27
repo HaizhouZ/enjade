@@ -11,10 +11,9 @@ import numpy as np
 import torch
 from .packing import pack, FLOAT
 from .model import Model
-from .tile_runtime import make_state, make_detect, make_contacts, make_health
+from .tile_runtime import make_state
 from .spatial import build_tree
-from .tile_spatial import make_refit, make_query
-from .tile_history import make_history_index
+from .tile_spatial import make_refit
 from .runtime_batch import RuntimeBatch, layout
 
 
@@ -63,8 +62,8 @@ class World:
         if (
             q_public.shape != (self.n, 3)
             or v_public.shape != q_public.shape
-            or not np.isfinite(q_public).all()
-            or not np.isfinite(v_public).all()
+            or (not np.isfinite(q_public).all())
+            or (not np.isfinite(v_public).all())
         ):
             raise ValueError("Invalid initial state")
         q = q_public[self.storage_order].copy()
@@ -87,7 +86,7 @@ class World:
         ints, floats = pack(a, tet_state=compact_assembly)
         ints[2:4] = 0
         self.header = ints[:64].copy()
-        self.ni, self.nf = len(ints), len(floats)
+        self.ni, self.nf = (len(ints), len(floats))
         self.args = [
             device(ints),
             device(floats),
@@ -138,9 +137,6 @@ class World:
             s: make_state(self.n, self.ni, self.nf, s)
             for s in ("predict", "reference", "velocity", "drive")
         }
-        self.plane_detector = make_detect(
-            self.n, 0, 0, len(model.planes), self.ni, self.nf, self.cap, 2, False
-        )
         self.trees = []
         self.tree_specs = []
         if c.self_contact:
@@ -162,23 +158,13 @@ class World:
                     )
                     for i, ids in enumerate(levels)
                 ]
-                query = make_query(
-                    self.n, len(a["edge_indices"]), self.ni, self.nf, nn, self.cap, kind
-                )
+                query = None
                 self.trees.append((nodes, bounds, refits, query))
-                self.tree_specs.append((kind, nn, tuple(len(ids) for ids in levels)))
+                self.tree_specs.append((kind, nn, tuple((len(ids) for ids in levels))))
         self.hash_size = 1 << (2 * self.cap - 1).bit_length()
         self.history_table = torch.full(
             (self.hash_size,), self.cap, dtype=torch.int32, device="cuda"
         )
-        self.history_index = make_history_index(self.cap, self.hash_size)
-        self.contact_kernels = {
-            s: make_contacts(
-                self.n, self.ni, self.nf, self.cap, s, membership=self.sparse_apply
-            )
-            for s in ("clear", "history", "prefix", "scatter")
-        }
-        self.health = make_health(self.n, self.cap)
         self.initial = (q_public.copy(), vel[self.public_order].copy())
 
     def state(self, mode):
@@ -221,7 +207,7 @@ class World:
                     .copy()
                 )
 
-            data, state = selected("data"), selected("state")
+            data, state = (selected("data"), selected("state"))
             out.update(
                 keys=selected("keys"),
                 ids=selected("ids"),
@@ -238,7 +224,6 @@ class World:
             params[:, 4] = settings[4]
             params[:, 5] = data[:, 15]
             params[:, 6] = settings[5]
-            # Diagnostic-only reconstruction of c0; no solver or hot-path copy.
             start = self.header[FLOAT["old_q"]]
             prior = floats[start : start + self.n * 3].reshape(self.n, 3)
             depth = data[:, 15].copy()
@@ -300,12 +285,12 @@ class World:
 
     def set_kinematics(self, positions, velocities):
         """Set public-ID state before stepping; internal device arrays use storage IDs."""
-        q, v = np.asarray(positions, np.float32), np.asarray(velocities, np.float32)
+        q, v = (np.asarray(positions, np.float32), np.asarray(velocities, np.float32))
         if (
             q.shape != (self.n, 3)
             or v.shape != q.shape
-            or not np.isfinite(q).all()
-            or not np.isfinite(v).all()
+            or (not np.isfinite(q).all())
+            or (not np.isfinite(v).all())
         ):
             raise ValueError("Invalid kinematics")
         self.args[2].copy_(device(q[self.storage_order]))
@@ -424,9 +409,12 @@ class Simulation:
         self.sparse_apply = self.dat_fused = False
         self.vertex_order = "original"
         self.local_schedule = "contiguous"
-        self.cache_slack, self.cache_capacity = float(cache_slack), int(cache_capacity)
-        self.dt, self.sweeps, self.substeps = float(dt), int(sweeps), int(substeps)
-        self.gravity, self.group_size = gravity, int(group_size)
+        self.cache_slack, self.cache_capacity = (
+            float(cache_slack),
+            int(cache_capacity),
+        )
+        self.dt, self.sweeps, self.substeps = (float(dt), int(sweeps), int(substeps))
+        self.gravity, self.group_size = (gravity, int(group_size))
         self.worlds = [
             World(
                 m, dt=self.dt, gravity=gravity, sparse_apply=True, compact_assembly=True
@@ -435,9 +423,9 @@ class Simulation:
         ]
         if not self.worlds:
             raise ValueError("Need at least one world")
-        if any(not w.trees for w in self.worlds):
+        if any((not w.trees for w in self.worlds)):
             raise ValueError("Baseline requires self-contact search topology")
-        self.time, self.failed = 0.0, False
+        self.time, self.failed = (0.0, False)
         self._group()
 
     def _group(self):
@@ -463,13 +451,13 @@ class Simulation:
                 digest.update(w.model.data[name].tobytes())
             buckets[layout(w) + (digest.digest(),)].append(w)
         self.graph = None
-        self.groups, self.runtime_batches = [], []
+        self.groups, self.runtime_batches = ([], [])
         for key, worlds in buckets.items():
             n, ni, nf, cap, nc = key[:5]
             start = 0
             while start < len(worlds):
-                size = 1 << (
-                    min(self.group_size, len(worlds) - start, 8).bit_length() - 1
+                size = (
+                    1 << min(self.group_size, len(worlds) - start, 8).bit_length() - 1
                 )
                 group = worlds[start : start + size]
                 start += size
@@ -523,9 +511,11 @@ class Simulation:
         if self.failed:
             raise RuntimeError("Simulation invalid after failed step; reset required")
         if self.pipeline == "compact2" and any(
-            batch.compact_local.material_revisions
-            != tuple(w.material_revision for w in batch.worlds)
-            for batch in self.runtime_batches
+            (
+                batch.compact_local.material_revisions
+                != tuple((w.material_revision for w in batch.worlds))
+                for batch in self.runtime_batches
+            )
         ):
             recapture = self.graph is not None
             self._group()
@@ -538,7 +528,6 @@ class Simulation:
             self._advance()
         else:
             self.graph.replay()
-        # Public completion boundary; no CPU readback between colors/sweeps.
         torch.cuda.synchronize()
         elapsed = time.perf_counter() - begin
         statuses = np.concatenate(
@@ -589,18 +578,21 @@ class Simulation:
                     w.history_table,
                 ]
             )
-        # Direct contact state is persistent across sweeps and physical substeps.
         for batch in self.runtime_batches:
             tensors.extend(
-                value
-                for name, value in batch.storage.items()
-                if name.startswith(("plane_", "contact_slot_"))
+                (
+                    value
+                    for name, value in batch.storage.items()
+                    if name.startswith(("plane_", "contact_slot_"))
+                )
             )
             if self.nonlocal_pipeline:
                 tensors.extend(
-                    value
-                    for name, value in batch.storage.items()
-                    if name.startswith(("grouped_", "search_"))
+                    (
+                        value
+                        for name, value in batch.storage.items()
+                        if name.startswith(("grouped_", "search_"))
+                    )
                 )
                 cache = batch.search_cache
                 tensors.extend(
