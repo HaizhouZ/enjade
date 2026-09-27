@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vertex-lab"
 version = "0.1.0"
-description = "Independent TileLang per-color VBD/DAT latency experiments"
+description = "TileLang per-color VBD/DAT baseline"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.23.5", "torch>=2.4", "tilelang==0.1.14"]
 
@@ -15,6 +15,3 @@ test = ["scipy>=1.10"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-vertex_lab = ["*.cuh"]

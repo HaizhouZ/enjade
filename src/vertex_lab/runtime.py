@@ -11,7 +11,6 @@ import numpy as np
 import torch
 from .packing import pack, FLOAT
 from .model import Model
-from .tile_worlds import make_world_stage
 from .tile_runtime import make_state, make_detect, make_contacts, make_health
 from .spatial import build_tree
 from .tile_spatial import make_refit, make_query
@@ -188,69 +187,110 @@ class World:
             I, F, Q, D, self.velocity, self.force, self.target, Factors, self.gravity
         )
 
-    def refresh(self, first=False, predict=False):
-        I, F, Q, _, _, Lam, K = self.args
-        predict = predict and self.model.contact.swept_prediction
-        # Overflow status is sticky for the full frame, even if later refreshes fit.
-        self.count[:2].zero_()
-        for nodes, bounds, refits, query in self.trees:
-            for kernel, ids in refits:
-                kernel(I, F, Q, nodes, ids, bounds, int(predict))
-            query(
-                I,
-                F,
-                Q,
-                self.rest,
-                self.count,
-                self.keys,
-                self.settings,
-                nodes,
-                bounds,
-                int(predict),
-            )
-        if len(self.model.planes):
-            self.plane_detector(
-                I,
-                F,
-                Q,
-                self.rest,
-                self.planes,
-                self.count,
-                self.keys,
-                self.settings,
-                int(predict),
-            )
-        contact_args = (
-            I,
-            F,
-            self.count,
-            self.keys,
-            self.oldkeys,
-            self.oldnormals,
-            self.oldlam,
-            self.oldk,
-            self.oldcount,
-            Lam,
-            K,
-            self.degrees,
-            self.cursor,
-            self.settings,
-            int(first),
-            self.history_table,
-        )
-        for mode in ("clear", "history", "prefix", "scatter"):
-            self.contact_kernels[mode](*contact_args)
+    def contact_snapshot(self):
+        """Explicit diagnostic export; no compatibility rows in the GPU sweep."""
+        from .packing import INT
 
-    def snapshot_history(self):
-        I, F, _, _, _, Lam, K = self.args
-        self.oldkeys.copy_(self.keys)
-        start = int(self.header[FLOAT["contact_normals"]])
-        self.oldnormals.copy_(F[start : start + self.cap * 3].view(self.cap, 3))
-        self.oldlam.copy_(Lam)
-        self.oldk.copy_(K)
-        self.oldcount.copy_(I[3:4])
-        self.history_table.fill_(self.cap)
-        self.history_index(self.oldkeys, self.oldcount, self.history_table, self.count)
+        integers = self.args[0].cpu().numpy()
+        floats = self.args[1].cpu().numpy()
+        count = int(integers[3])
+
+        def field(name, width, integer=False):
+            start = self.header[(INT if integer else FLOAT)[name]]
+            values = integers if integer else floats
+            return values[start : start + count * width].reshape(count, width).copy()
+
+        out = dict(
+            keys=self.keys[:count].cpu().numpy().copy(),
+            ids=field("contact_ids", 4, True),
+            weights=field("contact_weights", 4),
+            normals=field("contact_normals", 3),
+            params=field("contact_params", 7),
+            slip=field("contact_slip_offset", 3),
+            lam=self.args[5][:count].cpu().numpy().copy(),
+            stiffness=self.args[6][:count].cpu().numpy().copy(),
+        )
+        if hasattr(self, "contact_slot_rows"):
+            slots = self.contact_slot_rows[:count].long()
+
+            def selected(name):
+                return (
+                    getattr(self, "contact_slot_" + name)[:, slots]
+                    .T.cpu()
+                    .numpy()
+                    .copy()
+                )
+
+            data, state = selected("data"), selected("state")
+            out.update(
+                keys=selected("keys"),
+                ids=selected("ids"),
+                weights=selected("weights"),
+                normals=data[:, 3:6],
+                lam=state[:, :3],
+                stiffness=state[:, 3],
+            )
+            settings = self.settings.cpu().numpy()
+            params = out["params"]
+            params[:, 0] = settings[7]
+            params[:, 1] = settings[2]
+            params[:, 2] = settings[3]
+            params[:, 4] = settings[4]
+            params[:, 5] = data[:, 15]
+            params[:, 6] = settings[5]
+            # Diagnostic-only reconstruction of c0; no solver or hot-path copy.
+            start = self.header[FLOAT["old_q"]]
+            prior = floats[start : start + self.n * 3].reshape(self.n, 3)
+            depth = data[:, 15].copy()
+            for corner in range(4):
+                ids = out["ids"][:, corner]
+                valid = ids >= 0
+                for k in range(3):
+                    depth[valid] -= (
+                        out["normals"][valid, k]
+                        * out["weights"][valid, corner]
+                        * prior[ids[valid], k]
+                    )
+            params[:, 3] = np.maximum(depth, 0)
+            out["slip"].fill(0)
+        if hasattr(self, "plane_state"):
+            active = self.plane_active.cpu().numpy()
+            planes, vertices = np.nonzero(active)
+            total = len(vertices)
+            table = self.plane_table.cpu().numpy()
+            state = self.plane_state.cpu().numpy()
+            depth = self.plane_depth.cpu().numpy()
+            ids = np.full((total, 4), -1, np.int32)
+            ids[:, 0] = vertices
+            weights = np.zeros((total, 4), np.float32)
+            weights[:, 0] = 1.0
+            params = np.zeros((total, 7), np.float32)
+            params[:, 0] = table[planes, 13]
+            params[:, 1] = table[planes, 8]
+            params[:, 2] = table[planes, 9] * float(
+                self.args[1][self.header[FLOAT["dt"]]]
+            )
+            params[:, 3] = depth[planes, vertices]
+            params[:, 4] = table[planes, 10]
+            params[:, 5] = table[planes, 3]
+            params[:, 6] = table[planes, 11]
+            added = dict(
+                keys=np.column_stack(
+                    (np.full(total, 2, np.int32), vertices, planes)
+                ).astype(np.int32),
+                ids=ids,
+                weights=weights,
+                normals=table[planes, :3],
+                params=params,
+                slip=np.zeros((total, 3), np.float32),
+                lam=state[planes, vertices, :3],
+                stiffness=state[planes, vertices, 3],
+            )
+            out = {
+                key: np.concatenate((value, added[key]), axis=0)
+                for key, value in out.items()
+            }
+        return out
 
     def positions(self):
         return self.args[2].detach().cpu().numpy()[self.public_order].copy()
@@ -370,384 +410,114 @@ class Simulation:
         substeps=1,
         gravity=(0, 0, -9.81),
         group_size=8,
-        sparse_apply=False,
-        search_reuse=True,
-        local_dat=True,
         cache_slack=0.001,
         cache_capacity=0,
-        local_schedule="contiguous",
-        fused_history=True,
-        dat_fused=False,
-        pipeline="compact2",
-        vertex_order="original",
     ):
-        if (
-            not np.isfinite(dt)
-            or dt <= 0
-            or sweeps < 1
-            or substeps < 1
-            or group_size < 1
-        ):
+        if not np.isfinite(dt) or dt <= 0 or min(sweeps, substeps, group_size) < 1:
             raise ValueError("Invalid step budget")
         if not np.isfinite(cache_slack) or cache_slack < 0 or cache_capacity < 0:
             raise ValueError("Invalid search cache settings")
-        if local_schedule not in (
-            "original",
-            "tiled",
-            "contracted",
-            "indexed",
-            "soa",
-            "positions",
-            "contiguous",
-        ):
-            raise ValueError("Unknown local schedule")
-        if pipeline not in (
-            "split",
-            "compact2",
-            "deferred",
-            "neighborhood",
-            "deferred_neighborhood",
-            "offsets",
-            "assembly",
-            "bound",
-            "serial",
-            "contact_serial",
-            "symmetric",
-            "four",
-            "four_symmetric",
-            "cooperative",
-            "stream",
-            "linearized",
-            "element_assembly",
-            "incidence",
-            "incidence_expanded",
-            "element_access",
-            "local_staged",
-            "components",
-            "components_prefetch",
-            "inplace",
-            "inplace_split",
-        ):
-            raise ValueError("Unknown color pipeline")
-        if pipeline != "split" and (
-            local_schedule != "contiguous" or sparse_apply or dat_fused
-        ):
-            raise ValueError(
-                "Reorganized pipeline requires contiguous local and separate dense DAT/apply"
-            )
-        if pipeline in ("cooperative", "inplace", "inplace_split") and not local_dat:
-            raise ValueError("Selected pipeline requires prepared DAT geometry")
-        self.pipeline = pipeline
-        if vertex_order != "original" and pipeline not in (
-            "split",
-            "compact2",
-            "offsets",
-            "inplace",
-            "inplace_split",
-        ):
-            raise ValueError(
-                "Physical ordering currently supports compact2/split/offsets/inplace/inplace_split"
-            )
-        if vertex_order != "original" and local_schedule != "contiguous":
-            raise ValueError("Physical ordering requires the contiguous local schedule")
-        self.vertex_order = vertex_order
-        self.local_schedule = local_schedule
-        self.fused_history = bool(fused_history)
-        self.dat_fused = bool(dat_fused)
-        if self.dat_fused and local_schedule == "positions":
-            raise ValueError(
-                "Position-layout publication requires the separate apply stage"
-            )
-        if self.dat_fused and not local_dat:
-            raise ValueError("DAT fusion requires reference geometry preparation")
-        self.local_dat = bool(local_dat)
-        self.search_reuse = bool(search_reuse)
-        self.cache_slack = float(cache_slack)
-        self.cache_capacity = int(cache_capacity)
-        self.dt = float(dt)
-        self.sweeps = int(sweeps)
-        self.substeps = int(substeps)
-        self.gravity = gravity
-        self.group_size = group_size
-        # Legacy pipeline option; compact2 always builds DAT endpoint membership.
-        self.sparse_apply = bool(sparse_apply)
+        self.pipeline = "compact2"
+        self.contact_storage = "slots"
+        self.nonlocal_pipeline = True
+        self.search_reuse = self.local_dat = self.fused_history = True
+        self.sparse_apply = self.dat_fused = False
+        self.vertex_order = "original"
+        self.local_schedule = "contiguous"
+        self.cache_slack, self.cache_capacity = float(cache_slack), int(cache_capacity)
+        self.dt, self.sweeps, self.substeps = float(dt), int(sweeps), int(substeps)
+        self.gravity, self.group_size = gravity, int(group_size)
         self.worlds = [
             World(
-                m,
-                dt=self.dt,
-                gravity=gravity,
-                sparse_apply=self.sparse_apply
-                or self.dat_fused
-                or self.pipeline in ("inplace", "inplace_split", "compact2"),
-                compact_assembly=self.pipeline
-                in ("assembly", "bound", "serial", "compact2"),
-                vertex_order=self.vertex_order,
+                m, dt=self.dt, gravity=gravity, sparse_apply=True, compact_assembly=True
             )
             for m in models
         ]
         if not self.worlds:
             raise ValueError("Need at least one world")
-        self.time = 0.0
-        self.failed = False
+        if any(not w.trees for w in self.worlds):
+            raise ValueError("Baseline requires self-contact search topology")
+        self.time, self.failed = 0.0, False
         self._group()
 
     def _group(self):
+        import hashlib
+        from .compact_local import CompactLocal
+        from .contact_slots import ContactSlots
+        from .plane_store import PlaneStore
+        from .local_dat import LocalDAT
+        from .nonlocal_pipeline import NonlocalPipeline
+        from .nonlocal_refresh import NonlocalRefresh
+
         buckets = defaultdict(list)
         for w in self.worlds:
-            key = layout(w)
-            if self.pipeline == "compact2":
-                import hashlib
-
-                digest = hashlib.sha256()
-                for name in (
-                    "tri_indices",
-                    "edge_indices",
-                    "tet_indices",
-                    "particle_colors",
-                ):
-                    digest.update(w.model.data[name].tobytes())
-                key += (digest.digest(),)
-            buckets[key].append(w)
+            if not w.trees:
+                raise ValueError("Baseline requires self-contact search topology")
+            digest = hashlib.sha256()
+            for name in (
+                "tri_indices",
+                "edge_indices",
+                "tet_indices",
+                "particle_colors",
+            ):
+                digest.update(w.model.data[name].tobytes())
+            buckets[layout(w) + (digest.digest(),)].append(w)
         self.graph = None
-        self.groups = []
-        self.runtime_batches = []
+        self.groups, self.runtime_batches = [], []
         for key, worlds in buckets.items():
-            n, ni, nf, cap, nc, blocks = key[:6]
-            batches = []
+            n, ni, nf, cap, nc = key[:5]
             start = 0
             while start < len(worlds):
-                size = min(self.group_size, len(worlds) - start)
-                if self.pipeline == "compact2":
-                    size = 1 << (min(size, 8).bit_length() - 1)
-                batches.append(worlds[start : start + size])
+                size = 1 << (
+                    min(self.group_size, len(worlds) - start, 8).bit_length() - 1
+                )
+                group = worlds[start : start + size]
                 start += size
-            for group in batches:
                 args = [torch.stack([w.args[i] for w in group]) for i in range(7)]
                 for i, w in enumerate(group):
                     w.args = [a[i] for a in args]
-                stages = {
-                    s: make_world_stage(
-                        len(group),
-                        n,
-                        ni,
-                        nf,
-                        cap,
-                        cap,
-                        s,
-                        blocks=blocks,
-                        prepared=True,
-                        sparse=self.sparse_apply,
-                        color_capacity=blocks * 40,
-                    )
-                    for s in ("local", "dat", "apply", "prediction_apply", "dual")
-                    if s != "local" or self.pipeline != "compact2"
-                }
-                if self.local_schedule != "original" and self.pipeline != "compact2":
-                    extent = max(
-                        int(np.bincount(w.model.data["particle_colors"]).max())
-                        for w in group
-                    )
-                    row = (
-                        128
-                        if self.pipeline == "serial"
-                        else 32
-                        if self.pipeline in ("four", "four_symmetric")
-                        else 16
-                    )
-                    jobs = max(
-                        (extent + row - 1) // row, (n + row * 8 - 1) // (row * 8)
-                    )
-                    stages["local"] = make_world_stage(
-                        len(group),
-                        n,
-                        ni,
-                        nf,
-                        cap,
-                        cap,
-                        "local",
-                        vertices=row,
-                        blocks=jobs,
-                        prepared=True,
-                        inferred=True,
-                        contracted_bending=self.local_schedule
-                        in ("contracted", "indexed", "soa", "positions", "contiguous"),
-                        reuse_indices=self.local_schedule
-                        in ("indexed", "soa", "positions", "contiguous"),
-                        contiguous=self.local_schedule == "contiguous",
-                        static_layout=tuple(int(x) for x in group[0].header)
-                        if self.pipeline
-                        in (
-                            "offsets",
-                            "assembly",
-                            "bound",
-                            "serial",
-                            "contact_serial",
-                            "symmetric",
-                            "four",
-                            "four_symmetric",
-                        )
-                        else None,
-                        compact_assembly=self.pipeline
-                        in ("assembly", "bound", "serial", "compact2"),
-                        bind_assembly=self.pipeline in ("bound", "serial"),
-                        adjacency=1
-                        if self.pipeline == "serial"
-                        else 4
-                        if self.pipeline in ("four", "four_symmetric")
-                        else 8,
-                        serial_contacts=self.pipeline == "contact_serial",
-                        symmetric=self.pipeline in ("symmetric", "four_symmetric"),
-                    )
-                if self.local_schedule in ("soa", "positions"):
-                    from .local_access import RestLocal
-
-                    stages["local"] = RestLocal(
-                        group, positions=self.local_schedule == "positions"
-                    )
-                    if self.local_schedule == "positions":
-                        stages["apply"] = stages["local"].apply
-                        stages["prediction_apply"] = stages["local"].apply
-                    stages["local_prepare"] = stages["local"].prepare
-                if self.local_dat:
-                    from .local_dat import LocalDAT
-
-                    stages["dat"] = LocalDAT(len(group), n, ni, nf, cap)
-                if self.dat_fused:
-                    from .tile_dat_apply import DATApply
-
-                    stages["dat_apply"] = DATApply(
-                        len(group), n, ni, nf, cap, blocks * 40, stages["dat"].geometry
-                    )
-                if self.pipeline in (
-                    "incidence",
-                    "incidence_expanded",
-                    "element_access",
-                ):
-                    from .incidence_local import IncidenceLocal
-
-                    stages["local"] = IncidenceLocal(
-                        group,
-                        expanded=self.pipeline == "incidence_expanded",
-                        element_corners=self.pipeline == "element_access",
-                    )
-                    stages["local_prepare"] = stages["local"].prepare
-                if self.pipeline in ("components", "components_prefetch"):
-                    from .local_components import ComponentsLocal
-
-                    stages["local"] = ComponentsLocal(
-                        group, prefetch=self.pipeline == "components_prefetch"
-                    )
-                if self.pipeline == "local_staged":
-                    from .local_staged import StagedLocal
-
-                    stages["local"] = StagedLocal(group)
-                if self.pipeline == "neighborhood":
-                    from .material_neighborhood import NeighborhoodLocal
-
-                    stages["local"] = NeighborhoodLocal(group)
-                if self.pipeline in ("deferred", "deferred_neighborhood"):
-                    from .deferred_apply import DeferredSweep
-
-                    stages["sweep"] = DeferredSweep(
-                        group,
-                        stages["dat"],
-                        stages["apply"],
-                        neighborhood=self.pipeline == "deferred_neighborhood",
-                    )
-                if self.pipeline == "element_assembly":
-                    from .element_assembly import ElementAssembly
-
-                    stages["local"] = ElementAssembly(group)
-                    stages["sweep_prepare"] = stages["local"].prepare
-                if self.pipeline == "linearized":
-                    from .linearized_material import LinearizedLocal
-
-                    stages["local"] = LinearizedLocal(group, compact=True)
-                    stages["sweep_prepare"] = stages["local"].prepare
-                if self.pipeline == "stream":
-                    from .material_stream import StreamLocal
-
-                    stages["local"] = StreamLocal(group)
-                if self.pipeline == "cooperative":
-                    from .cooperative_sweep import CooperativeSweep
-
-                    stages["sweep"] = CooperativeSweep(group)
-                if self.pipeline == "inplace":
-                    from .inplace_color import InplaceSweep
-
-                    stages["sweep"] = InplaceSweep(group, stages["dat"].geometry)
-                    stages["sweep_prepare"] = stages["sweep"].prepare
-                if self.pipeline == "inplace_split":
-                    from .inplace_split import InplaceSplitSweep
-
-                    stages["sweep"] = InplaceSplitSweep(group, stages["dat"].geometry)
-                self.groups.append((group, args, stages, nc))
-                self.runtime_batches.append(
-                    RuntimeBatch(
-                        group,
-                        args,
-                        self.search_reuse,
-                        self.cache_slack,
-                        self.cache_capacity,
-                        compact_assembly=self.pipeline
-                        in ("assembly", "bound", "serial", "compact2"),
-                    )
+                batch = RuntimeBatch(
+                    group,
+                    args,
+                    True,
+                    self.cache_slack,
+                    self.cache_capacity,
+                    compact_assembly=True,
+                    nonlocal_pipeline=True,
                 )
-
-                if self.pipeline == "compact2":
-                    from .compact_local import CompactLocal
-
-                    local = CompactLocal(
-                        group,
-                        args,
-                        self.runtime_batches[-1].storage["count"],
-                        oracle=getattr(self, "_compact_oracle", False),
-                    )
-                    self.runtime_batches[-1].compact_local = local
-                    stages["local"] = local
-                    stages["material_prepare"] = local.prepare
-                    stages["contact_prepare"] = local.refresh
-                    stages["apply"] = local.apply
-                    stages["prediction_apply"] = local.prediction_apply
+                if len(group[0].model.planes):
+                    batch.plane_store = PlaneStore(batch)
+                batch.contact_slots = ContactSlots(batch)
+                local = CompactLocal(
+                    group,
+                    args,
+                    batch.storage["count"],
+                    plane_store=batch.plane_store,
+                    contact_slots=batch.contact_slots,
+                )
+                batch.contact_slots.attach(local)
+                batch.compact_local = local
+                stages = dict(
+                    local=local,
+                    material_prepare=local.prepare,
+                    contact_prepare=local.refresh,
+                    dat=LocalDAT(len(group), n, ni, nf, cap),
+                    apply=local.apply,
+                    prediction_apply=local.prediction_apply,
+                )
+                batch.search_cache.grouped.build_geometry(
+                    stages["dat"].geometry, batch.contact_slots
+                )
+                stages["dat"].prepared = True
+                batch.nonlocal_step = NonlocalPipeline(batch, stages)
+                batch.nonlocal_refresh = NonlocalRefresh(batch)
+                self.groups.append((group, args, stages, nc))
+                self.runtime_batches.append(batch)
 
     def _advance(self):
         for _ in range(self.substeps):
             for (_, args, stages, nc), batch in zip(self.groups, self.runtime_batches):
-                batch.state("predict")
-                if "material_prepare" in stages:
-                    stages["material_prepare"](*args)
-                else:
-                    batch.prepare_material()
-                if "local_prepare" in stages:
-                    stages["local_prepare"](*args)
-                batch.refresh(predict=True)
-                stages["dat"](*args, 0)
-                stages["prediction_apply"](*args, 0)
-                for sweep in range(self.sweeps):
-                    if sweep == 0 or not self.fused_history:
-                        batch.state("reference")
-                    batch.refresh(first=sweep == 0)
-                    if "contact_prepare" in stages:
-                        stages["contact_prepare"](*args)
-                    if "sweep_prepare" in stages:
-                        stages["sweep_prepare"](*args)
-                    if "sweep" in stages:
-                        stages["sweep"](*args, nc)
-                    else:
-                        for color in range(nc):
-                            for name in (
-                                ("local", "dat_apply")
-                                if self.dat_fused
-                                else ("local", "dat", "apply")
-                            ):
-                                stages[name](*args, color)
-                    if self.fused_history:
-                        batch.finish_sweep(reference=sweep + 1 < self.sweeps)
-                    else:
-                        stages["dual"](*args, 0)
-                        batch.snapshot_history()
-                batch.state("velocity")
-                batch.health()
+                batch.nonlocal_step.advance(args, nc, self.sweeps)
 
     def step(self):
         if self.failed:
@@ -819,6 +589,30 @@ class Simulation:
                     w.history_table,
                 ]
             )
+        # Direct contact state is persistent across sweeps and physical substeps.
+        for batch in self.runtime_batches:
+            tensors.extend(
+                value
+                for name, value in batch.storage.items()
+                if name.startswith(("plane_", "contact_slot_"))
+            )
+            if self.nonlocal_pipeline:
+                tensors.extend(
+                    value
+                    for name, value in batch.storage.items()
+                    if name.startswith(("grouped_", "search_"))
+                )
+                cache = batch.search_cache
+                tensors.extend(
+                    [
+                        cache.anchor,
+                        cache.saved_settings,
+                        cache.control,
+                        cache.vertex_dirty,
+                        cache.node_dirty,
+                        cache.guard_partial,
+                    ]
+                )
         saved = [t.clone() for t in tensors]
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -843,11 +637,8 @@ class Simulation:
             velocities,
             self.dt,
             self.gravity,
-            sparse_apply=self.sparse_apply
-            or self.dat_fused
-            or self.pipeline in ("inplace", "inplace_split", "compact2"),
-            compact_assembly=self.pipeline
-            in ("assembly", "bound", "serial", "compact2"),
+            sparse_apply=True,
+            compact_assembly=True,
             vertex_order=self.vertex_order,
         )
         self._group()
@@ -860,11 +651,8 @@ class Simulation:
                 *w.initial,
                 self.dt,
                 self.gravity,
-                sparse_apply=self.sparse_apply
-                or self.dat_fused
-                or self.pipeline in ("inplace", "inplace_split", "compact2"),
-                compact_assembly=self.pipeline
-                in ("assembly", "bound", "serial", "compact2"),
+                sparse_apply=True,
+                compact_assembly=True,
                 vertex_order=self.vertex_order,
             )
             for w in old

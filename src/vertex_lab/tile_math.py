@@ -1,5 +1,5 @@
 # ruff: noqa: E741
-# I is the packed integer input, matching the preserved CUDA oracle.
+# I is the baseline packed integer input.
 """Original local numerical laws expressed in TileLang, without CUDA helpers.
 
 Adapted from the attributed Newton expressions in numerics.cuh (Apache-2.0).
@@ -7,7 +7,6 @@ All thread mapping is left to the enclosing tile program and layout inference.
 """
 
 import tilelang.language.common as T
-from .private_payload import request_payload
 from .fields import Field
 
 
@@ -255,8 +254,6 @@ def membrane(
             )
             f0[k] = e0 * p[0] + e1 * p[2]
             f1[k] = e0 * p[1] + e1 * p[3]
-        if pipeline is not None:
-            request_payload(pipeline)
         aa = bound_scalar(dot(f0, f0), bind_scalars, "float32")
         bb = bound_scalar(dot(f1, f1), bind_scalars, "float32")
         ab = bound_scalar(dot(f0, f1), bind_scalars, "float32")
@@ -562,8 +559,6 @@ def tet(
                     + edges[1, j] * p[1, i]
                     + edges[2, j] * p[2, i]
                 )
-        if pipeline is not None:
-            request_payload(pipeline)
         for i in T.unroll(3):
             for j in T.unroll(3):
                 cof[i, j] = (
@@ -951,8 +946,6 @@ def streamed_compact_bend_geometry(x, order, grad, theta, valid, pipeline=None):
             - dot(eh, d) * T.float32(order == 3)
             - le * T.float32(order == 1),
         )
-        if pipeline is not None:
-            request_payload(pipeline)
         l1 = T.alloc_var("float32", init=T.sqrt(dot(n1, n1)))
         l2 = T.alloc_var("float32", init=T.sqrt(dot(n2, n2)))
         if l1 >= 1e-6 and l2 >= 1e-6:

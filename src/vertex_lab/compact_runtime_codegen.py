@@ -83,7 +83,7 @@ def apply_status(source, worlds):
     return ast.unparse(ast.fix_missing_locations(tree)) + "\n"
 
 
-def contact_source(worlds, n, ni, nf, cap, colors, layout, stage):
+def contact_source(worlds, n, ni, nf, cap, colors, layout, stage, live=False):
     """Reuse contact arithmetic; generate current GPU-counted incidence metadata."""
     tree = ast.parse(Path(__file__).with_name("contact_cache.py").read_text())
     fn = next(
@@ -168,6 +168,33 @@ def contact_source(worlds, n, ni, nf, cap, colors, layout, stage):
             return self.generic_visit(node)
 
     fn = Dynamic().visit(fn)
+    if live:
+        blocks = max(
+            1,
+            (n + (15 if stage == "prepare" else 127))
+            // (16 if stage == "prepare" else 128),
+        )
+        launch = main.body[0]
+        launch.items[0].context_expr.args[0] = ast.Constant(blocks)
+        lane = launch.body[-1]
+        assert isinstance(lane, ast.For)
+        assert ast.unparse(lane.body[0].targets[0]) == "idx"
+        lane.body[0].value = ast.parse(
+            f"(iteration*{blocks}+bx)*16+v", mode="eval"
+        ).body
+        prefix = ast.parse(f"""live_extent = T.alloc_var("int32", init={n if stage == "prepare" else 0})
+for scan_world in T.unroll({worlds}):
+    live_extent = T.max(live_extent, AllI[0,{int(Field.contact_count)},scan_world])
+""").body
+        if stage == "prepare":
+            prefix[-1].body += ast.parse(
+                f"live_extent = T.max(live_extent, AllI[0,{layout[Field.contact_offsets] + n},scan_world])"
+            ).body
+        loop = ast.parse(
+            f"for iteration in T.serial(T.ceildiv(live_extent,{blocks * 16})):\n    pass"
+        ).body[0]
+        loop.body = [lane]
+        launch.body = launch.body[:-1] + prefix + [loop]
     # Evaluate only shape expressions against explicit integer specialization values.
     env = dict(
         constants,

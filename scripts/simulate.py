@@ -26,7 +26,6 @@ def main():
     p.add_argument("--viser", action="store_true")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--no-graph", action="store_true")
-    p.add_argument("--pipeline", choices=("compact2", "split"), default="compact2")
     p.add_argument("--output", type=Path)
     args = p.parse_args()
     model = (
@@ -45,7 +44,6 @@ def main():
         args.dt,
         args.sweeps,
         args.substeps,
-        pipeline=args.pipeline,
     )
     if not args.no_graph:
         sim.enable_graph()

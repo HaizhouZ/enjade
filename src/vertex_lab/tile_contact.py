@@ -2,7 +2,7 @@
 # ruff: noqa: E741
 """Original DAT and dual laws in common TileLang; no device source imports.
 
-Adapted from numerics.cuh; provenance is recorded in THIRD_PARTY.md.
+Numerical provenance is recorded in THIRD_PARTY.md.
 """
 
 import tilelang.language.common as T

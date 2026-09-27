@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import time
 
+import numpy as np
 import torch
 
 from .compact_static_plan import build_compact_static_plan, merge_static_groups
@@ -14,7 +15,6 @@ from .compact_static_codegen import arguments, local_source, stage_source
 from .compact_uniform_codegen import uniform_source
 from .compact_cooperative_codegen import cooperative_source
 from .compact_runtime_codegen import (
-    apply_status,
     contact_source,
     local_residency,
     world_major,
@@ -48,7 +48,7 @@ def compile_source(source):
 
 
 class CompactLocal:
-    def __init__(self, group, args, status, *, oracle=False):
+    def __init__(self, group, args, status, *, plane_store=None, contact_slots=None):
         started = time.perf_counter()
         self.worlds = len(group)
         w = group[0]
@@ -67,6 +67,11 @@ class CompactLocal:
             )
         )
         self.values["Status"] = status
+        self.contact_slots = contact_slots
+        if contact_slots is not None:
+            contact_slots.bind(self)
+        if plane_store is not None:
+            plane_store.bind(self)
         self.kernels, self.bindings, self.hashes = {}, {}, {}
         reps = {f"GRep{k}": x for k, x in enumerate(self.plan["greps"])}
         reps.update({f"MRep{k}": x for k, x in enumerate(self.plan["mreps"])})
@@ -84,47 +89,64 @@ class CompactLocal:
             if name in reps and reps[name].size:
                 value.copy_(torch.as_tensor(reps[name], device="cuda"))
             self.values[name] = value
-        self.values["ColorMask"] = torch.zeros(
-            ((w.nc + 31) // 32, self.cap, self.worlds),
-            dtype=torch.uint32,
-            device="cuda",
-        )
+        if "ColorMask" not in self.values:
+            self.values["ColorMask"] = torch.zeros(
+                ((w.nc + 31) // 32, self.cap, self.worlds),
+                dtype=torch.uint32,
+                device="cuda",
+            )
         for stage in ("tables", "prior"):
             source = stage_source(
                 self.plan, self.ni, self.nf, self.cap, self.layout, stage
             )
             self._add(stage, world_major(source, self.worlds))
-        if oracle:
-            source = stage_source(
-                self.plan, self.ni, self.nf, self.cap, self.layout, "apply"
-            )
-            self._add(
-                "apply", world_major(apply_status(source, self.worlds), self.worlds)
-            )
-        else:
-            from .tile_compact_apply import make_compact_apply
+        from .tile_compact_apply import make_compact_apply
 
-            apply_kernel = make_compact_apply(
-                self.worlds, self.n, self.ni, self.nf, self.layout
-            )
-            self.kernels["apply"] = (
-                apply_kernel,
-                (
-                    "AllI",
-                    "AllF",
-                    "AllQ",
-                    "AllD",
-                    "Factors",
-                    "Q16",
-                    "Error",
-                    "Status",
-                    "color",
-                ),
-            )
-            self.hashes["apply"] = hashlib.sha256(
-                apply_kernel.get_kernel_source().encode()
-            ).hexdigest()
+        apply_kernel = make_compact_apply(
+            self.worlds, self.n, self.ni, self.nf, self.layout
+        )
+        self.kernels["apply"] = (
+            apply_kernel,
+            (
+                "AllI",
+                "AllF",
+                "AllQ",
+                "AllD",
+                "Factors",
+                "Q16",
+                "Error",
+                "Status",
+                "color",
+            ),
+        )
+        self.hashes["apply"] = hashlib.sha256(
+            apply_kernel.get_kernel_source().encode()
+        ).hexdigest()
+        # Physical prediction has no color subset; retain its full-state apply.
+        self.kernels["prediction_apply"] = self.kernels["apply"]
+        self.hashes["prediction_apply"] = self.hashes["apply"]
+        from .tile_indexed_apply import make_indexed_apply
+
+        max_color = max(
+            int(np.bincount(world.model.data["particle_colors"]).max())
+            for world in group
+        )
+        apply_kernel = make_indexed_apply(
+            self.worlds,
+            self.n,
+            self.ni,
+            self.nf,
+            self.layout,
+            max_color,
+            contiguous=w.vertex_order == "color_spatial",
+        )
+        self.kernels["apply"] = (apply_kernel, self.kernels["apply"][1])
+        self.hashes["apply"] = hashlib.sha256(
+            apply_kernel.get_kernel_source().encode()
+        ).hexdigest()
         for stage in ("prepare", "response"):
+            if stage == "prepare" and contact_slots is not None:
+                continue
             self._add(
                 "contact_" + stage,
                 contact_source(
@@ -136,6 +158,7 @@ class CompactLocal:
                     w.nc,
                     self.layout,
                     stage,
+                    live=plane_store is not None or contact_slots is not None,
                 ),
             )
         uniform = merge_static_groups(self.plan)
@@ -158,22 +181,27 @@ class CompactLocal:
                     + 1
                     for p, s in enumerate(grouping.arrays["Steps"])
                 ]
-            if not oracle:
-                source = cooperative_source(
-                    source,
-                    uniform=is_uniform,
-                    worlds=self.worlds,
-                    steps=grouping.counts[0],
-                    contact_offset=self.layout[Field.contact_offsets],
-                    counts=counts,
-                    aliases=grouping.counts[1],
+            source = cooperative_source(
+                source,
+                uniform=is_uniform,
+                worlds=self.worlds,
+                steps=grouping.counts[0],
+                contact_offset=self.layout[Field.contact_offsets],
+                counts=counts,
+                aliases=grouping.counts[1],
+            )
+            source = local_residency(source)
+            if plane_store is not None:
+                from .plane_store import plane_local_source
+
+                source = plane_local_source(
+                    source, self.worlds, self.n, plane_store.planes, self.layout
                 )
-                source = local_residency(source)
             self._add(name, world_major(source, self.worlds))
             self.bindings[name] = {
                 k: torch.as_tensor(v, device="cuda") for k, v in grouping.arrays.items()
             }
-            if is_uniform and not oracle:
+            if is_uniform:
                 self.bindings[name]["AliasCounts"] = torch.as_tensor(
                     counts, dtype=torch.int32, device="cuda"
                 )
@@ -186,6 +214,8 @@ class CompactLocal:
         self.setup_seconds = time.perf_counter() - started
 
     def _add(self, name, source):
+        if self.contact_slots is not None:
+            source = self.contact_slots.adapt(source, name)
         kernel, names, digest = compile_source(source)
         self.kernels[name] = (kernel, names)
         self.hashes[name] = digest
@@ -201,7 +231,8 @@ class CompactLocal:
         self._run("prior")
 
     def refresh(self, *args):
-        self._run("contact_prepare")
+        if self.contact_slots is None:
+            self._run("contact_prepare")
 
     def __call__(self, i, f, q, d, factors, lam, ks, color):
         self._run("contact_response", color)
@@ -220,7 +251,7 @@ class CompactLocal:
         self._run("apply", args[-1])
 
     def prediction_apply(self, *args):
-        self._run("apply", -1)
+        self._run("prediction_apply", -1)
 
     @property
     def bytes(self):

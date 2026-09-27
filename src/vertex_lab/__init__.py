@@ -1,1 +1,1 @@
-"""Independent, experimental per-color VBD/DAT kernels."""
+"""TileLang per-color VBD/DAT baseline."""

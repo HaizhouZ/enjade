@@ -10,7 +10,6 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vertex_lab.model import Model
 from vertex_lab.runtime import Simulation
-from vertex_lab.packing import INT, FLOAT
 
 
 def volumes(q, tet):
@@ -28,18 +27,11 @@ def volumes(q, tet):
 def metrics(w, motion, rest_volume, frame):
     q = w.positions()
     group = motion["group"]
-    count = int(w.count[1].item())
-    ints, floats = w.args[0].cpu().numpy(), w.args[1].cpu().numpy()
-    start = w.header[INT["contact_ids"]]
-    ids = ints[start : start + 4 * count].reshape(count, 4)
+    contacts = w.contact_snapshot()
+    count = len(contacts["keys"])
+    ids = contacts["ids"]
     ids = np.where(ids >= 0, w.storage_order[np.maximum(ids, 0)], -1)
-
-    def get(key, width):
-        return floats[
-            w.header[FLOAT[key]] : w.header[FLOAT[key]] + width * count
-        ].reshape(count, width)
-
-    weight, normal = get("contact_weights", 4), get("contact_normals", 3)
+    weight, normal = contacts["weights"], contacts["normals"]
     groups = group[np.maximum(ids, 0)]
     cross = (ids.min(1) >= 0) & (groups.min(1) == 0) & (groups.max(1) > 0)
     ids, weight, normal, groups = (
@@ -48,7 +40,7 @@ def metrics(w, motion, rest_volume, frame):
         normal[cross],
         groups[cross],
     )
-    lam = w.args[5][:count].cpu().numpy()[cross]
+    lam = contacts["lam"][cross]
     fn = np.einsum("ij,ij->i", normal, lam)
     depth = w.model.contact.radius - np.einsum(
         "ij,ij->i", normal, (q[ids] * weight[:, :, None]).sum(1)
@@ -89,14 +81,7 @@ def run(args):
         [model.clone() for _ in range(args.worlds)],
         dt=(1 / 120) / args.substeps,
         sweeps=args.sweeps,
-        search_reuse=args.search_reuse,
-        local_dat=args.local_dat,
         cache_capacity=args.cache_capacity,
-        local_schedule=args.local_schedule,
-        pipeline=args.pipeline,
-        vertex_order=args.vertex_order,
-        fused_history=args.fused_history,
-        dat_fused=args.dat_fused,
     )
     sim.enable_graph()
     startup = time.perf_counter() - begin
@@ -143,13 +128,6 @@ def run(args):
         dt=sim.dt,
         substeps=args.substeps,
         sweeps=args.sweeps,
-        search_reuse=args.search_reuse,
-        local_dat=args.local_dat,
-        local_schedule=args.local_schedule,
-        pipeline=args.pipeline,
-        vertex_order=args.vertex_order,
-        fused_history=args.fused_history,
-        dat_fused=args.dat_fused,
         startup_seconds=startup,
         world_counts=[w.count.cpu().tolist() for w in sim.worlds],
         search_caches=[
@@ -178,7 +156,7 @@ def run(args):
             (r["max_contact_depth_mm"] for r in rows), default=None
         ),
         final=rows[-1] if rows else None,
-        scope="Full evolving physics with BVH refit/query, history hash, all preparation, selected per-color solver and completion checks. Linearized and element_assembly freeze the material model within each sweep; other pipelines preserve native nonlinear material evaluation. Frame timing includes root target construction/upload/assignment. Diagnostics, saving and rendering excluded. Running/capture completion is not grasp success.",
+        scope="Full evolving physics with BVH refit/query, history hash, all preparation, selected per-color solver and completion checks. Frame timing includes root target construction/upload/assignment. Diagnostics, saving and rendering excluded. Running/capture completion is not grasp success.",
     )
     if rows:
         report["world_position_difference_m"] = max(
@@ -206,55 +184,6 @@ if __name__ == "__main__":
     p.add_argument("--frames", type=int, default=204)
     p.add_argument("--sweeps", type=int, default=100)
     p.add_argument("--substeps", type=int, default=4)
-    p.add_argument(
-        "--search-reuse", action=argparse.BooleanOptionalAction, default=True
-    )
-    p.add_argument("--local-dat", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--cache-capacity", type=int, default=0)
-    p.add_argument(
-        "--pipeline",
-        choices=(
-            "compact2",
-            "split",
-            "offsets",
-            "assembly",
-            "bound",
-            "serial",
-            "contact_serial",
-            "symmetric",
-            "four",
-            "four_symmetric",
-            "deferred",
-            "neighborhood",
-            "deferred_neighborhood",
-            "cooperative",
-            "stream",
-            "linearized",
-            "element_assembly",
-            "inplace",
-            "inplace_split",
-        ),
-        default="compact2",
-    )
-    p.add_argument(
-        "--local-schedule",
-        choices=[
-            "original",
-            "tiled",
-            "contracted",
-            "indexed",
-            "soa",
-            "positions",
-            "contiguous",
-        ],
-        default="contiguous",
-    )
-    p.add_argument(
-        "--fused-history", action=argparse.BooleanOptionalAction, default=True
-    )
-    p.add_argument("--dat-fused", action="store_true")
     p.add_argument("--worlds", type=int, default=1)
-    p.add_argument(
-        "--vertex-order", choices=("original", "color_spatial"), default="original"
-    )
     run(p.parse_args())

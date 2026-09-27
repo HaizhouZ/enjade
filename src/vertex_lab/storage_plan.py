@@ -1,4 +1,4 @@
-"""Independent-world exact material dictionaries and experimental storage metadata."""
+"""Independent material dictionaries and baseline storage metadata."""
 
 from dataclasses import dataclass
 import hashlib

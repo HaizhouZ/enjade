@@ -5,6 +5,7 @@ from .tile_runtime import make_state, make_detect, make_contacts, make_health
 from .tile_spatial import make_refit, make_query
 from .tile_material_state import make_material_state
 from .tile_history import make_history_index, make_snapshot, make_finish_sweep
+from .tile_contact_prefix import ContactPrefix
 
 
 def layout(w):
@@ -35,8 +36,10 @@ class RuntimeBatch:
         cache_slack=0.001,
         cache_capacity=0,
         compact_assembly=False,
+        nonlocal_pipeline=False,
     ):
         self.worlds = worlds
+        self.nonlocal_pipeline = bool(nonlocal_pipeline)
         self.size = len(worlds)
         w = worlds[0]
         n, ni, nf, cap = w.n, w.ni, w.nf, w.cap
@@ -125,11 +128,18 @@ class RuntimeBatch:
             else None
         )
         self.contacts = {
-            mode: make_contacts(
+            mode: ContactPrefix(self.size, n, ni, cap)
+            if mode == "prefix" and n + 1 > 256
+            else make_contacts(
                 n, ni, nf, cap, mode, worlds=self.size, membership=w.sparse_apply
             )
             for mode in ("clear", "history", "prefix", "scatter")
         }
+        self.plane_store = None
+        self.contact_slots = None
+        if isinstance(self.contacts["prefix"], ContactPrefix):
+            self.storage["prefix_totals"] = self.contacts["prefix"].totals
+            self.storage["prefix_bases"] = self.contacts["prefix"].bases
         self.finish_kernel = make_finish_sweep(
             n, ni, nf, cap, w.hash_size, worlds=self.size
         )
@@ -156,7 +166,14 @@ class RuntimeBatch:
         i, f, q, _, _, lam, k = self.args
         force_search = bool(predict)
         predict = int(predict and self.swept_prediction)
-        self.storage["count"][:, :2].zero_()
+        if not (
+            self.nonlocal_pipeline
+            and self.search_cache is not None
+            and self.search_cache.prepared
+        ):
+            self.storage["count"][:, :2].zero_()
+        if self.contact_slots is not None:
+            self.contact_slots.begin(first, force_search)
         if self.search_cache is not None:
             self.search_cache.refresh(self, predict, force_search)
         else:
@@ -175,7 +192,10 @@ class RuntimeBatch:
                     bounds,
                     predict,
                 )
-        if self.plane_detector is not None:
+        if self.plane_store is not None:
+            if not getattr(self, "in_nonlocal_step", False):
+                self.plane_store.refresh(first, force_search, predict)
+        elif self.plane_detector is not None:
             self.plane_detector(
                 i,
                 f,
@@ -187,25 +207,52 @@ class RuntimeBatch:
                 self.settings,
                 predict,
             )
+        contact_args = (
+            i,
+            f,
+            self.count,
+            self.keys,
+            self.oldkeys,
+            self.oldnormals,
+            self.oldlam,
+            self.oldk,
+            self.oldcount,
+            lam,
+            k,
+            self.degrees,
+            self.cursor,
+            self.settings,
+            int(first),
+            self.history_table,
+        )
         for mode in ("clear", "history", "prefix", "scatter"):
-            self.contacts[mode](
-                i,
-                f,
-                self.count,
-                self.keys,
-                self.oldkeys,
-                self.oldnormals,
-                self.oldlam,
-                self.oldk,
-                self.oldcount,
-                lam,
-                k,
-                self.degrees,
-                self.cursor,
-                self.settings,
-                int(first),
-                self.history_table,
-            )
+            if self.contact_slots is not None and not force_search:
+                if mode == "clear":
+                    for slot_mode in (
+                        "clear",
+                        "match",
+                        "retire",
+                        "birth",
+                        "hash_clear",
+                    ):
+                        if self.nonlocal_pipeline and slot_mode == "hash_clear":
+                            continue
+                        if self.contact_slots.geometry is not None and slot_mode in (
+                            "clear",
+                            "match",
+                        ):
+                            continue
+                        self.contact_slots.run(slot_mode, first=first)
+                elif mode == "prefix":
+                    if self.nonlocal_pipeline:
+                        self.nonlocal_refresh.publish(contact_args)
+                    else:
+                        self.contacts[mode](*contact_args)
+                elif mode == "scatter":
+                    if not self.nonlocal_pipeline:
+                        self.contact_slots.run("scatter")
+                continue
+            self.contacts[mode](*contact_args)
 
     def snapshot_history(self):
         i, f, _, _, _, lam, k = self.args
@@ -225,6 +272,11 @@ class RuntimeBatch:
         self.history_index(self.oldkeys, self.oldcount, self.history_table, self.count)
 
     def finish_sweep(self, reference=False):
+        if self.plane_store is not None:
+            self.plane_store.finish()
+        if self.contact_slots is not None:
+            self.contact_slots.finish(reference)
+            return
         i, f, q, d, factors, lam, k = self.args
         self.finish_kernel(
             i,
@@ -249,3 +301,7 @@ class RuntimeBatch:
         self.health_kernel(
             self.args[2], self.velocity, self.args[5], self.args[6], self.count
         )
+
+    def publish_contact_count(self):
+        if self.plane_store is not None:
+            self.plane_store.publish(self.plane_store.counts, self.storage["count"])

@@ -2,13 +2,7 @@
 
 import numpy as np
 import torch
-from .tile_search_cache import (
-    make_cache_guard,
-    make_cache_commit,
-    make_grow_bounds,
-    make_cached_query,
-    make_cached_emit,
-)
+from .tile_search_guard import CacheGuard
 
 
 class SearchCache:
@@ -19,23 +13,33 @@ class SearchCache:
         self.anchor = torch.zeros((batch.size, w.n, 3), device="cuda")
         self.saved_settings = torch.zeros((batch.size, 14), device="cuda")
         self.control = torch.zeros((batch.size, 6), dtype=torch.int32, device="cuda")
-        self.pairs = torch.empty(
-            (batch.size, 2, self.capacity, 3), dtype=torch.int32, device="cuda"
+        self.grouped = None
+        self.prepared = False
+        from .grouped_cache import GroupedCache
+
+        self.grouped = GroupedCache(batch, self)
+        self.pairs = self.grouped.raw
+        self.axes = self.pairs.view(torch.float32)
+        self.completion_tile = max(32, 256 // batch.size)
+        self.guard_partial = torch.empty(
+            (batch.size, (w.n + self.completion_tile - 1) // self.completion_tile, 2),
+            dtype=torch.int32,
+            device="cuda",
         )
-        self.axes = torch.zeros((batch.size, 2, self.capacity, 3), device="cuda")
         self.guards = {
-            force: make_cache_guard(batch.size, w.n, force) for force in (False, True)
+            force: CacheGuard(
+                batch.size, w.n, self.guard_partial, force, self.completion_tile
+            )
+            for force in (False, True)
         }
-        total_nodes = sum(spec[1] for spec in w.tree_specs)
+        total_nodes = sum((spec[1] for spec in w.tree_specs))
         self.vertex_dirty = torch.zeros(
             (batch.size, w.n), dtype=torch.int32, device="cuda"
         )
         self.node_dirty = torch.zeros(
             (batch.size, total_nodes), dtype=torch.int32, device="cuda"
         )
-        self.commit = make_cache_commit(
-            batch.size, w.n, w.ni, self.capacity, total_nodes
-        )
+        self.commit = None
         node_offset = 0
         self.trees = []
         for (kind, nn, lengths), (nodes, bounds, refits, _) in zip(
@@ -52,47 +56,77 @@ class SearchCache:
             parent = torch.as_tensor(np.stack(parents), device="cuda")
             bounds[:, 0].fill_(float("inf"))
             bounds[:, 1].fill_(-float("inf"))
-            grow = make_grow_bounds(
-                batch.size, w.n, w.ni, nn, lengths[0], kind, total_nodes, node_offset
+            query = self.grouped.query(
+                len(self.trees),
+                None if not self.trees else self.trees[0][2].rows,
+                None if not self.trees else self.trees[0][2].sizes,
             )
-            query = make_cached_query(
-                w.n,
-                len(w.model.data["edge_indices"]),
-                w.ni,
-                w.nf,
-                nn,
-                w.cap,
-                kind,
-                worlds=batch.size,
-                cache_cap=self.capacity,
-                total_nodes=total_nodes,
-                node_offset=node_offset,
+            grow = self.grouped.query_initializer(
+                "tile_search_cache.py",
+                "make_grow_bounds",
+                dict(
+                    worlds=batch.size,
+                    n=w.n,
+                    ni=w.ni,
+                    nn=nn,
+                    leaves=lengths[0],
+                    kind=kind,
+                    total_nodes=total_nodes,
+                    node_offset=node_offset,
+                    tile=128,
+                ),
+                query.sizes,
             )
+            last_refit = self.grouped.query_initializer(
+                "tile_spatial.py",
+                "make_refit",
+                dict(
+                    worlds=batch.size,
+                    n=w.n,
+                    ni=w.ni,
+                    nf=w.nf,
+                    nn=nn,
+                    count=lengths[-1],
+                    kind=kind,
+                    leaf=len(lengths) == 1,
+                    tile=128,
+                ),
+                query.sizes,
+            )
+            refits[-1] = (last_refit, refits[-1][1])
             self.trees.append((parent, grow, query))
             node_offset += nn
-        self.emit = make_cached_emit(batch.size, w.n, w.ni, w.nf, w.cap, self.capacity)
+        self.emit = self.grouped
+        batch.storage.update(
+            search_query_rows=self.trees[0][2].rows,
+            search_query_sizes=self.trees[0][2].sizes,
+            search_geometry_rows=self.emit.queue,
+            search_geometry_sizes=self.emit.sizes,
+        )
 
     def refresh(self, batch, predict, force):
         i, f, q = batch.args[:3]
-        self.guards[force](
-            q,
-            self.anchor,
-            batch.settings,
-            self.saved_settings,
-            self.vertex_dirty,
-            self.control,
-            self.slack,
-        )
-        self.commit(
-            i, self.vertex_dirty, self.node_dirty, self.pairs, self.axes, self.control
-        )
+        if self.prepared:
+            self.guards[force].publish(
+                batch.settings, self.saved_settings, self.control, self.guard_partial
+            )
+        else:
+            self.guards[force](
+                q,
+                self.anchor,
+                batch.settings,
+                self.saved_settings,
+                self.vertex_dirty,
+                self.control,
+                self.slack,
+            )
+        self.prepared = False
+        self.grouped.retain()
         anchors = self.anchor.flatten(0, 1)
         for (nodes, bounds, refits, _), (parents, grow, query) in zip(
             batch.trees, self.trees
         ):
             if force:
-                # Physical prediction refits tightly; solver refreshes only grow
-                # bounds on expired coverage, with no level dispatch chain.
                 for kernel, ids in refits:
                     kernel(i, f, q, nodes, ids, bounds, predict)
             else:
@@ -146,10 +180,12 @@ class SearchCache:
             self.anchor,
             self.saved_settings,
             self.control,
-            self.pairs,
-            self.axes,
             self.vertex_dirty,
             self.node_dirty,
+            self.guard_partial,
         ]
         tensors += [parent for parent, _, _ in self.trees]
-        return sum(t.numel() * t.element_size() for t in tensors)
+        if self.grouped is None:
+            tensors += [self.pairs, self.axes]
+        tensors += [self.trees[0][2].rows, self.trees[0][2].sizes]
+        return sum((t.numel() * t.element_size() for t in tensors)) + self.emit.bytes
