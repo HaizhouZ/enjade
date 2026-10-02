@@ -1,5 +1,7 @@
 # Dual state with retained local PCG
 
+Models with explicit rigid bodies additionally use the authorized [rigid-body lifecycle](multi-rigid-body-proposal.md). Prediction, trial update, DAT acceptance and commit invoke that component for poses alongside soft positions. Geometry proxies are not fixed particle targets or independently accepted vertices. The clauses below describe the unchanged soft-only specialization; the rigid extension does not introduce another outer loop.
+
 Explicitly installed path authorized 2026-10-02. Default VBD and local-only PCG remain unchanged. This document owns the new state lifecycle; the existing local-only PCG interface is used on trial with its kernels/layout unchanged. No coarse space, persistent trial, new tangent cache or world scheduler. RF remains off unless explicitly selected; the user-authorized RF extension follows [local RF](local-pcg-residual-forwarding.md) and resets history at physical-step entry.
 
 1. At physical-step entry copy accepted position to anchor. Run existing prediction and material-prior preparation once from accepted state. Publish the complete prediction as trial; keep physical old position/inertial target unchanged thereafter.

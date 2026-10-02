@@ -423,7 +423,11 @@ def make_generic_local(
     product_offset=0,
     patch_capacity=0,
     rf=False,
+    solver_n=0,
+    bodies=0,
 ):
+    solver_n = solver_n or n
+    soft_n = solver_n - 2 * bodies
     prefetch_kind = pcg == "action" and patch_capacity > 0
     threads = max(32, 16 * worlds) if pcg else 128
     warp_merge = pcg == "action" and patch_capacity > 0 and worlds in (2, 4, 8, 16)
@@ -482,28 +486,29 @@ def make_generic_local(
         PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
         SlotIds: T.Tensor((worlds, 4, cap), "int32"),
+        BodyPose: T.Tensor((worlds if bodies else 1, max(1, bodies), 7 if bodies else 1), "float32"),
         PcgInv: T.Tensor(
-            (n if pcg else 1, 6 if pcg else 1, worlds if pcg else 1), "float32"
+            (solver_n if pcg else 1, 6 if pcg else 1, worlds if pcg else 1), "float32"
         ),
         PcgResidual: T.Tensor(
-            (n if pcg else 1, 3 if pcg else 1, worlds if pcg else 1), "float32"
+            (solver_n if pcg else 1, 3 if pcg else 1, worlds if pcg else 1), "float32"
         ),
         PcgDirection: T.Tensor(
-            (n if pcg else 1, 3 if pcg else 1, worlds if pcg else 1), "float32"
+            (solver_n if pcg else 1, 3 if pcg else 1, worlds if pcg else 1), "float32"
         ),
         PcgAction: T.Tensor(
-            (n if pcg else 1, 3 if pcg else 1, worlds if pcg else 1), "float32"
+            (solver_n if pcg else 1, 3 if pcg else 1, worlds if pcg else 1), "float32"
         ),
         PcgDisplacement: T.Tensor(
-            (n if pcg else 1, 3 if pcg else 1, worlds if pcg else 1), "float32"
+            (solver_n if pcg else 1, 3 if pcg else 1, worlds if pcg else 1), "float32"
         ),
         PcgProducts: T.Tensor((1, products_count, worlds if pcg else 1), "float32"),
         PcgDiagnostic: T.Tensor((worlds if pcg else 1, 3 if pcg else 1), "int32"),
         RFHistory: T.Tensor(
-            (n if rf else 1, 3 if rf else 1, worlds if rf else 1), "float32"
+            (solver_n if rf else 1, 3 if rf else 1, worlds if rf else 1), "float32"
         ),
         RFImage: T.Tensor(
-            (n if rf else 1, 3 if rf else 1, worlds if rf else 1), "float32"
+            (solver_n if rf else 1, 3 if rf else 1, worlds if rf else 1), "float32"
         ),
         RFSeed: T.Tensor(
             (3 if rf else 1, products_count if rf else 1, worlds if rf else 1),
@@ -775,6 +780,9 @@ def make_generic_local(
                                 vertex,
                                 part,
                                 w,
+                                BodyPose,
+                                soft_n,
+                                bodies,
                             )
                         else:
                             assemble_contacts(

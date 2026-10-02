@@ -17,7 +17,16 @@ class LocalPCG:
             raise ValueError("Local PCG requires one color and a positive inner budget")
         self.inner = int(inner)
         self.pcg_group = group
-        W, N, spec = self.worlds, self.n, self.plan["spec"]
+        W, G, spec = self.worlds, self.local.n, self.plan["spec"]
+        self.body_owner = getattr(local, "body_owner", None)
+        self.bodies = len(group[0].model.bodies)
+        N = self.n = group[0].model.soft_vertex_count + 2 * self.bodies
+        self.geometry_n = G
+        self.body_inverse = (
+            self.body_owner.inverse
+            if self.bodies
+            else torch.zeros((1, 1, 1, 1), device="cuda")
+        )
         self.inverse = torch.zeros((N, 6, W), device="cuda")
         self.residual = torch.zeros((N, 3, W), device="cuda")
         self.direction = torch.zeros_like(self.residual)
@@ -32,7 +41,11 @@ class LocalPCG:
         self.products_count = sum(
             2 * int(g.active_blocks[0]) for g in self.patch_groups
         )
-        assert self.products_count >= (N + 128 // W - 1) // (128 // W)
+        self.body_product_offset = self.products_count
+        self.products_count = max(
+            self.products_count + self.bodies,
+            (N - self.bodies + 128 // W - 1) // (128 // W),
+        )
         self.products = torch.zeros((1, self.products_count, W), device="cuda")
         self.scalars = torch.zeros((3, W), device="cuda")
         self.diagnostic = torch.zeros((W, 3), device="cuda", dtype=torch.int32)
@@ -57,7 +70,9 @@ class LocalPCG:
                 self.bindings[target] = self.bindings[name]
                 self.active_blocks[target] = grouping.active_blocks
                 config = dict(
-                    n=N,
+                    n=G,
+                    solver_n=N,
+                    bodies=self.bodies,
                     worlds=W,
                     ni=self.ni,
                     nf=self.nf,
@@ -94,23 +109,23 @@ class LocalPCG:
                 self._register(target, factory(**config, pcg=mode))
             offset += 2 * int(grouping.active_blocks[0])
         self.vector_kernels = {
-            mode: make_local_vectors(N, W, self.products_count, mode)
+            mode: make_local_vectors(N, W, self.products_count, mode, self.bodies, G)
             for mode in ("update", "final", "direction")
         }
         self.reduce_kernels = {
             mode: make_local_reduce(
                 W,
                 self.products_count,
-                (N + 128 // W - 1) // (128 // W)
+                (N - self.bodies + 128 // W - 1) // (128 // W)
                 if mode == "update"
-                else self.products_count,
+                else self.body_product_offset + self.bodies,
                 mode,
             )
             for mode in ("init", "action", "update")
         }
         self.vector_args = (
             self.inverse,
-            self.values["AllD"].view(W, N, 3),
+            self.values["AllD"].view(W, G, 3),
             self.displacement,
             self.residual,
             self.direction,
@@ -118,10 +133,16 @@ class LocalPCG:
             self.products,
             self.scalars,
             self.diagnostic,
+            self.body_inverse,
         )
+        if self.body_owner is not None:
+            self.body_owner.bind_pcg(self)
 
     def bind_residual_forwarding(self, rf):
         """RF owns buffers; specialize only the existing material epilogues."""
+        self.rf_owner = rf
+        if self.body_owner is not None:
+            self.body_owner.bind_rf(rf)
         # Ordinary action kernels keep their inert, one-element RF arguments.
         dummy = {
             name: self.values[name]
@@ -145,17 +166,25 @@ class LocalPCG:
     def initialize_rf(self, *args):
         self.diagnostic.zero_()
         self.local._assemble(*args)
+        if self.body_owner is not None:
+            self.body_owner.local("init", rf=hasattr(self, "rf_owner"))
 
     def recycled_action(self):
         self.local._dispatch_local(0, "_rf_action")
+        if self.body_owner is not None:
+            self.body_owner.local("action", rf=True)
 
     def initialize(self, *args):
         self.diagnostic.zero_()
         self.local._assemble(*args)
+        if self.body_owner is not None:
+            self.body_owner.local("init", rf=hasattr(self, "rf_owner"))
         self.reduce_kernels["init"](self.products, self.scalars, 0)
 
     def matrix_action(self):
         self.local._dispatch_local(0, "_action")
+        if self.body_owner is not None:
+            self.body_owner.local("action")
         self.reduce_kernels["action"](self.products, self.scalars, 0)
 
     def __call__(self, i, f, q, d, factors, lam, ks, color):
@@ -216,6 +245,10 @@ def install_local_pcg(simulation, inner=5):
         simulation.groups, simulation.runtime_batches
     ):
         local = batch.compact_local
+        if group[0].model.bodies:
+            from .body_runtime import RigidBodies
+
+            batch.rigid_bodies = local.body_owner = RigidBodies(batch)
         # Existing nonlocal owners keep the same local object and buffers.
         local.pcg = LocalPCG(local, group, inner)
         assert stages["local"] is local

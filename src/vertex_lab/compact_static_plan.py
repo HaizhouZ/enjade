@@ -74,6 +74,7 @@ def build_compact_static_plan(payloads):
             inverse_list.append(inv)
             rep_list.append(first.astype(np.int32))
     n = len(p["reference"])
+    solve_n = int(np.sum(p["vertex_body"] < 0)) if "vertex_body" in p else n
     rows = [p[key] for key in keys]
     csrs = [incidence(row, n) for row in rows]
     sequences = []
@@ -112,7 +113,7 @@ def build_compact_static_plan(payloads):
         for color in range(nc):
             owned = [
                 v
-                for v in range(n)
+                for v in range(solve_n)
                 if colors[v] == color and kind_masks[v] == material_kinds
             ]
             owned.sort(
@@ -128,6 +129,8 @@ def build_compact_static_plan(payloads):
                 ]
             )
         blocks = max(map(len, tiles))
+        if blocks == 0:
+            continue
         jobs = np.full((nc, blocks, vertices), -1, np.int32)
         steps = max(
             1, max(len(sequences[v]) for tile in tiles for vs in tile for v in vs)
@@ -151,7 +154,7 @@ def build_compact_static_plan(payloads):
         )
     # Coverage/association identity checks, no numerical integration.
     seen = [int(v) for group in groups for v in group.arrays["Jobs"].ravel() if v >= 0]
-    if sorted(seen) != list(range(n)):
+    if sorted(seen) != list(range(solve_n)):
         raise AssertionError("Every vertex must occur once per sweep")
     source_digest = hashlib.sha256()
     for q in payloads:

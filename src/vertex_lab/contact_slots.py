@@ -89,6 +89,7 @@ class ContactSlots:
             SlotIds=self.tensors["ids"],
             SlotWeights=self.tensors["weights"],
             SlotState=self.tensors["state"],
+            ContactCounts=self.batch.storage["count"],
         )
 
     def attach(self, local):

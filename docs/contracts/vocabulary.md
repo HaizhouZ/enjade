@@ -20,3 +20,6 @@
 |XTrial|双状态实验的物理优化位置；材料、接触力与残差在此求值，DAT不得覆写|dual-state-local-pcg；用户/MotoSim|
 |XFeasible|双状态实验的几何anchor，由DAT推进；不用于材料切线装配|dual-state-local-pcg；用户/MotoSim|
 |residual forwarding|用户提出跨outer继承未解信息；本独立实验明确实现为未完成搜索方向在当前刚度下的复用，不直接重复累加旧残差|用户；residual-forwarding-experiment|
+|BodyModel|质心局部表面、质量与体惯量、模式及初态的刚体模型；表面点不增加独立求解自由度|multi-rigid-body-proposal|
+|BodyState|刚体的已提交、physical prior、trial、anchor、运动学目标及速度历史|multi-rigid-body-proposal|
+|body proxy vertex|由刚体姿态生成的碰撞表面点；只拥有几何身份，其求解方向通过所属刚体的Jacobian获得|multi-rigid-body-proposal|

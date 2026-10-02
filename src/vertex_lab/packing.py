@@ -111,6 +111,24 @@ def pack(a, *, tet_state=True):
         header[index] = ni
         ints.append(arr)
         ni += len(arr)
+    # Geometry aliases preserve the old allocation/offsets for soft-only models.
+    for key, index, old in (
+        ("surface_tri_indices", 26, "tri_indices"),
+        ("surface_edge_indices", 27, "edge_indices"),
+    ):
+        header[index] = header[INT[old]]
+        if key in a:
+            arr = np.asarray(a[key], np.int32).ravel()
+            header[index] = ni
+            ints.append(arr)
+            ni += len(arr)
+    if "vertex_body" in a:
+        header[28] = ni
+        owner = np.asarray(a["vertex_body"], np.int32)
+        ints.append(owner)
+        ni += len(owner)
+        header[29] = int(owner.max()) + 1
+        header[30] = int(np.sum(owner < 0))
     for key, index in FLOAT.items():
         arr = np.asarray(a[key], dtype=np.float32).ravel()
         header[index] = nf

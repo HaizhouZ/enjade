@@ -342,7 +342,7 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
 
 
 @jit
-def make_slot_response(n, worlds, ni, cap, colors):
+def make_slot_response(n, worlds, ni, cap, colors, bodies=0):
     storage_pack = worlds
     response_blocks = max(1, (n + 127) // 128)
     packs = T.ceildiv(worlds, storage_pack)
@@ -359,16 +359,29 @@ def make_slot_response(n, worlds, ni, cap, colors):
         SlotIds: T.Tensor((worlds, 4, cap), "int32"),
         SlotState: T.Tensor((worlds, 4, cap), "float32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
+        ContactCounts: T.Tensor((worlds, 3), "int32"),
     ):
         with T.Kernel(response_blocks, packs) as (bx, wp):
             live_extent = T.alloc_var("int32", init=0)
             for scan_world in T.unroll(worlds):
-                live_extent = T.max(live_extent, AllI[scan_world, 3])
+                if bodies:
+                    # Use the current refresh count. SlotControl still describes
+                    # the previous adjacency while this refresh is being consumed.
+                    live_extent = T.max(
+                        live_extent, T.min(ContactCounts[scan_world, 1], cap)
+                    )
+                else:
+                    live_extent = T.max(live_extent, AllI[scan_world, 3])
             for iteration in T.serial(T.ceildiv(live_extent, response_blocks * 16)):
                 for v, w in T.Parallel(16, storage_pack):
                     idx = (iteration * response_blocks + bx) * 16 + v
                     if wp * storage_pack + w < worlds:
-                        if idx < AllI[w, 3]:
+                        count = T.alloc_var("int32")
+                        if bodies:
+                            count = T.min(ContactCounts[w, 1], cap)
+                        else:
+                            count = AllI[w, 3]
+                        if idx < count:
                             e = SlotRows[w, idx]
                             if (
                                 ColorMask[color // 32, e, w] & T.uint32(1) << color % 32

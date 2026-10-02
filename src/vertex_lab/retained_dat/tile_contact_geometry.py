@@ -2,6 +2,8 @@
 """Shared candidate geometry, with prediction and stable-slot publication."""
 
 import tilelang.language.common as T
+from vertex_lab.tile_body_math import pair_ownership
+from vertex_lab.tile_body_geometry import body_reference_geometry
 from vertex_lab.tile_backend import jit
 from vertex_lab.fields import Field
 from .radius import local_pair_radius
@@ -23,6 +25,7 @@ def emit_pair(
     first,
     contact_margin,
     Motion,
+    bodies=0,
 ):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = state.integers, state.scalars, state.positions
@@ -35,14 +38,16 @@ def emit_pair(
     if kind == 0:
         ids[0] = left
         for h in T.unroll(3):
-            ids[h + 1] = I[I[Field.tri_indices] + right * 3 + h]
+            ids[h + 1] = I[I[Field.surface_tri_indices] + right * 3 + h]
     else:
         for h in T.unroll(2):
-            ids[h] = I[I[Field.edge_indices] + left * 4 + h + 2]
-            ids[h + 2] = I[I[Field.edge_indices] + right * 4 + h + 2]
+            ids[h] = I[I[Field.surface_edge_indices] + left * 4 + h + 2]
+            ids[h + 2] = I[I[Field.surface_edge_indices] + right * 4 + h + 2]
     radius = T.alloc_local((1,), "float32")
     local_pair_radius(kind, left, right, I, Motion, world, contact_margin, radius)
-    valid = T.alloc_var("int32", init=1)
+    ownership = T.alloc_local((2,), "int32")
+    pair_ownership(I, ids, ownership)
+    valid = T.alloc_var("int32", init=1 - ownership[0])
     if kind == 0:
         for h in T.unroll(1, 4):
             if ids[0] == ids[h]:
@@ -88,7 +93,10 @@ def emit_pair(
                 for h in T.unroll(4):
                     I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
                 prepared = T.alloc_local((10,), "float32")
-                reference_geometry(row, I, F, prepared)
+                if bodies and ownership[1] == 0:
+                    body_reference_geometry(row, I, F, prepared)
+                else:
+                    reference_geometry(row, I, F, prepared)
                 for component in T.unroll(10):
                     state.dat_geometry[world, row, component] = prepared[component]
             else:
@@ -108,6 +116,7 @@ def scan_geometry(
     slots=None,
     model=None,
     first=0,
+    bodies=0,
 ):
     worlds = sizes.shape[0]
     n, ni, nf = (
@@ -159,11 +168,14 @@ def scan_geometry(
                         first,
                         PhysicalSettings[world * 14 + 1],
                         Motion,
+                        bodies,
                     )
 
 
 @jit
-def make_prediction_geometry(cache_cap, cap, kind, n, nf, ni, tile, worlds, dat_cap):
+def make_prediction_geometry(
+    cache_cap, cap, kind, n, nf, ni, tile, worlds, dat_cap, bodies=0
+):
     @T.prim_func
     def main(
         AllI: T.Tensor((worlds * ni,), "int32"),
@@ -183,7 +195,15 @@ def make_prediction_geometry(cache_cap, cap, kind, n, nf, ni, tile, worlds, dat_
             AllI, AllF, AllQ, AllCount, AllKeys, AllSettings, DATGeometry
         )
         scan_geometry(
-            batch, Queue, Sizes, kind, predict, tile, PhysicalSettings, Motion
+            batch,
+            Queue,
+            Sizes,
+            kind,
+            predict,
+            tile,
+            PhysicalSettings,
+            Motion,
+            bodies=bodies,
         )
 
     return main

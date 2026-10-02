@@ -2,6 +2,7 @@
 """Conservative broad-phase reuse. All validity decisions remain on device."""
 
 import tilelang.language.common as T
+from vertex_lab.tile_body_math import pair_ownership
 from .fields import Field
 from .tile_backend import jit
 from .tile_runtime import pair_geometry
@@ -36,15 +37,15 @@ def pair_dirty(kind, left, right, I, Dirty, world, result):
         result[0] = Dirty[world, left]
         for j in T.unroll(3):
             result[0] = T.max(
-                result[0], Dirty[world, I[I[Field.tri_indices] + 3 * right + j]]
+                result[0], Dirty[world, I[I[Field.surface_tri_indices] + 3 * right + j]]
             )
     else:
         for j in T.unroll(2):
             result[0] = T.max(
-                result[0], Dirty[world, I[I[Field.edge_indices] + 4 * left + j + 2]]
+                result[0], Dirty[world, I[I[Field.surface_edge_indices] + 4 * left + j + 2]]
             )
             result[0] = T.max(
-                result[0], Dirty[world, I[I[Field.edge_indices] + 4 * right + j + 2]]
+                result[0], Dirty[world, I[I[Field.surface_edge_indices] + 4 * right + j + 2]]
             )
 
 
@@ -54,12 +55,14 @@ def queue_leaf(kind, left, right, I, Count, world, capacity, Rows, Sizes):
     if kind == 0:
         ids[0] = left
         for h in T.unroll(3):
-            ids[h + 1] = I[I[Field.tri_indices] + right * 3 + h]
+            ids[h + 1] = I[I[Field.surface_tri_indices] + right * 3 + h]
     else:
         for h in T.unroll(2):
-            ids[h] = I[I[Field.edge_indices] + left * 4 + h + 2]
-            ids[h + 2] = I[I[Field.edge_indices] + right * 4 + h + 2]
-    valid = T.alloc_var("int32", init=1)
+            ids[h] = I[I[Field.surface_edge_indices] + left * 4 + h + 2]
+            ids[h + 2] = I[I[Field.surface_edge_indices] + right * 4 + h + 2]
+    ownership = T.alloc_local((2,), "int32")
+    pair_ownership(I, ids, ownership)
+    valid = T.alloc_var("int32", init=1 - ownership[0])
     for a in T.unroll(1 if kind == 0 else 2):
         for b in T.unroll(1 if kind == 0 else 2, 4):
             if ids[a] == ids[b]:
@@ -153,7 +156,7 @@ def make_group_query(
                         v = (
                             left
                             if kind == 0
-                            else I[I[Field.edge_indices] + left * 4 + h + 2]
+                            else I[I[Field.surface_edge_indices] + left * 4 + h + 2]
                         )
                         query_dirty = T.max(query_dirty, Dirty[world, v])
                     lo = T.alloc_local((3,), "float32")
@@ -166,7 +169,7 @@ def make_group_query(
                                 "int32",
                                 init=left
                                 if kind == 0
-                                else I[I[Field.edge_indices] + left * 4 + h + 2],
+                                else I[I[Field.surface_edge_indices] + left * 4 + h + 2],
                             )
                             future = T.alloc_var(
                                 "float32",
@@ -208,10 +211,10 @@ def make_group_query(
                                 )
                                 for h in T.unroll(3 if kind == 0 else 2):
                                     leaf_vertex = (
-                                        I[I[Field.tri_indices] + right * 3 + h]
+                                        I[I[Field.surface_tri_indices] + right * 3 + h]
                                         if kind == 0
                                         else I[
-                                            I[Field.edge_indices] + right * 4 + h + 2
+                                            I[Field.surface_edge_indices] + right * 4 + h + 2
                                         ]
                                     )
                                     leaf_future = T.if_then_else(
@@ -285,17 +288,19 @@ def filter_cache_pair(
     if kind == 0:
         ids[0] = left
         for h in T.unroll(3):
-            ids[h + 1] = I[I[Field.tri_indices] + right * 3 + h]
+            ids[h + 1] = I[I[Field.surface_tri_indices] + right * 3 + h]
     else:
         for h in T.unroll(2):
-            ids[h] = I[I[Field.edge_indices] + left * 4 + h + 2]
-            ids[h + 2] = I[I[Field.edge_indices] + right * 4 + h + 2]
-    valid = T.alloc_var("int32", init=1)
+            ids[h] = I[I[Field.surface_edge_indices] + left * 4 + h + 2]
+            ids[h + 2] = I[I[Field.surface_edge_indices] + right * 4 + h + 2]
+    ownership = T.alloc_local((2,), "int32")
+    pair_ownership(I, ids, ownership)
+    valid = T.alloc_var("int32", init=1 - ownership[0])
     for a in T.unroll(1 if kind == 0 else 2):
         for b in T.unroll(1 if kind == 0 else 2, 4):
             if ids[a] == ids[b]:
                 valid = 0
-    if valid != 0 and Settings[8] > 0:
+    if valid != 0 and ownership[1] != 0 and Settings[8] > 0:
         xr = T.alloc_local((4, 3), "float32")
         weights = T.alloc_local((4,), "float32")
         normal = T.alloc_local((3,), "float32")
@@ -475,9 +480,9 @@ def make_query_grow(kind, leaves, n, ni, nn, node_offset, tile, total_nodes, wor
                     changed = T.alloc_var("int32", init=0)
                     for h in T.unroll(3 if kind == 0 else 2):
                         v = (
-                            I[I[Field.tri_indices] + primitive * 3 + h]
+                            I[I[Field.surface_tri_indices] + primitive * 3 + h]
                             if kind == 0
-                            else I[I[Field.edge_indices] + primitive * 4 + h + 2]
+                            else I[I[Field.surface_edge_indices] + primitive * 4 + h + 2]
                         )
                         changed = T.max(changed, Dirty[world, v])
                     if changed != 0:
@@ -488,10 +493,10 @@ def make_query_grow(kind, leaves, n, ni, nn, node_offset, tile, total_nodes, wor
                             hi[k] = -T.infinity("float32")
                             for h in T.unroll(3 if kind == 0 else 2):
                                 v = (
-                                    I[I[Field.tri_indices] + primitive * 3 + h]
+                                    I[I[Field.surface_tri_indices] + primitive * 3 + h]
                                     if kind == 0
                                     else I[
-                                        I[Field.edge_indices] + primitive * 4 + h + 2
+                                        I[Field.surface_edge_indices] + primitive * 4 + h + 2
                                     ]
                                 )
                                 lo[k] = T.min(lo[k], Q[world * n + v, k])
@@ -565,10 +570,10 @@ def make_query_refit(count, kind, leaf, n, nf, ni, nn, tile, worlds):
                             for h in T.unroll(3 if kind == 0 else 2):
                                 vertex = T.alloc_var(
                                     "int32",
-                                    init=I[I[Field.tri_indices] + primitive * 3 + h]
+                                    init=I[I[Field.surface_tri_indices] + primitive * 3 + h]
                                     if kind == 0
                                     else I[
-                                        I[Field.edge_indices] + primitive * 4 + h + 2
+                                        I[Field.surface_edge_indices] + primitive * 4 + h + 2
                                     ],
                                 )
                                 future = T.alloc_var(

@@ -13,12 +13,12 @@ class LocalResidualForwardPCG:
         self.history = torch.zeros_like(base.direction)
         self.image = torch.zeros_like(base.direction)
         n, W = base.n, base.worlds
-        tiles = (n + 128 // W - 1) // (128 // W)
+        tiles = (n - base.bodies + 128 // W - 1) // (128 // W)
         self.parts = torch.zeros((3, tiles, W), device="cuda", dtype=torch.float32)
         self.seed_parts = torch.zeros((3, base.products_count, W), device="cuda")
         self.rf_scalars = torch.zeros((5, W), device="cuda", dtype=torch.float32)
         self.vectors = {
-            mode: make_rf_vectors(n, W, mode)
+            mode: make_rf_vectors(n, W, mode, base.bodies, base.geometry_n)
             for mode in (
                 "seed_update",
                 "direction",
@@ -29,11 +29,11 @@ class LocalResidualForwardPCG:
         }
         self.reductions = {
             mode: make_rf_reduce(
-                W, base.products_count if mode == "seed" else tiles, mode
+                W, base.products_count if mode == "seed" else tiles, mode, base.bodies
             )
             for mode in ("seed", "seed_update", "update")
         }
-        self.update = make_rf_update(n, W)
+        self.update = make_rf_update(n, W, base.bodies)
         self.update_args = (
             base.inverse,
             base.displacement,
@@ -44,6 +44,7 @@ class LocalResidualForwardPCG:
             self.parts,
             base.scalars,
             base.diagnostic,
+            base.body_inverse,
         )
         self.rf_args = (
             base.inverse,
@@ -57,6 +58,7 @@ class LocalResidualForwardPCG:
             self.parts,
             base.scalars,
             self.rf_scalars,
+            base.body_inverse,
         )
 
         base.bind_residual_forwarding(self)

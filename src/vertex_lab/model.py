@@ -5,6 +5,7 @@ import copy
 import json
 from dataclasses import asdict
 import numpy as np
+from .body_model import BodyModel
 
 
 def array(x, width, dtype=np.float32):
@@ -83,6 +84,59 @@ class Model:
     contact: ContactSettings = field(default_factory=ContactSettings)
     name: str = "world"
     length_unit: str = "m"
+    bodies: list[BodyModel] = field(default_factory=list)
+
+    @property
+    def soft_vertex_count(self):
+        return len(self.rest) - sum(len(b.points) for b in self.bodies)
+
+    @property
+    def surface_triangles(self):
+        return self.data.get("surface_tri_indices", self.data["tri_indices"])
+
+    @property
+    def surface_edges(self):
+        return self.data.get("surface_edge_indices", self.data["edge_indices"])
+
+    def with_bodies(self, bodies):
+        """Append independent rigid surfaces; material topology stays unchanged."""
+        if self.bodies:
+            raise ValueError("Build the body list once from a model without bodies")
+        result = self.clone()
+        result.bodies = copy.deepcopy(list(bodies))
+        if not result.bodies:
+            return result
+        offset = len(self.rest)
+        points = [self.rest]
+        triangles = [self.data["tri_indices"]]
+        edges = [self.data["edge_indices"]]
+        owners = [np.full(offset, -1, np.int32)]
+        for body_id, body in enumerate(result.bodies):
+            body.validate()
+            points.append(body.world_points())
+            triangles.append(body.triangles + offset)
+            pairs = np.sort(
+                np.concatenate(
+                    [
+                        body.triangles[:, [0, 1]],
+                        body.triangles[:, [1, 2]],
+                        body.triangles[:, [2, 0]],
+                    ]
+                ),
+                axis=1,
+            )
+            pairs = np.unique(pairs, axis=0) + offset
+            edges.append(np.column_stack([np.full_like(pairs, -1), pairs]))
+            owners.append(np.full(len(body.points), body_id, np.int32))
+            offset += len(body.points)
+        result.rest = np.concatenate(points)
+        result.data["surface_tri_indices"] = np.concatenate(triangles)
+        result.data["surface_edge_indices"] = np.concatenate(edges)
+        result.data["vertex_body"] = np.concatenate(owners)
+        for key in ("particle_mass", "particle_flags", "particle_colors"):
+            result.data[key] = np.pad(result.data[key], (0, offset - len(self.rest)))
+        result.validate()
+        return result
 
     @property
     def units_per_meter(self):
@@ -97,6 +151,8 @@ class Model:
         scale = result.units_per_meter / self.units_per_meter
         result.rest *= scale
         result.planes[:, 3] *= scale
+        for body in result.bodies:
+            body.rescale(scale)
         for key, power in {
             "tri_poses": -1,
             "tet_poses": -1,
@@ -128,6 +184,9 @@ class Model:
         _ = self.units_per_meter
         self.contact.validate()
         n = len(self.rest)
+        for key in ("particle_mass", "particle_flags", "particle_colors"):
+            if self.data[key].shape != (n,):
+                raise ValueError(f"Invalid {key} shape")
         if n == 0 or not np.isfinite(self.rest).all():
             raise ValueError("Expected nonempty finite rest positions")
         for key, width in (("tri_indices", 3), ("tet_indices", 4), ("edge_indices", 4)):
@@ -149,6 +208,45 @@ class Model:
                     raise ValueError("Material neighbors share a color")
         if np.any(self.data["particle_mass"] < 0):
             raise ValueError("Negative mass")
+        if self.bodies:
+            soft = self.soft_vertex_count
+            expected = np.concatenate(
+                [np.full(soft, -1, np.int32)]
+                + [
+                    np.full(len(b.points), i, np.int32)
+                    for i, b in enumerate(self.bodies)
+                ]
+            )
+            if not np.array_equal(self.data.get("vertex_body"), expected):
+                raise ValueError(
+                    "Body proxy vertices must follow the soft vertex prefix"
+                )
+            if any(
+                np.any(self.data[k] >= soft)
+                for k in ("tri_indices", "tet_indices", "edge_indices")
+            ):
+                raise ValueError(
+                    "Rigid surface must not appear in elastic material topology"
+                )
+            if np.any(self.data["particle_mass"][soft:]) or np.any(
+                self.data["particle_flags"][soft:]
+            ):
+                raise ValueError(
+                    "Rigid proxies must not carry particle inertia or free DOFs"
+                )
+            for body in self.bodies:
+                body.validate()
+            expected_points = np.concatenate([b.world_points() for b in self.bodies])
+            if not np.allclose(
+                self.rest[soft:],
+                expected_points,
+                rtol=1e-6,
+                atol=1e-7 * self.units_per_meter,
+            ):
+                raise ValueError("Body rest proxies disagree with initial poses")
+            for rows in (self.surface_triangles, self.surface_edges[:, 2:]):
+                if np.any(rows < 0) or np.any(rows >= n):
+                    raise ValueError("Invalid body surface topology")
         for k, v in self.data.items():
             if not np.isfinite(v).all():
                 raise ValueError(f"Nonfinite {k}")
@@ -168,6 +266,7 @@ class Model:
                         name=self.name,
                         contact=asdict(self.contact),
                         length_unit=self.length_unit,
+                        bodies=[body.to_dict() for body in self.bodies],
                     )
                 )
             ),
@@ -189,6 +288,7 @@ class Model:
                 ContactSettings(**meta["contact"]),
                 meta["name"],
                 meta.get("length_unit", "m"),
+                [BodyModel(**body) for body in meta.get("bodies", [])],
             )
         model.validate()
         return model
@@ -207,6 +307,7 @@ class Model:
         planes=(),
         contact=None,
         name="world",
+        bodies=(),
     ):
         q = array(positions, 3)
         tri, tet = array(triangles, 3, np.int32), array(tets, 4, np.int32)
@@ -297,6 +398,8 @@ class Model:
         )
         data["particle_colors"] = colors_for(n, [tri, tet, edge])
         model = cls(q, data, array(planes, 4), contact or ContactSettings(), name)
+        if bodies:
+            model = model.with_bodies(bodies)
         model.validate()
         return model
 

@@ -28,6 +28,11 @@ class Field:
     dat_vertices = 23
     dat_vertex_count = 24
     dat_mask = 25
+    surface_tri_indices = 26
+    surface_edge_indices = 27
+    vertex_body = 28
+    body_count = 29
+    soft_vertex_count = 30
     particle_mass = 32
     old_q = 33
     inertia = 34

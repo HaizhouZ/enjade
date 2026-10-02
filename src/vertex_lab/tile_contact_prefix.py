@@ -17,6 +17,9 @@ def make_prefix_tiles(worlds, n, ni, tile=256):
         Totals: T.Tensor((worlds, blocks), "int32"),
     ):
         with T.Kernel(blocks, worlds) as (block, world):
+            Row = T.make_tensor(
+                AllI.access_ptr("rw", offset=world * ni), (ni,), "int32"
+            )
             values = T.alloc_shared((tile,), "int32")
             for j in T.Parallel(tile):
                 v = block * tile + j
@@ -27,9 +30,7 @@ def make_prefix_tiles(worlds, n, ni, tile=256):
             for j in T.Parallel(tile):
                 v = block * tile + j
                 if v <= n:
-                    AllI[world * ni + AllI[world * ni + Field.contact_offsets] + v] = (
-                        values[j]
-                    )
+                    Row[Row[Field.contact_offsets] + v] = values[j]
             Totals[world, block] = values[tile - 1]
 
     return main
@@ -73,11 +74,14 @@ def make_prefix_add(worlds, n, ni, tile=256):
         Bases: T.Tensor((worlds, blocks), "int32"),
     ):
         with T.Kernel(blocks, worlds) as (block, world):
+            Row = T.make_tensor(
+                AllI.access_ptr("rw", offset=world * ni), (ni,), "int32"
+            )
             for j in T.Parallel(tile):
                 v = block * tile + j
                 if v <= n:
-                    offset = world * ni + AllI[world * ni + Field.contact_offsets] + v
-                    AllI[offset] += Bases[world, block]
+                    offset = Row[Field.contact_offsets] + v
+                    Row[offset] += Bases[world, block]
 
     return main
 

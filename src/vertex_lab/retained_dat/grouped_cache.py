@@ -26,9 +26,9 @@ class GroupedCache:
     def __init__(self, batch, cache):
         self.batch, self.cache = (batch, cache)
         w = batch.worlds[0]
-        self.triangles = len(w.model.data["tri_indices"])
-        self.groups = self.triangles + len(w.model.data["edge_indices"])
-        self.wide = max(w.n, len(w.model.data["edge_indices"])) >= 1 << 25
+        self.triangles = len(w.model.surface_triangles)
+        self.groups = self.triangles + len(w.model.surface_edges)
+        self.wide = max(w.n, len(w.model.surface_edges)) >= 1 << 25
         W, P, G = (batch.size, cache.capacity, self.groups)
         B = (P + 127) // 128
         self.raw = torch.empty((W, P, 4), dtype=torch.int32, device="cuda")
@@ -80,7 +80,7 @@ class GroupedCache:
         kind, nn, _ = w.tree_specs[index]
         total = sum((x[1] for x in w.tree_specs))
         offset = sum((x[1] for x in w.tree_specs[:index]))
-        ne = len(w.model.data["edge_indices"])
+        ne = len(w.model.surface_edges)
         config = dict(
             worlds=b.size,
             n=w.n,
@@ -94,7 +94,9 @@ class GroupedCache:
             total_nodes=total,
             tile=128,
         )
-        traverse = make_group_query(**config, node_offset=offset, interleave=False)
+        traverse = make_group_query(
+            **config, node_offset=offset, interleave=False, curved=b.curved
+        )
         filt = make_group_pair_filter(
             **config, groups=self.groups, triangles=self.triangles
         )
@@ -138,7 +140,9 @@ class GroupedCache:
         return Query()
 
     def query_initializer(self, kind, constants, sizes):
-        kernel = (make_query_grow if kind == "grow" else make_query_refit)(**constants)
+        kernel = (make_query_grow if kind == "grow" else make_query_refit)(
+            **constants, curved=self.batch.curved
+        )
 
         def run(*args):
             kernel(*args, sizes, self.batch.search_delta)
@@ -169,7 +173,10 @@ class GroupedCache:
         )
         for kind in (0, 1):
             self.kernels[True, kind] = make_prediction_geometry(
-                **(config | {"ni": b.dat_i.shape[1]}), kind=kind, dat_cap=b.dat_capacity
+                **(config | {"ni": b.dat_i.shape[1]}),
+                kind=kind,
+                dat_cap=b.dat_capacity,
+                bodies=len(w.model.bodies),
             )
             self.kernels[False, kind] = make_slot_geometry(
                 **config,

@@ -10,6 +10,7 @@ from .retained_dat.owner import RetainedDAT
 class DualStateLocalPCG:
     def __init__(self, batch):
         self.batch = batch
+        self.bodies = getattr(batch, "rigid_bodies", None)
         self.original = batch.nonlocal_step
         self.stages = self.original.stages
         self.complete = self.original.complete
@@ -78,8 +79,14 @@ class DualStateLocalPCG:
 
     def advance_anchor(self, first=False):
         self.state("anchor_bind")
+        if self.bodies is not None:
+            self.bodies.state("motion")
+            self.bodies.publish(self.bodies.anchor, self.anchor, curve=True)
         self.retained_dat.advance(reset=first)
         self.state("anchor_accept")
+        if self.bodies is not None:
+            self.bodies.state("anchor")
+            self.bodies.publish(self.bodies.anchor, self.anchor)
 
     def refresh(self, first):
         self.retained_dat.refresh(first)
@@ -101,6 +108,10 @@ class DualStateLocalPCG:
             self.anchor.copy_(self.q)
             self.complete.predict()
             self.stages["material_prepare"](*args)
+            if self.bodies is not None:
+                self.bodies.pcg.diagnostic.zero_()
+                self.bodies.state("begin")
+                self.bodies.publish(self.bodies.trial, self.trial)
             self.complete.plane.counts.zero_()
             self.completion["prediction"](*self.complete.args, 0)
             self.trial.copy_(self.q)
@@ -109,11 +120,16 @@ class DualStateLocalPCG:
                 self.refresh(first=outer == 0)
                 self.stages["local"](*args, 0)
                 self.state("trial_step")
+                if self.bodies is not None:
+                    self.bodies.state("trial")
+                    self.bodies.publish(self.bodies.trial, self.trial)
                 self.complete.plane.counts.zero_()
                 self.completion["dual"](*self.complete.args, 0)
                 b.contact_slots.finish(False)
                 self.advance_anchor()
             self.state("commit")
+            if self.bodies is not None:
+                self.bodies.state("commit")
             b.health()
             b.publish_contact_count()
         finally:

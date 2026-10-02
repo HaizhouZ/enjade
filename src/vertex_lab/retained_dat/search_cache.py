@@ -30,7 +30,13 @@ class SearchCache:
         )
         self.guards = {
             force: CacheGuard(
-                batch.size, w.n, self.guard_partial, force, self.completion_tile
+                batch.size,
+                w.n,
+                self.guard_partial,
+                batch.curve,
+                force,
+                self.completion_tile,
+                batch.curved,
             )
             for force in (False, True)
         }

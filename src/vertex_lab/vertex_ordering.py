@@ -8,6 +8,8 @@ def reorder_model(source, mode):
     if mode == "original":
         order = np.arange(n, dtype=np.int32)
         return source, order, order.copy()
+    if source.bodies:
+        raise ValueError("Rigid bodies currently require original vertex ordering")
     if mode != "color_spatial":
         raise ValueError("Unknown physical vertex ordering")
     parent = np.arange(n)

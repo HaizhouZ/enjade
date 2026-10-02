@@ -17,6 +17,7 @@ def make_refit(
     leaf: bool,
     tile: int = 128,
     worlds: int = 1,
+    curved: bool = False,
 ):
 
     @T.prim_func
@@ -28,7 +29,7 @@ def make_refit(
         AllLevel: T.Tensor((worlds * max(count, 1),), "int32"),
         AllBounds: T.Tensor((worlds * nn, 2, 3), "float32"),
         predict: T.int32,
-        Delta: T.Tensor((worlds, n, 3), "float32"),
+        Delta: T.Tensor((worlds, n, 4 if curved else 3), "float32"),
     ):
         with T.Kernel(T.ceildiv(max(count, 1), tile), worlds) as (bx, world):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
@@ -63,10 +64,15 @@ def make_refit(
                             for h in T.unroll(3 if kind == 0 else 2):
                                 vertex = T.alloc_var(
                                     "int32",
-                                    init=I[I[Field.tri_indices] + primitive * 3 + h]
+                                    init=I[
+                                        I[Field.surface_tri_indices] + primitive * 3 + h
+                                    ]
                                     if kind == 0
                                     else I[
-                                        I[Field.edge_indices] + primitive * 4 + h + 2
+                                        I[Field.surface_edge_indices]
+                                        + primitive * 4
+                                        + h
+                                        + 2
                                     ],
                                 )
                                 future = T.alloc_var(
@@ -77,8 +83,16 @@ def make_refit(
                                         Q[vertex, k] + Delta[world, vertex, k],
                                     ),
                                 )
-                                lo = T.min(lo, T.min(Q[vertex, k], future))
-                                hi = T.max(hi, T.max(Q[vertex, k], future))
+                                lo = T.min(
+                                    lo,
+                                    T.min(Q[vertex, k], future)
+                                    - (Delta[world, vertex, 3] if curved else 0),
+                                )
+                                hi = T.max(
+                                    hi,
+                                    T.max(Q[vertex, k], future)
+                                    + (Delta[world, vertex, 3] if curved else 0),
+                                )
                             Bounds[node, 0, k] = lo
                             Bounds[node, 1, k] = hi
                         else:

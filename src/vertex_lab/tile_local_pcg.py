@@ -7,6 +7,7 @@ from .tile_math import elastic_geometry, determinant, dot, cross
 from .precompute_math import sym_index
 from .fields import Field
 from .tile_types import LocalSystem
+from .tile_body_math import point_direction, block_precondition
 from .tile_plane_store import plane_force
 
 
@@ -158,7 +159,9 @@ def bending_action(element, material, dt, length_scale, direction, world, acc):
 
 
 @T.macro
-def contact_action(state, contacts, ids, direction, acc, vertex, part, w):
+def contact_action(
+    state, contacts, ids, direction, acc, vertex, part, w, pose, soft_n=0, bodies=0
+):
     I, layout = state.integers, state.layout
     lo = I[layout[Field.contact_offsets] + vertex]
     hi = I[layout[Field.contact_offsets] + vertex + 1]
@@ -173,8 +176,21 @@ def contact_action(state, contacts, ids, direction, acc, vertex, part, w):
             for c in T.unroll(4):
                 neighbor = ids[w, c, slot]
                 if neighbor >= 0:
+                    p = T.alloc_local((3,), "float32")
+                    point_direction(
+                        neighbor,
+                        I,
+                        layout,
+                        state.positions,
+                        pose,
+                        direction,
+                        w,
+                        soft_n,
+                        bodies,
+                        p,
+                    )
                     for j in T.unroll(3):
-                        s[j] += contacts.weights[w, c, slot] * direction[neighbor, j, w]
+                        s[j] += contacts.weights[w, c, slot] * p[j]
             for i in T.unroll(3):
                 acc[i] += (
                     contacts.weights[w, own, slot]
@@ -341,14 +357,17 @@ def inverse3(h, inv):
 
 
 @jit
-def make_local_vectors(n, worlds, products_count, mode):
+def make_local_vectors(n, worlds, products_count, mode, bodies=0, geometry_n=0):
     tile = 128 // worlds
-    tiles = T.ceildiv(n, tile)
+    soft_n = n - 2 * bodies
+    units = n - bodies
+    tiles = T.ceildiv(units, tile)
+    output_n = geometry_n or n
 
     @T.prim_func
     def main(
         Inv: T.Tensor((n, 6, worlds), "float32"),
-        Output: T.Tensor((worlds, n, 3), "float32"),
+        Output: T.Tensor((worlds, output_n, 3), "float32"),
         Displacement: T.Tensor((n, 3, worlds), "float32"),
         Residual: T.Tensor((n, 3, worlds), "float32"),
         Direction: T.Tensor((n, 3, worlds), "float32"),
@@ -356,22 +375,33 @@ def make_local_vectors(n, worlds, products_count, mode):
         Products: T.Tensor((1, products_count, worlds), "float32"),
         Scalars: T.Tensor((3, worlds), "float32"),
         Diagnostic: T.Tensor((worlds, 3), "int32"),
+        BodyInv: T.Tensor(
+            (
+                max(1, bodies),
+                6 if bodies else 1,
+                6 if bodies else 1,
+                worlds if bodies else 1,
+            ),
+            "float32",
+        ),
         parity: T.int32,
     ):
         with T.Kernel(tiles, threads=128) as bx:
             vals = T.alloc_fragment((tile, worlds), "float32")
             reduced = T.alloc_fragment((worlds,), "float32")
             for lane, w in T.Parallel(tile, worlds):
-                sums = T.alloc_local((3,), "float32")
+                sums = T.alloc_local((6 if bodies else 3,), "float32")
                 for k in T.unroll(3):
                     sums[k] = 0
                 for k in T.unroll(3):
                     sums[k] = Scalars[k, w]
-                v = bx * tile + lane
+                unit = bx * tile + lane
+                v = T.if_then_else(unit < soft_n, unit, soft_n + 2 * (unit - soft_n))
+                dims = T.if_then_else(unit < soft_n, 3, 6) if bodies else 3
                 vals[lane, w] = 0
-                if v < n:
-                    r = T.alloc_local((3,), "float32")
-                    z = T.alloc_local((3,), "float32")
+                if unit < units:
+                    r = T.alloc_local((6 if bodies else 3,), "float32")
+                    z = T.alloc_local((6 if bodies else 3,), "float32")
                     if mode != "direction":
                         oldrz = sums[parity]
                         curvature = sums[2]
@@ -384,32 +414,40 @@ def make_local_vectors(n, worlds, products_count, mode):
                             alpha = oldrz / curvature
                         elif v == 0 and oldrz > 0:
                             T.atomic_add(Diagnostic[w, 1], 1)
-                        for i in T.unroll(3):
-                            r[i] = Residual[v, i, w] - alpha * Action[v, i, w]
-                            Residual[v, i, w] = r[i]
-                            if mode == "final":
-                                Output[w, v, i] = (
-                                    Displacement[v, i, w] + alpha * Direction[v, i, w]
+                        for i in T.unroll(6 if bodies else 3):
+                            if i < dims:
+                                r[i] = (
+                                    Residual[v + i // 3, i % 3, w]
+                                    - alpha * Action[v + i // 3, i % 3, w]
                                 )
-                            else:
-                                Displacement[v, i, w] += alpha * Direction[v, i, w]
+                                Residual[v + i // 3, i % 3, w] = r[i]
+                                if mode == "final" and unit < soft_n:
+                                    Output[w, v, i] = (
+                                        Displacement[v, i, w]
+                                        + alpha * Direction[v, i, w]
+                                    )
+                                else:
+                                    Displacement[v + i // 3, i % 3, w] += (
+                                        alpha * Direction[v + i // 3, i % 3, w]
+                                    )
                         if mode == "update":
-                            for i in T.unroll(3):
-                                z[i] = 0
-                                for j in T.unroll(3):
-                                    z[i] += Inv[v, sym_index(i, j, 3), w] * r[j]
-                                vals[lane, w] += r[i] * z[i]
-                                Action[v, i, w] = z[i]
+                            block_precondition(Inv, BodyInv, v, w, soft_n, bodies, r, z)
+                            for i in T.unroll(6 if bodies else 3):
+                                if i < dims:
+                                    vals[lane, w] += r[i] * z[i]
+                                    Action[v + i // 3, i % 3, w] = z[i]
                     else:
                         beta = T.alloc_var("float32", init=0)
                         if sums[parity] > 0 and sums[2] > 0:
                             beta = sums[1 - parity] / sums[parity]
-                        for i in T.unroll(3):
-                            Direction[v, i, w] = T.if_then_else(
-                                sums[2] > 0,
-                                Action[v, i, w] + beta * Direction[v, i, w],
-                                0.0,
-                            )
+                        for i in T.unroll(6 if bodies else 3):
+                            if i < dims:
+                                Direction[v + i // 3, i % 3, w] = T.if_then_else(
+                                    sums[2] > 0,
+                                    Action[v + i // 3, i % 3, w]
+                                    + beta * Direction[v + i // 3, i % 3, w],
+                                    0.0,
+                                )
             if mode == "update":
                 T.reduce_sum(vals, reduced, dim=0)
                 for w in T.Parallel(worlds):

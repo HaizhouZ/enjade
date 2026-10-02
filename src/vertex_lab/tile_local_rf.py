@@ -2,21 +2,23 @@
 
 import tilelang.language.common as T
 from .tile_backend import jit
-from .precompute_math import sym_index
+from .tile_body_math import block_precondition
 
 
 @jit
-def make_rf_vectors(n, worlds, mode):
+def make_rf_vectors(n, worlds, mode, bodies=0, geometry_n=0):
     tile = 128 // worlds
-    tiles = T.ceildiv(n, tile)
+    soft_n = n - 2 * bodies
+    units = n - bodies
+    tiles = T.ceildiv(units, tile)
     channels = {
-        "seed_update": 2,
+        "seed_update": 3 if bodies else 2,
     }.get(mode, 0)
 
     @T.prim_func
     def main(
         Inv: T.Tensor((n, 6, worlds), "float32"),
-        Output: T.Tensor((worlds, n, 3), "float32"),
+        Output: T.Tensor((worlds, geometry_n or n, 3), "float32"),
         X: T.Tensor((n, 3, worlds), "float32"),
         R: T.Tensor((n, 3, worlds), "float32"),
         P: T.Tensor((n, 3, worlds), "float32"),
@@ -26,6 +28,15 @@ def make_rf_vectors(n, worlds, mode):
         Parts: T.Tensor((3, tiles, worlds), "float32"),
         Scalars: T.Tensor((3, worlds), "float32"),
         RF: T.Tensor((5, worlds), "float32"),
+        BodyInv: T.Tensor(
+            (
+                max(1, bodies),
+                6 if bodies else 1,
+                6 if bodies else 1,
+                worlds if bodies else 1,
+            ),
+            "float32",
+        ),
         parity: T.int32,
     ):
         with T.Kernel(tiles, threads=128) as bx:
@@ -35,61 +46,97 @@ def make_rf_vectors(n, worlds, mode):
             if channels > 1:
                 values1 = T.alloc_fragment((tile, worlds), "float32")
                 sums1 = T.alloc_fragment((worlds,), "float32")
+            if channels > 2:
+                values2 = T.alloc_fragment((tile, worlds), "float32")
+                sums2 = T.alloc_fragment((worlds,), "float32")
             for lane, w in T.Parallel(tile, worlds):
-                v = bx * tile + lane
+                unit = bx * tile + lane
+                v = T.if_then_else(unit < soft_n, unit, soft_n + 2 * (unit - soft_n))
+                dims = T.if_then_else(unit < soft_n, 3, 6) if bodies else 3
                 s0 = T.alloc_var("float32", init=0)
                 s1 = T.alloc_var("float32", init=0)
-                if v < n:
+                s2 = T.alloc_var("float32", init=0)
+                if unit < units:
                     if mode == "seed_update":
-                        r = T.alloc_local((3,), "float32")
-                        for k in T.unroll(3):
-                            X[v, k, w] = T.Cast("float32", RF[1, w]) * History[v, k, w]
-                            r[k] = (
-                                R[v, k, w]
-                                - T.Cast("float32", RF[1, w]) * Image[v, k, w]
+                        if bodies:
+                            original = T.alloc_local((6,), "float32")
+                            initial_z = T.alloc_local((6,), "float32")
+                            for k in T.unroll(6):
+                                if k < dims:
+                                    original[k] = R[v + k // 3, k % 3, w]
+                            block_precondition(
+                                Inv, BodyInv, v, w, soft_n, bodies, original, initial_z
                             )
-                            R[v, k, w] = r[k]
-                        for k in T.unroll(3):
-                            z = T.alloc_var("float32", init=0)
-                            for j in T.unroll(3):
-                                z += Inv[v, sym_index(k, j, 3), w] * r[j]
-                            value = T.if_then_else(RF[4, w] != 0, z, 0.0)
-                            P[v, k, w] = value
-                            s0 += r[k] * z
-                            s1 += Image[v, k, w] * value
+                            for k in T.unroll(6):
+                                if k < dims:
+                                    s2 += original[k] * initial_z[k]
+                        r = T.alloc_local((6 if bodies else 3,), "float32")
+                        for k in T.unroll(6 if bodies else 3):
+                            if k < dims:
+                                X[v + k // 3, k % 3, w] = (
+                                    T.Cast("float32", RF[1, w])
+                                    * History[v + k // 3, k % 3, w]
+                                )
+                                r[k] = (
+                                    R[v + k // 3, k % 3, w]
+                                    - T.Cast("float32", RF[1, w])
+                                    * Image[v + k // 3, k % 3, w]
+                                )
+                                R[v + k // 3, k % 3, w] = r[k]
+                        zvec = T.alloc_local((6 if bodies else 3,), "float32")
+                        block_precondition(Inv, BodyInv, v, w, soft_n, bodies, r, zvec)
+                        for k in T.unroll(6 if bodies else 3):
+                            if k < dims:
+                                z = zvec[k]
+                                value = T.if_then_else(RF[4, w] != 0, z, 0.0)
+                                P[v + k // 3, k % 3, w] = value
+                                s0 += r[k] * z
+                                s1 += Image[v + k // 3, k % 3, w] * value
                     else:
                         beta = T.alloc_var("float32", init=0)
                         if mode == "direction" or mode == "direction_finish":
                             if Scalars[parity, w] > 0 and Scalars[2, w] > 0:
                                 beta = Scalars[1 - parity, w] / Scalars[parity, w]
-                        for k in T.unroll(3):
-                            tentative = T.alloc_var("float32", init=P[v, k, w])
-                            if mode == "direction" or mode == "direction_finish":
-                                tentative = T.if_then_else(
-                                    Scalars[2, w] > 0 and RF[4, w] != 0,
-                                    A[v, k, w] + beta * P[v, k, w],
+                        for k in T.unroll(6 if bodies else 3):
+                            if k < dims:
+                                tentative = T.alloc_var(
+                                    "float32", init=P[v + k // 3, k % 3, w]
+                                )
+                                if mode == "direction" or mode == "direction_finish":
+                                    tentative = T.if_then_else(
+                                        Scalars[2, w] > 0 and RF[4, w] != 0,
+                                        A[v + k // 3, k % 3, w]
+                                        + beta * P[v + k // 3, k % 3, w],
+                                        0.0,
+                                    )
+                                active_rho = Scalars[
+                                    0 if mode in ("project", "finish") else 1 - parity,
+                                    w,
+                                ]
+                                value = T.if_then_else(
+                                    RF[4, w] != 0 and (not bodies or active_rho > 0),
+                                    tentative
+                                    - T.Cast("float32", RF[2, w])
+                                    * History[v + k // 3, k % 3, w],
                                     0.0,
                                 )
-                            value = T.if_then_else(
-                                RF[4, w] != 0,
-                                tentative
-                                - T.Cast("float32", RF[2, w]) * History[v, k, w],
-                                0.0,
-                            )
-                            P[v, k, w] = value
-                            if mode == "finish" or mode == "direction_finish":
-                                Output[w, v, k] = X[v, k, w]
-                                rho_row = 0 if mode == "finish" else 1 - parity
-                                scale = T.if_then_else(
-                                    Scalars[rho_row, w] > 0,
-                                    T.rsqrt(Scalars[rho_row, w]),
-                                    1.0,
-                                )
-                                History[v, k, w] = value * scale
+                                P[v + k // 3, k % 3, w] = value
+                                if mode == "finish" or mode == "direction_finish":
+                                    if unit < soft_n:
+                                        Output[w, v, k] = X[v, k, w]
+                                    rho_row = 0 if mode == "finish" else 1 - parity
+                                    scale = T.if_then_else(
+                                        Scalars[rho_row, w] > 0,
+                                        T.rsqrt(Scalars[rho_row, w]),
+                                        1.0,
+                                    )
+                                    History[v + k // 3, k % 3, w] = value * scale
                 if channels:
                     values0[lane, w] = s0
                     if channels > 1:
                         values1[lane, w] = s1
+                    if channels > 2:
+                        values2[lane, w] = s2
             if channels:
                 T.reduce_sum(values0, sums0, dim=0)
                 for w in T.Parallel(worlds):
@@ -98,14 +145,20 @@ def make_rf_vectors(n, worlds, mode):
                 T.reduce_sum(values1, sums1, dim=0)
                 for w in T.Parallel(worlds):
                     Parts[1, bx, w] = sums1[w]
+            if channels > 2:
+                T.reduce_sum(values2, sums2, dim=0)
+                for w in T.Parallel(worlds):
+                    Parts[2, bx, w] = sums2[w]
 
     return main
 
 
 @jit
-def make_rf_update(n, worlds):
+def make_rf_update(n, worlds, bodies=0):
     tile = 128 // worlds
-    tiles = T.ceildiv(n, tile)
+    soft_n = n - 2 * bodies
+    units = n - bodies
+    tiles = T.ceildiv(units, tile)
 
     @T.prim_func
     def main(
@@ -118,6 +171,15 @@ def make_rf_update(n, worlds):
         Parts: T.Tensor((3, tiles, worlds), "float32"),
         Scalars: T.Tensor((3, worlds), "float32"),
         Diagnostic: T.Tensor((worlds, 3), "int32"),
+        BodyInv: T.Tensor(
+            (
+                max(1, bodies),
+                6 if bodies else 1,
+                6 if bodies else 1,
+                worlds if bodies else 1,
+            ),
+            "float32",
+        ),
         parity: T.int32,
     ):
         with T.Kernel(tiles, threads=128) as bx:
@@ -128,11 +190,13 @@ def make_rf_update(n, worlds):
             values1 = T.alloc_fragment((tile, worlds), "float32")
             sums1 = T.alloc_fragment((worlds,), "float32")
             for lane, w in T.Parallel(tile, worlds):
-                v = bx * tile + lane
+                unit = bx * tile + lane
+                v = T.if_then_else(unit < soft_n, unit, soft_n + 2 * (unit - soft_n))
+                dims = T.if_then_else(unit < soft_n, 3, 6) if bodies else 3
                 rho = T.alloc_var("float32", init=0)
                 wz = T.alloc_var("float32", init=0)
                 wp = T.alloc_var("float32", init=0)
-                if v < n:
+                if unit < units:
                     oldrz, curvature = Scalars[parity, w], Scalars[2, w]
                     alpha = T.alloc_var("float32", init=0)
                     if (
@@ -143,20 +207,25 @@ def make_rf_update(n, worlds):
                         alpha = oldrz / curvature
                     elif v == 0 and oldrz > 0:
                         T.atomic_add(Diagnostic[w, 1], 1)
-                    r = T.alloc_local((3,), "float32")
-                    for k in T.unroll(3):
-                        r[k] = R[v, k, w] - alpha * A[v, k, w]
-                        R[v, k, w] = r[k]
-                        X[v, k, w] += alpha * P[v, k, w]
-                    for k in T.unroll(3):
-                        z = T.alloc_var("float32", init=0)
-                        for j in T.unroll(3):
-                            z += Inv[v, sym_index(k, j, 3), w] * r[j]
-                        A[v, k, w] = z
-                        rho += r[k] * z
-                        image = Image[v, k, w]
-                        wz += image * z
-                        wp += image * P[v, k, w]
+                    r = T.alloc_local((6 if bodies else 3,), "float32")
+                    for k in T.unroll(6 if bodies else 3):
+                        if k < dims:
+                            r[k] = (
+                                R[v + k // 3, k % 3, w]
+                                - alpha * A[v + k // 3, k % 3, w]
+                            )
+                            R[v + k // 3, k % 3, w] = r[k]
+                            X[v + k // 3, k % 3, w] += alpha * P[v + k // 3, k % 3, w]
+                    zvec = T.alloc_local((6 if bodies else 3,), "float32")
+                    block_precondition(Inv, BodyInv, v, w, soft_n, bodies, r, zvec)
+                    for k in T.unroll(6 if bodies else 3):
+                        if k < dims:
+                            z = zvec[k]
+                            A[v + k // 3, k % 3, w] = z
+                            rho += r[k] * z
+                            image = Image[v + k // 3, k % 3, w]
+                            wz += image * z
+                            wp += image * P[v + k // 3, k % 3, w]
                 rho_values[lane, w] = rho
                 values0[lane, w] = wz
                 values1[lane, w] = wp
@@ -172,13 +241,13 @@ def make_rf_update(n, worlds):
 
 
 @jit
-def make_rf_reduce(worlds, tiles, mode):
+def make_rf_reduce(worlds, tiles, mode, bodies=0):
     width = (
         T.ceildiv(tiles, 256) * 256
         if mode == "update"
         else max(128, 1 << (int(tiles) - 1).bit_length())
     )
-    channels = {"seed": 3, "seed_update": 2, "update": 3}[mode]
+    channels = {"seed": 3, "seed_update": 3 if bodies else 2, "update": 3}[mode]
     threads = 256 if mode == "update" else 128
 
     @T.prim_func
@@ -219,9 +288,20 @@ def make_rf_reduce(worlds, tiles, mode):
                         T.call_extern("bool", "isfinite", shared[1])
                         and T.call_extern("bool", "isfinite", shared[0])
                         and shared[0] >= 0
+                        and (
+                            T.call_extern("bool", "isfinite", shared[2])
+                            and shared[2] >= 0
+                            if bodies
+                            else True
+                        )
+                    )
+                    if bodies:
+                        RF[3, w] = shared[2] * T.float32(2.0**-40)
+                    rho = T.if_then_else(
+                        bodies and shared[0] <= RF[3, w], 0.0, shared[0]
                     )
                     Scalars[0, w] = T.if_then_else(
-                        finite and RF[4, w] != 0, T.Cast("float32", shared[0]), 0.0
+                        finite and RF[4, w] != 0, T.Cast("float32", rho), 0.0
                     )
                     Scalars[1, w] = 0
                     Scalars[2, w] = 0
@@ -229,14 +309,19 @@ def make_rf_reduce(worlds, tiles, mode):
                         RF[4, w] = 0
                         T.atomic_add(Diagnostic[w, 2], 1)
                     RF[2, w] = T.if_then_else(
-                        RF[4, w] != 0 and RF[0, w] > 0,
+                        RF[4, w] != 0
+                        and RF[0, w] > 0
+                        and (not bodies or Scalars[0, w] > 0),
                         shared[1] / RF[0, w],
                         T.float32(0),
                     )
                 elif mode == "update":
+                    rho = T.if_then_else(
+                        bodies and shared[0] <= RF[3, w], 0.0, shared[0]
+                    )
                     beta = T.alloc_var("float32", init=0)
                     if Scalars[parity, w] > 0 and Scalars[2, w] > 0:
-                        beta = shared[0] / Scalars[parity, w]
+                        beta = rho / Scalars[parity, w]
                     numerator = T.alloc_var("float32", init=0)
                     if Scalars[2, w] > 0 and RF[4, w] != 0:
                         numerator = shared[1] + beta * shared[2]
@@ -246,9 +331,9 @@ def make_rf_reduce(worlds, tiles, mode):
                     if not finite:
                         RF[4, w] = 0
                         T.atomic_add(Diagnostic[w, 2], 1)
-                    Scalars[1 - parity, w] = shared[0]
+                    Scalars[1 - parity, w] = rho
                     RF[2, w] = T.if_then_else(
-                        RF[4, w] != 0 and RF[0, w] > 0,
+                        RF[4, w] != 0 and RF[0, w] > 0 and (not bodies or rho > 0),
                         numerator / RF[0, w],
                         T.float32(0),
                     )

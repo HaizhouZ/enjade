@@ -66,6 +66,12 @@ class World:
             or (not np.isfinite(v_public).all())
         ):
             raise ValueError("Invalid initial state")
+        if model.bodies and (
+            not np.array_equal(q_public, self.model.rest) or np.any(v_public)
+        ):
+            raise ValueError(
+                "Set rigid initial poses/velocities in BodyModel, not proxy arrays"
+            )
         q = q_public[self.storage_order].copy()
         vel = v_public[self.storage_order].copy()
         a = copy.deepcopy(model.data)
@@ -145,7 +151,7 @@ class World:
         self.tree_specs = []
         if c.self_contact:
             for kind, primitives in enumerate(
-                (a["tri_indices"], a["edge_indices"][:, 2:])
+                (model.surface_triangles, model.surface_edges[:, 2:])
             ):
                 if not len(primitives):
                     continue
@@ -179,6 +185,41 @@ class World:
         self.state_kernels[mode](
             I, F, Q, D, self.velocity, self.force, self.target, Factors, self.gravity
         )
+
+    def set_body_target(self, body, translation, quaternion):
+        """Set a kinematic goal; DAT still owns its accepted pose."""
+        if (
+            not 0 <= body < len(self.model.bodies)
+            or self.model.bodies[body].mode != "kinematic"
+        ):
+            raise ValueError("Body target requires a kinematic body ID")
+        if not hasattr(self, "body_target"):
+            raise RuntimeError(
+                "Install dual-state local PCG before setting body targets"
+            )
+        pose = np.r_[
+            np.asarray(translation).reshape(3), np.asarray(quaternion).reshape(4)
+        ].astype(np.float32)
+        if not np.isfinite(pose).all() or not np.isclose(
+            np.linalg.norm(pose[3:]), 1.0, rtol=0, atol=1e-6
+        ):
+            raise ValueError(
+                "Body target requires a finite position and unit quaternion (w,x,y,z)"
+            )
+        self.body_target[body].copy_(device(pose))
+
+    def body_snapshot(self):
+        """Explicit host export; no synchronization in the solver path."""
+        if not self.model.bodies:
+            return {}
+        if not hasattr(self, "body_pose"):
+            raise RuntimeError(
+                "Install dual-state local PCG before exporting body state"
+            )
+        return {
+            name: getattr(self, "body_" + name).detach().cpu().numpy().copy()
+            for name in ("pose", "trial", "anchor", "velocity", "rotation_rate")
+        }
 
     def contact_snapshot(self):
         """Explicit diagnostic export; no compatibility rows in the GPU sweep."""
@@ -472,6 +513,14 @@ class Simulation:
                 "particle_colors",
             ):
                 digest.update(w.model.data[name].tobytes())
+            if w.model.bodies:
+                for name in (
+                    "surface_tri_indices",
+                    "surface_edge_indices",
+                    "vertex_body",
+                ):
+                    digest.update(w.model.data[name].tobytes())
+                digest.update(str([b.mode for b in w.model.bodies]).encode())
             buckets[layout(w) + (digest.digest(),)].append(w)
         self.graph = None
         self.groups, self.runtime_batches = ([], [])
@@ -526,6 +575,12 @@ class Simulation:
                 self.runtime_batches.append(batch)
 
     def _advance(self):
+        if any(w.model.bodies for w in self.worlds) and any(
+            not hasattr(b.nonlocal_step, "bodies") for b in self.runtime_batches
+        ):
+            raise RuntimeError(
+                "Rigid models require install_dual_state_local_pcg before stepping"
+            )
         for _ in range(self.substeps):
             for (_, args, stages, nc), batch in zip(self.groups, self.runtime_batches):
                 batch.nonlocal_step.advance(args, nc, self.sweeps)
@@ -541,10 +596,11 @@ class Simulation:
             )
         ):
             if any(
-                "dual_state_trial" in batch.storage
-                for batch in self.runtime_batches
+                "dual_state_trial" in batch.storage for batch in self.runtime_batches
             ):
-                raise RuntimeError("Reinstall dual-state local PCG after material changes")
+                raise RuntimeError(
+                    "Reinstall dual-state local PCG after material changes"
+                )
             recapture = self.graph is not None
             self._group()
             if recapture:
@@ -567,7 +623,9 @@ class Simulation:
         for status in statuses:
             if status & 16:
                 self.failed = True
-                raise RuntimeError("Local PCG diagnostic failure; dual-state step rejected")
+                raise RuntimeError(
+                    "Local PCG diagnostic failure; dual-state step rejected"
+                )
             if status & 4:
                 self.failed = True
                 raise RuntimeError(

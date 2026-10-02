@@ -2,6 +2,7 @@
 """Shared candidate geometry, with prediction and stable-slot publication."""
 
 import tilelang.language.common as T
+from vertex_lab.tile_body_math import pair_ownership
 from .tile_backend import jit
 from .fields import Field
 from .tile_runtime import pair_geometry
@@ -100,12 +101,14 @@ def emit_pair(
     if kind == 0:
         ids[0] = left
         for h in T.unroll(3):
-            ids[h + 1] = I[I[Field.tri_indices] + right * 3 + h]
+            ids[h + 1] = I[I[Field.surface_tri_indices] + right * 3 + h]
     else:
         for h in T.unroll(2):
-            ids[h] = I[I[Field.edge_indices] + left * 4 + h + 2]
-            ids[h + 2] = I[I[Field.edge_indices] + right * 4 + h + 2]
-    valid = T.alloc_var("int32", init=1)
+            ids[h] = I[I[Field.surface_edge_indices] + left * 4 + h + 2]
+            ids[h + 2] = I[I[Field.surface_edge_indices] + right * 4 + h + 2]
+    ownership = T.alloc_local((2,), "int32")
+    pair_ownership(I, ids, ownership)
+    valid = T.alloc_var("int32", init=1 - ownership[0])
     if kind == 0:
         for h in T.unroll(1, 4):
             if ids[0] == ids[h]:

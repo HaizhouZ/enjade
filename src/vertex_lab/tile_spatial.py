@@ -62,10 +62,10 @@ def make_refit(
                             for h in T.unroll(3 if kind == 0 else 2):
                                 vertex = T.alloc_var(
                                     "int32",
-                                    init=I[I[Field.tri_indices] + primitive * 3 + h]
+                                    init=I[I[Field.surface_tri_indices] + primitive * 3 + h]
                                     if kind == 0
                                     else I[
-                                        I[Field.edge_indices] + primitive * 4 + h + 2
+                                        I[Field.surface_edge_indices] + primitive * 4 + h + 2
                                     ],
                                 )
                                 future = T.alloc_var(

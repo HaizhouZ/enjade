@@ -7,14 +7,16 @@ from vertex_lab.fields import Field
 
 
 @jit
-def make_guard_tiles(worlds, n, force=False, tile=256, dynamic_radius=True):
+def make_guard_tiles(
+    worlds, n, force=False, tile=256, dynamic_radius=True, curved=False
+):
     blocks = (n + tile - 1) // tile
 
     @T.prim_func
     def main(
         Q: T.Tensor((worlds * n, 3), "float32"),
         D: T.Tensor((worlds * n, 3), "float32"),
-        Delta: T.Tensor((worlds, n, 3), "float32"),
+        Delta: T.Tensor((worlds, n, 4 if curved else 3), "float32"),
         Motion: T.Tensor((worlds, n), "float32"),
         CachedMotion: T.Tensor((worlds, n), "float32"),
         Anchor: T.Tensor((worlds, n, 3), "float32"),
@@ -24,6 +26,9 @@ def make_guard_tiles(worlds, n, force=False, tile=256, dynamic_radius=True):
         Control: T.Tensor((worlds, 6), "int32"),
         Partial: T.Tensor((worlds, blocks, 2), "int32"),
         slack: T.float32,
+        Curve: T.Tensor(
+            (worlds if curved else 1, n if curved else 1, 5 if curved else 1), "float32"
+        ),
     ):
         # A 32-vertex tile must have one warp: duplicated fragment lanes in
         # a 128-thread block otherwise race while reading/updating cache endpoints.
@@ -62,10 +67,17 @@ def make_guard_tiles(worlds, n, force=False, tile=256, dynamic_radius=True):
                             changed[j] = 1
                         if dynamic_radius:
                             length2 += D[world * n + v, k] * D[world * n + v, k]
-                    Motion[world, v] = T.sqrt(length2)
+                    length = T.alloc_var("float32", init=T.sqrt(length2))
+                    if curved:
+                        length = T.max(length, Curve[world, v, 4])
+                        if Curve[world, v, 3] / 8 > Delta[world, v, 3]:
+                            changed[j] = 1
+                        if changed[j] != 0:
+                            Delta[world, v, 3] = Curve[world, v, 3] / 8
+                    Motion[world, v] = length
                     Dirty[world, v] = changed[j]
                     if changed[j] != 0:
-                        CachedMotion[world, v] = T.sqrt(length2)
+                        CachedMotion[world, v] = length
                     if changed[j] != 0:
                         for k in T.unroll(3):
                             Anchor[world, v, k] = Q[world * n + v, k]
@@ -80,9 +92,10 @@ def make_guard_tiles(worlds, n, force=False, tile=256, dynamic_radius=True):
 
 
 class CacheGuard:
-    def __init__(self, worlds, n, partial, force=False, tile=256):
+    def __init__(self, worlds, n, partial, curve, force=False, tile=256, curved=False):
         self.partial = partial
-        self.tiles = make_guard_tiles(worlds, n, force, tile)
+        self.curve = curve
+        self.tiles = make_guard_tiles(worlds, n, force, tile, curved=curved)
 
     def __call__(
         self,
@@ -111,6 +124,7 @@ class CacheGuard:
             control,
             self.partial,
             slack,
+            self.curve,
         )
         self.publish(settings, saved, control, self.partial)
 

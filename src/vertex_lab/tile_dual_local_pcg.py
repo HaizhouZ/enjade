@@ -60,7 +60,7 @@ def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128):
                             value = Anchor[w, v, k]
                         elif mode == "anchor_accept":
                             value = Anchor[w, v, k]
-                            if valid:
+                            if valid and (layout[Field.body_count] == 0 or v < layout[Field.soft_vertex_count]):
                                 value = T.ieee_fmaf(
                                     D[w, v, k],
                                     Factors[w, v],

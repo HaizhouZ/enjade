@@ -210,10 +210,10 @@ def make_group_filter(
                             for h in T.unroll(3):
                                 v = T.alloc_var("int32", init=0)
                                 if p < triangles:
-                                    v = I[I[Field.tri_indices] + 3 * p + h]
+                                    v = I[I[Field.surface_tri_indices] + 3 * p + h]
                                 elif h < 2:
                                     v = I[
-                                        I[Field.edge_indices]
+                                        I[Field.surface_edge_indices]
                                         + 4 * (p - triangles)
                                         + 2
                                         + h
@@ -261,7 +261,7 @@ def make_group_filter(
                                             coord = points[g, h, k]
                                         else:
                                             secondary_vertex = I[
-                                                I[Field.edge_indices]
+                                                I[Field.surface_edge_indices]
                                                 + 4 * secondary
                                                 + h
                                             ]

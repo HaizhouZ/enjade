@@ -53,7 +53,13 @@ class RetainedDAT:
             b.storage[name] = native(value, (W, *value.shape[1:]))
             setattr(b, name, b.storage[name].flatten(0, 1))
         b.dat_settings = b.settings
-        b.search_delta = torch.zeros((W, w.n, 3), device="cuda")
+        b.curved = bool(w.model.bodies)
+        b.curve = (
+            source.rigid_bodies.curve
+            if b.curved
+            else torch.zeros((1, 1, 1), device="cuda")
+        )
+        b.search_delta = torch.zeros((W, w.n, 4 if b.curved else 3), device="cuda")
         b.search_motion = torch.zeros((W, w.n), device="cuda")
         b.cache_motion = torch.zeros_like(b.search_motion)
         for (kind, nn, lengths), (nodes, bounds, refits, _) in zip(
@@ -61,7 +67,17 @@ class RetainedDAT:
         ):
             native_refits = [
                 (
-                    make_refit(w.n, w.ni, w.nf, nn, count, kind, depth == 0, worlds=W),
+                    make_refit(
+                        w.n,
+                        w.ni,
+                        w.nf,
+                        nn,
+                        count,
+                        kind,
+                        depth == 0,
+                        worlds=W,
+                        curved=b.curved,
+                    ),
                     native(ids, (W * count,)),
                 )
                 for depth, (count, (_, ids)) in enumerate(zip(lengths, refits))
@@ -110,6 +126,29 @@ class RetainedDAT:
             make_parallel_dat(W, w.n, self.dat_ni, w.nf, self.dat_capacity),
             "dat_anchor/retained_truncate",
         )
+        self.body = getattr(source, "rigid_bodies", None)
+        if self.body is not None:
+            from vertex_lab.tile_body_dat import make_body_dat, make_body_plane_dat
+
+            self.body_truncate = labelled(
+                make_body_dat(
+                    W, w.n, self.dat_ni, w.nf, self.body.count, self.dat_capacity
+                ),
+                "dat_anchor/body_truncate",
+            )
+            self.body_plane = labelled(
+                make_body_plane_dat(
+                    W,
+                    w.n,
+                    self.body.soft_n,
+                    self.body.count,
+                    w.ni,
+                    w.nf,
+                    source.compact_local.layout,
+                    len(w.model.planes),
+                ),
+                "dat_anchor/body_plane",
+            )
         self.reset = make_reset(W, w.ni, w.cap)
         self.reset_contact = make_reset(W, w.ni, w.cap, reset_sizes=False)
         self.header = make_header(W, self.dat_ni, self.dat_capacity)
@@ -179,14 +218,25 @@ class RetainedDAT:
         c.grouped.prediction = True
         c.refresh(b, predict=0, force=reset)
         self.header(self.dat_i, b.storage["count"])
-        self.truncate(
+        args = (
             self.dat_i,
             b.args[1].view(b.size, -1),
             b.args[3].view(b.size, -1, 3),
             b.args[4].view(b.size, -1),
             self.geometry,
-            0,
         )
+        if self.body is None:
+            self.truncate(*args, 0)
+        else:
+            self.body_truncate(*args, self.body.curve, self.body.factor)
+            if self.body.planes:
+                self.body_plane(
+                    b.args[0].view(b.size, -1),
+                    b.args[1].view(b.size, -1),
+                    self.body.curve,
+                    self.body.local_owner.values["PlaneTable"],
+                    self.body.factor,
+                )
 
     def refresh(self, first):
         # DAT accepts points on the proposed segments. Its motion-filtered

@@ -72,6 +72,7 @@ class CompactLocal:
             "RFSeed",
         ):
             allocate(name, (1, 1, 1))
+        allocate("BodyPose", (1, 1, 1))
         allocate("RFScalars", (1, 1), "float64")
         allocate("PcgDiagnostic", (1, 1), "int32")
         allocate("PatchVertices", (1, 1, 1, 1), "int32")
@@ -213,7 +214,9 @@ class CompactLocal:
         ).hexdigest()
         self._register(
             "contact_response",
-            make_slot_response(n=N, worlds=W, ni=self.ni, cap=C, colors=w.nc),
+            make_slot_response(
+                n=N, worlds=W, ni=self.ni, cap=C, colors=w.nc, bodies=len(w.model.bodies)
+            ),
         )
         self.local_names = []
         self.active_blocks = {}
