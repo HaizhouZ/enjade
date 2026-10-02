@@ -18,7 +18,6 @@ from vertex_lab.fields import Field
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--worlds", type=int, default=1)
-    parser.add_argument("--dat", choices=("motion", "radius"), default="motion")
     parser.add_argument("--residual-forwarding", action="store_true")
     parser.add_argument("--dt", type=float)
     parser.add_argument("--output", type=Path, required=True)
@@ -28,18 +27,7 @@ def main():
         sim.dt = args.dt
         for world in sim.worlds:
             world.args[1][int(world.header[Field.dt])] = args.dt
-    if args.dat == "radius":
-        from vertex_lab.dynamic_radius_dual_pcg import (
-            install_dynamic_radius_dual_pcg,
-        )
-
-        install_dynamic_radius_dual_pcg(
-            sim, 5, residual_forwarding=args.residual_forwarding
-        )
-    else:
-        install_dual_state_local_pcg(
-            sim, 5, residual_forwarding=args.residual_forwarding
-        )
+    install_dual_state_local_pcg(sim, 5, residual_forwarding=args.residual_forwarding)
     b = sim.runtime_batches[0]
     p, local = b.nonlocal_step, b.compact_local
     n, W, layout = local.n, b.size, local.layout
@@ -50,11 +38,9 @@ def main():
         torch.arange(W, device="cuda")[:, None] * 0.001
     )
     saved = snapshot(sim)
-    finish_radius_audit = None
-    if args.dat == "radius":
-        from radius_dat_audit import audit
+    from radius_dat_audit import audit, check_incidence
 
-        finish_radius_audit = audit(sim)
+    finish_radius_audit = audit(sim)
 
     def field(name):
         start = layout[name]
@@ -89,10 +75,7 @@ def main():
     def refresh(first):
         assert torch.equal(p.q, p.anchor)
         original_refresh(first)
-        if args.dat == "radius":
-            from radius_dat_audit import check_incidence
-
-            check_incidence(b)
+        check_incidence(b)
         assert torch.equal(p.q, p.trial)
         assert torch.equal(field(Field.reference), p.trial)
         assert torch.equal(local.values["Q32"][:, :, :3], p.trial.permute(1, 0, 2))
@@ -134,7 +117,7 @@ def main():
         state,
     )
     sim.step()
-    radius_audit = finish_radius_audit() if finish_radius_audit is not None else None
+    radius_audit = finish_radius_audit()
     assert counts == dict(anchor=3, refresh=[True, False], assembly=2)
     assert torch.equal(p.q, p.anchor)
     torch.testing.assert_close(
@@ -211,7 +194,7 @@ def main():
     assert int(b.storage["count"][0, 2]) == 4
     result = dict(
         worlds=W,
-        dat=args.dat,
+        dat="radius",
         rf=args.residual_forwarding,
         radius_audit=radius_audit,
         outer=2,

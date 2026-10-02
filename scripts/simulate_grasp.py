@@ -129,11 +129,10 @@ def run(args):
         status = repr(e)
         print(status, flush=True)
         for index, batch in enumerate(sim.runtime_batches):
-            motion_dat = batch.nonlocal_step.motion_dat
             np.savez_compressed(
-                args.output / f"motion-dat-failure-{index}.npz",
-                failure=motion_dat.failure.cpu().numpy(),
-                control=motion_dat.control.cpu().numpy(),
+                args.output / f"dat-failure-{index}.npz",
+                status=batch.storage["count"].cpu().numpy(),
+                control=batch.search_cache.control.cpu().numpy(),
                 q=batch.args[2].cpu().numpy(),
                 frame=frame,
             )
@@ -160,24 +159,6 @@ def run(args):
             )
             for b in sim.runtime_batches
             if b.search_cache is not None
-        ],
-        motion_dat=[
-            dict(
-                control=b.nonlocal_step.motion_dat.control.cpu().tolist(),
-                capacity=b.nonlocal_step.motion_dat.cap,
-                storage_bytes=b.nonlocal_step.motion_dat.bytes,
-                control_fields=[
-                    "coverage_changed",
-                    "cached_pairs",
-                    "new_pair_count",
-                    "coverage_rebuilds",
-                    "exact_pairs_last_update",
-                    "invalid_planes",
-                    "rounding_rejections",
-                    "last_color",
-                ],
-            )
-            for b in sim.runtime_batches
         ],
         frame_ms_p50=float(np.median(seconds) * 1000) if seconds else None,
         frame_ms_p95=float(np.percentile(seconds, 95) * 1000) if seconds else None,

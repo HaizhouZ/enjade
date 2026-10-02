@@ -7,7 +7,7 @@
 |sweep|按固定颜色顺序完成一轮 nonlinear GS、逐色 DAT 和原 dual|runtime|
 |local|当前色各顶点即时材料/接触装配和 3×3 更新|compact-local|
 |slot|拥有完整 self-contact 身份与持久状态的记录|contact-storage|
-|DAT|基于当前位置和完整运动候选的逐色半空间 displacement truncation|per-color math|
+|DAT|基于碰撞 reference 和所选候选集的半空间 displacement truncation|per-color math|
 |animated deformation|规定目标与当前接受位置之差，按 DAT 原文 §3.7 接受相同截断；目标和实际位置分别保存|runtime math|
 |canonical|按 primary 分组的权威搜索缓存|runtime-search|
 |physical prior|本物理子步入口位置，区别于每轮 reference|runtime math|
@@ -17,6 +17,6 @@
 
 不再使用已删除实验的名称标记运行路径。
 
-|XTrial|双状态实验的物理优化位置；材料、接触力与残差在此求值，DAT不得覆写|dual-state-dat-experiment；用户/MotoSim|
-|XFeasible|双状态实验的几何anchor，由DAT推进并认证；不用于材料切线装配|dual-state-dat-experiment；用户/MotoSim|
+|XTrial|双状态实验的物理优化位置；材料、接触力与残差在此求值，DAT不得覆写|dual-state-local-pcg；用户/MotoSim|
+|XFeasible|双状态实验的几何anchor，由DAT推进；不用于材料切线装配|dual-state-local-pcg；用户/MotoSim|
 |residual forwarding|用户提出跨outer继承未解信息；本独立实验明确实现为未完成搜索方向在当前刚度下的复用，不直接重复累加旧残差|用户；residual-forwarding-experiment|

@@ -4,6 +4,7 @@ import torch
 from .compact_local_pcg import install_local_pcg
 from .tile_dual_local_pcg import make_dual_state
 from .tile_vertex_complete import make_vertex_complete
+from .retained_dat.owner import RetainedDAT
 
 
 class DualStateLocalPCG:
@@ -12,14 +13,12 @@ class DualStateLocalPCG:
         self.original = batch.nonlocal_step
         self.stages = self.original.stages
         self.complete = self.original.complete
-        self.motion_dat = self.original.motion_dat
         local = batch.compact_local
         w, W = batch.worlds[0], batch.size
         self.q = batch.args[2].view(W, w.n, 3)
         self.trial = self.q.clone()
         self.anchor = self.q.clone()
         batch.storage.update(dual_state_trial=self.trial, dual_state_anchor=self.anchor)
-        self.motion_dat.target = self.trial
         config = dict(worlds=W, n=w.n, ni=w.ni, nf=w.nf, layout=local.layout)
         self.states = {
             mode: make_dual_state(**config, mode=mode)
@@ -56,24 +55,39 @@ class DualStateLocalPCG:
             for mode in ("prediction", "dual")
         }
 
+        self.retained_dat = RetainedDAT(batch)
+        # Keep every mutable retained-search buffer in native capture snapshots.
+        owner = self.retained_dat
+        cache = owner.batch.search_cache
+        tensors = dict(owner.batch.storage)
+        for prefix, obj in (("owner", owner), ("batch", owner.batch), ("cache", cache)):
+            tensors.update(
+                (prefix + "_" + name, value)
+                for name, value in vars(obj).items()
+                if isinstance(value, torch.Tensor)
+            )
+        for index, (_, bounds, _, _) in enumerate(owner.batch.trees):
+            tensors[f"bounds_{index}"] = bounds
+        batch.storage.update(
+            ("dual_state_radius_" + name, value) for name, value in tensors.items()
+        )
+
     def state(self, mode):
         with torch.cuda.nvtx.range("stage/dual_state/" + mode):
             self.states[mode](*self.state_args)
 
     def advance_anchor(self, first=False):
         self.state("anchor_bind")
-        self.motion_dat(-1 if first else 0)
+        self.retained_dat.advance(reset=first)
         self.state("anchor_accept")
 
     def refresh(self, first):
-        # Q is the accepted anchor left by advance_anchor. Never let a trial
-        # completion claim that it prepared the proximity coverage guard.
-        b = self.batch
-        b.search_cache.prepared = False
-        b.refresh(first=first)
+        self.retained_dat.refresh(first)
+        # LocalPCG reads native vertex-contact incidence, unlike the old operator.
+        self.batch.nonlocal_refresh.publish()
         self.state("trial_bind")
         if "contact_prepare" in self.stages:
-            self.stages["contact_prepare"](*b.args)
+            self.stages["contact_prepare"](*self.batch.args)
 
     def advance(self, args, nc, sweeps):
         if nc != 1:

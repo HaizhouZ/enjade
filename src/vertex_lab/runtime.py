@@ -561,11 +561,6 @@ class Simulation:
             if status & 16:
                 self.failed = True
                 raise RuntimeError("Local PCG diagnostic failure; dual-state step rejected")
-            if status & 8:
-                self.failed = True
-                raise RuntimeError(
-                    "DAT could not establish a separating plane for current motion; position commit rejected."
-                )
             if status & 4:
                 self.failed = True
                 raise RuntimeError(
@@ -620,7 +615,7 @@ class Simulation:
                     (
                         value
                         for name, value in batch.storage.items()
-                        if name.startswith(("grouped_", "search_", "motion_dat_"))
+                        if name.startswith(("grouped_", "search_"))
                     )
                 )
                 cache = batch.search_cache

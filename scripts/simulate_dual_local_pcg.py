@@ -22,7 +22,6 @@ def main():
     parser.add_argument("--worlds", type=int, default=1)
     parser.add_argument("--outer", type=int, default=20)
     parser.add_argument("--inner", type=int, default=5)
-    parser.add_argument("--dat", choices=("motion", "radius"), default="motion")
     parser.add_argument("--residual-forwarding", action="store_true")
     parser.add_argument("--dt", type=float, default=1 / 120)
     parser.add_argument("--frames", type=int, default=204)
@@ -47,18 +46,9 @@ def main():
         group_size=args.worlds,
         cache_capacity=args.cache_capacity,
     )
-    if args.dat == "radius":
-        from vertex_lab.dynamic_radius_dual_pcg import (
-            install_dynamic_radius_dual_pcg,
-        )
-
-        install_dynamic_radius_dual_pcg(
-            sim, args.inner, residual_forwarding=args.residual_forwarding
-        )
-    else:
-        install_dual_state_local_pcg(
-            sim, args.inner, residual_forwarding=args.residual_forwarding
-        )
+    install_dual_state_local_pcg(
+        sim, args.inner, residual_forwarding=args.residual_forwarding
+    )
     if not args.no_graph:
         sim.enable_graph()
     model.save(args.output / "model.npz")
@@ -116,12 +106,7 @@ def main():
                 "anchor": p.anchor.cpu(),
                 "status": p.batch.storage["count"].cpu(),
                 "pcg_diagnostic": p.batch.compact_local.pcg.diagnostic.cpu(),
-                "motion_control": p.motion_dat.control.cpu(),
-                "radius_control": (
-                    p.retained_dat.batch.search_cache.control.cpu()
-                    if args.dat == "radius"
-                    else None
-                ),
+                "radius_control": p.retained_dat.batch.search_cache.control.cpu(),
             },
             args.output / "failure.pt",
         )
@@ -144,7 +129,7 @@ def main():
             rf=args.residual_forwarding,
             coarse=False,
             persistent_trial=False,
-            dat=args.dat,
+            dat="radius",
             cache_capacity=sim.runtime_batches[0].search_cache.capacity,
             length_unit=model.length_unit,
             timing="No manual GPU timing; use Nsight",

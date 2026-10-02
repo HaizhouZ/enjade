@@ -98,7 +98,8 @@ def finish_local(
         vals[local_v, local_w] = 0
         vv = local_v + subgroup * 8
         vertex = Jobs[color, bx, vv]
-        if vertex >= 0 and (pcg != "init" or T.get_thread_binding() < 8 * worlds):
+        # Both material workers contribute, but only one owner may accumulate D.
+        if vertex >= 0 and T.get_thread_binding() < 8 * worlds:
             if (
                 AllI[w, layout[Field.particle_flags] + vertex] & 1 != 0
                 and AllF[w, layout[Field.particle_mass] + vertex] != 0
@@ -155,11 +156,9 @@ def finish_local(
                             + ch[j, k]
                         )
                 det = T.alloc_var("float32", init=determinant(hh))
-                for k in T.unroll(3):
-                    if pcg == "init":
+                if pcg == "init":
+                    for k in T.unroll(3):
                         PcgDisplacement[vertex, k, w] = 0.0
-                    else:
-                        AllD[w, 3 * vertex + k] = 0.0
                 if pcg == "init":
                     inv = T.alloc_local((3, 3), "float32")
                     inverse3(hh, inv)
@@ -186,7 +185,7 @@ def finish_local(
                         co0 = hh[1, a] * hh[2, b] - hh[2, a] * hh[1, b]
                         co1 = hh[2, a] * hh[0, b] - hh[0, a] * hh[2, b]
                         co2 = hh[0, a] * hh[1, b] - hh[1, a] * hh[0, b]
-                        AllD[w, 3 * vertex + k] = (
+                        AllD[w, 3 * vertex + k] += (
                             co0 * ff[0] + co1 * ff[1] + co2 * ff[2]
                         ) * inv
             else:

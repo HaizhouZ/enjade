@@ -114,7 +114,5 @@ class VertexComplete:
         )
 
     def finish(self, mode, color):
-        # MotionDAT has completed coverage, truncation and rounded validation.
-        if mode != "final":
-            self.plane.counts.zero_()
+        self.last_dat(*self.dat_args, color, self.plane.counts, int(mode != "final"))
         self.kernels[mode](*self.args, color)

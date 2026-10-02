@@ -14,4 +14,4 @@ Model.length_unit 显式为 m 或 cm，质量和时间始终为 kg、s。旧存�
 
 ## 规定运动接口
 
-按 DAT 原文 §3.7，set_targets 只保存规定目标，state("drive") 不提前写位置或速度。预测与后续逐色更新逐步提交尚未完成的目标位移，统一经过 DAT 后发布；未完成时从实际位置进入下一子步。目标轨迹不改写，应用必须分别记录规定目标和实际位置，显式报告目标滞后。初始化及显式 set_kinematics 仍是状态设置接口，其调用方负责初始几何有效性。
+set_targets 保存规定目标，state("drive") 不提前写位置或速度。预测提议目标位移并经原生 DAT 后发布；VBD 恢复原有 flags 和固定 sweep reference 的更新语义。双状态 PCG 的 trial 使用规定目标、anchor 经动态半径 DAT 提交。两条路径均从实际提交位置进入下一子步；应分别记录目标和实际位置。初始化及 set_kinematics 是显式状态设置接口。

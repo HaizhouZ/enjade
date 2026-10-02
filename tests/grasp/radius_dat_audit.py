@@ -79,10 +79,9 @@ def audit(sim):
         check()
 
     def forbidden(*args, **kwargs):
-        raise AssertionError("Dynamic radius route invoked MotionDAT or native search")
+        raise AssertionError("Dynamic radius route invoked extra native search")
 
     owner.advance = advance
-    p.motion_dat.prepare = forbidden
     b.refresh = forbidden
 
     def finish():
@@ -91,7 +90,7 @@ def audit(sim):
             actual_displacement_checks=len(errors),
             cached_geometry_factor_max_error=max(errors),
             fixed_anchor_changed_trial=True,
-            motiondat_and_extra_search_forbidden=True,
+            extra_search_forbidden=True,
         )
 
     return finish
