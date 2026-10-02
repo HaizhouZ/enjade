@@ -6,6 +6,7 @@ from .tile_nonlocal_refresh import (
     make_refresh_scan,
     make_refresh_scatter,
 )
+from .tile_contact_order import make_contact_order
 
 
 class NonlocalRefresh:
@@ -22,7 +23,9 @@ class NonlocalRefresh:
             batch.storage.update(prefix_totals=prefix.totals, prefix_bases=prefix.bases)
         self.plane = batch.nonlocal_step.complete.plane
         self.prefix = prefix
-        self.tiles = make_refresh_tiles(worlds=W, n=w.n, ni=w.ni, cap=w.cap, tile=256)
+        self.tiles = make_refresh_tiles(
+            worlds=W, n=w.n, ni=w.ni, cap=w.cap, layout=store.layout, tile=256
+        )
         scan = make_refresh_scan(worlds=W, n=w.n, ni=w.ni, cap=w.cap, tile=256)
 
         def scan_with_planes(*args):
@@ -32,12 +35,19 @@ class NonlocalRefresh:
         self.scatter = make_refresh_scatter(
             worlds=W, n=w.n, ni=w.ni, cap=w.cap, layout=store.layout, tile=128
         )
+        self.order = make_contact_order(W, w.n, w.ni, w.cap, store.layout)
 
     def publish(self):
         b, p = (self.batch, self.prefix)
         s = b.contact_slots
         self.tiles(
-            b.args[0], b.degrees, p.totals, s.tensors["table"], s.tensors["control"]
+            b.args[0],
+            b.degrees,
+            p.totals,
+            s.tensors["table"],
+            s.tensors["control"],
+            s.tensors["order_offsets"],
+            s.tensors["order_work"],
         )
         p.scan(b.args[0], b.count, p.totals, p.bases)
         self.scatter(
@@ -53,4 +63,15 @@ class NonlocalRefresh:
             b.compact_local.values["ContactPrevious"],
             p.bases,
             self.plane.counts,
+            s.tensors["order_rank"],
+            s.tensors["order_work"],
+        )
+        self.order(
+            b.args[0].view(b.size, -1),
+            s.tensors["keys"],
+            s.tensors["control"],
+            s.tensors["order_offsets"],
+            s.tensors["order_rank"],
+            s.tensors["order_work"],
+            b.storage["cursor"],
         )

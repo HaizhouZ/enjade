@@ -28,6 +28,9 @@ class ContactSlots:
             rows=(w.cap,),
             births=(w.cap,),
             table=(size,),
+            order_rank=(4 * w.cap,),
+            order_work=(8 * w.cap,),
+            order_offsets=(2, w.n + 1),
             mask=((w.nc + 31) // 32, w.cap),
         )
         self.tensors = {}
@@ -53,6 +56,8 @@ class ContactSlots:
                     elif name in ("table", "free_count"):
                         value.fill_(w.cap)
                     elif name in ("ids", "rows"):
+                        value.fill_(-1)
+                    elif name == "order_rank":
                         value.fill_(-1)
                     setattr(world, key, value)
                 values.append(getattr(world, key))
@@ -123,6 +128,7 @@ class ContactSlots:
             b.storage["cursor"],
             local.values["ContactH"],
             local.values["ContactPrevious"],
+            self.tensors["order_rank"],
         ]
         self.geometry = None
         if b.search_cache is not None:

@@ -8,7 +8,7 @@ from .tile_contact_slots import slot_hash
 
 
 @jit
-def make_refresh_tiles(cap, n, ni, tile, worlds):
+def make_refresh_tiles(cap, n, ni, tile, worlds, layout):
     hash_size = 1 << (2 * cap - 1).bit_length()
     blocks = (n + tile) // tile
 
@@ -19,6 +19,8 @@ def make_refresh_tiles(cap, n, ni, tile, worlds):
         Totals: T.Tensor((worlds, blocks), "int32"),
         Table: T.Tensor((worlds, hash_size), "int32"),
         Control: T.Tensor((worlds, 4), "int32"),
+        OldOffsets: T.Tensor((worlds, 2, n + 1), "int32"),
+        OrderWork: T.Tensor((worlds, 8 * cap), "int32"),
     ):
         with T.Kernel(blocks, worlds) as (block, world):
             values = T.alloc_shared((tile,), "int32")
@@ -34,6 +36,16 @@ def make_refresh_tiles(cap, n, ni, tile, worlds):
                     Degrees[world * (n + 1) + v] = values[j]
             Totals[world, block] = values[tile - 1]
             if Control[world, 3] != 0:
+                for j in T.Parallel(tile):
+                    v = block * tile + j
+                    if v <= n:
+                        OldOffsets[world, 1, v] = OldOffsets[world, 0, v]
+                old_extent = OldOffsets[world, 0, n]
+                for step in T.serial(T.ceildiv(old_extent, blocks * tile)):
+                    for j in T.Parallel(tile):
+                        entry = (step * blocks + block) * tile + j
+                        if entry < old_extent:
+                            OrderWork[world, entry] = -1
                 for step in T.serial(T.ceildiv(hash_size, blocks * tile)):
                     for j in T.Parallel(tile):
                         entry = (step * blocks + block) * tile + j
@@ -94,6 +106,8 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds):
         IncPrevious: T.Tensor((1, cap * 4, 2, worlds), "float32"),
         Bases: T.Tensor((worlds, prefix_blocks), "int32"),
         PlaneCounts: T.Tensor((worlds,), "int32"),
+        OrderRank: T.Tensor((worlds, 4 * cap), "int32"),
+        OrderWork: T.Tensor((worlds, 8 * cap), "int32"),
     ):
         with T.Kernel(jobs, worlds) as (bx, world_block):
             world = world_block
@@ -128,19 +142,22 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds):
                             for h in T.unroll(4):
                                 vertex = Ids[world, h, slot]
                                 if vertex >= 0:
-                                    target = T.atomic_add(
-                                        Cursor[world, vertex], 1, return_prev=True
-                                    )
-                                    inc = (
-                                        Degrees[world, vertex]
-                                        + Bases[world, vertex // 256]
-                                        + target
-                                    )
-                                    I[world, layout[Field.contact_inc] + inc] = (
-                                        4 * slot + h
-                                    )
-                                    IncPrevious[0, inc, 0, world] = 0.0
-                                    IncPrevious[0, inc, 1, world] = 0.0
+                                    entry = 4 * slot + h
+                                    previous = OrderRank[world, entry]
+                                    if previous >= 0:
+                                        OrderWork[world, previous] = entry
+                                    else:
+                                        target = T.atomic_add(
+                                            Cursor[world, vertex],
+                                            1,
+                                            return_prev=True,
+                                        )
+                                        inc = (
+                                            Degrees[world, vertex]
+                                            + Bases[world, vertex // 256]
+                                            + target
+                                        )
+                                        OrderWork[world, 4 * cap + inc] = entry
                             if Control[world, 3] != 0:
                                 value = T.alloc_var("int32", init=slot)
                                 location = T.alloc_var(
@@ -171,5 +188,14 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds):
                         I[world, layout[Field.contact_offsets] + vertex] = (
                             Degrees[world, vertex] + Bases[world, vertex // 256]
                         )
+                        if vertex < n:
+                            lo = Degrees[world, vertex] + Bases[world, vertex // 256]
+                            hi = (
+                                Degrees[world, vertex + 1]
+                                + Bases[world, (vertex + 1) // 256]
+                            )
+                            for inc in T.serial(lo, hi):
+                                IncPrevious[0, inc, 0, world] = 0.0
+                                IncPrevious[0, inc, 1, world] = 0.0
 
     return main

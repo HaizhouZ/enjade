@@ -184,6 +184,7 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
         Cursor: T.Tensor((worlds, n), "int32"),
         H: T.Tensor((1, n, 6, worlds), "float32"),
         IncPrevious: T.Tensor((1, cap * 4, 2, worlds), "float32"),
+        OrderRank: T.Tensor((worlds, cap * 4), "int32"),
         first: T.int32,
         reference: T.int32,
     ):
@@ -255,6 +256,8 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
                                 slot = Free[world, available - 1]
                                 Rows[world, row] = slot
                                 Seen[world, slot] = Control[world, 0]
+                                for corner in T.unroll(4):
+                                    OrderRank[world, 4 * slot + corner] = -1
                                 for k in T.unroll(3):
                                     Keys[world, k, slot] = InputKeys[world, row, k]
                                 publish_slot(world, row, slot, 1, first, model, slots)

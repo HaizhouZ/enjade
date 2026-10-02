@@ -286,7 +286,10 @@ class World:
                 key: np.concatenate((value, added[key]), axis=0)
                 for key, value in out.items()
             }
-        return out
+        # Export logical identities, not the scheduling-dependent slot order.
+        # This also fixes the accumulation order of diagnostic force totals.
+        order = np.lexsort(out["keys"].T[::-1])
+        return {key: value[order] for key, value in out.items()}
 
     def positions(self):
         return self.args[2].detach().cpu().numpy()[self.public_order].copy()
