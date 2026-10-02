@@ -110,6 +110,8 @@ class DualStateLocalPCG:
             self.stages["material_prepare"](*args)
             if self.bodies is not None:
                 self.bodies.pcg.diagnostic.zero_()
+                if self.bodies.joints is not None:
+                    self.bodies.joints.state("begin")
                 self.bodies.state("begin")
                 self.bodies.publish(self.bodies.trial, self.trial)
             self.complete.plane.counts.zero_()
@@ -122,6 +124,8 @@ class DualStateLocalPCG:
                 self.state("trial_step")
                 if self.bodies is not None:
                     self.bodies.state("trial")
+                    if self.bodies.joints is not None:
+                        self.bodies.joints.state("dual")
                     self.bodies.publish(self.bodies.trial, self.trial)
                 self.complete.plane.counts.zero_()
                 self.completion["dual"](*self.complete.args, 0)
@@ -130,6 +134,8 @@ class DualStateLocalPCG:
             self.state("commit")
             if self.bodies is not None:
                 self.bodies.state("commit")
+                if self.bodies.joints is not None:
+                    self.bodies.joints.state("commit")
             b.health()
             b.publish_contact_count()
         finally:

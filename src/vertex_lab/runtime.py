@@ -90,6 +90,14 @@ class World:
             contact_params=np.zeros((self.cap, 7), np.float32),
             contact_slip_offset=np.zeros((self.cap, 3), np.float32),
         )
+        if model.joints:
+            mask = np.zeros((len(model.bodies), len(model.bodies)), np.int32)
+            for joint in model.joints:
+                if joint.parent >= 0 and not joint.collide_connected:
+                    mask[joint.parent, joint.child] = mask[
+                        joint.child, joint.parent
+                    ] = 1
+            a["body_collision_filter"] = mask
         ints, floats = pack(a, tet_state=compact_assembly)
         ints[2:4] = 0
         self.header = ints[:64].copy()
@@ -207,6 +215,48 @@ class World:
                 "Body target requires a finite position and unit quaternion (w,x,y,z)"
             )
         self.body_target[body].copy_(device(pose))
+
+    def set_joint_control(
+        self, joint, *, target=None, velocity=None, effort=None, kp=None, kd=None
+    ):
+        """Live scalar drive inputs; no limits or implicit effort saturation."""
+        if not 0 <= joint < len(self.model.joints) or self.model.joints[
+            joint
+        ].kind not in ("revolute", "prismatic"):
+            raise ValueError("Control requires a revolute/prismatic joint ID")
+        if not hasattr(self, "joint_control"):
+            raise RuntimeError(
+                "Install dual-state local PCG before setting joint controls"
+            )
+        values = (target, velocity, effort, kp, kd)
+        for col, value in enumerate(values):
+            if value is not None:
+                if not np.isfinite(value) or (col >= 3 and value < 0):
+                    raise ValueError(
+                        "Control values must be finite and gains nonnegative"
+                    )
+        for col, value in enumerate(values):
+            if value is not None:
+                self.joint_control[joint, col] = float(value)
+
+    def joint_snapshot(self):
+        """Accepted coordinates plus separate trial/anchor constraint diagnostics."""
+        if not self.model.joints:
+            return {}
+        if not hasattr(self, "joint_state"):
+            raise RuntimeError("Install dual-state local PCG before exporting joints")
+        from .joint_model import joint_geometry
+
+        poses = self.body_snapshot()
+        result = {
+            name: getattr(self, "joint_" + name).detach().cpu().numpy().copy()
+            for name in ("state", "control", "multiplier", "error")
+        }
+        for state in ("trial", "anchor"):
+            result[state + "_residual"] = np.array(
+                [joint_geometry(j, poses[state])[0] for j in self.model.joints]
+            )
+        return result
 
     def body_snapshot(self):
         """Explicit host export; no synchronization in the solver path."""
@@ -521,6 +571,14 @@ class Simulation:
                 ):
                     digest.update(w.model.data[name].tobytes())
                 digest.update(str([b.mode for b in w.model.bodies]).encode())
+                digest.update(
+                    str(
+                        [
+                            (j.parent, j.child, j.kind, j.collide_connected)
+                            for j in w.model.joints
+                        ]
+                    ).encode()
+                )
             buckets[layout(w) + (digest.digest(),)].append(w)
         self.graph = None
         self.groups, self.runtime_batches = ([], [])

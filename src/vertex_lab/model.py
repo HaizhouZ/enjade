@@ -85,6 +85,7 @@ class Model:
     name: str = "world"
     length_unit: str = "m"
     bodies: list[BodyModel] = field(default_factory=list)
+    joints: list = field(default_factory=list)
 
     @property
     def soft_vertex_count(self):
@@ -138,6 +139,13 @@ class Model:
         result.validate()
         return result
 
+    def with_joints(self, joints):
+        """Attach joints to the existing body list without changing geometry."""
+        result = self.clone()
+        result.joints = copy.deepcopy(list(joints))
+        result.validate()
+        return result
+
     @property
     def units_per_meter(self):
         if self.length_unit not in ("m", "cm"):
@@ -153,6 +161,8 @@ class Model:
         result.planes[:, 3] *= scale
         for body in result.bodies:
             body.rescale(scale)
+        for joint in result.joints:
+            joint.rescale(scale)
         for key, power in {
             "tri_poses": -1,
             "tet_poses": -1,
@@ -182,6 +192,8 @@ class Model:
 
     def validate(self):
         _ = self.units_per_meter
+        for joint in self.joints:
+            joint.validate(self.bodies)
         self.contact.validate()
         n = len(self.rest)
         for key in ("particle_mass", "particle_flags", "particle_colors"):
@@ -267,6 +279,7 @@ class Model:
                         contact=asdict(self.contact),
                         length_unit=self.length_unit,
                         bodies=[body.to_dict() for body in self.bodies],
+                        joints=[joint.to_dict() for joint in self.joints],
                     )
                 )
             ),
@@ -275,6 +288,8 @@ class Model:
 
     @classmethod
     def load(cls, path):
+        from .joint_model import JointModel
+
         with np.load(path, allow_pickle=False) as data:
             meta = json.loads(str(data["metadata"]))
             model = cls(
@@ -289,6 +304,7 @@ class Model:
                 meta["name"],
                 meta.get("length_unit", "m"),
                 [BodyModel(**body) for body in meta.get("bodies", [])],
+                [JointModel(**joint) for joint in meta.get("joints", [])],
             )
         model.validate()
         return model

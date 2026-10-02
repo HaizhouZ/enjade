@@ -1,0 +1,33 @@
+# 机器人关节与驱动
+
+2026-10-02用户授权实现，明确不加关节限位。此组件扩展已有多刚体；没有joint的模型不新增执行阶段。支持固定/浮动基座、固定/旋转/移动/球关节，以及旋转/移动关节的位置、速度与effort驱动。不是逆运动学或轨迹规划器。
+
+## 生命周期
+
+1. 模型提供两个端点owner、质心局部关节框架、关节类型、约束参数和驱动初值。parent=-1表示世界；child必须是body。静态/运动学端点不增加未知量，规定运动仍进入约束。
+2. 物理步从已提交状态保存关节坐标prior，对约束乘子仅执行一次显式warmstart缩放。驱动目标由调用者设置，捕获后仍可修改。
+3. 每个outer在trial计算关节残差、Jacobian、驱动力和正半定切线，贡献到原body块预条件及统一PCG/RF系统。inner冻结这些量，保留父子交叉块，不先求关节再解接触。
+4. trial更新后，在该trial更新等式约束AL乘子一次，然后由既有DAT推进anchor。DAT不更改trial，关节不在DAT后另做投影。
+5. 提交anchor后导出已接受的关节坐标/速度和约束误差；连续旋转坐标按物理步prior展开。重置重新安装，所有可变关节状态纳入graph快照。
+
+采用最大坐标的AL关节，不声称有限预算下等式精确满足。必须分别检查trial和anchor的平移/轴线/朝向误差；DAT截断造成的额外误差也计入场景验收，不能只报告trial收敛。无隐式关节恢复、约束硬投影、预算扩展或软体路径回退。异常遵守原world失败策略。
+
+## 数据和接口所有权
+
+JointModel拥有parent/child、kind、parent/child局部position/quaternion（关节z轴为自由轴）、length_scale、stiffness、warmstart、drive目标与系数、collide_connected。模型保存全部输入并按物理单位转换。joint拓扑决定分组兼容性，实例参数与状态独立。允许多个机器人及独立body共享场景。
+
+JointState拥有乘子、物理步prior坐标、已提交坐标/速度、端点Jacobian、当前响应及诊断。World提供set_joint_control和joint_snapshot；控制只对旋转/移动关节开放，明确拒绝给fixed/ball标量控制。effort可与位置/速度驱动叠加；无力矩饱和、无关节限位。角度rad、速度rad/s；移动坐标用model长度单位。系数单位见数学文档。
+
+相邻碰撞默认由关节collide_connected=False排除该body对；非邻接连杆仍正常自碰撞。world-parent不生成过滤。过滤在原search/contact/DAT共同pair归属入口生效，不添加另一套搜索器。
+
+## 求解数据路径
+
+仅缓存小关节的行Jacobian/权重，不存全场矩阵。每joint生成两端贡献；body按固定邻接顺序合并，不使用浮点atomic求和。接触/惯性/关节共享同一6x6块预条件和PCG/RF标量。生产内无主机回读、numpy求解或按机器人Python循环。
+
+## URDF输入
+
+加载常见tree URDF的link质量/惯量、碰撞几何与局部变换，fixed/revolute/continuous/prismatic关节；floating base由入口参数指定。URDF长度m、惯量kg m²，加载后可整体转cm。使用collision而非visual网格求接触。固定link先做刚性合并与平行轴惯量合并，不引入多余fixed未知量；程序接口仍支持fixed约束。无几何的固定world根可映射为世界，每个动态合并组需显式提供有效质量/惯量与collision几何。静态合并组无惯量时使用不进入未知方程的正定存储占位值。URDF limit按照用户要求不作为限制执行；不将其effort/velocity字段当隐含饱和。mimic/transmission等未实现扩展须拒绝而不是静默删除。关节驱动由调用者显式设置。资源路径必须解析到实际文件，package路径由明确映射给出，缺失即报错。
+
+## 验收
+
+独立差分检查约束Jacobian及驱动力梯度，显式矩阵核对GPU RHS、对角块、Ap、对称性和父子交叉项。检查静态/运动学端点、自由轴、作用反作用、米/厘米和连续转角。验证关节链重力/驱动、带接触的双指夹持、固定及浮动base、多world独立性、graph/reset逐位重放。无joint旧路径必须不增加dispatch并通过回归。记录误差与预算；关节碰撞场景失败不得以无碰撞自由运动测试替代。

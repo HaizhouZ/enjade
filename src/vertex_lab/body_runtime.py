@@ -90,6 +90,17 @@ class RigidBodies:
             BodyTargetInertia=self.inertia,
             BodyInverse=self.inverse,
         )
+        self.joints = None
+        if model.joints:
+            from .joint_runtime import Joints
+
+            self.joints = Joints(self)
+        else:
+            local.values.update(
+                JointPartial=torch.zeros((W, 1, 27), device="cuda"),
+                JointOffsets=torch.zeros((B + 1,), device="cuda", dtype=torch.int32),
+                JointEntries=torch.zeros((1,), device="cuda", dtype=torch.int32),
+            )
         self.planes = len(model.planes)
         self.config = dict(
             worlds=W,
@@ -130,6 +141,8 @@ class RigidBodies:
             layout=self.layout,
             products=pcg.products_count,
             offset=pcg.body_product_offset,
+            joints=self.joints.count if self.joints else 0,
+            joint_entries=len(self.joints.entries) if self.joints else 1,
         )
         for mode in ("init", "action"):
             self.local_owner._register(
@@ -188,6 +201,8 @@ class RigidBodies:
 
     def local(self, mode, rf=False):
         with torch.cuda.nvtx.range("stage/local_pcg/body_" + mode):
+            if self.joints is not None:
+                self.joints.local(mode)
             with torch.cuda.nvtx.range("stage/body/chunks_" + mode):
                 self.local_owner._run("body_chunks_" + mode)
             with torch.cuda.nvtx.range("stage/body/reduce_" + mode):

@@ -28,6 +28,10 @@ def main():
     model = Model.load(path / "model.npz")
     q = np.load(path / "trajectory.npz")["q"].astype(float) / model.units_per_meter
     group = np.load(path / "motion.npz")["group"]
+    # Joint-driven fingers include a fourth group for their common base.
+    renderer.COLORS = np.array(
+        [[63, 151, 194], [224, 143, 82], [159, 127, 201], [120, 133, 144]], float
+    )
     case = dict(
         q=q,
         tri=model.surface_triangles,

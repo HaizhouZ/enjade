@@ -190,7 +190,18 @@ def make_body_chunks(
 
 @jit
 def make_body_reduce(
-    worlds, bodies, soft_n, chunks, nf, layout, products, offset, mode, rf=False
+    worlds,
+    bodies,
+    soft_n,
+    chunks,
+    nf,
+    layout,
+    products,
+    offset,
+    mode,
+    rf=False,
+    joints=0,
+    joint_entries=1,
 ):
     size = soft_n + 2 * bodies
 
@@ -204,6 +215,9 @@ def make_body_reduce(
         BodyPartial: T.Tensor((worlds, chunks, 27), "float32"),
         BodyTargetInertia: T.Tensor((worlds, bodies, 12), "float32"),
         BodyInverse: T.Tensor((bodies, 6, 6, worlds), "float32"),
+        JointPartial: T.Tensor((worlds, max(1, 2 * joints), 27), "float32"),
+        JointOffsets: T.Tensor((bodies + 1,), "int32"),
+        JointEntries: T.Tensor((joint_entries,), "int32"),
         PcgResidual: T.Tensor((size, 3, worlds), "float32"),
         PcgDirection: T.Tensor((size, 3, worlds), "float32"),
         PcgAction: T.Tensor((size, 3, worlds), "float32"),
@@ -297,6 +311,18 @@ def make_body_reduce(
                             if mode == "init":
                                 for b in T.unroll(6):
                                     h[a, b] += BodyPartial[w, c, 6 + sym_index(a, b, 6)]
+                    if joints:
+                        for idx in T.serial(
+                            JointOffsets[body + 1] - JointOffsets[body]
+                        ):
+                            c = JointEntries[JointOffsets[body] + idx]
+                            for a in T.unroll(6):
+                                f[a] += JointPartial[w, c, a]
+                                if mode == "init":
+                                    for b in T.unroll(6):
+                                        h[a, b] += JointPartial[
+                                            w, c, 6 + sym_index(a, b, 6)
+                                        ]
                     dot = T.alloc_var("float32", init=0)
                     norm = T.alloc_var("float32", init=0)
                     num = T.alloc_var("float32", init=0)

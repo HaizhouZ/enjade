@@ -33,6 +33,7 @@ class Field:
     vertex_body = 28
     body_count = 29
     soft_vertex_count = 30
+    body_collision_filter = 31
     particle_mass = 32
     old_q = 33
     inertia = 34

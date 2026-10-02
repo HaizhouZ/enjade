@@ -130,6 +130,18 @@ def pair_ownership(I, ids, result):
             if other >= 0:
                 result[1] = 0
         result[0] = T.int32(same)
+        if I[Field.body_collision_filter] > 0:
+            other = I[I[Field.vertex_body] + ids[3]]
+            if owner >= 0 and other >= 0:
+                if (
+                    I[
+                        I[Field.body_collision_filter]
+                        + owner * I[Field.body_count]
+                        + other
+                    ]
+                    != 0
+                ):
+                    result[0] = 1
 
 
 @T.macro

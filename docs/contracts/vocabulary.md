@@ -23,3 +23,5 @@
 |BodyModel|质心局部表面、质量与体惯量、模式及初态的刚体模型；表面点不增加独立求解自由度|multi-rigid-body-proposal|
 |BodyState|刚体的已提交、physical prior、trial、anchor、运动学目标及速度历史|multi-rigid-body-proposal|
 |body proxy vertex|由刚体姿态生成的碰撞表面点；只拥有几何身份，其求解方向通过所属刚体的Jacobian获得|multi-rigid-body-proposal|
+|JointModel|两个刚体/世界端点的局部框架、约束类型及驱动输入，无关节限位|robot-articulation|
+|JointState|关节AL乘子、坐标prior、已提交坐标/速度及当前线性化状态|robot-articulation|

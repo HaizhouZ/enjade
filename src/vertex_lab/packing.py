@@ -129,6 +129,11 @@ def pack(a, *, tet_state=True):
         ni += len(owner)
         header[29] = int(owner.max()) + 1
         header[30] = int(np.sum(owner < 0))
+    if "body_collision_filter" in a:
+        header[31] = ni
+        arr = np.asarray(a["body_collision_filter"], np.int32).ravel()
+        ints.append(arr)
+        ni += len(arr)
     for key, index in FLOAT.items():
         arr = np.asarray(a[key], dtype=np.float32).ravel()
         header[index] = nf
