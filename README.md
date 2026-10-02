@@ -7,17 +7,39 @@ TileLang VBD/AVBD 与原生 local PCG。PCG 使用 VBD 的 compact 材料遍历�
 保留本机 `data/` 中的模型、运动输入和原始抓取快照；这些数据由 `.gitignore` 排除，不随源码提交。
 
 ```sh
-# VBD
-.venv/bin/python scripts/simulate_grasp.py --worlds 8 --sweeps 50 --substeps 1 --output results/vbd-grasp
+# VBD 旧场景示例；材料输入不同，不能直接当作下面 PCG 的同参数对照
+.venv/bin/python scripts/simulate_grasp.py --scene data/original-grasp-v3 --worlds 8 --sweeps 50 --substeps 1 --output results/vbd-grasp
 
-# 当前双状态 local PCG：动态半径 DAT、RF、dt=1/120、20×5、204 帧
-.venv/bin/python scripts/simulate_dual_local_pcg.py --worlds 8 --outer 20 --inner 5 --residual-forwarding --dt 0.008333333333333333 --frames 204 --cache-capacity 1048576 --output results/dual-grasp
+# 默认历史高刚度抓取输入，当前双状态 local PCG：20×5、RF、dt=1/120、单 world、204 帧
+.venv/bin/python scripts/simulate_dual_local_pcg.py --output results/dual-grasp
+
+# 同一物理输入，显式改变 world 数；不得混用单 world 的验收结论
+.venv/bin/python scripts/simulate_dual_local_pcg.py --worlds 8 --output results/dual-grasp-w8
 
 # 渲染已保存的 anchor 轨迹
 .venv/bin/python scripts/render_dual_state_grasp.py results/dual-grasp
 ```
 
-RF 每帧清空、跨 outer 复用未完成方向；`inner=5` 包含一次复用方向的矩阵作用与四次普通 PCG。没有粗修正或跨帧 trial 持久化。省略 `--residual-forwarding` 关闭 RF；运行脚本保留输入模型的材料与长度单位，输出包含 anchor 和 trial。完成运行不代表抓取成功。
+双状态 PCG 的唯一默认输入是受版本控制的 [high-stiffness-v1.json](configs/grasp/high-stiffness-v1.json)，来源哈希不匹配时拒绝运行。它从保留的 core/soft 场景恢复旧 r119/r126 实验中生效的参数；所有材料配置在创建仿真前完成，推进过程中没有隐藏覆盖。
+
+| 参数 | 历史高刚度基线有效值 |
+|---|---:|
+| 膜模量 / 泊松比 | 400 N/m / 0.25 |
+| 膜绝对阻尼系数 | 1.0666667e-4 |
+| 弯曲刚度 D | 7.1111111e-5 N·m |
+| 弯曲绝对阻尼 | 保持原 D=7.1111111e-7、阻尼时间 5e-4 s 的系数，不随 D 放大 |
+| 初始接触刚度 / beta（SI） | 100 N/m / 10000 |
+| 指布摩擦 / 地面摩擦 | 1.6 / 0.2 |
+| 指布接触阻尼 / 地面接触阻尼 | 2 / 0 |
+| 软层 Young / 材料阻尼 | 0.3 MPa / 10 Pa·s |
+
+**“高刚度”不是膜模量 4000 N/m。** `data/grasp-core-soft-cloth` 是历史构造输入，不是已应用覆盖后的基线；`data/grasp-pcg-20x5` 是错误回归中的软弯曲实验，也不是基线。物理参数改动必须使用新 profile id。`--profile other.json` 和 `--scene path` 互斥，后者始终标记为 `custom-scene`，不冒充基线。
+
+RF 默认开启，`--no-residual-forwarding` 显式关闭。RF 每帧清空、跨 outer 复用未完成方向；`inner=5` 包含一次复用方向的矩阵作用与四次普通 PCG。没有粗修正或跨帧 trial 持久化。默认预算只由配置文件提供，命令行覆盖会记录在输出中。
+
+每次输出包含完整有效 `model.npz`、`motion.npz`、`run-config.json`（物理参数、数组哈希、最终预算、代码身份）、anchor/trial 轨迹及独立 `assessment.json`。报告和视频标识 profile；渲染会检查保存的配置与输入是否被修改。204 帧运行完成后自动验收，抓取失败返回非零退出状态，短轨迹标为未评估。当前抓取指标只检查 world 0。**恢复历史输入不等于恢复旧求解器，也不等于当前抓取已经通过**；当前仍是原生 LocalPCG 和动态半径 DAT，不包含旧独立 PCG 的体单元保护。
+
+2026-10-02 恢复输入后的首次默认预算回归（`results/grasp-high-stiffness-v1/run-1`）：完整运行 204 帧，保持阶段 49/49 帧双侧受载，抓取区域最低高度 242.44 mm；但第 135–138 帧 anchor 出现四面体翻转，最多 6 个，因此完整验收失败。该记录不能称为无异常通过，也尚未证明翻转原因。
 
 `scripts/build_core_soft_gripper.py` 和 `scripts/configure_grasp_cloth.py` 保留夹爪与布料输入构造；`scripts/render_grasp_iterations.py` 保留 VBD 抓取分析和渲染。
 
@@ -25,6 +47,7 @@ RF 每帧清空、跨 outer 复用未完成方向；`inner=5` 包含一次复用
 
 ```sh
 .venv/bin/python tests/grasp/check_vbd_dat.py
+.venv/bin/python tests/grasp/check_input_profile.py
 .venv/bin/python tests/grasp/check_dual_local_pcg.py --worlds 8 --residual-forwarding --dt 0.008333333333333333 --output results/grasp-check.json
 ```
 
@@ -32,7 +55,7 @@ RF 每帧清空、跨 outer 复用未完成方向；`inner=5` 包含一次复用
 
 需要 CUDA Torch、TileLang 0.1.14 和 nvcc。渲染需要 NumPy、Pillow、ffmpeg；交互查看需要可选的 viser。安装求解路径须在首次推进或图捕获之前完成；重置或替换模型后须重新安装。
 
-[运行流程](docs/contracts/runtime.md) · [Local PCG](docs/contracts/local-only-pcg.md) · [双状态](docs/contracts/dual-state-local-pcg.md) · [动态半径 DAT](docs/contracts/dynamic-radius-dual-local-pcg-experiment.md) · [RF](docs/contracts/local-pcg-residual-forwarding.md) · [材料与接触数学](docs/math/per-color.md)
+[抓取输入身份](docs/contracts/grasp-input.md) · [运行流程](docs/contracts/runtime.md) · [Local PCG](docs/contracts/local-only-pcg.md) · [双状态](docs/contracts/dual-state-local-pcg.md) · [动态半径 DAT](docs/contracts/dynamic-radius-dual-local-pcg-experiment.md) · [RF](docs/contracts/local-pcg-residual-forwarding.md) · [材料与接触数学](docs/math/per-color.md)
 
 ## 代码分工
 

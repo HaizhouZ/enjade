@@ -9,36 +9,75 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model import Model
 from vertex_lab.runtime import Simulation
 from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
 from simulate_grasp import metrics, volumes
+from grasp_input import DEFAULT_PROFILE, load_input, save_run_config, sha256
+from assess_dual_state_grasp import assess
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument("--scene", type=Path, default=Path("data/original-grasp-v3"))
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--profile",
+        type=Path,
+        help=f"Versioned input (default: {DEFAULT_PROFILE.name})",
+    )
+    source.add_argument(
+        "--scene", type=Path, help="Explicit custom input; not the historical baseline"
+    )
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--worlds", type=int, default=1)
-    parser.add_argument("--outer", type=int, default=20)
-    parser.add_argument("--inner", type=int, default=5)
-    parser.add_argument("--residual-forwarding", action="store_true")
-    parser.add_argument("--dt", type=float, default=1 / 120)
-    parser.add_argument("--frames", type=int, default=204)
-    parser.add_argument("--cache-capacity", type=int, default=0)
+    parser.add_argument("--worlds", type=int)
+    parser.add_argument("--outer", type=int)
+    parser.add_argument("--inner", type=int)
+    parser.add_argument(
+        "--residual-forwarding", action=argparse.BooleanOptionalAction, default=None
+    )
+    parser.add_argument("--dt", type=float)
+    parser.add_argument("--frames", type=int)
+    parser.add_argument("--cache-capacity", type=int)
     parser.add_argument("--no-graph", action="store_true")
     parser.add_argument(
         "--audit-frame",
         type=int,
         help="Run this frame eagerly and stop at its first failed state transition",
     )
-    args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=False)
-    model = Model.load(args.scene / "model.npz")
-    with np.load(args.scene / "motion.npz") as data:
-        motion = {k: data[k].copy() for k in data.files}
+    args = parser.parse_args(argv)
+    defaults = json.loads((args.profile or DEFAULT_PROFILE).read_text())["run_defaults"]
+    for key, value in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+    if (
+        min(args.worlds, args.outer, args.inner, args.frames) < 1
+        or not np.isfinite(args.dt)
+        or args.dt <= 0
+        or args.cache_capacity < 0
+    ):
+        parser.error("Positive budgets/dt and nonnegative cache capacity required")
+    return args
+
+
+def main():
+    args = parse_args()
+    model, motion, identity = load_input(args.profile, args.scene)
     if args.frames < 1 or args.frames >= len(motion["targets"]):
-        parser.error("frames must be positive and covered by recorded targets")
+        raise ValueError("frames must be positive and covered by recorded targets")
+    args.output.mkdir(parents=True, exist_ok=False)
+    model.save(args.output / "model.npz")
+    np.savez_compressed(args.output / "motion.npz", **motion)
+    config = save_run_config(args.output, model, motion, identity, args)
+    print(
+        json.dumps(
+            dict(
+                profile=identity["profile_id"],
+                physics_sha256=config["effective"]["model_physics_sha256"],
+                solver=config["solver"],
+                contact_SI=config["effective"]["contact_SI"],
+            )
+        ),
+        flush=True,
+    )
     sim = Simulation(
         [model.clone() for _ in range(args.worlds)],
         dt=args.dt,
@@ -51,8 +90,6 @@ def main():
     )
     if not args.no_graph:
         sim.enable_graph()
-    model.save(args.output / "model.npz")
-    np.savez_compressed(args.output / "motion.npz", **motion)
     w = sim.worlds[0]
     p = sim.runtime_batches[0].nonlocal_step
     public = torch.as_tensor(w.public_order, device="cuda")
@@ -133,12 +170,27 @@ def main():
             cache_capacity=sim.runtime_batches[0].search_cache.capacity,
             length_unit=model.length_unit,
             timing="No manual GPU timing; use Nsight",
+            profile_id=identity["profile_id"],
+            model_physics_sha256=config["effective"]["model_physics_sha256"],
+            run_config="run-config.json",
+            run_config_sha256=sha256(args.output / "run-config.json"),
+            grasp_assessment="pending" if len(rows) >= 204 else "not_evaluated",
+            metrics_world=0,
             rows=rows,
         )
         (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        if len(rows) >= 204:
+            result = assess(args.output)
+            report["grasp_assessment"] = "passed" if result["passed"] else "failed"
+            (args.output / "report.json").write_text(
+                json.dumps(report, indent=2) + "\n"
+            )
+            print("GRASP_ASSESSMENT", json.dumps(result), flush=True)
     print(status, "completed frames", len(rows), flush=True)
     if status != "complete":
         raise RuntimeError(status)
+    if report["grasp_assessment"] == "failed":
+        raise SystemExit("Simulation completed; grasp acceptance FAILED (world 0)")
 
 
 if __name__ == "__main__":

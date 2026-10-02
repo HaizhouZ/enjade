@@ -43,6 +43,9 @@ def metrics(w, motion, rest_volume, frame):
     )
     lam = contacts["lam"][cross]
     fn = np.einsum("ij,ij->i", normal, lam) / scale
+    cloth_weight = np.sum(weight * (groups == 0), axis=1)
+    normal_force = normal * fn[:, None]
+    friction_force = lam / scale - normal_force
     depth = w.model.contact.radius - np.einsum(
         "ij,ij->i", normal, (q[ids] * weight[:, :, None]).sum(1)
     )
@@ -55,6 +58,13 @@ def metrics(w, motion, rest_volume, frame):
             int(np.sum((groups.max(1) == side) & (fn > 1e-8))) for side in (1, 2)
         ],
         normal_force_sum_N=[float(fn[groups.max(1) == side].sum()) for side in (1, 2)],
+        cloth_contact_force_N=(cloth_weight[:, None] * lam / scale).sum(0).tolist(),
+        cloth_contact_normal_force_N=(cloth_weight[:, None] * normal_force)
+        .sum(0)
+        .tolist(),
+        cloth_contact_friction_force_N=(cloth_weight[:, None] * friction_force)
+        .sum(0)
+        .tolist(),
         max_contact_depth_mm=float(depth.max(initial=0) * 1000 / scale),
         min_tet_volume_ratio=float(ratios.min()),
         negative_tets=int(np.sum(ratios <= 0)),

@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "id": "grasp-high-stiffness-v1",
+  "description": "Recovered r119/r126 physical input, not a claim that the current solver reproduces historical success.",
+  "source": {
+    "directory": "data/grasp-core-soft-cloth",
+    "sha256": {
+      "model.npz": "d3d3273c98ffe36f987f63346fc41946069e7b9f27e80f58cef4fc1c440bc022",
+      "motion.npz": "d24107de07415b6bf65573990fd540761d62b85573ca03c0545a3c38b17d19ff"
+    }
+  },
+  "length_unit": "cm",
+  "cloth": {
+    "membrane_modulus_N_per_m": 400,
+    "poisson": 0.25,
+    "membrane_damping_coefficient": 0.00010666666666666667,
+    "source_bending_rigidity_Nm": 7.111111111111113e-07,
+    "bending_rigidity_Nm": 7.111111111111113e-05,
+    "bending_damping_scale": 1.0
+  },
+  "contact_model_units": {
+    "radius": 0.025,
+    "margin": 0.05,
+    "friction": 1.6,
+    "damping": 2.0,
+    "alpha": 0.95,
+    "beta": 100,
+    "gamma": 0.99,
+    "stiffness": 100.0,
+    "rest_exclusion": 0.1,
+    "capacity": 16384,
+    "self_contact": true,
+    "plane_radius": 0.044999999494757505,
+    "plane_margin": 0.0949999994947575,
+    "plane_friction": 0.2,
+    "plane_damping": 0,
+    "plane_frozen": true,
+    "dat_epsilon": 0.001,
+    "dat_gamma": 0.85,
+    "swept_prediction": false
+  },
+  "run_defaults": {
+    "worlds": 1,
+    "outer": 20,
+    "inner": 5,
+    "residual_forwarding": true,
+    "dt": 0.008333333333333333,
+    "frames": 204,
+    "cache_capacity": 1048576
+  },
+  "provenance": {
+    "historical_scene": "Y200-lowdamp-scene",
+    "historical_elastic_overrides": {
+      "membrane": 2,
+      "bending": 100
+    },
+    "material_damping_unchanged": true,
+    "original_binary_snapshot_available": false,
+    "evidence": "results/grasp-log-recovery/historical-evidence.txt",
+    "historical_success_runs": [
+      "dual-state-pcg-reset-20x5-r119",
+      "shared-search-baseline20x5-v2-r126"
+    ],
+    "solver_scope": "Current native LocalPCG + RF + dynamic-radius DAT; old independent PCG and tetrahedral guard are not restored."
+  }
+}

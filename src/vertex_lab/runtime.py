@@ -187,6 +187,10 @@ class World:
         integers = self.args[0].cpu().numpy()
         floats = self.args[1].cpu().numpy()
         count = int(integers[3])
+        if hasattr(self, "contact_slot_control"):
+            # DAT reuses/clears the public search counts after the last contact
+            # update. Stable slots own the retained force rows independently.
+            count = int(self.contact_slot_control[1].item())
 
         def field(name, width, integer=False):
             start = self.header[(INT if integer else FLOAT)[name]]

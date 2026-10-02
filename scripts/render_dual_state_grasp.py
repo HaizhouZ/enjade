@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "src")]
 from vertex_lab.model import Model  # noqa: E402
 import render_grasp_iterations as renderer  # noqa: E402
+from grasp_input import verify_saved_input  # noqa: E402
 
 
 def main():
@@ -22,6 +23,7 @@ def main():
     args = parser.parse_args()
     path = args.directory.resolve()
     summary = json.loads((path / "report.json").read_text())
+    verify_saved_input(path, summary)
     rows = {r["frame"]: r for r in summary["rows"]}
     model = Model.load(path / "model.npz")
     tri = model.data["tri_indices"]
@@ -37,7 +39,7 @@ def main():
         if summary.get("rf", False)
         else f"每帧 {summary['outer']} outer × {summary['inner']} PCG"
     )
-    solver_label = "双状态 PCG + DAT"
+    input_label = summary.get("profile_id", "legacy-unidentified")
     font = ImageFont.truetype(
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 18
     )
@@ -108,7 +110,7 @@ def main():
                 draw.rectangle((0, 0, width, 70), fill="#152433")
                 draw.text(
                     (12, 5),
-                    f"{label} · {solver_label} · 最终提交 anchor",
+                    f"{label} · {input_label} · anchor",
                     font=font,
                     fill="white",
                 )
