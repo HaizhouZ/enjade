@@ -1,1 +1,1 @@
-"""TileLang per-color VBD/DAT baseline."""
+"""TileLang VBD/AVBD and native local PCG with dual-state DAT."""

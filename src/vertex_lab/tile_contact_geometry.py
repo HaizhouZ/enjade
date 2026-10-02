@@ -77,7 +77,18 @@ def write_slot_contact(state, pair, row, world, first, slots, model):
 
 
 @T.macro
-def emit_pair(state, kind, left, right, predict, world, slots, model, first):
+def emit_pair(
+    state,
+    kind,
+    left,
+    right,
+    predict,
+    world,
+    slots,
+    model,
+    first,
+    cache_dat_geometry=True,
+):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = state.integers, state.scalars, state.positions
     settings, count = state.settings, state.count
@@ -130,20 +141,29 @@ def emit_pair(state, kind, left, right, predict, world, slots, model, first):
         weights = T.alloc_local((4,), "float32")
         normal = T.alloc_local((3,), "float32")
         distance = T.alloc_local((1,), "float32")
-        pair_geometry(kind, x, weights, normal, distance, F[I[Field.dat_eps]])
+        pair_geometry(
+            kind,
+            x,
+            weights,
+            normal,
+            distance,
+        )
         if distance[0] < settings[1] or predict != 0:
             row = T.alloc_var("int32", init=T.atomic_add(count[0], 1, return_prev=True))
             if row < cap:
                 I[I[Field.dat_candidates] + row * 5] = kind
                 for h in T.unroll(4):
                     I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
-                prepared = T.alloc_local((10,), "float32")
-                reference_geometry(row, I, F, prepared)
-                for component in T.unroll(10):
-                    state.dat_geometry[world, row, component] = prepared[component]
+                if cache_dat_geometry:
+                    prepared = T.alloc_local((10,), "float32")
+                    reference_geometry(row, I, F, prepared)
+                    for component in T.unroll(10):
+                        state.dat_geometry[world, row, component] = prepared[component]
             else:
                 T.atomic_or(count[2], 1)
-            if distance[0] > 1e-12 and (kind == 0 or left < right):
+            if distance[0] > 1e-12 * F[I[Field.length_scale]] and (
+                kind == 0 or left < right
+            ):
                 contact = T.alloc_var(
                     "int32", init=T.atomic_add(count[1], 1, return_prev=True)
                 )
@@ -161,7 +181,17 @@ def emit_pair(state, kind, left, right, predict, world, slots, model, first):
 
 @T.macro
 def scan_geometry(
-    batch, queue, sizes, kind, predict, tile, slots=None, model=None, first=0
+    batch,
+    queue,
+    sizes,
+    kind,
+    predict,
+    tile,
+    slots=None,
+    model=None,
+    first=0,
+    jobs_limit=4,
+    cache_dat_geometry=True,
 ):
     worlds = sizes.shape[0]
     n, ni, nf = (
@@ -170,7 +200,7 @@ def scan_geometry(
         batch.scalars.shape[0] // worlds,
     )
     cap, cache_cap = batch.keys.shape[0] // worlds, queue.shape[1]
-    jobs = min(T.ceildiv(cap, tile), 4)
+    jobs = min(T.ceildiv(cap, tile), jobs_limit)
     with T.Kernel(jobs, worlds) as (bx, world):
         state = GeometryState(
             T.make_tensor(
@@ -211,6 +241,7 @@ def scan_geometry(
                         slots,
                         model,
                         first,
+                        cache_dat_geometry,
                     )
 
 
@@ -238,7 +269,20 @@ def make_prediction_geometry(cache_cap, cap, kind, n, nf, ni, tile, worlds):
 
 
 @jit
-def make_slot_geometry(cache_cap, cap, colors, kind, layout, n, nf, ni, tile, worlds):
+def make_slot_geometry(
+    cache_cap,
+    cap,
+    colors,
+    kind,
+    layout,
+    n,
+    nf,
+    ni,
+    tile,
+    worlds,
+    jobs_limit=4,
+    cache_dat_geometry=True,
+):
     hash_size = 1 << (2 * cap - 1).bit_length()
 
     @T.prim_func
@@ -291,6 +335,18 @@ def make_slot_geometry(cache_cap, cap, colors, kind, layout, n, nf, ni, tile, wo
             colors,
             layout,
         )
-        scan_geometry(batch, Queue, Sizes, kind, predict, tile, slots, model, first)
+        scan_geometry(
+            batch,
+            Queue,
+            Sizes,
+            kind,
+            predict,
+            tile,
+            slots,
+            model,
+            first,
+            jobs_limit,
+            cache_dat_geometry,
+        )
 
     return main

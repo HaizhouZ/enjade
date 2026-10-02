@@ -50,3 +50,4 @@ class Field:
     prior_tri_metric = 51
     prior_edge_angle = 52
     prior_tet_state = 53
+    length_scale = 54

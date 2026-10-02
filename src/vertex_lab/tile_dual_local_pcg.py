@@ -1,0 +1,87 @@
+# ruff: noqa: E741
+"""State transitions for dual-state local PCG; no material/solver arithmetic."""
+
+import tilelang.language.common as T
+from .tile_backend import jit
+from .fields import Field
+
+
+@jit
+def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128):
+    @T.prim_func
+    def main(
+        I: T.Tensor((worlds, ni), "int32"),
+        F: T.Tensor((worlds, nf), "float32"),
+        Q: T.Tensor((worlds, n, 3), "float32"),
+        D: T.Tensor((worlds, n, 3), "float32"),
+        Factors: T.Tensor((worlds, n), "float32"),
+        Q32: T.Tensor((n, worlds, 4), "float32"),
+        Trial: T.Tensor((worlds, n, 3), "float32"),
+        Anchor: T.Tensor((worlds, n, 3), "float32"),
+        Target: T.Tensor((worlds, n, 3), "float32"),
+        Velocity: T.Tensor((worlds, n, 3), "float32"),
+        Status: T.Tensor((worlds, 3), "int32"),
+        Diagnostic: T.Tensor((worlds, 3), "int32"),
+    ):
+        with T.Kernel(T.ceildiv(n, tile), worlds) as (block, w):
+            for lane in T.Parallel(tile):
+                v = block * tile + lane
+                if v < n:
+                    valid = T.alloc_var("bool", init=Status[w, 2] == 0)
+                    if mode == "trial_step":
+                        # Every block sees the same completed PCG diagnostics.
+                        # Do not rely on one block's status write to gate others.
+                        valid = (
+                            valid
+                            and Diagnostic[w, 0] == 0
+                            and Diagnostic[w, 1] == 0
+                            and Diagnostic[w, 2] == 0
+                        )
+                        if v == 0 and (
+                            Diagnostic[w, 0] != 0
+                            or Diagnostic[w, 1] != 0
+                            or Diagnostic[w, 2] != 0
+                        ):
+                            T.atomic_or(Status[w, 2], 16)
+                    for k in T.unroll(3):
+                        value = T.alloc_var("float32", init=Q[w, v, k])
+                        if mode == "trial_step":
+                            if valid:
+                                value = Trial[w, v, k] + D[w, v, k]
+                                if (
+                                    I[w, layout[Field.particle_flags] + v] & 1 == 0
+                                    or F[w, layout[Field.particle_mass] + v] == 0
+                                ):
+                                    value = Target[w, v, k]
+                                Trial[w, v, k] = value
+                        elif mode == "trial_bind":
+                            value = Trial[w, v, k]
+                        elif mode == "anchor_bind" or mode == "commit":
+                            value = Anchor[w, v, k]
+                        elif mode == "anchor_accept":
+                            value = Anchor[w, v, k]
+                            if valid:
+                                value = T.ieee_fmaf(
+                                    D[w, v, k],
+                                    Factors[w, v],
+                                    F[w, layout[Field.reference] + 3 * v + k],
+                                )
+                                Anchor[w, v, k] = value
+                        Q[w, v, k] = value
+                        Q32[v, w, k] = value
+                        F[w, layout[Field.reference] + 3 * v + k] = value
+                        D[w, v, k] = 0.0
+                        if mode == "anchor_bind":
+                            D[w, v, k] = Trial[w, v, k] - value
+                        if mode == "commit":
+                            Velocity[w, v, k] = (
+                                value - F[w, layout[Field.old_q] + 3 * v + k]
+                            ) / F[w, layout[Field.dt]]
+                        if T.reinterpret(value, "uint32") & T.uint32(
+                            0x7F800000
+                        ) == T.uint32(0x7F800000):
+                            T.atomic_or(Status[w, 2], 2)
+                    Factors[w, v] = 1.0
+                    Q32[v, w, 3] = 0.0
+
+    return main

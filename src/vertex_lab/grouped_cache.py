@@ -9,7 +9,7 @@ from .tile_search_cache import (
 )
 from .tile_contact_geometry import make_prediction_geometry, make_slot_geometry
 import torch
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from .tile_types import ContactSlots
 from .tile_grouped_cache import (
     make_group_commit,
@@ -17,6 +17,17 @@ from .tile_grouped_cache import (
     make_group_scatter,
     make_group_filter,
 )
+
+
+@dataclass
+class QueryInitializer:
+    """Expose the numerical call for composition without duplicating its body."""
+
+    kernel: object
+    sizes: torch.Tensor
+
+    def __call__(self, *args):
+        self.kernel(*args, self.sizes)
 
 
 class GroupedCache:
@@ -54,7 +65,14 @@ class GroupedCache:
         self.prefix = make_group_prefix(W, G)
         self.scatter = make_group_scatter(W, w.n, P, G, self.wide)
         self.filter_kernel = make_group_filter(
-            W, w.n, w.ni, P, G, self.triangles, self.wide
+            W,
+            w.n,
+            w.ni,
+            P,
+            G,
+            self.triangles,
+            self.wide,
+            length_scale=w.model.units_per_meter,
         )
         self.prediction = True
         self.first = False
@@ -73,7 +91,7 @@ class GroupedCache:
         ):
             batch.storage["grouped_" + name] = getattr(self, name)
 
-    def query(self, index, rows=None, sizes=None):
+    def query(self, index, rows=None, sizes=None, tight_leaves=False):
         b, c = (self.batch, self.cache)
         w = b.worlds[0]
         kind, nn, _ = w.tree_specs[index]
@@ -93,7 +111,9 @@ class GroupedCache:
             total_nodes=total,
             tile=128,
         )
-        traverse = make_group_query(**config, node_offset=offset, interleave=False)
+        traverse = make_group_query(
+            **config, node_offset=offset, interleave=False, tight_leaves=tight_leaves
+        )
         filt = make_group_pair_filter(
             **config, groups=self.groups, triangles=self.triangles
         )
@@ -101,6 +121,9 @@ class GroupedCache:
 
         class Query:
             def __init__(self):
+                self.traverse = traverse
+                self.pair_filter = filt
+                self.owner = owner
                 self.rows = (
                     rows
                     if rows is not None
@@ -115,18 +138,17 @@ class GroupedCache:
                 )
 
             def __call__(self, *args):
-                traverse(*args, self.rows, self.sizes)
-                filt(*args, self.rows, self.sizes, owner.queue, owner.counts)
+                self.traverse(*args, self.rows, self.sizes)
+                self.pair_filter(
+                    *args, self.rows, self.sizes, self.owner.queue, self.owner.counts
+                )
 
         return Query()
 
     def query_initializer(self, kind, constants, sizes):
         kernel = (make_query_grow if kind == "grow" else make_query_refit)(**constants)
 
-        def run(*args):
-            kernel(*args, sizes)
-
-        return run
+        return QueryInitializer(kernel, sizes)
 
     def build_geometry(self, dat_geometry, store):
         self.geometry, self.store = (dat_geometry, store)

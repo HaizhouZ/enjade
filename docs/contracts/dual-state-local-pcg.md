@@ -1,0 +1,18 @@
+# Dual state with retained local PCG
+
+Explicitly installed path authorized 2026-10-02. Default VBD and local-only PCG remain unchanged. This document owns the new state lifecycle; the existing local-only PCG interface is used on trial with its kernels/layout unchanged. No coarse space, persistent trial, new tangent cache or world scheduler. RF remains off unless explicitly selected; the user-authorized RF extension follows [local RF](local-pcg-residual-forwarding.md) and resets history at physical-step entry.
+
+1. At physical-step entry copy accepted position to anchor. Run existing prediction and material-prior preparation once from accepted state. Publish the complete prediction as trial; keep physical old position/inertial target unchanged thereafter.
+2. Bind anchor as current position/reference with displacement trial-anchor. Run the existing installed MotionDAT once, then publish its FP32 fused-multiply-add endpoint to anchor. The first acceptance resets motion coverage; subsequent outer acceptances use native incremental coverage. DAT's prescribed endpoint is trial, not a separate prescribed target. Preserve existing surface nonintersection scope; this path does not add the old standalone tetrahedral inversion guard.
+3. At each outer, refresh native contact search/slot geometry at anchor; warmstart only on first outer. Search cache preparation is owned by anchor refresh and never by trial/dual publication. Bind trial to current position, Q32 and reference.
+4. Call unchanged LocalPCG for fixed inner iterations. Accept its complete displacement into trial, with fixed/massless vertices taking prescribed targets. Evaluate original plane and self-contact AL update once at this trial endpoint using the anchor contact geometry. Do not change physical old position/inertia/material prior.
+5. Advance anchor toward trial through one DAT acceptance. Trial is immutable during DAT. No spring between states and no DAT overwrite of trial.
+6. After fixed outer budget, commit anchor and velocity (anchor-old_q)/dt without another dual update. Preserve trial contact histories for original next-step warmstart. Reset trial from prediction next step. Acceptance is a budgeted result, not a convergence claim.
+
+Global status latches local PCG diagnostic failures before publication and existing DAT/nonfinite/overflow failures. A failed world cannot publish a new trial/anchor endpoint; runtime rejects the step. No fallback or solver switch. Single color, fixed topology/materials; install before stepping/capture. Explicitly reject material regrouping on installed path; reset/replacement requires reinstall.
+
+Extra state is two FP32 position buffers per batch. State switches synchronize Q/Q32/reference/displacement/factors together. No allocations or host scalar reads inside captured execution. Graph warmup/capture saves/restores state buffers. Existing prediction/dual completion kernels are instantiated with search updates disabled; force/dual laws are unchanged.
+
+Validate state transition identities, unchanged histories in DAT, trial-only assembly, anchor-only contact refresh, warmstart once, one DAT per prediction/outer, fixed targets, distinct worlds, failure latch, eager/captured equivalence and live inputs. Run fresh and loaded grasp W1/W8 at specified budget. Timing exclusively Nsight; include all added state work. Preserve failure artifacts and distinguish short-run validation from full grasp quality.
+
+This installed wrapper uses the native runtime. The standalone PCG runtime and its numerical helpers are removed. Source cleanup must preserve its local kernels, state transitions, budgets and parameters unchanged.

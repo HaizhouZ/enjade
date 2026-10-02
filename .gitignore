@@ -9,3 +9,8 @@ data/
 results/
 *.so
 *.o
+
+# Generated profiling and tool caches
+.ruff_cache/
+*.nsys-rep
+*.ncu-rep

@@ -16,6 +16,7 @@ def main():
     p = argparse.ArgumentParser(__doc__)
     p.add_argument("--scene", choices=["cloth", "drop", "tet"], default="cloth")
     p.add_argument("--model", type=Path, help="Load a saved vertex_lab Model NPZ")
+    p.add_argument("--length-unit", choices=("m", "cm"), default="cm")
     p.add_argument("--resolution", type=int, default=9)
     p.add_argument("--worlds", type=int, default=1)
     p.add_argument("--steps", type=int, default=240)
@@ -35,6 +36,7 @@ def main():
     )
     if args.model:
         model = Model.load(args.model)
+    model = model.to_length_unit(args.length_unit)
     model.contact.capacity = args.capacity
     if args.steps < 1 or args.worlds < 1:
         p.error("steps and worlds must be positive")
@@ -66,6 +68,7 @@ def main():
     seconds = [r["complete_seconds"] for r in times]
     report = dict(
         scene=args.scene,
+        length_unit=model.length_unit,
         worlds=args.worlds,
         pipeline=sim.pipeline,
         vertices=len(model.rest),
@@ -82,7 +85,9 @@ def main():
         / sum(seconds)
         if seconds
         else None,
-        final_min_z_m=[float(w.positions()[:, 2].min()) for w in sim.worlds],
+        final_min_z_m=[
+            float(w.positions()[:, 2].min() / model.units_per_meter) for w in sim.worlds
+        ],
         scope="Continuous dynamics including TileLang collision/contact refresh, physics, host submission and status readback. Excludes trajectory export and rendering. Not historical grasp validation.",
     )
     if args.output:
@@ -90,6 +95,8 @@ def main():
         np.savez_compressed(
             args.output / "trajectory.npz",
             q=np.asarray(states),
+            units_per_meter=model.units_per_meter,
+            length_unit=model.length_unit,
             tri=model.data["tri_indices"],
             dt=args.dt * args.substeps,
         )

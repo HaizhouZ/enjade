@@ -1,4 +1,4 @@
-"""Publish exactly the color vertices and disjoint dynamic DAT endpoint list."""
+"""Publish color vertices and prescribed vertices, without duplicate writes."""
 
 import tilelang.language.common as T
 from .tile_backend import jit
@@ -13,12 +13,13 @@ def make_indexed_apply(
     nf,
     layout,
     max_color_vertices,
+    max_prescribed,
     contiguous=True,
     vertices=8,
     world_tile=8,
-    dat_tiles=16,
 ):
     color_tiles = T.ceildiv(max_color_vertices, vertices)
+    dat_tiles = T.ceildiv(max_prescribed, vertices)
 
     @T.prim_func
     def main(
@@ -27,9 +28,11 @@ def make_indexed_apply(
         AllQ: T.Tensor((worlds, n * 3), "float32"),
         AllD: T.Tensor((worlds, n * 3), "float32"),
         Factors: T.Tensor((worlds, n), "float32"),
-        Q16: T.Tensor((n, worlds, 4), "float16"),
+        Q32: T.Tensor((n, worlds, 4), "float32"),
         Error: T.Tensor((1,), "int32"),
         Status: T.Tensor((worlds, 3), "int32"),
+        PrescribedIds: T.Tensor((worlds, max_prescribed), "int32"),
+        PrescribedCounts: T.Tensor((worlds,), "int32"),
         color: T.int32,
     ):
         with T.Kernel(color_tiles + dat_tiles, T.ceildiv(worlds, world_tile)) as (
@@ -38,22 +41,20 @@ def make_indexed_apply(
         ):
             indices = T.alloc_shared((world_tile, vertices), "int32")
             scale = T.alloc_fragment((world_tile, vertices), "float32")
-            encoded = T.alloc_shared((vertices, world_tile, 4), "float16")
+            encoded = T.alloc_shared((vertices, world_tile, 4), "float32")
             extent = T.alloc_var("int32", init=1)
             if bv >= color_tiles:
                 largest = T.alloc_var("int32", init=0)
                 for w in T.unroll(world_tile):
                     if bw * world_tile + w < worlds:
-                        largest = T.max(
-                            largest, AllI[bw * world_tile + w, Field.dat_vertex_count]
-                        )
+                        largest = T.max(largest, PrescribedCounts[bw * world_tile + w])
                 extent = T.ceildiv(largest, dat_tiles * vertices)
             for step in T.serial(extent):
                 for w, v in T.Parallel(world_tile, vertices):
                     world = bw * world_tile + w
                     indices[w, v] = -1
                     scale[w, v] = 1.0
-                    if world < worlds:
+                    if world < worlds and Status[world, 2] == 0:
                         if bv < color_tiles:
                             start = AllI[world, layout[Field.color_offsets] + color]
                             stop = AllI[world, layout[Field.color_offsets] + color + 1]
@@ -68,10 +69,8 @@ def make_indexed_apply(
                                 scale[w, v] = Factors[world, vertex]
                         else:
                             slot = (step * dat_tiles + bv - color_tiles) * vertices + v
-                            if slot < AllI[world, Field.dat_vertex_count]:
-                                endpoint = AllI[
-                                    world, layout[Field.dat_vertices] + slot
-                                ]
+                            if slot < PrescribedCounts[world]:
+                                endpoint = PrescribedIds[world, slot]
                                 if (
                                     AllI[
                                         world, layout[Field.particle_colors] + endpoint
@@ -86,27 +85,28 @@ def make_indexed_apply(
                     if vertex >= 0:
                         if k < 3:
                             delta = AllD[world, vertex * 3 + k] * scale[w, v]
-                            value = (
-                                AllF[world, layout[Field.reference] + vertex * 3 + k]
-                                + delta
+                            value = T.ieee_fmaf(
+                                AllD[world, vertex * 3 + k],
+                                scale[w, v],
+                                AllF[world, layout[Field.reference] + vertex * 3 + k],
                             )
                             AllD[world, vertex * 3 + k] = delta
                             AllQ[world, vertex * 3 + k] = value
-                            half = T.Cast("float16", value)
+                            stored = T.Cast("float32", value)
                             if (
-                                T.reinterpret(half, "uint16") & T.uint16(0x7C00)
-                            ) == T.uint16(0x7C00):
+                                T.reinterpret(stored, "uint32") & T.uint32(0x7F800000)
+                            ) == T.uint32(0x7F800000):
                                 T.atomic_max(Error[0], 1)
                                 T.atomic_or(Status[world, 2], 2)
-                            encoded[v, w, k] = half
+                            encoded[v, w, k] = stored
                         else:
-                            encoded[v, w, k] = T.float16(0)
+                            encoded[v, w, k] = T.float32(0)
                 for v, w in T.Parallel(vertices, world_tile):
                     world = bw * world_tile + w
                     vertex = indices[w, v]
                     if vertex >= 0:
                         for k in T.vectorized(4):
-                            Q16[vertex, world, k] = encoded[v, w, k]
+                            Q32[vertex, world, k] = encoded[v, w, k]
                         Factors[world, vertex] = 1.0
             for w in T.Parallel(world_tile):
                 world = bw * world_tile + w

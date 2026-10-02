@@ -9,6 +9,7 @@ import viser
 class Viewer:
     def __init__(self, simulation, port=8080):
         self.sim = simulation
+        self.units_per_meter = simulation.worlds[0].model.units_per_meter
         self.commands = SimpleQueue()
         self.server = viser.ViserServer(host="127.0.0.1", port=port, label="vertex_lab")
         self.server.scene.set_up_direction("+z")
@@ -43,7 +44,7 @@ class Viewer:
             self.meshes.append(
                 self.server.scene.add_mesh_simple(
                     f"/world{i}",
-                    w.positions(),
+                    w.positions() / self.units_per_meter,
                     w.model.data["tri_indices"],
                     color=(80, 170, 230),
                     side="double",
@@ -80,7 +81,8 @@ class Viewer:
             "/drag",
             scale=0.08,
             disable_rotations=True,
-            position=simulation.worlds[0].positions()[self.selected_vertex],
+            position=simulation.worlds[0].positions()[self.selected_vertex]
+            / self.units_per_meter,
         )
         self.run.on_update(lambda e: self.commands.put(("run", bool(e.target.value))))
         self.step_button.on_click(lambda e: self.commands.put(("step", None)))
@@ -140,7 +142,8 @@ class Viewer:
                 w = self.sim.worlds[self.selected_world]
                 self.drag_target = w.positions()[self.selected_vertex].copy()
                 self.gizmo.position = (
-                    self.drag_target + self.offsets[self.selected_world]
+                    self.drag_target / self.units_per_meter
+                    + self.offsets[self.selected_world]
                 )
             elif action == "material":
                 w = self.sim.worlds[self.selected_world]
@@ -151,7 +154,9 @@ class Viewer:
             elif action == "gain":
                 self.force_gain = value
             elif action == "target":
-                self.drag_target = value - self.offsets[self.selected_world]
+                self.drag_target = (
+                    value - self.offsets[self.selected_world]
+                ) * self.units_per_meter
         for i, w in enumerate(self.sim.worlds):
             force = np.zeros((w.n, 3), np.float32)
             if self.drag and i == self.selected_world:
@@ -170,7 +175,7 @@ class Viewer:
                 self.status.content = f"Paused after error: {error}. Reset required."
         if publish:
             for mesh, w in zip(self.meshes, self.sim.worlds):
-                mesh.vertices = w.positions()
+                mesh.vertices = w.positions() / self.units_per_meter
 
 
 def serve(simulation, port=8080, graph=True):

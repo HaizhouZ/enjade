@@ -12,7 +12,9 @@ from .tile_plane_store import (
 
 
 @jit
-def make_vertex_complete(layout, mode, n, nf, ni, planes, tile, worlds):
+def make_vertex_complete(
+    layout, mode, n, nf, ni, planes, tile, worlds, update_search=True
+):
     blocks = T.ceildiv(n, tile)
 
     @T.prim_func
@@ -22,7 +24,7 @@ def make_vertex_complete(layout, mode, n, nf, ni, planes, tile, worlds):
         Q: T.Tensor((worlds, n, 3), "float32"),
         D: T.Tensor((worlds, n, 3), "float32"),
         Factors: T.Tensor((worlds, n), "float32"),
-        Q16: T.Tensor((n, worlds, 4), "float16"),
+        Q32: T.Tensor((n, worlds, 4), "float32"),
         Error: T.Tensor((1,), "int32"),
         Status: T.Tensor((worlds, 3), "int32"),
         Velocity: T.Tensor((worlds, n, 3), "float32"),
@@ -50,7 +52,7 @@ def make_vertex_complete(layout, mode, n, nf, ni, planes, tile, worlds):
             any_changed = T.alloc_fragment((worlds,), "int32")
             plane_totals = T.alloc_fragment((tile, worlds), "int32")
             plane_sum = T.alloc_fragment((worlds,), "int32")
-            if mode != "final":
+            if mode != "final" and update_search:
                 for j, world in T.Parallel(tile, worlds):
                     changed[j, world] = T.int32(Control[world, 2] == 0)
                     if j < 14:
@@ -65,31 +67,38 @@ def make_vertex_complete(layout, mode, n, nf, ni, planes, tile, worlds):
                     if vertex == 0 and Error[0] != 0:
                         T.atomic_or(Status[world, 2], 2)
                     position = T.alloc_local((3,), "float32")
-                    encoded = T.alloc_local((4,), "float16")
+                    encoded = T.alloc_local((4,), "float32")
                     if (
-                        mode == "prediction"
-                        or I[world, layout[Field.particle_colors] + vertex] == color
-                        or I[world, layout[Field.dat_mask] + vertex] != 0
+                        mode != "dual"
+                        and Status[world, 2] == 0
+                        and (
+                            mode == "prediction"
+                            or I[world, layout[Field.particle_colors] + vertex] == color
+                            or I[world, layout[Field.dat_mask] + vertex] != 0
+                            or I[world, layout[Field.particle_flags] + vertex] & 1 == 0
+                            or F[world, layout[Field.particle_mass] + vertex] == 0
+                        )
                     ):
                         scale = Factors[world, vertex]
                         for k in T.unroll(3):
                             delta = D[world, vertex, k] * scale
-                            position[k] = (
-                                F[world, layout[Field.reference] + vertex * 3 + k]
-                                + delta
+                            position[k] = T.ieee_fmaf(
+                                D[world, vertex, k],
+                                scale,
+                                F[world, layout[Field.reference] + vertex * 3 + k],
                             )
                             if mode == "final":
                                 D[world, vertex, k] = delta
                             Q[world, vertex, k] = position[k]
-                            encoded[k] = T.Cast("float16", position[k])
-                            if T.reinterpret(encoded[k], "uint16") & T.uint16(
-                                31744
-                            ) == T.uint16(31744):
+                            encoded[k] = T.Cast("float32", position[k])
+                            if T.reinterpret(encoded[k], "uint32") & T.uint32(
+                                2139095040
+                            ) == T.uint32(2139095040):
                                 T.atomic_max(Error[0], 1)
                                 T.atomic_or(Status[world, 2], 2)
-                        encoded[3] = T.float16(0)
+                        encoded[3] = T.float32(0)
                         for k in T.vectorized(4):
-                            Q16[vertex, world, k] = encoded[k]
+                            Q32[vertex, world, k] = encoded[k]
                     else:
                         for k in T.unroll(3):
                             position[k] = Q[world, vertex, k]
@@ -141,18 +150,24 @@ def make_vertex_complete(layout, mode, n, nf, ni, planes, tile, worlds):
                                 State[plane, vertex, k, world] = st[k]
                     if mode != "final":
                         plane_totals[j, world] = live_planes[0]
-                        changed[j, world] = forced[world]
+                        if update_search:
+                            changed[j, world] = forced[world]
                         for k in T.unroll(3):
                             F[world, layout[Field.reference] + vertex * 3 + k] = (
                                 position[k]
                             )
                             D[world, vertex, k] = 0.0
-                            if T.abs(position[k] - Anchor[world, vertex, k]) > slack:
+                            if (
+                                update_search
+                                and T.abs(position[k] - Anchor[world, vertex, k])
+                                > slack
+                            ):
                                 changed[j, world] = 1
-                        if changed[j, world] != 0:
+                        if update_search and changed[j, world] != 0:
                             for k in T.unroll(3):
                                 Anchor[world, vertex, k] = position[k]
-                        Dirty[world, vertex] = changed[j, world]
+                        if update_search:
+                            Dirty[world, vertex] = changed[j, world]
                         Degrees[world, vertex] = 0
                         Cursor[world, vertex] = 0
                         I[world, layout[Field.dat_mask] + vertex] = 0
@@ -177,8 +192,9 @@ def make_vertex_complete(layout, mode, n, nf, ni, planes, tile, worlds):
                 for world in T.Parallel(worlds):
                     if plane_sum[world] != 0:
                         T.atomic_add(PlaneCounts[world], plane_sum[world])
-                    Partial[world, bx, 0] = any_changed[world]
-                    Partial[world, bx, 1] = forced[world]
+                    if update_search:
+                        Partial[world, bx, 0] = any_changed[world]
+                        Partial[world, bx, 1] = forced[world]
 
     return main
 

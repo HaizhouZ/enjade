@@ -48,6 +48,7 @@ FLOAT = {
     "prior_tri_metric": 51,
     "prior_edge_angle": 52,
     "prior_tet_state": 53,
+    "length_scale": 54,
 }
 
 
@@ -64,6 +65,7 @@ def incidence(rows, n):
 
 def pack(a, *, tet_state=True):
     a = dict(a)
+    a.setdefault("length_scale", np.float32(1.0))
     n = len(a["reference"])
     # Derived per-substep state, never loaded from a captured fixture.
     a["prior_tri_metric"] = np.zeros((len(a["tri_indices"]), 3), np.float32)

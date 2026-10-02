@@ -42,7 +42,7 @@ def reference_geometry(e, I, F, Geometry):
         closest_triangle(b, c, d, a, close)
         for k in T.unroll(3):
             sep[k] = r[0, k] - close[k]
-        if norm(sep) < 1e-12:
+        if norm(sep) < 1e-12 * F[I[Field.length_scale]]:
             for k in T.unroll(3):
                 normal[k] = 0.0
                 base[k] = r[0, k]
@@ -56,8 +56,8 @@ def reference_geometry(e, I, F, Geometry):
             c1[k] = r[0, k] + (r[1, k] - r[0, k]) * st[0]
             c2[k] = r[2, k] + (r[3, k] - r[2, k]) * st[1]
             sep[k] = c1[k] - c2[k]
-        if norm(sep) < 1e-12:
-            robust_normal(a, b, c, d, normal)
+        if norm(sep) < 1e-12 * F[I[Field.length_scale]]:
+            robust_normal(a, b, c, d, normal, F[I[Field.length_scale]])
             for k in T.unroll(3):
                 base[k] = c1[k] * 0.5 + c2[k] * 0.5
         else:
@@ -68,7 +68,7 @@ def reference_geometry(e, I, F, Geometry):
         Geometry[k] = normal[k]
         Geometry[k + 3] = base[k]
         Geometry[k + 6] = sep[k]
-    Geometry[9] = T.float32(norm(sep) < 1e-12)
+    Geometry[9] = T.float32(norm(sep) < 1e-12 * F[I[Field.length_scale]])
 
 
 @T.macro
@@ -115,7 +115,15 @@ def apply_geometry(e, I, F, D, Factors, Geometry):
             dd[k] = v[j, k]
         dummy = T.alloc_var("int32", init=0)
         if Geometry[9] == 0:
-            hit(rr, dd, normal, plane, T.if_then_else(kind == 0, 1e-8, 1e-6), h)
+            hit(
+                rr,
+                dd,
+                normal,
+                plane,
+                T.if_then_else(kind == 0, 1e-8, 1e-6),
+                h,
+                F[I[Field.length_scale]],
+            )
             dummy = T.int32(
                 T.if_then_else(T.if_then_else(kind == 0, j == 0, j < 2), a == 0, b == 0)
                 or h[0] == 0

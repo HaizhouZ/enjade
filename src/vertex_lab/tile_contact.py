@@ -80,7 +80,7 @@ def diff_product(a, b, c, d, out):
 
 
 @T.macro
-def edge_st(p1, q1, p2, q2, out, epsilon=1e-6):
+def edge_st(p1, q1, p2, q2, out):
     d1 = T.alloc_local((3,), "float32")
     d2 = T.alloc_local((3,), "float32")
     r = T.alloc_local((3,), "float32")
@@ -95,17 +95,38 @@ def edge_st(p1, q1, p2, q2, out, epsilon=1e-6):
     f = T.alloc_var("float32", init=dot(d2, r))
     out[0] = 0.0
     out[1] = 0.0
-    if a <= epsilon and e <= epsilon:
+    # A physical displacement tolerance must not collapse valid short edges.
+    if a == 0.0 and e == 0.0:
         pass
-    elif a <= epsilon:
+    elif a == 0.0:
         out[1] = clamp(f / e, 0.0, 1.0)
-    elif e <= epsilon:
+    elif e == 0.0:
         out[0] = clamp(-dot(d1, r) / a, 0.0, 1.0)
     else:
         c = T.alloc_var("float32", init=dot(d1, r))
         b = T.alloc_var("float32", init=dot(d1, d2))
-        diff_product(a, e, b, b, den)
-        diff_product(b, f, c, e, numerator)
+        # |d1 x d2|^2 avoids subtracting nearly equal rounded dot products.
+        axis = T.alloc_local((3,), "float32")
+        bridge = T.alloc_local((3,), "float32")
+        for k in T.unroll(3):
+            diff_product(
+                d1[(k + 1) % 3],
+                d2[(k + 2) % 3],
+                d1[(k + 2) % 3],
+                d2[(k + 1) % 3],
+                den,
+            )
+            axis[k] = den[0]
+            diff_product(
+                d2[(k + 1) % 3],
+                r[(k + 2) % 3],
+                d2[(k + 2) % 3],
+                r[(k + 1) % 3],
+                numerator,
+            )
+            bridge[k] = numerator[0]
+        den[0] = dot(axis, axis)
+        numerator[0] = dot(bridge, axis)
         si = T.alloc_var(
             "float32",
             init=T.if_then_else(
@@ -124,7 +145,7 @@ def edge_st(p1, q1, p2, q2, out, epsilon=1e-6):
 
 
 @T.macro
-def robust_normal(a, b, c, d, out):
+def robust_normal(a, b, c, d, out, length_scale=1.0):
     v = T.alloc_local((3,), "float32")
     w = T.alloc_local((3,), "float32")
     ref = T.alloc_local((3,), "float32")
@@ -137,8 +158,8 @@ def robust_normal(a, b, c, d, out):
     lv = T.alloc_var("float32", init=norm(v))
     lw = T.alloc_var("float32", init=norm(w))
     for k in T.unroll(3):
-        v[k] = T.if_then_else(lv > 1e-6, v[k] * (1.0 / lv), 0.0)
-        w[k] = T.if_then_else(lw > 1e-6, w[k] * (1.0 / lw), 0.0)
+        v[k] = T.if_then_else(lv > 1e-6 * length_scale, v[k] * (1.0 / lv), 0.0)
+        w[k] = T.if_then_else(lw > 1e-6 * length_scale, w[k] * (1.0 / lw), 0.0)
     cross(v, w, temp)
     if norm(temp) > 1e-6:
         unit(temp, out)
@@ -152,7 +173,7 @@ def robust_normal(a, b, c, d, out):
             found = T.alloc_var("int32", init=0)
             for k in T.unroll(3):
                 bridge[k] = 0.5 * ((c[k] + d[k]) - (a[k] + b[k]))
-            if norm(bridge) > 1e-6:
+            if norm(bridge) > 1e-6 * length_scale:
                 unit(bridge, axis)
                 cross(ref, axis, temp)
                 if norm(temp) > 1e-6:
@@ -178,13 +199,13 @@ def robust_normal(a, b, c, d, out):
 
 
 @T.macro
-def hit(v, delta, n, plane, far, out):
+def hit(v, delta, n, plane, far, out, length_scale=1.0):
     diff = T.alloc_local((3,), "float32")
     for k in T.unroll(3):
         diff[k] = v[k] - plane[k]
     nv = T.alloc_var("float32", init=dot(n, delta))
     out[0] = 0
-    if T.abs(nv) >= 1e-6:
+    if T.abs(nv) >= 1e-6 * length_scale:
         t = T.alloc_var("float32", init=-dot(n, diff) / nv)
         out[0] = T.int32(t >= -1e-8 and t <= 1.0 + far)
 
@@ -248,7 +269,7 @@ def candidate(e, I, F, D, Factors):
         closest_triangle(r1, r2, r3, r0, close)
         for k in T.unroll(3):
             sep[k] = r[0, k] - close[k]
-        if norm(sep) < 1e-12:
+        if norm(sep) < 1e-12 * F[I[Field.length_scale]]:
             for k in T.unroll(3):
                 n[k] = 0.0
                 plane[k] = r[0, k]
@@ -267,16 +288,22 @@ def candidate(e, I, F, D, Factors):
                 for k in T.unroll(3):
                     current_r[k] = r[j, k]
                     current_v[k] = v[j, k]
-                hit(current_r, current_v, n, plane, 1e-8, h)
+                hit(current_r, current_v, n, plane, 1e-8, h, F[I[Field.length_scale]])
                 dummy[j] = T.int32(T.if_then_else(j == 0, a == 0, b == 0) or h[0] == 0)
     else:
-        edge_st(r0, r1, r2, r3, st)
+        edge_st(
+            r0,
+            r1,
+            r2,
+            r3,
+            st,
+        )
         for k in T.unroll(3):
             c1[k] = r[0, k] + (r[1, k] - r[0, k]) * st[0]
             c2[k] = r[2, k] + (r[3, k] - r[2, k]) * st[1]
             sep[k] = c1[k] - c2[k]
-        if norm(sep) < 1e-12:
-            robust_normal(r0, r1, r2, r3, n)
+        if norm(sep) < 1e-12 * F[I[Field.length_scale]]:
+            robust_normal(r0, r1, r2, r3, n, F[I[Field.length_scale]])
             for k in T.unroll(3):
                 plane[k] = c1[k] * 0.5 + c2[k] * 0.5
         else:
@@ -291,7 +318,7 @@ def candidate(e, I, F, D, Factors):
                 for k in T.unroll(3):
                     current_r[k] = r[j, k]
                     current_v[k] = v[j, k]
-                hit(current_r, current_v, n, plane, 1e-6, h)
+                hit(current_r, current_v, n, plane, 1e-6, h, F[I[Field.length_scale]])
                 dummy[j] = T.int32(T.if_then_else(j < 2, a == 0, b == 0) or h[0] == 0)
     for j in T.unroll(4):
         if dummy[j] == 0:

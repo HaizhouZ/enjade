@@ -116,6 +116,7 @@ def make_parallel_dat(worlds, n, ni, nf, cap, prepare=False, pairs=32):
                                 plane,
                                 T.if_then_else(kind == 0, 1e-08, 1e-06),
                                 h,
+                                F[I[Field.length_scale]],
                             )
                             dummy = T.int32(
                                 T.if_then_else(
@@ -207,6 +208,7 @@ def make_final_dat(cap, n, nf, ni, pairs, worlds):
                                 plane,
                                 T.if_then_else(kind == 0, 1e-08, 1e-06),
                                 h,
+                                F[I[Field.length_scale]],
                             )
                             dummy = T.int32(
                                 T.if_then_else(

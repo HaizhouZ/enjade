@@ -1,0 +1,443 @@
+# ruff: noqa: E741
+"""Matrix-free material actions and PCG vectors, owned by compact local."""
+
+import tilelang.language.common as T
+from .tile_backend import jit
+from .tile_math import elastic_geometry, determinant, dot, cross
+from .precompute_math import sym_index
+from .fields import Field
+from .tile_types import LocalSystem
+from .tile_plane_store import plane_force
+
+
+@T.macro
+def elastic_action(kind, element, material, dt, direction, world, acc):
+    dim = 2 if kind == 0 else 3
+    if material.flags & 1 != 0:
+        geometry = T.alloc_local((8, 3), "float32")
+        elastic_geometry(kind, element.positions, material.rest_inverse, geometry)
+        m = T.alloc_local((dim,), "float32")
+        v = T.alloc_local((dim, 3), "float32")
+        ga = T.alloc_local((3,), "float32")
+        fa = T.alloc_local((3,), "float32")
+        wa = T.alloc_local((3,), "float32")
+        p = T.alloc_local((dim + 1, 3), "float32")
+        for c in T.unroll(dim + 1):
+            for i in T.unroll(3):
+                p[c, i] = direction[element.vertices[c, 0], i, world]
+        for a in T.unroll(dim):
+            m[a] = 0
+            for b in T.unroll(dim):
+                m[a] += material.rest_inverse[b * dim + a] * (
+                    T.float32(element.corner == b + 1) - T.float32(element.corner == 0)
+                )
+            for i in T.unroll(3):
+                v[a, i] = 0
+                for b in T.unroll(dim):
+                    v[a, i] += material.rest_inverse[b * dim + a] * (
+                        p[b + 1, i] - p[0, i]
+                    )
+        trace = T.alloc_var("float32", init=0)
+        for i in T.unroll(3):
+            ga[i], fa[i], wa[i] = 0, 0, 0
+            for a in T.unroll(dim):
+                ga[i] += m[a] * geometry[3 + a, i]
+                fa[i] += m[a] * geometry[a, i]
+                trace += geometry[3 + a, i] * v[a, i]
+            if kind == 0:
+                wa[i] = m[0] * geometry[1, i] - m[1] * geometry[0, i]
+        rr = T.alloc_var("float32", init=0)
+        if kind == 0:
+            rr = (
+                T.max(
+                    0.0,
+                    material.coefficients[3]
+                    * (geometry[7, 0] - material.coefficients[4]),
+                )
+                / geometry[7, 0]
+            )
+        dv = T.alloc_local((3,), "float32")
+        damp = T.alloc_local((dim,), "float32")
+        wv = T.alloc_local((dim,), "float32")
+        ww = T.alloc_local((dim,), "float32")
+        for i in T.unroll(3):
+            dv[i] = 0
+            for a in T.unroll(dim):
+                dv[i] += m[a] * v[a, i]
+        for a in T.unroll(dim):
+            damp[a], wv[a], ww[a] = 0, 0, 0
+            if material.flags & 2 != 0:
+                for i in T.unroll(3):
+                    damp[a] += geometry[a, i] * dv[i] + fa[i] * v[a, i]
+            if kind == 0:
+                for i in T.unroll(3):
+                    wi = T.if_then_else(a == 0, geometry[1, i], -geometry[0, i])
+                    wv[a] += wa[i] * v[a, i]
+                    ww[a] += wa[i] * wi
+        for i in T.unroll(3):
+            value = T.alloc_var(
+                "float32",
+                init=(material.coefficients[3] - rr) * ga[i] * trace
+                + material.coefficients[0] * dv[i],
+            )
+            for a in T.unroll(dim):
+                if material.flags & 2 != 0:
+                    value += (
+                        (2 * material.coefficients[2] / dt) * geometry[a, i] * damp[a]
+                    )
+                if kind == 0:
+                    wi = T.if_then_else(a == 0, geometry[1, i], -geometry[0, i])
+                    value += rr * (ww[a] * v[a, i] - wi * wv[a])
+            acc[i] += material.measure * value
+
+
+@T.macro
+def bending_action(element, material, dt, length_scale, direction, world, acc):
+    if (
+        material.flags & 1 != 0
+        and element.vertices[0, 0] >= 0
+        and element.vertices[1, 0] >= 0
+    ):
+        # All four gradients share the edge and two triangle normals. Contract
+        # them with p before selecting the output row; no angle is needed by Ap.
+        edge = T.alloc_local((3,), "float32")
+        eh = T.alloc_local((3,), "float32")
+        a = T.alloc_local((3,), "float32")
+        b = T.alloc_local((3,), "float32")
+        c = T.alloc_local((3,), "float32")
+        d = T.alloc_local((3,), "float32")
+        n1 = T.alloc_local((3,), "float32")
+        n2 = T.alloc_local((3,), "float32")
+        grad = T.alloc_local((4, 3), "float32")
+        for i in T.unroll(3):
+            edge[i] = element.positions[3, i] - element.positions[2, i]
+        le = T.sqrt(dot(edge, edge))
+        if le >= 1e-6 * length_scale:
+            inv_le = 1 / le
+            for i in T.unroll(3):
+                eh[i] = edge[i] * inv_le
+                a[i] = element.positions[2, i] - element.positions[0, i]
+                b[i] = element.positions[3, i] - element.positions[0, i]
+                c[i] = element.positions[3, i] - element.positions[1, i]
+                d[i] = element.positions[2, i] - element.positions[1, i]
+            cross(a, b, n1)
+            cross(c, d, n2)
+            l1 = T.sqrt(dot(n1, n1))
+            l2 = T.sqrt(dot(n2, n2))
+            if (
+                l1 >= 1e-6 * length_scale * length_scale
+                and l2 >= 1e-6 * length_scale * length_scale
+            ):
+                da, db, dc, dd = dot(eh, a), dot(eh, b), dot(eh, c), dot(eh, d)
+                value = T.alloc_var("float32", init=0)
+                inv_l1, inv_l2 = 1 / l1, 1 / l2
+                for i in T.unroll(3):
+                    n1[i] *= inv_l1
+                    n2[i] *= inv_l2
+                    grad[0, i] = n1[i] * (-le * inv_l1)
+                    grad[1, i] = n2[i] * (-le * inv_l2)
+                    grad[2, i] = n1[i] * (db * inv_l1) + n2[i] * (dc * inv_l2)
+                    grad[3, i] = n1[i] * (-da * inv_l1) + n2[i] * (-dd * inv_l2)
+                for corner in T.unroll(4):
+                    for i in T.unroll(3):
+                        value += (
+                            grad[corner, i]
+                            * direction[element.vertices[corner, 0], i, world]
+                        )
+                stiffness = material.rest_length * (
+                    material.stiffness
+                    + T.if_then_else(
+                        material.flags & 2 != 0
+                        and T.int32(material.previous_valid) != 0,
+                        material.damping / dt,
+                        0.0,
+                    )
+                )
+                for i in T.unroll(3):
+                    acc[i] += stiffness * grad[element.corner, i] * value
+
+
+@T.macro
+def contact_action(state, contacts, ids, direction, acc, vertex, part, w):
+    I, layout = state.integers, state.layout
+    lo = I[layout[Field.contact_offsets] + vertex]
+    hi = I[layout[Field.contact_offsets] + vertex + 1]
+    for batch in T.serial(T.ceildiv(hi - lo, 2)):
+        pos = lo + batch * 2 + part
+        if pos < hi:
+            entry = I[layout[Field.contact_inc] + pos]
+            slot, own = entry // 4, entry % 4
+            s = T.alloc_local((3,), "float32")
+            for j in T.unroll(3):
+                s[j] = 0
+            for c in T.unroll(4):
+                neighbor = ids[w, c, slot]
+                if neighbor >= 0:
+                    for j in T.unroll(3):
+                        s[j] += contacts.weights[w, c, slot] * direction[neighbor, j, w]
+            for i in T.unroll(3):
+                acc[i] += (
+                    contacts.weights[w, own, slot]
+                    * contacts.response[w, 3, slot]
+                    * s[i]
+                )
+                for j in T.unroll(3):
+                    acc[i] += (
+                        contacts.weights[w, own, slot]
+                        * contacts.response[w, 4, slot]
+                        * contacts.data[w, 6 + sym_index(i, j, 3), slot]
+                        * s[j]
+                    )
+
+
+@T.macro
+def finish_action(
+    batch,
+    planes,
+    partial,
+    jobs,
+    color,
+    bx,
+    subgroup,
+    direction,
+    action,
+    products,
+    product_offset,
+    warp_merge=False,
+    centers=None,
+    rf=False,
+    residual=None,
+    rf_image=None,
+    rf_seed=None,
+):
+    AllI, AllF, AllQ, layout = (
+        batch.integers,
+        batch.scalars,
+        batch.positions,
+        batch.layout,
+    )
+    worlds, nf, n = partial.shape[3], AllF.shape[1], AllQ.shape[1] // 3
+    worker_parts = 2 if warp_merge else 1
+    vals = T.alloc_fragment((8, worker_parts, worlds), "float32")
+    reduced = T.alloc_fragment((worker_parts, worlds), "float32")
+    if rf:
+        norms = T.alloc_fragment((8, worker_parts, worlds), "float32")
+        nums = T.alloc_fragment((8, worker_parts, worlds), "float32")
+        norm_sum = T.alloc_fragment((worker_parts, worlds), "float32")
+        num_sum = T.alloc_fragment((worker_parts, worlds), "float32")
+    for local_v, worker_part, local_w in T.Parallel(8, worker_parts, worlds):
+        w = local_w
+        vertex = jobs[color, bx, local_v + subgroup * 8]
+        vals[local_v, worker_part, local_w] = 0
+        if rf:
+            norms[local_v, worker_part, local_w] = 0
+            nums[local_v, worker_part, local_w] = 0
+        own = T.alloc_local((3,), "float32")
+        peer = T.alloc_local((3,), "float32")
+        if warp_merge:
+            for j in T.unroll(3):
+                own[j] = partial[j, local_v, worker_part, local_w]
+                peer[j] = T.call_extern(
+                    "float32",
+                    "__shfl_xor_sync",
+                    T.uint32(4294967295),
+                    own[j],
+                    worlds,
+                    32,
+                )
+        if (
+            vertex >= 0
+            and worker_part == 0
+            and T.get_thread_binding() < 8 * worker_parts * worlds
+        ):
+            if (
+                AllI[w, layout[Field.particle_flags] + vertex] & 1 != 0
+                and AllF[w, layout[Field.particle_mass] + vertex] > 0
+            ):
+                F = T.make_tensor(
+                    AllF.access_ptr("r", offset=w * nf), (nf,), "float32", strides=(1,)
+                )
+                if centers is not None:
+                    # plane_force reads only Q[vertex, :]. Alias this worker's
+                    # existing shared center row, without another global gather.
+                    Q = T.make_tensor_from_addr(
+                        centers.access_ptr("r", offset=(local_v * worlds + w) * 4),
+                        (n, 3),
+                        "float32",
+                        strides=(0, 1),
+                        storage_scope="shared",
+                    )
+                else:
+                    Q = T.make_tensor(
+                        AllQ.access_ptr("r", offset=w * 3 * n),
+                        (n, 3),
+                        "float32",
+                        strides=(3, 1),
+                    )
+                cf = T.alloc_local((3,), "float32")
+                ch = T.alloc_local((3, 3), "float32")
+                for j in T.unroll(3):
+                    cf[j] = 0
+                    for k in T.unroll(3):
+                        ch[j, k] = 0
+                plane_force(vertex, w, planes, F, Q, layout, LocalSystem(cf, ch))
+                mass = F[layout[Field.particle_mass] + vertex]
+                invdt2 = 1 / (F[layout[Field.dt]] * F[layout[Field.dt]])
+                for j in T.unroll(3):
+                    value = T.alloc_var(
+                        "float32", init=mass * invdt2 * direction[vertex, j, w]
+                    )
+                    for k in T.unroll(3):
+                        value += ch[j, k] * direction[vertex, k, w]
+                    if warp_merge:
+                        value += own[j]
+                        value += peer[j]
+                    else:
+                        for part in T.unroll(2):
+                            value += partial[j, local_v, part, local_w]
+                    if rf:
+                        rf_image[vertex, j, w] = value
+                        norms[local_v, worker_part, local_w] += (
+                            direction[vertex, j, w] * direction[vertex, j, w]
+                        )
+                        nums[local_v, worker_part, local_w] += (
+                            direction[vertex, j, w] * residual[vertex, j, w]
+                        )
+                    else:
+                        action[vertex, j, w] = value
+                    vals[local_v, worker_part, local_w] += (
+                        value * direction[vertex, j, w]
+                    )
+            else:
+                for j in T.unroll(3):
+                    if rf:
+                        rf_image[vertex, j, w] = 0
+                    else:
+                        action[vertex, j, w] = 0
+    T.reduce_sum(vals, reduced, dim=0)
+    if rf:
+        T.reduce_sum(norms, norm_sum, dim=0)
+        T.reduce_sum(nums, num_sum, dim=0)
+    for part, w in T.Parallel(worker_parts, worlds):
+        if part == 0:
+            if rf:
+                rf_seed[0, product_offset + 2 * bx + subgroup, w] = norm_sum[part, w]
+                rf_seed[1, product_offset + 2 * bx + subgroup, w] = reduced[part, w]
+                rf_seed[2, product_offset + 2 * bx + subgroup, w] = num_sum[part, w]
+            else:
+                products[0, product_offset + 2 * bx + subgroup, w] = reduced[part, w]
+
+
+@T.macro
+def inverse3(h, inv):
+    det = T.alloc_var("float32", init=determinant(h))
+    for i in T.unroll(3):
+        for j in T.unroll(3):
+            a, b = (i + 1) % 3, (i + 2) % 3
+            c, d = (j + 1) % 3, (j + 2) % 3
+            inv[i, j] = T.if_then_else(
+                det > 0, (h[c, a] * h[d, b] - h[c, b] * h[d, a]) / det, 0.0
+            )
+
+
+@jit
+def make_local_vectors(n, worlds, products_count, mode):
+    tile = 128 // worlds
+    tiles = T.ceildiv(n, tile)
+
+    @T.prim_func
+    def main(
+        Inv: T.Tensor((n, 6, worlds), "float32"),
+        Output: T.Tensor((worlds, n, 3), "float32"),
+        Displacement: T.Tensor((n, 3, worlds), "float32"),
+        Residual: T.Tensor((n, 3, worlds), "float32"),
+        Direction: T.Tensor((n, 3, worlds), "float32"),
+        Action: T.Tensor((n, 3, worlds), "float32"),
+        Products: T.Tensor((1, products_count, worlds), "float32"),
+        Scalars: T.Tensor((3, worlds), "float32"),
+        Diagnostic: T.Tensor((worlds, 3), "int32"),
+        parity: T.int32,
+    ):
+        with T.Kernel(tiles, threads=128) as bx:
+            vals = T.alloc_fragment((tile, worlds), "float32")
+            reduced = T.alloc_fragment((worlds,), "float32")
+            for lane, w in T.Parallel(tile, worlds):
+                sums = T.alloc_local((3,), "float32")
+                for k in T.unroll(3):
+                    sums[k] = 0
+                for k in T.unroll(3):
+                    sums[k] = Scalars[k, w]
+                v = bx * tile + lane
+                vals[lane, w] = 0
+                if v < n:
+                    r = T.alloc_local((3,), "float32")
+                    z = T.alloc_local((3,), "float32")
+                    if mode != "direction":
+                        oldrz = sums[parity]
+                        curvature = sums[2]
+                        alpha = T.alloc_var("float32", init=0)
+                        if (
+                            oldrz > 0
+                            and curvature > 0
+                            and curvature < T.infinity("float32")
+                        ):
+                            alpha = oldrz / curvature
+                        elif v == 0 and oldrz > 0:
+                            T.atomic_add(Diagnostic[w, 1], 1)
+                        for i in T.unroll(3):
+                            r[i] = Residual[v, i, w] - alpha * Action[v, i, w]
+                            Residual[v, i, w] = r[i]
+                            if mode == "final":
+                                Output[w, v, i] = (
+                                    Displacement[v, i, w] + alpha * Direction[v, i, w]
+                                )
+                            else:
+                                Displacement[v, i, w] += alpha * Direction[v, i, w]
+                        if mode == "update":
+                            for i in T.unroll(3):
+                                z[i] = 0
+                                for j in T.unroll(3):
+                                    z[i] += Inv[v, sym_index(i, j, 3), w] * r[j]
+                                vals[lane, w] += r[i] * z[i]
+                                Action[v, i, w] = z[i]
+                    else:
+                        beta = T.alloc_var("float32", init=0)
+                        if sums[parity] > 0 and sums[2] > 0:
+                            beta = sums[1 - parity] / sums[parity]
+                        for i in T.unroll(3):
+                            Direction[v, i, w] = T.if_then_else(
+                                sums[2] > 0,
+                                Action[v, i, w] + beta * Direction[v, i, w],
+                                0.0,
+                            )
+            if mode == "update":
+                T.reduce_sum(vals, reduced, dim=0)
+                for w in T.Parallel(worlds):
+                    Products[0, bx, w] = reduced[w]
+
+    return main
+
+
+@jit
+def make_local_reduce(worlds, count, live_count, mode):
+    width = T.ceildiv(live_count, 256) * 256
+
+    @T.prim_func
+    def main(
+        Products: T.Tensor((1, count, worlds), "float32"),
+        Scalars: T.Tensor((3, worlds), "float32"),
+        parity: T.int32,
+    ):
+        with T.Kernel(worlds, threads=256) as w:
+            values = T.alloc_fragment((width,), "float32")
+            total = T.alloc_fragment((1,), "float32")
+            row = 0 if mode == "init" else 2 if mode == "action" else 1 - parity
+            for i in T.Parallel(width):
+                values[i] = T.if_then_else(i < live_count, Products[0, i, w], 0.0)
+            T.reduce_sum(values, total, dim=0)
+            Scalars[row, w] = total[0]
+            if mode == "init":
+                Scalars[1, w] = 0
+                Scalars[2, w] = 0
+
+    return main

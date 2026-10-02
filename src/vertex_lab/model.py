@@ -82,11 +82,50 @@ class Model:
     planes: np.ndarray = field(default_factory=lambda: np.empty((0, 4), np.float32))
     contact: ContactSettings = field(default_factory=ContactSettings)
     name: str = "world"
+    length_unit: str = "m"
+
+    @property
+    def units_per_meter(self):
+        if self.length_unit not in ("m", "cm"):
+            raise ValueError("length_unit must be m or cm")
+        return 100.0 if self.length_unit == "cm" else 1.0
+
+    def to_length_unit(self, unit):
+        """Return a physically equivalent model in kg, chosen length unit, seconds."""
+        result = self.clone()
+        result.length_unit = unit
+        scale = result.units_per_meter / self.units_per_meter
+        result.rest *= scale
+        result.planes[:, 3] *= scale
+        for key, power in {
+            "tri_poses": -1,
+            "tet_poses": -1,
+            "tri_areas": 2,
+            "tet_materials": -1,
+            "edge_rest_length": 1,
+            "edge_bending_properties": 1,
+        }.items():
+            result.data[key] *= scale**power
+        for key in (
+            "radius",
+            "margin",
+            "rest_exclusion",
+            "dat_epsilon",
+            "plane_radius",
+            "plane_margin",
+        ):
+            value = getattr(result.contact, key)
+            if value >= 0:
+                setattr(result.contact, key, value * scale)
+        result.contact.beta /= scale
+        result.validate()
+        return result
 
     def clone(self):
         return copy.deepcopy(self)
 
     def validate(self):
+        _ = self.units_per_meter
         self.contact.validate()
         n = len(self.rest)
         if n == 0 or not np.isfinite(self.rest).all():
@@ -124,7 +163,13 @@ class Model:
             rest=self.rest,
             planes=self.planes,
             metadata=np.array(
-                json.dumps(dict(name=self.name, contact=asdict(self.contact)))
+                json.dumps(
+                    dict(
+                        name=self.name,
+                        contact=asdict(self.contact),
+                        length_unit=self.length_unit,
+                    )
+                )
             ),
             **self.data,
         )
@@ -143,6 +188,7 @@ class Model:
                 data["planes"].copy(),
                 ContactSettings(**meta["contact"]),
                 meta["name"],
+                meta.get("length_unit", "m"),
             )
         model.validate()
         return model

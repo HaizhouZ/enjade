@@ -1,0 +1,268 @@
+# ruff: noqa: E741
+"""Single authoritative grouped cache, using the original query/geometry algebra."""
+
+from .tile_search_cache import (
+    make_group_query,
+    make_group_pair_filter,
+    make_query_grow,
+    make_query_refit,
+)
+from .tile_contact_geometry import make_prediction_geometry
+from vertex_lab.tile_contact_geometry import make_slot_geometry
+import torch
+from dataclasses import fields
+from vertex_lab.tile_types import ContactSlots
+from .tile_grouped_cache import (
+    make_group_commit,
+    make_group_prefix,
+    make_group_scatter,
+    make_group_filter,
+)
+
+
+class GroupedCache:
+    """Storage/dispatch adapter owned by SearchCache; all tensors enter snapshots."""
+
+    def __init__(self, batch, cache):
+        self.batch, self.cache = (batch, cache)
+        w = batch.worlds[0]
+        self.triangles = len(w.model.data["tri_indices"])
+        self.groups = self.triangles + len(w.model.data["edge_indices"])
+        self.wide = max(w.n, len(w.model.data["edge_indices"])) >= 1 << 25
+        W, P, G = (batch.size, cache.capacity, self.groups)
+        B = (P + 127) // 128
+        self.raw = torch.empty((W, P, 4), dtype=torch.int32, device="cuda")
+        self.canonical = torch.empty(
+            (W, P, 5 if self.wide else 4), dtype=torch.int32, device="cuda"
+        )
+        self.queue = torch.empty((W, P, 2), dtype=torch.int32, device="cuda")
+        self.counts = torch.empty((W, G), dtype=torch.int32, device="cuda")
+        self.offsets = torch.empty((W, G + 1), dtype=torch.int32, device="cuda")
+        self.ordinals = torch.empty_like(self.counts)
+        self.headers = torch.empty((W, G + B), dtype=torch.int32, device="cuda")
+        self.tiles = torch.empty((W, B, 2), dtype=torch.int32, device="cuda")
+        self.sizes = torch.zeros((W, 2), dtype=torch.int32, device="cuda")
+        self.commit = make_group_commit(
+            W,
+            w.n,
+            w.ni,
+            P,
+            G,
+            self.triangles,
+            sum((x[1] for x in w.tree_specs)),
+            self.wide,
+        )
+        self.prefix = make_group_prefix(W, G)
+        self.scatter = make_group_scatter(W, w.n, P, G, self.wide)
+        self.filter_kernel = make_group_filter(
+            W, w.n, w.ni, P, G, self.triangles, self.wide
+        )
+        self.prediction = True
+        self.first = False
+        self.store = None
+        self.geometry = None
+        for name in (
+            "raw",
+            "canonical",
+            "queue",
+            "counts",
+            "offsets",
+            "ordinals",
+            "headers",
+            "tiles",
+            "sizes",
+        ):
+            batch.storage["grouped_" + name] = getattr(self, name)
+
+    def query(self, index, rows=None, sizes=None):
+        b, c = (self.batch, self.cache)
+        w = b.worlds[0]
+        kind, nn, _ = w.tree_specs[index]
+        total = sum((x[1] for x in w.tree_specs))
+        offset = sum((x[1] for x in w.tree_specs[:index]))
+        ne = len(w.model.data["edge_indices"])
+        config = dict(
+            worlds=b.size,
+            n=w.n,
+            ne=ne,
+            ni=w.ni,
+            nf=w.nf,
+            nn=nn,
+            cap=w.cap,
+            kind=kind,
+            cache_cap=c.capacity,
+            total_nodes=total,
+            tile=128,
+        )
+        traverse = make_group_query(**config, node_offset=offset, interleave=False)
+        filt = make_group_pair_filter(
+            **config, groups=self.groups, triangles=self.triangles
+        )
+        owner = self
+
+        class Query:
+            def __init__(self):
+                self.traverse, self.pair_filter = traverse, filt
+                self.rows = (
+                    rows
+                    if rows is not None
+                    else torch.empty(
+                        (b.size, c.capacity, 2), dtype=torch.int32, device="cuda"
+                    )
+                )
+                self.sizes = (
+                    sizes
+                    if sizes is not None
+                    else torch.zeros((b.size,), dtype=torch.int32, device="cuda")
+                )
+
+            def __call__(self, *args):
+                self.traverse(
+                    *args,
+                    self.rows,
+                    self.sizes,
+                    b.search_motion,
+                    b.settings,
+                    b.search_delta,
+                )
+                self.pair_filter(
+                    *args,
+                    self.rows,
+                    self.sizes,
+                    owner.queue,
+                    owner.counts,
+                    b.cache_motion,
+                    b.settings,
+                )
+
+        return Query()
+
+    def query_initializer(self, kind, constants, sizes):
+        kernel = (make_query_grow if kind == "grow" else make_query_refit)(**constants)
+
+        def run(*args):
+            kernel(*args, sizes, self.batch.search_delta)
+
+        return run
+
+    def build_geometry(self, dat_geometry, store):
+        self.geometry, self.store = (dat_geometry, store)
+        self.slots = ContactSlots(
+            **{
+                field.name: store.tensors[field.name]
+                for field in fields(ContactSlots)
+                if field.name != "degrees"
+            },
+            degrees=self.batch.storage["degrees"],
+        )
+        self.kernels = {}
+        b = self.batch
+        w = b.worlds[0]
+        config = dict(
+            worlds=b.size,
+            n=w.n,
+            ni=w.ni,
+            nf=w.nf,
+            cap=w.cap,
+            cache_cap=self.cache.capacity,
+            tile=128,
+        )
+        for kind in (0, 1):
+            self.kernels[True, kind] = make_prediction_geometry(
+                **(config | {"ni": b.dat_i.shape[1]}), kind=kind, dat_cap=b.dat_capacity
+            )
+            self.kernels[False, kind] = make_slot_geometry(
+                **config,
+                kind=kind,
+                colors=w.nc,
+                layout=store.layout,
+                cache_dat_geometry=False,
+            )
+
+    def retain(self):
+        b, c = (self.batch, self.cache)
+        self.commit(
+            b.args[0],
+            c.vertex_dirty,
+            c.node_dirty,
+            self.canonical,
+            self.headers,
+            self.tiles,
+            self.raw,
+            self.queue,
+            self.counts,
+            c.control,
+        )
+
+    def __call__(self, state, predict):
+        c = self.cache
+        self.prefix(c.control, self.counts, self.offsets, self.ordinals)
+        self.scatter(
+            c.control,
+            self.raw,
+            self.queue,
+            self.offsets,
+            self.ordinals,
+            self.canonical,
+            self.headers,
+            self.tiles,
+            self.sizes,
+        )
+        self.filter_kernel(
+            state.integers,
+            state.positions,
+            state.settings,
+            c.control,
+            self.canonical,
+            self.headers,
+            self.tiles,
+            self.queue,
+            self.sizes,
+            predict,
+            self.batch.search_motion,
+            self.batch.settings,
+        )
+        # Flatten only at the kernel ABI boundary. All callers use named views.
+        slot_args = (
+            ()
+            if self.prediction
+            else (
+                *(getattr(self.slots, field.name) for field in fields(ContactSlots)),
+                int(self.first),
+            )
+        )
+        for kind in (0, 1):
+            self.kernels[self.prediction, kind](
+                self.batch.dat_i.flatten() if self.prediction else state.integers,
+                state.scalars,
+                state.positions,
+                state.count,
+                state.keys,
+                state.settings,
+                predict,
+                self.queue,
+                self.sizes,
+                *slot_args,
+                state.dat_geometry,
+                self.batch.settings,
+                self.batch.search_motion,
+            )
+
+    @property
+    def bytes(self):
+        return sum(
+            (
+                getattr(self, name).numel() * 4
+                for name in (
+                    "raw",
+                    "canonical",
+                    "queue",
+                    "counts",
+                    "offsets",
+                    "ordinals",
+                    "headers",
+                    "tiles",
+                    "sizes",
+                )
+            )
+        )

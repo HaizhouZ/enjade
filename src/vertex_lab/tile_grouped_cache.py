@@ -174,7 +174,9 @@ def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
 
 
 @jit
-def make_group_filter(worlds, n, ni, cap, groups, triangles, wide=False, tile=128):
+def make_group_filter(
+    worlds, n, ni, cap, groups, triangles, wide=False, tile=128, length_scale=1.0
+):
     jobs = T.ceildiv(n, tile)
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
@@ -237,7 +239,7 @@ def make_group_filter(worlds, n, ni, cap, groups, triangles, wide=False, tile=12
                             kind = T.int32(p >= triangles)
                             axis = T.alloc_local((3,), "float32")
                             values = T.alloc_local((4,), "float32")
-                            scale = T.alloc_var("float32", init=1.0)
+                            scale = T.alloc_var("float32", init=length_scale)
                             for k in T.unroll(3):
                                 raw_axis = T.reinterpret(record[k], "float32")
                                 axis[k] = T.if_then_else(

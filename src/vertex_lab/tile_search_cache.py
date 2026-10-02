@@ -8,9 +8,9 @@ from .tile_runtime import pair_geometry
 
 
 @T.macro
-def separating_gap(kind, ids, Q, normal, gap, scale):
+def separating_gap(kind, ids, Q, normal, gap, scale, length_scale=1.0):
     values = T.alloc_local((4,), "float32")
-    scale[0] = 1.0
+    scale[0] = length_scale
     for h in T.unroll(4):
         values[h] = 0.0
         for k in T.unroll(3):
@@ -88,6 +88,7 @@ def make_group_query(
     tile,
     total_nodes,
     worlds,
+    tight_leaves=False,
 ):
     jobs = n if kind == 0 else ne
     query_tile = max(1, tile // worlds) if interleave else tile
@@ -188,13 +189,56 @@ def make_group_query(
                         for k in T.unroll(3):
                             if lo[k] > Bounds[node, 1, k] + Settings[
                                 1
-                            ] + 2 * slack + 1e-06 * T.max(1.0, T.abs(lo[k])) or hi[
-                                k
-                            ] < Bounds[node, 0, k] - Settings[
+                            ] + 2 * slack + 1e-06 * T.max(
+                                F[I[Field.length_scale]], T.abs(lo[k])
+                            ) or hi[k] < Bounds[node, 0, k] - Settings[
                                 1
-                            ] - 2 * slack - 1e-06 * T.max(1.0, T.abs(hi[k])):
+                            ] - 2 * slack - 1e-06 * T.max(
+                                F[I[Field.length_scale]], T.abs(hi[k])
+                            ):
                                 overlap = 0
                         right = T.alloc_var("int32", init=Tree[node, 3])
+                        if tight_leaves and overlap != 0 and right >= 0:
+                            # Grow-only tree bounds include obsolete space. Admit
+                            # pairs using current covered positions before the queue.
+                            for k in T.unroll(3):
+                                rlo = T.alloc_var("float32", init=T.infinity("float32"))
+                                rhi = T.alloc_var(
+                                    "float32", init=-T.infinity("float32")
+                                )
+                                for h in T.unroll(3 if kind == 0 else 2):
+                                    leaf_vertex = (
+                                        I[I[Field.tri_indices] + right * 3 + h]
+                                        if kind == 0
+                                        else I[
+                                            I[Field.edge_indices] + right * 4 + h + 2
+                                        ]
+                                    )
+                                    leaf_future = T.if_then_else(
+                                        predict != 0,
+                                        F[I[Field.inertia] + leaf_vertex * 3 + k],
+                                        Q[leaf_vertex, k],
+                                    )
+                                    rlo = T.min(
+                                        rlo, T.min(Q[leaf_vertex, k], leaf_future)
+                                    )
+                                    rhi = T.max(
+                                        rhi, T.max(Q[leaf_vertex, k], leaf_future)
+                                    )
+                                padding = (
+                                    Settings[1]
+                                    + 3 * slack
+                                    + 1e-6
+                                    * T.max(
+                                        F[I[Field.length_scale]],
+                                        T.max(
+                                            T.max(T.abs(lo[k]), T.abs(hi[k])),
+                                            T.max(T.abs(rlo), T.abs(rhi)),
+                                        ),
+                                    )
+                                )
+                                if lo[k] > rhi + padding or hi[k] < rlo - padding:
+                                    overlap = 0
                         if overlap != 0 and right >= 0:
                             queue_leaf(
                                 kind,
@@ -259,7 +303,13 @@ def filter_cache_pair(
         for h in T.unroll(4):
             for k in T.unroll(3):
                 xr[h, k] = Rest[ids[h], k]
-        pair_geometry(kind, xr, weights, normal, distance, F[I[Field.dat_eps]])
+        pair_geometry(
+            kind,
+            xr,
+            weights,
+            normal,
+            distance,
+        )
         if distance[0] < Settings[8]:
             valid = 0
     axis = T.alloc_local((3,), "float32")
@@ -272,12 +322,18 @@ def filter_cache_pair(
         for h in T.unroll(4):
             for k in T.unroll(3):
                 x[h, k] = Q[ids[h], k]
-        pair_geometry(kind, x, weights_now, axis, distance_now, F[I[Field.dat_eps]])
+        pair_geometry(
+            kind,
+            x,
+            weights_now,
+            axis,
+            distance_now,
+        )
         for k in T.unroll(3):
             axis[k] = T.if_then_else(
                 T.abs(axis[k]) < T.infinity("float32"), axis[k], 0.0
             )
-        separating_gap(kind, ids, Q, axis, gap, scale)
+        separating_gap(kind, ids, Q, axis, gap, scale, F[I[Field.length_scale]])
         length = T.sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
         one_norm = T.abs(axis[0]) + T.abs(axis[1]) + T.abs(axis[2])
         if predict == 0 and gap[0] > Settings[

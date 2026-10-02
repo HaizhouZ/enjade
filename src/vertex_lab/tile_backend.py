@@ -8,18 +8,36 @@ import tilelang
 import tilelang.cuda.language as CUDA
 
 
+_compile_flags = ["--fmad=true", "-lineinfo"]
+_pass_configs = {
+    "tl.disable_safe_memory_legalize": True,
+    "tl.disable_warp_specialized": True,
+    "tl.if_stmt_binding_inline_replayable_binds": False,
+    tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
+}
 jit = tilelang.jit(
-    compile_flags=["--fmad=true", "-lineinfo"],
-    pass_configs={
-        "tl.disable_safe_memory_legalize": True,
-        "tl.disable_warp_specialized": True,
-        "tl.if_stmt_binding_inline_replayable_binds": False,
-        tilelang.PassConfigKey.TL_PTXAS_REGISTER_USAGE_LEVEL: 10,
-    },
+    compile_flags=_compile_flags,
+    pass_configs=_pass_configs,
+)
+
+# Different worker warps can finish at different times: partial output must
+# not overwrite another warp's shared center input before it has read it.
+compact_jit = tilelang.jit(
+    compile_flags=_compile_flags,
+    pass_configs=_pass_configs | {"tl.disable_shared_memory_reuse": True},
 )
 
 
 @CUDA.macro
 def compact_local_residency():
     """Selected compact2 CUDA compiler hint; numerical work/layout is unchanged."""
-    CUDA.annotate_min_blocks_per_sm(6)
+    CUDA.annotate_min_blocks_per_sm(3)
+
+# Page consumers explicitly publish shared primary coordinates with a matching
+# warp mask and barrier at the end of each tile. Automatic block barriers cannot
+# infer these peer groups from __match_any_sync and must not be hoisted across
+# their lane-dependent predicates.
+grouped_jit = tilelang.jit(
+    compile_flags=_compile_flags,
+    pass_configs=_pass_configs | {"tl.disable_thread_storage_sync": True},
+)

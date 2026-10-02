@@ -45,7 +45,7 @@ class VertexComplete:
             batch.args[2].view(W, w.n, 3),
             batch.args[3].view(W, w.n, 3),
             batch.args[4].view(W, w.n),
-            local.values["Q16"],
+            local.values["Q32"],
             local.values["Error"],
             batch.storage["count"],
             batch.storage["velocity"],
@@ -114,5 +114,7 @@ class VertexComplete:
         )
 
     def finish(self, mode, color):
-        self.last_dat(*self.dat_args, color, self.plane.counts, int(mode != "final"))
+        # MotionDAT has completed coverage, truncation and rounded validation.
+        if mode != "final":
+            self.plane.counts.zero_()
         self.kernels[mode](*self.args, color)

@@ -5,10 +5,10 @@ import hashlib
 import time
 import numpy as np
 import torch
-from .compact_static_plan import build_compact_static_plan, merge_static_groups
+from .compact_static_plan import build_compact_static_plan
 from .tile_material_tables import make_material_tables, make_material_prior
 from .tile_contact_slots import make_slot_response
-from .tile_compact_material import make_uniform_local, make_generic_local
+from .tile_compact_material import make_generic_local
 from .vertex_ordering import reorder_model
 
 
@@ -22,7 +22,10 @@ class CompactLocal:
         payloads = []
         for world in group:
             model, _, _ = reorder_model(world.model, world.vertex_order)
-            payloads.append(dict(model.data, reference=model.rest))
+            payload = dict(model.data, reference=model.rest)
+            if world.nc == 1:
+                payload["particle_colors"] = np.zeros(world.n, dtype=np.int32)
+            payloads.append(payload)
         self.plan = build_compact_static_plan(payloads)
         self.material_revisions = tuple((x.material_revision for x in group))
         self.values = dict(
@@ -49,7 +52,7 @@ class CompactLocal:
         material_counts = tuple((len(x) for x in self.plan["mreps"]))
         element_counts = (spec.nt, spec.ne, spec.nz)
 
-        def allocate(name, shape, dtype="float16"):
+        def allocate(name, shape, dtype="float32"):
             if name not in self.values:
                 self.values[name] = torch.zeros(
                     tuple((max(1, int(x)) for x in shape)),
@@ -57,7 +60,23 @@ class CompactLocal:
                     dtype=getattr(torch, dtype),
                 )
 
-        allocate("Q16", (N, W, 4))
+        for name in (
+            "PcgInv",
+            "PcgResidual",
+            "PcgDirection",
+            "PcgAction",
+            "PcgDisplacement",
+            "PcgProducts",
+            "RFHistory",
+            "RFImage",
+            "RFSeed",
+        ):
+            allocate(name, (1, 1, 1))
+        allocate("RFScalars", (1, 1), "float64")
+        allocate("PcgDiagnostic", (1, 1), "int32")
+        allocate("PatchVertices", (1, 1, 1, 1), "int32")
+        allocate("PatchCounts", (1, 1, 1), "int32")
+        allocate("Q32", (N, W, 4))
         allocate("Error", (1,), "int32")
         allocate("ContactH", (1, N, 6, W), "float32")
         allocate("ContactPrevious", (1, C * 4, 2, W), "float32")
@@ -72,7 +91,7 @@ class CompactLocal:
             allocate(
                 f"Mat{kind}Tail",
                 (nm, W, 1 if kind == 1 else 2),
-                "uint16" if kind == 1 else "float16",
+                "uint32" if kind == 1 else "float32",
             )
             allocate(f"GRep{kind}", (ng,), "int32")
             allocate(f"MRep{kind}", (nm,), "int32")
@@ -145,7 +164,7 @@ class CompactLocal:
                 "AllQ",
                 "AllD",
                 "Factors",
-                "Q16",
+                "Q32",
                 "Error",
                 "Status",
                 "color",
@@ -159,11 +178,21 @@ class CompactLocal:
         from .tile_indexed_apply import make_indexed_apply
 
         max_color = max(
-            (
-                int(np.bincount(world.model.data["particle_colors"]).max())
-                for world in group
-            )
+            (int(np.bincount(payload["particle_colors"]).max()) for payload in payloads)
         )
+        prescribed = [
+            np.flatnonzero((a["particle_flags"] & 1 == 0) | (a["particle_mass"] == 0))
+            for a in payloads
+        ]
+        max_prescribed = max(1, max(map(len, prescribed)))
+        allocate("PrescribedIds", (W, max_prescribed), "int32")
+        self.values["PrescribedCounts"] = torch.tensor(
+            list(map(len, prescribed)), dtype=torch.int32, device="cuda"
+        )
+        for index, ids in enumerate(prescribed):
+            self.values["PrescribedIds"][index, : len(ids)].copy_(
+                torch.as_tensor(ids, dtype=torch.int32, device="cuda")
+            )
         apply_kernel = make_indexed_apply(
             self.worlds,
             self.n,
@@ -171,9 +200,14 @@ class CompactLocal:
             self.nf,
             self.layout,
             max_color,
+            max_prescribed,
             contiguous=w.vertex_order == "color_spatial",
         )
-        self.kernels["apply"] = (apply_kernel, self.kernels["apply"][1])
+        self.kernels["apply"] = (
+            apply_kernel,
+            self.kernels["apply"][1][:-1]
+            + ("PrescribedIds", "PrescribedCounts", "color"),
+        )
         self.hashes["apply"] = hashlib.sha256(
             apply_kernel.get_kernel_source().encode()
         ).hexdigest()
@@ -181,48 +215,23 @@ class CompactLocal:
             "contact_response",
             make_slot_response(n=N, worlds=W, ni=self.ni, cap=C, colors=w.nc),
         )
-        uniform = merge_static_groups(self.plan)
-        generic = next((g for g in self.plan["groups"] if g.program is None), None)
         self.local_names = []
-        for name, grouping in (("uniform", uniform), ("generic", generic)):
-            if grouping is None:
-                continue
-            is_uniform = name == "uniform"
-            counts = []
-            cfg = config | dict(blocks=grouping.blocks, steps=grouping.counts[0])
-            if is_uniform:
-                cfg.update(
-                    aliases=grouping.counts[1],
-                    geos=grouping.counts[2],
-                    mats=grouping.counts[3],
-                    gslots=grouping.arrays["GSlots"].shape[2],
-                    mslots=grouping.arrays["MSlots"].shape[2],
-                    programs=len(grouping.arrays["Steps"]),
-                    ops_width=grouping.arrays["Ops"].shape[2],
-                )
-                counts = [
-                    max(
-                        (
-                            int(row[4 : 7 if row[0] == 0 else 8].max())
-                            for row in grouping.arrays["Ops"][p, : int(size)]
-                        )
-                    )
-                    + 1
-                    for p, size in enumerate(grouping.arrays["Steps"])
-                ]
-            else:
-                cfg["sentinel"] = self.plan["metadata"]["sentinel"]
-            kernel = (make_uniform_local if is_uniform else make_generic_local)(**cfg)
-            self._register(name, kernel)
+        self.active_blocks = {}
+        for grouping in self.plan["groups"]:
+            name = f"generic_{grouping.material_kinds}"
+            cfg = config | dict(
+                blocks=grouping.blocks,
+                steps=grouping.steps,
+                sentinel=self.plan["metadata"]["sentinel"],
+                material_kinds=grouping.material_kinds,
+            )
+            self._register(name, make_generic_local(**cfg))
             self.bindings[name] = {
                 k: torch.as_tensor(v, device="cuda") for k, v in grouping.arrays.items()
             }
-            if is_uniform:
-                self.bindings[name]["AliasCounts"] = torch.as_tensor(
-                    counts, dtype=torch.int32, device="cuda"
-                )
             self.local_names.append(name)
-        self.local_names.sort(key=lambda name: name != "generic")
+            self.active_blocks[name] = grouping.active_blocks
+        self.local_names.sort(key=lambda name: name != "generic_4")
         self.fork = torch.cuda.Event()
         self.streams = {name: torch.cuda.Stream() for name in self.local_names}
         self.done = {name: torch.cuda.Event() for name in self.local_names}
@@ -244,7 +253,16 @@ class CompactLocal:
     def _run(self, name, color=0):
         kernel, names = self.kernels[name]
         values = self.values | self.bindings.get(name, {})
-        kernel(*(color if key == "color" else values[key] for key in names))
+        kernel(
+            *(
+                color
+                if key == "color"
+                else self.active_blocks[name][color]
+                if key == "active_blocks"
+                else values[key]
+                for key in names
+            )
+        )
 
     def prepare(self, *args):
         self.values["Error"].zero_()
@@ -255,14 +273,22 @@ class CompactLocal:
         pass
 
     def __call__(self, i, f, q, d, factors, lam, ks, color):
+        if hasattr(self, "pcg"):
+            return self.pcg(i, f, q, d, factors, lam, ks, color)
+        return self._assemble(i, f, q, d, factors, lam, ks, color)
+
+    def _assemble(self, i, f, q, d, factors, lam, ks, color):
         self._run("contact_response", color)
+        self._dispatch_local(color)
+
+    def _dispatch_local(self, color, suffix=""):
         main = torch.cuda.current_stream()
         self.fork.record(main)
         for name in self.local_names:
             stream = self.streams[name]
             stream.wait_event(self.fork)
             with torch.cuda.stream(stream):
-                self._run(name, color)
+                self._run(name + suffix, color)
                 self.done[name].record(stream)
         for event in self.done.values():
             main.wait_event(event)

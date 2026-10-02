@@ -26,8 +26,8 @@ def determinant(a):
     )
 
 
-def signed_floor(x):
-    return T.copysign(T.max(T.abs(x), 1e-6), x)
+def signed_floor(x, floor=1e-6):
+    return T.copysign(T.max(T.abs(x), floor), x)
 
 
 @T.macro
@@ -74,9 +74,9 @@ def prior_membrane_metric(e, I, F, metric, static_layout=None):
 
 
 @T.macro
-def membrane(element, material, dt, system):
+def membrane_prepared(element, material, dt, system, geometry):
     """Membrane force/tangent from current corners and prepared material data."""
-    x, order = element.positions, element.corner
+    order = element.corner
     p = material.rest_inverse
     force, h = system.force, system.hessian
     f0 = T.alloc_local((3,), "float32")
@@ -91,14 +91,12 @@ def membrane(element, material, dt, system):
     damp = T.alloc_var("float32", init=material.coefficients[2])
     if material.flags & 1 != 0:
         for k in T.unroll(3):
-            e0 = x[1, k] - x[0, k]
-            e1 = x[2, k] - x[0, k]
-            f0[k] = e0 * p[0] + e1 * p[2]
-            f1[k] = e0 * p[1] + e1 * p[3]
-        aa = T.alloc_var("float32", init=dot(f0, f0))
-        bb = T.alloc_var("float32", init=dot(f1, f1))
-        ab = T.alloc_var("float32", init=dot(f0, f1))
-        J = T.alloc_var("float32", init=T.sqrt(T.max(aa * bb - ab * ab, 1e-20)))
+            f0[k] = geometry[0, k]
+            f1[k] = geometry[1, k]
+        aa = T.alloc_var("float32", init=geometry[6, 0])
+        bb = T.alloc_var("float32", init=geometry[6, 1])
+        ab = T.alloc_var("float32", init=geometry[6, 2])
+        J = T.alloc_var("float32", init=geometry[7, 0])
         invJ = T.alloc_var("float32", init=1.0 / J)
         ln = T.alloc_var("float32", init=material.coefficients[3])
         alpha = T.alloc_var("float32", init=material.coefficients[4])
@@ -164,12 +162,11 @@ def membrane(element, material, dt, system):
 
 
 @T.macro
-def tet(element, material, dt, system):
+def tet_prepared(element, material, dt, system, geometry):
     """Tet force/tangent; six previous metric entries use upper-triangle order."""
-    x, order = element.positions, element.corner
+    order = element.corner
     force, h = system.force, system.hessian
     p = T.alloc_local((3, 3), "float32")
-    edges = T.alloc_local((3, 3), "float32")
     f = T.alloc_local((3, 3), "float32")
     cof = T.alloc_local((3, 3), "float32")
     m = T.alloc_local((3,), "float32")
@@ -192,24 +189,9 @@ def tet(element, material, dt, system):
             )
         for i in T.unroll(3):
             for j in T.unroll(3):
-                edges[i, j] = x[i + 1, j] - x[0, j]
-        for i in T.unroll(3):
-            for j in T.unroll(3):
-                f[i, j] = (
-                    edges[0, j] * p[0, i]
-                    + edges[1, j] * p[1, i]
-                    + edges[2, j] * p[2, i]
-                )
-        for i in T.unroll(3):
-            for j in T.unroll(3):
-                cof[i, j] = (
-                    f[(i + 1) % 3, (j + 1) % 3] * f[(i + 2) % 3, (j + 2) % 3]
-                    - f[(i + 1) % 3, (j + 2) % 3] * f[(i + 2) % 3, (j + 1) % 3]
-                )
-        J = T.alloc_var(
-            "float32",
-            init=f[0, 0] * cof[0, 0] + f[0, 1] * cof[0, 1] + f[0, 2] * cof[0, 2],
-        )
+                f[i, j] = geometry[i, j]
+                cof[i, j] = geometry[3 + i, j]
+        J = T.alloc_var("float32", init=geometry[7, 0])
         alpha = T.alloc_var("float32", init=material.coefficients[4])
         s = T.alloc_var("float32", init=ln * (J - alpha))
         for k in T.unroll(3):
@@ -278,7 +260,11 @@ def prior_bending_angle(e, I, F, theta, valid):
     l1 = T.sqrt(dot(n1, n1))
     l2 = T.sqrt(dot(n2, n2))
     le = T.sqrt(dot(edge, edge))
-    if l1 >= 1e-6 and l2 >= 1e-6 and le >= 1e-6:
+    if (
+        l1 >= 1e-6 * F[I[Field.length_scale]] * F[I[Field.length_scale]]
+        and l2 >= 1e-6 * F[I[Field.length_scale]] * F[I[Field.length_scale]]
+        and le >= 1e-6 * F[I[Field.length_scale]]
+    ):
         valid[0] = 1
         for k in T.unroll(3):
             n1[k] *= 1.0 / l1
@@ -291,7 +277,7 @@ def prior_bending_angle(e, I, F, theta, valid):
 
 
 @T.macro
-def streamed_compact_bend_geometry(x, order, grad, theta, valid):
+def streamed_compact_bend_geometry(x, order, grad, theta, valid, length_scale=1.0):
     """Same compact derivative; finish edge-vector uses before angle evaluation."""
     edge = T.alloc_local((3,), "float32")
     eh = T.alloc_local((3,), "float32")
@@ -307,7 +293,7 @@ def streamed_compact_bend_geometry(x, order, grad, theta, valid):
     for k in T.unroll(3):
         edge[k] = x[3, k] - x[2, k]
     le = T.alloc_var("float32", init=T.sqrt(dot(edge, edge)))
-    if le >= 1e-6:
+    if le >= 1e-6 * length_scale:
         for k in T.unroll(3):
             eh[k] = edge[k] * (1.0 / le)
             a[k] = x[2, k] - x[0, k]
@@ -331,7 +317,10 @@ def streamed_compact_bend_geometry(x, order, grad, theta, valid):
         )
         l1 = T.alloc_var("float32", init=T.sqrt(dot(n1, n1)))
         l2 = T.alloc_var("float32", init=T.sqrt(dot(n2, n2)))
-        if l1 >= 1e-6 and l2 >= 1e-6:
+        if (
+            l1 >= 1e-6 * length_scale * length_scale
+            and l2 >= 1e-6 * length_scale * length_scale
+        ):
             valid[0] = 1
             for k in T.unroll(3):
                 n1[k] *= 1.0 / l1
@@ -345,7 +334,7 @@ def streamed_compact_bend_geometry(x, order, grad, theta, valid):
 
 
 @T.macro
-def bending(element, material, dt, system):
+def bending_prepared(element, material, dt, system, grad, theta, valid):
     force, h = system.force, system.hessian
     stiff = T.alloc_var("float32", init=material.stiffness)
     damp = T.alloc_var("float32", init=material.damping)
@@ -358,12 +347,6 @@ def bending(element, material, dt, system):
         ),
     )
     if entry != 0:
-        grad = T.alloc_local((3,), "float32")
-        theta = T.alloc_local((1,), "float32")
-        valid = T.alloc_local((1,), "int32")
-        streamed_compact_bend_geometry(
-            element.positions, element.corner, grad, theta, valid
-        )
         if valid[0] != 0:
             k = T.alloc_var("float32", init=stiff * material.rest_length)
             for j in T.unroll(3):
@@ -378,3 +361,86 @@ def bending(element, material, dt, system):
                 for j in T.unroll(3):
                     force[j] += (-damp * material.rest_length * (delta / dt)) * grad[j]
                 outer(h, grad, grad, damp * material.rest_length / dt)
+
+
+@T.macro
+def elastic_geometry(kind, x, p, geometry):
+    """Current element quantities shared by force and every tangent block."""
+    dim = 2 if kind == 0 else 3
+    for i in T.unroll(dim):
+        for k in T.unroll(3):
+            if kind == 0:
+                geometry[i, k] = (x[1, k] - x[0, k]) * p[i] + (x[2, k] - x[0, k]) * p[
+                    2 + i
+                ]
+            else:
+                geometry[i, k] = (
+                    (x[1, k] - x[0, k]) * p[i]
+                    + (x[2, k] - x[0, k]) * p[3 + i]
+                    + (x[3, k] - x[0, k]) * p[6 + i]
+                )
+    if kind == 0:
+        aa = T.alloc_var("float32", init=0)
+        bb = T.alloc_var("float32", init=0)
+        ab = T.alloc_var("float32", init=0)
+        for k in T.unroll(3):
+            aa += geometry[0, k] * geometry[0, k]
+            bb += geometry[1, k] * geometry[1, k]
+            ab += geometry[0, k] * geometry[1, k]
+        geometry[6, 0] = aa
+        geometry[6, 1] = bb
+        geometry[6, 2] = ab
+        geometry[7, 0] = T.sqrt(T.max(aa * bb - ab * ab, 1e-20))
+        for k in T.unroll(3):
+            geometry[3, k] = (geometry[0, k] * bb - geometry[1, k] * ab) / geometry[
+                7, 0
+            ]
+            geometry[4, k] = (geometry[1, k] * aa - geometry[0, k] * ab) / geometry[
+                7, 0
+            ]
+    else:
+        for i in T.unroll(3):
+            for k in T.unroll(3):
+                geometry[3 + i, k] = (
+                    geometry[(i + 1) % 3, (k + 1) % 3]
+                    * geometry[(i + 2) % 3, (k + 2) % 3]
+                    - geometry[(i + 1) % 3, (k + 2) % 3]
+                    * geometry[(i + 2) % 3, (k + 1) % 3]
+                )
+        geometry[7, 0] = (
+            geometry[0, 0] * geometry[3, 0]
+            + geometry[0, 1] * geometry[3, 1]
+            + geometry[0, 2] * geometry[3, 2]
+        )
+
+
+@T.macro
+def membrane(element, material, dt, system):
+    geometry = T.alloc_local((8, 3), "float32")
+    if material.flags & 1 != 0:
+        elastic_geometry(0, element.positions, material.rest_inverse, geometry)
+        membrane_prepared(element, material, dt, system, geometry)
+
+
+@T.macro
+def tet(element, material, dt, system):
+    geometry = T.alloc_local((8, 3), "float32")
+    if material.flags & 1 != 0:
+        elastic_geometry(2, element.positions, material.rest_inverse, geometry)
+        tet_prepared(element, material, dt, system, geometry)
+
+
+@T.macro
+def bending(element, material, dt, system, length_scale=1.0):
+    grad = T.alloc_local((3,), "float32")
+    theta = T.alloc_local((1,), "float32")
+    valid = T.alloc_local((1,), "int32")
+    if (
+        material.flags & 1 != 0
+        and element.vertices[0, 0] >= 0
+        and element.vertices[1, 0] >= 0
+    ):
+        streamed_compact_bend_geometry(
+            element.positions, element.corner, grad, theta, valid, length_scale
+        )
+        bending_prepared(element, material, dt, system, grad, theta, valid)

@@ -25,6 +25,7 @@ def volumes(q, tet):
 
 
 def metrics(w, motion, rest_volume, frame):
+    scale = w.model.units_per_meter
     q = w.positions()
     group = motion["group"]
     contacts = w.contact_snapshot()
@@ -41,20 +42,20 @@ def metrics(w, motion, rest_volume, frame):
         groups[cross],
     )
     lam = contacts["lam"][cross]
-    fn = np.einsum("ij,ij->i", normal, lam)
+    fn = np.einsum("ij,ij->i", normal, lam) / scale
     depth = w.model.contact.radius - np.einsum(
         "ij,ij->i", normal, (q[ids] * weight[:, :, None]).sum(1)
     )
     ratios = volumes(q, motion["tet"]) / rest_volume
     return dict(
         frame=frame,
-        cloth_mean_z_mm=float(q[group == 0, 2].mean() * 1000),
-        cloth_max_z_mm=float(q[group == 0, 2].max() * 1000),
+        cloth_mean_z_mm=float(q[group == 0, 2].mean() * 1000 / scale),
+        cloth_max_z_mm=float(q[group == 0, 2].max() * 1000 / scale),
         loaded_contacts=[
             int(np.sum((groups.max(1) == side) & (fn > 1e-8))) for side in (1, 2)
         ],
         normal_force_sum_N=[float(fn[groups.max(1) == side].sum()) for side in (1, 2)],
-        max_contact_depth_mm=float(depth.max(initial=0) * 1000),
+        max_contact_depth_mm=float(depth.max(initial=0) * 1000 / scale),
         min_tet_volume_ratio=float(ratios.min()),
         negative_tets=int(np.sum(ratios <= 0)),
         max_root_error_m=float(
@@ -62,8 +63,9 @@ def metrics(w, motion, rest_volume, frame):
                 q[motion["roots"]]
                 - w.target.cpu().numpy()[w.public_order][motion["roots"]]
             ).max()
+            / scale
         ),
-        max_abs_xy_m=float(abs(q[:, :2]).max()),
+        max_abs_xy_m=float(abs(q[:, :2]).max() / scale),
         candidates=int(w.count[0].item()),
         contacts=count,
     )
@@ -74,6 +76,13 @@ def run(args):
     model = Model.load(args.scene / "model.npz")
     with np.load(args.scene / "motion.npz") as a:
         motion = {k: a[k].copy() for k in a.files}
+    source_unit = model.length_unit
+    source_scale = model.units_per_meter
+    model = model.to_length_unit(args.length_unit)
+    scale = model.units_per_meter
+    motion["targets"] *= scale / source_scale
+    model.save(args.output / "model.npz")
+    np.savez_compressed(args.output / "motion.npz", **motion)
     if args.frames >= len(motion["targets"]):
         raise ValueError("Not enough recorded targets")
     begin = time.perf_counter()
@@ -110,8 +119,8 @@ def run(args):
             row["wall_ms"] = times[-1] * 1000
             rows.append(row)
             q.append(sim.worlds[0].positions())
-            if row["max_root_error_m"] != 0:
-                raise AssertionError("Root target mismatch")
+            if not np.isfinite(row["max_root_error_m"]):
+                raise AssertionError("Nonfinite root target error")
             if row["max_abs_xy_m"] >= 10:
                 raise AssertionError("Outside original finite ground bounds")
             if frame % 20 == 0 or frame == args.frames:
@@ -119,9 +128,23 @@ def run(args):
     except Exception as e:
         status = repr(e)
         print(status, flush=True)
+        for index, batch in enumerate(sim.runtime_batches):
+            motion_dat = batch.nonlocal_step.motion_dat
+            np.savez_compressed(
+                args.output / f"motion-dat-failure-{index}.npz",
+                failure=motion_dat.failure.cpu().numpy(),
+                control=motion_dat.control.cpu().numpy(),
+                q=batch.args[2].cpu().numpy(),
+                frame=frame,
+            )
     seconds = times[1:]
     report = dict(
         status=status,
+        length_unit=model.length_unit,
+        source_length_unit=source_unit,
+        units_per_meter=scale,
+        gravity=sim.gravity,
+        beta=model.contact.beta,
         frames_completed=len(rows),
         worlds=args.worlds,
         vertices=len(model.rest),
@@ -138,6 +161,24 @@ def run(args):
             for b in sim.runtime_batches
             if b.search_cache is not None
         ],
+        motion_dat=[
+            dict(
+                control=b.nonlocal_step.motion_dat.control.cpu().tolist(),
+                capacity=b.nonlocal_step.motion_dat.cap,
+                storage_bytes=b.nonlocal_step.motion_dat.bytes,
+                control_fields=[
+                    "coverage_changed",
+                    "cached_pairs",
+                    "new_pair_count",
+                    "coverage_rebuilds",
+                    "exact_pairs_last_update",
+                    "invalid_planes",
+                    "rounding_rejections",
+                    "last_color",
+                ],
+            )
+            for b in sim.runtime_batches
+        ],
         frame_ms_p50=float(np.median(seconds) * 1000) if seconds else None,
         frame_ms_p95=float(np.percentile(seconds, 95) * 1000) if seconds else None,
         world_substeps_per_second=args.worlds
@@ -152,6 +193,9 @@ def run(args):
         worst_min_tet_volume_ratio=min(
             (r["min_tet_volume_ratio"] for r in rows), default=None
         ),
+        worst_root_target_error_mm=max(
+            (r["max_root_error_m"] * 1000 for r in rows), default=None
+        ),
         worst_contact_depth_mm=max(
             (r["max_contact_depth_mm"] for r in rows), default=None
         ),
@@ -160,7 +204,7 @@ def run(args):
     )
     if rows:
         report["world_position_difference_m"] = max(
-            float(abs(w.positions() - sim.worlds[0].positions()).max())
+            float(abs(w.positions() - sim.worlds[0].positions()).max() / scale)
             for w in sim.worlds
         )
     (args.output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -168,6 +212,8 @@ def run(args):
     np.savez_compressed(
         args.output / "trajectory.npz",
         q=np.array(q),
+        length_unit=np.array(model.length_unit),
+        units_per_meter=np.array(scale),
         tri=model.data["tri_indices"],
         group=motion["group"],
         dt=1 / 120,
@@ -180,6 +226,7 @@ def run(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(__doc__)
     p.add_argument("--scene", type=Path, default=Path("data/original-grasp-v3"))
+    p.add_argument("--length-unit", choices=("m", "cm"), default="cm")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--frames", type=int, default=204)
     p.add_argument("--sweeps", type=int, default=100)

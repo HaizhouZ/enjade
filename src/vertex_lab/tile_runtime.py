@@ -74,10 +74,6 @@ def make_state(n: int, ni: int, nf: int, mode: str, tile: int = 256, worlds: int
                         elif mode == "reference":
                             F[I[Field.reference] + v * 3 + k] = Q[v, k]
                             D[v, k] = 0.0
-                        elif mode == "drive":
-                            if I[I[Field.particle_flags] + v] & 1 == 0:
-                                Q[v, k] = Target[v, k]
-                                V[v, k] = 0.0
                         elif mode == "velocity":
                             V[v, k] = (Q[v, k] - F[I[Field.old_q] + v * 3 + k]) / dt
 
@@ -85,7 +81,7 @@ def make_state(n: int, ni: int, nf: int, mode: str, tile: int = 256, worlds: int
 
 
 @T.macro
-def pair_geometry(kind, x, weights, normal, distance, epsilon):
+def pair_geometry(kind, x, weights, normal, distance):
     a = T.alloc_local((3,), "float32")
     b = T.alloc_local((3,), "float32")
     c = T.alloc_local((3,), "float32")
@@ -94,17 +90,18 @@ def pair_geometry(kind, x, weights, normal, distance, epsilon):
     bary = T.alloc_local((3,), "float32")
     st = T.alloc_local((2,), "float32")
     for k in T.unroll(3):
-        a[k] = x[0, k]
-        b[k] = x[1, k]
-        c[k] = x[2, k]
-        d[k] = x[3, k]
+        # Keep the small separation independent of the absolute scene origin.
+        a[k] = 0.0
+        b[k] = x[1, k] - x[0, k]
+        c[k] = x[2, k] - x[0, k]
+        d[k] = x[3, k] - x[0, k]
     if kind == 0:
         triangle_contact_geometry(b, c, d, a, point, bary)
         weights[0] = 1.0
         for j in T.unroll(3):
             weights[j + 1] = -bary[j]
     else:
-        edge_st(a, b, c, d, st, epsilon)
+        edge_st(a, b, c, d, st)
         weights[0] = 1.0 - st[0]
         weights[1] = st[0]
         weights[2] = -(1.0 - st[1])
@@ -113,16 +110,9 @@ def pair_geometry(kind, x, weights, normal, distance, epsilon):
         if kind == 0:
             normal[k] = a[k] - point[k]
         else:
-            normal[k] = 0.0
-            for j in T.unroll(4):
-                normal[k] += weights[j] * x[j, k]
+            normal[k] = st[0] * b[k] - (c[k] + st[1] * (d[k] - c[k]))
     magnitude = T.alloc_var("float32", init=norm(normal))
-    if kind == 0:
-        distance[0] = magnitude
-    else:
-        for k in T.unroll(3):
-            point[k] = c[k] + st[1] * (d[k] - c[k]) - (a[k] + st[0] * (b[k] - a[k]))
-        distance[0] = norm(point)
+    distance[0] = magnitude
     for k in T.unroll(3):
         normal[k] /= T.max(magnitude, 1e-30)
 

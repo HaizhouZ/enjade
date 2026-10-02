@@ -31,8 +31,9 @@ def slot_contact(e, corner, p, w, contacts, system):
         force[k] += weight * Response[w, k, e]
     alpha = weight * weight * Response[w, 3, e]
     beta = weight * weight * Response[w, 4, e]
-    da = alpha - Previous[0, p, 0, w]
-    db = beta - Previous[0, p, 1, w]
+    # Refresh zeros each CSR entry; its owning vertex visits it once per sweep.
+    da = alpha - 0.0
+    db = beta - 0.0
     if da != 0:
         for a in T.unroll(3):
             h[a, a] += da

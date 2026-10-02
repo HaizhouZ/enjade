@@ -1,0 +1,222 @@
+"""Explicit single-color PCG replacement of compact local, no outer changes."""
+
+import torch
+from .tile_compact_material import make_generic_local
+from .tile_local_pcg import make_local_vectors, make_local_reduce
+from .packing import INT
+from .compact_local_pcg_plan import build_local_patches
+
+
+class LocalPCG:
+    def __getattr__(self, name):
+        return getattr(self.local, name)
+
+    def __init__(self, local, group, inner, *, action_factory=None):
+        self.local = local
+        if inner < 1 or any(w.nc != 1 for w in group):
+            raise ValueError("Local PCG requires one color and a positive inner budget")
+        self.inner = int(inner)
+        self.pcg_group = group
+        W, N, spec = self.worlds, self.n, self.plan["spec"]
+        self.inverse = torch.zeros((N, 6, W), device="cuda")
+        self.residual = torch.zeros((N, 3, W), device="cuda")
+        self.direction = torch.zeros_like(self.residual)
+        self.action = torch.zeros_like(self.residual)
+        self.displacement = torch.zeros_like(self.residual)
+        self.patch_groups = [
+            build_local_patches(g, self.plan["metadata"]["sentinel"])
+            if W > 1 and g.material_kinds == 3
+            else g
+            for g in self.plan["groups"]
+        ]
+        self.products_count = sum(
+            2 * int(g.active_blocks[0]) for g in self.patch_groups
+        )
+        assert self.products_count >= (N + 128 // W - 1) // (128 // W)
+        self.products = torch.zeros((1, self.products_count, W), device="cuda")
+        self.scalars = torch.zeros((3, W), device="cuda")
+        self.diagnostic = torch.zeros((W, 3), device="cuda", dtype=torch.int32)
+        self.values.update(
+            PcgInv=self.inverse,
+            PcgResidual=self.residual,
+            PcgDirection=self.direction,
+            PcgAction=self.action,
+            PcgDisplacement=self.displacement,
+            PcgProducts=self.products,
+            PcgDiagnostic=self.diagnostic,
+        )
+        self.material_configs = {}
+        offset = 0
+        for grouping in self.patch_groups:
+            name = f"generic_{grouping.material_kinds}"
+            self.bindings[name] = {
+                k: torch.as_tensor(v, device="cuda") for k, v in grouping.arrays.items()
+            }
+            for mode, suffix in (("init", ""), ("action", "_action")):
+                target = name + suffix
+                self.bindings[target] = self.bindings[name]
+                self.active_blocks[target] = grouping.active_blocks
+                config = dict(
+                    n=N,
+                    worlds=W,
+                    ni=self.ni,
+                    nf=self.nf,
+                    cap=self.cap,
+                    layout=self.layout,
+                    geo_counts=tuple(map(len, self.plan["greps"])),
+                    mat_counts=tuple(map(len, self.plan["mreps"])),
+                    element_counts=(spec.nt, spec.ne, spec.nz),
+                    geometry_scales=spec.scales,
+                    material_scales=self.plan["mat_scales"],
+                    id_dtype=self.plan["metadata"]["id_dtype"],
+                    sentinel=self.plan["metadata"]["sentinel"],
+                    material_kinds=grouping.material_kinds,
+                    colors=1,
+                    blocks=grouping.blocks,
+                    steps=grouping.steps,
+                    planes=self.values["PlaneTable"].shape[1]
+                    if group[0].model.planes.size
+                    else 0,
+                    products_count=self.products_count,
+                    product_offset=offset,
+                    patch_capacity=(
+                        grouping.arrays["PatchVertices"].shape[-1]
+                        if "PatchVertices" in grouping.arrays
+                        else 0
+                    ),
+                )
+                self.material_configs[name] = config
+                factory = (
+                    action_factory
+                    if mode == "action" and action_factory is not None
+                    else make_generic_local
+                )
+                self._register(target, factory(**config, pcg=mode))
+            offset += 2 * int(grouping.active_blocks[0])
+        self.vector_kernels = {
+            mode: make_local_vectors(N, W, self.products_count, mode)
+            for mode in ("update", "final", "direction")
+        }
+        self.reduce_kernels = {
+            mode: make_local_reduce(
+                W,
+                self.products_count,
+                (N + 128 // W - 1) // (128 // W)
+                if mode == "update"
+                else self.products_count,
+                mode,
+            )
+            for mode in ("init", "action", "update")
+        }
+        self.vector_args = (
+            self.inverse,
+            self.values["AllD"].view(W, N, 3),
+            self.displacement,
+            self.residual,
+            self.direction,
+            self.action,
+            self.products,
+            self.scalars,
+            self.diagnostic,
+        )
+
+    def bind_residual_forwarding(self, rf):
+        """RF owns buffers; specialize only the existing material epilogues."""
+        # Ordinary action kernels keep their inert, one-element RF arguments.
+        dummy = {
+            name: self.values[name]
+            for name in ("RFHistory", "RFImage", "RFSeed", "RFScalars")
+        }
+        for name in self.material_configs:
+            self.bindings[name + "_action"] = self.bindings[name + "_action"] | dummy
+        self.values.update(
+            RFHistory=rf.history,
+            RFImage=rf.image,
+            RFSeed=rf.seed_parts,
+            RFScalars=rf.rf_scalars,
+        )
+        for name, config in self.material_configs.items():
+            self._register(name, make_generic_local(**config, pcg="init", rf=True))
+            target = name + "_rf_action"
+            self.bindings[target] = self.bindings[name]
+            self.active_blocks[target] = self.active_blocks[name]
+            self._register(target, make_generic_local(**config, pcg="action", rf=True))
+
+    def initialize_rf(self, *args):
+        self.diagnostic.zero_()
+        self.local._assemble(*args)
+
+    def recycled_action(self):
+        self.local._dispatch_local(0, "_rf_action")
+
+    def initialize(self, *args):
+        self.diagnostic.zero_()
+        self.local._assemble(*args)
+        self.reduce_kernels["init"](self.products, self.scalars, 0)
+
+    def matrix_action(self):
+        self.local._dispatch_local(0, "_action")
+        self.reduce_kernels["action"](self.products, self.scalars, 0)
+
+    def __call__(self, i, f, q, d, factors, lam, ks, color):
+        if color != 0:
+            raise ValueError("Local PCG only accepts its single color")
+        if self.material_revisions != tuple(
+            w.material_revision for w in self.pcg_group
+        ):
+            raise RuntimeError("Reinstall local PCG after material changes")
+        with torch.cuda.nvtx.range("stage/local_pcg/assembly"):
+            self.initialize(i, f, q, d, factors, lam, ks, color)
+        for iteration in range(self.inner):
+            with torch.cuda.nvtx.range("stage/local_pcg/action"):
+                self.matrix_action()
+            with torch.cuda.nvtx.range("stage/local_pcg/update"):
+                self.vector_kernels[
+                    "final" if iteration + 1 == self.inner else "update"
+                ](*self.vector_args, iteration % 2)
+            if iteration + 1 < self.inner:
+                with torch.cuda.nvtx.range("stage/local_pcg/direction"):
+                    self.reduce_kernels["update"](
+                        self.products, self.scalars, iteration % 2
+                    )
+                    self.vector_kernels["direction"](*self.vector_args, iteration % 2)
+
+
+def install_local_pcg(simulation, inner=5):
+    """Change only color data and local. Install before advancing/capturing.
+
+    Rebuilding via the existing runtime is necessary because its unchanged
+    kernels specialize on color count. No nonlocal method is wrapped/replaced.
+    """
+    if simulation.graph is not None or simulation.time != 0:
+        raise ValueError("Install local PCG before the first step and graph capture")
+    if inner < 1:
+        raise ValueError("inner must be positive")
+    for w in simulation.worlds:
+        integers = w.args[0]
+        n = w.n
+        integers[1] = 1
+        w.header[1] = 1
+        for field in ("particle_colors",):
+            start = int(w.header[INT[field]])
+            integers[start : start + n].zero_()
+        for field in ("color_offsets", "update_offsets"):
+            start = int(w.header[INT[field]])
+            integers[start : start + w.nc + 1].fill_(n)
+            integers[start] = 0
+        for field in ("color_ids", "update_ids"):
+            start = int(w.header[INT[field]])
+            integers[start : start + n].copy_(
+                torch.arange(n, device="cuda", dtype=torch.int32)
+            )
+        w.nc = 1
+        w.blocks = max(1, (n + 39) // 40, (n + 319) // 320)
+    simulation._group()
+    for (group, _, stages, _), batch in zip(
+        simulation.groups, simulation.runtime_batches
+    ):
+        local = batch.compact_local
+        # Existing nonlocal owners keep the same local object and buffers.
+        local.pcg = LocalPCG(local, group, inner)
+        assert stages["local"] is local
+    return simulation

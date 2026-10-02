@@ -28,7 +28,7 @@ class World:
         positions=None,
         velocities=None,
         dt=1 / 240,
-        gravity=(0, 0, -9.81),
+        gravity=None,
         sparse_apply=False,
         compact_assembly=False,
         vertex_order="original",
@@ -74,6 +74,7 @@ class World:
             old_q=q.copy(),
             inertia=q.copy(),
             dt=np.float32(dt),
+            length_scale=np.float32(model.units_per_meter),
             dat_eps=np.float32(model.contact.dat_epsilon),
             dat_gamma=np.float32(model.contact.dat_gamma),
             dat_candidates=np.zeros((self.cap, 5), np.int32),
@@ -99,7 +100,10 @@ class World:
         self.velocity = device(vel)
         self.force = torch.zeros_like(self.velocity)
         self.target = device(q)
-        self.gravity = device(gravity, dtype=torch.float32)
+        self.gravity = device(
+            (0, 0, -9.81 * model.units_per_meter) if gravity is None else gravity,
+            dtype=torch.float32,
+        )
         self.rest = device(model.rest)
         self.planes = device(
             model.planes if len(model.planes) else np.zeros((1, 4), np.float32)
@@ -168,6 +172,9 @@ class World:
         self.initial = (q_public.copy(), vel[self.public_order].copy())
 
     def state(self, mode):
+        if mode == "drive":
+            # Targets are consumed inside DAT, never published ahead of it.
+            return
         I, F, Q, D, Factors, _, _ = self.args
         self.state_kernels[mode](
             I, F, Q, D, self.velocity, self.force, self.target, Factors, self.gravity
@@ -393,11 +400,20 @@ class Simulation:
         dt=1 / 240,
         sweeps=10,
         substeps=1,
-        gravity=(0, 0, -9.81),
+        gravity=None,
         group_size=8,
-        cache_slack=0.001,
+        cache_slack=None,
         cache_capacity=0,
     ):
+        models = list(models)
+        if not models:
+            raise ValueError("Need at least one world")
+        if len({m.length_unit for m in models}) != 1:
+            raise ValueError("Simulation models must use the same length unit")
+        self.length_unit = models[0].length_unit
+        scale = models[0].units_per_meter
+        gravity = (0, 0, -9.81 * scale) if gravity is None else gravity
+        cache_slack = 0.001 * scale if cache_slack is None else cache_slack
         if not np.isfinite(dt) or dt <= 0 or min(sweeps, substeps, group_size) < 1:
             raise ValueError("Invalid step budget")
         if not np.isfinite(cache_slack) or cache_slack < 0 or cache_capacity < 0:
@@ -517,6 +533,11 @@ class Simulation:
                 for batch in self.runtime_batches
             )
         ):
+            if any(
+                "dual_state_trial" in batch.storage
+                for batch in self.runtime_batches
+            ):
+                raise RuntimeError("Reinstall dual-state local PCG after material changes")
             recapture = self.graph is not None
             self._group()
             if recapture:
@@ -537,6 +558,14 @@ class Simulation:
             ]
         )
         for status in statuses:
+            if status & 16:
+                self.failed = True
+                raise RuntimeError("Local PCG diagnostic failure; dual-state step rejected")
+            if status & 8:
+                self.failed = True
+                raise RuntimeError(
+                    "DAT could not establish a separating plane for current motion; position commit rejected."
+                )
             if status & 4:
                 self.failed = True
                 raise RuntimeError(
@@ -583,7 +612,7 @@ class Simulation:
                 (
                     value
                     for name, value in batch.storage.items()
-                    if name.startswith(("plane_", "contact_slot_"))
+                    if name.startswith(("plane_", "contact_slot_", "dual_state_"))
                 )
             )
             if self.nonlocal_pipeline:
@@ -591,7 +620,7 @@ class Simulation:
                     (
                         value
                         for name, value in batch.storage.items()
-                        if name.startswith(("grouped_", "search_"))
+                        if name.startswith(("grouped_", "search_", "motion_dat_"))
                     )
                 )
                 cache = batch.search_cache
@@ -623,6 +652,8 @@ class Simulation:
 
     def replace_world(self, index, model, positions, velocities):
         """Explicit topology/material replacement; history cold-starts in that world."""
+        if model.length_unit != self.length_unit:
+            raise ValueError("Replacement model must preserve Simulation length unit")
         self.worlds[index] = World(
             model,
             positions,

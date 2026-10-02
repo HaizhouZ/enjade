@@ -1,0 +1,160 @@
+"""Fresh grasp using fast local PCG with separate trial and DAT anchor states."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from vertex_lab.model import Model
+from vertex_lab.runtime import Simulation
+from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from simulate_grasp import metrics, volumes
+
+
+def main():
+    parser = argparse.ArgumentParser(__doc__)
+    parser.add_argument("--scene", type=Path, default=Path("data/original-grasp-v3"))
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--worlds", type=int, default=1)
+    parser.add_argument("--outer", type=int, default=20)
+    parser.add_argument("--inner", type=int, default=5)
+    parser.add_argument("--dat", choices=("motion", "radius"), default="motion")
+    parser.add_argument("--residual-forwarding", action="store_true")
+    parser.add_argument("--dt", type=float, default=1 / 120)
+    parser.add_argument("--frames", type=int, default=204)
+    parser.add_argument("--cache-capacity", type=int, default=0)
+    parser.add_argument("--no-graph", action="store_true")
+    parser.add_argument(
+        "--audit-frame",
+        type=int,
+        help="Run this frame eagerly and stop at its first failed state transition",
+    )
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=False)
+    model = Model.load(args.scene / "model.npz")
+    with np.load(args.scene / "motion.npz") as data:
+        motion = {k: data[k].copy() for k in data.files}
+    if args.frames < 1 or args.frames >= len(motion["targets"]):
+        parser.error("frames must be positive and covered by recorded targets")
+    sim = Simulation(
+        [model.clone() for _ in range(args.worlds)],
+        dt=args.dt,
+        sweeps=args.outer,
+        group_size=args.worlds,
+        cache_capacity=args.cache_capacity,
+    )
+    if args.dat == "radius":
+        from vertex_lab.dynamic_radius_dual_pcg import (
+            install_dynamic_radius_dual_pcg,
+        )
+
+        install_dynamic_radius_dual_pcg(
+            sim, args.inner, residual_forwarding=args.residual_forwarding
+        )
+    else:
+        install_dual_state_local_pcg(
+            sim, args.inner, residual_forwarding=args.residual_forwarding
+        )
+    if not args.no_graph:
+        sim.enable_graph()
+    model.save(args.output / "model.npz")
+    np.savez_compressed(args.output / "motion.npz", **motion)
+    w = sim.worlds[0]
+    p = sim.runtime_batches[0].nonlocal_step
+    public = torch.as_tensor(w.public_order, device="cuda")
+    q, trial = [w.positions()], [w.positions()]
+    rows, status = [], "complete"
+    rest_volume = volumes(model.rest, motion["tet"])
+    try:
+        for frame in range(1, args.frames + 1):
+            if frame == args.audit_frame:
+                sim.graph = None
+                state = p.state
+
+                def audit_state(mode):
+                    state(mode)
+                    flags = p.batch.storage["count"].cpu().tolist()
+                    if any(row[2] for row in flags):
+                        raise RuntimeError(f"First failed transition {mode}: {flags}")
+
+                p.state = audit_state
+            target = model.rest.copy()
+            for side in (1, 2):
+                target[motion["group"] == side] += (
+                    motion["targets"][frame, side - 1] - motion["targets"][0, side - 1]
+                )
+            for world in sim.worlds:
+                world.set_targets(target)
+            sim.step()
+            q.append(w.positions())
+            trial.append(p.trial[0, public].cpu().numpy().copy())
+            row = metrics(w, motion, rest_volume, frame)
+            row["gap_max_mm_per_world"] = (
+                (
+                    (p.trial - p.anchor).norm(dim=-1).max(dim=1).values
+                    * 1000
+                    / model.units_per_meter
+                )
+                .cpu()
+                .tolist()
+            )
+            row["trial_negative_tets"] = int(
+                (volumes(trial[-1], motion["tet"]) / rest_volume <= 0).sum()
+            )
+            rows.append(row)
+            if frame % 20 == 0 or frame == args.frames:
+                print(json.dumps(row), flush=True)
+    except Exception as exc:
+        status = repr(exc)
+        torch.save(
+            {
+                "trial": p.trial.cpu(),
+                "anchor": p.anchor.cpu(),
+                "status": p.batch.storage["count"].cpu(),
+                "pcg_diagnostic": p.batch.compact_local.pcg.diagnostic.cpu(),
+                "motion_control": p.motion_dat.control.cpu(),
+                "radius_control": (
+                    p.retained_dat.batch.search_cache.control.cpu()
+                    if args.dat == "radius"
+                    else None
+                ),
+            },
+            args.output / "failure.pt",
+        )
+    finally:
+        np.savez_compressed(
+            args.output / "trajectory.npz",
+            q=np.asarray(q),
+            trial=np.asarray(trial),
+            dt=args.dt,
+        )
+        report = dict(
+            status=status,
+            completed_frames=len(rows),
+            requested_frames=args.frames,
+            worlds=args.worlds,
+            outer=args.outer,
+            inner=args.inner,
+            dt=args.dt,
+            substeps=1,
+            rf=args.residual_forwarding,
+            coarse=False,
+            persistent_trial=False,
+            dat=args.dat,
+            cache_capacity=sim.runtime_batches[0].search_cache.capacity,
+            length_unit=model.length_unit,
+            timing="No manual GPU timing; use Nsight",
+            rows=rows,
+        )
+        (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(status, "completed frames", len(rows), flush=True)
+    if status != "complete":
+        raise RuntimeError(status)
+
+
+if __name__ == "__main__":
+    main()
