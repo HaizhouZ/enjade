@@ -16,6 +16,8 @@ from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
 
 ap = argparse.ArgumentParser()
 ap.add_argument("directory", type=Path)
+ap.add_argument("--frame", type=int, default=11)
+ap.add_argument("--outer", type=int, default=4)
 a = ap.parse_args()
 meta = json.loads((a.directory / "run.json").read_text())
 m = Model.load(a.directory / "model.npz")
@@ -28,10 +30,10 @@ sim = Simulation(
 )
 install_dual_state_local_pcg(sim, meta["inner"], residual_forwarding=True)
 sim.enable_graph()
-for _ in range(10):
+for _ in range(a.frame - 1):
     sim.step()
 reference = np.load(a.directory / "trajectory.npz")["q"]
-np.testing.assert_array_equal(sim.worlds[0].positions(), reference[10])
+np.testing.assert_array_equal(sim.worlds[0].positions(), reference[a.frame - 1])
 sim.graph = None
 b = sim.runtime_batches[0]
 dual = b.nonlocal_step
@@ -98,8 +100,20 @@ def probe():
     count = int(v["ContactCounts"][0, 1].item())
     slots = v["SlotRows"][0, :count].long()
     normals = cpu(v["ContactData"][0, 3:6, slots]).T.astype(float)
+    # PCG reuses these channels for K(Jp); evaluate the physical force before
+    # classifying activity, then restore the complete frozen solver state.
+    pcg.base.initialize_rf(*b.args, 0)
+    np.testing.assert_allclose(cpu(pcg.residual).reshape(-1), f0, rtol=1e-6, atol=1e-6)
     response0 = cpu(v["ContactResponse"][0, :3, slots]).T.astype(float)
+    reset()
     active0 = np.einsum("ij,ij->i", response0, normals) > 0
+    ids = cpu(v["SlotIds"][0, :, slots]).T
+    weights = cpu(v["SlotWeights"][0, :, slots]).T.astype(float)
+    data = cpu(v["ContactData"][0, :, slots]).T.astype(float)
+    contact_state = cpu(v["SlotState"][0, :, slots]).T.astype(float)
+    keys = cpu(b.contact_slots.tensors["keys"][0, :, slots]).T
+    q0 = cpu(dual.trial)[0].astype(float)
+    gap0 = np.einsum("ij,ij->i", np.sum(weights[:, :, None] * q0[ids], axis=1), normals)
     rows = []
     scales = [0, 0.0001, 0.001, 0.01, 0.03125, 0.0625, 0.125, 0.25, 0.5, 0.75, 1]
     for label, step in [("rf_pcg", d), ("direct_fp64", exact)]:
@@ -148,6 +162,34 @@ def probe():
                     ),
                 )
             )
+            if alpha == 1:
+                q1 = cpu(dual.trial)[0].astype(float)
+                gap1 = np.einsum(
+                    "ij,ij->i", np.sum(weights[:, :, None] * q1[ids], axis=1), normals
+                )
+                fn = np.einsum("ij,ij->i", fc, normals)
+                examples = []
+                for index in np.argsort(fn)[-5:][::-1]:
+                    examples.append(
+                        dict(
+                            key=keys[index].tolist(),
+                            ids=ids[index].tolist(),
+                            owners=m.data["vertex_body"][ids[index]].tolist(),
+                            normal_force_N=float(fn[index]),
+                            normal_force_before_N=float(
+                                response0[index] @ normals[index]
+                            ),
+                            stiffness_N_m=float(contact_state[index, 3]),
+                            multiplier_normal_N=float(
+                                contact_state[index, :3] @ normals[index]
+                            ),
+                            radius_m=float(data[index, 15]),
+                            gap_before_m=float(gap0[index]),
+                            gap_after_m=float(gap1[index]),
+                            relaxation_m=float(data[index, 14]),
+                        )
+                    )
+                rows[-1]["strongest_contacts"] = examples
             print(rows[-1], flush=True)
     reset()
     np.testing.assert_array_equal(
@@ -160,8 +202,8 @@ def probe():
     )
     eig = np.linalg.eigvalsh((A + A.T) * 0.5)
     results.update(
-        frame=11,
-        outer=4,
+        frame=a.frame,
+        outer=a.outer,
         duplicates_unchanged=True,
         AL_and_geometry_frozen=True,
         rows=rows,
@@ -174,7 +216,7 @@ def probe():
         direct_linear_residual=float(np.linalg.norm(f0 - A @ exact)),
     )
     np.savez_compressed(
-        a.directory / "overshoot-frozen-system.npz",
+        a.directory / f"overshoot-frame{a.frame}-outer{a.outer}-system.npz",
         operator=A,
         rhs=f0,
         pcg=d,
@@ -184,16 +226,16 @@ def probe():
 
 
 def state(mode):
-    if mode == "trial_step" and outer == 4:
+    if mode == "trial_step" and outer == a.outer:
         probe()
     oldstate(mode)
 
 
 dual.state = state
 sim.step()
-np.testing.assert_array_equal(sim.worlds[0].positions(), reference[11])
+np.testing.assert_array_equal(sim.worlds[0].positions(), reference[a.frame])
 results["trajectory_bitwise_unchanged"] = True
-(a.directory / "overshoot-direction-scan.json").write_text(
+(a.directory / f"overshoot-frame{a.frame}-outer{a.outer}-scan.json").write_text(
     json.dumps(results, indent=2) + "\n"
 )
 print("Restored trajectory bitwise identical", flush=True)

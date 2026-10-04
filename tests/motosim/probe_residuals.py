@@ -40,6 +40,7 @@ values = b.compact_local.values
 layout = b.compact_local.layout
 rows = []
 saved = []
+physical_response = [None]
 
 
 def cpu(t):
@@ -121,6 +122,7 @@ def initialize(*args):
         groups[name] = dict(**summary(force), loaded_rows=int(np.sum(mask & loaded)))
     rows[-1]["contact_groups"] = groups
     rows[-1]["unassigned_plane_roundoff"] = summary(parts["contact"] - assembled)
+    physical_response[0] = response.copy()
 
 
 pcg.initialize = initialize
@@ -164,7 +166,7 @@ def current_rhs():
         count = int(cpu(values["ContactCounts"])[0, 1])
         slots = cpu(values["SlotRows"])[0, :count]
         normals = cpu(values["ContactData"])[0, 3:6][:, slots].T.astype(float)
-        before = cpu(backups["ContactResponse"])[0, :3][:, slots].T.astype(float)
+        before = physical_response[0]
         after = cpu(values["ContactResponse"])[0, :3][:, slots].T.astype(float)
         old_active = np.einsum("ij,ij->i", before, normals) > 0
         new_active = np.einsum("ij,ij->i", after, normals) > 0

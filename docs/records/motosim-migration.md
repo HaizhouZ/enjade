@@ -544,3 +544,23 @@ physical刷新中位增量W1 1.8125us/W8 6.5615us；GPU kernel累计+.85%/+1.53%
 | MIG-05 | high / P1 | 同一VV/VE特征由不同VT/EE路径舍入后漏合并 | 256旋转样本及W8、4队列排列真实生产geometry→publish通过；不同法向/距离与历史归属检查通过；W1/W8 60帧重放确定；DAT候选保持6行 | 已按公共特征规范化求值，保留原AVBD/DAT/代表历史，不移植IPC barrier权重累加 | done | y，参考IPC Toolkit修复 |
 
 本次两个代码反例已修复；sandwich非线性形变仍未解决，未确认它的主因，既有物理鲁棒性/性能目标ticket保持原open状态，不因本次局部回归通过而关闭。未加回溯、未调参数/预算、未commit。最终限定文件Ruff及git diff --check通过。
+
+
+## 提交后定位当前sandwich形变原因（2026-10-04）
+用户“commit 然后告诉我sandwich形变的原因”。先提交当前验证工作，commit 912deca；本轮随后只诊断当前results/motosim-ipc-fix/cloth_sandwich，不修改生产算法、参数或数学定义。
+- [x] 定位异常边/单元和发生帧，区别压缩与拉伸。
+- [x] 回放相同轨迹，分离trial更新、接触AL、DAT接受及弹性/接触/惯性残差；验证探针不改轨迹。
+- [x] 用针对性证据判别PCG未解完、非线性接触变化、DAT或材料问题，报告已证实与尚未证实的范围。
+依据dual-state-local-pcg、local-only-pcg、contact-storage、local-pcg-residual-forwarding、motosim-scenes合同及per-color/contact数学。保持此前无需回溯、保持参数/预算的要求；诊断中的隔离求值恢复全部状态后再前进。
+
+诊断工具同步修正：probe_overshoot支持--frame/--outer。共享contact action会覆盖ContactResponse前三通道，因此原探针在PCG结束后把该暂存当力判断active会误计；现overshoot在冻结快照内显式重新装配物理响应后恢复，probe_residuals保存initialize时的物理响应作比较。只修测试读取，不改生产力/求解；更新后的第11/12帧残差探针和第12帧outer18方向探针均验证最终轨迹与原保存q逐位一致。未依据错误的旧active计数作结论。
+
+当前直接原因证据（全部来自新0.5mm、正确B、IPC特征修复后轨迹）：
+1. 第10帧布的边长比仅.999137～1.001137，第11帧max1.14714，第12帧顶点5–16的5.000001mm边到8.470371mm（1.694074倍），第13帧全布max回到1.08776。这是撞击期间的瞬态异常，非初始网格固有拉伸。
+2. 上箱第11帧已受DAT保护停在center z=.01880579m，但按anchor差计算的帧入口竖直速度仍-.7239098m/s，dt=.01的惯性目标进入夹层。第12帧outer18，上箱的全部mesh接触当前未受载；其质量.01kg、m/dt²=100N/m，刚体z RHS=-1.06556177N，冻结精确平移=-.0106556177m。生产PCG得-.010657087m（10.66mm下移），软体最大步1.564882mm。未受载分支不含尚未压上的接触曲率，完整trial更新越过有效分支范围。
+3. 固定同一组候选/法向/权重/lambda/k和物理prior，不做搜索或AL，outer18软体RHS=.115608674N。5次RF-PCG的显式f-Ad残差=.014611595N（递推值=.014611593N），真实更新后非线性RHS=95.114565N；26个既有接触从未受载转受载。接触[1,220,339]的冻结法向gap从+.540320mm到-10.519829mm（trial量，不是accepted几何穿透），k=1600N/m、lambda_n=0、relaxation=.001995mm，fn从0到17.628534N，正好满足1600*(.5+10.519829-.001995)/1000。不是beta把这一条k增到异常量级，也不是新broadphase候选才出现。
+4. 同一375维生产matrix-free算子逐列重建，relative asymmetry=1.566e-10，谱[.007083333,64611.225]；FP64直接解线性残差5.35144e-9N。其完整更新仍产生87.697116N软体非线性残差、同一接触fn16.389171N。只消除这轮线性求解误差不能消除失稳；没有据此声称整个后续精确非线性轨迹已运行。
+5. 生产outer18在trial上推进AL后软体非线性RHS又升到190.7473N；下一轮刷新后的RHS248.0927N。outer19顶部对布合力z=-1000.2557N、底部+.1729N；outer20顶部0、底部+865.7059N（另有plane贡献）。这是trial在上下接触间往返过冲并更新AL的过程，非布的真实重力平衡力；outer20 contact RHS L2=175.575N、膜3.707N、弯曲.006516N、惯性.002457N，当前强迫来源是接触。
+6. outer20末5–16边在trial中已8.976718mm（1.7953倍）。DAT对两个顶点接受比例分别.0380095和1，anchor边变8.470371mm；DAT没有制造一个原本正常的trial边，而是在顶点分别截断后留下了已有大应变。DAT负责几何可行，不等于弹性平衡/应变约束；最终以固定20outer预算提交该anchor。
+
+证据：results/motosim-ipc-fix/cloth_sandwich/residual-frame{11,12}.{json,npz}、overshoot-frame12-outer18-{scan.json,system.npz}、deformation-cause.json。所有三次探针完整恢复后继续前进，最终q逐位等于原轨迹。本轮生产代码无变更，未加回溯、未改参数/预算。已定位当前异常的直接链路：完整trial步跨接触受载分支，刚体/布在上下接触间过冲，AL在该trial上推进，顶点DAT接受后仍留有应变。不能把原因简化为PCG5次没解够，或再次归因于已修复的面积数值错误。材料软硬会影响变形幅度，但本轮没有完成材料参数消融，不声称材料无任何贡献。MIG-01的非线性鲁棒性问题仍open；本轮为定位，不是生产修复。
