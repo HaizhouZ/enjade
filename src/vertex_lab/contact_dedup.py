@@ -26,6 +26,7 @@ class ResponseDedup:
     def refresh(self, first):
         b, g = self.batch, self.batch.search_cache.grouped
         w, W = b.worlds[0], b.size
+        b.contact_slots.retain(first, geometry=self.geometry, raw=self.raw)
         with torch.cuda.nvtx.range("stage/contact_refresh/geometry"):
             self.produce(
                 b.args[0],
@@ -39,6 +40,8 @@ class ResponseDedup:
                 self.geometry,
                 self.heads,
                 self.raw,
+                b.contact_slots.tensors["keys"],
+                b.contact_slots.tensors["table"],
             )
         with torch.cuda.nvtx.range("stage/contact_refresh/response_publish"):
             self.publish(

@@ -13,6 +13,7 @@ from .radius import local_pair_radius
 from .tile_runtime import pair_geometry
 from .tile_dat_geometry import reference_geometry
 from vertex_lab.tile_types import GeometryState
+from .tile_relative_accept import unknown, prepare_pair, accept_pair, cache_projection
 
 
 @T.macro
@@ -35,6 +36,14 @@ def emit_pair(
     BodyFactors=None,
     fused=False,
     aggregate=False,
+    Coefficients=None,
+    Previous=None,
+    Next=None,
+    Active=None,
+    ActiveCount=None,
+    Proposal=None,
+    Status=None,
+    cached_projection=False,
 ):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = state.integers, state.scalars, state.positions
@@ -114,6 +123,55 @@ def emit_pair(
                     reference_geometry(row, I, F, prepared)
                 for component in T.unroll(10):
                     state.dat_geometry[world, row, component] = prepared[component]
+                owners = T.alloc_local((4,), "int32")
+                c = T.alloc_local((4,), "float32")
+                gaps = T.alloc_local((4,), "float32")
+                normal_ref = T.alloc_local((3,), "float32")
+                n = Proposal.shape[1]
+                for h in T.unroll(4):
+                    idx = T.alloc_local((1,), "int32")
+                    unknown(ids[h], I, n, bodies, idx)
+                    owners[h] = idx[0]
+                for k in T.unroll(3):
+                    normal_ref[k] = prepared[k]
+                prepare_pair(
+                    kind,
+                    ids,
+                    owners,
+                    normal_ref,
+                    c,
+                    gaps,
+                    I,
+                    F,
+                    Proposal,
+                    Curve,
+                    state.dat_geometry,
+                    Coefficients,
+                    Status,
+                    world,
+                    row,
+                    n,
+                    bodies,
+                )
+                changed = T.alloc_local((1,), "bool")
+                accept_pair(
+                    kind,
+                    c,
+                    gaps,
+                    F[I[Field.dat_gamma]],
+                    owners,
+                    Previous,
+                    Next,
+                    world,
+                    changed,
+                )
+                if changed[0]:
+                    if cached_projection:
+                        cache_projection(
+                            ids, normal_ref, I, F, Coefficients, world, row
+                        )
+                    active_row = T.atomic_add(ActiveCount[world], 1, return_prev=True)
+                    Active[world, active_row] = row
                 if fused:
                     body_dat_pair(
                         row, I, F, D, Factors, prepared, Curve, BodyFactors, world
@@ -142,6 +200,14 @@ def scan_geometry(
     BodyFactors=None,
     fused=False,
     aggregate=False,
+    Coefficients=None,
+    Previous=None,
+    Next=None,
+    Active=None,
+    ActiveCount=None,
+    Proposal=None,
+    Status=None,
+    cached_projection=False,
 ):
     worlds = sizes.shape[0]
     n, ni, nf = (
@@ -212,12 +278,31 @@ def scan_geometry(
                         body_factors if fused else None,
                         fused,
                         aggregate,
+                        Coefficients,
+                        Previous,
+                        Next,
+                        Active,
+                        ActiveCount,
+                        Proposal,
+                        Status,
+                        cached_projection,
                     )
 
 
 @jit
 def make_prediction_geometry(
-    cache_cap, cap, kind, n, nf, ni, tile, worlds, dat_cap, bodies=0, fused=False
+    cache_cap,
+    cap,
+    kind,
+    n,
+    nf,
+    ni,
+    tile,
+    worlds,
+    dat_cap,
+    bodies=0,
+    fused=False,
+    cached_projection=False,
 ):
     aggregate = n <= 1024 and torch.cuda.get_device_capability()[0] >= 8
 
@@ -241,6 +326,14 @@ def make_prediction_geometry(
             (worlds if bodies else 1, n if bodies else 1, 5 if bodies else 1), "float32"
         ),
         BodyFactors: T.Tensor((worlds, max(1, bodies)), "float32"),
+        Coefficients: T.Tensor(
+            (worlds, dat_cap, 8), "float64" if cached_projection else "float32"
+        ),
+        Previous: T.Tensor((worlds, n + bodies), "float32"),
+        Next: T.Tensor((worlds, n + bodies), "float32"),
+        Active: T.Tensor((worlds, dat_cap), "int32"),
+        ActiveCount: T.Tensor((worlds,), "int32"),
+        Status: T.Tensor((worlds, 3), "int32"),
     ):
         batch = GeometryState(
             AllI, AllF, AllQ, AllCount, AllKeys, AllSettings, DATGeometry
@@ -261,6 +354,14 @@ def make_prediction_geometry(
             BodyFactors=BodyFactors,
             fused=fused,
             aggregate=aggregate,
+            Coefficients=Coefficients,
+            Previous=Previous,
+            Next=Next,
+            Active=Active,
+            ActiveCount=ActiveCount,
+            Proposal=D,
+            Status=Status,
+            cached_projection=cached_projection,
         )
 
     return main

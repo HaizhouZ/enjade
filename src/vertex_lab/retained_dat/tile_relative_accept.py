@@ -1,0 +1,539 @@
+# ruff: noqa: E741
+"""Monotone feasible acceptance of a frozen anchor-to-trial proposal."""
+
+import tilelang.language.common as T
+from vertex_lab.tile_backend import jit, grouped_jit
+from vertex_lab.fields import Field
+from vertex_lab.tile_body_dat import curve_fraction
+from .tile_contact import closest_triangle, edge_st
+
+
+@T.macro
+def unknown(v, I, n, bodies, out):
+    out[0] = v
+    if bodies:
+        owner = I[I[Field.vertex_body] + v]
+        if owner >= 0:
+            out[0] = n + owner
+
+
+@T.macro
+def accept_pair(kind, c, gaps, gamma, owners, previous, next_, w, changed):
+    bounds = T.alloc_local((4,), "float32")
+    for h in T.unroll(4):
+        bounds[h] = 1.0
+    for h in T.unroll(4):
+        if kind != 0 or h < 3:
+            a = T.if_then_else(kind == 0, 0, h // 2)
+            b = T.if_then_else(kind == 0, h + 1, 2 + h % 2)
+            closing = T.call_extern(
+                "float32", "__fadd_ru", T.max(-c[a], 0.0), T.max(-c[b], 0.0)
+            )
+            if closing > 0:
+                budget_base = T.call_extern("float32", "__fmul_rd", gamma, gaps[h])
+                budget_open_a = T.call_extern(
+                    "float32",
+                    "__fmaf_rd",
+                    T.max(c[a], 0.0),
+                    previous[w, owners[a]],
+                    budget_base,
+                )
+                budget = T.call_extern(
+                    "float32",
+                    "__fmaf_rd",
+                    T.max(c[b], 0.0),
+                    previous[w, owners[b]],
+                    budget_open_a,
+                )
+                if budget < closing:
+                    bound = T.max(
+                        0.0, T.call_extern("float32", "__fdiv_rd", budget, closing)
+                    )
+                    if c[a] < 0:
+                        bounds[a] = T.min(bounds[a], bound)
+                    if c[b] < 0:
+                        bounds[b] = T.min(bounds[b], bound)
+    changed[0] = False
+    for h in T.unroll(4):
+        if bounds[h] < 1.0:
+            changed[0] = True
+            T.atomic_min(next_[w, owners[h]], bounds[h])
+
+
+@T.macro
+def direction_coefficients(
+    kind, ids, owners, normal, c, D, Curve, w, n, bodies, precise=False
+):
+    if precise:
+        for h in T.unroll(4):
+            sign = T.if_then_else(T.if_then_else(kind == 0, h == 0, h < 2), 1.0, -1.0)
+            value = T.alloc_var("float64", init=0)
+            for k in T.unroll(3):
+                velocity = T.alloc_var("float32", init=D[w, ids[h], k])
+                if bodies:
+                    if owners[h] >= n:
+                        velocity = Curve[w, ids[h], k]
+                value += T.float64(sign) * T.float64(normal[k]) * T.float64(velocity)
+            if bodies:
+                if owners[h] >= n:
+                    norm = T.sqrt(
+                        T.float64(normal[0]) * T.float64(normal[0])
+                        + T.float64(normal[1]) * T.float64(normal[1])
+                        + T.float64(normal[2]) * T.float64(normal[2])
+                    )
+                    value -= 0.5 * norm * T.float64(Curve[w, ids[h], 3])
+            c[h] = T.float32(value)
+            if T.float64(c[h]) > value:
+                c[h] = T.call_extern(
+                    "float32", "nextafterf", c[h], -T.infinity("float32")
+                )
+    else:
+        for h in T.unroll(4):
+            sign = T.if_then_else(T.if_then_else(kind == 0, h == 0, h < 2), 1.0, -1.0)
+            value = T.alloc_var("float32", init=0)
+            for k in T.unroll(3):
+                velocity = T.alloc_var("float32", init=D[w, ids[h], k])
+                if bodies:
+                    if owners[h] >= n:
+                        velocity = Curve[w, ids[h], k]
+                value = T.call_extern(
+                    "float32",
+                    "__fmaf_rd",
+                    sign * normal[k],
+                    velocity,
+                    value,
+                )
+            if bodies:
+                if owners[h] >= n and Curve[w, ids[h], 3] > 0:
+                    squared = T.alloc_var("float32", init=0)
+                    for k in T.unroll(3):
+                        squared = T.call_extern(
+                            "float32",
+                            "__fmaf_ru",
+                            normal[k],
+                            normal[k],
+                            squared,
+                        )
+                    norm = T.call_extern("float32", "__fsqrt_ru", squared)
+                    remainder = T.call_extern(
+                        "float32",
+                        "__fmul_ru",
+                        0.5 * norm,
+                        Curve[w, ids[h], 3],
+                    )
+                    value = T.call_extern("float32", "__fsub_rd", value, remainder)
+            c[h] = value
+
+
+@T.macro
+def prepare_pair(
+    kind,
+    ids,
+    owners,
+    normal,
+    c,
+    gaps,
+    I,
+    F,
+    D,
+    Curve,
+    Geometry,
+    Coefficients,
+    Status,
+    w,
+    e,
+    n,
+    bodies,
+):
+    direction_coefficients(kind, ids, owners, normal, c, D, Curve, w, n, bodies)
+    unrestricted = T.alloc_var(
+        "bool",
+        init=(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+        >= 0.5,
+    )
+    for k in T.unroll(3):
+        unrestricted = unrestricted and T.call_extern("bool", "isfinite", normal[k])
+    for h in T.unroll(4):
+        a = T.if_then_else(kind == 0, 0, h // 2)
+        b = T.if_then_else(kind == 0, T.min(h + 1, 3), 2 + h % 2)
+        gaps[h] = 0
+        for k in T.unroll(3):
+            gaps[h] = T.call_extern(
+                "float32",
+                "__fmaf_rd",
+                normal[k],
+                F[I[Field.reference] + 3 * ids[a] + k],
+                gaps[h],
+            )
+            gaps[h] = T.call_extern(
+                "float32",
+                "__fmaf_rd",
+                -normal[k],
+                F[I[Field.reference] + 3 * ids[b] + k],
+                gaps[h],
+            )
+        closing = T.call_extern(
+            "float32", "__fadd_ru", T.max(-c[a], 0.0), T.max(-c[b], 0.0)
+        )
+        budget = T.call_extern("float32", "__fmul_rd", F[I[Field.dat_gamma]], gaps[h])
+        unrestricted = (
+            unrestricted
+            and gaps[h] >= 0
+            and budget >= closing
+            and T.call_extern("bool", "isfinite", gaps[h])
+            and T.call_extern("bool", "isfinite", c[h])
+        )
+    if not unrestricted:
+        gap64 = T.alloc_local((4,), "float64")
+        scales = T.alloc_local((4,), "float64")
+        repair = T.alloc_var(
+            "bool",
+            init=(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+            < 0.5,
+        )
+        for h in T.unroll(4):
+            a = T.if_then_else(kind == 0, 0, h // 2)
+            b = T.if_then_else(kind == 0, T.min(h + 1, 3), 2 + h % 2)
+            gap64[h] = 0
+            scales[h] = T.float64(F[I[Field.length_scale]])
+            for k in T.unroll(3):
+                ra = T.float64(F[I[Field.reference] + 3 * ids[a] + k])
+                rb = T.float64(F[I[Field.reference] + 3 * ids[b] + k])
+                gap64[h] += T.float64(normal[k]) * (ra - rb)
+                scales[h] = T.max(scales[h], T.max(T.abs(ra), T.abs(rb)))
+            if gap64[h] < 0:
+                repair = True
+        if repair:
+            p0 = T.alloc_local((3,), "float64")
+            p1 = T.alloc_local((3,), "float64")
+            p2 = T.alloc_local((3,), "float64")
+            p3 = T.alloc_local((3,), "float64")
+            nearest = T.alloc_local((3,), "float64")
+            sep = T.alloc_local((3,), "float64")
+            st = T.alloc_local((2,), "float64")
+            for k in T.unroll(3):
+                origin = T.float64(F[I[Field.reference] + 3 * ids[0] + k])
+                p0[k] = 0
+                p1[k] = T.float64(F[I[Field.reference] + 3 * ids[1] + k]) - origin
+                p2[k] = T.float64(F[I[Field.reference] + 3 * ids[2] + k]) - origin
+                p3[k] = T.float64(F[I[Field.reference] + 3 * ids[3] + k]) - origin
+            if kind == 0:
+                closest_triangle(p1, p2, p3, p0, nearest, "float64")
+                for k in T.unroll(3):
+                    sep[k] = -nearest[k]
+            else:
+                edge_st(
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    st,
+                    1e-24 * F[I[Field.length_scale]] * F[I[Field.length_scale]],
+                    "float64",
+                )
+                for k in T.unroll(3):
+                    nearest[k] = p2[k] + st[1] * (p3[k] - p2[k])
+                    sep[k] = st[0] * p1[k] - nearest[k]
+            length = T.sqrt(sep[0] * sep[0] + sep[1] * sep[1] + sep[2] * sep[2])
+            for k in T.unroll(3):
+                normal[k] = T.float32(sep[k] / T.max(length, 1e-30))
+                Geometry[w, e, k] = normal[k]
+                Geometry[w, e, 3 + k] = T.float32(
+                    nearest[k] + T.float64(F[I[Field.reference] + 3 * ids[0] + k])
+                )
+                Geometry[w, e, 6 + k] = T.float32(sep[k])
+            if length < 1e-14 * F[I[Field.length_scale]]:
+                T.atomic_or(Status[w, 2], 32)
+        for k in T.unroll(3):
+            if not T.call_extern("bool", "isfinite", normal[k]):
+                T.atomic_or(Status[w, 2], 32)
+        direction_coefficients(
+            kind, ids, owners, normal, c, D, Curve, w, n, bodies, True
+        )
+        for h in T.unroll(4):
+            a = T.if_then_else(kind == 0, 0, h // 2)
+            b = T.if_then_else(kind == 0, T.min(h + 1, 3), 2 + h % 2)
+            value = T.alloc_var("float64", init=gap64[h])
+            if repair:
+                value = 0
+                for k in T.unroll(3):
+                    ra = T.float64(F[I[Field.reference] + 3 * ids[a] + k])
+                    rb = T.float64(F[I[Field.reference] + 3 * ids[b] + k])
+                    value += T.float64(normal[k]) * (ra - rb)
+            if value < -8e-7 * scales[h]:
+                T.atomic_or(Status[w, 2], 32)
+            gaps[h] = T.max(0.0, T.float32(value))
+            if T.float64(gaps[h]) > value and value > 0:
+                gaps[h] = T.call_extern("float32", "nextafterf", gaps[h], 0.0)
+    for h in T.unroll(4):
+        Coefficients[w, e, h] = gaps[h]
+        Coefficients[w, e, 4 + h] = c[h]
+
+
+@T.macro
+def cache_projection(ids, normal, I, F, Coefficients, w, e):
+    """Experiment-only sufficient geometry after final normal repair."""
+    scale = T.alloc_var("float64", init=F[I[Field.length_scale]])
+    for h in T.unroll(4):
+        value = T.alloc_var("float64", init=0)
+        for k in T.unroll(3):
+            position = T.float64(F[I[Field.reference] + 3 * ids[h] + k])
+            origin = T.float64(F[I[Field.reference] + 3 * ids[0] + k])
+            value += T.float64(normal[k]) * (position - origin)
+            scale = T.max(scale, T.abs(position))
+        if h > 0:
+            Coefficients[w, e, h - 1] = value
+    Coefficients[w, e, 3] = scale
+
+
+@jit
+def make_vectors(worlds, n, bodies, ni, nf, planes, mode):
+    extent = n + bodies
+
+    @T.prim_func
+    def main(
+        I: T.Tensor((worlds, ni), "int32"),
+        F: T.Tensor((worlds, nf), "float32"),
+        D: T.Tensor((worlds, n, 3), "float32"),
+        Curve: T.Tensor((worlds, n if bodies else 1, 5), "float32"),
+        Table: T.Tensor((worlds, max(1, planes), 22), "float32"),
+        Previous: T.Tensor((worlds, extent), "float32"),
+        Next: T.Tensor((worlds, extent), "float32"),
+        Caps: T.Tensor((worlds, extent), "float32"),
+        Factors: T.Tensor((worlds, n), "float32"),
+        BodyFactors: T.Tensor((worlds, max(1, bodies)), "float32"),
+        ActiveCount: T.Tensor((worlds,), "int32"),
+    ):
+        with T.Kernel(T.ceildiv(extent, 128), worlds, threads=128) as (block, w):
+            for lane in T.Parallel(128):
+                v = block * 128 + lane
+                if v < extent:
+                    if mode == "initialize":
+                        Previous[w, v], Next[w, v], Caps[w, v] = 0, 1, 1
+                        if v == 0:
+                            ActiveCount[w] = 0
+                    elif mode == "reset":
+                        Previous[w, v] = Next[w, v]
+                        Next[w, v] = Caps[w, v]
+                    elif mode == "publish":
+                        if v < n:
+                            Factors[w, v] = Next[w, v]
+                        else:
+                            BodyFactors[w, v - n] = Next[w, v]
+                    elif mode == "planes":
+                        if v < n:
+                            index = T.alloc_var("int32", init=v)
+                            rigid = T.alloc_var("bool", init=False)
+                            if bodies:
+                                owner = I[w, I[w, Field.vertex_body] + v]
+                                if owner >= 0:
+                                    index = n + owner
+                                    rigid = True
+                            cap = T.alloc_var("float32", init=1)
+                            for plane in T.serial(planes):
+                                budget = T.alloc_var(
+                                    "float64", init=-T.float64(Table[w, plane, 7])
+                                )
+                                closing = T.alloc_var("float64", init=0)
+                                curvature = T.alloc_var("float32", init=0)
+                                if bodies:
+                                    if rigid:
+                                        curvature = Curve[w, v, 3]
+                                for k in T.unroll(3):
+                                    budget += T.float64(Table[w, plane, k]) * T.float64(
+                                        F[w, I[w, Field.reference] + 3 * v + k]
+                                    )
+                                    velocity = T.alloc_var("float32", init=D[w, v, k])
+                                    if bodies:
+                                        if rigid:
+                                            velocity = Curve[w, v, k]
+                                    closing -= T.float64(
+                                        Table[w, plane, k]
+                                    ) * T.float64(velocity)
+                                t = T.alloc_local((1,), "float32")
+                                curve_fraction(
+                                    T.float32(closing),
+                                    curvature,
+                                    T.float32(budget),
+                                    F[w, I[w, Field.dat_gamma]],
+                                    t,
+                                )
+                                cap = T.min(cap, t[0])
+                            T.atomic_min(Caps[w, index], cap)
+                            T.atomic_min(Next[w, index], cap)
+
+    return main
+
+
+@jit
+def make_pairs(worlds, n, bodies, ni, nf, cap, prepare, cached_projection=False):
+    extent = n + bodies
+    jobs = min(T.ceildiv(cap, 128), max(8, 128 // worlds))
+
+    @T.prim_func
+    def main(
+        AllI: T.Tensor((worlds, ni), "int32"),
+        AllF: T.Tensor((worlds, nf), "float32"),
+        D: T.Tensor((worlds, n, 3), "float32"),
+        Curve: T.Tensor((worlds, n if bodies else 1, 5), "float32"),
+        Geometry: T.Tensor((worlds, cap, 10), "float32"),
+        Coefficients: T.Tensor(
+            (worlds, cap, 8), "float64" if cached_projection else "float32"
+        ),
+        Previous: T.Tensor((worlds, extent), "float32"),
+        Next: T.Tensor((worlds, extent), "float32"),
+        Status: T.Tensor((worlds, 3), "int32"),
+        Active: T.Tensor((worlds, cap), "int32"),
+        ActiveCount: T.Tensor((worlds,), "int32"),
+    ):
+        with T.Kernel(jobs, worlds, threads=128) as (block, w):
+            I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
+            F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
+            count = T.alloc_var("int32", init=I[Field.candidate_count])
+            if not prepare:
+                count = ActiveCount[w]
+            for step in T.serial(T.ceildiv(count, jobs * 128)):
+                for lane in T.Parallel(128):
+                    row = (step * jobs + block) * 128 + lane
+                    if row < count:
+                        e = T.alloc_var("int32", init=row)
+                        if not prepare:
+                            e = Active[w, row]
+                        kind = I[I[Field.dat_candidates] + 5 * e]
+                        ids = T.alloc_local((4,), "int32")
+                        owners = T.alloc_local((4,), "int32")
+                        c = T.alloc_local((4,), "float32")
+                        gaps = T.alloc_local((4,), "float32")
+                        normal = T.alloc_local((3,), "float32")
+                        for k in T.unroll(3):
+                            normal[k] = Geometry[w, e, k]
+                        for h in T.unroll(4):
+                            ids[h] = I[I[Field.dat_candidates] + 5 * e + 1 + h]
+                            idx = T.alloc_local((1,), "int32")
+                            unknown(ids[h], I, n, bodies, idx)
+                            owners[h] = idx[0]
+                        if prepare:
+                            prepare_pair(
+                                kind,
+                                ids,
+                                owners,
+                                normal,
+                                c,
+                                gaps,
+                                I,
+                                F,
+                                D,
+                                Curve,
+                                Geometry,
+                                Coefficients,
+                                Status,
+                                w,
+                                e,
+                                n,
+                                bodies,
+                            )
+                        else:
+                            for h in T.unroll(4):
+                                gaps[h], c[h] = (
+                                    Coefficients[w, e, h],
+                                    Coefficients[w, e, 4 + h],
+                                )
+                        changed = T.alloc_local((1,), "bool")
+                        accept_pair(
+                            kind,
+                            c,
+                            gaps,
+                            F[I[Field.dat_gamma]],
+                            owners,
+                            Previous,
+                            Next,
+                            w,
+                            changed,
+                        )
+                        if prepare:
+                            if changed[0]:
+                                if cached_projection:
+                                    cache_projection(
+                                        ids, normal, I, F, Coefficients, w, e
+                                    )
+                                slot = T.atomic_add(ActiveCount[w], 1, return_prev=True)
+                                Active[w, slot] = e
+
+    return main
+
+
+@grouped_jit
+def make_relax(worlds, n, bodies, ni, nf, cap):
+    extent = n + bodies
+
+    @T.prim_func
+    def main(
+        AllI: T.Tensor((worlds, ni), "int32"),
+        AllF: T.Tensor((worlds, nf), "float32"),
+        Coefficients: T.Tensor((worlds, cap, 8), "float32"),
+        Previous: T.Tensor((worlds, extent), "float32"),
+        Next: T.Tensor((worlds, extent), "float32"),
+        Caps: T.Tensor((worlds, extent), "float32"),
+        Active: T.Tensor((worlds, cap), "int32"),
+        ActiveCount: T.Tensor((worlds,), "int32"),
+        Factors: T.Tensor((worlds, n), "float32"),
+        BodyFactors: T.Tensor((worlds, max(1, bodies)), "float32"),
+        Passes: T.int32,
+    ):
+        with T.Kernel(worlds, threads=256) as w:
+            prior = T.alloc_shared((1, extent), "float32")
+            accepted = T.alloc_shared((1, extent), "float32")
+            I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
+            F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
+            for v in T.Parallel(extent):
+                accepted[0, v] = Next[w, v]
+            T.sync_threads()
+            for iteration in T.serial(Passes - 1):
+                for v in T.Parallel(extent):
+                    prior[0, v] = accepted[0, v]
+                    accepted[0, v] = Caps[w, v]
+                T.sync_threads()
+                for step in T.serial(T.ceildiv(ActiveCount[w], 256)):
+                    for lane in T.Parallel(256):
+                        row = step * 256 + lane
+                        if row < ActiveCount[w]:
+                            e = Active[w, row]
+                            kind = I[I[Field.dat_candidates] + 5 * e]
+                            owners = T.alloc_local((4,), "int32")
+                            c = T.alloc_local((4,), "float32")
+                            gaps = T.alloc_local((4,), "float32")
+                            for h in T.unroll(4):
+                                idx = T.alloc_local((1,), "int32")
+                                unknown(
+                                    I[I[Field.dat_candidates] + 5 * e + 1 + h],
+                                    I,
+                                    n,
+                                    bodies,
+                                    idx,
+                                )
+                                owners[h] = idx[0]
+                                c[h] = Coefficients[w, e, 4 + h]
+                                gaps[h] = Coefficients[w, e, h]
+                            changed = T.alloc_local((1,), "bool")
+                            accept_pair(
+                                kind,
+                                c,
+                                gaps,
+                                F[I[Field.dat_gamma]],
+                                owners,
+                                prior,
+                                accepted,
+                                0,
+                                changed,
+                            )
+                T.sync_threads()
+            for v in T.Parallel(extent):
+                if Passes > 1:
+                    Previous[w, v] = prior[0, v]
+                Next[w, v] = accepted[0, v]
+                if v < n:
+                    Factors[w, v] = accepted[0, v]
+                else:
+                    BodyFactors[w, v - n] = accepted[0, v]
+
+    return main

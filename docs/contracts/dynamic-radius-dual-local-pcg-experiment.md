@@ -2,11 +2,11 @@
 
 The single retained dual-state PCG DAT path, selected by the user (2026-10-02). Retain the dual-state LocalPCG contract except for the explicitly selected DAT/search owner below. No coarse, persistent trial, material/dt/budget changes. RF is off for the initial comparison; user subsequently authorizes explicit RF selection through [local RF](local-pcg-residual-forwarding.md).
 
-1. Bind anchor/reference and D=trial-anchor after prediction and after each complete local PCG solve. The retained grouped search reads these actual endpoints; local pair radii are physical margin plus endpoint motion bounds. Preserve its original per-primitive AABBs, cache guard/slack, exclusions, FP32 reference geometry and four-endpoint halfspace truncation.
-2. Run this retained search/truncation once and publish anchor once through the existing state transition. There is no independent motion-validation pipeline or extra native physical search. No new CCD/inversion guard, fallback or changed truncation formula. This preserves the historical fast DAT scope and limitations; dynamic coverage is not proof that its numerical truncation is universally collision-free.
+1. Bind anchor/reference and D=trial-anchor after prediction and after each complete local PCG solve. The retained grouped search reads these actual endpoints; local pair radii are physical margin plus endpoint motion bounds. Preserve its per-primitive AABBs, cache guard/slack and exclusions. Acceptance is owned by [dual-state DAT acceptance](dual-state-dat-acceptance.md), authorized 2026-10-04, with common-motion compatibility and checked reference normals.
+2. Run this retained search/truncation once and publish anchor once through the existing state transition. There is no independent motion-validation pipeline or extra native physical search. No new CCD/inversion guard or fallback. The old independent fixed-plane truncation is replaced by the authorized relative-motion acceptance. This preserves the historical fast DAT scope and limitations; dynamic coverage is not proof that its numerical truncation is universally collision-free.
 3. Refresh physical contact geometry at accepted anchor using that same retained candidate queue and existing physical margin/AVBD slot laws; warmstart on first outer only. Bind trial before original contact preparation/LocalPCG. AL update and velocity commitment remain unchanged.
 4. Alias native batch buffers directly; no world replication/repacking or old PCG executor. Contact slots and material caches remain owned by current native runtime. The experiment registers its mutable retained-search buffers under dual-state storage for graph capture restoration.
-5. Validate actual D/norm binding, fixed-anchor changing-trial coverage, retained same-candidate factor oracle, trial/history isolation, one prediction plus one DAT per outer, contact on anchor, world failure isolation, and eager/graph replay. Nsight only for timing: paired restored original-grasp-v3 frame109, dt1/120,20x5,W1/W8,capacity262144, identical inputs except DAT owner. Report nonlinear trajectory differences without claiming equal outputs or equal grasp quality.
+5. Validate actual D/norm binding, fixed-anchor changing-trial coverage, retained same-candidate relative-acceptance oracle, trial/history isolation, one prediction plus one DAT per outer, contact on anchor, world failure isolation, and eager/graph replay. Nsight only for timing: paired restored original-grasp-v3 frame109, dt1/120,20x5,W1/W8,capacity262144, identical inputs except DAT owner. Report nonlinear trajectory differences without claiming equal outputs or equal grasp quality.
 
 The active DAT implementation resides in `src/vertex_lab/retained_dat/`. It accepts a native runtime batch only; the retired standalone-workspace adapter is removed.
 
@@ -18,7 +18,7 @@ SM80+的小布局可在warp内合并同一地址的整数队列计数：每条�
 
 小几何搜索树的grow允许单world协作块在共享内存执行：叶节点仍仅在原dirty/outside判定下按同一slack扩张；内部节点按静态树深度自底向上传播子节点包围盒与dirty，保留已有包围盒不缩小。全部传播完成才发布，不改变query范围/候选/缓存有效性。大树保留原原子祖先传播。
 
-小含刚体布局(n<=1024且body数<=8)允许在候选几何发布时立即执行同一DAT逐对截断，所有候选仍写入原诊断队列/geometry、保持overflow检查。位移、参考几何及curve已冻结，所有factor已在advance前初始化；各对仅以atomic min相交，几何生产与截断融合不依赖其他候选或候选总数。header仍在完整发布后更新；平面截断和anchor提交仍等待所有候选完成。普通大布局保留原分阶段接口。不得省略零响应候选或改变divide/curve_fraction公式。
+候选geometry完整发布后才启动双状态接受；不再在小含刚体geometry生产中融合旧的独立固定平面截断。所有候选仍写入原诊断队列，保持overflow检查；新的相对接受pass需要统一的发布边界。
 
 协作树grow使用原树静态level映射；同层节点互不为父子，叶列表无重复，所以层内读子/写父不互相覆盖。共享内存显式barrier分别放在装载后、叶发布后和每一层完成后，不允许在按节点/dirty分支内插入部分block屏障。该kernel使用已有显式同步编译策略。
 

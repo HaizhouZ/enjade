@@ -32,7 +32,7 @@
     "self_contact": true,
     "plane_radius": 0.044999999494757505,
     "plane_margin": 0.0949999994947575,
-    "plane_friction": 0.2,
+    "plane_friction": 0.7,
     "plane_damping": 0,
     "plane_frozen": true,
     "dat_epsilon": 0.001,

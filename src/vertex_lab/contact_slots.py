@@ -21,6 +21,7 @@ class ContactSlots:
             data=(16, w.cap),
             state=(4, w.cap),
             seen=(w.cap,),
+            episode=(w.cap,),
             free=(w.cap,),
             free_count=(),
             previous=(w.cap,),
@@ -39,7 +40,7 @@ class ContactSlots:
             key = "contact_slot_" + name
             dtype = (
                 torch.float32
-                if name in ("weights", "data", "state")
+                if name in ("weights", "data", "state", "episode")
                 else torch.uint32
                 if name == "mask"
                 else torch.int32
@@ -90,6 +91,7 @@ class ContactSlots:
             SlotIds=self.tensors["ids"],
             SlotWeights=self.tensors["weights"],
             SlotState=self.tensors["state"],
+            SlotEpisode=self.tensors["episode"],
             ContactCounts=self.batch.storage["count"],
         )
 
@@ -132,12 +134,53 @@ class ContactSlots:
             local.values["ContactPrevious"],
             self.tensors["order_rank"],
             self.tensors["response_heads"],
+            self.tensors["episode"],
         ]
         self.geometry = None
         if b.search_cache is not None:
             if b.search_cache.grouped is not None:
                 self.geometry = b.search_cache.grouped
                 return
+
+    def retain(self, first, *, geometry=None, raw=None):
+        """Publish previous live identities before discovering new contacts."""
+        from dataclasses import fields
+        from .tile_types import ContactSlots as Views
+        from .tile_contact_persistence import make_persistent_geometry
+
+        b, w = self.batch, self.batch.worlds[0]
+        dedup = raw is not None
+        if not hasattr(self, "retained_kernels"):
+            self.retained_kernels = {}
+            self.retained_geometry = torch.empty((b.size, 1, 10), device="cuda")
+            self.retained_raw = torch.empty(
+                (b.size, 1, 4), device="cuda", dtype=torch.int32
+            )
+        if dedup not in self.retained_kernels:
+            self.retained_kernels[dedup] = make_persistent_geometry(
+                b.size, w.n, w.ni, w.nf, w.cap, w.nc, self.layout, dedup
+            )
+        with torch.cuda.nvtx.range("stage/contact_refresh/persistent_geometry"):
+            self.retained_kernels[dedup](
+                b.args[0].view(b.size, w.ni),
+                b.args[1].view(b.size, w.nf),
+                b.args[2].view(b.size, w.n, 3),
+                b.storage["count"],
+                b.storage["keys"],
+                b.storage["settings"],
+                *(
+                    b.storage["degrees"]
+                    if f.name == "degrees"
+                    else self.tensors[f.name]
+                    for f in fields(Views)
+                ),
+                self.tensors["previous"],
+                self.tensors["episode"],
+                geometry if dedup else self.retained_geometry,
+                self.tensors["response_heads"],
+                raw if dedup else self.retained_raw,
+                int(first),
+            )
 
     def begin(self, first, prediction):
         if self.geometry is not None:

@@ -7,7 +7,7 @@ from .tile_backend import jit
 from .fields import Field
 from .tile_runtime import pair_geometry
 from .tile_dat_geometry import reference_geometry
-from .tile_contact_slots import publish_geometry, slot_hash
+from .tile_contact_slots import publish_geometry, find_slot
 from .tile_contact_dedup import canonical_feature_geometry, stage_response
 from .tile_types import GeometryState, ContactPair, ContactSlots, ContactModel
 
@@ -30,26 +30,7 @@ def write_new_contact(state, pair, row):
 
 @T.macro
 def write_slot_contact(state, pair, row, world, first, slots, model):
-    cap, hash_size = slots.keys.shape[2], slots.table.shape[1]
-    location = T.alloc_var(
-        "int32", init=slot_hash(pair.kind, pair.left, pair.right, hash_size)
-    )
-    slot = T.alloc_var("int32", init=-1)
-    searching = T.alloc_var("int32", init=1)
-    attempts = T.alloc_var("int32", init=0)
-    while searching != 0 and attempts < hash_size:
-        found = slots.table[world, location]
-        if found >= cap:
-            searching = 0
-        elif (
-            slots.keys[world, 0, found] == pair.kind
-            and slots.keys[world, 1, found] == pair.left
-            and slots.keys[world, 2, found] == pair.right
-        ):
-            slot = found
-            searching = 0
-        location = (location + 1) & (hash_size - 1)
-        attempts += 1
+    slot = find_slot(pair.kind, pair.left, pair.right, world, slots.keys, slots.table)
     slots.rows[world, row] = slot
     if slot >= 0:
         slots.seen[world, slot] = slots.control[world, 0]
@@ -91,6 +72,7 @@ def emit_pair(
     first,
     cache_dat_geometry=True,
     response_groups=None,
+    persistent=None,
 ):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = state.integers, state.scalars, state.positions
@@ -166,8 +148,17 @@ def emit_pair(
                         state.dat_geometry[world, row, component] = prepared[component]
             else:
                 T.atomic_or(count[2], 1)
-            if distance[0] > 1e-12 * F[I[Field.length_scale]] and (
-                kind == 0 or left < right
+            existing = T.alloc_var("int32", init=-1)
+            if slots is not None:
+                existing = find_slot(kind, left, right, world, slots.keys, slots.table)
+            elif persistent is not None:
+                existing = find_slot(
+                    kind, left, right, world, persistent[0], persistent[1]
+                )
+            if (
+                existing < 0
+                and distance[0] > 1e-12 * F[I[Field.length_scale]]
+                and (kind == 0 or left < right)
             ):
                 contact = T.alloc_var("int32", init=0)
                 if response_groups is not None:
@@ -215,6 +206,7 @@ def scan_geometry(
     jobs_limit=4,
     cache_dat_geometry=True,
     response_groups=None,
+    persistent=None,
 ):
     worlds = sizes.shape[0]
     n, ni, nf = (
@@ -280,6 +272,7 @@ def scan_geometry(
                         first,
                         cache_dat_geometry,
                         response_groups,
+                        persistent,
                     )
 
 

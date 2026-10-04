@@ -21,6 +21,7 @@ def main():
     ap.add_argument("case", choices=CASES)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--frames", type=int)
+    ap.add_argument("--cheap-trial", action="store_true")
     ap.add_argument("--outer", type=int, default=20)
     ap.add_argument("--inner", type=int, default=5)
     ap.add_argument("--cache-capacity", type=int, default=262144)
@@ -41,6 +42,8 @@ def main():
             for path in (Path(__file__), Path(__file__).with_name("scenes.py"))
         },
         executed_steps=steps,
+        cheap_trial=args.cheap_trial,
+        dat_acceptance="relative-motion-monotone-4-pass",
         outer=args.outer,
         inner=args.inner,
         complete_duration=steps >= meta["frames"],
@@ -58,6 +61,11 @@ def main():
         cache_capacity=args.cache_capacity,
     )
     install_dual_state_local_pcg(sim, args.inner, residual_forwarding=True)
+    cheap = None
+    if args.cheap_trial:
+        from cheap_trial import install
+
+        cheap = install(sim, args.outer)[0]
     sim.enable_graph()
     w = sim.worlds[0]
     q = [w.positions()]
@@ -155,6 +163,14 @@ def main():
                 int(np.sum(np.any(owners == b, axis=1) & np.any(owners < 0, axis=1)))
                 for b in range(len(m.bodies))
             ]
+        if cheap is not None:
+            row["trial_alpha"] = cheap.trace[0, :, 0].cpu().tolist()
+            row["trial_anchor_max_m"] = float(
+                (cheap.dual.trial - cheap.dual.anchor)[0, : m.soft_vertex_count]
+                .norm(dim=1)
+                .max()
+                .item()
+            )
         rows.append(row)
         if f % 30 == 0:
             print(row, flush=True)

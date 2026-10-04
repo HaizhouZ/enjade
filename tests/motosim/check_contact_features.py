@@ -115,6 +115,8 @@ def check(points, label):
             geometry,
             heads,
             raw,
+            args[9],
+            args[18],
         )
         # Six DAT candidates survive; only physical responses are canonicalized.
         np.testing.assert_array_equal(counts[:, 0].cpu(), 6)

@@ -219,6 +219,8 @@ class GroupedCache:
             self.sizes,
             predict,
         )
+        if not self.prediction:
+            self.store.retain(self.first)
         # Flatten only at the kernel ABI boundary. All callers use named views.
         slot_args = (
             ()

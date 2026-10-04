@@ -164,6 +164,8 @@ def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind):
         Geometry: T.Tensor((worlds, cap, 10), "float32"),
         Heads: T.Tensor((worlds, n + 1), "int32"),
         Raw: T.Tensor((worlds, cap, 4), "int32"),
+        SlotKeys: T.Tensor((worlds, 3, cap), "int32"),
+        SlotTable: T.Tensor((worlds, 1 << (2 * cap - 1).bit_length()), "int32"),
     ):
         batch = GeometryState(I, F, Q, Count, Keys, Settings, Geometry)
         scan_geometry(
@@ -176,6 +178,7 @@ def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind):
             jobs_limit=max(1, 128 // worlds) if n <= 1024 else 4,
             cache_dat_geometry=False,
             response_groups=(Heads, Raw),
+            persistent=(SlotKeys, SlotTable),
         )
 
     return main

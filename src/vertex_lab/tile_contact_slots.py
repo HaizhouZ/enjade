@@ -8,6 +8,11 @@ from .tile_math import dot
 from .precompute_math import sym_index
 from .tile_types import ContactModel, ContactSlots
 
+# MotoSim Outer defaults; separate from AVBD's warmstart gamma in Settings[6].
+EPISODE_DECAY = 0.9
+EPISODE_THRESHOLD = 0.01
+EPISODE_GAP_TOLERANCE = 64 * 2**-23
+
 
 @T.macro
 def slot_hash(kind, left, right, size):
@@ -19,6 +24,29 @@ def slot_hash(kind, left, right, size):
         )
         & T.uint32(size - 1)
     )
+
+
+@T.macro
+def find_slot(kind, left, right, world, keys, table):
+    cap, size = keys.shape[2], table.shape[1]
+    location = T.alloc_var("int32", init=slot_hash(kind, left, right, size))
+    slot = T.alloc_var("int32", init=-1)
+    searching = T.alloc_var("int32", init=1)
+    attempts = T.alloc_var("int32", init=0)
+    while searching != 0 and attempts < size:
+        found = table[world, location]
+        if found >= cap:
+            searching = 0
+        elif (
+            keys[world, 0, found] == kind
+            and keys[world, 1, found] == left
+            and keys[world, 2, found] == right
+        ):
+            slot = found
+            searching = 0
+        location = (location + 1) & (size - 1)
+        attempts += 1
+    return slot
 
 
 @T.macro
@@ -190,6 +218,7 @@ def make_slot_stage(
         IncPrevious: T.Tensor((1, cap * 4, 2, worlds), "float32"),
         OrderRank: T.Tensor((worlds, cap * 4), "int32"),
         ResponseHeads: T.Tensor((worlds, n + 1), "int32"),
+        Episode: T.Tensor((worlds, cap), "float32"),
         first: T.int32,
         reference: T.int32,
     ):
@@ -265,6 +294,7 @@ def make_slot_stage(
                                 slot = Free[world, available - 1]
                                 Rows[world, row] = slot
                                 Seen[world, slot] = Control[world, 0]
+                                Episode[world, slot] = 1.0
                                 for corner in T.unroll(4):
                                     OrderRank[world, 4 * slot + corner] = -1
                                 for k in T.unroll(3):
@@ -338,6 +368,15 @@ def make_slot_stage(
                                     State[world, k, slot] = force[k]
                                     if not T.abs(force[k]) < T.infinity("float32"):
                                         T.atomic_or(Counts[world, 2], 2)
+                                # MotoSim episode lifetime, independent of AVBD warmstart gamma.
+                                Episode[world, slot] = T.if_then_else(
+                                    depth
+                                    >= -EPISODE_GAP_TOLERANCE
+                                    * F[world, layout[Field.length_scale]]
+                                    or fn > 0,
+                                    1.0,
+                                    Episode[world, slot] * EPISODE_DECAY,
+                                )
                                 if dot(force, normal) > 0:
                                     State[world, 3, slot] += Settings[world, 5] * T.max(
                                         depth, 0.0
@@ -375,6 +414,7 @@ def make_slot_response(n, worlds, ni, cap, colors, bodies=0):
         SlotState: T.Tensor((worlds, 4, cap), "float32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
         ContactCounts: T.Tensor((worlds, 3), "int32"),
+        SlotEpisode: T.Tensor((worlds, cap), "float32"),
     ):
         with T.Kernel(response_blocks, packs) as (bx, wp):
             live_extent = T.alloc_var("int32", init=0)
@@ -446,18 +486,20 @@ def make_slot_response(n, worlds, ni, cap, colors, bodies=0):
                                 for k in T.unroll(3):
                                     fc[k] = normal[k] * fn + tangent[k]
                                 active = dot(fc, normal) > 0
+                                episode = SlotEpisode[w, e]
+                                # Complete normal primal/Schur block: gamma*k in
+                                # both projection branches. Zero force is not a
+                                # reason to discard a live row's normal curvature.
                                 ContactResponse[w, 3, e] = T.if_then_else(
-                                    active and mu > 0, kn, 0.0
+                                    active and mu > 0, episode * kn, 0.0
                                 )
-                                ContactResponse[w, 4, e] = T.if_then_else(
-                                    active,
-                                    T.if_then_else(mu > 0, 0.0, kn)
-                                    + T.if_then_else(ns < 0, eta, 0.0),
-                                    0.0,
+                                ContactResponse[w, 4, e] = episode * (
+                                    T.if_then_else(active and mu > 0, 0.0, kn)
+                                    + T.if_then_else(active and ns < 0, eta, 0.0)
                                 )
                                 for k in T.unroll(3):
                                     if active and ns < 0:
                                         fc[k] += -eta * ns * normal[k]
-                                    ContactResponse[w, k, e] = fc[k]
+                                    ContactResponse[w, k, e] = episode * fc[k]
 
     return main

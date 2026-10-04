@@ -564,3 +564,581 @@ physical刷新中位增量W1 1.8125us/W8 6.5615us；GPU kernel累计+.85%/+1.53%
 6. outer20末5–16边在trial中已8.976718mm（1.7953倍）。DAT对两个顶点接受比例分别.0380095和1，anchor边变8.470371mm；DAT没有制造一个原本正常的trial边，而是在顶点分别截断后留下了已有大应变。DAT负责几何可行，不等于弹性平衡/应变约束；最终以固定20outer预算提交该anchor。
 
 证据：results/motosim-ipc-fix/cloth_sandwich/residual-frame{11,12}.{json,npz}、overshoot-frame12-outer18-{scan.json,system.npz}、deformation-cause.json。所有三次探针完整恢复后继续前进，最终q逐位等于原轨迹。本轮生产代码无变更，未加回溯、未改参数/预算。已定位当前异常的直接链路：完整trial步跨接触受载分支，刚体/布在上下接触间过冲，AL在该trial上推进，顶点DAT接受后仍留有应变。不能把原因简化为PCG5次没解够，或再次归因于已修复的面积数值错误。材料软硬会影响变形幅度，但本轮没有完成材料参数消融，不声称材料无任何贡献。MIG-01的非线性鲁棒性问题仍open；本轮为定位，不是生产修复。
+
+
+## 廉价globalization实验（2026-10-04）
+用户授权“你试试吧要不”。采用独立contracts/cheap-trial-globalization-experiment.md，只在测试安装，生产路径不改；继续数学算法技能。先核对contact-storage、dual-state-local-pcg、local-only-pcg、RF合同及已有冻结系统证据。
+- [x] 实现GPU候选法向分段模型，以已有完整二次模型为基底；统一缩放软/刚trial增量，无重复材料装配。
+- [x] 用独立CPU公式核对分值与选择，在frame12 outer18验证真实残差和状态隔离。
+- [x] 原参数frame0起完整100帧sandwich，完成形变、接触、停滞和确定性检查；形变验收仍失败，未关闭原问题。
+- [x] Nsight比较完整帧和新增kernel成本，给出是否值得采用的结论；本轮不接入生产默认。
+
+实现仅在tests/motosim/cheap_trial.py，由run/profile的--cheap-trial显式安装。每outer额外保存RHS一次，一次接触遍历评分8个alpha，再归约并统一缩放软/刚增量；原PCG5次、RF历史、AL/DAT频率不变。没有生产src修改。新缓冲进入storage供capture/reset，非有限评分触发原diagnostic。运行参数与baseline相同：20×5 RF、dt=.01、0.5mm半径、原材料。
+
+数学与隔离检查：1000组CPU法向积分导数/连续性/零步检查通过；冻结baseline frame12 outer18，GPU八项分值与独立FP64公式最大绝对差2.11e-7，均选1/32。真实非线性软体RHS由完整步95.11457N降到1.088867N，但入口仅.115609N，所以这不是残差下降保证。探针恢复后完整frame12的q逐位等于baseline，结果results/cheap-trial-frozen-check.json。未因一轮收益声称整个场景修复。
+
+完整100帧结果results/cheap-trial-sandwich：runner通过、独立audit仍失败。基线最大边长比1.694074降为1.545914，最小边长比.556974改善为.759922；面积比由.526143～1.715348改善为.722676～1.571353。最大拉伸仍54.59%，未满足25%阈值，最大面积比仍超过1.5。无cloth顶点进入box，地面检查通过；该检查不是完整triangle intersection证明。2000个outer的alpha计数：1:1604、1/2:262、1/4:65、1/8:31、1/16:15、1/32:9、1/64:9、1/128:1、0:4；帧末soft trial-anchor距离最大10.1293mm。完整重复运行results/cheap-trial-sandwich-replay，全部101个q/pose状态以及所有帧alpha和诊断rows逐位一致，证据repeat-check.json。
+
+剩余失效证据：实验frame12 outer13固定几何AL更新后的软体RHS为.1784N，outer14接触刷新后初始化为66.5537N；outer1 AL后9.1038N到outer2初始化227.6288N。该边界包括DAT接受和接触几何/历史刷新，当前证据未进一步分离这些分项的独立贡献，不归因成已证明的摩擦问题。便宜评分只覆盖当前冻结几何上的法向受载切换，不能保证下一轮刷新后的非线性残差。probe_residuals实验分支仍验证最终q与保存轨迹逐位一致；详见residual-frame12.json。
+
+Nsight同一当前frame10 snapshot，W1，原参数，冻结action预热后恢复，6次CUDA graph，全部eager/graph kernel签名顺序匹配；两版本各自eager和6次graph的q/pose全部逐位一致且有限。结果results/cheap-trial-performance.json、cheap-trial-profile-{baseline,cheap}.nsys-rep/.sqlite、cheap-trial-profile-check.json。
+
+| 每帧，Nsight中位数 | 原路径 | 廉价步长实验 |
+|---|---:|---:|
+| NVTX整帧含launch/sync (ms) | 7.933668 | 8.528511 |
+| GPU首末kernel跨度 (ms) | 7.599895 | 8.154028 |
+| GPU kernel累计 (ms) | 6.012186 | 6.309869 |
+| kernel数 | 1536 | 1576 |
+| 新增候选评分 (ms) | 0 | .114321 |
+| 新增选择/缩放 (ms) | 0 | .030255 |
+| 新增20次RHS D2D copy (ms) | 0 | .017072 |
+
+整帧中位数增量.594843ms（7.50%），新增kernel和copy本身合计.161648ms，其余差值含调度及后续轨迹导致的工作量变化，不能把整帧差全归因成评分算子。整帧六样本baseline为8.337356/7.983535/8.982070/7.797126/7.883800/7.810186ms，实验8.742228/8.314793/9.671899/8.977317/8.209122/8.255428ms，读数重叠，不把单次差作稳定性能保证。只覆盖该小场景W1，不外推W8或6603点抓取。
+
+结论：法向分支过冲能够被便宜模型抑制，但完整sandwich仍未通过形变验收，MIG-01保持open。该实验不推荐直接作为生产修复；保留显式测试入口供后续分析，不替换当前默认求解，不新增另一个globalization方案。本轮未commit。
+
+### 接触大力是否弹起（2026-10-04）
+用户询问“这个大接触力是直接给他弹起来了吗”。只读两版完整accepted轨迹，检查上箱中心与cloth竖直运动，不改算法。
+- [x] 区分trial接触力与accepted运动，核对撞击帧箱体及布的高度/帧差速度。
+结果results/cheap-trial-bounce-check.json。廉价步长版上箱frame11/12/13中心z=18.9042/18.8868/18.6207mm，对应帧差vz=-.714067/-.001744/-.026606m/s，没有明显向上弹飞；cloth最高点z=14.7774/19.6827/20.5092mm，frame12最快向上顶点速度.551832m/s。基线cloth frame11/12最高点11.6874/14.9348mm，frame12最快向上速度.343301m/s。步长版拉伸指标改善，但该局部上拱更高，不能称所有形态改善。上箱帧差速度与生产commit的(anchor-prior)/dt定义一致。trial残差L2不是净竖直接触力，求解迭代不是物理子时间；不将中间几百N直接乘dt解释成最终冲量。本次确认cloth存在被向上推出并提交的运动，未完成力/惯性/弹性及DAT接受各项对该上拱的因果消融。
+
+## 当前输入Newton撞击上拱对照（2026-10-04）
+用户要求“看看newton是否会出现这个现象”，继续数学算法技能和本记录。依据更新后的独立newton-sandwich-comparison及已有newton-extended-dat-experiment合同；仅输入适配和只读分析，不改Newton/VertexLab生产实现。
+- [x] 将旧对照runner改为显式读取当前模型，逐hinge核对弯曲参数与0.5mm margin；记录Newton本地AVBD来源。
+- [x] 当前参数从第0帧完整运行原Newton AVBD1600、默认100，以及已有扩展DAT的AVBD1600；1600两组重复检查结论。
+- [x] 对照布的向上运动、箱体运动、拉伸和穿透，给图像与可复现指标，不把穿透/有限状态称为正确物理结果。
+
+输入适配run_newton_sandwich.py新增--source（默认results/motosim-ipc-fix/cloth_sandwich），按hinge两端及相邻对顶点身份一一映射320条edge属性，验证rest angle/length、膜/质量/惯量/初态不变；不再广播第一条boundary edge的B。所有组源模型SHA256为cdadff5bc1bc527e777dad6bd6e2a074f3e4859b5107346cf53898ef132c0c32，radius/margin均.0005m、dt=.01、121布点、20sweeps、beta1000、阻尼0。Newton本地基点e6ea232a4a6ff52621a6c28192b6b2f34788a0a7，沿用已有soft_avbd.py等本地改动；各run.json记录具体源哈希，不能称官方未修改的Newton。原路径仍无解析box/plane DAT，扩展路径为之前授权的CPU诊断DAT，本轮没有改Newton或VertexLab生产文件。
+
+命令：PYTHONPATH=src .venv/bin/python tests/motosim/run_newton_sandwich.py results/newton-current-bounce/<case>，native1600及repeat加--k-start1600；native100省略；dat1600及repeat加--k-start1600 --extended-dat。5次均完整100帧、无异常终止。只读tests/motosim/analyze_bounce.py产生bounce-summary.json、逐运行bounce-frames.csv、bounce-curves.png和同尺度frame12/13.png。下表峰值窗口统一为第11～20帧，避免把19.5mm的初始悬空布高度算成反弹；拉伸为完整100帧最大值。
+
+| 路径 | 撞击窗口cloth最高点/mm | 最大向上顶点帧差速度/(m/s) | 全程最大边长比 | 最大cloth顶点入箱/mm |
+|---|---:|---:|---:|---:|
+| 当前VertexLab |14.9348|.378099|1.694074|0|
+| VertexLab廉价步长实验 |20.5092|.551832|1.545914|0|
+| Newton本地AVBD1600原路径 |81.1868|6.463399|25.651875|7.38605|
+| 原路径1600重复 |77.2786|5.627495|16.126160|5.20665|
+| Newton本地AVBD100原路径 |13.0126|.858957|6.894658|6.88195|
+| Newton AVBD1600+扩展DAT |11.6940|.130441|1.221914|0|
+| 扩展DAT1600重复 |11.1644|.064879|1.114097|0|
+
+原1600路径上箱撞击之前已上弹：frame4布9.690mm（低于下箱顶部约10.023mm），frame6最高15.357mm，frame10最高24.625mm；随后frame13最低−36.752mm、最高79.805mm。故它确有更严重向上运动，但伴随明显穿透和拉爆，不能作为正常冲击参考。默认100也穿箱/穿地，不能因其第12帧布低而说更正确。
+
+扩展DAT两次在frame11最高约10.503mm，上箱中心约17.895mm；frame12上箱回升到18.303/18.196mm，布最高11.694/10.751mm，存在小幅上拱/箱体回弹，但没有VertexLab目前的大幅鼓起。两次cloth全程最低10.0108/10.0094mm，顶点入箱观测为0，扩展DAT过程min_start_gap为0/−3.62e-10m。小形变/几何可行不等同于验证力平衡；未新增力诊断，不将其认证为groundtruth。两条路径均非确定：首次逐位分歧均frame5，原路径q最大分量差530.87mm、扩展DAT1.88819mm；因此报告两次范围，不声称逐位复现。重复结果对“原路径严重失稳、补齐DAT后上拱小得多”的分类一致。
+
+结论：该场景在另一接受/局部求解流程下不必出现当前VertexLab的大幅上拱，不能把它直接归为必然的真实冲击响应；但本轮跨实现对照不能独立区分GS/PCG、dual状态点、DAT接受和接触表示各自贡献。MIG-01/06/07保持open。本轮只完成对照，未改生产求解器、未commit、无性能测量。Ruff与git diff --check通过；图像已人工检查。
+
+## 双状态接触历史与RF的撞击因果诊断（2026-10-04）
+用户“查”，明确禁止回到DAT覆写trial的失败路线。保持双状态、当前材料/20×5 RF/DAT不变；只读轨迹诊断和完整恢复的单轮隔离，不采用任何新的生产算法。依据dual-state-local-pcg、contact-storage、local-pcg-residual-forwarding及per-color/RF数学定义。
+- [x] 在同一撞击帧记录trial/anchor差距、AL前后上下接触法向/切向力与乘子、几何刷新和RF seed/最终方向。
+- [x] 核验接触力与AL公式、RF seed使用当前A/f；分离更新点差异、最新AL增量、几何刷新与未完成方向复用的影响。
+- [x] 必要的单轮冻结消融完全恢复，不改原轨迹、不回写trial；给证据区分已证实因果与相关，保留未解决项。
+
+诊断合同独立保存在contracts/dual-state-impact-diagnostic.md。tests/motosim/probe_dual_impact.py在当前baseline和cheap两版分别重放frame11/12，入口和出口q/pose均逐位匹配各自完整轨迹。按当前slots的正常力、摩擦锥投影和AL公式独立FP64求值；不读PCG暂存力。基线/cheap的GPU force与CPU最大绝对差3.8592e-6/5.0401e-6N，AL乘子更新差3.6236e-6/3.3561e-6N。RF逐outer核对当前e、f及重新计算Ae的seed x/r恒等式，位移最大差1.1087e-7/2.1824e-8，残差最大差3.0351e-5/3.4388e-5。未发现这些公式的重复累加或旧A误用证据；此检查不是全部算子正确性的独立证明。
+
+最关键的定位是**新进入物理AL响应集合的约束，在已远离anchor的trial上产生大深度响应**。不是DAT/broadphase漏掉候选的证据，也不把每次新primitive身份等同于新物理特征；下面明确区分保留身份和新发布身份，使用同一trial坐标比较刷新前后力，不把位置更新混入geometry差值。
+
+基线frame12 outer11→12：上一轮DAT后soft trial-anchor最大距离15.35394mm。刷新前下箱对布竖直力138.39877N；刷新后947.51948N。旧28个下箱响应中27个保留、1个消失；新113个响应中86个新发布。保留27个竖直力121.632997N，新86个贡献825.886486N，构成这次主要跳变；新组k=1600、lambda=0。把当前全部lambda置零仅作冻结公式求值，下箱/全部mesh竖直力仍为887.816452N，故不能将主跳变归为旧乘子累积。
+
+具体行(kind0,vertex79,triangle203)：lambda=(0,0,0)，k1600N/m。cloth79的trial z=−4.99583mm，anchor z=10.29397mm；对应冻结接触的trial深度15.83013mm，anchor深度仅.328565mm。该行对布向上约25.1153N（含原relaxation与切向分量），完全不需要非零旧乘子。此处depth是原接触公式的radius减法向间隙，不是accepted几何穿透；anchor并未走到trial的位置。该轮RF seed最大向上步仅.716mm，完整local提议19.7908mm，DAT实际允许某顶点向上9.1772mm，cloth最高点由14.22695变20.28283mm。DAT约束非穿透，并不拒绝朝自由方向的过大反弹，也不强制弹性平衡。
+
+廉价步长frame12 outer13→14：同一trial下刷新前mesh竖直力+.105356N，刷新后−137.966818N。之前上箱物理响应0行，刷新后新10行贡献−138.141828N；其lambda均0，最大trial深度8.87319mm。最强行(kind0,vertex51,triangle212)的anchor深度只有.0115029mm，trial深度8.87319mm，k1600。全部lambda置零后总mesh竖直力仍−138.016029N，印证此跳变不依赖旧乘子；对应完整软RHS从前轮AL后.1784N到下轮66.5537N。cheap outer1→2也新发布93个上箱响应贡献−1124.72893N，旧上箱0行。因此只评估当前物理响应集合的cheap评分根本没覆盖下一次集合新增所带来的这一项，不能靠“本轮分值下降”保证外层下降。
+
+AL确实进一步放大响应，但影响因轮而异：baseline outer18同一上箱几何上，trial更新后向下364.4408N，AL后730.8934N；新lambda最大17.6285N，而同一几何的anchor最大depth只有.348mm。下一轮refresh增加17个上箱响应，再增加269.2709N向下力。AL影响已经证实，但它不是上述所有大力的唯一源头；增刚很小，不能把几百N说成beta把k涨到异常量级。
+
+单轮隔离从原生refresh前完整snapshot开始，只回退上一轮mesh lambda增量、mesh k增量、plane AL，或清零RF history；保留当前trial/anchor，执行原refresh/local/AL/DAT一轮后恢复，不在anchor更新AL，不做DAT覆写trial。baseline探针outer12/19、cheap探针outer2/14。每个control分支的原始anchor/trial/body pose和原轨迹对应outer逐位相同；恢复后的整帧出口也逐位相同。诊断初版几何统计FP32/FP64混用导致统计数末位比较不等，已统一FP64并追加原始坐标逐位检查，重新跑过所有隔离，未放宽主状态相等条件。
+
+| baseline frame12 outer12分支 | 初始软RHS L2/N | local最大向上步/mm | DAT后cloth最高点/mm |
+|---|---:|---:|---:|
+| 原样control |166.400|19.791|20.283|
+| 仅去上一轮mesh lambda增量 |149.832|18.056|19.624|
+| 仅去上一轮mesh k增量 |166.328|19.790|20.283|
+| 仅去上一轮plane AL |160.435|28.551|22.413|
+| 清零RF history |166.400|15.217|17.913|
+
+RF清零分支保持5次action，首个recycle作用于零history，随后只有4次普通PCG；不冒充5次普通PCG等价比较。它表明复用历史会改变有限预算方向/上拱幅度，不是证明RF独自制造了外力，也不是支持全程关掉RF。反例：baseline outer19清RF后local最大向上步从22.403增到23.291mm；去最近mesh lambda后则降到.353mm，但accepted最高点反而从16.216升到16.554mm。故残差或trial步变小不等于accepted形态自动改善，单轮结论不外推抓取成功率。
+
+产物：两目录各dual-impact-frame{11,12}.{json,npz}；frame12的dual-impact-attribution-frame12.json/png由tests/motosim/analyze_dual_impact.py从保存数组独立归因，保存全部19次刷新前后分组力账目、最强行的坐标/深度/历史。Ruff、diff check通过。只诊断、无生产修改/性能测量/commit。
+
+最终限定结论：此前“主要可能是AL在trial更新积累了未接受运动的力”不充分，已被本轮新生零lambda响应证据修正。当前可直接跟踪的链路是trial/anchor大分离→anchor附近新发布的接触在trial上已有毫米级至厘米级违反→当轮大响应和方向→部分上行运动被DAT接受；AL放大和RF有限预算方向是后续影响因素。该发现不能推导应改回DAT覆写trial，亦未验证替代双状态设计。MIG-01保持open，抓取路径不变。
+
+### 固定撞击帧入口增加outer（2026-10-04）
+用户追问“为什么增加outer没能收敛掉overshoot”。仅延长同一frame12的求解，前11帧维持20×5RF/原输入；保持物理prior、预测和整个outer流程不变，延长至160轮，区分衰减、反复激发与anchor滞后。
+- [x] 同一入口延长outer，核对20轮前缀与原轨迹逐位一致。
+- [x] 对照20/40/80/160轮的力残差、trial-anchor距离、接触切换、accepted形变及步长，限定结论。
+
+probe_dual_impact.py增加--outer-limit，仅在目标帧入口回放检查通过、取消graph后修改sim.sweeps；cheap诊断trace容量提前扩至160但前11帧仍20轮且q/pose逐位匹配。两个版本各自目标帧原20轮末anchor及body pose也逐位匹配原帧末，之后沿相同序列继续至160。没有重新预测或重置物理prior/AL/RF，没有额外substep。输出两目录dual-impact-frame12-outer160.{json,npz}及attribution对应产物，汇总results/dual-impact-outer-budget.json/png。
+
+| 原版本帧预算 | 最后一轮入口软RHS L2/N | 该轮DAT后cloth最高点/mm | 最大边长比 | soft trial-anchor最大距离/mm |
+|---|---:|---:|---:|---:|
+|20|176.2631|14.9348|1.69407|15.3886|
+|40|.457801|13.9477|1.11078|0|
+|80|11.26633|15.0316|1.16490|1.08352|
+|160|2.839594|12.4366|1.13695|0|
+
+这是各轮入口残差与该轮末几何，不把两者称同一状态的残差；也不声称160轮后的精确终端非线性残差已测。结果纠正“增加outer完全没有收益”的暗示：严重拉伸和大分离明显减轻，但反复出现反弹，且不单调。41～80轮入口残差范围.20698～164.83267N；81～120为.10885～16.08703N；121～160为.19447～11.49772N。有限160轮不能证明数学上永不收敛。
+
+反复再激发的具体循环（同一frame12，惯性目标固定）：上箱惯性目标由p11+(p11-p10)+g dt²得到center z10.585691mm。第68/69/70轮上箱trial中心19.25536/19.97400/20.58983mm；70轮DAT也接受到20.58983mm。第71轮刷新后上箱物理响应0行、接触力0，local再次提议上箱下移9.989325mm，trial中心到10.60050mm，DAT anchor只到19.43982mm，两者竖直差8.83931mm。该轮入口软RHS仅.312788N。第72轮新发布10个上箱物理响应，lambda全部0，合计对布向下184.10611N，最强一行trial深度12.27991mm而anchor深度.121022mm；新入口软RHS89.52946N。73轮上箱响应33行、对布向下319.96684N；74轮又减为1行。此证据说明接触退出后惯性目标重新驱动大trial步，随后接触重新进入，再次产生大响应，不能把增加outer理解为只迭代消除同一旧误差。
+
+analyze_dual_impact增加当前soft f减去固定trial下mesh刷新力差的诊断：72轮刷新前soft RHS推算.05747N，刷新后89.52946N，mesh改变量L2为89.52855N。该前值是分量扣除推算，非额外一次全装配读数；单独记录避免混淆。66轮相同诊断3.64873→147.01778N，78轮14.59919→123.55145N，说明再激发延续到较晚outer。没有改接触集作反事实求解，也没有断言所有晚期震荡都来自这一项。
+
+廉价步长版同入口延长也有收益但不清除全部上拱：20/40/80/160轮cloth最高19.6827/16.8223/16.0967/16.4240mm，最大边长比1.54591/1.11536/1.08093/1.03740，入口软RHS13.93494/22.41682/.211429/.788296N。不能把拉伸改善等同于最大高度必然回到Newton结果；当前帧入口已经继承该版本此前的位移/速度，该实验不改前11帧。
+
+结论：当前外层的接触发布/退出、完整trial步和AL更新没有由本实现保证统一残差单调下降；上述循环实测存在，增加outer主要缓解并等待振荡衰减，不能保证在几十轮内稳定消除过冲。此为已观测机制，不是收敛性定理或已验证修复方案。保持双状态及抓取路线；本轮无生产改动、无性能测量/commit，MIG-01仍open。Ruff及git diff --check通过。
+
+### 零响应曲率与slot持久性的区分（2026-10-04）
+用户追问零力是否被移出Hessian、持久接触为何反复进出。只查生产代码，无算法修改。
+- [x] 查清零响应曲率分支与物理记录退役的独立条件，并映射至70→71轮证据。
+tile_contact_slots.py:448附近active=dot(fc,normal)>0；false时ContactResponse通道3/4均为0。tile_contact_action.py:65–67使用这两个系数组装作用，故保留记录的零法向响应也不贡献当前接触曲率，但该力判断本身不退役记录。
+记录生命周期是另一路：retained_dat/grouped_cache.py的物理geometry导入原tile_contact_geometry.make_slot_geometry，contact_dedup同样沿原emit_pair发布；tile_contact_geometry.py:156要求anchor distance<settings[1]（当前margin=.5mm）。未发布旧slot的Seen不等于当前epoch，tile_contact_slots.py:240–251将其退役并归还free槽；publish_geometry的新生分支重置lambda和初始k，不因为旧lambda非零而绕过距离筛选。当前“持久slot”只对连续命中且身份/法向匹配的接触保存历史，不是物理步内所有曾出现接触一直保留。
+baseline frame12第70轮上箱记录36行（10行受载）、第71轮记录0行，所以该次是记录集本身退出，不只是留下36行但Hessian系数清零。零力曲率清零与几何退役都会让对应曲率消失，须分别报告。之前只说“退出”没有区分两层，当前证据不支持声称已经做了全物理步持久约束集合；是否应改生命周期/曲率策略不由本次问答自动授权。MIG-01仍open。
+
+### 接触 episode 持久化（2026-10-04，用户授权）
+请求：改成持久化，参考 MotoSim 每多少轮没有才退役。
+- [x] 查 MotoSim 默认生命周期：settings.hpp Outer decay_factor=.9、prune_threshold=.01；device_active_set.cu update_contact_episode_gamma 在张开且零法向力时衰减，闭合/受载或再次 CCD 命中续期；44 次连续衰减后低于阈值。
+- [x] 在原稳定 slot 路径实现 operative persistence，纳入 geometry/CSR/AL，不只缓存身份。
+- [x] 验证退役阈值、续期、warmstart、去重、图恢复及确定性。
+- [x] 复测 sandwich 与抓取，Nsight 测额外开销；区分生命周期改正和 overshoot 是否解决。
+范围：保持 AVBD 力律/零力曲率分支、trial/anchor、材料/预算/RF/DAT 不变。参考 contact-storage、nonlocal-pipeline、dual-state-local-pcg 合同及 runtime 数学。MotoSim 的 episode gamma 单独拥有，不复用 AVBD warmstart gamma。
+
+实现：新增slot episode FP32数组；finish融合更新，不增加dual kernel。physical refresh增加一遍previous live几何重算，当前candidate按旧live identity避免重复发布；dedup对存续和新生并集选代表。原retire/birth、确定性CSR排序、force law和DAT沿用。未扩展检测半径、未增加搜索，geometry在anchor，episode force/gap见证用AL trial端点；由于AVBD采用anchor冻结几何，gap是原冻结线性约束gap，不声称与MotoSim非线性接触流形完全相同。被等价代表替代的旧primitive仍立即退役，防止保留重复响应。
+
+已验证：check_contact_persistence.py W1/W8，43轮不退役、44轮后下一refresh退役；新检出/闭合/正力续期，未检出但存续记录仍进入degrees和response；零力response三个力和两个曲率通道全零，first warmstart仅一次，已到期但新检出不重置k，CUDA Graph重复衰减。results/contact-persistence/lifecycle.json。
+
+场景结果（未更改输入/预算）：
+- sandwich 100帧20×5RF完整完成，无布顶点进入盒子/穿地，材料audit失败。旧最大边长比1.694074（f12），新2.844990（f12）；f12最高点14.9348→22.2175mm，撞击后全程最高14.9348→29.6993mm（新f72）。持久化未解决overshoot，不能关闭MIG-01。results/contact-persistence/sandwich及comparison.json。
+- 原高刚度grasp-high-stiffness-v1，20×5RF、dt1/120、204帧验收通过；physics SHA256仍9959d822bdf9ef5122140780b293c59710747f37055f15ddce63a580de67358a。156..204每帧双侧承载49/49，原布片最低245.356mm，无手指tet翻转/根部误差。最大布边拉伸比1.92405，末帧p99=1.02158；量化验收通过不表示已完成视觉审查或所有形变物理性保证。results/contact-persistence/grasp。
+
+性能：Nsight Systems，保留修改前src快照results/contact-persistence/before，前后独立进程恢复同一results/cheap-trial-current-capture.npz（当前IPC修复后的sandwich frame10），W1、20×5RF、6次graph replay、steady，未开cheap-trial。旧capture无episode字段，profile恢复时为已有live slot初始化完整episode=1，free槽内容不消费。eager/graph kernel签名序列逐一校验，graph重复输出逐位一致。
+|6次中位数|修改前/ms|持久化/ms|
+|---|---:|---:|
+|NVTX整帧含launch/sync|8.102918|9.644056|
+|GPU首尾kernel跨度|7.800292|9.299154|
+|kernel合计|6.245647|7.024481|
+|contact_refresh kernel合计|.302241|.406224|
+|其中persistent geometry|0|.078289|
+新增20个kernel（每outer一个），1536→1556。整帧实测+19.0%，不能称免费；contact_refresh新增约.104ms，剩余差异包含接触集合/轨迹改变后的后续工作与系统抖动。六次整帧原范围7.646..8.682ms，新8.468..14.890ms，不把单点或差值当纯kernel开销；本轮只测W1该撞击入口，不外推W8或6603点抓取。完整原始trace/sqlite/逐range归因和timing-summary.json均保留。
+
+其他回归：check_contact_features（VV/VE各128旋转、W8重复、每组4种追加排列）通过；check_response_dedup W1/W8各12排列、不同法向/距离、空批通过；check_vbd_dat原生VBD两sweep、8colors、3次graph replay通过，DAT调用数和reference保持断言通过。Ruff及diff check通过。
+
+最终补充：two_gripper_grasping 408帧完整通过solver与独立geometry audit，最大边长比1.203371、面积比.784836..1.253907，无布顶点进入盒子；sandwich第二次独立100帧run的q/pose与第一次逐位相同。results/contact-persistence/two-gripper及repeat-check.json。本次授权的持久化改动与验证完成；MIG-01撞击形变仍open，当前持久化版sandwich形变更大，未宣称修复、未改力律/材料/预算或引入其他globalization，未commit。
+
+### 持久化后形变变大的归因（2026-10-04）
+用户问“为啥”。仅诊断，不继续改生产力律/求解器。
+- [x] 回放当前持久化sandwich f12，校验轨迹一致，区分存续/新增、lambda/k、零响应到受载的切换。
+- [x] 用定量证据解释直接机制，不能仅凭前后结果宣称根因。
+
+f12诊断结果：`tests/motosim/probe_dual_impact.py results/contact-persistence/sandwich --frame 12`回放前11帧以及第12帧逐位一致，GPU入口force与FP64原力律、AL endpoint更新、RF恒等式均通过既有断言。生产无修改。保存dual-impact-frame12.{json,npz}。
+
+对每轮当前geometry和preAL state，在上一轮trial（本轮local入口）及本轮trial endpoint各求一次原response；完整primitive身份与前轮比较识别存续。以anchor最近点距离>=原margin=.5mm标记仅因持久化而保留的行。所有距离/力均由保存数组独立算出，非重新求解；`persistent-activation.json`和`retained-only-activation.json`记录完整分类。
+
+直接证据：f12 outer19共225行，全部225均为前轮已有身份，212行在anchor检测margin以外。57个上箱—布存续行入口fn恰为0（故生产曲率通道均0），全在margin以外；同一几何/同一lambda,k下，local完整trial步后合计对布向下526.206878N。这些行k最大1646.638N/m，仅比1600初始值高2.915%，最大trial冻结约束违反12.6864mm，anchor距离最大5.59643mm。该轮soft固定线性系统残差25.600824→1.021102N，但这不含新激活响应的非线性重装配。outer20另有47个margin外保留的下箱—布行由入口fn=0变成对布向上267.083691N（全部53个原有下箱新激活行合计276.831509N）；上轮大下压力在下一轮又大幅消失/反向纠正。
+
+同样过程不是只挑一轮：outer7/12/14 margin外上箱存续行新激活42/42/54行，endpoint对布向下101.281981/295.509170/444.967892N；对应全部上箱零转正行46/43/54行。当前完整列表保留并未防止force-active set切换。零力保留记录进入CSR，但其当轮Hessian贡献为0；PCG只解入口冻结切线，不会在5个inner内重装新激活曲率。AL之后保存的响应又进入下轮；DAT仅截断anchor，未截断trial。这些新增保留行在旧距离筛选下不会进入同状态的当轮物理装配/AL，因此持久化确实多保留了一批可在完整trial步后大幅激活的响应。
+
+限定：以上直接确认“记录保留但曲率为零→完整trial跨激活拐点→大反力”的实际循环及持久化额外行贡献；不是证明所有帧形变增量/最终2.84499边长比都由这些特定晚期outer独自造成。完整前后运行f12入口已不同，不能冒充同入口受控ablation。不能把恶化归因为k无限增大（样例k仅+2.9%），也不能把固定线性残差低称为非线性已收敛。持久化解决身份即时退役，未解决冻结切线越过激活区的问题。当前诊断完成，MIG-01仍open。
+
+### 补齐MotoSim持久接触的求解权重（2026-10-04，用户纠正授权）
+用户指出只参考了一半。上一版只迁移episode退役，把episode明确规定为不影响装配，遗漏了所参考global-only ScalarPdal的求解权重和法向曲率；先前称零力保留曲率为“虚假曲率”不适用于该primal-dual系统。
+- [x] 阅读默认ScalarPdal的projection、primal factor、Schur action/RHS及gamma用途，并区分其AVBD分支。
+- [x] 补齐当前持久mesh slot的episode加权响应及完整法向曲率，统一assembly、preconditioner、action；保留AVBD乘子/摩擦更新、DAT和双状态。
+- [ ] 用显式primal-dual消元参考验证两种分支及零力不产生吸引力；复测sandwich/抓取/性能。
+
+源码核对结果：MotoSim settings.hpp默认GlobalOnlyContactModel::ScalarPdal，不是其独立AVBD分支。contact/pdal.cu:linearize_projection 使用gamma同时加权projection correction和dual diagonal；令投影导数d取0/1，则primal normal block为gamma*rho*(1-d) JᵀJ，cross=-gamma*d*J，dual diagonal=gamma/rho；mas/primal_schur.cu的加法消元给总法向块gamma*rho*JᵀJ，RHS为gamma*max(0,lambda-rho*c)Jᵀ。因此零力d=0仍有法向曲率，受力d=1通过Schur补齐；并非把同一个惩罚能量的精确Hessian强行改为常数。其摩擦用历史摩擦载荷和平滑范数，与本项目AVBD投影摩擦不同。其AVBD/local_stiffness.cuh也有独立Eq14分支，不能混称两者。
+
+此次代码在原response内补齐mesh slot法向块与统一episode权重；不新增launch/存储，force通道与alpha/beta一起加权；AL存储仍是未加权原AVBD投影lambda。当前为未提交实现，不能宣称已经完整移植ScalarPdal（解析plane、摩擦、AL/globalization未整体替换）。生产默认当前包含此修改，以下抓取回归失败须解决才能验收。
+
+验证：更新check_contact_persistence，W1/W8 lifetime仍通过；新增128组显式2x2 primal-dual block消元，active/inactive法向matrix+RHS核对GPU、gamma减半使全部响应系数/力逐位减半、无拉力、原AVBD摩擦锥检查通过。初次测试的“负depth必定零力”断言失败是测试输入lambda可能大于k*|depth|，已改用保证投影自变量负的输入，未改生产来通过。weighted-lifecycle.json。probe_dual_impact采样episode；初始化force按加权响应核对，AL单独按未加权更新核对，防止把二者混淆。
+
+场景：weighted-sandwich100帧通过runner与geometry/material audit，max边长比1.092869、area .923079..1.043886、无顶点进入box。f12 probe入口出口逐位一致且原力/AL/RF公式断言通过，后几轮trial-anchor距离为0。相较上一版2.84499明显改善，但不能因此认定所有材料/抓取通过。
+
+weighted-grasp204帧仍能抬布，保持期49/49双侧承载，布片最低223.591mm；但129帧起出现手指tet翻转，最大17个，最大布边长比9.735764，完整验收FAIL，不能取“夹住了”冒充成功。未修改迭代数/材料/dt/RF来掩盖回归。
+
+Nsight W1相同f10 capture、6次steady graph：整帧中位7.429627ms、GPU span7.204960ms、kernel sum5.492881ms，1556kernels（与仅持久化版相同）；六次整帧7.154..7.835ms。该入口下没有额外launch，轨迹/接触集合变化，不能把前后整帧差全部当response算术速度差；未外推大抓取或W8性能。
+
+另查到仅带显式body双状态启用response dedup，原软指路径没有该筛选。按独立persistent-contact-dedup-check合同，在当前weighted源码上用测试wrapper为软指启用已有去重，复跑204帧；未改生产默认去重范围，结果待验。不在结果出来前声称这是回归根因。
+
+软指去重隔离对照weighted-dedup-grasp结果：204帧完成、保持期49/49承载，但最大17翻转tet、max边长比7.71450、曾有4.558mm根部误差，验收仍FAIL。没有把该去重扩展推入生产，也不能称其为已证实根因。当前补齐法向块验证通过、sandwich改善，但通用抓取回归未通过，最后一项验收与MIG-01/抓取回归仍open，未commit。后续不得把这版称为完整MotoSim ScalarPdal，更不得只选择sandwich结果报告成功。
+
+### 抓取局部异常拉伸定位（2026-10-04）
+用户接受翻转作为观测而非本轮否决条件，要求查为何布边拉伸这么大。只进行诊断，不修改生产接触公式、预算、材料或DAT。
+- [x] 扫描weighted-grasp保存轨迹，定位最大边及首次异常帧。
+- [x] 原输入确定性回放，逐outer区分trial提议、AL更新与anchor接受，追踪实际限制候选。
+- [x] 记录直接机制、已证实原因及未证实因素；不以翻转相关性代替因果证据。
+参考grasp-input、dual-state-local-pcg、contact-storage、dual-state-impact-diagnostic及既有DAT数学。静态扫描最大值f151，public边379–380，rest5mm，anchor48.678821mm、trial10.622622mm；端点379 trial-anchor=0，380=38.142850mm。首次全局边长比>2在f131，最终该边比1.50516；峰值帧40条边>2、11条>5。原始scan保存weighted-grasp/stretch-scan.npz。
+
+诊断完成：新增只读probe_grasp_stretch.py，从原weighted-grasp有效输入重放1..151帧，每帧anchor与trial均逐位核对保存轨迹；128/129/130/131/151帧仅移除graph执行观察hooks，不改计算。逐outer保存local入口RHS、当前GPU ContactResponse及实际slot几何、pre-DAT anchor/trial、真实DAT候选/geometry/factors、accepted anchor。原始stretch-probe.{npz,json}和日志保存同目录。
+
+analyze_grasp_stretch.py独立重算实际限制对的分离平面、hit与factor，FP64重算与GPU fraction误差在2e-5绝对容差内。四个直接证据：
+- f128 o20 vertex380因纯布自接触VT(vertex304,triangle380/455/454)限制至.1442299。该帧提交态无tet翻转，说明异常截断并不需要先发生已提交翻转。
+- f131 o20，布边231–306的trial边长5.041112mm、DAT后12.758745mm（rest5mm）；231接受1，306接受.024589693。最小候选是右指vertex6126对布triangle306/381/380，起始最近点间距.233549mm。四点trial提议竖直位移分别7.243929、8.120813、7.750015、6.228704mm，固定分离平面对各点独立限步。
+- f151 o20，379–380在DAT前anchor边长48.521242mm，trial目标10.622622mm，DAT后48.678821mm。379接受1，380接受.017644342；380提议竖直移动38.589401mm，但只接受约.680885mm，最终trial-anchor差38.142850mm。实际限制候选EE：右指edge6371–6469与布edge381–380，anchor边间距.096486mm。该轮local入口顶点380的全部mesh contact GPU力加权合计严格为[0,0,0]N，仍有15个非零支持持久contact行；所以该峰值局部锁住不是物理接触力直接产生黏着。
+- 同一f151迭代序列o1→o20，trial379–380边长27.53→10.62mm，accepted边35.20→48.68mm。弹性求解在trial上缩短边，DAT两端不同接受率却让anchor边继续增长；不是只测一个峰值快照。
+
+对上述限制pair按全量trial线性运动构造四点共面性三次多项式，9个时间采样与直接行列式核对；f128/129/131/151四个样本均在[0,1]内无实根。f131根为-16.9897,-10.1505,-2.92417；f151根为-2.55767,-.128470,1.07205。因此这些特定pair的同步完整运动不发生零厚度相交，但DAT固定半空间仍有截断。这是浮点数值个案证据，不是鲁棒全网格CCD证书，也不证明有厚度间隙全程满足，更不能据此跳过DAT。其余pair及不同逐点接受时间可能仍需约束。
+
+直接机制已确认：DAT对协同提议的逐顶点保守截断→相邻端点接受量悬殊→anchor布边异常拉长；有限outer内trial上的弹性纠正未被anchor等量接受→跨帧累计，之后提交态又进入下一帧惯性预测。f131 trial局部比1.00822而anchor2.55175，f151局部2.12452而anchor9.73576。不能称trial整体已经收敛（f151最终入口线性RHS9.0921N、末递推残差13.8299N；其余trial布边也有形变）。这解释巨大局部拉伸如何产生，不是证明新episode加权/零力法向块中某一项独自触发了最初轨迹分岔；这一更早触发因素未隔离，不能把“两套方法混用”作为已证实根因。
+
+[x] 本轮三个诊断步骤完成；MIG-01/抓取形变修复仍open。未改生产算法、输入、预算或DAT，未回退当前weighted版本、未commit。图stretch-attribution.png分别展示逐帧和同帧逐outer的trial/anchor边长。诊断代码ruff及diff check通过；所有原始结果保留。用户本轮接受翻转，不再仅以翻转否决当前版本。
+
+用户要求图示解释截断：生成dat-plane-explanation.png，上排明确为单pair二维同向运动原理示意，不冒充真实局部网格；下排使用f131/o20/vertex306真实法向数据：起点到分离平面.22207345mm，trial法向前进7.67644161mm，实际接受.18876488mm，fraction=.024589693。平面基于本轮参考几何和提议分配间隙，本次截断期间固定，下一轮重建；没有声称所有outer使用永久世界固定平面。真实vertex6126因其他候选也只接受.025160864，示意手指可走仅表示该单pair不限制其离开平面的方向，不能当整场景结果。无生产修改。
+
+### 面向双状态修改DAT（2026-10-04，用户授权）
+用户指出DAT并非为双状态设计，要求修改以适配双状态。
+- [x] 建立anchor→trial同步相对运动的接受规则，明确不同接触对之间接受量的兼容性，避免直接移动平面后漏碰撞。
+- [x] 先在已定位限制样本验证共同运动、相向运动、被第三个约束阻挡的运动，再接入原有候选/anchor通路。
+- [x] 原20×5RF/高刚度材料抓取与sandwich复测；检查碰撞、异常拉伸、Nsight开销。
+保留trial独立、anchor负责几何/提交、AL/friction及当前episode响应；禁止DAT覆写trial，禁止通过材料或迭代数改变掩盖问题。先做隔离数值设计验证，验证前不把新规则推入生产或更改旧算法数学。原生VBD路径不随本任务重设计。
+
+隔离原型采用从零单调释放接受系数（非从全步逐步缩小），避免第三方后续限步破坏已允许的共同运动。四pass的每个结果在初始分离/精确算术条件下均可行，推导和授权定义记录dual-state-dat数学，生产接入接口为dual-state-dat-acceptance合同。原prototype仍多计算一次旧截断然后丢弃，计时不能冒充已优化生产。
+
+第一轮新抓取f64拒绝：两条cloth边230–229与4–79真实FP64最近距离.003113442mm，FP32分离法向[.00613349,.9997589,-.02108387]产生最差初始投影-.003660361mm；局部原点FP64最近点法向[.00758221,.9997491,-.02107736]四组投影全为+.003113442mm。已定位数值法向失效，未放宽检测或忽略status。仅在负投影时重算候选法向后完成204帧。
+
+隔离relative-grasp-p4-refined：同physics SHA9959d822、20×5RF dt1/120，hold49/49，min patch244.97918mm，maxedge1.5196153（旧weighted9.735764），0翻转、0root误差；未以参数或预算降低标准。relative-sandwich-p4完成100帧且runner/独立geometry-material audit通过。W1/W8 check_relative_dat：共同运动第二pass完整释放；相向运动保留间隙；第三方限步正确传播；八pass逐次可行且单调，反转候选顺序逐位一致。当前准备接入原RetainedDAT、删除多余旧截断计算并复测graph/性能。
+
+
+生产接入完成：RetainedDAT使用RelativeAcceptance，四次几何接受传播后原anchor仅发布一次；关闭旧geometry融合body截断并删除重复truncate/plane调用，不再计算旧因子后丢弃。新增工作区纳入batch snapshot/reset，status32拒绝无效初始分离；原生VBD接受路径不变。run manifest标记relative-motion-monotone-4-pass。AVBD/episode/friction/RF和trial独立性不变。
+
+当前生产验证：
+- dual-dat-grasp与dual-dat-grasp-repeat两次完整204帧：physics SHA256为9959d822bdf9ef5122140780b293c59710747f37055f15ddce63a580de67358a，20×5RF、dt1/120。两次q/trial全轨迹逐位相同；hold49/49、min patch244.979181mm、maxedge1.519615300、末帧p99=1.01992053、0tet翻转、0root误差。与旧weighted9.735764相比巨大局部拉伸显著消除，但1.52仍不是严格不可伸长或全部形变物理正确的证明。完整视频grasp-full-204.mp4已渲染，检查f132图像没有旧巨大尖刺；没有声称逐帧人工看完视频。
+- dual-dat-sandwich100帧runner及独立geometry/material audit通过，maxedge1.116160512、area .8837834..1.12169695、box内布顶点0。
+- check_relative_dat W1/W8：共同平移、相向、第三方限制、接触链、单调/每pass分离以及候选反转确定性通过。dual-dat-w8.json为完整solver W8短程2outer×5inner、dt1/480，40次真实motion检查，独立系数oracle最大误差4.2549854e-8；graph三次回放q/trial/anchor/velocity/RF history逐位一致，history/world failure隔离通过。不是W8全204帧或W8性能结果。
+- 最后单位尺度容差/非有限法向检查整理后，重复完整抓取仍逐位相同。radius oracle用模型dat_gamma，避免测试固定写死.85。
+
+Nsight Systems配对结果：修改前源码快照relative-before，修改后当前src，各恢复相同sandwich f10 capture（results/cheap-trial-current-capture.npz），W1、20×5RF，steady 6次graph replay，eager/graph全部kernel签名匹配，重复输出逐位一致。Nsight原始trace、sqlite及每range归因保存dual-dat-before/after-*，汇总dual-dat-timing-summary.json。该入口比较包含新接受轨迹改变后的下游成本，不视为纯单kernel差值。
+
+|6次中位数|旧固定平面/ms|双状态相对接受/ms|
+|---|---:|---:|
+|NVTX整帧（launch/sync在内）|7.938951|10.498200|
+|GPU首尾kernel跨度|7.677811|10.219516|
+|kernel合计|5.961443|8.183388|
+|DAT全部子阶段kernel合计|1.444495|3.494684|
+|其中新相对接受|无独立阶段|2.201565|
+
+整帧增加32.24%，kernel数1556→1745（21次接受，每次净增9）。旧rigid截断融合在geometry中，归因表没有独立truncate行，不能据此说旧截断0成本。新接受累计2.201565ms/帧≈.104836ms/调用。旧整帧范围7.115551..8.534387ms，新9.423684..10.866266ms；没有把这次W1 sandwich数值外推到6603点抓取或8world。
+
+本轮双状态DAT改造和上述验收完成；性能有明确回退，尚未优化到原固定平面接受的成本。当前抓取回归通过；MIG-01的通用迁移问题继续保留open，不将这些有限场景结果扩展为所有碰撞/形变已解决。没有更改材料/迭代数、没有将DAT回写trial或添加全局标量回溯，未commit。
+
+### 双状态DAT性能审查与改进（2026-10-04，用户授权）
+用户明确拒绝性能退步，要求审查设计并改进。保留已验证四pass相对接受数学、双状态/材料/物理预算；不靠减少pass或退回固定平面取得速度。
+- [x] 依据Nsight定位新增计算、往返、同步及可消除的工作。
+- [x] 改进实现，验证与原四pass规则一致、有限pass可行性和确定性。
+- [x] 完整抓取/sandwich回归并进行Nsight配对，报告相对旧固定平面与原相对接受成本。
+依据dual-state-dat-acceptance、dual-state-local-pcg、dual-state-dat math；原四pass源码保存relative-unoptimized。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+| --- | --- | --- | --- | --- | --- | --- |
+| DAT-P01 | high | 每个跨侧条件都写全局atomic_min，即使允许全步也写；刚体大量proxy竞争同一个body地址 | tile_relative_accept.py末尾无bound<1判断；Nsight传播63calls累计1.166ms，准备21calls .674ms，向量105calls仅.088ms | 跳过恒等min，合并同一pair重复endpoint归约；仅必要时执行除法 | done | |
+| DAT-P02 | medium | 缓存传播每pass重算FP64预算与除法，初始化/重置/发布分离带来189个净新增kernel | dual-dat-after-graph.json；四pass×21，1745vs1556 kernels | 先测精确等价减少工作，再决定是否需要压缩表示/融合；不破坏全局pass屏障 | done | |
+
+逐项实测（同sandwich f10输入，Nsight六次）：跳过恒等原子写入/候选内归约后相对接受中位1.217569ms；首次压缩活动候选后.685265ms，整帧8.352168ms。该阶段与原双状态实现的同入口q/pose逐位一致，完整204帧q/trial也逐位一致（dual-dat-optimized-grasp-equivalence.json），表明主要收益来自去掉无效约束传播，非物理路径变化。复用预检间隙并未带来可辨认GPU收益（.685032ms），不将其夸大为优化主因。
+
+后三次传播融合为world专属shared双缓冲后，kernel数1745→1619，接受阶段.656272ms；不是0.6ms都属于launch，新首遍准备仍占大头。静态extent<=8192使用至多64KiB shared，其他规模沿用多block同步实现同一映射。TileLang默认自动barrier在原子分支给出hoisting警告，改用已有显式屏障编译策略，所有shared producer/consumer边界手动同步；不允许依赖有警告的隐式barrier。
+
+进一步用有向舍入FP32表达传播上界（几何/法向FP64保留）。该变化不再保证与原FP64预算逐位相同，已明确告知并重新完整跑场景：dual-dat-fast-grasp204帧通过，hold49/49，min patch245.259705mm、maxedge1.283893054、0tet翻转、0root误差。材料/预算/physics hash不变。不能将因ULP差异造成的轨迹变化称为提高物理精度。
+
+最终验收发现中间优化的回归：dual-dat-final-sandwich runner通过且inside box=0，但min area=.559779<.6，material audit失败，maxedge1.231819。不得仅凭solver通过交付。此前仅传播预算使用FP32的dual-dat-fast-sandwich通过，min area=.939994；中间还将方向/曲线系数改为向下舍入FP32。现恢复所有待定/可能限步候选的FP64方向和曲线系数，只在先验证明不限制的快速证书中使用FP32上下界；不修改验收阈值、材料或迭代。此为恢复已验证数值精度，尚待当前完整回归确认，不能先声明为已证实唯一原因。
+
+恢复方向系数精度后：dual-dat-final-precise-sandwich100帧与先前通过的dual-dat-fast-sandwich q/pose全轨迹逐位一致，audit全部通过，min area=.939994276、maxedge1.089584827、inside box=0。这证实本次回归由方向/曲线系数低精度改动触发，已经撤回；不能将其扩大解释为所有浮点轨迹敏感性的完整原因。当前优化保留传播预算的有向舍入，并保留不限制候选的低成本证书。
+
+最终完整抓取dual-dat-final-precise-grasp：20×5RF、dt1/120、physics SHA9959d822不变，204帧PASS；hold49/49、min patch245.259705mm、maxedge1.283893054、0tet翻转、0root误差。与同一预算FP32、精确方向系数的dual-dat-fast-grasp q/trial全轨迹逐位一致（dual-dat-precise-grasp-equivalence.json）。恢复精度没有丢掉候选压缩/几何融合/共享传播优化。
+
+最终Nsight：dual-dat-final-precise-w1 trace/sqlite及每range归因，W1同sandwich f10输入、20×5RF、6次steady graph，eager/graph所有kernel签名对齐，重复输出逐位相同。最终结果与本轮重测旧fixed版本如下；原初始双状态数据列作优化幅度对照。
+
+|六次中位数|旧固定平面（本轮重测）|原初始双状态|最终双状态|
+|---|---:|---:|---:|
+|整帧NVTX/ms|7.796977|10.498200|7.556024|
+|GPU首尾跨度/ms|7.556190|10.219516|7.264159|
+|kernel合计/ms|5.820522|8.183388|5.688726|
+|DAT标记下kernel合计/ms|1.444592|3.494684|1.624885|
+|kernel数|1556|1745|1598|
+
+当前整帧回到原测量水平，相对最初双状态中位耗时下降28.0%；DAT合计下降53.5%。DAT本身仍比旧算法多.180293ms，未宣称单独DAT零额外工作。最终独立relative_accept .118528ms只包含剩余传播，首次准备已经融合在geometry中，禁止拿.118528对比旧2.201565声称消掉95%成本。旧整帧范围7.285253..8.393000，最终7.474100..7.941899，范围重叠；不宣称相对旧版3%的中位差是稳定加速，更不外推W8/大抓取性能。报告的是同输入整步结果，接触轨迹改变后的下游成本也在内。
+
+最终全部验证完成：dual-dat-final-precise-contracts包含8192条随机约束×6pass、FP64上界oracle最大接受量差1.4175202101e-7（均在保守侧）、单调性、真实投影核对、W1/W8共同/相向/第三方/链式约束、共享融合与逐pass执行逐位一致、候选排列逐位一致。dual-dat-final-precise-w8为真实fixture W8、2outer×5inner、dt1/480：40次实际位移检查，独立系数oracle maxerr1.2937582627e-7；3次graph replay的q/trial/anchor/velocity/RF history误差全部0，history与失败world隔离、禁止额外搜索通过。此项是正确性/图回放验证，未计W8性能或全204帧。
+
+代码使用一个准备宏和一个接受宏，几何融合与独立数学测试复用；大型extent沿用相同算子的多block实现。移除小模型不调用的独立prepare/reset/publish kernel编译；整理传播预算的SSA变量命名，消除不可变变量重绑定警告，算术操作次序不变。Ruff与git diff --check通过。
+
+本轮性能审查/实现/指定回归完成；没有降低材料/outer/inner/pass预算，没有改trial/anchor职责或AVBD力律。当前W1测量整帧无原32%回退；DAT核算仍+.18ms，其他规模性能未验证，不能推广为所有场景绝对零开销。通用迁移MIG-01未因此关闭；未commit。
+
+### 局部坐标系简化审查（2026-10-04）
+
+用户不接受固定四轮传播，要求按接触特征局部坐标系构造更简洁的方法。
+- [x] 区分随动平面的约束表示与多接触下的位移协调；检查直接使用trial特征运动是否充分。
+- [x] 建立并验证无需固定四轮的独立双阶段实验，见下节；生产仍未采纳。
+
+检查dual-state-dat数学定义。移动分隔平面并消去其位置，得到相对间隙不等式，但这不自动给出独立单遍截断算法。最小一维反例：anchor A=0、B=1、固定C=2；trial位移A=B=10、C=0。AB的trial共同运动保持间隙1，不限步；BC以gamma=.85限制B的alpha=.085。若独立归约只缩小B，最终AB间隙=-8.15。Python标量核验得到上述结果。该反例仅否定按完整trial随动后独立截断的简单规则，不否定其他局部坐标系算法，也不证明必须四轮。当前四轮仍是预算选择；不能把表示简化等同于已解决共享顶点/刚体受第三方约束的协调问题。
+
+### 双阶段移动平面实验（2026-10-04，用户授权试验）
+- [x] 独立合同dat-moving-plane-experiment.md先定义流程、保守曲线投影、数值范围和生产隔离。
+- [x] 实现一次独立DAT预算加一次终点平面放宽，不撤销alpha0。
+- [x] 数学/GPU确定性验证，完整204帧高刚度抓取和100帧sandwich。
+- [x] Nsight同capture与四pass对照，记录全部DAT和整帧成本。
+第一阶段复用当前几何融合的第一pass，不伪称历史旧DAT执行结果；不更改主合同或生产默认。
+
+实现仅位于tests/motosim/moving_plane_dat.py、run_moving_plane.py、check_moving_plane.py；复用生产搜索与第一pass，在显式实验安装后将剩余三次传播替换为一次移动平面放宽。没有改src、生产默认或物理参数。本次平面不是固定取中点：在安全投影区间内按两侧剩余最大闭合需求分配；双方各保留(1-gamma)*初始特征间隙/2，避免把gamma再乘到共同运动上。这样单纯共同平移可在第二阶段完整释放，同时仍不撤销第三方确定的安全量。该选择写入独立实验合同；一旦存在长接触链，仍不保证全部释放。
+
+验证命令（CUDA_HOME=/home/harper/miniconda3，PATH加入其bin，TILELANG_CACHE_DIR=results/grasp-20x5/cache）：
+- .venv/bin/python tests/motosim/check_moving_plane.py；最终日志moving-plane-contracts-final.log。W1/W8共同运动、相向、第三方上限、链式约束、候选逆序逐位一致；48个随机VT/EE fixture×W8；独立FP64平面oracle；基准接受量不降低、真实投影分离；每fixture三次graph replay逐位一致。另有一刚体旋转triangle共享body系数，保守曲线系数检查及101个运动时刻的实际投影核对。不是完整刚体CCD证书。
+- .venv/bin/python tests/motosim/run_moving_plane.py grasp --output results/contact-persistence/moving-plane-grasp；204帧、20×5RF、dt1/120、1substep、grasp-high-stiffness-v1及physics SHA9959d822bdf9ef5122140780b293c59710747f37055f15ddce63a580de67358a不变。PASS，49/49双侧夹持，min hold patch245.257664mm，maxedge1.291750126，末帧p99=1.020877455，0tet翻转/0root误差。四pass参考maxedge1.283893054，不能宣称该实验减少了全部伸长。
+- .venv/bin/python tests/motosim/run_moving_plane.py motosim cloth_sandwich --output results/contact-persistence/moving-plane-sandwich --frames 100；runner及tests/motosim/audit.py均通过。box内部布顶点深度0，maxedge1.084540844，minarea.959196508，maxarea1.076125979。
+- render_dual_state_grasp生成moving-plane-grasp/grasp-full-204.mp4，205幅包含初态。检查f132图像未见旧巨大拉伸尖刺；未声称逐帧人工完整观看。
+
+Nsight本轮重新测四pass与两阶段，同sandwich f10 capture、W1、20×5RF、6次独立恢复steady graph replay；逐kernel签名/执行顺序匹配eager。原始moving-plane-four-pass-repeat与moving-plane-two-stage trace/sqlite/graph*.json，汇总moving-plane-timing-summary.json：
+
+|六次中位数|四pass本轮重测|双阶段移动平面|
+|---|---:|---:|
+|整帧NVTX/ms|7.980514|8.158017|
+|GPU首尾/ms|7.537319|7.789655|
+|GPU kernel合计/ms|5.844271|6.033134|
+|全部DAT核合计/ms|1.771668|1.683679|
+|剩余接受核/ms|.120994|.233393|
+|kernel数|1598|1598|
+
+整帧区间四pass7.761454..8.478591ms，两阶段7.736521..9.059186ms，存在重叠，不主张整帧加速；单独移动平面核比缓存三pass传播多.1124ms/帧，FP64参考投影重读/平面构造是新增工作。全部DAT的下降同时包含候选轨迹及波动，不能用它掩盖新接受核变慢。虽然没有循环，原三pass原本已融合成同一个kernel，因此kernel数未减少。W8这里只验证小数学fixture，没有声称完整W8场景性能。GPU测试和profiling串行执行。
+
+本次“试试”完成，场景通过且安全依据在所列数学假设内成立；没有证明彻底消除locking、达到最大接受量或获得性能收益。独立实验保留，生产四pass未替换，未commit。Ruff和git diff --check通过。
+
+### 双阶段实验的几何重读与融合审查（2026-10-04）
+用户询问为何重读几何、是否可融合。本次只审查设计，未更改算法/实现。
+- [x] 检查第二阶段输入是否变化、重复工作和同步依赖。
+结论：moving_plane_dat.make_shift每活动候选从reference重新gather四个位置并读Geometry法向，FP64计算z_i=n·(r_i-r_0)和尺度；这些都不依赖第一阶段归约后的alpha0，且reference/normal在两阶段间不变，因此重读是实验实现冗余，并非算法需要。可将投影/尺度准备融合入候选几何阶段，保存紧凑连续的局部投影；第二阶段只读缓存系数与最终alpha0。需计入新增缓存写读，保持精度/舍入规则，不先宣称会降到具体耗时。
+真正的依赖是alpha0必须先对全部VT/EE、解析plane以及同body所有proxy完成min归约。当前多block几何调度下，不能让每个candidate在第一阶段就用自己的局部alpha0立即挪平面；需要kernel边界或等价的全局同步。第二阶段的平面位置计算、最终上限归约及因子发布已经融合成一个kernel。当前授权为解释/审查，生产和实验代码均保持不变。
+
+### 融合移动平面准备并定位持久化后的震荡（2026-10-04）
+用户要求先改融合，再研究接触持久化后是否重现过去接触阻尼型震荡。
+- [ ] 融合静态投影准备，保持两阶段规则；验证轨迹并以Nsight比较全DAT和整帧。
+- [ ] 审查实际阻尼、episode退役/续期、零力曲率和法向历史；同输入隔离震荡原因，不把视觉相似直接当作同一机制。
+- [ ] 记录因果实验和未解决项；未经后续授权不修改持久化生产力律。
+默认先查最新204帧抓取视频，已异步询问是否也指sandwich。
+用户明确所指为最新抓取视频的布面起伏。静态核查发现实际profile configs/grasp/high-stiffness-v1.json的mesh contact.damping=2.0，只有plane_damping=0；run-config.json和已保存model一致。publish_geometry将其除以dt写入Data[13]，当前dt1/120对应240；response对受力且法向相对位移为负的slot确实加入阻尼力和矩阵项。不能声称接触阻尼已关闭，也不能仅凭这一事实判定持久化是震荡唯一原因。诊断对照保持新移动平面、材料、20×5RF不变，分别只关mesh阻尼、只去掉零力法向曲率、只禁止远距离episode保留；均为独立诊断，不改生产力律。
+
+融合验证完成：静态局部投影在候选几何阶段准备，只为限制候选写入连续FP64缓存；第二阶段不再读取reference几何/Geometry法向。候选缓存32→64bytes，首阶段工作增加，不能称为无代价融合。生产默认仍使用原布局/四pass，仅实验显式开启cached_projection。moving-plane-fused-contracts.log与moving-plane-fused-production-contracts.log通过。完整204帧grasp的q/trial、100帧sandwich的q/pose与融合前逐位相同（moving-plane-fused-equivalence.json）；抓取49/49夹持、最大边伸长比1.291750126，无指头翻转。
+
+Nsight同sandwich f10、W1、20×5RF、6次恢复graph回放：融合前/后剩余接受核中位.233393/.1808485ms，全部DAT1.683679/1.686219ms，整帧8.1580165/8.1526565ms，kernel数1598不变。仅第二阶段下降22.5%，总DAT和整帧没有可辨认收益，不能以单核收益宣称整体加速。原始moving-plane-fused trace/sqlite/graph0..5.json，初始化dtype分配清理不改变kernel算术。
+- [x] 本轮融合和等价/性能验证完成，未采纳为生产默认。
+
+用户先否定frame156红色区域，随后明确时间为“刚夹取合拢的时候”。此前提起后global mean height诊断不回答该问题，停止使用该口径。新范围是约50–105帧，f64两指停止合拢，约f108后才起提。closing-phase-views.png展示40/64/100帧真实轨迹。以下空间ROI是根据右指后方拱起选取的临时材料区域，尚未获得用户确认，不能宣称已确认唯一目标：rest x=[.24,.29]m、y=[-.1503,-.0902]m，143布顶点/240三角形。
+
+同材料/outer20/RF、不同单项诊断，64–105帧ROI最高点的最大离地高度（不是振幅）：
+
+|诊断|高度/mm|
+|---|---:|
+|当前5 inner|8.845691|
+|只关接触阻尼|9.494951|
+|只去零力接触法向曲率|7.428140|
+|只禁远距离episode保留|8.735734|
+|后两项同时|8.398305|
+|同一f49状态起，从f50改20 inner|7.320883|
+
+branch-f50-inner20.json/npz验证分岔前q逐位一致；仅增加inner，不改outer/材料/接触律。该分支f64即已拱起4.2896mm，基线1.1895mm，说明不仅幅度改变，起拱时序也受求解预算影响；20 inner不是收敛参考，不能据此排除求解不足。
+
+closing-probe.json在60/64/70/80/100帧、每帧20outer记录真实装配接触；每帧q/trial与保存轨迹逐位一致。临时ROI在这些采样outer均没有mesh接触slot，所以不能说这些顶点被持久化mesh接触直接拖住。解析地面另有路径，本probe不覆盖；不能把0 mesh slot写成0接触。接触区通过弹性传播仍可能间接影响ROI。
+
+几何测量显示先面内压缩再拱起：基线f64 ROI最小主伸长中位对应压缩1.5448%，最高点1.1895mm；f80压缩.6459%，最高点8.7947mm。与压缩释放为离面屈曲相符，但未证明此形态物理正确、未排除有限预算/DAT对传递时序的影响。关闭阻尼仍有波峰、远距离episode开关差异小，现有实验不支持“恢复接触阻尼或远距离保留就是唯一成因”。零力曲率与增加inner均能改形态，不能把视觉相似称为同一根因。
+
+证据生成：tests/motosim/analyze_grasp_oscillation.py输出grasp-closing-summary.json和grasp-closing-ablation.png。持久化力律生产代码未作诊断改动。该波动根因/合理性问题保持open，下一步须针对用户确认的合拢区域区分压缩来源与有限预算传递，不能用post-lift均值、一个局部高度或未收敛的20inner作结案证据。
+
+### 合拢波动的历史回归定位（2026-10-04）
+用户指出此前没有该问题。继续同一诊断，优先验证历史版本差异，不能用当前消融或“屈曲”解释代替回归定位。
+- [ ] 找持久化之前/仅生命周期/加入权重曲率/双状态DAT/移动平面各阶段保存轨迹，核对材料、motion、预算。
+- [ ] 同视角比较合拢阶段，量化时间和形状变化；若定位到相邻阶段则做必要的受控隔离，不改生产算法。
+- [ ] 明确可确认的引入阶段及未证明的原因，保持回归问题open直到验证修复。
+
+历史回归证据：grasp-high-stiffness-v1/run-1为1.825941mm；grasp-determinism/20x5-rf-1为2.691mm。所有材料/质量/网格数组与当前逐位一致，motion全部字段逐位一致；早期metadata仅缺后来增加的空bodies/joints，physics SHA9959d822相同，均20×5RF、dt1/120。不能将旧/新差异推给材料参数或输入运动。
+
+为消除早期baseline与持久化之间其他改动的混淆，本轮真正加载results/contact-persistence/before/vertex_lab重跑105帧，并加载weighted-before/vertex_lab重跑105帧。后者名称虽为weighted-before，其response仍完全是原active门控、未episode加权的力/曲率，属于生命周期持久化版本。仅两个包的8个.py文件不同：contact_dedup、contact_slots、grouped_cache、retained_dat/owner、tile_contact_dedup、tile_contact_geometry、tile_contact_persistence、tile_contact_slots；差异全部保存在closing-lifecycle-source.diff。material/local PCG/DAT实现相同。没有在当前工作树替换源文件。
+
+命令环境CUDA_HOME=/home/harper/miniconda3、PATH加入其bin、TILELANG_CACHE_DIR=results/grasp-20x5/cache。可复现runner为tests/motosim/replay_grasp_snapshot.py SNAPSHOT --output OUTPUT --frames 105；run-config记录实际源码快照的逐文件SHA，检查vertex_lab模块只从指定snapshot载入，不能用当前git SHA冒充旧实现身份。first before replay采用等价inline package预载方式，code字段亦明确记录snapshot完整hash。输出closing-before-replay及closing-lifecycle-replay。两者均从0帧跑，105帧完整完成；截断在起提前，不宣称完整204帧抓取验收通过。
+
+|阶段|64–105帧临时ROI最高点最大离地高度/mm|f80同一帧/mm|
+|---|---:|---:|
+|早期高刚度baseline|1.825941|.979806|
+|紧邻持久化之前的源码快照，重跑|4.685855|4.093578|
+|仅生命周期持久化的源码快照，重跑|7.766235|7.198354|
+|随后加入权重/零力法向曲率，历史轨迹|9.634871|9.443647|
+|当前移动平面DAT|8.845691|8.794742|
+
+生命周期重跑q与原results/contact-persistence/grasp的前106帧逐位一致，max difference=0，确认该存档可复现。该相邻版本对照直接支持生命周期改动使波峰增大；同时紧邻前版已比早期baseline增大，所以“所有回归都由持久化首次引入”不成立。weighted曲率与后来的DAT改变继续改形态，融合前后逐位一致排除本轮投影准备融合为原因。没有确认持久化中哪一条接触历史/约束响应导致新增压缩，不应将阶段定位冒充已经找到并修复具体错误。
+
+analyze_grasp_history.py检查输入/预算，生成grasp-closing-history.json/png及同视角f80三图grasp-closing-history-frame80.png。图中底栏cloth top是整块布最大高度，表中是右指后方临时ROI高度，两者不可混用。暂不改生产算法/材料/迭代，Ruff和git diff --check通过。历史版本与相邻实现范围已定位；具体压缩来源及修复仍open。
+
+### 合拢回归的接触路径归因（2026-10-04，继续）
+用户要求继续查。沿用数学算法开发技能，诊断授权不改变生产力律。
+- [ ] 相邻生命周期源码中隔离“远距保留”与“存续接触改走独立几何核”，验证是否为接触集合/历史还是计算路径引起。
+- [ ] 在实际分岔帧按完整primitive身份比较几何、lambda/k、接触力，排除队列/slot编号噪声。
+- [ ] 查早期高刚度baseline到持久化前的独立改动，以源码重跑或同输入单改动实验定位1.83→4.69mm。
+- [ ] 报告证实的直接机制、实际误差尺度、哪些尚未排除；不把历史形状一致当物理正确性证明。
+参考contact-storage、dual-state-local-pcg、vocabulary及原数学；诊断隔离合同grasp-closing-regression-diagnostic。
+
+本轮中间证据：closing-near-only在生命周期旧快照中只去掉distance>=margin的保留，105帧q/trial与closing-before-replay全部逐位一致。closing-native-refresh另恢复candidate发布、禁previous-live发布，也得到同样逐位一致结果；因此不是几何重读调度或slot排列本身解释该阶段差异。closing-lifecycle-replay与before首次坐标分岔f43。
+
+probe_grasp_snapshot.py真实重放first divergent frame43；第一轮入口anchor/trial两版逐位相同，before 0 mesh contacts，生命周期版232个，全部在anchor margin=.5mm之外、全部右指—布，158个受力。所有232个旧lambda为0、k=100N/m；不能归因为遗留乘子未清零。GPU装配给布净向下20.376375N，独立FP64原AVBD+damping重构误差最大1.9511e-6N；法向1.547219N向下，切向.122896N向下，阻尼18.706267N向下。最强pair(1,1871,17956)anchor间距.522774mm，trial冻结法向depth .206227mm，力.141814N，其中阻尼.121191N。这个20.38N是outer入口装配力，不是收敛后的真实载荷或物理时间冲量。首次local后两版trial/anchor立即分岔。closing-first-divergence.json和原npz可独立重构；探针帧末q/trial保持与保存轨迹逐位一致。
+
+反事实closing-far-no-damping只在远距保留pair关闭eta（力与对应切线），仍保留正常接触阻尼、AL/法向/摩擦，ROI峰高7.487181mm，对比生命周期版7.766235mm，不能把f43的阻尼大项称为整个波峰的充分根因。closing-far-no-response保留历史与AL、但远距行RHS/切线置0，ROI降至3.197652mm；此诊断后期trial-anchor最大间距增加、f105导出的原AL接触载荷很大，不是修复方案，不凭局部高度宣布通过。
+
+早期f6e1f17、a548ebd、53fadce三提交完整源码分别重跑105帧，q/trial三者逐位相同；f6与results/grasp-determinism/20x5-rf-1前缀也逐位相同，ROI2.690758mm。排除刚体/机器人接入为该软指回归来源。pre-FEM性能快照只比53fadce多五源文件，其中大型布局接触排序仍旧算法、body核不执行；唯一实际新增物理约束是DAT解析地面截断，现隔离核验。随后pre-dedup快照ROI7.801465mm；将持久化前源码仅恢复旧tile_math得到相同q/trial结果（待完整断言），说明膜稳定面积改写将该链路峰高降低至4.685855mm，不支持“材料变软导致回归”。只恢复旧膜代码没有恢复早期好轨迹，不能作为修复。
+
+较早变化的确切引入点已验证：fem-contact-before-source相对53fadce只有五.py差异，soft-only大网格真正新增的约束是DAT解析地面限制。隔离副本仅把make_dual_state的planes参数置0（plane力、AL和其余调度不动）后，closing-pre-fem-plane-off前106帧q/trial与f6、a548、53三个提交的旧轨迹全部逐位一致。该变更诊断恢复了旧的不完整碰撞检查，不可采纳为修复。早期旧版2.690758mm→补齐地面约束7.660385mm是该约束造成的真实轨迹改变。随后优化调度/算术得到7.801465mm；恢复旧膜代码与pre-dedup轨迹q/trial逐位一致，稳定面积改写后为4.685855mm。
+
+实际穿地证据来自f43每outer真实anchor：旧f6第一轮入口5625/5625布顶点在地面以下，z范围[-.231599,-.162476]mm；补齐限制后z范围[.067378,.077434]mm。两版此时trial逐位相同，且都没有mesh接触，第一轮local后的trial（第二轮入口）也逐位相同。区别首先发生在DAT接受的anchor/运动路径，第二轮发布mesh集合为332 vs336行，第三轮入口trial开始分岔（最大坐标差.063364mm）。旧版第三轮入口另有一个布顶点z=-.033418mm。穿地是物理帧内部预测/outer的中间anchor，并非声称旧版最终提交帧全布穿地；因此旧视频通常看不见。新旧全部采样帧末与各自轨迹逐位一致。不能因新版本波峰更大就倒推地面约束应删除，也不能把旧低波峰当物理ground truth。
+
+最终隔离结果（同输入、同预算，临时ROI 64–105帧峰高）：
+- 旧确定性f6/a548/53提交：2.690758mm，三者q/trial逐位一致。
+- 只补齐DAT地面约束：7.660385mm；只撤该约束逐位恢复旧轨迹。
+- 后续pre-dedup/旧膜诊断：7.801465mm，两者q/trial逐位一致。
+- 持久化前最终源码/稳定膜：4.685855mm。
+- 加生命周期保留：7.766235mm；只禁止远距保留逐位恢复4.685855mm的完整前缀。
+- 只去远距阻尼：7.487181mm，排除把整个波峰完全归因于阻尼。
+- 仅远距行装配置零、历史AL照常：3.197652mm，但f105trial-anchor分离达1.7515mm、AL导出净力明显恶化，不建议采纳。
+- 加持久化求解权重/曲率：历史9.634871mm；后续双状态DAT和移动平面当前8.845691mm。未将这些阶段效果当可相加的独立量。
+
+机械诊断异常记录：第一次plane-off构造检查发现替换文本出现两次，未完成修改；随后的未修改重复run未用于plane-off结论。已用只匹配make_dual_state调用的唯一模式修正并重跑，实际有效源码的planes=0与哈希保存在closing-pre-fem-plane-off-source和对应run-config。老f6探针起初因旧ABI不含local.values.ContactCounts而报KeyError，改为已有batch.storage.count兼容读取，再验证帧末逐位回放。没有为诊断修生产代码。禁止拿失败探针/未修改重复run作算法结果。
+
+产物：closing-first-divergence.json、closing-ground-regression.json/png，tests/motosim/analyze_closing_contact.py可重算；closing-pre-fem-source.diff及closing-lifecycle-source.diff标明相邻变化。snapshot源码哈希、全部运行日志/轨迹保留。Ruff（本轮新增/修改诊断）与git diff --check通过。当前已确认两个引入机制：旧DAT漏地面约束造成不同的接触建立路径；远距持久接触扩大trial响应集合造成后续额外变化。未发现材料参数被改变，未把算术稳定性修复改回旧版；未证明当前8.85mm拱高已物理收敛正确，回归问题仍open，无生产算法改动/commit。
+- [x] 相邻生命周期几何/保留路径隔离，恢复原轨迹验证。
+- [x] 同状态第一处分岔的接触身份、力与旧乘子核对。
+- [x] 早期DAT地面限制隔离、内部anchor穿地和接触建立时序证据。
+- [ ] 当前满足地面可行性与持久化后的拱起是否为正确收敛解，及无需放弃可行性的修复。
+
+### 更正最早地面阻尼消融与当前回归的归因范围（2026-10-04）
+用户指出最早删除接触阻尼就消除了同位置波动。重新读取2026-09-28历史会话的实际CommandExecution报告（原日志line7985），确认该结论有实验支持：原生VBD10轮，原阻尼后方峰高17.467mm；同完整frame40检查点、只删除地面阻尼而保留指布阻尼，三次完整204帧实验峰高0.478/0.474/0.479mm。更早闭合段拆分消融报告原阻尼16.24–17.92mm，仅关闭指布阻尼16.91–17.80mm，仅关闭地面阻尼0.474–0.498mm。故“删除地面接触阻尼能消除当时的大拱起”并非错误结论，也不需要粗修正才成立；不扩大为当时完整抓取已经成功（完整报告保持阶段仍失抓）。
+
+最近关闭阻尼的对照关闭的是指布阻尼，地面阻尼此前已为0；这不能推翻最早地面阻尼消融。此次查到的DAT缺少地面截断属于后来双状态PCG版本，不能拿来否定最初原生VBD实验。相似外观不等于同一原因，当前拱起归因仍需遵循前文隔离结果；更正混淆的阻尼对象和版本范围，不改变生产代码。
+
+历史证据摘录与原工具报告另存results/contact-persistence/historical-ground-damping-evidence.txt，包含原session绝对路径、行号。未重新运行GPU实验，未修改材料/接触参数。
+
+### 当前合拢拱起的收敛与力学诊断（2026-10-04）
+用户继续要求“查这个拱起”。保留旧VBD地面阻尼结论，单独诊断当前移动平面双状态PCG。
+- [ ] 当前固定输入从0帧重放，分别增加inner和outer，区分线性解预算与接触/非线性更新预算；不改材料/阻尼。
+- [ ] 同步检查anchor/trial形状、压缩与运动方向，确认拱起是否来自DAT截断造成的形状差或trial本身。
+- [ ] 将新增证据与既有持久接触分岔结合，明确直接原因及尚未证实的部分。
+采用grasp-closing-regression-diagnostic独立诊断合同，dual-state-local-pcg、contact-storage及dual-state-dat数学为当前工作流依据。所有变体仅诊断，不更改生产默认。
+
+用户进一步指定测试最初PCG+RF是否无拱起。既有f6重跑属于共享local迁移后的代码，不能冒充最初独立PCG。已定位旧r119运行命令（2026-09-29T16:05:52Z），20x5 RF、无粗空间、dt1/120、非持久trial、原独立PCG+tet guard；尝试从当时会话FileChange记录恢复隔离源码，严格标明恢复缺口。不恢复到生产目录。
+
+当前拱起新增证据：同一physics SHA与motion从0帧跑到105，移动平面DAT、RF不变，20x5/20x20/80x5/80x20后方ROI峰高分别8.845691/15.83778/9.741724/6.481919mm。四组45–105帧末该143顶点区域anchor/trial差精确为0，故该区域拱形不是直接DAT形状截断；不排除指尖处DAT通过全局耦合间接影响。区域240三角在64帧最小主伸长中位数压缩1.54479%，膜真实力律的弹性PK2最小主应力中位数-6.488N/m，全部三角存在压缩主方向。80帧仍压缩0.64586%，不能当成整片刚体位移。
+
+probe_closing_forces.py冻结状态分别减去膜/弯曲装配，独立CPU重构地面力和网格接触力，惯性按真实storage order与cm单位还原；cloth未分配项约1e-7N，ROI约1e-8N。每次额外装配/action后还原workspace，逐帧q/trial与保存轨迹逐位一致。该ROI在采样outer没有mesh接触，地面阻尼系数确实为0；仍有地面法向和摩擦，不能把阻尼0说成接触0。
+
+20x5、f80/o20：ROI起始残差.0168187N、PCG递推残差.00702353N，显式b-Hd复算.00702353N相符；在AL/几何更新之前重装真实非线性残差.0154062N。力变化与冻结H预测的失配分项范数：膜.0172694N、弯曲.0001239N、接触.001856N。f64对应膜.0104782N、弯曲.0000507N、接触.0052964N。因此不能只看线性PCG残差判定实际弹性力已平衡；该处失配主要膜项，不是弯曲项。这是近似切线/有限步非线性误差的实测，不直接证明膜代码bug。
+
+80x20并非ground truth：f80最后8轮ROI残差奇轮约.0307–.0308N、偶轮.3599–.4116N，较大残差由地面支持力主导。f80/o80地面净z力2.60574N，PCG线性残差.001443N但实际非线性残差.0260556N。高outer仍循环，正在查看逐点接触状态，尚不将增加预算列为修复。诊断图closing-current-diagnosis.png及同视角预算图closing-current-budgets-frame80.png；完整数据closing-current-diagnosis.json及各目录closing-forces.json/npz。
+
+80x20逐点验证：f80公共顶点534在outer73–80之间，z交替约0.502mm与0.397mm（地面AL半径0.45mm），法向装配力交替0与0.144–0.147N，k约972–974N/m；旧lambda并非每轮丢失，约0.043/0.094N交替。DAT物理地面z=0未截断此处，指布mesh接触也没有直接作用于该ROI。此处是AL接触响应阈值两侧往复，不是穿过几何地面。大预算确实存在接触循环；不能凭其较低波峰宣布物理收敛。
+
+旧版复现恢复障碍：r119源码当时未提交到Git；从e1bf51c加会话FileChange自动恢复546事件中322操作成功、259更新缺失/上下文不匹配，完整恢复清单保留r119-recovered/recovery.json。该目录显式标注不可作为原版测试，没有运行其不完整源码。最早完整Git PCG+RF存档b429ea5用git archive原样提取，正在以当前保存model/motion及20x5RF/dt1/120/radius/无粗空间重跑。不要把它称为独立PCG r119。
+
+最早完整Git存档b429ea5原源码完成两次0–105帧20x5+RF、radius DAT、dt1/120、无粗空间测试。model全部非metadata数组、contact设置、motion全部数组与当前逐项相同。右指后方ROI峰高分别6.921930/7.487956mm，f80为5.119056/7.111398mm；两次完整轨迹最大顶点差12.646943mm，确认旧存档仍非确定。不能把某一次旧图较平当作稳定零拱起结论。f6确定性存档既有相同输入复现峰高2.690758mm，当前8.845691mm。图closing-earliest-pcg-frame80.png：b429第一次/f6/当前同视角f80。旧b429脚本使用的历史metrics未正确覆盖后续保留接触队列，导出的loaded_contacts=0不用于接触力结论；本轮只采用其保存位置、trial、参数和预算。
+
+r119第二次恢复补上只读解析的shell heredoc源文件写入，4869事件中576操作成功，仍有142更新缺失/不匹配，包括scene.py等依赖。Git unreachable检查只找到e1bf51c改写前的066e11c，没有独立PCG提交；并未实际复现r119，更不能以b429替代它宣称原版结果。恢复目录保持不可运行标识，任务中“最初独立PCG r119的原样复现”仍未完成。无生产代码/算法更改，无commit。
+- [x] 当前固定输入独立提高inner/outer，确认结果不单调且高预算有地面接触循环。
+- [x] 区分trial形状与anchor截断、膜/弯曲/地面/指布力和线性/非线性残差。
+- [x] 测试最早完整Git存档并重复检查非确定性，提供同视角图。
+- [ ] 最初独立PCG+RF r119缺失源码/轨迹的完整恢复与原样重跑。
+- [ ] 当前拱起的物理正确性及消除回归的修复；仍不宣称已解决。
+
+### f6到当前拱起的直接归因（2026-10-04）
+用户要求debug f6跟现在是什么导致拱起增大。本轮不再追溯更早r119。
+- [ ] 整理已逐位验证的相邻改动链，报告第64/80帧而非混用区间峰值。
+- [ ] 在当前源码反向隔离地面DAT接受和持久接触响应的改动，验证它们在当前组合中的实际作用。
+- [ ] 以同输入轨迹、第一处分岔和力学时序给出可证实的因果解释，区分成因与修复。
+材料、阻尼、RF、预算不变。诊断合同grasp-closing-regression-diagnostic；生产合同contact-storage/dual-state-local-pcg和dual-state-dat数学保持不变。
+
+本轮相邻链以同一第80帧汇总（mm）：f6 1.755629 → 补地面DAT限制6.906087 → 后续调度/稳定膜算术、持久化前4.093578 → 生命周期保留7.198354 → episode权重+零力法向曲率9.443647 → 后续相对/移动平面DAT当前8.794742。对应第64帧为1.093613/.899317/3.337135/1.006915/.895951/1.189513。表是连续版本，不是高度可相加的独立效应；主回归在闭合后的演化中显现。
+
+已再次断言两个反事实的完整q/trial逐位恢复：pre-fem只关地面接受恢复f6；生命周期版只不保留margin外pair恢复持久化前。f43/o2两版本trial逐位相同、anchor不同，mesh332→336行；独立按slot/corner累加，cloth净力由[.692280,-.374359,-27.150152]N变为[.749430,.146209,-25.302702]N，差[.057150,.520568,1.847450]N，逐顶点差范数1.040470N。四个新增完整身份在原npz；该变化在实际trial首次分岔前，证明作用通道是改变接触集合/几何和其力，而不是直接把后方ROI截弯。不能把这个outer装配力叫收敛物理载荷。
+
+当前源码反向隔离（所有物理输入相同，20x5 RF，从0到105，完全隔离导入和实际源码SHA记录）：
+|当前版改动|f80 ROI mm|64–105峰高mm|
+|---|---:|---:|
+|无|8.794742|8.845691|
+|只撤解析地面DAT限制，含caps和endpoint|9.594227|9.675571|
+|只恢复旧mesh响应：无远距保留、无episode力权重、无零力曲率|7.190444|8.398305|
+|两者同时撤回|6.742429|7.269667|
+进一步将上述组合整个retained_dat组件换为持久化前存档（并非只换投影一行），f80降至.565756mm，但两侧导出法向力仅.0617/.0589N；再换旧膜算术f80 .560287mm，法向力.0512/.0565N。这个“变平”伴随预紧/夹持载荷崩塌，不是修复，亦不能将整组件替换归因为单一DAT公式。五个变体只在results/source副本，无生产更改。
+
+f6真实力分解新增probe_closing_forces --snapshot兼容分支，旧无episode视为权重1，ContactCounts旧ABI从batch count绑定；f64/f80均验证完整轨迹逐位回放。f80/o20 ROI：f6起始残差.0125050N、显式/递推线性残差.00388675N、更新后实际非线性残差.0111458N；当前对应.0168187/.00702353/.0154062N。膜力模型失配f6 .0130395N、当前.0172694N，两版都存在，不能把该通用有限预算/近似切线现象当成版本差异的独有根因。ROI无直接mesh接触；地面净z支持f6 .035905N，当前.070740N。两边地面阻尼仍0。f80导出左右法向载荷总和f6约25.799N，当前约62.337N，属于各自不同演化状态，不能当作同状态力律oracle。
+
+分析脚本analyze_f6_regression.py逐项检查模型数组、contact、motion、dt/预算/RF一致；生成f6-regression-attribution.json/png。现已定位真实引入阶段与首处分岔作用通道，但没有证明当前高拱形或旧低拱形哪个是收敛物理解，亦没有安全修复。Ruff、git diff --check通过；旧源码包/现有脏改均未重置或commit。
+- [x] 相邻引入阶段与第64/80帧统一口径，反事实恢复再次逐位验证。
+- [x] 当前源码反向隔离，确认多个改动耦合，不能把高度差当可加贡献。
+- [x] 首次同trial不同接触几何的逐点力证据，f6与当前同口径残差对照。
+- [ ] 满足接触/地面可行性和实际夹持的安全修复，回归ticket保持open。
+
+### 解析地面DAT到拱起的机制复核（2026-10-04）
+用户质疑“限制地面就导致拱起”的解释，要求debug。
+- [ ] 核对地面法向力/摩擦/AL的真实状态点和几何截断，区分力响应与位置接受。
+- [ ] 直接记录首次接触前后预测及每outer接受，量化地面限制是否额外抑制切向运动。
+- [ ] 同trial分岔处拆分新增接触和已有接触几何变化的力贡献，避免只凭最终拱高归因。
+沿用grasp-closing-regression-diagnostic，仅增加只读诊断，不修改生产算法或数学。此前“旧版漏处理地面”表述不准确：解析地面力原已求解，新增的是原生Newton SolverVBD基础版本e6ea232a也未覆盖的解析平面DAT几何限制。
+
+新增只读probe_ground_acceptance按状态转换采样f42/43/44/50/64/80的预测及全部outer，完整帧末q/trial与pre-FEM原轨迹逐位一致。解析地面力在trial按AL法向clamp与库仑摩擦装配、dual也在trial；地面DAT只是几何anchor接受。接触半径0.45mm、物理平面z=0，单位和法向未查出错误。地面阻尼为0。dt=1/120时重力预测g*dt²=0.68125mm，故支撑尚未求解的预测会使近地静止布穿过z=0。f43预测时5625/5625布顶点触发地面上限；f64预测5472/5625，最大切向位移削减1.227174mm、ROI最大0.512423mm。地面限制按同一alpha缩放xyz，几何截断本身确实附带抑制切向运动；不能凭此称新增物理摩擦力，也不能凭f64后期大截断解释f43第一分岔（该处最大切向截断仅0.003670mm）。多数outer没有地面限制；采样最终outer的ROI anchor/trial重合。
+
+首处分岔进一步拆解：f43/o2相同trial，原332个共同接触的法向偏转中位数3.578944°、最大12.894783°；额外4个接触法向/摩擦/阻尼力全为0，因此此前“332→336”不能当成力差的主要原因。共同pair的布面净力差[N]：法向[.002630,.068509,.180008]；摩擦[.039265,-.213109,.025636]；指布阻尼[.015258,.665162,1.641801]。两版CPU完整响应重构误差最大2.30e-6N。地面阻尼仍0，这里的阻尼来自既有指布响应；该轮阻尼差占净z差约89%，不等于它独自解释最终拱高。这里验证的是anchor几何改变同一trial下的响应，而非候选数增多造成力差。
+
+新增隔离反事实保持完整模型数组、接触参数、运动、20x5 RF一致，从0到105：
+|地面DAT作用范围|f80 ROI高mm|64–105峰高mm|
+|---|---:|---:|
+|f6不加地面DAT|1.755629|2.690758|
+|pre-FEM全部阶段/所有顶点|6.906087|7.660385|
+|仅每帧预测阶段、outer不加|7.308483|7.623538|
+|仅布顶点、预测与outer均加|7.267124|7.829805|
+|仅手指、预测与outer均加|2.239470|2.251485|
+这些反事实定位到布的预测anchor接受是该次新增地面限制回归的主要入口，不是手指地面限步，也不是仅PCG更新后的地面接受。它们不是安全算法候选，未证明高/低拱哪个是正确物理解，不能直接删除预测地面可行性作为修复。另一个“预测不加、outer加”变体在预测已穿地后违反初始可行性条件，f104搜索缓存溢出，103帧之前布已掉到-3.65m；此失败完整保留，不拿其结果作有效形态对比。
+
+隔离源码位于results/contact-persistence/ground-{prediction-only,outer-only,cloth-only,fingers-only}-source，builder和每次运行实际源码hash保留；没有生产代码改动。分析首次遇到旧model metadata不含空bodies/joints的序列化区别，补缺省空集合后语义完全相同，其他模型数组全部逐位检查。产物ground-acceptance-diagnosis.json/png、ground-contact-geometry.json，probe原数组ground-acceptance.npz。新增脚本Ruff和git diff --check通过。
+- [x] 地面力/AL与DAT状态点、单位、半径/物理平面核对。
+- [x] 逐阶段截断量及切向抑制的直接证据，逐位回放验证。
+- [x] 同trial力差拆分到原有接触几何，新增零力pair排除。
+- [x] 阶段与布/手指隔离实验定位预测anchor通路。
+- [ ] 在保留地面及网格可行性的前提下解决预测几何对接触响应的偏置，并验证最终物理形态/抓取。当前ticket仍open。
+
+### 抓取地面摩擦调整（2026-10-04）
+用户要求“增加地面摩擦到0.7”。已将当前默认configs/grasp/high-stiffness-v1.json的plane_friction从0.2改为0.7。与HEAD配置对比确认仅该字段变化，并实际调用grasp_input.load_input验证模型生效值0.7、指布摩擦1.6、地面阻尼0；旧结果中的保存输入不改写。本次仅参数调整及加载验证，未重新运行抓取，未声称拱起改善。
+- [x] 修改当前抓取配置的地面摩擦为0.7并验证生效。
+
+### 地面摩擦0.7完整抓取测试（2026-10-04）
+用户要求测试已修改参数。
+- [ ] 当前显式移动平面DAT实验，从0到204帧，20x5 RF、dt1/120，与此前0.2相同实现/输入对比，仅地面摩擦改变。
+- [ ] 检查原抓取验收、合拢后方ROI、保持阶段载荷和形变，输出完整视频。
+
+完整204帧已完成。当前移动平面DAT显式实验，0.7输入physics SHA=134a36dd91daf772864aa22b02231ce6a34f92d77cc20f3112cc431b05c8dd8d；20x5 RF、dt1/120、W1不变。最初检查发现旧0.2存档的未跟踪relative_accept.py哈希不同（tracked diff一致），故以当前代码另跑0.2对照，未直接假设版本等价。两次新run的code/implementation/solver身份完全相同，全部模型/运动数组hash相同，仅plane_friction=0.2/0.7不同。新0.2完整205个q/trial样本又与旧moving-plane-fused-grasp逐位一致，确认旧结果仍可复现。
+
+后方固定143顶点ROI：f80高度0.2为8.794742mm、0.7为0.900318mm；45–105及64–105峰值分别8.845691与1.179419mm，下降86.67%。f64为1.189513/1.065760mm。两者完整抓取验收均通过，保持49帧持续双侧受载；抓取patch最低245.2577/248.4966mm；全程手指tet翻转0；布边最大伸长比1.29175/1.28987，0.7并未导致该最大值增加。f204两侧导出法向载荷0.2=23.2935/23.1184N、0.7=30.4221/30.3614N，不把它们称为已收敛的真实接触力。
+
+实际查看同视角f80对照和f204全景/近景：0.7右指后方大拱明显消退，抓取褶皱更局部，末帧布被提起。全204帧视频grasp-full-204.mp4含第0帧共205帧，30fps、4倍慢放。生成friction-comparison.json/png及frame60/frame80静帧；analyze_ground_friction.py做参数与实现身份断言、保存比较。
+
+这次单参数实验说明当前地面DAT保留时，增大地面摩擦足以显著压低所关注后方拱起；先前定位的DAT引入阶段仍属真实历史回归，但不能称其为无法通过物理接触参数改变的唯一根因。本轮没有改DAT/求解器，不把参数改善当作对全部几何安全性或物理收敛的证明。
+- [x] 当前0.7完整204帧及当前0.2严格同代码对照。
+- [x] 抓取验收、后方ROI、形变、同视角图片及完整视频。
+
+### 当前代码审查（2026-10-04，地面摩擦0.7抓取通过后）
+用户要求“马上review code”。范围：未提交生产代码、当前已验收移动平面实验实现、持久接触与去重、输入及验收一致性；诊断脚本按影响结果可信度的部分检查。只记录问题，不改生产算法。
+- [ ] 检查双状态接受的数值安全、失败传播及边界规模。
+- [ ] 检查持久slot/去重生命周期、确定性、容量和warmstart。
+- [ ] 运行现有针对性测试，记录可复现问题及严重性。
+
+本轮审查完成：检查了当前未提交src差异、relative_accept/tile_relative_accept、持久slot几何/episode响应、物理去重调用链，以及显式moving_plane_dat融合缓存/两阶段接受。未发现新的可复现P1/P2正确性问题；没有为凑数量将合同允许的保守性、已明确的实验规模限制或既有设计选择列为缺陷。
+
+验证命令使用CUDA_HOME=/home/harper/miniconda3、TILELANG_CACHE_DIR=results/grasp-20x5/cache：
+- tests/motosim/check_moving_plane.py通过：W1/W8共同/相向/第三方限步、链、FP64 oracle、候选排列、重复graph及刚体曲线检查；日志review-moving-plane.log。
+- tests/motosim/check_relative_dat.py通过：FP64舍入界、每pass可行/单调、融合与分kernel逐位相同、W1/W8及排列；日志review-relative-dat.log。
+- tests/motosim/check_contact_persistence.py通过：W1/W8，44次无载张开衰减、warmstart一次、续期/退役/free-count、graph，128个加权force/H矩阵例；日志review-contact-persistence.log。
+- tests/motosim/check_contact_features.py通过：VE/VV各128个旋转样本及W8、4种队列顺序；DAT保留6行，等价物理响应压为1行；日志review-contact-features.log。
+- 审查范围生产文件、显式移动平面入口Ruff及git diff --check通过。
+- 本轮之前刚完成的当前同代码0.2/0.7各204帧作为场景证据；没有重复跑，不将W8 kernel验证冒充W8全场景或性能验证。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+| --- | --- | --- | --- | --- | --- | --- |
+
+本轮没有新增缺陷行。集成范围提醒（不当作违反现有合同的bug）：用户认可的0.7视频通过tests/motosim/run_moving_plane.py显式安装两阶段路径，src默认RelativeAcceptance仍四pass，符合现有实验合同“生产默认不变”。因此本次抓取验收不能直接标成默认入口已验收；若后续采纳该效果为生产默认，需要独立整合入口并保持轨迹验证。审查未擅自改默认算法。此前未关闭的其他场景/数学问题不因本轮审查自动关闭。
+- [x] 双状态接受数值边界/失败传播与两种调度核查。
+- [x] 持久slot/去重生命周期、确定性、容量、warmstart核查。
+- [x] 针对性测试与审查结论记录；无生产算法修改、无commit。
+
+### 提交当前代码并生成测试视频（2026-10-04）
+用户明确要求“commit 然后生成所有测试的视频”。先提交已审查的当前代码/合同/诊断和地面摩擦0.7配置，再为可视化场景生成完整视频。至少覆盖MotoSim迁移的六个场景及刚通过的高刚度软指抓取；清点其他机器人/刚体抓取可视化入口，纳入结果索引。数值单元检查无动画时仅记录结果；失败场景仍输出真实已有轨迹并标明失败，不调整算法掩盖失败。两阶段移动平面显式入口身份保持，不擅自改生产默认四pass。
+- [ ] 提交已审查工作树。
+- [ ] 完整场景运行、审计、视频生成与播放文件检查。
+- [ ] 汇总提交号、所有视频链接及失败/缺失情况。

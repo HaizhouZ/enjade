@@ -48,6 +48,7 @@ def tensors(sim):
 def main():
     ap = argparse.ArgumentParser(__doc__)
     ap.add_argument("mode", choices=["capture", "measure"])
+    ap.add_argument("--cheap-trial", action="store_true")
     ap.add_argument("output", type=Path)
     ap.add_argument(
         "--snapshot",
@@ -77,6 +78,10 @@ def main():
         cache_capacity=262144,
     )
     install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    if a.cheap_trial:
+        from cheap_trial import install
+
+        install(sim, 20)
     sim.enable_graph()
     if a.mode == "capture":
         for _ in range(10):
@@ -125,6 +130,10 @@ def main():
                 )
             ):
                 continue
+            if key not in alias and "contact_slot_episode" in key:
+                # Pre-persistence captures have no lease; their live rows start
+                # with a full episode. Free-slot values are ignored until birth.
+                t.fill_(1)
             if key in alias:
                 v = resident[alias[key]] if resident is not None else data[alias[key]]
                 if tuple(v.shape) != tuple(t.shape):
@@ -218,6 +227,7 @@ def main():
                 snapshot=str(a.snapshot),
                 contact_margin_m=m.contact.margin / m.units_per_meter,
                 steady=a.steady,
+                cheap_trial=a.cheap_trial,
                 rewarm_each_frame=a.steady,
                 repeat_bitwise=True,
                 finite=bool(np.isfinite(x).all()),

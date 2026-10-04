@@ -30,6 +30,8 @@ PYTHONPATH=src .venv/bin/python tests/motosim/render.py results/motosim/two_grip
 
 数值回归：`check_membrane_geometry.py`覆盖166组膜面积/力/action/逆块输入，包括64组任意方向精确共线输入；`check_contact_features.py`将真实VT/EE最近特征经生产geometry、分组和slot发布，检查旋转VV/VE、反向边及多world的唯一响应，同时核对DAT候选完全保留。`check_response_dedup.py`另检查不同法向/距离、写入排列和历史归属。
 
+独立步长实验可用 `run.py cloth_sandwich --cheap-trial --output <新目录>` 显式安装；默认关闭，仅在测试目录实现。它同时评估8个步长，用分段法向接触功替换冻结二次模型中的法向项，不重复材料装配。`check_cheap_trial.py`核对FP64公式及冻结失败状态，实验合同见 `docs/contracts/cheap-trial-globalization-experiment.md`。当前100帧结果减轻了撞击形变，但仍未通过原形变验收，不能当作生产修复；完整非线性摩擦、刚体转动及下一轮接触几何刷新不在该评分模型的保证范围内。
+
 整套顺序运行（保留失败，最后统一返回非零码）：
 
 ```sh
@@ -39,3 +41,15 @@ PYTHONPATH=src .venv/bin/python tests/motosim/suite.py --output results/motosim-
 `audit.py`从保存轨迹独立检查cloth顶点进入刚体box的深度，以及边长应变/三角形面积比。双夹爪采用源示例的几何阈值：边应变≤0.25、面积比0.60～1.50。最终查看`audit.json`，不能只看`report.json`。这不是完整的triangle intersection证明，也没有假造MotoSim的converged_fraction、CCD TOI或接触锥收敛统计；目前为场景级物理验收。runner的双夹爪抬升/持续受载条件与源统计不同，具体检查保存在report.checks。
 
 含布场景为覆盖最坏图元组合使用262144个候选/接触槽；搜索cache默认同样262144，可用`--cache-capacity`显式更改。工作区没有按这几个小case调到最小，不将该配置称作性能基准。
+
+当前接触持久化使用MotoSim默认episode衰减0.9、阈值0.01：未重新检出且连续44轮张开/无力后退役。mesh slot同时用episode加权响应及矩阵，零力仍保留法向曲率；保留AVBD未加权lambda/k更新和解析plane力律，不宣称完整ScalarPdal移植。`check_contact_persistence.py`覆盖W1/W8生命周期及128组显式法向primal/Schur消元。
+
+双状态DAT采用相对运动的四pass单调接受传播；仍使用anchor检测、从上次anchor走向独立trial，最后仅发布anchor一次。第三方约束参与传播，避免固定分离平面对共同运动的独立截断。数学和工作流见`docs/math/dual-state-dat.md`及`docs/contracts/dual-state-dat-acceptance.md`。原生VBD的DAT不变。
+
+当前生产回归在`results/contact-persistence/dual-dat-final-precise-*`：同一高刚度抓取输入、20×5RF、dt1/120，204帧通过，49/49保持帧双侧承载，最大布边长比1.2838931、无手指翻转。sandwich100帧独立几何/材料audit通过，最大边长比1.0895848、最小面积比.9399943。W8短程完整solver图回放与W1/W8接受规则测试通过，不代表W8完整204帧或所有迁移场景都已重测。
+
+接受准备与候选几何融合，后三pass只处理可能限步的候选，小模型接受量驻留shared双缓冲；明确证明不限制的候选使用保守快速判定。可能限步的方向/曲线系数与法向修复保留FP64。传播预算用定向舍入FP32；精确定义、同步和大型模型调度见接受合同。旧weighted-grasp的9.735764倍拉伸属于固定平面接受对照，旧dual-dat-grasp的1.5196153倍属于未优化相对接受，均不冒充当前结果。
+
+Nsight同入口W1 sandwich六次graph整帧中位：旧固定平面7.80ms、最初相对接受10.50ms、当前7.56ms；DAT标记下kernel合计分别1.44/3.49/1.62ms。当前整帧回到旧测量水平，单独DAT仍有.18ms额外成本；范围重叠，不把小幅中位差声称为稳定加速，不外推大抓取或W8性能。原始trace、逐range归因与最终汇总`dual-dat-final-precise-summary.json`保留。
+
+双阶段移动平面独立实验（2026-10-04）：`run_moving_plane.py grasp --output <new-dir>` 或 `run_moving_plane.py motosim cloth_sandwich --output <new-dir> --frames 100`。合同见 `docs/contracts/dat-moving-plane-experiment.md`；仅显式安装，生产四pass不变。第一pass独立安全预算之后，用其安全结果移动分隔平面，一次放宽、禁止撤销安全量；不是把传播次数简单设为2。完整抓取49/49保持、maxedge1.29175；sandwich audit通过。Nsight W1同capture本轮重测整帧7.98ms→8.16ms，区间重叠、未证明提速；移动平面核.233ms，比原缓存三pass核.121ms更贵。结果、完整视频和记录在 `results/contact-persistence/moving-plane-*`。不得将实验结果描述成生产已替换或无条件碰撞完备性证明。

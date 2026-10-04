@@ -679,6 +679,11 @@ class Simulation:
             ]
         )
         for status in statuses:
+            if status & 32:
+                self.failed = True
+                raise RuntimeError(
+                    "DAT reference geometry is not separating; anchor step rejected"
+                )
             if status & 16:
                 self.failed = True
                 raise RuntimeError(

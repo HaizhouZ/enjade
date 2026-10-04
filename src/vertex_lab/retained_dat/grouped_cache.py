@@ -197,6 +197,9 @@ class GroupedCache:
                 dat_cap=b.dat_capacity,
                 bodies=len(w.model.bodies),
                 fused=b.fused_dat,
+                cached_projection=getattr(
+                    b.relative_accept, "cached_projection", False
+                ),
             )
             self.kernels[False, kind] = make_slot_geometry(
                 **config,
@@ -280,6 +283,12 @@ class GroupedCache:
                         self.batch.args[4].view(self.batch.size, -1),
                         self.batch.curve,
                         self.batch.body_factor,
+                        self.batch.relative_accept.coefficients,
+                        self.batch.relative_accept.previous,
+                        self.batch.relative_accept.next,
+                        self.batch.relative_accept.active,
+                        self.batch.relative_accept.active_count,
+                        self.batch.storage["count"],
                     )
                     if self.prediction
                     else ()

@@ -12,7 +12,7 @@ from vertex_lab.tile_contact_slots import make_slot_stage
 from dataclasses import fields
 from vertex_lab.fields import Field
 from vertex_lab.tile_types import ContactSlots as SlotViews
-from .tile_parallel_dat import make_parallel_dat
+from .relative_accept import RelativeAcceptance
 from .integration import make_reset, make_header
 
 
@@ -137,35 +137,9 @@ class RetainedDAT:
             if self.body is not None
             else torch.ones((W, 1), device="cuda")
         )
-        b.fused_dat = self.body is not None and self.body.count <= 8 and w.n <= 1024
+        b.fused_dat = False
+        b.relative_accept = self.relative_accept = RelativeAcceptance(self)
         c.grouped.build_geometry(self.geometry, slots)
-        self.truncate = labelled(
-            make_parallel_dat(W, w.n, self.dat_ni, w.nf, self.dat_capacity),
-            "dat_anchor/retained_truncate",
-        )
-        self.body = getattr(source, "rigid_bodies", None)
-        if self.body is not None:
-            from vertex_lab.tile_body_dat import make_body_dat, make_body_plane_dat
-
-            self.body_truncate = labelled(
-                make_body_dat(
-                    W, w.n, self.dat_ni, w.nf, self.body.count, self.dat_capacity
-                ),
-                "dat_anchor/body_truncate",
-            )
-            self.body_plane = labelled(
-                make_body_plane_dat(
-                    W,
-                    w.n,
-                    self.body.soft_n,
-                    self.body.count,
-                    w.ni,
-                    w.nf,
-                    source.compact_local.layout,
-                    len(w.model.planes),
-                ),
-                "dat_anchor/body_plane",
-            )
         self.reset = make_reset(W, w.ni, w.cap)
         self.reset_contact = make_reset(W, w.ni, w.cap, reset_sizes=False)
         self.header = make_header(W, self.dat_ni, self.dat_capacity)
@@ -238,28 +212,10 @@ class RetainedDAT:
         b, c = self.batch, self.batch.search_cache
         self.reset(b.args[0].view(b.size, -1), b.storage["count"], c.grouped.sizes)
         c.grouped.prediction = True
+        self.relative_accept.initialize()
         c.refresh(b, predict=0, force=reset)
         self.header(self.dat_i, b.storage["count"])
-        args = (
-            self.dat_i,
-            b.args[1].view(b.size, -1),
-            b.args[3].view(b.size, -1, 3),
-            b.args[4].view(b.size, -1),
-            self.geometry,
-        )
-        if self.body is None:
-            self.truncate(*args, 0)
-        else:
-            if not b.fused_dat:
-                self.body_truncate(*args, self.body.curve, self.body.factor)
-            if self.body.planes:
-                self.body_plane(
-                    b.args[0].view(b.size, -1),
-                    b.args[1].view(b.size, -1),
-                    self.body.curve,
-                    self.body.local_owner.values["PlaneTable"],
-                    self.body.factor,
-                )
+        self.relative_accept()
 
     def refresh(self, first):
         # DAT accepts points on the proposed segments. Its motion-filtered
@@ -274,6 +230,7 @@ class RetainedDAT:
             b.contact_slots.run("retire", first)
             b.contact_slots.run("birth", first)
             return
+        b.contact_slots.retain(first)
         slot_args = tuple(getattr(g.slots, f.name) for f in fields(SlotViews))
         for kind in (0, 1):
             g.kernels[False, kind](

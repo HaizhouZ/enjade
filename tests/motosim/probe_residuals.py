@@ -3,7 +3,7 @@
 
 import sys
 
-sys.path.insert(0, "src")
+sys.path[:0] = ["src", "tests/motosim"]
 import argparse
 import json
 from pathlib import Path
@@ -27,6 +27,11 @@ sim = Simulation(
     cache_capacity=meta["cache_capacity"],
 )
 install_dual_state_local_pcg(sim, meta["inner"], residual_forwarding=True)
+cheap = None
+if meta.get("cheap_trial", False):
+    from cheap_trial import install
+
+    cheap = install(sim, meta["outer"])[0]
 sim.enable_graph()
 for _ in range(a.frame - 1):
     sim.step()
@@ -140,6 +145,9 @@ def state(mode):
         )
         print(rows[-1], flush=True)
     oldstate(mode)
+    if mode == "trial_step" and cheap is not None:
+        rows[-1]["cheap_alpha"] = float(cheap.trace[0, len(rows) - 1, 0].item())
+        rows[-1]["cheap_scores"] = cpu(cheap.scores)[0].tolist()
 
 
 dual.state = state

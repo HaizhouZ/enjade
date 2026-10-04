@@ -33,3 +33,13 @@ Plane 使用直接顶点状态；self contact 使用稳定 slots。当前法向�
 物理响应入桶前，对最近点求值已返回精确零角点权重的VV/VE特征，按全局顶点ID统一端点方向，从该公共特征重新计算权重、距离与法向；不再由各自不同的完整VT/EE几何路径产生不同舍入。只有精确零参与此降维判定，不扩大已有支持容差、不将近边内部接触改为VE。输出映回原primitive角点和法向方向，因此slot身份、切向约定和历史策略不变。完整VT/EE响应仍沿原几何求值。此规范化仅在物理响应分组路径执行，DAT的候选、几何与截断不受影响。借鉴IPC Toolkit的最近特征分类与统一距离求值，不采用其重复barrier权重累加或势能。
 
 物理geometry阶段保存同批原始响应并建立按非零支持顶点集合hash分桶的整数链表（桶数为几何顶点数，hash碰撞仍逐项比较），完成所有geometry后再选择和发布。比较只扫描同组，先检查有序支持；不全表两两比较、不全局排序。距离/权重/法向及support hash复用原未使用的physical geometry暂存；整数分组暂存纳入batch capture/reset。head清理融合原slot clear，原geometry直接累计raw计数，VT/EE物理geometry合为一个生产kernel，选择与slot发布融合为一个消费kernel，替代原VT/EE两个发布kernel而不增加每outer的launch数，保留retire/birth/CSR边界。普通无body VBD路径保持既有语义。本轮不引入trial回溯或改变dual更新。
+
+2026-10-04用户授权接触episode持久化：原物理距离阈值只控制新生，不立即退役已有接触。每轮先从上轮live slot重新计算anchor最近点/法向/权重；仍在检测距离内则续期，否则在episode保留期内继续发布并参与原接触装配、AL和CSR。当前搜索只追加未在旧live表中的primitive，避免同身份双重发布。到期但再次在检测距离内的旧身份直接续期，保持原历史转移规则。几何退化到零距离时沿用上一有效法向/权重，避免空法向；不更改DAT集合。
+
+episode权重初值1；每次原AL endpoint更新后，若trial的冻结接触gap不超过64*FP32 epsilon*length_scale，或更新后的法向力为正，则恢复1；否则乘0.9。下一次刷新时，未重新检出且权重低于0.01才退役，即连续44轮张开且无力后退役。跨物理步不清零episode，只有reset/拓扑替换冷启动。阈值决定寿命，episode同时参与下述响应与矩阵加权。AVBD first-outer warmstart仍仅执行一次。
+
+带body的等价响应去重对旧保留记录和新候选的并集进行，仍取完整身份字典序最小代表；被等价代表替代的slot立即退役，不因episode保留重复响应，不迁移/累加它的lambda。存续slot每轮从anchor重新线性化，不复用陈旧几何。episode纳入原存储capture/reset；新增发布边界只遍历previous live列表，不扫描全容量，不修改搜索缓存或增加全局排序。容量不足仍明确失败。
+
+2026-10-04用户纠正后补齐持久slot求解权重：episode权重同时用于物理响应和求解矩阵，不只作为退役时钟。每个live mesh slot在冻结epoch内以episode乘原AVBD投影力（包含切向响应），法向曲率始终为episode*k；零力时法向曲率不清零，切向曲率仍只在有法向响应时存在。对应现有alpha*I+beta*n*nᵀ存储：受力且mu>0时alpha=episode*k，beta仅为原接触阻尼；否则alpha=0，beta=episode*k加上受力时的原接触阻尼，各阻尼也乘episode。零力时force严格为0，不加入将间隙拉回零的弹簧力。
+
+此法向矩阵/响应参考MotoSim默认global-only ScalarPdal消元后的法向块，不宣称移植它的完整摩擦/AL formulation；当前lambda/k仍由既有AVBD endpoint投影和beta更新，存储未乘episode的历史，避免下一轮重复缩放。episode续期/衰减仍在既有finish内发生并于下一次response冻结消费。所有mesh消费者（原生VBD、soft/body PCG diagonal/action/RF）使用同一response通道，无额外pass或矩阵存储。解析plane由独立直接顶点接触组件拥有，本次slot接入不改变其力律或制造永不退役的远距plane曲率。

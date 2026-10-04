@@ -30,6 +30,9 @@ def pair_friction(
 def main():
     ap = argparse.ArgumentParser(__doc__)
     ap.add_argument("output", type=Path)
+    ap.add_argument(
+        "--source", type=Path, default=Path("results/motosim-ipc-fix/cloth_sandwich")
+    )
     ap.add_argument("--k-start", type=float)
     ap.add_argument("--iterations", type=int, default=20)
     ap.add_argument("--frames", type=int, default=100)
@@ -40,7 +43,7 @@ def main():
     if a.trace and a.soft_solver != "avbd":
         ap.error("--trace currently inspects soft AVBD multipliers only")
     a.output.mkdir(parents=True, exist_ok=False)
-    source = Path("results/motosim-dat-fix/sandwich-20x5")
+    source = a.source
     m = Model.load(source / "model.npz")
     meta = json.loads((source / "run.json").read_text())
     assert m.units_per_meter == 1
@@ -66,6 +69,16 @@ def main():
         edge_kd=float(bd),
         particle_radius=m.contact.radius,
     )
+
+    def hinge_key(row):
+        return tuple(sorted(row[:2])) + tuple(sorted(row[2:]))
+
+    source_edges = {hinge_key(row): i for i, row in enumerate(m.data["edge_indices"])}
+    assert len(source_edges) == len(m.data["edge_indices"])
+    edge_order = [source_edges[hinge_key(row)] for row in builder.edge_indices]
+    assert sorted(edge_order) == list(range(len(source_edges)))
+    bending = m.data["edge_bending_properties"][edge_order, :2]
+    builder.edge_bending_properties = [tuple(map(float, row)) for row in bending]
     for i, b in enumerate(m.bodies):
         quat = b.quaternion[[1, 2, 3, 0]]
         body = builder.add_body(
@@ -77,13 +90,15 @@ def main():
         )
         half = np.ptp(b.points, axis=0) * 0.5
         cfg = builder.ShapeConfig(
-            density=0.0, ke=1e8, kd=0.0, mu=1.5, margin=0.0, gap=0.01
+            density=0.0, ke=1e8, kd=0.0, mu=1.5, margin=0.0, gap=m.contact.margin
         )
         builder.add_shape_box(
             body, hx=float(half[0]), hy=float(half[1]), hz=float(half[2]), cfg=cfg
         )
     plane = builder.add_ground_plane(
-        cfg=builder.ShapeConfig(ke=1e8, kd=0.0, mu=0.4, margin=0.0, gap=0.01)
+        cfg=builder.ShapeConfig(
+            ke=1e8, kd=0.0, mu=0.4, margin=0.0, gap=m.contact.margin
+        )
     )
     builder.color(include_bending=True)
     model = builder.finalize(device="cuda:0")
@@ -108,8 +123,16 @@ def main():
     )
     np.testing.assert_allclose(
         model.edge_bending_properties.numpy()[:, :2],
-        np.broadcast_to([B, bd], model.edge_bending_properties.numpy()[:, :2].shape),
+        bending,
         rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        model.edge_rest_angle.numpy(), m.data["edge_rest_angle"][edge_order], atol=1e-7
+    )
+    np.testing.assert_allclose(
+        model.edge_rest_length.numpy(),
+        m.data["edge_rest_length"][edge_order],
+        rtol=2e-6,
     )
     options = dict(
         iterations=a.iterations,
@@ -118,8 +141,8 @@ def main():
         particle_avbd_beta=1000.0,
         particle_avbd_gamma=0.99,
         particle_enable_self_contact=True,
-        particle_self_contact_radius=0.0005,
-        particle_self_contact_margin=0.01,
+        particle_self_contact_radius=m.contact.radius,
+        particle_self_contact_margin=m.contact.margin,
         particle_conservative_bound_relaxation=0.9,
         particle_collision_detection_interval=1,
         particle_vertex_contact_buffer_size=512,
@@ -150,7 +173,7 @@ def main():
     )
     pipeline = newton.CollisionPipeline(
         model,
-        soft_contact_margin=0.01,
+        soft_contact_margin=m.contact.margin,
         soft_contact_max=32768,
         rigid_contact_max=4096,
         enable_rigid_soft_full_surface_contact=True,
@@ -247,6 +270,10 @@ def main():
         source_model_sha256=hashlib.sha256(
             (source / "model.npz").read_bytes()
         ).hexdigest(),
+        source_directory=str(source),
+        input_adapter_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        contact_radius_m=m.contact.radius,
+        contact_margin_m=m.contact.margin,
         dt=meta["dt"],
         frames=a.frames,
         iterations=a.iterations,
@@ -260,7 +287,7 @@ def main():
         all_material_and_mass_checks_passed=True,
         contact_representation="native analytic boxes/plane + full-surface soft contact; no VertexLab pair matching",
         friction_mapping="input adapter: soft-box1.5,soft-plane0.4,self1.5",
-        bending="same current native coefficient as failed VertexLab run; no mapping repair",
+        bending="source native coefficient for each hinge, mapped by vertex identity",
     )
     (a.output / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")
     m.save(a.output / "model.npz")

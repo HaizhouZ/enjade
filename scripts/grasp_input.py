@@ -148,6 +148,7 @@ def save_run_config(path, model, motion, identity, args):
         implementation=dict(
             local="native-compact-local-pcg",
             dat="retained-dynamic-radius",
+            dat_acceptance="relative-motion-monotone-4-pass",
             tetrahedral_inversion_guard=False,
             physical_substeps=1,
             coarse=False,
