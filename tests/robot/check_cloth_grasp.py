@@ -5,6 +5,7 @@ import sys
 
 sys.path[:0] = ["src", "scripts", "tests/body"]
 import copy
+import argparse
 import importlib.util
 import json
 from pathlib import Path
@@ -19,6 +20,13 @@ from types import SimpleNamespace
 
 
 def main():
+    parser = argparse.ArgumentParser(__doc__)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("results/robot-articulation/cloth-grasp"),
+    )
+    cli = parser.parse_args()
     spec = importlib.util.spec_from_file_location(
         "rigid_grasp_fixture", "tests/body/check_cloth_grasp.py"
     )
@@ -80,8 +88,8 @@ def main():
     delta = motion["body_targets"] - motion["body_targets"][:1]
     base_delta = delta.mean(axis=1)
     targets = np.array([delta[:, i, 1] - base_delta[:, 1] for i in (0, 1)]).T
-    out = Path("results/robot-articulation/cloth-grasp")
-    out.mkdir(exist_ok=False)
+    out = cli.output
+    out.mkdir(parents=True, exist_ok=False)
     model.save(out / "model.npz")
     group = np.r_[
         np.zeros(n, np.int32),

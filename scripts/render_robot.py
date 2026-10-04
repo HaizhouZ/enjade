@@ -19,6 +19,7 @@ def main():
     ap.add_argument("trajectory", type=Path)
     ap.add_argument("model", type=Path)
     ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--title", default="Joint-driven robot")
     ap.add_argument("--center", type=float, nargs=3, default=[0, 0, 0.15])
     ap.add_argument("--span", type=float, default=0.42)
     a = ap.parse_args()
@@ -108,7 +109,7 @@ def main():
             d.rectangle((0, 0, width, 66), fill="#152433")
             d.text(
                 (16, 8),
-                "Joint-driven robot | accepted anchor poses",
+                a.title + " | accepted anchor poses",
                 font=font(24),
                 fill="white",
             )

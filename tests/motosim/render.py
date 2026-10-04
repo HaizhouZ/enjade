@@ -12,6 +12,7 @@ import numpy as np
 from PIL import ImageDraw
 from vertex_lab.model import Model
 import render_grasp_iterations as renderer
+from render_depth import render as render_depth
 
 
 def main():
@@ -23,6 +24,12 @@ def main():
     data = np.load(path / "trajectory.npz")
     q = data["q"] / m.units_per_meter
     meta = json.loads((path / "run.json").read_text())
+    report = json.loads((path / "report.json").read_text())
+    status = ""
+    if report.get("failed_frame") is not None:
+        status = f" | STOPPED before step {report['failed_frame']}"
+    elif not report.get("passed", False):
+        status = " | CHECKS FAILED"
     group = np.r_[
         np.zeros(m.soft_vertex_count, int),
         *[np.full(len(b.points), i + 1, int) for i, b in enumerate(m.bodies)],
@@ -95,13 +102,13 @@ def main():
     )
     try:
         for f in range(len(q)):
-            im = renderer.render(case, f, width, height, True)
+            im = render_depth(case, f, project, renderer.COLORS, width, height)
             d = ImageDraw.Draw(im)
             d.rectangle((0, 0, width, 65), fill="#152433")
             d.rectangle((0, height - 32, width, height), fill="white")
             d.text(
                 (14, 7),
-                meta["case"] + " | accepted anchor",
+                meta["case"] + " | accepted anchor" + status,
                 font=renderer.font(22),
                 fill="white",
             )

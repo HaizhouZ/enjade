@@ -1139,6 +1139,44 @@ f6真实力分解新增probe_closing_forces --snapshot兼容分支，旧无episo
 
 ### 提交当前代码并生成测试视频（2026-10-04）
 用户明确要求“commit 然后生成所有测试的视频”。先提交已审查的当前代码/合同/诊断和地面摩擦0.7配置，再为可视化场景生成完整视频。至少覆盖MotoSim迁移的六个场景及刚通过的高刚度软指抓取；清点其他机器人/刚体抓取可视化入口，纳入结果索引。数值单元检查无动画时仅记录结果；失败场景仍输出真实已有轨迹并标明失败，不调整算法掩盖失败。两阶段移动平面显式入口身份保持，不擅自改生产默认四pass。
-- [ ] 提交已审查工作树。
-- [ ] 完整场景运行、审计、视频生成与播放文件检查。
-- [ ] 汇总提交号、所有视频链接及失败/缺失情况。
+- [x] 提交已审查工作树：`9b72057`。
+- [x] 场景运行、审计、视频生成与播放文件检查；two_robot_contact中止，不能声称所有场景完整通过。
+- [x] 汇总提交号、13段视频及失败/异常情况；物理问题保持open。
+
+#### 用户指出视频问题（2026-10-05，仍待物理核查）
+用户指出two_gripper/sandwich视觉穿透、前者异常运动、cloth_ground_box异常力及刚指回归异常，并要求避免视频生成拖延。原有audit的inside-box仅测试顶点，不足以说明完整表面或动力学正确。撤回将这些场景的检查通过直接表述为效果正常；总览标为待核查。
+
+已证实一个显示缺陷：tests/motosim/render.py使用整面平均深度排序，近共面cloth/box遮挡错误。同一q/pose，逐像素深度缓冲消除截图中的条带假穿透；depth-comparison.png保存同几何前后对照。改用现有render_depth.py重新渲染六段视频，不重算物理。完整保存帧的cloth三角形裁剪至box内部（20um容差）检查在two_gripper/sandwich/cloth_ground_box均未发现面穿入；这不是连续碰撞、自交或动力学正确性证明，不能解释用户指出的异常运动/力。
+
+刚指旧基线cloth-grasp-preload-gap085的max edge为1.433009，本次22.054611（第149帧），末帧3.673531。两者同0.85mm夹口、20×5RF、dt1/120；接触输入差异仅plane friction 0.2→0.7，此外生产求解实现/接受路径已有历史变化。本轮明确安装两阶段移动平面实验，旧基线不是该路径。尚未做受控归因，不将异常归咎于单一参数。本次既有hold判据仍通过，说明该判据遗漏了严重材料变形，不应当作完整场景验收。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+| --- | --- | --- | --- | --- | --- | --- |
+| VID001 | P1 | 平均三角面深度排序制造cloth/box假穿透 | `results/test-videos-9b72057/depth-comparison.png`同一几何前后对照；六段已重新渲染 | 视频用已有逐像素depth buffer | done | 用户指出视觉穿透 |
+| VID002 | P1 | 预紧刚指严重拉伸，hold检查遗漏材料形变 | 新maxedge22.054611，旧1.433009；新f132左右载荷153.8575/546.1739N，旧18.5313/20.2050N；新峰值961.3335N在f148，首次edge>2在f129 | 分离摩擦输入及DAT/接触历史变更；扩展验收，不以hold通过掩盖异常 | open | 用户指出刚指长期回归不应失效 |
+| VID003 | P1 | 用户观察到two_gripper异常运动、cloth_ground_box异常响应，现有检查不足 | 本次完整q/pose、report/audit保留；三角形-OBB离散帧检查不能验证力或路径 | 按异常帧辨识实际力/位移，不能用渲染修正代替物理解释 | open | 用户要求避免视频延迟 |
+| VID004 | P1 | two_robot_contact第61步被DAT拒绝 | report.error=`DAT reference geometry is not separating; anchor step rejected`；视频仅0..60 | 核查接触时参考分离失效，保留拒绝语义，不跳过继续输出伪全程 | open | |
+
+#### 视频交付完成（2026-10-05）
+
+输出根目录：`results/test-videos-9b72057`；本地总览`http://127.0.0.1:8787/index.html`。13段全部通过FFmpeg完整解码检查，编码帧数与保存轨迹一致（`video-verification.json`）。六段MotoSim已使用depth buffer重渲染，旧平均深度视频单独标为superseded，不在总览展示。刚体/机器人视频基于只读step后anchor姿态导出；机械臂只展示第一遍120步，重复回放仅用于原测试逐位检查。刚体手指/关节手指各保存完整204步。当前所有仿真与渲染队列已结束，只保留本地视频服务。
+
+| 场景 | 视频帧数 | 结果说明 |
+| --- | ---: | --- |
+| 高刚度软指0.7 | 205 | 复用当前提交前已验收204步；maxedge1.289871 |
+| box_stacking | 41 | 原检查通过 |
+| two_gripper_grasping | 409 | 原检查通过，用户指出异常运动仍待查，不认定物理验收通过 |
+| cloth_sandwich | 101 | 原检查通过；显示假穿透已修，仍待用户重新看修正视频 |
+| cloth_ground_box | 121 | 原检查通过，用户指出异常响应仍待查 |
+| free_flyer_drop | 241 | 原检查通过 |
+| two_robot_contact | 61 | 第61步拒绝，仅保存初帧及前60步；非完整时长 |
+| rigid_cloth_grasp | 205 | hold通过但maxedge22.054611，物理效果不接受 |
+| robot_cloth_grasp | 205 | hold及joint检查通过；maxedge1.402179，maxjoint .105936mm |
+| robot_gripper | 151 | 原检查通过 |
+| robot_arm | 120 | 原检查及120步reset逐位回放通过 |
+| floating_robot | 190 | 原检查通过 |
+| two_object_grasp | 180 | 原检查通过；导出接触合力全零的旧诊断字段未验证，不作为力学证据 |
+
+只新增录制所需`check_cloth_grasp.py --output`、`render_robot.py --title`以及MotoSim深度缓冲/中止标注；未修改求解器数学/生产算法。两个机器人渲染最初因极小负数科学记数法触发argparse失败，改用小数形式的相机参数重渲染成功；原失败日志保留，最终视频验证作为完成依据。Ruff、格式检查及git diff --check通过。
+
+视频生成范围扩展过大且多套冷编译串行使交付延迟，用户已明确指出不可接受。后续同状态视频直接使用保存轨迹，只重渲染必要片段；不要把额外场景冷编译挡在用户主要视频之前。
