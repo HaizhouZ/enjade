@@ -15,8 +15,8 @@ from vertex_lab.tile_nonlocal_refresh import (
 )
 
 
-def check(worlds):
-    n, cap = 273, 512  # Includes a prefix-tile boundary and empty vertices.
+def check(worlds, cap=512):
+    n = 273  # Includes a prefix-tile boundary and empty vertices.
     layout = [0] * 55
     layout[Field.contact_offsets] = 64
     layout[Field.contact_inc] = 64 + n + 1
@@ -187,10 +187,12 @@ def check(worlds):
                 assert np.all(coefficients[0, : len(entries), :, w] == 0)
         live = wanted
     print(
-        f"PASS incremental contact CSR: {worlds} worlds, 6 transitions, 3 graph replays each"
+        f"PASS incremental contact CSR: {worlds} worlds, capacity {cap}, 6 transitions, 3 graph replays each"
     )
 
 
 if __name__ == "__main__":
     for worlds in (1, 8):
         check(worlds)
+
+    check(1, cap=2048)

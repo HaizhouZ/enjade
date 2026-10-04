@@ -2,10 +2,12 @@
 """Conservative broad-phase reuse. All validity decisions remain on device."""
 
 import tilelang.language.common as T
+import torch
+from vertex_lab.tile_warp_contact import warp_increment
 from vertex_lab.tile_body_math import pair_ownership
 from vertex_lab.fields import Field
 from .radius import local_pair_radius
-from vertex_lab.tile_backend import jit
+from vertex_lab.tile_backend import jit, grouped_jit
 from .tile_runtime import pair_geometry
 
 
@@ -53,7 +55,9 @@ def pair_dirty(kind, left, right, I, Dirty, world, result):
 
 
 @T.macro
-def queue_leaf(kind, left, right, I, Count, world, capacity, Rows, Sizes):
+def queue_leaf(
+    kind, left, right, I, Count, world, capacity, Rows, Sizes, aggregate=False
+):
     ids = T.alloc_local((4,), "int32")
     if kind == 0:
         ids[0] = left
@@ -71,7 +75,13 @@ def queue_leaf(kind, left, right, I, Count, world, capacity, Rows, Sizes):
             if ids[a] == ids[b]:
                 valid = 0
     if valid != 0:
-        row = T.alloc_var("int32", init=T.atomic_add(Sizes[world], 1, return_prev=True))
+        row = T.alloc_var("int32", init=0)
+        if aggregate:
+            reserved = T.alloc_local((1,), "int32")
+            warp_increment(Sizes, world, reserved)
+            row = reserved[0]
+        else:
+            row = T.atomic_add(Sizes[world], 1, return_prev=True)
         if row < capacity:
             Rows[world, row, 0] = left
             Rows[world, row, 1] = right
@@ -97,7 +107,9 @@ def make_group_query(
     curved=False,
 ):
     jobs = n if kind == 0 else ne
-    query_tile = max(1, tile // worlds) if interleave else tile
+    aggregate = n <= 1024 and torch.cuda.get_device_capability()[0] >= 8
+    query_lanes = 32 if n <= 1024 and not interleave else 1
+    query_tile = (max(1, tile // worlds) if interleave else tile) // query_lanes
     world_tile = worlds if interleave else 1
 
     @T.prim_func
@@ -127,7 +139,9 @@ def make_group_query(
         with T.Kernel(
             T.ceildiv(max(jobs, 1), query_tile), 1 if interleave else worlds
         ) as (bx, batch_world):
-            for query_index, world_index in T.Parallel(query_tile, world_tile):
+            for query_index, world_index, node_lane in T.Parallel(
+                query_tile, world_tile, query_lanes
+            ):
                 world = world_index if interleave else batch_world
                 I = T.make_tensor(
                     AllI.access_ptr("rw", offset=world * ni), (ni,), "int32"
@@ -197,7 +211,7 @@ def make_group_query(
                                 T.max(Q[vertex, k], future)
                                 + (Delta[world, vertex, 3] if curved else 0),
                             )
-                    node = T.alloc_var("int32", init=0)
+                    node = T.alloc_var("int32", init=node_lane)
                     while node < nn:
                         overlap = T.alloc_var("int32", init=1)
                         if (
@@ -206,6 +220,8 @@ def make_group_query(
                         ):
                             overlap = 0
                         right = T.alloc_var("int32", init=Tree[node, 3])
+                        if query_lanes > 1 and right < 0:
+                            overlap = 0
                         radius = T.alloc_local((1,), "float32")
                         radius[0] = Physical[world * 14 + 1]
                         for k in T.unroll(3):
@@ -228,8 +244,11 @@ def make_group_query(
                                 cache_cap,
                                 QueryRows,
                                 QuerySizes,
+                                aggregate,
                             )
-                        if overlap != 0 and right < 0:
+                        if query_lanes > 1:
+                            node += query_lanes
+                        elif overlap != 0 and right < 0:
                             node += 1
                         else:
                             node = Tree[node, 2]
@@ -260,6 +279,7 @@ def filter_cache_pair(
     triangles,
     Motion,
     physical_margin,
+    aggregate=False,
 ):
     ids = T.alloc_local((4,), "int32")
     if kind == 0:
@@ -313,9 +333,16 @@ def filter_cache_pair(
         ] * length + 2 * slack * one_norm + 1e-06 * scale[0] * T.max(1.0, one_norm):
             valid = 0
     if valid != 0:
-        row = T.alloc_var(
-            "int32", init=T.atomic_add(Control[world, 1], 1, return_prev=True)
-        )
+        row = T.alloc_var("int32", init=0)
+        if aggregate:
+            counter = T.make_tensor(
+                Control.access_ptr("rw", offset=world * 6), (6,), "int32"
+            )
+            reserved = T.alloc_local((1,), "int32")
+            warp_increment(counter, 1, reserved)
+            row = reserved[0]
+        else:
+            row = T.atomic_add(Control[world, 1], 1, return_prev=True)
         if row < cap:
             primary = T.if_then_else(kind == 0, right, triangles + left)
             Cache[world, row, 3] = T.if_then_else(kind == 0, left, right)
@@ -345,7 +372,10 @@ def make_group_pair_filter(
     triangles,
     worlds,
 ):
+    aggregate = n <= 1024 and torch.cuda.get_device_capability()[0] >= 8
     jobs = T.ceildiv(n if kind == 0 else ne, tile)
+    if n <= 1024:
+        jobs = max(jobs, min(T.ceildiv(cache_cap, tile), max(1, 128 // worlds)))
 
     @T.prim_func
     def main(
@@ -417,6 +447,7 @@ def make_group_pair_filter(
                             triangles,
                             Motion,
                             Physical[world * 14 + 1],
+                            aggregate,
                         )
 
     return main
@@ -424,7 +455,17 @@ def make_group_pair_filter(
 
 @jit
 def make_query_grow(
-    kind, leaves, n, ni, nn, node_offset, tile, total_nodes, worlds, curved=False
+    kind,
+    leaves,
+    n,
+    ni,
+    nn,
+    node_offset,
+    tile,
+    total_nodes,
+    worlds,
+    depth,
+    curved=False,
 ):
 
     @T.prim_func
@@ -506,6 +547,145 @@ def make_query_grow(
                                     T.atomic_min(Bounds[world * nn + node, 0, k], lo[k])
                                     T.atomic_max(Bounds[world * nn + node, 1, k], hi[k])
                             node = Parents[world, node]
+
+    return main
+
+
+@grouped_jit
+def make_query_grow_small(
+    kind,
+    leaves,
+    n,
+    ni,
+    nn,
+    node_offset,
+    tile,
+    total_nodes,
+    worlds,
+    depth,
+    curved=False,
+):
+
+    padded = 1 << (int(nn) - 1).bit_length()
+
+    @T.prim_func
+    def main(
+        AllI: T.Tensor((worlds * ni,), "int32"),
+        Q: T.Tensor((worlds * n, 3), "float32"),
+        Tree: T.Tensor((worlds * nn, 4), "int32"),
+        Leaf: T.Tensor((worlds * leaves,), "int32"),
+        Parents: T.Tensor((worlds, nn), "int32"),
+        Bounds: T.Tensor((worlds * nn, 2, 3), "float32"),
+        Dirty: T.Tensor((worlds, n), "int32"),
+        NodeDirty: T.Tensor((worlds, total_nodes), "int32"),
+        Control: T.Tensor((worlds, 6), "int32"),
+        slack: T.float32,
+        QuerySizes: T.Tensor((worlds,), "int32"),
+        Delta: T.Tensor((worlds, n, 4 if curved else 3), "float32"),
+        Levels: T.Tensor((worlds, nn), "int32"),
+    ):
+        with T.Kernel(worlds, threads=128) as world:
+            Box = T.alloc_shared((padded, 2, 3), "float32")
+            Flags = T.alloc_shared((padded,), "int32")
+            for node, side, k in T.Parallel(padded, 2, 3):
+                Box[node, side, k] = T.if_then_else(
+                    node < nn, Bounds[world * nn + node, side, k], 0.0
+                )
+            for node in T.Parallel(padded):
+                Flags[node] = T.if_then_else(
+                    node < nn, NodeDirty[world, node_offset + node], 0
+                )
+            for once in T.Parallel(1):
+                QuerySizes[world] = 0
+            T.sync_threads()
+            I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
+            for item in T.Parallel(leaves):
+                if item < leaves and Control[world, 0] != 0:
+                    leaf_node = T.alloc_var("int32", init=Leaf[world * leaves + item])
+                    primitive = Tree[world * nn + leaf_node, 3]
+                    changed = T.alloc_var("int32", init=0)
+                    for h in T.unroll(3 if kind == 0 else 2):
+                        v = (
+                            I[I[Field.surface_tri_indices] + primitive * 3 + h]
+                            if kind == 0
+                            else I[
+                                I[Field.surface_edge_indices] + primitive * 4 + h + 2
+                            ]
+                        )
+                        changed = T.max(changed, Dirty[world, v])
+                    if changed != 0:
+                        lo = T.alloc_local((3,), "float32")
+                        hi = T.alloc_local((3,), "float32")
+                        for k in T.unroll(3):
+                            lo[k] = T.infinity("float32")
+                            hi[k] = -T.infinity("float32")
+                            for h in T.unroll(3 if kind == 0 else 2):
+                                v = (
+                                    I[I[Field.surface_tri_indices] + primitive * 3 + h]
+                                    if kind == 0
+                                    else I[
+                                        I[Field.surface_edge_indices]
+                                        + primitive * 4
+                                        + h
+                                        + 2
+                                    ]
+                                )
+                                x = Q[world * n + v, k]
+                                end = x + Delta[world, v, k]
+                                lo[k] = T.min(
+                                    lo[k],
+                                    T.min(x, end)
+                                    - (Delta[world, v, 3] if curved else 0),
+                                )
+                                hi[k] = T.max(
+                                    hi[k],
+                                    T.max(x, end)
+                                    + (Delta[world, v, 3] if curved else 0),
+                                )
+                        outside = T.alloc_var("int32", init=0)
+                        for k in T.unroll(3):
+                            if (
+                                lo[k] < Bounds[world * nn + leaf_node, 0, k]
+                                or hi[k] > Bounds[world * nn + leaf_node, 1, k]
+                            ):
+                                outside = 1
+                            lo[k] -= slack
+                            hi[k] += slack
+                        Flags[leaf_node] = 1
+                        if outside != 0:
+                            for k in T.unroll(3):
+                                Box[leaf_node, 0, k] = T.min(
+                                    Box[leaf_node, 0, k], lo[k]
+                                )
+                                Box[leaf_node, 1, k] = T.max(
+                                    Box[leaf_node, 1, k], hi[k]
+                                )
+            T.sync_threads()
+            # Static bottom-up levels have no parent/child overlap within a level.
+            for level in T.serial(1, depth):
+                for parent_node in T.Parallel(padded):
+                    if parent_node < nn and Levels[world, parent_node] == level:
+                        child_a = Tree[world * nn + parent_node, 0]
+                        child_b = Tree[world * nn + parent_node, 1]
+                        for k in T.unroll(3):
+                            Box[parent_node, 0, k] = T.min(
+                                Box[parent_node, 0, k],
+                                T.min(Box[child_a, 0, k], Box[child_b, 0, k]),
+                            )
+                            Box[parent_node, 1, k] = T.max(
+                                Box[parent_node, 1, k],
+                                T.max(Box[child_a, 1, k], Box[child_b, 1, k]),
+                            )
+                        Flags[parent_node] = (
+                            Flags[parent_node] | Flags[child_a] | Flags[child_b]
+                        )
+                T.sync_threads()
+            for node, side, k in T.Parallel(padded, 2, 3):
+                if node < nn:
+                    Bounds[world * nn + node, side, k] = Box[node, side, k]
+            for node in T.Parallel(padded):
+                if node < nn:
+                    NodeDirty[world, node_offset + node] = Flags[node]
 
     return main
 

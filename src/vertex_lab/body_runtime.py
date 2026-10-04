@@ -74,7 +74,7 @@ class RigidBodies:
         chunks, ranges, start = [], [0], self.soft_n
         for body, b in enumerate(model.bodies):
             end = start + len(b.points)
-            chunks.extend((body, v, min(v + 32, end)) for v in range(start, end, 32))
+            chunks.extend((body, v, v + 1) for v in range(start, end))
             ranges.append(len(chunks))
             start = end
         self.chunks = device(chunks, torch.int32)
@@ -132,6 +132,11 @@ class RigidBodies:
 
     def bind_pcg(self, pcg):
         self.pcg = pcg
+        if pcg.cached_contacts:
+            self.local_owner._register(
+                "body_chunks_action",
+                make_body_chunks(**self.config, mode="action", cached=True),
+            )
         self.reduce_config = dict(
             worlds=self.worlds,
             bodies=self.count,
@@ -199,7 +204,9 @@ class RigidBodies:
                 make_body_reduce(**self.reduce_config, mode=mode, rf=True),
             )
 
-    def local(self, mode, rf=False):
+    def local(self, mode, rf=False, contact_prepared=False):
+        if mode == "action" and not contact_prepared:
+            self.pcg.prepare_contact_action()
         with torch.cuda.nvtx.range("stage/local_pcg/body_" + mode):
             if self.joints is not None:
                 self.joints.local(mode)

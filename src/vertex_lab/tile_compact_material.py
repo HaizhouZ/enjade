@@ -91,15 +91,16 @@ def finish_local(
     AllI, AllF = batch.integers, batch.scalars
     AllQ, AllD, layout = batch.positions, batch.displacement, batch.layout
     worlds, nf, n = partial.shape[3], AllF.shape[1], AllQ.shape[1] // 3
-    vals = T.alloc_fragment((8, worlds), "float32")
+    centers = partial.shape[1]
+    vals = T.alloc_fragment((centers, worlds), "float32")
     reduced = T.alloc_fragment((worlds,), "float32")
-    for local_v, local_w in T.Parallel(8, worlds):
+    for local_v, local_w in T.Parallel(centers, worlds):
         w = local_w
         vals[local_v, local_w] = 0
-        vv = local_v + subgroup * 8
+        vv = local_v + subgroup * centers
         vertex = Jobs[color, bx, vv]
         # Both material workers contribute, but only one owner may accumulate D.
-        if vertex >= 0 and T.get_thread_binding() < 8 * worlds:
+        if vertex >= 0 and T.get_thread_binding() < centers * worlds:
             if (
                 AllI[w, layout[Field.particle_flags] + vertex] & 1 != 0
                 and AllF[w, layout[Field.particle_mass] + vertex] != 0
@@ -205,20 +206,22 @@ def finish_local(
     if pcg == "init" and not rf:
         T.reduce_sum(vals, reduced, dim=0)
         for w in T.Parallel(worlds):
-            PcgProducts[0, product_offset + 2 * bx + subgroup, w] = reduced[w]
+            PcgProducts[0, product_offset + (16 // centers) * bx + subgroup, w] = (
+                reduced[w]
+            )
 
 
 @T.macro
-def assemble_contacts(state, contacts, system, vertex, part, w):
+def assemble_contacts(state, contacts, system, vertex, part, w, parts=2):
     I, layout = state.integers, state.layout
     for batch_contact in T.serial(
         T.ceildiv(
             I[layout[Field.contact_offsets] + vertex + 1]
             - I[layout[Field.contact_offsets] + vertex],
-            2,
+            parts,
         )
     ):
-        p = I[layout[Field.contact_offsets] + vertex] + batch_contact * 2 + part
+        p = I[layout[Field.contact_offsets] + vertex] + batch_contact * parts + part
         if p < I[layout[Field.contact_offsets] + vertex + 1]:
             entry = I[layout[Field.contact_inc] + p]
             slot_contact(entry // 4, entry % 4, p, w, contacts, system)
@@ -425,12 +428,21 @@ def make_generic_local(
     rf=False,
     solver_n=0,
     bodies=0,
+    contact_parts=2,
+    cached_contacts=False,
+    centers=8,
 ):
     solver_n = solver_n or n
     soft_n = solver_n - 2 * bodies
     prefetch_kind = pcg == "action" and patch_capacity > 0
-    threads = max(32, 16 * worlds) if pcg else 128
-    warp_merge = pcg == "action" and patch_capacity > 0 and worlds in (2, 4, 8, 16)
+    cooperative = pcg and contact_parts > 2
+    threads = max(32, centers * contact_parts * worlds) if pcg else 128
+    warp_merge = (
+        pcg == "action"
+        and patch_capacity > 0
+        and worlds in (2, 4, 8, 16)
+        and not cooperative
+    )
 
     @T.prim_func
     def main(
@@ -486,7 +498,9 @@ def make_generic_local(
         PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
         SlotIds: T.Tensor((worlds, 4, cap), "int32"),
-        BodyPose: T.Tensor((worlds if bodies else 1, max(1, bodies), 7 if bodies else 1), "float32"),
+        BodyPose: T.Tensor(
+            (worlds if bodies else 1, max(1, bodies), 7 if bodies else 1), "float32"
+        ),
         PcgInv: T.Tensor(
             (solver_n if pcg else 1, 6 if pcg else 1, worlds if pcg else 1), "float32"
         ),
@@ -526,17 +540,19 @@ def make_generic_local(
         contacts = LocalContacts(
             ContactData, ContactResponse, ContactPrevious, SlotWeights
         )
-        with T.Kernel(T.max(1, 2 * active_blocks), threads=threads) as physical_bx:
+        with T.Kernel(
+            T.max(1, (16 // centers) * active_blocks), threads=threads
+        ) as physical_bx:
             compact_local_residency()
-            bx = physical_bx // 2
-            subgroup = physical_bx % 2
+            bx = physical_bx // (16 // centers)
+            subgroup = physical_bx % (16 // centers)
             if warp_merge:
-                partial = T.alloc_fragment((3, 8, 2, worlds), "float32")
+                partial = T.alloc_fragment((3, centers, 2, worlds), "float32")
             else:
                 partial = T.alloc_shared(
-                    (3 if pcg == "action" else 21, 8, 2, worlds), "float32"
+                    (3 if pcg == "action" else 21, centers, 2, worlds), "float32"
                 )
-            center = T.alloc_shared((8, worlds, 4), "float32")
+            center = T.alloc_shared((centers, worlds, 4), "float32")
             patch_q = T.alloc_shared(
                 (max(1, patch_capacity) if pcg != "action" else 1, worlds, 3),
                 "float32",
@@ -564,16 +580,16 @@ def make_generic_local(
                             for j in T.unroll(3):
                                 patch_p[node, j, local_w] = PcgDirection[vertex, j, w]
             if not patch_capacity or pcg == "action":
-                for local_v, w in T.Parallel(8, worlds):
-                    vv = local_v + subgroup * 8
+                for local_v, w in T.Parallel(centers, worlds):
+                    vv = local_v + subgroup * centers
                     vertex = Jobs[color, bx, vv]
                     if vertex >= 0:
                         for j in T.vectorized(4):
                             center[local_v, w, j] = Q32[vertex, w, j]
             T.sync_threads()
-            for local_v, part, local_w in T.Parallel(8, 2, worlds):
+            for local_v, part, local_w in T.Parallel(centers, 2, worlds):
                 w = local_w
-                vv = local_v + subgroup * 8
+                vv = local_v + subgroup * centers
                 vertex = Jobs[color, bx, vv]
                 I = T.make_tensor(
                     AllI.access_ptr("rw", offset=w * ni), (ni,), "int32", strides=(1,)
@@ -628,7 +644,9 @@ def make_generic_local(
                         if prefetch_kind and part < steps:
                             pending_kind = Generic[color, bx, part, vv, 0]
                         for batch in T.serial(
-                            T.ceildiv(BlockSteps[color, bx, subgroup], 2)
+                            T.ceildiv(
+                                BlockSteps[color, bx, (subgroup * centers) // 8], 2
+                            )
                         ):
                             step = batch * 2 + part
                             if prefetch_kind:
@@ -770,24 +788,26 @@ def make_generic_local(
                                             local_dt if prefetch_kind else None,
                                             local_scale if prefetch_kind else None,
                                         )
-                        if pcg == "action":
-                            contact_action(
-                                state,
-                                contacts,
-                                SlotIds,
-                                PcgDirection,
-                                ff,
-                                vertex,
-                                part,
-                                w,
-                                BodyPose,
-                                soft_n,
-                                bodies,
-                            )
-                        else:
-                            assemble_contacts(
-                                state, contacts, contact_system, vertex, part, w
-                            )
+                        if not cooperative:
+                            if pcg == "action":
+                                contact_action(
+                                    state,
+                                    contacts,
+                                    SlotIds,
+                                    PcgDirection,
+                                    ff,
+                                    vertex,
+                                    part,
+                                    w,
+                                    BodyPose,
+                                    soft_n,
+                                    bodies,
+                                    cached=cached_contacts,
+                                )
+                            else:
+                                assemble_contacts(
+                                    state, contacts, contact_system, vertex, part, w
+                                )
                 for j in T.unroll(3):
                     partial[j, local_v, part, local_w] = ff[j]
                     if pcg != "action":
@@ -799,6 +819,86 @@ def make_generic_local(
                                     15 + sym_index(j, k, 3), local_v, part, local_w
                                 ] = ch[j, k]
             if not warp_merge:
+                T.sync_threads()
+            if cooperative:
+                contact_partial = T.alloc_shared(
+                    (3 if pcg == "action" else 9, centers, contact_parts, worlds),
+                    "float32",
+                )
+                for local_v, part, w in T.Parallel(centers, contact_parts, worlds):
+                    vertex = Jobs[color, bx, subgroup * centers + local_v]
+                    I = T.make_tensor(
+                        AllI.access_ptr("rw", offset=w * ni), (ni,), "int32"
+                    )
+                    F = T.make_tensor(
+                        AllF.access_ptr("rw", offset=w * nf), (nf,), "float32"
+                    )
+                    Q = T.make_tensor(
+                        AllQ.access_ptr("rw", offset=w * 3 * n), (n, 3), "float32"
+                    )
+                    cf = T.alloc_local((3,), "float32")
+                    ch = T.alloc_local((3, 3), "float32")
+                    for j in T.unroll(3):
+                        cf[j] = 0
+                        for k in T.unroll(3):
+                            ch[j, k] = 0
+                    if vertex >= 0:
+                        if (
+                            I[layout[Field.particle_flags] + vertex] & 1 != 0
+                            and F[layout[Field.particle_mass] + vertex] != 0
+                        ):
+                            state = WorldState(I, F, Q, layout)
+                            if pcg == "action":
+                                contact_action(
+                                    state,
+                                    contacts,
+                                    SlotIds,
+                                    PcgDirection,
+                                    cf,
+                                    vertex,
+                                    part,
+                                    w,
+                                    BodyPose,
+                                    soft_n,
+                                    bodies,
+                                    contact_parts,
+                                    cached_contacts,
+                                )
+                            else:
+                                assemble_contacts(
+                                    state,
+                                    contacts,
+                                    LocalSystem(cf, ch),
+                                    vertex,
+                                    part,
+                                    w,
+                                    contact_parts,
+                                )
+                    for j in T.unroll(3):
+                        contact_partial[j, local_v, part, w] = cf[j]
+                        if pcg != "action":
+                            for k in T.unroll(j, 3):
+                                contact_partial[
+                                    3 + sym_index(j, k, 3), local_v, part, w
+                                ] = ch[j, k]
+                T.sync_threads()
+                for local_v, part, w in T.Parallel(centers, 2, worlds):
+                    for j in T.unroll(3):
+                        total = T.alloc_var("float32", init=0)
+                        for worker in T.unroll(contact_parts // 2):
+                            total += contact_partial[j, local_v, part + 2 * worker, w]
+                        if pcg == "action":
+                            partial[j, local_v, part, w] += total
+                        else:
+                            partial[12 + j, local_v, part, w] = total
+                    if pcg != "action":
+                        for j in T.unroll(6):
+                            total = T.alloc_var("float32", init=0)
+                            for worker in T.unroll(contact_parts // 2):
+                                total += contact_partial[
+                                    3 + j, local_v, part + 2 * worker, w
+                                ]
+                            partial[15 + j, local_v, part, w] = total
                 T.sync_threads()
             if pcg == "action":
                 finish_action(

@@ -160,50 +160,68 @@ def bending_action(element, material, dt, length_scale, direction, world, acc):
 
 @T.macro
 def contact_action(
-    state, contacts, ids, direction, acc, vertex, part, w, pose, soft_n=0, bodies=0
+    state,
+    contacts,
+    ids,
+    direction,
+    acc,
+    vertex,
+    part,
+    w,
+    pose,
+    soft_n=0,
+    bodies=0,
+    parts=2,
+    cached=False,
 ):
     I, layout = state.integers, state.layout
     lo = I[layout[Field.contact_offsets] + vertex]
     hi = I[layout[Field.contact_offsets] + vertex + 1]
-    for batch in T.serial(T.ceildiv(hi - lo, 2)):
-        pos = lo + batch * 2 + part
+    for batch in T.serial(T.ceildiv(hi - lo, parts)):
+        pos = lo + batch * parts + part
         if pos < hi:
             entry = I[layout[Field.contact_inc] + pos]
             slot, own = entry // 4, entry % 4
-            s = T.alloc_local((3,), "float32")
-            for j in T.unroll(3):
-                s[j] = 0
-            for c in T.unroll(4):
-                neighbor = ids[w, c, slot]
-                if neighbor >= 0:
-                    p = T.alloc_local((3,), "float32")
-                    point_direction(
-                        neighbor,
-                        I,
-                        layout,
-                        state.positions,
-                        pose,
-                        direction,
-                        w,
-                        soft_n,
-                        bodies,
-                        p,
+            if cached:
+                for i in T.unroll(3):
+                    acc[i] += (
+                        contacts.weights[w, own, slot] * contacts.response[w, i, slot]
                     )
-                    for j in T.unroll(3):
-                        s[j] += contacts.weights[w, c, slot] * p[j]
-            for i in T.unroll(3):
-                acc[i] += (
-                    contacts.weights[w, own, slot]
-                    * contacts.response[w, 3, slot]
-                    * s[i]
-                )
+            else:
+                s = T.alloc_local((3,), "float32")
                 for j in T.unroll(3):
+                    s[j] = 0
+                for c in T.unroll(4):
+                    neighbor = ids[w, c, slot]
+                    if neighbor >= 0:
+                        p = T.alloc_local((3,), "float32")
+                        point_direction(
+                            neighbor,
+                            I,
+                            layout,
+                            state.positions,
+                            pose,
+                            direction,
+                            w,
+                            soft_n,
+                            bodies,
+                            p,
+                        )
+                        for j in T.unroll(3):
+                            s[j] += contacts.weights[w, c, slot] * p[j]
+                for i in T.unroll(3):
                     acc[i] += (
                         contacts.weights[w, own, slot]
-                        * contacts.response[w, 4, slot]
-                        * contacts.data[w, 6 + sym_index(i, j, 3), slot]
-                        * s[j]
+                        * contacts.response[w, 3, slot]
+                        * s[i]
                     )
+                    for j in T.unroll(3):
+                        acc[i] += (
+                            contacts.weights[w, own, slot]
+                            * contacts.response[w, 4, slot]
+                            * contacts.data[w, 6 + sym_index(i, j, 3), slot]
+                            * s[j]
+                        )
 
 
 @T.macro
@@ -233,17 +251,18 @@ def finish_action(
         batch.layout,
     )
     worlds, nf, n = partial.shape[3], AllF.shape[1], AllQ.shape[1] // 3
+    center_count = partial.shape[1]
     worker_parts = 2 if warp_merge else 1
-    vals = T.alloc_fragment((8, worker_parts, worlds), "float32")
+    vals = T.alloc_fragment((center_count, worker_parts, worlds), "float32")
     reduced = T.alloc_fragment((worker_parts, worlds), "float32")
     if rf:
-        norms = T.alloc_fragment((8, worker_parts, worlds), "float32")
-        nums = T.alloc_fragment((8, worker_parts, worlds), "float32")
+        norms = T.alloc_fragment((center_count, worker_parts, worlds), "float32")
+        nums = T.alloc_fragment((center_count, worker_parts, worlds), "float32")
         norm_sum = T.alloc_fragment((worker_parts, worlds), "float32")
         num_sum = T.alloc_fragment((worker_parts, worlds), "float32")
-    for local_v, worker_part, local_w in T.Parallel(8, worker_parts, worlds):
+    for local_v, worker_part, local_w in T.Parallel(center_count, worker_parts, worlds):
         w = local_w
-        vertex = jobs[color, bx, local_v + subgroup * 8]
+        vertex = jobs[color, bx, local_v + subgroup * center_count]
         vals[local_v, worker_part, local_w] = 0
         if rf:
             norms[local_v, worker_part, local_w] = 0
@@ -264,7 +283,7 @@ def finish_action(
         if (
             vertex >= 0
             and worker_part == 0
-            and T.get_thread_binding() < 8 * worker_parts * worlds
+            and T.get_thread_binding() < center_count * worker_parts * worlds
         ):
             if (
                 AllI[w, layout[Field.particle_flags] + vertex] & 1 != 0
@@ -337,11 +356,19 @@ def finish_action(
     for part, w in T.Parallel(worker_parts, worlds):
         if part == 0:
             if rf:
-                rf_seed[0, product_offset + 2 * bx + subgroup, w] = norm_sum[part, w]
-                rf_seed[1, product_offset + 2 * bx + subgroup, w] = reduced[part, w]
-                rf_seed[2, product_offset + 2 * bx + subgroup, w] = num_sum[part, w]
+                rf_seed[0, product_offset + (16 // center_count) * bx + subgroup, w] = (
+                    norm_sum[part, w]
+                )
+                rf_seed[1, product_offset + (16 // center_count) * bx + subgroup, w] = (
+                    reduced[part, w]
+                )
+                rf_seed[2, product_offset + (16 // center_count) * bx + subgroup, w] = (
+                    num_sum[part, w]
+                )
             else:
-                products[0, product_offset + 2 * bx + subgroup, w] = reduced[part, w]
+                products[
+                    0, product_offset + (16 // center_count) * bx + subgroup, w
+                ] = reduced[part, w]
 
 
 @T.macro

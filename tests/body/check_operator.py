@@ -64,6 +64,8 @@ def main():
         torch.from_numpy(inc).cuda()
     )
     slots = batch.contact_slots.tensors
+    slots["rows"][0, :3] = torch.arange(3, device="cuda")
+    batch.storage["count"][0, 1] = 3
     slots["ids"][0, :, :3] = torch.from_numpy(ids.T.copy()).cuda()
     slots["weights"][0, :, :3] = torch.from_numpy(weights.T.copy()).cuda()
     rng = np.random.default_rng(42)
@@ -125,6 +127,11 @@ def main():
     np.testing.assert_allclose(actual, A @ direction, rtol=3e-5, atol=2e-4)
     assert np.linalg.norm(A[:6, 6:12]) > 0
     np.testing.assert_allclose(rhs.reshape(3, 6)[:, :3].sum(0), 0, atol=1e-6)
+    # The action pass reused consumed response-force channels. Restore the
+    # independently supplied force before initializing a second linear solve.
+    local.values["ContactResponse"][0, :3, :3] = torch.from_numpy(
+        forces.T.copy()
+    ).cuda()
     body.local("init")
     pcg.reduce_kernels["init"](pcg.products, pcg.scalars, 0)
     for iteration in range(6):

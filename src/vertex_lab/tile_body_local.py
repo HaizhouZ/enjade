@@ -1,5 +1,5 @@
 # ruff: noqa: E741
-"""Rigid contact actions consume the native CSR, then reduce fixed body chunks."""
+"""Rigid CSR rows run in parallel within fixed per-proxy reduction blocks."""
 
 import tilelang.language.common as T
 from .tile_backend import jit
@@ -12,7 +12,7 @@ from .tile_body_math import point_jacobian, point_direction, quaternion_matrix, 
 
 @jit
 def make_body_chunks(
-    worlds, n, soft_n, bodies, ni, nf, cap, layout, chunks, planes, mode
+    worlds, n, soft_n, bodies, ni, nf, cap, layout, chunks, planes, mode, cached=False
 ):
     size = soft_n + 2 * bodies
     channels = 27 if mode == "init" else 6
@@ -35,101 +35,105 @@ def make_body_chunks(
         PlaneDepth: T.Tensor((max(1, planes), n, worlds), "float32"),
         PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
     ):
-        with T.Kernel(chunks, worlds, threads=32) as (chunk, w):
+        with T.Kernel(chunks, worlds, threads=128) as (chunk, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
             Q = T.make_tensor(
                 AllQ.access_ptr("rw", offset=w * 3 * n), (n, 3), "float32"
             )
-            values = T.alloc_fragment((32, channels), "float32")
+            values = T.alloc_fragment((128, channels), "float32")
             sums = T.alloc_fragment((channels,), "float32")
-            for lane in T.Parallel(32):
+            for lane in T.Parallel(128):
                 body, start, end = (
                     BodyChunks[chunk, 0],
                     BodyChunks[chunk, 1],
                     BodyChunks[chunk, 2],
                 )
-                vertex = start + lane
+                vertex = start
                 accum = T.alloc_local((channels,), "float32")
                 for i in T.unroll(channels):
                     accum[i] = 0
                 if vertex < end:
                     lo = I[layout[Field.contact_offsets] + vertex]
                     hi = I[layout[Field.contact_offsets] + vertex + 1]
-                    for idx in T.serial(hi - lo):
-                        pos = lo + idx
-                        entry = I[layout[Field.contact_inc] + pos]
-                        slot, corner = entry // 4, entry % 4
-                        first = T.alloc_var("int32", init=4)
-                        weight = T.alloc_var("float32", init=0)
-                        lever = T.alloc_local((3,), "float32")
-                        for i in T.unroll(3):
-                            lever[i] = 0
-                        for h in T.unroll(4):
-                            v = SlotIds[w, h, slot]
-                            if v >= 0 and I[layout[Field.vertex_body] + v] == body:
-                                first = T.min(first, h)
-                                weight += SlotWeights[w, h, slot]
-                                for i in T.unroll(3):
-                                    lever[i] += SlotWeights[w, h, slot] * (
-                                        Q[v, i] - BodyPose[w, body, i]
-                                    )
-                        if corner == first:
-                            J = T.alloc_local((3, 6), "float32")
-                            point_jacobian(lever, J)
+                    for idx in T.serial(T.ceildiv(hi - lo, 128)):
+                        pos = lo + idx * 128 + lane
+                        if pos < hi:
+                            entry = I[layout[Field.contact_inc] + pos]
+                            slot, corner = entry // 4, entry % 4
+                            first = T.alloc_var("int32", init=4)
+                            weight = T.alloc_var("float32", init=0)
+                            lever = T.alloc_local((3,), "float32")
                             for i in T.unroll(3):
-                                J[i, i] = weight
-                            K = T.alloc_local((3, 3), "float32")
-                            for i in T.unroll(3):
-                                for j in T.unroll(3):
-                                    K[i, j] = (
-                                        T.float32(i == j) * ContactResponse[w, 3, slot]
-                                        + ContactResponse[w, 4, slot]
-                                        * ContactData[w, 6 + sym_index(i, j, 3), slot]
-                                    )
-                            relative = T.alloc_local((3,), "float32")
-                            force = T.alloc_local((3,), "float32")
-                            if mode != "init":
-                                for i in T.unroll(3):
-                                    relative[i] = 0
-                                for h in T.unroll(4):
-                                    v = SlotIds[w, h, slot]
-                                    if v >= 0:
-                                        p = T.alloc_local((3,), "float32")
-                                        point_direction(
-                                            v,
-                                            I,
-                                            layout,
-                                            Q,
-                                            BodyPose,
-                                            PcgDirection,
-                                            w,
-                                            soft_n,
-                                            bodies,
-                                            p,
+                                lever[i] = 0
+                            for h in T.unroll(4):
+                                v = SlotIds[w, h, slot]
+                                if v >= 0 and I[layout[Field.vertex_body] + v] == body:
+                                    first = T.min(first, h)
+                                    weight += SlotWeights[w, h, slot]
+                                    for i in T.unroll(3):
+                                        lever[i] += SlotWeights[w, h, slot] * (
+                                            Q[v, i] - BodyPose[w, body, i]
                                         )
-                                        for i in T.unroll(3):
-                                            relative[i] += (
-                                                SlotWeights[w, h, slot] * p[i]
-                                            )
-                            for i in T.unroll(3):
-                                if mode == "init":
-                                    force[i] = ContactResponse[w, i, slot]
-                                else:
-                                    force[i] = 0
-                                    for j in T.unroll(3):
-                                        force[i] += K[i, j] * relative[j]
-                            for a in T.unroll(6):
+                            if corner == first:
+                                J = T.alloc_local((3, 6), "float32")
+                                point_jacobian(lever, J)
                                 for i in T.unroll(3):
-                                    accum[a] += J[i, a] * force[i]
-                                if mode == "init":
-                                    for b in T.unroll(a, 6):
-                                        for i in T.unroll(3):
-                                            for j in T.unroll(3):
-                                                accum[6 + sym_index(a, b, 6)] += (
-                                                    J[i, a] * K[i, j] * J[j, b]
+                                    J[i, i] = weight
+                                K = T.alloc_local((3, 3), "float32")
+                                for i in T.unroll(3):
+                                    for j in T.unroll(3):
+                                        K[i, j] = (
+                                            T.float32(i == j)
+                                            * ContactResponse[w, 3, slot]
+                                            + ContactResponse[w, 4, slot]
+                                            * ContactData[
+                                                w, 6 + sym_index(i, j, 3), slot
+                                            ]
+                                        )
+                                relative = T.alloc_local((3,), "float32")
+                                force = T.alloc_local((3,), "float32")
+                                if mode != "init" and not cached:
+                                    for i in T.unroll(3):
+                                        relative[i] = 0
+                                    for h in T.unroll(4):
+                                        v = SlotIds[w, h, slot]
+                                        if v >= 0:
+                                            p = T.alloc_local((3,), "float32")
+                                            point_direction(
+                                                v,
+                                                I,
+                                                layout,
+                                                Q,
+                                                BodyPose,
+                                                PcgDirection,
+                                                w,
+                                                soft_n,
+                                                bodies,
+                                                p,
+                                            )
+                                            for i in T.unroll(3):
+                                                relative[i] += (
+                                                    SlotWeights[w, h, slot] * p[i]
                                                 )
-                    if planes:
+                                for i in T.unroll(3):
+                                    if mode == "init" or cached:
+                                        force[i] = ContactResponse[w, i, slot]
+                                    else:
+                                        force[i] = 0
+                                        for j in T.unroll(3):
+                                            force[i] += K[i, j] * relative[j]
+                                for a in T.unroll(6):
+                                    for i in T.unroll(3):
+                                        accum[a] += J[i, a] * force[i]
+                                    if mode == "init":
+                                        for b in T.unroll(a, 6):
+                                            for i in T.unroll(3):
+                                                for j in T.unroll(3):
+                                                    accum[6 + sym_index(a, b, 6)] += (
+                                                        J[i, a] * K[i, j] * J[j, b]
+                                                    )
+                    if planes and lane == 0:
                         cf = T.alloc_local((3,), "float32")
                         ch = T.alloc_local((3, 3), "float32")
                         lever = T.alloc_local((3,), "float32")

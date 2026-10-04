@@ -22,7 +22,9 @@ class DualStateLocalPCG:
         batch.storage.update(dual_state_trial=self.trial, dual_state_anchor=self.anchor)
         config = dict(worlds=W, n=w.n, ni=w.ni, nf=w.nf, layout=local.layout)
         self.states = {
-            mode: make_dual_state(**config, mode=mode)
+            mode: make_dual_state(
+                **config, mode=mode, planes=self.complete.plane.planes
+            )
             for mode in (
                 "trial_step",
                 "trial_bind",
@@ -44,6 +46,7 @@ class DualStateLocalPCG:
             batch.velocity.view(W, w.n, 3),
             batch.storage["count"],
             local.pcg.diagnostic,
+            local.values["PlaneTable"],
         )
         self.completion = {
             mode: make_vertex_complete(

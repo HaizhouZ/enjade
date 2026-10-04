@@ -8,6 +8,7 @@ from .fields import Field
 from .tile_runtime import pair_geometry
 from .tile_dat_geometry import reference_geometry
 from .tile_contact_slots import publish_geometry, slot_hash
+from .tile_contact_dedup import canonical_feature_geometry, stage_response
 from .tile_types import GeometryState, ContactPair, ContactSlots, ContactModel
 
 
@@ -89,6 +90,7 @@ def emit_pair(
     model,
     first,
     cache_dat_geometry=True,
+    response_groups=None,
 ):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = state.integers, state.scalars, state.positions
@@ -167,12 +169,29 @@ def emit_pair(
             if distance[0] > 1e-12 * F[I[Field.length_scale]] and (
                 kind == 0 or left < right
             ):
-                contact = T.alloc_var(
-                    "int32", init=T.atomic_add(count[1], 1, return_prev=True)
-                )
+                contact = T.alloc_var("int32", init=0)
+                if response_groups is not None:
+                    contact = T.atomic_add(
+                        response_groups[0][world, response_groups[0].shape[1] - 1],
+                        1,
+                        return_prev=True,
+                    )
+                else:
+                    contact = T.atomic_add(count[1], 1, return_prev=True)
                 if contact < cap:
                     pair = ContactPair(kind, left, right, ids, weights, normal)
-                    if slots is None:
+                    if response_groups is not None:
+                        canonical_feature_geometry(ids, x, weights, normal, distance)
+                        stage_response(
+                            pair,
+                            distance[0],
+                            contact,
+                            world,
+                            response_groups[0],
+                            response_groups[1],
+                            state.dat_geometry,
+                        )
+                    elif slots is None:
                         write_new_contact(state, pair, contact)
                     else:
                         write_slot_contact(
@@ -195,6 +214,7 @@ def scan_geometry(
     first=0,
     jobs_limit=4,
     cache_dat_geometry=True,
+    response_groups=None,
 ):
     worlds = sizes.shape[0]
     n, ni, nf = (
@@ -228,15 +248,29 @@ def scan_geometry(
             ),
             batch.dat_geometry,
         )
-        total = T.alloc_var("int32", init=sizes[world, kind])
+        total = T.alloc_var("int32", init=0)
+        if kind < 0:
+            total = sizes[world, 0] + sizes[world, 1]
+        else:
+            total = sizes[world, kind]
         for step in T.serial(T.ceildiv(total, jobs * tile)):
             for j in T.Parallel(tile):
                 slot = (step * jobs + bx) * tile + j
                 if slot < total:
-                    source = slot if kind == 0 else cache_cap - 1 - slot
+                    pair_kind = T.alloc_var("int32", init=kind)
+                    source = T.alloc_var("int32", init=0)
+                    if kind < 0:
+                        pair_kind = T.int32(slot >= sizes[world, 0])
+                        source = T.if_then_else(
+                            pair_kind == 0,
+                            slot,
+                            cache_cap - 1 - (slot - sizes[world, 0]),
+                        )
+                    else:
+                        source = slot if kind == 0 else cache_cap - 1 - slot
                     emit_pair(
                         state,
-                        kind,
+                        pair_kind if kind < 0 else kind,
                         queue[world, source, 0],
                         queue[world, source, 1],
                         predict,
@@ -245,6 +279,7 @@ def scan_geometry(
                         model,
                         first,
                         cache_dat_geometry,
+                        response_groups,
                     )
 
 

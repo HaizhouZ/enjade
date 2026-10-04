@@ -2,6 +2,8 @@
 
 # ruff: noqa: E741
 import tilelang.language.common as T
+import torch
+from vertex_lab.tile_warp_contact import warp_increment
 from vertex_lab.tile_backend import jit
 from .tile_search_cache import pair_dirty
 from vertex_lab.fields import Field
@@ -13,6 +15,8 @@ def make_group_commit(
     worlds, n, ni, cap, groups, triangles, nodes, wide=False, tile=128
 ):
     jobs = T.ceildiv(n, tile)
+    if n <= 1024:
+        jobs = max(jobs, min(T.ceildiv(cap, tile), max(1, 128 // worlds)))
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
 
@@ -120,6 +124,8 @@ def make_group_prefix(worlds, groups, tile=256):
 @jit
 def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
     jobs = T.ceildiv(n, tile)
+    if n <= 1024:
+        jobs = max(jobs, min(T.ceildiv(cap, tile), max(1, 128 // worlds)))
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
 
@@ -176,7 +182,10 @@ def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
 
 @jit
 def make_group_filter(worlds, n, ni, cap, groups, triangles, wide=False, tile=128):
+    aggregate = n <= 1024 and torch.cuda.get_device_capability()[0] >= 8
     jobs = T.ceildiv(n, tile)
+    if n <= 1024:
+        jobs = max(jobs, min(T.ceildiv(cap, tile), max(1, 128 // worlds)))
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
 
@@ -197,6 +206,7 @@ def make_group_filter(worlds, n, ni, cap, groups, triangles, wide=False, tile=12
     ):
         with T.Kernel(jobs, worlds) as (bx, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
+            counter = T.make_tensor(Sizes.access_ptr("rw", offset=w * 2), (2,), "int32")
             primary = T.alloc_shared((tile,), "int32")
             points = T.alloc_shared((tile, 3, 3), "float32")
             for step in T.serial(T.ceildiv(T.min(Control[w, 1], cap), jobs * tile)):
@@ -306,9 +316,15 @@ def make_group_filter(worlds, n, ni, cap, groups, triangles, wide=False, tile=12
                                 > radius[0] * length
                                 + 1e-6 * scale * T.max(1.0, one_norm)
                             ):
-                                index = T.atomic_add(
-                                    Sizes[w, kind], 1, return_prev=True
-                                )
+                                index = T.alloc_var("int32", init=0)
+                                if aggregate:
+                                    reserved = T.alloc_local((1,), "int32")
+                                    warp_increment(counter, kind, reserved)
+                                    index = reserved[0]
+                                else:
+                                    index = T.atomic_add(
+                                        Sizes[w, kind], 1, return_prev=True
+                                    )
                                 target = T.if_then_else(
                                     kind == 0, index, cap - 1 - index
                                 )

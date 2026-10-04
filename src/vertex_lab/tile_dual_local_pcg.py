@@ -4,10 +4,11 @@
 import tilelang.language.common as T
 from .tile_backend import jit
 from .fields import Field
+from .tile_body_dat import curve_fraction
 
 
 @jit
-def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128):
+def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128, planes=0):
     @T.prim_func
     def main(
         I: T.Tensor((worlds, ni), "int32"),
@@ -22,12 +23,40 @@ def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128):
         Velocity: T.Tensor((worlds, n, 3), "float32"),
         Status: T.Tensor((worlds, 3), "int32"),
         Diagnostic: T.Tensor((worlds, 3), "int32"),
+        PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
     ):
         with T.Kernel(T.ceildiv(n, tile), worlds) as (block, w):
             for lane in T.Parallel(tile):
                 v = block * tile + lane
                 if v < n:
                     valid = T.alloc_var("bool", init=Status[w, 2] == 0)
+                    if mode == "anchor_accept":
+                        if valid and (
+                            layout[Field.body_count] == 0
+                            or v < layout[Field.soft_vertex_count]
+                        ):
+                            # Intersect analytic half-spaces with the mesh DAT
+                            # fraction before the same endpoint publication.
+                            for plane in T.serial(planes):
+                                budget = T.alloc_var(
+                                    "float64", init=-T.float64(PlaneTable[w, plane, 7])
+                                )
+                                closing = T.alloc_var("float64", init=0)
+                                for k in T.unroll(3):
+                                    normal = T.float64(PlaneTable[w, plane, k])
+                                    budget += normal * T.float64(
+                                        F[w, layout[Field.reference] + 3 * v + k]
+                                    )
+                                    closing -= normal * T.float64(D[w, v, k])
+                                fraction = T.alloc_local((1,), "float32")
+                                curve_fraction(
+                                    T.float32(closing),
+                                    0.0,
+                                    T.float32(budget),
+                                    F[w, layout[Field.dat_gamma]],
+                                    fraction,
+                                )
+                                Factors[w, v] = T.min(Factors[w, v], fraction[0])
                     if mode == "trial_step":
                         # Every block sees the same completed PCG diagnostics.
                         # Do not rely on one block's status write to gate others.
@@ -60,7 +89,10 @@ def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128):
                             value = Anchor[w, v, k]
                         elif mode == "anchor_accept":
                             value = Anchor[w, v, k]
-                            if valid and (layout[Field.body_count] == 0 or v < layout[Field.soft_vertex_count]):
+                            if valid and (
+                                layout[Field.body_count] == 0
+                                or v < layout[Field.soft_vertex_count]
+                            ):
                                 value = T.ieee_fmaf(
                                     D[w, v, k],
                                     Factors[w, v],

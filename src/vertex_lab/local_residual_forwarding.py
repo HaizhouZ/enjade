@@ -1,7 +1,12 @@
 """RF orchestration with history/seed work integrated into local epilogues."""
 
 import torch
-from .tile_local_rf import make_rf_vectors, make_rf_reduce, make_rf_update
+from .tile_local_rf import (
+    make_rf_vectors,
+    make_rf_reduce,
+    make_rf_update,
+    make_rf_update_fused,
+)
 
 
 class LocalResidualForwardPCG:
@@ -61,6 +66,22 @@ class LocalResidualForwardPCG:
             base.body_inverse,
         )
 
+        self.fused_updates = (
+            {
+                finish: make_rf_update_fused(
+                    n,
+                    W,
+                    base.bodies,
+                    base.products_count,
+                    base.geometry_n,
+                    finish,
+                    live_products=base.body_product_offset + base.bodies,
+                )
+                for finish in (False, True)
+            }
+            if n - base.bodies <= 128
+            else None
+        )
         base.bind_residual_forwarding(self)
 
     def initialize(self, *args):
@@ -101,9 +122,21 @@ class LocalResidualForwardPCG:
             self.vectors["finish" if self.inner == 1 else "project"](*self.rf_args, 0)
         for iteration in range(self.inner - 1):
             with torch.cuda.nvtx.range("stage/local_pcg/action"):
-                self.matrix_action()
+                self.matrix_action(reduce=self.fused_updates is None)
             with torch.cuda.nvtx.range("stage/local_pcg/update"):
-                self.update(*self.update_args, iteration % 2)
+                if self.fused_updates is not None:
+                    self.fused_updates[iteration + 2 == self.inner](
+                        *self.update_args,
+                        self.history,
+                        self.rf_scalars,
+                        self.base.vector_args[1],
+                        self.base.products,
+                        iteration % 2,
+                    )
+                else:
+                    self.update(*self.update_args, iteration % 2)
+            if self.fused_updates is not None:
+                continue
             with torch.cuda.nvtx.range("stage/local_pcg/rf_direction"):
                 self.reduce("update", iteration % 2)
                 mode = (

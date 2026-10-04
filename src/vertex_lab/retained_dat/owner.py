@@ -104,7 +104,17 @@ class RetainedDAT:
         self.scratch = source.compact_local
         slots.kernels = {
             mode: labelled(
-                make_slot_stage(W, w.n, w.ni, w.nf, w.cap, w.nc, slots.layout, mode),
+                make_slot_stage(
+                    W,
+                    w.n,
+                    w.ni,
+                    w.nf,
+                    w.cap,
+                    w.nc,
+                    slots.layout,
+                    mode,
+                    response_dedup=bool(w.model.bodies),
+                ),
                 "contact_refresh/slot_" + mode,
             )
             for mode in ("clear", "retire", "birth", "finish")
@@ -121,6 +131,13 @@ class RetainedDAT:
         b.dat_i[:, Field.dat_candidates] = w.ni
         self.geometry = torch.empty((W, self.dat_capacity, 10), device="cuda")
         self.contact_geometry = torch.empty((W, w.cap, 10), device="cuda")
+        self.body = getattr(source, "rigid_bodies", None)
+        b.body_factor = (
+            self.body.factor
+            if self.body is not None
+            else torch.ones((W, 1), device="cuda")
+        )
+        b.fused_dat = self.body is not None and self.body.count <= 8 and w.n <= 1024
         c.grouped.build_geometry(self.geometry, slots)
         self.truncate = labelled(
             make_parallel_dat(W, w.n, self.dat_ni, w.nf, self.dat_capacity),
@@ -211,6 +228,11 @@ class RetainedDAT:
             )
             for nodes, bounds, refits, extra in b.trees
         ]
+        self.response_dedup = None
+        if self.body is not None:
+            from vertex_lab.contact_dedup import ResponseDedup
+
+            self.response_dedup = ResponseDedup(b, self.contact_geometry)
 
     def advance(self, reset):
         b, c = self.batch, self.batch.search_cache
@@ -228,7 +250,8 @@ class RetainedDAT:
         if self.body is None:
             self.truncate(*args, 0)
         else:
-            self.body_truncate(*args, self.body.curve, self.body.factor)
+            if not b.fused_dat:
+                self.body_truncate(*args, self.body.curve, self.body.factor)
             if self.body.planes:
                 self.body_plane(
                     b.args[0].view(b.size, -1),
@@ -246,6 +269,11 @@ class RetainedDAT:
         g = c.grouped
         self.reset_contact(b.args[0].view(b.size, -1), b.storage["count"], g.sizes)
         b.contact_slots.run("clear", first)
+        if self.response_dedup is not None:
+            self.response_dedup.refresh(first)
+            b.contact_slots.run("retire", first)
+            b.contact_slots.run("birth", first)
+            return
         slot_args = tuple(getattr(g.slots, f.name) for f in fields(SlotViews))
         for kind in (0, 1):
             g.kernels[False, kind](

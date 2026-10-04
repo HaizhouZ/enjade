@@ -77,12 +77,14 @@ class SearchCache:
                     ni=w.ni,
                     nn=nn,
                     leaves=lengths[0],
+                    depth=len(lengths),
                     kind=kind,
                     total_nodes=total_nodes,
                     node_offset=node_offset,
                     tile=128,
                 ),
                 query.sizes,
+                refits=refits,
             )
             last_refit = self.grouped.query_initializer(
                 "refit",

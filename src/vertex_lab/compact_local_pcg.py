@@ -22,6 +22,7 @@ class LocalPCG:
         self.bodies = len(group[0].model.bodies)
         N = self.n = group[0].model.soft_vertex_count + 2 * self.bodies
         self.geometry_n = G
+        self.cached_contacts = bool(self.bodies and G <= 1024)
         self.body_inverse = (
             self.body_owner.inverse
             if self.bodies
@@ -34,12 +35,17 @@ class LocalPCG:
         self.displacement = torch.zeros_like(self.residual)
         self.patch_groups = [
             build_local_patches(g, self.plan["metadata"]["sentinel"])
-            if W > 1 and g.material_kinds == 3
+            if W > 1 and g.material_kinds == 3 and 2 * g.blocks >= 128
             else g
             for g in self.plan["groups"]
         ]
+        self.group_centers = [
+            1 if g.material_kinds and 2 * g.blocks < 128 else 8
+            for g in self.patch_groups
+        ]
         self.products_count = sum(
-            2 * int(g.active_blocks[0]) for g in self.patch_groups
+            (16 // centers) * int(g.active_blocks[0])
+            for g, centers in zip(self.patch_groups, self.group_centers)
         )
         self.body_product_offset = self.products_count
         self.products_count = max(
@@ -60,7 +66,7 @@ class LocalPCG:
         )
         self.material_configs = {}
         offset = 0
-        for grouping in self.patch_groups:
+        for grouping, centers in zip(self.patch_groups, self.group_centers):
             name = f"generic_{grouping.material_kinds}"
             self.bindings[name] = {
                 k: torch.as_tensor(v, device="cuda") for k, v in grouping.arrays.items()
@@ -86,6 +92,9 @@ class LocalPCG:
                     id_dtype=self.plan["metadata"]["id_dtype"],
                     sentinel=self.plan["metadata"]["sentinel"],
                     material_kinds=grouping.material_kinds,
+                    centers=centers,
+                    cached_contacts=self.cached_contacts,
+                    contact_parts=max(4, 128 // (centers * W)) if centers < 8 else 2,
                     colors=1,
                     blocks=grouping.blocks,
                     steps=grouping.steps,
@@ -107,7 +116,7 @@ class LocalPCG:
                     else make_generic_local
                 )
                 self._register(target, factory(**config, pcg=mode))
-            offset += 2 * int(grouping.active_blocks[0])
+            offset += (16 // centers) * int(grouping.active_blocks[0])
         self.vector_kernels = {
             mode: make_local_vectors(N, W, self.products_count, mode, self.bodies, G)
             for mode in ("update", "final", "direction")
@@ -137,6 +146,21 @@ class LocalPCG:
         )
         if self.body_owner is not None:
             self.body_owner.bind_pcg(self)
+        if self.cached_contacts:
+            from .tile_contact_action import make_contact_action
+
+            self._register(
+                "contact_action",
+                make_contact_action(
+                    W,
+                    G,
+                    group[0].model.soft_vertex_count,
+                    self.bodies,
+                    self.ni,
+                    self.cap,
+                    self.layout,
+                ),
+            )
 
     def bind_residual_forwarding(self, rf):
         """RF owns buffers; specialize only the existing material epilogues."""
@@ -169,10 +193,16 @@ class LocalPCG:
         if self.body_owner is not None:
             self.body_owner.local("init", rf=hasattr(self, "rf_owner"))
 
+    def prepare_contact_action(self):
+        if self.cached_contacts:
+            with torch.cuda.nvtx.range("stage/local_pcg/contact_action"):
+                self.local._run("contact_action")
+
     def recycled_action(self):
+        self.prepare_contact_action()
         self.local._dispatch_local(0, "_rf_action")
         if self.body_owner is not None:
-            self.body_owner.local("action", rf=True)
+            self.body_owner.local("action", rf=True, contact_prepared=True)
 
     def initialize(self, *args):
         self.diagnostic.zero_()
@@ -181,11 +211,13 @@ class LocalPCG:
             self.body_owner.local("init", rf=hasattr(self, "rf_owner"))
         self.reduce_kernels["init"](self.products, self.scalars, 0)
 
-    def matrix_action(self):
+    def matrix_action(self, reduce=True):
+        self.prepare_contact_action()
         self.local._dispatch_local(0, "_action")
         if self.body_owner is not None:
-            self.body_owner.local("action")
-        self.reduce_kernels["action"](self.products, self.scalars, 0)
+            self.body_owner.local("action", contact_prepared=True)
+        if reduce:
+            self.reduce_kernels["action"](self.products, self.scalars, 0)
 
     def __call__(self, i, f, q, d, factors, lam, ks, color):
         if color != 0:

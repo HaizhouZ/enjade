@@ -11,6 +11,11 @@ from .tile_contact_slots import slot_hash
 def make_refresh_tiles(cap, n, ni, tile, worlds, layout):
     hash_size = 1 << (2 * cap - 1).bit_length()
     blocks = (n + tile) // tile
+    jobs = (
+        max(blocks, min(T.ceildiv(hash_size, tile), max(1, 128 // worlds)))
+        if n <= 1024
+        else blocks
+    )
 
     @T.prim_func
     def main(
@@ -22,33 +27,34 @@ def make_refresh_tiles(cap, n, ni, tile, worlds, layout):
         OldOffsets: T.Tensor((worlds, 2, n + 1), "int32"),
         OrderWork: T.Tensor((worlds, 8 * cap), "int32"),
     ):
-        with T.Kernel(blocks, worlds) as (block, world):
+        with T.Kernel(jobs, worlds) as (block, world):
             values = T.alloc_shared((tile,), "int32")
-            for j in T.Parallel(tile):
-                v = block * tile + j
-                values[j] = 0
-                if v <= n:
-                    values[j] = Degrees[world * (n + 1) + v]
-            T.cumsum(values, values)
-            for j in T.Parallel(tile):
-                v = block * tile + j
-                if v <= n:
-                    Degrees[world * (n + 1) + v] = values[j]
-            Totals[world, block] = values[tile - 1]
+            if block < blocks:
+                for j in T.Parallel(tile):
+                    v = block * tile + j
+                    values[j] = 0
+                    if v <= n:
+                        values[j] = Degrees[world * (n + 1) + v]
+                T.cumsum(values, values)
+                for j in T.Parallel(tile):
+                    v = block * tile + j
+                    if v <= n:
+                        Degrees[world * (n + 1) + v] = values[j]
+                Totals[world, block] = values[tile - 1]
             if Control[world, 3] != 0:
                 for j in T.Parallel(tile):
                     v = block * tile + j
                     if v <= n:
                         OldOffsets[world, 1, v] = OldOffsets[world, 0, v]
                 old_extent = OldOffsets[world, 0, n]
-                for step in T.serial(T.ceildiv(old_extent, blocks * tile)):
+                for step in T.serial(T.ceildiv(old_extent, jobs * tile)):
                     for j in T.Parallel(tile):
-                        entry = (step * blocks + block) * tile + j
+                        entry = (step * jobs + block) * tile + j
                         if entry < old_extent:
                             OrderWork[world, entry] = -1
-                for step in T.serial(T.ceildiv(hash_size, blocks * tile)):
+                for step in T.serial(T.ceildiv(hash_size, jobs * tile)):
                     for j in T.Parallel(tile):
-                        entry = (step * blocks + block) * tile + j
+                        entry = (step * jobs + block) * tile + j
                         if entry < hash_size:
                             Table[world, entry] = cap
 
@@ -91,6 +97,8 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds):
     prefix_blocks = (n + 256) // 256
     size = 1 << (2 * cap - 1).bit_length()
     jobs = max(1, T.ceildiv(n, tile))
+    if n <= 1024:
+        jobs = max(jobs, min(T.ceildiv(cap, tile), max(1, 128 // worlds)))
 
     @T.prim_func
     def main(
@@ -188,14 +196,12 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds):
                         I[world, layout[Field.contact_offsets] + vertex] = (
                             Degrees[world, vertex] + Bases[world, vertex // 256]
                         )
-                        if vertex < n:
-                            lo = Degrees[world, vertex] + Bases[world, vertex // 256]
-                            hi = (
-                                Degrees[world, vertex + 1]
-                                + Bases[world, (vertex + 1) // 256]
-                            )
-                            for inc in T.serial(lo, hi):
-                                IncPrevious[0, inc, 0, world] = 0.0
-                                IncPrevious[0, inc, 1, world] = 0.0
+            extent = Degrees[world, n] + Bases[world, n // 256]
+            for step in T.serial(T.ceildiv(extent, jobs * tile)):
+                for j in T.Parallel(tile):
+                    inc = (step * jobs + bx) * tile + j
+                    if inc < extent:
+                        IncPrevious[0, inc, 0, world] = 0.0
+                        IncPrevious[0, inc, 1, world] = 0.0
 
     return main

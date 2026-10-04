@@ -152,9 +152,13 @@ def publish_slot(world, row, slot, new, first, model, slots):
 
 
 @jit
-def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
+def make_slot_stage(
+    worlds, n, ni, nf, cap, colors, layout, mode, tile=128, response_dedup=False
+):
     size = 1 << (2 * cap - 1).bit_length()
     jobs = max(1, T.ceildiv(n, tile))
+    if n <= 1024:
+        jobs = max(jobs, min(T.ceildiv(cap, tile), max(1, 128 // worlds)))
 
     @T.prim_func
     def main(
@@ -185,6 +189,7 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
         H: T.Tensor((1, n, 6, worlds), "float32"),
         IncPrevious: T.Tensor((1, cap * 4, 2, worlds), "float32"),
         OrderRank: T.Tensor((worlds, cap * 4), "int32"),
+        ResponseHeads: T.Tensor((worlds, n + 1), "int32"),
         first: T.int32,
         reference: T.int32,
     ):
@@ -222,7 +227,11 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
                         Control[w, 3] = 0
                         I[w, Field.dat_vertex_count] = 0
                         Degrees[w, n] = 0
+                        if response_dedup:
+                            ResponseHeads[w, n] = 0
                     if v < n:
+                        if response_dedup:
+                            ResponseHeads[w, v] = -1
                         Degrees[w, v] = 0
                         Cursor[w, v] = 0
                         I[w, layout[Field.dat_mask] + v] = 0
@@ -344,7 +353,13 @@ def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
 @jit
 def make_slot_response(n, worlds, ni, cap, colors, bodies=0):
     storage_pack = worlds
+    response_tile = max(1, 128 // worlds) if n <= 1024 else 16
     response_blocks = max(1, (n + 127) // 128)
+    if n <= 1024:
+        response_blocks = max(
+            response_blocks,
+            min((cap + response_tile - 1) // response_tile, max(1, 128 // worlds)),
+        )
     packs = T.ceildiv(worlds, storage_pack)
 
     @T.prim_func
@@ -372,9 +387,11 @@ def make_slot_response(n, worlds, ni, cap, colors, bodies=0):
                     )
                 else:
                     live_extent = T.max(live_extent, AllI[scan_world, 3])
-            for iteration in T.serial(T.ceildiv(live_extent, response_blocks * 16)):
-                for v, w in T.Parallel(16, storage_pack):
-                    idx = (iteration * response_blocks + bx) * 16 + v
+            for iteration in T.serial(
+                T.ceildiv(live_extent, response_blocks * response_tile)
+            ):
+                for v, w in T.Parallel(response_tile, storage_pack):
+                    idx = (iteration * response_blocks + bx) * response_tile + v
                     if wp * storage_pack + w < worlds:
                         count = T.alloc_var("int32")
                         if bodies:

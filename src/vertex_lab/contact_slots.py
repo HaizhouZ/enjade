@@ -32,6 +32,7 @@ class ContactSlots:
             order_work=(8 * w.cap,),
             order_offsets=(2, w.n + 1),
             mask=((w.nc + 31) // 32, w.cap),
+            response_heads=(w.n + 1,),
         )
         self.tensors = {}
         for name, shape in shapes.items():
@@ -130,6 +131,7 @@ class ContactSlots:
             local.values["ContactH"],
             local.values["ContactPrevious"],
             self.tensors["order_rank"],
+            self.tensors["response_heads"],
         ]
         self.geometry = None
         if b.search_cache is not None:

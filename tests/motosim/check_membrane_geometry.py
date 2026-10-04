@@ -1,0 +1,202 @@
+# ruff: noqa: E402
+"""Production membrane force/action versus FP64 area and energy derivatives."""
+
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, "src")
+import numpy as np
+import torch
+import tilelang.language.common as T
+from vertex_lab.tile_backend import jit
+from vertex_lab.tile_math import elastic_geometry, membrane_prepared
+from vertex_lab.tile_local_pcg import elastic_action, inverse3
+from vertex_lab.tile_types import ElementState, ElasticMaterial, LocalSystem
+
+
+@jit
+def make_check(count):
+    @T.prim_func
+    def main(
+        X: T.Tensor((count, 3, 3), "float32"),
+        Geo: T.Tensor((count, 8, 3), "float32"),
+        Force: T.Tensor((count, 3, 3), "float32"),
+        Diagonal: T.Tensor((count, 3, 3, 3), "float32"),
+        Matrix: T.Tensor((count, 9, 9), "float32"),
+        Inverse: T.Tensor((count, 3, 3, 3), "float32"),
+    ):
+        with T.Kernel(T.ceildiv(count, 32), threads=32) as block:
+            for lane in T.Parallel(32):
+                sample = block * 32 + lane
+                if sample < count:
+                    x = T.alloc_local((3, 3), "float32")
+                    ids = T.alloc_local((3, 1), "int32")
+                    p = T.alloc_local((4,), "float32")
+                    coefficients = T.alloc_local((5,), "float32")
+                    prior = T.alloc_local((3,), "float32")
+                    geometry = T.alloc_local((8, 3), "float32")
+                    for c in T.unroll(3):
+                        ids[c, 0], prior[c] = c, 0
+                        for k in T.unroll(3):
+                            x[c, k] = X[sample, c, k]
+                    for i in T.unroll(4):
+                        p[i] = T.if_then_else(i == 0 or i == 3, 1.0, 0.0)
+                    coefficients[0], coefficients[1], coefficients[2] = 2, 3, 0
+                    coefficients[3], coefficients[4] = 5, 1.4
+                    material = ElasticMaterial(coefficients, p, prior, 0.5, 1)
+                    elastic_geometry(0, x, p, geometry)
+                    for i in T.unroll(8):
+                        for j in T.unroll(3):
+                            if (
+                                i < 2
+                                or i == 3
+                                or i == 4
+                                or i == 6
+                                or (i == 7 and j == 0)
+                            ):
+                                Geo[sample, i, j] = geometry[i, j]
+                    for corner in T.unroll(3):
+                        force = T.alloc_local((3,), "float32")
+                        hessian = T.alloc_local((3, 3), "float32")
+                        for i in T.unroll(3):
+                            force[i] = 0
+                            for j in T.unroll(3):
+                                hessian[i, j] = 0
+                        element = ElementState(0, corner, x, ids)
+                        membrane_prepared(
+                            element,
+                            material,
+                            0.01,
+                            LocalSystem(force, hessian),
+                            geometry,
+                        )
+                        for i in T.unroll(3):
+                            Force[sample, corner, i] = force[i]
+                            for j in T.unroll(3):
+                                Diagonal[sample, corner, i, j] = hessian[i, j]
+                        inverse = T.alloc_local((3, 3), "float32")
+                        for i in T.unroll(3):
+                            hessian[i, i] += 1.0
+                        inverse3(hessian, inverse)
+                        for i in T.unroll(3):
+                            for j in T.unroll(3):
+                                Inverse[sample, corner, i, j] = inverse[i, j]
+                        for column in T.serial(9):
+                            direction = T.alloc_local((3, 3, 1), "float32")
+                            action = T.alloc_local((3,), "float32")
+                            for i in T.unroll(3):
+                                action[i] = 0
+                                for j in T.unroll(3):
+                                    direction[i, j, 0] = T.float32(3 * i + j == column)
+                            elastic_action(
+                                0, element, material, 0.01, direction, 0, action
+                            )
+                            for i in T.unroll(3):
+                                Matrix[sample, 3 * corner + i, column] = action[i]
+
+    return main
+
+
+def energy(x):
+    f = x[1:] - x[0]
+    area = np.linalg.norm(np.cross(f[0], f[1]))
+    return 0.5 * (np.sum(f * f) + 2.5 * (area - 1.4) ** 2)
+
+
+def main():
+    rng = np.random.default_rng(630)
+    shapes = [
+        np.array([[0, 0, 0], [1, 0, 0], [1, e, 0]])
+        for e in (1, 1e-2, 1e-4, 1e-6, 1e-8, 0)
+    ]
+    # Rotated nearly collinear inputs; the FP64 oracle starts from the same FP32 positions.
+    for _ in range(24):
+        rotation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        for e in (0.01, 1e-4, 1e-6):
+            shapes.append(np.array([[0, 0, 0], [1, 0, 0], [1, e, 0]]) @ rotation)
+        shapes.append(rng.normal(size=(3, 3)))
+    exact_start = len(shapes)
+    for _ in range(64):
+        direction = rng.normal(size=3).astype(np.float32)
+        shapes.append(np.array([np.zeros(3), direction, 2 * direction]))
+    x = np.array(shapes, dtype=np.float32)
+    n = len(x)
+    out = [
+        torch.zeros(shape, device="cuda")
+        for shape in ((n, 8, 3), (n, 3, 3), (n, 3, 3, 3), (n, 9, 9), (n, 3, 3, 3))
+    ]
+    make_check(n)(torch.from_numpy(x).cuda(), *out)
+    geo, force, diagonal, matrix, inverse = [v.cpu().numpy() for v in out]
+    for v in out:
+        assert torch.isfinite(v).all()
+    np.testing.assert_array_equal(geo[exact_start:, 7, 0], np.float32(1e-10))
+    np.testing.assert_array_equal(geo[exact_start:, 3:5], 0)
+    area_errors, force_errors, fd_errors = [], [], []
+    for s, positions in enumerate(x.astype(float)):
+        f = positions[1:] - positions[0]
+        cross = np.cross(f[0], f[1])
+        area = max(np.linalg.norm(cross), 1e-10)
+        grad = np.array([np.cross(f[1], cross / area), np.cross(cross / area, f[0])])
+        stress = 2 * f + 5 * (area - 1.4) * grad
+        expected = 0.5 * np.array([stress.sum(0), -stress[0], -stress[1]])
+        # FP32 input quantization/operation error scales as epsilon / sin(angle).
+        tolerance = max(3e-6, 6e-8 / area) if 6 <= s < exact_start else 3e-6
+        np.testing.assert_allclose(geo[s, 7, 0], area, rtol=tolerance, atol=1e-10)
+        np.testing.assert_allclose(geo[s, 3:5], grad, rtol=tolerance, atol=tolerance)
+        np.testing.assert_allclose(
+            force[s], expected, rtol=tolerance, atol=10 * tolerance
+        )
+        np.testing.assert_allclose(matrix[s], matrix[s].T, rtol=2e-5, atol=2e-5)
+        for c in range(3):
+            np.testing.assert_allclose(
+                diagonal[s, c],
+                matrix[s, 3 * c : 3 * c + 3, 3 * c : 3 * c + 3],
+                rtol=2e-5,
+                atol=2e-5,
+            )
+            np.testing.assert_allclose(
+                inverse[s, c],
+                np.linalg.inv(diagonal[s, c].astype(float) + np.eye(3)),
+                rtol=2e-5,
+                atol=2e-5,
+            )
+        assert np.linalg.eigvalsh(matrix[s].astype(float)).min() >= -1e-4
+        area_errors.append(abs(float(geo[s, 7, 0]) - area))
+        force_errors.append(
+            np.linalg.norm(force[s] - expected) / max(1, np.linalg.norm(expected))
+        )
+        if area > 1e-3:
+            numeric = np.zeros((3, 3))
+            step = 1e-6
+            for c in range(3):
+                for k in range(3):
+                    plus, minus = positions.copy(), positions.copy()
+                    plus[c, k] += step
+                    minus[c, k] -= step
+                    numeric[c, k] = -(energy(plus) - energy(minus)) / (2 * step)
+            np.testing.assert_allclose(force[s], numeric, rtol=2e-4, atol=2e-4)
+            fd_errors.append(float(np.max(np.abs(force[s] - numeric))))
+    # The old FP32 Gram expression collapses this nonzero triangle's area.
+    f = x[3, 1:]
+    gram = np.dot(f[0], f[0]) * np.dot(f[1], f[1]) - np.dot(f[0], f[1]) ** 2
+    assert gram == 0 and geo[3, 7, 0] > 0.9e-6
+    result = dict(
+        status="pass",
+        cases=n,
+        exact_rotated_collinear_cases=n - exact_start,
+        area_max_abs_error=max(area_errors),
+        force_max_relative_error=max(force_errors),
+        energy_fd_max_abs_error=max(fd_errors),
+        old_gram_area=0.0,
+        corrected_area=float(geo[3, 7, 0]),
+        max_action=float(np.max(np.abs(matrix))),
+    )
+    Path("results/membrane-geometry-check.json").write_text(
+        json.dumps(result, indent=2)
+    )
+    print(result)
+
+
+if __name__ == "__main__":
+    main()

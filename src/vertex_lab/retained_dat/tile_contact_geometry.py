@@ -2,8 +2,11 @@
 """Shared candidate geometry, with prediction and stable-slot publication."""
 
 import tilelang.language.common as T
+import torch
+from vertex_lab.tile_warp_contact import warp_increment
 from vertex_lab.tile_body_math import pair_ownership
 from vertex_lab.tile_body_geometry import body_reference_geometry
+from vertex_lab.tile_body_dat import body_dat_pair
 from vertex_lab.tile_backend import jit
 from vertex_lab.fields import Field
 from .radius import local_pair_radius
@@ -26,6 +29,12 @@ def emit_pair(
     contact_margin,
     Motion,
     bodies=0,
+    D=None,
+    Factors=None,
+    Curve=None,
+    BodyFactors=None,
+    fused=False,
+    aggregate=False,
 ):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = state.integers, state.scalars, state.positions
@@ -87,7 +96,13 @@ def emit_pair(
         distance = T.alloc_local((1,), "float32")
         pair_geometry(kind, x, weights, normal, distance, F[I[Field.dat_eps]])
         if distance[0] < radius[0] or predict != 0:
-            row = T.alloc_var("int32", init=T.atomic_add(count[0], 1, return_prev=True))
+            row = T.alloc_var("int32", init=0)
+            if aggregate:
+                reserved = T.alloc_local((1,), "int32")
+                warp_increment(count, 0, reserved)
+                row = reserved[0]
+            else:
+                row = T.atomic_add(count[0], 1, return_prev=True)
             if row < cap:
                 I[I[Field.dat_candidates] + row * 5] = kind
                 for h in T.unroll(4):
@@ -99,6 +114,10 @@ def emit_pair(
                     reference_geometry(row, I, F, prepared)
                 for component in T.unroll(10):
                     state.dat_geometry[world, row, component] = prepared[component]
+                if fused:
+                    body_dat_pair(
+                        row, I, F, D, Factors, prepared, Curve, BodyFactors, world
+                    )
             else:
                 T.atomic_or(count[2], 1)
 
@@ -117,6 +136,12 @@ def scan_geometry(
     model=None,
     first=0,
     bodies=0,
+    D=None,
+    Factors=None,
+    Curve=None,
+    BodyFactors=None,
+    fused=False,
+    aggregate=False,
 ):
     worlds = sizes.shape[0]
     n, ni, nf = (
@@ -125,7 +150,7 @@ def scan_geometry(
         batch.scalars.shape[0] // worlds,
     )
     cap, cache_cap = batch.keys.shape[0] // worlds, queue.shape[1]
-    jobs = min(T.ceildiv(cap, tile), 4)
+    jobs = min(T.ceildiv(cap, tile), max(1, 128 // worlds) if n <= 1024 else 4)
     with T.Kernel(jobs, worlds) as (bx, world):
         state = GeometryState(
             T.make_tensor(
@@ -150,6 +175,18 @@ def scan_geometry(
             ),
             batch.dat_geometry,
         )
+        if fused:
+            motion = T.make_tensor(
+                D.access_ptr("rw", offset=world * n * 3), (n, 3), "float32"
+            )
+            factors = T.make_tensor(
+                Factors.access_ptr("rw", offset=world * n), (n,), "float32"
+            )
+            body_factors = T.make_tensor(
+                BodyFactors.access_ptr("rw", offset=world * bodies),
+                (bodies,),
+                "float32",
+            )
         total = T.alloc_var("int32", init=sizes[world, kind])
         for step in T.serial(T.ceildiv(total, jobs * tile)):
             for j in T.Parallel(tile):
@@ -169,13 +206,21 @@ def scan_geometry(
                         PhysicalSettings[world * 14 + 1],
                         Motion,
                         bodies,
+                        motion if fused else None,
+                        factors if fused else None,
+                        Curve,
+                        body_factors if fused else None,
+                        fused,
+                        aggregate,
                     )
 
 
 @jit
 def make_prediction_geometry(
-    cache_cap, cap, kind, n, nf, ni, tile, worlds, dat_cap, bodies=0
+    cache_cap, cap, kind, n, nf, ni, tile, worlds, dat_cap, bodies=0, fused=False
 ):
+    aggregate = n <= 1024 and torch.cuda.get_device_capability()[0] >= 8
+
     @T.prim_func
     def main(
         AllI: T.Tensor((worlds * ni,), "int32"),
@@ -190,6 +235,12 @@ def make_prediction_geometry(
         DATGeometry: T.Tensor((worlds, dat_cap, 10), "float32"),
         PhysicalSettings: T.Tensor((worlds * 14,), "float32"),
         Motion: T.Tensor((worlds, n), "float32"),
+        D: T.Tensor((worlds, n, 3), "float32"),
+        Factors: T.Tensor((worlds, n), "float32"),
+        Curve: T.Tensor(
+            (worlds if bodies else 1, n if bodies else 1, 5 if bodies else 1), "float32"
+        ),
+        BodyFactors: T.Tensor((worlds, max(1, bodies)), "float32"),
     ):
         batch = GeometryState(
             AllI, AllF, AllQ, AllCount, AllKeys, AllSettings, DATGeometry
@@ -204,6 +255,12 @@ def make_prediction_geometry(
             PhysicalSettings,
             Motion,
             bodies=bodies,
+            D=D,
+            Factors=Factors,
+            Curve=Curve,
+            BodyFactors=BodyFactors,
+            fused=fused,
+            aggregate=aggregate,
         )
 
     return main

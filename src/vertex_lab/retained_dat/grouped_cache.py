@@ -5,6 +5,7 @@ from .tile_search_cache import (
     make_group_query,
     make_group_pair_filter,
     make_query_grow,
+    make_query_grow_small,
     make_query_refit,
 )
 from .tile_contact_geometry import make_prediction_geometry
@@ -25,6 +26,7 @@ class GroupedCache:
 
     def __init__(self, batch, cache):
         self.batch, self.cache = (batch, cache)
+        self.level_maps = []
         w = batch.worlds[0]
         self.triangles = len(w.model.surface_triangles)
         self.groups = self.triangles + len(w.model.surface_edges)
@@ -139,13 +141,30 @@ class GroupedCache:
 
         return Query()
 
-    def query_initializer(self, kind, constants, sizes):
-        kernel = (make_query_grow if kind == "grow" else make_query_refit)(
-            **constants, curved=self.batch.curved
-        )
+    def query_initializer(self, kind, constants, sizes, refits=None):
+        factory = make_query_refit
+        if kind == "grow":
+            factory = (
+                make_query_grow_small
+                if constants["n"] <= 1024 and constants["nn"] <= 1024
+                else make_query_grow
+            )
+        extra = ()
+        if factory is make_query_grow_small:
+            level_map = torch.empty(
+                (self.batch.size, constants["nn"]), dtype=torch.int32, device="cuda"
+            )
+            for level, (_, ids) in enumerate(refits):
+                ids = ids.reshape(self.batch.size, -1).long()
+                level_map.scatter_(
+                    1, ids, torch.full_like(ids, level, dtype=torch.int32)
+                )
+            self.level_maps.append(level_map)
+            extra = (level_map,)
+        kernel = factory(**constants, curved=self.batch.curved)
 
         def run(*args):
-            kernel(*args, sizes, self.batch.search_delta)
+            kernel(*args, sizes, self.batch.search_delta, *extra)
 
         return run
 
@@ -177,6 +196,7 @@ class GroupedCache:
                 kind=kind,
                 dat_cap=b.dat_capacity,
                 bodies=len(w.model.bodies),
+                fused=b.fused_dat,
             )
             self.kernels[False, kind] = make_slot_geometry(
                 **config,
@@ -184,6 +204,7 @@ class GroupedCache:
                 colors=w.nc,
                 layout=store.layout,
                 cache_dat_geometry=False,
+                jobs_limit=max(1, 128 // b.size) if w.n <= 1024 else 4,
             )
 
     def retain(self):
@@ -253,11 +274,21 @@ class GroupedCache:
                 state.dat_geometry,
                 self.batch.settings,
                 self.batch.search_motion,
+                *(
+                    (
+                        self.batch.args[3].view(self.batch.size, -1, 3),
+                        self.batch.args[4].view(self.batch.size, -1),
+                        self.batch.curve,
+                        self.batch.body_factor,
+                    )
+                    if self.prediction
+                    else ()
+                ),
             )
 
     @property
     def bytes(self):
-        return sum(
+        return sum(t.numel() * t.element_size() for t in self.level_maps) + sum(
             (
                 getattr(self, name).numel() * 4
                 for name in (

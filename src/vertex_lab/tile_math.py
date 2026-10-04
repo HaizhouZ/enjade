@@ -97,7 +97,6 @@ def membrane_prepared(element, material, dt, system, geometry):
         bb = T.alloc_var("float32", init=geometry[6, 1])
         ab = T.alloc_var("float32", init=geometry[6, 2])
         J = T.alloc_var("float32", init=geometry[7, 0])
-        invJ = T.alloc_var("float32", init=1.0 / J)
         ln = T.alloc_var("float32", init=material.coefficients[3])
         alpha = T.alloc_var("float32", init=material.coefficients[4])
         s = T.alloc_var("float32", init=ln * (J - alpha))
@@ -120,8 +119,8 @@ def membrane_prepared(element, material, dt, system, geometry):
             ),
         )
         for k in T.unroll(3):
-            g0[k] = (f0[k] * bb - f1[k] * ab) * invJ
-            g1[k] = (f1[k] * aa - f0[k] * ab) * invJ
+            g0[k] = geometry[3, k]
+            g1[k] = geometry[4, k]
             ff[k] = -((mu * f0[k] + s * g0[k]) * m0 + (mu * f1[k] + s * g1[k]) * m1)
             dj[k] = g0[k] * m0 + g1[k] * m1
             w[k] = f1[k] * m0 - f0[k] * m1
@@ -390,14 +389,53 @@ def elastic_geometry(kind, x, p, geometry):
         geometry[6, 0] = aa
         geometry[6, 1] = bb
         geometry[6, 2] = ab
-        geometry[7, 0] = T.sqrt(T.max(aa * bb - ab * ab, 1e-20))
+        # The Gram difference loses the area of nearly collinear columns.
+        # Cross products retain that area and provide the same analytic gradient.
+        normal = T.alloc_local((3,), "float32")
         for k in T.unroll(3):
-            geometry[3, k] = (geometry[0, k] * bb - geometry[1, k] * ab) / geometry[
-                7, 0
-            ]
-            geometry[4, k] = (geometry[1, k] * aa - geometry[0, k] * ab) / geometry[
-                7, 0
-            ]
+            # Compensated difference of products. A plain a*b-c*d contracts
+            # asymmetrically under --fmad=true and invents area at collinearity.
+            product = T.alloc_var(
+                "float32",
+                init=T.call_extern(
+                    "float32",
+                    "__fmul_rn",
+                    geometry[0, (k + 2) % 3],
+                    geometry[1, (k + 1) % 3],
+                ),
+            )
+            error = T.alloc_var(
+                "float32",
+                init=T.call_extern(
+                    "float32",
+                    "__fmaf_rn",
+                    -geometry[0, (k + 2) % 3],
+                    geometry[1, (k + 1) % 3],
+                    product,
+                ),
+            )
+            normal[k] = (
+                T.call_extern(
+                    "float32",
+                    "__fmaf_rn",
+                    geometry[0, (k + 1) % 3],
+                    geometry[1, (k + 2) % 3],
+                    -product,
+                )
+                + error
+            )
+        geometry[7, 0] = T.sqrt(T.max(dot(normal, normal), 1e-20))
+        for k in T.unroll(3):
+            normal[k] /= geometry[7, 0]
+        for k in T.unroll(3):
+            geometry[3, k] = (
+                geometry[1, (k + 1) % 3] * normal[(k + 2) % 3]
+                - geometry[1, (k + 2) % 3] * normal[(k + 1) % 3]
+            )
+            geometry[4, k] = (
+                normal[(k + 1) % 3] * geometry[0, (k + 2) % 3]
+                - normal[(k + 2) % 3] * geometry[0, (k + 1) % 3]
+            )
     else:
         for i in T.unroll(3):
             for k in T.unroll(3):
