@@ -11,6 +11,7 @@ import hashlib
 import numpy as np
 from scenes import CASES, ASSETS, build, control
 from vertex_lab.runtime import Simulation
+from vertex_lab.retained_dat.relative_accept import IDENTITY as DAT_ACCEPTANCE_IDENTITY
 from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
 from vertex_lab.body_model import rotation
 from box_oracle import separating_gap
@@ -22,11 +23,36 @@ def main():
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--frames", type=int)
     ap.add_argument("--cheap-trial", action="store_true")
-    ap.add_argument("--outer", type=int, default=20)
-    ap.add_argument("--inner", type=int, default=5)
+    ap.add_argument("--outer", type=int, help="Override the recorded scene budget")
+    ap.add_argument("--inner", type=int, help="Override the recorded scene budget")
     ap.add_argument("--cache-capacity", type=int, default=262144)
+    ap.add_argument("--membrane-scale", type=float, default=1.0)
+    ap.add_argument("--bending-scale", type=float, default=1.0)
     args = ap.parse_args()
     m, meta = build(args.case)
+    scales = (args.membrane_scale, args.bending_scale)
+    if not all(np.isfinite(x) and x > 0 for x in scales):
+        ap.error("material multipliers must be positive and finite")
+    if scales != (1.0, 1.0):
+        if not m.soft_vertex_count:
+            ap.error("cloth material multipliers require a cloth scene")
+        meta["material_experiment"] = dict(
+            membrane_scale=args.membrane_scale,
+            bending_scale=args.bending_scale,
+            baseline_E_Pa=meta["E_Pa"],
+            baseline_bending_Nm=meta["bending_Nm"],
+        )
+        m.data["tri_materials"][:, :2] *= args.membrane_scale
+        m.data["edge_bending_properties"][:, 0] *= args.bending_scale
+        meta["E_Pa"] *= args.membrane_scale
+        meta["bending_Nm"] *= args.bending_scale
+        meta["differences"]["material"] += (
+            f"; explicit experiment: membrane ×{args.membrane_scale:g}, "
+            f"bending ×{args.bending_scale:g}; effective E and B recorded separately"
+        )
+        m.validate()
+    args.outer = meta["outer"] if args.outer is None else args.outer
+    args.inner = meta["inner"] if args.inner is None else args.inner
     steps = args.frames if args.frames is not None else meta["frames"]
     if min(steps, args.outer, args.inner, args.cache_capacity) < 1:
         ap.error("positive budgets required")
@@ -35,15 +61,22 @@ def main():
     meta.update(
         cache_capacity=args.cache_capacity,
         contact_capacity=m.contact.capacity,
+        initial_contact_stiffness_N_m=m.contact.stiffness,
+        contact_beta=m.contact.beta,
         contact_margin_m=m.contact.margin / m.units_per_meter,
         contact_radius_m=m.contact.radius / m.units_per_meter,
         implementation_sha256={
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (Path(__file__), Path(__file__).with_name("scenes.py"))
+            for path in (
+                Path(__file__),
+                Path(__file__).with_name("scenes.py"),
+                Path("src/vertex_lab/tile_math.py"),
+                Path("src/vertex_lab/tile_local_pcg.py"),
+            )
         },
         executed_steps=steps,
         cheap_trial=args.cheap_trial,
-        dat_acceptance="relative-motion-monotone-4-pass",
+        dat_acceptance=DAT_ACCEPTANCE_IDENTITY,
         outer=args.outer,
         inner=args.inner,
         complete_duration=steps >= meta["frames"],

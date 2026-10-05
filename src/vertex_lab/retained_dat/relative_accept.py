@@ -4,8 +4,14 @@ import torch
 from .tile_relative_accept import make_vectors, make_pairs, make_relax
 
 
+DEFAULT_PASSES = 2
+IDENTITY = f"relative-motion-monotone-{DEFAULT_PASSES}-pass"
+
+
 class RelativeAcceptance:
-    def __init__(self, owner, passes=4, *, coefficient_dtype=torch.float32):
+    def __init__(
+        self, owner, passes=DEFAULT_PASSES, *, coefficient_dtype=torch.float32
+    ):
         self.owner, self.passes = owner, passes
         b, local = owner.batch, owner.scratch
         w, W = b.worlds[0], b.size

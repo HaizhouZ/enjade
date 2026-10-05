@@ -1,6 +1,7 @@
 """Scenario-level ports of MotoSim examples; uses only VertexLab at runtime."""
 
 from pathlib import Path
+import json
 import numpy as np
 from vertex_lab.model import Model, ContactSettings
 from vertex_lab.body_model import BodyModel
@@ -49,14 +50,13 @@ def box(half, mass, position):
 
 def targets(time):
     keys = [
-        (0, (0.03, -0.0125, 0.0125)),
-        (0.3, (0.01365, -0.0125, 0.0125)),
-        (0.5, (0.01365, -0.0115, 0.0115)),
-        (0.85, (0.01365, -0.0115, 0.0115)),
-        (1.6, (0.01365, -0.006, 0.006)),
-        (1.8, (0.01365, -0.004, 0.004)),
-        (2.0, (0.01365, -0.004, 0.004)),
-        (3.3, (0.08, -0.004, 0.004)),
+        (0, (0.016, -0.0125, 0.0125)),
+        (0.15, (0.016, -0.0125, 0.0125)),
+        (0.5, (0.0144, -0.0125, 0.0125)),
+        (0.7, (0.0144, -0.0125, 0.0125)),
+        (1.65, (0.0144, -0.0054, 0.0054)),
+        (2.0, (0.0144, -0.0054, 0.0054)),
+        (3.3, (0.08, -0.0054, 0.0054)),
     ]
     if time <= 0:
         return np.array(keys[0][1])
@@ -75,7 +75,13 @@ def build(case):
         contact_damping="0 by user instruction; MotoSim uses nonzero damping",
         joint_limits="disabled by user instruction",
     )
-    metadata = dict(case=case, differences=differences, outer=20, inner=5, rf=True)
+    metadata = dict(
+        case=case,
+        differences=differences,
+        outer=20,
+        inner=10 if case in ("two_gripper_grasping", "cloth_sandwich") else 5,
+        rf=True,
+    )
     if case == "box_stacking":
         m = Model.mesh(
             [],
@@ -112,16 +118,38 @@ def build(case):
         grasp = case == "two_gripper_grasping"
         sandwich = case == "cloth_sandwich"
         q, faces, mass = cloth_mesh(
-            (0.28, -0.025, 0.001)
+            (0.28, -0.025, 0.0005)
             if grasp
             else (-0.025, -0.025, 0.0195 if sandwich else 0.001)
         )
-        E = 160e6 if grasp else (8e3 if sandwich else 1e5)
+        E = 8e3 if sandwich else 1e5
         nu = 0.25
         h = 0.001
+        if grasp:
+            profile_path = (
+                Path(__file__).resolve().parents[2]
+                / "configs/grasp/high-stiffness-v1.json"
+            )
+            profile = json.loads(profile_path.read_text())
+            cloth = profile["cloth"]
+            scale = 0.5
+            E = scale * cloth["membrane_modulus_N_per_m"] / h
+            nu = cloth["poisson"]
+            metadata["cloth_material_profile"] = dict(
+                id=profile["id"],
+                elastic_scale=scale,
+                source_membrane_N_m=cloth["membrane_modulus_N_per_m"],
+                source_bending_Nm=cloth["bending_rigidity_Nm"],
+                membrane_N_m=E * h,
+                damping="preserve scene zero material damping",
+            )
         mu = E * h / (2 * (1 + nu))
         lam = E * h * nu / (1 - nu * nu)
-        B = (8e3 if grasp else E) * h**3 / (12 * (1 - nu * nu))
+        B = (
+            scale * cloth["bending_rigidity_Nm"]
+            if grasp
+            else E * h**3 / (12 * (1 - nu * nu))
+        )
         m = Model.mesh(
             q,
             faces,
@@ -133,6 +161,15 @@ def build(case):
             name=case,
         )
         m.contact.plane_friction = 0.4
+        if grasp:
+            m.contact.margin = 0.0005
+        if case == "cloth_ground_box":
+            # AL penalty, not the cloth's physical elastic stiffness.
+            m.contact.stiffness = 100
+            differences["contact"] = (
+                "radius=source contact_offset; AL stiffness=100, beta=1000; "
+                "source penalty is not equivalent"
+            )
         map_plate_bending(m, B)
         if sandwich:
             # Physical near-contact retention, independent of DAT motion coverage.
@@ -189,16 +226,26 @@ def build(case):
                 j.target = float(targets(0)[local])
                 j.kp = 12000 if local == 0 else 6000
                 j.kd = 190 if local == 0 else 40
-                j.effort = 0.96 * 9.81 if local == 0 else 0
+                j.effort = sum(b.mass for b in r.bodies) * 9.81 if local == 0 else 0
             bodies += r.bodies
             joints += r.joints
         m = m.with_bodies(bodies).with_joints(joints)
         differences.update(
-            material="source orthotropic shell -> isotropic stable Neo-Hookean membrane (plane-stress Lame mapping); same E,h,nu and bending modulus, distinct discretization; material damping omitted",
+            setup="supported cloth; positive 0.8mm commanded finger gap; 0.5mm physical margin; per-robot gravity compensation; revised approach/close/lift trajectory",
+            material="single-gripper high-stiffness-v1 membrane and plate bending each scaled by 0.5; stable Neo-Hookean membrane with plane-stress Lame mapping; current mesh, mass, thickness and zero material damping preserved",
             friction="cloth/gripper geometric mean 3.0; VertexLab uses uniform non-plane friction, not per-material pairs",
             self_collision="VertexLab shared self-contact enabled; source cloth self-collision disabled",
         )
         metadata.update(
+            setup=dict(
+                id="supported-positive-gap-v1",
+                initial_cloth_height_m=0.0005,
+                initial_finger_bottom_m=0.0025,
+                gather_finger_bottom_target_m=0.0009,
+                closed_clearance_target_m=0.0008,
+                physical_margin_m=0.0005,
+                stage_times_s=[0, 0.15, 0.5, 0.7, 1.65, 2.0, 3.3, 3.4],
+            ),
             dt=1 / 120,
             frames=408,
             source="cloth_gripper_lift.py",

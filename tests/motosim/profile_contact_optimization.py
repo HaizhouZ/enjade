@@ -56,6 +56,7 @@ def main():
         default=Path("results/contact-optimization-capture.npz"),
     )
     ap.add_argument("--worlds", type=int, default=1)
+    ap.add_argument("--inner", type=int, default=5)
     ap.add_argument("--graph-repeats", type=int, default=2)
     ap.add_argument(
         "--model",
@@ -77,7 +78,7 @@ def main():
         gravity=(0, 0, -9.81),
         cache_capacity=262144,
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    install_dual_state_local_pcg(sim, a.inner, residual_forwarding=True)
     if a.cheap_trial:
         from cheap_trial import install
 
@@ -223,6 +224,9 @@ def main():
         json.dumps(
             dict(
                 worlds=a.worlds,
+                inner=a.inner,
+                outer=20,
+                dt=0.01,
                 model=str(a.model),
                 snapshot=str(a.snapshot),
                 contact_margin_m=m.contact.margin / m.units_per_meter,

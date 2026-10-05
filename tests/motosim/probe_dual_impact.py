@@ -77,6 +77,11 @@ def main():
     ap.add_argument("--frame", type=int, default=12)
     ap.add_argument("--probe-outers", type=int, nargs="*", default=[])
     ap.add_argument("--outer-limit", type=int, help="Extend only the target frame")
+    ap.add_argument(
+        "--record-oracle-mismatch",
+        action="store_true",
+        help="Preserve mismatches as failed checks and finish the read-only trace",
+    )
     a = ap.parse_args()
     meta = json.loads((a.directory / "run.json").read_text())
     limit = a.outer_limit or meta["outer"]
@@ -84,6 +89,10 @@ def main():
         ap.error("outer-limit must retain the original prefix")
     model = Model.load(a.directory / "model.npz")
     n = model.soft_vertex_count
+    if model.joints and a.probe_outers:
+        ap.error(
+            "single-outer counterfactual replay does not support robot joint dual updates"
+        )
     sim = Simulation(
         [model],
         dt=meta["dt"],
@@ -99,8 +108,18 @@ def main():
         cheap = install(sim, limit)[0]
     sim.enable_graph()
     reference = np.load(a.directory / "trajectory.npz")
-    for _ in range(a.frame - 1):
+    if not 1 <= a.frame < len(reference["q"]):
+        ap.error("frame must address a saved accepted step")
+
+    def replay_control(frame):
+        if model.joints:
+            target = sim.worlds[0].joint_control
+            target.copy_(target.new_tensor(reference["control"][frame - 1]))
+
+    for frame in range(1, a.frame):
+        replay_control(frame)
         sim.step()
+    replay_control(a.frame)
     np.testing.assert_array_equal(
         sim.worlds[0].positions(), reference["q"][a.frame - 1]
     )
@@ -123,6 +142,25 @@ def main():
     rows, arrays, ablations = [], {}, []
     outer, busy, active = 0, False, None
     pre_mesh, pre_plane = None, None
+    oracle_mismatches = []
+
+    def check_oracle(actual, expected, *, label, rtol, atol):
+        mismatch = ~np.isclose(actual, expected, rtol=rtol, atol=atol)
+        if mismatch.any() and a.record_oracle_mismatch:
+            oracle_mismatches.append(
+                dict(
+                    outer=outer,
+                    label=label,
+                    count=int(mismatch.sum()),
+                    max_abs_error=float(np.max(abs(actual - expected))),
+                    indices=np.argwhere(mismatch).tolist(),
+                )
+            )
+            arrays[f"o{outer}_{label}_actual"] = actual
+            arrays[f"o{outer}_{label}_expected"] = expected
+        else:
+            np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+
     owners = model.data["vertex_body"]
     tri = model.data["tri_indices"]
     edges = np.unique(
@@ -143,17 +181,23 @@ def main():
             np.where(np.any((own == 0) & (ids >= 0), axis=1), "bottom", "self"),
         )
         out = {}
-        for label in ("top", "bottom", "self"):
+        groups = {label: labels == label for label in ("top", "bottom", "self")}
+        if len(model.bodies) > 2:
+            groups = {
+                f"body_{body}": np.any((own == body) & (ids >= 0), axis=1)
+                for body in range(len(model.bodies))
+            }
+            groups["self"] = np.all((own < 0) | (ids < 0), axis=1)
+        for label, chosen in groups.items():
             f = [np.zeros((n, 3)) for _ in range(2)]
             for corner in range(4):
-                use = (labels == label) & (ids[:, corner] >= 0) & (ids[:, corner] < n)
+                use = chosen & (ids[:, corner] >= 0) & (ids[:, corner] < n)
                 for target, source in zip(f, (normal, tang)):
                     np.add.at(
                         target,
                         ids[use, corner],
                         weights[use, corner, None] * source[use],
                     )
-            chosen = labels == label
             ln = np.sum(pack["state"][:, :3] * pack["data"][:, 3:6], axis=1)
             out[label] = dict(
                 normal=vector_stats(f[0]),
@@ -201,16 +245,25 @@ def main():
             cpu(pcg.residual)[:, :, 0].astype(float),
             cpu(pcg.history)[:, :, 0].astype(float),
         )
+        if not busy:
+            arrays[f"o{outer}_trial_before"] = cpu(dual.trial)[0]
+            arrays[f"o{outer}_anchor_before"] = cpu(dual.anchor)[0]
+            arrays[f"o{outer}_plane_state"] = cpu(v["PlaneState"])
+            arrays[f"o{outer}_plane_depth"] = cpu(v["PlaneDepth"])
+            arrays[f"o{outer}_plane_active"] = cpu(v["PlaneActive"])
+            arrays[f"o{outer}_plane_table"] = cpu(v["PlaneTable"])
         active["initial_rhs"] = vector_stats(f[:n])
         active["initial_body_rhs"] = f[n:].tolist()
         active["_f"], active["_e"] = f, e
         pack = contacts(v, b.contact_slots)
         ids = v["SlotRows"][0, : len(pack["ids"])].long()
         gpu = cpu(v["ContactResponse"][0, :3, ids]).T
+        if not busy:
+            arrays[f"o{outer}_initial_contact_force"] = gpu
         nf, tf, _, _ = response(pack, cpu(dual.trial)[0].astype(float))
         err = float(np.max(abs(gpu - (nf + tf)), initial=0))
         active["force_oracle_max_abs_N"] = err
-        np.testing.assert_allclose(gpu, nf + tf, atol=2e-4, rtol=3e-4)
+        check_oracle(gpu, nf + tf, label="force_oracle", atol=2e-4, rtol=3e-4)
 
     def reduce(mode, parity=0):
         orig_reduce(mode, parity)
@@ -347,9 +400,15 @@ def main():
         active["AL_formula_max_abs_k_N_m"] = float(
             np.max(abs(after["state"][:, 3] - expected_k), initial=0)
         )
-        np.testing.assert_allclose(after["state"][:, :3], nf + tf, rtol=3e-4, atol=2e-4)
-        np.testing.assert_allclose(
-            after["state"][:, 3], expected_k, rtol=3e-6, atol=1e-3
+        check_oracle(
+            after["state"][:, :3],
+            nf + tf,
+            label="AL_force_oracle",
+            rtol=3e-4,
+            atol=2e-4,
+        )
+        check_oracle(
+            after["state"][:, 3], expected_k, label="AL_k_oracle", rtol=3e-6, atol=1e-3
         )
         active["after_AL"] = observe(after)
         for key, value in after.items():
@@ -419,6 +478,8 @@ def main():
         outer_limit=limit,
         rows=rows,
         ablations=ablations,
+        oracle_checks_passed=not oracle_mismatches,
+        oracle_mismatches=oracle_mismatches,
         scope="Contact force FP64 diagnostic at frozen geometry; soft norms in N, body RHS translation N/rotation Nm. Zero RF uses original 5 actions, first action on zero history, then four ordinary PCG steps.",
     )
     path = a.directory / f"dual-impact-frame{a.frame}"

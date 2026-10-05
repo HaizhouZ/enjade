@@ -1,10 +1,9 @@
 # ruff: noqa: E402
-"""Check ported input identity and controller parity without loading MotoSim."""
+"""Check ported input identity and revised grasp setup without loading MotoSim."""
 
 import sys
 
 sys.path[:0] = ["src", "tests/motosim"]
-import ast
 import hashlib
 import json
 from pathlib import Path
@@ -17,25 +16,23 @@ def main():
     source = Path(provenance["source_root"])
     for name, sha in provenance["sha256"].items():
         assert hashlib.sha256((source / name).read_bytes()).hexdigest() == sha, name
-    tree = ast.parse((source / "cloth_gripper_lift.py").read_text())
-    namespace = {"np": np}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and all(
-            isinstance(t, ast.Name) for t in node.targets
-        ):
-            try:
-                exec(compile(ast.Module([node], []), "reference", "exec"), namespace)
-            except NameError:
-                pass
-        if isinstance(node, ast.FunctionDef) and node.name == "trajectory":
-            exec(compile(ast.Module([node], []), "reference", "exec"), namespace)
-    for t in np.linspace(0, 3.4, 409):
-        np.testing.assert_allclose(
-            targets(t), namespace["trajectory"](t), atol=1e-15, rtol=0
-        )
+    controls = np.array([targets(t) for t in np.linspace(0, 3.4, 409)])
+    assert np.isfinite(controls).all()
+    np.testing.assert_allclose(controls[:, 1], -controls[:, 2])
+    assert np.min(controls[:, 2] - controls[:, 1] - 0.01) > 0.00079
+    np.testing.assert_array_equal(targets(0), targets(0.15))
+    np.testing.assert_array_equal(targets(0.5), targets(0.7))
+    np.testing.assert_array_equal(targets(1.65), targets(2.0))
+    for t in (0.15, 0.5, 0.7, 1.65, 2.0, 3.3):
+        np.testing.assert_allclose(targets(t - 1e-7), targets(t + 1e-7), atol=1e-12)
     for name in CASES:
         model, meta = build(name)
         assert model.contact.damping == model.contact.plane_damping == 0
+        assert model.contact.stiffness == (100 if name == "cloth_ground_box" else 1600)
+        assert meta["outer"] == 20 and meta["rf"]
+        assert meta["inner"] == (
+            10 if name in ("two_gripper_grasping", "cloth_sandwich") else 5
+        )
         if model.soft_vertex_count:
             assert model.soft_vertex_count == 121
             np.testing.assert_allclose(
@@ -63,6 +60,18 @@ def main():
             )
         if name == "two_gripper_grasping":
             assert len(model.bodies) == len(model.joints) == 6
+            assert model.contact.margin == model.contact.radius == 0.0005
+            np.testing.assert_allclose(model.rest[:121, 2], model.contact.radius)
+            for first in (0, 3):
+                np.testing.assert_allclose(
+                    model.joints[first].effort,
+                    sum(b.mass for b in model.bodies[first : first + 3]) * 9.81,
+                )
+                for b in model.bodies[first + 1 : first + 3]:
+                    bottom = b.world_points()[:, 2].min()
+                    np.testing.assert_allclose(bottom, 0.0025, atol=1e-8)
+                    gather_bottom = bottom + targets(0.5)[0] - targets(0)[0]
+                    np.testing.assert_allclose(gather_bottom, 0.0009, atol=1e-8)
             np.testing.assert_allclose(
                 [b.mass for b in model.bodies], [0.45, 0.012, 0.012] * 2
             )
@@ -71,7 +80,7 @@ def main():
             )
         model.validate()
         print(name, "input checks passed", meta["frames"], meta["dt"])
-    print("All six ports and 409 controller samples match recorded input contracts.")
+    print("Six scene inputs and revised grasp clearance/control contracts passed.")
 
 
 if __name__ == "__main__":

@@ -116,6 +116,14 @@ def main():
         for e in (0.01, 1e-4, 1e-6):
             shapes.append(np.array([[0, 0, 0], [1, 0, 0], [1, e, 0]]) @ rotation)
         shapes.append(rng.normal(size=(3, 3)))
+    rest_cases = []
+    for _ in range(12):
+        rotation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        rest_cases.append(len(shapes))
+        for scale in ((1, 1), (0.4, 0.8), (0.8, 1.3), (1.4, 1.6)):
+            shapes.append(
+                np.array([[0, 0, 0], [scale[0], 0, 0], [0, scale[1], 0]]) @ rotation
+            )
     exact_start = len(shapes)
     for _ in range(64):
         direction = rng.normal(size=3).astype(np.float32)
@@ -132,7 +140,7 @@ def main():
         assert torch.isfinite(v).all()
     np.testing.assert_array_equal(geo[exact_start:, 7, 0], np.float32(1e-10))
     np.testing.assert_array_equal(geo[exact_start:, 3:5], 0)
-    area_errors, force_errors, fd_errors = [], [], []
+    area_errors, force_errors, fd_errors, normal_errors = [], [], [], []
     for s, positions in enumerate(x.astype(float)):
         f = positions[1:] - positions[0]
         cross = np.cross(f[0], f[1])
@@ -162,6 +170,47 @@ def main():
                 atol=2e-5,
             )
         assert np.linalg.eigvalsh(matrix[s].astype(float)).min() >= -1e-4
+        if area > 1e-3:
+            # Independent 2x2 spectral oracle for true normal curvature. At
+            # rest this block vanishes; PSD/symmetry alone misses excess stiffness.
+            normal = cross / area
+            a, b, c = np.dot(f[0], f[0]), np.dot(f[1], f[1]), np.dot(f[0], f[1])
+            normal_h = 2 * np.eye(2) + 5 * (area - 1.4) / area * np.array(
+                [[b, -c], [-c, a]]
+            )
+            values, vectors = np.linalg.eigh(normal_h)
+            projected = (vectors * np.maximum(values, 0)) @ vectors.T
+            masks = np.array([[-1, -1], [1, 0], [0, 1]])
+            expected_normal = 0.5 * masks @ projected @ masks.T
+            directions = np.kron(np.eye(3), normal[:, None])
+            actual_normal = directions.T @ matrix[s] @ directions
+            np.testing.assert_allclose(
+                actual_normal, expected_normal, rtol=3e-5, atol=3e-5
+            )
+            normal_errors.append(float(np.max(np.abs(actual_normal - expected_normal))))
+            if s in rest_cases:
+                np.testing.assert_allclose(actual_normal, 0, atol=3e-6)
+
+                # Full rest Hessian, including cross-vertex tangent terms that
+                # cancel in individual vertex diagonals.
+                def gradient(q):
+                    f = q[1:] - q[0]
+                    cross = np.cross(f[0], f[1])
+                    area = np.linalg.norm(cross)
+                    n = cross / area
+                    g = np.array([np.cross(f[1], n), np.cross(n, f[0])])
+                    stress = 2 * f + 5 * (area - 1.4) * g
+                    return 0.5 * np.array([-stress.sum(0), stress[0], stress[1]])
+
+                true_h = np.zeros((9, 9))
+                for column in range(9):
+                    plus, minus = positions.copy(), positions.copy()
+                    plus.flat[column] += 1e-5
+                    minus.flat[column] -= 1e-5
+                    true_h[:, column] = (
+                        (gradient(plus) - gradient(minus)) / 2e-5
+                    ).ravel()
+                np.testing.assert_allclose(matrix[s], true_h, rtol=1e-5, atol=5e-6)
         area_errors.append(abs(float(geo[s, 7, 0]) - area))
         force_errors.append(
             np.linalg.norm(force[s] - expected) / max(1, np.linalg.norm(expected))
@@ -191,6 +240,8 @@ def main():
         old_gram_area=0.0,
         corrected_area=float(geo[3, 7, 0]),
         max_action=float(np.max(np.abs(matrix))),
+        normal_curvature_max_abs_error=max(normal_errors),
+        rotated_rest_cases=len(rest_cases),
     )
     Path("results/membrane-geometry-check.json").write_text(
         json.dumps(result, indent=2)

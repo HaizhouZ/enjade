@@ -204,8 +204,21 @@ def main():
         args.output / "trajectory.npz", q=q, body_pose=poses, dt=args.dt
     )
     hold = [r for r in rows if 156 <= r["frame"] <= 204]
+    deformation = stretch_metrics(model, q)
+    target_error = max((r["body_target_error_mm"] for r in rows), default=float("inf"))
+    height_difference = float(
+        np.max(np.abs(np.asarray(poses)[:, 0, 2] - np.asarray(poses)[:, 1, 2]))
+        * (1000 / model.units_per_meter)
+    )
+    # Regression limits for this fixture, not universal material admissibility.
+    shape_passed = (
+        deformation["max_cloth_edge_stretch"] <= 2.0
+        and target_error <= 1.0
+        and height_difference <= 1.0
+    )
     passed = (
-        status == "complete"
+        shape_passed
+        and status == "complete"
         and len(rows) == 204
         and len(hold) == 49
         and all(r["patch_height_mm"] >= 50 and all(r["loaded_contacts"]) for r in hold)
@@ -224,13 +237,16 @@ def main():
         dt=args.dt,
         rows=rows,
         passed=bool(passed),
-        criterion="Patch median height >= 50 mm and bilateral loaded contact at every frame 156..204; inspect saved anchor video separately.",
+        criterion="All 204 steps; patch >= 50 mm with bilateral load at frames 156..204; max edge stretch <= 2, target lag and finger height difference <= 1 mm.",
         min_hold_patch_height_mm=min(
             (r["patch_height_mm"] for r in hold), default=None
         ),
         bilateral_hold_frames=sum(all(r["loaded_contacts"]) for r in hold),
         run_config_sha256=sha256(args.output / "run-config.json"),
-        **stretch_metrics(model, q),
+        shape_passed=bool(shape_passed),
+        max_body_target_error_mm=target_error,
+        max_finger_height_difference_mm=height_difference,
+        **deformation,
     )
     (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print({k: v for k, v in report.items() if k != "rows"}, flush=True)

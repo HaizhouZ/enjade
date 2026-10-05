@@ -12,6 +12,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from vertex_lab.model import ContactSettings, Model  # noqa: E402
+from vertex_lab.retained_dat import relative_accept  # noqa: E402
 
 DEFAULT_PROFILE = ROOT / "configs/grasp/high-stiffness-v1.json"
 
@@ -148,7 +149,7 @@ def save_run_config(path, model, motion, identity, args):
         implementation=dict(
             local="native-compact-local-pcg",
             dat="retained-dynamic-radius",
-            dat_acceptance="relative-motion-monotone-4-pass",
+            dat_acceptance=relative_accept.IDENTITY,
             tetrahedral_inversion_guard=False,
             physical_substeps=1,
             coarse=False,

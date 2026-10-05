@@ -3,7 +3,13 @@
 
 import tilelang.language.common as T
 from .tile_backend import jit
-from .tile_math import elastic_geometry, determinant, dot, cross
+from .tile_math import (
+    elastic_geometry,
+    determinant,
+    dot,
+    cross,
+    membrane_tangent_coefficients,
+)
 from .precompute_math import sym_index
 from .fields import Field
 from .tile_types import LocalSystem
@@ -21,7 +27,6 @@ def elastic_action(kind, element, material, dt, direction, world, acc):
         v = T.alloc_local((dim, 3), "float32")
         ga = T.alloc_local((3,), "float32")
         fa = T.alloc_local((3,), "float32")
-        wa = T.alloc_local((3,), "float32")
         p = T.alloc_local((dim + 1, 3), "float32")
         for c in T.unroll(dim + 1):
             for i in T.unroll(3):
@@ -40,45 +45,42 @@ def elastic_action(kind, element, material, dt, direction, world, acc):
                     )
         trace = T.alloc_var("float32", init=0)
         for i in T.unroll(3):
-            ga[i], fa[i], wa[i] = 0, 0, 0
+            ga[i], fa[i] = 0, 0
             for a in T.unroll(dim):
                 ga[i] += m[a] * geometry[3 + a, i]
                 fa[i] += m[a] * geometry[a, i]
                 trace += geometry[3 + a, i] * v[a, i]
-            if kind == 0:
-                wa[i] = m[0] * geometry[1, i] - m[1] * geometry[0, i]
-        rr = T.alloc_var("float32", init=0)
-        if kind == 0:
-            rr = (
-                T.max(
-                    0.0,
-                    material.coefficients[3]
-                    * (geometry[7, 0] - material.coefficients[4]),
-                )
-                / geometry[7, 0]
-            )
         dv = T.alloc_local((3,), "float32")
         damp = T.alloc_local((dim,), "float32")
-        wv = T.alloc_local((dim,), "float32")
-        ww = T.alloc_local((dim,), "float32")
         for i in T.unroll(3):
             dv[i] = 0
             for a in T.unroll(dim):
                 dv[i] += m[a] * v[a, i]
         for a in T.unroll(dim):
-            damp[a], wv[a], ww[a] = 0, 0, 0
+            damp[a] = 0
             if material.flags & 2 != 0:
                 for i in T.unroll(3):
                     damp[a] += geometry[a, i] * dv[i] + fa[i] * v[a, i]
-            if kind == 0:
-                for i in T.unroll(3):
-                    wi = T.if_then_else(a == 0, geometry[1, i], -geometry[0, i])
-                    wv[a] += wa[i] * v[a, i]
-                    ww[a] += wa[i] * wi
+        normal = T.alloc_local((3,), "float32")
+        correction = T.alloc_local((5,), "float32")
+        normal_action = T.alloc_var("float32", init=0)
+        if kind == 0:
+            membrane_tangent_coefficients(
+                geometry,
+                material.coefficients[0],
+                material.coefficients[3] * (geometry[7, 0] - material.coefficients[4]),
+                normal,
+                correction,
+            )
+            for i in T.unroll(3):
+                normal_action += normal[i] * (
+                    (m[0] * correction[0] + m[1] * correction[1]) * v[0, i]
+                    + (m[0] * correction[1] + m[1] * correction[2]) * v[1, i]
+                )
         for i in T.unroll(3):
             value = T.alloc_var(
                 "float32",
-                init=(material.coefficients[3] - rr) * ga[i] * trace
+                init=material.coefficients[3] * ga[i] * trace
                 + material.coefficients[0] * dv[i],
             )
             for a in T.unroll(dim):
@@ -86,9 +88,21 @@ def elastic_action(kind, element, material, dt, direction, world, acc):
                     value += (
                         (2 * material.coefficients[2] / dt) * geometry[a, i] * damp[a]
                     )
-                if kind == 0:
-                    wi = T.if_then_else(a == 0, geometry[1, i], -geometry[0, i])
-                    value += rr * (ww[a] * v[a, i] - wi * wv[a])
+            if kind == 0:
+                value += (correction[3] - material.coefficients[0]) * dv[i]
+                value += correction[4] * (
+                    m[0]
+                    * (
+                        v[1, (i + 1) % 3] * normal[(i + 2) % 3]
+                        - v[1, (i + 2) % 3] * normal[(i + 1) % 3]
+                    )
+                    + m[1]
+                    * (
+                        normal[(i + 1) % 3] * v[0, (i + 2) % 3]
+                        - normal[(i + 2) % 3] * v[0, (i + 1) % 3]
+                    )
+                )
+                value -= normal[i] * normal_action
             acc[i] += material.measure * value
 
 

@@ -1,5 +1,5 @@
 # ruff: noqa: E402
-"""Run the authorized moving-plane experiment through unchanged scenario runners."""
+"""Legacy runner for the corrected production two-stage DAT."""
 
 import argparse
 import hashlib
@@ -48,9 +48,9 @@ def main():
         if output.exists():
             meta = dict(
                 dat_acceptance=IDENTITY,
-                production_acceptance=False,
+                production_acceptance=True,
                 stages=2,
-                contract="docs/contracts/dat-moving-plane-experiment.md",
+                contract="docs/contracts/dual-state-dat-acceptance.md",
                 source_sha256=hashlib.sha256(
                     Path(__file__).with_name("moving_plane_dat.py").read_bytes()
                 ).hexdigest(),

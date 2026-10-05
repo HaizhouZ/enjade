@@ -10,9 +10,8 @@ sys.path.insert(0, "src")
 from vertex_lab.fields import Field
 from vertex_lab.retained_dat.tile_relative_accept import (
     make_pairs,
+    make_relax,
 )
-
-from moving_plane_dat import make_shift
 
 
 def run(
@@ -80,27 +79,16 @@ def run(
         active,
         active_count,
     )
-    shift = make_shift(**config, cap=capacity)
-    cached = torch.empty_like(coefficients, dtype=torch.float64)
-    prepare_cached = make_pairs(
-        **config, cap=capacity, prepare=True, cached_projection=True
-    )
+    shift = make_relax(**config, cap=capacity)
     traces = []
     for iteration in range(2):
         if iteration == 0:
             kernels[True](*pair_args)
-            first = next_.clone()
-            next_.copy_(caps)
-            active_count.zero_()
-            prepare_cached(*pair_args[:5], cached, *pair_args[6:])
-            assert torch.equal(next_, first), (
-                "Fused preparation changed first acceptance"
-            )
         else:
             shift(
                 integers,
                 F,
-                cached,
+                coefficients,
                 previous,
                 next_,
                 caps,
@@ -108,7 +96,7 @@ def run(
                 active_count,
                 factors,
                 body_factor,
-                status,
+                2,
             )
         alpha = next_.cpu().numpy().astype(float)
         if traces:
@@ -120,9 +108,7 @@ def run(
             np.asarray(displacement, dtype=float),
         )
         if iteration:
-            expected = plane_oracle(
-                x64,
-                normals,
+            expected = pair_oracle(
                 coeff,
                 pairs,
                 traces[0],
@@ -139,7 +125,7 @@ def run(
                 shift(
                     integers,
                     F,
-                    cached,
+                    coefficients,
                     previous,
                     next_,
                     caps,
@@ -147,7 +133,7 @@ def run(
                     active_count,
                     factors,
                     body_factor,
-                    status,
+                    2,
                 )
             for _ in range(3):
                 next_.copy_(torch.tensor(traces[0], dtype=torch.float32, device="cuda"))
@@ -190,27 +176,24 @@ def run(
     return traces
 
 
-def plane_oracle(x, normals, coeff, pairs, baseline, caps, owners, gamma):
+def pair_oracle(coeff, pairs, baseline, caps, owners, gamma):
+    """FP64 bounds from the documented cross-side inequalities."""
     result = caps.astype(float).copy()
     for w in range(len(result)):
         for row, (kind, *ids) in enumerate(pairs):
-            ids = np.array(ids)
-            z = (x[ids] - x[ids[0]]) @ normals[w, row]
             c = coeff[w, row, 4:]
             base = baseline[w, owners[ids]]
-            front = np.arange(4) < (1 if kind == 0 else 2)
-            lower = np.min((z + c * base)[front])
-            upper = np.max((z - c * base)[~front])
-            margin = 0.5 * (1 - gamma) * max(0.0, np.min(z[front]) - np.max(z[~front]))
-            needs = np.maximum(-c, 0) * (1 - base)
-            a, b = np.max(needs[front]), np.max(needs[~front])
-            fraction = b / (a + b) if a + b else 0.5
-            plane = upper + margin + fraction * max(0.0, lower - upper - 2 * margin)
-            slack = np.where(front, 1.0, -1.0) * (z - plane) + c * base - margin
-            for h in range(4):
-                if c[h] < 0:
-                    bound = min(1.0, base[h] + max(0.0, slack[h]) / (-c[h]))
-                    result[w, owners[ids[h]]] = min(result[w, owners[ids[h]]], bound)
+            for h in range(3 if kind == 0 else 4):
+                a, b = (0, h + 1) if kind == 0 else (h // 2, 2 + h % 2)
+                closing = max(-c[a], 0) + max(-c[b], 0)
+                if closing:
+                    available = gamma * coeff[w, row, h]
+                    available += max(c[a], 0) * base[a] + max(c[b], 0) * base[b]
+                    bound = min(1.0, max(0.0, available / closing))
+                    for i in (a, b):
+                        if c[i] < 0:
+                            owner = owners[ids[i]]
+                            result[w, owner] = min(result[w, owner], bound)
     return result
 
 

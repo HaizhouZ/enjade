@@ -74,6 +74,41 @@ def prior_membrane_metric(e, I, F, metric, static_layout=None):
 
 
 @T.macro
+def membrane_tangent_coefficients(geometry, mu, s, normal, correction):
+    """Analytic PSD tangent/normal blocks, without an element matrix.
+
+    Tangent-plane base modes are mu +/- s; the area-gradient outer product
+    is added separately. Normal modes are mu + (s/J)*eig(cof(F.T F)).
+    Entries 0:3 remove excess normal curvature from the isotropic base;
+    entries 3:5 are its projected tangent base and cross-column coefficient.
+    """
+    aa, bb, ab = geometry[6, 0], geometry[6, 1], geometry[6, 2]
+    J = geometry[7, 0]
+    mid = T.alloc_var("float32", init=0.5 * (aa + bb))
+    half = T.alloc_var("float32", init=0.5 * (bb - aa))
+    radius = T.alloc_var("float32", init=T.sqrt(half * half + ab * ab))
+    positive = T.alloc_var("float32", init=T.max(0.0, mu + s))
+    negative = T.alloc_var("float32", init=T.max(0.0, mu - s))
+    correction[3] = 0.5 * (positive + negative)
+    correction[4] = 0.5 * (positive - negative)
+    scale = T.alloc_var("float32", init=s / J)
+    high = T.alloc_var(
+        "float32", init=correction[3] - T.max(0.0, mu + scale * (mid + radius))
+    )
+    low = T.alloc_var(
+        "float32",
+        init=correction[3] - T.max(0.0, mu + scale * T.max(0.0, mid - radius)),
+    )
+    average = T.alloc_var("float32", init=0.5 * (high + low))
+    slope = T.alloc_var("float32", init=0.5 * (high - low) / T.max(radius, 1e-20))
+    correction[0] = average + slope * half
+    correction[1] = -slope * ab
+    correction[2] = average - slope * half
+    for k in T.unroll(3):
+        normal[k] = geometry[2, k]
+
+
+@T.macro
 def membrane_prepared(element, material, dt, system, geometry):
     """Membrane force/tangent from current corners and prepared material data."""
     order = element.corner
@@ -85,7 +120,6 @@ def membrane_prepared(element, material, dt, system, geometry):
     g1 = T.alloc_local((3,), "float32")
     ff = T.alloc_local((3,), "float32")
     dj = T.alloc_local((3,), "float32")
-    w = T.alloc_local((3,), "float32")
     hh = T.alloc_local((3, 3), "float32")
     mu = T.alloc_var("float32", init=material.coefficients[0])
     damp = T.alloc_var("float32", init=material.coefficients[2])
@@ -123,20 +157,24 @@ def membrane_prepared(element, material, dt, system, geometry):
             g1[k] = geometry[4, k]
             ff[k] = -((mu * f0[k] + s * g0[k]) * m0 + (mu * f1[k] + s * g1[k]) * m1)
             dj[k] = g0[k] * m0 + g1[k] * m1
-            w[k] = f1[k] * m0 - f0[k] * m1
-        r = T.alloc_var("float32", init=T.max(0.0, s) / J)
+        normal = T.alloc_local((3,), "float32")
+        correction = T.alloc_local((5,), "float32")
+        membrane_tangent_coefficients(geometry, mu, s, normal, correction)
         diag = T.alloc_var(
             "float32",
-            init=(
-                mu * (m0 * m0 + m1 * m1)
-                + r * (m0 * m0 * bb + m1 * m1 * aa - 2.0 * m0 * m1 * ab)
-            ),
+            init=correction[3] * (m0 * m0 + m1 * m1),
         )
         for i in T.unroll(3):
             for j in T.unroll(3):
                 hh[i, j] = T.if_then_else(i == j, diag, 0.0)
-        outer(hh, dj, dj, ln - r)
-        outer(hh, w, w, -r)
+        outer(hh, dj, dj, ln)
+        normal_excess = T.alloc_var(
+            "float32",
+            init=correction[0] * m0 * m0
+            + 2 * correction[1] * m0 * m1
+            + correction[2] * m1 * m1,
+        )
+        outer(hh, normal, normal, -normal_excess)
         if material.flags & 2 != 0:
             v0 = T.alloc_local((3,), "float32")
             v1 = T.alloc_local((3,), "float32")
@@ -427,6 +465,7 @@ def elastic_geometry(kind, x, p, geometry):
         geometry[7, 0] = T.sqrt(T.max(dot(normal, normal), 1e-20))
         for k in T.unroll(3):
             normal[k] /= geometry[7, 0]
+            geometry[2, k] = normal[k]
         for k in T.unroll(3):
             geometry[3, k] = (
                 geometry[1, (k + 1) % 3] * normal[(k + 2) % 3]
