@@ -571,3 +571,20 @@ Mechanism audit: the implemented mesh measure partitions a vertex's lumped area 
 User explicitly requests committing the current accumulated work. Area weighting remains opt-in and defaults to zero; dynamic refinement limitations and measured overhead remain open. This checkpoint also includes the preceding Franka examples/assets, shell material API, shared renderer, plane-aware initialization and diagnostic evidence. Generated videos, trajectories and profiling artifacts remain ignored under results/.
 
 Pre-commit verification: all45 changed/new Python files compile and pass Ruff; material API7 tests pass; static cloth refinement oracle passes; GPU contact-area force/Hessian, sparse-slot partition and stage-order regressions pass; git diff --check passes. No additional scenario or performance claims are made by this checkpoint.
+
+### Second consecutive Franka fold (2026-10-06)
+
+User requests one additional fold.
+- [ ] Extend the existing first-fold demo with a second grasp/fold/release from its accepted settled state.
+- [ ] Keep20×5+RF,dt1/120, current material, default area weighting off and the selected isolated old-normal/new-tangent source.
+- [ ] Use joint references only; no cloth attachments/position edits. Choose the regrasp point from actual cloth geometry.
+- [ ] Run from frame0, inspect both grasps and released final geometry, publish the actual video and report failures accurately.
+
+Second fold result: `examples/franka_fold.py --folds 2` defaults to1260steps/10.5s. At frame600 it reads current accepted material patches near the remaining two corners, plans raised transit5.0–5.6s, descent5.6–6.2s, closure6.2–6.7s, preload to7.0s, second fold7–9s, release9–9.3s and withdrawal9.3–9.8s. Initial pose and material are unchanged; controls only. Patch availability is explicitly checked. Selected source[.579377,-.147604,.008740]m, receiving[.250592,.192123,.000929]m; second IK max residual1.80e-9. Source remains the previously selected isolated old-normal/new-tangent implementation, area setting0.
+
+Full run `results/franka-double-fold/run1` completed1260steps without solver error. Accepted cloth vertices for frames0–600 are bitwise identical to `franka-contact-area/grid41-legacy`. Second moving patch displacement460.67mm; final separation from receiving material patch47.73mm. XY convex-hull area after first fold.0772256m², final.0464965m² (this is hull area, not exact contact footprint). Peak principal stretch1.52954 during second fold; final maximum1.10765 andP991.06605. Final highest cloth point26.064mm. Thus physical transport/release completed, but fold alignment and stretch quality remain imperfect; no neat-fold claim. Reports retain passed=false and distinguish completed_folds=2 from aligned_fold=false.
+
+Actual frame960 shows the cloth held during the second lift; final1260 shows the released smaller fold. Rendered1260-step video at physical playback speed using existing render acceleration, no geometry editing. Page `http://127.0.0.1:8787/franka-double-fold/index.html` includes full video, jumps to second grasp/fold and numerical limitations. Solver budgets, friction/material coefficients, RF and DAT are unchanged. Ruff and diff whitespace checks pass. No commit requested for this extension.
+- [x] Additional physical grasp/fold/release implemented and run from frame0.
+- [x] Fixed solver/material settings and exact first-fold preservation verified.
+- [x] Accepted-state video, second-lift/final visual inspection and quantitative limitations published.

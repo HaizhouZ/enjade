@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(__doc__)
 p.add_argument("--output", type=Path, required=True)
 p.add_argument("--source", type=Path, required=True)
-p.add_argument("--frames", type=int, default=600)
+p.add_argument("--frames", type=int)
+p.add_argument("--folds", type=int, choices=(1, 2), default=1)
 p.add_argument(
     "--contact-reference-area",
     type=float,
@@ -23,6 +24,8 @@ p.add_argument(
     "--grid", type=int, default=41, help="Resolution only; physical inputs stay fixed"
 )
 a = p.parse_args()
+if a.frames is None:
+    a.frames = 1260 if a.folds == 2 else 600
 if a.grid < 2 or a.frames < 1:
     p.error("grid must be >= 2 and frames must be positive")
 sys.path[:0] = [str(a.source.resolve()), str(ROOT / "examples")]
@@ -55,6 +58,67 @@ def fk(model, angles):
 def smooth(x):
     x = np.clip(x, 0, 1)
     return x * x * (3 - 2 * x)
+
+
+def second_fold(model, q, reference, hand_targets, r0, t0):
+    """Plan from accepted cloth patches; return joint targets, never edited poses."""
+    rest = model.rest[: model.soft_vertex_count]
+    first = (abs(rest[:, 0] - 0.22) < 0.016) & (abs(rest[:, 1] + 0.17525) < 0.02)
+    moving = (abs(rest[:, 0] - 0.55) < 0.016) & (abs(rest[:, 1] + 0.17525) < 0.02)
+    receiving = (abs(rest[:, 0] - 0.22) < 0.016) & (abs(rest[:, 1] - 0.17525) < 0.02)
+    if not all(mask.any() for mask in (first, moving, receiving)):
+        raise ValueError("Cloth resolution must sample all three grasp patches")
+    source = q[: len(rest)][moving].mean(0).astype(float)
+    destination = q[: len(rest)][receiving].mean(0).astype(float)
+    tool_offset = t0 - rest[first].mean(0)
+    grab = source + tool_offset
+    end = destination + tool_offset
+    travel = end - grab
+    radius = np.linalg.norm(travel[:2]) / 2
+    start = np.array(hand_targets[600])
+    hover = grab.copy()
+    hover[2] = max(start[2], grab[2] + 0.14)
+    angles = reference[600, :7].copy()
+    errors = []
+    for frame in range(601, len(reference)):
+        t = frame / 120
+        opening = 0.025
+        if t <= 5.6:
+            target = start + smooth((t - 5.0) / 0.6) * (hover - start)
+        elif t <= 6.2:
+            target = hover + smooth((t - 5.6) / 0.6) * (grab - hover)
+        elif t <= 7.0:
+            target = grab.copy()
+            opening = 0.025 + (0.0003 - 0.025) * smooth((t - 6.2) / 0.5)
+        else:
+            theta = np.pi * smooth((t - 7.0) / 2.0)
+            target = grab + (1 - np.cos(theta)) * travel / 2
+            target[2] += 0.8 * radius * np.sin(theta) + 0.02 * smooth((t - 8.5) / 0.5)
+            target[2] += 0.16 * smooth((t - 9.3) / 0.5)
+            opening = 0.0003 + (0.025 - 0.0003) * smooth((t - 9.0) / 0.3)
+
+        def residual(joints):
+            r, v = fk(model, joints)
+            return np.r_[v - target, 0.1 * Rotation.from_matrix(r0.T @ r).as_rotvec()]
+
+        fit = least_squares(
+            residual, angles, gtol=1e-11, ftol=1e-11, xtol=1e-11, max_nfev=80
+        )
+        angles = fit.x
+        errors.append(float(np.linalg.norm(residual(angles))))
+        reference[frame] = np.r_[angles, opening, opening]
+        hand_targets[frame] = target
+    if max(errors, default=0) >= 1e-6:
+        raise RuntimeError(f"Second fold IK unreachable: {max(errors)}")
+    return dict(
+        source_patch_m=source.tolist(),
+        destination_patch_m=destination.tolist(),
+        grasp_hand_target_m=grab.tolist(),
+        release_s=9.0,
+        ik_max_error=max(errors, default=0),
+        moving_vertex_ids=np.flatnonzero(moving).tolist(),
+        receiving_vertex_ids=np.flatnonzero(receiving).tolist(),
+    )
 
 
 def main():
@@ -108,6 +172,7 @@ def main():
         outer=20,
         inner=5,
         rf=True,
+        folds=a.folds,
         frames=a.frames,
         duration=a.frames * dt,
         source=str(a.source.resolve()),
@@ -146,6 +211,15 @@ def main():
     error = None
     start = time.monotonic()
     for frame in range(1, a.frames + 1):
+        if a.folds == 2 and frame == 601:
+            meta["second_fold"] = second_fold(
+                m, positions[-1], reference, hand_targets, r0, t0
+            )
+            (out / "run.json").write_text(json.dumps(meta, indent=2))
+            np.savez_compressed(
+                out / "motion.npz", joint_targets=reference, hand_targets=hand_targets
+            )
+            print("Second fold planned", meta["second_fold"], flush=True)
         ff = fixture.gravity_efforts(m, poses[-1])
         for j in range(len(m.joints)):
             w.set_joint_control(
