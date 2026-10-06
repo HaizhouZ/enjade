@@ -20,7 +20,7 @@ Plane 使用直接顶点状态；self contact 使用稳定 slots。当前法向�
 
 2026-10-03授权接触响应吞吐优化：小几何布局(n<=1024)按接触行安排足够的固定任务块及满线程行映射，最多每批约128块并按world分摊，容量限制块数；大型布局保留原调度。slot birth/retire/finish的行遍历同样使用该并行规模，保持原模式间kernel边界；slot响应仍在原冻结状态计算一次且覆盖全部live行，禁止按零响应跳过，不改变颜色/力/历史。
 
-小布局的prefix/哈希清空/CSR发布仍保留原边界；前缀数组形状不变，额外任务块仅协作清理原哈希/排序工作区及逐行scatter，IncPrevious按完整live CSR范围并行置零，等价于原逐顶点区间清零。所有边界前完成，不跨kernel提前消费。
+prefix/哈希清理/CSR发布保留原边界；哈希表容量不变，维护工作随实际占用项变化。每次表重建的插入阶段，只有首次将空位置变为非空的线程把该位置追加到占用列表，每个非空位置恰好记录一次。下一次集合变化时，prefix阶段按此列表清空旧表；后续scan边界重置列表计数；scatter按原确定性插入规则重建。集合不变时保留表和列表。空集合、退役后同轮复用以及reset均遵循此生命周期；列表与计数纳入slot存储和图捕获恢复。不得在其他block仍读取旧列表长度时清零计数，不引入额外kernel。IncPrevious仍按完整live CSR范围置零，排序工作区按原区间维护。
 
 持续邻接的stage_survivors使用每顶点协作块与固定前缀和压缩，保持旧身份序列，整个stage的kernel边界后才允许排序复用work；不按slot分配次序归约浮点量。
 
@@ -32,7 +32,7 @@ Plane 使用直接顶点状态；self contact 使用稳定 slots。当前法向�
 
 物理响应入桶前，对最近点求值已返回精确零角点权重的VV/VE特征，按全局顶点ID统一端点方向，从该公共特征重新计算权重、距离与法向；不再由各自不同的完整VT/EE几何路径产生不同舍入。只有精确零参与此降维判定，不扩大已有支持容差、不将近边内部接触改为VE。输出映回原primitive角点和法向方向，因此slot身份、切向约定和历史策略不变。完整VT/EE响应仍沿原几何求值。此规范化仅在物理响应分组路径执行，DAT的候选、几何与截断不受影响。借鉴IPC Toolkit的最近特征分类与统一距离求值，不采用其重复barrier权重累加或势能。
 
-物理geometry阶段保存同批原始响应并建立按非零支持顶点集合hash分桶的整数链表（桶数为几何顶点数，hash碰撞仍逐项比较），完成所有geometry后再选择和发布。比较只扫描同组，先检查有序支持；不全表两两比较、不全局排序。距离/权重/法向及support hash复用原未使用的physical geometry暂存；整数分组暂存纳入batch capture/reset。head清理融合原slot clear，原geometry直接累计raw计数，VT/EE物理geometry合为一个生产kernel，选择与slot发布融合为一个消费kernel，替代原VT/EE两个发布kernel而不增加每outer的launch数，保留retire/birth/CSR边界。普通无body VBD路径保持既有语义。本轮不引入trial回溯或改变dual更新。
+物理geometry阶段保存同批原始响应并建立按非零支持顶点集合hash分桶的整数链表（桶数为几何顶点数，hash碰撞仍逐项比较），完成所有geometry后再选择和发布。生产每条响应时计算其支持顶点的稳定排序置换及顺序相关的整数混合hash；相同支持必然同hash，不按浮点距离/法向分桶。置换编码复用physical geometry第10个暂存通道，后续比较直接按置换读取原权重，避免在每次链式比较中重做排序；原始权重/法向及输出角点顺序不变。比较只扫描同组，精确比较和字典序代表规则不变，不能以等价关系传递性假设省略必要比较；不全表两两比较、不全局排序。距离/权重/法向及support hash复用原physical geometry暂存；整数分组暂存纳入batch capture/reset。head清理融合原slot clear，原geometry直接累计raw计数，VT/EE物理geometry合为一个生产kernel，选择与slot发布融合为一个消费kernel，不增加每outer的launch数，保留retire/birth/CSR边界。普通无body VBD路径保持既有语义；不引入trial回溯或改变dual更新。
 
 2026-10-04用户授权接触episode持久化：原物理距离阈值只控制新生，不立即退役已有接触。每轮先从上轮live slot重新计算anchor最近点/法向/权重；仍在检测距离内则续期，否则在episode保留期内继续发布并参与原接触装配、AL和CSR。当前搜索只追加未在旧live表中的primitive，避免同身份双重发布。到期但再次在检测距离内的旧身份直接续期，保持原历史转移规则。几何退化到零距离时沿用上一有效法向/权重，避免空法向；不更改DAT集合。
 

@@ -61,7 +61,9 @@ def main():
                     depth=3,
                     curved=curved,
                 )
-                old, new = make_query_grow(**config), make_query_grow_small(**config)
+                old = make_query_grow(**config)
+                new = make_query_grow_small(**config, level_lengths=(4, 2, 1))
+                order = torch.argsort(levels, dim=1, stable=True).int()
                 bounds = torch.empty((worlds * nn, 2, 3), device="cuda")
                 bounds[:, 0] = float("inf")
                 bounds[:, 1] = -float("inf")
@@ -87,7 +89,7 @@ def main():
                     b2, f2, s2 = bounds.clone(), flags.clone(), sizes.clone()
                     args = (integer.flatten(), q, nodes, leaf, parent)
                     old(*args, bounds, dirty, flags, control, 0.01, sizes, delta)
-                    new(*args, b2, dirty, f2, control, 0.01, s2, delta, levels)
+                    new(*args, b2, dirty, f2, control, 0.01, s2, delta, order)
                     assert torch.equal(bounds, b2), (
                         worlds,
                         kind,

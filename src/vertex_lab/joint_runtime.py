@@ -71,6 +71,9 @@ class Joints:
         self.offsets = device(offsets, torch.int32)
         self.entries = device(entries, torch.int32)
         bodies.local_owner.values.update(
+            JointIds=self.ids,
+            JointJacobian=self.jacobian,
+            JointWeight=self.weight,
             JointPartial=self.partial,
             JointOffsets=self.offsets,
             JointEntries=self.entries,

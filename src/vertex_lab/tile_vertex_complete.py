@@ -11,6 +11,70 @@ from .tile_plane_store import (
 )
 
 
+@T.macro
+def complete_plane_point(
+    I,
+    F,
+    State,
+    Active,
+    Depth,
+    Table,
+    PreviousNormals,
+    Status,
+    layout,
+    mode,
+    planes,
+    position,
+    vertex,
+    world,
+    live_planes,
+):
+    live_planes[0] = 0
+    for plane in T.serial(planes):
+        st = T.alloc_local((4,), "float32")
+        was_active = Active[plane, vertex, world]
+        for k in T.unroll(4):
+            st[k] = State[plane, vertex, k, world]
+        if mode != "prediction":
+            plane_dual_point(
+                vertex,
+                world,
+                plane,
+                position,
+                st,
+                F,
+                Active,
+                Depth,
+                Table,
+                PreviousNormals,
+                Status,
+                layout,
+            )
+        if mode != "final":
+            plane_refresh_point(
+                vertex,
+                world,
+                plane,
+                position,
+                st,
+                I,
+                F,
+                Active,
+                Depth,
+                Table,
+                live_planes,
+                layout,
+                mode == "prediction",
+            )
+        if (
+            mode != "prediction"
+            and was_active != 0
+            or (mode != "final" and Active[plane, vertex, world] != 0)
+        ):
+            for k in T.unroll(4):
+                State[plane, vertex, k, world] = st[k]
+
+
 @jit
 def make_vertex_complete(
     layout, mode, n, nf, ni, planes, tile, worlds, update_search=True
@@ -104,50 +168,23 @@ def make_vertex_complete(
                             position[k] = Q[world, vertex, k]
                     Factors[world, vertex] = 1.0
                     live_planes = T.alloc_local((1,), "int32")
-                    live_planes[0] = 0
-                    for plane in T.serial(planes):
-                        st = T.alloc_local((4,), "float32")
-                        was_active = Active[plane, vertex, world]
-                        for k in T.unroll(4):
-                            st[k] = State[plane, vertex, k, world]
-                        if mode != "prediction":
-                            plane_dual_point(
-                                vertex,
-                                world,
-                                plane,
-                                position,
-                                st,
-                                F,
-                                Active,
-                                Depth,
-                                Table,
-                                PreviousNormals,
-                                Status,
-                                layout,
-                            )
-                        if mode != "final":
-                            plane_refresh_point(
-                                vertex,
-                                world,
-                                plane,
-                                position,
-                                st,
-                                I,
-                                F,
-                                Active,
-                                Depth,
-                                Table,
-                                live_planes,
-                                layout,
-                                mode == "prediction",
-                            )
-                        if (
-                            mode != "prediction"
-                            and was_active != 0
-                            or (mode != "final" and Active[plane, vertex, world] != 0)
-                        ):
-                            for k in T.unroll(4):
-                                State[plane, vertex, k, world] = st[k]
+                    complete_plane_point(
+                        I,
+                        F,
+                        State,
+                        Active,
+                        Depth,
+                        Table,
+                        PreviousNormals,
+                        Status,
+                        layout,
+                        mode,
+                        planes,
+                        position,
+                        vertex,
+                        world,
+                        live_planes,
+                    )
                     if mode != "final":
                         plane_totals[j, world] = live_planes[0]
                         if update_search:

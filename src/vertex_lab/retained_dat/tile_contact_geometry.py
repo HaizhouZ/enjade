@@ -303,6 +303,7 @@ def make_prediction_geometry(
     bodies=0,
     fused=False,
     cached_projection=False,
+    layout=None,
 ):
     aggregate = n <= 1024 and torch.cuda.get_device_capability()[0] >= 8
 
@@ -364,4 +365,6 @@ def make_prediction_geometry(
             cached_projection=cached_projection,
         )
 
-    return main
+    from vertex_lab.packed_header import specialize_header
+
+    return specialize_header(main, layout, ni)

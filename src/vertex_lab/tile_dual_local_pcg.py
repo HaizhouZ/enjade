@@ -7,6 +7,111 @@ from .fields import Field
 from .tile_body_dat import curve_fraction
 
 
+@T.macro
+def dual_state_point(
+    I,
+    F,
+    Q,
+    D,
+    Factors,
+    Q32,
+    Trial,
+    Anchor,
+    Target,
+    Velocity,
+    Status,
+    Diagnostic,
+    PlaneTable,
+    layout,
+    mode,
+    planes,
+    v,
+    w,
+):
+    valid = T.alloc_var("bool", init=Status[w, 2] == 0)
+    if mode == "anchor_accept":
+        if valid and (
+            layout[Field.body_count] == 0 or v < layout[Field.soft_vertex_count]
+        ):
+            # Intersect analytic half-spaces with the mesh DAT
+            # fraction before the same endpoint publication.
+            for plane in T.serial(planes):
+                budget = T.alloc_var(
+                    "float64", init=-T.float64(PlaneTable[w, plane, 7])
+                )
+                closing = T.alloc_var("float64", init=0)
+                for k in T.unroll(3):
+                    normal = T.float64(PlaneTable[w, plane, k])
+                    budget += normal * T.float64(
+                        F[w, layout[Field.reference] + 3 * v + k]
+                    )
+                    closing -= normal * T.float64(D[w, v, k])
+                fraction = T.alloc_local((1,), "float32")
+                curve_fraction(
+                    T.float32(closing),
+                    0.0,
+                    T.float32(budget),
+                    F[w, layout[Field.dat_gamma]],
+                    fraction,
+                )
+                Factors[w, v] = T.min(Factors[w, v], fraction[0])
+    if mode == "trial_step":
+        # Every block sees the same completed PCG diagnostics.
+        # Do not rely on one block's status write to gate others.
+        valid = (
+            valid
+            and Diagnostic[w, 0] == 0
+            and Diagnostic[w, 1] == 0
+            and Diagnostic[w, 2] == 0
+        )
+        if v == 0 and (
+            Diagnostic[w, 0] != 0 or Diagnostic[w, 1] != 0 or Diagnostic[w, 2] != 0
+        ):
+            T.atomic_or(Status[w, 2], 16)
+    for k in T.unroll(3):
+        value = T.alloc_var("float32", init=Q[w, v, k])
+        if mode == "trial_step":
+            if valid:
+                value = Trial[w, v, k] + D[w, v, k]
+                if (
+                    I[w, layout[Field.particle_flags] + v] & 1 == 0
+                    or F[w, layout[Field.particle_mass] + v] == 0
+                ):
+                    value = Target[w, v, k]
+                Trial[w, v, k] = value
+        elif mode == "trial_bind":
+            value = Trial[w, v, k]
+        elif mode == "anchor_bind" or mode == "commit":
+            value = Anchor[w, v, k]
+        elif mode == "anchor_accept":
+            value = Anchor[w, v, k]
+            if valid and (
+                layout[Field.body_count] == 0 or v < layout[Field.soft_vertex_count]
+            ):
+                value = T.ieee_fmaf(
+                    D[w, v, k],
+                    Factors[w, v],
+                    F[w, layout[Field.reference] + 3 * v + k],
+                )
+                Anchor[w, v, k] = value
+        Q[w, v, k] = value
+        Q32[v, w, k] = value
+        F[w, layout[Field.reference] + 3 * v + k] = value
+        D[w, v, k] = 0.0
+        if mode == "anchor_bind":
+            D[w, v, k] = Trial[w, v, k] - value
+        if mode == "commit":
+            Velocity[w, v, k] = (value - F[w, layout[Field.old_q] + 3 * v + k]) / F[
+                w, layout[Field.dt]
+            ]
+        if T.reinterpret(value, "uint32") & T.uint32(0x7F800000) == T.uint32(
+            0x7F800000
+        ):
+            T.atomic_or(Status[w, 2], 2)
+    Factors[w, v] = 1.0
+    Q32[v, w, 3] = 0.0
+
+
 @jit
 def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128, planes=0):
     @T.prim_func
@@ -29,91 +134,25 @@ def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128, planes=0):
             for lane in T.Parallel(tile):
                 v = block * tile + lane
                 if v < n:
-                    valid = T.alloc_var("bool", init=Status[w, 2] == 0)
-                    if mode == "anchor_accept":
-                        if valid and (
-                            layout[Field.body_count] == 0
-                            or v < layout[Field.soft_vertex_count]
-                        ):
-                            # Intersect analytic half-spaces with the mesh DAT
-                            # fraction before the same endpoint publication.
-                            for plane in T.serial(planes):
-                                budget = T.alloc_var(
-                                    "float64", init=-T.float64(PlaneTable[w, plane, 7])
-                                )
-                                closing = T.alloc_var("float64", init=0)
-                                for k in T.unroll(3):
-                                    normal = T.float64(PlaneTable[w, plane, k])
-                                    budget += normal * T.float64(
-                                        F[w, layout[Field.reference] + 3 * v + k]
-                                    )
-                                    closing -= normal * T.float64(D[w, v, k])
-                                fraction = T.alloc_local((1,), "float32")
-                                curve_fraction(
-                                    T.float32(closing),
-                                    0.0,
-                                    T.float32(budget),
-                                    F[w, layout[Field.dat_gamma]],
-                                    fraction,
-                                )
-                                Factors[w, v] = T.min(Factors[w, v], fraction[0])
-                    if mode == "trial_step":
-                        # Every block sees the same completed PCG diagnostics.
-                        # Do not rely on one block's status write to gate others.
-                        valid = (
-                            valid
-                            and Diagnostic[w, 0] == 0
-                            and Diagnostic[w, 1] == 0
-                            and Diagnostic[w, 2] == 0
-                        )
-                        if v == 0 and (
-                            Diagnostic[w, 0] != 0
-                            or Diagnostic[w, 1] != 0
-                            or Diagnostic[w, 2] != 0
-                        ):
-                            T.atomic_or(Status[w, 2], 16)
-                    for k in T.unroll(3):
-                        value = T.alloc_var("float32", init=Q[w, v, k])
-                        if mode == "trial_step":
-                            if valid:
-                                value = Trial[w, v, k] + D[w, v, k]
-                                if (
-                                    I[w, layout[Field.particle_flags] + v] & 1 == 0
-                                    or F[w, layout[Field.particle_mass] + v] == 0
-                                ):
-                                    value = Target[w, v, k]
-                                Trial[w, v, k] = value
-                        elif mode == "trial_bind":
-                            value = Trial[w, v, k]
-                        elif mode == "anchor_bind" or mode == "commit":
-                            value = Anchor[w, v, k]
-                        elif mode == "anchor_accept":
-                            value = Anchor[w, v, k]
-                            if valid and (
-                                layout[Field.body_count] == 0
-                                or v < layout[Field.soft_vertex_count]
-                            ):
-                                value = T.ieee_fmaf(
-                                    D[w, v, k],
-                                    Factors[w, v],
-                                    F[w, layout[Field.reference] + 3 * v + k],
-                                )
-                                Anchor[w, v, k] = value
-                        Q[w, v, k] = value
-                        Q32[v, w, k] = value
-                        F[w, layout[Field.reference] + 3 * v + k] = value
-                        D[w, v, k] = 0.0
-                        if mode == "anchor_bind":
-                            D[w, v, k] = Trial[w, v, k] - value
-                        if mode == "commit":
-                            Velocity[w, v, k] = (
-                                value - F[w, layout[Field.old_q] + 3 * v + k]
-                            ) / F[w, layout[Field.dt]]
-                        if T.reinterpret(value, "uint32") & T.uint32(
-                            0x7F800000
-                        ) == T.uint32(0x7F800000):
-                            T.atomic_or(Status[w, 2], 2)
-                    Factors[w, v] = 1.0
-                    Q32[v, w, 3] = 0.0
+                    dual_state_point(
+                        I,
+                        F,
+                        Q,
+                        D,
+                        Factors,
+                        Q32,
+                        Trial,
+                        Anchor,
+                        Target,
+                        Velocity,
+                        Status,
+                        Diagnostic,
+                        PlaneTable,
+                        layout,
+                        mode,
+                        planes,
+                        v,
+                        w,
+                    )
 
     return main

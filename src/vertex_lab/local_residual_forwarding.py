@@ -113,6 +113,10 @@ class LocalResidualForwardPCG:
             raise RuntimeError("Reinstall local PCG after material changes")
         with torch.cuda.nvtx.range("stage/local_pcg/assembly"):
             self.initialize(i, f, q, d, factors, lam, ks, color)
+        self.solve()
+
+    def solve(self):
+        """Solve the frozen local system after initialization."""
         with torch.cuda.nvtx.range("stage/local_pcg/rf_action"):
             self.base.recycled_action()
         with torch.cuda.nvtx.range("stage/local_pcg/rf_seed"):

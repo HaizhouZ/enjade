@@ -12,17 +12,9 @@ from vertex_lab.model import Model
 from vertex_lab.body_model import rotation
 
 
-def main():
-    ap = argparse.ArgumentParser(__doc__)
-    ap.add_argument("directory", type=Path)
-    args = ap.parse_args()
-    path = args.directory
-    m = Model.load(path / "model.npz")
-    data = np.load(path / "trajectory.npz")
-    q = data["q"]
-    poses = data["pose"]
-    report = json.loads((path / "report.json").read_text())
-    result = dict(case=report["case"], solver_checks_passed=report["passed"])
+def geometry_checks(m, q, poses, case):
+    """Evaluate geometry only; this does not certify contact loads or convergence."""
+    result = {}
     checks = {}
     n = m.soft_vertex_count
     if n:
@@ -59,12 +51,28 @@ def main():
             max_area_ratio=float(ratio.max()),
         )
         checks["no_cloth_vertex_inside_box"] = depth <= 2e-5
-        if report["case"] in ("two_gripper_grasping", "cloth_sandwich"):
+        if case in ("two_gripper_grasping", "cloth_sandwich"):
             checks.update(
                 source_edge_strain=strain <= 0.25,
                 source_min_area=float(ratio.min()) >= 0.6,
                 source_max_area=float(ratio.max()) <= 1.5,
             )
+    return result, checks
+
+
+def main():
+    ap = argparse.ArgumentParser(__doc__)
+    ap.add_argument("directory", type=Path)
+    args = ap.parse_args()
+    path = args.directory
+    m = Model.load(path / "model.npz")
+    data = np.load(path / "trajectory.npz")
+    q = data["q"]
+    poses = data["pose"]
+    report = json.loads((path / "report.json").read_text())
+    result = dict(case=report["case"], solver_checks_passed=report["passed"])
+    values, checks = geometry_checks(m, q, poses, report["case"])
+    result.update(values)
     result["geometry_checks"] = checks
     result["passed"] = bool(report["passed"] and all(checks.values()))
     result["scope"] = (

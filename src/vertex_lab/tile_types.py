@@ -153,3 +153,11 @@ class GenericAccess:
     step: Any
     vertex_lane: Any
     world: Any
+
+
+@dataclass(frozen=True)
+class MaterialCatalog:
+    geometry: tuple
+    geometry_tail: tuple
+    coefficients: tuple
+    coefficient_tail: tuple

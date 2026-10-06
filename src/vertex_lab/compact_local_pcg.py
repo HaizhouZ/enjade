@@ -5,6 +5,7 @@ from .tile_compact_material import make_generic_local
 from .tile_local_pcg import make_local_vectors, make_local_reduce
 from .packing import INT
 from .compact_local_pcg_plan import build_local_patches
+from .compact_local_layout import action_layout
 
 
 class LocalPCG:
@@ -65,6 +66,7 @@ class LocalPCG:
             PcgDiagnostic=self.diagnostic,
         )
         self.material_configs = {}
+        self.action_layouts = {}
         offset = 0
         for grouping, centers in zip(self.patch_groups, self.group_centers):
             name = f"generic_{grouping.material_kinds}"
@@ -110,12 +112,28 @@ class LocalPCG:
                     ),
                 )
                 self.material_configs[name] = config
+                schedule = action_layout(
+                    grouping.steps, centers, W, config["contact_parts"]
+                )
+                self.action_layouts[name] = dict(
+                    material_parts=schedule.material_parts,
+                    contact_parts=schedule.contact_parts,
+                )
                 factory = (
                     action_factory
                     if mode == "action" and action_factory is not None
                     else make_generic_local
                 )
-                self._register(target, factory(**config, pcg=mode))
+                self._register(
+                    target,
+                    factory(
+                        **(
+                            config
+                            | (self.action_layouts[name] if mode == "action" else {})
+                        ),
+                        pcg=mode,
+                    ),
+                )
             offset += (16 // centers) * int(grouping.active_blocks[0])
         self.vector_kernels = {
             mode: make_local_vectors(N, W, self.products_count, mode, self.bodies, G)
@@ -185,7 +203,12 @@ class LocalPCG:
             target = name + "_rf_action"
             self.bindings[target] = self.bindings[name]
             self.active_blocks[target] = self.active_blocks[name]
-            self._register(target, make_generic_local(**config, pcg="action", rf=True))
+            self._register(
+                target,
+                make_generic_local(
+                    **(config | self.action_layouts[name]), pcg="action", rf=True
+                ),
+            )
 
     def initialize_rf(self, *args):
         self.diagnostic.zero_()
@@ -194,7 +217,9 @@ class LocalPCG:
             self.body_owner.local("init", rf=hasattr(self, "rf_owner"))
 
     def prepare_contact_action(self):
-        if self.cached_contacts:
+        if self.cached_contacts and getattr(
+            self.body_owner.batch, "mesh_contacts", True
+        ):
             with torch.cuda.nvtx.range("stage/local_pcg/contact_action"):
                 self.local._run("contact_action")
 

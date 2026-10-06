@@ -28,6 +28,52 @@ def rf_update_scalars(shared, Scalars, RF, Diagnostic, parity, w, bodies):
     )
 
 
+@T.macro
+def rf_seed_scalars(shared, RF, Diagnostic, w):
+    norm, h, num = shared[0], shared[1], shared[2]
+    finite = (
+        T.call_extern("bool", "isfinite", norm)
+        and T.call_extern("bool", "isfinite", h)
+        and T.call_extern("bool", "isfinite", num)
+    )
+    valid = finite and (norm == 0 or h > 0)
+    RF[0, w] = h
+    RF[1, w] = T.if_then_else(valid and norm > 0, num / h, T.float32(0))
+    RF[4, w] = T.Cast("float32", valid)
+    if not valid:
+        T.atomic_add(Diagnostic[w, 1], 1)
+
+
+@T.macro
+def rf_seed_update_scalars(shared, Scalars, RF, Diagnostic, w, bodies):
+    finite = (
+        T.call_extern("bool", "isfinite", shared[1])
+        and T.call_extern("bool", "isfinite", shared[0])
+        and shared[0] >= 0
+        and (
+            T.call_extern("bool", "isfinite", shared[2]) and shared[2] >= 0
+            if bodies
+            else True
+        )
+    )
+    if bodies:
+        RF[3, w] = shared[2] * T.float32(2.0**-40)
+    rho = T.if_then_else(bodies and shared[0] <= RF[3, w], 0.0, shared[0])
+    Scalars[0, w] = T.if_then_else(
+        finite and RF[4, w] != 0, T.Cast("float32", rho), 0.0
+    )
+    Scalars[1, w] = 0
+    Scalars[2, w] = 0
+    if not finite:
+        RF[4, w] = 0
+        T.atomic_add(Diagnostic[w, 2], 1)
+    RF[2, w] = T.if_then_else(
+        RF[4, w] != 0 and RF[0, w] > 0 and (not bodies or Scalars[0, w] > 0),
+        shared[1] / RF[0, w],
+        T.float32(0),
+    )
+
+
 @jit
 def make_rf_vectors(n, worlds, mode, bodies=0, geometry_n=0):
     tile = 128 // worlds
@@ -294,50 +340,9 @@ def make_rf_reduce(worlds, tiles, mode, bodies=0):
             T.sync_threads()
             for j in T.Parallel(1):
                 if mode == "seed":
-                    norm, h, num = shared[0], shared[1], shared[2]
-                    finite = (
-                        T.call_extern("bool", "isfinite", norm)
-                        and T.call_extern("bool", "isfinite", h)
-                        and T.call_extern("bool", "isfinite", num)
-                    )
-                    valid = finite and (norm == 0 or h > 0)
-                    RF[0, w] = h
-                    RF[1, w] = T.if_then_else(valid and norm > 0, num / h, T.float32(0))
-                    RF[4, w] = T.Cast("float32", valid)
-                    if not valid:
-                        T.atomic_add(Diagnostic[w, 1], 1)
+                    rf_seed_scalars(shared, RF, Diagnostic, w)
                 elif mode == "seed_update":
-                    finite = (
-                        T.call_extern("bool", "isfinite", shared[1])
-                        and T.call_extern("bool", "isfinite", shared[0])
-                        and shared[0] >= 0
-                        and (
-                            T.call_extern("bool", "isfinite", shared[2])
-                            and shared[2] >= 0
-                            if bodies
-                            else True
-                        )
-                    )
-                    if bodies:
-                        RF[3, w] = shared[2] * T.float32(2.0**-40)
-                    rho = T.if_then_else(
-                        bodies and shared[0] <= RF[3, w], 0.0, shared[0]
-                    )
-                    Scalars[0, w] = T.if_then_else(
-                        finite and RF[4, w] != 0, T.Cast("float32", rho), 0.0
-                    )
-                    Scalars[1, w] = 0
-                    Scalars[2, w] = 0
-                    if not finite:
-                        RF[4, w] = 0
-                        T.atomic_add(Diagnostic[w, 2], 1)
-                    RF[2, w] = T.if_then_else(
-                        RF[4, w] != 0
-                        and RF[0, w] > 0
-                        and (not bodies or Scalars[0, w] > 0),
-                        shared[1] / RF[0, w],
-                        T.float32(0),
-                    )
+                    rf_seed_update_scalars(shared, Scalars, RF, Diagnostic, w, bodies)
                 elif mode == "update":
                     rf_update_scalars(
                         shared, Scalars, RF, Diagnostic, parity, w, bodies

@@ -551,6 +551,50 @@ def make_query_grow(
     return main
 
 
+@T.macro
+def grow_level(Box, Flags, Tree, Levels, world, nn, count, start, level, packed):
+    for entry in T.Parallel(T.ceildiv(count, 32) * 32):
+        parent_node = T.alloc_var("int32", init=entry)
+        if packed:
+            if entry < count:
+                parent_node = Levels[world, start + entry]
+        if (
+            entry < count
+            and parent_node < nn
+            and (packed or Levels[world, parent_node] == level)
+        ):
+            child_a = Tree[world * nn + parent_node, 0]
+            child_b = Tree[world * nn + parent_node, 1]
+            for k in T.unroll(3):
+                Box[parent_node, 0, k] = T.min(
+                    Box[parent_node, 0, k],
+                    T.min(Box[child_a, 0, k], Box[child_b, 0, k]),
+                )
+                Box[parent_node, 1, k] = T.max(
+                    Box[parent_node, 1, k],
+                    T.max(Box[child_a, 1, k], Box[child_b, 1, k]),
+                )
+            Flags[parent_node] = Flags[parent_node] | Flags[child_a] | Flags[child_b]
+    T.sync_threads()
+
+
+def grow_levels(Box, Flags, Tree, Levels, world, nn, lengths, offsets, packed):
+    # Python planning loop emits fixed-size IR phases; no runtime all-node scan.
+    for level in range(1, len(lengths)):
+        grow_level(
+            Box,
+            Flags,
+            Tree,
+            Levels,
+            world,
+            nn,
+            lengths[level],
+            offsets[level],
+            level,
+            packed,
+        )
+
+
 @grouped_jit
 def make_query_grow_small(
     kind,
@@ -564,9 +608,12 @@ def make_query_grow_small(
     worlds,
     depth,
     curved=False,
+    level_lengths=None,
 ):
 
     padded = 1 << (int(nn) - 1).bit_length()
+    lengths = tuple(level_lengths) if level_lengths is not None else (padded,) * depth
+    offsets = tuple(sum(lengths[:level]) for level in range(depth))
 
     @T.prim_func
     def main(
@@ -587,105 +634,109 @@ def make_query_grow_small(
         with T.Kernel(worlds, threads=128) as world:
             Box = T.alloc_shared((padded, 2, 3), "float32")
             Flags = T.alloc_shared((padded,), "int32")
-            for node, side, k in T.Parallel(padded, 2, 3):
-                Box[node, side, k] = T.if_then_else(
-                    node < nn, Bounds[world * nn + node, side, k], 0.0
-                )
-            for node in T.Parallel(padded):
-                Flags[node] = T.if_then_else(
-                    node < nn, NodeDirty[world, node_offset + node], 0
-                )
             for once in T.Parallel(1):
                 QuerySizes[world] = 0
-            T.sync_threads()
-            I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
-            for item in T.Parallel(leaves):
-                if item < leaves and Control[world, 0] != 0:
-                    leaf_node = T.alloc_var("int32", init=Leaf[world * leaves + item])
-                    primitive = Tree[world * nn + leaf_node, 3]
-                    changed = T.alloc_var("int32", init=0)
-                    for h in T.unroll(3 if kind == 0 else 2):
-                        v = (
-                            I[I[Field.surface_tri_indices] + primitive * 3 + h]
-                            if kind == 0
-                            else I[
-                                I[Field.surface_edge_indices] + primitive * 4 + h + 2
-                            ]
-                        )
-                        changed = T.max(changed, Dirty[world, v])
-                    if changed != 0:
-                        lo = T.alloc_local((3,), "float32")
-                        hi = T.alloc_local((3,), "float32")
-                        for k in T.unroll(3):
-                            lo[k] = T.infinity("float32")
-                            hi[k] = -T.infinity("float32")
-                            for h in T.unroll(3 if kind == 0 else 2):
-                                v = (
-                                    I[I[Field.surface_tri_indices] + primitive * 3 + h]
-                                    if kind == 0
-                                    else I[
-                                        I[Field.surface_edge_indices]
-                                        + primitive * 4
-                                        + h
-                                        + 2
-                                    ]
-                                )
-                                x = Q[world * n + v, k]
-                                end = x + Delta[world, v, k]
-                                lo[k] = T.min(
-                                    lo[k],
-                                    T.min(x, end)
-                                    - (Delta[world, v, 3] if curved else 0),
-                                )
-                                hi[k] = T.max(
-                                    hi[k],
-                                    T.max(x, end)
-                                    + (Delta[world, v, 3] if curved else 0),
-                                )
-                        outside = T.alloc_var("int32", init=0)
-                        for k in T.unroll(3):
-                            if (
-                                lo[k] < Bounds[world * nn + leaf_node, 0, k]
-                                or hi[k] > Bounds[world * nn + leaf_node, 1, k]
-                            ):
-                                outside = 1
-                            lo[k] -= slack
-                            hi[k] += slack
-                        Flags[leaf_node] = 1
-                        if outside != 0:
-                            for k in T.unroll(3):
-                                Box[leaf_node, 0, k] = T.min(
-                                    Box[leaf_node, 0, k], lo[k]
-                                )
-                                Box[leaf_node, 1, k] = T.max(
-                                    Box[leaf_node, 1, k], hi[k]
-                                )
-            T.sync_threads()
-            # Static bottom-up levels have no parent/child overlap within a level.
-            for level in T.serial(1, depth):
-                for parent_node in T.Parallel(padded):
-                    if parent_node < nn and Levels[world, parent_node] == level:
-                        child_a = Tree[world * nn + parent_node, 0]
-                        child_b = Tree[world * nn + parent_node, 1]
-                        for k in T.unroll(3):
-                            Box[parent_node, 0, k] = T.min(
-                                Box[parent_node, 0, k],
-                                T.min(Box[child_a, 0, k], Box[child_b, 0, k]),
-                            )
-                            Box[parent_node, 1, k] = T.max(
-                                Box[parent_node, 1, k],
-                                T.max(Box[child_a, 1, k], Box[child_b, 1, k]),
-                            )
-                        Flags[parent_node] = (
-                            Flags[parent_node] | Flags[child_a] | Flags[child_b]
-                        )
+            if Control[world, 0] != 0:
+                for node, side, k in T.Parallel(padded, 2, 3):
+                    Box[node, side, k] = T.if_then_else(
+                        node < nn, Bounds[world * nn + node, side, k], 0.0
+                    )
+                for node in T.Parallel(padded):
+                    Flags[node] = T.if_then_else(
+                        node < nn, NodeDirty[world, node_offset + node], 0
+                    )
                 T.sync_threads()
-            for node, side, k in T.Parallel(padded, 2, 3):
-                if node < nn:
-                    Bounds[world * nn + node, side, k] = Box[node, side, k]
-            for node in T.Parallel(padded):
-                if node < nn:
-                    NodeDirty[world, node_offset + node] = Flags[node]
+                I = T.make_tensor(
+                    AllI.access_ptr("rw", offset=world * ni), (ni,), "int32"
+                )
+                for item in T.Parallel(leaves):
+                    if item < leaves and Control[world, 0] != 0:
+                        leaf_node = T.alloc_var(
+                            "int32", init=Leaf[world * leaves + item]
+                        )
+                        primitive = Tree[world * nn + leaf_node, 3]
+                        changed = T.alloc_var("int32", init=0)
+                        for h in T.unroll(3 if kind == 0 else 2):
+                            v = (
+                                I[I[Field.surface_tri_indices] + primitive * 3 + h]
+                                if kind == 0
+                                else I[
+                                    I[Field.surface_edge_indices]
+                                    + primitive * 4
+                                    + h
+                                    + 2
+                                ]
+                            )
+                            changed = T.max(changed, Dirty[world, v])
+                        if changed != 0:
+                            lo = T.alloc_local((3,), "float32")
+                            hi = T.alloc_local((3,), "float32")
+                            for k in T.unroll(3):
+                                lo[k] = T.infinity("float32")
+                                hi[k] = -T.infinity("float32")
+                                for h in T.unroll(3 if kind == 0 else 2):
+                                    v = (
+                                        I[
+                                            I[Field.surface_tri_indices]
+                                            + primitive * 3
+                                            + h
+                                        ]
+                                        if kind == 0
+                                        else I[
+                                            I[Field.surface_edge_indices]
+                                            + primitive * 4
+                                            + h
+                                            + 2
+                                        ]
+                                    )
+                                    x = Q[world * n + v, k]
+                                    end = x + Delta[world, v, k]
+                                    lo[k] = T.min(
+                                        lo[k],
+                                        T.min(x, end)
+                                        - (Delta[world, v, 3] if curved else 0),
+                                    )
+                                    hi[k] = T.max(
+                                        hi[k],
+                                        T.max(x, end)
+                                        + (Delta[world, v, 3] if curved else 0),
+                                    )
+                            outside = T.alloc_var("int32", init=0)
+                            for k in T.unroll(3):
+                                if (
+                                    lo[k] < Bounds[world * nn + leaf_node, 0, k]
+                                    or hi[k] > Bounds[world * nn + leaf_node, 1, k]
+                                ):
+                                    outside = 1
+                                lo[k] -= slack
+                                hi[k] += slack
+                            Flags[leaf_node] = 1
+                            if outside != 0:
+                                for k in T.unroll(3):
+                                    Box[leaf_node, 0, k] = T.min(
+                                        Box[leaf_node, 0, k], lo[k]
+                                    )
+                                    Box[leaf_node, 1, k] = T.max(
+                                        Box[leaf_node, 1, k], hi[k]
+                                    )
+                T.sync_threads()
+                grow_levels(
+                    Box,
+                    Flags,
+                    Tree,
+                    Levels,
+                    world,
+                    nn,
+                    lengths,
+                    offsets,
+                    level_lengths is not None,
+                )
+                for node, side, k in T.Parallel(padded, 2, 3):
+                    if node < nn:
+                        Bounds[world * nn + node, side, k] = Box[node, side, k]
+                for node in T.Parallel(padded):
+                    if node < nn:
+                        NodeDirty[world, node_offset + node] = Flags[node]
 
     return main
 

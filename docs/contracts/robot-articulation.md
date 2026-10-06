@@ -22,7 +22,7 @@ JointState拥有乘子、物理步prior坐标、已提交坐标/速度、端点J
 
 ## 求解数据路径
 
-仅缓存小关节的行Jacobian/权重，不存全场矩阵。每joint生成两端贡献；body按固定邻接顺序合并，不使用浮点atomic求和。接触/惯性/关节共享同一6x6块预条件和PCG/RF标量。生产内无主机回读、numpy求解或按机器人Python循环。
+仅缓存小关节的行Jacobian/权重，不存全场矩阵。初始化时每joint生成两端贡献，body按固定邻接顺序合并。action在body消费其邻接关节行并执行固定块内归并，不使用全局partial或浮点atomic求和。接触/惯性/关节共享同一6x6块预条件和PCG/RF标量。生产内无主机回读、numpy求解或按机器人Python循环。
 
 ## URDF输入
 

@@ -10,6 +10,315 @@ from .tile_plane_store import plane_force
 from .tile_body_math import point_jacobian, point_direction, quaternion_matrix, inverse6
 
 
+@T.macro
+def body_contact(
+    I,
+    Q,
+    BodyPose,
+    SlotIds,
+    SlotWeights,
+    ContactData,
+    ContactResponse,
+    PcgDirection,
+    layout,
+    body,
+    w,
+    pos,
+    soft_n,
+    bodies,
+    mode,
+    cached,
+    accum,
+):
+    entry = I[layout[Field.contact_inc] + pos]
+    slot, corner = entry // 4, entry % 4
+    first = T.alloc_var("int32", init=4)
+    weight = T.alloc_var("float32", init=0)
+    lever = T.alloc_local((3,), "float32")
+    for i in T.unroll(3):
+        lever[i] = 0
+    for h in T.unroll(4):
+        v = SlotIds[w, h, slot]
+        if v >= 0 and I[layout[Field.vertex_body] + v] == body:
+            first = T.min(first, h)
+            weight += SlotWeights[w, h, slot]
+            for i in T.unroll(3):
+                lever[i] += SlotWeights[w, h, slot] * (Q[v, i] - BodyPose[w, body, i])
+    if corner == first:
+        J = T.alloc_local((3, 6), "float32")
+        point_jacobian(lever, J)
+        for i in T.unroll(3):
+            J[i, i] = weight
+        K = T.alloc_local((3, 3), "float32")
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                K[i, j] = (
+                    T.float32(i == j) * ContactResponse[w, 3, slot]
+                    + ContactResponse[w, 4, slot]
+                    * ContactData[w, 6 + sym_index(i, j, 3), slot]
+                )
+        relative = T.alloc_local((3,), "float32")
+        force = T.alloc_local((3,), "float32")
+        if mode != "init" and not cached:
+            for i in T.unroll(3):
+                relative[i] = 0
+            for h in T.unroll(4):
+                v = SlotIds[w, h, slot]
+                if v >= 0:
+                    p = T.alloc_local((3,), "float32")
+                    point_direction(
+                        v,
+                        I,
+                        layout,
+                        Q,
+                        BodyPose,
+                        PcgDirection,
+                        w,
+                        soft_n,
+                        bodies,
+                        p,
+                    )
+                    for i in T.unroll(3):
+                        relative[i] += SlotWeights[w, h, slot] * p[i]
+        for i in T.unroll(3):
+            if mode == "init" or cached:
+                force[i] = ContactResponse[w, i, slot]
+            else:
+                force[i] = 0
+                for j in T.unroll(3):
+                    force[i] += K[i, j] * relative[j]
+        for a in T.unroll(6):
+            for i in T.unroll(3):
+                accum[a] += J[i, a] * force[i]
+            if mode == "init":
+                for b in T.unroll(a, 6):
+                    for i in T.unroll(3):
+                        for j in T.unroll(3):
+                            accum[6 + sym_index(a, b, 6)] += J[i, a] * K[i, j] * J[j, b]
+
+
+@T.macro
+def body_plane(
+    F,
+    Q,
+    I,
+    BodyPose,
+    PcgDirection,
+    PlaneState,
+    PlaneActive,
+    PlaneDepth,
+    PlaneTable,
+    layout,
+    planes,
+    vertex,
+    body,
+    w,
+    soft_n,
+    bodies,
+    mode,
+    accum,
+    tangent=None,
+):
+    cf = T.alloc_local((3,), "float32")
+    ch = T.alloc_local((3, 3), "float32")
+    lever = T.alloc_local((3,), "float32")
+    J = T.alloc_local((3, 6), "float32")
+    for i in T.unroll(3):
+        cf[i] = 0
+        lever[i] = Q[vertex, i] - BodyPose[w, body, i]
+        for j in T.unroll(3):
+            ch[i, j] = 0
+    if tangent is not None:
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                ch[i, j] = tangent[vertex, sym_index(i, j, 3)]
+    else:
+        plane_force(
+            vertex,
+            w,
+            PlaneContacts(PlaneState, PlaneActive, PlaneDepth, PlaneTable, planes),
+            F,
+            Q,
+            layout,
+            LocalSystem(cf, ch),
+        )
+    point_jacobian(lever, J)
+    if mode != "init":
+        p = T.alloc_local((3,), "float32")
+        point_direction(
+            vertex,
+            I,
+            layout,
+            Q,
+            BodyPose,
+            PcgDirection,
+            w,
+            soft_n,
+            bodies,
+            p,
+        )
+        for i in T.unroll(3):
+            cf[i] = 0
+            for j in T.unroll(3):
+                cf[i] += ch[i, j] * p[j]
+    for a in T.unroll(6):
+        for i in T.unroll(3):
+            accum[a] += J[i, a] * cf[i]
+        if mode == "init":
+            for b in T.unroll(a, 6):
+                for i in T.unroll(3):
+                    for j in T.unroll(3):
+                        accum[6 + sym_index(a, b, 6)] += J[i, a] * ch[i, j] * J[j, b]
+
+
+@T.macro
+def body_inertia(
+    BodyPose,
+    BodyParams,
+    BodyMassMatrix,
+    BodyTargetInertia,
+    AllF,
+    PcgDirection,
+    layout,
+    soft_n,
+    body,
+    w,
+    mode,
+    h,
+    f,
+):
+    if mode == "init":
+        q = T.alloc_local((4,), "float32")
+        R = T.alloc_local((3, 3), "float32")
+        S = T.alloc_local((3, 3), "float32")
+        for i in T.unroll(4):
+            q[i] = BodyPose[w, body, 3 + i]
+        quaternion_matrix(q, R)
+        dt = AllF[w, layout[Field.dt]]
+        invdt2 = 1 / (dt * dt)
+        mass = BodyParams[w, body, 0]
+        tr = BodyParams[w, body, 1] + BodyParams[w, body, 5] + BodyParams[w, body, 9]
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                S[i, j] = (
+                    T.float32(i == j) * tr * 0.5 - BodyParams[w, body, 1 + 3 * i + j]
+                )
+        for a in T.unroll(6):
+            f[a] = 0
+            for b in T.unroll(6):
+                h[a, b] = T.float32(a == b and a < 3) * mass * invdt2
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                for a in T.unroll(3):
+                    for b in T.unroll(3):
+                        h[i + 3, j + 3] += (
+                            R[i, a]
+                            * BodyParams[w, body, 1 + 3 * a + b]
+                            * R[j, b]
+                            * invdt2
+                        )
+        BodyMassMatrix[body, 0, w] = h[0, 0]
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                BodyMassMatrix[body, 1 + 3 * i + j, w] = h[i + 3, j + 3]
+        for i in T.unroll(3):
+            f[i] = (
+                mass * invdt2 * (BodyTargetInertia[w, body, i] - BodyPose[w, body, i])
+            )
+            j, k = (i + 1) % 3, (i + 2) % 3
+            for a in T.unroll(3):
+                for b in T.unroll(3):
+                    f[3 + i] += (
+                        (R[j, a] - BodyTargetInertia[w, body, 3 + 3 * j + a])
+                        * S[a, b]
+                        * R[k, b]
+                        - (R[k, a] - BodyTargetInertia[w, body, 3 + 3 * k + a])
+                        * S[a, b]
+                        * R[j, b]
+                    ) * invdt2
+    else:
+        for a in T.unroll(6):
+            f[a] = 0
+            for b in T.unroll(6):
+                h[a, b] = T.float32(a == b and a < 3) * BodyMassMatrix[body, 0, w]
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                h[i + 3, j + 3] = BodyMassMatrix[body, 1 + 3 * i + j, w]
+        for a in T.unroll(6):
+            for b in T.unroll(6):
+                f[a] += h[a, b] * PcgDirection[soft_n + 2 * body + b // 3, b % 3, w]
+
+
+@T.macro
+def body_publish(
+    BodyMode,
+    BodyInverse,
+    PcgDiagnostic,
+    PcgResidual,
+    PcgDisplacement,
+    PcgDirection,
+    PcgAction,
+    PcgProducts,
+    RFHistory,
+    RFImage,
+    RFSeed,
+    soft_n,
+    body,
+    w,
+    offset,
+    mode,
+    rf,
+    h,
+    f,
+):
+    dot = T.alloc_var("float32", init=0)
+    norm = T.alloc_var("float32", init=0)
+    num = T.alloc_var("float32", init=0)
+    if mode == "init":
+        inv = T.alloc_local((6, 6), "float32")
+        valid = T.alloc_local((1,), "int32")
+        inverse6(h, inv, valid)
+        if BodyMode[body] == 0 and valid[0] == 0:
+            T.atomic_add(PcgDiagnostic[w, 0], 1)
+        for a in T.unroll(6):
+            row, col = soft_n + 2 * body + a // 3, a % 3
+            z = T.alloc_var("float32", init=0)
+            for b in T.unroll(6):
+                value = T.if_then_else(
+                    BodyMode[body] == 0 and valid[0] != 0,
+                    inv[a, b],
+                    0.0,
+                )
+                BodyInverse[body, a, b, w] = value
+                z += value * f[b]
+            PcgResidual[row, col, w] = T.if_then_else(BodyMode[body] == 0, f[a], 0.0)
+            PcgDisplacement[row, col, w] = 0
+            if rf:
+                PcgDirection[row, col, w] = T.if_then_else(
+                    BodyMode[body] == 0, RFHistory[row, col, w], 0.0
+                )
+            else:
+                PcgDirection[row, col, w] = z
+            dot += T.if_then_else(BodyMode[body] == 0, f[a] * z, 0.0)
+    else:
+        for a in T.unroll(6):
+            row, col = soft_n + 2 * body + a // 3, a % 3
+            value = T.if_then_else(BodyMode[body] == 0, f[a], 0.0)
+            if rf:
+                RFImage[row, col, w] = value
+                norm += PcgDirection[row, col, w] * PcgDirection[row, col, w]
+                num += PcgDirection[row, col, w] * PcgResidual[row, col, w]
+            else:
+                PcgAction[row, col, w] = value
+            dot += value * PcgDirection[row, col, w]
+    if rf and mode != "init":
+        RFSeed[0, offset + body, w] = norm
+        RFSeed[1, offset + body, w] = dot
+        RFSeed[2, offset + body, w] = num
+    else:
+        PcgProducts[0, offset + body, w] = dot
+
+
 @jit
 def make_body_chunks(
     worlds, n, soft_n, bodies, ni, nf, cap, layout, chunks, planes, mode, cached=False
@@ -59,130 +368,46 @@ def make_body_chunks(
                     for idx in T.serial(T.ceildiv(hi - lo, 128)):
                         pos = lo + idx * 128 + lane
                         if pos < hi:
-                            entry = I[layout[Field.contact_inc] + pos]
-                            slot, corner = entry // 4, entry % 4
-                            first = T.alloc_var("int32", init=4)
-                            weight = T.alloc_var("float32", init=0)
-                            lever = T.alloc_local((3,), "float32")
-                            for i in T.unroll(3):
-                                lever[i] = 0
-                            for h in T.unroll(4):
-                                v = SlotIds[w, h, slot]
-                                if v >= 0 and I[layout[Field.vertex_body] + v] == body:
-                                    first = T.min(first, h)
-                                    weight += SlotWeights[w, h, slot]
-                                    for i in T.unroll(3):
-                                        lever[i] += SlotWeights[w, h, slot] * (
-                                            Q[v, i] - BodyPose[w, body, i]
-                                        )
-                            if corner == first:
-                                J = T.alloc_local((3, 6), "float32")
-                                point_jacobian(lever, J)
-                                for i in T.unroll(3):
-                                    J[i, i] = weight
-                                K = T.alloc_local((3, 3), "float32")
-                                for i in T.unroll(3):
-                                    for j in T.unroll(3):
-                                        K[i, j] = (
-                                            T.float32(i == j)
-                                            * ContactResponse[w, 3, slot]
-                                            + ContactResponse[w, 4, slot]
-                                            * ContactData[
-                                                w, 6 + sym_index(i, j, 3), slot
-                                            ]
-                                        )
-                                relative = T.alloc_local((3,), "float32")
-                                force = T.alloc_local((3,), "float32")
-                                if mode != "init" and not cached:
-                                    for i in T.unroll(3):
-                                        relative[i] = 0
-                                    for h in T.unroll(4):
-                                        v = SlotIds[w, h, slot]
-                                        if v >= 0:
-                                            p = T.alloc_local((3,), "float32")
-                                            point_direction(
-                                                v,
-                                                I,
-                                                layout,
-                                                Q,
-                                                BodyPose,
-                                                PcgDirection,
-                                                w,
-                                                soft_n,
-                                                bodies,
-                                                p,
-                                            )
-                                            for i in T.unroll(3):
-                                                relative[i] += (
-                                                    SlotWeights[w, h, slot] * p[i]
-                                                )
-                                for i in T.unroll(3):
-                                    if mode == "init" or cached:
-                                        force[i] = ContactResponse[w, i, slot]
-                                    else:
-                                        force[i] = 0
-                                        for j in T.unroll(3):
-                                            force[i] += K[i, j] * relative[j]
-                                for a in T.unroll(6):
-                                    for i in T.unroll(3):
-                                        accum[a] += J[i, a] * force[i]
-                                    if mode == "init":
-                                        for b in T.unroll(a, 6):
-                                            for i in T.unroll(3):
-                                                for j in T.unroll(3):
-                                                    accum[6 + sym_index(a, b, 6)] += (
-                                                        J[i, a] * K[i, j] * J[j, b]
-                                                    )
-                    if planes and lane == 0:
-                        cf = T.alloc_local((3,), "float32")
-                        ch = T.alloc_local((3, 3), "float32")
-                        lever = T.alloc_local((3,), "float32")
-                        J = T.alloc_local((3, 6), "float32")
-                        for i in T.unroll(3):
-                            cf[i] = 0
-                            lever[i] = Q[vertex, i] - BodyPose[w, body, i]
-                            for j in T.unroll(3):
-                                ch[i, j] = 0
-                        plane_force(
-                            vertex,
-                            w,
-                            PlaneContacts(
-                                PlaneState, PlaneActive, PlaneDepth, PlaneTable, planes
-                            ),
-                            F,
-                            Q,
-                            layout,
-                            LocalSystem(cf, ch),
-                        )
-                        point_jacobian(lever, J)
-                        if mode != "init":
-                            p = T.alloc_local((3,), "float32")
-                            point_direction(
-                                vertex,
+                            body_contact(
                                 I,
-                                layout,
                                 Q,
                                 BodyPose,
+                                SlotIds,
+                                SlotWeights,
+                                ContactData,
+                                ContactResponse,
                                 PcgDirection,
+                                layout,
+                                body,
                                 w,
+                                pos,
                                 soft_n,
                                 bodies,
-                                p,
+                                mode,
+                                cached,
+                                accum,
                             )
-                            for i in T.unroll(3):
-                                cf[i] = 0
-                                for j in T.unroll(3):
-                                    cf[i] += ch[i, j] * p[j]
-                        for a in T.unroll(6):
-                            for i in T.unroll(3):
-                                accum[a] += J[i, a] * cf[i]
-                            if mode == "init":
-                                for b in T.unroll(a, 6):
-                                    for i in T.unroll(3):
-                                        for j in T.unroll(3):
-                                            accum[6 + sym_index(a, b, 6)] += (
-                                                J[i, a] * ch[i, j] * J[j, b]
-                                            )
+                    if planes and lane == 0:
+                        body_plane(
+                            F,
+                            Q,
+                            I,
+                            BodyPose,
+                            PcgDirection,
+                            PlaneState,
+                            PlaneActive,
+                            PlaneDepth,
+                            PlaneTable,
+                            layout,
+                            planes,
+                            vertex,
+                            body,
+                            w,
+                            soft_n,
+                            bodies,
+                            mode,
+                            accum,
+                        )
                 for i in T.unroll(channels):
                     values[lane, i] = accum[i]
             T.reduce_sum(values, sums, dim=0)
@@ -214,6 +439,7 @@ def make_body_reduce(
         AllF: T.Tensor((worlds, nf), "float32"),
         BodyPose: T.Tensor((worlds, bodies, 7), "float32"),
         BodyParams: T.Tensor((worlds, bodies, 10), "float32"),
+        BodyMassMatrix: T.Tensor((bodies, 10, worlds), "float32"),
         BodyMode: T.Tensor((bodies,), "int32"),
         BodyRanges: T.Tensor((bodies + 1,), "int32"),
         BodyPartial: T.Tensor((worlds, chunks, 27), "float32"),
@@ -243,71 +469,21 @@ def make_body_reduce(
                 if lane == 0:
                     h = T.alloc_local((6, 6), "float32")
                     f = T.alloc_local((6,), "float32")
-                    q = T.alloc_local((4,), "float32")
-                    R = T.alloc_local((3, 3), "float32")
-                    S = T.alloc_local((3, 3), "float32")
-                    for i in T.unroll(4):
-                        q[i] = BodyPose[w, body, 3 + i]
-                    quaternion_matrix(q, R)
-                    dt = AllF[w, layout[Field.dt]]
-                    invdt2 = 1 / (dt * dt)
-                    mass = BodyParams[w, body, 0]
-                    tr = (
-                        BodyParams[w, body, 1]
-                        + BodyParams[w, body, 5]
-                        + BodyParams[w, body, 9]
+                    body_inertia(
+                        BodyPose,
+                        BodyParams,
+                        BodyMassMatrix,
+                        BodyTargetInertia,
+                        AllF,
+                        PcgDirection,
+                        layout,
+                        soft_n,
+                        body,
+                        w,
+                        mode,
+                        h,
+                        f,
                     )
-                    for i in T.unroll(3):
-                        for j in T.unroll(3):
-                            S[i, j] = (
-                                T.float32(i == j) * tr * 0.5
-                                - BodyParams[w, body, 1 + 3 * i + j]
-                            )
-                    for a in T.unroll(6):
-                        f[a] = 0
-                        for b in T.unroll(6):
-                            h[a, b] = T.float32(a == b and a < 3) * mass * invdt2
-                    for i in T.unroll(3):
-                        for j in T.unroll(3):
-                            for a in T.unroll(3):
-                                for b in T.unroll(3):
-                                    h[i + 3, j + 3] += (
-                                        R[i, a]
-                                        * BodyParams[w, body, 1 + 3 * a + b]
-                                        * R[j, b]
-                                        * invdt2
-                                    )
-                    if mode == "init":
-                        for i in T.unroll(3):
-                            f[i] = (
-                                mass
-                                * invdt2
-                                * (BodyTargetInertia[w, body, i] - BodyPose[w, body, i])
-                            )
-                            j, k = (i + 1) % 3, (i + 2) % 3
-                            for a in T.unroll(3):
-                                for b in T.unroll(3):
-                                    f[3 + i] += (
-                                        (
-                                            R[j, a]
-                                            - BodyTargetInertia[w, body, 3 + 3 * j + a]
-                                        )
-                                        * S[a, b]
-                                        * R[k, b]
-                                        - (
-                                            R[k, a]
-                                            - BodyTargetInertia[w, body, 3 + 3 * k + a]
-                                        )
-                                        * S[a, b]
-                                        * R[j, b]
-                                    ) * invdt2
-                    else:
-                        for a in T.unroll(6):
-                            for b in T.unroll(6):
-                                f[a] += (
-                                    h[a, b]
-                                    * PcgDirection[soft_n + 2 * body + b // 3, b % 3, w]
-                                )
                     for idx in T.serial(BodyRanges[body + 1] - BodyRanges[body]):
                         c = BodyRanges[body] + idx
                         for a in T.unroll(6):
@@ -327,58 +503,26 @@ def make_body_reduce(
                                         h[a, b] += JointPartial[
                                             w, c, 6 + sym_index(a, b, 6)
                                         ]
-                    dot = T.alloc_var("float32", init=0)
-                    norm = T.alloc_var("float32", init=0)
-                    num = T.alloc_var("float32", init=0)
-                    if mode == "init":
-                        inv = T.alloc_local((6, 6), "float32")
-                        valid = T.alloc_local((1,), "int32")
-                        inverse6(h, inv, valid)
-                        if BodyMode[body] == 0 and valid[0] == 0:
-                            T.atomic_add(PcgDiagnostic[w, 0], 1)
-                        for a in T.unroll(6):
-                            row, col = soft_n + 2 * body + a // 3, a % 3
-                            z = T.alloc_var("float32", init=0)
-                            for b in T.unroll(6):
-                                value = T.if_then_else(
-                                    BodyMode[body] == 0 and valid[0] != 0,
-                                    inv[a, b],
-                                    0.0,
-                                )
-                                BodyInverse[body, a, b, w] = value
-                                z += value * f[b]
-                            PcgResidual[row, col, w] = T.if_then_else(
-                                BodyMode[body] == 0, f[a], 0.0
-                            )
-                            PcgDisplacement[row, col, w] = 0
-                            if rf:
-                                PcgDirection[row, col, w] = T.if_then_else(
-                                    BodyMode[body] == 0, RFHistory[row, col, w], 0.0
-                                )
-                            else:
-                                PcgDirection[row, col, w] = z
-                            dot += T.if_then_else(BodyMode[body] == 0, f[a] * z, 0.0)
-                    else:
-                        for a in T.unroll(6):
-                            row, col = soft_n + 2 * body + a // 3, a % 3
-                            value = T.if_then_else(BodyMode[body] == 0, f[a], 0.0)
-                            if rf:
-                                RFImage[row, col, w] = value
-                                norm += (
-                                    PcgDirection[row, col, w]
-                                    * PcgDirection[row, col, w]
-                                )
-                                num += (
-                                    PcgDirection[row, col, w] * PcgResidual[row, col, w]
-                                )
-                            else:
-                                PcgAction[row, col, w] = value
-                            dot += value * PcgDirection[row, col, w]
-                    if rf and mode != "init":
-                        RFSeed[0, offset + body, w] = norm
-                        RFSeed[1, offset + body, w] = dot
-                        RFSeed[2, offset + body, w] = num
-                    else:
-                        PcgProducts[0, offset + body, w] = dot
+                    body_publish(
+                        BodyMode,
+                        BodyInverse,
+                        PcgDiagnostic,
+                        PcgResidual,
+                        PcgDisplacement,
+                        PcgDirection,
+                        PcgAction,
+                        PcgProducts,
+                        RFHistory,
+                        RFImage,
+                        RFSeed,
+                        soft_n,
+                        body,
+                        w,
+                        offset,
+                        mode,
+                        rf,
+                        h,
+                        f,
+                    )
 
     return main

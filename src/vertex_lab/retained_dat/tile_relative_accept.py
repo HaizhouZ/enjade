@@ -286,6 +286,56 @@ def cache_projection(ids, normal, I, F, Coefficients, w, e):
     Coefficients[w, e, 3] = scale
 
 
+@T.macro
+def plane_accept_point(I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, planes):
+    # Bind each world's packed arrays once. Besides shortening address chains,
+    # this avoids treating the (potentially huge) world stride as a vector lane
+    # count in the compiler's scalar-read pattern analysis.
+    integers = T.make_tensor(
+        I.access_ptr("rw", offset=w * I.shape[1]), (I.shape[1],), "int32"
+    )
+    scalars = T.make_tensor(
+        F.access_ptr("rw", offset=w * F.shape[1]), (F.shape[1],), "float32"
+    )
+
+    if v < n:
+        index = T.alloc_var("int32", init=v)
+        rigid = T.alloc_var("bool", init=False)
+        if bodies:
+            owner = integers[integers[Field.vertex_body] + v]
+            if owner >= 0:
+                index = n + owner
+                rigid = True
+        cap = T.alloc_var("float32", init=1)
+        for plane in T.serial(planes):
+            budget = T.alloc_var("float64", init=-T.float64(Table[w, plane, 7]))
+            closing = T.alloc_var("float64", init=0)
+            curvature = T.alloc_var("float32", init=0)
+            if bodies:
+                if rigid:
+                    curvature = Curve[w, v, 3]
+            for k in T.unroll(3):
+                budget += T.float64(Table[w, plane, k]) * T.float64(
+                    scalars[integers[Field.reference] + 3 * v + k]
+                )
+                velocity = T.alloc_var("float32", init=D[w, v, k])
+                if bodies:
+                    if rigid:
+                        velocity = Curve[w, v, k]
+                closing -= T.float64(Table[w, plane, k]) * T.float64(velocity)
+            t = T.alloc_local((1,), "float32")
+            curve_fraction(
+                T.float32(closing),
+                curvature,
+                T.float32(budget),
+                scalars[integers[Field.dat_gamma]],
+                t,
+            )
+            cap = T.min(cap, t[0])
+        T.atomic_min(Caps[w, index], cap)
+        T.atomic_min(Next[w, index], cap)
+
+
 @jit
 def make_vectors(worlds, n, bodies, ni, nf, planes, mode):
     extent = n + bodies
@@ -305,62 +355,25 @@ def make_vectors(worlds, n, bodies, ni, nf, planes, mode):
         ActiveCount: T.Tensor((worlds,), "int32"),
     ):
         with T.Kernel(T.ceildiv(extent, 128), worlds, threads=128) as (block, w):
-            for lane in T.Parallel(128):
-                v = block * 128 + lane
-                if v < extent:
-                    if mode == "initialize":
-                        Previous[w, v], Next[w, v], Caps[w, v] = 0, 1, 1
-                        if v == 0:
-                            ActiveCount[w] = 0
-                    elif mode == "reset":
-                        Previous[w, v] = Next[w, v]
-                        Next[w, v] = Caps[w, v]
-                    elif mode == "publish":
-                        if v < n:
-                            Factors[w, v] = Next[w, v]
-                        else:
-                            BodyFactors[w, v - n] = Next[w, v]
-                    elif mode == "planes":
-                        if v < n:
-                            index = T.alloc_var("int32", init=v)
-                            rigid = T.alloc_var("bool", init=False)
-                            if bodies:
-                                owner = I[w, I[w, Field.vertex_body] + v]
-                                if owner >= 0:
-                                    index = n + owner
-                                    rigid = True
-                            cap = T.alloc_var("float32", init=1)
-                            for plane in T.serial(planes):
-                                budget = T.alloc_var(
-                                    "float64", init=-T.float64(Table[w, plane, 7])
-                                )
-                                closing = T.alloc_var("float64", init=0)
-                                curvature = T.alloc_var("float32", init=0)
-                                if bodies:
-                                    if rigid:
-                                        curvature = Curve[w, v, 3]
-                                for k in T.unroll(3):
-                                    budget += T.float64(Table[w, plane, k]) * T.float64(
-                                        F[w, I[w, Field.reference] + 3 * v + k]
-                                    )
-                                    velocity = T.alloc_var("float32", init=D[w, v, k])
-                                    if bodies:
-                                        if rigid:
-                                            velocity = Curve[w, v, k]
-                                    closing -= T.float64(
-                                        Table[w, plane, k]
-                                    ) * T.float64(velocity)
-                                t = T.alloc_local((1,), "float32")
-                                curve_fraction(
-                                    T.float32(closing),
-                                    curvature,
-                                    T.float32(budget),
-                                    F[w, I[w, Field.dat_gamma]],
-                                    t,
-                                )
-                                cap = T.min(cap, t[0])
-                            T.atomic_min(Caps[w, index], cap)
-                            T.atomic_min(Next[w, index], cap)
+            lane = T.get_thread_binding()
+            v = block * 128 + lane
+            if v < extent:
+                if mode == "initialize":
+                    Previous[w, v], Next[w, v], Caps[w, v] = 0, 1, 1
+                    if v == 0:
+                        ActiveCount[w] = 0
+                elif mode == "reset":
+                    Previous[w, v] = Next[w, v]
+                    Next[w, v] = Caps[w, v]
+                elif mode == "publish":
+                    if v < n:
+                        Factors[w, v] = Next[w, v]
+                    else:
+                        BodyFactors[w, v - n] = Next[w, v]
+                elif mode == "planes":
+                    plane_accept_point(
+                        I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, planes
+                    )
 
     return main
 
@@ -535,5 +548,57 @@ def make_relax(worlds, n, bodies, ni, nf, cap):
                     Factors[w, v] = accepted[0, v]
                 else:
                     BodyFactors[w, v - n] = accepted[0, v]
+
+    return main
+
+
+@jit
+def make_prepare(
+    worlds, n, bodies, ni, original_ni, nf, planes, threads, empty_mesh=False
+):
+    extent = n + bodies
+
+    @T.prim_func
+    def main(
+        I: T.Tensor((worlds, ni), "int32"),
+        F: T.Tensor((worlds, nf), "float32"),
+        D: T.Tensor((worlds, n, 3), "float32"),
+        Curve: T.Tensor((worlds, n if bodies else 1, 5), "float32"),
+        Table: T.Tensor((worlds, planes, 22), "float32"),
+        Previous: T.Tensor((worlds, extent), "float32"),
+        Next: T.Tensor((worlds, extent), "float32"),
+        Caps: T.Tensor((worlds, extent), "float32"),
+        Factors: T.Tensor((worlds, n), "float32"),
+        BodyFactors: T.Tensor((worlds, max(1, bodies)), "float32"),
+        ActiveCount: T.Tensor((worlds,), "int32"),
+        Header: T.Tensor((worlds, original_ni), "int32"),
+        Count: T.Tensor((worlds, 3), "int32"),
+        Sizes: T.Tensor((worlds, 2), "int32"),
+    ):
+        with T.Kernel(worlds, threads=threads) as w:
+            v = T.get_thread_binding()
+            if v < extent:
+                Previous[w, v], Next[w, v], Caps[w, v] = 0, 1, 1
+            if v < 2:
+                Count[w, v] = 0
+                Sizes[w, v] = 0
+            if v == 0:
+                Header[w, Field.candidate_count] = 0
+                Header[w, Field.contact_count] = 0
+                ActiveCount[w] = 0
+            T.sync_threads()
+            if v < n:
+                plane_accept_point(
+                    I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, planes
+                )
+
+            if empty_mesh:
+                T.sync_threads()
+                if v < n:
+                    Factors[w, v] = Next[w, v]
+                elif v < extent:
+                    BodyFactors[w, v - n] = Next[w, v]
+                if v == 0:
+                    I[w, Field.candidate_count] = 0
 
     return main

@@ -18,6 +18,8 @@ def main():
     tris = np.asarray(m.surface_triangles, np.int32)
     edges = np.asarray(m.surface_edges, np.int32)
     p, q = 0, 60
+    # Inject one collision bucket deliberately. Production hash/feature
+    # construction is covered independently by check_contact_features.py.
     support_hash = (((p + 1) * 2654435761) ^ ((q + 1) * 2654435761)) & 0xFFFFFFFF
     records = [(0, p, t) for t, tri in enumerate(tris) if q in tri]
     pe = [j for j, e in enumerate(edges) if p in e[2:]]
@@ -132,6 +134,11 @@ def main():
                 g[:, j, 4:7] = sign * np.array(normals[source])
                 g[:, j, 7] = distances[source]
                 g[:, j, 8] = np.array(support_hash, np.uint32).view(np.float32)
+                permutation = sorted(
+                    range(4), key=lambda h: int(ids[h]) if weights[h] else 2147483647
+                )
+                encoded = sum(corner << (2 * h) for h, corner in enumerate(permutation))
+                g[:, j, 9] = np.array(encoded, np.uint32).view(np.float32)
                 r[:, j, :3] = (kind, a, b)
                 r[:, j, 3] = h[:, support_hash % n]
                 h[:, support_hash % n] = j

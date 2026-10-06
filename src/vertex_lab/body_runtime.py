@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from .body_model import rotation
 from .tile_body_local import make_body_chunks, make_body_reduce
+from .tile_body_action import make_body_action
 from .tile_body_state import make_body_state, make_body_points
 
 
@@ -18,6 +19,7 @@ class RigidBodies:
         self.geometry_n = n = len(model.rest)
         self.layout = local.layout
         self.inverse = torch.zeros((B, 6, 6, W), device="cuda")
+        self.mass_matrix = torch.zeros((B, 10, W), device="cuda")
 
         def device(values, dtype=None):
             return torch.as_tensor(np.asarray(values), dtype=dtype, device="cuda")
@@ -89,6 +91,7 @@ class RigidBodies:
             BodyPartial=self.partial,
             BodyTargetInertia=self.inertia,
             BodyInverse=self.inverse,
+            BodyMassMatrix=self.mass_matrix,
         )
         self.joints = None
         if model.joints:
@@ -97,6 +100,9 @@ class RigidBodies:
             self.joints = Joints(self)
         else:
             local.values.update(
+                JointIds=torch.zeros((1, 3), device="cuda", dtype=torch.int32),
+                JointJacobian=torch.zeros((W, 1, 13, 12), device="cuda"),
+                JointWeight=torch.zeros((W, 1, 13), device="cuda"),
                 JointPartial=torch.zeros((W, 1, 27), device="cuda"),
                 JointOffsets=torch.zeros((B + 1,), device="cuda", dtype=torch.int32),
                 JointEntries=torch.zeros((1,), device="cuda", dtype=torch.int32),
@@ -114,10 +120,9 @@ class RigidBodies:
             chunks=len(chunks),
             planes=self.planes,
         )
-        for mode in ("init", "action"):
-            local._register(
-                "body_chunks_" + mode, make_body_chunks(**self.config, mode=mode)
-            )
+        local._register(
+            "body_chunks_init", make_body_chunks(**self.config, mode="init")
+        )
         for index, w in enumerate(batch.worlds):
             w.body_pose = self.committed[index]
             w.body_target = self.target[index]
@@ -132,11 +137,6 @@ class RigidBodies:
 
     def bind_pcg(self, pcg):
         self.pcg = pcg
-        if pcg.cached_contacts:
-            self.local_owner._register(
-                "body_chunks_action",
-                make_body_chunks(**self.config, mode="action", cached=True),
-            )
         self.reduce_config = dict(
             worlds=self.worlds,
             bodies=self.count,
@@ -149,10 +149,19 @@ class RigidBodies:
             joints=self.joints.count if self.joints else 0,
             joint_entries=len(self.joints.entries) if self.joints else 1,
         )
-        for mode in ("init", "action"):
-            self.local_owner._register(
-                "body_reduce_" + mode, make_body_reduce(**self.reduce_config, mode=mode)
-            )
+        self.local_owner._register(
+            "body_reduce_init", make_body_reduce(**self.reduce_config, mode="init")
+        )
+        self.action_config = self.config | dict(
+            products=pcg.products_count,
+            offset=pcg.body_product_offset,
+            joints=self.joints.count if self.joints else 0,
+            joint_entries=len(self.joints.entries) if self.joints else 1,
+            cached=pcg.cached_contacts,
+        )
+        self.local_owner._register(
+            "body_action", make_body_action(**self.action_config)
+        )
         config = dict(
             worlds=self.worlds,
             bodies=self.count,
@@ -196,18 +205,23 @@ class RigidBodies:
             name: self.local_owner.values[name]
             for name in ("RFHistory", "RFImage", "RFSeed")
         }
-        for mode in ("init", "action"):
-            self.local_owner.bindings["body_reduce_" + mode] = dummy
-        for mode in ("init", "action"):
-            self.local_owner._register(
-                "body_rf_reduce_" + mode,
-                make_body_reduce(**self.reduce_config, mode=mode, rf=True),
-            )
+        self.local_owner.bindings["body_reduce_init"] = dummy
+        self.local_owner.bindings["body_action"] = dummy
+        self.local_owner._register(
+            "body_rf_reduce_init",
+            make_body_reduce(**self.reduce_config, mode="init", rf=True),
+        )
+        self.local_owner._register(
+            "body_rf_action", make_body_action(**self.action_config, rf=True)
+        )
 
     def local(self, mode, rf=False, contact_prepared=False):
         if mode == "action" and not contact_prepared:
             self.pcg.prepare_contact_action()
         with torch.cuda.nvtx.range("stage/local_pcg/body_" + mode):
+            if mode == "action":
+                self.local_owner._run("body_rf_action" if rf else "body_action")
+                return
             if self.joints is not None:
                 self.joints.local(mode)
             with torch.cuda.nvtx.range("stage/body/chunks_" + mode):

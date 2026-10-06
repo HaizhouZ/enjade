@@ -8,7 +8,13 @@ from .fields import Field
 from .tile_runtime import pair_geometry
 from .tile_dat_geometry import reference_geometry
 from .tile_contact_slots import publish_geometry, find_slot
-from .tile_contact_dedup import canonical_feature_geometry, stage_response
+from .tile_contact_dedup import (
+    canonical_feature_geometry,
+    stage_response,
+    ordered_support,
+    scalar_matches,
+    response_ids,
+)
 from .tile_types import GeometryState, ContactPair, ContactSlots, ContactModel
 
 
@@ -29,8 +35,19 @@ def write_new_contact(state, pair, row):
 
 
 @T.macro
-def write_slot_contact(state, pair, row, world, first, slots, model):
-    slot = find_slot(pair.kind, pair.left, pair.right, world, slots.keys, slots.table)
+def write_slot_contact(
+    state, pair, row, world, first, slots, model, local_table=None, local_enabled=True
+):
+    slot = find_slot(
+        pair.kind,
+        pair.left,
+        pair.right,
+        world,
+        slots.keys,
+        slots.table,
+        local_table,
+        local_enabled,
+    )
     slots.rows[world, row] = slot
     if slot >= 0:
         slots.seen[world, slot] = slots.control[world, 0]
@@ -60,6 +77,89 @@ def write_slot_contact(state, pair, row, world, first, slots, model):
 
 
 @T.macro
+def publish_response(
+    I,
+    F,
+    Raw,
+    Geometry,
+    Heads,
+    batch,
+    slots,
+    model,
+    count,
+    n,
+    w,
+    row,
+    first,
+    local_table=None,
+    local_enabled=True,
+):
+    ids = T.alloc_local((4,), "int32")
+    weights = T.alloc_local((4,), "float32")
+    grad = T.alloc_local((4, 3), "float32")
+    ordered_support(I, Raw, Geometry, w, row, ids, weights, grad)
+    keep = T.alloc_var("int32", init=1)
+    other = T.alloc_var("int32", init=-1)
+    if ids[0] < n:
+        other = Heads[
+            w,
+            T.int32(T.reinterpret(Geometry[w, row, 8], "uint32") % T.uint32(n)),
+        ]
+    while other >= 0 and keep != 0:
+        precedes = T.alloc_var("bool", init=False)
+        tied = T.alloc_var("bool", init=True)
+        for k in T.unroll(3):
+            if tied and Raw[w, other, k] < Raw[w, row, k]:
+                precedes = True
+            if Raw[w, other, k] != Raw[w, row, k]:
+                tied = False
+        if (precedes or (tied and other < row)) and (
+            T.reinterpret(Geometry[w, row, 8], "uint32")
+            == T.reinterpret(Geometry[w, other, 8], "uint32")
+        ):
+            oid = T.alloc_local((4,), "int32")
+            ow = T.alloc_local((4,), "float32")
+            og = T.alloc_local((4, 3), "float32")
+            ordered_support(I, Raw, Geometry, w, other, oid, ow, og)
+            equal = T.alloc_local((1,), "int32")
+            equal[0] = 1
+            scalar_matches(
+                Geometry[w, row, 7],
+                Geometry[w, other, 7],
+                equal,
+                1e-6 * F[I[Field.length_scale]],
+            )
+            for h in T.unroll(4):
+                if ids[h] != oid[h]:
+                    equal[0] = 0
+                scalar_matches(weights[h], ow[h], equal)
+                for k in T.unroll(3):
+                    scalar_matches(grad[h, k], og[h, k], equal)
+            if equal[0] != 0:
+                keep = 0
+        other = Raw[w, other, 3]
+    if keep != 0:
+        response_ids(I, Raw, w, row, ids)
+        normal = T.alloc_local((3,), "float32")
+        for h in T.unroll(4):
+            weights[h] = Geometry[w, row, h]
+        for k in T.unroll(3):
+            normal[k] = Geometry[w, row, 4 + k]
+        output = T.atomic_add(count[1], 1, return_prev=True)
+        pair = ContactPair(
+            Raw[w, row, 0],
+            Raw[w, row, 1],
+            Raw[w, row, 2],
+            ids,
+            weights,
+            normal,
+        )
+        write_slot_contact(
+            batch, pair, output, w, first, slots, model, local_table, local_enabled
+        )
+
+
+@T.macro
 def emit_pair(
     state,
     kind,
@@ -73,6 +173,8 @@ def emit_pair(
     cache_dat_geometry=True,
     response_groups=None,
     persistent=None,
+    local_table=None,
+    local_enabled=True,
 ):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = state.integers, state.scalars, state.positions
@@ -153,7 +255,14 @@ def emit_pair(
                 existing = find_slot(kind, left, right, world, slots.keys, slots.table)
             elif persistent is not None:
                 existing = find_slot(
-                    kind, left, right, world, persistent[0], persistent[1]
+                    kind,
+                    left,
+                    right,
+                    world,
+                    persistent[0],
+                    persistent[1],
+                    local_table,
+                    local_enabled,
                 )
             if (
                 existing < 0

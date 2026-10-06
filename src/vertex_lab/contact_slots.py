@@ -29,6 +29,7 @@ class ContactSlots:
             rows=(w.cap,),
             births=(w.cap,),
             table=(size,),
+            table_entries=(w.cap + 1,),
             order_rank=(4 * w.cap,),
             order_work=(8 * w.cap,),
             order_offsets=(2, w.n + 1),

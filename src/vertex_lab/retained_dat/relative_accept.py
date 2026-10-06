@@ -1,7 +1,7 @@
 """Feasible common-motion propagation for the dual-state anchor."""
 
 import torch
-from .tile_relative_accept import make_vectors, make_pairs, make_relax
+from .tile_relative_accept import make_vectors, make_pairs, make_relax, make_prepare
 
 
 DEFAULT_PASSES = 2
@@ -40,17 +40,29 @@ class RelativeAcceptance:
         planes = len(w.model.planes)
         common = dict(worlds=W, n=w.n, bodies=bodies, ni=owner.dat_ni, nf=w.nf)
         compact = w.n + bodies <= 8192
+        threads = 1 << (max(32, w.n + bodies) - 1).bit_length()
+        can_prepare = (
+            threads
+            <= torch.cuda.get_device_properties(
+                self.previous.device
+            ).max_threads_per_block
+        )
+        self.vector_config = common | dict(planes=planes)
         modes = (
-            ("initialize", "planes")
-            if compact
-            else ("initialize", "planes", "reset", "publish")
+            ()
+            if can_prepare
+            else (
+                ("initialize", "planes")
+                if compact
+                else ("initialize", "planes", "reset", "publish")
+            )
         )
         self.vectors = {
-            mode: make_vectors(**common, planes=planes, mode=mode) for mode in modes
+            mode: make_vectors(**self.vector_config, mode=mode) for mode in modes
         }
         self.propagate = (
             None
-            if compact
+            if compact or not owner.mesh_contacts
             else make_pairs(**common, cap=owner.dat_capacity, prepare=False)
         )
         self.vector_args = (
@@ -76,7 +88,11 @@ class RelativeAcceptance:
             self.active,
             self.active_count,
         )
-        self.relax = make_relax(**common, cap=owner.dat_capacity) if compact else None
+        self.relax = (
+            make_relax(**common, cap=owner.dat_capacity)
+            if compact and owner.mesh_contacts
+            else None
+        )
         self.relax_args = (
             owner.dat_i,
             b.args[1].view(W, -1),
@@ -89,9 +105,33 @@ class RelativeAcceptance:
             b.args[4].view(W, w.n),
             b.body_factor,
         )
+        self.prepare = None
+        if can_prepare:
+            self.prepare = make_prepare(
+                **common,
+                original_ni=w.ni,
+                planes=planes,
+                threads=threads,
+                empty_mesh=not owner.mesh_contacts,
+            )
+            self.prepare_args = (
+                *self.vector_args,
+                b.args[0].view(W, w.ni),
+                b.storage["count"],
+                b.search_cache.grouped.sizes,
+            )
+        self.publish_empty = None
+        if not owner.mesh_contacts and self.prepare is None:
+            publish = make_vectors(**common, planes=planes, mode="publish")
+            self.publish_empty = lambda: publish(*self.vector_args)
         self.planes = planes
 
     def initialize(self):
+        # Resource-qualified production uses prepare; build the separated oracle
+        # only if explicitly called, outside capture. Do not compile dead stages.
+        for mode in ("initialize", "planes"):
+            if mode not in self.vectors:
+                self.vectors[mode] = make_vectors(**self.vector_config, mode=mode)
         with torch.cuda.nvtx.range("stage/dat_anchor/relative_initialize"):
             self.vectors["initialize"](*self.vector_args)
             if self.planes:

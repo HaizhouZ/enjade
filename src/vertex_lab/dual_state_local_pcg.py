@@ -10,6 +10,10 @@ from .retained_dat.owner import RetainedDAT
 class DualStateLocalPCG:
     def __init__(self, batch):
         self.batch = batch
+        from .contact_plan import has_mesh_contact_pairs
+
+        self.mesh_contacts = any(has_mesh_contact_pairs(w.model) for w in batch.worlds)
+        batch.mesh_contacts = self.mesh_contacts
         self.bodies = getattr(batch, "rigid_bodies", None)
         self.original = batch.nonlocal_step
         self.stages = self.original.stages
@@ -48,6 +52,31 @@ class DualStateLocalPCG:
             local.pcg.diagnostic,
             local.values["PlaneTable"],
         )
+        self.transitions = {}
+        if self.bodies is not None:
+            from .tile_dual_transition import make_dual_transition
+
+            bodies = self.bodies
+            threads = 1 << (max(32, w.n, bodies.count) - 1).bit_length()
+            device = torch.cuda.get_device_properties(self.q.device)
+            if threads <= device.max_threads_per_block:
+                self.transitions = {
+                    mode: make_dual_transition(
+                        **config,
+                        bodies=bodies.count,
+                        soft_n=bodies.soft_n,
+                        planes=self.complete.plane.planes,
+                        mode=mode,
+                        threads=threads,
+                    )
+                    for mode in ("trial_step", "anchor_bind", "anchor_accept", "commit")
+                }
+                self.transition_args = (
+                    *self.state_args,
+                    *bodies.state_args[1:-2],
+                    bodies.points,
+                    bodies.curve,
+                )
         self.completion = {
             mode: make_vertex_complete(
                 **config,
@@ -59,7 +88,45 @@ class DualStateLocalPCG:
             for mode in ("prediction", "dual")
         }
 
+        self.outer_finish = None
+        threads = 1 << (max(32, w.n) - 1).bit_length()
+        device = torch.cuda.get_device_properties(self.q.device)
+        if (
+            threads <= device.max_threads_per_block
+            and 12 * w.n <= device.shared_memory_per_block
+        ):
+            from .tile_outer_finish import make_outer_finish
+
+            self.outer_finish = make_outer_finish(
+                **config,
+                cap=w.cap,
+                planes=self.complete.plane.planes,
+                threads=threads,
+            )
+            ca, slots = self.complete.args, batch.contact_slots.tensors
+            self.finish_args = (
+                *ca[:5],
+                ca[6],
+                ca[7],
+                *ca[9:18],
+                batch.storage["settings"],
+                *(
+                    slots[name]
+                    for name in (
+                        "ids",
+                        "weights",
+                        "data",
+                        "state",
+                        "episode",
+                        "rows",
+                        "previous",
+                        "control",
+                    )
+                ),
+            )
+
         self.retained_dat = RetainedDAT(batch)
+        self.contact_refresh = None
         # Keep every mutable retained-search buffer in native capture snapshots.
         owner = self.retained_dat
         cache = owner.batch.search_cache
@@ -80,23 +147,47 @@ class DualStateLocalPCG:
         with torch.cuda.nvtx.range("stage/dual_state/" + mode):
             self.states[mode](*self.state_args)
 
+    def transition(self, mode):
+        if self.transitions:
+            with torch.cuda.nvtx.range("stage/dual_state/transition_" + mode):
+                self.transitions[mode](*self.transition_args)
+            return
+        self.state(mode)
+        bodies = self.bodies
+        if bodies is None:
+            return
+        body_mode = {
+            "trial_step": "trial",
+            "anchor_bind": "motion",
+            "anchor_accept": "anchor",
+            "commit": "commit",
+        }[mode]
+        bodies.state(body_mode)
+        if mode == "trial_step":
+            bodies.publish(bodies.trial, self.trial)
+        elif mode == "anchor_bind":
+            bodies.publish(bodies.anchor, self.anchor, curve=True)
+        elif mode == "anchor_accept":
+            bodies.publish(bodies.anchor, self.anchor)
+
     def advance_anchor(self, first=False):
-        self.state("anchor_bind")
-        if self.bodies is not None:
-            self.bodies.state("motion")
-            self.bodies.publish(self.bodies.anchor, self.anchor, curve=True)
+        self.transition("anchor_bind")
         self.retained_dat.advance(reset=first)
-        self.state("anchor_accept")
-        if self.bodies is not None:
-            self.bodies.state("anchor")
-            self.bodies.publish(self.bodies.anchor, self.anchor)
+        self.transition("anchor_accept")
 
     def refresh(self, first):
-        self.retained_dat.refresh(first)
-        # LocalPCG reads native vertex-contact incidence, unlike the old operator.
-        self.batch.nonlocal_refresh.publish()
+        self.batch.compact_local.contact_response_ready = False
+        if self.contact_refresh is not None:
+            self.contact_refresh(first)
+            self.batch.compact_local.contact_response_ready = True
+            return
+        else:
+            self.retained_dat.refresh(first)
+            # Publish native vertex-contact incidence after refreshing identities.
+            if self.mesh_contacts:
+                self.batch.nonlocal_refresh.publish()
         self.state("trial_bind")
-        if "contact_prepare" in self.stages:
+        if self.mesh_contacts and "contact_prepare" in self.stages:
             self.stages["contact_prepare"](*self.batch.args)
 
     def advance(self, args, nc, sweeps):
@@ -124,21 +215,20 @@ class DualStateLocalPCG:
             for outer in range(sweeps):
                 self.refresh(first=outer == 0)
                 self.stages["local"](*args, 0)
-                self.state("trial_step")
-                if self.bodies is not None:
-                    self.bodies.state("trial")
-                    if self.bodies.joints is not None:
-                        self.bodies.joints.state("dual")
-                    self.bodies.publish(self.bodies.trial, self.trial)
-                self.complete.plane.counts.zero_()
-                self.completion["dual"](*self.complete.args, 0)
-                b.contact_slots.finish(False)
+                self.transition("trial_step")
+                if self.bodies is not None and self.bodies.joints is not None:
+                    self.bodies.joints.state("dual")
+                with torch.cuda.nvtx.range("stage/dual_state/outer_finish"):
+                    if self.outer_finish is not None:
+                        self.outer_finish(*self.finish_args)
+                    else:
+                        self.complete.plane.counts.zero_()
+                        self.completion["dual"](*self.complete.args, 0)
+                        b.contact_slots.finish(False)
                 self.advance_anchor()
-            self.state("commit")
-            if self.bodies is not None:
-                self.bodies.state("commit")
-                if self.bodies.joints is not None:
-                    self.bodies.joints.state("commit")
+            self.transition("commit")
+            if self.bodies is not None and self.bodies.joints is not None:
+                self.bodies.joints.state("commit")
             b.health()
             b.publish_contact_count()
         finally:

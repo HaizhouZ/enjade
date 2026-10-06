@@ -36,6 +36,7 @@ class CompactLocal:
         )
         self.values["Status"] = status
         self.contact_slots = contact_slots
+        self.contact_response_ready = False
         if contact_slots is not None:
             contact_slots.bind(self)
         if plane_store is not None:
@@ -281,10 +282,18 @@ class CompactLocal:
         return self._assemble(i, f, q, d, factors, lam, ks, color)
 
     def _assemble(self, i, f, q, d, factors, lam, ks, color):
-        self._run("contact_response", color)
+        if not self.contact_response_ready:
+            self._run("contact_response", color)
+        self.contact_response_ready = False
         self._dispatch_local(color)
 
     def _dispatch_local(self, color, suffix=""):
+        # A single producer has no parallel sibling: keep its dependencies on
+        # the caller stream instead of materializing redundant graph events.
+        if len(self.local_names) <= 1:
+            for name in self.local_names:
+                self._run(name + suffix, color)
+            return
         main = torch.cuda.current_stream()
         self.fork.record(main)
         for name in self.local_names:

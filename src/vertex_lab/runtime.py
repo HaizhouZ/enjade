@@ -757,19 +757,21 @@ class Simulation:
                         cache.guard_partial,
                     ]
                 )
-        saved = [t.clone() for t in tensors]
+        from .storage_snapshot import snapshot_storages
+
+        saved = snapshot_storages(tensors)
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             self._advance()
         torch.cuda.current_stream().wait_stream(stream)
-        for t, x in zip(tensors, saved):
+        for t, x in saved:
             t.copy_(x)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             self._advance()
-        for t, x in zip(tensors, saved):
+        for t, x in saved:
             t.copy_(x)
         self.graph = graph
 

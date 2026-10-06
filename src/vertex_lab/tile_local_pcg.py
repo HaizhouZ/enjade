@@ -18,158 +18,223 @@ from .tile_plane_store import plane_force
 
 
 @T.macro
-def elastic_action(kind, element, material, dt, direction, world, acc):
+def elastic_action(
+    kind, element, material, dt, direction, world, acc, cache=None, prepare=False
+):
     dim = 2 if kind == 0 else 3
     if material.flags & 1 != 0:
         geometry = T.alloc_local((8, 3), "float32")
-        elastic_geometry(kind, element.positions, material.rest_inverse, geometry)
-        m = T.alloc_local((dim,), "float32")
-        v = T.alloc_local((dim, 3), "float32")
-        ga = T.alloc_local((3,), "float32")
-        fa = T.alloc_local((3,), "float32")
-        p = T.alloc_local((dim + 1, 3), "float32")
-        for c in T.unroll(dim + 1):
-            for i in T.unroll(3):
-                p[c, i] = direction[element.vertices[c, 0], i, world]
-        for a in T.unroll(dim):
-            m[a] = 0
-            for b in T.unroll(dim):
-                m[a] += material.rest_inverse[b * dim + a] * (
-                    T.float32(element.corner == b + 1) - T.float32(element.corner == 0)
-                )
-            for i in T.unroll(3):
-                v[a, i] = 0
-                for b in T.unroll(dim):
-                    v[a, i] += material.rest_inverse[b * dim + a] * (
-                        p[b + 1, i] - p[0, i]
-                    )
-        trace = T.alloc_var("float32", init=0)
-        for i in T.unroll(3):
-            ga[i], fa[i] = 0, 0
-            for a in T.unroll(dim):
-                ga[i] += m[a] * geometry[3 + a, i]
-                fa[i] += m[a] * geometry[a, i]
-                trace += geometry[3 + a, i] * v[a, i]
-        dv = T.alloc_local((3,), "float32")
-        damp = T.alloc_local((dim,), "float32")
-        for i in T.unroll(3):
-            dv[i] = 0
-            for a in T.unroll(dim):
-                dv[i] += m[a] * v[a, i]
-        for a in T.unroll(dim):
-            damp[a] = 0
-            if material.flags & 2 != 0:
+        if cache is None or prepare:
+            for a in T.unroll(8):
                 for i in T.unroll(3):
-                    damp[a] += geometry[a, i] * dv[i] + fa[i] * v[a, i]
+                    geometry[a, i] = 0
+            elastic_geometry(kind, element.positions, material.rest_inverse, geometry)
+        else:
+            for a in T.unroll(8):
+                for i in T.unroll(3):
+                    geometry[a, i] = cache[element.index, a * 3 + i]
         normal = T.alloc_local((3,), "float32")
         correction = T.alloc_local((5,), "float32")
         normal_action = T.alloc_var("float32", init=0)
         if kind == 0:
-            membrane_tangent_coefficients(
-                geometry,
-                material.coefficients[0],
-                material.coefficients[3] * (geometry[7, 0] - material.coefficients[4]),
-                normal,
-                correction,
-            )
-            for i in T.unroll(3):
-                normal_action += normal[i] * (
-                    (m[0] * correction[0] + m[1] * correction[1]) * v[0, i]
-                    + (m[0] * correction[1] + m[1] * correction[2]) * v[1, i]
+            if cache is None or prepare:
+                membrane_tangent_coefficients(
+                    geometry,
+                    material.coefficients[0],
+                    material.coefficients[3]
+                    * (geometry[7, 0] - material.coefficients[4]),
+                    normal,
+                    correction,
                 )
-        for i in T.unroll(3):
-            value = T.alloc_var(
-                "float32",
-                init=material.coefficients[3] * ga[i] * trace
-                + material.coefficients[0] * dv[i],
-            )
-            for a in T.unroll(dim):
-                if material.flags & 2 != 0:
-                    value += (
-                        (2 * material.coefficients[2] / dt) * geometry[a, i] * damp[a]
-                    )
+            else:
+                for i in T.unroll(3):
+                    normal[i] = cache[element.index, 24 + i]
+                for i in T.unroll(5):
+                    correction[i] = cache[element.index, 27 + i]
+        if prepare:
+            for a in T.unroll(8):
+                for i in T.unroll(3):
+                    cache[element.index, a * 3 + i] = geometry[a, i]
             if kind == 0:
-                value += (correction[3] - material.coefficients[0]) * dv[i]
-                value += correction[4] * (
-                    m[0]
-                    * (
-                        v[1, (i + 1) % 3] * normal[(i + 2) % 3]
-                        - v[1, (i + 2) % 3] * normal[(i + 1) % 3]
+                for i in T.unroll(3):
+                    cache[element.index, 24 + i] = normal[i]
+                for i in T.unroll(5):
+                    cache[element.index, 27 + i] = correction[i]
+        else:
+            m = T.alloc_local((dim,), "float32")
+            v = T.alloc_local((dim, 3), "float32")
+            ga = T.alloc_local((3,), "float32")
+            fa = T.alloc_local((3,), "float32")
+            p = T.alloc_local((dim + 1, 3), "float32")
+            for c in T.unroll(dim + 1):
+                for i in T.unroll(3):
+                    p[c, i] = direction[element.vertices[c, 0], i, world]
+            for a in T.unroll(dim):
+                m[a] = 0
+                for b in T.unroll(dim):
+                    m[a] += material.rest_inverse[b * dim + a] * (
+                        T.float32(element.corner == b + 1)
+                        - T.float32(element.corner == 0)
                     )
-                    + m[1]
-                    * (
-                        normal[(i + 1) % 3] * v[0, (i + 2) % 3]
-                        - normal[(i + 2) % 3] * v[0, (i + 1) % 3]
+                for i in T.unroll(3):
+                    v[a, i] = 0
+                    for b in T.unroll(dim):
+                        v[a, i] += material.rest_inverse[b * dim + a] * (
+                            p[b + 1, i] - p[0, i]
+                        )
+            trace = T.alloc_var("float32", init=0)
+            for i in T.unroll(3):
+                ga[i], fa[i] = 0, 0
+                for a in T.unroll(dim):
+                    ga[i] += m[a] * geometry[3 + a, i]
+                    fa[i] += m[a] * geometry[a, i]
+                    trace += geometry[3 + a, i] * v[a, i]
+            dv = T.alloc_local((3,), "float32")
+            damp = T.alloc_local((dim,), "float32")
+            for i in T.unroll(3):
+                dv[i] = 0
+                for a in T.unroll(dim):
+                    dv[i] += m[a] * v[a, i]
+            for a in T.unroll(dim):
+                damp[a] = 0
+                if material.flags & 2 != 0:
+                    for i in T.unroll(3):
+                        damp[a] += geometry[a, i] * dv[i] + fa[i] * v[a, i]
+            if kind == 0:
+                for i in T.unroll(3):
+                    normal_action += normal[i] * (
+                        (m[0] * correction[0] + m[1] * correction[1]) * v[0, i]
+                        + (m[0] * correction[1] + m[1] * correction[2]) * v[1, i]
                     )
+            for i in T.unroll(3):
+                value = T.alloc_var(
+                    "float32",
+                    init=material.coefficients[3] * ga[i] * trace
+                    + material.coefficients[0] * dv[i],
                 )
-                value -= normal[i] * normal_action
-            acc[i] += material.measure * value
+                for a in T.unroll(dim):
+                    if material.flags & 2 != 0:
+                        value += (
+                            (2 * material.coefficients[2] / dt)
+                            * geometry[a, i]
+                            * damp[a]
+                        )
+                if kind == 0:
+                    value += (correction[3] - material.coefficients[0]) * dv[i]
+                    value += correction[4] * (
+                        m[0]
+                        * (
+                            v[1, (i + 1) % 3] * normal[(i + 2) % 3]
+                            - v[1, (i + 2) % 3] * normal[(i + 1) % 3]
+                        )
+                        + m[1]
+                        * (
+                            normal[(i + 1) % 3] * v[0, (i + 2) % 3]
+                            - normal[(i + 2) % 3] * v[0, (i + 1) % 3]
+                        )
+                    )
+                    value -= normal[i] * normal_action
+                acc[i] += material.measure * value
 
 
 @T.macro
-def bending_action(element, material, dt, length_scale, direction, world, acc):
-    if (
-        material.flags & 1 != 0
-        and element.vertices[0, 0] >= 0
-        and element.vertices[1, 0] >= 0
-    ):
-        # All four gradients share the edge and two triangle normals. Contract
-        # them with p before selecting the output row; no angle is needed by Ap.
-        edge = T.alloc_local((3,), "float32")
-        eh = T.alloc_local((3,), "float32")
-        a = T.alloc_local((3,), "float32")
-        b = T.alloc_local((3,), "float32")
-        c = T.alloc_local((3,), "float32")
-        d = T.alloc_local((3,), "float32")
-        n1 = T.alloc_local((3,), "float32")
-        n2 = T.alloc_local((3,), "float32")
-        grad = T.alloc_local((4, 3), "float32")
-        for i in T.unroll(3):
-            edge[i] = element.positions[3, i] - element.positions[2, i]
-        le = T.sqrt(dot(edge, edge))
-        if le >= 1e-6 * length_scale:
-            inv_le = 1 / le
+def bending_action(
+    element,
+    material,
+    dt,
+    length_scale,
+    direction,
+    world,
+    acc,
+    cache=None,
+    prepare=False,
+):
+    if prepare:
+        for i in T.unroll(13):
+            cache[element.index, i] = 0
+    if cache is not None and not prepare:
+        value = T.alloc_var("float32", init=0)
+        for corner in T.unroll(4):
             for i in T.unroll(3):
-                eh[i] = edge[i] * inv_le
-                a[i] = element.positions[2, i] - element.positions[0, i]
-                b[i] = element.positions[3, i] - element.positions[0, i]
-                c[i] = element.positions[3, i] - element.positions[1, i]
-                d[i] = element.positions[2, i] - element.positions[1, i]
-            cross(a, b, n1)
-            cross(c, d, n2)
-            l1 = T.sqrt(dot(n1, n1))
-            l2 = T.sqrt(dot(n2, n2))
-            if (
-                l1 >= 1e-6 * length_scale * length_scale
-                and l2 >= 1e-6 * length_scale * length_scale
-            ):
-                da, db, dc, dd = dot(eh, a), dot(eh, b), dot(eh, c), dot(eh, d)
-                value = T.alloc_var("float32", init=0)
-                inv_l1, inv_l2 = 1 / l1, 1 / l2
-                for i in T.unroll(3):
-                    n1[i] *= inv_l1
-                    n2[i] *= inv_l2
-                    grad[0, i] = n1[i] * (-le * inv_l1)
-                    grad[1, i] = n2[i] * (-le * inv_l2)
-                    grad[2, i] = n1[i] * (db * inv_l1) + n2[i] * (dc * inv_l2)
-                    grad[3, i] = n1[i] * (-da * inv_l1) + n2[i] * (-dd * inv_l2)
-                for corner in T.unroll(4):
-                    for i in T.unroll(3):
-                        value += (
-                            grad[corner, i]
-                            * direction[element.vertices[corner, 0], i, world]
-                        )
-                stiffness = material.rest_length * (
-                    material.stiffness
-                    + T.if_then_else(
-                        material.flags & 2 != 0
-                        and T.int32(material.previous_valid) != 0,
-                        material.damping / dt,
-                        0.0,
-                    )
+                value += (
+                    cache[element.index, corner * 3 + i]
+                    * direction[element.vertices[corner, 0], i, world]
                 )
+        for i in T.unroll(3):
+            acc[i] += (
+                cache[element.index, 12]
+                * cache[element.index, element.corner * 3 + i]
+                * value
+            )
+    else:
+        if (
+            material.flags & 1 != 0
+            and element.vertices[0, 0] >= 0
+            and element.vertices[1, 0] >= 0
+        ):
+            # All four gradients share the edge and two triangle normals. Contract
+            # them with p before selecting the output row; no angle is needed by Ap.
+            edge = T.alloc_local((3,), "float32")
+            eh = T.alloc_local((3,), "float32")
+            a = T.alloc_local((3,), "float32")
+            b = T.alloc_local((3,), "float32")
+            c = T.alloc_local((3,), "float32")
+            d = T.alloc_local((3,), "float32")
+            n1 = T.alloc_local((3,), "float32")
+            n2 = T.alloc_local((3,), "float32")
+            grad = T.alloc_local((4, 3), "float32")
+            for i in T.unroll(3):
+                edge[i] = element.positions[3, i] - element.positions[2, i]
+            le = T.sqrt(dot(edge, edge))
+            if le >= 1e-6 * length_scale:
+                inv_le = 1 / le
                 for i in T.unroll(3):
-                    acc[i] += stiffness * grad[element.corner, i] * value
+                    eh[i] = edge[i] * inv_le
+                    a[i] = element.positions[2, i] - element.positions[0, i]
+                    b[i] = element.positions[3, i] - element.positions[0, i]
+                    c[i] = element.positions[3, i] - element.positions[1, i]
+                    d[i] = element.positions[2, i] - element.positions[1, i]
+                cross(a, b, n1)
+                cross(c, d, n2)
+                l1 = T.sqrt(dot(n1, n1))
+                l2 = T.sqrt(dot(n2, n2))
+                if (
+                    l1 >= 1e-6 * length_scale * length_scale
+                    and l2 >= 1e-6 * length_scale * length_scale
+                ):
+                    da, db, dc, dd = dot(eh, a), dot(eh, b), dot(eh, c), dot(eh, d)
+                    value = T.alloc_var("float32", init=0)
+                    inv_l1, inv_l2 = 1 / l1, 1 / l2
+                    for i in T.unroll(3):
+                        n1[i] *= inv_l1
+                        n2[i] *= inv_l2
+                        grad[0, i] = n1[i] * (-le * inv_l1)
+                        grad[1, i] = n2[i] * (-le * inv_l2)
+                        grad[2, i] = n1[i] * (db * inv_l1) + n2[i] * (dc * inv_l2)
+                        grad[3, i] = n1[i] * (-da * inv_l1) + n2[i] * (-dd * inv_l2)
+                    stiffness = material.rest_length * (
+                        material.stiffness
+                        + T.if_then_else(
+                            material.flags & 2 != 0
+                            and T.int32(material.previous_valid) != 0,
+                            material.damping / dt,
+                            0.0,
+                        )
+                    )
+                    if prepare:
+                        for corner in T.unroll(4):
+                            for i in T.unroll(3):
+                                cache[element.index, corner * 3 + i] = grad[corner, i]
+                        cache[element.index, 12] = stiffness
+                    else:
+                        for corner in T.unroll(4):
+                            for i in T.unroll(3):
+                                value += (
+                                    grad[corner, i]
+                                    * direction[element.vertices[corner, 0], i, world]
+                                )
+                        for i in T.unroll(3):
+                            acc[i] += stiffness * grad[element.corner, i] * value
 
 
 @T.macro

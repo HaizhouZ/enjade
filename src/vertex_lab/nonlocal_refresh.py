@@ -1,6 +1,8 @@
 # ruff: noqa: E741
 """Contact prefix publication without an extra offset-add or hash-clear dispatch."""
 
+import torch
+
 from .tile_nonlocal_refresh import (
     make_refresh_tiles,
     make_refresh_scan,
@@ -29,7 +31,12 @@ class NonlocalRefresh:
         scan = make_refresh_scan(worlds=W, n=w.n, ni=w.ni, cap=w.cap, tile=256)
 
         def scan_with_planes(*args):
-            scan(*args, self.plane.counts)
+            scan(
+                *args,
+                self.plane.counts,
+                store.tensors["control"],
+                store.tensors["table_entries"],
+            )
 
         prefix.scan = scan_with_planes
         self.scatter = make_refresh_scatter(
@@ -40,38 +47,44 @@ class NonlocalRefresh:
     def publish(self):
         b, p = (self.batch, self.prefix)
         s = b.contact_slots
-        self.tiles(
-            b.args[0],
-            b.degrees,
-            p.totals,
-            s.tensors["table"],
-            s.tensors["control"],
-            s.tensors["order_offsets"],
-            s.tensors["order_work"],
-        )
-        p.scan(b.args[0], b.count, p.totals, p.bases)
-        self.scatter(
-            b.args[0].view(b.size, -1),
-            b.storage["count"],
-            s.tensors["keys"],
-            s.tensors["ids"],
-            s.tensors["control"],
-            s.tensors["rows"],
-            s.tensors["table"],
-            b.storage["degrees"],
-            b.storage["cursor"],
-            b.compact_local.values["ContactPrevious"],
-            p.bases,
-            self.plane.counts,
-            s.tensors["order_rank"],
-            s.tensors["order_work"],
-        )
-        self.order(
-            b.args[0].view(b.size, -1),
-            s.tensors["keys"],
-            s.tensors["control"],
-            s.tensors["order_offsets"],
-            s.tensors["order_rank"],
-            s.tensors["order_work"],
-            b.storage["cursor"],
-        )
+        with torch.cuda.nvtx.range("stage/contact_refresh/csr_degrees"):
+            self.tiles(
+                b.args[0],
+                b.degrees,
+                p.totals,
+                s.tensors["table"],
+                s.tensors["control"],
+                s.tensors["order_offsets"],
+                s.tensors["order_work"],
+                s.tensors["table_entries"],
+            )
+        with torch.cuda.nvtx.range("stage/contact_refresh/csr_prefix"):
+            p.scan(b.args[0], b.count, p.totals, p.bases)
+        with torch.cuda.nvtx.range("stage/contact_refresh/csr_scatter"):
+            self.scatter(
+                b.args[0].view(b.size, -1),
+                b.storage["count"],
+                s.tensors["keys"],
+                s.tensors["ids"],
+                s.tensors["control"],
+                s.tensors["rows"],
+                s.tensors["table"],
+                b.storage["degrees"],
+                b.storage["cursor"],
+                b.compact_local.values["ContactPrevious"],
+                p.bases,
+                self.plane.counts,
+                s.tensors["order_rank"],
+                s.tensors["order_work"],
+                s.tensors["table_entries"],
+            )
+        with torch.cuda.nvtx.range("stage/contact_refresh/csr_order"):
+            self.order(
+                b.args[0].view(b.size, -1),
+                s.tensors["keys"],
+                s.tensors["control"],
+                s.tensors["order_offsets"],
+                s.tensors["order_rank"],
+                s.tensors["order_work"],
+                b.storage["cursor"],
+            )

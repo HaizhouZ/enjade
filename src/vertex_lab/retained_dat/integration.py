@@ -150,3 +150,38 @@ def metrics(n, rows):
             Status[status_row] = Count[0, 2]
 
     return main
+
+
+@jit
+def make_empty_refresh(worlds, n, ni, cap, layout):
+    """Publish an empty mesh CSR and retain analytic-plane capacity failures."""
+
+    @T.prim_func
+    def main(
+        I: T.Tensor((worlds, ni), "int32"),
+        Count: T.Tensor((worlds, 3), "int32"),
+        Control: T.Tensor((worlds, 4), "int32"),
+        PlaneCounts: T.Tensor((worlds,), "int32"),
+    ):
+        with T.Kernel(T.ceildiv(n + 1, 128), worlds, threads=128) as (block, w):
+            for lane in T.Parallel(128):
+                v = block * 128 + lane
+                if v <= n:
+                    I[w, layout[Field.contact_offsets] + v] = 0
+                if v == 0:
+                    I[w, Field.candidate_count] = 0
+                    I[w, Field.contact_count] = 0
+                    I[w, Field.dat_vertex_count] = 0
+                    Count[w, 0] = 0
+                    Count[w, 1] = 0
+                    if PlaneCounts[w] > cap:
+                        T.atomic_or(Count[w, 2], 1)
+                    if Control[w, 0] < 2147483647:
+                        Control[w, 0] += 1
+                    else:
+                        T.atomic_or(Count[w, 2], 2)
+                    Control[w, 1] = 0
+                    Control[w, 2] = 0
+                    Control[w, 3] = 0
+
+    return main

@@ -26,6 +26,7 @@ def make_refresh_tiles(cap, n, ni, tile, worlds, layout):
         Control: T.Tensor((worlds, 4), "int32"),
         OldOffsets: T.Tensor((worlds, 2, n + 1), "int32"),
         OrderWork: T.Tensor((worlds, 8 * cap), "int32"),
+        TableEntries: T.Tensor((worlds, cap + 1), "int32"),
     ):
         with T.Kernel(jobs, worlds) as (block, world):
             values = T.alloc_shared((tile,), "int32")
@@ -52,11 +53,11 @@ def make_refresh_tiles(cap, n, ni, tile, worlds, layout):
                         entry = (step * jobs + block) * tile + j
                         if entry < old_extent:
                             OrderWork[world, entry] = -1
-                for step in T.serial(T.ceildiv(hash_size, jobs * tile)):
+                for step in T.serial(T.ceildiv(TableEntries[world, cap], jobs * tile)):
                     for j in T.Parallel(tile):
                         entry = (step * jobs + block) * tile + j
-                        if entry < hash_size:
-                            Table[world, entry] = cap
+                        if entry < TableEntries[world, cap]:
+                            Table[world, TableEntries[world, entry]] = cap
 
     return main
 
@@ -73,6 +74,8 @@ def make_refresh_scan(cap, n, ni, tile, worlds):
         Totals: T.Tensor((worlds, blocks), "int32"),
         Bases: T.Tensor((worlds, blocks), "int32"),
         PlaneCounts: T.Tensor((worlds,), "int32"),
+        Control: T.Tensor((worlds, 4), "int32"),
+        TableEntries: T.Tensor((worlds, cap + 1), "int32"),
     ):
         with T.Kernel(worlds) as world:
             values = T.alloc_fragment((extent,), "int32")
@@ -88,6 +91,10 @@ def make_refresh_scan(cap, n, ni, tile, worlds):
             AllI[world * ni + Field.contact_count] = T.min(Count[world * 3 + 1], cap)
             if Count[world * 3 + 1] + PlaneCounts[world] > cap:
                 T.atomic_or(Count[world * 3 + 2], 1)
+            if Control[world, 3] != 0:
+                # All old occupied locations were cleared by the preceding
+                # kernel. Never reset this in that parallel clearing kernel.
+                TableEntries[world, cap] = 0
 
     return main
 
@@ -116,6 +123,7 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds):
         PlaneCounts: T.Tensor((worlds,), "int32"),
         OrderRank: T.Tensor((worlds, 4 * cap), "int32"),
         OrderWork: T.Tensor((worlds, 8 * cap), "int32"),
+        TableEntries: T.Tensor((worlds, cap + 1), "int32"),
     ):
         with T.Kernel(jobs, worlds) as (bx, world_block):
             world = world_block
@@ -182,6 +190,16 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds):
                                     previous = T.atomic_min(
                                         Table[world, location], value, return_prev=True
                                     )
+                                    if previous == cap:
+                                        entry = T.atomic_add(
+                                            TableEntries[world, cap],
+                                            1,
+                                            return_prev=True,
+                                        )
+                                        if entry < cap:
+                                            TableEntries[world, entry] = location
+                                        else:
+                                            T.atomic_or(Counts[world, 2], 1)
                                     value = T.max(value, previous)
                                     location = location + 1 & size - 1
                                     attempts += 1

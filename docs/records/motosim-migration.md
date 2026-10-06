@@ -1531,3 +1531,304 @@ compare_materials.py生成409帧四格同步video、comparison.json/png，摄像
 诊断回放改为直接读取trajectory.npz的已保存joint_control；新旧setup不再相互污染。单outer反事实分支未支持joint dual更新，机器人输入现在显式拒绝该可选分支，普通完整trace不受影响。本次没有更改力律/材料/预算/生产求解行为。
 
 验证：ruff format/check、git diff --check通过；check_inputs六场景通过；check_membrane_geometry 214cases（64个精确共线旋转、12个旋转静态）通过；check_moving_plane W1/W8/刚体曲率/3次graph重放通过；对旧single-gripper-half第30帧重放，保存控制恢复后q/pose逐位一致，全部force/AL oracle通过（未启用忽略oracle失败选项）。日志results/cleanup-{membrane,dat,replay}.log。408步新setup采用上轮已通过结果，本次未改模拟行为，未重跑无关视频。提交范围含当前膜切线修复、两passDAT、setup及必要回归/文档；VID003保持open。
+
+### 当前setup速度统计（2026-10-05）
+用户要求统计速度；只读profiling，不调整实现或场景。
+- [x] Nsight Systems 2025.3.2 CUDA/NVTX全408步graph级追踪，排除编译/初始化/捕获/预热和视频生成。
+- [x] 冻结第240帧6次node级graph回放，以逐kernel签名匹配eager顺序归因；全部q/pose与已保存轨迹逐位一致。
+
+配置：commit f2d3798，RTX4060 Laptop、接电；W1，121布顶点/总169顶点，6刚体6关节，20outer×10actions（RF+9PCG），dt1/120，cache/contact capacity262144。全程final q/pose逐位一致。408步Simulation.step NVTX平均9.03905ms，中位8.96945ms，P95 10.19314ms，范围7.06324–11.37195ms；GPU graph平均8.75182ms，含控制提交全段3.70496s（step范围累计3.68793s），约110.63步/s。不含视频/逐帧状态导出与contact诊断。
+
+分项是独立的第240帧node追踪6次均值（带node profiling扰动，不与9.04ms相加）：PCG+RF含刚体/关节action 5.71984ms；DAT搜索/几何/接受2.06173ms；软体/接触/刚体/关节装配.689087ms；physical contact refresh .503496ms；其余状态/关节/未细分kernel .866817ms；kernel合计9.84096ms，kernel外范围1.63587ms，整步11.47683ms，2361kernels。kernel外包含间隙、同步及host检查，不能全部称归约成本。原始报告、SQLite、脚本、各帧/分项与验证结果results/timing-setup-v1/summary.json等；无手工计时。此次只测当前小场景，不冒充6600顶点原抓取或W8结果。
+
+### 小型混合场景全面性能优化（2026-10-05）
+用户指出121布顶点+6刚体9.04ms太慢，授权优化。保持当前setup/material/20×10RF/接触力律、DAT接受预算、失败检测与完整408步物理任务。
+- [ ] 定位并优化软体中心调度、稀疏接触action、刚体/关节kernel依赖、RF归约及DAT固定并行度。
+- [ ] 冻结状态验证耦合action/初始化、W1/W8相关回归；完整408步检查抓取/形变。
+- [ ] Nsight同配置复测整段与分项，仅保留有收益且通过检查的改动。
+原测量results/timing-setup-v1；禁止用降低迭代数、改变模型、跳过零响应候选或缩小安全容量制造提速。
+
+用户纠正：不要小场景特判，要求成体系cost model和针对性布局。已撤回按G<=256选择缓存/中心数的未验收变更；独立关节融合候选保存在results/timing-setup-v1/pending-joint-fusion.patch，生产src恢复f2d3798。未将这次候选吞吐结果冒充最终优化。后续先统一材料/接触/刚体/关节/归约依赖和W1/W8资源成本建模，再选择布局；生产合同不预先纳入未验证调度。
+
+成体系cost model首轮证据：results/cost-model-20261005/inventory.py/json从真实编译前plan统计W1/W8。121软点组W1材料逻辑线程2/128，W8为16/128；6603点原抓取的5625点膜/弯曲组W1为16/32、W8为128/128，而462点tet组和516点混合组仍分别为2/128（W1）或16/128（W8）。这不是只发生于小场景，而是“低block数材料组继承128接触worker布局”的系统问题。这里是静态逻辑线程比例，不冒充硬件occupancy。
+
+使用此前用户授权的管理员权限，以root运行Nsight Compute（普通用户ERR_NVGPUCTRPERM；未修改驱动/系统配置）。对f2d3798冻结第240帧的material action（基准operator逐位相同）采集15pass硬件计数器：128blocks×128threads，70regs/thread，shared约1.58KB；平均active lanes4.80/warp、非predicate-off4.18/warp；82.17% scheduler cycles无eligible warp；barrier wait占采样warp等待约64.6%；DRAM吞吐2.30%、5.86GB/s，L1命中85.65%、L2命中72.27%；无local spill。Ncu replay时钟1.54GHz、单kernel22.34us，不能当作Nsight Systems生产action耗时或推算其82%可实现加速。证据支持优先修正phase线程布局/同步，不能称该kernel已达到DRAM带宽极限。
+
+数学模型docs/math/solver-cost-model.md区分issued instructions/有效lane、各级memory transactions、dependency/barrier、resource occupancy和critical path；拟定布局docs/contracts/solver-layout-design.md给出material/contact/body/joint/RF/DAT的数据所有者、布局和融合依赖。此为未晋升设计：还缺多规模校准系数、候选布局性能与留出样本预测误差，不把文档等同完成性能优化。待验收joint fusion patch仅保留results中；生产src与f2d3798一致。
+
+
+### 2026-10-05 — execute workload/layout optimization
+
+User: "做". Continue the systematic cost-model request; do not use scene-name or particle-count shortcuts. Protect the 6603-vertex throughput path.
+
+- [ ] Implement and verify body-owned contact/plane/joint action without producer partial round trips.
+- [ ] Measure material/contact worker alternatives and select using workload/resource evidence.
+- [ ] Nsight whole-step timings across demos, with original grasp W1/W8 regression.
+- [ ] Record actual speedup and remaining floor; do not claim the requested 10–100x expectation achieved without evidence.
+
+Body action changes the fixed FP32 reduction tree only. Physics, budgets, DAT, contact persistence and controls remain unchanged. Baseline: `results/timing-setup-v1`, cost evidence: `results/cost-model-20261005`.
+
+User correction: "像小例子你应该思考如何塞进一个block内避免通信". Move the optimization boundary to the complete coupled local solve. Phase-level improvements above do not fulfill this request. Implement resource-qualified block residency; retain distributed execution for worksets that do not fit. Mathematical RF/PCG, outer budgets, AL and DAT stay unchanged.
+
+- [ ] Complete local residency and resource eligibility.
+- [ ] Coupled/RF oracle and deterministic W1/W8 replay.
+- [ ] Complete-local and full-demo timing; preserve large-world throughput.
+
+Implementation/evidence update (2026-10-05):
+- Body-owned contact/plane/joint action and frozen ten-coefficient inertia reuse implemented. Standalone body and four-joint-type coupled operator oracles passed. Frozen current-gripper action relative L2 error 3.37e-8; assembly RHS/inverses unchanged. Removed eager registration of unused former action chunks/reducers.
+- Material workers use unused lanes of each existing owner warp, leaving center/grid ownership fixed. Complete W1 demo Nsight step means, f2d3798 / phase-optimized: two_gripper 8.985/6.945ms; sandwich 8.090/7.081ms; ground_box 8.944/8.359ms; box_stack 4.342/4.384ms; free_flyer 2.461/2.337ms. No assertion of 10–100x. Geometry audits passed for these runs; two_robot_contact fails DAT in both paths and remains unresolved.
+- Original grasp profile uses its actual cache capacity1048576 (an earlier harness default262144 caused invalid overflow runs; those are excluded). W1 full204 accepted: baseline18.636ms / phase-optimized16.291ms. BaselineW8 full20449.863ms; optimizedW8 interrupted by concurrent source refactoring during Python macro inspection and must be rerun. Do not use that failed run as a performance result.
+- Resident complete-local implementation is an explicit candidate, not default dispatch. It keeps RF, all inner actions/updates, vectors and world reductions inside one block. Static resources include geometry factors and corner-action shared scratch, actual device thread/shared limits; large worlds are rejected before compilation. No reduced iterations or omitted contacts.
+- Early resident schedules on the historical frozen gripper local: distributed203.3us versus resident357.0us; geometry-factor cache alone413us; four material workers/two body warps287.3us; element-owned actions274.5us. These are failed performance candidates, not claimed improvements.
+- During widening, TileLang replicated a fragment with extent smaller than block threads, causing multiple shared X+= writers. Fixed by giving reduction/update fragments at least the full block-thread extent. Prior unguarded variants are not valid production candidates even when one run passed tolerance. The checked-in test now verifies deterministic replay as well as distributed local displacement/residual/RF history/diagnostics.
+- Explicit synchronization candidate on freshly replayed current setup f240: distributed158.6us, resident209.2us (100 Nsight graph samples). This input is not the historical frozen snapshot and must not be compared directly against its203us baseline. W1 output relative errors below3e-5, exact repeat history. W8 and full-trajectory validation pending. No promotion of the slower W1 cloth schedule.
+
+User correction (2026-10-05): “你别只优化个求解啊 全部流程都优化”. The acceptance unit is the complete timestep. Stop spending further iterations exclusively on local RF/PCG candidates. Preserve the candidate evidence, but do not mark the task complete from local timings.
+
+Requested workflow, in order:
+- [ ] Prediction and beginning-of-step state: eliminate redundant copies/publications and empty work.
+- [ ] Contact search/geometry, persistent identities, ordering and CSR publication: model real work and communication, preserving all required pairs.
+- [ ] Material/contact/body/joint assembly and complete RF/PCG: carry the current local candidate only where complete-step evidence justifies it.
+- [ ] Trial publication, joint/contact AL updates: combine compatible owners and avoid reloading published state.
+- [ ] DAT preparation, search, two-pass acceptance, anchor publication: preserve safety/curvature and optimize the entire dependency chain.
+- [ ] Final committed poses/coordinates/velocities, counts and error reporting: publish once at the required boundary.
+- [ ] Nsight complete-step W1/W8 across the demos and original6603 path; report the full cost table and full trajectories. No reduced physical or iteration budgets.
+
+### 2026-10-05 — complete-flow optimization, not local-only
+
+Implemented topology/resource-qualified nonlocal work:
+- Resident BVH growth uses preplanned bottom-up node IDs. Only the nodes of each level are visited; an inactive cache resets query size without loading/writing the tree. Shared bound/dirty footprint, not vertex-count threshold, selects eligibility. General ancestor path remains for larger trees.
+- Trial/body publication, anchor-bind/body motion/curvature, anchor-accept/body publication and final commit join in a resource-qualified world block. Same point macros serve distributed and joined owners.
+- Analytic plane AL and mesh-slot AL share one loaded trial geometry, retaining every live slot, Coulomb projection, episode decay and stiffness growth. Count clear and count publication are integrated.
+- DAT count/header reset, acceptance initialization and analytic-plane curvature caps share a block with an explicit initialization/atomic-min barrier. The actual two-pass pair acceptance is unchanged.
+- A static contact-support proof eliminates mesh search/geometry/slot matching/CSR/action dispatches only when a pure rigid topology has no allowed distinct-body pair. Soft vertices or any unfiltered pair retain the full mesh path. Plane dynamics, friction, DAT curvature and capacity/failure gates remain. This is not removal of zero-force contact stiffness.
+- Added CSR substage NVTX ownership; attribution now separates body action, joint, RF/vector, state/AL and search costs.
+
+Verification:
+- `check_small_tree_grow.py`: exact bounds/dirty/query sizes for W1/W8, VT/EE, curved/linear, incremental and inactive updates against ancestor propagation.
+- `check_outer_transitions.py`: W1/W8 distinct-world loaded states, all visible phase buffers exactly equal for distributed/joined vertex/body transitions, failed diagnostic gating, plane/mesh AL and DAT preparation.
+- Full W1 trajectories: two_gripper408, sandwich100, ground_box120, box_stack40, free_flyer240. All q/pose arrays exactly equal to phase-optimized-v2 before the nonlocal changes. Finite and available geometry audits pass; pure rigid cases have no cloth geometry audit, so an empty audit dictionary is not an intersection certificate.
+- W8 two_gripper408 and original6603 grasp W1/W8 full204 completed without solver errors. Original W1 q exactly equals phase-optimized-v2. Original W8 versus f2d3798 has substantial trajectory differences (maximum17.486cm, final RMS5.746cm over vertices), not attributable yet to this nonlocal refactor rather than earlier material reduction changes; retain as open physical-equivalence issue. Both baseline/current W1/W8 satisfy the existing >=50mm tracked-patch hold-height criterion (current W8 minimum261.919mm). Timing harness did not log bilateral forces; do not claim the full force/strain/inversion grasp certificate from timing alone.
+
+Nsight Systems complete-step means at unchanged budgets (phase-optimized-v2 -> complete-flow, ms): two_gripper6.945->6.331; sandwich7.081->6.780; ground_box8.359->8.170; box_stack4.384->4.252; free_flyer2.337->2.024 before empty-graph elimination, then1.406 with elimination and exactly equal240-frame q/pose. W8 two_gripper9.345ms. Original6603 W1 full-flow16.432ms (earlier phase16.291; ~0.9% difference), W8 full-flow48.206ms versus f2d3798 49.863ms. Clocks are not locked; these are measured values, not guarantees or 10–100x claims.
+
+Separate same-frame node attribution at current-gripper f240: kernel count1961->1754, summed GPU kernels7.779->6.923ms, BVH grow .972->.256ms (v1 measurement). Node instrumentation perturbs elapsed time; do not substitute its8.727ms for full-trajectory graph6.331ms. Source reports, raw .nsys-rep, SQLite, verified per-stage signatures, trajectories and source manifest are under `results/cost-model-20261005/`. Full cost-model coefficient calibration and whole-timestep residency remain open; phase fusion alone does not fulfill the user's10–100x expectation.
+
+Final checks for this nonlocal change:
+- Original6603 W8 complete204 replay using `pre-fullflow-src` is **bitwise equal** to `grasp-fullflow-w8` (max coordinate difference0). This isolates the large baseline-vs-current morphology difference to the earlier phase-optimization state; the new nonlocal transitions do not cause it. The earlier phase-level physical-equivalence question remains open, not a full grasp-force certificate.
+- Empty-mesh single-body W8 full240 completes, Nsight step1.512ms / graph1.334ms; W1 step1.406ms / graph1.235ms. W1/W8 saved q and pose arrays are bitwise equal, as are W1 before/after empty-graph elimination.
+- Found a TileLang StorageRewrite scalar-read type failure at large packed per-world strides (reproducer ni1364236, nf69716, W8, n8+B1). Disabling vectorization and explicit thread mapping alone did not fix it. Binding per-world packed integer/scalar views before plane-owner/reference reads fixes compilation without changing array storage or formulas. No third-party library or global compiler flags changed. Added `check_dat_prepare.py`: W1/W8 exact separated/fused plane caps and publication, distinct world caps, large-stride compilation. Both pass.
+- Re-ran `check_outer_transitions.py` after that address change: W1/W8 exact AL/DAT/transition buffers and failure gating still pass. `ruff check` and `git diff --check` pass. Kernel construction now omits unused separated preparation/relax stages; separated preparation can still be built explicitly for the oracle.
+- Profiling harness now records recursive source hashes (including retained_dat) and selected phase execution plans for subsequent runs. No newly claimed throughput comes from manual wall-clock timing.
+
+Status: the new complete-flow changes have equivalent trajectories in the measured W1 demos and originalW1/W8 and passed phase oracles. The full performance task remains open: current improvements are not10–100x, cost coefficients are not yet calibrated across all scales, and the entire timestep is not resident in one block. The slower cloth resident-local candidate remains explicitly opt-in, not the production schedule.
+
+### 2026-10-05 — Newton MJWarp throughput reference
+
+User requests Newton's MJWarp interface on the same rigid scenes, followed by performance comparison/alignment whose architecture must extend to FEM–rigid coupling. This continues the complete-flow performance task; rigid-only speed is not completion.
+
+- [x] Build the reference from the existing scene geometry, mass, inertia, gravity and timestep; record contact/solver differences rather than claim identical equations.
+- [x] Nsight complete-step latency and world-steps/s for W1/W8 and larger batches, including collision detection and Newton state conversion. Record actual constraint counts/iterations and resource capacities.
+- [x] Locate execution/work differences using the installed MJWarp implementation and node traces.
+- [ ] Implement measured improvements in shared execution machinery, then check mixed FEM scenes and protect original6603 W1/W8 throughput.
+
+Relevant contracts: solver-layout-design, local-only-pcg, multi-rigid-body-proposal, robot-articulation; mathematical cost reference: solver-cost-model. Do not replace mixed FEM by MuJoCo flex or infer throughput equality from different iteration/contact workloads. Compare complete GPU graphs and synchronized API costs separately. Compilation, warmup, rendering and trajectory export remain excluded.
+
+Reference implementation and measurements:
+- Implemented `tests/motosim/profile_newton_mjwarp.py` using the installed Newton `SolverMuJoCo(use_mujoco_cpu=False, use_mujoco_contacts=True)`. Newton1.3.0, MuJoCo/MJWarp3.8.1, Warp1.15.0; source hashes and version metadata saved. Rigid source boxes, poses, masses, inertias, gravity, timestep and initial free-joint velocity come from the same `scenes.build`; asserts check the export. Native box and source convex-mesh variants are explicit. Native MuJoCo contact softness, damping, zero shape inflation and convergence differ from VertexLab AL/DAT; this is a throughput reference, not an equal-equation/accuracy claim.
+- Nsight Systems graph traces include collision detection, native solve, integration and Newton state import/export. Complete synchronized NVTX API times are also saved. VertexLab graph timing includes physical stages and device health, while its API time additionally includes external status clearing/readback. No CPU rendering/export is in either interval. GPU clocks are not locked. Do not infer a kernel time by summing overlapping concurrency traces.
+- Reference full-trajectory GPU graph means (ms), W1/W8/W64/W512: box stack .273347/.290089/.394279/.631937; free flyer .184087/.185170/.202203/.300423. These are 40 and240 steps respectively; the drop includes both flight and ground contact. W512 aggregate throughput is .810M and1.704M world-steps/s, not per-world Hz. Box mean actual Newton iterations are ~1.3–1.5, with at most48 scalar constraints/world; budgets are not equivalent to our fixed20×5.
+- Additional complete-trajectory native-convex-mesh box reference W8: .419312ms GPU graph versus primitive-box .290089ms. It uses the source triangles/vertices, not a different box surface; manifold/iteration differences remain. Even this mesh reference is much faster than our3.762ms W8 resident candidate.
+
+Implemented alignment experiments and storage fix:
+- Found `_advance` serializes complete independent RuntimeBatch executions, with at most8 worlds/batch. Added explicitly installed `batch_execution.ConcurrentBatches`: caller-stream fork, whole existing pipeline per batch on bounded streams, then caller join. Includes FEM, joints, contact, AL, DAT and final publication; does not modify their kernels, budgets or laws. Independent experiment contract `batch-execution-experiment.md`; no unmeasured default policy was promoted.
+- Combined this with the already explicit resident-local candidate for rigid tests. The slower mixed-cloth resident-local layout remains disabled. Rigid candidate gains therefore cannot be attributed wholly to the general FEM scheduling change.
+- Pure rigid reference tests use search capacity4096 rather than262144: source box topology has at most N*T+E*E=3780 raw directed primitive pairs (free flyer420). This is a geometric upper bound, not dropping candidates. W1 box trajectory with4096 is exactly the earlier262144 trajectory. Physical contact capacity4096, radius and all20×5 actions remain unchanged.
+- W16 mixed capture initially OOMed during repeated aliased `t.clone()` backups. Added `storage_snapshot.snapshot_storages`, one raw-byte backup per underlying device allocation, preserving views/strides and restoring original storage. CPU/CUDA overlapping/strided/dtype-alias oracle passes. W16 current mixed model now captures without reducing262144 capacities: allocated3.346GB, peak6.387GB. Storage still scales poorly (~209MB/world); the snapshot fix does not solve live contact workspace scale.
+
+Measured VertexLab complete GPU graph means (ms), serial / concurrency-only / concurrency+resident:
+
+| Scene | Worlds | Serial | Concurrent batches | Concurrent + resident local |
+|---|---:|---:|---:|---:|
+| box_stacking |64|30.5411|7.3517|6.0224|
+| free_flyer_drop |64|10.0772|2.0156|1.2647|
+| two_gripper_grasping,121 FEM vertices+6 bodies+6 joints,20×10 |16|18.2547|13.2198|not adopted|
+
+W1/W8 rigid resident complete graph: box3.1484/3.7623ms versus serial4.0957/4.8663; free .8796/.8975 versus1.2738/1.3244. The best measured W64 candidates still trail MJWarp by15.3× (boxes) and6.25× (drop). Mixed scheduling improves1.38×, not MJWarp-level throughput.
+
+Verification:
+- W1/W8/W64 rigid baseline vs resident/concurrent candidates: full saved world0 trajectories and all-world final q/poses are bitwise equal. No solver error.
+- Mixed W16 complete408: serial/concurrent saved q/pose trajectories and all-world final outputs bitwise equal; existing cloth-inside-box/strain/area checks pass. Initial x-force perturbation was constrained away, so this test alone does not certify distinct-world arithmetic.
+- Additional128-step mixed W16 test uses distinct z forces .001*(world+1)N. Final world0/world15 poses differ1.47894e-6 while serial and concurrent outputs are bitwise equal. This verifies distinct-world response isolation through contact/assembly/RF/AL/DAT.
+- Original6603 W1/W8 full204 after the capture-storage change: q bitwise equal to the prior fullflow runs, no errors. No change to their default kernel scheduling. This verifies numerical preservation, not a newly timed speed claim.
+- Node trace at loaded box frame30,W8: MJWarp native-box94 kernels, convex-mesh124 kernels, VertexLab1166 kernels. VertexLab nonoverlapping kernel sum4.071ms includes DAT/search1.052, contact refresh .838, contact action .607, body action .431, vectors/RF .450, body init .350, state/AL .234. Instrumented node timings are not substituted for graph-level trajectory timings. Native-box graph node span .435ms versus mesh .602ms; these node runs have2 versus4 nonlinear iterations at that frame and different manifolds, so the difference is not a pure narrowphase microbenchmark.
+
+Evidence: `results/mjwarp-throughput-20261005/{comparison.json,comparison.csv,throughput.png,all-regressions.json,equivalence.json}`, per-run .nsys-rep/SQLite, source/parameter metadata, trajectories, native Newton iteration/constraint histories and distinct-world validation. Profiling uses Nsight only.
+
+Remaining alignment work (open):
+1. Separate the eight-world lane packing from whole-grid batch scheduling. The experiment overlaps groups but still launches a separate phase sequence per group. A shared-topology grid with an independent group dimension should dispatch the same stage across all groups, preserving `[group,vertex,coordinate,world_lane]` ownership and each world's scalar reduction. This is a proposed next design, not implemented or validated here.
+2. Reduce complete-outer publication/search/refresh boundaries, not only PCG iterations. Native MJWarp detects collision in its forward pass, then solves that step's constraint system; our dual-state20-outer path refreshes and accepts repeatedly. Eliminating required AL/DAT work without an equivalence argument is not authorized by the throughput target.
+3. Lifetime-plan the large contact/search/legacy packed workspaces before large FEM batches: current memory scales with reserved capacity, not live contacts. The W16 resident allocation is already3.35GB. Do not present pure rigid W512 throughput as demonstrated FEM throughput, or copy the small dense rigid Cholesky into a large FEM operator.
+
+The Newton reference and measured alignment attempts are complete for these scenes. Matching MJWarp throughput and fully resident/multi-group complete-outer execution remain unfinished. Earlier phase-level grasp equivalence and the known two_robot_contact DAT failure remain open; these rigid benchmarks do not resolve them.
+
+## 2026-10-05 — MJWarp execution-layout follow-up (user: “做”)
+
+Requested outcomes, in order:
+- [x] Inspect installed MJWarp world/DOF/constraint storage, shared collision work queues and dispatch boundaries rather than describe our prior changes as MJWarp-derived.
+- [ ] Implement a corresponding complete-pipeline execution improvement, preserving FEM/rigid coupling, RF, AL, DAT, capacities and iteration budgets.
+- [x] Verify distinct-group IR/allocation oracles and full homogeneous mixed trajectories; restore the exact pre-turn source protecting the existing 6603-vertex W1/W8 path. Full heterogeneous scene validation was not claimed.
+- [x] Measure complete steps with Nsight and report remaining gap without declaring MJWarp parity.
+
+Applicable authority: solver-layout-design, batch-execution-experiment, existing numerical component contracts and solver-cost-model. No numerical formulation change is requested.
+
+Installed primary sources: mujoco_warp/_src/types.py defines world-major state and global contact pool with explicit world IDs; collision_driver.py dispatches all worlds together, including prefix-sum SAP work packages; solver.py executes per-world gradients/constraints with device done flags and a captured loop. Shared model arrays may have zero world stride (io.py). Its dense solver size restriction and once-per-step collision refresh do not transfer to our FEM/AL/DAT workflow. Our first implementation target is horizontal batching of equivalent stages across existing eight-world groups, retaining each group's native layout, reduction order and buffer ownership.
+
+Horizontal batching prototype: retained existing TileLang IR and eight-world physical layouts, added a group grid coordinate and device pointer descriptors. All 40 box frames at W64 match serial q/pose and all-world final outputs bitwise; multidimensional-grid/shared-memory/dynamic-extent and prefix-scan oracles pass. One rejected placement of pointer declarations interrupted the thread-loop nest and caused scan lowering to infer one thread; corrected by placing declarations inside the device root. Raw failure retained in results/mjwarp-stage-batching-20261005/scan-lowering-failure.log.
+
+Performance is NOT accepted: initial W64 box graph 9.994 ms (resident local 8.669 ms), compared with previous concurrent 7.352/6.022 ms. Free-flyer resident 1.598 ms versus previous concurrent 1.265 ms. Fewer launches alone are insufficient. Investigating address binding/code generation and rerunning current baselines before choosing a final execution path. No production adoption.
+
+### 2026-10-06 — complete-step result: candidates rejected, throughput target still open
+
+The implementation/improvement checklist remains OPEN: none of the new stage-batching candidates beats the previously measured concurrent implementation. Do not interpret correct trajectories, fewer launches, or completion of these experiments as achievement of the throughput goal.
+
+All timings below are complete GPU graph spans from Nsight, with the original scene budgets and contact capacities. Rigid uses 20x5 and the already-tested resident local option; mixed uses 20x10 and the distributed FEM local path. Controls/export are outside graph timing as in the reference.
+
+| Adjacent final pair | Worlds | Frames | Existing concurrent path (ms) | Contiguous affine candidate (ms) | Result |
+|---|---:|---:|---:|---:|---|
+| box_stacking | 64 | 40 | 6.517263 | 7.300387 | rejected: +12.0% time |
+| two_gripper_grasping (121 soft vertices, 6 bodies/6 joints) | 16 | 408 | 13.612743 | 14.365078 | rejected: +5.5% time |
+
+Other rejected measurements: W64 box pointer table 8.6690 ms, explicit typed pointer parameters 10.6039 ms, two-group tiles/four streams 9.4916 ms, native-heavy-stage hybrid 7.9328 ms. W16 mixed pointer table 14.9581 ms, typed parameters 14.2915 ms, hybrid 14.8613 ms. Initial affine measurements were 7.3470/13.8636 ms; final adjacent reruns above confirm the regression rather than relying on old machine-state measurements.
+
+Nsight node evidence: horizontal resident box planning reduced 6616 group instructions to 827 scheduling items, but tensor mutations still execute per group; actual node trace contains 1001 kernels. The pointer-table variant increases body-chunk registers/thread from the native W8 reference's 64 to 96 and response-publish registers from 72 to 110. These resource changes accompany expensive kernel execution; they are not a proof that registers alone explain the entire timing difference. No cache-hit or DRAM-bandwidth cause is claimed without counters. The native W8 and lifted W64 traces have different total work and are not equal-work latency comparisons.
+
+The contiguous-allocation candidate removes pointer tables and uses fixed group strides. Setup initially ran out of memory by replicating temporary allocations. A storage-weak-reference discovery pass excluded expired setup allocations; the final mixed run used 218 live arenas out of 987 construction allocations, 3,344,732,160 allocated bytes and 6,385,679,872 peak bytes. This fixes construction feasibility, not the throughput regression. The earlier mixed test-harness warmup snapshot also exceeded memory; final mixed timing uses warmup=0 exactly like the previous full mixed reference (Simulation graph warmup/capture still executes).
+
+Verification:
+- 15 complete candidate/reference comparisons pass bitwise for full world-0 q/pose trajectories and all-world final q/pose. All runs completed their requested frames with finite state and no diagnostic failure. This is equivalence to the current solver, not an independent physical-force or collision certificate.
+- Distinct-group IR tests cover 2D grids, dynamic extents, shared barriers, prefix scans, pointer/typed/affine addressing; allocation tests cover 256-byte alignment, overlapping views, independent values and lifetime. No new heterogeneous full-scene claim is made.
+- Rejected implementation and test entry points are archived in results/mjwarp-stage-batching-20261005/rejected-implementation. Removed the new recorder, stage batching, affine kernel and arena allocator from src, and restored the original profiler interface.
+- Every src/vertex_lab Python source hash now matches results/mjwarp-throughput-20261005/validation/grasp-w8/run.json, the latest validated pre-turn source. restoration.json records zero differences. Existing prior-turn work, fast concurrent path and 6603-vertex W1/W8 implementation are preserved. No commit made.
+
+Evidence directory: results/mjwarp-stage-batching-20261005. final-comparison.json contains the final Nsight pairs; equivalence.json/verify_results.py contain comparison results; README.txt documents archived reproduction; raw reports and failure logs are retained. Installed MJWarp source inspection is complete, but MJWarp-level FEM-compatible throughput is NOT achieved. The measured outcome rejects an outer scheduling/layout wrapper as a sufficient optimization; the remaining performance work is inside the contact/assembly execution and its working-set reuse, and remains open.
+
+
+## 2026-10-06 — direct throughput comparison
+
+User: “直接对比吞吐不久得了？” Evidence only; no algorithm or contract change.
+
+- [x] Convert existing whole-step Nsight graph means to total world-steps/s = 1000 * worlds / milliseconds.
+- [x] Compare box-stacking scaling to Newton MJWarp and state measurement scope.
+
+| Worlds | VertexLab world-steps/s | MJWarp world-steps/s | MJWarp / VertexLab |
+|---:|---:|---:|---:|
+| 1 | 317.6 | 3658.4 | 11.52 |
+| 8 | 2126.4 | 27577.8 | 12.97 |
+| 64 | 9820.1 | 162321.8 | 16.53 |
+
+Sources: mjwarp-throughput-20261005/comparison.csv; W64 VertexLab replaced with latest final-box-w64-concurrent from mjwarp-stage-batching-20261005/final-comparison.json (6.5172631 ms). Existing runs, not a new adjacent cross-engine benchmark; GPU graph timing excludes controls/export. MJWarp uses native boxes and its own solver/contact formulation, VertexLab triangle surfaces and fixed 20x5. This is application throughput, not equal arithmetic cost. Mixed FEM has no corresponding MJWarp measurement here. No throughput bottleneck attribution follows from these totals alone; parity remains open.
+
+## 2026-10-06 — locate throughput gap by stage (user: “查”)
+
+Evidence-only task; preserve current production code, numerical budgets and contacts.
+- [x] Attribute the current fast implementation's complete step to search/DAT, contact preparation, assembly, local solve, state/AL and scheduling gaps using Nsight.
+- [x] Compare W1/W8/W64 stage scaling where attribution supports concurrency; compare MJWarp corresponding work without asserting equal arithmetic.
+- [x] Include the mixed FEM workload and separate kernel calls from consumed work/capacity.
+- [x] Report measured largest costs and precise limits on causal attribution. Keep the throughput target open.
+
+References: contracts/solver-layout-design.md, contracts/batch-execution-experiment.md, math/solver-cost-model.md; earlier Nsight evidence in mjwarp-throughput-20261005 and mjwarp-stage-batching-20261005. The prior W8 node profile used distributed local, not the retained fast resident rigid option; new node measurements are needed before attributing the current path.
+
+
+Evidence result: results/throughput-attribution-20261006/analysis.md and summary.json. Five fresh node profiles (box W1/W8/W64 frame30, mixed W1/W8 frame180), six same-state graph replays each; concurrent attribution verified per stream signatures, never summed as elapsed time. W64 node tracing inflates span to10.812ms and does not replace6.517ms graph-only production timing.
+
+Current box W8 kernel sums: search/cache0.3043ms, DAT geometry/accept0.8290, contact refresh0.8347, initialization/assembly0.4059, full resident RF+PCG0.3638, state/AL0.2371, other0.0489.826 kernels versus MJWarp94 at frame30; underlying collision/solver work differs. Current mixed W8 sums: search1.4282ms, DAT0.9314, refresh1.8377, assembly1.0507, RF/PCG4.9668, state/AL0.5329, other0.0695. Mixed contact refresh W1→W8 throughput gain3.82x, weakest major stage.
+
+Read-only per-outer census confirms concrete costs: mixed282–300 retained mesh rows/world but524288-int slot hash cleared20/20 outers in all8 worlds;320MiB logical writes/frame, not a measured DRAM traffic claim. csr_degrees including clearing0.765664ms. Box226 raw response rows occupy3 support-hash buckets, max chain115; response_publish0.446711ms/20calls, producing8 retained mesh rows +4 plane contacts/world. Exact chain comparison count and isolated clearing time are not measured; no promise that eliminating either recovers the full stage time.
+
+No src changes. Proposed work is live-work-proportional hash maintenance and grouped support dedup, plus mixed local action/update optimization; not production adoption. Throughput parity remains open.
+
+## 2026-10-06 — optimize measured contact maintenance (user: “做”)
+
+Authorized production optimization, in order:
+- [x] Replace capacity-wide slot-table clearing with occupied-entry maintenance, preserving capacity, lookup and lifetime.
+- [x] Reduce response-dedup bucket collisions and repeated support ordering without changing tolerance or selected primitives.
+- [x] Verify adversarial slot/hash lifecycle, response equivalence, deterministic ordering, full rigid/mixed trajectories and established grasp.
+- [x] Measure whole steps with Nsight against the saved current source; retain only improvements and report remaining limits.
+
+Contract owner: contact-storage.md; nonlocal-pipeline.md, vocabulary.md and math/runtime.md inspected. Existing stage boundaries and all numerical operators are unchanged. Baseline source archived at results/contact-maintenance-20261006/baseline-src before edits.
+
+
+Accepted result: four production files changed relative to the archived pre-turn source. Occupied-location list replaces full-capacity table clearing, resets at the existing scan boundary and records first empty→occupied insertions. Stable support permutation is prepared once and stored in previously unused geometry channel9; stronger sorted-support hashing reduces collisions without changing exact comparisons. No extra kernel, capacity reduction or numerical formulation change.
+
+Fresh whole-step Nsight pairs: box W64 40frames6.049168→5.882055ms initially, repeat6.660119→6.427538ms (2.8–3.5% lower time); mixed W16 408frames13.395147→11.764333ms (12.17%). Original6603 PCG+RF20x5,204frames W1 16.187110→16.180260ms and W8 48.492773→48.172810ms, treated as unchanged, not a sub-percent improvement claim. Clocks not locked.
+
+W8 node attribution: mixed csr_degrees0.765664→0.040373ms, csr_scatter0.126178→0.135911ms (list bookkeeping); entire contact refresh1.837690→1.124425ms. Box response_publish0.446711→0.288838ms; full refresh0.834653→0.685066ms. Mixed logical clear stores320MiB→182.22KiB/frame at frame180, live contacts282–300/world unchanged. Box max response chain115→58, nonempty buckets3→7, retained8mesh+4planes unchanged. Logical stores are not hardware DRAM-byte counters.
+
+Verification: contact-order/lookup/occupied-list lifecycle oracle passes W1/W8 with births/retirements/reuse/empty/full capacity and repeated graph restoration; response-dedup permutation/history/empty tests and production VV/VE geometry oracles pass. Full rigid/mixed trajectories and all-world final outputs match the baseline bitwise; original6603 W1/W8 match both archived validated results and fresh baseline source. Changed-file lint/diff checks pass. No commit made.
+
+Evidence: results/contact-maintenance-20261006/README.md, comparison.json, final-timing.json, grasp-equivalence.json, raw Nsight reports, source snapshot, workload census and test logs. These two improvements are retained; remaining mixed local cost and overall MJWarp throughput parity remain open.
+
+## 2026-10-06 — approach MJWarp whole-step throughput (user: “我要看到几乎一样的速度”)
+
+The requested outcome remains near-MJWarp throughput, not the previous 3–12% contact-maintenance improvement.
+- [ ] Reduce complete outer execution boundaries while preserving all numerical work, budgets, contact identities, RF, AL and DAT.
+- [ ] Validate vertical stage fusion on rigid and mixed FEM workloads; reject unsupported synchronization and resource layouts at planning time.
+- [ ] Measure unchanged complete scenes with Nsight, directly compare world-steps/s with MJWarp, and protect the existing 6603-vertex implementation.
+- [ ] Achieve near-MJWarp whole-step throughput; keep this item open until measurements support it.
+
+References: solver-layout-design, batch-execution-experiment, local-only-pcg, nonlocal-pipeline, vocabulary, solver-cost-model. First inventory the existing launch DAG to determine which successive stages admit a single-block ownership proof. No change to mathematical definitions. Prototype artifacts: results/vertical-execution-20261006. Current production source is not being replaced by the previously rejected horizontal scheduling wrapper.
+
+User steering: “你需要停止这些细枝末节的优化。” Stopped this implementation investigation. No prototype was integrated into src; no commit made. No experiment/profile process remains running.
+
+Isolated whole-step prototype reused generated native arithmetic, with one independent world per physical block, explicit virtual-block ordering, subgroup-local shared scratch/barriers, and original fills/copies. On the box W8 test, 40-frame q/pose/count comparisons passed exactly for serial, grouped, inline, constant-thread and selected live-bound variants. This is NOT complete persistent-state or FEM validation, and NOT production acceptance. One subgroup prototype hung because native named reduction barriers were not remapped; terminated its process, remapped them in the isolated successor and retained the failed artifact. No production numerical code changed.
+
+Nsight whole-step candidate means (W8, original box20x5): serial7.11551ms, grouped9.21152ms, inline9.52142ms, constant-thread6.89413ms, live-bound6.12326ms, pointer-descriptor6.17656ms. The same-run recorded W1-per-world serial reference (~19–20ms) is ONLY a trajectory/reference-execution control and is NOT the fast packed W8 production baseline. Candidates do not beat the previously measured fast packed path. No speedup over production and no MJWarp parity are claimed. Register compilation reports reach255/thread with stack/spill usage. These findings reject this wrapper approach as implemented; they do not establish an impossibility result.
+
+Artifacts: results/vertical-execution-20261006, with isolated scripts, generated sources, compilation logs, raw Nsight reports and per-run comparisons. The final descriptor NCU check reused its output directory with frames=1, so its current trajectory/comparison files represent that one-frame check; its box-w8-descriptor.log and graph-only profile retain the preceding40-frame run. Mixed FEM validation, full-state oracle, production integration and near-MJWarp throughput remain uncompleted. Stop changing execution microdetails under this approach; do not promote experimental generated-CUDA rewriting into the production architecture.
+
+### User correction — single-world throughput is the first acceptance gate
+
+User: “本质上单个world mjwarp就已经是10倍的吞吐了。你再怎么改善multiworld也没有用”; “你必须做到单world先差不多吞吐 再扯别的”. This supersedes multiworld scaling as the next work priority.
+
+- [ ] First achieve comparable SINGLE-WORLD complete-step throughput against Newton MJWarp, before resuming multiworld optimization.
+- [ ] Include contact discovery/maintenance, assembly, RF/PCG, AL, DAT and publication in that timing; preserve scene physics and the original solver work rather than changing budgets to claim parity.
+- [ ] Use the native fast single-world production path as baseline. Independent W1 graphs serialized across worlds are not that baseline.
+
+Existing whole-trajectory Nsight reference: box_stacking W1 MJWarp0.273346675ms, Vertex resident-local3.14837665ms (11.52x); these are historical measurements, not a new adjacent rerun. Practical engineering target is approximately0.3ms complete step for that reference, pending actual validation. Mixed FEM must remain supported; the rigid MJWarp reference is not a mixed-physics equivalence certificate.
+
+Earlier W1 node attribution records local RF/PCG alone0.354ms across20outers; removing all other work would still exceed the MJWarp complete-step reference. This comparison is diagnostic only (node tracing differs from graph-only timing), and reinforces the need to redesign the complete single-world dataflow. Do not continue multiworld tuning or the discarded execution-wrapper microvariants before this acceptance gate passes. The gate remains OPEN; no near-parity result has been achieved.
+
+### 2026-10-06 — implement the single-world dataflow (user: “做啊”)
+
+- [ ] Replace repeated rigid geometry/Jacobian reconstruction in inner actions with a block-local frozen rigid operator, retaining soft–rigid off-diagonal actions.
+- [ ] Verify coupled operator identity, fixed-body masking, RF/PCG and complete rigid/mixed trajectories at original budgets.
+- [ ] Continue joining producer/consumer state under component ownership; accept only measured complete W1 steps.
+- [ ] Near-MJWarp W1 gate remains OPEN. This work is not the rejected generated-CUDA execution wrapper.
+
+Contract update precedes implementation; solver-layout-design owns block-local storage/scheduling. Physical objective, PCG/RF formulas, AL, DAT, contact geometry and iteration counts are unchanged.
+
+Frozen rigid matrix candidate rejected: Nsight complete box W1 40 frames at unchanged20x5: native resident3.20848015ms, candidate3.354202225ms (+4.54%). Displacement local agreement1.39e-7 relative did not complete residual/oracle validation (test binding error, near-zero residual issue unconfirmed). Removed candidate integration and archived exact sources/tests in results/single-world-dataflow-20261006/rejected-matrix. No numerical change promoted.
+
+Next implementation: world-owned contact refresh, from retained identities through geometry/dedup/birth/retirement and deterministic CSR publication. Preserve all native mathematical macros and identity ordering. Acceptance requires loaded-state/trajectory tests and Nsight whole W1; no multiworld performance tuning.
+
+World-owned refresh results: first uncached128-thread fusion regressed complete W1 box2.96742945→3.1192751ms, despite40-frame bitwise q/pose equivalence. Nsight node attribution606 vs826 kernels, refresh0.691881ms,77registers/thread. Shared immutable lookup plus512 workers: complete W1 box2.5777341ms (13.13% lower than adjacent baseline). This is component progress, not near-parity. Final bounded lookup (global-capacity independent), trial binding and response fusion require revalidation. Full mixed tests and throughput gate remain open. Next address static packed-header dependent loads in DAT geometry; no mathematical change.
+
+### 2026-10-06 — compare iteration budgets at matched physical dt (user: “试试”)
+
+User correction: fixed20outer×5PCG versus MJWarp actual1–2 Newton iterations confounds work count with implementation efficiency. Matched existing box dt=.01s and free flyer dt=1/240s are verified; their MJWarp actual means are1.30 and1.15 respectively. The earlier requirement to retain20outer while reaching~.3ms was an engineering assumption, not a demonstrated equal-quality workload requirement.
+
+- [x] Sweep smaller outer/PCG budgets on complete box and free-flyer trajectories, with original dt, geometry, material and contact settings.
+- [x] Report ground/body penetration, motion difference and stability; distinguish finite output from physical convergence.
+- [x] Measure complete steps through Nsight and normalize by physical dt; identify quality/cost tradeoffs without equating Newton iterations and AL/DAT outers.
+
+Only benchmark budget overrides are authorized here; production defaults and numerical algorithms remain unchanged. References: solver-layout-design, local-only-pcg and solver-cost-model. Evidence destination: results/iteration-budget-20261006.
+
+
+Budget experiment completed (production defaults unchanged). Nsight W1 box20x5=2.884175ms,10x1=1.275339ms,10x5=1.369533ms,15x5=1.970750ms; fresh MJWarp=.233942ms. All complete40frames;10x1 max center deviation from20x5=.4280mm. Box1/2/5outer tested variants reject at DAT separating-geometry check, including5x20; original refresh5x5 has identical accepted trajectory and rejection, so this is not introduced by resident refresh. The rejection's underlying cause remains open; no safety check changed. 40x10 reference completes with max center difference .1601mm from20x5.
+
+Free flyer240frames:20x5=.866154ms,1x1=.064695ms,1x5=.072315ms,2x2=.103883ms,2x5=.114743ms,5x2=.220810ms,5x5=.243557ms. All meet existing geometry/landed checks. 1x1 max center difference3.8591mm and finaldifference .17184mm vs20x5; contact transient is not certified equivalent. FreshMJWarp=.183519ms. dt is unchanged in both engines; normalized wall seconds per simulated second are box10x1=.127534/MJWarp=.0233942 and flyer1x1=.0155269/MJWarp=.0440445. MJWarp default softness allows transient penetrations (boxfloor .943mm, bodypair1.232mm; flyerfloor25.549mm), failing our strict20μm geometry criterion. Do not claim equal physical quality or universal throughput parity.
+
+Evidence: results/iteration-budget-20261006/README.md, comparison.json, budget-comparison.png and raw Nsight/trajectory records; tests/motosim/analyze_rigid_budget.py. Lint/diff checks pass. Only benchmark overrides/analysis added this request. Cheapest tested passing budgets are not a proof of globally minimal iterations. Near-MJWarp W1 coupled-stack throughput remains OPEN.
+
+Previous world-owned refresh validation now complete for tested oracles: forced tiny-cache global lookup fallback passes; W2 mixedframe240outer5 CSR/state/response/isolation passes. Full final valid source comparisons in results/single-world-dataflow-20261006: box3.053360→2.740213ms, mixed6.384714→6.214738ms; q/pose bitwise equal. Earlier mixed4096-capacity runs failed after147frames and are invalid timing evidence; full408frame comparison uses262144. Mixed baseline and candidate both fail pre-existing edge-strain audit(.324058), so no complete physical-quality pass is claimed. Resident refresh remains opt-in. Large6603 regression for these latest native helper refactors is still outstanding; do not promote candidate by this note.

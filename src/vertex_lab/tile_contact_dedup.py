@@ -4,7 +4,7 @@
 import tilelang.language.common as T
 from .tile_backend import jit
 from .fields import Field
-from .tile_types import GeometryState, ContactPair, ContactSlots, ContactModel
+from .tile_types import GeometryState, ContactSlots, ContactModel
 
 ZERO_WEIGHT = (256 * 2**-23) / (1 - 256 * 2**-23)
 RESPONSE_TOLERANCE = 64 * 2**-23
@@ -82,17 +82,35 @@ def canonical_feature_geometry(ids, x, weights, normal, distance):
 
 @T.macro
 def stage_response(pair, distance, row, w, Heads, Raw, Geometry):
-    support_hash = T.alloc_var("uint32", init=0)
+    ids = T.alloc_local((4,), "int32")
+    order = T.alloc_local((4,), "int32")
     for h in T.unroll(4):
         Geometry[w, row, h] = pair.weights[h]
-        if T.abs(pair.weights[h]) > ZERO_WEIGHT:
-            support_hash = support_hash ^ (
-                T.uint32(pair.ids[h] + 1) * T.uint32(2654435761)
-            )
+        ids[h] = T.if_then_else(
+            T.abs(pair.weights[h]) > ZERO_WEIGHT, pair.ids[h], 2147483647
+        )
+        order[h] = h
+    for end in T.unroll(3):
+        for h in T.unroll(3 - end):
+            if ids[h] > ids[h + 1]:
+                saved_id = T.alloc_var("int32", init=ids[h])
+                saved_order = T.alloc_var("int32", init=order[h])
+                ids[h], ids[h + 1] = ids[h + 1], saved_id
+                order[h], order[h + 1] = order[h + 1], saved_order
+    support_hash = T.alloc_var("uint32", init=T.uint32(2166136261))
+    permutation = T.alloc_var("uint32", init=0)
+    for h in T.unroll(4):
+        support_hash = (support_hash ^ T.uint32(ids[h])) * T.uint32(16777619)
+        permutation = permutation | (T.uint32(order[h]) << (2 * h))
+    # Avalanche regular mesh IDs before reducing to the existing bucket count.
+    support_hash = support_hash ^ (support_hash >> 16)
+    support_hash *= T.uint32(2246822507)
+    support_hash = support_hash ^ (support_hash >> 13)
     for k in T.unroll(3):
         Geometry[w, row, 4 + k] = pair.normal[k]
     Geometry[w, row, 7] = distance
     Geometry[w, row, 8] = T.reinterpret(support_hash, "float32")
+    Geometry[w, row, 9] = T.reinterpret(permutation, "float32")
     Raw[w, row, 0] = pair.kind
     Raw[w, row, 1] = pair.left
     Raw[w, row, 2] = pair.right
@@ -118,24 +136,18 @@ def response_ids(I, Raw, w, row, ids):
 
 @T.macro
 def ordered_support(I, Raw, Geometry, w, row, ids, weights, gradients):
-    response_ids(I, Raw, w, row, ids)
+    original = T.alloc_local((4,), "int32")
+    response_ids(I, Raw, w, row, original)
+    permutation = T.reinterpret(Geometry[w, row, 9], "uint32")
     for h in T.unroll(4):
-        weights[h] = Geometry[w, row, h]
+        corner = T.int32((permutation >> (2 * h)) & T.uint32(3))
+        ids[h] = original[corner]
+        weights[h] = Geometry[w, row, corner]
         if T.abs(weights[h]) <= ZERO_WEIGHT:
             ids[h] = 2147483647
             weights[h] = 0.0
         for k in T.unroll(3):
             gradients[h, k] = weights[h] * Geometry[w, row, 4 + k]
-    for end in T.unroll(3):
-        for h in T.unroll(3 - end):
-            if ids[h] > ids[h + 1]:
-                saved_id = T.alloc_var("int32", init=ids[h])
-                saved_weight = T.alloc_var("float32", init=weights[h])
-                ids[h], ids[h + 1] = ids[h + 1], saved_id
-                weights[h], weights[h + 1] = weights[h + 1], saved_weight
-                for k in T.unroll(3):
-                    saved = T.alloc_var("float32", init=gradients[h, k])
-                    gradients[h, k], gradients[h + 1, k] = gradients[h + 1, k], saved
     sign = T.if_then_else(weights[0] < 0, -1.0, 1.0)
     for h in T.unroll(4):
         weights[h] *= sign
@@ -186,7 +198,7 @@ def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind):
 
 @jit
 def make_response_publish(worlds, n, ni, nf, cap, colors, layout):
-    from .tile_contact_geometry import write_slot_contact
+    from .tile_contact_geometry import publish_response
 
     size = 1 << (2 * cap - 1).bit_length()
     jobs = min(T.ceildiv(cap, 128), max(1, 128 // worlds))
@@ -249,71 +261,20 @@ def make_response_publish(worlds, n, ni, nf, cap, colors, layout):
                 for lane in T.Parallel(128):
                     row = (step * jobs + block) * 128 + lane
                     if row < T.min(Heads[w, n], cap):
-                        ids = T.alloc_local((4,), "int32")
-                        weights = T.alloc_local((4,), "float32")
-                        grad = T.alloc_local((4, 3), "float32")
-                        ordered_support(I, Raw, Geometry, w, row, ids, weights, grad)
-                        keep = T.alloc_var("int32", init=1)
-                        other = T.alloc_var("int32", init=-1)
-                        if ids[0] < n:
-                            other = Heads[
-                                w,
-                                T.int32(
-                                    T.reinterpret(Geometry[w, row, 8], "uint32")
-                                    % T.uint32(n)
-                                ),
-                            ]
-                        while other >= 0 and keep != 0:
-                            precedes = T.alloc_var("bool", init=False)
-                            tied = T.alloc_var("bool", init=True)
-                            for k in T.unroll(3):
-                                if tied and Raw[w, other, k] < Raw[w, row, k]:
-                                    precedes = True
-                                if Raw[w, other, k] != Raw[w, row, k]:
-                                    tied = False
-                            if (precedes or (tied and other < row)) and (
-                                T.reinterpret(Geometry[w, row, 8], "uint32")
-                                == T.reinterpret(Geometry[w, other, 8], "uint32")
-                            ):
-                                oid = T.alloc_local((4,), "int32")
-                                ow = T.alloc_local((4,), "float32")
-                                og = T.alloc_local((4, 3), "float32")
-                                ordered_support(I, Raw, Geometry, w, other, oid, ow, og)
-                                equal = T.alloc_local((1,), "int32")
-                                equal[0] = 1
-                                scalar_matches(
-                                    Geometry[w, row, 7],
-                                    Geometry[w, other, 7],
-                                    equal,
-                                    1e-6 * F[I[Field.length_scale]],
-                                )
-                                for h in T.unroll(4):
-                                    if ids[h] != oid[h]:
-                                        equal[0] = 0
-                                    scalar_matches(weights[h], ow[h], equal)
-                                    for k in T.unroll(3):
-                                        scalar_matches(grad[h, k], og[h, k], equal)
-                                if equal[0] != 0:
-                                    keep = 0
-                            other = Raw[w, other, 3]
-                        if keep != 0:
-                            response_ids(I, Raw, w, row, ids)
-                            normal = T.alloc_local((3,), "float32")
-                            for h in T.unroll(4):
-                                weights[h] = Geometry[w, row, h]
-                            for k in T.unroll(3):
-                                normal[k] = Geometry[w, row, 4 + k]
-                            output = T.atomic_add(count[1], 1, return_prev=True)
-                            pair = ContactPair(
-                                Raw[w, row, 0],
-                                Raw[w, row, 1],
-                                Raw[w, row, 2],
-                                ids,
-                                weights,
-                                normal,
-                            )
-                            write_slot_contact(
-                                batch, pair, output, w, first, slots, model
-                            )
+                        publish_response(
+                            I,
+                            F,
+                            Raw,
+                            Geometry,
+                            Heads,
+                            batch,
+                            slots,
+                            model,
+                            count,
+                            n,
+                            w,
+                            row,
+                            first,
+                        )
 
     return main

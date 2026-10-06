@@ -91,6 +91,20 @@ def make_joint_state(worlds, bodies, joints, nf, layout, mode):
     return main
 
 
+@T.macro
+def joint_action_row(Ids, Jacobian, Weight, Direction, soft_n, joint, w, r, out):
+    out[0] = 0
+    for s in T.unroll(2):
+        body = Ids[joint, s]
+        if body >= 0:
+            for a in T.unroll(6):
+                out[0] += (
+                    Jacobian[w, joint, r, 6 * s + a]
+                    * Direction[soft_n + 2 * body + a // 3, a % 3, w]
+                )
+    out[0] *= Weight[w, joint, r]
+
+
 @jit
 def make_joint_contribute(worlds, bodies, joints, soft_n, mode):
     size = soft_n + 2 * bodies
@@ -114,18 +128,19 @@ def make_joint_contribute(worlds, bodies, joints, soft_n, mode):
                     for r in T.serial(13):
                         force = T.alloc_var("float32", init=Response[w, joint, r])
                         if mode != "init":
-                            force = 0
-                            for s in T.unroll(2):
-                                body = Ids[joint, s]
-                                if body >= 0:
-                                    for a in T.unroll(6):
-                                        force += (
-                                            Jacobian[w, joint, r, 6 * s + a]
-                                            * Direction[
-                                                soft_n + 2 * body + a // 3, a % 3, w
-                                            ]
-                                        )
-                            force *= Weight[w, joint, r]
+                            row_action = T.alloc_local((1,), "float32")
+                            joint_action_row(
+                                Ids,
+                                Jacobian,
+                                Weight,
+                                Direction,
+                                soft_n,
+                                joint,
+                                w,
+                                r,
+                                row_action,
+                            )
+                            force = row_action[0]
                         for s in T.unroll(2):
                             for a in T.unroll(6):
                                 value[s, a] += Jacobian[w, joint, r, 6 * s + a] * force

@@ -33,6 +33,7 @@ def compact_local_residency():
     """Selected compact2 CUDA compiler hint; numerical work/layout is unchanged."""
     CUDA.annotate_min_blocks_per_sm(3)
 
+
 # Page consumers explicitly publish shared primary coordinates with a matching
 # warp mask and barrier at the end of each tile. Automatic block barriers cannot
 # infer these peer groups from __match_any_sync and must not be hoisted across
@@ -40,4 +41,16 @@ def compact_local_residency():
 grouped_jit = tilelang.jit(
     compile_flags=_compile_flags,
     pass_configs=_pass_configs | {"tl.disable_thread_storage_sync": True},
+)
+
+# The resident solver has explicit block joins at every producer/consumer
+# boundary. Its static element ownership and shared aliases are not inferable
+# by the automatic sync pass; no buffer lifetime is reused across phases.
+resident_jit = tilelang.jit(
+    compile_flags=_compile_flags,
+    pass_configs=_pass_configs
+    | {
+        "tl.disable_shared_memory_reuse": True,
+        "tl.disable_thread_storage_sync": True,
+    },
 )

@@ -31,6 +31,7 @@ class RetainedDAT:
     def __init__(self, source):
         # Native batches already own every world; alias them without replication.
         W, w = source.size, source.worlds[0]
+        self.mesh_contacts = getattr(source, "mesh_contacts", True)
 
         def native(value, shape):
             result = value.view(shape)
@@ -202,6 +203,20 @@ class RetainedDAT:
             )
             for nodes, bounds, refits, extra in b.trees
         ]
+        self.empty_refresh = None
+        if not self.mesh_contacts:
+            from .integration import make_empty_refresh
+
+            self.empty_refresh = make_empty_refresh(
+                W, w.n, w.ni, w.cap, self.scratch.layout
+            )
+            self.empty_refresh_args = (
+                b.args[0].view(W, w.ni),
+                b.storage["count"],
+                slots.tensors["control"],
+                source.nonlocal_refresh.plane.counts,
+            )
+
         self.response_dedup = None
         if self.body is not None:
             from vertex_lab.contact_dedup import ResponseDedup
@@ -210,9 +225,20 @@ class RetainedDAT:
 
     def advance(self, reset):
         b, c = self.batch, self.batch.search_cache
-        self.reset(b.args[0].view(b.size, -1), b.storage["count"], c.grouped.sizes)
+        with torch.cuda.nvtx.range("stage/dat_anchor/prepare"):
+            if self.relative_accept.prepare is not None:
+                self.relative_accept.prepare(*self.relative_accept.prepare_args)
+            else:
+                self.reset(
+                    b.args[0].view(b.size, -1), b.storage["count"], c.grouped.sizes
+                )
+                self.relative_accept.initialize()
+        if not self.mesh_contacts:
+            if self.relative_accept.prepare is None:
+                self.header(self.dat_i, b.storage["count"])
+                self.relative_accept.publish_empty()
+            return
         c.grouped.prediction = True
-        self.relative_accept.initialize()
         c.refresh(b, predict=0, force=reset)
         self.header(self.dat_i, b.storage["count"])
         self.relative_accept()
@@ -221,6 +247,10 @@ class RetainedDAT:
         # DAT accepts points on the proposed segments. Its motion-filtered
         # queue already covers every physical contact at the accepted anchor.
         # Keep that queue; only recompute the physical geometry at the new state.
+        if self.empty_refresh is not None:
+            with torch.cuda.nvtx.range("stage/contact_refresh/empty_mesh"):
+                self.empty_refresh(*self.empty_refresh_args)
+            return
         b, c = self.batch, self.batch.search_cache
         g = c.grouped
         self.reset_contact(b.args[0].view(b.size, -1), b.storage["count"], g.sizes)

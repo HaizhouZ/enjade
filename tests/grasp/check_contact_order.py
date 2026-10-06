@@ -33,6 +33,7 @@ def check(worlds, cap=512):
         counts=(worlds, 3),
         rows=(worlds, cap),
         table=(worlds, 2 * cap),
+        table_entries=(worlds, cap + 1),
         degrees=(worlds, n + 1),
         cursor=(worlds, n),
         totals=(worlds, blocks),
@@ -44,6 +45,7 @@ def check(worlds, cap=512):
     )
     t = {k: torch.zeros(s, dtype=torch.int32, device="cuda") for k, s in shapes.items()}
     t["rank"].fill_(-1)
+    t["table"].fill_(cap)
     previous = torch.zeros((1, 4 * cap, 2, worlds), device="cuda")
     tiles = make_refresh_tiles(cap, n, ni, 256, worlds, layout)
     scan = make_refresh_scan(cap, n, ni, 256, worlds)
@@ -59,6 +61,7 @@ def check(worlds, cap=512):
             t["control"],
             t["old_offsets"],
             t["work"],
+            t["table_entries"],
         )
         scan(
             t["integers"].flatten(),
@@ -66,6 +69,8 @@ def check(worlds, cap=512):
             t["totals"],
             t["bases"],
             t["planes"],
+            t["control"],
+            t["table_entries"],
         )
         scatter(
             t["integers"],
@@ -82,6 +87,7 @@ def check(worlds, cap=512):
             t["planes"],
             t["rank"],
             t["work"],
+            t["table_entries"],
         )
         order(
             t["integers"],
@@ -172,8 +178,31 @@ def check(worlds, cap=512):
             graph.replay()
             actual = t["integers"].cpu().numpy()
             actual_rank = t["rank"].cpu().numpy()
+            table = t["table"].cpu().numpy()
+            occupied = t["table_entries"].cpu().numpy()
             coefficients = previous.cpu().numpy()
             for w, adj in enumerate(expected):
+                locations = np.flatnonzero(table[w] < cap)
+                np.testing.assert_array_equal(
+                    np.sort(occupied[w, : occupied[w, cap]]), locations
+                )
+                assert set(table[w, locations]) == wanted[w]
+                assert len(locations) == len(wanted[w])
+                # Lookup must survive clustered keys, retirement, empty sets,
+                # full capacity and reuse of retired slot IDs in the same step.
+                for slot in wanted[w]:
+                    kind, left, right = map(int, keys[w, :, slot])
+                    location = (
+                        kind * 73856093 ^ left * 19349663 ^ right * 83492791
+                    ) & (2 * cap - 1)
+                    for _ in range(2 * cap):
+                        found = table[w, location]
+                        assert found < cap
+                        if found == slot:
+                            break
+                        location = (location + 1) & (2 * cap - 1)
+                    else:
+                        raise AssertionError("Live slot missing from lookup table")
                 offsets = np.concatenate(([0], np.cumsum([len(a) for a in adj])))
                 entries = np.array([e for a in adj for e in a], np.int32)
                 np.testing.assert_array_equal(actual[w, 64 : 64 + n + 1], offsets)

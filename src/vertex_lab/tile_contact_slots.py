@@ -27,14 +27,27 @@ def slot_hash(kind, left, right, size):
 
 
 @T.macro
-def find_slot(kind, left, right, world, keys, table):
-    cap, size = keys.shape[2], table.shape[1]
+def find_slot(
+    kind, left, right, world, keys, table, local_table=None, local_enabled=True
+):
+    cap = keys.shape[2]
+    size = T.alloc_var("int32", init=table.shape[1])
+    if local_table is not None:
+        if local_enabled:
+            size = local_table.shape[0]
     location = T.alloc_var("int32", init=slot_hash(kind, left, right, size))
     slot = T.alloc_var("int32", init=-1)
     searching = T.alloc_var("int32", init=1)
     attempts = T.alloc_var("int32", init=0)
     while searching != 0 and attempts < size:
-        found = table[world, location]
+        found = T.alloc_var("int32")
+        if local_table is None:
+            found = table[world, location]
+        else:
+            if local_enabled:
+                found = local_table[location]
+            else:
+                found = table[world, location]
         if found >= cap:
             searching = 0
         elif (
@@ -179,6 +192,75 @@ def publish_slot(world, row, slot, new, first, model, slots):
     )
 
 
+@T.macro
+def finish_slot_point(
+    F,
+    Q,
+    Counts,
+    Settings,
+    Ids,
+    Weights,
+    Data,
+    State,
+    Episode,
+    Rows,
+    Previous,
+    layout,
+    world,
+    row,
+    q_world,
+):
+    slot = Rows[world, row]
+    if slot >= 0:
+        Previous[world, row] = slot
+        x = T.alloc_local((3,), "float32")
+        slip = T.alloc_local((3,), "float32")
+        normal = T.alloc_local((3,), "float32")
+        lam = T.alloc_local((3,), "float32")
+        tangent = T.alloc_local((3,), "float32")
+        force = T.alloc_local((3,), "float32")
+        for k in T.unroll(3):
+            x[k] = 0.0
+        for corner in T.unroll(4):
+            v = Ids[world, corner, slot]
+            if v >= 0:
+                for k in T.unroll(3):
+                    x[k] += Weights[world, corner, slot] * Q[q_world, v, k]
+        for k in T.unroll(3):
+            normal[k] = Data[world, 3 + k, slot]
+            lam[k] = State[world, k, slot]
+            slip[k] = x[k] - Data[world, k, slot]
+        depth = Data[world, 15, slot] - dot(normal, x)
+        kn = State[world, 3, slot]
+        eff = T.if_then_else(depth < 0, depth, depth - Data[world, 14, slot])
+        oldn = dot(lam, normal)
+        fn = T.max(0.0, oldn + kn * eff)
+        ns = dot(normal, slip)
+        for k in T.unroll(3):
+            tangent[k] = lam[k] - normal[k] * oldn - kn * (slip[k] - normal[k] * ns)
+        length = T.sqrt(dot(tangent, tangent))
+        limit = Data[world, 12, slot] * fn
+        if length > limit and length > 0:
+            for k in T.unroll(3):
+                tangent[k] *= limit / length
+        for k in T.unroll(3):
+            force[k] = normal[k] * fn + tangent[k]
+            State[world, k, slot] = force[k]
+            if not T.abs(force[k]) < T.infinity("float32"):
+                T.atomic_or(Counts[world, 2], 2)
+        # MotoSim episode lifetime, independent of AVBD warmstart gamma.
+        Episode[world, slot] = T.if_then_else(
+            depth >= -EPISODE_GAP_TOLERANCE * F[world, layout[Field.length_scale]]
+            or fn > 0,
+            1.0,
+            Episode[world, slot] * EPISODE_DECAY,
+        )
+        if dot(force, normal) > 0:
+            State[world, 3, slot] += Settings[world, 5] * T.max(depth, 0.0)
+        if not T.abs(State[world, 3, slot]) < T.infinity("float32"):
+            T.atomic_or(Counts[world, 2], 2)
+
+
 @jit
 def make_slot_stage(
     worlds, n, ni, nf, cap, colors, layout, mode, tile=128, response_dedup=False
@@ -321,72 +403,80 @@ def make_slot_stage(
                     for j in T.Parallel(tile):
                         row = (step * jobs + bx) * tile + j
                         if row < T.min(Counts[world, 1], cap):
-                            slot = Rows[world, row]
-                            if slot >= 0:
-                                Previous[world, row] = slot
-                                x = T.alloc_local((3,), "float32")
-                                slip = T.alloc_local((3,), "float32")
-                                normal = T.alloc_local((3,), "float32")
-                                lam = T.alloc_local((3,), "float32")
-                                tangent = T.alloc_local((3,), "float32")
-                                force = T.alloc_local((3,), "float32")
-                                for k in T.unroll(3):
-                                    x[k] = 0.0
-                                for corner in T.unroll(4):
-                                    v = Ids[world, corner, slot]
-                                    if v >= 0:
-                                        for k in T.unroll(3):
-                                            x[k] += (
-                                                Weights[world, corner, slot]
-                                                * Q[world, v, k]
-                                            )
-                                for k in T.unroll(3):
-                                    normal[k] = Data[world, 3 + k, slot]
-                                    lam[k] = State[world, k, slot]
-                                    slip[k] = x[k] - Data[world, k, slot]
-                                depth = Data[world, 15, slot] - dot(normal, x)
-                                kn = State[world, 3, slot]
-                                eff = T.if_then_else(
-                                    depth < 0, depth, depth - Data[world, 14, slot]
-                                )
-                                oldn = dot(lam, normal)
-                                fn = T.max(0.0, oldn + kn * eff)
-                                ns = dot(normal, slip)
-                                for k in T.unroll(3):
-                                    tangent[k] = (
-                                        lam[k]
-                                        - normal[k] * oldn
-                                        - kn * (slip[k] - normal[k] * ns)
-                                    )
-                                length = T.sqrt(dot(tangent, tangent))
-                                limit = Data[world, 12, slot] * fn
-                                if length > limit and length > 0:
-                                    for k in T.unroll(3):
-                                        tangent[k] *= limit / length
-                                for k in T.unroll(3):
-                                    force[k] = normal[k] * fn + tangent[k]
-                                    State[world, k, slot] = force[k]
-                                    if not T.abs(force[k]) < T.infinity("float32"):
-                                        T.atomic_or(Counts[world, 2], 2)
-                                # MotoSim episode lifetime, independent of AVBD warmstart gamma.
-                                Episode[world, slot] = T.if_then_else(
-                                    depth
-                                    >= -EPISODE_GAP_TOLERANCE
-                                    * F[world, layout[Field.length_scale]]
-                                    or fn > 0,
-                                    1.0,
-                                    Episode[world, slot] * EPISODE_DECAY,
-                                )
-                                if dot(force, normal) > 0:
-                                    State[world, 3, slot] += Settings[world, 5] * T.max(
-                                        depth, 0.0
-                                    )
-                                if not T.abs(State[world, 3, slot]) < T.infinity(
-                                    "float32"
-                                ):
-                                    T.atomic_or(Counts[world, 2], 2)
+                            finish_slot_point(
+                                F,
+                                Q,
+                                Counts,
+                                Settings,
+                                Ids,
+                                Weights,
+                                Data,
+                                State,
+                                Episode,
+                                Rows,
+                                Previous,
+                                layout,
+                                world,
+                                row,
+                                world,
+                            )
 
     return main
+
+
+@T.macro
+def evaluate_slot_response(
+    Q, ContactData, ContactResponse, SlotIds, SlotState, SlotWeights, SlotEpisode, w, e
+):
+    x = T.alloc_local((3,), "float32")
+    slip = T.alloc_local((3,), "float32")
+    normal = T.alloc_local((3,), "float32")
+    lam = T.alloc_local((3,), "float32")
+    tangent = T.alloc_local((3,), "float32")
+    fc = T.alloc_local((3,), "float32")
+    for k in T.unroll(3):
+        x[k] = 0.0
+    for j in T.unroll(4):
+        vertex = SlotIds[w, j, e]
+        if vertex >= 0:
+            weight = SlotWeights[w, j, e]
+            for k in T.unroll(3):
+                x[k] += weight * Q[vertex, k]
+    for k in T.unroll(3):
+        slip[k] = x[k] - ContactData[w, k, e] - 0.0
+        normal[k] = ContactData[w, 3 + k, e]
+        lam[k] = SlotState[w, (3 * e + k) % 3, e]
+    depth = ContactData[w, 15, e] - dot(normal, x)
+    kn = SlotState[w, 3, e]
+    mu = ContactData[w, 12, e]
+    eta = ContactData[w, 13, e]
+    eff = T.if_then_else(depth < 0, depth, depth - ContactData[w, 14, e])
+    oldn = dot(lam, normal)
+    fn = T.max(0.0, oldn + kn * eff)
+    ns = dot(normal, slip)
+    for k in T.unroll(3):
+        tangent[k] = lam[k] - normal[k] * oldn - kn * (slip[k] - normal[k] * ns)
+    length = T.sqrt(dot(tangent, tangent))
+    limit = mu * fn
+    if length > limit and length > 0:
+        for k in T.unroll(3):
+            tangent[k] *= limit / length
+    for k in T.unroll(3):
+        fc[k] = normal[k] * fn + tangent[k]
+    active = dot(fc, normal) > 0
+    episode = SlotEpisode[w, e]
+    # Complete normal primal/Schur block: gamma*k in
+    # both projection branches. Zero force is not a
+    # reason to discard a live row's normal curvature.
+    ContactResponse[w, 3, e] = T.if_then_else(active and mu > 0, episode * kn, 0.0)
+    ContactResponse[w, 4, e] = episode * (
+        T.if_then_else(active and mu > 0, 0.0, kn)
+        + T.if_then_else(active and ns < 0, eta, 0.0)
+    )
+    for k in T.unroll(3):
+        if active and ns < 0:
+            fc[k] += -eta * ns * normal[k]
+        ContactResponse[w, k, e] = episode * fc[k]
 
 
 @jit
@@ -444,62 +534,21 @@ def make_slot_response(n, worlds, ni, cap, colors, bodies=0):
                                 ColorMask[color // 32, e, w] & T.uint32(1) << color % 32
                                 != 0
                             ):
-                                x = T.alloc_local((3,), "float32")
-                                slip = T.alloc_local((3,), "float32")
-                                normal = T.alloc_local((3,), "float32")
-                                lam = T.alloc_local((3,), "float32")
-                                tangent = T.alloc_local((3,), "float32")
-                                fc = T.alloc_local((3,), "float32")
-                                for k in T.unroll(3):
-                                    x[k] = 0.0
-                                for j in T.unroll(4):
-                                    vertex = SlotIds[w, j, e]
-                                    if vertex >= 0:
-                                        weight = SlotWeights[w, j, e]
-                                        for k in T.unroll(3):
-                                            x[k] += weight * AllQ[w, 3 * vertex + k]
-                                for k in T.unroll(3):
-                                    slip[k] = x[k] - ContactData[w, k, e] - 0.0
-                                    normal[k] = ContactData[w, 3 + k, e]
-                                    lam[k] = SlotState[w, (3 * e + k) % 3, e]
-                                depth = ContactData[w, 15, e] - dot(normal, x)
-                                kn = SlotState[w, 3, e]
-                                mu = ContactData[w, 12, e]
-                                eta = ContactData[w, 13, e]
-                                eff = T.if_then_else(
-                                    depth < 0, depth, depth - ContactData[w, 14, e]
+                                q = T.make_tensor(
+                                    AllQ.access_ptr("rw", offset=w * 3 * n),
+                                    (n, 3),
+                                    "float32",
                                 )
-                                oldn = dot(lam, normal)
-                                fn = T.max(0.0, oldn + kn * eff)
-                                ns = dot(normal, slip)
-                                for k in T.unroll(3):
-                                    tangent[k] = (
-                                        lam[k]
-                                        - normal[k] * oldn
-                                        - kn * (slip[k] - normal[k] * ns)
-                                    )
-                                length = T.sqrt(dot(tangent, tangent))
-                                limit = mu * fn
-                                if length > limit and length > 0:
-                                    for k in T.unroll(3):
-                                        tangent[k] *= limit / length
-                                for k in T.unroll(3):
-                                    fc[k] = normal[k] * fn + tangent[k]
-                                active = dot(fc, normal) > 0
-                                episode = SlotEpisode[w, e]
-                                # Complete normal primal/Schur block: gamma*k in
-                                # both projection branches. Zero force is not a
-                                # reason to discard a live row's normal curvature.
-                                ContactResponse[w, 3, e] = T.if_then_else(
-                                    active and mu > 0, episode * kn, 0.0
+                                evaluate_slot_response(
+                                    q,
+                                    ContactData,
+                                    ContactResponse,
+                                    SlotIds,
+                                    SlotState,
+                                    SlotWeights,
+                                    SlotEpisode,
+                                    w,
+                                    e,
                                 )
-                                ContactResponse[w, 4, e] = episode * (
-                                    T.if_then_else(active and mu > 0, 0.0, kn)
-                                    + T.if_then_else(active and ns < 0, eta, 0.0)
-                                )
-                                for k in T.unroll(3):
-                                    if active and ns < 0:
-                                        fc[k] += -eta * ns * normal[k]
-                                    ContactResponse[w, k, e] = episode * fc[k]
 
     return main

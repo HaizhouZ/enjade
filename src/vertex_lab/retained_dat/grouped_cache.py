@@ -13,6 +13,7 @@ from vertex_lab.tile_contact_geometry import make_slot_geometry
 import torch
 from dataclasses import fields
 from vertex_lab.tile_types import ContactSlots
+from vertex_lab.fields import Field
 from .tile_grouped_cache import (
     make_group_commit,
     make_group_prefix,
@@ -146,21 +147,22 @@ class GroupedCache:
         if kind == "grow":
             factory = (
                 make_query_grow_small
-                if constants["n"] <= 1024 and constants["nn"] <= 1024
+                if (1 << (constants["nn"] - 1).bit_length()) * 28
+                <= torch.cuda.get_device_properties(
+                    self.batch.args[2].device
+                ).shared_memory_per_block
                 else make_query_grow
             )
         extra = ()
         if factory is make_query_grow_small:
-            level_map = torch.empty(
-                (self.batch.size, constants["nn"]), dtype=torch.int32, device="cuda"
-            )
-            for level, (_, ids) in enumerate(refits):
-                ids = ids.reshape(self.batch.size, -1).long()
-                level_map.scatter_(
-                    1, ids, torch.full_like(ids, level, dtype=torch.int32)
-                )
+            lengths = tuple(ids.numel() // self.batch.size for _, ids in refits)
+            level_map = torch.cat(
+                [ids.reshape(self.batch.size, -1) for _, ids in refits], dim=1
+            ).contiguous()
+            assert level_map.shape[1] == constants["nn"]
             self.level_maps.append(level_map)
             extra = (level_map,)
+            constants = constants | {"level_lengths": lengths}
         kernel = factory(**constants, curved=self.batch.curved)
 
         def run(*args):
@@ -199,6 +201,10 @@ class GroupedCache:
                 fused=b.fused_dat,
                 cached_projection=getattr(
                     b.relative_accept, "cached_projection", False
+                ),
+                layout=tuple(
+                    w.ni if field == Field.dat_candidates else value
+                    for field, value in enumerate(store.layout)
                 ),
             )
             self.kernels[False, kind] = make_slot_geometry(

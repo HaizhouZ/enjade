@@ -75,7 +75,20 @@ def main():
         row = grouped[(stage, name, a["gridX"], a["blockX"], a["registersPerThread"])]
         row["calls"] += 1
         row["gpu_ms"] += elapsed
-        if (
+        if stage == "stage/local_pcg/body_action":
+            group = "body_action"
+        elif stage.startswith("stage/local_pcg/") and stage not in (
+            "stage/local_pcg/assembly",
+            "stage/local_pcg/contact_action",
+            "stage/local_pcg/action",
+            "stage/local_pcg/rf_action",
+        ):
+            group = "pcg_vectors_and_rf"
+        elif stage.startswith("stage/dual_state/"):
+            group = "state_and_al"
+        elif stage.startswith("stage/joint/"):
+            group = "joint_" + stage.rsplit("/", 1)[-1]
+        elif (
             stage in ("stage/local_pcg/action", "stage/local_pcg/rf_action")
             and a["gridX"] > 1
         ):

@@ -11,6 +11,86 @@ from .tile_contact_dedup import canonical_feature_geometry, stage_response
 from .tile_types import GeometryState, ContactPair, ContactSlots, ContactModel
 
 
+@T.macro
+def persistent_contact(
+    F,
+    Q,
+    Count,
+    Settings,
+    SlotKeys,
+    Ids,
+    Weights,
+    Data,
+    Previous,
+    Episode,
+    Geometry,
+    Heads,
+    Raw,
+    batch,
+    slots,
+    model,
+    layout,
+    n,
+    cap,
+    dedup,
+    w,
+    row,
+    first,
+):
+    slot = Previous[w, row]
+    kind = SlotKeys[w, 0, slot]
+    ids = T.alloc_local((4,), "int32")
+    weights = T.alloc_local((4,), "float32")
+    normal = T.alloc_local((3,), "float32")
+    distance = T.alloc_local((1,), "float32")
+    x = T.alloc_local((4, 3), "float32")
+    for h in T.unroll(4):
+        corner = T.if_then_else(kind == 0, (h + 3) % 4, h)
+        ids[h] = Ids[w, corner, slot]
+        for k in T.unroll(3):
+            x[h, k] = batch.positions[ids[h], k]
+    pair_geometry(kind, x, weights, normal, distance)
+    if distance[0] < Settings[w, 1] or Episode[w, slot] >= EPISODE_THRESHOLD:
+        if distance[0] < Settings[w, 1]:
+            Episode[w, slot] = 1.0
+        if distance[0] <= 1e-12 * F[w, layout[Field.length_scale]]:
+            for h in T.unroll(4):
+                corner = T.if_then_else(kind == 0, (h + 3) % 4, h)
+                weights[h] = Weights[w, corner, slot]
+            for k in T.unroll(3):
+                normal[k] = Data[w, 3 + k, slot]
+        pair = ContactPair(
+            kind,
+            SlotKeys[w, 1, slot],
+            SlotKeys[w, 2, slot],
+            ids,
+            weights,
+            normal,
+        )
+        if dedup:
+            if distance[0] > 1e-12 * F[w, layout[Field.length_scale]]:
+                canonical_feature_geometry(ids, x, weights, normal, distance)
+            output = T.atomic_add(Heads[w, n], 1, return_prev=True)
+            if output < cap:
+                stage_response(
+                    pair,
+                    distance[0],
+                    output,
+                    w,
+                    Heads,
+                    Raw,
+                    Geometry,
+                )
+            else:
+                T.atomic_or(Count[w, 2], 1)
+        else:
+            output = T.atomic_add(Count[w, 1], 1, return_prev=True)
+            if output < cap:
+                write_slot_contact(batch, pair, output, w, first, slots, model)
+            else:
+                T.atomic_or(Count[w, 2], 1)
+
+
 @jit
 def make_persistent_geometry(worlds, n, ni, nf, cap, colors, layout, dedup=False):
     size = 1 << (2 * cap - 1).bit_length()
@@ -74,64 +154,30 @@ def make_persistent_geometry(worlds, n, ni, nf, cap, colors, layout, dedup=False
                 for lane in T.Parallel(128):
                     row = (step * jobs + block) * 128 + lane
                     if row < Control[w, 1]:
-                        slot = Previous[w, row]
-                        kind = SlotKeys[w, 0, slot]
-                        ids = T.alloc_local((4,), "int32")
-                        weights = T.alloc_local((4,), "float32")
-                        normal = T.alloc_local((3,), "float32")
-                        distance = T.alloc_local((1,), "float32")
-                        x = T.alloc_local((4, 3), "float32")
-                        for h in T.unroll(4):
-                            corner = T.if_then_else(kind == 0, (h + 3) % 4, h)
-                            ids[h] = Ids[w, corner, slot]
-                            for k in T.unroll(3):
-                                x[h, k] = Q[w, ids[h], k]
-                        pair_geometry(kind, x, weights, normal, distance)
-                        if distance[0] < Settings[w, 1] or Episode[w, slot] >= EPISODE_THRESHOLD:
-                            if distance[0] < Settings[w, 1]:
-                                Episode[w, slot] = 1.0
-                            if distance[0] <= 1e-12 * F[w, layout[Field.length_scale]]:
-                                for h in T.unroll(4):
-                                    corner = T.if_then_else(kind == 0, (h + 3) % 4, h)
-                                    weights[h] = Weights[w, corner, slot]
-                                for k in T.unroll(3):
-                                    normal[k] = Data[w, 3 + k, slot]
-                            pair = ContactPair(
-                                kind,
-                                SlotKeys[w, 1, slot],
-                                SlotKeys[w, 2, slot],
-                                ids,
-                                weights,
-                                normal,
-                            )
-                            if dedup:
-                                if (
-                                    distance[0]
-                                    > 1e-12 * F[w, layout[Field.length_scale]]
-                                ):
-                                    canonical_feature_geometry(
-                                        ids, x, weights, normal, distance
-                                    )
-                                output = T.atomic_add(Heads[w, n], 1, return_prev=True)
-                                if output < cap:
-                                    stage_response(
-                                        pair,
-                                        distance[0],
-                                        output,
-                                        w,
-                                        Heads,
-                                        Raw,
-                                        Geometry,
-                                    )
-                                else:
-                                    T.atomic_or(Count[w, 2], 1)
-                            else:
-                                output = T.atomic_add(Count[w, 1], 1, return_prev=True)
-                                if output < cap:
-                                    write_slot_contact(
-                                        batch, pair, output, w, first, slots, model
-                                    )
-                                else:
-                                    T.atomic_or(Count[w, 2], 1)
+                        persistent_contact(
+                            F,
+                            Q,
+                            Count,
+                            Settings,
+                            SlotKeys,
+                            Ids,
+                            Weights,
+                            Data,
+                            Previous,
+                            Episode,
+                            Geometry,
+                            Heads,
+                            Raw,
+                            batch,
+                            slots,
+                            model,
+                            layout,
+                            n,
+                            cap,
+                            dedup,
+                            w,
+                            row,
+                            first,
+                        )
 
     return main

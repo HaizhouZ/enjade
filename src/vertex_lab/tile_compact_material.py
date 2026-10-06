@@ -23,6 +23,7 @@ from .tile_types import (
     ElasticMaterial,
     BendingMaterial,
     MaterialTables,
+    MaterialCatalog,
     MaterialHistory,
     WorldState,
     LocalContacts,
@@ -260,6 +261,7 @@ def assemble_record(
     direction,
     timestep=None,
     length_scale=None,
+    action_cache=None,
 ):
     """Decode one compact record, then assemble its named material law."""
     e = element.index
@@ -290,7 +292,7 @@ def assemble_record(
             for j in T.unroll(3):
                 metric[j] = T.float32(prior4[j]) + T.float32(j != 1)
         material = ElasticMaterial(coefficients, rest, metric, area, membrane_flags)
-        if pcg == "action":
+        if pcg in ("action", "prepare_action"):
             elastic_action(
                 0,
                 element,
@@ -299,6 +301,8 @@ def assemble_record(
                 direction,
                 w,
                 system.force,
+                action_cache[0] if action_cache is not None else None,
+                pcg == "prepare_action",
             )
         else:
             membrane(element, material, dt, system)
@@ -329,7 +333,7 @@ def assemble_record(
             metric[1],
             bending_flags,
         )
-        if pcg == "action":
+        if pcg in ("action", "prepare_action"):
             bending_action(
                 element,
                 material,
@@ -340,6 +344,8 @@ def assemble_record(
                 direction,
                 w,
                 system.force,
+                action_cache[1] if action_cache is not None else None,
+                pcg == "prepare_action",
             )
         else:
             bending(
@@ -374,7 +380,7 @@ def assemble_record(
             for j in T.unroll(2):
                 metric[4 + j] = T.float32(prior2[j]) + T.float32(j == 1)
         material = ElasticMaterial(coefficients, rest, metric, volume, tet_flags)
-        if pcg == "action":
+        if pcg in ("action", "prepare_action"):
             elastic_action(
                 2,
                 element,
@@ -383,6 +389,8 @@ def assemble_record(
                 direction,
                 w,
                 system.force,
+                action_cache[2] if action_cache is not None else None,
+                pcg == "prepare_action",
             )
         else:
             tet(element, material, dt, system)
@@ -399,6 +407,124 @@ def decode_elastic_coefficients(tables, kind, row, world, out):
         + T.float32(table_component(tables.coefficient_tail, row, world, 0))
         * tables.material_scales[kind][4]
     )
+
+
+@T.macro
+def consume_record(
+    kind,
+    element,
+    access,
+    state,
+    system,
+    tables,
+    catalog,
+    history,
+    g,
+    m,
+    w,
+    pcg,
+    direction,
+    material_kinds,
+    patch_capacity=0,
+    patch_ids=None,
+    timestep=None,
+    length_scale=None,
+    action_cache=None,
+):
+    gtmp, gttmp = tables.geometry, tables.geometry_tail
+    mtmp, mttmp = tables.coefficients, tables.coefficient_tail
+    # Keep each kind's loads and arithmetic in one branch.
+    if material_kinds & 1 != 0 and (material_kinds == 1 or kind == 0):
+        load_generic_corners(
+            access,
+            element,
+            0,
+            patch_capacity != 0,
+            patch_ids if patch_capacity and pcg == "action" else None,
+        )
+        for vc in T.vectorized(4):
+            gtmp[0, vc] = catalog.geometry[0][g, w, vc]
+        for vc in T.vectorized(4):
+            mtmp[0, vc] = catalog.coefficients[0][m, w, vc]
+        for vc in T.vectorized(2):
+            mttmp[0, vc] = catalog.coefficient_tail[0][m, w, vc]
+        gttmp[0] = catalog.geometry_tail[0][g, w]
+        assemble_record(
+            0,
+            element,
+            state,
+            system,
+            tables,
+            history,
+            0,
+            0,
+            w,
+            pcg,
+            direction,
+            timestep,
+            length_scale,
+            action_cache,
+        )
+    elif material_kinds & 2 != 0 and (material_kinds == 2 or kind == 1):
+        load_generic_corners(
+            access,
+            element,
+            1,
+            patch_capacity != 0,
+            patch_ids if patch_capacity and pcg == "action" else None,
+        )
+        for vc in T.vectorized(2):
+            gtmp[0, vc] = catalog.geometry[1][g, w, vc]
+        for vc in T.vectorized(2):
+            mtmp[0, vc] = catalog.coefficients[1][m, w, vc]
+        mttmp[0, 0] = T.reinterpret(catalog.coefficient_tail[1][m, w, 0], "float32")
+        assemble_record(
+            1,
+            element,
+            state,
+            system,
+            tables,
+            history,
+            0,
+            0,
+            w,
+            pcg,
+            direction,
+            timestep,
+            length_scale,
+            action_cache,
+        )
+    elif material_kinds & 4 != 0 and (material_kinds == 4 or kind == 2):
+        load_generic_corners(
+            access,
+            element,
+            2,
+            patch_capacity != 0,
+            patch_ids if patch_capacity and pcg == "action" else None,
+        )
+        for vc in T.vectorized(8):
+            gtmp[0, vc] = catalog.geometry[2][g, w, vc]
+        for vc in T.vectorized(4):
+            mtmp[0, vc] = catalog.coefficients[2][m, w, vc]
+        for vc in T.vectorized(2):
+            mttmp[0, vc] = catalog.coefficient_tail[2][m, w, vc]
+        gttmp[0] = catalog.geometry_tail[2][g, w]
+        assemble_record(
+            2,
+            element,
+            state,
+            system,
+            tables,
+            history,
+            0,
+            0,
+            w,
+            pcg,
+            direction,
+            timestep,
+            length_scale,
+            action_cache,
+        )
 
 
 @compact_jit
@@ -431,17 +557,21 @@ def make_generic_local(
     contact_parts=2,
     cached_contacts=False,
     centers=8,
+    material_parts=2,
 ):
     solver_n = solver_n or n
     soft_n = solver_n - 2 * bodies
     prefetch_kind = pcg == "action" and patch_capacity > 0
-    cooperative = pcg and contact_parts > 2
-    threads = max(32, centers * contact_parts * worlds) if pcg else 128
+    cooperative = pcg and (contact_parts > 2 or material_parts > 2)
+    threads = (
+        max(32, centers * max(contact_parts, material_parts) * worlds) if pcg else 128
+    )
     warp_merge = (
         pcg == "action"
         and patch_capacity > 0
         and worlds in (2, 4, 8, 16)
         and not cooperative
+        and material_parts == 2
     )
 
     @T.prim_func
@@ -536,6 +666,12 @@ def make_generic_local(
         plane_contacts = PlaneContacts(
             PlaneState, PlaneActive, PlaneDepth, PlaneTable, planes
         )
+        catalog = MaterialCatalog(
+            (Geo0, Geo1, Geo2),
+            (Geo0Tail, Geo1, Geo2Tail),
+            (Mat0, Mat1, Mat2),
+            (Mat0Tail, Mat1Tail, Mat2Tail),
+        )
         history = MaterialHistory(Prior0, Prior1, Prior2, Prior2Tail)
         contacts = LocalContacts(
             ContactData, ContactResponse, ContactPrevious, SlotWeights
@@ -552,6 +688,13 @@ def make_generic_local(
                 partial = T.alloc_shared(
                     (3 if pcg == "action" else 21, centers, 2, worlds), "float32"
                 )
+            if material_parts > 2:
+                material_partial = T.alloc_shared(
+                    (3 if pcg == "action" else 21, centers, material_parts, worlds),
+                    "float32",
+                )
+            else:
+                material_partial = partial
             center = T.alloc_shared((centers, worlds, 4), "float32")
             patch_q = T.alloc_shared(
                 (max(1, patch_capacity) if pcg != "action" else 1, worlds, 3),
@@ -587,7 +730,7 @@ def make_generic_local(
                         for j in T.vectorized(4):
                             center[local_v, w, j] = Q32[vertex, w, j]
             T.sync_threads()
-            for local_v, part, local_w in T.Parallel(centers, 2, worlds):
+            for local_v, worker, local_w in T.Parallel(centers, material_parts, worlds):
                 w = local_w
                 vv = local_v + subgroup * centers
                 vertex = Jobs[color, bx, vv]
@@ -641,20 +784,23 @@ def make_generic_local(
                         if not patch_capacity or pcg == "action":
                             for vc in T.vectorized(4):
                                 qcenter[vc] = center[local_v, w, vc]
-                        if prefetch_kind and part < steps:
-                            pending_kind = Generic[color, bx, part, vv, 0]
+                        if prefetch_kind and worker < steps:
+                            pending_kind = Generic[color, bx, worker, vv, 0]
                         for batch in T.serial(
                             T.ceildiv(
-                                BlockSteps[color, bx, (subgroup * centers) // 8], 2
+                                BlockSteps[color, bx, (subgroup * centers) // 8],
+                                material_parts,
                             )
                         ):
-                            step = batch * 2 + part
+                            step = batch * material_parts + worker
                             if prefetch_kind:
                                 current_kind = T.int32(pending_kind)
                                 # Fetch the next control value while this incidence's
                                 # gathers and arithmetic are still independent of it.
-                                if step + 2 < steps:
-                                    pending_kind = Generic[color, bx, step + 2, vv, 0]
+                                if step + material_parts < steps:
+                                    pending_kind = Generic[
+                                        color, bx, step + material_parts, vv, 0
+                                    ]
                             if step < steps:
                                 if (
                                     current_kind
@@ -685,110 +831,27 @@ def make_generic_local(
                                         if patch_capacity and pcg != "action"
                                         else w,
                                     )
-                                    # Keep each kind's loads and arithmetic in one branch.
-                                    if material_kinds & 1 != 0 and (
-                                        material_kinds == 1 or kind == 0
-                                    ):
-                                        load_generic_corners(
-                                            access,
-                                            element,
-                                            0,
-                                            patch_capacity != 0,
-                                            patch_ids
-                                            if patch_capacity and pcg == "action"
-                                            else None,
-                                        )
-                                        for vc in T.vectorized(4):
-                                            gtmp[0, vc] = Geo0[g, w, vc]
-                                        for vc in T.vectorized(4):
-                                            mtmp[0, vc] = Mat0[m, w, vc]
-                                        for vc in T.vectorized(2):
-                                            mttmp[0, vc] = Mat0Tail[m, w, vc]
-                                        gttmp[0] = Geo0Tail[g, w]
-                                        assemble_record(
-                                            0,
-                                            element,
-                                            state,
-                                            material_system,
-                                            tables,
-                                            history,
-                                            0,
-                                            0,
-                                            w,
-                                            pcg,
-                                            patch_p if patch_capacity else PcgDirection,
-                                            local_dt if prefetch_kind else None,
-                                            local_scale if prefetch_kind else None,
-                                        )
-                                    elif material_kinds & 2 != 0 and (
-                                        material_kinds == 2 or kind == 1
-                                    ):
-                                        load_generic_corners(
-                                            access,
-                                            element,
-                                            1,
-                                            patch_capacity != 0,
-                                            patch_ids
-                                            if patch_capacity and pcg == "action"
-                                            else None,
-                                        )
-                                        for vc in T.vectorized(2):
-                                            gtmp[0, vc] = Geo1[g, w, vc]
-                                        for vc in T.vectorized(2):
-                                            mtmp[0, vc] = Mat1[m, w, vc]
-                                        mttmp[0, 0] = T.reinterpret(
-                                            Mat1Tail[m, w, 0], "float32"
-                                        )
-                                        assemble_record(
-                                            1,
-                                            element,
-                                            state,
-                                            material_system,
-                                            tables,
-                                            history,
-                                            0,
-                                            0,
-                                            w,
-                                            pcg,
-                                            patch_p if patch_capacity else PcgDirection,
-                                            local_dt if prefetch_kind else None,
-                                            local_scale if prefetch_kind else None,
-                                        )
-                                    elif material_kinds & 4 != 0 and (
-                                        material_kinds == 4 or kind == 2
-                                    ):
-                                        load_generic_corners(
-                                            access,
-                                            element,
-                                            2,
-                                            patch_capacity != 0,
-                                            patch_ids
-                                            if patch_capacity and pcg == "action"
-                                            else None,
-                                        )
-                                        for vc in T.vectorized(8):
-                                            gtmp[0, vc] = Geo2[g, w, vc]
-                                        for vc in T.vectorized(4):
-                                            mtmp[0, vc] = Mat2[m, w, vc]
-                                        for vc in T.vectorized(2):
-                                            mttmp[0, vc] = Mat2Tail[m, w, vc]
-                                        gttmp[0] = Geo2Tail[g, w]
-                                        assemble_record(
-                                            2,
-                                            element,
-                                            state,
-                                            material_system,
-                                            tables,
-                                            history,
-                                            0,
-                                            0,
-                                            w,
-                                            pcg,
-                                            patch_p if patch_capacity else PcgDirection,
-                                            local_dt if prefetch_kind else None,
-                                            local_scale if prefetch_kind else None,
-                                        )
-                        if not cooperative:
+                                    consume_record(
+                                        kind,
+                                        element,
+                                        access,
+                                        state,
+                                        material_system,
+                                        tables,
+                                        catalog,
+                                        history,
+                                        g,
+                                        m,
+                                        w,
+                                        pcg,
+                                        patch_p if patch_capacity else PcgDirection,
+                                        material_kinds,
+                                        patch_capacity,
+                                        patch_ids,
+                                        local_dt if prefetch_kind else None,
+                                        local_scale if prefetch_kind else None,
+                                    )
+                        if not cooperative and material_parts == 2:
                             if pcg == "action":
                                 contact_action(
                                     state,
@@ -797,7 +860,7 @@ def make_generic_local(
                                     PcgDirection,
                                     ff,
                                     vertex,
-                                    part,
+                                    worker,
                                     w,
                                     BodyPose,
                                     soft_n,
@@ -806,19 +869,31 @@ def make_generic_local(
                                 )
                             else:
                                 assemble_contacts(
-                                    state, contacts, contact_system, vertex, part, w
+                                    state, contacts, contact_system, vertex, worker, w
                                 )
                 for j in T.unroll(3):
-                    partial[j, local_v, part, local_w] = ff[j]
+                    material_partial[j, local_v, worker, local_w] = ff[j]
                     if pcg != "action":
-                        partial[12 + j, local_v, part, local_w] = cf[j]
+                        material_partial[12 + j, local_v, worker, local_w] = cf[j]
                         for k in T.unroll(3):
-                            partial[3 + j * 3 + k, local_v, part, local_w] = hh[j, k]
+                            material_partial[
+                                3 + j * 3 + k, local_v, worker, local_w
+                            ] = hh[j, k]
                             if k >= j:
-                                partial[
-                                    15 + sym_index(j, k, 3), local_v, part, local_w
+                                material_partial[
+                                    15 + sym_index(j, k, 3), local_v, worker, local_w
                                 ] = ch[j, k]
             if not warp_merge:
+                T.sync_threads()
+            if material_parts > 2:
+                for local_v, part, w in T.Parallel(centers, 2, worlds):
+                    for channel in T.unroll(3 if pcg == "action" else 21):
+                        value = T.alloc_var("float32", init=0)
+                        for stripe in T.unroll(material_parts // 2):
+                            value += material_partial[
+                                channel, local_v, part + 2 * stripe, w
+                            ]
+                        partial[channel, local_v, part, w] = value
                 T.sync_threads()
             if cooperative:
                 contact_partial = T.alloc_shared(
