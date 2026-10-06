@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "franka-flexible-cloth-v1",
+  "description": "Explicit physical inputs of the existing flexible Franka demo; not a measured fabric calibration or the high-stiffness grasp benchmark.",
+  "material": {
+    "model": "stable_neo_hookean",
+    "young": 1000000.0,
+    "poisson": 0.25,
+    "thickness": 0.0002,
+    "density": 800.0,
+    "membrane_damping_time": 0.001,
+    "bending_damping_time": 0.01,
+    "bending_modulus": 7.111111111111113e-7
+  }
+}

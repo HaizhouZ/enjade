@@ -13,6 +13,7 @@ dependencies = ["numpy>=1.23.5", "torch>=2.4", "tilelang==0.1.14"]
 viewer = ["viser>=1.0,<2"]
 test = ["scipy>=1.10"]
 robot = ["trimesh>=4"]
+render = ["Pillow>=10"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -24,6 +24,7 @@ INT = {
     "update_ids": 22,
     "dat_vertices": 23,
     "dat_mask": 25,
+    "contact_component": 56,
 }
 FLOAT = {
     "particle_mass": 32,
@@ -49,6 +50,7 @@ FLOAT = {
     "prior_edge_angle": 52,
     "prior_tet_state": 53,
     "length_scale": 54,
+    "contact_area": 55,
 }
 
 
@@ -67,6 +69,8 @@ def pack(a, *, tet_state=True):
     a = dict(a)
     a.setdefault("length_scale", np.float32(1.0))
     n = len(a["reference"])
+    a.setdefault("contact_component", np.empty(0, np.int32))
+    a.setdefault("contact_area", np.ones(1, np.float32))
     # Derived per-substep state, never loaded from a captured fixture.
     a["prior_tri_metric"] = np.zeros((len(a["tri_indices"]), 3), np.float32)
     a["prior_edge_angle"] = np.zeros((len(a["edge_indices"]), 2), np.float32)
@@ -98,6 +102,7 @@ def pack(a, *, tet_state=True):
         np.int32
     )
     header = np.zeros(64, dtype=np.int32)
+    header[57] = int(a.get("contact_area_enabled", False))
     header[24] = len(a["dat_vertices"])
     # Reserve room for GPU rebuilds when candidate membership changes.
     a["dat_vertices"] = np.pad(a["dat_vertices"], (0, n - len(a["dat_vertices"])))

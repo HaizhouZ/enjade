@@ -284,6 +284,8 @@ class CompactLocal:
     def _assemble(self, i, f, q, d, factors, lam, ks, color):
         if not self.contact_response_ready:
             self._run("contact_response", color)
+            if hasattr(self, "contact_area"):
+                self.contact_area.apply()
         self.contact_response_ready = False
         self._dispatch_local(color)
 

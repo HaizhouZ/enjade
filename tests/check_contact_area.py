@@ -1,0 +1,266 @@
+"""CPU/GPU quadrature oracles independent of contact search."""
+
+# ruff: noqa: E402, E741
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import numpy as np
+import torch
+from vertex_lab.contact_area import build_contact_areas
+from vertex_lab.cloth import rectangular_cloth_mesh
+from vertex_lab.materials import ShellMaterial
+from vertex_lab.model import ContactSettings
+from vertex_lab.packing import incidence
+from vertex_lab.fields import Field
+from vertex_lab.tile_contact_area import make_contact_area
+
+
+def fixture(duplicate):
+    n = 8
+    cap = 8
+    ids = np.full((cap, 4), -1, np.int32)
+    weights = np.zeros((cap, 4), np.float32)
+    normal = np.zeros((cap, 3), np.float32)
+    specs = [
+        ([0, 4], [1, -1], [0, 0, 1]),
+        ([0, 6], [1, -1], [0, 0, 1]),
+        ([0, 4], [1, -1], [0, 0, -1]),
+        ([1, 2], [1, -1], [0, 0, 1]),
+        ([5, 0, 1, 3], [1, -0.2, -0.3, -0.5], [0, 0, 1]),
+    ]
+    if duplicate:
+        specs.append(specs[0])
+    count = len(specs)
+    for r, (v, w, norm) in enumerate(specs):
+        ids[r, : len(v)] = v
+        weights[r, : len(v)] = w
+        normal[r] = norm
+    tri = np.array([[0, 1, 3], [0, 3, 2]], np.int32)
+    to, ti = incidence(tri, n)
+    co, ci = incidence(ids[:count], n)
+    slots = np.array([6, 1, 7, 2, 4, 0, 5, 3], np.int32)
+    ci = 4 * slots[ci // 4] + ci % 4
+    area = np.array([2, 1, 1, 2, 1, 1, 1, 1], np.float32)
+    component = np.array([0, 0, 0, 0, 1, 1, 2, 2], np.int32)
+    layout = np.zeros(64, np.int32)
+    ints = []
+    offset = 0
+    for key, arr in [
+        (Field.tri_indices, tri),
+        (Field.tri_offsets, to),
+        (Field.tri_inc, ti),
+        (Field.contact_offsets, co),
+        (Field.contact_inc, ci),
+        (Field.contact_component, component),
+    ]:
+        layout[key] = offset
+        ints.extend(arr.ravel())
+        offset += arr.size
+    layout[Field.body_count] = 2
+    layout[Field.soft_vertex_count] = 4
+    layout[Field.contact_area_enabled] = 1
+    layout[Field.contact_area] = 0
+    q = np.zeros((n, 3), np.float32)
+    q[:4] = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]]
+    # Independent grouping oracle: this fixture's material normals are +z.
+    groups = {}
+    own = []
+    for r in range(count):
+        corners = []
+        both = any(
+            ids[r, c] < 4 and ids[r, c] >= 0 and weights[r, c] > 0 for c in range(4)
+        ) and any(
+            ids[r, c] < 4 and ids[r, c] >= 0 and weights[r, c] < 0 for c in range(4)
+        )
+        for c in range(4):
+            v = ids[r, c]
+            w = weights[r, c]
+            if not 0 <= v < 4 or w == 0:
+                continue
+            other = [
+                component[ids[r, j]]
+                for j in range(4)
+                if ids[r, j] >= 0 and weights[r, j] * w < 0
+            ]
+            assert len(set(other)) == 1
+            group = (v, other[0], bool(normal[r, 2] * w >= 0))
+            groups[group] = groups.get(group, 0) + abs(w)
+            corners.append((group, abs(w), 0.5 if both else 1.0))
+        own.append(corners)
+    expected = np.array(
+        [
+            sum(area[g[0]] * w * factor / groups[g] for g, w, factor in corners)
+            for corners in own
+        ]
+    )
+    # Slot IDs are sparse and reordered: current row extent is not a slot bound.
+    ids, weights, normal = [x[np.argsort(slots)] for x in (ids, weights, normal)]
+    I = torch.tensor(np.array(ints, np.int32)[None], device="cuda")
+    F = torch.tensor(area[None], device="cuda")
+    dat = np.zeros((1, 16, cap), np.float32)
+    dat[0, 3:6] = normal.T
+    rows = slots[None]
+    counts = np.array([[0, count, 0]], np.int32)
+    response = torch.ones((1, 5, cap), device="cuda")
+    actual = torch.zeros((1, cap), device="cuda")
+    make_contact_area(1, n, len(ints), n, cap, tuple(map(int, layout)))(
+        I,
+        F,
+        torch.tensor(q[None], device="cuda"),
+        torch.tensor(ids.T[None].copy(), device="cuda"),
+        torch.tensor(weights.T[None].copy(), device="cuda"),
+        torch.tensor(dat, device="cuda"),
+        torch.tensor(rows, device="cuda"),
+        torch.tensor(counts, device="cuda"),
+        response,
+        actual,
+    )
+    result = actual.cpu().numpy()[0, slots[:count]]
+    np.testing.assert_allclose(result, expected, rtol=2e-6)
+    np.testing.assert_allclose(
+        response.cpu().numpy()[0][:, slots[:count]],
+        np.broadcast_to(expected, (5, count)),
+        rtol=2e-6,
+    )
+    np.testing.assert_array_equal(response.cpu().numpy()[0][:, slots[count:]], 1)
+    return result
+
+
+def check_response_order():
+    from types import SimpleNamespace
+    from vertex_lab.compact_local import CompactLocal
+
+    calls = []
+    owner = SimpleNamespace(
+        contact_response_ready=False,
+        _run=lambda name, color: calls.append(name),
+        contact_area=SimpleNamespace(apply=lambda: calls.append("area")),
+        _dispatch_local=lambda color: calls.append("local"),
+    )
+    CompactLocal._assemble(owner, *([None] * 7), 0)
+    assert calls == ["contact_response", "area", "local"]
+    calls.clear()
+    # The resident refresh branch publishes an already weighted response.
+    owner.contact_response_ready = True
+    CompactLocal._assemble(owner, *([None] * 7), 0)
+    assert calls == ["local"] and not owner.contact_response_ready
+    print("PASS response is freshly assembled then weighted once before local use")
+
+
+def main():
+    masses = []
+    for grid in [5, 11, 21]:
+        q, t = rectangular_cloth_mesh((0, 0, 0), n=grid, size=0.1)
+        m = ShellMaterial().create_model(
+            q, t, contact=ContactSettings(reference_area=25e-6)
+        )
+        a, c = build_contact_areas(m)
+        masses.append(a.sum() * m.contact.reference_area)
+        cm = m.to_length_unit("cm")
+        ac, cc = build_contact_areas(cm)
+        np.testing.assert_allclose(a, ac, rtol=3e-6)
+        np.testing.assert_array_equal(c, cc)
+    np.testing.assert_allclose(masses, 0.01, rtol=2e-6)
+    before = fixture(False)
+    after = fixture(True)
+    np.testing.assert_allclose(before.sum(), after.sum(), rtol=2e-6)
+    np.testing.assert_allclose(before[0], after[0] + after[-1], rtol=2e-6)
+    np.testing.assert_allclose(before[1:], after[1:-1], rtol=2e-6)
+    print(
+        "PASS rest area refinement/units; GPU partition vs independent oracle; duplicate conservation; separate opponents/sides; soft-soft half weighting; force and Hessian scaling"
+    )
+
+
+# The plane path does not use the mesh-contact response buffer. Verify its
+# actual force/Hessian macro independently, including a nonzero multiplier.
+from vertex_lab.tile_backend import jit
+from vertex_lab.tile_plane_store import plane_force
+from vertex_lab.tile_types import PlaneContacts, LocalSystem
+import tilelang.language.common as T
+
+
+@jit
+def plane_probe(n, layout):
+    @T.prim_func
+    def main(
+        F: T.Tensor((4 * n,), "float32"),
+        Q: T.Tensor((n, 3), "float32"),
+        State: T.Tensor((1, n, 4, 1), "float32"),
+        Active: T.Tensor((1, n, 1), "int32"),
+        Depth: T.Tensor((1, n, 1), "float32"),
+        Table: T.Tensor((1, 1, 22), "float32"),
+        Out: T.Tensor((n, 12), "float32"),
+    ):
+        with T.Kernel(T.ceildiv(n, 32), threads=32) as block:
+            for lane in T.Parallel(32):
+                v = block * 32 + lane
+                if v < n:
+                    force = T.alloc_local((3,), "float32")
+                    h = T.alloc_local((3, 3), "float32")
+                    for i in T.unroll(3):
+                        force[i] = 0.0
+                        for j in T.unroll(3):
+                            h[i, j] = 0.0
+                    plane_force(
+                        v,
+                        0,
+                        PlaneContacts(State, Active, Depth, Table, 1),
+                        F,
+                        Q,
+                        layout,
+                        LocalSystem(force, h),
+                    )
+                    for i in T.unroll(3):
+                        Out[v, i] = force[i]
+                        for j in T.unroll(3):
+                            Out[v, 3 + 3 * i + j] = h[i, j]
+
+    return main
+
+
+def check_plane():
+    totals = []
+    for grid in [2, 5]:
+        q, t = rectangular_cloth_mesh((0, 0, 0), n=grid, size=0.1)
+        m = ShellMaterial().create_model(
+            q, t, contact=ContactSettings(reference_area=25e-6)
+        )
+        area, _ = build_contact_areas(m)
+        n = len(q)
+        layout = [0] * 64
+        layout[Field.contact_area] = 3 * n
+        layout[Field.contact_area_enabled] = 1
+        f = np.r_[q.astype(np.float32).ravel(), area]
+        x = q.astype(np.float32)
+        x[:, 2] = -0.0001
+        st = np.zeros((1, n, 4, 1), np.float32)
+        st[0, :, 2, 0] = 0.01
+        st[0, :, 3, 0] = 1600
+        table = np.zeros((1, 1, 22), np.float32)
+        table[0, 0, 2] = 1
+        table[0, 0, 21] = 1
+        out = torch.zeros((n, 12), device="cuda")
+        plane_probe(n, tuple(layout))(
+            torch.tensor(f, device="cuda"),
+            torch.tensor(x, device="cuda"),
+            torch.tensor(st, device="cuda"),
+            torch.ones((1, n, 1), device="cuda", dtype=torch.int32),
+            torch.zeros((1, n, 1), device="cuda"),
+            torch.tensor(table, device="cuda"),
+            out,
+        )
+        result = out.cpu().numpy()
+        np.testing.assert_allclose(result[:, 2], area * 0.17, rtol=2e-6)
+        np.testing.assert_allclose(result[:, 11], area * 1600, rtol=2e-6)
+        totals.append(result[:, 2].sum())
+    np.testing.assert_allclose(totals, [68, 68], rtol=2e-6)
+    print(
+        "PASS actual plane macro: area-weighted multiplier, force and Hessian; total force invariant on 2x2/5x5 grids"
+    )
+
+
+if __name__ == "__main__":
+    main()
+    check_plane()
+    check_response_order()

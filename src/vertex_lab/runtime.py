@@ -75,6 +75,15 @@ class World:
         q = q_public[self.storage_order].copy()
         vel = v_public[self.storage_order].copy()
         a = copy.deepcopy(model.data)
+        if model.contact.reference_area > 0:
+            from .contact_area import build_contact_areas
+
+            area, component = build_contact_areas(model)
+            a.update(
+                contact_area=area,
+                contact_component=component,
+                contact_area_enabled=True,
+            )
         a.update(
             reference=q.copy(),
             old_q=q.copy(),
@@ -340,6 +349,11 @@ class World:
                     )
             params[:, 3] = np.maximum(depth, 0)
             out["slip"].fill(0)
+            if self.model.contact.reference_area > 0:
+                area = self.contact_slot_area_weight[slots].cpu().numpy()
+                out["lam"] *= area[:, None]
+                out["stiffness"] *= area
+                params[:, [0, 2, 6]] *= area[:, None]
         if hasattr(self, "plane_state"):
             active = self.plane_active.cpu().numpy()
             planes, vertices = np.nonzero(active)
@@ -373,6 +387,12 @@ class World:
                 lam=state[planes, vertices, :3],
                 stiffness=state[planes, vertices, 3],
             )
+            if self.model.contact.reference_area > 0:
+                start = self.header[FLOAT["contact_area"]]
+                area = floats[start + vertices]
+                added["lam"] *= area[:, None]
+                added["stiffness"] *= area
+                added["params"][:, [0, 2, 6]] *= area[:, None]
             out = {
                 key: np.concatenate((value, added[key]), axis=0)
                 for key, value in out.items()
@@ -633,6 +653,10 @@ class Simulation:
                 self.runtime_batches.append(batch)
 
     def _advance(self):
+        if any(w.model.contact.reference_area > 0 for w in self.worlds) and any(
+            not hasattr(b.nonlocal_step, "trial") for b in self.runtime_batches
+        ):
+            raise RuntimeError("Area-weighted contact requires dual-state local PCG")
         if any(w.model.bodies for w in self.worlds) and any(
             not hasattr(b.nonlocal_step, "bodies") for b in self.runtime_batches
         ):

@@ -77,7 +77,16 @@ def complete_plane_point(
 
 @jit
 def make_vertex_complete(
-    layout, mode, n, nf, ni, planes, tile, worlds, update_search=True
+    layout,
+    mode,
+    n,
+    nf,
+    ni,
+    planes,
+    tile,
+    worlds,
+    update_search=True,
+    plane_predict=False,
 ):
     blocks = T.ceildiv(n, tile)
 
@@ -153,6 +162,39 @@ def make_vertex_complete(
                             )
                             if mode == "final":
                                 D[world, vertex, k] = delta
+                        if plane_predict and mode == "prediction":
+                            if (
+                                I[world, layout[Field.particle_flags] + vertex] & 1 != 0
+                                and F[world, layout[Field.particle_mass] + vertex] > 0
+                                and (
+                                    layout[Field.body_count] == 0
+                                    or vertex < layout[Field.soft_vertex_count]
+                                )
+                            ):
+                                mass_dt2 = F[
+                                    world, layout[Field.particle_mass] + vertex
+                                ] / (
+                                    F[world, layout[Field.dt]]
+                                    * F[world, layout[Field.dt]]
+                                )
+                                for plane in T.serial(planes):
+                                    depth = T.alloc_var(
+                                        "float32", init=Table[world, plane, 3]
+                                    )
+                                    for axis in T.unroll(3):
+                                        depth -= (
+                                            Table[world, plane, axis] * position[axis]
+                                        )
+                                    shift = (
+                                        T.max(depth, 0.0)
+                                        * Table[world, plane, 13]
+                                        / (mass_dt2 + Table[world, plane, 13])
+                                    )
+                                    for axis in T.unroll(3):
+                                        position[axis] += (
+                                            shift * Table[world, plane, axis]
+                                        )
+                        for k in T.unroll(3):
                             Q[world, vertex, k] = position[k]
                             encoded[k] = T.Cast("float32", position[k])
                             if T.reinterpret(encoded[k], "uint32") & T.uint32(

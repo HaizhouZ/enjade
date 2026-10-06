@@ -23,7 +23,6 @@ p.add_argument("--warmup", type=int, default=12)
 p.add_argument("--node-frame", type=int, default=0)
 p.add_argument("--resident", action="store_true")
 p.add_argument("--resident-refresh", action="store_true")
-p.add_argument("--batch-concurrency", type=int, default=1)
 p.add_argument("--cache-capacity", type=int)
 p.add_argument("--world-force-scale", type=float, default=0.0)
 p.add_argument("--force-axis", type=int, choices=(0, 1, 2), default=0)
@@ -83,10 +82,6 @@ if a.resident_refresh:
         refresh = ResidentContactRefresh(batch.nonlocal_step)
         assert refresh.eligible
         batch.nonlocal_step.contact_refresh = refresh
-if a.batch_concurrency > 1:
-    from vertex_lab.batch_execution import install_concurrent_batches
-
-    install_concurrent_batches(sim, a.batch_concurrency)
 sim.enable_graph()
 frames = a.frames or meta["frames"]
 source_hashes = {
@@ -184,7 +179,6 @@ result = dict(
     scene_budget=scene_budget,
     dt=meta["dt"],
     cache_capacity=a.cache_capacity or meta.get("cache_capacity", 262144),
-    batch_concurrency=a.batch_concurrency,
     world_force_scale=a.world_force_scale,
     force_axis=a.force_axis,
     memory_allocated_bytes=torch.cuda.memory_allocated(),

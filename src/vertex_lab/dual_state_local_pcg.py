@@ -84,6 +84,7 @@ class DualStateLocalPCG:
                 planes=self.complete.plane.planes,
                 tile=batch.search_cache.completion_tile,
                 update_search=False,
+                plane_predict=mode == "prediction",
             )
             for mode in ("prediction", "dual")
         }
@@ -127,6 +128,11 @@ class DualStateLocalPCG:
 
         self.retained_dat = RetainedDAT(batch)
         self.contact_refresh = None
+        from .contact_area import ContactArea
+
+        self.contact_area = ContactArea(self)
+        if self.contact_area.enabled:
+            batch.compact_local.contact_area = self.contact_area
         # Keep every mutable retained-search buffer in native capture snapshots.
         owner = self.retained_dat
         cache = owner.batch.search_cache
@@ -180,6 +186,7 @@ class DualStateLocalPCG:
         if self.contact_refresh is not None:
             self.contact_refresh(first)
             self.batch.compact_local.contact_response_ready = True
+            self.contact_area.apply()
             return
         else:
             self.retained_dat.refresh(first)

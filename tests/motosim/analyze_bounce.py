@@ -3,7 +3,7 @@
 
 import sys
 
-sys.path[:0] = ["src", "tests/motosim"]
+sys.path[:0] = ["src", "scripts", "tests/motosim"]
 import argparse
 import csv
 import json

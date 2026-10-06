@@ -1,0 +1,207 @@
+"""Dynamic Franka corner fold; joint references only, no cloth attachments."""
+
+# ruff: noqa: E402
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+p = argparse.ArgumentParser(__doc__)
+p.add_argument("--output", type=Path, required=True)
+p.add_argument("--source", type=Path, required=True)
+p.add_argument("--frames", type=int, default=600)
+p.add_argument(
+    "--contact-reference-area",
+    type=float,
+    default=0.0,
+    help="Fixed area in m^2; zero retains legacy per-contact response",
+)
+p.add_argument(
+    "--grid", type=int, default=41, help="Resolution only; physical inputs stay fixed"
+)
+a = p.parse_args()
+if a.grid < 2 or a.frames < 1:
+    p.error("grid must be >= 2 and frames must be positive")
+sys.path[:0] = [str(a.source.resolve()), str(ROOT / "examples")]
+import vertex_lab  # noqa: F401
+import numpy as np
+from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation
+import franka_cloth as fixture
+from vertex_lab.body_model import rotation
+from vertex_lab.materials import ShellMaterial
+from vertex_lab.runtime import Simulation
+from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+
+
+def fk(model, angles):
+    poses = {0: (rotation(model.bodies[0].quaternion), model.bodies[0].translation)}
+    for joint, angle in zip(model.joints[:7], angles):
+        rp, tp = poses[joint.parent]
+        rc = (
+            rp
+            @ rotation(joint.parent_quaternion)
+            @ Rotation.from_rotvec([0, 0, angle]).as_matrix()
+            @ rotation(joint.child_quaternion).T
+        )
+        tc = tp + rp @ joint.parent_position - rc @ joint.child_position
+        poses[joint.child] = (rc, tc)
+    return poses[model.joints[6].child]
+
+
+def smooth(x):
+    x = np.clip(x, 0, 1)
+    return x * x * (3 - 2 * x)
+
+
+def main():
+    out = a.output
+    out.mkdir(parents=True, exist_ok=False)
+    config = json.loads((ROOT / "configs/franka/fold-cloth.json").read_text())
+    material = ShellMaterial(**config["material"])
+    m, meta = fixture.build(grid=a.grid, material=material)
+    m.contact.reference_area = a.contact_reference_area
+    m.validate()
+    meta["contact_reference_area_m2"] = a.contact_reference_area
+    dt = 1 / 120
+    r0, t0 = fk(m, fixture.GRASP)
+    # Reflect the near corner about the square's opposite diagonal.
+    travel = np.array([0.345, 0.345, 0.0])
+    radius = np.linalg.norm(travel) / 2
+    angles = fixture.GRASP.copy()
+    references, hand_targets, errors = [], [], []
+    for f in range(a.frames + 1):
+        t = f * dt
+        if t <= 1.5:
+            ref = fixture.targets(t)
+            _, target = fk(m, ref[:7])
+        else:
+            theta = np.pi * smooth((t - 1.5) / 2.0)
+            target = t0 + (1 - np.cos(theta)) * travel / 2
+            target[2] += 0.8 * radius * np.sin(theta) + 0.02 * smooth((t - 3.0) / 0.5)
+            if t > 3.8:
+                target[2] += 0.16 * smooth((t - 3.8) / 0.5)
+
+            def residual(q):
+                r, v = fk(m, q)
+                return np.r_[
+                    v - target, 0.1 * Rotation.from_matrix(r0.T @ r).as_rotvec()
+                ]
+
+            fit = least_squares(
+                residual, angles, gtol=1e-11, ftol=1e-11, xtol=1e-11, max_nfev=80
+            )
+            angles = fit.x
+            errors.append(float(np.linalg.norm(residual(angles))))
+            opening = 0.0003 + (0.025 - 0.0003) * smooth((t - 3.5) / 0.3)
+            ref = np.r_[angles, opening, opening]
+        references.append(ref)
+        hand_targets.append(target)
+    assert max(errors) < 1e-6, max(errors)
+    reference = np.array(references)
+    meta.update(
+        case="franka_cloth_fold",
+        dt=dt,
+        outer=20,
+        inner=5,
+        rf=True,
+        frames=a.frames,
+        duration=a.frames * dt,
+        source=str(a.source.resolve()),
+        membrane_variant="old-normal-new-tangent",
+        material_source=config["source"],
+        material_config=config,
+        stiffness_scale=0.5,
+        material=material.to_dict(),
+        ik_max_error=max(errors),
+        fold_release_s=3.5,
+        source_hashes={
+            s: hashlib.sha256((a.source / "vertex_lab" / s).read_bytes()).hexdigest()
+            for s in ("tile_math.py", "tile_local_pcg.py", "dual_state_local_pcg.py")
+        },
+    )
+    m.save(out / "model.npz")
+    (out / "run.json").write_text(json.dumps(meta, indent=2))
+    np.savez_compressed(
+        out / "motion.npz", joint_targets=reference, hand_targets=hand_targets
+    )
+    print(
+        "Prepared",
+        {k: meta[k] for k in ("material", "ik_max_error", "frames")},
+        flush=True,
+    )
+    sim = Simulation([m], dt=dt, sweeps=20, cache_capacity=1048576, cache_slack=0.001)
+    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.enable_graph()
+    w = sim.worlds[0]
+    n = m.soft_vertex_count
+    positions, poses = [w.positions()], [w.body_pose.cpu().numpy().copy()]
+    controls, rows = [], []
+    tri = m.data["tri_indices"]
+    inv = m.data["tri_poses"]
+    patch = (abs(m.rest[:n, 0] - 0.22) < 0.016) & (abs(m.rest[:n, 1] + 0.17525) < 0.02)
+    error = None
+    start = time.monotonic()
+    for frame in range(1, a.frames + 1):
+        ff = fixture.gravity_efforts(m, poses[-1])
+        for j in range(len(m.joints)):
+            w.set_joint_control(
+                j,
+                target=reference[frame, j],
+                velocity=(reference[frame, j] - reference[frame - 1, j]) / dt,
+                effort=float(ff[j]),
+            )
+        controls.append(w.joint_control.cpu().numpy().copy())
+        try:
+            sim.step()
+        except RuntimeError as exc:
+            error = str(exc)
+            break
+        q = w.positions()
+        pose = w.body_pose.cpu().numpy().copy()
+        positions.append(q)
+        poses.append(pose)
+        F = (
+            np.stack((q[tri[:, 1]] - q[tri[:, 0]], q[tri[:, 2]] - q[tri[:, 0]]), -1)
+            @ inv
+        )
+        sv = np.linalg.svd(F, compute_uv=False)[:, 0]
+        row = dict(
+            frame=frame,
+            time=frame * dt,
+            patch_center_m=q[:n][patch].mean(0).tolist(),
+            cloth_min_z_m=float(q[:n, 2].min()),
+            cloth_max_z_m=float(q[:n, 2].max()),
+            max_stretch=float(sv.max()),
+            p99_stretch=float(np.quantile(sv, 0.99)),
+            joint_error_mm=float(
+                abs(w.joint_snapshot()["anchor_residual"]).max() * 1000
+            ),
+            hand_error_mm=float(
+                np.linalg.norm(pose[7, :3] - hand_targets[frame]) * 1000
+            ),
+        )
+        rows.append(row)
+        if frame % 30 == 0:
+            print(dict(row, wall_s=round(time.monotonic() - start, 1)), flush=True)
+    np.savez_compressed(
+        out / "trajectory.npz", q=positions, pose=poses, control=controls, dt=dt
+    )
+    report = dict(
+        passed=False,
+        visual_review_pending=True,
+        frames=len(rows),
+        error=error,
+        failed_frame=len(rows) + 1 if error else None,
+        rows=rows,
+        peak_stretch=max((r["max_stretch"] for r in rows), default=None),
+    )
+    (out / "report.json").write_text(json.dumps(report, indent=2))
+    print({k: v for k, v in report.items() if k != "rows"}, flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -36,3 +36,16 @@ PYTHONPATH=src .venv/bin/python scripts/simulate_robot.py tests/robot/fixtures/a
 ```
 
 关节采用有限迭代AL最大坐标约束。必须检查anchor误差；DAT接受不保证关节误差为零，也不在碰撞截断后做可能导致穿透的关节投影。当前实现不是IK、运动规划、ROS控制器或所有URDF扩展的实现。
+
+## Franka Panda 抓布
+
+布料使用[材料与场景 API](material-usage.md)：从 `configs/franka/cloth.json` 定义物理材料，再绑定网格；不在示例中换算或覆写材料数组。`--material` 可指定另一份材料配置，完整输入和哈希保存到运行记录。旧 `--bending-scale` 已移除，需要修改弯曲时直接指定配置内的 `bending_modulus`（N·m）。
+
+`examples/franka_cloth.py` 使用七轴动态机械臂和两个独立驱动的动态手指；只写关节驱动目标和重力前馈，不设置动态body位姿。资产位于 `examples/assets/panda/`，包含来源、网格简化说明和许可证。原URDF的手指mimic在派生场景资产中明确改为两个独立驱动，通用加载器仍拒绝mimic。
+
+示例依赖 `.[robot,test,render]`；渲染另需 ffmpeg。试验会保存完整model、motion、run、report和accepted trajectory，失败报告保留，不当作成功演示。预算和网格密度可通过参数指定，不修改生产默认值。默认预算按用户要求固定为 **20×5+RF、dt=1/120 s、300帧（原2.5秒动作）**，当前完整抓取验收尚未通过，失败时入口返回非零状态。37cm、41×41顶点，材料配置保持膜刚度200 N/m、弯曲刚度7.111111e-7 N·m，属于柔性布料示例，不是原高刚度布基准。膜/弯曲耗散时间仍为1ms/10ms、接触阻尼为零。此前4.6秒10×10结果不能作为此预算/动作的通过证据。当前状态和失败诊断见 `docs/records/robot-articulation.md`。
+
+```sh
+PYTHONPATH=src .venv/bin/python examples/franka_cloth.py --output results/franka-cloth
+.venv/bin/python scripts/render_scene.py results/franka-cloth --detail 0.245 -0.15 0.16 0.40
+```

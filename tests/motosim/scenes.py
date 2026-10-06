@@ -6,6 +6,7 @@ import numpy as np
 from vertex_lab.model import Model, ContactSettings
 from vertex_lab.body_model import BodyModel
 from vertex_lab.robot import load_urdf
+from vertex_lab.cloth import rectangular_cloth as cloth_mesh, map_plate_bending
 
 ASSETS = Path(__file__).with_name("assets")
 CASES = (
@@ -267,51 +268,3 @@ def control(world, case, time):
         for robot in range(2):
             for j, value in enumerate(targets(time)):
                 world.set_joint_control(robot * 3 + j, target=float(value))
-
-
-def cloth_mesh(origin):
-    n = 11
-    spacing = 0.005
-    q = np.array(
-        [
-            [origin[0] + i * spacing, origin[1] + j * spacing, origin[2]]
-            for j in range(n)
-            for i in range(n)
-        ]
-    )
-    faces = []
-    for j in range(n - 1):
-        for i in range(n - 1):
-            a = j * n + i
-            b = a + 1
-            d = a + n
-            c = d + 1
-            faces += [(a, b, d), (b, c, d)] if (j + i) & 1 else [(a, b, c), (a, c, d)]
-    faces = np.array(faces)
-    area = (
-        np.linalg.norm(
-            np.cross(q[faces[:, 1]] - q[faces[:, 0]], q[faces[:, 2]] - q[faces[:, 0]]),
-            axis=1,
-        )
-        / 2
-    )
-    mass = np.zeros(len(q))
-    for col in range(3):
-        np.add.at(mass, faces[:, col], area * 0.16 / 3)
-    return q, faces, mass
-
-
-def map_plate_bending(model, modulus):
-    """Map source plate modulus to the native length-weighted hinge law."""
-    areas = {}
-    for tri, area in zip(model.data["tri_indices"], model.data["tri_areas"]):
-        for a, b in ((0, 1), (1, 2), (2, 0)):
-            key = tuple(sorted((int(tri[a]), int(tri[b]))))
-            areas[key] = areas.get(key, 0.0) + float(area)
-    for index, (edge, length) in enumerate(
-        zip(model.data["edge_indices"], model.data["edge_rest_length"])
-    ):
-        if edge[1] >= 0:
-            model.data["edge_bending_properties"][index, 0] = (
-                modulus * float(length) / areas[tuple(sorted(map(int, edge[2:])))]
-            )

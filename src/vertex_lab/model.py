@@ -51,6 +51,7 @@ class ContactSettings:
     dat_epsilon: float = 1e-6
     dat_gamma: float = 0.9
     swept_prediction: bool = True
+    reference_area: float = 0.0
 
     def validate(self):
         for key in ("plane_radius", "plane_margin", "plane_friction", "plane_damping"):
@@ -69,7 +70,14 @@ class ContactSettings:
         ):
             raise ValueError("Require 0 <= radius <= margin and alpha/gamma in [0,1]")
         if (
-            min(self.friction, self.damping, self.beta, self.rest_exclusion) < 0
+            min(
+                self.friction,
+                self.damping,
+                self.beta,
+                self.rest_exclusion,
+                self.reference_area,
+            )
+            < 0
             or self.stiffness <= 0
             or self.capacity < 1
         ):
@@ -184,6 +192,7 @@ class Model:
             if value >= 0:
                 setattr(result.contact, key, value * scale)
         result.contact.beta /= scale
+        result.contact.reference_area *= scale**2
         result.validate()
         return result
 

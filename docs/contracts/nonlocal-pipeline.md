@@ -9,3 +9,5 @@ The default VBD path uses the retained native proximity search and per-color DAT
 5. Keep graph state restoration, capacity/nonfinite failure checks, material histories and AL force laws. Do not add an independent per-color search or silently expand the native candidate radius.
 
 The default VBD candidate set is the retained native search set; it is not a complete arbitrary-motion collision certificate. The explicit dual-state PCG path uses [dynamic-radius DAT](dynamic-radius-dual-local-pcg-experiment.md) with its actual trial-anchor displacement.
+
+Analytic force/dual plane response follows [plane contact](plane-contact.md). Its optional dual-state initialization is not used by native VBD.

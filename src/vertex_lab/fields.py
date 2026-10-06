@@ -57,3 +57,6 @@ class Field:
     prior_edge_angle = 52
     prior_tet_state = 53
     length_scale = 54
+    contact_area = 55
+    contact_component = 56
+    contact_area_enabled = 57

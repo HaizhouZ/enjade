@@ -6,10 +6,12 @@ from .tile_backend import jit
 from .fields import Field
 from .tile_math import dot
 from .precompute_math import sym_index
+from .tile_contact_area import plane_area
 
 
 @T.macro
 def plane_force(vertex, world, planes, F, Q, layout, system):
+    area = plane_area(vertex, F, layout)
     State, Active = planes.state, planes.active
     Depth, Table = planes.depth, planes.table
     force, h = system.force, system.hessian
@@ -57,11 +59,13 @@ def plane_force(vertex, world, planes, F, Q, layout, system):
             for a in T.unroll(3):
                 if active and ns < 0:
                     fc[a] += -eta * ns * normal[a]
-                force[a] += fc[a]
+                force[a] += area * fc[a]
                 for b in T.unroll(3):
                     if a == b:
-                        h[a, b] += alpha
-                    h[a, b] += beta * Table[world, plane, 16 + sym_index(a, b, 3)]
+                        h[a, b] += area * alpha
+                    h[a, b] += (
+                        area * beta * Table[world, plane, 16 + sym_index(a, b, 3)]
+                    )
 
 
 @jit
@@ -208,10 +212,9 @@ def plane_refresh_point(
     if Table[world, plane, 15] != 0:
         future = dist
     live = (
-        (I[world, layout[Field.particle_flags] + vertex] & 1 != 0
-         or (layout[Field.body_count] > 0 and vertex >= layout[Field.soft_vertex_count]))
-        and T.min(dist, T.if_then_else(0 != 0, future, dist)) < Table[world, plane, 14]
-    )
+        I[world, layout[Field.particle_flags] + vertex] & 1 != 0
+        or (layout[Field.body_count] > 0 and vertex >= layout[Field.soft_vertex_count])
+    ) and T.min(dist, T.if_then_else(0 != 0, future, dist)) < Table[world, plane, 14]
     if live:
         Counts[0] += 1
     if 0 == 0:
