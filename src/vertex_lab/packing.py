@@ -139,6 +139,12 @@ def pack(a, *, tet_state=True):
         arr = np.asarray(a["body_collision_filter"], np.int32).ravel()
         ints.append(arr)
         ni += len(arr)
+    for key, index in (("collision_vertex_mask", 58), ("dat_group", 59)):
+        if key in a:
+            arr = np.asarray(a[key], np.int32).reshape(n)
+            header[index] = ni
+            ints.append(arr)
+            ni += len(arr)
     for key, index in FLOAT.items():
         arr = np.asarray(a[key], dtype=np.float32).ravel()
         header[index] = nf

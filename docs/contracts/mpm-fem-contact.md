@@ -1,0 +1,23 @@
+# MPM Lite through the existing FEM/contact solver
+
+2026-10-06 user explicitly selects the existing FEM/rigid-contact path. This replaces the unimplemented independent collider proposal.
+
+1. Particle unload supplies grid nodal mass/momentum and one-point hexahedral cell volume/stretch. Preserve the eight-node incremental potential; do not replace cells with tetrahedra.
+2. Elastic materials use a supplied closed material surface as their collision representation, with no added particle mass or membrane stiffness. Bind each surface vertex to the same composite center/node interpolation as particle loading for this physical step. Its current position is the reference offset plus interpolated grid displacement. The constructor subdivides the supplied surface without changing its shape until its longest edge is no larger than the grid spacing. This resolves the interpolation scale in the demonstrated case; it is not a universal error bound. The material surface has fixed topology; fracture, liquid breakup and topology change are out of scope.
+3. Existing LocalPCG owns the joint solve, contact AL, rigid DOFs and friction. The MPM operator contributes bulk gradient/tangent and eliminates the dependent collision vertices using the interpolation and its transpose. Contact work and cross-body terms must satisfy the same adjoint map. No independent velocity/position projection is added.
+4. Existing DAT owns feasible geometry. All nodes and dependent surface vertices of this MPM component share a feasible step fraction, preserving their embedding. This initial conservative common fraction is explicit; independent surface truncation is forbidden. Dynamic body factors remain in the existing joint feasible-acceptance constraints.
+5. Load accepted grid velocity/gradient back to particles; retain accepted contact samples, independent FEM and rigid state. In particle-contact mode the accepted samples are canonical particle positions. The grid itself resets at the next unload. Failed determinant/contact checks terminate the step; no silent fallback.
+
+The coupled operator, DAT embedding invariant, dynamic reaction/friction and full drop trajectory are required acceptance checks. Existing cloth/FEM scenes without this component must retain their current path and results.
+
+Current interface: one elastic MPM component with supplied closed material surface, or MPMLiquid with dependent particle contact samples; optional independent FEM and existing BodyModel objects. Native articulated joints may be supplied alongside the body list, using body-local IDs. Their constraints, drives and state remain owned by the existing joint component and participate in the same condensed solve. Analytic planes and RF are not exposed by this bridge yet. The demonstrated rigid floor is a closed box mesh. All quantities are SI.
+
+An optional independent metre-unit FEM Model contributes its existing mass, materials and pins to the same solve. Its vertices retain independent DAT ownership; only MPM grid/surface rows are condensed. See [liquid/bag contract](mpm-liquid-bag.md) for the fluid material and demonstration scope.
+
+Dependent rows use a cell-mass-scale temporary inertia solely to keep the native intermediate block invertible in FP32. Remove its gradient/action before reduction; use the native contact Hessian directly for the reduced preconditioner, rather than reconstructing it by a second inverse. This temporary diagonal contributes no physical mass.
+
+A local PCG proposal must also remain in the positive-determinant domain of the hexahedral energy. Before advancing trial state, uniformly scale the joint correction using the sufficient cell bound in the liquid mathematical reference. Scale independent FEM/rigid corrections consistently. This is a constitutive-domain restriction, separate from collision DAT; do not evaluate log(J) at an inverted trial cell or suppress its failure flag.
+
+For MPMLiquid, omitting the material surface selects particle-sampled contact: one dependent vertex per particle and no MPM collision triangles/edges. Existing FEM/rigid surfaces supply the triangle side of contact. The same interpolation/adjoint and shared DAT ownership apply. Particle Load must reproduce accepted contact sample positions within FP32 tolerance. Elastic materials still require their explicit closed surface.
+
+Construction-time vertex reordering must preserve collision membership and DAT ownership as geometric identities. Reorder the collision mask with vertices, and remap DAT representative vertex IDs into the new numbering as well as reordering group entries. The original model remains unchanged; representatives must still refer directly to themselves.

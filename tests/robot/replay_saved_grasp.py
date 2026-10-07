@@ -13,7 +13,14 @@ p.add_argument("--source", type=Path, required=True)
 p.add_argument("--output", type=Path, required=True)
 p.add_argument("--dat-passes", type=int)
 p.add_argument("--grasp-metrics", action="store_true")
+p.add_argument(
+    "--timing", action="store_true", help="Record CUDA events around the unchanged step"
+)
+p.add_argument("--profile-frame", type=int, default=0)
+p.add_argument("--frames", type=int, default=204)
 a = p.parse_args()
+if not 1 <= a.frames <= 204:
+    p.error("frames must be between 1 and 204")
 sys.path.insert(0, str(a.source.resolve()))
 from vertex_lab.model import Model
 from vertex_lab.runtime import Simulation
@@ -59,7 +66,12 @@ controls = []
 tri = m.data["tri_indices"]
 P = m.data["tri_poses"]
 error = None
-for f in range(1, 205):
+if a.timing:
+    import torch
+
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(204)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(204)]
+for f in range(1, a.frames + 1):
     w.set_body_target(0, motion["base_targets"][f], [1, 0, 0, 0])
     for i in (0, 1):
         w.set_joint_control(
@@ -70,7 +82,18 @@ for f in range(1, 205):
         )
     controls.append(w.joint_control.cpu().numpy().copy())
     try:
+        if f == a.profile_frame:
+            import torch
+
+            torch.cuda.cudart().cudaProfilerStart()
+        if a.timing:
+            starts[f - 1].record()
         sim.step()
+        if a.timing:
+            ends[f - 1].record()
+        if f == a.profile_frame:
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStop()
     except RuntimeError as exc:
         error = str(exc)
         break
@@ -102,6 +125,15 @@ report = dict(
     dat_passes=a.dat_passes,
     peak_stretch=max(r["max_stretch"] for r in rows),
 )
+if a.timing:
+    torch.cuda.synchronize()
+    samples = [starts[i].elapsed_time(ends[i]) for i in range(2, len(rows))]
+    report["warmed_step_gpu_ms"] = dict(
+        median=float(np.median(samples)) if samples else None,
+        mean=float(np.mean(samples)) if samples else None,
+        samples=samples,
+        excluded_frames=min(2, len(rows)),
+    )
 if a.grasp_metrics:
     hold = rows[155:]
     report["grasp_passed"] = bool(

@@ -60,3 +60,6 @@ class Field:
     contact_area = 55
     contact_component = 56
     contact_area_enabled = 57
+
+    collision_vertex_mask = 58
+    dat_group = 59

@@ -28,3 +28,13 @@
 |ShellMaterial|SI 单位的膜/弯曲材料输入与建模期系数转换，density 为体密度，damping_time 为材料耗散时间|shell-material-api；MotoSim 字段命名|
 |SceneBuilder|命名材料、网格资产与物体绑定的构造接口，输出既有 Model|shell-material-api；MotoSim|
 |contact reference area|fixed physical area defining the pressure normalization of existing contact coefficients; zero disables area weighting|contact-area|
+
+| MPM Lite | — | Particle→cell-center→grid resampling with integration only on grid quadrature | Feng et al.2026/user | MPM Lite component | MLS-MPM as an alias |
+
+| dependent collision surface | Material surface whose motion is the MPM composite grid interpolation; contact forces use its transpose | MPM FEM/contact |
+| dat_group | Vertices sharing one DAT acceptance unknown to preserve their dependent motion | retained DAT |
+| collision_vertex_mask | Geometry membership for collision queries; independent of integration-node mass | mesh contact |
+
+| MPMLiquid | Barotropic MPM material with log-volume energy, positive bulk modulus and zero static shear modulus | MPM liquid/bag |
+
+| MPMSand | Experimental zero-cohesion pressure-dependent elastic-predictor/plastic-relaxation material; explicit selection only | MPM sand demo |

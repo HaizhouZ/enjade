@@ -11,6 +11,8 @@ from .tile_contact import closest_triangle, edge_st
 @T.macro
 def unknown(v, I, n, bodies, out):
     out[0] = v
+    if I[Field.dat_group] != 0:
+        out[0] = I[I[Field.dat_group] + v]
     if bodies:
         owner = I[I[Field.vertex_body] + v]
         if owner >= 0:
@@ -157,7 +159,15 @@ def prepare_pair(
         a = T.if_then_else(kind == 0, 0, h // 2)
         b = T.if_then_else(kind == 0, T.min(h + 1, 3), 2 + h % 2)
         gaps[h] = 0
+        publication_scale = T.alloc_var("float32", init=F[I[Field.length_scale]])
         for k in T.unroll(3):
+            publication_scale = T.max(
+                publication_scale,
+                T.max(
+                    T.abs(F[I[Field.reference] + 3 * ids[a] + k]),
+                    T.abs(F[I[Field.reference] + 3 * ids[b] + k]),
+                ),
+            )
             gaps[h] = T.call_extern(
                 "float32",
                 "__fmaf_rd",
@@ -172,6 +182,10 @@ def prepare_pair(
                 F[I[Field.reference] + 3 * ids[b] + k],
                 gaps[h],
             )
+        # Preserve a positive separation through FP32 anchor publication.
+        gaps[h] = T.call_extern(
+            "float32", "__fsub_rd", gaps[h], 8e-7 * publication_scale
+        )
         closing = T.call_extern(
             "float32", "__fadd_ru", T.max(-c[a], 0.0), T.max(-c[b], 0.0)
         )
@@ -262,7 +276,8 @@ def prepare_pair(
                     value += T.float64(normal[k]) * (ra - rb)
             if value < -8e-7 * scales[h]:
                 T.atomic_or(Status[w, 2], 32)
-            gaps[h] = T.max(0.0, T.float32(value))
+            value = T.max(T.float64(0), value - 8e-7 * scales[h])
+            gaps[h] = T.float32(value)
             if T.float64(gaps[h]) > value and value > 0:
                 gaps[h] = T.call_extern("float32", "nextafterf", gaps[h], 0.0)
     for h in T.unroll(4):
@@ -300,6 +315,8 @@ def plane_accept_point(I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, plane
 
     if v < n:
         index = T.alloc_var("int32", init=v)
+        if integers[Field.dat_group] != 0:
+            index = integers[integers[Field.dat_group] + v]
         rigid = T.alloc_var("bool", init=False)
         if bodies:
             owner = integers[integers[Field.vertex_body] + v]
@@ -367,7 +384,14 @@ def make_vectors(worlds, n, bodies, ni, nf, planes, mode):
                     Next[w, v] = Caps[w, v]
                 elif mode == "publish":
                     if v < n:
-                        Factors[w, v] = Next[w, v]
+                        Factors[w, v] = Next[
+                            w,
+                            T.if_then_else(
+                                I[w, Field.dat_group] != 0,
+                                I[w, I[w, Field.dat_group] + v],
+                                v,
+                            ),
+                        ]
                     else:
                         BodyFactors[w, v - n] = Next[w, v]
                 elif mode == "planes":
@@ -545,7 +569,12 @@ def make_relax(worlds, n, bodies, ni, nf, cap):
                     Previous[w, v] = prior[0, v]
                 Next[w, v] = accepted[0, v]
                 if v < n:
-                    Factors[w, v] = accepted[0, v]
+                    Factors[w, v] = accepted[
+                        0,
+                        T.if_then_else(
+                            I[Field.dat_group] != 0, I[I[Field.dat_group] + v], v
+                        ),
+                    ]
                 else:
                     BodyFactors[w, v - n] = accepted[0, v]
 
@@ -564,7 +593,7 @@ def make_prepare(
         F: T.Tensor((worlds, nf), "float32"),
         D: T.Tensor((worlds, n, 3), "float32"),
         Curve: T.Tensor((worlds, n if bodies else 1, 5), "float32"),
-        Table: T.Tensor((worlds, planes, 22), "float32"),
+        Table: T.Tensor((worlds, max(1, planes), 22), "float32"),
         Previous: T.Tensor((worlds, extent), "float32"),
         Next: T.Tensor((worlds, extent), "float32"),
         Caps: T.Tensor((worlds, extent), "float32"),
@@ -595,7 +624,14 @@ def make_prepare(
             if empty_mesh:
                 T.sync_threads()
                 if v < n:
-                    Factors[w, v] = Next[w, v]
+                    Factors[w, v] = Next[
+                        w,
+                        T.if_then_else(
+                            I[w, Field.dat_group] != 0,
+                            I[w, I[w, Field.dat_group] + v],
+                            v,
+                        ),
+                    ]
                 elif v < extent:
                     BodyFactors[w, v - n] = Next[w, v]
                 if v == 0:

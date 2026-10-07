@@ -120,6 +120,10 @@ def inverse6(H, inv, valid):
 @T.macro
 def pair_ownership(I, ids, result):
     result[0], result[1] = 0, 1
+    if I[Field.collision_vertex_mask] != 0:
+        for h in T.unroll(4):
+            if I[I[Field.collision_vertex_mask] + ids[h]] == 0:
+                result[0] = 1
     if I[Field.body_count] > 0:
         owner = I[I[Field.vertex_body] + ids[0]]
         same = T.alloc_var("bool", init=owner >= 0)
@@ -129,7 +133,7 @@ def pair_ownership(I, ids, result):
                 same = False
             if other >= 0:
                 result[1] = 0
-        result[0] = T.int32(same)
+        result[0] = T.max(result[0], T.int32(same))
         if I[Field.body_collision_filter] > 0:
             other = I[I[Field.vertex_body] + ids[3]]
             if owner >= 0 and other >= 0:

@@ -588,3 +588,48 @@ Actual frame960 shows the cloth held during the second lift; final1260 shows the
 - [x] Additional physical grasp/fold/release implemented and run from frame0.
 - [x] Fixed solver/material settings and exact first-fold preservation verified.
 - [x] Accepted-state video, second-lift/final visual inspection and quantitative limitations published.
+
+### Library PSD comparison, 2026-10-07
+User clarifies the requested candidates are libuipc/MotoSim/IPC Toolkit. The earlier generic seven-rule generator was out of scope and failed during preparation; its partial outputs are archived as invalid and must not be used as evidence.
+- [x] Verify the three actual implementations and source provenance; MotoSim current NH path is6x6 F-space CLAMP, libuipc is9x9 X-space CLAMP, IPC offers CLAMP/ABS on supplied matrices.
+- [x] Verify unchanged force and projected matrix/action on common inputs.
+- [x] Run fixed-budget full grasp and original early-contact diagnostic.
+- [x] Measure warmed GPU runtime/Nsight costs and select the best supported quality/time tradeoff.
+
+MotoSim current contract avbd.md:162–167 and newton-vbd-corner-experiment.md:14,26–37 explicitly adopt the local NH projection; its untracked status alone does not make it an unused experiment. The older committed StVK stress2x2 path is not used as the requested NH comparison.
+
+Source checks and numerical gates completed for MotoSim current NH, libuipc9x9 and IPC ABS adapters. Native FP64 CPU calls to libuipc make_spd and IPC project_to_psd(CLAMP) agree exactly on48 matrices, including three nonorthogonal rest mappings; both match independent NumPy spectral decomposition. GPU force, finite-difference Hessian, PSD/symmetry, translation modes and diagonal/action checks pass. Relative matrix errors: MotoSim3.919e-7, libuipc4.387e-7, IPC ABS3.520e-7. Isolated FP32 invariant-block evaluation of the SAME MotoSim6x6 rule also passes (3.022e-7); it is an optimized implementation, not an additional PSD method. No production adoption.
+
+Native MotoSim full204-frame20x5+RF run completed, bilateral grasp maintained; peak stretch3.662828 atframe107, maxP991.304777, max rest-area fraction above10% stretch9.87034%. This is not a shape-quality win. Native reference EVD is recomputed at each vertex action in this adapter, so its event timing is implementation cost, not a lower bound for the projection rule. Other library trajectories, matching-state/Nsight timings, early-contact and optimized MotoSim trajectory remain pending. Initial native Nsight compilation run was interrupted before any trajectory/report; its output is archived as interrupted-profile-setup, not used as evidence.
+
+All three optimized method adapters now pass the48-case FP64 oracle: MotoSim principal-stretch correction3.022e-7; libuipc orthogonal4+2 reduction1.427e-6; IPC ABS4+2 reduction1.438e-6 maximum relative matrix error. Native libuipc full-trajectory preparation was interrupted during repeated compilation, before frame output; it is NOT a runtime measurement or failed-physics result. Use source functions as numerical references and complete the fixed-input trajectories with their verified FP32 equivalents. No native IPC end-to-end claim is made.
+
+Optimized MotoSim completed204 frames, grasp maintained. Peak stretch4.109623, maxP991.338142, maxarea>10%9.55077%; Nsight frame60 graph span28.585185ms, kernel sum28.503581ms,1891 kernels. Native/FP32-equivalent trajectories differ despite small matrix error; no bitwise equivalence claim. The original native code was a slow repeated-EVD reference adapter, not a lower-bound timing.
+
+Optimized libuipc completed204 frames, grasp maintained. Peak1.714214, maxP991.352211, maxarea>10%11.34039%; Nsight frame60 graph span49.599613ms, kernel sum49.380789ms,1891 kernels. Thus lower peak stretch than MotoSim but not uniformly better area/P99 or faster. Early-contact/IPC ABS/full baseline/matching-state comparisons remain open.
+
+Profiling workflow now warms the complete graph outside Nsight before capture. The earlier libuipc native and reduced profile-first preparations were interrupted before dynamics output; both retained as interrupted-profile-setup, excluded from correctness and timing. Native function oracles remain passed. Warmup frames are not grasp tests and have no warmed timing samples.
+
+The full X-space spectral projection also admits an analytic rank-one reduction: after removing translations, its tangent base has two double eigenvalues; the area rank-one term changes one direction from each eigenspace, leaving only a2x2 projected update plus the2x2 normal block. Independent FP64 random reference over2000 attempted geometries (excluding near-singular rest maps) agrees with full EVD to1.044e-14 relative error. GPU48-case checks against the actual9x9 library functions pass at3.645e-7 for CLAMP and3.820e-7 for ABS. This is an equivalent projection implementation, not another physical method. Degenerate/tiny-J behavior retains the experimental clamped-area extension; no universal degenerate-domain or production adoption claim.
+
+Both analytic implementations completed204 frames20x5+RF and held the grasp. CLAMP peak2.982671/P991.308306/area>10%9.45946%, Nsight frame60 span28.518189ms; ABS peak1.835689/P991.298913/area>10%11.21256%, span22.401783ms. The earlier4+2 EVD implementation yields CLAMP peak1.714214 and ABS peak2.215775. These materially different fixed-budget trajectories despite small matrix error demonstrate sensitivity to implementation precision; one favorable peak is not proof of robust superiority.
+
+Original25-frame20x10 startup diagnostics completed for all five primary implementations. MotoSim/CLAMP/ABS centered height RMS maxima0.03903/0.04172/0.02589mm and membrane-energy maxima0.09921/0.15728/0.42894microjoules. These are physical quantity measurements, not an energy-balance proof. The matching-state material benchmark initially rejected noncontiguous NumPy input at the packed ABI boundary before kernel execution; corrected by explicit contiguous input packing. No failed timing sample is accepted. Fresh source generation passes syntax checks and has identical active AST for the optimized projection helpers; unused reference-helper allocation cleanup has no executed effect. Ruff and diff whitespace checks pass.
+
+Final suite completed. `results/library-psd-comparison/comparison.json` verifies identical model arrays, initial positions, controls and dt; `measured-source-manifest.json` hashes every measured Python source. Full grasp has5625cloth/6149total vertices and10952triangles. `report.md` and `comparison.png` contain results and measurement scope. No video rerender or production PSD change.
+
+| primary implementation | full-grasp peak / maxP99 | frame60 Nsight graph ms | fixed-input material Nsight microseconds |
+| --- | --- | --- | --- |
+| current analytic split |2.02401 /1.42844|24.63554|119.0465|
+| old-normal/new-tangent |1.41977 /1.16709|23.77001|115.0654|
+| MotoSim F-space CLAMP |4.10962 /1.33814|28.58519|119.1781|
+| libuipc / IPC X-space CLAMP, analytic evaluation |2.98267 /1.30831|28.51819|126.7730|
+| IPC X-space ABS, analytic evaluation |1.83569 /1.29891|22.40178|126.2097|
+
+Material microbenchmark uses identical hashed inputs,10graph replays,3corner force/diagonal/inverse evaluations plus5matrix actions per corner, diagnostic writes included and damping excluded. It is not production PCG or assembly timing. Full-frame capture is one warmed frame60 per resulting trajectory. ABS is slightly more expensive than MotoSim on identical material inputs despite its faster measured full frame; do not attribute the full-frame difference solely to a faster projection. No portable speed guarantee or full-run Nsight average is claimed.
+
+Selection: retain IPC ABS analytic as the preferred combined quality/time experimental candidate among the three library policies in this fixture. It is not uniformly best: X-CLAMP has lower area fraction above10% strain, the old-normal control has lower grasp stretch, and FP32-equivalent implementations produce materially different trajectories. Uniformly recomputed25-frame height RMS is0.362238mm for old-normal versus0.025887mm for ABS (all121cloth vertices); earlier commentary's0.317mm was from the prior historical summary and is superseded for this comparison. Current analytic control gives0.024203mm. Thus no blanket claim that ABS improves every metric. Peak1.836 stretch and broader physical-realism/robustness concerns remain unresolved. No production default adoption or commit.
+
+### Commit checkpoint, 2026-10-07
+
+User accepts retaining the current PSD and requests commit before studying nested AL/PCG iterations. Commit includes the accumulated MPM Lite/contact demos, dual-Franka sand-bag setup, two accepted review repairs, DAT publication changes and isolated library-PSD experiments. Production PSD is unchanged. All48 changed/untracked Python files pass AST parsing and Ruff; git diff --check passes. Earlier scenario results and unresolved physical-quality limitations remain as recorded; this checkpoint does not claim additional scenario validation.

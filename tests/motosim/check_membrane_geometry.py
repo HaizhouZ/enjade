@@ -16,7 +16,7 @@ from vertex_lab.tile_types import ElementState, ElasticMaterial, LocalSystem
 
 
 @jit
-def make_check(count):
+def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), directions=9, mu=2.0, lam=3.0):
     @T.prim_func
     def main(
         X: T.Tensor((count, 3, 3), "float32"),
@@ -40,10 +40,10 @@ def make_check(count):
                         ids[c, 0], prior[c] = c, 0
                         for k in T.unroll(3):
                             x[c, k] = X[sample, c, k]
-                    for i in T.unroll(4):
-                        p[i] = T.if_then_else(i == 0 or i == 3, 1.0, 0.0)
-                    coefficients[0], coefficients[1], coefficients[2] = 2, 3, 0
-                    coefficients[3], coefficients[4] = 5, 1.4
+                    p[0], p[1] = rest_inverse[0], rest_inverse[1]
+                    p[2], p[3] = rest_inverse[2], rest_inverse[3]
+                    coefficients[0], coefficients[1], coefficients[2] = mu, lam, 0
+                    coefficients[3], coefficients[4] = mu + lam, 1.0 + mu / (mu + lam)
                     material = ElasticMaterial(coefficients, p, prior, 0.5, 1)
                     elastic_geometry(0, x, p, geometry)
                     for i in T.unroll(8):
@@ -82,7 +82,7 @@ def make_check(count):
                         for i in T.unroll(3):
                             for j in T.unroll(3):
                                 Inverse[sample, corner, i, j] = inverse[i, j]
-                        for column in T.serial(9):
+                        for column in T.serial(directions):
                             direction = T.alloc_local((3, 3, 1), "float32")
                             action = T.alloc_local((3,), "float32")
                             for i in T.unroll(3):

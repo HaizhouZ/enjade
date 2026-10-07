@@ -227,6 +227,23 @@ class Model:
                 # the color-local stage reads one completed Q before DAT/apply.
                 if key != "edge_indices" and len(np.unique(cs)) != len(cs):
                     raise ValueError("Material neighbors share a color")
+        if "collision_vertex_mask" in self.data:
+            mask = self.data["collision_vertex_mask"]
+            if mask.shape != (n,) or not np.isin(mask, (0, 1)).all():
+                raise ValueError("Invalid collision vertex mask")
+        if "dat_group" in self.data:
+            groups = self.data["dat_group"]
+            if (
+                groups.shape != (n,)
+                or groups.dtype.kind not in "iu"
+                or np.any(groups < 0)
+                or np.any(groups >= n)
+            ):
+                raise ValueError("Invalid DAT group ownership")
+            if not np.array_equal(groups[groups], groups):
+                raise ValueError(
+                    "DAT groups must point directly to representative vertices"
+                )
         if np.any(self.data["particle_mass"] < 0):
             raise ValueError("Negative mass")
         if self.bodies:

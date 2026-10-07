@@ -44,6 +44,12 @@ def reorder_model(source, mode):
     model.rest = source.rest[order].copy()
     for key in ("particle_mass", "particle_flags", "particle_colors"):
         model.data[key] = source.data[key][order].copy()
+    if "collision_vertex_mask" in source.data:
+        model.data["collision_vertex_mask"] = source.data["collision_vertex_mask"][
+            order
+        ].copy()
+    if "dat_group" in source.data:
+        model.data["dat_group"] = inverse[source.data["dat_group"][order]]
     for key in fields:
         ids = source.data[key]
         model.data[key] = np.where(ids >= 0, inverse[np.maximum(ids, 0)], -1)

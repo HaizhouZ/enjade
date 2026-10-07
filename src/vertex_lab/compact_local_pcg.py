@@ -17,6 +17,7 @@ class LocalPCG:
         if inner < 1 or any(w.nc != 1 for w in group):
             raise ValueError("Local PCG requires one color and a positive inner budget")
         self.inner = int(inner)
+        self.extra_operator = None
         self.pcg_group = group
         W, G, spec = self.worlds, self.local.n, self.plan["spec"]
         self.body_owner = getattr(local, "body_owner", None)
@@ -182,6 +183,10 @@ class LocalPCG:
 
     def bind_residual_forwarding(self, rf):
         """RF owns buffers; specialize only the existing material epilogues."""
+        if self.extra_operator is not None:
+            raise ValueError(
+                "Residual forwarding is not yet supported by the condensed MPM operator"
+            )
         self.rf_owner = rf
         if self.body_owner is not None:
             self.body_owner.bind_rf(rf)
@@ -234,13 +239,19 @@ class LocalPCG:
         self.local._assemble(*args)
         if self.body_owner is not None:
             self.body_owner.local("init", rf=hasattr(self, "rf_owner"))
+        if self.extra_operator is not None:
+            self.extra_operator.initialize()
         self.reduce_kernels["init"](self.products, self.scalars, 0)
 
     def matrix_action(self, reduce=True):
+        if self.extra_operator is not None:
+            self.extra_operator.lift_direction()
         self.prepare_contact_action()
         self.local._dispatch_local(0, "_action")
         if self.body_owner is not None:
             self.body_owner.local("action", contact_prepared=True)
+        if self.extra_operator is not None:
+            self.extra_operator.action()
         if reduce:
             self.reduce_kernels["action"](self.products, self.scalars, 0)
 
@@ -266,6 +277,9 @@ class LocalPCG:
                         self.products, self.scalars, iteration % 2
                     )
                     self.vector_kernels["direction"](*self.vector_args, iteration % 2)
+
+        if self.extra_operator is not None:
+            self.extra_operator.limit_step()
 
 
 def install_local_pcg(simulation, inner=5):

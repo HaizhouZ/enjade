@@ -1,0 +1,11 @@
+# MPM Lite elastic grid integration
+
+Reference: https://arxiv.org/html/2602.07853v1 equations1–17. Particle rest volumes Vp, masses rho Vp, histories Fp and velocity gradients Gp are carriers; all integration quadrature is at cell centers. P2C trilinear weights conserve mass, first moments and extensive stress. Transfer affine momentum m(v+G(xc-xp)); center-to-node weights1/8 and gradients gi=(2bi-1)/(4h) in3D. Return velocity and velocity gradient by the same trilinear interpolation, without a new particle-centered force solve.
+
+First material: compressible neo-Hookean psi(F)=mu/2(||F||²-3)-mu logJ+lambda/2(logJ)², J>0. Kirchhoff stress tau=mu(FFᵀ-I)+lambda logJ I. This is a valid isotropic material instance of the paper's general formulation; it is not the paper's split neo-Hookean example or Hencky law.
+
+Stress reconstruction: tau=U diag(ti) Uᵀ. Let z=lambda logJ. Then bi=(ti+mu-z)/mu>0 and sum(log(bi))-2z/lambda=0. The left side strictly decreases on z<min(ti+mu), from positive infinity to negative infinity, giving a unique SPD B for lambda>0. Reconstruct S=U diag(sqrt(bi)) Uᵀ, so tau(S)=tau. Forlambda=0, bi=1+ti/mu directly (positive input required). Numerical bounds/iterations and residual tolerance are recorded with implementation validation.
+
+Grid objective E(v)=sum_i mi/2||vi-(vi_old+dt gravity)||²+sum_c Vc psi(Fc), Fc=(I+dt sum_i vi giᵀ)Sc. For one node, b=Scᵀgi, a=Fc^-T b. Gradient contribution dt Vc P(Fc)b; exact local Hessian dt²Vc[mu||b||² I+(mu+lambda(1-logJ))aaᵀ]. Replacing a negative rank-one coefficient with zero provides an SPD local model while leaving the objective/gradient unchanged. Solve H delta=-gradient. A single-node update is rank one, so Jnew=J(1+dt alpha delta·a); restrict alpha to retain at least0.1J for every incident cell, then backtrack to nonincreasing original local energy. Distinct nodes of one parity color share no cell. This yields nonincreasing global objective sweep-by-sweep, up to FP32 tolerance, but no fixed-budget convergence guarantee.
+
+Load Gc=sum_i vi giᵀ and vc=sum_i vi/8, then Gp=sum_c wcp Gc and vp=sum_c wcp vc. Update xp+=dt vp and Fp=(I+dt Gp)Fp. Positive cell reference/update does not prove positive particle update; check particle determinants and domain separately. Grid contact is a no-slip boundary condition, not surface CCD/DAT.

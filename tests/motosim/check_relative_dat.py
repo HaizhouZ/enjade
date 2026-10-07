@@ -221,11 +221,11 @@ def main():
         np.testing.assert_array_equal(trace[1], 1)
         common = trace[1][0].tolist()
         trace = run(worlds, x, d, pairs, {0: 0.085})
-        np.testing.assert_allclose(trace[1][:, 1:], 0.1275, atol=2e-8)
+        np.testing.assert_allclose(trace[1][:, 1:], 0.085 + 0.85 * (0.05 - 8e-7), atol=2e-8)
         third_party = trace[1][0].tolist()
         x[0, 2], d[0, 2] = 1, -1
         trace = run(worlds, x, d, pairs)
-        np.testing.assert_allclose(trace[0], 0.425, atol=2e-8)
+        np.testing.assert_allclose(trace[0], 0.85 * (1.0 - 8e-7) / 2, atol=2e-8)
         opposing = trace[0][0].tolist()
         chain = np.zeros((8, 3), np.float32)
         chain[:, 2] = np.arange(8) * 0.05

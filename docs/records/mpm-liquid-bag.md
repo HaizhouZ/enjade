@@ -1,0 +1,43 @@
+# Hanging FEM bag containing MPM liquid — 2026-10-06
+
+User: “做一个demo 一个挂着的fem袋子装着一些mpm的液体”.
+
+- [x] Implement a genuine shear-free compressible liquid material, with pressure depending only on volume, using MPM Lite resampling and implicit grid integration.
+- [x] Couple an independent, deformable FEM shell bag to the existing condensed MPM/contact solve. Pin only the hanging rim; retain native shell inertia, membrane/bending and contact action/reaction.
+- [x] Check liquid stress/reconstruction, mixed operator symmetry and pinned-state preservation; run a complete contained-liquid trajectory and quantify mass, volume, bag deformation and containment.
+- [x] Render the actual moving bag/liquid with a clear view of the interior and publish a video/demo page.
+
+References: existing contracts/mpm-lite.md, contracts/mpm-fem-contact.md and their mathematical references. New material/coupling additions documented before code. No claim of exact incompressibility, viscosity, water bulk modulus, topology change or performance optimization. No hidden particle position projection or prescribed bag deformation.
+
+First full run stopped at physical step9: native PCG diagnostic0 (local inverse), not a liquid determinant or DAT failure. Eager interception identified dependent surface vertices2249/2267. Their contact Hessian eigenvalues are approximately [1.3e-5,6.3e-4,1.5067e4]; the old auxiliary inertia diagonal is only.0576. FP32 cofactor determinant cancellation rejects this mathematically positive matrix. This is an integration defect in the auxiliary rows. Use a cell-mass-scale temporary diagonal, cancel it exactly as before, and gather native ContactH directly for condensation instead of numerically inverting the inverse. No physical inertia/material or failure gate is removed.
+
+Liquid pressure/shear/reconstruction test passes. Original elastic MPM regression passes with unchanged objective sequence. After fixing proxy conditioning, the mixed grid/shell oracle passes: uAv=-388998.14376, vAu=-388998.48327, positive uAu=27078536.96156; a shell-only perturbation produces a nonzero grid action norm552637.625. Capture restores state and the rim remains exactly fixed.
+
+The second trajectory reaches frame7 before an unrestricted PCG trial inverts a hexahedral cell (status64). Added a sufficient determinant-domain restriction on the joint local correction, derived from ||L^-1 dL||_F, before trial publication. The log-volume constitutive domain is now enforced without changing contact DAT, pinning, pressure, or the20x5 budget. This is a domain guarantee, not an energy-descent claim. The failing trajectories remain recorded separately.
+
+Bounded trajectory reached frame94 (1.5667s) with a single particle2.2544µm outside the shell. The issue is not only tolerance: the advected fixed material boundary's upper extent is.3249m while actual particle upper extent is.2572m. It is no longer a reliable liquid collision representation. Replace fixed liquid boundary geometry with all particle positions as dependent vertex contact samples against FEM/rigid triangles. Their interpolation is exactly the same as Load; no fluid membrane, fluid triangles, self-collision graph or independent particle position correction is introduced. Elastic solids retain their closed-surface path. This implements contained liquid rather than treating it as an elastic shell.
+
+Rigid-contact regression retains expected reaction and symmetric condensed action. Eager/captured comparisons exposed the pre-existing FP32 atomic nondeterminism at tighter mixed-unit tolerances: in a controlled replay, graph exactly matched the first eager state while independently restored eager-repeat differed by0.715µm in position and0.719µm in one-step velocity displacement. This is not a graph restoration failure. Use consistent physical tolerances (2µm for positions and dt*velocity, 2e-4 for dimensionless F and dt*G), retain independent eager-repeat control, and report discrepancies; do not claim bitwise deterministic dynamics. The contact gap is500µm.
+
+Particle-contact run passed containment but caught a2.03µm drift between independently accumulated Load positions and accepted sample positions after28renderedframes. Both implement the same B*u update; keeping both histories accumulates FP32 differences. Accepted contact samples now own particle positions, published after velocity/volume loading. This is the existing anchor result, not an extra collision projection. Particle/sample identity is now exact.
+
+## 2026-10-07 completed verification
+
+Final run `results/mpm-lite/liquid-bag-final`: 992 liquid particles, 265 FEM vertices (24 fixed rim vertices), 13³ grid nodes, 1.9375kg liquid and0.12028kg shell. 120frames/480physicalsteps/2seconds atdt1/240,20outer×5PCG per physical step. All121output states have zero outside particles, exact fixed rim and exact particle/contact-sample positions. No invalid particle/cell determinant or native diagnostic. Total volume ratio range[.98303765,1], final.99412262; particle J range[.89874578,1.02879834]. Final bag bottomz.14932607m (50.674mm sag); peak vertex displacement72.693mm, final50.700mm. Fixed-budget result, not proof of nonlinear convergence; particle containment is checked at output frames, not a continuum guarantee.
+
+Final mixed operator oracle: uAv81077.01036 vs vAu81077.00895, uAu5016722.85696>0; shell-to-grid cross-action norm122083.85156. Capture restoration, fixed rim and nonzero joint contact response pass. Liquid stress/volume and determinant-step-bound tests pass. Original standalone elastic regression passes unchanged. Rigid-contact symmetry/reaction and unit-aware eager/replay controls pass; final comparison has maximum geometry difference2.444µm and dimensionless F/dtG differences2.61e-6, with independently restored eager-repeat showing the same differences. Atomic nondeterminism remains explicitly documented.
+
+Video renders actual saved FEM and particle positions. Left is opaque exterior; right removes front shell faces only in rendering. Particle-center visibility uses exact projected triangle depths to avoid point-marker discs falsely poking through an opaque sloping shell. Runtime geometry is unchanged. Page: http://127.0.0.1:8787/mpm-liquid-bag/index.html . No commit requested for this demo.
+
+## 2026-10-07 realistic presentation request
+User requests a more realistic demo with better rendering. Reuse the verified particle/FEM trajectory initially; do not invent motion, waves or a second liquid simulator. Build a reproducible offline physically based render, with reconstructed liquid surface, shaded shell thickness, modeled suspension hardware, studio illumination and shadows. Retain the diagnostic particle/cutaway movie alongside it. Record visual reconstruction assumptions separately from physics validation. No change to solver acceptance thresholds or material parameters is required for rendering.
+
+- [x] Reconstruct a coherent liquid surface from saved particles and verify finite topology/volume bounds.
+- [x] Produce a high-quality preview, inspect it, then render the animation.
+- [x] Update the existing demo page with the new video and clearly distinguish rendering geometry from simulation resolution.
+
+Reconstructed61renderframes from the unchanged121-state trajectory. All display liquid meshes are closed; maximal volume discrepancy after16iterations of Taubin display smoothing is0.1998%. The2.5mm voxel interior mask agrees exactly with an independent trimesh ray oracle on5000random queries in both the first and last frame. Smoothing suppresses voxel stair steps only; it is not physical viscosity or additional simulation detail.
+
+Studio scene uses Cycles/OptiX and GPU denoising, a thin-sheet Fresnel approximation for0.5mm film, tinted refractive liquid and three area lights. Modeled support represents the existing fixed rim; seams and liquid tint are display additions. Early previews exposed inappropriate thick-glass shading on the film; replaced it with symmetric thin-sheet reflection/transmission to remove unphysical backface dark bands. The actual shell geometry is unchanged.
+
+Completed1280×960/30fps H.264 video:61renderframes, normal-speed2second trajectory plus endpoint frame. Cycles32samples with OptiX denoising rendered the full sequence in130.6s after setup. Inspected initial/intermediate/final frames; unchanged source SHA256 verified, all surface indices/coordinates finite and valid. Existing page now presents the studio video, explicit0.5× playback and expandable original diagnostic footage. HTTP checks for page, video and poster pass. No solver dependency or physics parameter changes in this presentation task.

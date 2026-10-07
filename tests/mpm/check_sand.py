@@ -1,0 +1,71 @@
+"""Granular material: yield cone, objectivity, dissipation and volume identity."""
+
+import numpy as np
+import torch
+from scipy.spatial.transform import Rotation
+from vertex_lab.mpm_lite import MPMSand
+from vertex_lab.tile_mpm_sand import make_relax
+
+
+def main():
+    m = MPMSand()
+    mu, lam = m.lame
+    base = np.array(
+        [
+            np.eye(3),
+            0.98 * np.eye(3),
+            1.02 * np.eye(3),
+            np.diag([1.2, 0.9, 0.8]),
+            [[0.98, 0.4, 0], [0, 0.98, 0], [0, 0, 0.98]],
+            np.diag([0.995, 0.99, 0.99]),
+        ],
+        np.float32,
+    )
+    r = Rotation.from_rotvec([0.4, -0.3, 0.2]).as_matrix().astype(np.float32)
+    x = np.concatenate([base, r @ base])
+    f = torch.tensor(x.reshape(-1, 9), device="cuda")
+    jp = torch.ones(len(x), device="cuda")
+    status = torch.zeros(1, device="cuda", dtype=torch.int32)
+    run = make_relax(len(x), mu, lam, m.alpha)
+    run(f, jp, status)
+    out = f.cpu().numpy().reshape(-1, 3, 3)
+    assert status.item() == 0
+    j = np.linalg.det(out)
+    tau = mu * (out @ out.transpose(0, 2, 1) - np.eye(3)) + lam * np.log(j)[
+        :, None, None
+    ] * np.eye(3)
+    tr = np.trace(tau, axis1=1, axis2=2)
+    yield_f = (
+        np.linalg.norm(tau - tr[:, None, None] / 3 * np.eye(3), axis=(1, 2))
+        + m.alpha * tr
+    )
+    assert yield_f.max() < 0.03, yield_f
+
+    def energy(a):
+        log_j = np.log(np.linalg.det(a))
+        return mu / 2 * ((a * a).sum((1, 2)) - 3) - mu * log_j + lam / 2 * log_j * log_j
+
+    assert (energy(out) - energy(x)).max() < 0.02
+    np.testing.assert_allclose(j * jp.cpu().numpy(), np.linalg.det(x), atol=2e-6)
+    np.testing.assert_allclose(out[6:], r @ out[:6], atol=2e-6)
+    np.testing.assert_allclose(out[:2], base[:2], atol=2e-6)
+    expected_f, expected_jp = f.clone(), jp.clone()
+    original = torch.tensor(x.reshape(-1, 9), device="cuda")
+    f.copy_(original)
+    jp.fill_(1)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(f, jp, status)
+    f.copy_(original)
+    jp.fill_(1)
+    graph.replay()
+    torch.testing.assert_close(f, expected_f, atol=2e-6, rtol=0)
+    torch.testing.assert_close(jp, expected_jp, atol=2e-6, rtol=0)
+    print(
+        "PASS yield, no-yield preservation, energy, objectivity, total volume",
+        yield_f.max(),
+    )
+
+
+if __name__ == "__main__":
+    main()
