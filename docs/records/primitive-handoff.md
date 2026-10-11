@@ -1,5 +1,9 @@
 # Production cleanup and primitive handoff — 2026-10-11
 
+## BSR + burst correction — 2026-10-11
+
+The user explicitly accepts BSR + burst and identifies it as the best performance path. Removing it in this cleanup was a mistake. Its source and replay integration have been restored and checked under `src/vertex_lab/burst` and `tests/performance/burst`; see [burst recovery](burst-recovery.md). The primitive failure below does not apply to BSR + burst.
+
 ## Requested delivery
 
 - [x] Keep the fastest verified native triangle production path and precompiled runtime.
