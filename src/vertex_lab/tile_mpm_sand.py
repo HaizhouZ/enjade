@@ -1,18 +1,26 @@
 """Explicit pressure-dependent sand relaxation of the elastic particle history."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .tile_math import determinant
 from .tile_mpm_lite import eig3
 
 
-@jit
-def make_relax(n, mu, lam, alpha):
+from vertex_lab.kernel_api import (
+    make_relax as make_relax,
+)
+
+
+def relax_program():
+    n = T.dynamic("n")
+
     @T.prim_func
     def main(
         F: T.Tensor((n, 9), "float32"),
         Jp: T.Tensor((n,), "float32"),
         Status: T.Tensor((1,), "int32"),
+        mu: T.float32,
+        lam: T.float32,
+        alpha: T.float32,
     ):
         with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
             for lane in T.Parallel(128):

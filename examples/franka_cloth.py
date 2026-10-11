@@ -87,7 +87,9 @@ def targets(time):
 def build(grid=41, rest_exclusion=0.001, *, material=None):
     """All inputs SI; arm and finger masses/inertias come from the derived URDF."""
     robot = load_urdf(
-        ASSET, joint_positions=dict(zip(JOINT_NAMES, targets(0))), stiffness=1e6
+        ASSET,
+        joint_positions=dict(zip(JOINT_NAMES, targets(0))),
+        stiffness=1e6,
     )
     q, tri = rectangular_cloth_mesh((0.20, -0.18025, 0.0005), n=grid, size=0.37)
     if material is None:
@@ -109,7 +111,7 @@ def build(grid=41, rest_exclusion=0.001, *, material=None):
                 damping=0,
                 plane_damping=0,
                 rest_exclusion=rest_exclusion,
-                capacity=262144,
+                capacity=0,
             ),
             name="franka_cloth",
         )
@@ -190,7 +192,25 @@ def main():
     p.add_argument("--outer", type=int, default=20)
     p.add_argument("--inner", type=int, default=5)
     p.add_argument("--no-rf", action="store_true")
-    p.add_argument("--cache-capacity", type=int, default=262144)
+    p.add_argument(
+        "--outer-atol",
+        type=float,
+        default=None,
+        help="Optional absolute outer force tolerance in N; maximum budget stays fixed",
+    )
+    p.add_argument(
+        "--outer-torque-atol",
+        type=float,
+        default=1e-5,
+        help="Absolute body torque residual tolerance in Nm",
+    )
+    p.add_argument(
+        "--outer-gap-atol",
+        type=float,
+        default=1e-5,
+        help="Absolute AL/anchor tolerance in metres",
+    )
+    p.add_argument("--cache-capacity", type=int, default=0)
     p.add_argument("--cache-slack", type=float, default=0.001)
     p.add_argument("--rest-exclusion", type=float, default=0.001)
     p.add_argument("--dt", type=float, default=1 / 120)
@@ -198,7 +218,8 @@ def main():
     a = p.parse_args()
     if (
         a.grid < 2
-        or min(a.outer, a.inner, a.cache_capacity) < 1
+        or min(a.outer, a.inner) < 1
+        or a.cache_capacity < 0
         or (a.frames is not None and a.frames < 1)
         or not np.isfinite(a.dt)
         or a.dt <= 0
@@ -239,7 +260,14 @@ def main():
         cache_capacity=a.cache_capacity,
         cache_slack=a.cache_slack,
     )
-    install_dual_state_local_pcg(sim, a.inner, residual_forwarding=not a.no_rf)
+    install_dual_state_local_pcg(
+        sim,
+        a.inner,
+        residual_forwarding=not a.no_rf,
+        outer_atol=a.outer_atol,
+        outer_torque_atol=a.outer_torque_atol,
+        outer_gap_atol=a.outer_gap_atol,
+    )
     sim.enable_graph()
     w = sim.worlds[0]
     n = m.soft_vertex_count
@@ -274,7 +302,9 @@ def main():
         positions.append(q)
         poses.append(pose)
         snap = w.contact_snapshot()
-        mask = snap["keys"][:, 0] < 2
+        # Analytic shape keys occupy a separate feature namespace; routing
+        # corners identify coupled contacts independently of that encoding.
+        mask = np.count_nonzero(snap["weights"], axis=1) > 1
         ids = snap["ids"][mask]
         owners = np.where(ids >= 0, m.data["vertex_body"][np.maximum(ids, 0)], -2)
         normal_load = np.maximum(
@@ -302,7 +332,7 @@ def main():
             np.linalg.norm(q[edges[:, 0]] - q[edges[:, 1]], axis=1) / rest_length - 1
         )
         velocity = (q[:n] - positions[-2][:n]) / a.dt
-        plane = snap["keys"][:, 0] == 2
+        plane = np.count_nonzero(snap["weights"], axis=1) == 1
         plane_soft = plane & (snap["ids"][:, 0] < n)
         plane_load = np.maximum(
             0,

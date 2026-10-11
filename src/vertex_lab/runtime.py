@@ -11,9 +11,9 @@ import numpy as np
 import torch
 from .packing import pack, FLOAT
 from .model import Model
-from .tile_runtime import make_state
+from vertex_lab.kernel_api import make_state
 from .spatial import build_tree
-from .tile_spatial import make_refit
+from vertex_lab.kernel_api import make_refit
 from .runtime_batch import RuntimeBatch, layout
 
 
@@ -45,7 +45,7 @@ class World:
         )
         self.n = len(model.rest)
         self.nc = int(model.data["particle_colors"].max()) + 1
-        self.cap = model.contact.capacity
+        self.cap = model.contact_capacity
         self.blocks = max(
             1,
             (np.bincount(model.data["particle_colors"]).max() + 39) // 40,
@@ -75,6 +75,9 @@ class World:
         q = q_public[self.storage_order].copy()
         vel = v_public[self.storage_order].copy()
         a = copy.deepcopy(model.data)
+        a["surface_tri_indices"] = model.collision_triangles.copy()
+        a["surface_edge_indices"] = model.collision_edges.copy()
+        a["collision_vertex_mask"] = model.collision_vertex_mask
         if model.contact.reference_area > 0:
             from .contact_area import build_contact_areas
 
@@ -168,7 +171,7 @@ class World:
         self.tree_specs = []
         if c.self_contact:
             for kind, primitives in enumerate(
-                (model.surface_triangles, model.surface_edges[:, 2:])
+                (model.collision_triangles, model.collision_edges[:, 2:])
             ):
                 if not len(primitives):
                     continue
@@ -347,6 +350,13 @@ class World:
                         * out["weights"][valid, corner]
                         * prior[ids[valid], k]
                     )
+            analytic = out["keys"][:, 0] >= 2
+            analytic_plane = analytic & (np.sum(out["weights"], axis=1) == 1)
+            params[analytic_plane, 1] = settings[11]
+            params[analytic_plane, 2] = settings[12]
+            depth[analytic] = data[analytic, 15] - np.einsum(
+                "ij,ij->i", out["normals"][analytic], data[analytic, :3]
+            )
             params[:, 3] = np.maximum(depth, 0)
             out["slip"].fill(0)
             if self.model.contact.reference_area > 0:
@@ -522,10 +532,14 @@ class Simulation:
         group_size=8,
         cache_slack=None,
         cache_capacity=0,
+        batch_execution="serial",
     ):
         models = list(models)
         if not models:
             raise ValueError("Need at least one world")
+        if batch_execution not in ("serial", "concurrent"):
+            raise ValueError("batch_execution must be serial or concurrent")
+        self.batch_execution = batch_execution
         if len({m.length_unit for m in models}) != 1:
             raise ValueError("Simulation models must use the same length unit")
         self.length_unit = models[0].length_unit
@@ -651,6 +665,11 @@ class Simulation:
                 batch.nonlocal_refresh = NonlocalRefresh(batch)
                 self.groups.append((group, args, stages, nc))
                 self.runtime_batches.append(batch)
+        self._batch_streams = (
+            [torch.cuda.Stream() for _ in self.runtime_batches]
+            if len(self.runtime_batches) > 1
+            else []
+        )
 
     def _advance(self):
         if any(w.model.contact.reference_area > 0 for w in self.worlds) and any(
@@ -663,9 +682,25 @@ class Simulation:
             raise RuntimeError(
                 "Rigid models require install_dual_state_local_pcg before stepping"
             )
-        for _ in range(self.substeps):
-            for (_, args, stages, nc), batch in zip(self.groups, self.runtime_batches):
-                batch.nonlocal_step.advance(args, nc, self.sweeps)
+        if self.batch_execution == "serial" or len(self.runtime_batches) == 1:
+            for _ in range(self.substeps):
+                for (_, args, stages, nc), batch in zip(
+                    self.groups, self.runtime_batches
+                ):
+                    batch.nonlocal_step.advance(args, nc, self.sweeps)
+        else:
+            caller = torch.cuda.current_stream()
+            # Join only after every independent chain has been enqueued. Each
+            # chain owns its state, reductions and internal material streams.
+            for (_, args, stages, nc), batch, stream in zip(
+                self.groups, self.runtime_batches, self._batch_streams
+            ):
+                stream.wait_stream(caller)
+                with torch.cuda.stream(stream):
+                    for _ in range(self.substeps):
+                        batch.nonlocal_step.advance(args, nc, self.sweeps)
+            for stream in self._batch_streams:
+                caller.wait_stream(stream)
 
     def step(self):
         if self.failed:

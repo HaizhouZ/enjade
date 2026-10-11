@@ -2,12 +2,17 @@
 """Rigid CSR rows run in parallel within fixed per-proxy reduction blocks."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .precompute_math import sym_index
 from .tile_types import PlaneContacts, LocalSystem
 from .tile_plane_store import plane_force
 from .tile_body_math import point_jacobian, point_direction, quaternion_matrix, inverse6
+
+
+from vertex_lab.kernel_api import (
+    make_body_chunks as make_body_chunks,
+    make_body_reduce as make_body_reduce,
+)
 
 
 @T.macro
@@ -29,6 +34,7 @@ def body_contact(
     mode,
     cached,
     accum,
+    witnesses=False,
 ):
     entry = I[layout[Field.contact_inc] + pos]
     slot, corner = entry // 4, entry % 4
@@ -118,6 +124,8 @@ def body_plane(
     mode,
     accum,
     tangent=None,
+    tangent_offset=0,
+    publish_tangent=None,
 ):
     cf = T.alloc_local((3,), "float32")
     ch = T.alloc_local((3, 3), "float32")
@@ -131,7 +139,7 @@ def body_plane(
     if tangent is not None:
         for i in T.unroll(3):
             for j in T.unroll(3):
-                ch[i, j] = tangent[vertex, sym_index(i, j, 3)]
+                ch[i, j] = tangent[vertex - tangent_offset, sym_index(i, j, 3)]
     else:
         plane_force(
             vertex,
@@ -142,6 +150,10 @@ def body_plane(
             layout,
             LocalSystem(cf, ch),
         )
+    if publish_tangent is not None:
+        for i in T.unroll(3):
+            for j in T.unroll(i, 3):
+                publish_tangent[vertex - soft_n, sym_index(i, j, 3)] = ch[i, j]
     point_jacobian(lever, J)
     if mode != "init":
         p = T.alloc_local((3,), "float32")
@@ -319,11 +331,25 @@ def body_publish(
         PcgProducts[0, offset + body, w] = dot
 
 
-@jit
-def make_body_chunks(
-    worlds, n, soft_n, bodies, ni, nf, cap, layout, chunks, planes, mode, cached=False
-):
-    size = soft_n + 2 * bodies
+def body_chunks_program(mode, cached=False, witnesses=False):
+    if witnesses:
+        raise ValueError("Only the native triangle contact ABI is supported")
+    threads = 32
+    worlds, n, ni, nf, cap, bodies, chunks, size, plane_storage = (
+        T.dynamic(x)
+        for x in (
+            "worlds",
+            "n",
+            "ni",
+            "nf",
+            "cap",
+            "bodies",
+            "chunks",
+            "size",
+            "plane_storage",
+        )
+    )
+    plane_vertices = T.dynamic("plane_vertices")
     channels = 27 if mode == "init" else 6
 
     @T.prim_func
@@ -339,20 +365,29 @@ def make_body_chunks(
         ContactData: T.Tensor((worlds, 16, cap), "float32"),
         ContactResponse: T.Tensor((worlds, 5, cap), "float32"),
         PcgDirection: T.Tensor((size, 3, worlds), "float32"),
-        PlaneState: T.Tensor((max(1, planes), n, 4, worlds), "float32"),
-        PlaneActive: T.Tensor((max(1, planes), n, worlds), "int32"),
-        PlaneDepth: T.Tensor((max(1, planes), n, worlds), "float32"),
-        PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
+        PlaneState: T.Tensor((plane_storage, n, 4, worlds), "float32"),
+        PlaneActive: T.Tensor((plane_storage, n, worlds), "int32"),
+        PlaneDepth: T.Tensor((plane_storage, n, worlds), "float32"),
+        PlaneTable: T.Tensor((worlds, plane_storage, 22), "float32"),
+        BodyPlaneTangent: T.Tensor((worlds, plane_vertices, 6), "float32"),
+        planes: T.int32,
     ):
-        with T.Kernel(chunks, worlds, threads=128) as (chunk, w):
+        layout = T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32")
+        soft_n = size - 2 * bodies
+        with T.Kernel(chunks, worlds, threads=threads) as (chunk, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
             Q = T.make_tensor(
                 AllQ.access_ptr("rw", offset=w * 3 * n), (n, 3), "float32"
             )
-            values = T.alloc_fragment((128, channels), "float32")
+            tangent_cache = T.make_tensor(
+                BodyPlaneTangent.access_ptr("rw", offset=w * plane_vertices * 6),
+                (plane_vertices, 6),
+                "float32",
+            )
+            values = T.alloc_fragment((threads, channels), "float32")
             sums = T.alloc_fragment((channels,), "float32")
-            for lane in T.Parallel(128):
+            for lane in T.Parallel(threads):
                 body, start, end = (
                     BodyChunks[chunk, 0],
                     BodyChunks[chunk, 1],
@@ -365,8 +400,8 @@ def make_body_chunks(
                 if vertex < end:
                     lo = I[layout[Field.contact_offsets] + vertex]
                     hi = I[layout[Field.contact_offsets] + vertex + 1]
-                    for idx in T.serial(T.ceildiv(hi - lo, 128)):
-                        pos = lo + idx * 128 + lane
+                    for idx in T.serial(T.ceildiv(hi - lo, threads)):
+                        pos = lo + idx * threads + lane
                         if pos < hi:
                             body_contact(
                                 I,
@@ -386,8 +421,9 @@ def make_body_chunks(
                                 mode,
                                 cached,
                                 accum,
+                                witnesses,
                             )
-                    if planes and lane == 0:
+                    if planes > 0 and lane == 0:
                         body_plane(
                             F,
                             Q,
@@ -407,6 +443,7 @@ def make_body_chunks(
                             bodies,
                             mode,
                             accum,
+                            publish_tangent=tangent_cache if mode == "init" else None,
                         )
                 for i in T.unroll(channels):
                     values[lane, i] = accum[i]
@@ -417,22 +454,23 @@ def make_body_chunks(
     return main
 
 
-@jit
-def make_body_reduce(
-    worlds,
-    bodies,
-    soft_n,
-    chunks,
-    nf,
-    layout,
-    products,
-    offset,
-    mode,
-    rf=False,
-    joints=0,
-    joint_entries=1,
-):
-    size = soft_n + 2 * bodies
+def body_reduce_program(mode, rf=False):
+    worlds, bodies, size, chunks, ni, nf, products, joint_rows, joint_entries = (
+        T.dynamic(name)
+        for name in (
+            "worlds",
+            "bodies",
+            "size",
+            "chunks",
+            "ni",
+            "nf",
+            "products",
+            "joint_rows",
+            "joint_entries",
+        )
+    )
+
+    channels = 42 if mode == "init" else 6
 
     @T.prim_func
     def main(
@@ -445,7 +483,7 @@ def make_body_reduce(
         BodyPartial: T.Tensor((worlds, chunks, 27), "float32"),
         BodyTargetInertia: T.Tensor((worlds, bodies, 12), "float32"),
         BodyInverse: T.Tensor((bodies, 6, 6, worlds), "float32"),
-        JointPartial: T.Tensor((worlds, max(1, 2 * joints), 27), "float32"),
+        JointPartial: T.Tensor((worlds, joint_rows, 27), "float32"),
         JointOffsets: T.Tensor((bodies + 1,), "int32"),
         JointEntries: T.Tensor((joint_entries,), "int32"),
         PcgResidual: T.Tensor((size, 3, worlds), "float32"),
@@ -463,66 +501,77 @@ def make_body_reduce(
         RFSeed: T.Tensor(
             (3 if rf else 1, products if rf else 1, worlds if rf else 1), "float32"
         ),
+        AllI: T.Tensor((worlds, ni), "int32"),
+        offset: T.int32,
     ):
-        with T.Kernel(bodies, worlds, threads=32) as (body, w):
-            for lane in T.Parallel(1):
-                if lane == 0:
-                    h = T.alloc_local((6, 6), "float32")
-                    f = T.alloc_local((6,), "float32")
-                    body_inertia(
-                        BodyPose,
-                        BodyParams,
-                        BodyMassMatrix,
-                        BodyTargetInertia,
-                        AllF,
-                        PcgDirection,
-                        layout,
-                        soft_n,
-                        body,
-                        w,
-                        mode,
-                        h,
-                        f,
-                    )
-                    for idx in T.serial(BodyRanges[body + 1] - BodyRanges[body]):
-                        c = BodyRanges[body] + idx
-                        for a in T.unroll(6):
-                            f[a] += BodyPartial[w, c, a]
-                            if mode == "init":
-                                for b in T.unroll(6):
-                                    h[a, b] += BodyPartial[w, c, 6 + sym_index(a, b, 6)]
-                    if joints:
-                        for idx in T.serial(
-                            JointOffsets[body + 1] - JointOffsets[body]
-                        ):
-                            c = JointEntries[JointOffsets[body] + idx]
-                            for a in T.unroll(6):
-                                f[a] += JointPartial[w, c, a]
-                                if mode == "init":
-                                    for b in T.unroll(6):
-                                        h[a, b] += JointPartial[
-                                            w, c, 6 + sym_index(a, b, 6)
-                                        ]
-                    body_publish(
-                        BodyMode,
-                        BodyInverse,
-                        PcgDiagnostic,
-                        PcgResidual,
-                        PcgDisplacement,
-                        PcgDirection,
-                        PcgAction,
-                        PcgProducts,
-                        RFHistory,
-                        RFImage,
-                        RFSeed,
-                        soft_n,
-                        body,
-                        w,
-                        offset,
-                        mode,
-                        rf,
-                        h,
-                        f,
-                    )
+        layout = T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32")
+        soft_n = size - 2 * bodies
+        with T.Kernel(bodies, worlds, threads=64) as (body, w):
+            shared = T.alloc_shared((channels,), "float32")
+            lane = T.get_thread_binding()
+            h = T.alloc_local((6, 6), "float32")
+            f = T.alloc_local((6,), "float32")
+            if lane == 0:
+                body_inertia(
+                    BodyPose,
+                    BodyParams,
+                    BodyMassMatrix,
+                    BodyTargetInertia,
+                    AllF,
+                    PcgDirection,
+                    layout,
+                    soft_n,
+                    body,
+                    w,
+                    mode,
+                    h,
+                    f,
+                )
+                for a in T.unroll(6):
+                    shared[a] = f[a]
+                    if mode == "init":
+                        for b in T.unroll(6):
+                            shared[6 + 6 * a + b] = h[a, b]
+            T.sync_threads()
+            if lane < channels:
+                channel = T.if_then_else(
+                    lane < 6, lane, 6 + sym_index((lane - 6) // 6, (lane - 6) % 6, 6)
+                )
+                value = T.alloc_var("float32", init=shared[lane])
+                for idx in T.serial(BodyRanges[body + 1] - BodyRanges[body]):
+                    value += BodyPartial[w, BodyRanges[body] + idx, channel]
+                for idx in T.serial(JointOffsets[body + 1] - JointOffsets[body]):
+                    value += JointPartial[
+                        w, JointEntries[JointOffsets[body] + idx], channel
+                    ]
+                shared[lane] = value
+            T.sync_threads()
+            if lane == 0:
+                for a in T.unroll(6):
+                    f[a] = shared[a]
+                    if mode == "init":
+                        for b in T.unroll(6):
+                            h[a, b] = shared[6 + 6 * a + b]
+                body_publish(
+                    BodyMode,
+                    BodyInverse,
+                    PcgDiagnostic,
+                    PcgResidual,
+                    PcgDisplacement,
+                    PcgDirection,
+                    PcgAction,
+                    PcgProducts,
+                    RFHistory,
+                    RFImage,
+                    RFSeed,
+                    soft_n,
+                    body,
+                    w,
+                    offset,
+                    mode,
+                    rf,
+                    h,
+                    f,
+                )
 
     return main

@@ -65,7 +65,7 @@ def point_jacobian(lever, J):
 
 @T.macro
 def point_direction(vertex, I, layout, Q, Pose, P, world, soft_n, bodies, out):
-    if bodies:
+    if bodies > 0:
         owner = I[layout[Field.vertex_body] + vertex]
         if owner >= 0:
             for i in T.unroll(3):
@@ -150,7 +150,7 @@ def pair_ownership(I, ids, result):
 
 @T.macro
 def block_precondition(Inv, BodyInv, v, w, soft_n, bodies, r, z):
-    if bodies and v >= soft_n:
+    if bodies > 0 and v >= soft_n:
         for i in T.unroll(6):
             z[i] = 0
             for j in T.unroll(6):

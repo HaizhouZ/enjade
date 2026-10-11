@@ -6,10 +6,11 @@ import time
 import numpy as np
 import torch
 from .compact_static_plan import build_compact_static_plan
-from .tile_material_tables import make_material_tables, make_material_prior
-from .tile_contact_slots import make_slot_response
-from .tile_compact_material import make_generic_local
+from vertex_lab.kernel_api import make_material_tables, make_material_prior
+from vertex_lab.kernel_api import make_slot_response
+from vertex_lab.kernel_api import make_generic_local
 from .vertex_ordering import reorder_model
+from .kernel_binding import argument_names
 
 
 class CompactLocal:
@@ -52,6 +53,18 @@ class CompactLocal:
         geometry_counts = tuple((len(x) for x in self.plan["greps"]))
         material_counts = tuple((len(x) for x in self.plan["mreps"]))
         element_counts = (spec.nt, spec.ne, spec.nz)
+        self.values["MaterialCounts"] = torch.tensor(
+            [geometry_counts, material_counts, element_counts],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        self.values["GeometryScale"] = torch.tensor(
+            spec.scales, dtype=torch.float32, device="cuda"
+        )
+        scales = np.ones((3, 6), dtype=np.float32)
+        for kind, values in enumerate(self.plan["mat_scales"]):
+            scales[kind, : len(values)] = values
+        self.values["MaterialScale"] = torch.as_tensor(scales, device="cuda")
 
         def allocate(name, shape, dtype="float32"):
             if name not in self.values:
@@ -73,6 +86,7 @@ class CompactLocal:
             "RFSeed",
         ):
             allocate(name, (1, 1, 1))
+        allocate("InitMaterial", (1, 1, 1, 1))
         allocate("BodyPose", (1, 1, 1))
         allocate("RFScalars", (1, 1), "float64")
         allocate("PcgDiagnostic", (1, 1), "int32")
@@ -106,6 +120,7 @@ class CompactLocal:
             if data.size:
                 self.values[name].copy_(torch.as_tensor(data, device="cuda"))
         planes = plane_store.planes if plane_store is not None else 0
+        self.values.update(plane_count=planes, product_offset=0)
         if plane_store is None:
             allocate("PlaneState", (1, N, 4, W), "float32")
             allocate("PlaneActive", (1, N, W), "int32")
@@ -153,7 +168,7 @@ class CompactLocal:
                 id_dtype=self.plan["metadata"]["id_dtype"],
             ),
         )
-        from .tile_compact_apply import make_compact_apply
+        from vertex_lab.kernel_api import make_compact_apply
 
         apply_kernel = make_compact_apply(
             self.worlds, self.n, self.ni, self.nf, self.layout
@@ -177,7 +192,7 @@ class CompactLocal:
         ).hexdigest()
         self.kernels["prediction_apply"] = self.kernels["apply"]
         self.hashes["prediction_apply"] = self.hashes["apply"]
-        from .tile_indexed_apply import make_indexed_apply
+        from vertex_lab.kernel_api import make_indexed_apply
 
         max_color = max(
             (int(np.bincount(payload["particle_colors"]).max()) for payload in payloads)
@@ -216,7 +231,12 @@ class CompactLocal:
         self._register(
             "contact_response",
             make_slot_response(
-                n=N, worlds=W, ni=self.ni, cap=C, colors=w.nc, bodies=len(w.model.bodies)
+                n=N,
+                worlds=W,
+                ni=self.ni,
+                cap=C,
+                colors=w.nc,
+                bodies=len(w.model.bodies),
             ),
         )
         self.local_names = []
@@ -242,19 +262,15 @@ class CompactLocal:
         self.setup_seconds = time.perf_counter() - started
 
     def _register(self, name, kernel):
-        function = kernel.prim_func
-        # Buffer aliases inside macros may rename buffer_map entries. Bind the
-        # stable entry-point handles instead of those internal view names.
-        names = tuple(
-            p.name.removesuffix("_handle") if p in function.buffer_map else p.name
-            for p in function.params
-        )
-        self.kernels[name] = (kernel, names)
+        self.kernels[name] = (kernel, argument_names(kernel))
         self.hashes[name] = hashlib.sha256(
             kernel.get_kernel_source().encode()
         ).hexdigest()
 
     def _run(self, name, color=0):
+        prerequisite = getattr(self, "init_prerequisites", {}).get(name)
+        if prerequisite is not None:
+            self._run(prerequisite, color)
         kernel, names = self.kernels[name]
         values = self.values | self.bindings.get(name, {})
         kernel(

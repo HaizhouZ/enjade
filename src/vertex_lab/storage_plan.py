@@ -102,8 +102,12 @@ def build_storage_plan(payloads, *, storage_pack=PACK):
     for w, world in enumerate(groups):
         ibase = tbase = 0
         for kind, ((_, width), (values, inverse)) in enumerate(zip(MATERIALS, world)):
-            ids[w // storage_pack, ibase : ibase + counts[kind], w % storage_pack] = inverse
-            table[w // storage_pack, tbase : tbase + values.size, w % storage_pack] = values.ravel()
+            ids[w // storage_pack, ibase : ibase + counts[kind], w % storage_pack] = (
+                inverse
+            )
+            table[w // storage_pack, tbase : tbase + values.size, w % storage_pack] = (
+                values.ravel()
+            )
             ibase += counts[kind]
             tbase += capacities[kind] * width
     return (

@@ -2,32 +2,49 @@
 
 # ruff: noqa: E741
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_body_local import body_contact, body_plane, body_inertia, body_publish
 from .tile_joint import joint_action_row
 
 
-@jit
-def make_body_action(
-    worlds,
-    n,
-    soft_n,
-    bodies,
-    ni,
-    nf,
-    cap,
-    layout,
-    chunks,
-    planes,
-    products,
-    offset,
-    joints=0,
-    joint_entries=1,
-    cached=False,
-    rf=False,
-):
-    size = soft_n + 2 * bodies
+from vertex_lab.kernel_api import (
+    make_body_action as make_body_action,
+)
+
+
+def body_action_program(cached=False, rf=False, witnesses=False):
+    if witnesses:
+        raise ValueError("Only the native triangle contact ABI is supported")
+    (
+        worlds,
+        n,
+        ni,
+        nf,
+        cap,
+        bodies,
+        size,
+        plane_storage,
+        products,
+        joint_rows,
+        joint_entries,
+    ) = (
+        T.dynamic(x)
+        for x in (
+            "worlds",
+            "n",
+            "ni",
+            "nf",
+            "cap",
+            "bodies",
+            "size",
+            "plane_storage",
+            "products",
+            "joint_rows",
+            "joint_entries",
+        )
+    )
+
+    plane_vertices = T.dynamic("plane_vertices")
 
     @T.prim_func
     def main(
@@ -45,13 +62,13 @@ def make_body_action(
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
         ContactData: T.Tensor((worlds, 16, cap), "float32"),
         ContactResponse: T.Tensor((worlds, 5, cap), "float32"),
-        PlaneState: T.Tensor((max(1, planes), n, 4, worlds), "float32"),
-        PlaneActive: T.Tensor((max(1, planes), n, worlds), "int32"),
-        PlaneDepth: T.Tensor((max(1, planes), n, worlds), "float32"),
-        PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
-        JointIds: T.Tensor((max(1, joints), 3), "int32"),
-        JointJacobian: T.Tensor((worlds, max(1, joints), 13, 12), "float32"),
-        JointWeight: T.Tensor((worlds, max(1, joints), 13), "float32"),
+        PlaneState: T.Tensor((plane_storage, n, 4, worlds), "float32"),
+        PlaneActive: T.Tensor((plane_storage, n, worlds), "int32"),
+        PlaneDepth: T.Tensor((plane_storage, n, worlds), "float32"),
+        PlaneTable: T.Tensor((worlds, plane_storage, 22), "float32"),
+        JointIds: T.Tensor((joint_rows, 3), "int32"),
+        JointJacobian: T.Tensor((worlds, joint_rows, 13, 12), "float32"),
+        JointWeight: T.Tensor((worlds, joint_rows, 13), "float32"),
         JointOffsets: T.Tensor((bodies + 1,), "int32"),
         JointEntries: T.Tensor((joint_entries,), "int32"),
         PcgResidual: T.Tensor((size, 3, worlds), "float32"),
@@ -69,12 +86,22 @@ def make_body_action(
         RFSeed: T.Tensor(
             (3 if rf else 1, products if rf else 1, worlds if rf else 1), "float32"
         ),
+        BodyPlaneTangent: T.Tensor((worlds, plane_vertices, 6), "float32"),
+        planes: T.int32,
+        offset: T.int32,
     ):
+        layout = T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32")
+        soft_n = size - 2 * bodies
         with T.Kernel(bodies, worlds, threads=128) as (body, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
             Q = T.make_tensor(
                 AllQ.access_ptr("rw", offset=w * 3 * n), (n, 3), "float32"
+            )
+            tangent_cache = T.make_tensor(
+                BodyPlaneTangent.access_ptr("rw", offset=w * plane_vertices * 6),
+                (plane_vertices, 6),
+                "float32",
             )
             values = T.alloc_fragment((128, 6), "float32")
             sums = T.alloc_fragment((6,), "float32")
@@ -110,8 +137,9 @@ def make_body_action(
                             "action",
                             cached,
                             accum,
+                            witnesses,
                         )
-                if planes:
+                if planes > 0:
                     for idx in T.serial(T.ceildiv(end - start, 128)):
                         vertex = start + idx * 128 + lane
                         if vertex < end:
@@ -134,30 +162,31 @@ def make_body_action(
                                 bodies,
                                 "action",
                                 accum,
+                                tangent=tangent_cache,
+                                tangent_offset=soft_n,
                             )
-                if joints:
-                    count = JointOffsets[body + 1] - JointOffsets[body]
-                    for idx in T.serial(T.ceildiv(13 * count, 128)):
-                        row = idx * 128 + lane
-                        if row < 13 * count:
-                            entry = JointEntries[JointOffsets[body] + row // 13]
-                            joint, side, r = entry // 2, entry % 2, row % 13
-                            force = T.alloc_local((1,), "float32")
-                            joint_action_row(
-                                JointIds,
-                                JointJacobian,
-                                JointWeight,
-                                PcgDirection,
-                                soft_n,
-                                joint,
-                                w,
-                                r,
-                                force,
+                count = JointOffsets[body + 1] - JointOffsets[body]
+                for idx in T.serial(T.ceildiv(13 * count, 128)):
+                    row = idx * 128 + lane
+                    if row < 13 * count:
+                        entry = JointEntries[JointOffsets[body] + row // 13]
+                        joint, side, r = entry // 2, entry % 2, row % 13
+                        force = T.alloc_local((1,), "float32")
+                        joint_action_row(
+                            JointIds,
+                            JointJacobian,
+                            JointWeight,
+                            PcgDirection,
+                            soft_n,
+                            joint,
+                            w,
+                            r,
+                            force,
+                        )
+                        for a in T.unroll(6):
+                            accum[a] += (
+                                JointJacobian[w, joint, r, 6 * side + a] * force[0]
                             )
-                            for a in T.unroll(6):
-                                accum[a] += (
-                                    JointJacobian[w, joint, r, 6 * side + a] * force[0]
-                                )
                 for a in T.unroll(6):
                     values[lane, a] = accum[a]
             T.reduce_sum(values, sums, dim=0)

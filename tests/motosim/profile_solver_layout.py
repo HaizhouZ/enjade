@@ -40,7 +40,9 @@ if a.case == "grasp":
     from grasp_input import load_input
 
     model, motion, identity = load_input()
-    meta = identity["profile"]["run_defaults"] | dict(gravity=(0, 0, -9.81))
+    meta = identity["profile"]["run_defaults"] | dict(
+        gravity=(0, 0, -9.81 * model.units_per_meter)
+    )
 else:
     if a.case not in CASES:
         p.error("unknown scenario")
@@ -53,6 +55,7 @@ for key in ("outer", "inner"):
         if value < 1:
             p.error(f"--{key} must be positive")
         meta[key] = value
+
 
 sim = Simulation(
     [model.clone() for _ in range(a.worlds)],
@@ -178,6 +181,8 @@ result = dict(
     inner=meta["inner"],
     scene_budget=scene_budget,
     dt=meta["dt"],
+    length_unit=model.length_unit,
+    gravity_model_units=list(meta["gravity"]),
     cache_capacity=a.cache_capacity or meta.get("cache_capacity", 262144),
     world_force_scale=a.world_force_scale,
     force_axis=a.force_axis,

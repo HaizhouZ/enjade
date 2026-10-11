@@ -1,7 +1,0 @@
-# MotoSim cloth material parameter experiment
-
-User request (2026-10-05): try adjusting material parameters. This is an explicit input experiment, not a change to the production solver or scene defaults.
-
-The existing scenario runner may accept independent positive finite membrane and bending multipliers, both defaulting to 1. Scale both membrane Lamé coefficients together, preserving Poisson ratio. Scale the already mapped hinge stiffness together with the reported plate modulus. Preserve thickness, mass, geometry, all damping, contact parameters, trajectory controls, dt, outer/inner budgets, RF and DAT. Record original and effective material parameters, multipliers and complete saved model. Reject nontrivial cloth multipliers for scenes without cloth.
-
-First examine two_gripper_grasping from frame zero through all 408 steps at the current 20×10 RF, dt=1/120. Compare existing current-tangent baseline (E=160 MPa, B=7.111111e-7 Nm) against E/4 only, B×10 only, and the combination. Check saved inputs differ only in requested material fields. Compare stage-dependent motion, deformation, lift and all-finger load retention; reduced motion by loss of grasp is not an improvement. Reuse the renderer and publish synchronized videos at the same camera/time. Acceleration is descriptive, not a physical-correctness certificate. Preserve failed runs and do not promote a parameter set automatically.

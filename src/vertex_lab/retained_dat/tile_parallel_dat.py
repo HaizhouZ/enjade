@@ -2,7 +2,6 @@
 """One candidate builds its plane; four endpoint lanes evaluate truncation."""
 
 import tilelang.language.common as T
-from vertex_lab.tile_backend import jit
 from vertex_lab.fields import Field
 from .tile_dat_geometry import reference_geometry
 from .tile_contact import dot, clamp, hit, factor
@@ -50,9 +49,9 @@ def displaced_plane(e, I, F, D, geometry, output):
     output[9] = T.float32(kind)
 
 
-@jit
-def make_parallel_dat(worlds, n, ni, nf, cap, prepare=False, pairs=32):
-    jobs = min(T.ceildiv(cap, pairs), 8)
+def parallel_dat_program(prepare=False, pairs=32):
+    worlds, n, ni, nf, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap"))
+    jobs = T.min(T.ceildiv(cap, pairs), 8)
 
     @T.prim_func
     def main(
@@ -142,9 +141,9 @@ def make_parallel_dat(worlds, n, ni, nf, cap, prepare=False, pairs=32):
     return main
 
 
-@jit
-def make_final_dat(cap, n, nf, ni, pairs, worlds):
-    jobs = min(T.ceildiv(cap, pairs), 8)
+def final_dat_program(pairs=32):
+    worlds, n, ni, nf, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap"))
+    jobs = T.min(T.ceildiv(cap, pairs), 8)
 
     @T.prim_func
     def main(

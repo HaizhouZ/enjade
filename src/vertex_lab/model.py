@@ -40,7 +40,7 @@ class ContactSettings:
     gamma: float = 0.99
     stiffness: float = 1e3
     rest_exclusion: float = 0.0
-    capacity: int = 4096
+    capacity: int = 0
     self_contact: bool = True
     # Negative values inherit the self-contact setting; native scene exports supply all four.
     plane_radius: float = -1.0
@@ -54,6 +54,10 @@ class ContactSettings:
     reference_area: float = 0.0
 
     def validate(self):
+        if not isinstance(self.capacity, (int, np.integer)):
+            raise ValueError(
+                "Contact capacity must be an integer; zero selects automatic sizing"
+            )
         for key in ("plane_radius", "plane_margin", "plane_friction", "plane_damping"):
             if getattr(self, key) < 0 and getattr(self, key) != -1:
                 raise ValueError(
@@ -79,7 +83,7 @@ class ContactSettings:
             )
             < 0
             or self.stiffness <= 0
-            or self.capacity < 1
+            or self.capacity < 0
         ):
             raise ValueError("Invalid contact coefficients/capacity")
 
@@ -106,6 +110,47 @@ class Model:
     @property
     def surface_edges(self):
         return self.data.get("surface_edge_indices", self.data["edge_indices"])
+
+    @property
+    def collision_triangles(self):
+        triangles = self.surface_triangles
+        return triangles
+
+    @property
+    def collision_edges(self):
+        edges = self.surface_edges
+        return edges
+
+    @property
+    def collision_vertex_mask(self):
+        """Topological exterior, intersected with explicit collision membership."""
+        mask = np.ones(len(self.rest), dtype=np.int32)
+        mask[np.asarray(self.data["tet_indices"]).ravel()] = 0
+        mask[self.soft_vertex_count :] = 0
+        mask[np.asarray(self.collision_triangles).ravel()] = 1
+        ends = np.asarray(self.collision_edges)[:, 2:].ravel()
+        mask[ends[ends >= 0]] = 1
+        if "collision_vertex_mask" in self.data:
+            mask &= np.asarray(self.data["collision_vertex_mask"], dtype=np.int32)
+        return mask
+
+    @property
+    def contact_dofs(self):
+        """Allocation scale includes rigid surface sampling, not only 6-DOF state."""
+        mask = self.collision_vertex_mask
+        soft = int(mask[: self.soft_vertex_count].sum())
+        proxies = int(mask[self.soft_vertex_count :].sum())
+        return max(1, 3 * soft + max(6 * len(self.bodies), proxies))
+
+    @property
+    def contact_capacity(self):
+        return self.contact.capacity or (
+            1 << (max(1024, 8 * self.contact_dofs) - 1).bit_length()
+        )
+
+    @property
+    def search_capacity(self):
+        return 1 << (max(32768, 32 * self.contact_dofs) - 1).bit_length()
 
     def with_bodies(self, bodies):
         """Append independent rigid surfaces; material topology stays unchanged."""

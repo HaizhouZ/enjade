@@ -3,7 +3,7 @@
 import torch
 
 
-def snapshot(sim):
+def snapshot(sim, *, host=False):
     tensors = []
     for w in sim.worlds:
         tensors.extend(w.args)
@@ -23,12 +23,25 @@ def snapshot(sim):
             )
         for nodes, bounds, *_ in b.trees:
             tensors.extend([nodes, bounds])
-    unique = {
-        (t.data_ptr(), t.numel(), t.element_size()): t
-        for t in tensors
-        if isinstance(t, torch.Tensor)
-    }
-    return [(t, t.clone()) for t in unique.values()]
+    # Capture each allocation once: packed tensors and per-world views alias.
+    # Cloning every view made large profiling snapshots multiply GPU usage.
+    unique = {}
+    for tensor in tensors:
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        storage = tensor.untyped_storage()
+        key = (tensor.device, storage.data_ptr(), storage.nbytes())
+        if storage.nbytes() and key not in unique:
+            unique[key] = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+                storage, 0, (storage.nbytes(),), (1,)
+            )
+    required = sum(t.numel() for t in unique.values() if t.is_cuda)
+    free, _ = torch.cuda.mem_get_info()
+    if not host and required > free * 0.6:
+        raise RuntimeError(
+            f"Refusing snapshot of {required} bytes with {free} GPU bytes free"
+        )
+    return [(t, t.cpu().clone() if host else t.clone()) for t in unique.values()]
 
 
 def restore(sim, saved):

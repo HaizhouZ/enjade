@@ -1,14 +1,17 @@
 """Tile publication of FP32 state and compact Q32 after completed DAT."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 
 
-@jit
-def make_compact_apply(
-    worlds, n, ni, nf, layout, sparse=True, vertices=32, world_tile=8
-):
+from vertex_lab.kernel_api import (
+    make_compact_apply as make_compact_apply,
+)
+
+
+def compact_apply_program(sparse=True, vertices=32, world_tile=8):
+    worlds, n, ni, nf = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf"))
+
     @T.prim_func
     def main(
         AllI: T.Tensor((worlds, ni), "int32"),
@@ -21,6 +24,7 @@ def make_compact_apply(
         Status: T.Tensor((worlds, 3), "int32"),
         color: T.int32,
     ):
+        layout = T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(T.ceildiv(n, vertices), T.ceildiv(worlds, world_tile)) as (
             bv,
             bw,

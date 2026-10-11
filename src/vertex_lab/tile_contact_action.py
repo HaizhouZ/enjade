@@ -1,21 +1,28 @@
-"""Reuse consumed force channels for one per-slot coupled contact action."""
+"""Scene-independent per-slot coupled contact action (soft and rigid)."""
 
 # ruff: noqa: E741
-import tilelang.language.common as T
-from .tile_backend import jit
-from .tile_body_math import point_direction
-from .precompute_math import sym_index
+import tilelang.language as T
+from vertex_lab.tile_body_math import point_direction
+from vertex_lab.precompute_math import sym_index
+from vertex_lab.fields import Field
 
 
-@jit
-def make_contact_action(worlds, n, soft_n, bodies, ni, cap, layout):
-    size = soft_n + 2 * bodies
-    jobs = max(1, 128 // worlds)
+from vertex_lab.kernel_api import (
+    make_contact_action as make_contact_action,
+)
+
+
+def contact_action_program(witnesses=False):
+    if witnesses:
+        raise ValueError("Only the native triangle contact ABI is supported")
+    worlds, ni, q3, bodies, cap, size = (
+        T.dynamic(s) for s in ("worlds", "ni", "q3", "bodies", "cap", "size")
+    )
 
     @T.prim_func
     def main(
         AllI: T.Tensor((worlds, ni), "int32"),
-        AllQ: T.Tensor((worlds, 3 * n), "float32"),
+        AllQ: T.Tensor((worlds, q3), "float32"),
         BodyPose: T.Tensor((worlds, bodies, 7), "float32"),
         SlotRows: T.Tensor((worlds, cap), "int32"),
         SlotIds: T.Tensor((worlds, 4, cap), "int32"),
@@ -24,12 +31,15 @@ def make_contact_action(worlds, n, soft_n, bodies, ni, cap, layout):
         ContactResponse: T.Tensor((worlds, 5, cap), "float32"),
         ContactCounts: T.Tensor((worlds, 3), "int32"),
         PcgDirection: T.Tensor((size, 3, worlds), "float32"),
+        jobs: T.int32,
     ):
         with T.Kernel(jobs, worlds, threads=128) as (bx, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             Q = T.make_tensor(
-                AllQ.access_ptr("rw", offset=w * n * 3), (n, 3), "float32"
+                AllQ.access_ptr("rw", offset=w * q3), (q3 // 3, 3), "float32"
             )
+            layout = I
+            soft_n = I[Field.soft_vertex_count]
             for step in T.serial(
                 T.ceildiv(T.min(ContactCounts[w, 1], cap), jobs * 128)
             ):
@@ -53,7 +63,7 @@ def make_contact_action(worlds, n, soft_n, bodies, ni, cap, layout):
                                     PcgDirection,
                                     w,
                                     soft_n,
-                                    bodies,
+                                    I[Field.body_count],
                                     p,
                                 )
                                 for k in T.unroll(3):

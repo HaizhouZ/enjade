@@ -51,7 +51,7 @@ def main():
     counts = dict(anchor=0, refresh=[], assembly=0)
     histories = None
 
-    def advance_anchor(first=False):
+    def advance_anchor(first=False, bound=False):
         nonlocal histories
         immutable = [
             p.trial,
@@ -66,7 +66,7 @@ def main():
             histories = [v.clone() for v in immutable[1:4]]
         else:
             assert all(torch.equal(a, z) for a, z in zip(immutable[1:4], histories))
-        original_anchor(first)
+        original_anchor(first, bound=bound)
         assert all(torch.equal(a, z) for a, z in zip(immutable, before))
         assert torch.equal(p.q, p.anchor)
         assert torch.equal(field(Field.reference), p.anchor)

@@ -2,27 +2,22 @@
 
 # ruff: noqa: E741
 import tilelang.language.common as T
-import torch
 from vertex_lab.tile_warp_contact import warp_increment
-from vertex_lab.tile_backend import jit
 from .tile_search_cache import pair_dirty
 from vertex_lab.fields import Field
 from .radius import local_pair_radius
 
 
-@jit
-def make_group_commit(
-    worlds, n, ni, cap, groups, triangles, nodes, wide=False, tile=128
-):
-    jobs = T.ceildiv(n, tile)
-    if n <= 1024:
-        jobs = max(jobs, min(T.ceildiv(cap, tile), max(1, 128 // worlds)))
+def group_commit_program(wide=False, tile=128):
+    worlds, n, ni, cap, groups, nodes = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "nodes")
+    )
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
         Dirty: T.Tensor((worlds, n), "int32"),
         NodeDirty: T.Tensor((worlds, nodes), "int32"),
         Canonical: T.Tensor((worlds, cap, width), "int32"),
@@ -32,7 +27,10 @@ def make_group_commit(
         Queue: T.Tensor((worlds, cap, 2), "int32"),
         Counts: T.Tensor((worlds, groups), "int32"),
         Control: T.Tensor((worlds, 6), "int32"),
+        jobs: T.int32,
+        triangles: T.int32,
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
         with T.Kernel(jobs, worlds) as (bx, world):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
             if Control[world, 0] != 0:
@@ -81,8 +79,9 @@ def make_group_commit(
     return main
 
 
-@jit
-def make_group_prefix(worlds, groups, tile=256):
+def group_prefix_program(tile=256):
+    worlds, groups = (T.dynamic(x) for x in ("worlds", "groups"))
+
     @T.prim_func
     def main(
         Control: T.Tensor((worlds, 6), "int32"),
@@ -121,11 +120,80 @@ def make_group_prefix(worlds, groups, tile=256):
     return main
 
 
-@jit
-def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
-    jobs = T.ceildiv(n, tile)
-    if n <= 1024:
-        jobs = max(jobs, min(T.ceildiv(cap, tile), max(1, 128 // worlds)))
+def group_prefix_tiles_program(tile=256):
+    worlds, groups = (T.dynamic(x) for x in ("worlds", "groups"))
+    chunks = T.ceildiv(groups, tile)
+
+    @T.prim_func
+    def main(
+        Control: T.Tensor((worlds, 6), "int32"),
+        Counts: T.Tensor((worlds, groups), "int32"),
+        Offsets: T.Tensor((worlds, groups + 1), "int32"),
+        Ordinals: T.Tensor((worlds, groups), "int32"),
+        Totals: T.Tensor((worlds, chunks, 2), "int32"),
+    ):
+        with T.Kernel(chunks, worlds) as (block, w):
+            count = T.alloc_shared((tile,), "int32")
+            nonempty = T.alloc_shared((tile,), "int32")
+            if Control[w, 0] != 0:
+                for j in T.Parallel(tile):
+                    g = block * tile + j
+                    count[j] = T.if_then_else(g < groups, Counts[w, g], 0)
+                    nonempty[j] = T.int32(count[j] > 0)
+                T.cumsum(count, count)
+                T.cumsum(nonempty, nonempty)
+                for j in T.Parallel(tile):
+                    g = block * tile + j
+                    if g < groups:
+                        Offsets[w, g] = T.if_then_else(j == 0, 0, count[j - 1])
+                        Ordinals[w, g] = nonempty[j] - 1
+                for once in T.Parallel(1):
+                    Totals[w, block, 0] = count[tile - 1]
+                    Totals[w, block, 1] = nonempty[tile - 1]
+
+    return main
+
+
+def group_prefix_offsets_program(tile=256):
+    worlds, groups = (T.dynamic(x) for x in ("worlds", "groups"))
+    chunks = T.ceildiv(groups, tile)
+
+    @T.prim_func
+    def main(
+        Control: T.Tensor((worlds, 6), "int32"),
+        Offsets: T.Tensor((worlds, groups + 1), "int32"),
+        Ordinals: T.Tensor((worlds, groups), "int32"),
+        Totals: T.Tensor((worlds, chunks, 2), "int32"),
+    ):
+        with T.Kernel(chunks, worlds) as (block, w):
+            partial = T.alloc_fragment((2, 128), "int32")
+            sums = T.alloc_fragment((2,), "int32")
+            offsets = T.alloc_shared((2,), "int32")
+            if Control[w, 0] != 0:
+                for k, j in T.Parallel(2, 128):
+                    partial[k, j] = 0
+                    for stripe in T.serial(T.ceildiv(chunks, 128)):
+                        index = stripe * 128 + j
+                        if index < block:
+                            partial[k, j] += Totals[w, index, k]
+                T.reduce_sum(partial, sums, dim=1)
+                for k in T.Parallel(2):
+                    offsets[k] = sums[k]
+                T.sync_threads()
+                for j in T.Parallel(tile):
+                    g = block * tile + j
+                    if g < groups:
+                        Offsets[w, g] += offsets[0]
+                        Ordinals[w, g] += offsets[1]
+                if block == chunks - 1:
+                    for once in T.Parallel(1):
+                        Offsets[w, groups] = offsets[0] + Totals[w, block, 0]
+
+    return main
+
+
+def group_scatter_program(wide=False, tile=128):
+    worlds, cap, groups = (T.dynamic(x) for x in ("worlds", "cap", "groups"))
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
 
@@ -140,6 +208,7 @@ def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
         Headers: T.Tensor((worlds, groups + bins), "int32"),
         Tiles: T.Tensor((worlds, bins, 2), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
+        jobs: T.int32,
     ):
         with T.Kernel(jobs, worlds) as (bx, w):
             if bx == 0:
@@ -180,20 +249,18 @@ def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
     return main
 
 
-@jit
-def make_group_filter(worlds, n, ni, cap, groups, triangles, wide=False, tile=128):
-    aggregate = n <= 1024 and torch.cuda.get_device_capability()[0] >= 8
-    jobs = T.ceildiv(n, tile)
-    if n <= 1024:
-        jobs = max(jobs, min(T.ceildiv(cap, tile), max(1, 128 // worlds)))
+def group_filter_program(wide=False, tile=128, aggregate=True):
+    worlds, n, ni, cap, groups = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups")
+    )
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        Q: T.Tensor((worlds * n, 3), "float32"),
-        Settings: T.Tensor((worlds * 14,), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgSettings: T.Tensor((worlds, 14), "float32"),
         Control: T.Tensor((worlds, 6), "int32"),
         Canonical: T.Tensor((worlds, cap, width), "int32"),
         Headers: T.Tensor((worlds, groups + bins), "int32"),
@@ -202,8 +269,15 @@ def make_group_filter(worlds, n, ni, cap, groups, triangles, wide=False, tile=12
         Sizes: T.Tensor((worlds, 2), "int32"),
         predict: T.int32,
         Motion: T.Tensor((worlds, n), "float32"),
-        Physical: T.Tensor((worlds * 14,), "float32"),
+        ArgPhysical: T.Tensor((worlds, 14), "float32"),
+        jobs: T.int32,
+        triangles: T.int32,
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        Q = T.make_tensor(ArgQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        Physical = T.make_tensor(
+            ArgPhysical.access_ptr("rw"), (worlds * 14,), "float32"
+        )
         with T.Kernel(jobs, worlds) as (bx, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             counter = T.make_tensor(Sizes.access_ptr("rw", offset=w * 2), (2,), "int32")

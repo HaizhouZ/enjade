@@ -46,7 +46,7 @@ def build_contact_areas(model):
 class ContactArea:
     def __init__(self, dual):
         import torch
-        from .tile_contact_area import make_contact_area
+        from vertex_lab.kernel_api import make_contact_area
         from .fields import Field
 
         b = dual.batch

@@ -10,7 +10,6 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 from vertex_lab.joint_model import JointModel, joint_geometry
-from vertex_lab.tile_joint import make_joint_state, make_joint_contribute
 
 
 def perturb(pose, col, eps):
@@ -27,7 +26,12 @@ def perturb(pose, col, eps):
     return p
 
 
-def main():
+def main(state_factory=None, contribute_factory=None):
+    if state_factory is None or contribute_factory is None:
+        from vertex_lab.tile_joint import make_joint_state, make_joint_contribute
+
+        state_factory = make_joint_state
+        contribute_factory = make_joint_contribute
     rng = np.random.default_rng(73)
     pose = np.array(
         [[0.1, 0.2, 0.3, 1, 0, 0, 0], [-0.12, 0.15, 0.31, 1, 0, 0, 0]], float
@@ -94,7 +98,7 @@ def main():
     layout = [0] * 64
     diag = dev(np.zeros((W, 3)), torch.int32)
     status = diag.clone()
-    kernel = make_joint_state(W, 2, n, 1, tuple(layout), "prepare")
+    kernel = state_factory(W, 2, n, 1, tuple(layout), "prepare")
     kernel(
         poses,
         ids,
@@ -135,7 +139,7 @@ def main():
             refs.append((G.T @ (k[:, None] * G), G.T @ force))
         references.append(refs)
     for mode in ("init", "action"):
-        make_joint_contribute(W, 2, n, 0, mode)(
+        contribute_factory(W, 2, n, 0, mode)(
             ids, jac, weight, response, direction, partial
         )
         actual = partial.cpu().numpy()
@@ -164,6 +168,7 @@ def main():
         worlds=W,
         gpu_jacobian_rhs_diagonal_action=True,
     )
+    Path("results/robot-articulation").mkdir(parents=True, exist_ok=True)
     Path("results/robot-articulation/joint-oracle.json").write_text(
         json.dumps(result, indent=2) + "\n"
     )

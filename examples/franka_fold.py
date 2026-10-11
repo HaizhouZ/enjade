@@ -198,7 +198,7 @@ def main():
         {k: meta[k] for k in ("material", "ik_max_error", "frames")},
         flush=True,
     )
-    sim = Simulation([m], dt=dt, sweeps=20, cache_capacity=1048576, cache_slack=0.001)
+    sim = Simulation([m], dt=dt, sweeps=20, cache_slack=0.001)
     install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
     sim.enable_graph()
     w = sim.worlds[0]

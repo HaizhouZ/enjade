@@ -2,8 +2,8 @@
 
 import torch
 from .compact_local_pcg import install_local_pcg
-from .tile_dual_local_pcg import make_dual_state
-from .tile_vertex_complete import make_vertex_complete
+from vertex_lab.kernel_api import make_dual_state
+from vertex_lab.kernel_api import make_vertex_complete
 from .retained_dat.owner import RetainedDAT
 
 
@@ -54,7 +54,7 @@ class DualStateLocalPCG:
         )
         self.transitions = {}
         if self.bodies is not None:
-            from .tile_dual_transition import make_dual_transition
+            from vertex_lab.kernel_api import make_dual_transition
 
             bodies = self.bodies
             threads = 1 << (max(32, w.n, bodies.count) - 1).bit_length()
@@ -86,7 +86,7 @@ class DualStateLocalPCG:
                 update_search=False,
                 plane_predict=mode == "prediction",
             )
-            for mode in ("prediction", "dual")
+            for mode in ("prediction", "dual", "dual_anchor")
         }
 
         self.outer_finish = None
@@ -96,7 +96,7 @@ class DualStateLocalPCG:
             threads <= device.max_threads_per_block
             and 12 * w.n <= device.shared_memory_per_block
         ):
-            from .tile_outer_finish import make_outer_finish
+            from vertex_lab.kernel_api import make_outer_finish
 
             self.outer_finish = make_outer_finish(
                 **config,
@@ -126,7 +126,13 @@ class DualStateLocalPCG:
                 ),
             )
 
+        self.fused_anchor = self.outer_finish is None
+        self.anchor_complete_args = list(self.complete.args)
+        self.anchor_complete_args[18] = self.anchor
         self.retained_dat = RetainedDAT(batch)
+        from .nonlocal_refresh import NonlocalRefresh
+
+        batch.nonlocal_refresh = NonlocalRefresh(batch, preserve_csr=True)
         self.contact_refresh = None
         from .contact_area import ContactArea
 
@@ -176,8 +182,12 @@ class DualStateLocalPCG:
         elif mode == "anchor_accept":
             bodies.publish(bodies.anchor, self.anchor)
 
-    def advance_anchor(self, first=False):
-        self.transition("anchor_bind")
+    def advance_anchor(self, first=False, bound=False):
+        if not bound:
+            self.transition("anchor_bind")
+        elif self.bodies is not None:
+            self.bodies.state("motion")
+            self.bodies.publish(self.bodies.anchor, self.anchor, curve=True)
         self.retained_dat.advance(reset=first)
         self.transition("anchor_accept")
 
@@ -193,7 +203,11 @@ class DualStateLocalPCG:
             # Publish native vertex-contact incidence after refreshing identities.
             if self.mesh_contacts:
                 self.batch.nonlocal_refresh.publish()
-        self.state("trial_bind")
+        prepared = getattr(self, "prepared_material", None)
+        if prepared is not None:
+            prepared.publish_trial()
+        else:
+            self.state("trial_bind")
         if self.mesh_contacts and "contact_prepare" in self.stages:
             self.stages["contact_prepare"](*self.batch.args)
 
@@ -219,20 +233,25 @@ class DualStateLocalPCG:
             self.completion["prediction"](*self.complete.args, 0)
             self.trial.copy_(self.q)
             self.advance_anchor(first=True)
-            for outer in range(sweeps):
-                self.refresh(first=outer == 0)
+            if hasattr(self, "outer_gate"):
+                self.refresh(first=True)
                 self.stages["local"](*args, 0)
-                self.transition("trial_step")
-                if self.bodies is not None and self.bodies.joints is not None:
-                    self.bodies.joints.state("dual")
-                with torch.cuda.nvtx.range("stage/dual_state/outer_finish"):
-                    if self.outer_finish is not None:
-                        self.outer_finish(*self.finish_args)
-                    else:
-                        self.complete.plane.counts.zero_()
-                        self.completion["dual"](*self.complete.args, 0)
-                        b.contact_slots.finish(False)
-                self.advance_anchor()
+                self.finish_outer()
+
+                def prepare():
+                    self.refresh(first=False)
+                    b.compact_local.pcg.initialize(*args, 0)
+
+                def solve_finish():
+                    b.compact_local.pcg.solve()
+                    self.finish_outer()
+
+                self.outer_gate.remaining(prepare, solve_finish, sweeps)
+            else:
+                for outer in range(sweeps):
+                    self.refresh(first=outer == 0)
+                    self.stages["local"](*args, 0)
+                    self.finish_outer()
             self.transition("commit")
             if self.bodies is not None and self.bodies.joints is not None:
                 self.bodies.joints.state("commit")
@@ -241,9 +260,44 @@ class DualStateLocalPCG:
         finally:
             b.in_nonlocal_step = False
 
+    def finish_outer(self):
+        self.transition("trial_step")
+        if self.bodies is not None and self.bodies.joints is not None:
+            self.bodies.joints.state("dual")
+        with torch.cuda.nvtx.range("stage/dual_state/outer_finish"):
+            if self.outer_finish is not None:
+                self.outer_finish(*self.finish_args)
+            else:
+                self.complete.plane.counts.zero_()
+                if self.fused_anchor:
+                    self.completion["dual_anchor"](*self.anchor_complete_args, 0)
+                    self.batch.contact_slots.finish(False, positions=self.trial)
+                else:
+                    self.completion["dual"](*self.complete.args, 0)
+                    self.batch.contact_slots.finish(False)
+        self.advance_anchor(bound=self.fused_anchor)
 
-def install_dual_state_local_pcg(simulation, inner=5, *, residual_forwarding=False):
-    """Install before stepping/capture; physical substeps and outer budget stay intact."""
+
+def install_dual_state_local_pcg(
+    simulation,
+    inner=5,
+    *,
+    residual_forwarding=False,
+    outer_atol=None,
+    outer_torque_atol=1e-5,
+    outer_gap_atol=1e-5,
+):
+    """Absolute outer tolerances: force N, torque Nm, AL/anchor gap metres."""
+    if outer_atol is not None:
+        import math
+
+        if not all(
+            math.isfinite(x) and 0 <= x <= torch.finfo(torch.float32).max
+            for x in (outer_atol, outer_torque_atol, outer_gap_atol)
+        ):
+            raise ValueError(
+                "Outer absolute tolerances must be finite, nonnegative FP32 values"
+            )
     install_local_pcg(simulation, inner)
     for batch in simulation.runtime_batches:
         batch.nonlocal_step = DualStateLocalPCG(batch)
@@ -251,4 +305,20 @@ def install_dual_state_local_pcg(simulation, inner=5, *, residual_forwarding=Fal
         from .local_residual_forwarding import install_local_residual_forwarding
 
         install_local_residual_forwarding(simulation)
+    from .prepared_material import PreparedMaterial
+
+    for batch in simulation.runtime_batches:
+        base = getattr(batch.compact_local.pcg, "base", batch.compact_local.pcg)
+        if PreparedMaterial.supported(base):
+            batch.nonlocal_step.prepared_material = PreparedMaterial(
+                batch.nonlocal_step
+            )
+    if outer_atol is not None:
+        from .outer_gate import OuterGate
+
+        for batch in simulation.runtime_batches:
+            owner = batch.nonlocal_step
+            owner.outer_gate = OuterGate(
+                owner, outer_atol, outer_torque_atol, outer_gap_atol
+            )
     return simulation

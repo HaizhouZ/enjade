@@ -2,25 +2,38 @@
 """Parallel coverage checks followed by publication of per-world control."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 
 
-@jit
-def make_guard_tiles(worlds, n, force=False, tile=256):
-    blocks = (n + tile - 1) // tile
+from vertex_lab.kernel_api import (
+    make_guard_tiles as make_guard_tiles,
+    CacheGuard as CacheGuard,
+    make_coverage_publish as make_coverage_publish,
+)
+
+
+def guard_tiles_program(tile=256):
+    worlds, n, blocks = (T.dynamic(x) for x in ("worlds", "n", "blocks"))
+
+    ni = T.dynamic("ni")
 
     @T.prim_func
     def main(
-        Q: T.Tensor((worlds * n, 3), "float32"),
+        ArgQ: T.Tensor((worlds, n, 3), "float32"),
         Anchor: T.Tensor((worlds, n, 3), "float32"),
-        Settings: T.Tensor((worlds * 14,), "float32"),
+        ArgSettings: T.Tensor((worlds, 14), "float32"),
         Saved: T.Tensor((worlds, 14), "float32"),
         Dirty: T.Tensor((worlds, n), "int32"),
         Control: T.Tensor((worlds, 6), "int32"),
         Partial: T.Tensor((worlds, blocks, 2), "int32"),
         slack: T.float32,
+        I: T.Tensor((worlds, ni), "int32"),
+        force: T.int32,
     ):
+        Q = T.make_tensor(ArgQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        Settings = T.make_tensor(
+            ArgSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
         with T.Kernel(blocks, worlds) as (block, world):
             settings_changed = T.alloc_fragment((tile,), "int32")
             forced = T.alloc_fragment((1,), "int32")
@@ -36,6 +49,11 @@ def make_guard_tiles(worlds, n, force=False, tile=256):
                 v = block * tile + j
                 changed[j] = 0
                 if v < n:
+                    Dirty[world, v] = 0
+                if v < n and (
+                    I[world, Field.collision_vertex_mask] == 0
+                    or I[world, I[world, Field.collision_vertex_mask] + v] != 0
+                ):
                     changed[j] = forced[0]
                     for k in T.unroll(3):
                         if T.abs(Q[world * n + v, k] - Anchor[world, v, k]) > slack:
@@ -51,24 +69,15 @@ def make_guard_tiles(worlds, n, force=False, tile=256):
     return main
 
 
-class CacheGuard:
-    def __init__(self, worlds, n, partial, force=False, tile=256):
-        self.partial = partial
-        self.tiles = make_guard_tiles(worlds, n, force, tile)
-
-    def __call__(self, q, anchor, settings, saved, dirty, control, slack):
-        self.tiles(q, anchor, settings, saved, dirty, control, self.partial, slack)
-        self.publish(settings, saved, control, self.partial)
-
-
-@jit
-def make_coverage_publish(force, groups, n, ni, tile, worlds):
-    blocks = (n + tile - 1) // tile
-    extent = 1 << (max(16, blocks) - 1).bit_length()
+def coverage_publish_program():
+    worlds, groups, ni, blocks = (
+        T.dynamic(x) for x in ("worlds", "groups", "ni", "blocks")
+    )
+    extent = 128
 
     @T.prim_func
     def main(
-        Settings: T.Tensor((worlds * 14,), "float32"),
+        ArgSettings: T.Tensor((worlds, 14), "float32"),
         Saved: T.Tensor((worlds, 14), "float32"),
         Control: T.Tensor((worlds, 6), "int32"),
         Partial: T.Tensor((worlds, blocks, 2), "int32"),
@@ -77,14 +86,20 @@ def make_coverage_publish(force, groups, n, ni, tile, worlds):
         Count: T.Tensor((worlds, 3), "int32"),
         I: T.Tensor((worlds, ni), "int32"),
         prepared: T.int32,
+        force: T.int32,
     ):
+        Settings = T.make_tensor(
+            ArgSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
         with T.Kernel(worlds) as world:
             changed = T.alloc_fragment((extent,), "int32")
             any_changed = T.alloc_fragment((1,), "int32")
             for j in T.Parallel(extent):
                 changed[j] = 0
-                if j < blocks:
-                    changed[j] = Partial[world, j, 0]
+                for stripe in T.serial(T.ceildiv(blocks, extent)):
+                    part = stripe * extent + j
+                    if part < blocks:
+                        changed[j] = T.max(changed[j], Partial[world, part, 0])
             T.reduce_max(changed, any_changed, dim=0)
             forced = Partial[world, 0, 1]
             for j in T.Parallel(14):
@@ -99,7 +114,9 @@ def make_coverage_publish(force, groups, n, ni, tile, worlds):
                     )
                     Control[world, 1] = 0
                     Control[world, 2] = 1
-                    Control[world, 3] = T.if_then_else(force, 0, Control[world, 3]) + 1
+                    Control[world, 3] = (
+                        T.if_then_else(force != 0, 0, Control[world, 3]) + 1
+                    )
             if any_changed[0] != 0:
                 for chunk in T.serial(T.ceildiv(groups, 256)):
                     for j in T.Parallel(256):

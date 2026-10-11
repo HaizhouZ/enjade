@@ -7,10 +7,13 @@ sys.path.insert(0, "src")
 import numpy as np
 import torch
 from vertex_lab.fields import Field
-from vertex_lab.tile_dual_local_pcg import make_dual_state
 
 
-def check(worlds, bodies, planes):
+def check(worlds, bodies, planes, factory=None):
+    if factory is None:
+        from vertex_lab.tile_dual_local_pcg import make_dual_state
+
+        factory = make_dual_state
     n, soft_n = 8, 6 if bodies else 8
     layout = {
         value: 0
@@ -68,6 +71,7 @@ def check(worlds, bodies, planes):
         return torch.tensor(x, device="cuda")
 
     I = gpu(np.zeros((worlds, ni), dtype="int32"))
+    I[:, : len(layout)] = gpu(np.asarray(layout, dtype="int32"))
     F = gpu(f)
     Q = gpu(q)
     D = gpu(d)
@@ -79,7 +83,7 @@ def check(worlds, bodies, planes):
     velocity = torch.zeros_like(Q)
     status = torch.zeros((worlds, 3), dtype=torch.int32, device="cuda")
     diagnostic = torch.zeros_like(status)
-    kernel = make_dual_state(worlds, n, ni, nf, layout, "anchor_accept", planes=planes)
+    kernel = factory(worlds, n, ni, nf, layout, "anchor_accept", planes=planes)
     kernel(
         I,
         F,

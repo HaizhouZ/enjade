@@ -2,14 +2,21 @@
 """World-owned plane/mesh AL completion, with one resident geometry load."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_vertex_complete import complete_plane_point
 from .tile_contact_slots import finish_slot_point
 
 
-@jit
-def make_outer_finish(worlds, n, ni, nf, cap, planes, layout, threads):
+from vertex_lab.kernel_api import (
+    make_outer_finish as make_outer_finish,
+)
+
+
+def outer_finish_program(threads):
+    worlds, n, ni, nf, cap, planes = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap", "planes")
+    )
+
     @T.prim_func
     def main(
         I: T.Tensor((worlds, ni), "int32"),
@@ -31,13 +38,14 @@ def make_outer_finish(worlds, n, ni, nf, cap, planes, layout, threads):
         Settings: T.Tensor((worlds, 14), "float32"),
         Ids: T.Tensor((worlds, 4, cap), "int32"),
         Weights: T.Tensor((worlds, 4, cap), "float32"),
-        Data: T.Tensor((worlds, 16, cap), "float32"),
+        Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
         State: T.Tensor((worlds, 4, cap), "float32"),
         Episode: T.Tensor((worlds, cap), "float32"),
         Rows: T.Tensor((worlds, cap), "int32"),
         Previous: T.Tensor((worlds, cap), "int32"),
         Control: T.Tensor((worlds, 4), "int32"),
     ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(worlds, threads=threads) as w:
             Positions = T.alloc_shared((1, n, 3), "float32")
             Live = T.alloc_fragment((threads,), "int32")

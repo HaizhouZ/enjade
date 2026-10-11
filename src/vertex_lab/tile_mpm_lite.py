@@ -2,9 +2,18 @@
 """MPM Lite: particle resampling and particle-free implicit grid integration."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .tile_math import determinant
 from .tile_local_pcg import inverse3
+
+
+from vertex_lab.kernel_api import (
+    make_unload as make_unload,
+    make_centers as make_centers,
+    make_nodes as make_nodes,
+    make_integrate as make_integrate,
+    make_load_centers as make_load_centers,
+    make_load as make_load,
+)
 
 
 @T.macro
@@ -63,9 +72,9 @@ def cell_geometry(cell, S, V, h, dt, nc, nn, F):
                 F[i, j] += L[i, k] * S[cell, 3 * k + j]
 
 
-@jit
-def make_unload(n, nc, h, mu, lam):
-    cells = nc**3
+def unload_program():
+    n = T.dynamic("n")
+    cells = T.dynamic("cells")
 
     @T.prim_func
     def main(
@@ -77,6 +86,10 @@ def make_unload(n, nc, h, mu, lam):
         Vol: T.Tensor((n,), "float32"),
         C: T.Tensor((cells, 23), "float32"),
         Status: T.Tensor((1,), "int32"),
+        nc: T.int32,
+        h: T.float32,
+        mu: T.float32,
+        lam: T.float32,
     ):
         with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
             for lane in T.Parallel(128):
@@ -140,13 +153,16 @@ def make_unload(n, nc, h, mu, lam):
     return main
 
 
-@jit
-def make_centers(cells, mu, lam):
+def centers_program():
+    cells = T.dynamic("cells")
+
     @T.prim_func
     def main(
         C: T.Tensor((cells, 23), "float32"),
         S: T.Tensor((cells, 9), "float32"),
         Status: T.Tensor((1,), "int32"),
+        mu: T.float32,
+        lam: T.float32,
     ):
         with T.Kernel(T.ceildiv(cells, 128), threads=128) as block:
             for lane in T.Parallel(128):
@@ -213,9 +229,9 @@ def make_centers(cells, mu, lam):
     return main
 
 
-@jit
-def make_nodes(nn, h, dt, gravity, boundary):
-    nc, nodes, cells = nn - 1, nn**3, (nn - 1) ** 3
+def nodes_program():
+    nodes = T.dynamic("nodes")
+    cells = T.dynamic("cells")
 
     @T.prim_func
     def main(
@@ -223,7 +239,15 @@ def make_nodes(nn, h, dt, gravity, boundary):
         M: T.Tensor((nodes,), "float32"),
         Target: T.Tensor((nodes, 3), "float32"),
         V: T.Tensor((nodes, 3), "float32"),
+        nn: T.int32,
+        h: T.float32,
+        dt: T.float32,
+        gravity0: T.float32,
+        gravity1: T.float32,
+        gravity2: T.float32,
+        boundary: T.int32,
     ):
+        nc = nn - 1
         with T.Kernel(T.ceildiv(nodes, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 node = block * 128 + lane
@@ -269,8 +293,8 @@ def make_nodes(nn, h, dt, gravity, boundary):
                             + dt
                             * T.if_then_else(
                                 i == 0,
-                                gravity[0],
-                                T.if_then_else(i == 1, gravity[1], gravity[2]),
+                                gravity0,
+                                T.if_then_else(i == 1, gravity1, gravity2),
                             ),
                             0.0,
                         )
@@ -280,10 +304,9 @@ def make_nodes(nn, h, dt, gravity, boundary):
     return main
 
 
-@jit
-def make_integrate(nn, h, dt, mu, lam, boundary):
-    nc, nodes, cells = nn - 1, nn**3, (nn - 1) ** 3
-    half = (nn + 1) // 2
+def integrate_program():
+    nodes = T.dynamic("nodes")
+    cells = T.dynamic("cells")
 
     @T.prim_func
     def main(
@@ -294,8 +317,16 @@ def make_integrate(nn, h, dt, mu, lam, boundary):
         V: T.Tensor((nodes, 3), "float32"),
         Status: T.Tensor((1,), "int32"),
         color: T.int32,
+        nn: T.int32,
+        h: T.float32,
+        dt: T.float32,
+        mu: T.float32,
+        lam: T.float32,
+        boundary: T.int32,
     ):
-        with T.Kernel(T.ceildiv(half**3, 64), threads=64) as block:
+        nc = nn - 1
+        half = (nn + 1) // 2
+        with T.Kernel(T.ceildiv(half * half * half, 64), threads=64) as block:
             for lane in T.Parallel(64):
                 task = block * 64 + lane
                 x = 2 * (task // (half * half)) + color // 4
@@ -442,12 +473,18 @@ def make_integrate(nn, h, dt, mu, lam, boundary):
     return main
 
 
-@jit
-def make_load_centers(nn, h):
-    nc, nodes, cells = nn - 1, nn**3, (nn - 1) ** 3
+def load_centers_program():
+    nodes = T.dynamic("nodes")
+    cells = T.dynamic("cells")
 
     @T.prim_func
-    def main(V: T.Tensor((nodes, 3), "float32"), CV: T.Tensor((cells, 12), "float32")):
+    def main(
+        V: T.Tensor((nodes, 3), "float32"),
+        CV: T.Tensor((cells, 12), "float32"),
+        nn: T.int32,
+        h: T.float32,
+    ):
+        nc = nn - 1
         with T.Kernel(T.ceildiv(cells, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 c = block * 128 + lane
@@ -467,9 +504,9 @@ def make_load_centers(nn, h):
     return main
 
 
-@jit
-def make_load(n, nc, h, dt, volume_only=False):
-    cells = nc**3
+def load_program(volume_only=False):
+    n = T.dynamic("n")
+    cells = T.dynamic("cells")
 
     @T.prim_func
     def main(
@@ -479,6 +516,9 @@ def make_load(n, nc, h, dt, volume_only=False):
         G: T.Tensor((n, 9), "float32"),
         CV: T.Tensor((cells, 12), "float32"),
         Status: T.Tensor((1,), "int32"),
+        nc: T.int32,
+        h: T.float32,
+        dt: T.float32,
     ):
         with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
             for lane in T.Parallel(128):

@@ -4,8 +4,16 @@
 import tilelang.language.common as T
 from vertex_lab.tile_body_math import pair_ownership
 from .fields import Field
-from .tile_backend import jit
 from .tile_runtime import pair_geometry
+from .tile_bvh_query import edge_direction
+
+
+from vertex_lab.kernel_api import (
+    make_group_query as make_group_query,
+    make_group_pair_filter as make_group_pair_filter,
+    make_query_grow as make_query_grow,
+    make_query_refit as make_query_refit,
+)
 
 
 @T.macro
@@ -42,15 +50,29 @@ def pair_dirty(kind, left, right, I, Dirty, world, result):
     else:
         for j in T.unroll(2):
             result[0] = T.max(
-                result[0], Dirty[world, I[I[Field.surface_edge_indices] + 4 * left + j + 2]]
+                result[0],
+                Dirty[world, I[I[Field.surface_edge_indices] + 4 * left + j + 2]],
             )
             result[0] = T.max(
-                result[0], Dirty[world, I[I[Field.surface_edge_indices] + 4 * right + j + 2]]
+                result[0],
+                Dirty[world, I[I[Field.surface_edge_indices] + 4 * right + j + 2]],
             )
 
 
 @T.macro
-def queue_leaf(kind, left, right, I, Count, world, capacity, Rows, Sizes):
+def queue_leaf(
+    kind,
+    left,
+    right,
+    I,
+    Count,
+    world,
+    capacity,
+    Rows,
+    Sizes,
+    output_left=None,
+    output_right=None,
+):
     ids = T.alloc_local((4,), "int32")
     if kind == 0:
         ids[0] = left
@@ -70,44 +92,32 @@ def queue_leaf(kind, left, right, I, Count, world, capacity, Rows, Sizes):
     if valid != 0:
         row = T.alloc_var("int32", init=T.atomic_add(Sizes[world], 1, return_prev=True))
         if row < capacity:
-            Rows[world, row, 0] = left
-            Rows[world, row, 1] = right
+            Rows[world, row, 0] = left if output_left is None else output_left
+            Rows[world, row, 1] = right if output_right is None else output_right
         else:
             T.atomic_or(Count[2], 5)
 
 
-@jit
-def make_group_query(
-    cache_cap,
-    cap,
-    interleave,
-    kind,
-    n,
-    ne,
-    nf,
-    ni,
-    nn,
-    node_offset,
-    tile,
-    total_nodes,
-    worlds,
-    tight_leaves=False,
-):
-    jobs = n if kind == 0 else ne
-    query_tile = max(1, tile // worlds) if interleave else tile
-    world_tile = worlds if interleave else 1
+def group_query_program(kind, tight_leaves=False, tile=128):
+    worlds, n, ni, nf, nn, cap, cache_cap, total_nodes = (
+        T.dynamic(x)
+        for x in ("worlds", "n", "ni", "nf", "nn", "cap", "cache_cap", "total_nodes")
+    )
+    interleave = False
+    query_tile = tile
+    world_tile = 1
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllRest: T.Tensor((worlds * n, 3), "float32"),
-        AllCount: T.Tensor((worlds * 3,), "int32"),
-        AllKeys: T.Tensor((worlds * cap, 3), "int32"),
-        AllSettings: T.Tensor((worlds * 14,), "float32"),
-        AllTree: T.Tensor((worlds * nn, 4), "int32"),
-        AllBounds: T.Tensor((worlds * nn, 2, 3), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllRest: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllCount: T.Tensor((worlds, 3), "int32"),
+        ArgAllKeys: T.Tensor((worlds, cap, 3), "int32"),
+        ArgAllSettings: T.Tensor((worlds, 14), "float32"),
+        ArgAllTree: T.Tensor((worlds, nn, 4), "int32"),
+        ArgAllBounds: T.Tensor((worlds, nn, 2, 3), "float32"),
         Cache: T.Tensor((worlds, cache_cap, 4), "int32"),
         Axes: T.Tensor((worlds, cache_cap, 4), "float32"),
         Dirty: T.Tensor((worlds, n), "int32"),
@@ -115,11 +125,26 @@ def make_group_query(
         Control: T.Tensor((worlds, 6), "int32"),
         slack: T.float32,
         predict: T.int32,
-        QueryRows: T.Tensor((worlds, cache_cap, 2), "int32"),
+        QueryLeafPairs: T.Tensor((worlds, cache_cap, 2), "int32"),
         QuerySizes: T.Tensor((worlds,), "int32"),
+        jobs: T.int32,
+        node_offset: T.int32,
+        QueryIds: T.Tensor((worlds, T.dynamic("query_count")), "int32"),
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllRest = T.make_tensor(ArgAllRest.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllCount = T.make_tensor(ArgAllCount.access_ptr("rw"), (worlds * 3,), "int32")
+        AllSettings = T.make_tensor(
+            ArgAllSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
+        AllTree = T.make_tensor(ArgAllTree.access_ptr("rw"), (worlds * nn, 4), "int32")
+        AllBounds = T.make_tensor(
+            ArgAllBounds.access_ptr("rw"), (worlds * nn, 2, 3), "float32"
+        )
         with T.Kernel(
-            T.ceildiv(max(jobs, 1), query_tile), 1 if interleave else worlds
+            T.ceildiv(T.max(jobs, 1), query_tile), 1 if interleave else worlds
         ) as (bx, batch_world):
             for query_index, world_index in T.Parallel(query_tile, world_tile):
                 world = world_index if interleave else batch_world
@@ -150,7 +175,15 @@ def make_group_query(
                     "float32",
                 )
                 left = T.alloc_var("int32", init=bx * query_tile + query_index)
-                if left < jobs and Control[world, 0] != 0:
+                if (
+                    left < jobs
+                    and (kind != 0 or left < I[Field.collision_vertex_count])
+                    and Control[world, 0] != 0
+                ):
+                    own_node = T.alloc_var("int32", init=-1)
+                    if kind == 1:
+                        own_node = QueryIds[world, jobs + left] - 1
+                    left = QueryIds[world, left]
                     query_dirty = T.alloc_var("int32", init=0)
                     for h in T.unroll(1 if kind == 0 else 2):
                         v = (
@@ -159,6 +192,10 @@ def make_group_query(
                             else I[I[Field.surface_edge_indices] + left * 4 + h + 2]
                         )
                         query_dirty = T.max(query_dirty, Dirty[world, v])
+                    if kind == 1:
+                        query_dirty = T.max(
+                            query_dirty, NodeDirty[world, node_offset + own_node]
+                        )
                     lo = T.alloc_local((3,), "float32")
                     hi = T.alloc_local((3,), "float32")
                     for k in T.unroll(3):
@@ -169,7 +206,9 @@ def make_group_query(
                                 "int32",
                                 init=left
                                 if kind == 0
-                                else I[I[Field.surface_edge_indices] + left * 4 + h + 2],
+                                else I[
+                                    I[Field.surface_edge_indices] + left * 4 + h + 2
+                                ],
                             )
                             future = T.alloc_var(
                                 "float32",
@@ -181,7 +220,10 @@ def make_group_query(
                             )
                             lo[k] = T.min(lo[k], T.min(Q[vertex, k], future))
                             hi[k] = T.max(hi[k], T.max(Q[vertex, k], future))
-                    node = T.alloc_var("int32", init=0)
+                        if kind == 1:
+                            lo[k] = Bounds[own_node, 0, k]
+                            hi[k] = Bounds[own_node, 1, k]
+                    node = T.alloc_var("int32", init=own_node + 1 if kind == 1 else 0)
                     while node < nn:
                         overlap = T.alloc_var("int32", init=1)
                         if (
@@ -190,18 +232,30 @@ def make_group_query(
                         ):
                             overlap = 0
                         for k in T.unroll(3):
+                            pad_scale = T.alloc_var(
+                                "float32", init=F[I[Field.length_scale]]
+                            )
+                            if kind == 1:
+                                pad_scale = T.max(
+                                    pad_scale,
+                                    T.max(
+                                        T.max(T.abs(lo[k]), T.abs(hi[k])),
+                                        T.max(
+                                            T.abs(Bounds[node, 0, k]),
+                                            T.abs(Bounds[node, 1, k]),
+                                        ),
+                                    ),
+                                )
                             if lo[k] > Bounds[node, 1, k] + Settings[
                                 1
                             ] + 2 * slack + 1e-06 * T.max(
-                                F[I[Field.length_scale]], T.abs(lo[k])
+                                pad_scale, T.abs(lo[k])
                             ) or hi[k] < Bounds[node, 0, k] - Settings[
                                 1
-                            ] - 2 * slack - 1e-06 * T.max(
-                                F[I[Field.length_scale]], T.abs(hi[k])
-                            ):
+                            ] - 2 * slack - 1e-06 * T.max(pad_scale, T.abs(hi[k])):
                                 overlap = 0
                         right = T.alloc_var("int32", init=Tree[node, 3])
-                        if tight_leaves and overlap != 0 and right >= 0:
+                        if tight_leaves and kind == 0 and overlap != 0 and right >= 0:
                             # Grow-only tree bounds include obsolete space. Admit
                             # pairs using current covered positions before the queue.
                             for k in T.unroll(3):
@@ -214,7 +268,10 @@ def make_group_query(
                                         I[I[Field.surface_tri_indices] + right * 3 + h]
                                         if kind == 0
                                         else I[
-                                            I[Field.surface_edge_indices] + right * 4 + h + 2
+                                            I[Field.surface_edge_indices]
+                                            + right * 4
+                                            + h
+                                            + 2
                                         ]
                                     )
                                     leaf_future = T.if_then_else(
@@ -243,17 +300,32 @@ def make_group_query(
                                 if lo[k] > rhi + padding or hi[k] < rlo - padding:
                                     overlap = 0
                         if overlap != 0 and right >= 0:
-                            queue_leaf(
-                                kind,
-                                left,
-                                right,
-                                I,
-                                Count,
-                                world,
-                                cache_cap,
-                                QueryRows,
-                                QuerySizes,
-                            )
+                            if kind == 1:
+                                queue_leaf(
+                                    kind,
+                                    left,
+                                    right,
+                                    I,
+                                    Count,
+                                    world,
+                                    cache_cap,
+                                    QueryLeafPairs,
+                                    QuerySizes,
+                                    own_node,
+                                    node,
+                                )
+                            else:
+                                queue_leaf(
+                                    kind,
+                                    left,
+                                    right,
+                                    I,
+                                    Count,
+                                    world,
+                                    cache_cap,
+                                    QueryLeafPairs,
+                                    QuerySizes,
+                                )
                         if overlap != 0 and right < 0:
                             node += 1
                         else:
@@ -362,35 +434,33 @@ def filter_cache_pair(
             T.atomic_or(Count[2], 5)
 
 
-@jit
-def make_group_pair_filter(
-    cache_cap,
-    cap,
-    groups,
-    kind,
-    n,
-    ne,
-    nf,
-    ni,
-    nn,
-    tile,
-    total_nodes,
-    triangles,
-    worlds,
-):
-    jobs = T.ceildiv(n if kind == 0 else ne, tile)
+def group_pair_filter_program(kind, tile=128):
+    worlds, n, ni, nf, nn, cap, cache_cap, total_nodes, groups = (
+        T.dynamic(x)
+        for x in (
+            "worlds",
+            "n",
+            "ni",
+            "nf",
+            "nn",
+            "cap",
+            "cache_cap",
+            "total_nodes",
+            "groups",
+        )
+    )
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllRest: T.Tensor((worlds * n, 3), "float32"),
-        AllCount: T.Tensor((worlds * 3,), "int32"),
-        AllKeys: T.Tensor((worlds * cap, 3), "int32"),
-        AllSettings: T.Tensor((worlds * 14,), "float32"),
-        AllTree: T.Tensor((worlds * nn, 4), "int32"),
-        AllBounds: T.Tensor((worlds * nn, 2, 3), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllRest: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllCount: T.Tensor((worlds, 3), "int32"),
+        ArgAllKeys: T.Tensor((worlds, cap, 3), "int32"),
+        ArgAllSettings: T.Tensor((worlds, 14), "float32"),
+        ArgAllTree: T.Tensor((worlds, nn, 4), "int32"),
+        ArgAllBounds: T.Tensor((worlds, nn, 2, 3), "float32"),
         Cache: T.Tensor((worlds, cache_cap, 4), "int32"),
         Axes: T.Tensor((worlds, cache_cap, 4), "float32"),
         Dirty: T.Tensor((worlds, n), "int32"),
@@ -402,7 +472,18 @@ def make_group_pair_filter(
         QuerySizes: T.Tensor((worlds,), "int32"),
         GroupOfRaw: T.Tensor((worlds, cache_cap, 2), "int32"),
         GroupCounts: T.Tensor((worlds, groups), "int32"),
+        jobs: T.int32,
+        triangles: T.int32,
+        tight_leaves: T.int32,
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllRest = T.make_tensor(ArgAllRest.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllCount = T.make_tensor(ArgAllCount.access_ptr("rw"), (worlds * 3,), "int32")
+        AllSettings = T.make_tensor(
+            ArgAllSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
         with T.Kernel(jobs, worlds) as (bx, world):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
             F = T.make_tensor(
@@ -420,54 +501,124 @@ def make_group_pair_filter(
             Settings = T.make_tensor(
                 AllSettings.access_ptr("rw", offset=world * 14), (14,), "float32"
             )
+            Tree = T.make_tensor(
+                ArgAllTree.access_ptr("rw", offset=world * nn * 4), (nn, 4), "int32"
+            )
+            Bounds = T.make_tensor(
+                ArgAllBounds.access_ptr("rw", offset=world * nn * 6),
+                (nn, 2, 3),
+                "float32",
+            )
             for step in T.serial(
-                T.ceildiv(T.min(QuerySizes[world], cache_cap), jobs * tile)
+                T.ceildiv(
+                    T.min(QuerySizes[world], cache_cap) * (2 if kind == 1 else 1),
+                    jobs * tile,
+                )
             ):
                 for j in T.Parallel(tile):
                     row = (step * jobs + bx) * tile + j
-                    if row < T.min(QuerySizes[world], cache_cap):
-                        filter_cache_pair(
-                            kind,
-                            QueryRows[world, row, 0],
-                            QueryRows[world, row, 1],
-                            I,
-                            F,
-                            Q,
-                            Rest,
-                            Settings,
-                            Cache,
-                            Axes,
-                            Control,
-                            Count,
-                            world,
-                            cache_cap,
-                            slack,
-                            predict,
-                            GroupOfRaw,
-                            GroupCounts,
-                            triangles,
+                    if row < T.min(QuerySizes[world], cache_cap) * (
+                        2 if kind == 1 else 1
+                    ):
+                        left = T.alloc_var(
+                            "int32",
+                            init=QueryRows[world, row // (2 if kind == 1 else 1), 0],
                         )
+                        right = T.alloc_var(
+                            "int32",
+                            init=QueryRows[world, row // (2 if kind == 1 else 1), 1],
+                        )
+                        accepted = T.alloc_local((1,), "int32")
+                        accepted[0] = 1
+                        if kind == 1:
+                            own_node = T.alloc_var("int32", init=left)
+                            node = T.alloc_var("int32", init=right)
+                            left = Tree[own_node, 3]
+                            right = Tree[node, 3]
+                            ids = T.alloc_local((4,), "int32")
+                            for h in T.unroll(2):
+                                ids[h] = I[
+                                    I[Field.surface_edge_indices] + 4 * left + h + 2
+                                ]
+                                ids[h + 2] = I[
+                                    I[Field.surface_edge_indices] + 4 * right + h + 2
+                                ]
+                            edge_direction(
+                                ids,
+                                row % 2,
+                                own_node,
+                                node,
+                                I,
+                                F,
+                                Q,
+                                Bounds,
+                                Dirty,
+                                NodeDirty,
+                                world,
+                                total_nodes - nn,
+                                predict,
+                                Settings[1],
+                                slack,
+                                F[I[Field.length_scale]],
+                                accepted,
+                                tight=tight_leaves != 0,
+                            )
+                            original_left = T.alloc_var("int32", init=left)
+                            left = T.if_then_else(row % 2 == 0, left, right)
+                            right = T.if_then_else(row % 2 == 0, right, original_left)
+                        if accepted[0] != 0:
+                            filter_cache_pair(
+                                kind,
+                                left,
+                                right,
+                                I,
+                                F,
+                                Q,
+                                Rest,
+                                Settings,
+                                Cache,
+                                Axes,
+                                Control,
+                                Count,
+                                world,
+                                cache_cap,
+                                slack,
+                                predict,
+                                GroupOfRaw,
+                                GroupCounts,
+                                triangles,
+                            )
 
     return main
 
 
-@jit
-def make_query_grow(kind, leaves, n, ni, nn, node_offset, tile, total_nodes, worlds):
+def query_grow_program(kind, tile=128):
+    worlds, n, ni, nn, leaves, total_nodes = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nn", "leaves", "total_nodes")
+    )
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        Q: T.Tensor((worlds * n, 3), "float32"),
-        Tree: T.Tensor((worlds * nn, 4), "int32"),
-        Leaf: T.Tensor((worlds * leaves,), "int32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgTree: T.Tensor((worlds, nn, 4), "int32"),
+        ArgLeaf: T.Tensor((worlds, leaves), "int32"),
         Parents: T.Tensor((worlds, nn), "int32"),
-        Bounds: T.Tensor((worlds * nn, 2, 3), "float32"),
+        ArgBounds: T.Tensor((worlds, nn, 2, 3), "float32"),
         Dirty: T.Tensor((worlds, n), "int32"),
         NodeDirty: T.Tensor((worlds, total_nodes), "int32"),
         Control: T.Tensor((worlds, 6), "int32"),
         slack: T.float32,
         QuerySizes: T.Tensor((worlds,), "int32"),
+        node_offset: T.int32,
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        Q = T.make_tensor(ArgQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        Tree = T.make_tensor(ArgTree.access_ptr("rw"), (worlds * nn, 4), "int32")
+        Bounds = T.make_tensor(
+            ArgBounds.access_ptr("rw"), (worlds * nn, 2, 3), "float32"
+        )
+        Leaf = T.make_tensor(ArgLeaf.access_ptr("rw"), (worlds * leaves,), "int32")
         with T.Kernel(T.ceildiv(leaves, tile), worlds) as (bx, world):
             if bx == 0:
                 QuerySizes[world] = 0
@@ -482,7 +633,9 @@ def make_query_grow(kind, leaves, n, ni, nn, node_offset, tile, total_nodes, wor
                         v = (
                             I[I[Field.surface_tri_indices] + primitive * 3 + h]
                             if kind == 0
-                            else I[I[Field.surface_edge_indices] + primitive * 4 + h + 2]
+                            else I[
+                                I[Field.surface_edge_indices] + primitive * 4 + h + 2
+                            ]
                         )
                         changed = T.max(changed, Dirty[world, v])
                     if changed != 0:
@@ -496,7 +649,10 @@ def make_query_grow(kind, leaves, n, ni, nn, node_offset, tile, total_nodes, wor
                                     I[I[Field.surface_tri_indices] + primitive * 3 + h]
                                     if kind == 0
                                     else I[
-                                        I[Field.surface_edge_indices] + primitive * 4 + h + 2
+                                        I[Field.surface_edge_indices]
+                                        + primitive * 4
+                                        + h
+                                        + 2
                                     ]
                                 )
                                 lo[k] = T.min(lo[k], Q[world * n + v, k])
@@ -521,21 +677,33 @@ def make_query_grow(kind, leaves, n, ni, nn, node_offset, tile, total_nodes, wor
     return main
 
 
-@jit
-def make_query_refit(count, kind, leaf, n, nf, ni, nn, tile, worlds):
+def query_refit_program(kind, leaf, tile=128):
+    worlds, n, ni, nf, nn, count = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "nn", "count")
+    )
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllTree: T.Tensor((worlds * nn, 4), "int32"),
-        AllLevel: T.Tensor((worlds * max(count, 1),), "int32"),
-        AllBounds: T.Tensor((worlds * nn, 2, 3), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllTree: T.Tensor((worlds, nn, 4), "int32"),
+        ArgAllLevel: T.Tensor((worlds, count), "int32"),
+        ArgAllBounds: T.Tensor((worlds, nn, 2, 3), "float32"),
         predict: T.int32,
         QuerySizes: T.Tensor((worlds,), "int32"),
     ):
-        with T.Kernel(T.ceildiv(max(count, 1), tile), worlds) as (bx, world):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllTree = T.make_tensor(ArgAllTree.access_ptr("rw"), (worlds * nn, 4), "int32")
+        AllBounds = T.make_tensor(
+            ArgAllBounds.access_ptr("rw"), (worlds * nn, 2, 3), "float32"
+        )
+        AllLevel = T.make_tensor(
+            ArgAllLevel.access_ptr("rw"), (worlds * count,), "int32"
+        )
+        with T.Kernel(T.ceildiv(count, tile), worlds) as (bx, world):
             if bx == 0:
                 QuerySizes[world] = 0
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
@@ -549,8 +717,8 @@ def make_query_refit(count, kind, leaf, n, nf, ni, nn, tile, worlds):
                 AllTree.access_ptr("rw", offset=world * (nn * 4)), (nn, 4), "int32"
             )
             Level = T.make_tensor(
-                AllLevel.access_ptr("rw", offset=world * max(count, 1)),
-                (max(count, 1),),
+                AllLevel.access_ptr("rw", offset=world * count),
+                (count,),
                 "int32",
             )
             Bounds = T.make_tensor(
@@ -570,10 +738,15 @@ def make_query_refit(count, kind, leaf, n, nf, ni, nn, tile, worlds):
                             for h in T.unroll(3 if kind == 0 else 2):
                                 vertex = T.alloc_var(
                                     "int32",
-                                    init=I[I[Field.surface_tri_indices] + primitive * 3 + h]
+                                    init=I[
+                                        I[Field.surface_tri_indices] + primitive * 3 + h
+                                    ]
                                     if kind == 0
                                     else I[
-                                        I[Field.surface_edge_indices] + primitive * 4 + h + 2
+                                        I[Field.surface_edge_indices]
+                                        + primitive * 4
+                                        + h
+                                        + 2
                                     ],
                                 )
                                 future = T.alloc_var(

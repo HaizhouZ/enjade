@@ -63,3 +63,5 @@ class Field:
 
     collision_vertex_mask = 58
     dat_group = 59
+    collision_vertices = 60
+    collision_vertex_count = 61

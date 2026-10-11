@@ -145,6 +145,12 @@ def pack(a, *, tet_state=True):
             header[index] = ni
             ints.append(arr)
             ni += len(arr)
+    vertices = np.flatnonzero(a.get("collision_vertex_mask", np.ones(n))).astype(
+        np.int32
+    )
+    header[60], header[61] = ni, len(vertices)
+    ints.append(vertices)
+    ni += len(vertices)
     for key, index in FLOAT.items():
         arr = np.asarray(a[key], dtype=np.float32).ravel()
         header[index] = nf

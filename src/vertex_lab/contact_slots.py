@@ -2,7 +2,7 @@
 """Canonical self-contact state and compact consumer bindings."""
 
 import torch
-from .tile_contact_slots import make_slot_stage
+from vertex_lab.kernel_api import make_slot_stage
 
 
 class ContactSlots:
@@ -147,7 +147,7 @@ class ContactSlots:
         """Publish previous live identities before discovering new contacts."""
         from dataclasses import fields
         from .tile_types import ContactSlots as Views
-        from .tile_contact_persistence import make_persistent_geometry
+        from vertex_lab.kernel_api import make_persistent_geometry
 
         b, w = self.batch, self.batch.worlds[0]
         dedup = raw is not None
@@ -195,5 +195,12 @@ class ContactSlots:
     def run(self, mode, first=False, reference=False):
         self.kernels[mode](*self.args, int(first), int(reference))
 
-    def finish(self, reference=False):
-        self.run("finish", reference=reference)
+    def finish(self, reference=False, *, positions=None):
+        if positions is None:
+            self.run("finish", reference=reference)
+        else:
+            if reference:
+                raise ValueError("Separate AL positions cannot publish a reference")
+            args = [*self.args]
+            args[2] = positions
+            self.kernels["finish"](*args, 0, 0)

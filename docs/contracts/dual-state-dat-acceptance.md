@@ -25,3 +25,24 @@
 验收包括共同平移、相向闭合、第三方限制、接触链、每pass可行性/单调性、FP64上界核对、融合与非融合一致性、候选排列确定性、W1/W8、刚体一致性，以及原抓取和sandwich。性能只用Nsight；准备融合到几何阶段后必须报告DAT全部子阶段，不能把剩余独立传播阶段冒充全部接受成本。
 
 2026-10-05用户授权修复：生产与原移动平面实验入口统一为上述两pass。撤销额外的两侧平面预算分配，不增加传播轮次；原数学映射及安全假设不变。
+
+2026-10-09 implementation permission: rigid separating normals may reuse a single
+FP64 reciprocal of their common normalization denominator across components.
+Keep FP64 closest-feature computation, degeneracy thresholds and FP32 output;
+this is algebraic common-subexpression reuse, not an approximate normal or a
+change to the admissible region. Validate floating-point outputs and accepted
+endpoints before retaining the optimization.
+
+Independent retained pair geometry may use one-warp blocks. Each pair still has
+one owner and unchanged arithmetic, queue admission and acceptance; retain the
+same total worker budget by replacing 128-thread/128-block geometry scheduling
+with 32-thread/512-block scheduling (divided across worlds). This removes
+cross-warp residency/tail coupling without adding logical pair work or buffers.
+
+### Count maintenance fusion
+The retained path may initialize candidate/contact counters in the same launch as
+relative-acceptance vectors, and may reset contact counters in the slot-clear
+launch. Neither resets overflow/status bits or cached query sizes during contact
+refresh. For compact relative acceptance, publish the completed candidate count
+in the acceptance kernel; all count consumers run after that kernel. This changes
+launch boundaries only; planes, pair budgets and monotone passes are unchanged.

@@ -3,9 +3,9 @@
 import numpy as np
 import torch
 from .body_model import rotation
-from .tile_body_local import make_body_chunks, make_body_reduce
-from .tile_body_action import make_body_action
-from .tile_body_state import make_body_state, make_body_points
+from vertex_lab.kernel_api import make_body_chunks, make_body_reduce
+from vertex_lab.kernel_api import make_body_action
+from vertex_lab.kernel_api import make_body_state, make_body_points
 
 
 class RigidBodies:
@@ -82,6 +82,9 @@ class RigidBodies:
         self.chunks = device(chunks, torch.int32)
         self.ranges = device(ranges, torch.int32)
         self.partial = torch.zeros((W, len(chunks), 27), device="cuda")
+        self.plane_tangent = torch.zeros(
+            (W, len(chunks) if len(model.planes) else 1, 6), device="cuda"
+        )
         local.values.update(
             BodyPose=self.trial,
             BodyParams=self.params,
@@ -89,6 +92,7 @@ class RigidBodies:
             BodyChunks=self.chunks,
             BodyRanges=self.ranges,
             BodyPartial=self.partial,
+            BodyPlaneTangent=self.plane_tangent,
             BodyTargetInertia=self.inertia,
             BodyInverse=self.inverse,
             BodyMassMatrix=self.mass_matrix,
@@ -137,6 +141,7 @@ class RigidBodies:
 
     def bind_pcg(self, pcg):
         self.pcg = pcg
+        self.local_owner.values["offset"] = pcg.body_product_offset
         self.reduce_config = dict(
             worlds=self.worlds,
             bodies=self.count,

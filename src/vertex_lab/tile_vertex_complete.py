@@ -2,12 +2,17 @@
 """Direct TileLang kernels for vertex complete."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_plane_store import (
     plane_dual_point,
     plane_refresh_point,
     plane_prediction_point,
+)
+
+
+from vertex_lab.kernel_api import (
+    make_vertex_complete as make_vertex_complete,
+    make_predict_planes as make_predict_planes,
 )
 
 
@@ -30,65 +35,59 @@ def complete_plane_point(
     live_planes,
 ):
     live_planes[0] = 0
-    for plane in T.serial(planes):
-        st = T.alloc_local((4,), "float32")
-        was_active = Active[plane, vertex, world]
-        for k in T.unroll(4):
-            st[k] = State[plane, vertex, k, world]
-        if mode != "prediction":
-            plane_dual_point(
-                vertex,
-                world,
-                plane,
-                position,
-                st,
-                F,
-                Active,
-                Depth,
-                Table,
-                PreviousNormals,
-                Status,
-                layout,
-            )
-        if mode != "final":
-            plane_refresh_point(
-                vertex,
-                world,
-                plane,
-                position,
-                st,
-                I,
-                F,
-                Active,
-                Depth,
-                Table,
-                live_planes,
-                layout,
-                mode == "prediction",
-            )
-        if (
-            mode != "prediction"
-            and was_active != 0
-            or (mode != "final" and Active[plane, vertex, world] != 0)
-        ):
+    if (
+        layout[Field.collision_vertex_mask] == 0
+        or I[world, layout[Field.collision_vertex_mask] + vertex] != 0
+    ):
+        for plane in T.serial(planes):
+            st = T.alloc_local((4,), "float32")
+            was_active = Active[plane, vertex, world]
             for k in T.unroll(4):
-                State[plane, vertex, k, world] = st[k]
+                st[k] = State[plane, vertex, k, world]
+            if mode != "prediction":
+                plane_dual_point(
+                    vertex,
+                    world,
+                    plane,
+                    position,
+                    st,
+                    F,
+                    Active,
+                    Depth,
+                    Table,
+                    PreviousNormals,
+                    Status,
+                    layout,
+                )
+            if mode != "final":
+                plane_refresh_point(
+                    vertex,
+                    world,
+                    plane,
+                    position,
+                    st,
+                    I,
+                    F,
+                    Active,
+                    Depth,
+                    Table,
+                    live_planes,
+                    layout,
+                    mode == "prediction",
+                )
+            if (
+                mode != "prediction"
+                and was_active != 0
+                or (mode != "final" and Active[plane, vertex, world] != 0)
+            ):
+                for k in T.unroll(4):
+                    State[plane, vertex, k, world] = st[k]
 
 
-@jit
-def make_vertex_complete(
-    layout,
-    mode,
-    n,
-    nf,
-    ni,
-    planes,
-    tile,
-    worlds,
-    update_search=True,
-    plane_predict=False,
-):
-    blocks = T.ceildiv(n, tile)
+def vertex_complete_program(mode, tile=128, update_search=True, plane_predict=False):
+    n, nf, ni, planes, worlds, blocks = (
+        T.dynamic(name) for name in ("n", "nf", "ni", "planes", "worlds", "blocks")
+    )
 
     @T.prim_func
     def main(
@@ -111,7 +110,7 @@ def make_vertex_complete(
         Degrees: T.Tensor((worlds, n + 1), "int32"),
         Cursor: T.Tensor((worlds, n), "int32"),
         Anchor: T.Tensor((worlds, n, 3), "float32"),
-        Settings: T.Tensor((worlds * 14,), "float32"),
+        Settings: T.Tensor((worlds, 14), "float32"),
         Saved: T.Tensor((worlds, 14), "float32"),
         Dirty: T.Tensor((worlds, n), "int32"),
         Control: T.Tensor((worlds, 6), "int32"),
@@ -119,30 +118,31 @@ def make_vertex_complete(
         slack: T.float32,
         color: T.int32,
     ):
-        with T.Kernel(blocks) as bx:
-            changed = T.alloc_fragment((tile, worlds), "int32")
-            forced = T.alloc_fragment((worlds,), "int32")
-            any_changed = T.alloc_fragment((worlds,), "int32")
-            plane_totals = T.alloc_fragment((tile, worlds), "int32")
-            plane_sum = T.alloc_fragment((worlds,), "int32")
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
+        with T.Kernel(blocks, worlds, threads=128) as (bx, world):
+            changed = T.alloc_fragment((tile, 1), "int32")
+            forced = T.alloc_fragment((1,), "int32")
+            any_changed = T.alloc_fragment((1,), "int32")
+            plane_totals = T.alloc_fragment((tile, 1), "int32")
+            plane_sum = T.alloc_fragment((1,), "int32")
             if mode != "final" and update_search:
-                for j, world in T.Parallel(tile, worlds):
-                    changed[j, world] = T.int32(Control[world, 2] == 0)
+                for j in T.Parallel(tile):
+                    changed[j, 0] = T.int32(Control[world, 2] == 0)
                     if j < 14:
-                        if Settings[world * 14 + j] != Saved[world, j]:
-                            changed[j, world] = 1
+                        if Settings[world, j] != Saved[world, j]:
+                            changed[j, 0] = 1
                 T.reduce_max(changed, forced, dim=0)
-            for j, world in T.Parallel(tile, worlds):
+            for j in T.Parallel(tile):
                 vertex = bx * tile + j
-                changed[j, world] = 0
-                plane_totals[j, world] = 0
+                changed[j, 0] = 0
+                plane_totals[j, 0] = 0
                 if vertex < n:
                     if vertex == 0 and Error[0] != 0:
                         T.atomic_or(Status[world, 2], 2)
                     position = T.alloc_local((3,), "float32")
                     encoded = T.alloc_local((4,), "float32")
                     if (
-                        mode != "dual"
+                        mode not in ("dual", "dual_anchor")
                         and Status[world, 2] == 0
                         and (
                             mode == "prediction"
@@ -166,6 +166,14 @@ def make_vertex_complete(
                             if (
                                 I[world, layout[Field.particle_flags] + vertex] & 1 != 0
                                 and F[world, layout[Field.particle_mass] + vertex] > 0
+                                and (
+                                    layout[Field.collision_vertex_mask] == 0
+                                    or I[
+                                        world,
+                                        layout[Field.collision_vertex_mask] + vertex,
+                                    ]
+                                    != 0
+                                )
                                 and (
                                     layout[Field.body_count] == 0
                                     or vertex < layout[Field.soft_vertex_count]
@@ -220,7 +228,7 @@ def make_vertex_complete(
                         PreviousNormals,
                         Status,
                         layout,
-                        mode,
+                        "dual" if mode == "dual_anchor" else mode,
                         planes,
                         position,
                         vertex,
@@ -228,25 +236,44 @@ def make_vertex_complete(
                         live_planes,
                     )
                     if mode != "final":
-                        plane_totals[j, world] = live_planes[0]
+                        plane_totals[j, 0] = live_planes[0]
                         if update_search:
-                            changed[j, world] = forced[world]
+                            changed[j, 0] = forced[0]
                         for k in T.unroll(3):
-                            F[world, layout[Field.reference] + vertex * 3 + k] = (
-                                position[k]
-                            )
-                            D[world, vertex, k] = 0.0
+                            if mode == "dual_anchor":
+                                accepted = Anchor[world, vertex, k]
+                                Q[world, vertex, k] = accepted
+                                F[world, layout[Field.reference] + vertex * 3 + k] = (
+                                    accepted
+                                )
+                                D[world, vertex, k] = position[k] - accepted
+                                if T.reinterpret(accepted, "uint32") & T.uint32(
+                                    0x7F800000
+                                ) == T.uint32(0x7F800000):
+                                    T.atomic_or(Status[world, 2], 2)
+                            else:
+                                F[world, layout[Field.reference] + vertex * 3 + k] = (
+                                    position[k]
+                                )
+                                D[world, vertex, k] = 0.0
                             if (
                                 update_search
                                 and T.abs(position[k] - Anchor[world, vertex, k])
                                 > slack
                             ):
-                                changed[j, world] = 1
-                        if update_search and changed[j, world] != 0:
+                                changed[j, 0] = 1
+                        if (
+                            update_search
+                            and layout[Field.collision_vertex_mask] != 0
+                            and I[world, layout[Field.collision_vertex_mask] + vertex]
+                            == 0
+                        ):
+                            changed[j, 0] = 0
+                        if update_search and changed[j, 0] != 0:
                             for k in T.unroll(3):
                                 Anchor[world, vertex, k] = position[k]
                         if update_search:
-                            Dirty[world, vertex] = changed[j, world]
+                            Dirty[world, vertex] = changed[j, 0]
                         Degrees[world, vertex] = 0
                         Cursor[world, vertex] = 0
                         I[world, layout[Field.dat_mask] + vertex] = 0
@@ -268,33 +295,53 @@ def make_vertex_complete(
             if mode != "final":
                 T.reduce_sum(plane_totals, plane_sum, dim=0)
                 T.reduce_max(changed, any_changed, dim=0)
-                for world in T.Parallel(worlds):
-                    if plane_sum[world] != 0:
-                        T.atomic_add(PlaneCounts[world], plane_sum[world])
+                for once in T.Parallel(1):
+                    if plane_sum[0] != 0:
+                        T.atomic_add(PlaneCounts[world], plane_sum[0])
                     if update_search:
-                        Partial[world, bx, 0] = any_changed[world]
-                        Partial[world, bx, 1] = forced[world]
+                        Partial[world, bx, 0] = any_changed[0]
+                        Partial[world, bx, 1] = forced[0]
 
     return main
 
 
-@jit
-def make_predict_planes(layout, n, nf, ni, planes, swept, tile, worlds):
+def predict_planes_program(swept=False, tile=128):
+    worlds, n, ni, nf, planes = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "planes")
+    )
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllD: T.Tensor((worlds * n, 3), "float32"),
-        AllV: T.Tensor((worlds * n, 3), "float32"),
-        AllForce: T.Tensor((worlds * n, 3), "float32"),
-        AllTarget: T.Tensor((worlds * n, 3), "float32"),
-        AllFactors: T.Tensor((worlds * n,), "float32"),
-        Allgravity: T.Tensor((worlds * 3,), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllD: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllV: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllForce: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllTarget: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllFactors: T.Tensor((worlds, n), "float32"),
+        ArgAllgravity: T.Tensor((worlds, 3), "float32"),
         Table: T.Tensor((worlds, planes, 22), "float32"),
         PlaneCounts: T.Tensor((worlds,), "int32"),
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllD = T.make_tensor(ArgAllD.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllV = T.make_tensor(ArgAllV.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllForce = T.make_tensor(
+            ArgAllForce.access_ptr("rw"), (worlds * n, 3), "float32"
+        )
+        AllTarget = T.make_tensor(
+            ArgAllTarget.access_ptr("rw"), (worlds * n, 3), "float32"
+        )
+        AllFactors = T.make_tensor(
+            ArgAllFactors.access_ptr("rw"), (worlds * n,), "float32"
+        )
+        Allgravity = T.make_tensor(
+            ArgAllgravity.access_ptr("rw"), (worlds * 3,), "float32"
+        )
+        layout = T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(T.ceildiv(n, tile), worlds) as (bx, world):
             BI = T.make_tensor(AllI.access_ptr("rw"), (worlds, ni), "int32")
             BF = T.make_tensor(AllF.access_ptr("rw"), (worlds, nf), "float32")

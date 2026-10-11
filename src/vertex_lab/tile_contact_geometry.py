@@ -3,7 +3,6 @@
 
 import tilelang.language.common as T
 from vertex_lab.tile_body_math import pair_ownership
-from .tile_backend import jit
 from .fields import Field
 from .tile_runtime import pair_geometry
 from .tile_dat_geometry import reference_geometry
@@ -16,6 +15,12 @@ from .tile_contact_dedup import (
     response_ids,
 )
 from .tile_types import GeometryState, ContactPair, ContactSlots, ContactModel
+
+
+from vertex_lab.kernel_api import (
+    make_prediction_geometry as make_prediction_geometry,
+    make_slot_geometry as make_slot_geometry,
+)
 
 
 @T.macro
@@ -36,18 +41,31 @@ def write_new_contact(state, pair, row):
 
 @T.macro
 def write_slot_contact(
-    state, pair, row, world, first, slots, model, local_table=None, local_enabled=True
+    state,
+    pair,
+    row,
+    world,
+    first,
+    slots,
+    model,
+    local_table=None,
+    local_enabled=True,
+    matched_slot=None,
 ):
-    slot = find_slot(
-        pair.kind,
-        pair.left,
-        pair.right,
-        world,
-        slots.keys,
-        slots.table,
-        local_table,
-        local_enabled,
-    )
+    slot = T.alloc_var("int32", init=-1)
+    if matched_slot is None:
+        slot = find_slot(
+            pair.kind,
+            pair.left,
+            pair.right,
+            world,
+            slots.keys,
+            slots.table,
+            local_table,
+            local_enabled,
+        )
+    else:
+        slot = matched_slot
     slots.rows[world, row] = slot
     if slot >= 0:
         slots.seen[world, slot] = slots.control[world, 0]
@@ -113,9 +131,14 @@ def publish_response(
                 precedes = True
             if Raw[w, other, k] != Raw[w, row, k]:
                 tied = False
-        if (precedes or (tied and other < row)) and (
-            T.reinterpret(Geometry[w, row, 8], "uint32")
-            == T.reinterpret(Geometry[w, other, 8], "uint32")
+        if (
+            Raw[w, row, 0] < 2
+            and Raw[w, other, 0] < 2
+            and (precedes or (tied and other < row))
+            and (
+                T.reinterpret(Geometry[w, row, 8], "uint32")
+                == T.reinterpret(Geometry[w, other, 8], "uint32")
+            )
         ):
             oid = T.alloc_local((4,), "int32")
             ow = T.alloc_local((4,), "float32")
@@ -138,6 +161,18 @@ def publish_response(
             if equal[0] != 0:
                 keep = 0
         other = Raw[w, other, 3]
+    matched = T.alloc_var("int32", init=-1)
+    if keep != 0:
+        matched = find_slot(
+            Raw[w, row, 0],
+            Raw[w, row, 1],
+            Raw[w, row, 2],
+            w,
+            slots.keys,
+            slots.table,
+            local_table,
+            local_enabled,
+        )
     if keep != 0:
         response_ids(I, Raw, w, row, ids)
         normal = T.alloc_local((3,), "float32")
@@ -154,13 +189,79 @@ def publish_response(
             weights,
             normal,
         )
-        write_slot_contact(
-            batch, pair, output, w, first, slots, model, local_table, local_enabled
-        )
+        if output < Raw.shape[1]:
+            write_slot_contact(
+                batch,
+                pair,
+                output,
+                w,
+                first,
+                slots,
+                model,
+                local_table,
+                local_enabled,
+                matched,
+            )
+        else:
+            T.atomic_or(count[2], 1)
 
 
 @T.macro
 def emit_pair(
+    state,
+    kind,
+    left,
+    right,
+    predict,
+    world,
+    slots,
+    model,
+    first,
+    cache_dat_geometry=True,
+    response_groups=None,
+    persistent=None,
+    local_table=None,
+    local_enabled=True,
+):
+    # Persistent refresh owns current-anchor geometry for previous live keys.
+    # Reject here, before even gathering coordinates, rather than after the
+    # closest-feature calculation. Native VBD still needs its DAT candidates.
+    existing = T.alloc_var("int32", init=-1)
+    if not cache_dat_geometry:
+        if slots is not None:
+            existing = find_slot(kind, left, right, world, slots.keys, slots.table)
+        elif persistent is not None:
+            existing = find_slot(
+                kind,
+                left,
+                right,
+                world,
+                persistent[0],
+                persistent[1],
+                local_table,
+                local_enabled,
+            )
+    if cache_dat_geometry or (existing < 0 and (kind == 0 or left < right)):
+        emit_pair_geometry(
+            state,
+            kind,
+            left,
+            right,
+            predict,
+            world,
+            slots,
+            model,
+            first,
+            cache_dat_geometry,
+            response_groups,
+            persistent,
+            local_table,
+            local_enabled,
+        )
+
+
+@T.macro
+def emit_pair_geometry(
     state,
     kind,
     left,
@@ -238,32 +339,37 @@ def emit_pair(
             distance,
         )
         if distance[0] < settings[1] or predict != 0:
-            row = T.alloc_var("int32", init=T.atomic_add(count[0], 1, return_prev=True))
-            if row < cap:
-                I[I[Field.dat_candidates] + row * 5] = kind
-                for h in T.unroll(4):
-                    I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
-                if cache_dat_geometry:
+            if cache_dat_geometry:
+                row = T.alloc_var(
+                    "int32", init=T.atomic_add(count[0], 1, return_prev=True)
+                )
+                if row < cap:
+                    I[I[Field.dat_candidates] + row * 5] = kind
+                    for h in T.unroll(4):
+                        I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
                     prepared = T.alloc_local((10,), "float32")
                     reference_geometry(row, I, F, prepared)
                     for component in T.unroll(10):
                         state.dat_geometry[world, row, component] = prepared[component]
-            else:
-                T.atomic_or(count[2], 1)
+                else:
+                    T.atomic_or(count[2], 1)
             existing = T.alloc_var("int32", init=-1)
-            if slots is not None:
-                existing = find_slot(kind, left, right, world, slots.keys, slots.table)
-            elif persistent is not None:
-                existing = find_slot(
-                    kind,
-                    left,
-                    right,
-                    world,
-                    persistent[0],
-                    persistent[1],
-                    local_table,
-                    local_enabled,
-                )
+            if cache_dat_geometry:
+                if slots is not None:
+                    existing = find_slot(
+                        kind, left, right, world, slots.keys, slots.table
+                    )
+                elif persistent is not None:
+                    existing = find_slot(
+                        kind,
+                        left,
+                        right,
+                        world,
+                        persistent[0],
+                        persistent[1],
+                        local_table,
+                        local_enabled,
+                    )
             if (
                 existing < 0
                 and distance[0] > 1e-12 * F[I[Field.length_scale]]
@@ -324,7 +430,7 @@ def scan_geometry(
         batch.scalars.shape[0] // worlds,
     )
     cap, cache_cap = batch.keys.shape[0] // worlds, queue.shape[1]
-    jobs = min(T.ceildiv(cap, tile), jobs_limit)
+    jobs = T.min(T.ceildiv(cap, tile), jobs_limit)
     with T.Kernel(jobs, worlds) as (bx, world):
         state = GeometryState(
             T.make_tensor(
@@ -385,21 +491,32 @@ def scan_geometry(
                     )
 
 
-@jit
-def make_prediction_geometry(cache_cap, cap, kind, n, nf, ni, tile, worlds):
+def prediction_geometry_program(kind, tile=128):
+    worlds, n, ni, nf, cap, cache_cap = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap", "cache_cap")
+    )
+
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllCount: T.Tensor((worlds * 3,), "int32"),
-        AllKeys: T.Tensor((worlds * cap, 3), "int32"),
-        AllSettings: T.Tensor((worlds * 14,), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllCount: T.Tensor((worlds, 3), "int32"),
+        ArgAllKeys: T.Tensor((worlds, cap, 3), "int32"),
+        ArgAllSettings: T.Tensor((worlds, 14), "float32"),
         predict: T.int32,
         Queue: T.Tensor((worlds, cache_cap, 2), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
         DATGeometry: T.Tensor((worlds, cap, 10), "float32"),
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllCount = T.make_tensor(ArgAllCount.access_ptr("rw"), (worlds * 3,), "int32")
+        AllKeys = T.make_tensor(ArgAllKeys.access_ptr("rw"), (worlds * cap, 3), "int32")
+        AllSettings = T.make_tensor(
+            ArgAllSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
         batch = GeometryState(
             AllI, AllF, AllQ, AllCount, AllKeys, AllSettings, DATGeometry
         )
@@ -408,51 +525,56 @@ def make_prediction_geometry(cache_cap, cap, kind, n, nf, ni, tile, worlds):
     return main
 
 
-@jit
-def make_slot_geometry(
-    cache_cap,
-    cap,
-    colors,
-    kind,
-    layout,
-    n,
-    nf,
-    ni,
-    tile,
-    worlds,
-    jobs_limit=4,
-    cache_dat_geometry=True,
-):
-    hash_size = 1 << (2 * cap - 1).bit_length()
+def slot_geometry_program(kind, tile=128, cache_dat_geometry=True):
+    worlds, ni, nf, n, cap, cache_cap, hash_size, words = (
+        T.dynamic(name)
+        for name in (
+            "worlds",
+            "ni",
+            "nf",
+            "n",
+            "cap",
+            "cache_cap",
+            "hash_size",
+            "words",
+        )
+    )
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllCount: T.Tensor((worlds * 3,), "int32"),
-        AllKeys: T.Tensor((worlds * cap, 3), "int32"),
-        AllSettings: T.Tensor((worlds * 14,), "float32"),
+        AllI: T.Tensor((worlds, ni), "int32"),
+        AllF: T.Tensor((worlds, nf), "float32"),
+        AllQ: T.Tensor((worlds, n, 3), "float32"),
+        AllCount: T.Tensor((worlds, 3), "int32"),
+        AllKeys: T.Tensor((worlds, cap, 3), "int32"),
+        AllSettings: T.Tensor((worlds, 14), "float32"),
         predict: T.int32,
         Queue: T.Tensor((worlds, cache_cap, 2), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
         SlotKeys: T.Tensor((worlds, 3, cap), "int32"),
         SlotIds: T.Tensor((worlds, 4, cap), "int32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
-        SlotData: T.Tensor((worlds, 16, cap), "float32"),
+        SlotData: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
         SlotState: T.Tensor((worlds, 4, cap), "float32"),
         SlotSeen: T.Tensor((worlds, cap), "int32"),
         SlotControl: T.Tensor((worlds, 4), "int32"),
         SlotRows: T.Tensor((worlds, cap), "int32"),
         SlotBirths: T.Tensor((worlds, cap), "int32"),
         SlotTable: T.Tensor((worlds, hash_size), "int32"),
-        SlotMask: T.Tensor(((colors + 31) // 32, cap, worlds), "uint32"),
+        SlotMask: T.Tensor((words, cap, worlds), "uint32"),
         SlotDegrees: T.Tensor((worlds, n + 1), "int32"),
         first: T.int32,
         DATGeometry: T.Tensor((worlds, cap, 10), "float32"),
+        jobs_limit: T.int32,
     ):
         batch = GeometryState(
-            AllI, AllF, AllQ, AllCount, AllKeys, AllSettings, DATGeometry
+            T.make_tensor(AllI.access_ptr("rw"), (worlds * ni,), "int32"),
+            T.make_tensor(AllF.access_ptr("rw"), (worlds * nf,), "float32"),
+            T.make_tensor(AllQ.access_ptr("rw"), (worlds * n, 3), "float32"),
+            T.make_tensor(AllCount.access_ptr("rw"), (worlds * 3,), "int32"),
+            T.make_tensor(AllKeys.access_ptr("rw"), (worlds * cap, 3), "int32"),
+            T.make_tensor(AllSettings.access_ptr("rw"), (worlds * 14,), "float32"),
+            DATGeometry,
         )
         slots = ContactSlots(
             SlotKeys,
@@ -472,8 +594,8 @@ def make_slot_geometry(
             T.make_tensor(AllI.access_ptr("rw"), (worlds, ni), "int32"),
             T.make_tensor(AllF.access_ptr("rw"), (worlds, nf), "float32"),
             T.make_tensor(AllSettings.access_ptr("r"), (worlds, 14), "float32"),
-            colors,
-            layout,
+            words * 32,
+            T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32"),
         )
         scan_geometry(
             batch,

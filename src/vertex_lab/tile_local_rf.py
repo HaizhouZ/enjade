@@ -1,8 +1,16 @@
 """RF vector passes with FP32 vectors, block partials and global RF scalars."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
+from .tile_world import world_view
 from .tile_body_math import block_precondition
+
+
+from vertex_lab.kernel_api import (
+    make_rf_vectors as make_rf_vectors,
+    make_rf_update as make_rf_update,
+    make_rf_reduce as make_rf_reduce,
+    make_rf_update_fused as make_rf_update_fused,
+)
 
 
 @T.macro
@@ -51,7 +59,7 @@ def rf_seed_update_scalars(shared, Scalars, RF, Diagnostic, w, bodies):
         and T.call_extern("bool", "isfinite", shared[0])
         and shared[0] >= 0
         and (
-            T.call_extern("bool", "isfinite", shared[2]) and shared[2] >= 0
+            (T.call_extern("bool", "isfinite", shared[2]) and shared[2] >= 0)
             if bodies
             else True
         )
@@ -74,41 +82,63 @@ def rf_seed_update_scalars(shared, Scalars, RF, Diagnostic, w, bodies):
     )
 
 
-@jit
-def make_rf_vectors(n, worlds, mode, bodies=0, geometry_n=0):
+def rf_vectors_program(mode, bodies=False, world_tile=1):
+    batch_worlds = T.dynamic("batch_worlds")
+    if world_tile not in (1, 8):
+        raise ValueError("Supported vector world tiles are 1 and 8")
+    worlds = world_tile
+    n, geometry_n, tiles, body_storage = (
+        T.dynamic(x) for x in ("n", "geometry_n", "tiles", "body_storage")
+    )
     tile = 128 // worlds
-    soft_n = n - 2 * bodies
-    units = n - bodies
-    tiles = T.ceildiv(units, tile)
     channels = {
         "seed_update": 3 if bodies else 2,
     }.get(mode, 0)
 
     @T.prim_func
     def main(
-        Inv: T.Tensor((n, 6, worlds), "float32"),
-        Output: T.Tensor((worlds, geometry_n or n, 3), "float32"),
-        X: T.Tensor((n, 3, worlds), "float32"),
-        R: T.Tensor((n, 3, worlds), "float32"),
-        P: T.Tensor((n, 3, worlds), "float32"),
-        A: T.Tensor((n, 3, worlds), "float32"),
-        History: T.Tensor((n, 3, worlds), "float32"),
-        Image: T.Tensor((n, 3, worlds), "float32"),
-        Parts: T.Tensor((3, tiles, worlds), "float32"),
-        Scalars: T.Tensor((3, worlds), "float32"),
-        RF: T.Tensor((5, worlds), "float32"),
-        BodyInv: T.Tensor(
+        ArgInv: T.Tensor((n, 6, batch_worlds), "float32"),
+        ArgOutput: T.Tensor((batch_worlds, geometry_n, 3), "float32"),
+        ArgX: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgR: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgP: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgA: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgHistory: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgImage: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgParts: T.Tensor((3, tiles, batch_worlds), "float32"),
+        ArgScalars: T.Tensor((3, batch_worlds), "float32"),
+        ArgRF: T.Tensor((5, batch_worlds), "float32"),
+        ArgBodyInv: T.Tensor(
             (
-                max(1, bodies),
+                body_storage,
                 6 if bodies else 1,
                 6 if bodies else 1,
-                worlds if bodies else 1,
+                batch_worlds if bodies else 1,
             ),
             "float32",
         ),
         parity: T.int32,
+        body_count: T.int32,
     ):
-        with T.Kernel(tiles, threads=128) as bx:
+        soft_n = n - 2 * body_count
+        units = n - body_count
+        with T.Kernel(tiles, T.ceildiv(batch_worlds, worlds), threads=128) as (
+            bx,
+            world_block,
+        ):
+            world = world_block * worlds
+            Inv = world_view(ArgInv, 2, world, worlds)
+            Output = world_view(ArgOutput, 0, world, worlds)
+            X = world_view(ArgX, 2, world, worlds)
+            R = world_view(ArgR, 2, world, worlds)
+            P = world_view(ArgP, 2, world, worlds)
+            A = world_view(ArgA, 2, world, worlds)
+            History = world_view(ArgHistory, 2, world, worlds)
+            Image = world_view(ArgImage, 2, world, worlds)
+            Parts = world_view(ArgParts, 2, world, worlds)
+            Scalars = world_view(ArgScalars, 1, world, worlds)
+            RF = world_view(ArgRF, 1, world, worlds)
+            BodyInv = world_view(ArgBodyInv, 3, world, worlds)
             if channels:
                 values0 = T.alloc_fragment((tile, worlds), "float32")
                 sums0 = T.alloc_fragment((worlds,), "float32")
@@ -125,18 +155,18 @@ def make_rf_vectors(n, worlds, mode, bodies=0, geometry_n=0):
                 s0 = T.alloc_var("float32", init=0)
                 s1 = T.alloc_var("float32", init=0)
                 s2 = T.alloc_var("float32", init=0)
-                if unit < units:
+                if unit < units and w < Inv.shape[2]:
                     if mode == "seed_update":
                         if bodies:
-                            original = T.alloc_local((6,), "float32")
-                            initial_z = T.alloc_local((6,), "float32")
-                            for k in T.unroll(6):
+                            original = T.alloc_local((6 if bodies else 3,), "float32")
+                            initial_z = T.alloc_local((6 if bodies else 3,), "float32")
+                            for k in T.unroll(6 if bodies else 3):
                                 if k < dims:
                                     original[k] = R[v + k // 3, k % 3, w]
                             block_precondition(
                                 Inv, BodyInv, v, w, soft_n, bodies, original, initial_z
                             )
-                            for k in T.unroll(6):
+                            for k in T.unroll(6 if bodies else 3):
                                 if k < dims:
                                     s2 += original[k] * initial_z[k]
                         r = T.alloc_local((6 if bodies else 3,), "float32")
@@ -209,49 +239,70 @@ def make_rf_vectors(n, worlds, mode, bodies=0, geometry_n=0):
             if channels:
                 T.reduce_sum(values0, sums0, dim=0)
                 for w in T.Parallel(worlds):
-                    Parts[0, bx, w] = sums0[w]
+                    if w < Inv.shape[2]:
+                        Parts[0, bx, w] = sums0[w]
             if channels > 1:
                 T.reduce_sum(values1, sums1, dim=0)
                 for w in T.Parallel(worlds):
-                    Parts[1, bx, w] = sums1[w]
+                    if w < Inv.shape[2]:
+                        Parts[1, bx, w] = sums1[w]
             if channels > 2:
                 T.reduce_sum(values2, sums2, dim=0)
                 for w in T.Parallel(worlds):
-                    Parts[2, bx, w] = sums2[w]
+                    if w < Inv.shape[2]:
+                        Parts[2, bx, w] = sums2[w]
 
     return main
 
 
-@jit
-def make_rf_update(n, worlds, bodies=0):
+def rf_update_program(bodies=False, world_tile=1):
+    batch_worlds = T.dynamic("batch_worlds")
+    if world_tile not in (1, 8):
+        raise ValueError("Supported vector world tiles are 1 and 8")
+    worlds = world_tile
+    n, tiles, body_storage = (T.dynamic(x) for x in ("n", "tiles", "body_storage"))
     tile = 128 // worlds
-    soft_n = n - 2 * bodies
-    units = n - bodies
-    tiles = T.ceildiv(units, tile)
 
     @T.prim_func
     def main(
-        Inv: T.Tensor((n, 6, worlds), "float32"),
-        X: T.Tensor((n, 3, worlds), "float32"),
-        R: T.Tensor((n, 3, worlds), "float32"),
-        P: T.Tensor((n, 3, worlds), "float32"),
-        A: T.Tensor((n, 3, worlds), "float32"),
-        Image: T.Tensor((n, 3, worlds), "float32"),
-        Parts: T.Tensor((3, tiles, worlds), "float32"),
-        Scalars: T.Tensor((3, worlds), "float32"),
-        Diagnostic: T.Tensor((worlds, 3), "int32"),
-        BodyInv: T.Tensor(
+        ArgInv: T.Tensor((n, 6, batch_worlds), "float32"),
+        ArgX: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgR: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgP: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgA: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgImage: T.Tensor((n, 3, batch_worlds), "float32"),
+        ArgParts: T.Tensor((3, tiles, batch_worlds), "float32"),
+        ArgScalars: T.Tensor((3, batch_worlds), "float32"),
+        ArgDiagnostic: T.Tensor((batch_worlds, 3), "int32"),
+        ArgBodyInv: T.Tensor(
             (
-                max(1, bodies),
+                body_storage,
                 6 if bodies else 1,
                 6 if bodies else 1,
-                worlds if bodies else 1,
+                batch_worlds if bodies else 1,
             ),
             "float32",
         ),
         parity: T.int32,
+        body_count: T.int32,
     ):
-        with T.Kernel(tiles, threads=128) as bx:
+        soft_n = n - 2 * body_count
+        units = n - body_count
+        with T.Kernel(tiles, T.ceildiv(batch_worlds, worlds), threads=128) as (
+            bx,
+            world_block,
+        ):
+            world = world_block * worlds
+            Inv = world_view(ArgInv, 2, world, worlds)
+            X = world_view(ArgX, 2, world, worlds)
+            R = world_view(ArgR, 2, world, worlds)
+            P = world_view(ArgP, 2, world, worlds)
+            A = world_view(ArgA, 2, world, worlds)
+            Image = world_view(ArgImage, 2, world, worlds)
+            Parts = world_view(ArgParts, 2, world, worlds)
+            Scalars = world_view(ArgScalars, 1, world, worlds)
+            Diagnostic = world_view(ArgDiagnostic, 0, world, worlds)
+            BodyInv = world_view(ArgBodyInv, 3, world, worlds)
             rho_values = T.alloc_fragment((tile, worlds), "float32")
             rho_sum = T.alloc_fragment((worlds,), "float32")
             values0 = T.alloc_fragment((tile, worlds), "float32")
@@ -265,7 +316,7 @@ def make_rf_update(n, worlds, bodies=0):
                 rho = T.alloc_var("float32", init=0)
                 wz = T.alloc_var("float32", init=0)
                 wp = T.alloc_var("float32", init=0)
-                if unit < units:
+                if unit < units and w < Inv.shape[2]:
                     oldrz, curvature = Scalars[parity, w], Scalars[2, w]
                     alpha = T.alloc_var("float32", init=0)
                     if (
@@ -302,22 +353,19 @@ def make_rf_update(n, worlds, bodies=0):
             T.reduce_sum(values0, sums0, dim=0)
             T.reduce_sum(values1, sums1, dim=0)
             for w in T.Parallel(worlds):
-                Parts[0, bx, w] = T.Cast("float32", rho_sum[w])
-                Parts[1, bx, w] = sums0[w]
-                Parts[2, bx, w] = sums1[w]
+                if w < Inv.shape[2]:
+                    Parts[0, bx, w] = T.Cast("float32", rho_sum[w])
+                    Parts[1, bx, w] = sums0[w]
+                    Parts[2, bx, w] = sums1[w]
 
     return main
 
 
-@jit
-def make_rf_reduce(worlds, tiles, mode, bodies=0):
-    width = (
-        T.ceildiv(tiles, 256) * 256
-        if mode == "update"
-        else max(128, 1 << (int(tiles) - 1).bit_length())
-    )
+def rf_reduce_program(mode, bodies=False):
+    worlds, tiles = T.dynamic("worlds"), T.dynamic("tiles")
+    width = 256 if mode == "update" else 128
     channels = {"seed": 3, "seed_update": 3 if bodies else 2, "update": 3}[mode]
-    threads = 256 if mode == "update" else 128
+    threads = width
 
     @T.prim_func
     def main(
@@ -331,10 +379,12 @@ def make_rf_reduce(worlds, tiles, mode, bodies=0):
             values = T.alloc_fragment((channels, width), "float32")
             sums = T.alloc_fragment((channels,), "float32")
             shared = T.alloc_shared((channels,), "float32")
-            for k, j in T.Parallel(channels, width):
-                values[k, j] = 0
-                if j < tiles:
-                    values[k, j] = Parts[k, j, w]
+            T.clear(values)
+            for block in T.serial(T.ceildiv(tiles, width)):
+                for k, lane in T.Parallel(channels, width):
+                    j = block * width + lane
+                    if j < tiles:
+                        values[k, lane] += Parts[k, j, w]
             T.reduce_sum(values, sums, dim=1)
             T.copy(sums, shared)
             T.sync_threads()
@@ -351,15 +401,19 @@ def make_rf_reduce(worlds, tiles, mode, bodies=0):
     return main
 
 
-@jit
-def make_rf_update_fused(
-    n, worlds, bodies, products_count, geometry_n, finish, live_products=None
-):
-    live_products = products_count if live_products is None else live_products
+def rf_update_fused_program(bodies=False, finish=False, register_vectors=False):
+    n, worlds, tiles, products_count, geometry_n, body_storage = (
+        T.dynamic(x)
+        for x in (
+            "n",
+            "worlds",
+            "tiles",
+            "products_count",
+            "geometry_n",
+            "body_storage",
+        )
+    )
     tile = 128
-    soft_n = n - 2 * bodies
-    units = n - bodies
-    tiles = T.ceildiv(units, 128 // worlds)
 
     @T.prim_func
     def main(
@@ -374,7 +428,7 @@ def make_rf_update_fused(
         Diagnostic: T.Tensor((worlds, 3), "int32"),
         BodyInv: T.Tensor(
             (
-                max(1, bodies),
+                body_storage,
                 6 if bodies else 1,
                 6 if bodies else 1,
                 worlds if bodies else 1,
@@ -386,22 +440,29 @@ def make_rf_update_fused(
         Output: T.Tensor((worlds, geometry_n, 3), "float32"),
         Products: T.Tensor((1, products_count, worlds), "float32"),
         parity: T.int32,
+        body_count: T.int32,
+        live_products: T.int32,
     ):
+        soft_n = n - 2 * body_count
+        units = n - body_count
         with T.Kernel(worlds, threads=128) as w:
+            if register_vectors:
+                zcache = T.alloc_fragment((128, 6 if bodies else 3), "float32")
+                pcache = T.alloc_fragment((128, 6 if bodies else 3), "float32")
             rho_values = T.alloc_fragment((tile, 1), "float32")
             rho_sum = T.alloc_fragment((1,), "float32")
             values0 = T.alloc_fragment((tile, 1), "float32")
             sums0 = T.alloc_fragment((1,), "float32")
             values1 = T.alloc_fragment((tile, 1), "float32")
             sums1 = T.alloc_fragment((1,), "float32")
-            curvature_values = T.alloc_fragment(
-                (T.ceildiv(live_products, 256) * 256,), "float32"
-            )
+            curvature_values = T.alloc_fragment((256,), "float32")
             curvature_sum = T.alloc_fragment((1,), "float32")
-            for j in T.Parallel(T.ceildiv(live_products, 256) * 256):
-                curvature_values[j] = T.if_then_else(
-                    j < live_products, Products[0, j, w], 0.0
-                )
+            T.clear(curvature_values)
+            for block in T.serial(T.ceildiv(live_products, 256)):
+                for lane in T.Parallel(256):
+                    j = block * 256 + lane
+                    if j < live_products:
+                        curvature_values[lane] += Products[0, j, w]
             T.reduce_sum(curvature_values, curvature_sum, dim=0)
             for once in T.Parallel(1):
                 Scalars[2, w] = curvature_sum[0]
@@ -438,11 +499,18 @@ def make_rf_update_fused(
                     for k in T.unroll(6 if bodies else 3):
                         if k < dims:
                             z = zvec[k]
-                            A[v + k // 3, k % 3, w] = z
+                            if register_vectors:
+                                pcache[unit, k] = P[v + k // 3, k % 3, w]
+                                zcache[unit, k] = z
+                            else:
+                                A[v + k // 3, k % 3, w] = z
                             rho += r[k] * z
                             image = Image[v + k // 3, k % 3, w]
                             wz += image * z
-                            wp += image * P[v + k // 3, k % 3, w]
+                            if register_vectors:
+                                wp += image * pcache[unit, k]
+                            else:
+                                wp += image * P[v + k // 3, k % 3, w]
                 rho_values[lane, 0] = rho
                 values0[lane, 0] = wz
                 values1[lane, 0] = wp
@@ -469,12 +537,15 @@ def make_rf_update_fused(
                         beta = Scalars[1 - parity, w] / Scalars[parity, w]
                     for k in T.unroll(6 if bodies else 3):
                         if k < dims:
-                            tentative = T.if_then_else(
-                                Scalars[2, w] > 0 and RF[4, w] != 0,
-                                A[v + k // 3, k % 3, w]
-                                + beta * P[v + k // 3, k % 3, w],
-                                0.0,
-                            )
+                            tentative = T.alloc_var("float32", init=0)
+                            if Scalars[2, w] > 0 and RF[4, w] != 0:
+                                if register_vectors:
+                                    tentative = zcache[unit, k] + beta * pcache[unit, k]
+                                else:
+                                    tentative = (
+                                        A[v + k // 3, k % 3, w]
+                                        + beta * P[v + k // 3, k % 3, w]
+                                    )
                             value = T.if_then_else(
                                 RF[4, w] != 0
                                 and (not bodies or Scalars[1 - parity, w] > 0),

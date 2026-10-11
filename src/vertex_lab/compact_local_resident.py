@@ -2,7 +2,7 @@
 
 import numpy as np
 import torch
-from .tile_local_resident import make_resident_local
+from vertex_lab.kernel_api import make_resident_local
 
 
 def power2(n):

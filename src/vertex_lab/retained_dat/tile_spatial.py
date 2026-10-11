@@ -2,36 +2,36 @@
 """Refittable AABB tree traversal and complete-identity history hash in TileLang."""
 
 import tilelang.language.common as T
-from vertex_lab.tile_backend import jit
 from vertex_lab.fields import Field
 
 
-@jit
-def make_refit(
-    n: int,
-    ni: int,
-    nf: int,
-    nn: int,
-    count: int,
-    kind: int,
-    leaf: bool,
-    tile: int = 128,
-    worlds: int = 1,
-    curved: bool = False,
-):
+def refit_program(kind, leaf, tile=128, curved=False):
+    worlds, n, ni, nf, nn, count = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "nn", "count")
+    )
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllTree: T.Tensor((worlds * nn, 4), "int32"),
-        AllLevel: T.Tensor((worlds * max(count, 1),), "int32"),
-        AllBounds: T.Tensor((worlds * nn, 2, 3), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllTree: T.Tensor((worlds, nn, 4), "int32"),
+        ArgAllLevel: T.Tensor((worlds, count), "int32"),
+        ArgAllBounds: T.Tensor((worlds, nn, 2, 3), "float32"),
         predict: T.int32,
         Delta: T.Tensor((worlds, n, 4 if curved else 3), "float32"),
     ):
-        with T.Kernel(T.ceildiv(max(count, 1), tile), worlds) as (bx, world):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllTree = T.make_tensor(ArgAllTree.access_ptr("rw"), (worlds * nn, 4), "int32")
+        AllLevel = T.make_tensor(
+            ArgAllLevel.access_ptr("rw"), (worlds * count,), "int32"
+        )
+        AllBounds = T.make_tensor(
+            ArgAllBounds.access_ptr("rw"), (worlds * nn, 2, 3), "float32"
+        )
+        with T.Kernel(T.ceildiv(count, tile), worlds) as (bx, world):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
             F = T.make_tensor(
                 AllF.access_ptr("rw", offset=world * nf), (nf,), "float32"
@@ -43,8 +43,8 @@ def make_refit(
                 AllTree.access_ptr("rw", offset=world * (nn * 4)), (nn, 4), "int32"
             )
             Level = T.make_tensor(
-                AllLevel.access_ptr("rw", offset=world * max(count, 1)),
-                (max(count, 1),),
+                AllLevel.access_ptr("rw", offset=world * count),
+                (count,),
                 "int32",
             )
             Bounds = T.make_tensor(

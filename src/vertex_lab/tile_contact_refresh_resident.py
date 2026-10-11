@@ -2,7 +2,6 @@
 """One world owns contact identity refresh through ordered CSR publication."""
 
 import tilelang.language.common as T
-from .tile_backend import resident_jit
 from .fields import Field
 from .tile_types import GeometryState, ContactSlots, ContactModel
 from .tile_contact_geometry import emit_pair, publish_response
@@ -12,12 +11,16 @@ from .tile_dual_local_pcg import dual_state_point
 from .tile_contact_order import order_vertex
 
 
-@resident_jit
-def make_resident_refresh(
-    worlds, n, ni, nf, cap, cache_cap, colors, layout, lookup_size, threads=512
-):
-    size = 1 << (2 * cap - 1).bit_length()
-    extent = 1 << n.bit_length()
+from vertex_lab.kernel_api import (
+    make_resident_refresh as make_resident_refresh,
+)
+
+
+def resident_refresh_program(threads=512):
+    worlds, n, ni, nf, cap, cache_cap, size, words = (
+        T.dynamic(x)
+        for x in ("worlds", "n", "ni", "nf", "cap", "cache_cap", "size", "words")
+    )
 
     @T.prim_func
     def main(
@@ -30,7 +33,7 @@ def make_resident_refresh(
         Keys: T.Tensor((worlds, 3, cap), "int32"),
         Ids: T.Tensor((worlds, 4, cap), "int32"),
         Weights: T.Tensor((worlds, 4, cap), "float32"),
-        Data: T.Tensor((worlds, 16, cap), "float32"),
+        Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
         State: T.Tensor((worlds, 4, cap), "float32"),
         Seen: T.Tensor((worlds, cap), "int32"),
         Free: T.Tensor((worlds, cap), "int32"),
@@ -40,7 +43,7 @@ def make_resident_refresh(
         Rows: T.Tensor((worlds, cap), "int32"),
         Births: T.Tensor((worlds, cap), "int32"),
         Table: T.Tensor((worlds, size), "int32"),
-        Mask: T.Tensor(((colors + 31) // 32, cap, worlds), "uint32"),
+        Mask: T.Tensor((words, cap, worlds), "uint32"),
         Degrees: T.Tensor((worlds, n + 1), "int32"),
         Cursor: T.Tensor((worlds, n), "int32"),
         H: T.Tensor((1, n, 6, worlds), "float32"),
@@ -62,7 +65,11 @@ def make_resident_refresh(
         Trial: T.Tensor((worlds, n, 3), "float32"),
         Response: T.Tensor((worlds, 5, cap), "float32"),
         first: T.int32,
+        extent: T.int32,
+        lookup_size: T.int32,
+        colors: T.int32,
     ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(worlds, threads=threads) as w:
             positions = T.alloc_shared((n, 3), "float32")
             prefix = T.alloc_shared((extent,), "int32")
@@ -260,7 +267,26 @@ def make_resident_refresh(
                 if v <= n:
                     prefix[v] = Degrees[w, v]
             T.sync_threads()
-            T.cumsum(prefix, prefix)
+            scan = T.alloc_shared((threads,), "int32")
+            carry = T.alloc_shared((1,), "int32")
+            for once in T.Parallel(1):
+                carry[0] = 0
+            T.sync_threads()
+            for block in T.serial(T.ceildiv(extent, threads)):
+                for lane in T.Parallel(threads):
+                    idx = block * threads + lane
+                    scan[lane] = T.if_then_else(idx < extent, prefix[idx], 0)
+                T.sync_threads()
+                T.cumsum(scan, scan)
+                T.sync_threads()
+                for lane in T.Parallel(threads):
+                    idx = block * threads + lane
+                    if idx < extent:
+                        prefix[idx] = carry[0] + scan[lane]
+                T.sync_threads()
+                for once in T.Parallel(1):
+                    carry[0] += scan[threads - 1]
+                T.sync_threads()
             T.sync_threads()
             if Control[w, 3] != 0:
                 for v in T.Parallel(n + 1):

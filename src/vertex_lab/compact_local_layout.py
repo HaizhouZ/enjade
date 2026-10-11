@@ -29,3 +29,13 @@ def action_layout(steps, centers, worlds, contact_parts):
         serial_rounds=(steps + workers - 1) // workers,
         material_lanes=centers * worlds * workers,
     )
+
+
+def world_lane_tile(worlds):
+    """Select one of two shipped lane layouts; batch extents stay runtime data."""
+    return 1 if worlds < 4 else 8
+
+
+def material_world_lane_tile(worlds):
+    """Contiguous one-world apply or the prebuilt strided eight-lane layout."""
+    return 1 if worlds == 1 else 8

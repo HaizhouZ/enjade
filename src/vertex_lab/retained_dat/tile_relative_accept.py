@@ -2,7 +2,6 @@
 """Monotone feasible acceptance of a frozen anchor-to-trial proposal."""
 
 import tilelang.language.common as T
-from vertex_lab.tile_backend import jit, grouped_jit
 from vertex_lab.fields import Field
 from vertex_lab.tile_body_dat import curve_fraction
 from .tile_contact import closest_triangle, edge_st
@@ -13,7 +12,7 @@ def unknown(v, I, n, bodies, out):
     out[0] = v
     if I[Field.dat_group] != 0:
         out[0] = I[I[Field.dat_group] + v]
-    if bodies:
+    if bodies > 0:
         owner = I[I[Field.vertex_body] + v]
         if owner >= 0:
             out[0] = n + owner
@@ -72,11 +71,11 @@ def direction_coefficients(
             value = T.alloc_var("float64", init=0)
             for k in T.unroll(3):
                 velocity = T.alloc_var("float32", init=D[w, ids[h], k])
-                if bodies:
+                if bodies > 0:
                     if owners[h] >= n:
                         velocity = Curve[w, ids[h], k]
                 value += T.float64(sign) * T.float64(normal[k]) * T.float64(velocity)
-            if bodies:
+            if bodies > 0:
                 if owners[h] >= n:
                     norm = T.sqrt(
                         T.float64(normal[0]) * T.float64(normal[0])
@@ -95,7 +94,7 @@ def direction_coefficients(
             value = T.alloc_var("float32", init=0)
             for k in T.unroll(3):
                 velocity = T.alloc_var("float32", init=D[w, ids[h], k])
-                if bodies:
+                if bodies > 0:
                     if owners[h] >= n:
                         velocity = Curve[w, ids[h], k]
                 value = T.call_extern(
@@ -105,7 +104,7 @@ def direction_coefficients(
                     velocity,
                     value,
                 )
-            if bodies:
+            if bodies > 0:
                 if owners[h] >= n and Curve[w, ids[h], 3] > 0:
                     squared = T.alloc_var("float32", init=0)
                     for k in T.unroll(3):
@@ -313,12 +312,15 @@ def plane_accept_point(I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, plane
         F.access_ptr("rw", offset=w * F.shape[1]), (F.shape[1],), "float32"
     )
 
-    if v < n:
+    if v < n and (
+        integers[Field.collision_vertex_mask] == 0
+        or integers[integers[Field.collision_vertex_mask] + v] != 0
+    ):
         index = T.alloc_var("int32", init=v)
         if integers[Field.dat_group] != 0:
             index = integers[integers[Field.dat_group] + v]
         rigid = T.alloc_var("bool", init=False)
-        if bodies:
+        if bodies > 0:
             owner = integers[integers[Field.vertex_body] + v]
             if owner >= 0:
                 index = n + owner
@@ -328,7 +330,7 @@ def plane_accept_point(I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, plane
             budget = T.alloc_var("float64", init=-T.float64(Table[w, plane, 7]))
             closing = T.alloc_var("float64", init=0)
             curvature = T.alloc_var("float32", init=0)
-            if bodies:
+            if bodies > 0:
                 if rigid:
                     curvature = Curve[w, v, 3]
             for k in T.unroll(3):
@@ -336,7 +338,7 @@ def plane_accept_point(I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, plane
                     scalars[integers[Field.reference] + 3 * v + k]
                 )
                 velocity = T.alloc_var("float32", init=D[w, v, k])
-                if bodies:
+                if bodies > 0:
                     if rigid:
                         velocity = Curve[w, v, k]
                 closing -= T.float64(Table[w, plane, k]) * T.float64(velocity)
@@ -353,24 +355,37 @@ def plane_accept_point(I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, plane
         T.atomic_min(Next[w, index], cap)
 
 
-@jit
-def make_vectors(worlds, n, bodies, ni, nf, planes, mode):
-    extent = n + bodies
+def vectors_program(mode):
+    worlds, n, ni, nf, extent, curve_n, plane_storage, body_storage = (
+        T.dynamic(x)
+        for x in (
+            "worlds",
+            "n",
+            "ni",
+            "nf",
+            "extent",
+            "curve_n",
+            "plane_storage",
+            "body_storage",
+        )
+    )
 
     @T.prim_func
     def main(
         I: T.Tensor((worlds, ni), "int32"),
         F: T.Tensor((worlds, nf), "float32"),
         D: T.Tensor((worlds, n, 3), "float32"),
-        Curve: T.Tensor((worlds, n if bodies else 1, 5), "float32"),
-        Table: T.Tensor((worlds, max(1, planes), 22), "float32"),
+        Curve: T.Tensor((worlds, curve_n, 5), "float32"),
+        Table: T.Tensor((worlds, plane_storage, 22), "float32"),
         Previous: T.Tensor((worlds, extent), "float32"),
         Next: T.Tensor((worlds, extent), "float32"),
         Caps: T.Tensor((worlds, extent), "float32"),
         Factors: T.Tensor((worlds, n), "float32"),
-        BodyFactors: T.Tensor((worlds, max(1, bodies)), "float32"),
+        BodyFactors: T.Tensor((worlds, body_storage), "float32"),
         ActiveCount: T.Tensor((worlds,), "int32"),
+        planes: T.int32,
     ):
+        bodies = extent - n
         with T.Kernel(T.ceildiv(extent, 128), worlds, threads=128) as (block, w):
             lane = T.get_thread_binding()
             v = block * 128 + lane
@@ -402,17 +417,17 @@ def make_vectors(worlds, n, bodies, ni, nf, planes, mode):
     return main
 
 
-@jit
-def make_pairs(worlds, n, bodies, ni, nf, cap, prepare, cached_projection=False):
-    extent = n + bodies
-    jobs = min(T.ceildiv(cap, 128), max(8, 128 // worlds))
+def pairs_program(prepare, cached_projection=False):
+    worlds, n, ni, nf, cap, extent, curve_n = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap", "extent", "curve_n")
+    )
 
     @T.prim_func
     def main(
         AllI: T.Tensor((worlds, ni), "int32"),
         AllF: T.Tensor((worlds, nf), "float32"),
         D: T.Tensor((worlds, n, 3), "float32"),
-        Curve: T.Tensor((worlds, n if bodies else 1, 5), "float32"),
+        Curve: T.Tensor((worlds, curve_n, 5), "float32"),
         Geometry: T.Tensor((worlds, cap, 10), "float32"),
         Coefficients: T.Tensor(
             (worlds, cap, 8), "float64" if cached_projection else "float32"
@@ -422,7 +437,9 @@ def make_pairs(worlds, n, bodies, ni, nf, cap, prepare, cached_projection=False)
         Status: T.Tensor((worlds, 3), "int32"),
         Active: T.Tensor((worlds, cap), "int32"),
         ActiveCount: T.Tensor((worlds,), "int32"),
+        jobs: T.int32,
     ):
+        bodies = extent - n
         with T.Kernel(jobs, worlds, threads=128) as (block, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
@@ -499,9 +516,90 @@ def make_pairs(worlds, n, bodies, ni, nf, cap, prepare, cached_projection=False)
     return main
 
 
-@grouped_jit
-def make_relax(worlds, n, bodies, ni, nf, cap):
-    extent = n + bodies
+@T.macro
+def relax_world(
+    AllI,
+    AllF,
+    Coefficients,
+    Previous,
+    Next,
+    Caps,
+    Active,
+    ActiveCount,
+    Factors,
+    BodyFactors,
+    Passes,
+    w,
+):
+    n = Factors.shape[1]
+    extent = Next.shape[1]
+    bodies = extent - n
+    ni = AllI.shape[1]
+    nf = AllF.shape[1]
+    prior = T.alloc_shared((1, extent), "float32")
+    accepted = T.alloc_shared((1, extent), "float32")
+    I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
+    F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
+    for v in T.Parallel(extent):
+        accepted[0, v] = Next[w, v]
+    T.sync_threads()
+    for iteration in T.serial(Passes - 1):
+        for v in T.Parallel(extent):
+            prior[0, v] = accepted[0, v]
+            accepted[0, v] = Caps[w, v]
+        T.sync_threads()
+        for step in T.serial(T.ceildiv(ActiveCount[w], 256)):
+            for lane in T.Parallel(256):
+                row = step * 256 + lane
+                if row < ActiveCount[w]:
+                    e = Active[w, row]
+                    kind = I[I[Field.dat_candidates] + 5 * e]
+                    owners = T.alloc_local((4,), "int32")
+                    c = T.alloc_local((4,), "float32")
+                    gaps = T.alloc_local((4,), "float32")
+                    for h in T.unroll(4):
+                        idx = T.alloc_local((1,), "int32")
+                        unknown(
+                            I[I[Field.dat_candidates] + 5 * e + 1 + h],
+                            I,
+                            n,
+                            bodies,
+                            idx,
+                        )
+                        owners[h] = idx[0]
+                        c[h] = Coefficients[w, e, 4 + h]
+                        gaps[h] = Coefficients[w, e, h]
+                    changed = T.alloc_local((1,), "bool")
+                    accept_pair(
+                        kind,
+                        c,
+                        gaps,
+                        F[I[Field.dat_gamma]],
+                        owners,
+                        prior,
+                        accepted,
+                        0,
+                        changed,
+                    )
+        T.sync_threads()
+    for v in T.Parallel(extent):
+        if Passes > 1:
+            Previous[w, v] = prior[0, v]
+        Next[w, v] = accepted[0, v]
+        if v < n:
+            Factors[w, v] = accepted[
+                0,
+                T.if_then_else(I[Field.dat_group] != 0, I[I[Field.dat_group] + v], v),
+            ]
+        else:
+            BodyFactors[w, v - n] = accepted[0, v]
+
+
+def relax_program():
+    worlds, n, ni, nf, cap, extent, body_storage = (
+        T.dynamic(x)
+        for x in ("worlds", "n", "ni", "nf", "cap", "extent", "body_storage")
+    )
 
     @T.prim_func
     def main(
@@ -514,96 +612,105 @@ def make_relax(worlds, n, bodies, ni, nf, cap):
         Active: T.Tensor((worlds, cap), "int32"),
         ActiveCount: T.Tensor((worlds,), "int32"),
         Factors: T.Tensor((worlds, n), "float32"),
-        BodyFactors: T.Tensor((worlds, max(1, bodies)), "float32"),
+        BodyFactors: T.Tensor((worlds, body_storage), "float32"),
         Passes: T.int32,
     ):
         with T.Kernel(worlds, threads=256) as w:
-            prior = T.alloc_shared((1, extent), "float32")
-            accepted = T.alloc_shared((1, extent), "float32")
-            I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
-            F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
-            for v in T.Parallel(extent):
-                accepted[0, v] = Next[w, v]
-            T.sync_threads()
-            for iteration in T.serial(Passes - 1):
-                for v in T.Parallel(extent):
-                    prior[0, v] = accepted[0, v]
-                    accepted[0, v] = Caps[w, v]
-                T.sync_threads()
-                for step in T.serial(T.ceildiv(ActiveCount[w], 256)):
-                    for lane in T.Parallel(256):
-                        row = step * 256 + lane
-                        if row < ActiveCount[w]:
-                            e = Active[w, row]
-                            kind = I[I[Field.dat_candidates] + 5 * e]
-                            owners = T.alloc_local((4,), "int32")
-                            c = T.alloc_local((4,), "float32")
-                            gaps = T.alloc_local((4,), "float32")
-                            for h in T.unroll(4):
-                                idx = T.alloc_local((1,), "int32")
-                                unknown(
-                                    I[I[Field.dat_candidates] + 5 * e + 1 + h],
-                                    I,
-                                    n,
-                                    bodies,
-                                    idx,
-                                )
-                                owners[h] = idx[0]
-                                c[h] = Coefficients[w, e, 4 + h]
-                                gaps[h] = Coefficients[w, e, h]
-                            changed = T.alloc_local((1,), "bool")
-                            accept_pair(
-                                kind,
-                                c,
-                                gaps,
-                                F[I[Field.dat_gamma]],
-                                owners,
-                                prior,
-                                accepted,
-                                0,
-                                changed,
-                            )
-                T.sync_threads()
-            for v in T.Parallel(extent):
-                if Passes > 1:
-                    Previous[w, v] = prior[0, v]
-                Next[w, v] = accepted[0, v]
-                if v < n:
-                    Factors[w, v] = accepted[
-                        0,
-                        T.if_then_else(
-                            I[Field.dat_group] != 0, I[I[Field.dat_group] + v], v
-                        ),
-                    ]
-                else:
-                    BodyFactors[w, v - n] = accepted[0, v]
+            relax_world(
+                AllI,
+                AllF,
+                Coefficients,
+                Previous,
+                Next,
+                Caps,
+                Active,
+                ActiveCount,
+                Factors,
+                BodyFactors,
+                Passes,
+                w,
+            )
 
     return main
 
 
-@jit
-def make_prepare(
-    worlds, n, bodies, ni, original_ni, nf, planes, threads, empty_mesh=False
-):
-    extent = n + bodies
+def relax_count_program():
+    worlds, n, ni, nf, cap, extent, body_storage = (
+        T.dynamic(x)
+        for x in ("worlds", "n", "ni", "nf", "cap", "extent", "body_storage")
+    )
+
+    @T.prim_func
+    def main(
+        AllI: T.Tensor((worlds, ni), "int32"),
+        AllF: T.Tensor((worlds, nf), "float32"),
+        Coefficients: T.Tensor((worlds, cap, 8), "float32"),
+        Previous: T.Tensor((worlds, extent), "float32"),
+        Next: T.Tensor((worlds, extent), "float32"),
+        Caps: T.Tensor((worlds, extent), "float32"),
+        Active: T.Tensor((worlds, cap), "int32"),
+        ActiveCount: T.Tensor((worlds,), "int32"),
+        Factors: T.Tensor((worlds, n), "float32"),
+        BodyFactors: T.Tensor((worlds, body_storage), "float32"),
+        Count: T.Tensor((worlds, 3), "int32"),
+        Passes: T.int32,
+    ):
+        with T.Kernel(worlds, threads=256) as w:
+            if T.get_thread_binding() == 0:
+                AllI[w, Field.candidate_count] = T.min(Count[w, 0], cap)
+            relax_world(
+                AllI,
+                AllF,
+                Coefficients,
+                Previous,
+                Next,
+                Caps,
+                Active,
+                ActiveCount,
+                Factors,
+                BodyFactors,
+                Passes,
+                w,
+            )
+
+    return main
+
+
+def prepare_program(threads, empty_mesh=False):
+    worlds, n, ni, original_ni, nf, extent, curve_n, plane_storage, body_storage = (
+        T.dynamic(x)
+        for x in (
+            "worlds",
+            "n",
+            "ni",
+            "original_ni",
+            "nf",
+            "extent",
+            "curve_n",
+            "plane_storage",
+            "body_storage",
+        )
+    )
 
     @T.prim_func
     def main(
         I: T.Tensor((worlds, ni), "int32"),
         F: T.Tensor((worlds, nf), "float32"),
         D: T.Tensor((worlds, n, 3), "float32"),
-        Curve: T.Tensor((worlds, n if bodies else 1, 5), "float32"),
-        Table: T.Tensor((worlds, max(1, planes), 22), "float32"),
+        Curve: T.Tensor((worlds, curve_n, 5), "float32"),
+        Table: T.Tensor((worlds, plane_storage, 22), "float32"),
         Previous: T.Tensor((worlds, extent), "float32"),
         Next: T.Tensor((worlds, extent), "float32"),
         Caps: T.Tensor((worlds, extent), "float32"),
         Factors: T.Tensor((worlds, n), "float32"),
-        BodyFactors: T.Tensor((worlds, max(1, bodies)), "float32"),
+        BodyFactors: T.Tensor((worlds, body_storage), "float32"),
         ActiveCount: T.Tensor((worlds,), "int32"),
         Header: T.Tensor((worlds, original_ni), "int32"),
         Count: T.Tensor((worlds, 3), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
+        planes: T.int32,
     ):
+        bodies = extent - n
         with T.Kernel(worlds, threads=threads) as w:
             v = T.get_thread_binding()
             if v < extent:

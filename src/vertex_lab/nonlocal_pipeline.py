@@ -1,7 +1,7 @@
 # ruff: noqa: E741
 """Complete nonlocal phase owner; local equations and per-color DAT are unchanged."""
 
-from .tile_search_guard import make_coverage_publish
+from vertex_lab.kernel_api import make_coverage_publish
 from .vertex_complete import VertexComplete
 
 

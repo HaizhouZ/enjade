@@ -6,7 +6,7 @@ from .model import Model, ContactSettings
 from .runtime import Simulation
 from .dual_state_local_pcg import install_dual_state_local_pcg
 from .fields import Field
-from . import tile_mpm_fem as kernels
+from . import kernel_api as kernels
 
 
 def refine_surface(vertices, triangles, spacing):

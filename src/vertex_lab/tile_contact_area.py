@@ -2,14 +2,18 @@
 """Deterministic CSR partition; no area atomics or per-PCG work."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
+
+
+from vertex_lab.kernel_api import (
+    make_contact_area as make_contact_area,
+)
 
 
 @T.macro
 def plane_area(vertex, F, layout):
     value = T.alloc_var("float32", init=1.0)
-    if len(layout) > Field.contact_area_enabled:
+    if not isinstance(layout, tuple) or len(layout) > Field.contact_area_enabled:
         if layout[Field.contact_area_enabled] != 0:
             value = F[layout[Field.contact_area] + vertex]
     return value
@@ -25,10 +29,8 @@ def opponent(w, slot, corner, I, Ids, Weights, layout):
     return component
 
 
-@jit
-def make_contact_area(worlds, n, ni, nf, cap, layout):
-    soft = layout[Field.soft_vertex_count] if layout[Field.body_count] > 0 else n
-    jobs = max(1, min((cap + 127) // 128, (n + 127) // 128))
+def contact_area_program():
+    worlds, n, ni, nf, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap"))
 
     @T.prim_func
     def main(
@@ -37,13 +39,18 @@ def make_contact_area(worlds, n, ni, nf, cap, layout):
         Q: T.Tensor((worlds, n, 3), "float32"),
         Ids: T.Tensor((worlds, 4, cap), "int32"),
         Weights: T.Tensor((worlds, 4, cap), "float32"),
-        Data: T.Tensor((worlds, 16, cap), "float32"),
+        Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
         Rows: T.Tensor((worlds, cap), "int32"),
         Counts: T.Tensor((worlds, 3), "int32"),
         Response: T.Tensor((worlds, 5, cap), "float32"),
         Area: T.Tensor((worlds, cap), "float32"),
+        jobs: T.int32,
     ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(jobs, worlds, threads=128) as (block, w):
+            soft = T.if_then_else(
+                layout[Field.body_count] > 0, layout[Field.soft_vertex_count], n
+            )
             for chunk in T.serial(T.ceildiv(T.min(Counts[w, 1], cap), jobs * 128)):
                 for lane in T.Parallel(128):
                     row = (chunk * jobs + block) * 128 + lane

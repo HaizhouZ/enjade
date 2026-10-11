@@ -2,29 +2,33 @@
 """Per-world physical-prior quantities, prepared once per physical substep."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .tile_math import prior_membrane_metric, prior_bending_angle, determinant
 from .fields import Field
 
 
-@jit
-def make_material_state(
-    worlds: int,
-    n: int,
-    ni: int,
-    nf: int,
-    nt: int,
-    ne: int,
-    tile: int = 256,
-    nz: int = 0,
-):
+from vertex_lab.kernel_api import (
+    make_material_state as make_material_state,
+)
+
+
+def material_state_program(tile=256):
+    worlds, n, ni, nf = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf"))
+
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        AllQ: T.Tensor((worlds, n, 3), "float32"),
+        nt: T.int32,
+        ne: T.int32,
+        nz: T.int32,
     ):
-        with T.Kernel(T.ceildiv(max(nt, ne, nz, 1), tile), worlds) as (bx, world):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        with T.Kernel(T.ceildiv(T.max(T.max(nt, ne), T.max(nz, 1)), tile), worlds) as (
+            bx,
+            world,
+        ):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
             F = T.make_tensor(
                 AllF.access_ptr("rw", offset=world * nf), (nf,), "float32"

@@ -3,7 +3,7 @@
 from dataclasses import dataclass, asdict
 import numpy as np
 import torch
-from . import tile_mpm_lite as kernels
+from . import kernel_api as kernels
 
 
 @dataclass(frozen=True)
@@ -161,7 +161,7 @@ class MPMLite:
         self.plastic_volume = None
         self.relax = None
         if isinstance(self.material, MPMSand):
-            from .tile_mpm_sand import make_relax
+            from vertex_lab.kernel_api import make_relax
 
             self.plastic_volume = torch.ones(n, device="cuda")
             self.relax = make_relax(n, mu, lam, self.material.alpha)

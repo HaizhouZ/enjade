@@ -2,9 +2,13 @@
 """State transitions for dual-state local PCG; no material/solver arithmetic."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_body_dat import curve_fraction
+
+
+from vertex_lab.kernel_api import (
+    make_dual_state as make_dual_state,
+)
 
 
 @T.macro
@@ -30,8 +34,13 @@ def dual_state_point(
 ):
     valid = T.alloc_var("bool", init=Status[w, 2] == 0)
     if mode == "anchor_accept":
-        if valid and (
-            layout[Field.body_count] == 0 or v < layout[Field.soft_vertex_count]
+        if (
+            valid
+            and (
+                layout[Field.collision_vertex_mask] == 0
+                or I[w, layout[Field.collision_vertex_mask] + v] != 0
+            )
+            and (layout[Field.body_count] == 0 or v < layout[Field.soft_vertex_count])
         ):
             # Intersect analytic half-spaces with the mesh DAT
             # fraction before the same endpoint publication.
@@ -68,6 +77,7 @@ def dual_state_point(
             Diagnostic[w, 0] != 0 or Diagnostic[w, 1] != 0 or Diagnostic[w, 2] != 0
         ):
             T.atomic_or(Status[w, 2], 16)
+    packed = T.alloc_local((4,), "float32")
     for k in T.unroll(3):
         value = T.alloc_var("float32", init=Q[w, v, k])
         if mode == "trial_step":
@@ -95,7 +105,8 @@ def dual_state_point(
                 )
                 Anchor[w, v, k] = value
         Q[w, v, k] = value
-        Q32[v, w, k] = value
+        if mode in ("trial_bind", "commit"):
+            packed[k] = value
         F[w, layout[Field.reference] + 3 * v + k] = value
         D[w, v, k] = 0.0
         if mode == "anchor_bind":
@@ -109,11 +120,17 @@ def dual_state_point(
         ):
             T.atomic_or(Status[w, 2], 2)
     Factors[w, v] = 1.0
-    Q32[v, w, 3] = 0.0
+    if mode in ("trial_bind", "commit"):
+        packed[3] = 0.0
+        for k in T.vectorized(4):
+            Q32[v, w, k] = packed[k]
 
 
-@jit
-def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128, planes=0):
+def dual_state_program(mode, tile=128):
+    worlds, n, ni, nf, plane_storage = (
+        T.dynamic(name) for name in ("worlds", "n", "ni", "nf", "plane_storage")
+    )
+
     @T.prim_func
     def main(
         I: T.Tensor((worlds, ni), "int32"),
@@ -128,8 +145,10 @@ def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128, planes=0):
         Velocity: T.Tensor((worlds, n, 3), "float32"),
         Status: T.Tensor((worlds, 3), "int32"),
         Diagnostic: T.Tensor((worlds, 3), "int32"),
-        PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
+        PlaneTable: T.Tensor((worlds, plane_storage, 22), "float32"),
+        planes: T.int32,
     ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(T.ceildiv(n, tile), worlds) as (block, w):
             for lane in T.Parallel(tile):
                 v = block * tile + lane

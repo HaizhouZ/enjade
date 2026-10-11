@@ -2,13 +2,18 @@
 """Rigid dual-state pose lifecycle and surface caches. No contact force law."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_body_math import (
     quaternion_matrix,
     quaternion_multiply,
     quaternion_log,
     rotation_increment,
+)
+
+
+from vertex_lab.kernel_api import (
+    make_body_state as make_body_state,
+    make_body_points as make_body_points,
 )
 
 
@@ -37,8 +42,9 @@ def body_state_point(
     soft_n,
     body,
     w,
+    dt_offset=None,
 ):
-    dt = F[w, layout[Field.dt]]
+    dt = F[w, layout[Field.dt] if dt_offset is None else dt_offset]
     q = T.alloc_local((4,), "float32")
     qr = T.alloc_local((4,), "float32")
     inc = T.alloc_local((4,), "float32")
@@ -138,9 +144,10 @@ def body_state_point(
                 Committed[w, body, i] = Anchor[w, body, i]
 
 
-@jit
-def make_body_state(worlds, bodies, soft_n, nf, layout, mode):
-    size = soft_n + 2 * bodies
+def body_state_program(mode):
+    worlds, bodies, size, nf = (
+        T.dynamic(name) for name in ("worlds", "bodies", "size", "nf")
+    )
 
     @T.prim_func
     def main(
@@ -162,6 +169,7 @@ def make_body_state(worlds, bodies, soft_n, nf, layout, mode):
         Displacement: T.Tensor((size, 3, worlds), "float32"),
         Status: T.Tensor((worlds, 3), "int32"),
         Diagnostic: T.Tensor((worlds, 3), "int32"),
+        dt_offset: T.int32,
     ):
         with T.Kernel(T.ceildiv(bodies * worlds, 32), threads=32) as block:
             for lane in T.Parallel(32):
@@ -187,11 +195,12 @@ def make_body_state(worlds, bodies, soft_n, nf, layout, mode):
                         Displacement,
                         Status,
                         Diagnostic,
-                        layout,
+                        None,
                         mode,
-                        soft_n,
+                        size - 2 * bodies,
                         body,
                         w,
+                        dt_offset,
                     )
 
     return main
@@ -241,9 +250,10 @@ def body_point(
             F[w, layout[Field.reference] + 3 * v + i] = value
 
 
-@jit
-def make_body_points(worlds, bodies, n, soft_n, ni, nf, layout, mode):
-    proxies = n - soft_n
+def body_points_program(mode):
+    worlds, bodies, n, ni, nf, proxies = (
+        T.dynamic(x) for x in ("worlds", "bodies", "n", "ni", "nf", "proxies")
+    )
 
     @T.prim_func
     def main(
@@ -258,6 +268,8 @@ def make_body_points(worlds, bodies, n, soft_n, ni, nf, layout, mode):
         D: T.Tensor((worlds, n, 3), "float32"),
         Surface: T.Tensor((worlds, n, 3), "float32"),
     ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
+        soft_n = n - proxies
         with T.Kernel(T.ceildiv(proxies * worlds, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 task = block * 128 + lane

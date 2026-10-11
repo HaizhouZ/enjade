@@ -2,7 +2,7 @@
 """Runtime ownership of direct plane state and the compact local adapter."""
 
 import torch
-from .tile_plane_store import make_plane_table, make_plane_count
+from vertex_lab.kernel_api import make_plane_table, make_plane_count
 
 
 class PlaneStore:
@@ -53,10 +53,8 @@ class PlaneStore:
             world.plane_table = self.table[index]
             world.direct_contacts = True
         batch.storage.update(plane_table=self.table, plane_counts=self.counts)
-        self.prepare_table = make_plane_table(
-            batch.size, self.planes, w.ni, w.nf, self.layout
-        )
-        self.publish = make_plane_count(batch.size)
+        self.prepare_table = make_plane_table()
+        self.publish = make_plane_count()
 
     def bind(self, local):
         local.values.update(

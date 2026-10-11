@@ -14,3 +14,6 @@ results/
 .ruff_cache/
 *.nsys-rep
 *.ncu-rep
+
+# Explicit AOT build output is distributed in the platform wheel.
+src/vertex_lab/aot/artifacts/

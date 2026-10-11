@@ -2,13 +2,17 @@
 """Relinearize previous live contacts without another broadphase query."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_runtime import pair_geometry
 from .tile_contact_geometry import write_slot_contact
 from .tile_contact_slots import EPISODE_THRESHOLD
 from .tile_contact_dedup import canonical_feature_geometry, stage_response
 from .tile_types import GeometryState, ContactPair, ContactSlots, ContactModel
+
+
+from vertex_lab.kernel_api import (
+    make_persistent_geometry as make_persistent_geometry,
+)
 
 
 @T.macro
@@ -91,10 +95,10 @@ def persistent_contact(
                 T.atomic_or(Count[w, 2], 1)
 
 
-@jit
-def make_persistent_geometry(worlds, n, ni, nf, cap, colors, layout, dedup=False):
-    size = 1 << (2 * cap - 1).bit_length()
-    jobs = max(1, min((cap + 127) // 128, 128 // worlds))
+def persistent_geometry_program(dedup=False):
+    worlds, n, ni, nf, cap, size, words = (
+        T.dynamic(name) for name in ("worlds", "n", "ni", "nf", "cap", "size", "words")
+    )
 
     @T.prim_func
     def main(
@@ -107,14 +111,14 @@ def make_persistent_geometry(worlds, n, ni, nf, cap, colors, layout, dedup=False
         SlotKeys: T.Tensor((worlds, 3, cap), "int32"),
         Ids: T.Tensor((worlds, 4, cap), "int32"),
         Weights: T.Tensor((worlds, 4, cap), "float32"),
-        Data: T.Tensor((worlds, 16, cap), "float32"),
+        Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
         State: T.Tensor((worlds, 4, cap), "float32"),
         Seen: T.Tensor((worlds, cap), "int32"),
         Control: T.Tensor((worlds, 4), "int32"),
         Rows: T.Tensor((worlds, cap), "int32"),
         Births: T.Tensor((worlds, cap), "int32"),
         Table: T.Tensor((worlds, size), "int32"),
-        Mask: T.Tensor(((colors + 31) // 32, cap, worlds), "uint32"),
+        Mask: T.Tensor((words, cap, worlds), "uint32"),
         Degrees: T.Tensor((worlds, n + 1), "int32"),
         Previous: T.Tensor((worlds, cap), "int32"),
         Episode: T.Tensor((worlds, cap), "float32"),
@@ -122,7 +126,9 @@ def make_persistent_geometry(worlds, n, ni, nf, cap, colors, layout, dedup=False
         Heads: T.Tensor((worlds, n + 1), "int32"),
         Raw: T.Tensor((worlds, cap if dedup else 1, 4), "int32"),
         first: T.int32,
+        jobs: T.int32,
     ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(jobs, worlds, threads=128) as (block, w):
             ii = T.make_tensor(I.access_ptr("rw", offset=w * ni), (ni,), "int32")
             ff = T.make_tensor(F.access_ptr("rw", offset=w * nf), (nf,), "float32")
@@ -149,11 +155,11 @@ def make_persistent_geometry(worlds, n, ni, nf, cap, colors, layout, dedup=False
                 Mask,
                 Degrees,
             )
-            model = ContactModel(I, F, Settings, colors, layout)
+            model = ContactModel(I, F, Settings, words * 32, layout)
             for step in T.serial(T.ceildiv(Control[w, 1], jobs * 128)):
                 for lane in T.Parallel(128):
                     row = (step * jobs + block) * 128 + lane
-                    if row < Control[w, 1]:
+                    if row < Control[w, 1] and SlotKeys[w, 0, Previous[w, row]] < 2:
                         persistent_contact(
                             F,
                             Q,

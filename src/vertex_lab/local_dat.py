@@ -1,7 +1,7 @@
 """DAT reference cache; first color (including prediction) starts a new interval."""
 
 import torch
-from .tile_parallel_dat import make_parallel_dat
+from vertex_lab.kernel_api import make_parallel_dat
 
 
 class LocalDAT:
@@ -12,7 +12,9 @@ class LocalDAT:
         self.later_kernel = make_parallel_dat(worlds, n, ni, nf, cap)
 
     def __call__(self, i, f, q, d, factors, lam, ks, color):
-        kernel = self.first_kernel if color == 0 and not self.prepared else self.later_kernel
+        kernel = (
+            self.first_kernel if color == 0 and not self.prepared else self.later_kernel
+        )
         kernel(i, f, d, factors, self.geometry, color)
 
     @property

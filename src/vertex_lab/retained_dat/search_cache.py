@@ -3,7 +3,7 @@
 
 import numpy as np
 import torch
-from .tile_search_guard import CacheGuard
+from vertex_lab.kernel_api import retained_CacheGuard as CacheGuard
 from vertex_lab.tile_types import GeometryState
 
 
@@ -11,7 +11,7 @@ class SearchCache:
     def __init__(self, batch, slack, capacity):
         w = batch.worlds[0]
         self.slack = float(slack)
-        self.capacity = capacity or max(w.cap * 16, 1)
+        self.capacity = capacity or w.model.search_capacity
         self.anchor = torch.zeros((batch.size, w.n, 3), device="cuda")
         self.saved_settings = torch.zeros((batch.size, 14), device="cuda")
         self.control = torch.zeros((batch.size, 6), dtype=torch.int32, device="cuda")
@@ -22,7 +22,7 @@ class SearchCache:
         self.grouped = GroupedCache(batch, self)
         self.pairs = self.grouped.raw
         self.axes = self.pairs.view(torch.float32)
-        self.completion_tile = max(32, 256 // batch.size)
+        self.completion_tile = 256
         self.guard_partial = torch.empty(
             (batch.size, (w.n + self.completion_tile - 1) // self.completion_tile, 2),
             dtype=torch.int32,
@@ -37,6 +37,7 @@ class SearchCache:
                 force,
                 self.completion_tile,
                 batch.curved,
+                integers=batch.args[0].view(batch.size, w.ni),
             )
             for force in (False, True)
         }
@@ -113,8 +114,8 @@ class SearchCache:
             node_offset += nn
         self.emit = self.grouped
         batch.storage.update(
-            search_query_rows=self.trees[0][2].rows,
-            search_query_sizes=self.trees[0][2].sizes,
+            search_query_rows=(self.trees[0][2].rows if self.trees else self.emit.queue),
+            search_query_sizes=(self.trees[0][2].sizes if self.trees else self.emit.sizes),
             search_geometry_rows=self.emit.queue,
             search_geometry_sizes=self.emit.sizes,
         )
@@ -208,5 +209,6 @@ class SearchCache:
         tensors += [parent for parent, _, _ in self.trees]
         if self.grouped is None:
             tensors += [self.pairs, self.axes]
-        tensors += [self.trees[0][2].rows, self.trees[0][2].sizes]
+        if self.trees:
+            tensors += [self.trees[0][2].rows, self.trees[0][2].sizes]
         return sum((t.numel() * t.element_size() for t in tensors)) + self.emit.bytes

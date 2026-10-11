@@ -36,8 +36,11 @@ def body_reference_geometry(e, I, F, geometry):
     for k in T.unroll(3):
         sep[k] = first[k] - second[k]
     length = T.sqrt(dot(sep, sep))
+    inverse_length = T.alloc_var(
+        "float64", init=T.float64(1.0) / T.max(length, T.float64(1e-30))
+    )
     for k in T.unroll(3):
-        geometry[k] = T.float32(sep[k] / T.max(length, T.float64(1e-30)))
+        geometry[k] = T.float32(sep[k] * inverse_length)
         geometry[k + 3] = T.float32(second[k])
         geometry[k + 6] = T.float32(sep[k])
     geometry[9] = T.float32(length < 1e-12)

@@ -1,25 +1,18 @@
 """Publish color vertices and prescribed vertices, without duplicate writes."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 
 
-@jit
-def make_indexed_apply(
-    worlds,
-    n,
-    ni,
-    nf,
-    layout,
-    max_color_vertices,
-    max_prescribed,
-    contiguous=True,
-    vertices=8,
-    world_tile=8,
-):
-    color_tiles = T.ceildiv(max_color_vertices, vertices)
-    dat_tiles = T.ceildiv(max_prescribed, vertices)
+from vertex_lab.kernel_api import (
+    make_indexed_apply as make_indexed_apply,
+)
+
+
+def indexed_apply_program(contiguous=True, vertices=8, world_tile=8):
+    worlds, n, ni, nf, max_prescribed = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "max_prescribed")
+    )
 
     @T.prim_func
     def main(
@@ -34,7 +27,11 @@ def make_indexed_apply(
         PrescribedIds: T.Tensor((worlds, max_prescribed), "int32"),
         PrescribedCounts: T.Tensor((worlds,), "int32"),
         color: T.int32,
+        max_color_vertices: T.int32,
     ):
+        layout = T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32")
+        color_tiles = T.ceildiv(max_color_vertices, vertices)
+        dat_tiles = T.ceildiv(max_prescribed, vertices)
         with T.Kernel(color_tiles + dat_tiles, T.ceildiv(worlds, world_tile)) as (
             bv,
             bw,

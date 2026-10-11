@@ -1,10 +1,11 @@
 # ruff: noqa: E741
 """Ownership of fused prediction and final-color vertex work."""
 
-from .tile_vertex_complete import make_vertex_complete, make_predict_planes
-from .tile_parallel_dat import make_final_dat
+from vertex_lab.kernel_api import make_vertex_complete, make_predict_planes
+from vertex_lab.kernel_api import make_final_dat
 from types import SimpleNamespace
 import torch
+from .fields import Field
 
 
 class VertexComplete:
@@ -97,6 +98,7 @@ class VertexComplete:
                 p.plane_old_normals,
                 p.table,
                 p.counts,
+                p.layout[Field.dt],
             )
         i, f, q, d, factors, _, _ = b.args
         self.predict_kernel(

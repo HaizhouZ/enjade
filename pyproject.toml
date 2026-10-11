@@ -5,11 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vertex-lab"
 version = "0.1.0"
-description = "TileLang per-color VBD/DAT baseline"
+description = "Precompiled GPU VBD/PCG simulator with dual-state DAT"
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.23.5", "torch>=2.4", "tilelang==0.1.14"]
+dependencies = ["numpy>=1.23.5", "torch>=2.4", "apache-tvm-ffi==0.1.12", "cuda-bindings>=13.0"]
 
 [project.optional-dependencies]
+build-kernels = ["tilelang==0.1.14"]
 viewer = ["viser>=1.0,<2"]
 test = ["scipy>=1.10"]
 robot = ["trimesh>=4"]
@@ -17,3 +18,6 @@ render = ["Pillow>=10"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"vertex_lab.aot" = ["artifacts/*.json", "artifacts/*.so"]

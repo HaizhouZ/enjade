@@ -93,3 +93,18 @@ Nsight分项必须包含：代理姿态更新、BVH/cache、接触与增量邻�
 使用同一个`Simulation`和`install_dual_state_local_pcg(..., residual_forwarding=...)`。运动学目标通过`World.set_body_target`设定，由DAT决定接受姿态；`World.body_force`为质心外力，使用当前模型力单位。`World.body_snapshot()`显式导出已提交pose、trial、anchor、线速度及矩阵旋转速率；诊断导出可以同步，求解路径不做主机回读。未安装双状态PCG的body模型禁止推进；安装、reset、替换仍遵循已有重新安装边界。
 
 当前接口不接受软体根部硬绑定；关节输入由[机器人关节](robot-articulation.md)拥有，不允许被隐式近似为代理质量。硬绑定是上文的可选后续能力。body模型暂要求原始顶点顺序；其它排序必须显式支持owner重排后才能启用。
+
+2026-10-09 authorized per-outer plane tangent reuse: body initialization may
+publish the six symmetric coefficients of each rigid proxy's plane tangent while
+computing its original force/diagonal. Every ordinary/RF action consumes these
+coefficients with the original point Jacobian and contraction order. Producers
+write all coefficients, including zeros for inactive/no-response planes. Refresh
+on every outer; never reuse across AL/trial updates. Storage covers only rigid
+proxy vertices and is owned/snapshotted by the rigid runtime. No extra launch,
+contact skipping, approximation or change to the plane law. The single-block
+resident solver keeps its existing block-local tangent preparation.
+
+## Collision geometry
+
+Production uses native triangle collision for rigid/FEM coupling. The independent
+primitive migration has been withdrawn; see [primitive handoff](../records/primitive-handoff.md).

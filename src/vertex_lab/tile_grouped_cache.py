@@ -2,22 +2,28 @@
 
 # ruff: noqa: E741
 import tilelang.language.common as T
-from .tile_backend import jit
 from .tile_search_cache import pair_dirty
 from .fields import Field
 
 
-@jit
-def make_group_commit(
-    worlds, n, ni, cap, groups, triangles, nodes, wide=False, tile=128
-):
-    jobs = T.ceildiv(n, tile)
+from vertex_lab.kernel_api import (
+    make_group_commit as make_group_commit,
+    make_group_prefix as make_group_prefix,
+    make_group_scatter as make_group_scatter,
+    make_group_filter as make_group_filter,
+)
+
+
+def group_commit_program(wide=False, tile=128):
+    worlds, n, ni, cap, groups, nodes = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "nodes")
+    )
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
         Dirty: T.Tensor((worlds, n), "int32"),
         NodeDirty: T.Tensor((worlds, nodes), "int32"),
         Canonical: T.Tensor((worlds, cap, width), "int32"),
@@ -27,7 +33,10 @@ def make_group_commit(
         Queue: T.Tensor((worlds, cap, 2), "int32"),
         Counts: T.Tensor((worlds, groups), "int32"),
         Control: T.Tensor((worlds, 6), "int32"),
+        jobs: T.int32,
+        triangles: T.int32,
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
         with T.Kernel(jobs, worlds) as (bx, world):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
             if Control[world, 0] != 0:
@@ -76,8 +85,9 @@ def make_group_commit(
     return main
 
 
-@jit
-def make_group_prefix(worlds, groups, tile=256):
+def group_prefix_program(tile=256):
+    worlds, groups = (T.dynamic(x) for x in ("worlds", "groups"))
+
     @T.prim_func
     def main(
         Control: T.Tensor((worlds, 6), "int32"),
@@ -116,9 +126,8 @@ def make_group_prefix(worlds, groups, tile=256):
     return main
 
 
-@jit
-def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
-    jobs = T.ceildiv(n, tile)
+def group_scatter_program(wide=False, tile=128):
+    worlds, cap, groups = (T.dynamic(x) for x in ("worlds", "cap", "groups"))
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
 
@@ -133,6 +142,7 @@ def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
         Headers: T.Tensor((worlds, groups + bins), "int32"),
         Tiles: T.Tensor((worlds, bins, 2), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
+        jobs: T.int32,
     ):
         with T.Kernel(jobs, worlds) as (bx, w):
             if bx == 0:
@@ -173,19 +183,18 @@ def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
     return main
 
 
-@jit
-def make_group_filter(
-    worlds, n, ni, cap, groups, triangles, wide=False, tile=128, length_scale=1.0
-):
-    jobs = T.ceildiv(n, tile)
+def group_filter_program(wide=False, tile=128):
+    worlds, n, ni, cap, groups = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups")
+    )
     bins = T.ceildiv(cap, tile)
     width = 5 if wide else 4
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        Q: T.Tensor((worlds * n, 3), "float32"),
-        Settings: T.Tensor((worlds * 14,), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgSettings: T.Tensor((worlds, 14), "float32"),
         Control: T.Tensor((worlds, 6), "int32"),
         Canonical: T.Tensor((worlds, cap, width), "int32"),
         Headers: T.Tensor((worlds, groups + bins), "int32"),
@@ -193,7 +202,15 @@ def make_group_filter(
         Queue: T.Tensor((worlds, cap, 2), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
         predict: T.int32,
+        jobs: T.int32,
+        triangles: T.int32,
+        length_scale: T.float32,
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        Q = T.make_tensor(ArgQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        Settings = T.make_tensor(
+            ArgSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
         with T.Kernel(jobs, worlds) as (bx, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             primary = T.alloc_shared((tile,), "int32")

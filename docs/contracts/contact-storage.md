@@ -43,3 +43,57 @@ episode权重初值1；每次原AL endpoint更新后，若trial的冻结接触ga
 2026-10-04用户纠正后补齐持久slot求解权重：episode权重同时用于物理响应和求解矩阵，不只作为退役时钟。每个live mesh slot在冻结epoch内以episode乘原AVBD投影力（包含切向响应），法向曲率始终为episode*k；零力时法向曲率不清零，切向曲率仍只在有法向响应时存在。对应现有alpha*I+beta*n*nᵀ存储：受力且mu>0时alpha=episode*k，beta仅为原接触阻尼；否则alpha=0，beta=episode*k加上受力时的原接触阻尼，各阻尼也乘episode。零力时force严格为0，不加入将间隙拉回零的弹簧力。
 
 此法向矩阵/响应参考MotoSim默认global-only ScalarPdal消元后的法向块，不宣称移植它的完整摩擦/AL formulation；当前lambda/k仍由既有AVBD endpoint投影和beta更新，存储未乘episode的历史，避免下一轮重复缩放。episode续期/衰减仍在既有finish内发生并于下一次response冻结消费。所有mesh消费者（原生VBD、soft/body PCG diagonal/action/RF）使用同一response通道，无额外pass或矩阵存储。解析plane由独立直接顶点接触组件拥有，本次slot接入不改变其力律或制造永不退役的远距plane曲率。
+
+## Scene-sized capacity and collision membership
+
+Contact capacity 0 selects an allocation plan at scene preparation; positive
+values remain explicit user limits. The plan counts three DOFs per collision-
+eligible soft vertex and six per body, with body surface sampling providing a
+lower bound on geometric workload. Slot/candidate capacity is the next power of
+two above max(1024, 8 times this count); default search-cache capacity is the next
+power of two above max(32768, 32 times this count). These are allocation estimates,
+not collision completeness bounds. Overflow still invalidates the step; never
+truncate candidates, silently change physics, or resize inside a captured step.
+
+Volume interior membership is derived from tetrahedral support minus explicit
+surface triangles/edge endpoints. Interior vertices stay in material/inertia and
+linear solves, but do not enter VT query tasks or analytic-plane constraints.
+Existing explicit collision masks are intersected with this topology mask;
+standalone particles and shell vertices remain eligible. Reordering remaps the
+mask and packed query IDs. Runtime scene counts never select new executables.
+
+## Same-outer geometry reuse in force-only publication
+
+When retained DAT separately owns candidate generation and acceptance, the
+subsequent force-only candidate scan first looks up the complete primitive
+identity in the previous-live slot table. Persistent geometry has already
+refreshed each such identity at this same anchor; a table hit needs no second
+coordinate gather, closest-feature evaluation, or response publication. This
+also covers old identities that persistent refresh decides to retire: the
+existing no-rebirth-until-retirement behavior is preserved. No geometry is
+reused across changed anchors.
+
+Force-only scans do not emit the native VBD DAT candidate scratch or its count;
+retained DAT candidates and capacity remain independently owned and checked.
+Physical response capacity checks remain in force. Native VBD scans that also
+produce DAT reference geometry retain their original candidate generation and
+checks. New identities, response deduplication, AL history, and CSR ordering
+keep their existing rules.
+
+## Complete CSR reuse with independent retained DAT
+
+Dual-state PCG's retained DAT owns a separate candidate buffer and does not
+modify the physical CSR. Its refresh publisher therefore retains physical CSR
+indices/offsets, identity ranks, and the slot hash when the existing slot
+membership-change flag is zero. Birth/retirement, including same-count
+replacement, follows the full prefix/scatter/order publication. The first slot
+epoch must publish a valid CSR even when it is empty: packed capacity offsets
+are allocation placeholders, not an initialized adjacency cache. Reset restores
+this cold-epoch requirement. No decision uses contact count equality. Native VBD still restores
+CSR because its prediction may overwrite it.
+
+Even in a clean epoch, update public force/plane counts and capacity status,
+refresh physical geometry/response, and clear the full live ContactPrevious
+accumulator. Its extent comes from the preserved CSR. Do not consume fresh
+unsummed degrees as offsets. Dirty epochs retain all existing kernel boundaries
+and deterministic identity order. Runtime scene sizes do not compile kernels.

@@ -1,7 +1,13 @@
 """Feasible common-motion propagation for the dual-state anchor."""
 
 import torch
-from .tile_relative_accept import make_vectors, make_pairs, make_relax, make_prepare
+from vertex_lab.kernel_api import (
+    retained_make_vectors as make_vectors,
+    retained_make_pairs as make_pairs,
+    retained_make_relax_count as make_relax_count,
+    retained_make_initialize as make_initialize,
+    retained_make_prepare as make_prepare,
+)
 
 
 DEFAULT_PASSES = 2
@@ -88,11 +94,7 @@ class RelativeAcceptance:
             self.active,
             self.active_count,
         )
-        self.relax = (
-            make_relax(**common, cap=owner.dat_capacity)
-            if compact and owner.mesh_contacts
-            else None
-        )
+        self.relax = make_relax_count() if compact and owner.mesh_contacts else None
         self.relax_args = (
             owner.dat_i,
             b.args[1].view(W, -1),
@@ -104,6 +106,7 @@ class RelativeAcceptance:
             self.active_count,
             b.args[4].view(W, w.n),
             b.body_factor,
+            b.storage["count"],
         )
         self.prepare = None
         if can_prepare:
@@ -120,6 +123,16 @@ class RelativeAcceptance:
                 b.storage["count"],
                 b.search_cache.grouped.sizes,
             )
+        self.initialize_counts_kernel = None if can_prepare else make_initialize()
+        self.initialize_counts_args = (
+            b.args[0].view(W, w.ni),
+            b.storage["count"],
+            b.search_cache.grouped.sizes,
+            self.previous,
+            self.next,
+            self.caps,
+            self.active_count,
+        )
         self.publish_empty = None
         if not owner.mesh_contacts and self.prepare is None:
             publish = make_vectors(**common, planes=planes, mode="publish")
@@ -136,6 +149,12 @@ class RelativeAcceptance:
             self.vectors["initialize"](*self.vector_args)
             if self.planes:
                 self.vectors["planes"](*self.vector_args)
+
+    def initialize_counts(self):
+        """The separate planes pass may reduce several vertices into one body."""
+        self.initialize_counts_kernel(*self.initialize_counts_args)
+        if self.planes:
+            self.vectors["planes"](*self.vector_args)
 
     def __call__(self):
         with torch.cuda.nvtx.range("stage/dat_anchor/relative_accept"):

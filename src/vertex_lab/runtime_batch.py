@@ -2,10 +2,10 @@
 """Batch runtime stages across independent, storage-compatible worlds."""
 
 import torch
-from .tile_runtime import make_contacts, make_health
-from .tile_spatial import make_refit
-from .tile_material_state import make_material_state
-from .tile_contact_prefix import ContactPrefix
+from vertex_lab.kernel_api import make_contacts, make_health
+from vertex_lab.kernel_api import make_refit
+from vertex_lab.kernel_api import make_material_state
+from vertex_lab.kernel_api import ContactPrefix
 
 
 def layout(w):

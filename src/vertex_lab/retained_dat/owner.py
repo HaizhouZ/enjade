@@ -6,14 +6,17 @@ from types import SimpleNamespace
 import torch
 from vertex_lab.contact_slots import ContactSlots
 from .search_cache import SearchCache
-from .tile_search_guard import make_coverage_publish
-from .tile_spatial import make_refit
-from vertex_lab.tile_contact_slots import make_slot_stage
+from vertex_lab.kernel_api import make_coverage_publish
+from vertex_lab.kernel_api import retained_make_refit as make_refit
+from vertex_lab.kernel_api import make_slot_stage
 from dataclasses import fields
 from vertex_lab.fields import Field
 from vertex_lab.tile_types import ContactSlots as SlotViews
 from .relative_accept import RelativeAcceptance
-from .integration import make_reset, make_header
+from vertex_lab.kernel_api import (
+    retained_make_reset as make_reset,
+    retained_make_header as make_header,
+)
 
 
 def labelled(kernel, name):
@@ -113,7 +116,7 @@ class RetainedDAT:
                     w.cap,
                     w.nc,
                     slots.layout,
-                    mode,
+                    "clear_reset" if mode == "clear" else mode,
                     response_dedup=bool(w.model.bodies),
                 ),
                 "contact_refresh/slot_" + mode,
@@ -142,7 +145,6 @@ class RetainedDAT:
         b.relative_accept = self.relative_accept = RelativeAcceptance(self)
         c.grouped.build_geometry(self.geometry, slots)
         self.reset = make_reset(W, w.ni, w.cap)
-        self.reset_contact = make_reset(W, w.ni, w.cap, reset_sizes=False)
         self.header = make_header(W, self.dat_ni, self.dat_capacity)
         for force, guard in c.guards.items():
             publish = labelled(
@@ -205,7 +207,9 @@ class RetainedDAT:
         ]
         self.empty_refresh = None
         if not self.mesh_contacts:
-            from .integration import make_empty_refresh
+            from vertex_lab.kernel_api import (
+                retained_make_empty_refresh as make_empty_refresh,
+            )
 
             self.empty_refresh = make_empty_refresh(
                 W, w.n, w.ni, w.cap, self.scratch.layout
@@ -229,18 +233,17 @@ class RetainedDAT:
             if self.relative_accept.prepare is not None:
                 self.relative_accept.prepare(*self.relative_accept.prepare_args)
             else:
-                self.reset(
-                    b.args[0].view(b.size, -1), b.storage["count"], c.grouped.sizes
-                )
-                self.relative_accept.initialize()
+                self.relative_accept.initialize_counts()
         if not self.mesh_contacts:
             if self.relative_accept.prepare is None:
                 self.header(self.dat_i, b.storage["count"])
                 self.relative_accept.publish_empty()
             return
         c.grouped.prediction = True
-        c.refresh(b, predict=0, force=reset)
-        self.header(self.dat_i, b.storage["count"])
+        if b.trees:
+            c.refresh(b, predict=0, force=reset)
+        if self.relative_accept.relax is None:
+            self.header(self.dat_i, b.storage["count"])
         self.relative_accept()
 
     def refresh(self, first):
@@ -253,29 +256,26 @@ class RetainedDAT:
             return
         b, c = self.batch, self.batch.search_cache
         g = c.grouped
-        self.reset_contact(b.args[0].view(b.size, -1), b.storage["count"], g.sizes)
         b.contact_slots.run("clear", first)
         if self.response_dedup is not None:
             self.response_dedup.refresh(first)
-            b.contact_slots.run("retire", first)
-            b.contact_slots.run("birth", first)
-            return
-        b.contact_slots.retain(first)
-        slot_args = tuple(getattr(g.slots, f.name) for f in fields(SlotViews))
-        for kind in (0, 1):
-            g.kernels[False, kind](
-                b.args[0],
-                b.args[1],
-                b.args[2],
-                b.count,
-                b.keys,
-                b.settings,
-                0,
-                g.queue,
-                g.sizes,
-                *slot_args,
-                int(first),
-                self.contact_geometry,
-            )
+        else:
+            b.contact_slots.retain(first)
+            slot_args = tuple(getattr(g.slots, f.name) for f in fields(SlotViews))
+            for kind in (0, 1):
+                g.kernels[False, kind](
+                    b.args[0],
+                    b.args[1],
+                    b.args[2],
+                    b.count,
+                    b.keys,
+                    b.settings,
+                    0,
+                    g.queue,
+                    g.sizes,
+                    *slot_args,
+                    int(first),
+                    self.contact_geometry,
+                )
         b.contact_slots.run("retire", first)
         b.contact_slots.run("birth", first)

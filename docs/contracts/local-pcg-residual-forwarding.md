@@ -21,3 +21,10 @@ History is represented by the rho-scaled direction between outers; diagnostic/re
 User request for nearly freeRF (2026-10-02): assembly may initialize the stored history direction in place of the unused ordinary initial direction/rho. The recycled action may simultaneously store its image and accumulate norm, curvature and RHS projection, with one global seed scalar publication. Remove standalone seed preparation/statistics and unused initial/recycled ordinary-rho/curvature reductions. RF state belongs to the wrapper; non-RF/VBD remain unchanged. Never hide global scalar dependencies inside an unsynchronized kernel. Verify total incremental RFon versusRFoff cost at equal action budget, including work moved into assembly/action/update.
 
 Small systems (at most128 soft/body units per world) may execute ordinary action-product reduction, RF residual/preconditioner update, RF scalar reduction and projected direction/publication in one cooperative block per world. Keep the same formulas, finite checks, body convergence mask and action count. Block barriers resolve every scalar dependency before consumption. Larger systems retain the existing globally separated passes. Scratch parts may remain allocated for snapshot/API compatibility but are not consumed by the fused path.
+
+## Outer stopping (2026-10-09 correction)
+
+The optional inner residual gate is removed. RF retains its configured action
+budget and existing numerical masking. Absolute outer convergence is owned by
+[dual state](dual-state-local-pcg.md), evaluated on the freshly assembled RHS
+before RF seeding; a frozen linear residual cannot terminate an outer solve.

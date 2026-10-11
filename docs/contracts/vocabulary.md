@@ -38,3 +38,9 @@
 | MPMLiquid | Barotropic MPM material with log-volume energy, positive bulk modulus and zero static shear modulus | MPM liquid/bag |
 
 | MPMSand | Experimental zero-cohesion pressure-dependent elastic-predictor/plastic-relaxation material; explicit selection only | MPM sand demo |
+
+| residual gate | Optional outer stop using fresh absolute nonlinear force/torque residuals, AL projection residual and trial-anchor gap in SI units; never the frozen inner-PCG residual | user; dual-state-local-pcg |
+
+| Morton query order | Morton-code execution permutation; used for isolated VT queries without incident tree leaves, not a substitute for actual BVH leaf order | runtime-search |
+| Leaf query order | Query execution order matching BVH preorder leaves, with VT assigned to the first incident triangle leaf | NVIDIA Thinking Parallel Part II; runtime-search |
+| Unordered EE leaf pair | One traversal result for two distinct edge leaves; the pair filter evaluates both original directed candidate predicates | runtime-search |

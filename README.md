@@ -2,6 +2,16 @@
 
 TileLang VBD/AVBD 与原生 local PCG。PCG 使用 VBD 的 compact 材料遍历和接触基础设施；双状态以 trial 求解、以 DAT anchor 提交位置和速度。VBD 使用原生逐色 DAT；双状态 PCG 使用实际 trial-anchor 位移的动态半径 DAT。动态半径 DAT 在 `src/vertex_lab/retained_dat/`，旧独立 PCG、粗空间实验和历史测试产物已删除。
 
+## 当前生产版本与交接
+
+保留原生三角形接触通路及已验证的 AOT、材料装配、PCG/RF、BVH 优化。
+未完成且更慢的独立 primitive 通路及其资产/API 扩展已移除。
+失败原因、未完成要求和验证结果集中在 [交接文档](docs/records/primitive-handoff.md)。
+
+本机预编译产物位于 `src/vertex_lab/aot/artifacts`，运行时默认加载，不再依赖
+`results/` 中的实验库。产物面向 sm_89，未纳入 Git；新设备需要显式离线构建。
+完整构建、核心检查与 Nsight 性能复验命令见 [测试说明](tests/performance/README.md)。
+
 ## 抓取
 
 保留本机 `data/` 中的模型、运动输入和原始抓取快照；这些数据由 `.gitignore` 排除，不随源码提交。
@@ -53,7 +63,7 @@ RF 默认开启，`--no-residual-forwarding` 显式关闭。RF 每帧清空、�
 
 检查抓取状态归属、动态半径绑定、接触发布和 CUDA Graph 重放。性能计时只使用 Nsight。
 
-需要 CUDA Torch、TileLang 0.1.14 和 nvcc。渲染需要 NumPy、Pillow、ffmpeg；交互查看需要可选的 viser。安装求解路径须在首次推进或图捕获之前完成；重置或替换模型后须重新安装。
+运行需要 CUDA Torch 和安装好的原生库；TileLang 0.1.14 和 nvcc 仅用于显式离线构建。渲染需要 NumPy、Pillow、ffmpeg；交互查看需要可选的 viser。安装求解路径须在首次推进或图捕获之前完成；重置或替换模型后须重新安装。
 
 [抓取输入身份](docs/contracts/grasp-input.md) · [运行流程](docs/contracts/runtime.md) · [Local PCG](docs/contracts/local-only-pcg.md) · [双状态](docs/contracts/dual-state-local-pcg.md) · [动态半径 DAT](docs/contracts/dynamic-radius-dual-local-pcg-experiment.md) · [RF](docs/contracts/local-pcg-residual-forwarding.md) · [材料与接触数学](docs/math/per-color.md)
 

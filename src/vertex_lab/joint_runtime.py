@@ -3,7 +3,7 @@
 import numpy as np
 import torch
 from .joint_model import KINDS, joint_geometry
-from .tile_joint import make_joint_state, make_joint_contribute
+from vertex_lab.kernel_api import make_joint_state, make_joint_contribute
 
 
 class Joints:

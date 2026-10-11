@@ -2,9 +2,13 @@
 """Same-batch physical response filtering; never filters DAT geometry."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_types import GeometryState, ContactSlots, ContactModel
+from vertex_lab.kernel_api import (
+    make_response_geometry as make_response_geometry,
+    make_response_publish as make_response_publish,
+)
+
 
 ZERO_WEIGHT = (256 * 2**-23) / (1 - 256 * 2**-23)
 RESPONSE_TOLERANCE = 64 * 2**-23
@@ -159,26 +163,39 @@ def scalar_matches(a, b, equal, floor=1e-6):
         equal[0] = 0
 
 
-@jit
-def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind):
+def response_geometry_program(kind):
     from .tile_contact_geometry import scan_geometry
+
+    worlds, n, ni, nf, cap, cache_cap, hash_size = (
+        T.dynamic(x)
+        for x in ("worlds", "n", "ni", "nf", "cap", "cache_cap", "hash_size")
+    )
 
     @T.prim_func
     def main(
-        I: T.Tensor((worlds * ni,), "int32"),
-        F: T.Tensor((worlds * nf,), "float32"),
-        Q: T.Tensor((worlds * n, 3), "float32"),
-        Count: T.Tensor((worlds * 3,), "int32"),
-        Keys: T.Tensor((worlds * cap, 3), "int32"),
-        Settings: T.Tensor((worlds * 14,), "float32"),
+        ArgI: T.Tensor((worlds, ni), "int32"),
+        ArgF: T.Tensor((worlds, nf), "float32"),
+        ArgQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgCount: T.Tensor((worlds, 3), "int32"),
+        ArgKeys: T.Tensor((worlds, cap, 3), "int32"),
+        ArgSettings: T.Tensor((worlds, 14), "float32"),
         Queue: T.Tensor((worlds, cache_cap, 2), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
         Geometry: T.Tensor((worlds, cap, 10), "float32"),
         Heads: T.Tensor((worlds, n + 1), "int32"),
         Raw: T.Tensor((worlds, cap, 4), "int32"),
         SlotKeys: T.Tensor((worlds, 3, cap), "int32"),
-        SlotTable: T.Tensor((worlds, 1 << (2 * cap - 1).bit_length()), "int32"),
+        SlotTable: T.Tensor((worlds, hash_size), "int32"),
+        jobs: T.int32,
     ):
+        I = T.make_tensor(ArgI.access_ptr("rw"), (worlds * ni,), "int32")
+        F = T.make_tensor(ArgF.access_ptr("rw"), (worlds * nf,), "float32")
+        Q = T.make_tensor(ArgQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        Count = T.make_tensor(ArgCount.access_ptr("rw"), (worlds * 3,), "int32")
+        Keys = T.make_tensor(ArgKeys.access_ptr("rw"), (worlds * cap, 3), "int32")
+        Settings = T.make_tensor(
+            ArgSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
         batch = GeometryState(I, F, Q, Count, Keys, Settings, Geometry)
         scan_geometry(
             batch,
@@ -187,7 +204,7 @@ def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind):
             kind,
             0,
             128,
-            jobs_limit=max(1, 128 // worlds) if n <= 1024 else 4,
+            jobs_limit=jobs,
             cache_dat_geometry=False,
             response_groups=(Heads, Raw),
             persistent=(SlotKeys, SlotTable),
@@ -196,12 +213,10 @@ def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind):
     return main
 
 
-@jit
-def make_response_publish(worlds, n, ni, nf, cap, colors, layout):
+def response_publish_program():
     from .tile_contact_geometry import publish_response
 
-    size = 1 << (2 * cap - 1).bit_length()
-    jobs = min(T.ceildiv(cap, 128), max(1, 128 // worlds))
+    worlds, n, ni, nf, cap, size, words = T.dynamic("worlds n ni nf cap size words")
 
     @T.prim_func
     def main(
@@ -217,17 +232,19 @@ def make_response_publish(worlds, n, ni, nf, cap, colors, layout):
         SlotKeys: T.Tensor((worlds, 3, cap), "int32"),
         SlotIds: T.Tensor((worlds, 4, cap), "int32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
-        SlotData: T.Tensor((worlds, 16, cap), "float32"),
+        SlotData: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
         SlotState: T.Tensor((worlds, 4, cap), "float32"),
         SlotSeen: T.Tensor((worlds, cap), "int32"),
         SlotControl: T.Tensor((worlds, 4), "int32"),
         SlotRows: T.Tensor((worlds, cap), "int32"),
         SlotBirths: T.Tensor((worlds, cap), "int32"),
         SlotTable: T.Tensor((worlds, size), "int32"),
-        SlotMask: T.Tensor(((colors + 31) // 32, cap, worlds), "uint32"),
+        SlotMask: T.Tensor((words, cap, worlds), "uint32"),
         Degrees: T.Tensor((worlds, n + 1), "int32"),
         first: T.int32,
+        jobs: T.int32,
     ):
+        layout = T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(jobs, worlds, threads=128) as (block, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
@@ -256,7 +273,7 @@ def make_response_publish(worlds, n, ni, nf, cap, colors, layout):
                 SlotMask,
                 Degrees,
             )
-            model = ContactModel(AllI, AllF, Settings, colors, layout)
+            model = ContactModel(AllI, AllF, Settings, words * 32, layout)
             for step in T.serial(T.ceildiv(T.min(Heads[w, n], cap), jobs * 128)):
                 for lane in T.Parallel(128):
                     row = (step * jobs + block) * 128 + lane

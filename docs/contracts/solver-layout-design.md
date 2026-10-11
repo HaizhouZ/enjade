@@ -107,3 +107,50 @@ Resource qualification is based on geometry and prefix storage, not scenario nam
 ### Packed-header specialization
 
 Packed geometry headers contain immutable topology offsets and mutable candidate/contact/active-vertex counts. A compiled geometry producer may substitute only the immutable fields supplied by its existing topology owner; mutable counts remain device reads, and stores are unchanged. Qualify the exact integer-buffer ABI and constant header index before substitution. DAT's separate candidate-buffer offset must be supplied from the DAT owner, not copied from the physical-contact buffer. Changing topology recreates the compiled producer. This removes dependent address loads, not any geometric or contact work; validate full accepted trajectories and record compilation constants with profiling source identities.
+
+
+### DAT queue throughput (2026-10-07 implementation authorization)
+Geometry preparation stripes the complete device-counted queue over at most128 blocks across worlds (at least one per world), bounded by capacity tiles. Queue throughput does not inherit a four-block cap from geometric vertex count. All candidate predicates, relative coefficients, precision, overflow checks and acceptance boundaries remain unchanged; only atomic row reservation order may differ. Verify canonical candidate identities and accepted states, including W8. Measure complete trajectories before promotion.
+
+Queue reservations may use the existing SM80+ warp aggregation independent of geometric vertex count: each active lane receives one unique row, grouped only by the same counter address/index. This changes queue order, not candidate multiplicity. BVH grow may stop an ancestor walk once an already-dirty ancestor absorbed all six bound updates (or no expansion is needed). The thread that first marks the ancestor dirty must continue its dirty propagation; every successful new bound extreme must continue upward. Dirty flags are Boolean0/1; use atomic max(flag,1) with its prior value. Keep atomic min/max and the kernel completion boundary; no cross-block waits or non-atomic flag races. Validate all bounds and flags against the original full ancestor walk under simultaneous overlapping updates.
+
+The retained candidate group's integer prefix may use two kernels when more than one tile is present: independent tile-local exclusive row prefixes and inclusive nonempty-group ordinals, followed by each tile adding its preceding tile totals. A device workspace holds only two integer totals per tile/world and participates in capture/reset. Outputs, zero-group ordinals, final count and inactive-cache no-write behavior are exactly the serial integer scan's outputs; no identities or sorting keys change.
+
+### Fixed EE traversal layout
+
+EE queries always use two disjoint preorder subtrees per query. VF queries retain eight. These are fixed operation definitions: world count, scene size, tree size and trajectory state never select a different lane layout. Both use the same stackless traversal, candidate predicates, queue capacities and downstream canonical identity/CSR ordering. Node counts, world extent, settings and queues remain runtime data. No scene-name key, runtime autotuning, JIT, candidate omission or radius change is permitted. Verify exact candidate multisets/counts/status with an independent exhaustive oracle, and compare full W1/W8 trajectories and GPU timestep timing. Report narrow-batch latency costs even when the fixed layout improves wide-batch throughput.
+
+
+### Shared-memory bank layout (2026-10-08 authorization)
+
+Change shared-memory physical addresses only when producer and consumer ownership
+and synchronization are preserved. Use fixed layout mappings shared by all scene
+sizes; never specialize a kernel on vertex/world counts. Swizzles must be bijective
+within allocated storage, respect vector alignment and represent every live lane.
+Preserve the existing floating-point addition order, RF/PCG scalar ownership and
+inactive-world masks. Inspect actual machine access width and profile shared bank
+conflicts before and after; theoretical occupancy or an address model alone does
+not authorize a throughput claim. Nsight Compute collection for this audit is
+explicitly requested, bounded by host-memory limits and limited metrics. Nsight
+Systems remains the source of complete-step timing with original concurrency.
+
+
+Material patch membership and unique-vertex storage remain unchanged. Bank layout
+changes may not introduce duplicated vertex slots, additional payload reads/writes,
+shared→global substitutions, additional passes, allocations, or barriers. Retain
+the bijective partial-reduction XOR layout at unchanged shared capacity and access
+count. Address-generation cost still requires measurement; zero extra capacity is
+not a promise of zero instruction cost. Do not promise conflict-free arbitrary
+gathers or throughput improvement without evidence. DAT relaxation and small tree
+grow retain shared working sets; outer completion retains resident shared geometry.
+
+
+Two-worker patch initialization with RF may retain producer ownership through completion:
+thread=(center*2+part)*world_lanes+world. When both workers fit within one warp,
+shuffle exchanges their partials, preserving part0 then part1 summation order.
+Only part0 publishes each vertex; inactive vertices/worlds participate in exchange
+with initialized zeros. This can remove the partial shared allocation and its
+block barrier, but must retain patch staging and any true cross-warp reductions.
+No new global intermediates, extra material evaluations or scene specialization.
+Non-RF initialization retains its existing completion path and reduction ownership.
+Inspect compiled register allocation and reject regressions in short frozen tests.

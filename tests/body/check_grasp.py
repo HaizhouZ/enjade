@@ -20,6 +20,7 @@ def main():
     ap.add_argument("--worlds", type=int, default=1)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--replay", action="store_true")
+    ap.add_argument("--outer", type=int, default=10)
     ap.add_argument("--half-span", type=float, default=0.0319)
     a = ap.parse_args()
     bodies = [
@@ -36,7 +37,7 @@ def main():
     sim = Simulation(
         [model.clone() for _ in range(a.worlds)],
         dt=1 / 120,
-        sweeps=10,
+        sweeps=a.outer,
         cache_capacity=32768,
     )
     install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
@@ -64,7 +65,9 @@ def main():
             totals = []
             for batch in sim.runtime_batches:
                 slots = batch.contact_slots.tensors
-                response = batch.compact_local.values["ContactResponse"].cpu().numpy()
+                # PCG overwrites ContactResponse[:3] with matrix actions. The
+                # completed AL multipliers retain the actual force estimate.
+                response = slots["state"].cpu().numpy()
                 for wi, world in enumerate(batch.worlds):
                     # After final DAT, public search counts are cleared. Stable
                     # slots retain the last force rows for diagnostic export.
@@ -108,6 +111,8 @@ def main():
             actual = np.stack([w.body_pose.cpu().numpy() for w in sim.worlds])
             replay_error = max(replay_error, float(np.max(np.abs(actual - poses[f]))))
     result = dict(
+        analytic=a.analytic,
+        outer=a.outer,
         worlds=a.worlds,
         identical_worlds=identical,
         cross_world_pose_max_abs=float(np.max(np.abs(poses - poses[:, :1]))),

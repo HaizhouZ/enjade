@@ -2,11 +2,16 @@
 """Direct (plane, vertex, world) state; no contact rows or history mirrors."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_math import dot
 from .precompute_math import sym_index
 from .tile_contact_area import plane_area
+
+
+from vertex_lab.kernel_api import (
+    make_plane_table as make_plane_table,
+    make_plane_count as make_plane_count,
+)
 
 
 @T.macro
@@ -68,8 +73,8 @@ def plane_force(vertex, world, planes, F, Q, layout, system):
                     )
 
 
-@jit
-def make_plane_table(worlds, planes, ni, nf, layout):
+def plane_table_program():
+    worlds, planes, nf = (T.dynamic(name) for name in ("worlds", "planes", "nf"))
 
     @T.prim_func
     def main(
@@ -79,36 +84,38 @@ def make_plane_table(worlds, planes, ni, nf, layout):
         PreviousNormals: T.Tensor((worlds, planes, 3), "float32"),
         Table: T.Tensor((worlds, planes, 22), "float32"),
         Counts: T.Tensor((worlds,), "int32"),
+        dt_offset: T.int32,
     ):
-        with T.Kernel(worlds) as world:
-            for p in T.Parallel(planes):
-                for k in T.unroll(3):
-                    Table[world, p, k] = Planes[world, p, k]
-                    Table[world, p, 4 + k] = PreviousNormals[world, p, k]
-                Table[world, p, 3] = Settings[world, 9] + Planes[world, p, 3]
-                Table[world, p, 7] = Planes[world, p, 3]
-                Table[world, p, 8] = Settings[world, 11]
-                Table[world, p, 9] = Settings[world, 12] / F[world, layout[Field.dt]]
-                Table[world, p, 10] = Settings[world, 4]
-                Table[world, p, 11] = Settings[world, 5]
-                Table[world, p, 12] = Settings[world, 6]
-                Table[world, p, 13] = Settings[world, 7]
-                Table[world, p, 14] = Settings[world, 10]
-                Table[world, p, 15] = Settings[world, 13]
-                for a in T.unroll(3):
-                    for b in T.unroll(3):
-                        if b >= a:
-                            Table[world, p, 16 + sym_index(a, b, 3)] = (
-                                Planes[world, p, a] * Planes[world, p, b]
-                            )
-                if p == 0:
-                    Counts[world] = 0
+        with T.Kernel(worlds, threads=32) as world:
+            if T.get_thread_binding() == 0:
+                for p in T.serial(planes):
+                    for k in T.unroll(3):
+                        Table[world, p, k] = Planes[world, p, k]
+                        Table[world, p, 4 + k] = PreviousNormals[world, p, k]
+                    Table[world, p, 3] = Settings[world, 9] + Planes[world, p, 3]
+                    Table[world, p, 7] = Planes[world, p, 3]
+                    Table[world, p, 8] = Settings[world, 11]
+                    Table[world, p, 9] = Settings[world, 12] / F[world, dt_offset]
+                    Table[world, p, 10] = Settings[world, 4]
+                    Table[world, p, 11] = Settings[world, 5]
+                    Table[world, p, 12] = Settings[world, 6]
+                    Table[world, p, 13] = Settings[world, 7]
+                    Table[world, p, 14] = Settings[world, 10]
+                    Table[world, p, 15] = Settings[world, 13]
+                    for a in T.unroll(3):
+                        for b in T.unroll(3):
+                            if b >= a:
+                                Table[world, p, 16 + sym_index(a, b, 3)] = (
+                                    Planes[world, p, a] * Planes[world, p, b]
+                                )
+                    if p == 0:
+                        Counts[world] = 0
 
     return main
 
 
-@jit
-def make_plane_count(worlds):
+def plane_count_program():
+    worlds = T.dynamic("worlds")
 
     @T.prim_func
     def main(
@@ -211,10 +218,21 @@ def plane_refresh_point(
         c0 -= Table[world, plane, k] * F[world, layout[Field.old_q] + 3 * vertex + k]
     if Table[world, plane, 15] != 0:
         future = dist
+    eligible = (
+        layout[Field.collision_vertex_mask] == 0
+        or I[world, layout[Field.collision_vertex_mask] + vertex] != 0
+    )
     live = (
-        I[world, layout[Field.particle_flags] + vertex] & 1 != 0
-        or (layout[Field.body_count] > 0 and vertex >= layout[Field.soft_vertex_count])
-    ) and T.min(dist, T.if_then_else(0 != 0, future, dist)) < Table[world, plane, 14]
+        eligible
+        and (
+            I[world, layout[Field.particle_flags] + vertex] & 1 != 0
+            or (
+                layout[Field.body_count] > 0
+                and vertex >= layout[Field.soft_vertex_count]
+            )
+        )
+        and T.min(dist, T.if_then_else(0 != 0, future, dist)) < Table[world, plane, 14]
+    )
     if live:
         Counts[0] += 1
     if 0 == 0:
@@ -276,30 +294,35 @@ def plane_refresh_point(
 def plane_prediction_point(
     vertex, world, position, I, F, Table, Counts, layout, planes, swept
 ):
-    for plane in T.serial(planes):
-        dist = T.alloc_var("float32", init=-Table[world, plane, 7])
-        future = T.alloc_var("float32", init=-Table[world, plane, 7])
-        c0 = T.alloc_var("float32", init=Table[world, plane, 3])
-        for k in T.unroll(3):
-            coord = T.if_then_else(
-                Table[world, plane, 15] != 0,
-                F[world, layout[Field.old_q] + 3 * vertex + k],
-                position[k],
+    if (
+        layout[Field.collision_vertex_mask] == 0
+        or I[world, layout[Field.collision_vertex_mask] + vertex] != 0
+    ):
+        for plane in T.serial(planes):
+            dist = T.alloc_var("float32", init=-Table[world, plane, 7])
+            future = T.alloc_var("float32", init=-Table[world, plane, 7])
+            c0 = T.alloc_var("float32", init=Table[world, plane, 3])
+            for k in T.unroll(3):
+                coord = T.if_then_else(
+                    Table[world, plane, 15] != 0,
+                    F[world, layout[Field.old_q] + 3 * vertex + k],
+                    position[k],
+                )
+                dist += Table[world, plane, k] * coord
+                future += (
+                    Table[world, plane, k]
+                    * F[world, layout[Field.inertia] + 3 * vertex + k]
+                )
+                c0 -= (
+                    Table[world, plane, k]
+                    * F[world, layout[Field.old_q] + 3 * vertex + k]
+                )
+            if Table[world, plane, 15] != 0:
+                future = dist
+            live = (
+                I[world, layout[Field.particle_flags] + vertex] & 1 != 0
+                and T.min(dist, T.if_then_else(swept != 0, future, dist))
+                < Table[world, plane, 14]
             )
-            dist += Table[world, plane, k] * coord
-            future += (
-                Table[world, plane, k]
-                * F[world, layout[Field.inertia] + 3 * vertex + k]
-            )
-            c0 -= (
-                Table[world, plane, k] * F[world, layout[Field.old_q] + 3 * vertex + k]
-            )
-        if Table[world, plane, 15] != 0:
-            future = dist
-        live = (
-            I[world, layout[Field.particle_flags] + vertex] & 1 != 0
-            and T.min(dist, T.if_then_else(swept != 0, future, dist))
-            < Table[world, plane, 14]
-        )
-        if live:
-            T.atomic_add(Counts[world], 1, return_prev=True)
+            if live:
+                T.atomic_add(Counts[world], 1, return_prev=True)

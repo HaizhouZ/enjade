@@ -1,7 +1,7 @@
 """Resource-qualified owner for the complete contact refresh transaction."""
 
 import torch
-from .tile_contact_refresh_resident import make_resident_refresh
+from vertex_lab.kernel_api import make_resident_refresh
 
 
 class ResidentContactRefresh:

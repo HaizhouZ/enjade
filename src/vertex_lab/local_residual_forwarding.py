@@ -1,7 +1,8 @@
 """RF orchestration with history/seed work integrated into local epilogues."""
 
 import torch
-from .tile_local_rf import (
+from .compact_local_layout import world_lane_tile
+from vertex_lab.kernel_api import (
     make_rf_vectors,
     make_rf_reduce,
     make_rf_update,
@@ -18,7 +19,8 @@ class LocalResidualForwardPCG:
         self.history = torch.zeros_like(base.direction)
         self.image = torch.zeros_like(base.direction)
         n, W = base.n, base.worlds
-        tiles = (n - base.bodies + 128 // W - 1) // (128 // W)
+        tile = 128 // world_lane_tile(W)
+        tiles = (n - base.bodies + tile - 1) // tile
         self.parts = torch.zeros((3, tiles, W), device="cuda", dtype=torch.float32)
         self.seed_parts = torch.zeros((3, base.products_count, W), device="cuda")
         self.rf_scalars = torch.zeros((5, W), device="cuda", dtype=torch.float32)
@@ -115,15 +117,18 @@ class LocalResidualForwardPCG:
             self.initialize(i, f, q, d, factors, lam, ks, color)
         self.solve()
 
+    def seed(self):
+        self.reduce("seed")
+        self.vectors["seed_update"](*self.rf_args, 0)
+        self.reduce("seed_update")
+        self.vectors["finish" if self.inner == 1 else "project"](*self.rf_args, 0)
+
     def solve(self):
         """Solve the frozen local system after initialization."""
         with torch.cuda.nvtx.range("stage/local_pcg/rf_action"):
             self.base.recycled_action()
         with torch.cuda.nvtx.range("stage/local_pcg/rf_seed"):
-            self.reduce("seed")
-            self.vectors["seed_update"](*self.rf_args, 0)
-            self.reduce("seed_update")
-            self.vectors["finish" if self.inner == 1 else "project"](*self.rf_args, 0)
+            self.seed()
         for iteration in range(self.inner - 1):
             with torch.cuda.nvtx.range("stage/local_pcg/action"):
                 self.matrix_action(reduce=self.fused_updates is None)

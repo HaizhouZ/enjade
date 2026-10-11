@@ -3,10 +3,7 @@
 from dataclasses import fields
 import torch
 from .tile_types import ContactSlots
-from .tile_contact_dedup import (
-    make_response_geometry,
-    make_response_publish,
-)
+from vertex_lab.kernel_api import make_response_geometry, make_response_publish
 
 
 class ResponseDedup:

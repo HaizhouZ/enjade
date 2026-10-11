@@ -2,7 +2,6 @@
 """Time integration and dynamic contact dataflow in TileLang."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_math import dot
 from .tile_contact import norm, edge_st
@@ -10,21 +9,45 @@ from .tile_geometry import triangle_contact_geometry
 from .tile_history import hash_slot
 
 
-@jit
-def make_state(n: int, ni: int, nf: int, mode: str, tile: int = 256, worlds: int = 1):
+from vertex_lab.kernel_api import (
+    make_state as make_state,
+    make_contacts as make_contacts,
+    make_health as make_health,
+)
+
+
+def state_program(mode, tile=256):
+    worlds, n, ni, nf = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf"))
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllD: T.Tensor((worlds * n, 3), "float32"),
-        AllV: T.Tensor((worlds * n, 3), "float32"),
-        AllForce: T.Tensor((worlds * n, 3), "float32"),
-        AllTarget: T.Tensor((worlds * n, 3), "float32"),
-        AllFactors: T.Tensor((worlds * n,), "float32"),
-        Allgravity: T.Tensor((worlds * 3,), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllD: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllV: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllForce: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllTarget: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllFactors: T.Tensor((worlds, n), "float32"),
+        ArgAllgravity: T.Tensor((worlds, 3), "float32"),
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllD = T.make_tensor(ArgAllD.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllV = T.make_tensor(ArgAllV.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllForce = T.make_tensor(
+            ArgAllForce.access_ptr("rw"), (worlds * n, 3), "float32"
+        )
+        AllTarget = T.make_tensor(
+            ArgAllTarget.access_ptr("rw"), (worlds * n, 3), "float32"
+        )
+        AllFactors = T.make_tensor(
+            ArgAllFactors.access_ptr("rw"), (worlds * n,), "float32"
+        )
+        Allgravity = T.make_tensor(
+            ArgAllgravity.access_ptr("rw"), (worlds * 3,), "float32"
+        )
         with T.Kernel(T.ceildiv(n, tile), worlds) as (bx, world):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
             F = T.make_tensor(
@@ -117,45 +140,63 @@ def pair_geometry(kind, x, weights, normal, distance):
         normal[k] /= T.max(magnitude, 1e-30)
 
 
-@jit
-def make_contacts(
-    n: int,
-    ni: int,
-    nf: int,
-    cap: int,
-    mode: str,
-    tile: int = 128,
-    hashed: bool = True,
-    worlds: int = 1,
-    membership: bool = False,
-):
-    size = 1 << (2 * cap - 1).bit_length()
-    scan = 1 << (n + 1).bit_length()
-    jobs = (
-        1
-        if mode == "prefix"
-        else T.ceildiv(cap if mode == "history" or mode == "scatter" else n + 1, tile)
+def contacts_program(mode, tile=128):
+    worlds, n, ni, nf, cap, size = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap", "size")
     )
+    scan = 256
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllCount: T.Tensor((worlds * 3,), "int32"),
-        AllKeys: T.Tensor((worlds * cap, 3), "int32"),
-        AllOldKeys: T.Tensor((worlds * cap, 3), "int32"),
-        AllOldNormals: T.Tensor((worlds * cap, 3), "float32"),
-        AllOldLam: T.Tensor((worlds * cap, 3), "float32"),
-        AllOldK: T.Tensor((worlds * cap,), "float32"),
-        AllOldCount: T.Tensor((worlds * 1,), "int32"),
-        AllLam: T.Tensor((worlds * cap, 3), "float32"),
-        AllK: T.Tensor((worlds * cap,), "float32"),
-        AllDegrees: T.Tensor((worlds * (n + 1),), "int32"),
-        AllCursor: T.Tensor((worlds * n,), "int32"),
-        AllSettings: T.Tensor((worlds * 14,), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        ArgAllCount: T.Tensor((worlds, 3), "int32"),
+        ArgAllKeys: T.Tensor((worlds, cap, 3), "int32"),
+        ArgAllOldKeys: T.Tensor((worlds, cap, 3), "int32"),
+        ArgAllOldNormals: T.Tensor((worlds, cap, 3), "float32"),
+        ArgAllOldLam: T.Tensor((worlds, cap, 3), "float32"),
+        ArgAllOldK: T.Tensor((worlds, cap), "float32"),
+        ArgAllOldCount: T.Tensor((worlds, 1), "int32"),
+        ArgAllLam: T.Tensor((worlds, cap, 3), "float32"),
+        ArgAllK: T.Tensor((worlds, cap), "float32"),
+        ArgAllDegrees: T.Tensor((worlds, n + 1), "int32"),
+        ArgAllCursor: T.Tensor((worlds, n), "int32"),
+        ArgAllSettings: T.Tensor((worlds, 14), "float32"),
         first: T.int32,
-        AllTable: T.Tensor((worlds * size,), "int32"),
+        ArgAllTable: T.Tensor((worlds, size), "int32"),
+        jobs: T.int32,
+        hashed: T.int32,
+        membership: T.int32,
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        AllCount = T.make_tensor(ArgAllCount.access_ptr("rw"), (worlds * 3,), "int32")
+        AllOldK = T.make_tensor(ArgAllOldK.access_ptr("rw"), (worlds * cap,), "float32")
+        AllK = T.make_tensor(ArgAllK.access_ptr("rw"), (worlds * cap,), "float32")
+        AllOldCount = T.make_tensor(
+            ArgAllOldCount.access_ptr("rw"), (worlds * 1,), "int32"
+        )
+        AllDegrees = T.make_tensor(
+            ArgAllDegrees.access_ptr("rw"), (worlds * (n + 1),), "int32"
+        )
+        AllCursor = T.make_tensor(ArgAllCursor.access_ptr("rw"), (worlds * n,), "int32")
+        AllSettings = T.make_tensor(
+            ArgAllSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
+        AllTable = T.make_tensor(
+            ArgAllTable.access_ptr("rw"), (worlds * size,), "int32"
+        )
+        AllKeys = T.make_tensor(ArgAllKeys.access_ptr("rw"), (worlds * cap, 3), "int32")
+        AllOldKeys = T.make_tensor(
+            ArgAllOldKeys.access_ptr("rw"), (worlds * cap, 3), "int32"
+        )
+        AllOldNormals = T.make_tensor(
+            ArgAllOldNormals.access_ptr("rw"), (worlds * cap, 3), "float32"
+        )
+        AllOldLam = T.make_tensor(
+            ArgAllOldLam.access_ptr("rw"), (worlds * cap, 3), "float32"
+        )
+        AllLam = T.make_tensor(ArgAllLam.access_ptr("rw"), (worlds * cap, 3), "float32")
         with T.Kernel(jobs, worlds) as (bx, world):
             I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
             F = T.make_tensor(
@@ -210,8 +251,9 @@ def make_contacts(
                 for j in T.Parallel(scan):
                     a[j] = T.if_then_else(j <= n, Degrees[T.min(j, n)], 0)
                 T.cumsum(a, b)
-                for j in T.Parallel(n + 1):
-                    I[I[Field.contact_offsets] + j] = b[j]
+                for j in T.Parallel(scan):
+                    if j <= n:
+                        I[I[Field.contact_offsets] + j] = b[j]
                 I[Field.candidate_count] = T.min(Count[0], cap)
                 I[Field.contact_count] = T.min(Count[1], cap)
             else:
@@ -222,12 +264,12 @@ def make_contacts(
                             Degrees[e] = 0
                         if e < n:
                             Cursor[e] = 0
-                            if membership:
+                            if membership != 0:
                                 I[I[Field.dat_mask] + e] = 0
-                        if membership and e == 0:
+                        if membership != 0 and e == 0:
                             I[Field.dat_vertex_count] = 0
                     elif mode == "scatter":
-                        if membership and e < T.min(Count[0], cap):
+                        if membership != 0 and e < T.min(Count[0], cap):
                             for h in T.unroll(4):
                                 vertex = T.alloc_var(
                                     "int32",
@@ -270,7 +312,7 @@ def make_contacts(
                                     ] = e * 4 + h
                     elif e < T.min(Count[1], cap):
                         old = T.alloc_var("int32", init=-1)
-                        if hashed:
+                        if hashed != 0:
                             slot = T.alloc_var("int32", init=hash_slot(Keys, e, size))
                             attempts = T.alloc_var("int32", init=0)
                             searching = T.alloc_var("int32", init=1)
@@ -375,18 +417,23 @@ def make_contacts(
     return main
 
 
-@jit
-def make_health(n: int, cap: int, tile: int = 256, worlds: int = 1):
+def health_program(tile=256):
+    worlds, n, cap = (T.dynamic(x) for x in ("worlds", "n", "cap"))
 
     @T.prim_func
     def main(
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllV: T.Tensor((worlds * n, 3), "float32"),
-        AllLam: T.Tensor((worlds * cap, 3), "float32"),
-        AllK: T.Tensor((worlds * cap,), "float32"),
-        AllCount: T.Tensor((worlds * 3,), "int32"),
+        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllV: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllLam: T.Tensor((worlds, cap, 3), "float32"),
+        ArgAllK: T.Tensor((worlds, cap), "float32"),
+        ArgAllCount: T.Tensor((worlds, 3), "int32"),
     ):
-        with T.Kernel(T.ceildiv(max(n, cap), tile), worlds) as (bx, world):
+        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllV = T.make_tensor(ArgAllV.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllLam = T.make_tensor(ArgAllLam.access_ptr("rw"), (worlds * cap, 3), "float32")
+        AllK = T.make_tensor(ArgAllK.access_ptr("rw"), (worlds * cap,), "float32")
+        AllCount = T.make_tensor(ArgAllCount.access_ptr("rw"), (worlds * 3,), "int32")
+        with T.Kernel(T.ceildiv(T.max(n, cap), tile), worlds) as (bx, world):
             Q = T.make_tensor(
                 AllQ.access_ptr("rw", offset=world * (n * 3)), (n, 3), "float32"
             )

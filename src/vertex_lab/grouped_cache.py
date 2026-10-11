@@ -1,17 +1,18 @@
 # ruff: noqa: E741
 """Single authoritative grouped cache, using the original query/geometry algebra."""
 
-from .tile_search_cache import (
+from vertex_lab.kernel_api import (
     make_group_query,
     make_group_pair_filter,
     make_query_grow,
     make_query_refit,
 )
-from .tile_contact_geometry import make_prediction_geometry, make_slot_geometry
+from vertex_lab.kernel_api import make_prediction_geometry, make_slot_geometry
 import torch
 from dataclasses import dataclass, fields
 from .tile_types import ContactSlots
-from .tile_grouped_cache import (
+from .fields import Field
+from vertex_lab.kernel_api import (
     make_group_commit,
     make_group_prefix,
     make_group_scatter,
@@ -36,9 +37,9 @@ class GroupedCache:
     def __init__(self, batch, cache):
         self.batch, self.cache = (batch, cache)
         w = batch.worlds[0]
-        self.triangles = len(w.model.surface_triangles)
-        self.groups = self.triangles + len(w.model.surface_edges)
-        self.wide = max(w.n, len(w.model.surface_edges)) >= 1 << 25
+        self.triangles = len(w.model.collision_triangles)
+        self.groups = max(1, self.triangles + len(w.model.collision_edges))
+        self.wide = max(w.n, len(w.model.collision_edges)) >= 1 << 25
         W, P, G = (batch.size, cache.capacity, self.groups)
         B = (P + 127) // 128
         self.raw = torch.empty((W, P, 4), dtype=torch.int32, device="cuda")
@@ -97,7 +98,7 @@ class GroupedCache:
         kind, nn, _ = w.tree_specs[index]
         total = sum((x[1] for x in w.tree_specs))
         offset = sum((x[1] for x in w.tree_specs[:index]))
-        ne = len(w.model.surface_edges)
+        ne = len(w.model.collision_edges)
         config = dict(
             worlds=b.size,
             n=w.n,
@@ -111,17 +112,44 @@ class GroupedCache:
             total_nodes=total,
             tile=128,
         )
+        import numpy as np
+        from .morton import query_order
+        from .retained_dat.query_plan import build_query_plan
+
+        trees = b.trees[index][0].view(b.size, nn, 4).cpu().numpy()
+        orders = [
+            query_order(world, kind, tree) for world, tree in zip(b.worlds, trees)
+        ]
+        if kind == 1:
+            orders = [
+                build_query_plan(tree, ids, 1, symmetric=True)[: len(ids)].T.reshape(-1)
+                for tree, ids in zip(trees, orders)
+            ]
+        query_ids = torch.as_tensor(np.stack(orders), device="cuda")
         traverse = make_group_query(
-            **config, node_offset=offset, interleave=False, tight_leaves=tight_leaves
+            **config,
+            node_offset=offset,
+            interleave=False,
+            tight_leaves=tight_leaves,
+            query_vertices=int(w.header[Field.collision_vertex_count]),
+            query_ids=query_ids,
         )
         filt = make_group_pair_filter(
-            **config, groups=self.groups, triangles=self.triangles
+            **config,
+            groups=self.groups,
+            triangles=self.triangles,
+            tight_leaves=tight_leaves,
         )
+        if traverse.leaf_pairs != filt.leaf_pairs:
+            raise RuntimeError(
+                "BVH query/filter artifact ABIs differ; rebuild both operations together"
+            )
         owner = self
 
         class Query:
             def __init__(self):
                 self.traverse = traverse
+                self.ids = query_ids
                 self.pair_filter = filt
                 self.owner = owner
                 self.rows = (

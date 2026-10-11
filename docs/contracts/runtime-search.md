@@ -17,3 +17,97 @@ VT/EE最近点及分离向量在共同局部原点下以FP32计算，避免重�
 初次查询、dirty grow/query、计数/前缀/scatter 之间保留跨 block 发布。缓存 slack 只影响覆盖，不限制位移；所有容量和非有限检查保留。拓扑或相关设置变动使相应缓存失效。
 
 队列与 scratch 在 graph capture 前分配；没有动态设备分配、无限自旋或截断接触兜底。[完整阶段](nonlocal-pipeline.md)
+
+2026-10-09 scheduling: stackless traversal may load the adjacent escape/leaf
+metadata together before AABB arithmetic, overlapping the next-node dependency
+with the existing comparisons. Node traversal, pruning arithmetic, candidate
+identities and overflow behavior must remain unchanged. No extra BVH build,
+expanded query region, materialized candidate set or scene specialization.
+
+EE query scheduling uses actual BVH preorder leaf order. VT scheduling and
+unordered EE ownership follow the query-order contract below. Bounds, dirty
+eligibility and persistent directed identities retain their original semantics.
+
+Adjacent lanes query adjacent primitives within one subtree, preserving VT8/EE2
+logical subdivision. Bounds remain the existing24B layout, loaded as three aligned
+64-bit pairs before original scalar comparisons; no packed-node conversion or
+extra global copy. This scheduling does not change candidate predicates.
+
+Query inputs (geometry, packed topology/material views and BVH bounds) are
+read-only during each query launch; only candidate outputs and overflow counters
+are writable. Bounds may change in the preceding ordered grow kernel; no
+cross-launch immutability or stale-cache assumption is permitted.
+
+2026-10-09 user-authorized ancestor-update integration: for the large-tree
+schedule, each leaf has one writer which unions the swept primitive bound into
+its cached bound only when it escapes coverage. Every dirty leaf marks all its
+ancestors. Ancestors receive monotone atomic extrema without consuming returned
+values; there is no early termination or cross-lane propagation ownership in
+this schedule. Leaf and parent addressing remains world-indexed, with existing
+traversal-ordered leaf maps. Queries begin after completion of the update launch.
+The cached bound, dirty mask and candidate set must match the original schedule;
+small-tree block refit and all capacity/failure behavior remain unchanged.
+
+Large-tree extrema use sign-aware signed/unsigned integer atomics on aliases of
+the original FP32 bound storage. This is IEEE bit-order selection, not numeric
+quantization or a persistent transformed representation. Positive operands use
+signed min/max and negative operands use reversed unsigned extrema; select by
+sign bit, including signed zero. Preserve finite extrema and initial infinities.
+No additional buffer or conversion pass is permitted. The historical AOT symbol
+`query_grow_warp_program` remains an ABI name; its current default implementation
+has independent ancestor walks, not same-node warp aggregation.
+
+2026-10-10 query execution: resolve immutable query ordering and disjoint subtree
+entry/escape ranges during topology preparation. The resulting per-tree integer
+QueryPlan contains each original VT surface vertex / EE preorder leaf exactly
+once and VT8/EE2 subtree ranges. EE query rows additionally store one plus their
+preorder leaf-node index in the second integer column. Rebuild it with topology, never during an outer.
+Runtime traversal still evaluates the current bounds, dirty flags, motion,
+ownership and overflow conditions. Persistent directed candidate eligibility is unchanged.
+
+VT queries place eight independent worlds in adjacent lanes, retaining separate
+world pointers/counters and guarding inactive tail worlds before any reads.
+EE retains adjacent primitive lanes within a world. The128-thread executable
+uses runtime grid extents; a single-world VT uses the original primitive-lane
+ownership. This is one fixed program per primitive/curved operation, not an
+executable per scene/world count. No software work queue or extra GPU launch.
+Canonical contact ordering retains deterministic downstream state. Require
+masked-tail and nonidentical-world pair oracles plus full trajectory comparisons.
+
+## Query order and symmetric EE traversal
+
+2026-10-10 user-authorized NVIDIA traversal integration: execution order follows
+the actual tree's preorder leaves, including rigid/FEM mixtures. EE queries use
+edge leaf order. VT queries use the first incident triangle's leaf rank, with
+stable vertex-ID ties; vertices without incident triangles follow in Morton
+order. This is an execution permutation, with unchanged physical identities.
+Prepare it once with topology, without per-outer sorting or a new executable per
+scene/world count. This does not claim dynamic sorting or LBVH construction.
+
+For EE, each query owns only leaves after its own leaf in preorder. Clip each
+disjoint subtree interval's start to the node immediately following that leaf;
+the entire earlier prefix is excluded without extra per-node rank loads. Traverse
+using the query leaf's cached conservative bound. Grow/refit must finish first,
+so this bound contains the current swept edge. Publish unordered leaf-node pairs into the existing 8-byte-per-pair scratch.
+In the existing pair-filter kernel, two independent lanes evaluate
+the original directed predicates using current swept geometry versus the other
+edge's cached bound, including direction-specific dirty eligibility and rounding
+padding. Publish each qualifying original directed identity exactly once.
+Native tight-leaf checks remain in effect when enabled. Cached bounds may be
+asymmetric; merely mirroring every reported pair is not equivalent.
+
+The current directed candidate cache, geometry evaluation, AL identities and DAT
+endpoint constraints remain unchanged. This eliminates reversed tree walks, not
+one side of a physical constraint. Persistent capacity checks count original directed rows. Scratch capacity checks
+count unordered cached-bound pairs; these are conservative and may include pairs
+rejected in both directions. Scratch overflow still fails explicitly, never
+truncates. No additional buffer or launch is introduced.
+VT has no same-set symmetry and retains its directed traversal. Empty and single
+leaf trees, arbitrary leaf identities, asymmetric cached bounds and dirty updates
+on either side must pass an exhaustive directed candidate oracle.
+
+
+Query and pair-filter artifacts publish matching leaf-pair ABI metadata. Scene
+preparation rejects mixed old/new query and filter artifacts before execution.
+Replacing both artifacts requires an explicit library build, never runtime JIT.
+Historical paired artifact sets remain available as diagnostic references.

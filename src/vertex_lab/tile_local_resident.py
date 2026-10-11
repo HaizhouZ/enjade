@@ -2,7 +2,6 @@
 
 # ruff: noqa: E741
 import tilelang.language.common as T
-from .tile_backend import resident_jit
 from .fields import Field
 from .precompute_math import sym_index
 from .tile_compact_material import consume_record
@@ -25,39 +24,55 @@ from .tile_types import (
 )
 
 
-@resident_jit
-def make_resident_local(
-    n,
-    soft_n,
-    bodies,
-    worlds,
-    ni,
-    nf,
-    cap,
-    layout,
-    geo_counts,
-    mat_counts,
-    element_counts,
-    geometry_scales,
-    material_scales,
-    id_dtype,
-    sentinel,
-    steps,
-    material_kinds,
-    prepare_count,
-    planes,
-    joints,
-    joint_entries,
-    inner,
-    threads,
-    material_parts=4,
-    body_parts=64,
+from vertex_lab.kernel_api import (
+    make_resident_local as make_resident_local,
+)
+
+
+def resident_local_program(
+    id_dtype, material_kinds, bodies=False, threads=256, material_parts=4, body_parts=64
 ):
-    size = soft_n + 2 * bodies
-    soft_tile = max(1, 1 << (max(1, soft_n) - 1).bit_length())
-    body_tile = max(1, 1 << (max(1, bodies) - 1).bit_length())
-    units = soft_n + bodies
-    unit_tile = max(threads, 1 << (max(1, units) - 1).bit_length())
+    (
+        n,
+        worlds,
+        ni,
+        nf,
+        cap,
+        size,
+        steps,
+        soft_storage,
+        body_storage,
+        joint_storage,
+        joint_entries,
+        prepare_storage,
+        plane_storage,
+        body_ranges,
+    ) = (
+        T.dynamic(x)
+        for x in (
+            "n",
+            "worlds",
+            "ni",
+            "nf",
+            "cap",
+            "size",
+            "steps",
+            "soft_storage",
+            "body_storage",
+            "joint_storage",
+            "joint_entries",
+            "prepare_storage",
+            "plane_storage",
+            "body_ranges",
+        )
+    )
+    body_count = body_ranges - 1
+    soft_n = size - 2 * body_count
+    geo_counts = tuple(T.dynamic(f"geo{k}") for k in range(3))
+    mat_counts = tuple(T.dynamic(f"mat{k}") for k in range(3))
+    element_counts = tuple(T.dynamic(f"elements{k}") for k in range(3))
+    soft_tile, body_tile, unit_tile = soft_storage, body_storage, threads
+    units = soft_n + body_count
 
     @T.prim_func
     def main(
@@ -66,59 +81,59 @@ def make_resident_local(
         AllQ: T.Tensor((worlds, 3 * n), "float32"),
         AllD: T.Tensor((worlds, 3 * n), "float32"),
         Q32: T.Tensor((n, worlds, 4), "float32"),
-        ContactData: T.Tensor((worlds, 16, cap), "float32"),
+        ContactData: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
         ContactResponse: T.Tensor((worlds, 5, cap), "float32"),
         SlotIds: T.Tensor((worlds, 4, cap), "int32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
-        Geo0: T.Tensor((max(1, geo_counts[0]), worlds, 4), "float32"),
-        Mat0: T.Tensor((max(1, mat_counts[0]), worlds, 4), "float32"),
-        Mat0Tail: T.Tensor((max(1, mat_counts[0]), worlds, 2), "float32"),
-        Geo0Tail: T.Tensor((max(1, geo_counts[0]), worlds), "float32"),
-        Geo1: T.Tensor((max(1, geo_counts[1]), worlds, 2), "float32"),
-        Mat1: T.Tensor((max(1, mat_counts[1]), worlds, 2), "float32"),
-        Mat1Tail: T.Tensor((max(1, mat_counts[1]), worlds, 1), "uint32"),
-        Geo2: T.Tensor((max(1, geo_counts[2]), worlds, 8), "float32"),
-        Mat2: T.Tensor((max(1, mat_counts[2]), worlds, 4), "float32"),
-        Mat2Tail: T.Tensor((max(1, mat_counts[2]), worlds, 2), "float32"),
-        Geo2Tail: T.Tensor((max(1, geo_counts[2]), worlds), "float32"),
-        Prior0: T.Tensor((max(1, element_counts[0]), worlds, 4), "float32"),
-        Prior1: T.Tensor((max(1, element_counts[1]), worlds, 2), "float32"),
-        Prior2: T.Tensor((max(1, element_counts[2]), worlds, 4), "float32"),
-        Prior2Tail: T.Tensor((max(1, element_counts[2]), worlds, 2), "float32"),
-        ResidentRecords: T.Tensor((1, 1, steps, max(1, soft_n), 9), id_dtype),
-        PrepareRecords: T.Tensor((1, 1, 1, max(1, prepare_count), 9), id_dtype),
-        ResidentSteps: T.Tensor((max(1, soft_n),), "int32"),
-        PlaneState: T.Tensor((max(1, planes), n, 4, worlds), "float32"),
-        PlaneActive: T.Tensor((max(1, planes), n, worlds), "int32"),
-        PlaneDepth: T.Tensor((max(1, planes), n, worlds), "float32"),
-        PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
+        Geo0: T.Tensor((geo_counts[0], worlds, 4), "float32"),
+        Mat0: T.Tensor((mat_counts[0], worlds, 4), "float32"),
+        Mat0Tail: T.Tensor((mat_counts[0], worlds, 2), "float32"),
+        Geo0Tail: T.Tensor((geo_counts[0], worlds), "float32"),
+        Geo1: T.Tensor((geo_counts[1], worlds, 2), "float32"),
+        Mat1: T.Tensor((mat_counts[1], worlds, 2), "float32"),
+        Mat1Tail: T.Tensor((mat_counts[1], worlds, 1), "uint32"),
+        Geo2: T.Tensor((geo_counts[2], worlds, 8), "float32"),
+        Mat2: T.Tensor((mat_counts[2], worlds, 4), "float32"),
+        Mat2Tail: T.Tensor((mat_counts[2], worlds, 2), "float32"),
+        Geo2Tail: T.Tensor((geo_counts[2], worlds), "float32"),
+        Prior0: T.Tensor((element_counts[0], worlds, 4), "float32"),
+        Prior1: T.Tensor((element_counts[1], worlds, 2), "float32"),
+        Prior2: T.Tensor((element_counts[2], worlds, 4), "float32"),
+        Prior2Tail: T.Tensor((element_counts[2], worlds, 2), "float32"),
+        ResidentRecords: T.Tensor((1, 1, steps, soft_storage, 9), id_dtype),
+        PrepareRecords: T.Tensor((1, 1, 1, prepare_storage, 9), id_dtype),
+        ResidentSteps: T.Tensor((soft_storage,), "int32"),
+        PlaneState: T.Tensor((plane_storage, n, 4, worlds), "float32"),
+        PlaneActive: T.Tensor((plane_storage, n, worlds), "int32"),
+        PlaneDepth: T.Tensor((plane_storage, n, worlds), "float32"),
+        PlaneTable: T.Tensor((worlds, plane_storage, 22), "float32"),
         BodyPose: T.Tensor(
-            (worlds if bodies else 1, max(1, bodies), 7 if bodies else 1), "float32"
+            (worlds if bodies else 1, body_storage, 7 if bodies else 1), "float32"
         ),
-        BodyParams: T.Tensor((worlds if bodies else 1, max(1, bodies), 10), "float32"),
+        BodyParams: T.Tensor((worlds if bodies else 1, body_storage, 10), "float32"),
         BodyMassMatrix: T.Tensor(
-            (max(1, bodies), 10, worlds if bodies else 1), "float32"
+            (body_storage, 10, worlds if bodies else 1), "float32"
         ),
         BodyTargetInertia: T.Tensor(
-            (worlds if bodies else 1, max(1, bodies), 12), "float32"
+            (worlds if bodies else 1, body_storage, 12), "float32"
         ),
-        BodyMode: T.Tensor((max(1, bodies),), "int32"),
-        BodyRanges: T.Tensor((bodies + 1,), "int32"),
+        BodyMode: T.Tensor((body_storage,), "int32"),
+        BodyRanges: T.Tensor((body_ranges,), "int32"),
         BodyInverse: T.Tensor(
             (
-                max(1, bodies),
+                body_storage,
                 6 if bodies else 1,
                 6 if bodies else 1,
                 worlds if bodies else 1,
             ),
             "float32",
         ),
-        JointIds: T.Tensor((max(1, joints), 3), "int32"),
+        JointIds: T.Tensor((joint_storage, 3), "int32"),
         JointJacobian: T.Tensor(
-            (worlds if bodies else 1, max(1, joints), 13, 12), "float32"
+            (worlds if bodies else 1, joint_storage, 13, 12), "float32"
         ),
-        JointWeight: T.Tensor((worlds if bodies else 1, max(1, joints), 13), "float32"),
-        JointOffsets: T.Tensor((bodies + 1,), "int32"),
+        JointWeight: T.Tensor((worlds if bodies else 1, joint_storage, 13), "float32"),
+        JointOffsets: T.Tensor((body_ranges,), "int32"),
         JointEntries: T.Tensor((joint_entries,), "int32"),
         PcgInv: T.Tensor((size, 6, worlds), "float32"),
         PcgResidual: T.Tensor((size, 3, worlds), "float32"),
@@ -130,23 +145,30 @@ def make_resident_local(
         RFHistory: T.Tensor((size, 3, worlds), "float32"),
         RFImage: T.Tensor((size, 3, worlds), "float32"),
         RFScalars: T.Tensor((5, worlds), "float32"),
+        GeometryScale: T.Tensor((5,), "float32"),
+        MaterialScale: T.Tensor((3, 6), "float32"),
+        planes: T.int32,
+        prepare_count: T.int32,
+        inner: T.int32,
+        joints: T.int32,
     ):
+        layout = T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(worlds, threads=threads) as w:
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             F = T.make_tensor(AllF.access_ptr("rw", offset=w * nf), (nf,), "float32")
             xyz = T.alloc_shared((n, 4), "float32")
             vectors = T.alloc_shared((6, size, 3), "float32")
             inv = T.alloc_shared((size, 6), "float32")
-            bi = T.alloc_shared((max(1, bodies), 6, 6), "float32")
+            bi = T.alloc_shared((body_storage, 6, 6), "float32")
             scalars = T.alloc_shared((3,), "float32")
             rf = T.alloc_shared((5,), "float32")
             stats = T.alloc_shared((3,), "float32")
-            tangent0 = T.alloc_shared((max(1, element_counts[0]), 33), "float32")
-            tangent1 = T.alloc_shared((max(1, element_counts[1]), 13), "float32")
-            tangent2 = T.alloc_shared((max(1, element_counts[2]), 33), "float32")
-            output0 = T.alloc_shared((max(1, element_counts[0]), 3, 3), "float32")
-            output1 = T.alloc_shared((max(1, element_counts[1]), 1), "float32")
-            output2 = T.alloc_shared((max(1, element_counts[2]), 4, 3), "float32")
+            tangent0 = T.alloc_shared((element_counts[0], 33), "float32")
+            tangent1 = T.alloc_shared((element_counts[1], 13), "float32")
+            tangent2 = T.alloc_shared((element_counts[2], 33), "float32")
+            output0 = T.alloc_shared((element_counts[0], 3, 3), "float32")
+            output1 = T.alloc_shared((element_counts[1], 1), "float32")
+            output2 = T.alloc_shared((element_counts[2], 4, 3), "float32")
             plane_tangent = T.alloc_shared((n, 6), "float32")
             action_cache = (tangent0, tangent1, tangent2)
             soft_parts = T.alloc_shared((soft_tile, material_parts, 3), "float32")
@@ -218,7 +240,7 @@ def make_resident_local(
             )
             BodyInv = T.make_tensor_from_addr(
                 bi.access_ptr("r"),
-                (max(1, bodies), 6, 6, worlds),
+                (body_storage, 6, 6, worlds),
                 "float32",
                 strides=(36, 6, 1, 0),
                 storage_scope="shared",
@@ -247,7 +269,7 @@ def make_resident_local(
             for v, k in T.Parallel(size, 6):
                 inv[v, k] = PcgInv[v, k, w]
             if bodies:
-                for body, j, k in T.Parallel(bodies, 6, 6):
+                for body, j, k in T.Parallel(body_count, 6, 6):
                     bi[body, j, k] = BodyInverse[body, j, k, w]
             for k in T.Parallel(5):
                 rf[k] = 0
@@ -266,7 +288,7 @@ def make_resident_local(
                 (Mat0Tail, Mat1Tail, Mat2Tail),
             )
             history = MaterialHistory(Prior0, Prior1, Prior2, Prior2Tail)
-            if planes:
+            if planes > 0:
                 for vertex in T.Parallel(n):
                     cf = T.alloc_local((3,), "float32")
                     ch = T.alloc_local((3, 3), "float32")
@@ -299,7 +321,7 @@ def make_resident_local(
                     for k in T.unroll(4):
                         qcenter[k] = xyz[vertex, k]
                     tables = MaterialTables(
-                        gtmp, gttmp, mtmp, mttmp, geometry_scales, material_scales
+                        gtmp, gttmp, mtmp, mttmp, GeometryScale, MaterialScale
                     )
                     access = GenericAccess(
                         PrepareRecords, Positions, qcenter, 0, 0, 0, element_id, w
@@ -345,7 +367,7 @@ def make_resident_local(
                         for k in T.unroll(4):
                             qcenter[k] = xyz[vertex, k]
                         tables = MaterialTables(
-                            gtmp, gttmp, mtmp, mttmp, geometry_scales, material_scales
+                            gtmp, gttmp, mtmp, mttmp, GeometryScale, MaterialScale
                         )
                         access = GenericAccess(
                             PrepareRecords, Positions, qcenter, 0, 0, 0, element_id, w
@@ -491,7 +513,7 @@ def make_resident_local(
                                         )
                                         * P[v, j, w]
                                     )
-                                    if planes:
+                                    if planes > 0:
                                         for k in T.unroll(3):
                                             value += (
                                                 plane_tangent[v, sym_index(j, k, 3)]
@@ -505,7 +527,7 @@ def make_resident_local(
                         accum = T.alloc_local((6,), "float32")
                         for a in T.unroll(6):
                             accum[a] = 0
-                        if body < bodies:
+                        if body < body_count:
                             start, end = (
                                 soft_n + BodyRanges[body],
                                 soft_n + BodyRanges[body + 1],
@@ -536,7 +558,7 @@ def make_resident_local(
                                         False,
                                         accum,
                                     )
-                            if planes:
+                            if planes > 0:
                                 for idx in T.serial(T.ceildiv(end - start, body_parts)):
                                     vertex = start + body_parts * idx + lane
                                     if vertex < end:
@@ -561,7 +583,7 @@ def make_resident_local(
                                             accum,
                                             tangent=plane_tangent,
                                         )
-                            if joints:
+                            if joints > 0:
                                 count = JointOffsets[body + 1] - JointOffsets[body]
                                 for idx in T.serial(T.ceildiv(13 * count, body_parts)):
                                     row = idx * body_parts + lane
@@ -602,7 +624,7 @@ def make_resident_local(
                                 body_partial[body, lane // 32, a] = accum[a]
                     T.sync_threads()
                     for body in T.Parallel(body_tile):
-                        if body < bodies:
+                        if body < body_count:
                             accum = T.alloc_local((6,), "float32")
                             for a in T.unroll(6):
                                 accum[a] = 0

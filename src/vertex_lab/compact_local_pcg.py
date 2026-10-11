@@ -1,11 +1,15 @@
 """Explicit single-color PCG replacement of compact local, no outer changes."""
 
 import torch
-from .tile_compact_material import make_generic_local
-from .tile_local_pcg import make_local_vectors, make_local_reduce
+from vertex_lab.kernel_api import make_generic_local
+from vertex_lab.kernel_api import make_local_vectors, make_local_reduce
 from .packing import INT
+from .compact_local_layout import (
+    action_layout,
+    world_lane_tile,
+    material_world_lane_tile,
+)
 from .compact_local_pcg_plan import build_local_patches
-from .compact_local_layout import action_layout
 
 
 class LocalPCG:
@@ -24,7 +28,9 @@ class LocalPCG:
         self.bodies = len(group[0].model.bodies)
         N = self.n = group[0].model.soft_vertex_count + 2 * self.bodies
         self.geometry_n = G
-        self.cached_contacts = bool(self.bodies and G <= 1024)
+        self.cached_contacts = self.contact_slots is not None and getattr(
+            self.contact_slots.batch, "mesh_contacts", True
+        )
         self.body_inverse = (
             self.body_owner.inverse
             if self.bodies
@@ -35,9 +41,13 @@ class LocalPCG:
         self.direction = torch.zeros_like(self.residual)
         self.action = torch.zeros_like(self.residual)
         self.displacement = torch.zeros_like(self.residual)
+        self.material_world_tile = material_world_lane_tile(W)
+        vector_tile = 128 // world_lane_tile(W)
         self.patch_groups = [
             build_local_patches(g, self.plan["metadata"]["sentinel"])
-            if W > 1 and g.material_kinds == 3 and 2 * g.blocks >= 128
+            if self.material_world_tile > 1
+            and g.material_kinds == 3
+            and 2 * g.blocks >= 128
             else g
             for g in self.plan["groups"]
         ]
@@ -52,7 +62,7 @@ class LocalPCG:
         self.body_product_offset = self.products_count
         self.products_count = max(
             self.products_count + self.bodies,
-            (N - self.bodies + 128 // W - 1) // (128 // W),
+            (N - self.bodies + vector_tile - 1) // vector_tile,
         )
         self.products = torch.zeros((1, self.products_count, W), device="cuda")
         self.scalars = torch.zeros((3, W), device="cuda")
@@ -66,6 +76,13 @@ class LocalPCG:
             PcgProducts=self.products,
             PcgDiagnostic=self.diagnostic,
         )
+        self.rf_dummy = {
+            key: self.values[key]
+            for key in ("RFHistory", "RFImage", "RFSeed", "RFScalars")
+        }
+        self.sm_count = torch.cuda.get_device_properties(
+            self.inverse.device
+        ).multi_processor_count
         self.material_configs = {}
         self.action_layouts = {}
         offset = 0
@@ -76,13 +93,17 @@ class LocalPCG:
             }
             for mode, suffix in (("init", ""), ("action", "_action")):
                 target = name + suffix
-                self.bindings[target] = self.bindings[name]
+                self.bindings[target] = self.bindings[name] | {
+                    "InitMaterial": self.values["InitMaterial"],
+                    "product_offset": offset,
+                }
                 self.active_blocks[target] = grouping.active_blocks
                 config = dict(
                     n=G,
                     solver_n=N,
                     bodies=self.bodies,
                     worlds=W,
+                    world_tile=self.material_world_tile,
                     ni=self.ni,
                     nf=self.nf,
                     cap=self.cap,
@@ -97,7 +118,9 @@ class LocalPCG:
                     material_kinds=grouping.material_kinds,
                     centers=centers,
                     cached_contacts=self.cached_contacts,
-                    contact_parts=max(4, 128 // (centers * W)) if centers < 8 else 2,
+                    contact_parts=max(4, 128 // (centers * self.material_world_tile))
+                    if centers < 8
+                    else 2,
                     colors=1,
                     blocks=grouping.blocks,
                     steps=grouping.steps,
@@ -114,7 +137,10 @@ class LocalPCG:
                 )
                 self.material_configs[name] = config
                 schedule = action_layout(
-                    grouping.steps, centers, W, config["contact_parts"]
+                    grouping.steps,
+                    centers,
+                    self.material_world_tile,
+                    config["contact_parts"],
                 )
                 self.action_layouts[name] = dict(
                     material_parts=schedule.material_parts,
@@ -125,16 +151,13 @@ class LocalPCG:
                     if mode == "action" and action_factory is not None
                     else make_generic_local
                 )
-                self._register(
-                    target,
-                    factory(
-                        **(
-                            config
-                            | (self.action_layouts[name] if mode == "action" else {})
-                        ),
-                        pcg=mode,
-                    ),
-                )
+                if mode == "init":
+                    self._register_initialization(target, config)
+                else:
+                    self._register(
+                        target,
+                        factory(**(config | self.action_layouts[name]), pcg="action"),
+                    )
             offset += (16 // centers) * int(grouping.active_blocks[0])
         self.vector_kernels = {
             mode: make_local_vectors(N, W, self.products_count, mode, self.bodies, G)
@@ -144,7 +167,7 @@ class LocalPCG:
             mode: make_local_reduce(
                 W,
                 self.products_count,
-                (N - self.bodies + 128 // W - 1) // (128 // W)
+                (N - self.bodies + vector_tile - 1) // vector_tile
                 if mode == "update"
                 else self.body_product_offset + self.bodies,
                 mode,
@@ -166,8 +189,15 @@ class LocalPCG:
         if self.body_owner is not None:
             self.body_owner.bind_pcg(self)
         if self.cached_contacts:
-            from .tile_contact_action import make_contact_action
+            from vertex_lab.kernel_api import make_contact_action
 
+            self.bindings["contact_action"] = {"jobs": max(1, 128 // W)}
+            if self.body_owner is None:
+                # The scene-independent slot ABI keeps a pose argument. Soft-only
+                # directions bypass body ownership and never access this buffer.
+                self.bindings["contact_action"]["BodyPose"] = torch.zeros(
+                    (W, 1, 7), device="cuda"
+                )
             self._register(
                 "contact_action",
                 make_contact_action(
@@ -180,6 +210,41 @@ class LocalPCG:
                     self.layout,
                 ),
             )
+
+    def _register_initialization(self, name, config, *, rf=False):
+        """Give material and cooperative contact phases separate register budgets."""
+        if (
+            config["contact_parts"] <= 2
+            or 2 * int(self.active_blocks[name][0]) < self.sm_count
+        ):
+            self._register(name, make_generic_local(**config, pcg="init", rf=rf))
+            return
+        if not hasattr(self, "init_material"):
+            self.init_material = torch.empty(
+                (self.geometry_n, 12, 2, self.worlds), device="cuda"
+            )
+            self.values["InitMaterialScratch"] = self.init_material
+            self.local.init_prerequisites = {}
+        self.bindings[name] = self.bindings[name] | {"InitMaterial": self.init_material}
+        target = name + "_material_init"
+        if target not in self.kernels:
+            # Material publication does not consume RF. Keep its unused ABI
+            # buffers valid even after RF replaces the owner's solver values.
+            self.bindings[target] = self.bindings[name] | self.rf_dummy
+            self.active_blocks[target] = self.active_blocks[name]
+            self._register(
+                target,
+                make_generic_local(
+                    **(config | dict(centers=8, patch_capacity=0)),
+                    pcg="init",
+                    init_phase="material",
+                ),
+            )
+        self._register(
+            name,
+            make_generic_local(**config, pcg="init", rf=rf, init_phase="contact"),
+        )
+        self.local.init_prerequisites[name] = target
 
     def bind_residual_forwarding(self, rf):
         """RF owns buffers; specialize only the existing material epilogues."""
@@ -204,9 +269,12 @@ class LocalPCG:
             RFScalars=rf.rf_scalars,
         )
         for name, config in self.material_configs.items():
-            self._register(name, make_generic_local(**config, pcg="init", rf=True))
+            self._register_initialization(name, config, rf=True)
             target = name + "_rf_action"
-            self.bindings[target] = self.bindings[name]
+            self.bindings[target] = self.bindings[name] | {
+                "InitMaterial": self.values["InitMaterial"],
+                "product_offset": config["product_offset"],
+            }
             self.active_blocks[target] = self.active_blocks[name]
             self._register(
                 target,
@@ -222,8 +290,9 @@ class LocalPCG:
             self.body_owner.local("init", rf=hasattr(self, "rf_owner"))
 
     def prepare_contact_action(self):
-        if self.cached_contacts and getattr(
-            self.body_owner.batch, "mesh_contacts", True
+        if self.cached_contacts and (
+            self.body_owner is None
+            or getattr(self.body_owner.batch, "mesh_contacts", True)
         ):
             with torch.cuda.nvtx.range("stage/local_pcg/contact_action"):
                 self.local._run("contact_action")
@@ -264,6 +333,10 @@ class LocalPCG:
             raise RuntimeError("Reinstall local PCG after material changes")
         with torch.cuda.nvtx.range("stage/local_pcg/assembly"):
             self.initialize(i, f, q, d, factors, lam, ks, color)
+        self.solve()
+
+    def solve(self):
+        """Use the freshly initialized system without assembling it twice."""
         for iteration in range(self.inner):
             with torch.cuda.nvtx.range("stage/local_pcg/action"):
                 self.matrix_action()

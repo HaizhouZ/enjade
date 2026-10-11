@@ -6,8 +6,9 @@ from vertex_lab.tile_backend import jit
 from vertex_lab.fields import Field
 
 
-@jit
-def make_reset(worlds, ni, cap, reset_sizes=True):
+def reset_program(reset_sizes=True):
+    worlds, ni = (T.dynamic(x) for x in ("worlds", "ni"))
+
     @T.prim_func
     def main(
         I: T.Tensor((worlds, ni), "int32"),
@@ -25,10 +26,15 @@ def make_reset(worlds, ni, cap, reset_sizes=True):
     return main
 
 
-@jit
-def make_header(worlds, ni, cap):
+def header_program():
+    worlds, ni = (T.dynamic(x) for x in ("worlds", "ni"))
+
     @T.prim_func
-    def main(I: T.Tensor((worlds, ni), "int32"), Count: T.Tensor((worlds, 3), "int32")):
+    def main(
+        I: T.Tensor((worlds, ni), "int32"),
+        Count: T.Tensor((worlds, 3), "int32"),
+        cap: T.int32,
+    ):
         with T.Kernel(worlds) as w:
             I[w, Field.candidate_count] = T.min(Count[w, 0], cap)
 
@@ -152,8 +158,8 @@ def metrics(n, rows):
     return main
 
 
-@jit
-def make_empty_refresh(worlds, n, ni, cap, layout):
+def empty_refresh_program():
+    worlds, ni = (T.dynamic(x) for x in ("worlds", "ni"))
     """Publish an empty mesh CSR and retain analytic-plane capacity failures."""
 
     @T.prim_func
@@ -162,7 +168,10 @@ def make_empty_refresh(worlds, n, ni, cap, layout):
         Count: T.Tensor((worlds, 3), "int32"),
         Control: T.Tensor((worlds, 4), "int32"),
         PlaneCounts: T.Tensor((worlds,), "int32"),
+        n: T.int32,
+        cap: T.int32,
     ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(T.ceildiv(n + 1, 128), worlds, threads=128) as (block, w):
             for lane in T.Parallel(128):
                 v = block * 128 + lane

@@ -161,3 +161,14 @@ class MaterialCatalog:
     geometry_tail: tuple
     coefficients: tuple
     coefficient_tail: tuple
+
+
+@dataclass(frozen=True)
+class ContactWitnesses:
+    ids: Any
+    bodies: Any
+    points: Any
+    pose: Any
+    prior_pose: Any
+    rows: Any
+    episode: Any

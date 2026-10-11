@@ -2,13 +2,25 @@
 
 # ruff: noqa: E741
 import tilelang.language.common as T
-from .tile_backend import jit
 from .tile_math import determinant
 
 
-@jit
-def make_embedding(count, nn, h):
-    nc = nn - 1
+from vertex_lab.kernel_api import (
+    make_embedding as make_embedding,
+    make_embedding_apply as make_embedding_apply,
+    make_hex_tangent as make_hex_tangent,
+    make_surface_condense as make_surface_condense,
+    make_lift_direction as make_lift_direction,
+    make_hex_accumulate as make_hex_accumulate,
+    make_products as make_products,
+    make_bridge_state as make_bridge_state,
+    make_hex_step_bound as make_hex_step_bound,
+    make_scale_step as make_scale_step,
+)
+
+
+def embedding_program():
+    count = T.dynamic("count")
 
     @T.prim_func
     def main(
@@ -16,7 +28,10 @@ def make_embedding(count, nn, h):
         Ids: T.Tensor((count, 27), "int32"),
         Weights: T.Tensor((count, 27), "float32"),
         Status: T.Tensor((1,), "int32"),
+        nn: T.int32,
+        h: T.float32,
     ):
+        nc = nn - 1
         with T.Kernel(T.ceildiv(count, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 s = block * 128 + lane
@@ -54,8 +69,10 @@ def make_embedding(count, nn, h):
     return main
 
 
-@jit
-def make_embedding_apply(count, nodes, transpose=False):
+def embedding_apply_program(transpose=False):
+    count = T.dynamic("count")
+    nodes = T.dynamic("nodes")
+
     @T.prim_func
     def main(
         Ids: T.Tensor((count, 27), "int32"),
@@ -83,9 +100,9 @@ def make_embedding_apply(count, nodes, transpose=False):
     return main
 
 
-@jit
-def make_hex_tangent(nn, h, mu, lam, geometry_n):
-    nc, cells = nn - 1, (nn - 1) ** 3
+def hex_tangent_program():
+    geometry_n = T.dynamic("geometry_n")
+    cells = T.dynamic("cells")
 
     @T.prim_func
     def main(
@@ -94,7 +111,12 @@ def make_hex_tangent(nn, h, mu, lam, geometry_n):
         C: T.Tensor((cells, 23), "float32"),
         Cache: T.Tensor((cells, 90), "float32"),
         Status: T.Tensor((1,), "int32"),
+        nn: T.int32,
+        h: T.float32,
+        mu: T.float32,
+        lam: T.float32,
     ):
+        nc = nn - 1
         with T.Kernel(T.ceildiv(cells, 64), threads=64) as block:
             for lane in T.Parallel(64):
                 c = block * 64 + lane
@@ -195,8 +217,11 @@ def make_hex_tangent(nn, h, mu, lam, geometry_n):
     return main
 
 
-@jit
-def make_surface_condense(nodes, surface, solver_n, dt, action=False, geometry_n=0):
+def surface_condense_program(action=False):
+    nodes = T.dynamic("nodes")
+    surface = T.dynamic("surface")
+    solver_n = T.dynamic("solver_n")
+    geometry_n = T.dynamic("geometry_n")
     from .precompute_math import sym_index
 
     @T.prim_func
@@ -210,7 +235,8 @@ def make_surface_condense(nodes, surface, solver_n, dt, action=False, geometry_n
         Mass: T.Tensor((surface,), "float32"),
         Q: T.Tensor((solver_n, 3), "float32"),
         Target: T.Tensor((solver_n, 3), "float32"),
-        ContactH: T.Tensor((1, geometry_n or solver_n, 6, 1), "float32"),
+        ContactH: T.Tensor((1, geometry_n, 6, 1), "float32"),
+        dt: T.float32,
     ):
         with T.Kernel(T.ceildiv(surface, 128), threads=128) as block:
             for lane in T.Parallel(128):
@@ -247,13 +273,16 @@ def make_surface_condense(nodes, surface, solver_n, dt, action=False, geometry_n
     return main
 
 
-@jit
-def make_lift_direction(nodes, surface, solver_n):
+def lift_direction_program():
+    surface = T.dynamic("surface")
+    solver_n = T.dynamic("solver_n")
+
     @T.prim_func
     def main(
         Ids: T.Tensor((surface, 27), "int32"),
         Weights: T.Tensor((surface, 27), "float32"),
         P: T.Tensor((solver_n, 3, 1), "float32"),
+        nodes: T.int32,
     ):
         with T.Kernel(T.ceildiv(surface, 128), threads=128) as block:
             for lane in T.Parallel(128):
@@ -268,13 +297,14 @@ def make_lift_direction(nodes, surface, solver_n):
     return main
 
 
-@jit
-def make_hex_accumulate(nn, h, solver_n, ni, layout, action=False):
+def hex_accumulate_program(action=False):
+    nodes = T.dynamic("nodes")
+    cells = T.dynamic("cells")
+    solver_n = T.dynamic("solver_n")
+    ni = T.dynamic("ni")
     from .fields import Field
     from .tile_local_pcg import inverse3
     from .precompute_math import sym_index
-
-    nc, nodes, cells = nn - 1, nn**3, (nn - 1) ** 3
 
     @T.prim_func
     def main(
@@ -285,7 +315,11 @@ def make_hex_accumulate(nn, h, solver_n, ni, layout, action=False):
         Inv: T.Tensor((solver_n, 6, 1), "float32"),
         P: T.Tensor((solver_n, 3, 1), "float32"),
         Diagonal: T.Tensor((nodes, 3, 3), "float32"),
+        nn: T.int32,
+        h: T.float32,
     ):
+        nc = nn - 1
+        layout = I
         with T.Kernel(T.ceildiv(nodes, 64), threads=64) as block:
             for lane in T.Parallel(64):
                 node = block * 64 + lane
@@ -384,8 +418,10 @@ def make_hex_accumulate(nn, h, solver_n, ni, layout, action=False):
     return main
 
 
-@jit
-def make_products(n, products):
+def products_program():
+    n = T.dynamic("n")
+    products = T.dynamic("products")
+
     @T.prim_func
     def main(
         P: T.Tensor((n, 3, 1), "float32"),
@@ -407,13 +443,13 @@ def make_products(n, products):
     return main
 
 
-@jit
-def make_bridge_state(
-    nn, h, dt, boundary, surface, geometry_n, ni, nf, layout, gravity, finish=False
-):
+def bridge_state_program(finish=False):
+    nodes = T.dynamic("nodes")
+    surface = T.dynamic("surface")
+    geometry_n = T.dynamic("geometry_n")
+    ni = T.dynamic("ni")
+    nf = T.dynamic("nf")
     from .fields import Field
-
-    nodes = nn**3
 
     @T.prim_func
     def main(
@@ -430,7 +466,15 @@ def make_bridge_state(
         SurfaceInitial: T.Tensor((surface, 3), "float32"),
         Status: T.Tensor((1,), "int32"),
         SolverStatus: T.Tensor((1, 3), "int32"),
+        nn: T.int32,
+        h: T.float32,
+        dt: T.float32,
+        boundary: T.int32,
+        gravity0: T.float32,
+        gravity1: T.float32,
+        gravity2: T.float32,
     ):
+        layout = I
         with T.Kernel(T.ceildiv(nodes + surface, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 v = block * 128 + lane
@@ -459,8 +503,8 @@ def make_bridge_state(
                                 Target[v, k] = xyz[k]
                                 g = T.if_then_else(
                                     k == 0,
-                                    gravity[0],
-                                    T.if_then_else(k == 1, gravity[1], gravity[2]),
+                                    gravity0,
+                                    T.if_then_else(k == 1, gravity1, gravity2),
                                 )
                                 Velocity[v, k] = T.if_then_else(
                                     live, GridTarget[v, k] - dt * g, 0.0
@@ -497,8 +541,8 @@ def make_bridge_state(
                                     )
                                     g = T.if_then_else(
                                         k == 0,
-                                        gravity[0],
-                                        T.if_then_else(k == 1, gravity[1], gravity[2]),
+                                        gravity0,
+                                        T.if_then_else(k == 1, gravity1, gravity2),
                                     )
                                     # Prediction adds gravity independently; account for fixed nodes.
                                     value += Weights[s, slot] * T.if_then_else(
@@ -514,8 +558,8 @@ def make_bridge_state(
                                 SurfaceInitial[s, k] = Q[v, k]
                                 g = T.if_then_else(
                                     k == 0,
-                                    gravity[0],
-                                    T.if_then_else(k == 1, gravity[1], gravity[2]),
+                                    gravity0,
+                                    T.if_then_else(k == 1, gravity1, gravity2),
                                 )
                                 Velocity[v, k] = value - dt * g
                     if finish and v == 0 and SolverStatus[0, 2] != 0:
@@ -524,9 +568,9 @@ def make_bridge_state(
     return main
 
 
-@jit
-def make_hex_step_bound(nn, h, geometry_n):
-    nc, cells = nn - 1, (nn - 1) ** 3
+def hex_step_bound_program():
+    geometry_n = T.dynamic("geometry_n")
+    cells = T.dynamic("cells")
 
     @T.prim_func
     def main(
@@ -534,7 +578,10 @@ def make_hex_step_bound(nn, h, geometry_n):
         D: T.Tensor((geometry_n, 3), "float32"),
         C: T.Tensor((cells, 23), "float32"),
         Alpha: T.Tensor((1,), "float32"),
+        nn: T.int32,
+        h: T.float32,
     ):
+        nc = nn - 1
         with T.Kernel(T.ceildiv(cells, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 c = block * 128 + lane
@@ -577,15 +624,19 @@ def make_hex_step_bound(nn, h, geometry_n):
     return main
 
 
-@jit
-def make_scale_step(geometry_n, solver_n):
+def scale_step_program():
+    geometry_n = T.dynamic("geometry_n")
+    solver_n = T.dynamic("solver_n")
+
     @T.prim_func
     def main(
         D: T.Tensor((geometry_n, 3), "float32"),
         SolverD: T.Tensor((solver_n, 3, 1), "float32"),
         Alpha: T.Tensor((1,), "float32"),
     ):
-        with T.Kernel(T.ceildiv(max(geometry_n, solver_n), 128), threads=128) as block:
+        with T.Kernel(
+            T.ceildiv(T.max(geometry_n, solver_n), 128), threads=128
+        ) as block:
             for lane in T.Parallel(128):
                 v = block * 128 + lane
                 for k in T.unroll(3):

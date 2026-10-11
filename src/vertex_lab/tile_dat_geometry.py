@@ -3,7 +3,6 @@
 """Reference-only DAT geometry and unchanged displacement-dependent truncation."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .tile_contact import (
     closest_triangle,
@@ -15,6 +14,11 @@ from .tile_contact import (
     clamp,
     hit,
     factor,
+)
+
+
+from vertex_lab.kernel_api import (
+    make_geometry_dat as make_geometry_dat,
 )
 
 
@@ -133,11 +137,9 @@ def apply_geometry(e, I, F, D, Factors, Geometry):
             T.atomic_min(Factors[vertex], t[0])
 
 
-@jit
-def make_geometry_dat(worlds: int, n: int, ni: int, nf: int, cap: int, tile: int = 128):
-    # Stream the device-counted queue through a small logical tile set rather
-    # than schedule one block for every unused capacity slot. No row limit.
-    jobs = min(T.ceildiv(cap, tile), 4)
+def geometry_dat_program(tile=128):
+    worlds, n, ni, nf, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap"))
+    jobs = T.min(T.ceildiv(cap, tile), 4)
 
     @T.prim_func
     def main(

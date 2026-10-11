@@ -2,18 +2,21 @@
 """Shared candidate geometry, with prediction and stable-slot publication."""
 
 import tilelang.language.common as T
-import torch
 from vertex_lab.tile_warp_contact import warp_increment
 from vertex_lab.tile_body_math import pair_ownership
 from vertex_lab.tile_body_geometry import body_reference_geometry
 from vertex_lab.tile_body_dat import body_dat_pair
-from vertex_lab.tile_backend import jit
 from vertex_lab.fields import Field
 from .radius import local_pair_radius
 from .tile_runtime import pair_geometry
 from .tile_dat_geometry import reference_geometry
 from vertex_lab.tile_types import GeometryState
-from .tile_relative_accept import unknown, prepare_pair, accept_pair, cache_projection
+from .tile_relative_accept import (
+    unknown,
+    prepare_pair,
+    accept_pair,
+    cache_projection,
+)
 
 
 @T.macro
@@ -117,7 +120,7 @@ def emit_pair(
                 for h in T.unroll(4):
                     I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
                 prepared = T.alloc_local((10,), "float32")
-                if bodies and ownership[1] == 0:
+                if bodies > 0 and ownership[1] == 0:
                     body_reference_geometry(row, I, F, prepared)
                 else:
                     reference_geometry(row, I, F, prepared)
@@ -216,8 +219,12 @@ def scan_geometry(
         batch.scalars.shape[0] // worlds,
     )
     cap, cache_cap = batch.keys.shape[0] // worlds, queue.shape[1]
-    jobs = min(T.ceildiv(cap, tile), max(1, 128 // worlds) if n <= 1024 else 4)
-    with T.Kernel(jobs, worlds) as (bx, world):
+    # Pair workers share neither memory nor barriers. A warp-sized CTA avoids
+    # retaining three finished warps behind a long FP64 geometry worker and
+    # reduces register-allocation granularity; total worker budget is unchanged.
+    tile = 32
+    jobs = T.min(T.ceildiv(cap, tile), T.max(1, 512 // worlds))
+    with T.Kernel(jobs, worlds, threads=32) as (bx, world):
         state = GeometryState(
             T.make_tensor(
                 batch.integers.access_ptr("rw", offset=world * ni), (ni,), "int32"
@@ -289,53 +296,83 @@ def scan_geometry(
                     )
 
 
-@jit
-def make_prediction_geometry(
-    cache_cap,
-    cap,
+def prediction_geometry_program(
     kind,
-    n,
-    nf,
-    ni,
-    tile,
-    worlds,
-    dat_cap,
-    bodies=0,
+    tile=128,
     fused=False,
     cached_projection=False,
-    layout=None,
+    aggregate=True,
 ):
-    aggregate = n <= 1024 and torch.cuda.get_device_capability()[0] >= 8
+    (
+        worlds,
+        n,
+        ni,
+        nf,
+        cap,
+        cache_cap,
+        dat_cap,
+        curve_worlds,
+        curve_n,
+        curve_channels,
+        body_storage,
+        extent,
+    ) = (
+        T.dynamic(x)
+        for x in (
+            "worlds",
+            "n",
+            "ni",
+            "nf",
+            "cap",
+            "cache_cap",
+            "dat_cap",
+            "curve_worlds",
+            "curve_n",
+            "curve_channels",
+            "body_storage",
+            "extent",
+        )
+    )
 
     @T.prim_func
     def main(
-        AllI: T.Tensor((worlds * ni,), "int32"),
-        AllF: T.Tensor((worlds * nf,), "float32"),
-        AllQ: T.Tensor((worlds * n, 3), "float32"),
-        AllCount: T.Tensor((worlds * 3,), "int32"),
-        AllKeys: T.Tensor((worlds * cap, 3), "int32"),
-        AllSettings: T.Tensor((worlds * 14,), "float32"),
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        ArgAllF: T.Tensor((worlds, nf), "float32"),
+        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
+        ArgAllCount: T.Tensor((worlds, 3), "int32"),
+        ArgAllKeys: T.Tensor((worlds, cap, 3), "int32"),
+        ArgAllSettings: T.Tensor((worlds, 14), "float32"),
         predict: T.int32,
         Queue: T.Tensor((worlds, cache_cap, 2), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
         DATGeometry: T.Tensor((worlds, dat_cap, 10), "float32"),
-        PhysicalSettings: T.Tensor((worlds * 14,), "float32"),
+        ArgPhysicalSettings: T.Tensor((worlds, 14), "float32"),
         Motion: T.Tensor((worlds, n), "float32"),
         D: T.Tensor((worlds, n, 3), "float32"),
         Factors: T.Tensor((worlds, n), "float32"),
-        Curve: T.Tensor(
-            (worlds if bodies else 1, n if bodies else 1, 5 if bodies else 1), "float32"
-        ),
-        BodyFactors: T.Tensor((worlds, max(1, bodies)), "float32"),
+        Curve: T.Tensor((curve_worlds, curve_n, curve_channels), "float32"),
+        BodyFactors: T.Tensor((worlds, body_storage), "float32"),
         Coefficients: T.Tensor(
             (worlds, dat_cap, 8), "float64" if cached_projection else "float32"
         ),
-        Previous: T.Tensor((worlds, n + bodies), "float32"),
-        Next: T.Tensor((worlds, n + bodies), "float32"),
+        Previous: T.Tensor((worlds, extent), "float32"),
+        Next: T.Tensor((worlds, extent), "float32"),
         Active: T.Tensor((worlds, dat_cap), "int32"),
         ActiveCount: T.Tensor((worlds,), "int32"),
         Status: T.Tensor((worlds, 3), "int32"),
     ):
+        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
+        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
+        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
+        AllCount = T.make_tensor(ArgAllCount.access_ptr("rw"), (worlds * 3,), "int32")
+        AllKeys = T.make_tensor(ArgAllKeys.access_ptr("rw"), (worlds * cap, 3), "int32")
+        AllSettings = T.make_tensor(
+            ArgAllSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
+        PhysicalSettings = T.make_tensor(
+            ArgPhysicalSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        )
+        bodies = extent - n
         batch = GeometryState(
             AllI, AllF, AllQ, AllCount, AllKeys, AllSettings, DATGeometry
         )
@@ -365,6 +402,4 @@ def make_prediction_geometry(
             cached_projection=cached_projection,
         )
 
-    from vertex_lab.packed_header import specialize_header
-
-    return specialize_header(main, layout, ni)
+    return main

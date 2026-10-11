@@ -3,22 +3,22 @@
 
 import torch
 
-from .tile_nonlocal_refresh import (
+from vertex_lab.kernel_api import (
     make_refresh_tiles,
     make_refresh_scan,
     make_refresh_scatter,
 )
-from .tile_contact_order import make_contact_order
+from vertex_lab.kernel_api import make_contact_order
 
 
 class NonlocalRefresh:
-    def __init__(self, batch):
+    def __init__(self, batch, preserve_csr=False):
         self.batch = batch
         store = batch.contact_slots
         w, W = (batch.worlds[0], batch.size)
         prefix = batch.contacts["prefix"]
         if not hasattr(prefix, "bases"):
-            from .tile_contact_prefix import ContactPrefix
+            from vertex_lab.kernel_api import ContactPrefix
 
             prefix = ContactPrefix(W, w.n, w.ni, w.cap)
             batch.contacts["prefix"] = prefix
@@ -26,9 +26,17 @@ class NonlocalRefresh:
         self.plane = batch.nonlocal_step.complete.plane
         self.prefix = prefix
         self.tiles = make_refresh_tiles(
-            worlds=W, n=w.n, ni=w.ni, cap=w.cap, layout=store.layout, tile=256
+            worlds=W,
+            n=w.n,
+            ni=w.ni,
+            cap=w.cap,
+            layout=store.layout,
+            tile=256,
+            preserve_csr=preserve_csr,
         )
-        scan = make_refresh_scan(worlds=W, n=w.n, ni=w.ni, cap=w.cap, tile=256)
+        scan = make_refresh_scan(
+            worlds=W, n=w.n, ni=w.ni, cap=w.cap, tile=256, preserve_csr=preserve_csr
+        )
 
         def scan_with_planes(*args):
             scan(
@@ -40,9 +48,17 @@ class NonlocalRefresh:
 
         prefix.scan = scan_with_planes
         self.scatter = make_refresh_scatter(
-            worlds=W, n=w.n, ni=w.ni, cap=w.cap, layout=store.layout, tile=128
+            worlds=W,
+            n=w.n,
+            ni=w.ni,
+            cap=w.cap,
+            layout=store.layout,
+            tile=128,
+            preserve_csr=preserve_csr,
         )
-        self.order = make_contact_order(W, w.n, w.ni, w.cap, store.layout)
+        self.order = make_contact_order(
+            W, w.n, w.ni, w.cap, store.layout, preserve_csr=preserve_csr
+        )
 
     def publish(self):
         b, p = (self.batch, self.prefix)

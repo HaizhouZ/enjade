@@ -1,24 +1,28 @@
 # ruff: noqa: E741
 """Single authoritative grouped cache, using the original query/geometry algebra."""
 
-from .tile_search_cache import (
-    make_group_query,
-    make_group_pair_filter,
-    make_query_grow,
-    make_query_grow_small,
-    make_query_refit,
+from vertex_lab.kernel_api import (
+    retained_make_group_query as make_group_query,
+    retained_make_group_pair_filter as make_group_pair_filter,
+    retained_make_query_grow as make_query_grow,
+    retained_make_query_grow_small as make_query_grow_small,
+    retained_make_query_refit as make_query_refit,
 )
-from .tile_contact_geometry import make_prediction_geometry
-from vertex_lab.tile_contact_geometry import make_slot_geometry
+from vertex_lab.kernel_api import (
+    retained_make_prediction_geometry as make_prediction_geometry,
+)
+from vertex_lab.kernel_api import make_slot_geometry
 import torch
 from dataclasses import fields
 from vertex_lab.tile_types import ContactSlots
 from vertex_lab.fields import Field
-from .tile_grouped_cache import (
-    make_group_commit,
-    make_group_prefix,
-    make_group_scatter,
-    make_group_filter,
+from vertex_lab.kernel_api import (
+    retained_make_group_commit as make_group_commit,
+    retained_make_group_prefix as make_group_prefix,
+    retained_make_group_prefix_tiles as make_group_prefix_tiles,
+    retained_make_group_prefix_offsets as make_group_prefix_offsets,
+    retained_make_group_scatter as make_group_scatter,
+    retained_make_group_filter as make_group_filter,
 )
 
 
@@ -29,9 +33,9 @@ class GroupedCache:
         self.batch, self.cache = (batch, cache)
         self.level_maps = []
         w = batch.worlds[0]
-        self.triangles = len(w.model.surface_triangles)
-        self.groups = self.triangles + len(w.model.surface_edges)
-        self.wide = max(w.n, len(w.model.surface_edges)) >= 1 << 25
+        self.triangles = len(w.model.collision_triangles)
+        self.groups = max(1, self.triangles + len(w.model.collision_edges))
+        self.wide = max(w.n, len(w.model.collision_edges)) >= 1 << 25
         W, P, G = (batch.size, cache.capacity, self.groups)
         B = (P + 127) // 128
         self.raw = torch.empty((W, P, 4), dtype=torch.int32, device="cuda")
@@ -55,7 +59,17 @@ class GroupedCache:
             sum((x[1] for x in w.tree_specs)),
             self.wide,
         )
-        self.prefix = make_group_prefix(W, G)
+        self.prefix_totals = None
+        self.prefix_offsets = None
+        if G > 256:
+            self.prefix_totals = torch.empty(
+                (W, (G + 255) // 256, 2), dtype=torch.int32, device="cuda"
+            )
+            batch.storage["grouped_prefix_totals"] = self.prefix_totals
+            self.prefix = make_group_prefix_tiles(W, G)
+            self.prefix_offsets = make_group_prefix_offsets(W, G)
+        else:
+            self.prefix = make_group_prefix(W, G)
         self.scatter = make_group_scatter(W, w.n, P, G, self.wide)
         self.filter_kernel = make_group_filter(
             W, w.n, w.ni, P, G, self.triangles, self.wide
@@ -83,7 +97,7 @@ class GroupedCache:
         kind, nn, _ = w.tree_specs[index]
         total = sum((x[1] for x in w.tree_specs))
         offset = sum((x[1] for x in w.tree_specs[:index]))
-        ne = len(w.model.surface_edges)
+        ne = len(w.model.collision_edges)
         config = dict(
             worlds=b.size,
             n=w.n,
@@ -97,17 +111,55 @@ class GroupedCache:
             total_nodes=total,
             tile=128,
         )
+        # Both rank order and subtree intervals depend only on immutable BVH
+        # topology. Reuse them for prediction and every dirty query.
+        import numpy as np
+        from .query_plan import build_query_plan
+        from vertex_lab.morton import query_order
+
+        trees = b.trees[index][0].view(b.size, nn, 4).cpu().numpy()
+        query_count = int(w.header[Field.collision_vertex_count])
+        # Sort execution identities only. Rigid proxy/body/joint IDs and all
+        # persistent contact identities remain unchanged. Preparation is outside
+        # capture, and ordering adds no kernels to a step or dirty query.
+        query_ids = [
+            query_order(world, kind, tree) for world, tree in zip(b.worlds, trees)
+        ]
+        query_plan = torch.as_tensor(
+            np.stack(
+                [
+                    build_query_plan(
+                        tree, ids, 8 if kind == 0 else 2, symmetric=kind == 1
+                    )
+                    for tree, ids in zip(trees, query_ids)
+                ]
+            ),
+            device="cuda",
+        )
         traverse = make_group_query(
-            **config, node_offset=offset, interleave=False, curved=b.curved
+            **config,
+            node_offset=offset,
+            interleave=False,
+            curved=b.curved,
+            query_vertices=query_count,
+            query_plan=query_plan,
         )
         filt = make_group_pair_filter(
-            **config, groups=self.groups, triangles=self.triangles
+            **config,
+            groups=self.groups,
+            triangles=self.triangles,
+            search_delta=b.search_delta,
         )
+        if traverse.leaf_pairs != filt.leaf_pairs:
+            raise RuntimeError(
+                "BVH query/filter artifact ABIs differ; rebuild both operations together"
+            )
         owner = self
 
         class Query:
             def __init__(self):
                 self.traverse, self.pair_filter = traverse, filt
+                self.plan = query_plan
                 self.rows = (
                     rows
                     if rows is not None
@@ -233,7 +285,15 @@ class GroupedCache:
 
     def __call__(self, state, predict):
         c = self.cache
-        self.prefix(c.control, self.counts, self.offsets, self.ordinals)
+        if self.prefix_offsets is None:
+            self.prefix(c.control, self.counts, self.offsets, self.ordinals)
+        else:
+            self.prefix(
+                c.control, self.counts, self.offsets, self.ordinals, self.prefix_totals
+            )
+            self.prefix_offsets(
+                c.control, self.offsets, self.ordinals, self.prefix_totals
+            )
         self.scatter(
             c.control,
             self.raw,

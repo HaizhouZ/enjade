@@ -27,7 +27,7 @@ def contact(radius, friction):
         stiffness=1600,
         beta=1000,
         damping=0,
-        capacity=4096,
+        capacity=0,
         plane_friction=friction,
         plane_damping=0,
     )
@@ -197,7 +197,7 @@ def build(case):
         )
         # The swept broad phase can enumerate nearly every primitive pair on
         # these small folded sheets; bound the workspace without changing radius.
-        m.contact.capacity = 262144
+        m.contact.capacity = 0
         if not grasp:
             bodies = (
                 [

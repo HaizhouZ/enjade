@@ -2,14 +2,21 @@
 """Small joint rows contribute to the existing rigid PCG without a global matrix."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .tile_joint_math import joint_geometry_gpu
-from .fields import Field
 from .precompute_math import sym_index
 
 
-@jit
-def make_joint_state(worlds, bodies, joints, nf, layout, mode):
+from vertex_lab.kernel_api import (
+    make_joint_state as make_joint_state,
+    make_joint_contribute as make_joint_contribute,
+)
+
+
+def joint_state_program(mode):
+    worlds, bodies, joints, nf = (
+        T.dynamic(name) for name in ("worlds", "bodies", "joints", "nf")
+    )
+
     @T.prim_func
     def main(
         Pose: T.Tensor((worlds, bodies, 7), "float32"),
@@ -26,6 +33,7 @@ def make_joint_state(worlds, bodies, joints, nf, layout, mode):
         F: T.Tensor((worlds, nf), "float32"),
         Diagnostic: T.Tensor((worlds, 3), "int32"),
         Status: T.Tensor((worlds, 3), "int32"),
+        dt_offset: T.int32,
     ):
         with T.Kernel(joints, worlds, threads=32) as (joint, w):
             for lane in T.Parallel(1):
@@ -38,7 +46,7 @@ def make_joint_state(worlds, bodies, joints, nf, layout, mode):
                     joint_geometry_gpu(
                         Pose, Ids, Frames, Params, w, joint, C, J, q, g, valid
                     )
-                    dt = F[w, layout[Field.dt]]
+                    dt = F[w, dt_offset]
                     angle = T.alloc_var("float32", init=q[0])
                     if Ids[joint, 2] == 1:
                         reference = (
@@ -105,9 +113,8 @@ def joint_action_row(Ids, Jacobian, Weight, Direction, soft_n, joint, w, r, out)
     out[0] *= Weight[w, joint, r]
 
 
-@jit
-def make_joint_contribute(worlds, bodies, joints, soft_n, mode):
-    size = soft_n + 2 * bodies
+def joint_contribute_program(mode):
+    worlds, joints, size = (T.dynamic(name) for name in ("worlds", "joints", "size"))
 
     @T.prim_func
     def main(
@@ -117,6 +124,7 @@ def make_joint_contribute(worlds, bodies, joints, soft_n, mode):
         Response: T.Tensor((worlds, joints, 13), "float32"),
         Direction: T.Tensor((size, 3, worlds), "float32"),
         Partial: T.Tensor((worlds, 2 * joints, 27), "float32"),
+        soft_n: T.int32,
     ):
         with T.Kernel(joints, worlds, threads=32) as (joint, w):
             for lane in T.Parallel(1):

@@ -2,9 +2,14 @@
 """DAT divide planes with rigid-curve bounds, accepted once per whole body."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
 from .retained_dat.tile_dat_geometry import apply_geometry
+
+
+from vertex_lab.kernel_api import (
+    make_body_dat as make_body_dat,
+    make_body_plane_dat as make_body_plane_dat,
+)
 
 
 @T.macro
@@ -107,9 +112,10 @@ def body_dat_pair(e, I, F, D, Factors, geom, Curve, BodyFactors, w):
                 T.atomic_min(Factors[ids[h]], accepted[0])
 
 
-@jit
-def make_body_dat(worlds, n, ni, nf, bodies, cap):
-    jobs = min(max(1, 128 // worlds) if n <= 1024 else 8, T.ceildiv(cap, 128))
+def body_dat_program():
+    worlds, n, ni, nf, bodies, cap = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "bodies", "cap")
+    )
 
     @T.prim_func
     def main(
@@ -120,6 +126,7 @@ def make_body_dat(worlds, n, ni, nf, bodies, cap):
         Geometry: T.Tensor((worlds, cap, 10), "float32"),
         Curve: T.Tensor((worlds, n, 5), "float32"),
         BodyFactor: T.Tensor((worlds, bodies), "float32"),
+        jobs: T.int32,
     ):
         with T.Kernel(jobs, worlds, threads=128) as (block, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
@@ -145,16 +152,22 @@ def make_body_dat(worlds, n, ni, nf, bodies, cap):
     return main
 
 
-@jit
-def make_body_plane_dat(worlds, n, soft_n, bodies, ni, nf, layout, planes):
+def body_plane_dat_program():
+    worlds, n, ni, nf, bodies, plane_storage = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "bodies", "plane_storage")
+    )
+
     @T.prim_func
     def main(
         I: T.Tensor((worlds, ni), "int32"),
         F: T.Tensor((worlds, nf), "float32"),
         Curve: T.Tensor((worlds, n, 5), "float32"),
-        Table: T.Tensor((worlds, max(1, planes), 22), "float32"),
+        Table: T.Tensor((worlds, plane_storage, 22), "float32"),
         Factor: T.Tensor((worlds, bodies), "float32"),
+        soft_n: T.int32,
+        planes: T.int32,
     ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(T.ceildiv((n - soft_n) * worlds, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 task = block * 128 + lane

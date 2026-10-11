@@ -1,8 +1,15 @@
 """Maintain identity-ordered contact CSR by merging births into surviving order."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .fields import Field
+
+
+from vertex_lab.kernel_api import (
+    make_contact_order as make_contact_order,
+    make_serial_contact_order as make_serial_contact_order,
+    make_stage_survivors as make_stage_survivors,
+    make_parallel_contact_order as make_parallel_contact_order,
+)
 
 
 @T.macro
@@ -42,6 +49,7 @@ def order_vertex(
     layout,
     world,
     vertex,
+    preserve_csr=False,
 ):
     if vertex < n and control[world, 3] != 0:
         lo = integers[world, layout[Field.contact_offsets] + vertex]
@@ -94,7 +102,7 @@ def order_vertex(
         old_offsets[world, 0, vertex] = lo
         if vertex == n - 1:
             old_offsets[world, 0, n] = hi
-    elif vertex < n:
+    elif vertex < n and not preserve_csr:
         # Prediction can reuse the packed CSR; reconstruct from
         # persistent ordinals without sorting unchanged contacts.
         clean_lo = old_offsets[world, 0, vertex]
@@ -103,8 +111,9 @@ def order_vertex(
             integers[world, layout[Field.contact_inc] + pos] = work[world, pos]
 
 
-@jit
-def make_serial_contact_order(worlds, n, ni, cap, layout, tile=128):
+def serial_contact_order_program(tile=128, preserve_csr=False):
+    worlds, n, ni, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "cap"))
+
     @T.prim_func
     def order_contacts(
         integers: T.Tensor((worlds, ni), "int32"),
@@ -115,6 +124,7 @@ def make_serial_contact_order(worlds, n, ni, cap, layout, tile=128):
         work: T.Tensor((worlds, 8 * cap), "int32"),
         births: T.Tensor((worlds, n), "int32"),
     ):
+        layout = T.make_tensor(integers.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(T.ceildiv(n * worlds, tile), threads=128) as block:
             for lane in T.Parallel(tile):
                 task = block * tile + lane
@@ -132,13 +142,15 @@ def make_serial_contact_order(worlds, n, ni, cap, layout, tile=128):
                     layout,
                     world,
                     vertex,
+                    preserve_csr,
                 )
 
     return order_contacts
 
 
-@jit
-def make_stage_survivors(worlds, n, ni, cap, layout):
+def stage_survivors_program():
+    worlds, n, ni, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "cap"))
+
     @T.prim_func
     def stage_survivors(
         integers: T.Tensor((worlds, ni), "int32"),
@@ -146,6 +158,7 @@ def make_stage_survivors(worlds, n, ni, cap, layout):
         old_offsets: T.Tensor((worlds, 2, n + 1), "int32"),
         work: T.Tensor((worlds, 8 * cap), "int32"),
     ):
+        layout = T.make_tensor(integers.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(n, worlds, threads=128) as (vertex, world):
             prefix = T.alloc_shared((128,), "int32")
             base = T.alloc_shared((1,), "int32")
@@ -187,8 +200,9 @@ def make_stage_survivors(worlds, n, ni, cap, layout):
     return stage_survivors
 
 
-@jit
-def make_parallel_contact_order(worlds, n, ni, cap, layout):
+def parallel_contact_order_program(preserve_csr=False):
+    worlds, n, ni, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "cap"))
+
     @T.prim_func
     def order_contacts_parallel(
         integers: T.Tensor((worlds, ni), "int32"),
@@ -199,6 +213,7 @@ def make_parallel_contact_order(worlds, n, ni, cap, layout):
         work: T.Tensor((worlds, 8 * cap), "int32"),
         births: T.Tensor((worlds, n), "int32"),
     ):
+        layout = T.make_tensor(integers.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(n, worlds, threads=128) as (vertex, world):
             lo = integers[world, layout[Field.contact_offsets] + vertex]
             hi = integers[world, layout[Field.contact_offsets] + vertex + 1]
@@ -300,7 +315,7 @@ def make_parallel_contact_order(worlds, n, ni, cap, layout):
                         old_offsets[world, 0, vertex] = lo
                         if vertex == n - 1:
                             old_offsets[world, 0, n] = hi
-            else:
+            elif not preserve_csr:
                 clean_lo = old_offsets[world, 0, vertex]
                 clean_hi = old_offsets[world, 0, vertex + 1]
                 for step in T.serial(T.ceildiv(clean_hi - clean_lo, 128)):
@@ -314,18 +329,9 @@ def make_parallel_contact_order(worlds, n, ni, cap, layout):
     return order_contacts_parallel
 
 
-def make_contact_order(worlds, n, ni, cap, layout, tile=128):
-    # Small proxy meshes concentrate thousands of contacts on a few vertices.
-    # Preserve the established large-mesh schedule until measured independently.
-    if n <= 1024:
-        stage = make_stage_survivors(worlds, n, ni, cap, layout)
-        parallel = make_parallel_contact_order(worlds, n, ni, cap, layout)
+def reuse_serial_contact_order_program(tile=128):
+    return serial_contact_order_program(tile, preserve_csr=True)
 
-        def order(integers, keys, control, old_offsets, rank, work, births):
-            # Old and new vertex spans can overlap across blocks. Finish all old
-            # reads before either half of work is reused by the parallel sorter.
-            stage(integers, control, old_offsets, work)
-            parallel(integers, keys, control, old_offsets, rank, work, births)
 
-        return order
-    return make_serial_contact_order(worlds, n, ni, cap, layout, tile)
+def reuse_parallel_contact_order_program():
+    return parallel_contact_order_program(preserve_csr=True)

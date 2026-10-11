@@ -109,7 +109,7 @@ def membrane_tangent_coefficients(geometry, mu, s, normal, correction):
 
 
 @T.macro
-def membrane_prepared(element, material, dt, system, geometry):
+def membrane_prepared(element, material, dt, system, geometry, tangent=None):
     """Membrane force/tangent from current corners and prepared material data."""
     order = element.corner
     p = material.rest_inverse
@@ -159,7 +159,13 @@ def membrane_prepared(element, material, dt, system, geometry):
             dj[k] = g0[k] * m0 + g1[k] * m1
         normal = T.alloc_local((3,), "float32")
         correction = T.alloc_local((5,), "float32")
-        membrane_tangent_coefficients(geometry, mu, s, normal, correction)
+        if tangent is None:
+            membrane_tangent_coefficients(geometry, mu, s, normal, correction)
+        else:
+            for i in T.unroll(3):
+                normal[i] = tangent[i]
+            for i in T.unroll(5):
+                correction[i] = tangent[3 + i]
         diag = T.alloc_var(
             "float32",
             init=correction[3] * (m0 * m0 + m1 * m1),

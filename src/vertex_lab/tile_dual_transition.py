@@ -2,16 +2,30 @@
 """One world block joins adjacent vertex/body publications at DAT boundaries."""
 
 import tilelang.language.common as T
-from .tile_backend import jit
 from .tile_dual_local_pcg import dual_state_point
 from .tile_body_state import body_state_point, body_point
 
 
-@jit
-def make_dual_transition(
-    worlds, n, ni, nf, bodies, soft_n, layout, planes, mode, threads
-):
-    size = soft_n + 2 * bodies
+from vertex_lab.kernel_api import (
+    make_dual_transition as make_dual_transition,
+)
+
+
+def dual_transition_program(mode, threads):
+    worlds, n, ni, nf, bodies, size, proxies, plane_storage = (
+        T.dynamic(x)
+        for x in (
+            "worlds",
+            "n",
+            "ni",
+            "nf",
+            "bodies",
+            "size",
+            "proxies",
+            "plane_storage",
+        )
+    )
+    soft_n = n - proxies
     body_mode = dict(
         trial_step="trial",
         anchor_bind="motion",
@@ -33,7 +47,7 @@ def make_dual_transition(
         Velocity: T.Tensor((worlds, n, 3), "float32"),
         Status: T.Tensor((worlds, 3), "int32"),
         Diagnostic: T.Tensor((worlds, 3), "int32"),
-        PlaneTable: T.Tensor((worlds, max(1, planes), 22), "float32"),
+        PlaneTable: T.Tensor((worlds, plane_storage, 22), "float32"),
         Mode: T.Tensor((bodies,), "int32"),
         Committed: T.Tensor((worlds, bodies, 7), "float32"),
         Prior: T.Tensor((worlds, bodies, 7), "float32"),
@@ -49,9 +63,11 @@ def make_dual_transition(
         Force: T.Tensor((worlds, bodies, 3), "float32"),
         Params: T.Tensor((worlds, bodies, 10), "float32"),
         Displacement: T.Tensor((size, 3, worlds), "float32"),
-        Local: T.Tensor((n - soft_n, 3, worlds), "float32"),
+        Local: T.Tensor((proxies, 3, worlds), "float32"),
         Curve: T.Tensor((worlds, n, 5), "float32"),
+        planes: T.int32,
     ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(worlds, threads=threads) as w:
             for v in T.Parallel(threads):
                 if v < n:
