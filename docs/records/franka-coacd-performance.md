@@ -1,6 +1,8 @@
 # Franka CoACD performance experiment
 
-最新：用户已明确C/D外端位置，文末“C/D factor revalidation completed”记录19组新运行及已有轨迹复测。持续交错求和、DAT、RF、阻尼和历史干预均可在C区改变拱起；此前未定位部位时的排除结论不得继续使用。生产代码本轮未改。
+2026-10-14 结果目录清理：按用户要求仅保留综合网页引用的视频、双 Franka 封口沙袋与 Franka 倒水两个 MPM 视频，以及 Franka 成功结果/旧基准数据。下文历史 results 路径是当时证据的位置，许多中间实验现已删除，不再表示文件仍可用。当前保留清单与文件哈希在 `results/cleanup-manifest.json`；清理不关闭未解决问题。
+
+2026-10-12 诊断更新：用户已明确C/D外端位置，文末“C/D factor revalidation completed”记录19组新运行及已有轨迹复测。持续交错求和、DAT、RF、阻尼和历史干预均可在C区改变拱起；此前未定位部位时的排除结论不得继续使用。生产代码本轮未改。
 
 2026-10-12 comprehensive conclusion audit (user: “重新核对所有结论”). Scope: all conclusions used to explain or declare resolution of the Franka cloth visual/contact regression, including baseline/material comparability, production vs private variants, normal/tangent terminology, RF/FP64, DAT, friction, damping, grasp gates, remote/contacting primitives and performance-to-video extrapolation. Historical measurements outside this symptom are checked for scope rather than silently converted into a new benchmark request.
 - [x] Recompute old/current/faulty/perturbed trajectory comparisons and verify source/input provenance; execute the unmodified production fold entry point again.
@@ -3126,3 +3128,10 @@ GPU指令核验：用cuobjdump比较清理前后每个保留kernel的指令及�
 - [x] 核对保留文档本地链接、示例导入模块/符号、差异空白及变更范围。
 
 保留当前算法合同、数学定义、独立VBD/MPM、用户要求暂留的MPM–FEM，以及本记录的原始测量与未解决问题。未改生产源码、物理配置、GPU产物或数值规则；唯一Python差异是测试报告中的合同路径字符串。CLEANUP-PCG-01、CLEANUP-INPUT-01及contact-existing-key-rebirth仍open，7ms目标仍未达。删除清单和静态核对结果在results/docs-cleanup-20261014；本轮仅文档及报告元数据清理，不重跑仿真或宣称性能变化。
+
+
+## 2026-10-14：清理结果目录
+
+用户要求保留Franka成功结果、综合网页的视频，并进一步限定额外MPM只保留沙袋和Franka倒水。最终保留网页及子页引用的17个视频、双Franka封口沙袋与Franka倒水2个视频，共19个；两个MPM视频已加入原综合网页。保留最新普通/近胶囊/远胶囊各1260帧完整数据、旧成功结果和20×5参考数据，保留原报告身份，不把边缘未对齐的折布报告改成passed。
+
+结果目录由约26GiB降至258MiB。删除中间源码副本、旧编译库、性能trace、调试快照、重复渲染及未列入范围的视频。156份保留文件的内容哈希核对通过（综合网页仅新增两张MPM视频卡）；4个网页的83处本地引用有效，15个软链接有效，19个视频均通过ffprobe。生产源码及安装的AOT/PCG产物未变。当前未解决项仍open；历史细节以本记录和Git为准，已删除的原始结果不能再宣称可直接复验。
