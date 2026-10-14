@@ -26,11 +26,9 @@ PYTHONPATH=src .venv/bin/python tests/motosim/render.py results/motosim/two_grip
 
 `check_inputs.py`需要本地记录的源文件，用于验证源哈希、双机器人正净间隙/支承高度/真实重力补偿与分阶段连续控制；正常run和render不需要源仓库。视频从保存的anchor渲染，不插入假运动。
 
-迁移壳的板弯曲模量按每条内部边映射为原生输入 `B*L/(A0+A1)`，角能量系数与源模型一致；`check_inputs.py`逐边验证。`cloth_sandwich`物理接触margin为0.5mm，DAT动态运动覆盖规则不变。显式body场景在slot匹配前去重同批等价物理响应，report分别记录raw/unique physical contacts；这不减少DAT安全候选，不引入trial回溯。
+迁移壳的板弯曲模量按每条内部边映射为原生输入 `B*L/(A0+A1)`，角能量系数与源模型一致；`check_inputs.py`逐边验证。`cloth_sandwich`物理接触margin为0.5mm，DAT动态运动覆盖规则不变。接触由统一最近特征 ID 去重并管理历史；DAT 候选保持独立覆盖，不由力接触集合代替。
 
 数值回归：`check_membrane_geometry.py`覆盖166组膜面积/力/action/逆块输入，包括64组任意方向精确共线输入；当前统一身份几何检查在`tests/body/check_contact_identity_geometry.py`，历史归属与发布对照在`tests/performance/check_contact_identity.py`和`check_contact_publication.py`；旧浮点响应匹配和native resident/RF测试入口已移除。
-
-独立步长实验可用 `run.py cloth_sandwich --cheap-trial --output <新目录>` 显式安装；默认关闭，仅在测试目录实现。它同时评估8个步长，用分段法向接触功替换冻结二次模型中的法向项，不重复材料装配。`check_cheap_trial.py`核对FP64公式及冻结失败状态，实验合同见 `docs/contracts/cheap-trial-globalization-experiment.md`。当前100帧结果减轻了撞击形变，但仍未通过原形变验收，不能当作生产修复；完整非线性摩擦、刚体转动及下一轮接触几何刷新不在该评分模型的保证范围内。
 
 整套顺序运行（保留失败，最后统一返回非零码）：
 
@@ -46,15 +44,7 @@ PYTHONPATH=src .venv/bin/python tests/motosim/suite.py --output results/motosim-
 
 双状态DAT采用相对运动的两pass单调接受传播；仍使用anchor检测、从上次anchor走向独立trial，最后仅发布anchor一次。第三方约束参与传播，避免固定分离平面对共同运动的独立截断。数学和工作流见`docs/math/dual-state-dat.md`及`docs/contracts/dual-state-dat-acceptance.md`。原生VBD的DAT不变。
 
-历史四pass生产回归在`results/contact-persistence/dual-dat-final-precise-*`：同一高刚度抓取输入、20×5RF、dt1/120，204帧通过，49/49保持帧双侧承载，最大布边长比1.2838931、无手指翻转。sandwich100帧独立几何/材料audit通过，最大边长比1.0895848、最小面积比.9399943。W8短程完整solver图回放与W1/W8接受规则测试通过，不代表W8完整204帧或所有迁移场景都已重测。
-
-接受准备与候选几何融合，第二pass只处理可能限步的候选，小模型接受量驻留shared双缓冲；明确证明不限制的候选使用保守快速判定。可能限步的方向/曲线系数与法向修复保留FP64。传播预算用定向舍入FP32；精确定义、同步和大型模型调度见接受合同。旧weighted-grasp的9.735764倍拉伸属于固定平面接受对照，旧dual-dat-grasp的1.5196153倍属于未优化相对接受，均不冒充当前结果。
-
-历史四pass测量：Nsight同入口W1 sandwich六次graph整帧中位：旧固定平面7.80ms、最初相对接受10.50ms、当前7.56ms；DAT标记下kernel合计分别1.44/3.49/1.62ms。当前整帧回到旧测量水平，单独DAT仍有.18ms额外成本；范围重叠，不把小幅中位差声称为稳定加速，不外推大抓取或W8性能。原始trace、逐range归因与最终汇总`dual-dat-final-precise-summary.json`保留。
-
-两阶段DAT（2026-10-05修复）：`run_moving_plane.py`保留历史命令入口，但现在与生产共用两pass跨侧相对运动接受，身份`relative-motion-monotone-2-pass`。原独立移动平面预算导致刚指拉伸回归，已撤销；不再运行另一套平面分配算法。合同见`docs/contracts/dual-state-dat-acceptance.md`。完整刚指回归还必须检查最大边长比、目标滞后及左右高度差，不能只以hold通过验收。
-
-2026-10-05运动对照：双机器人与sandwich默认20×10 RF，groundcloth为20×5 RF/初始AL刚度100；材料与接触阻尼均未更改。`analyze_motion.py <目录> --reference <对照目录> --start-time <秒> --plot <输出PNG>`按物理dt量化accepted布顶点的有限差分加速度、最高点和边长比。加速度包含真实驱动/撞击，数值降低不是物理正确性证明；完整原/新轨迹与当前视频保存在`results/cloth-oscillation-fix/`。
+接受准备与候选几何融合，第二pass只处理可能限步的候选，小模型接受量驻留shared双缓冲；明确证明不限制的候选使用保守快速判定。可能限步的方向/曲线系数与法向修复保留FP64。传播预算用定向舍入FP32；精确定义、同步和大型模型调度见接受合同。
 
 材料输入对照可显式指定 `--membrane-scale 0.25`、`--bending-scale 10`，默认均为1。膜倍率同时作用于两个Lamé系数，弯曲倍率作用于已映射hinge刚度；质量、厚度、阻尼、接触与预算不变，实际E/B及基准倍率写入run.json。该参数试验不替换场景默认值。历史四组材料对比、固定路径布边绘图与网格细化脚本已归档到 `results/diagnostic-source-20261005/`，不作为当前回归入口。
 

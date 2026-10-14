@@ -3,7 +3,7 @@
 机器人沿用 `Simulation` + 双状态 LocalPCG/RF + DAT。关节连杆是动态刚体，不是每帧写入规定姿态；关节限位和effort/速度饱和均不启用。
 
 ```python
-from vertex_lab.common.robot import load_urdf
+from vertex_lab.model.robot import load_urdf
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
@@ -43,7 +43,7 @@ PYTHONPATH=src .venv/bin/python scripts/simulate_robot.py tests/robot/fixtures/a
 
 `examples/franka_cloth.py` 使用七轴动态机械臂和两个独立驱动的动态手指；只写关节驱动目标和重力前馈，不设置动态body位姿。资产位于 `examples/assets/panda/`，包含来源、网格简化说明和许可证。原URDF的手指mimic在派生场景资产中明确改为两个独立驱动，通用加载器仍拒绝mimic。
 
-示例依赖 `.[robot,test,render]`；渲染另需 ffmpeg。试验会保存完整model、motion、run、report和accepted trajectory，失败报告保留，不当作成功演示。预算和网格密度可通过参数指定，不修改生产默认值。默认预算按用户要求固定为 **20×5+RF、dt=1/120 s、300帧（原2.5秒动作）**，当前完整抓取验收尚未通过，失败时入口返回非零状态。37cm、41×41顶点，材料配置保持膜刚度200 N/m、弯曲刚度7.111111e-7 N·m，属于柔性布料示例，不是原高刚度布基准。膜/弯曲耗散时间仍为1ms/10ms、接触阻尼为零。此前4.6秒10×10结果不能作为此预算/动作的通过证据。当前状态和失败诊断见 `docs/records/robot-articulation.md`。
+示例依赖 `.[robot,test,render]`；渲染另需 ffmpeg。运行保存模型、控制输入、配置、报告及 accepted 轨迹；完整验收以本次报告为准。默认使用20×5+RF，材料来自上述配置文件。折布用例的已验证范围和当前未解决项见[项目说明](../README.md#当前-franka-折布示例)。
 
 ```sh
 PYTHONPATH=src .venv/bin/python examples/franka_cloth.py --output results/franka-cloth

@@ -1,10 +1,10 @@
 # MPM Lite
 
-The native `vertex_lab.solver.mpm_lite` component implements3D implicit MPM Lite with8-color grid VBD. It follows Feng et al.'s particle→center→grid and grid→center→particle sequence. The nonlinear solve does not access particles. Material is compressible neo-Hookean with log-volume energy; it is not a port of the reference demo's Hencky plasticity law.
+The native `vertex_lab.model.mpm_lite` component implements3D implicit MPM Lite with8-color grid VBD. It follows Feng et al.'s particle→center→grid and grid→center→particle sequence. The nonlinear solve does not access particles. Material is compressible neo-Hookean with log-volume energy; it is not a port of the reference demo's Hencky plasticity law.
 
 ```python
 import numpy as np
-from vertex_lab.solver.mpm_lite import MPMLite, MPMMaterial, MPMSettings
+from vertex_lab.model.mpm_lite import MPMLite, MPMMaterial, MPMSettings
 
 h = 1 / 32
 local = (np.indices((12, 12, 12)).reshape(3, -1).T + 0.5) * (h / 2)

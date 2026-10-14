@@ -3113,3 +3113,16 @@ GPU指令核验：用cuobjdump比较清理前后每个保留kernel的指令及�
 | CLEANUP-PCG-01 | P2 | 小型双层布PCG首帧diagnostic失败；当前复现，原始源码也间歇复现，尚未定位根因 | results/naming-cleanup-20261014/identity-before.log、identity-before-evidence.log、identity-current-evidence.log、identity-stages.log | 独立定位PCG diagnostic来源与初始存储/捕获敏感性；不改容差、不靠冗余分配掩盖 | open | |
 
 本轮清理未解决CLEANUP-INPUT-01，未更改材料、摩擦、DT、DAT、接触历史或数值求和规则。打包前清除14份已被当前清单淘汰的原生库文件；旧证据通过硬链接保存在本次before目录，不进入安装包。
+
+
+## 2026-10-14：删除过时文档
+
+用户要求：删除过时的文档，延续当前源码整理范围。
+
+- [x] 删除10份已撤销、已完成或依赖旧实现的实验/诊断合同：移动平面、共同运动设计实验、撞击诊断、首夹诊断、CoACD凸体基准、旧抓取回归诊断、Newton对照、响应去重诊断、滑动切向实验、trial接受消融。
+- [x] 删除旧primitive交接与旧BSR恢复记录；当前入口和限制保留在README，历史版本可由Git追溯。
+- [x] 删除布局合同中已移除的整块接触刷新实验及被现搜索合同替代的祖先提前终止说明；清除MotoSim说明中的失效实验命令和旧四pass结果。
+- [x] 修正材料、机器人、MPM使用说明的model导入路径及fold源码选择说明；更新相对DAT测试输出的合同路径。
+- [x] 核对保留文档本地链接、示例导入模块/符号、差异空白及变更范围。
+
+保留当前算法合同、数学定义、独立VBD/MPM、用户要求暂留的MPM–FEM，以及本记录的原始测量与未解决问题。未改生产源码、物理配置、GPU产物或数值规则；唯一Python差异是测试报告中的合同路径字符串。CLEANUP-PCG-01、CLEANUP-INPUT-01及contact-existing-key-rebirth仍open，7ms目标仍未达。删除清单和静态核对结果在results/docs-cleanup-20261014；本轮仅文档及报告元数据清理，不重跑仿真或宣称性能变化。

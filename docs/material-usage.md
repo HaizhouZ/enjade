@@ -3,9 +3,9 @@
 使用 MotoSim 的“命名材料 → 网格 → 物体绑定”方式。下面得到现有 `Model`，可以交给 VBD，也可以和机器人一起交给双状态 PCG。材料转换只发生在建模阶段。
 
 ```python
-from vertex_lab.common.cloth import rectangular_cloth_mesh
-from vertex_lab.common.model import ContactSettings
-from vertex_lab.common.modeling import SceneBuilder
+from vertex_lab.model.cloth import rectangular_cloth_mesh
+from vertex_lab.model.model import ContactSettings
+from vertex_lab.model.modeling import SceneBuilder
 
 vertices, faces = rectangular_cloth_mesh((0.2, -0.18, 0.0005), n=41, size=0.37)
 model = (
@@ -21,7 +21,7 @@ model = (
         bending_damping_time=0.01,    # s；省略时为 0
     )
     .add_mesh("sheet", vertices, faces)
-    .add_shell_object("common.cloth", "sheet", "fabric", pinned_vertices=[])
+    .add_shell_object("cloth", "sheet", "fabric", pinned_vertices=[])
     .add_plane("ground")
     .build(contact=ContactSettings(radius=0.0005, margin=0.001))
 )
@@ -46,12 +46,10 @@ Franka 材料唯一配置在 `configs/franka/cloth.json`。通过 `--material pa
 
 ### 固定参数的网格细化
 
-折布示例 `examples/franka_fold.py` 的 `--grid 41` / `--grid 75` 只改变分辨率；`configs/franka/fold-cloth.json` 的材料、37cm几何、碰撞半径、控制、dt和20×5预算保持不变。运行该隔离示例仍需显式提供已准备的 `--source`。它不是完成了网格无关接触的开关。
+折布示例 `examples/franka_fold.py` 的 `--grid 41` / `--grid 75` 只改变分辨率；`configs/franka/fold-cloth.json` 的材料、37cm几何、碰撞半径、控制、dt和20×5预算保持不变。示例默认使用当前 `src/`，`--source` 仅用于显式选择另一份源码。它不是完成了网格无关接触的开关。
 
 材料缩放回归：`.venv/bin/python tests/check_cloth_refinement.py`。比较21/41/75网格的总质量、同一仿射拉伸能量、度量变化率耗散及同一圆柱弯曲能量，报告保存于 `results/cloth-refinement/material-audit.json`。质量按参考面积集中、膜能按三角形参考面积积分、弯曲按参考边长和邻接面积换算，无需按顶点数调整材料。
 
 完整抓取仍受每接触AL系数、碰撞几何采样、二面角离散方向性和有限迭代残差影响。固定预算不等于固定解误差；当前测试不宣称动态抓取或折叠已网格无关。材料厚度、接触半径和渲染分辨率也是独立量。
 
 面积接触试验：`ContactSettings(reference_area=25e-6)`，单位m²（整模转换cm时库自动按面积换算）。原有stiffness/reference_area是单位面积的惩罚系数，beta、摩擦力和历史也按同一面积解释。所有分辨率使用同一个reference_area，不从顶点数推导。0保留原路径。目前只支持shell＋rigid的双状态PCG；不改DAT或20×5预算，尚不构成完整网格无关性保证。折布例子通过 `--contact-reference-area 0.000025` 明确启用。
-
-实测限制（2026-10-06）：41×41/75×75折布对照中，面积版降低了细网格的拉伸，但同一材料点的末帧跨网格RMS从14.9mm增到27.2mm；没有达成动态网格不敏感目标。默认仍关闭。完整证据见 `docs/records/robot-articulation.md`。

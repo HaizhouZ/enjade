@@ -70,7 +70,7 @@ def main():
                         production_acceptance=True,
                         acceptance_passes=args.passes,
                         old_truncation_computed_but_discarded=False,
-                        contract="docs/contracts/dual-state-dat-motion-experiment.md",
+                        contract="docs/contracts/dual-state-dat-acceptance.md",
                     ),
                     indent=2,
                 )

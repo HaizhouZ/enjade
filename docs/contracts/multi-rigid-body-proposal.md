@@ -106,5 +106,5 @@ resident solver keeps its existing block-local tangent preparation.
 
 ## Collision geometry
 
-Production uses native triangle collision for rigid/FEM coupling. The independent
-primitive migration has been withdrawn; see [primitive handoff](../records/primitive-handoff.md).
+Rigid/FEM coupling uses triangle collision and the supported analytic geometries
+within the same contact and DAT pipeline; see [primitive geometry](primitive-geometry.md).

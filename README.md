@@ -1,15 +1,14 @@
 # vertex_lab
 
-TileLang VBD/AVBD 与 PCG。PCG 使用唯一的 BSR 装配和 RF 求解实现，共用现有材料和接触基础设施；双状态以 trial 求解、以 DAT anchor 提交位置和速度。VBD 使用原生逐色 DAT；双状态 PCG 使用实际 trial-anchor 位移的动态半径 DAT。动态半径 DAT 在 `src/vertex_lab/contact/dat.py`，旧独立 PCG、粗空间实验和历史测试产物已删除。
+TileLang VBD/AVBD 与原生 CUDA BSR＋PCG。PCG 使用唯一的 BSR 装配和 RF 求解实现，共用现有材料和接触基础设施；双状态以 trial 求解、以 DAT anchor 提交位置和速度。VBD 使用原生逐色 DAT；双状态 PCG 使用实际 trial-anchor 位移的动态半径 DAT。动态半径 DAT 在 `src/vertex_lab/contact/dat.py`，旧独立 PCG、粗空间实验和历史测试产物已删除。
 
-## 当前生产版本与交接
+## 当前生产版本
 
 保留原生三角形接触通路及已验证的 AOT、材料装配、PCG/RF、BVH 优化。
 旧独立 shape 调度已移除；解析 primitive 通过原接触与 DAT 框架接入，不使用 GJK。
-`install_local_pcg` / `install_dual_state_local_pcg` 直接安装 PCG；native PCG 执行路径已移除。普通 `Simulation` 仍是独立的 VBD 入口。
+`install_local_pcg` / `install_dual_state_local_pcg` 直接安装 PCG；旧 matrix-free PCG 执行路径已移除。普通 `Simulation` 仍是独立的 VBD 入口。
 多 world 使用现有单 world batch 调度；四面体和 condensed MPM 尚缺 BSR 装配，明确拒绝运行。
 删除前后数值回归和性能状态见[性能记录](docs/records/franka-coacd-performance.md)，不能将旧 frozen BSR 验收当作当前完整场景的速度或质量保证。
-当前状态、运行命令和待办见 [交接文档](docs/records/primitive-handoff.md)。
 
 本机预编译产物位于 `src/vertex_lab/aot/artifacts`，运行时默认加载，不再依赖
 `results/` 中的实验库。产物面向 sm_89，未纳入 Git；新设备需要显式离线构建。
@@ -21,9 +20,11 @@ TileLang VBD/AVBD 与 PCG。PCG 使用唯一的 BSR 装配和 RF 求解实现，
 PYTHONPATH=src .venv/bin/python examples/franka_fold.py --folds 2 --output results/franka-fold
 ```
 
-当前已验证普通、近处胶囊和远处胶囊各1260帧；最新动态行更新与更新前轨迹逐位一致。
+动态行更新版本已验证普通、近处胶囊和远处胶囊各1260帧，轨迹与更新前逐位一致；后续文件整理另验证了182帧前后逐字节一致。
 同输入稀疏/密集帧的 Nsight kernel 时间和为5.451/9.493ms；密集帧 CUDA event约9.43ms，尚未达到7ms。
 接触邻接和BSR结构按变化行更新，PCG仅读取有效条目；数值力和刚度仍每轮更新。
+
+当前未解决：小型双层布 PCG 首帧 diagnostic 间歇失败；历史输入测试的地面摩擦预期与配置不一致；已有接触 ID 重新出生时的历史归属仍待核对。证据与状态见[任务记录](docs/records/franka-coacd-performance.md)，不因文档清理视为解决。
 
 ## 历史抓取输入与诊断
 
