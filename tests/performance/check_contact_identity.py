@@ -13,17 +13,18 @@ parser.add_argument("--baseline-artifacts", type=Path)
 args = parser.parse_args()
 sys.path.insert(0, "src")
 import numpy as np, torch
+
+sys.path.append("tests/body")
 from vertex_lab.model.model import cloth
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from vertex_lab.aot.library import Library
-from vertex_lab.aot.dispatch import bind, argument_names
+from vertex_lab.common.launch import bind
+from vertex_lab.aot.dispatch import argument_names
 from vertex_lab.model.primitive import Primitive
-
-sys.path.append("tests/body")
 from check_rigid import box
 
-library = Library(args.baseline_artifacts or Path("src/vertex_lab/aot/artifacts"))
+library = Library(args.baseline_artifacts or Path("build/native/artifacts"))
 analytic = bool(os.getenv("ANALYTIC"))
 area = bool(os.getenv("AREA"))
 m = cloth(5, size=0.06, height=0.5203, pinned=False, ground=False)
@@ -79,7 +80,7 @@ def refresh(first):
     dedup = dual.retained_dat.response_dedup
     heads = produced["heads"]
     cap = slots.cap
-    assert torch.all(dedup.heads[0, :3 * cap] == -1)
+    assert torch.all(dedup.heads[0, : 3 * cap] == -1)
     assert torch.all(dedup.geometry.view(torch.int32)[0, :, 8:10] == -1)
     free_count = int(slots.tensors["free_count"][0])
     free_slots = slots.tensors["free"][0, :free_count].long()

@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Explicit pressure-dependent sand relaxation of the elastic particle history."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.math import determinant
 from vertex_lab.common.math import inverse3
@@ -142,6 +143,7 @@ def cell_geometry(cell, S, V, h, dt, nc, nn, F):
                 F[i, j] += L[i, k] * S[cell, 3 * k + j]
 
 
+@variants(())
 def unload_program():
     n = T.dynamic("n")
     cells = T.dynamic("cells")
@@ -223,6 +225,7 @@ def unload_program():
     return main
 
 
+@variants(())
 def centers_program():
     cells = T.dynamic("cells")
 
@@ -299,6 +302,7 @@ def centers_program():
     return main
 
 
+@variants(())
 def nodes_program():
     nodes = T.dynamic("nodes")
     cells = T.dynamic("cells")
@@ -374,6 +378,7 @@ def nodes_program():
     return main
 
 
+@variants(())
 def integrate_program():
     nodes = T.dynamic("nodes")
     cells = T.dynamic("cells")
@@ -543,6 +548,7 @@ def integrate_program():
     return main
 
 
+@variants(())
 def load_centers_program():
     nodes = T.dynamic("nodes")
     cells = T.dynamic("cells")
@@ -574,6 +580,7 @@ def load_centers_program():
     return main
 
 
+@variants((False,))
 def load_program(volume_only=False):
     n = T.dynamic("n")
     cells = T.dynamic("cells")

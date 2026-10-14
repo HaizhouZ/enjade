@@ -15,6 +15,5 @@ results/
 *.nsys-rep
 *.ncu-rep
 
-# Explicit AOT build output is distributed in the platform wheel.
-src/vertex_lab/aot/artifacts/
-src/vertex_lab/aot/pcg_artifacts/
+# Native build output stays under build/; wheels are local build products.
+dist/

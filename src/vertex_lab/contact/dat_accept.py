@@ -2,6 +2,7 @@
 # ruff: noqa: E741
 """Dynamic DAT preparation, relative-motion acceptance and count publication."""
 
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.types import DatAcceptance
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
@@ -13,6 +14,7 @@ from vertex_lab.model.body_dat import curve_fraction
 from vertex_lab.contact.dat_contact import closest_triangle, edge_st
 
 
+@variants((True,), (False,))
 def reset_program(reset_sizes=True):
     worlds, ni = (T.dynamic(x) for x in ("worlds", "ni"))
 
@@ -33,6 +35,7 @@ def reset_program(reset_sizes=True):
     return main
 
 
+@variants(())
 def header_program():
     worlds, ni = (T.dynamic(x) for x in ("worlds", "ni"))
 
@@ -48,6 +51,7 @@ def header_program():
     return main
 
 
+@variants(())
 def empty_refresh_program():
     worlds, ni = (T.dynamic(x) for x in ("worlds", "ni"))
     """Publish an empty mesh CSR and retain analytic-plane capacity failures."""
@@ -86,6 +90,7 @@ def empty_refresh_program():
     return main
 
 
+@variants(())
 def initialize_program():
     worlds, ni, extent = (T.dynamic(x) for x in ("worlds", "ni", "extent"))
 
@@ -517,6 +522,9 @@ def plane_accept_point(
         T.atomic_min(Next[w, index], cap)
 
 
+@variants(
+    ("initialize", False), ("planes", False), ("initialize", True), ("planes", True)
+)
 def vectors_program(mode, analytic=False):
     worlds, n, ni, nf, extent, curve_n, plane_storage, body_storage = (
         T.dynamic(x)
@@ -774,6 +782,7 @@ def relax_world(
             BodyFactors[w, v - n] = accepted[0, v]
 
 
+@variants((), policy="grouped_jit")
 def relax_program():
     worlds, n, ni, nf, cap, extent, body_storage = (
         T.dynamic(x)
@@ -813,6 +822,7 @@ def relax_program():
     return main
 
 
+@variants((), policy="grouped_jit")
 def relax_count_program():
     worlds, n, ni, nf, cap, extent, body_storage = (
         T.dynamic(x)
@@ -855,6 +865,32 @@ def relax_count_program():
     return main
 
 
+@variants(
+    (32, False, False),
+    (32, True, False),
+    (64, False, False),
+    (64, True, False),
+    (128, False, False),
+    (128, True, False),
+    (256, False, False),
+    (256, True, False),
+    (512, False, False),
+    (512, True, False),
+    (1024, False, False),
+    (1024, True, False),
+    (32, False, True),
+    (32, True, True),
+    (64, False, True),
+    (64, True, True),
+    (128, False, True),
+    (128, True, True),
+    (256, False, True),
+    (256, True, True),
+    (512, False, True),
+    (512, True, True),
+    (1024, False, True),
+    (1024, True, True),
+)
 def prepare_program(threads, empty_mesh=False, analytic=False):
     worlds, n, ni, original_ni, nf, extent, curve_n, plane_storage, body_storage = (
         T.dynamic(x)

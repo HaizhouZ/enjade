@@ -129,7 +129,9 @@ def check_queries(
                     "contact.search_cache.group_query_program", (kind, False, 128)
                 )
                 if native
-                else library[f"query_{kind}_{int(curved)}"]
+                else library.select(
+                    "contact.dat_queries.group_query_program", kind, curved
+                )
             )
             extra = ()
             if "QueryPlan" in kernel.argument_names:
@@ -289,9 +291,7 @@ def check_queries(
                             np.array([len(x) for x in directed_expected], np.int32)
                         )
                     operation = (
-                        "contact.search_cache."
-                        if native
-                        else "contact.dat_queries."
+                        "contact.search_cache." if native else "contact.dat_queries."
                     ) + "group_pair_filter_program"
                     filt = lib.resolve(
                         operation, (kind, 128) if native else (kind, 128, True)

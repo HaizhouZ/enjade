@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Conservative broad-phase reuse. All validity decisions remain on device."""
 
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.types import SearchCache
 import tilelang.language.common as T
 from vertex_lab.model.body_math import pair_ownership
@@ -93,6 +94,7 @@ def queue_leaf(
             T.atomic_or(Count[2], 5)
 
 
+@variants((0, False, 128), (1, False, 128), (0, True, 128), (1, True, 128))
 def group_query_program(kind, tight_leaves=False, tile=128):
     worlds, n, ni, nf, nn, cap, cache_cap, total_nodes = (
         T.dynamic(x)
@@ -409,6 +411,7 @@ def filter_cache_pair(cache, kind, left, right, world, cap, slack, predict, tria
             T.atomic_or(cache.count[2], 5)
 
 
+@variants((0, 128), (1, 128))
 def group_pair_filter_program(kind, tile=128):
     worlds, n, ni, nf, nn, cap, cache_cap, total_nodes, groups = (
         T.dynamic(x)
@@ -569,6 +572,7 @@ def group_pair_filter_program(kind, tile=128):
     return main
 
 
+@variants((0, 128), (1, 128))
 def query_grow_program(kind, tile=128):
     worlds, n, ni, nn, leaves, total_nodes = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nn", "leaves", "total_nodes")
@@ -654,6 +658,7 @@ def query_grow_program(kind, tile=128):
     return main
 
 
+@variants((0, False, 128), (1, False, 128), (0, True, 128), (1, True, 128))
 def query_refit_program(kind, leaf, tile=128):
     worlds, n, ni, nf, nn, count = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "nn", "count")

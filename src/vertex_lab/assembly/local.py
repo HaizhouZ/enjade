@@ -1,15 +1,14 @@
 # ruff: noqa: E741
 """Runtime assembly ownership, material/contact inputs and direct plane state."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+
 import torch
-from vertex_lab.aot.kernel_api import make_plane_table, make_plane_count
 import hashlib
 import time
 import numpy as np
 from vertex_lab.assembly.plan import build_compact_static_plan
-from vertex_lab.aot.kernel_api import make_material_tables, make_material_prior
-from vertex_lab.aot.kernel_api import make_slot_response
-from vertex_lab.aot.kernel_api import make_generic_local
 from vertex_lab.common.packing import reorder_model
 from vertex_lab.aot.dispatch import argument_names
 
@@ -62,8 +61,8 @@ class PlaneStore:
             world.plane_table = self.table[index]
             world.direct_contacts = True
         batch.storage.update(plane_table=self.table, plane_counts=self.counts)
-        self.prepare_table = make_plane_table()
-        self.publish = make_plane_count()
+        self.prepare_table = load_kernel("assembly.plane_store.plane_table_program")
+        self.publish = load_kernel("assembly.plane_store.plane_count_program")
 
     def bind(self, local):
         local.values.update(
@@ -195,36 +194,17 @@ class CompactLocal:
             allocate("PlaneDepth", (1, N, W), "float32")
             allocate("PlaneTable", (W, 1, 22), "float32")
         self._register(
-            "tables",
-            make_material_tables(
-                worlds=W,
-                nf=self.nf,
-                layout=self.layout,
-                geo_counts=geometry_counts,
-                mat_counts=material_counts,
-                geometry_scales=spec.scales,
-                material_scales=self.plan["mat_scales"],
-            ),
+            "tables", load_kernel("model.material_tables.material_tables_program")
         )
         self._register(
             "prior",
-            make_material_prior(
-                n=N,
-                worlds=W,
-                ni=self.ni,
-                nf=self.nf,
-                layout=self.layout,
-                geo_counts=geometry_counts,
-                element_counts=element_counts,
-                geometry_scales=spec.scales,
-                id_dtype=self.plan["metadata"]["id_dtype"],
+            load_kernel(
+                "model.material_tables.material_prior_program",
+                self.plan["metadata"]["id_dtype"],
             ),
         )
-        from vertex_lab.aot.kernel_api import make_compact_apply
 
-        apply_kernel = make_compact_apply(
-            self.worlds, self.n, self.ni, self.nf, self.layout
-        )
+        apply_kernel = load_kernel("solver.apply.compact_apply_program", True, 32, 8)
         self.kernels["apply"] = (
             apply_kernel,
             (
@@ -244,7 +224,6 @@ class CompactLocal:
         ).hexdigest()
         self.kernels["prediction_apply"] = self.kernels["apply"]
         self.hashes["prediction_apply"] = self.hashes["apply"]
-        from vertex_lab.aot.kernel_api import make_indexed_apply
 
         max_color = max(
             (int(np.bincount(payload["particle_colors"]).max()) for payload in payloads)
@@ -262,15 +241,14 @@ class CompactLocal:
             self.values["PrescribedIds"][index, : len(ids)].copy_(
                 torch.as_tensor(ids, dtype=torch.int32, device="cuda")
             )
-        apply_kernel = make_indexed_apply(
-            self.worlds,
-            self.n,
-            self.ni,
-            self.nf,
-            self.layout,
-            max_color,
-            max_prescribed,
-            contiguous=w.vertex_order == "color_spatial",
+        apply_kernel = bind(
+            load_kernel(
+                "solver.apply.indexed_apply_program",
+                w.vertex_order == "color_spatial",
+                8,
+                8,
+            ),
+            scalars=(max_color,),
         )
         self.kernels["apply"] = (
             apply_kernel,
@@ -282,14 +260,13 @@ class CompactLocal:
         ).hexdigest()
         self._register(
             "contact_response",
-            make_slot_response(
-                n=N,
-                worlds=W,
-                ni=self.ni,
-                cap=C,
-                colors=w.nc,
-                bodies=len(w.model.bodies),
-                analytic=w.model.analytic_collision,
+            bind(
+                load_kernel(
+                    "contact.contact_slots.slot_response_program",
+                    128,
+                    w.model.analytic_collision,
+                ),
+                scalars=(max(max(1, (N + 127) // 128), min((C + 127) // 128, 128)),),
             ),
         )
         self.local_names = []
@@ -298,8 +275,12 @@ class CompactLocal:
             name = f"generic_{grouping.material_kinds}"
             self._register(
                 name,
-                make_generic_local(
-                    self.plan["metadata"]["id_dtype"], grouping.material_kinds
+                bind(
+                    load_kernel(
+                        "assembly.compact_material.generic_local_program",
+                        self.plan["metadata"]["id_dtype"],
+                        grouping.material_kinds,
+                    )
                 ),
             )
             self.bindings[name] = {

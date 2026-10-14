@@ -4,21 +4,21 @@ import sys, json
 
 sys.path.insert(0, "src")
 import numpy as np, torch
+import tilelang.language as T
+
+sys.path.append("tests/body")
 from vertex_lab.model.model import cloth
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from vertex_lab.model.primitive import Primitive
 from vertex_lab.common.fields import Field
 from vertex_lab.aot.backend import jit
-import tilelang.language as T
 from vertex_lab.contact.primitive_geometry import primitive_ids, primitive_distance
 from vertex_lab.contact.contact_identity import (
     feature_ids,
     mesh_geometry,
     physical_mesh_geometry,
 )
-
-sys.path.append("tests/body")
 from check_rigid import box
 
 

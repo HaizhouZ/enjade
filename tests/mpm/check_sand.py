@@ -1,10 +1,12 @@
 """Granular material: yield cone, objectivity, dissipation and volume identity."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 from vertex_lab.model.mpm_lite import MPMSand
-from vertex_lab.aot.kernel_api import make_relax
 
 
 def main():
@@ -26,7 +28,9 @@ def main():
     f = torch.tensor(x.reshape(-1, 9), device="cuda")
     jp = torch.ones(len(x), device="cuda")
     status = torch.zeros(1, device="cuda", dtype=torch.int32)
-    run = make_relax(len(x), mu, lam, m.alpha)
+    run = bind(
+        load_kernel("model.mpm_kernels.relax_program"), scalars=(mu, lam, m.alpha)
+    )
     run(f, jp, status)
     out = f.cpu().numpy().reshape(-1, 3, 3)
     assert status.item() == 0

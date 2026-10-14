@@ -5,6 +5,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
 import numpy as np
 import torch
 from vertex_lab.model.mpm_lite import MPMLite, MPMLiquid, MPMSettings
@@ -47,7 +49,6 @@ def main():
 
 
 def check_step_bound():
-    from vertex_lab.aot.kernel_api import make_hex_step_bound, make_scale_step
 
     nn, h = 8, 0.1
     n, cells = nn**3, (nn - 1) ** 3
@@ -59,14 +60,16 @@ def check_step_bound():
     c = torch.zeros((cells, 23), device="cuda")
     c[:, 1] = 0.001
     alpha = torch.ones(1, device="cuda")
-    make_hex_step_bound(nn, h, n)(q, d, c, alpha)
+    bind(load_kernel("model.mpm_fem.hex_step_bound_program"), scalars=(nn, h))(
+        q, d, c, alpha
+    )
     expected = min(1.0, 0.9 / np.linalg.norm(np.linalg.solve(F, delta)))
     np.testing.assert_allclose(alpha.item(), expected, rtol=2e-5)
     for t in np.linspace(0, 1, 100):
         assert np.linalg.det(F + t * alpha.item() * delta) > 0
     joint = torch.ones((n, 3, 1), device="cuda")
     before = d.clone()
-    make_scale_step(n, n)(d, joint, alpha)
+    load_kernel("model.mpm_fem.scale_step_program")(d, joint, alpha)
     np.testing.assert_allclose(d.cpu(), (before * alpha).cpu(), atol=1e-7)
     np.testing.assert_allclose(joint.cpu(), alpha.item(), atol=1e-7)
     print(

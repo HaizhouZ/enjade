@@ -2,11 +2,13 @@
 # ruff: noqa: E741
 """VBD and dynamic-radius cache guards with shared coverage publication."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.shape_bounds import vertex_shape, swept_shape_bounds
 
 
+@variants((128,))
 def guard_tiles_program(tile=256):
     worlds, n, blocks = (T.dynamic(x) for x in ("worlds", "n", "blocks"))
 
@@ -64,6 +66,7 @@ def guard_tiles_program(tile=256):
     return main
 
 
+@variants(())
 def coverage_publish_program():
     worlds, groups, ni, blocks = (
         T.dynamic(x) for x in ("worlds", "groups", "ni", "blocks")
@@ -133,6 +136,14 @@ def coverage_publish_program():
     return main
 
 
+@variants(
+    (256, True, False),
+    (32, True, False),
+    (256, False, False),
+    (256, True, True),
+    (32, True, True),
+    (256, False, True),
+)
 def dat_guard_tiles_program(tile=256, curved=False, analytic=False):
     worlds, n, blocks = (T.dynamic(x) for x in ("worlds", "n", "blocks"))
 

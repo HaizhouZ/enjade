@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Rigid dual-state pose lifecycle and surface caches. No contact force law."""
 
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.types import BodyStateView
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
@@ -128,6 +129,7 @@ def body_state_point(
                 body_state.committed[w, body, i] = body_state.anchor[w, body, i]
 
 
+@variants(("begin",), ("trial",), ("motion",), ("anchor",), ("commit",))
 def body_state_program(mode):
     worlds, bodies, size, nf = (
         T.dynamic(name) for name in ("worlds", "bodies", "size", "nf")
@@ -236,6 +238,7 @@ def body_point(
             F[w, layout[Field.reference] + 3 * v + i] = value
 
 
+@variants(("publish",), ("curve",))
 def body_points_program(mode):
     worlds, bodies, n, ni, nf, proxies = (
         T.dynamic(x) for x in ("worlds", "bodies", "n", "ni", "nf", "proxies")

@@ -2,9 +2,10 @@
 # ruff: noqa: E741
 """VBD contact scheduling and per-color DAT ownership."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+
 import torch
-from vertex_lab.aot.kernel_api import make_parallel_dat
-from vertex_lab.aot.kernel_api import make_coverage_publish
 from vertex_lab.solver.vertex_complete import VertexComplete
 
 
@@ -12,8 +13,12 @@ class LocalDAT:
     def __init__(self, worlds, n, ni, nf, cap):
         self.geometry = torch.zeros((worlds, cap, 10), device="cuda")
         self.prepared = False
-        self.first_kernel = make_parallel_dat(worlds, n, ni, nf, cap, prepare=True)
-        self.later_kernel = make_parallel_dat(worlds, n, ni, nf, cap)
+        self.first_kernel = load_kernel(
+            "contact.vbd_dat.parallel_dat_program", True, 32
+        )
+        self.later_kernel = load_kernel(
+            "contact.vbd_dat.parallel_dat_program", False, 32
+        )
 
     def __call__(self, i, f, q, d, factors, lam, ks, color):
         kernel = (
@@ -30,17 +35,14 @@ class NonlocalPipeline:
     def __init__(self, batch, stages):
         self.batch, self.stages = (batch, stages)
         cache, store = (batch.search_cache, batch.contact_slots)
-        w, W, G = (batch.worlds[0], batch.size, cache.grouped.groups)
+        w, W = (batch.worlds[0], batch.size)
         cache.prepared = False
         self.complete = VertexComplete(batch, stages["local"], stages["dat"])
         for force, guard in cache.guards.items():
-            kernel = make_coverage_publish(
-                worlds=W,
-                n=w.n,
-                ni=w.ni,
-                force=force,
-                tile=cache.completion_tile,
-                groups=G,
+            kernel = bind(
+                load_kernel("contact.search_guard.coverage_publish_program"),
+                views={0: (W, 14)},
+                scalars=(int(force),),
             )
             extra = [
                 cache.grouped.counts,

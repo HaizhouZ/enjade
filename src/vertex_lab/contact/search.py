@@ -2,25 +2,14 @@
 # ruff: noqa: E741
 """VBD proximity search cache storage and grouped query dispatch."""
 
-from vertex_lab.aot.kernel_api import (
-    make_group_query,
-    make_group_pair_filter,
-    make_query_grow,
-    make_query_refit,
-)
-from vertex_lab.aot.kernel_api import make_prediction_geometry
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 import torch
 from dataclasses import dataclass, fields
 from vertex_lab.common.types import ContactSlots
-from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import (
-    make_group_commit,
-    make_group_prefix,
-    make_group_scatter,
-    make_group_filter,
-)
 import numpy as np
-from vertex_lab.aot.kernel_api import CacheGuard
 from vertex_lab.common.types import GeometryState
 
 
@@ -57,27 +46,24 @@ class GroupedCache:
         self.headers = torch.empty((W, G + B), dtype=torch.int32, device="cuda")
         self.tiles = torch.empty((W, B, 2), dtype=torch.int32, device="cuda")
         self.sizes = torch.zeros((W, 2), dtype=torch.int32, device="cuda")
-        self.commit = make_group_commit(
-            W,
-            w.n,
-            w.ni,
-            P,
-            G,
-            self.triangles,
-            sum((x[1] for x in w.tree_specs)),
-            self.wide,
+        self.commit = bind(
+            load_kernel("contact.grouped_cache.group_commit_program", self.wide, 128),
+            views={0: (W, w.ni)},
+            scalars=(max(1, (w.n + 128 - 1) // 128), self.triangles),
         )
-        self.prefix = make_group_prefix(W, G)
-        self.scatter = make_group_scatter(W, w.n, P, G, self.wide)
-        self.filter_kernel = make_group_filter(
-            W,
-            w.n,
-            w.ni,
-            P,
-            G,
-            self.triangles,
-            self.wide,
-            length_scale=w.model.units_per_meter,
+        self.prefix = load_kernel("contact.grouped_cache.group_prefix_program", 256)
+        self.scatter = bind(
+            load_kernel("contact.grouped_cache.group_scatter_program", self.wide, 128),
+            scalars=(max(1, (w.n + 128 - 1) // 128),),
+        )
+        self.filter_kernel = bind(
+            load_kernel("contact.grouped_cache.group_filter_program", self.wide, 128),
+            views={0: (W, w.ni), 1: (W, w.n, 3), 2: (W, 14)},
+            scalars=(
+                max(1, (w.n + 128 - 1) // 128),
+                self.triangles,
+                w.model.units_per_meter,
+            ),
         )
         self.prediction = True
         self.first = False
@@ -100,7 +86,6 @@ class GroupedCache:
         b, c = (self.batch, self.cache)
         w = b.worlds[0]
         kind, nn, _ = w.tree_specs[index]
-        total = sum((x[1] for x in w.tree_specs))
         offset = sum((x[1] for x in w.tree_specs[:index]))
         ne = len(w.model.collision_edges)
         config = dict(
@@ -112,8 +97,6 @@ class GroupedCache:
             nn=nn,
             cap=w.cap,
             kind=kind,
-            cache_cap=c.capacity,
-            total_nodes=total,
             tile=128,
         )
         import numpy as np
@@ -131,23 +114,51 @@ class GroupedCache:
             ]
         query_ids = torch.as_tensor(np.stack(orders), device="cuda")
         traverse = make_group_query(
-            **config,
+            cap=config["cap"],
+            kind=config["kind"],
+            n=config["n"],
+            ne=config["ne"],
+            nf=config["nf"],
+            ni=config["ni"],
+            nn=config["nn"],
             node_offset=offset,
-            interleave=False,
+            tile=config["tile"],
+            worlds=config["worlds"],
             tight_leaves=tight_leaves,
             query_vertices=int(w.header[Field.collision_vertex_count]),
             query_ids=query_ids,
         )
-        filt = make_group_pair_filter(
-            **config,
-            groups=self.groups,
-            triangles=self.triangles,
-            tight_leaves=tight_leaves,
-        )
-        if traverse.leaf_pairs != filt.leaf_pairs:
-            raise RuntimeError(
-                "BVH query/filter artifact ABIs differ; rebuild both operations together"
+        filt = bind(
+            load_kernel(
+                "contact.search_cache.group_pair_filter_program",
+                config["kind"],
+                config["tile"],
+            ),
+            views={
+                0: (config["worlds"], config["ni"]),
+                1: (config["worlds"], config["nf"]),
+                2: (config["worlds"], config["n"], 3),
+                3: (config["worlds"], config["n"], 3),
+                4: (config["worlds"], 3),
+                5: (config["worlds"], config["cap"], 2),
+                6: (config["worlds"], 14),
+                7: (config["worlds"], config["nn"], 4),
+                8: (config["worlds"], config["nn"], 2, 3),
+            },
+            scalars=(
+                max(
+                    1,
+                    (
+                        (config["n"] if config["kind"] == 0 else config["ne"])
+                        + config["tile"]
+                        - 1
+                    )
+                    // config["tile"],
+                ),
+                self.triangles,
             )
+            + ((int(tight_leaves),)),
+        )
         owner = self
 
         class Query:
@@ -178,7 +189,22 @@ class GroupedCache:
         return Query()
 
     def query_initializer(self, kind, constants, sizes):
-        kernel = (make_query_grow if kind == "grow" else make_query_refit)(**constants)
+        arguments = {
+            key: constants[key] for key in ("kind", "n", "ni", "nn", "tile", "worlds")
+        }
+        if kind == "grow":
+            kernel = make_query_grow(
+                **arguments,
+                leaves=constants["leaves"],
+                node_offset=constants["node_offset"],
+            )
+        else:
+            kernel = make_query_refit(
+                **arguments,
+                count=constants["count"],
+                leaf=constants["leaf"],
+                nf=constants["nf"],
+            )
 
         return QueryInitializer(kernel, sizes)
 
@@ -195,18 +221,25 @@ class GroupedCache:
         self.kernels = {}
         b = self.batch
         w = b.worlds[0]
-        config = dict(
-            worlds=b.size,
-            n=w.n,
-            ni=w.ni,
-            nf=w.nf,
-            cap=w.cap,
-            cache_cap=self.cache.capacity,
-            tile=128,
-        )
+        config = dict(worlds=b.size, n=w.n, ni=w.ni, nf=w.nf, cap=w.cap, tile=128)
         for kind in (0, 1):
-            self.kernels[True, kind] = make_prediction_geometry(**config, kind=kind)
+            self.kernels[True, kind] = bind(
+                load_kernel(
+                    "contact.contact_geometry.prediction_geometry_program",
+                    kind,
+                    config["tile"],
+                ),
+                views={
+                    0: (config["worlds"], config["ni"]),
+                    1: (config["worlds"], config["nf"]),
+                    2: (config["worlds"], config["n"], 3),
+                    3: (config["worlds"], 3),
+                    4: (config["worlds"], config["cap"], 2),
+                    5: (config["worlds"], 14),
+                },
+            )
         from vertex_lab.contact.contact_state import ResponseDedup
+
         self.responses = ResponseDedup(b, dat_geometry)
 
     def retain(self):
@@ -253,8 +286,15 @@ class GroupedCache:
         if self.prediction:
             for kind in (0, 1):
                 self.kernels[True, kind](
-                    state.integers, state.scalars, state.positions, state.count,
-                    state.keys, state.settings, predict, self.queue, self.sizes,
+                    state.integers,
+                    state.scalars,
+                    state.positions,
+                    state.count,
+                    state.keys,
+                    state.settings,
+                    predict,
+                    self.queue,
+                    self.sizes,
                     state.dat_geometry,
                 )
         else:
@@ -375,8 +415,12 @@ class SearchCache:
             node_offset += nn
         self.emit = self.grouped
         batch.storage.update(
-            search_query_rows=(self.trees[0][2].rows if self.trees else self.emit.queue),
-            search_query_sizes=(self.trees[0][2].sizes if self.trees else self.emit.sizes),
+            search_query_rows=(
+                self.trees[0][2].rows if self.trees else self.emit.queue
+            ),
+            search_query_sizes=(
+                self.trees[0][2].sizes if self.trees else self.emit.sizes
+            ),
             search_geometry_rows=self.emit.queue,
             search_geometry_sizes=self.emit.sizes,
         )
@@ -460,3 +504,98 @@ class SearchCache:
         if self.trees:
             tensors += [self.trees[0][2].rows, self.trees[0][2].sizes]
         return sum((t.numel() * t.element_size() for t in tensors)) + self.emit.bytes
+
+
+class CacheGuard:
+    def __init__(self, worlds, n, partial, force=False, tile=256, *, integers):
+        self.integers = integers
+        self.partial = partial
+        self.tiles = bind(
+            load_kernel("contact.search_guard.guard_tiles_program", tile),
+            views={0: (worlds, n, 3), 2: (worlds, 14)},
+            scalars=(int(force),),
+        )
+
+    def __call__(self, q, anchor, settings, saved, dirty, control, slack):
+        self.tiles(
+            q,
+            anchor,
+            settings,
+            saved,
+            dirty,
+            control,
+            self.partial,
+            slack,
+            self.integers,
+        )
+        self.publish(settings, saved, control, self.partial)
+
+
+def make_group_query(
+    cap,
+    kind,
+    n,
+    ne,
+    nf,
+    ni,
+    nn,
+    node_offset,
+    tile,
+    worlds,
+    tight_leaves=False,
+    query_vertices=None,
+    query_ids=None,
+):
+    kernel = load_kernel(
+        "contact.search_cache.group_query_program", kind, tight_leaves, tile
+    )
+    if query_ids is None:
+        raise ValueError("BVH query requires prepared primitive IDs")
+    result = bind(
+        kernel,
+        views={
+            0: (worlds, ni),
+            1: (worlds, nf),
+            2: (worlds, n, 3),
+            3: (worlds, n, 3),
+            4: (worlds, 3),
+            5: (worlds, cap, 2),
+            6: (worlds, 14),
+            7: (worlds, nn, 4),
+            8: (worlds, nn, 2, 3),
+        },
+        scalars=(
+            (n if query_vertices is None else query_vertices) if kind == 0 else ne,
+            node_offset,
+        )
+        + ((query_ids,)),
+    )
+    return result
+
+
+def make_query_grow(kind, leaves, n, ni, nn, node_offset, tile, worlds):
+    return bind(
+        load_kernel("contact.search_cache.query_grow_program", kind, tile),
+        views={
+            0: (worlds, ni),
+            1: (worlds, n, 3),
+            2: (worlds, nn, 4),
+            3: (worlds, leaves),
+            5: (worlds, nn, 2, 3),
+        },
+        scalars=(node_offset,),
+    )
+
+
+def make_query_refit(count, kind, leaf, n, nf, ni, nn, tile, worlds):
+    return bind(
+        load_kernel("contact.search_cache.query_refit_program", kind, leaf, tile),
+        views={
+            0: (worlds, ni),
+            1: (worlds, nf),
+            2: (worlds, n, 3),
+            3: (worlds, nn, 4),
+            4: (worlds, count),
+            5: (worlds, nn, 2, 3),
+        },
+    )

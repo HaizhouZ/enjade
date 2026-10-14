@@ -9,13 +9,13 @@ import subprocess
 import sys
 
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
+from vertex_lab.aot.dispatch import runtime_library
 import numpy as np
 import torch
 from vertex_lab.model.model import cloth, Model
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from vertex_lab.solver.pcg import PCG
-from vertex_lab.aot import kernel_api
 from check_rigid import box
 from state_snapshot import snapshot, restore
 
@@ -136,7 +136,7 @@ def run():
                 "tile_body_action.",
             )
         )
-        for name in kernel_api._programs
+        for name in runtime_library().manifest["operations"]
     )
     checks = []
     for rf in (False, True):

@@ -1,10 +1,12 @@
 # ruff: noqa: E741
 """Publish color vertices and prescribed vertices, without duplicate writes."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 
 
+@variants((False, 8, 8), (True, 8, 8))
 def indexed_apply_program(contiguous=True, vertices=8, world_tile=8):
     worlds, n, ni, nf, max_prescribed = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "max_prescribed")
@@ -109,6 +111,7 @@ def indexed_apply_program(contiguous=True, vertices=8, world_tile=8):
     return main
 
 
+@variants((False, 32, 8), (True, 32, 8))
 def compact_apply_program(sparse=True, vertices=32, world_tile=8):
     worlds, n, ni, nf = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf"))
 

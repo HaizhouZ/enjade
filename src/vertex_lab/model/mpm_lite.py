@@ -1,9 +1,11 @@
 """Three-dimensional implicit MPM Lite with native TileLang grid VBD."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+
 from dataclasses import dataclass, asdict
 import numpy as np
 import torch
-from vertex_lab.aot import kernel_api as kernels
 
 
 @dataclass(frozen=True)
@@ -146,25 +148,47 @@ class MPMLite:
         self.grid_v = torch.empty_like(self.target)
         self.loaded = torch.empty((nc**3, 12), device="cuda")
         self.status = torch.zeros(1, device="cuda", dtype=torch.int32)
-        self.unload = kernels.make_unload(n, nc, cfg.spacing, mu, lam)
-        self.prepare = kernels.make_centers(nc**3, mu, lam)
-        self.nodes = kernels.make_nodes(
-            nn, cfg.spacing, cfg.dt, tuple(cfg.gravity), cfg.boundary
+        self.unload = bind(
+            load_kernel("model.mpm_kernels.unload_program"),
+            scalars=(nc, cfg.spacing, mu, lam),
         )
-        self.integrate = kernels.make_integrate(
-            nn, cfg.spacing, cfg.dt, mu, lam, cfg.boundary
+        self.prepare = bind(
+            load_kernel("model.mpm_kernels.centers_program"), scalars=(mu, lam)
         )
-        self.load_centers = kernels.make_load_centers(nn, cfg.spacing)
-        self.load = kernels.make_load(
-            n, nc, cfg.spacing, cfg.dt, volume_only=isinstance(self.material, MPMLiquid)
+        self.nodes = bind(
+            load_kernel("model.mpm_kernels.nodes_program"),
+            scalars=(
+                nn,
+                cfg.spacing,
+                cfg.dt,
+                tuple(cfg.gravity)[0],
+                tuple(cfg.gravity)[1],
+                tuple(cfg.gravity)[2],
+                cfg.boundary,
+            ),
+        )
+        self.integrate = bind(
+            load_kernel("model.mpm_kernels.integrate_program"),
+            scalars=(nn, cfg.spacing, cfg.dt, mu, lam, cfg.boundary),
+        )
+        self.load_centers = bind(
+            load_kernel("model.mpm_kernels.load_centers_program"),
+            scalars=(nn, cfg.spacing),
+        )
+        self.load = bind(
+            load_kernel(
+                "model.mpm_kernels.load_program", isinstance(self.material, MPMLiquid)
+            ),
+            scalars=(nc, cfg.spacing, cfg.dt),
         )
         self.plastic_volume = None
         self.relax = None
         if isinstance(self.material, MPMSand):
-            from vertex_lab.aot.kernel_api import make_relax
-
             self.plastic_volume = torch.ones(n, device="cuda")
-            self.relax = make_relax(n, mu, lam, self.material.alpha)
+            self.relax = bind(
+                load_kernel("model.mpm_kernels.relax_program"),
+                scalars=(mu, lam, self.material.alpha),
+            )
         self.graph = None
         self.fem_contact = None
         self.steps = 0

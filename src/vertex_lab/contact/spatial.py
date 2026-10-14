@@ -2,6 +2,7 @@
 # ruff: noqa: E741
 """BVH refit and query direction for VBD and dynamic-radius search."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.shape_bounds import search_bound
@@ -83,6 +84,7 @@ def edge_direction(
                 accepted[0] = 0
 
 
+@variants((0, False, 128), (0, True, 128), (1, False, 128), (1, True, 128))
 def refit_program(kind, leaf, tile=128):
     worlds, n, ni, nf, nn, count = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "nn", "count")
@@ -173,6 +175,24 @@ def refit_program(kind, leaf, tile=128):
     return main
 
 
+@variants(
+    (0, True, 128, True, False),
+    (0, False, 128, True, False),
+    (1, True, 128, True, False),
+    (1, False, 128, True, False),
+    (0, True, 128, False, False),
+    (0, False, 128, False, False),
+    (1, True, 128, False, False),
+    (1, False, 128, False, False),
+    (0, True, 128, True, True),
+    (0, False, 128, True, True),
+    (1, True, 128, True, True),
+    (1, False, 128, True, True),
+    (0, True, 128, False, True),
+    (0, False, 128, False, True),
+    (1, True, 128, False, True),
+    (1, False, 128, False, True),
+)
 def dat_refit_program(kind, leaf, tile=128, curved=False, analytic=False):
     worlds, n, ni, nf, nn, count = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "nn", "count")

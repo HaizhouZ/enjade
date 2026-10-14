@@ -5,6 +5,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
 import numpy as np
 import torch
 from vertex_lab.contact.contact_state import build_contact_areas
@@ -12,8 +15,6 @@ from vertex_lab.model.cloth import rectangular_cloth_mesh
 from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.model import ContactSettings
 from vertex_lab.common.packing import incidence
-from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import make_contact_area
 
 
 def fixture(duplicate):
@@ -106,7 +107,10 @@ def fixture(duplicate):
     response = torch.ones((1, 5, cap), device="cuda")
     actual = torch.zeros((1, cap), device="cuda")
     inputs = torch.full((1, cap, 20), float("nan"), device="cuda")
-    make_contact_area(1, n, len(ints), n, cap, tuple(map(int, layout)))(
+    bind(
+        load_kernel("contact.contact_area.contact_area_program"),
+        scalars=(max(1, min((cap + 127) // 128, (n + 127) // 128)),),
+    )(
         I,
         F,
         torch.tensor(q[None], device="cuda"),

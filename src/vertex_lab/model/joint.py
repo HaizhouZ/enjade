@@ -1,11 +1,13 @@
 # ruff: noqa: E741
 """Small joint rows contribute to the existing rigid PCG without a global matrix."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.math import sym_index
 from vertex_lab.model.body_math import quaternion_matrix
 
 
+@variants(("begin",), ("prepare",), ("dual",), ("commit",))
 def joint_state_program(mode):
     worlds, bodies, joints, nf = (
         T.dynamic(name) for name in ("worlds", "bodies", "joints", "nf")
@@ -107,6 +109,7 @@ def joint_action_row(Ids, Jacobian, Weight, Direction, soft_n, joint, w, r, out)
     out[0] *= Weight[w, joint, r]
 
 
+@variants(("init",), ("action",))
 def joint_contribute_program(mode):
     worlds, joints, size = (T.dynamic(name) for name in ("worlds", "joints", "size"))
 

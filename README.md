@@ -10,8 +10,8 @@ TileLang VBD/AVBD 与原生 CUDA BSR＋PCG。PCG 使用唯一的 BSR 装配和 R
 多 world 使用现有单 world batch 调度；四面体和 condensed MPM 尚缺 BSR 装配，明确拒绝运行。
 删除前后数值回归和性能状态见[性能记录](docs/records/franka-coacd-performance.md)，不能将旧 frozen BSR 验收当作当前完整场景的速度或质量保证。
 
-本机预编译产物位于 `src/vertex_lab/aot/artifacts`，运行时默认加载，不再依赖
-`results/` 中的实验库。产物面向 sm_89，未纳入 Git；新设备需要显式离线构建。
+源码目录运行时默认加载 `build/native/`；安装后的 wheel 加载包内原生库，运行时不编译。
+使用 `python -m build --wheel` 统一构建 TileLang 和 CUDA 库，默认目标 sm_89。详见[构建说明](docs/build.md)。
 完整构建、核心检查与 Nsight 性能复验命令见 [测试说明](tests/performance/README.md)。
 
 ## 当前 Franka 折布示例
@@ -100,7 +100,7 @@ RF 默认开启，`--no-residual-forwarding` 显式关闭。RF 每帧清空、�
 
 PCG 只有 `solver/pcg.py` 与 `solver/pcg.cu` 这一套实现，没有后端选择或旧名称转发。
 `assembly/` 只有 7 个实现文件：`plan.py`、`local.py`、两份 TileLang 装配文件及 `bsr/` 下三份 CUDA/header。CSR 形式的邻接索引用于查询关联项，不是另一套矩阵求解器。
-`assembly/bsr/` 持有对应装配 CUDA 源文件；`aot/build_pcg.py` 离线构建装配和求解库，产物位于 `aot/pcg_artifacts/`。
+`assembly/bsr/` 持有装配 CUDA 源文件；根目录 `CMakeLists.txt` 统一构建装配、求解和 TileLang 库，产物位于 `build/native/`。
 动态半径 DAT 已展开到 `contact/dat.py`、`dat_search.py` 和 `dat_*.py`，不再有 `retained_dat/` 子目录。已禁用的 MPM–FEM 耦合按用户要求暂留在 `model/`，本次不恢复它。
 
 运行入口使用 `vertex_lab.solver.runtime`；模型使用 `vertex_lab.model.model`、`vertex_lab.model.modeling`。

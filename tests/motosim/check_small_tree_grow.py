@@ -4,10 +4,10 @@
 import sys
 
 sys.path.insert(0, "src")
-import torch
 from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import retained_make_query_grow as make_query_grow
-from vertex_lab.aot.kernel_api import retained_make_query_grow_small as make_query_grow_small
+from vertex_lab.contact.dat_search import make_query_grow
+from vertex_lab.contact.dat_search import make_query_grow_small
+import torch
 
 
 def main():
@@ -59,8 +59,31 @@ def main():
                     depth=3,
                     curved=curved,
                 )
-                old = make_query_grow(**config)
-                new = make_query_grow_small(**config, level_lengths=(4, 2, 1))
+                old = make_query_grow(
+                    kind=config["kind"],
+                    leaves=config["leaves"],
+                    n=config["n"],
+                    ni=config["ni"],
+                    nn=config["nn"],
+                    node_offset=config["node_offset"],
+                    tile=config["tile"],
+                    worlds=config["worlds"],
+                    curved=config.get("curved", False),
+                    analytic=config.get("analytic", False),
+                )
+                new = make_query_grow_small(
+                    kind=config["kind"],
+                    leaves=config["leaves"],
+                    n=config["n"],
+                    ni=config["ni"],
+                    nn=config["nn"],
+                    node_offset=config["node_offset"],
+                    worlds=config["worlds"],
+                    depth=config["depth"],
+                    curved=config.get("curved", False),
+                    level_lengths=(4, 2, 1),
+                    analytic=config.get("analytic", False),
+                )
                 order = torch.argsort(levels, dim=1, stable=True).int()
                 bounds = torch.empty((worlds * nn, 2, 3), device="cuda")
                 bounds[:, 0] = float("inf")

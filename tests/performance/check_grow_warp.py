@@ -8,11 +8,22 @@ import torch
 
 sys.path.insert(0, "src")
 from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import retained_make_query_grow as make_grow
+from vertex_lab.contact.dat_search import make_query_grow as prepare_grow
 
 
 def make_query_grow(**kwargs):
-    return make_grow(**kwargs, aggregate=True)
+    return prepare_grow(
+        kind=kwargs["kind"],
+        leaves=kwargs["leaves"],
+        n=kwargs["n"],
+        ni=kwargs["ni"],
+        nn=kwargs["nn"],
+        node_offset=kwargs["node_offset"],
+        tile=kwargs["tile"],
+        worlds=kwargs["worlds"],
+        curved=kwargs.get("curved", False),
+        analytic=kwargs.get("analytic", False),
+    )
 
 
 def device(x):

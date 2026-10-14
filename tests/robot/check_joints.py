@@ -4,6 +4,9 @@
 import sys
 
 sys.path[:0] = ["src"]
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
 import json
 from pathlib import Path
 import numpy as np
@@ -28,10 +31,13 @@ def perturb(pose, col, eps):
 
 def main(state_factory=None, contribute_factory=None):
     if state_factory is None or contribute_factory is None:
-        from vertex_lab.aot.kernel_api import make_joint_state, make_joint_contribute
-
-        state_factory = make_joint_state
-        contribute_factory = make_joint_contribute
+        state_factory = lambda worlds, bodies, joints, nf, layout, mode: bind(
+            load_kernel("model.joint.joint_state_program", mode),
+            scalars=(layout[Field.dt],),
+        )
+        contribute_factory = lambda worlds, bodies, joints, soft_n, mode: bind(
+            load_kernel("model.joint.joint_contribute_program", mode), scalars=(soft_n,)
+        )
     rng = np.random.default_rng(73)
     pose = np.array(
         [[0.1, 0.2, 0.3, 1, 0, 0, 0], [-0.12, 0.15, 0.31, 1, 0, 0, 0]], float

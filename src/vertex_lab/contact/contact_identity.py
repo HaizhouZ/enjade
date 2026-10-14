@@ -2,6 +2,7 @@
 # ruff: noqa: E741
 """Unified physical feature identity, uniqueness and response publication."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
@@ -355,6 +356,7 @@ def stage_response(
                         Geometry[w, index, 10 + 3 * h + k] = pair.points[h, k]
 
 
+@variants((-1, False, False), (-1, True, False), (-1, False, True), (-1, True, True))
 def response_geometry_program(kind, analytic=False, dat=False):
     from vertex_lab.contact.contact_geometry import scan_geometry
 
@@ -414,6 +416,7 @@ def response_geometry_program(kind, analytic=False, dat=False):
     return main
 
 
+@variants((False,), (True,))
 def response_publish_program(analytic=False):
     from vertex_lab.contact.contact_geometry import publish_response
 
@@ -506,6 +509,7 @@ def response_publish_program(analytic=False):
     return main
 
 
+@variants((False,), (True,))
 def response_publish_fused_program(analytic=False):
     from vertex_lab.contact.contact_geometry import publish_response
 

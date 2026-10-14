@@ -4,6 +4,10 @@ The Schur operator is a solve approximation, not the force Jacobian. No
 alternative contact law or trajectory is installed by this diagnostic.
 """
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 import argparse
 import json
 from pathlib import Path
@@ -17,8 +21,6 @@ def check_boundary(directory, frame):
 
     sys.path.insert(0, "src")
     import torch
-    from vertex_lab.aot.kernel_api import make_slot_response
-    from vertex_lab.common.fields import Field
 
     trace = np.load(directory / f"dual-impact-frame{frame}.npz")
     meta = json.loads((directory / "run.json").read_text())
@@ -59,7 +61,10 @@ def check_boundary(directory, frame):
     integers[:, Field.contact_count] = 1
     pose = gpu(np.zeros((1, 1, 7)))
     inputs = gpu(np.zeros((1, cap, 20)))
-    kernel = make_slot_response(n, 1, ni, cap, 1, bodies=1)
+    kernel = bind(
+        load_kernel("contact.contact_slots.slot_response_program", 128, False),
+        scalars=(max(max(1, (n + 127) // 128), min((cap + 127) // 128, 128)),),
+    )
     relative = (q[ids[index]] * weights[index, :, None]).sum(0)
     normal = data[index, 3:6]
     separation = float(relative @ normal)

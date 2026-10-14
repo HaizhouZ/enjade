@@ -2,29 +2,14 @@
 # ruff: noqa: E741
 """Dynamic-radius search cache storage and grouped query dispatch."""
 
-from vertex_lab.aot.kernel_api import (
-    retained_make_group_query as make_group_query,
-    retained_make_group_pair_filter as make_group_pair_filter,
-    retained_make_query_grow as make_query_grow,
-    retained_make_query_grow_small as make_query_grow_small,
-    retained_make_query_refit as make_query_refit,
-)
-from vertex_lab.aot.kernel_api import (
-    retained_make_prediction_geometry as make_prediction_geometry,
-)
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 import torch
 from dataclasses import fields
 from vertex_lab.common.types import ContactSlots
-from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import (
-    retained_make_group_commit as make_group_commit,
-    retained_make_group_prefix_tiles as make_group_prefix_tiles,
-    retained_make_group_prefix_offsets as make_group_prefix_offsets,
-    retained_make_group_scatter as make_group_scatter,
-    retained_make_group_filter as make_group_filter,
-)
 import numpy as np
-from vertex_lab.aot.kernel_api import retained_CacheGuard as CacheGuard
 from vertex_lab.common.types import GeometryState
 
 
@@ -54,30 +39,48 @@ class GroupedCache:
         self.free = torch.empty((W, pages), dtype=torch.int32, device="cuda")
         self.page_state = torch.zeros((W, 3), dtype=torch.int32, device="cuda")
         self.sizes = torch.zeros((W, 2), dtype=torch.int32, device="cuda")
-        self.commit = make_group_commit(
-            W,
-            w.n,
-            w.ni,
-            P,
-            G,
-            self.triangles,
-            sum((x[1] for x in w.tree_specs)),
-            self.wide,
+        self.commit = bind(
+            load_kernel("contact.dat_cache.group_commit_program", self.wide, 128),
+            views={0: (W, w.ni)},
+            scalars=(
+                max(
+                    max(1, (w.n + 128 - 1) // 128),
+                    min((P + 128 - 1) // 128, max(1, 128 // W)),
+                ),
+                self.triangles,
+            ),
         )
-        self.prefix = make_group_prefix_tiles(W, G)
-        self.prefix_offsets = make_group_prefix_offsets(W, G, capacity=P)
-        self.scatter = make_group_scatter(
-            W, w.n, P, G, self.wide, ni=w.ni, triangles=self.triangles
+        self.prefix = load_kernel("contact.dat_cache.group_prefix_tiles_program", 256)
+        self.prefix_offsets = bind(
+            load_kernel("contact.dat_cache.group_prefix_offsets_program", 256),
+            scalars=(P,),
         )
-        self.filter_kernel = make_group_filter(
-            W,
-            w.n,
-            w.ni,
-            P,
-            G,
-            self.triangles,
-            self.wide,
-            analytic=w.model.analytic_collision,
+        self.scatter = bind(
+            load_kernel("contact.dat_cache.group_scatter_program", self.wide, 128),
+            views={0: (W, w.ni)},
+            scalars=(
+                max(
+                    max(1, (w.n + 128 - 1) // 128),
+                    min((P + 128 - 1) // 128, max(1, 128 // W)),
+                ),
+                self.triangles,
+            ),
+        )
+        self.filter_kernel = bind(
+            load_kernel(
+                "contact.dat_cache.group_filter_program",
+                self.wide,
+                128,
+                analytic=w.model.analytic_collision,
+            ),
+            views={0: (W, w.ni), 1: (W, w.n, 3), 2: (W, 14), 11: (W, 14)},
+            scalars=(
+                max(
+                    max(1, (w.n + 128 - 1) // 128),
+                    min((P + 128 - 1) // 128, max(1, 128 // W)),
+                ),
+                self.triangles,
+            ),
         )
         self.prediction = True
         self.first = False
@@ -104,7 +107,6 @@ class GroupedCache:
         b, c = (self.batch, self.cache)
         w = b.worlds[0]
         kind, nn, _ = w.tree_specs[index]
-        total = sum((x[1] for x in w.tree_specs))
         offset = sum((x[1] for x in w.tree_specs[:index]))
         ne = len(w.model.collision_edges)
         config = dict(
@@ -117,7 +119,6 @@ class GroupedCache:
             cap=w.cap,
             kind=kind,
             cache_cap=c.capacity,
-            total_nodes=total,
             tile=128,
             analytic=w.model.analytic_collision,
         )
@@ -147,23 +148,36 @@ class GroupedCache:
             device="cuda",
         )
         traverse = make_group_query(
-            **config,
+            cap=config["cap"],
+            kind=config["kind"],
+            n=config["n"],
+            ne=config["ne"],
+            nf=config["nf"],
+            ni=config["ni"],
+            nn=config["nn"],
             node_offset=offset,
-            interleave=False,
+            tile=config["tile"],
+            worlds=config["worlds"],
             curved=b.curved,
             query_vertices=query_count,
             query_plan=query_plan,
+            analytic=config.get("analytic", False),
         )
         filt = make_group_pair_filter(
-            **config,
-            groups=self.groups,
+            cache_cap=config["cache_cap"],
+            cap=config["cap"],
+            kind=config["kind"],
+            n=config["n"],
+            ne=config["ne"],
+            nf=config["nf"],
+            ni=config["ni"],
+            nn=config["nn"],
+            tile=config["tile"],
             triangles=self.triangles,
+            worlds=config["worlds"],
             search_delta=b.search_delta,
+            analytic=config.get("analytic", False),
         )
-        if traverse.leaf_pairs != filt.leaf_pairs:
-            raise RuntimeError(
-                "BVH query/filter artifact ABIs differ; rebuild both operations together"
-            )
         owner = self
 
         class Query:
@@ -225,8 +239,24 @@ class GroupedCache:
             self.level_maps.append(level_map)
             extra = (level_map,)
             constants = constants | {"level_lengths": lengths}
+        arguments = {
+            key: constants[key] for key in ("kind", "n", "ni", "nn", "tile", "worlds")
+        }
+        if kind == "grow":
+            arguments.update(
+                leaves=constants["leaves"], node_offset=constants["node_offset"]
+            )
+            if factory is make_query_grow_small:
+                arguments.pop("tile")
+                arguments.update(
+                    depth=constants["depth"], level_lengths=constants["level_lengths"]
+                )
+        else:
+            arguments.update(
+                count=constants["count"], leaf=constants["leaf"], nf=constants["nf"]
+            )
         kernel = factory(
-            **constants,
+            **arguments,
             curved=self.batch.curved,
             analytic=self.batch.worlds[0].model.analytic_collision,
         )
@@ -259,19 +289,46 @@ class GroupedCache:
             tile=128,
         )
         for kind in (0, 1):
-            self.kernels[True, kind] = make_prediction_geometry(
-                **(config | {"ni": b.dat_i.shape[1]}),
-                kind=kind,
-                dat_cap=b.dat_capacity,
-                bodies=len(w.model.bodies),
-                fused=b.fused_dat,
-                cached_projection=getattr(
-                    b.relative_accept, "cached_projection", False
+            self.kernels[True, kind] = bind(
+                load_kernel(
+                    "contact.dat_geometry.prediction_geometry_program",
+                    kind,
+                    (config | {"ni": b.dat_i.shape[1]})["tile"],
+                    b.fused_dat,
+                    getattr(b.relative_accept, "cached_projection", False),
+                    True,
+                    bool(
+                        tuple(
+                            (
+                                w.ni if field == Field.dat_candidates else value
+                                for field, value in enumerate(store.layout)
+                            )
+                        )[Field.shape_geometry]
+                    ),
                 ),
-                layout=tuple(
-                    w.ni if field == Field.dat_candidates else value
-                    for field, value in enumerate(store.layout)
-                ),
+                views={
+                    0: (
+                        (config | {"ni": b.dat_i.shape[1]})["worlds"],
+                        (config | {"ni": b.dat_i.shape[1]})["ni"],
+                    ),
+                    1: (
+                        (config | {"ni": b.dat_i.shape[1]})["worlds"],
+                        (config | {"ni": b.dat_i.shape[1]})["nf"],
+                    ),
+                    2: (
+                        (config | {"ni": b.dat_i.shape[1]})["worlds"],
+                        (config | {"ni": b.dat_i.shape[1]})["n"],
+                        3,
+                    ),
+                    3: ((config | {"ni": b.dat_i.shape[1]})["worlds"], 3),
+                    4: (
+                        (config | {"ni": b.dat_i.shape[1]})["worlds"],
+                        (config | {"ni": b.dat_i.shape[1]})["cap"],
+                        2,
+                    ),
+                    5: ((config | {"ni": b.dat_i.shape[1]})["worlds"], 14),
+                    10: ((config | {"ni": b.dat_i.shape[1]})["worlds"], 14),
+                },
             )
 
     def retain(self):
@@ -601,3 +658,239 @@ class SearchCache:
         if self.trees:
             tensors += [self.trees[0][2].rows, self.trees[0][2].sizes]
         return sum((t.numel() * t.element_size() for t in tensors)) + self.emit.bytes
+
+
+class CacheGuard:
+    def __init__(
+        self,
+        worlds,
+        n,
+        partial,
+        curve,
+        force=False,
+        tile=256,
+        curved=False,
+        *,
+        integers,
+        scalars,
+        pose,
+        body_motion,
+        analytic=False,
+    ):
+        self.geometry = (scalars, pose, body_motion)
+        self.integers = integers
+        self.partial = partial
+        self.curve = curve
+        self.tiles = bind(
+            load_kernel(
+                "contact.search_guard.dat_guard_tiles_program", tile, curved, analytic
+            ),
+            views={0: (worlds, n, 3), 1: (worlds, n, 3), 6: (worlds, 14)},
+            scalars=(int(force), 1),
+        )
+
+    def __call__(
+        self,
+        q,
+        d,
+        delta,
+        motion,
+        cached_motion,
+        anchor,
+        settings,
+        saved,
+        dirty,
+        control,
+        slack,
+    ):
+        self.tiles(
+            q,
+            d,
+            delta,
+            motion,
+            cached_motion,
+            anchor,
+            settings,
+            saved,
+            dirty,
+            control,
+            self.partial,
+            slack,
+            self.curve,
+            self.integers,
+            *self.geometry,
+        )
+        self.publish(settings, saved, control, self.partial)
+
+
+def make_group_pair_filter(
+    cache_cap,
+    cap,
+    kind,
+    n,
+    ne,
+    nf,
+    ni,
+    nn,
+    tile,
+    triangles,
+    worlds,
+    search_delta=None,
+    analytic=False,
+):
+    jobs = max(1, ((n if kind == 0 else ne) + tile - 1) // tile)
+    if n <= 1024:
+        jobs = max(jobs, min((cache_cap + tile - 1) // tile, max(1, 128 // worlds)))
+    kernel = load_kernel(
+        "contact.dat_queries.group_pair_filter_program", kind, tile, analytic=analytic
+    )
+    if search_delta is None:
+        raise ValueError(
+            "Symmetric EE filtering requires the current search displacement"
+        )
+    result = bind(
+        kernel,
+        views={
+            0: (worlds, ni),
+            1: (worlds, nf),
+            2: (worlds, n, 3),
+            3: (worlds, n, 3),
+            4: (worlds, 3),
+            5: (worlds, cap, 2),
+            6: (worlds, 14),
+            7: (worlds, nn, 4),
+            8: (worlds, nn, 2, 3),
+            21: (worlds, 14),
+        },
+        scalars=(jobs, triangles, search_delta),
+    )
+    return result
+
+
+def make_group_query(
+    cap,
+    kind,
+    n,
+    ne,
+    nf,
+    ni,
+    nn,
+    node_offset,
+    tile,
+    worlds,
+    curved=False,
+    query_vertices=None,
+    query_plan=None,
+    analytic=False,
+):
+    """Bind runtime scene extents to a fixed per-world traversal program."""
+    kernel = load_kernel(
+        "contact.dat_queries.group_query_program", kind, curved, tile, analytic=analytic
+    )
+    if query_plan is None:
+        raise ValueError("Planned query requires immutable topology descriptors")
+    shapes = {
+        0: (worlds, ni),
+        1: (worlds, nf),
+        2: (worlds, n, 3),
+        3: (worlds, n, 3),
+        4: (worlds, 3),
+        5: (worlds, cap, 2),
+        6: (worlds, 14),
+        7: (worlds, nn, 4),
+        8: (worlds, nn, 2, 3),
+        19: (worlds, 14),
+    }
+
+    return bind(
+        kernel,
+        views=shapes,
+        scalars=(
+            (n if query_vertices is None else query_vertices) if kind == 0 else ne,
+            node_offset,
+            query_plan,
+        ),
+    )
+
+
+def make_query_grow(
+    kind, leaves, n, ni, nn, node_offset, tile, worlds, curved=False, analytic=False
+):
+    return bind(
+        load_kernel(
+            "contact.dat_queries.query_grow_warp_program",
+            kind,
+            tile,
+            curved,
+            analytic=analytic,
+        ),
+        views={
+            0: (worlds, ni),
+            1: (worlds, n, 3),
+            2: (worlds, nn, 4),
+            3: (worlds, leaves),
+            5: (worlds, nn, 2, 3),
+        },
+        scalars=(node_offset,),
+    )
+
+
+def make_query_grow_small(
+    kind,
+    leaves,
+    n,
+    ni,
+    nn,
+    node_offset,
+    worlds,
+    depth,
+    curved=False,
+    level_lengths=None,
+    analytic=False,
+):
+    lengths = tuple(level_lengths) if level_lengths is not None else (nn,) * depth
+    ranges = torch.tensor(
+        [(count, sum(lengths[:level])) for level, count in enumerate(lengths)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    return bind(
+        load_kernel(
+            "contact.dat_queries.query_grow_small_program",
+            kind,
+            curved,
+            level_lengths is not None,
+            analytic=analytic,
+        ),
+        views={
+            0: (worlds, ni),
+            1: (worlds, n, 3),
+            2: (worlds, nn, 4),
+            3: (worlds, leaves),
+            5: (worlds, nn, 2, 3),
+        },
+        scalars=(ranges, node_offset),
+    )
+
+
+def make_query_refit(
+    count, kind, leaf, n, nf, ni, nn, tile, worlds, curved=False, analytic=False
+):
+    return bind(
+        load_kernel(
+            "contact.dat_queries.query_refit_program",
+            kind,
+            leaf,
+            tile,
+            curved,
+            analytic=analytic,
+        ),
+        views={
+            0: (worlds, ni),
+            1: (worlds, nf),
+            2: (worlds, n, 3),
+            3: (worlds, nn, 4),
+            4: (worlds, count),
+            5: (worlds, nn, 2, 3),
+        },
+    )

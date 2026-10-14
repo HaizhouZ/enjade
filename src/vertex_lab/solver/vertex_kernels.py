@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Direct TileLang kernels for vertex complete."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
@@ -132,6 +133,20 @@ def complete_plane_point(
                     State[plane, vertex, k, world] = st[k]
 
 
+@variants(
+    ("prediction", 128, True, False, False),
+    ("continue", 128, True, False, False),
+    ("final", 128, True, False, False),
+    ("prediction", 128, False, True, False),
+    ("dual", 128, False, False, False),
+    ("dual_anchor", 128, False, False, False),
+    ("prediction", 128, True, False, True),
+    ("continue", 128, True, False, True),
+    ("final", 128, True, False, True),
+    ("prediction", 128, False, True, True),
+    ("dual", 128, False, False, True),
+    ("dual_anchor", 128, False, False, True),
+)
 def vertex_complete_program(
     mode, tile=128, update_search=True, plane_predict=False, analytic=False
 ):
@@ -373,6 +388,7 @@ def vertex_complete_program(
     return main
 
 
+@variants((1, 256), (0, 256))
 def predict_planes_program(swept=False, tile=128):
     worlds, n, ni, nf, planes = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "planes")

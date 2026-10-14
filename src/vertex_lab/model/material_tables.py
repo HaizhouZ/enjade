@@ -1,12 +1,14 @@
 # ruff: noqa: E741
 """Per-world physical-prior quantities, prepared once per physical substep."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.math import prior_membrane_metric, prior_bending_angle, determinant
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import signed_floor
 
 
+@variants((256,))
 def material_state_program(tile=256):
     worlds, n, ni, nf = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf"))
 
@@ -108,6 +110,7 @@ def checked_float(value, Error):
     return encoded
 
 
+@variants(())
 def material_tables_program():
     worlds, ni, nf = (T.dynamic(s) for s in ("worlds", "ni", "nf"))
     geo_counts = tuple(T.dynamic(f"ng{k}") for k in range(3))
@@ -271,6 +274,7 @@ def material_tables_program():
     return main
 
 
+@variants(("uint16",), ("uint32",))
 def material_prior_program(id_dtype):
     n, worlds, ni, nf, ng = (T.dynamic(s) for s in ("n", "worlds", "ni", "nf", "ng"))
     geo_counts = (ng, ng, ng)

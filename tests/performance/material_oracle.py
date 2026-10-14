@@ -66,7 +66,7 @@ def check_materials(library):
         counts = gpu(np.full((3, 3), count, np.int32))
         gs = gpu(np.array([2, 4, 8, 16, 32], np.float32))
         ms = gpu(np.tile(np.array([2, 4, 8, 16, 32, 1], np.float32), (3, 1)))
-        library["material_tables"](
+        library.select("model.material_tables.material_tables_program")(
             I,
             F,
             error,
@@ -96,7 +96,7 @@ def check_materials(library):
         np.testing.assert_allclose(geo[2][0, 0].cpu(), np.eye(3).ravel()[:8] / 32)
         prior = [torch.zeros(count, worlds, k, device="cuda") for k in (4, 2, 4, 2)]
         bendids = gpu(np.arange(count, dtype=dtype))
-        library["material_prior_" + ("u16" if dtype == "uint16" else "u32")](
+        library.select("model.material_tables.material_prior_program", dtype)(
             I,
             F,
             gpu(np.tile(q.ravel(), (worlds, 1))),

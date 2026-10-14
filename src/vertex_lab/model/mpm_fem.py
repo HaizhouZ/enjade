@@ -1,12 +1,14 @@
 """Hexahedral MPM bulk operator and dependent collision-surface interpolation."""
 
 # ruff: noqa: E741
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.math import determinant
 
 
 
 
+@variants(())
 def embedding_program():
     count = T.dynamic("count")
 
@@ -88,6 +90,7 @@ def embedding_apply_program(transpose=False):
     return main
 
 
+@variants(())
 def hex_tangent_program():
     geometry_n = T.dynamic("geometry_n")
     cells = T.dynamic("cells")
@@ -205,6 +208,7 @@ def hex_tangent_program():
     return main
 
 
+@variants((False,), (True,))
 def surface_condense_program(action=False):
     nodes = T.dynamic("nodes")
     surface = T.dynamic("surface")
@@ -261,6 +265,7 @@ def surface_condense_program(action=False):
     return main
 
 
+@variants(())
 def lift_direction_program():
     surface = T.dynamic("surface")
     solver_n = T.dynamic("solver_n")
@@ -285,6 +290,7 @@ def lift_direction_program():
     return main
 
 
+@variants((False,), (True,))
 def hex_accumulate_program(action=False):
     nodes = T.dynamic("nodes")
     cells = T.dynamic("cells")
@@ -406,6 +412,7 @@ def hex_accumulate_program(action=False):
     return main
 
 
+@variants(())
 def products_program():
     n = T.dynamic("n")
     products = T.dynamic("products")
@@ -431,6 +438,7 @@ def products_program():
     return main
 
 
+@variants((False,), (True,))
 def bridge_state_program(finish=False):
     nodes = T.dynamic("nodes")
     surface = T.dynamic("surface")
@@ -556,6 +564,7 @@ def bridge_state_program(finish=False):
     return main
 
 
+@variants(())
 def hex_step_bound_program():
     geometry_n = T.dynamic("geometry_n")
     cells = T.dynamic("cells")
@@ -612,6 +621,7 @@ def hex_step_bound_program():
     return main
 
 
+@variants(())
 def scale_step_program():
     geometry_n = T.dynamic("geometry_n")
     solver_n = T.dynamic("solver_n")

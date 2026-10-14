@@ -7,9 +7,9 @@ import numpy as np
 import torch
 
 sys.path.insert(0, "src")
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
 from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import retained_make_pairs as make_pairs
-from vertex_lab.aot.kernel_api import retained_make_relax as make_relax
 
 
 def run(
@@ -61,7 +61,17 @@ def run(
     body_factor = torch.ones((worlds, 1), device="cuda")
     status = torch.zeros((worlds, 3), dtype=torch.int32, device="cuda")
     config = dict(worlds=worlds, n=n, bodies=bodies, ni=ni, nf=nf)
-    kernels = {p: make_pairs(**config, cap=capacity, prepare=p) for p in (True, False)}
+    kernels = {
+        p: bind(
+            load_kernel(
+                "contact.dat_accept.pairs_program",
+                p,
+                config.get("cached_projection", False),
+            ),
+            scalars=(min((capacity + 127) // 128, max(8, 128 // config["worlds"])),),
+        )
+        for p in (True, False)
+    }
     active = torch.empty((worlds, capacity), dtype=torch.int32, device="cuda")
     active_count = torch.zeros(worlds, dtype=torch.int32, device="cuda")
     pair_args = (
@@ -77,7 +87,7 @@ def run(
         active,
         active_count,
     )
-    shift = make_relax(**config, cap=capacity)
+    shift = load_kernel("contact.dat_accept.relax_program")
     traces = []
     for iteration in range(2):
         if iteration == 0:

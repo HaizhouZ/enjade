@@ -19,7 +19,6 @@ parser.add_argument("--grids", type=int, nargs="+", default=[43, 45])
 parser.add_argument("--worlds", type=int, default=1)
 parser.add_argument("--group-size", type=int, default=1)
 args = parser.parse_args()
-os.environ.pop("VERTEX_KERNEL_MODE", None)
 os.environ["VERTEX_KERNEL_LIBRARY"] = str(args.library.resolve())
 torch.cuda.init()
 

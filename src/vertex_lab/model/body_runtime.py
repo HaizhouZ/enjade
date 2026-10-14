@@ -1,10 +1,12 @@
 """Rigid state and force/inverse assembly shared by BSR and dual-state transitions."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 import numpy as np
 import torch
 from vertex_lab.model.body_model import rotation
-from vertex_lab.aot.kernel_api import make_body_chunks, make_body_reduce
-from vertex_lab.aot.kernel_api import make_body_state, make_body_points
 
 
 class RigidBodies:
@@ -117,20 +119,17 @@ class RigidBodies:
                 JointEntries=torch.zeros((1,), device="cuda", dtype=torch.int32),
             )
         self.planes = len(model.planes)
-        self.config = dict(
-            worlds=W,
-            n=n,
-            soft_n=self.soft_n,
-            bodies=B,
-            ni=local.ni,
-            nf=local.nf,
-            cap=local.cap,
-            layout=local.layout,
-            chunks=len(chunks),
-            planes=self.planes,
-        )
         local._register(
-            "body_chunks_init", make_body_chunks(**self.config, mode="init")
+            "body_chunks_init",
+            bind(
+                load_kernel(
+                    "model.body_local.body_chunks_program",
+                    "init",
+                    False,
+                    bool(local.layout[Field.shape_geometry]),
+                ),
+                scalars=(self.planes,),
+            ),
         )
         for index, w in enumerate(batch.worlds):
             w.body_pose = self.committed[index]
@@ -154,36 +153,23 @@ class RigidBodies:
             RFImage=pcg.action[:1, :1, :1],
             RFSeed=pcg.products[:1, :1, :1],
         )
-        self.reduce_config = dict(
-            worlds=self.worlds,
-            bodies=self.count,
-            soft_n=self.soft_n,
-            chunks=len(self.chunks),
-            nf=self.local_owner.nf,
-            layout=self.layout,
-            products=pcg.products_count,
-            offset=pcg.body_product_offset,
-            joints=self.joints.count if self.joints else 0,
-            joint_entries=len(self.joints.entries) if self.joints else 1,
-        )
         self.local_owner._register(
-            "body_reduce_init", make_body_reduce(**self.reduce_config, mode="init")
-        )
-        config = dict(
-            worlds=self.worlds,
-            bodies=self.count,
-            soft_n=self.soft_n,
-            nf=self.local_owner.nf,
-            layout=self.layout,
+            "body_reduce_init",
+            load_kernel(
+                "model.body_local.body_reduce_program",
+                "init",
+                False,
+            ),
         )
         self.states = {
-            mode: make_body_state(**config, mode=mode)
+            mode: bind(
+                load_kernel("model.body_state.body_state_program", mode),
+                scalars=(self.layout[Field.dt],),
+            )
             for mode in ("begin", "trial", "motion", "anchor", "commit")
         }
         self.point_kernels = {
-            mode: make_body_points(
-                **config, n=self.geometry_n, ni=self.local_owner.ni, mode=mode
-            )
+            mode: load_kernel("model.body_state.body_points_program", mode)
             for mode in ("publish", "curve")
         }
         self.state_args = (

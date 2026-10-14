@@ -6,21 +6,25 @@ selects PCG with RF (20×5 for the Franka benchmark).
 Native PCG/resident executors are removed. Tetrahedra and condensed MPM are not
 supported by BSR and fail explicitly.
 
-The local precompiled library is installed in `src/vertex_lab/aot/artifacts`.
-Import, scene preparation and simulation use it by default. `VERTEX_KERNEL_LIBRARY`
-can explicitly select another compatible build; missing artifacts fail rather
-than silently compiling. The local artifacts target sm_89 and are Git-ignored.
-To reproduce the complete retained operation inventory offline:
+The source checkout loads `build/native/artifacts` and `build/native/pcg_artifacts`.
+Installed wheels load their bundled libraries. `VERTEX_NATIVE_DIR` selects a build
+root containing both directories; `VERTEX_KERNEL_LIBRARY` selects just the
+TileLang library for existing comparison tools. Missing artifacts fail; runtime
+compilation is disabled.
+
+Build both libraries and the platform wheel together:
 
 ```sh
-PYTHONPATH=src .venv/bin/python -m vertex_lab.aot.build \
-  --output src/vertex_lab/aot/artifacts --architecture sm_89 \
-  --selection configs/aot/production.json
-PYTHONPATH=src .venv/bin/python -m vertex_lab.aot.build_pcg --arch sm_89
+python -m build --wheel
+# An already provisioned development environment can avoid dependency isolation:
+CMAKE_BUILD_PARALLEL_LEVEL=4 .venv/bin/python -m build --wheel --no-isolation
 ```
 
-The selection contains operation/ABI choices, not scene or world counts. TileLang
-and nvcc are build dependencies only. Incremental build supports `--only NAME`.
+The default target is sm_89; override with `-Ccmake.define.VERTEX_CUDA_ARCH=sm_XX`.
+Device-local `@variants` declarations are the sole operation/variant inventory.
+CMake/Ninja manages native dependencies; TileLang builds use bounded parallel
+workers and source/header/toolchain fingerprints. See [build instructions](../../docs/build.md).
+Full numerical/performance regressions below are separate from wheel construction.
 
 ## Core checks
 
@@ -34,10 +38,10 @@ PYTHONPATH=src .venv/bin/python tests/body/check_rf_convergence.py
 mkdir -p results/row-arena
 c++ -std=c++17 -O2 tests/performance/check_row_arena.cpp -o results/row-arena/check
 results/row-arena/check
-PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_library.py src/vertex_lab/aot/artifacts
-PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_simulation.py src/vertex_lab/aot/artifacts --grids 43 45 --worlds 8 --group-size 8
-PYTHONPATH=src .venv/bin/python tests/performance/run_precompiled.py src/vertex_lab/aot/artifacts tests/robot/check_franka_grasp.py --worlds 1 --output results/production-validation/grasp-w1.json
-PYTHONPATH=src .venv/bin/python tests/performance/run_precompiled.py src/vertex_lab/aot/artifacts tests/robot/check_franka_grasp.py --worlds 8 --output results/production-validation/grasp-w8.json
+PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_library.py build/native/artifacts
+PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_simulation.py build/native/artifacts --grids 43 45 --worlds 8 --group-size 8
+PYTHONPATH=src .venv/bin/python tests/performance/run_precompiled.py build/native/artifacts tests/robot/check_franka_grasp.py --worlds 1 --output results/production-validation/grasp-w1.json
+PYTHONPATH=src .venv/bin/python tests/performance/run_precompiled.py build/native/artifacts tests/robot/check_franka_grasp.py --worlds 8 --output results/production-validation/grasp-w8.json
 ```
 
 The native library check covers independent material, contact action, BVH query,
@@ -62,7 +66,7 @@ sparse/dense timing evidence is indexed in
 PYTHONPATH=src nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
   --capture-range=cudaProfilerApi --capture-range-end=stop --cuda-graph-trace=graph \
   --force-overwrite=true -o results/production-validation/native-w1 \
-  .venv/bin/python tests/performance/run_precompiled.py src/vertex_lab/aot/artifacts \
+  .venv/bin/python tests/performance/run_precompiled.py build/native/artifacts \
   tests/performance/profile_franka.py --worlds 1 --frame 144 --repeats 5 \
   --host-snapshot --output results/production-validation/native-w1.json
 nsys export --type sqlite --force-overwrite=true \

@@ -1,9 +1,12 @@
 """Joint state and bindings owned by the existing rigid/dual-state runtime."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 import numpy as np
 import torch
 from vertex_lab.model.joint_model import KINDS, joint_geometry
-from vertex_lab.aot.kernel_api import make_joint_state, make_joint_contribute
 
 
 class Joints:
@@ -79,13 +82,17 @@ class Joints:
             JointEntries=self.entries,
         )
         self.states = {
-            mode: make_joint_state(
-                W, bodies.count, count, bodies.local_owner.nf, bodies.layout, mode
+            mode: bind(
+                load_kernel("model.joint.joint_state_program", mode),
+                scalars=(bodies.layout[Field.dt],),
             )
             for mode in ("begin", "prepare", "dual", "commit")
         }
         self.contributions = {
-            mode: make_joint_contribute(W, bodies.count, count, bodies.soft_n, mode)
+            mode: bind(
+                load_kernel("model.joint.joint_contribute_program", mode),
+                scalars=(bodies.soft_n,),
+            )
             for mode in ("init", "action")
         }
         for wi, w in enumerate(batch.worlds):

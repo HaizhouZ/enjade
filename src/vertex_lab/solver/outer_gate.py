@@ -1,10 +1,11 @@
 """Device-controlled outer loop; no frozen-PCG convergence test."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.fields import Field
+
 from contextlib import contextmanager
 import math
 import torch
-from vertex_lab.aot.kernel_api import _programs
-from vertex_lab.common.fields import Field
 
 
 def checked(result):
@@ -50,10 +51,10 @@ class OuterGate:
             if len(self.local.local_names) > 1
             else None
         )
-        self.measure_kernel = _programs["solver.convergence.outer_metrics_program"](
-            w.model.analytic_collision
+        self.measure_kernel = load_kernel(
+            "solver.convergence.outer_metrics_program", w.model.analytic_collision
         )
-        self.control_kernel = _programs["solver.convergence.outer_control_program"]()
+        self.control_kernel = load_kernel("solver.convergence.outer_control_program")
         slots = b.contact_slots.tensors
         plane = owner.complete.plane
         j = owner.bodies.joints if owner.bodies is not None else None

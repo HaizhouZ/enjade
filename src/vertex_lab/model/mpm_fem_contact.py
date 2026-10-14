@@ -1,12 +1,14 @@
 """MPM hexahedra and embedded surfaces in the existing joint FEM/rigid solve."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 import numpy as np
 import torch
 from vertex_lab.model.model import Model, ContactSettings
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
-from vertex_lab.common.fields import Field
-from vertex_lab.aot import kernel_api as kernels
 
 
 def refine_surface(vertices, triangles, spacing):
@@ -184,44 +186,50 @@ class MPMFEMContact:
         self.q = w.args[2]
         self.surface_positions = self.q[nodes : nodes + surface]
         self.fem_positions = self.q[self.fem_offset : self.fem_offset + self.fem_count]
-        self.embedding = kernels.make_embedding(surface, nn, cfg.spacing)
+        self.embedding = bind(
+            load_kernel("model.mpm_fem.embedding_program"), scalars=(nn, cfg.spacing)
+        )
         mu, lam = mpm.material.lame
-        self.tangent = kernels.make_hex_tangent(nn, cfg.spacing, mu, lam, w.n)
+        self.tangent = bind(
+            load_kernel("model.mpm_fem.hex_tangent_program"),
+            scalars=(nn, cfg.spacing, mu, lam),
+        )
         self.condense = {
-            mode: kernels.make_surface_condense(
-                nodes, surface, pcg.n, cfg.dt, mode == "action", geometry_n=w.n
+            mode: bind(
+                load_kernel("model.mpm_fem.surface_condense_program", mode == "action"),
+                scalars=(cfg.dt,),
             )
             for mode in ("init", "action")
         }
         self.accumulate = {
-            mode: kernels.make_hex_accumulate(
-                nn,
-                cfg.spacing,
-                pcg.n,
-                w.ni,
-                tuple(map(int, w.header)),
-                mode == "action",
+            mode: bind(
+                load_kernel("model.mpm_fem.hex_accumulate_program", mode == "action"),
+                scalars=(nn, cfg.spacing),
             )
             for mode in ("init", "action")
         }
-        self.lift = kernels.make_lift_direction(nodes, surface, pcg.n)
-        self.products = kernels.make_products(pcg.n, pcg.products_count)
+        self.lift = bind(
+            load_kernel("model.mpm_fem.lift_direction_program"), scalars=(nodes,)
+        )
+        self.products = load_kernel("model.mpm_fem.products_program")
         self.step_fraction = torch.ones(1, device="cuda")
-        self.step_bound = kernels.make_hex_step_bound(nn, cfg.spacing, w.n)
-        self.scale_step = kernels.make_scale_step(w.n, pcg.n)
+        self.step_bound = bind(
+            load_kernel("model.mpm_fem.hex_step_bound_program"),
+            scalars=(nn, cfg.spacing),
+        )
+        self.scale_step = load_kernel("model.mpm_fem.scale_step_program")
         self.states = {
-            mode: kernels.make_bridge_state(
-                nn,
-                cfg.spacing,
-                cfg.dt,
-                cfg.boundary,
-                surface,
-                w.n,
-                w.ni,
-                w.nf,
-                tuple(map(int, w.header)),
-                tuple(cfg.gravity),
-                mode == "finish",
+            mode: bind(
+                load_kernel("model.mpm_fem.bridge_state_program", mode == "finish"),
+                scalars=(
+                    nn,
+                    cfg.spacing,
+                    cfg.dt,
+                    cfg.boundary,
+                    tuple(cfg.gravity)[0],
+                    tuple(cfg.gravity)[1],
+                    tuple(cfg.gravity)[2],
+                ),
             )
             for mode in ("begin", "finish")
         }

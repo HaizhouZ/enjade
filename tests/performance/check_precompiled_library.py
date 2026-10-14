@@ -45,7 +45,9 @@ for worlds, planes, nf, offset in ((1, 1, 17, 3), (8, 3, 137, 91)):
     previous = torch.randn(worlds, planes, 3, device="cuda")
     table = torch.empty(worlds, planes, 22, device="cuda")
     counts = torch.full((worlds,), 7, device="cuda", dtype=torch.int32)
-    library["plane_table"](f, plane, settings, previous, table, counts, offset)
+    library.select("assembly.plane_store.plane_table_program")(
+        f, plane, settings, previous, table, counts, offset
+    )
     torch.testing.assert_close(table[:, :, :3], plane[:, :, :3])
     torch.testing.assert_close(table[:, :, 4:7], previous)
     torch.testing.assert_close(
@@ -54,7 +56,7 @@ for worlds, planes, nf, offset in ((1, 1, 17, 3), (8, 3, 137, 91)):
     assert (counts == 0).all()
     status = torch.zeros(worlds, 3, device="cuda", dtype=torch.int32)
     counts.fill_(planes)
-    second_library["plane_count"](counts, status)
+    second_library.select("assembly.plane_store.plane_count_program")(counts, status)
     assert (status[:, 1] == planes).all()
     checks.append(dict(plane_worlds=worlds, planes=planes, nf=nf))
 from query_oracle import check_queries
@@ -71,15 +73,21 @@ from check_joints import main as check_joints
 
 
 def dual_factory(worlds, n, ni, nf, layout, mode, planes=0):
-    return lambda *args: library[f"dual_{mode}"](*args, planes)
+    return lambda *args: library.select("solver.dual_state.dual_state_program", mode)(
+        *args, planes
+    )
 
 
 def joint_state_factory(worlds, bodies, joints, nf, layout, mode):
-    return lambda *args: library[f"joint_{mode}"](*args, layout[Field.dt])
+    return lambda *args: library.select("model.joint.joint_state_program", mode)(
+        *args, layout[Field.dt]
+    )
 
 
 def joint_contribute_factory(worlds, bodies, joints, soft_n, mode):
-    return lambda *args: library[f"joint_contribute_{mode}"](*args, soft_n)
+    return lambda *args: library.select("model.joint.joint_contribute_program", mode)(
+        *args, soft_n
+    )
 
 
 for worlds in (1, 8):

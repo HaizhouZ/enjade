@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Direct parameterized TileLang baseline material and two-worker local kernels."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.device import world_view
 from vertex_lab.common.fields import Field
@@ -350,6 +351,15 @@ def consume_record(
         consume_kind(2, element, access, assembly, g, m, w, patch_capacity)
 
 
+@variants(
+    ("uint16", 3, 8, 2, False, 1),
+    ("uint16", 0, 8, 2, False, 1),
+    ("uint16", 3, 8, 2, False, 8),
+    ("uint16", 4, 8, 2, False, 1),
+    ("uint16", 7, 8, 2, False, 1),
+    ("uint16", 1, 8, 2, False, 1),
+    policy="compact_jit",
+)
 def generic_local_program(
     id_dtype,
     material_kinds,

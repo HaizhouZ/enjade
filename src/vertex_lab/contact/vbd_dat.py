@@ -2,6 +2,7 @@
 # ruff: noqa: E741
 """Per-color VBD DAT reference geometry and truncation."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.contact import (
@@ -215,6 +216,7 @@ def displaced_plane(e, I, F, D, geometry, output):
     output[9] = T.float32(kind)
 
 
+@variants((True, 32), (False, 32))
 def parallel_dat_program(prepare=False, pairs=32):
     worlds, n, ni, nf, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap"))
     jobs = T.min(T.ceildiv(cap, pairs), 8)
@@ -308,6 +310,7 @@ def parallel_dat_program(prepare=False, pairs=32):
     return main
 
 
+@variants((32,))
 def final_dat_program(pairs=32):
     worlds, n, ni, nf, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap"))
     jobs = T.min(T.ceildiv(cap, pairs), 8)

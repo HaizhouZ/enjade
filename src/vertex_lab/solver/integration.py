@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Time integration and dynamic contact dataflow in TileLang."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.contact import norm, edge_st
@@ -9,6 +10,7 @@ from vertex_lab.contact.contact import triangle_contact_geometry
 
 
 
+@variants(("predict", 256), ("reference", 256), ("velocity", 256), ("drive", 256))
 def state_program(mode, tile=256):
     worlds, n, ni, nf = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf"))
 
@@ -134,6 +136,7 @@ def pair_geometry(kind, x, weights, normal, distance, normalize=True):
             normal[k] /= T.max(magnitude, 1e-30)
 
 
+@variants((True, 128), (False, 128))
 def prediction_membership_program(clear=False, tile=128):
     worlds,ni = T.dynamic("worlds ni")
     @T.prim_func
@@ -163,6 +166,7 @@ def prediction_membership_program(clear=False, tile=128):
     return main
 
 
+@variants((256,))
 def health_program(tile=256):
     worlds, n, cap = (T.dynamic(x) for x in ("worlds", "n", "cap"))
 

@@ -2,6 +2,7 @@
 # ruff: noqa: E741
 """Current and persistent contact geometry with stable-slot publication."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.model.body_math import pair_ownership
 from vertex_lab.common.fields import Field
@@ -488,6 +489,7 @@ def scan_geometry(
                     )
 
 
+@variants((0, 128), (1, 128))
 def prediction_geometry_program(kind, tile=128):
     worlds, n, ni, nf, cap, cache_cap = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap", "cache_cap")
@@ -615,6 +617,7 @@ def persistent_contact(
         )
 
 
+@variants((False,), (True,))
 def persistent_geometry_program(analytic=False):
     worlds, n, ni, nf, cap, size, words = (
         T.dynamic(name) for name in ("worlds", "n", "ni", "nf", "cap", "size", "words")

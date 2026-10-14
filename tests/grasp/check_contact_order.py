@@ -6,9 +6,12 @@ import numpy as np
 import torch
 
 sys.path.insert(0, "src")
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
 from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import make_contact_order
-from vertex_lab.aot.kernel_api import make_refresh_tiles, make_refresh_scan, make_refresh_scatter
+from vertex_lab.contact.contact_state import make_contact_order
+from vertex_lab.contact.contact_state import make_refresh_scatter
+from vertex_lab.contact.contact_state import make_refresh_tiles
 
 
 def check(worlds, cap=512, n=273, preserve_csr=False):
@@ -42,13 +45,21 @@ def check(worlds, cap=512, n=273, preserve_csr=False):
     t["rank"].fill_(-1)
     previous = torch.zeros((1, 4 * cap, 2, worlds), device="cuda")
     tiles = make_refresh_tiles(
-        cap, n, ni, 256, worlds, layout, preserve_csr=preserve_csr
+        cap=cap, n=n, ni=ni, tile=256, worlds=worlds, preserve_csr=preserve_csr
     )
-    scan = make_refresh_scan(cap, n, ni, 256, worlds, preserve_csr=preserve_csr)
+    scan = bind(
+        load_kernel(
+            "contact.contact_index."
+            + ("reuse_" if preserve_csr else "")
+            + "refresh_scan_program"
+        ),
+        views={0: (worlds, ni), 1: (worlds, 3)},
+        scalars=(cap,),
+    )
     scatter = make_refresh_scatter(
-        cap, layout, n, ni, 128, worlds, preserve_csr=preserve_csr
+        cap=cap, n=n, tile=128, worlds=worlds, preserve_csr=preserve_csr
     )
-    order = make_contact_order(worlds, n, ni, cap, layout, preserve_csr=preserve_csr)
+    order = make_contact_order(n=n, tile=128, preserve_csr=preserve_csr)
 
     def publish():
         tiles(

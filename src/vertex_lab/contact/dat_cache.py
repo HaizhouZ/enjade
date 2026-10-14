@@ -1,6 +1,7 @@
 """Incremental primary groups; clean cache pages never move."""
 
 # ruff: noqa: E741
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.device import warp_increment
 from vertex_lab.contact.search_cache import pair_dirty
@@ -27,6 +28,7 @@ def retain_row(Canonical, Raw, Queue, Counts, Control, Failure, w, e, primary, c
         T.atomic_or(Failure[w, 2], 5)
 
 
+@variants((False, 128))
 def group_commit_program(wide=False, tile=128):
     worlds, n, ni, cap, groups, nodes, pages = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "nodes", "pages")
@@ -139,6 +141,7 @@ def group_commit_program(wide=False, tile=128):
     return main
 
 
+@variants((256,))
 def group_prefix_tiles_program(tile=256):
     worlds, cap, groups, pages = (
         T.dynamic(x) for x in ("worlds", "cap", "groups", "pages")
@@ -204,6 +207,7 @@ def group_prefix_tiles_program(tile=256):
     return main
 
 
+@variants((256,))
 def group_prefix_offsets_program(tile=256):
     worlds, cap, groups, pages = (
         T.dynamic(x) for x in ("worlds", "cap", "groups", "pages")
@@ -255,6 +259,7 @@ def group_prefix_offsets_program(tile=256):
 
 
 
+@variants((False, 128))
 def group_scatter_program(wide=False, tile=128):
     worlds, n, ni, cap, groups, pages = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "pages")
@@ -334,6 +339,7 @@ def group_scatter_program(wide=False, tile=128):
     return main
 
 
+@variants((False, 128, True, False), (False, 128, True, True))
 def group_filter_program(wide=False, tile=128, aggregate=True, analytic=False):
     worlds, n, ni, cap, groups, pages = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "pages")

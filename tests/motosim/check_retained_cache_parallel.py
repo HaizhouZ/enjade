@@ -7,10 +7,10 @@ import numpy as np
 import torch
 
 sys.path.insert(0, "src")
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
 from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import retained_make_group_prefix_tiles as make_group_prefix_tiles
-from vertex_lab.aot.kernel_api import retained_make_group_prefix_offsets as make_group_prefix_offsets
-from vertex_lab.aot.kernel_api import retained_make_query_grow as make_query_grow
+from vertex_lab.contact.dat_search import make_query_grow
 
 
 def device(x):
@@ -23,8 +23,11 @@ def check_prefix():
         for groups in (257, 32769):
             chunks = (groups + 255) // 256
             kernels = (
-                make_group_prefix_tiles(worlds, groups),
-                make_group_prefix_offsets(worlds, groups),
+                load_kernel("contact.dat_cache.group_prefix_tiles_program", 256),
+                bind(
+                    load_kernel("contact.dat_cache.group_prefix_offsets_program", 256),
+                    scalars=(groups * 7,),
+                ),
             )
             for empty in (False, True):
                 counts = rng.integers(0, 8, (worlds, groups), dtype=np.int32)
@@ -107,7 +110,18 @@ def check_grow():
                 depth=10,
                 curved=curved,
             )
-            kernel = make_query_grow(**config)
+            kernel = make_query_grow(
+                kind=config["kind"],
+                leaves=config["leaves"],
+                n=config["n"],
+                ni=config["ni"],
+                nn=config["nn"],
+                node_offset=config["node_offset"],
+                tile=config["tile"],
+                worlds=config["worlds"],
+                curved=config.get("curved", False),
+                analytic=config.get("analytic", False),
+            )
             q = rng.normal(size=(worlds, n, 3)).astype(np.float32)
             bounds = np.empty((worlds, nn, 2, 3), np.float32)
             bounds[:, :, 0] = np.inf

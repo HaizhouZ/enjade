@@ -4,6 +4,10 @@
 Torch owns storage/transfers and stream submission only. No Newton/Warp runtime.
 """
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 from collections import defaultdict
 import copy
 import time
@@ -11,10 +15,7 @@ import numpy as np
 import torch
 from vertex_lab.common.packing import pack, FLOAT
 from vertex_lab.model.model import Model
-from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import make_state
 from vertex_lab.contact.morton import build_tree
-from vertex_lab.aot.kernel_api import make_refit
 from vertex_lab.solver.runtime_batch import RuntimeBatch, layout
 
 
@@ -170,7 +171,16 @@ class World:
         self.degrees = torch.zeros(self.n + 1, dtype=torch.int32, device="cuda")
         self.cursor = torch.zeros(self.n, dtype=torch.int32, device="cuda")
         self.state_kernels = {
-            s: make_state(self.n, self.ni, self.nf, s)
+            s: bind(
+                load_kernel("solver.integration.state_program", s, 256),
+                views=dict(
+                    enumerate(
+                        ((1, self.ni), (1, self.nf))
+                        + ((1, self.n, 3),) * 5
+                        + ((1, self.n), (1, 3))
+                    )
+                ),
+            )
             for s in ("predict", "reference", "velocity", "drive")
         }
         self.trees = []
@@ -187,8 +197,18 @@ class World:
                 bounds = torch.empty((nn, 2, 3), device="cuda")
                 refits = [
                     (
-                        make_refit(
-                            self.n, self.ni, self.nf, nn, len(ids), kind, i == 0
+                        bind(
+                            load_kernel(
+                                "contact.spatial.refit_program", kind, i == 0, 128
+                            ),
+                            views={
+                                0: (1, self.ni),
+                                1: (1, self.nf),
+                                2: (1, self.n, 3),
+                                3: (1, nn, 4),
+                                4: (1, len(ids)),
+                                5: (1, nn, 2, 3),
+                            },
                         ),
                         device(ids),
                     )
@@ -353,7 +373,9 @@ class World:
                         * out["weights"][valid, corner]
                         * prior[ids[valid], k]
                     )
-            analytic = out["keys"][:, 0] >= integers[integers[Field.contact_features]+2]
+            analytic = (
+                out["keys"][:, 0] >= integers[integers[Field.contact_features] + 2]
+            )
             depth[analytic] = data[analytic, 15] - np.einsum(
                 "ij,ij->i", out["normals"][analytic], data[analytic, :3]
             )
@@ -386,9 +408,7 @@ class World:
             params[:, 5] = table[planes, 3]
             params[:, 6] = table[planes, 11]
             added = dict(
-                keys=np.column_stack(
-                    (-1-planes, vertices)
-                ).astype(np.int32),
+                keys=np.column_stack((-1 - planes, vertices)).astype(np.int32),
                 ids=ids,
                 weights=weights,
                 normals=table[planes, :3],
@@ -789,10 +809,20 @@ class Simulation:
                     value
                     for name, value in batch.storage.items()
                     if name.startswith(("plane_", "contact_slot_", "dual_state_"))
-                    or name in {
-                        "live_bsr_" + field for field in (
-                            "bits", "degrees", "rowptr", "metadata", "destinations",
-                            "contact_sources", "contact_ends", "reserve", "arena", "bsr_arena",
+                    or name
+                    in {
+                        "live_bsr_" + field
+                        for field in (
+                            "bits",
+                            "degrees",
+                            "rowptr",
+                            "metadata",
+                            "destinations",
+                            "contact_sources",
+                            "contact_ends",
+                            "reserve",
+                            "arena",
+                            "bsr_arena",
                         )
                     }
                 )

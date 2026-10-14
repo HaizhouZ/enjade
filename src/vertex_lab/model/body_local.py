@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Rigid CSR rows run in parallel within fixed per-proxy reduction blocks."""
 
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.types import RigidContacts
 import tilelang.language.common as T
 from vertex_lab.model.body_math import corner_position, corner_direction
@@ -437,6 +438,7 @@ def body_publish(
         PcgProducts[0, offset + body, w] = dot
 
 
+@variants(("init", False, False), ("init", False, True))
 def body_chunks_program(mode, cached=False, analytic=False):
     threads = 32
     worlds, n, ni, nf, cap, bodies, chunks, size, plane_storage = (
@@ -579,6 +581,7 @@ def body_chunks_program(mode, cached=False, analytic=False):
     return main
 
 
+@variants(("init", False))
 def body_reduce_program(mode, rf=False):
     worlds, bodies, size, chunks, ni, nf, products, joint_rows, joint_entries = (
         T.dynamic(name)

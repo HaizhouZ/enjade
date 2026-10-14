@@ -1,11 +1,12 @@
 # ruff: noqa: E741
 """Ownership of fused prediction and final-color vertex work."""
 
-from vertex_lab.aot.kernel_api import make_vertex_complete, make_predict_planes
-from vertex_lab.aot.kernel_api import make_final_dat
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 from types import SimpleNamespace
 import torch
-from vertex_lab.common.fields import Field
 
 
 class VertexComplete:
@@ -32,15 +33,16 @@ class VertexComplete:
                 batch.storage["plane_empty_" + name] = value
         self.plane = plane
         self.kernels = {
-            mode: make_vertex_complete(
-                worlds=W,
-                n=w.n,
-                ni=w.ni,
-                nf=w.nf,
-                planes=plane.planes,
-                layout=local.layout,
-                mode=mode,
-                tile=cache.completion_tile,
+            mode: bind(
+                load_kernel(
+                    "solver.vertex_kernels.vertex_complete_program",
+                    mode,
+                    cache.completion_tile,
+                    True,
+                    False,
+                    bool(local.layout[Field.shape_geometry]),
+                ),
+                views={19: (W, 14)},
             )
             for mode in ("prediction", "continue", "final")
         }
@@ -73,9 +75,7 @@ class VertexComplete:
             local.values["BodyPose"],
             local.values["BodyPrior"],
         ]
-        self.last_dat = make_final_dat(
-            worlds=W, n=w.n, ni=w.ni, nf=w.nf, cap=w.cap, pairs=32
-        )
+        self.last_dat = load_kernel("contact.vbd_dat.final_dat_program", 32)
         self.dat_args = [
             batch.args[0].view(W, w.ni),
             batch.args[1].view(W, w.nf),
@@ -83,15 +83,23 @@ class VertexComplete:
             batch.args[4].view(W, w.n),
             dat.geometry,
         ]
-        self.predict_kernel = make_predict_planes(
-            worlds=W,
-            n=w.n,
-            ni=w.ni,
-            nf=w.nf,
-            tile=256,
-            layout=local.layout,
-            planes=plane.planes,
-            swept=int(batch.swept_prediction),
+        self.predict_kernel = bind(
+            load_kernel(
+                "solver.vertex_kernels.predict_planes_program",
+                int(batch.swept_prediction),
+                256,
+            ),
+            views={
+                0: (W, w.ni),
+                1: (W, w.nf),
+                2: (W, w.n, 3),
+                3: (W, w.n, 3),
+                4: (W, w.n, 3),
+                5: (W, w.n, 3),
+                6: (W, w.n, 3),
+                7: (W, w.n),
+                8: (W, 3),
+            },
         )
 
     def predict(self):

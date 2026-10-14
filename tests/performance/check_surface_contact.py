@@ -4,15 +4,13 @@
 import sys
 
 sys.path[:0] = ["src"]
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
 import numpy as np
 import torch
 from vertex_lab.model.model import Model
 from vertex_lab.solver.runtime import World
-from vertex_lab.aot.kernel_api import (
-    retained_make_guard_tiles,
-    make_guard_tiles,
-)
-from vertex_lab.common.fields import Field
 
 q = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0.2, 0.2, 0.2]], np.float32)
 tets = [[0, 2, 1, 4], [0, 1, 3, 4], [0, 3, 2, 4], [1, 2, 3, 4]]
@@ -51,7 +49,11 @@ cached = motion.clone()
 curve = torch.zeros((1, 1, 1), device="cuda")
 Q[0, 4, 2] -= 10
 D[0, 4, 2] = -20
-k = retained_make_guard_tiles(1, 5)
+k = bind(
+    load_kernel("contact.search_guard.dat_guard_tiles_program", 256, False, False),
+    views={0: (1, 5, 3), 1: (1, 5, 3), 6: (1, 14)},
+    scalars=(0, 1),
+)
 k(
     Q,
     D,
@@ -88,7 +90,11 @@ k(
 )
 assert partial[0, 0, 0].item() == 1 and dirty[0, 0].item() == 1
 Q[0, 4, 2] -= 10
-plain = make_guard_tiles(1, 5, tile=128)
+plain = bind(
+    load_kernel("contact.search_guard.guard_tiles_program", 128),
+    views={0: (1, 5, 3), 2: (1, 14)},
+    scalars=(0,),
+)
 plain(Q, anchor, settings, saved, dirty, control, partial, 0.001, I)
 assert partial[0, 0, 0].item() == 0
 print(
@@ -97,7 +103,6 @@ print(
 )
 
 # Surface DAT plane clipping must not constrain the interior material node.
-from vertex_lab.aot.kernel_api import make_dual_state
 
 Q.copy_(torch.as_tensor(q, device="cuda").view(1, 5, 3))
 Q[:, :, 2] += 1
@@ -115,7 +120,10 @@ status = torch.zeros((1, 3), dtype=torch.int32, device="cuda")
 diag = torch.zeros_like(status)
 table = torch.zeros((1, 1, 22), device="cuda")
 table[0, 0, 2] = 1
-accept = make_dual_state(1, 5, w.ni, w.nf, w.header, "anchor_accept", planes=1)
+accept = bind(
+    load_kernel("solver.dual_state.dual_state_program", "anchor_accept", 128),
+    scalars=(1,),
+)
 accept(
     I, F, Q, D, factors, q32, trial, accepted, Q.clone(), velocity, status, diag, table
 )

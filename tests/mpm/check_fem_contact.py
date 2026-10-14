@@ -5,9 +5,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
 import numpy as np
 import torch
-from vertex_lab.aot.kernel_api import make_embedding, make_embedding_apply, make_hex_tangent
 
 
 def main():
@@ -22,7 +23,9 @@ def main():
     ids = torch.empty((count, 27), device="cuda", dtype=torch.int32)
     weights = torch.empty((count, 27), device="cuda")
     status = torch.zeros(1, device="cuda", dtype=torch.int32)
-    make_embedding(count, nn, h)(gpu(x), ids, weights, status)
+    bind(load_kernel("model.mpm_fem.embedding_program"), scalars=(nn, h))(
+        gpu(x), ids, weights, status
+    )
     assert status.item() == 0
     ii, ww = ids.cpu().numpy(), weights.cpu().numpy()
     q = np.indices((nn, nn, nn)).reshape(3, -1).T * h
@@ -30,10 +33,14 @@ def main():
     np.testing.assert_allclose((q[ii] * ww[:, :, None]).sum(1), x, atol=1e-7)
     grid = gpu(rng.normal(size=(nodes, 3)))
     surface = torch.zeros((count, 3), device="cuda")
-    make_embedding_apply(count, nodes)(ids, weights, grid, surface)
+    load_kernel("model.mpm_fem.embedding_apply_program", False)(
+        ids, weights, grid, surface
+    )
     force = gpu(rng.normal(size=(count, 3)))
     back = torch.zeros_like(grid)
-    make_embedding_apply(count, nodes, True)(ids, weights, back, force)
+    load_kernel("model.mpm_fem.embedding_apply_program", True)(
+        ids, weights, back, force
+    )
     np.testing.assert_allclose(
         (grid * back).sum().item(), (surface * force).sum().item(), atol=2e-6
     )
@@ -44,7 +51,7 @@ def main():
     C[:, 1] = 0.001
     cache = torch.zeros((cells, 90), device="cuda")
     mu, lam = 8000.0, 8000.0
-    make_hex_tangent(nn, h, mu, lam, nodes)(
+    bind(load_kernel("model.mpm_fem.hex_tangent_program"), scalars=(nn, h, mu, lam))(
         gpu(q @ F.T), gpu(S.reshape(-1, 9)), gpu(C), cache, status
     )
     assert status.item() == 0

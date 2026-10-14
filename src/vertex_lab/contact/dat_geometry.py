@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Shared candidate geometry, with prediction and stable-slot publication."""
 
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.types import DatAcceptance
 import tilelang.language.common as T
 from vertex_lab.common.device import warp_increment
@@ -289,6 +290,12 @@ def scan_geometry(
                     )
 
 
+@variants(
+    (0, 128, False, False, True, False),
+    (1, 128, False, False, True, False),
+    (0, 128, False, False, True, True),
+    (1, 128, False, False, True, True),
+)
 def prediction_geometry_program(
     kind, tile=128, fused=False, cached_projection=False, aggregate=True, analytic=False
 ):

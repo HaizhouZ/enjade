@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 
 sys.path[:0] = ["src", "tests/body"]
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
 import numpy as np
 import torch
 from check_rigid import box
@@ -13,7 +15,6 @@ from vertex_lab.model.primitive import ConvexPolyhedron
 from vertex_lab.model.body_model import rotation
 from vertex_lab.model.model import Model
 from vertex_lab.model.primitive import Primitive, pack_geometry, geometry_routes
-from vertex_lab.aot.kernel_api import retained_make_guard_tiles
 
 
 def hull():
@@ -91,7 +92,11 @@ def main():
     curve = torch.zeros((W, n, 5), **device)
     pose = torch.zeros((W, B, 7), **device)
     body_motion = torch.zeros((W, B, 6), **device)
-    kernel = retained_make_guard_tiles(W, n, curved=True, analytic=True)
+    kernel = bind(
+        load_kernel("contact.search_guard.dat_guard_tiles_program", 256, True, True),
+        views={0: (W, n, 3), 1: (W, n, 3), 6: (W, 14)},
+        scalars=(0, 1),
+    )
     args = (
         q,
         d,

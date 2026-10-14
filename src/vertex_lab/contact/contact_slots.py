@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Stable self-contact slots; scalar state is updated in place."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.model.body_math import quaternion_matrix
 from vertex_lab.model.body_math import relative_position
@@ -518,6 +519,18 @@ def birth_slots(
         heads[world, 4 * slots.keys.shape[2]] = 0
 
 
+@variants(
+    ("clear", 128, False),
+    ("retire", 128, False),
+    ("birth", 128, False),
+    ("finish", 128, False),
+    ("clear_reset", 128, False),
+    ("clear", 128, True),
+    ("retire", 128, True),
+    ("birth", 128, True),
+    ("finish", 128, True),
+    ("clear_reset", 128, True),
+)
 def slot_stage_program(mode, tile=128, analytic=False):
     worlds, n, ni, nf, cap, size, words = (
         T.dynamic(name) for name in ("worlds", "n", "ni", "nf", "cap", "size", "words")
@@ -764,6 +777,7 @@ def evaluate_slot_response(
             result[k] = value[k]
 
 
+@variants((128, False), (128, True))
 def slot_response_program(response_tile=128, analytic=False):
     worlds, n, ni, cap, mask_words = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "mask_words")
@@ -857,6 +871,7 @@ def slot_response_program(response_tile=128, analytic=False):
     return main
 
 
+@variants((False,), (True,))
 def response_birth_program(analytic=False):
     tile = 128
     worlds, n, ni, nf, cap, size, words = (

@@ -6,11 +6,12 @@ from pathlib import Path
 import sys
 
 sys.path[:0] = ["src", "tests/body"]
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
 import numpy as np
 import torch
 from check_rigid import make_scene
 from vertex_lab.model.body_model import rotation
-from vertex_lab.aot.kernel_api import make_body_plane_dat
 
 
 def quat(theta):
@@ -31,8 +32,9 @@ def main():
     owner.publish(owner.anchor, p.anchor)
     w = sim.worlds[0]
     layout = b.compact_local.layout
-    kernel = make_body_plane_dat(
-        1, w.n, w.model.soft_vertex_count, 3, w.ni, w.nf, layout, 1
+    kernel = bind(
+        load_kernel("model.body_dat.body_plane_dat_program"),
+        scalars=(w.model.soft_vertex_count, 1),
     )
     table = torch.zeros((1, 1, 22), device="cuda")
     rng = np.random.default_rng(87)

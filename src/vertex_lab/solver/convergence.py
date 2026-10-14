@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """World-owned plane/mesh AL completion, with one resident geometry load."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.solver.vertex_kernels import complete_plane_point
@@ -10,6 +11,20 @@ from vertex_lab.contact.shape_bounds import plane_positions
 from vertex_lab.common.math import dot
 
 
+@variants(
+    (256, False),
+    (32, False),
+    (256, True),
+    (32, True),
+    (64, False),
+    (64, True),
+    (128, False),
+    (128, True),
+    (512, False),
+    (512, True),
+    (1024, False),
+    (1024, True),
+)
 def outer_finish_program(threads, analytic=False):
     worlds, n, ni, nf, cap, planes = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap", "planes")
@@ -161,6 +176,7 @@ def contact_error(x, old, normal, lam, kn, depth, relaxed, mu, error):
         )
 
 
+@variants((False,), (True,))
 def outer_metrics_program(analytic=False):
     n, W, g, nf, cap, planes, joints = (
         T.dynamic(k)
@@ -371,6 +387,7 @@ def outer_metrics_program(analytic=False):
     return main
 
 
+@variants(())
 def outer_control_program():
     W = T.dynamic("worlds")
 

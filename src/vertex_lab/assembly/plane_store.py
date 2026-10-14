@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Direct (plane, vertex, world) state; no contact rows or history mirrors."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import dot
@@ -85,6 +86,7 @@ def plane_force(
                     )
 
 
+@variants(())
 def plane_table_program():
     worlds, planes, nf = (T.dynamic(name) for name in ("worlds", "planes", "nf"))
 
@@ -126,6 +128,7 @@ def plane_table_program():
     return main
 
 
+@variants(())
 def plane_count_program():
     worlds = T.dynamic("worlds")
 

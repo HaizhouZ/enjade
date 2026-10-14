@@ -17,7 +17,8 @@ import numpy as np
 from vertex_lab.common.fields import Field
 from check_rigid import box
 from vertex_lab.aot.library import Library
-from vertex_lab.aot.dispatch import bind, argument_names
+from vertex_lab.common.launch import bind
+from vertex_lab.aot.dispatch import argument_names
 from vertex_lab.model.model import cloth
 from vertex_lab.model.primitive import Primitive
 from vertex_lab.solver.runtime import Simulation
@@ -93,9 +94,7 @@ def check(library, analytic, area):
         entries = pcg.current_contact_sources().cpu().numpy()
         for vertex, codes in enumerate(sources):
             expected = sorted(codes, key=lambda code: (*keys[:, code // 4], code % 4))
-            assert (
-                entries[offsets[vertex] : ends[vertex]].tolist() == expected
-            ), (
+            assert entries[offsets[vertex] : ends[vertex]].tolist() == expected, (
                 analytic,
                 area,
                 checked,
@@ -114,7 +113,9 @@ def check(library, analytic, area):
         original(first)
         assert local.contact_response_ready
         check_support()
-        assert not slots.tensors["mask"].view(torch.int32).any(), "single-color publication wrote mask"
+        assert not slots.tensors["mask"].view(torch.int32).any(), (
+            "single-color publication wrote mask"
+        )
         force = slots.response.clone()
         inputs = slots.inputs.clone()
         # Keep the independent old-formula oracle usable without a production
@@ -144,8 +145,10 @@ def check(library, analytic, area):
             active = slots.tensors["rows"][world, :count].long()
             if not area:
                 torch.testing.assert_close(
-                    slots.inputs[world, active, 8:17], inputs[world, active, 8:17],
-                    rtol=2e-5, atol=2e-5,
+                    slots.inputs[world, active, 8:17],
+                    inputs[world, active, 8:17],
+                    rtol=2e-5,
+                    atol=2e-5,
                 )
         oracle(*(values[name] for name in names))
         dual.contact_area.apply()
@@ -192,7 +195,7 @@ def check(library, analytic, area):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument(
-        "--baseline-artifacts", type=Path, default=Path("src/vertex_lab/aot/artifacts")
+        "--baseline-artifacts", type=Path, default=Path("build/native/artifacts")
     )
     args = parser.parse_args()
     torch.set_num_threads(1)

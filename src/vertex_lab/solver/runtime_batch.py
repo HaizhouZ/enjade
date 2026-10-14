@@ -1,11 +1,11 @@
 # ruff: noqa: E741
 """Batch runtime stages across independent, storage-compatible worlds."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.contact.contact_state import ContactPrefix
+
 import torch
-from vertex_lab.aot.kernel_api import make_prediction_membership, make_health
-from vertex_lab.aot.kernel_api import make_refit
-from vertex_lab.aot.kernel_api import make_material_state
-from vertex_lab.aot.kernel_api import ContactPrefix
 
 
 def layout(w):
@@ -63,14 +63,14 @@ class RuntimeBatch:
             for index, item in enumerate(worlds):
                 setattr(item, name, all_values[index])
             setattr(self, name, all_values.flatten(0, 1))
-        self.material_state = make_material_state(
-            self.size,
-            n,
-            ni,
-            nf,
-            len(w.model.data["tri_indices"]),
-            len(w.model.data["edge_indices"]),
-            nz=len(w.model.data["tet_indices"]) if compact_assembly else 0,
+        self.material_state = bind(
+            load_kernel("model.material_tables.material_state_program", 256),
+            views={0: (self.size, ni), 1: (self.size, nf), 2: (self.size, n, 3)},
+            scalars=(
+                len(w.model.data["tri_indices"]),
+                len(w.model.data["edge_indices"]),
+                len(w.model.data["tet_indices"]) if compact_assembly else 0,
+            ),
         )
         self.trees = []
         for index, (kind, nn, lengths) in enumerate(w.tree_specs):
@@ -90,7 +90,17 @@ class RuntimeBatch:
                 )
             refits = [
                 (
-                    make_refit(n, ni, nf, nn, count, kind, j == 0, worlds=self.size),
+                    bind(
+                        load_kernel("contact.spatial.refit_program", kind, j == 0, 128),
+                        views={
+                            0: (self.size, ni),
+                            1: (self.size, nf),
+                            2: (self.size, n, 3),
+                            3: (self.size, nn, 4),
+                            4: (self.size, count),
+                            5: (self.size, nn, 2, 3),
+                        },
+                    ),
                     levels[j].flatten(0, 1),
                 )
                 for j, count in enumerate(lengths)
@@ -99,14 +109,36 @@ class RuntimeBatch:
             self.trees.append(
                 (nodes.flatten(0, 1), bounds.flatten(0, 1), refits, query)
             )
-        self.contacts = {"prefix":ContactPrefix(self.size,n,ni,cap)}
-        self.prediction_membership = [make_prediction_membership(self.size,n,ni,cap,clear) for clear in (True,False)]
+        self.contacts = {"prefix": ContactPrefix(self.size, n, ni, cap)}
+        self.prediction_membership = [
+            bind(
+                load_kernel("solver.integration.prediction_membership_program", clear),
+                scalars=(
+                    cap,
+                    max(1, min((max(n, cap) + 127) // 128, 128 // self.size)),
+                ),
+            )
+            for clear in (True, False)
+        ]
         self.plane_store = None
         self.contact_slots = None
         if isinstance(self.contacts["prefix"], ContactPrefix):
             self.storage["prefix_totals"] = self.contacts["prefix"].totals
             self.storage["prefix_bases"] = self.contacts["prefix"].bases
-        self.health_kernel = make_health(n, cap, worlds=self.size)
+        self.health_kernel = bind(
+            load_kernel("solver.integration.health_program", 256),
+            views=dict(
+                enumerate(
+                    (
+                        (self.size, n, 3),
+                        (self.size, n, 3),
+                        (self.size, cap, 3),
+                        (self.size, cap),
+                        (self.size, 3),
+                    )
+                )
+            ),
+        )
         self.swept_prediction = w.model.contact.swept_prediction
         self.search_cache = None
         if search_reuse and self.trees:
@@ -136,7 +168,7 @@ class RuntimeBatch:
             self.nonlocal_refresh.publish()
             return
         for kernel in self.prediction_membership:
-            kernel(self.args[0].view(self.size,-1),self.storage["count"])
+            kernel(self.args[0].view(self.size, -1), self.storage["count"])
 
     def health(self):
         self.health_kernel(

@@ -2,27 +2,16 @@
 # ruff: noqa: E741
 """Dynamic-radius search and relative-motion DAT ownership."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 import torch
-from vertex_lab.aot.kernel_api import (
-    retained_make_vectors as make_vectors,
-    retained_make_pairs as make_pairs,
-    retained_make_relax_count as make_relax_count,
-    retained_make_initialize as make_initialize,
-    retained_make_prepare as make_prepare,
-)
 from copy import copy
 from functools import wraps
 from types import SimpleNamespace
 from vertex_lab.contact.contact_state import ContactSlots
 from vertex_lab.contact.dat_search import SearchCache
-from vertex_lab.aot.kernel_api import make_coverage_publish
-from vertex_lab.aot.kernel_api import retained_make_refit as make_refit
-from vertex_lab.aot.kernel_api import make_slot_stage
-from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import (
-    retained_make_reset as make_reset,
-    retained_make_header as make_header,
-)
 
 
 DEFAULT_PASSES = 2
@@ -83,12 +72,32 @@ class RelativeAcceptance:
             )
         )
         self.vectors = {
-            mode: make_vectors(**self.vector_config, mode=mode) for mode in modes
+            mode: bind(
+                load_kernel(
+                    "contact.dat_accept.vectors_program",
+                    mode,
+                    self.vector_config.get("analytic", False),
+                ),
+                scalars=(self.vector_config["planes"],),
+            )
+            for mode in modes
         }
         self.propagate = (
             None
             if compact or not owner.mesh_contacts
-            else make_pairs(**common, cap=owner.dat_capacity, prepare=False)
+            else bind(
+                load_kernel(
+                    "contact.dat_accept.pairs_program",
+                    False,
+                    common.get("cached_projection", False),
+                ),
+                scalars=(
+                    min(
+                        (owner.dat_capacity + 127) // 128,
+                        max(8, 128 // common["worlds"]),
+                    ),
+                ),
+            )
         )
         self.vector_args = (
             owner.dat_i,
@@ -115,7 +124,11 @@ class RelativeAcceptance:
             self.active,
             self.active_count,
         )
-        self.relax = make_relax_count() if compact and owner.mesh_contacts else None
+        self.relax = (
+            load_kernel("contact.dat_accept.relax_count_program")
+            if compact and owner.mesh_contacts
+            else None
+        )
         self.relax_args = (
             owner.dat_i,
             b.args[1].view(W, -1),
@@ -131,13 +144,14 @@ class RelativeAcceptance:
         )
         self.prepare = None
         if can_prepare:
-            self.prepare = make_prepare(
-                **common,
-                original_ni=w.ni,
-                planes=planes,
-                threads=threads,
-                empty_mesh=not owner.mesh_contacts,
-                analytic=w.model.analytic_collision,
+            self.prepare = bind(
+                load_kernel(
+                    "contact.dat_accept.prepare_program",
+                    threads,
+                    not owner.mesh_contacts,
+                    w.model.analytic_collision,
+                ),
+                scalars=(planes,),
             )
             self.prepare_args = (
                 *self.vector_args[:-2],
@@ -147,7 +161,11 @@ class RelativeAcceptance:
                 b.body_pose,
                 b.body_motion,
             )
-        self.initialize_counts_kernel = None if can_prepare else make_initialize()
+        self.initialize_counts_kernel = (
+            None
+            if can_prepare
+            else load_kernel("contact.dat_accept.initialize_program")
+        )
         self.initialize_counts_args = (
             b.args[0].view(W, w.ni),
             b.storage["count"],
@@ -159,7 +177,14 @@ class RelativeAcceptance:
         )
         self.publish_empty = None
         if not owner.mesh_contacts and self.prepare is None:
-            publish = make_vectors(**self.vector_config, mode="publish")
+            publish = bind(
+                load_kernel(
+                    "contact.dat_accept.vectors_program",
+                    "publish",
+                    self.vector_config.get("analytic", False),
+                ),
+                scalars=(self.vector_config["planes"],),
+            )
             self.publish_empty = lambda: publish(*self.vector_args)
         self.planes = planes
 
@@ -168,7 +193,14 @@ class RelativeAcceptance:
         # only if explicitly called, outside capture. Do not compile dead stages.
         for mode in ("initialize", "planes"):
             if mode not in self.vectors:
-                self.vectors[mode] = make_vectors(**self.vector_config, mode=mode)
+                self.vectors[mode] = bind(
+                    load_kernel(
+                        "contact.dat_accept.vectors_program",
+                        mode,
+                        self.vector_config.get("analytic", False),
+                    ),
+                    scalars=(self.vector_config["planes"],),
+                )
         with torch.cuda.nvtx.range("stage/dat_anchor/relative_initialize"):
             self.vectors["initialize"](*self.vector_args)
             if self.planes:
@@ -246,17 +278,23 @@ class RetainedDAT:
         ):
             native_refits = [
                 (
-                    make_refit(
-                        w.n,
-                        w.ni,
-                        w.nf,
-                        nn,
-                        count,
-                        kind,
-                        depth == 0,
-                        worlds=W,
-                        curved=b.curved,
-                        analytic=w.model.analytic_collision,
+                    bind(
+                        load_kernel(
+                            "contact.spatial.dat_refit_program",
+                            kind,
+                            depth == 0,
+                            128,
+                            b.curved,
+                            analytic=w.model.analytic_collision,
+                        ),
+                        views={
+                            0: (W, w.ni),
+                            1: (W, w.nf),
+                            2: (W, w.n, 3),
+                            3: (W, nn, 4),
+                            4: (W, count),
+                            5: (W, nn, 2, 3),
+                        },
                     ),
                     native(ids, (W * count,)),
                 )
@@ -297,15 +335,19 @@ class RetainedDAT:
         self.scratch = source.compact_local
         slots.kernels = {
             mode: labelled(
-                make_slot_stage(
-                    W,
-                    w.n,
-                    w.ni,
-                    w.nf,
-                    w.cap,
-                    w.nc,
-                    slots.layout,
-                    "clear_reset" if mode == "clear" else mode,
+                bind(
+                    load_kernel(
+                        "contact.contact_slots.slot_stage_program",
+                        "clear_reset" if mode == "clear" else mode,
+                        128,
+                        bool(slots.layout[Field.shape_geometry]),
+                    ),
+                    scalars=(
+                        max(
+                            max(1, (w.n + 128 - 1) // 128),
+                            min((w.cap + 128 - 1) // 128, max(1, 128 // W)),
+                        ),
+                    ),
                 ),
                 "contact_refresh/slot_" + mode,
             )
@@ -328,12 +370,17 @@ class RetainedDAT:
         b.fused_dat = False
         b.relative_accept = self.relative_accept = RelativeAcceptance(self)
         c.grouped.build_geometry(self.geometry, slots)
-        self.reset = make_reset(W, w.ni, w.cap)
-        self.header = make_header(W, self.dat_ni, self.dat_capacity)
+        self.reset = load_kernel("contact.dat_accept.reset_program", True)
+        self.header = bind(
+            load_kernel("contact.dat_accept.header_program"),
+            scalars=(self.dat_capacity,),
+        )
         for force, guard in c.guards.items():
             publish = labelled(
-                make_coverage_publish(
-                    force, c.grouped.groups, w.n, w.ni, c.completion_tile, W
+                bind(
+                    load_kernel("contact.search_guard.coverage_publish_program"),
+                    views={0: (W, 14)},
+                    scalars=(int(force),),
                 ),
                 "dat_anchor/retained_coverage_publish",
             )
@@ -391,12 +438,9 @@ class RetainedDAT:
         ]
         self.empty_refresh = None
         if not self.mesh_contacts:
-            from vertex_lab.aot.kernel_api import (
-                retained_make_empty_refresh as make_empty_refresh,
-            )
-
-            self.empty_refresh = make_empty_refresh(
-                W, w.n, w.ni, w.cap, self.scratch.layout
+            self.empty_refresh = bind(
+                load_kernel("contact.dat_accept.empty_refresh_program"),
+                scalars=(w.n, w.cap),
             )
             self.empty_refresh_args = (
                 b.args[0].view(W, w.ni),
@@ -406,6 +450,7 @@ class RetainedDAT:
             )
 
         from vertex_lab.contact.contact_state import ResponseDedup
+
         self.response_dedup = ResponseDedup(b)
 
     def advance(self, reset):

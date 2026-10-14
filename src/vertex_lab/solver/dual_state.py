@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """State transitions for dual-state local PCG; no material/solver arithmetic."""
 
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.types import BodyStateView
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
@@ -123,6 +124,13 @@ def dual_state_point(
             Q32[v, w, k] = packed[k]
 
 
+@variants(
+    ("trial_step", 128),
+    ("trial_bind", 128),
+    ("anchor_bind", 128),
+    ("anchor_accept", 128),
+    ("commit", 128),
+)
 def dual_state_program(mode, tile=128):
     worlds, n, ni, nf, plane_storage = (
         T.dynamic(name) for name in ("worlds", "n", "ni", "nf", "plane_storage")
@@ -174,6 +182,32 @@ def dual_state_program(mode, tile=128):
     return main
 
 
+@variants(
+    ("trial_step", 256),
+    ("anchor_bind", 256),
+    ("anchor_accept", 256),
+    ("commit", 256),
+    ("trial_step", 32),
+    ("anchor_bind", 32),
+    ("anchor_accept", 32),
+    ("commit", 32),
+    ("trial_step", 64),
+    ("anchor_bind", 64),
+    ("anchor_accept", 64),
+    ("commit", 64),
+    ("trial_step", 128),
+    ("anchor_bind", 128),
+    ("anchor_accept", 128),
+    ("commit", 128),
+    ("trial_step", 512),
+    ("anchor_bind", 512),
+    ("anchor_accept", 512),
+    ("commit", 512),
+    ("trial_step", 1024),
+    ("anchor_bind", 1024),
+    ("anchor_accept", 1024),
+    ("commit", 1024),
+)
 def dual_transition_program(mode, threads):
     worlds, n, ni, nf, bodies, size, proxies, plane_storage = (
         T.dynamic(x)

@@ -78,6 +78,20 @@ class Library:
     def __getitem__(self, name):
         return self.functions[name]
 
+    def select(self, operation, *args, **kwargs):
+        signature = self.manifest["operations"][operation]
+        parameters = signature["parameters"]
+        if len(args) > len(parameters):
+            raise TypeError(f"Too many choices for {operation}")
+        values = signature["defaults"] | dict(zip(parameters, args))
+        for key, value in kwargs.items():
+            if key not in parameters or key in parameters[: len(args)]:
+                raise TypeError(f"Invalid or repeated choice {key} for {operation}")
+            values[key] = value
+        if len(values) != len(parameters):
+            raise TypeError(f"Missing choices for {operation}")
+        return self.resolve(operation, tuple(values[key] for key in parameters))
+
     def resolve(self, operation, choices):
         from vertex_lab.aot.dispatch import dispatch_key
 
@@ -91,5 +105,6 @@ class Library:
 
 
 def artifact_directory():
-    """Installed offline artifacts. Importing this module never invokes a compiler."""
-    return Path(__file__).resolve().parent / "pcg_artifacts"
+    from vertex_lab.aot.dispatch import artifact_directory as directory
+
+    return directory("pcg_artifacts")

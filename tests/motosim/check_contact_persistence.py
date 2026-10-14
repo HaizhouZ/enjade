@@ -5,10 +5,11 @@ import sys, json
 from pathlib import Path
 
 sys.path.insert(0, "src")
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
 import numpy as np
 import torch
-from vertex_lab.common.fields import Field
-from vertex_lab.aot.kernel_api import make_slot_response
 from vertex_lab.model.model import Model
 from vertex_lab.solver.runtime import Simulation
 
@@ -175,7 +176,10 @@ def check_schur():
     I[:, Field.contact_count] = cap
     pose = torch.zeros((W, 1, 7), device="cuda")
     inputs = torch.empty((W, cap, 20), device="cuda")
-    kernel = make_slot_response(n, W, ni, cap, 1, bodies=1)
+    kernel = bind(
+        load_kernel("contact.contact_slots.slot_response_program", 128, False),
+        scalars=(max(max(1, (n + 127) // 128), min((cap + 127) // 128, 128)),),
+    )
 
     def run():
         kernel(

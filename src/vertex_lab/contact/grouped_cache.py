@@ -1,6 +1,7 @@
 """Canonical grouped primitive pairs; raw storage is used only during rebuild."""
 
 # ruff: noqa: E741
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.contact.search_cache import pair_dirty
 from vertex_lab.common.fields import Field
@@ -8,6 +9,7 @@ from vertex_lab.common.fields import Field
 
 
 
+@variants((False, 128))
 def group_commit_program(wide=False, tile=128):
     worlds, n, ni, cap, groups, nodes = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "nodes")
@@ -79,6 +81,7 @@ def group_commit_program(wide=False, tile=128):
     return main
 
 
+@variants((256,))
 def group_prefix_program(tile=256):
     worlds, groups = (T.dynamic(x) for x in ("worlds", "groups"))
 
@@ -120,6 +123,7 @@ def group_prefix_program(tile=256):
     return main
 
 
+@variants((False, 128))
 def group_scatter_program(wide=False, tile=128):
     worlds, cap, groups = (T.dynamic(x) for x in ("worlds", "cap", "groups"))
     bins = T.ceildiv(cap, tile)
@@ -177,6 +181,7 @@ def group_scatter_program(wide=False, tile=128):
     return main
 
 
+@variants((False, 128))
 def group_filter_program(wide=False, tile=128):
     worlds, n, ni, cap, groups = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups")

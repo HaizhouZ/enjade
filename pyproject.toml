@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.11,<0.12", "tilelang==0.1.14", "torch>=2.4", "apache-tvm-ffi==0.1.12"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "vertex-lab"
@@ -16,12 +16,11 @@ test = ["scipy>=1.10"]
 robot = ["trimesh>=4"]
 render = ["Pillow>=10"]
 
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-"vertex_lab.model" = ["*.cuh"]
-"vertex_lab.contact" = ["*.cuh"]
-"vertex_lab.assembly" = ["bsr/*.cu", "bsr/*.cuh"]
-"vertex_lab.solver" = ["*.cu"]
-"vertex_lab.aot" = ["artifacts/*.json", "artifacts/*.so", "pcg_artifacts/*.json", "pcg_artifacts/*.so"]
+[tool.scikit-build]
+cmake.version = ">=3.24"
+ninja.version = ">=1.11"
+build-dir = "build/cmake"
+wheel.packages = ["src/vertex_lab"]
+wheel.py-api = "py3"
+wheel.exclude = ["**/__pycache__/**"]
+sdist.exclude = ["results", "build", "dist", "**/artifacts/**", "**/pcg_artifacts/**"]

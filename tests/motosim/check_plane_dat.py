@@ -4,16 +4,19 @@
 import sys
 
 sys.path.insert(0, "src")
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
 import numpy as np
 import torch
-from vertex_lab.common.fields import Field
 
 
 def check(worlds, bodies, planes, factory=None):
     if factory is None:
-        from vertex_lab.aot.kernel_api import make_dual_state
-
-        factory = make_dual_state
+        factory = lambda worlds, n, ni, nf, layout, mode, tile=128, planes=0: bind(
+            load_kernel("solver.dual_state.dual_state_program", mode, tile),
+            scalars=(planes,),
+        )
     n, soft_n = 8, 6 if bodies else 8
     layout = {
         value: 0

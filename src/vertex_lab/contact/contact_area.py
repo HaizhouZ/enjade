@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Deterministic CSR partition; no area atomics or per-PCG work."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.contact_slots import publish_contact_inputs
@@ -27,6 +28,7 @@ def opponent(w, slot, corner, I, Ids, Weights, layout):
     return component
 
 
+@variants(())
 def contact_area_program():
     worlds, n, ni, nf, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap"))
 

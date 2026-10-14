@@ -1,9 +1,11 @@
 """Dual trial/anchor lifecycle around the PCG local solver."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 import torch
 from vertex_lab.solver.pcg import install_local_pcg
-from vertex_lab.aot.kernel_api import make_dual_state
-from vertex_lab.aot.kernel_api import make_vertex_complete
 from vertex_lab.contact.dat import RetainedDAT
 
 
@@ -24,10 +26,15 @@ class DualStateLocalPCG:
         self.trial = self.q.clone()
         self.anchor = self.q.clone()
         batch.storage.update(dual_state_trial=self.trial, dual_state_anchor=self.anchor)
-        config = dict(worlds=W, n=w.n, ni=w.ni, nf=w.nf, layout=local.layout)
+        config = dict(worlds=W, layout=local.layout)
         self.states = {
-            mode: make_dual_state(
-                **config, mode=mode, planes=self.complete.plane.planes
+            mode: bind(
+                load_kernel(
+                    "solver.dual_state.dual_state_program",
+                    mode,
+                    config.get("tile", 128),
+                ),
+                scalars=(self.complete.plane.planes,),
             )
             for mode in (
                 "trial_step",
@@ -54,20 +61,16 @@ class DualStateLocalPCG:
         )
         self.transitions = {}
         if self.bodies is not None:
-            from vertex_lab.aot.kernel_api import make_dual_transition
-
             bodies = self.bodies
             threads = 1 << (max(32, w.n, bodies.count) - 1).bit_length()
             device = torch.cuda.get_device_properties(self.q.device)
             if threads <= device.max_threads_per_block:
                 self.transitions = {
-                    mode: make_dual_transition(
-                        **config,
-                        bodies=bodies.count,
-                        soft_n=bodies.soft_n,
-                        planes=self.complete.plane.planes,
-                        mode=mode,
-                        threads=threads,
+                    mode: bind(
+                        load_kernel(
+                            "solver.dual_state.dual_transition_program", mode, threads
+                        ),
+                        scalars=(self.complete.plane.planes,),
                     )
                     for mode in ("trial_step", "anchor_bind", "anchor_accept", "commit")
                 }
@@ -78,13 +81,16 @@ class DualStateLocalPCG:
                     bodies.curve,
                 )
         self.completion = {
-            mode: make_vertex_complete(
-                **config,
-                mode=mode,
-                planes=self.complete.plane.planes,
-                tile=batch.search_cache.completion_tile,
-                update_search=False,
-                plane_predict=mode == "prediction",
+            mode: bind(
+                load_kernel(
+                    "solver.vertex_kernels.vertex_complete_program",
+                    mode,
+                    batch.search_cache.completion_tile,
+                    False,
+                    mode == "prediction",
+                    bool(config["layout"][Field.shape_geometry]),
+                ),
+                views={19: (config["worlds"], 14)},
             )
             for mode in ("prediction", "dual", "dual_anchor")
         }
@@ -96,13 +102,10 @@ class DualStateLocalPCG:
             threads <= device.max_threads_per_block
             and 12 * w.n <= device.shared_memory_per_block
         ):
-            from vertex_lab.aot.kernel_api import make_outer_finish
-
-            self.outer_finish = make_outer_finish(
-                **config,
-                cap=w.cap,
-                planes=self.complete.plane.planes,
-                threads=threads,
+            self.outer_finish = load_kernel(
+                "solver.convergence.outer_finish_program",
+                threads,
+                bool(config["layout"][Field.shape_geometry]),
             )
             ca, slots = self.complete.args, batch.contact_slots.tensors
             self.finish_args = (

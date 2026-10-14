@@ -1,6 +1,7 @@
 # ruff: noqa: E741
 """Conservative broad-phase reuse. All validity decisions remain on device."""
 
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.types import SearchCache
 import tilelang.language.common as T
 from vertex_lab.common.device import warp_increment
@@ -86,6 +87,16 @@ def queue_leaf(
             T.atomic_or(Count[2], 5)
 
 
+@variants(
+    (0, False, 128, False),
+    (0, True, 128, False),
+    (1, False, 128, False),
+    (1, True, 128, False),
+    (0, False, 128, True),
+    (0, True, 128, True),
+    (1, False, 128, True),
+    (1, True, 128, True),
+)
 def group_query_program(kind, curved=False, tile=128, analytic=False):
     worlds, ni, nf, n, cap, nn, cache_cap, total_nodes = (
         T.dynamic(name)
@@ -453,6 +464,12 @@ def filter_cache_pair(
             T.atomic_or(cache.count[2], 5)
 
 
+@variants(
+    (0, 128, True, False),
+    (1, 128, True, False),
+    (0, 128, True, True),
+    (1, 128, True, True),
+)
 def group_pair_filter_program(kind, tile=128, aggregate=True, analytic=False):
     worlds, n, ni, nf, nn, cap, cache_cap, total_nodes, groups = (
         T.dynamic(x)
@@ -623,6 +640,16 @@ def group_pair_filter_program(kind, tile=128, aggregate=True, analytic=False):
     return main
 
 
+@variants(
+    (0, 128, True, False),
+    (1, 128, True, False),
+    (0, 128, False, False),
+    (1, 128, False, False),
+    (0, 128, True, True),
+    (1, 128, True, True),
+    (0, 128, False, True),
+    (1, 128, False, True),
+)
 def query_grow_program(kind, tile=128, curved=False, aggregate=False, analytic=False):
     worlds, n, ni, nn, leaves, total_nodes = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nn", "leaves", "total_nodes")
@@ -811,6 +838,16 @@ def query_grow_program(kind, tile=128, curved=False, aggregate=False, analytic=F
     return main
 
 
+@variants(
+    (0, 128, False, False),
+    (0, 128, True, False),
+    (1, 128, False, False),
+    (1, 128, True, False),
+    (0, 128, False, True),
+    (0, 128, True, True),
+    (1, 128, False, True),
+    (1, 128, True, True),
+)
 def query_grow_warp_program(kind, tile=128, curved=False, analytic=False):
     """Stable AOT entry: unique leaf stores and non-returning ancestor unions."""
     worlds, n, ni, nn, leaves, total_nodes = (
@@ -996,6 +1033,15 @@ def grow_level(Box, Flags, Tree, Levels, world, nn, count, start, level, packed)
     T.sync_threads()
 
 
+@variants(
+    (0, True, True, False),
+    (1, True, True, False),
+    (0, True, True, True),
+    (1, True, True, True),
+    (0, False, True, False),
+    (1, False, True, False),
+    policy="grouped_jit",
+)
 def query_grow_small_program(kind, curved=False, packed=True, analytic=False):
     worlds, n, ni, nn, leaves, total_nodes, depth = (
         T.dynamic(x)
@@ -1163,6 +1209,24 @@ def query_grow_small_program(kind, curved=False, packed=True, analytic=False):
     return main
 
 
+@variants(
+    (0, False, 128, True, False),
+    (1, False, 128, True, False),
+    (0, False, 128, False, False),
+    (1, False, 128, False, False),
+    (0, False, 128, True, True),
+    (1, False, 128, True, True),
+    (0, False, 128, False, True),
+    (1, False, 128, False, True),
+    (0, True, 128, False, False),
+    (0, True, 128, False, True),
+    (0, True, 128, True, False),
+    (0, True, 128, True, True),
+    (1, True, 128, False, False),
+    (1, True, 128, False, True),
+    (1, True, 128, True, False),
+    (1, True, 128, True, True),
+)
 def query_refit_program(kind, leaf, tile=128, curved=False, analytic=False):
     worlds, n, ni, nf, nn, count = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "nn", "count")

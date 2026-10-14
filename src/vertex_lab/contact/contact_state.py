@@ -2,18 +2,14 @@
 # ruff: noqa: E741
 """Contact slot/history ownership, physical response and ordered incidence publication."""
 
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.launch import bind
+from vertex_lab.common.fields import Field
+
 import torch
-from vertex_lab.aot.kernel_api import make_slot_stage
 import numpy as np
 from dataclasses import fields
 from vertex_lab.common.types import ContactSlots as SlotFields
-from vertex_lab.aot.kernel_api import make_response_geometry, make_response_publish
-from vertex_lab.aot.kernel_api import (
-    make_refresh_tiles,
-    make_refresh_scan,
-    make_refresh_scatter,
-)
-from vertex_lab.aot.kernel_api import make_contact_order
 
 
 class ContactSlots:
@@ -94,8 +90,19 @@ class ContactSlots:
         self.inputs = torch.empty((batch.size, w.cap, 20), device="cuda")
         batch.storage["contact_slot_inputs"] = self.inputs
         self.kernels = {
-            mode: make_slot_stage(
-                batch.size, w.n, w.ni, w.nf, w.cap, w.nc, self.layout, mode
+            mode: bind(
+                load_kernel(
+                    "contact.contact_slots.slot_stage_program",
+                    mode,
+                    128,
+                    bool(self.layout[Field.shape_geometry]),
+                ),
+                scalars=(
+                    max(
+                        max(1, (w.n + 128 - 1) // 128),
+                        min((w.cap + 128 - 1) // 128, max(1, 128 // batch.size)),
+                    ),
+                ),
             )
             for mode in ("clear", "retire", "birth", "finish")
         }
@@ -164,12 +171,15 @@ class ContactSlots:
         """Publish previous live identities before discovering new contacts."""
         from dataclasses import fields
         from vertex_lab.common.types import ContactSlots as Views
-        from vertex_lab.aot.kernel_api import make_persistent_geometry
 
         b, w = self.batch, self.batch.worlds[0]
         if not hasattr(self, "retained_kernel"):
-            self.retained_kernel = make_persistent_geometry(
-                b.size, w.n, w.ni, w.nf, w.cap, w.nc, self.layout
+            self.retained_kernel = bind(
+                load_kernel(
+                    "contact.contact_geometry.persistent_geometry_program",
+                    bool(self.layout[Field.shape_geometry]),
+                ),
+                scalars=(max(1, min((w.cap + 127) // 128, 128 // b.size)),),
             )
         with torch.cuda.nvtx.range("stage/contact_refresh/persistent_geometry"):
             self.retained_kernel(
@@ -273,7 +283,6 @@ def build_contact_areas(model):
 class ContactArea:
     def __init__(self, dual):
         import torch
-        from vertex_lab.aot.kernel_api import make_contact_area
         from vertex_lab.common.fields import Field
 
         b = dual.batch
@@ -286,7 +295,10 @@ class ContactArea:
         b.storage["contact_slot_area_weight"] = self.weight
         for i, world in enumerate(b.worlds):
             world.contact_slot_area_weight = self.weight[i]
-        self.kernel = make_contact_area(b.size, w.n, w.ni, w.nf, w.cap, s.layout)
+        self.kernel = bind(
+            load_kernel("contact.contact_area.contact_area_program"),
+            scalars=(max(1, min((w.cap + 127) // 128, (w.n + 127) // 128)),),
+        )
         self.args = (
             b.args[0].view(b.size, w.ni),
             b.args[1].view(b.size, w.nf),
@@ -318,32 +330,55 @@ class ResponseDedup:
         w, W = batch.worlds[0], batch.size
         self.geometry = batch.contact_slots.tensors["response_geometry"]
         self.heads = batch.contact_slots.tensors["response_heads"]
-        self.produce = make_response_geometry(
-            W,
-            w.n,
-            w.ni,
-            w.nf,
-            w.cap,
-            batch.search_cache.capacity,
-            -1,
-            w.model.analytic_collision,
-            dat_geometry is not None,
+        self.produce = bind(
+            load_kernel(
+                "contact.contact_identity.response_geometry_program",
+                -1,
+                w.model.analytic_collision,
+                dat_geometry is not None,
+            ),
+            views={
+                0: (W, w.ni),
+                1: (W, w.nf),
+                2: (W, w.n, 3),
+                3: (W, 3),
+                4: (W, w.cap, 2),
+                5: (W, 14),
+            },
+            scalars=(max(1, 128 // W),),
         )
-        self.publish = make_response_publish(
-            W, w.n, w.ni, w.nf, w.cap, w.nc, batch.contact_slots.layout
+        self.publish = bind(
+            load_kernel(
+                "contact.contact_identity.response_publish_program",
+                bool(batch.contact_slots.layout[Field.shape_geometry]),
+            ),
+            scalars=(min((w.cap + 127) // 128, max(1, 128 // W)),),
         )
 
     def bind_trial(self, trial, trial_pose):
         """Publish frozen responses alongside survivor/birth geometry and history."""
-        from vertex_lab.aot.kernel_api import make_response_birth
 
         b = self.batch
         w = b.worlds[0]
         slots = b.contact_slots
-        publish = make_response_publish(
-            b.size, w.n, w.ni, w.nf, w.cap, w.nc, slots.layout, fused=True
+        publish = bind(
+            load_kernel(
+                "contact.contact_identity.response_publish_fused_program",
+                bool(slots.layout[Field.shape_geometry]),
+            ),
+            scalars=(min((w.cap + 127) // 128, max(1, 128 // b.size)),),
         )
-        birth = make_response_birth(b.size, w.n, w.cap, slots.layout)
+        birth = bind(
+            load_kernel(
+                "contact.contact_slots.response_birth_program",
+                bool(slots.layout[Field.shape_geometry]),
+            ),
+            scalars=(
+                max(
+                    (w.n + 127) // 128, min((w.cap + 127) // 128, max(1, 128 // b.size))
+                ),
+            ),
+        )
 
         def publish_response(*args):
             return publish(
@@ -404,24 +439,22 @@ class NonlocalRefresh:
         w, W = (batch.worlds[0], batch.size)
         prefix = batch.contacts["prefix"]
         if not hasattr(prefix, "bases"):
-            from vertex_lab.aot.kernel_api import ContactPrefix
-
             prefix = ContactPrefix(W, w.n, w.ni, w.cap)
             batch.contacts["prefix"] = prefix
             batch.storage.update(prefix_totals=prefix.totals, prefix_bases=prefix.bases)
         self.plane = batch.nonlocal_step.complete.plane
         self.prefix = prefix
         self.tiles = make_refresh_tiles(
-            worlds=W,
-            n=w.n,
-            ni=w.ni,
-            cap=w.cap,
-            layout=store.layout,
-            tile=256,
-            preserve_csr=preserve_csr,
+            cap=w.cap, n=w.n, ni=w.ni, tile=256, worlds=W, preserve_csr=preserve_csr
         )
-        scan = make_refresh_scan(
-            worlds=W, n=w.n, ni=w.ni, cap=w.cap, tile=256, preserve_csr=preserve_csr
+        scan = bind(
+            load_kernel(
+                "contact.contact_index."
+                + ("reuse_" if preserve_csr else "")
+                + "refresh_scan_program"
+            ),
+            views={0: (W, w.ni), 1: (W, 3)},
+            scalars=(w.cap,),
         )
 
         def scan_with_planes(*args):
@@ -433,17 +466,9 @@ class NonlocalRefresh:
 
         prefix.scan = scan_with_planes
         self.scatter = make_refresh_scatter(
-            worlds=W,
-            n=w.n,
-            ni=w.ni,
-            cap=w.cap,
-            layout=store.layout,
-            tile=128,
-            preserve_csr=preserve_csr,
+            cap=w.cap, n=w.n, tile=128, worlds=W, preserve_csr=preserve_csr
         )
-        self.order = make_contact_order(
-            W, w.n, w.ni, w.cap, store.layout, preserve_csr=preserve_csr
-        )
+        self.order = make_contact_order(n=w.n, tile=128, preserve_csr=preserve_csr)
 
     def publish(self):
         b, p = (self.batch, self.prefix)
@@ -485,3 +510,83 @@ class NonlocalRefresh:
                 s.tensors["order_work"],
                 b.storage["cursor"],
             )
+
+
+class ContactPrefix:
+    def __init__(self, worlds, n, ni, cap):
+        blocks = (n + 256) // 256
+        self.totals = torch.empty((worlds, blocks), dtype=torch.int32, device="cuda")
+        self.bases = torch.empty_like(self.totals)
+        self.tiles = bind(
+            load_kernel("contact.contact_index.prefix_tiles_program", 256),
+            views={0: (worlds, ni), 1: (worlds, n + 1)},
+        )
+        self.scan = bind(
+            load_kernel("contact.contact_index.prefix_totals_program"),
+            views={0: (worlds, ni), 1: (worlds, 3)},
+            scalars=(cap,),
+        )
+        self.add = bind(
+            load_kernel("contact.contact_index.prefix_add_program", 256),
+            views={0: (worlds, ni)},
+            scalars=(n,),
+        )
+
+    def __call__(self, *args):
+        self.tiles(args[0], args[11], self.totals)
+        self.scan(args[0], args[2], self.totals, self.bases)
+        self.add(args[0], self.bases)
+
+
+def make_contact_order(n, tile=128, preserve_csr=False):
+    if n <= 1024:
+        stage = load_kernel("contact.contact_index.stage_survivors_program")
+        parallel = load_kernel(
+            "contact.contact_index."
+            + ("reuse_" if preserve_csr else "")
+            + "parallel_contact_order_program"
+        )
+
+        def order(integers, keys, control, old_offsets, rank, work, births):
+            stage(integers, control, old_offsets, work)
+            parallel(integers, keys, control, old_offsets, rank, work, births)
+
+        return order
+    return load_kernel(
+        "contact.contact_index."
+        + ("reuse_" if preserve_csr else "")
+        + "serial_contact_order_program",
+        tile,
+    )
+
+
+def make_refresh_scatter(cap, n, tile, worlds, preserve_csr=False):
+    jobs = max(1, (n + tile - 1) // tile)
+    if n <= 1024 or preserve_csr:
+        jobs = max(jobs, min((cap + tile - 1) // tile, max(1, 128 // worlds)))
+    return bind(
+        load_kernel(
+            "contact.contact_index."
+            + ("reuse_" if preserve_csr else "")
+            + "refresh_scatter_program",
+            tile,
+        ),
+        scalars=(jobs,),
+    )
+
+
+def make_refresh_tiles(cap, n, ni, tile, worlds, preserve_csr=False):
+    size = 1 << (2 * cap - 1).bit_length()
+    jobs = (n + tile) // tile
+    if n <= 1024 or preserve_csr:
+        jobs = max(jobs, min((size + tile - 1) // tile, max(1, 128 // worlds)))
+    return bind(
+        load_kernel(
+            "contact.contact_index."
+            + ("reuse_" if preserve_csr else "")
+            + "refresh_tiles_program",
+            tile,
+        ),
+        views={0: (worlds, ni), 1: (worlds, n + 1)},
+        scalars=(jobs,),
+    )

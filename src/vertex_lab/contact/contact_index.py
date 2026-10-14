@@ -2,11 +2,13 @@
 # ruff: noqa: E741
 """Ordered contact incidence, prefix counts and refresh publication."""
 
+from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.common.device import block_offsets
 
 
+@variants((256,))
 def prefix_tiles_program(tile=256):
     worlds, n, ni, blocks = (T.dynamic(x) for x in ("worlds", "n", "ni", "blocks"))
 
@@ -40,6 +42,7 @@ def prefix_tiles_program(tile=256):
     return main
 
 
+@variants(())
 def prefix_totals_program():
     worlds, ni, blocks = (T.dynamic(x) for x in ("worlds", "ni", "blocks"))
 
@@ -61,6 +64,7 @@ def prefix_totals_program():
     return main
 
 
+@variants((256,))
 def prefix_add_program(tile=256):
     worlds, ni, blocks = (T.dynamic(x) for x in ("worlds", "ni", "blocks"))
 
@@ -84,6 +88,7 @@ def prefix_add_program(tile=256):
     return main
 
 
+@variants((256,))
 def refresh_tiles_program(tile=256, preserve_csr=False):
     worlds, n, ni, cap, hash_size, blocks = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "hash_size", "blocks")
@@ -133,6 +138,7 @@ def refresh_tiles_program(tile=256, preserve_csr=False):
     return main
 
 
+@variants(())
 def refresh_scan_program(preserve_csr=False):
     worlds, ni, blocks = (T.dynamic(x) for x in ("worlds", "ni", "blocks"))
 
@@ -159,6 +165,7 @@ def refresh_scan_program(preserve_csr=False):
     return main
 
 
+@variants((128,))
 def refresh_scatter_program(tile=128, preserve_csr=False):
     worlds, n, ni, cap, size, prefix_blocks = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "size", "prefix_blocks")
@@ -259,14 +266,17 @@ def refresh_scatter_program(tile=128, preserve_csr=False):
     return main
 
 
+@variants((256,))
 def reuse_refresh_tiles_program(tile=256):
     return refresh_tiles_program(tile, preserve_csr=True)
 
 
+@variants(())
 def reuse_refresh_scan_program():
     return refresh_scan_program(preserve_csr=True)
 
 
+@variants((128,))
 def reuse_refresh_scatter_program(tile=128):
     return refresh_scatter_program(tile, preserve_csr=True)
 
@@ -406,6 +416,7 @@ def order_vertex(
             integers[world, layout[Field.contact_inc] + pos] = work[world, pos]
 
 
+@variants((128,))
 def serial_contact_order_program(tile=128, preserve_csr=False):
     workers = 8 if preserve_csr else 1
     worlds, n, ni, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "cap"))
@@ -446,6 +457,7 @@ def serial_contact_order_program(tile=128, preserve_csr=False):
     return order_contacts
 
 
+@variants(())
 def stage_survivors_program():
     worlds, n, ni, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "cap"))
 
@@ -498,6 +510,7 @@ def stage_survivors_program():
     return stage_survivors
 
 
+@variants(())
 def parallel_contact_order_program(preserve_csr=False):
     worlds, n, ni, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "cap"))
 
@@ -627,9 +640,11 @@ def parallel_contact_order_program(preserve_csr=False):
     return order_contacts_parallel
 
 
+@variants((128,))
 def reuse_serial_contact_order_program(tile=128):
     return serial_contact_order_program(tile, preserve_csr=True)
 
 
+@variants(())
 def reuse_parallel_contact_order_program():
     return parallel_contact_order_program(preserve_csr=True)

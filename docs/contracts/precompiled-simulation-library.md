@@ -1,6 +1,6 @@
 # Precompiled simulation library
 
-Status: precompiled runtime is implemented and is the production default. Native artifacts are installed in `src/vertex_lab/aot/artifacts` by an explicit offline build; import and simulation do not invoke the compiler. The retained build and verification commands are listed in `tests/performance/README.md`. Cold-build speed and broader device coverage remain separate acceptance requirements.
+Status: precompiled runtime is implemented and is the production default. CMake/scikit-build-core emits artifacts into `build/native/` and installs them into the platform wheel; import and simulation do not invoke the compiler. The retained build and verification commands are listed in `tests/performance/README.md`. Cold-build speed and broader device coverage remain separate acceptance requirements.
 
 ## User workflow
 
@@ -8,11 +8,13 @@ The user imports the installed Python package, configures a scene through the si
 
 ## Build and runtime ownership
 
-The library build owns TileLang lowering and native device compilation. It produces a bounded kernel inventory and loadable artifacts for explicitly supported GPU architectures. The runtime loads the matching artifacts and passes scene data to them. A missing artifact is a clear installation/target error, never a hidden scene-specific compilation fallback. Merely shipping a compilation cache or PTX that still requires device compilation does not establish this delivery contract.
+2026-10-14 用户授权构建方案前四步。设备程序在定义旁声明支持的静态变体和编译策略；参数名和默认值由真实函数签名提取。该声明是唯一构建清单，不在运行时导入设备模块，不另设手写注册表。动态场景尺寸、物理参数和容量不形成编译键。
 
-The kernel interface owns static tile extents and operation-specific arithmetic. Scene vertex/element/body/world counts, adjacency lengths, offsets, material coefficients, contact capacities and physical timestep are runtime inputs. Scene topology and material mixtures must not become Python factory parameters that produce additional executable variants. Runtime task grouping and packing may still exploit locality. Do not encode a scene-sized loop as an unrolled kernel or enumerate Cartesian products of all feature switches.
+CMake/Ninja拥有TileLang导出和原生CUDA构建的依赖关系，scikit-build-core负责wheel安装。构建输出位于build目录；已安装包从包内产物目录加载。缺少声明要求的产物、架构或ABI不匹配均报错；不隐式JIT，不生成缺内核的纯Python发布包。源码、公共设备宏、头文件、编译策略和工具链版本参与失效判断。
 
-The operation inventory must remain small and explicit. Separate phases when their useful thread ownership and peak resource demands differ; do not manufacture one enormous universal branch kernel solely to reduce kernel count. Conversely, every additional executable variant needs a concrete resource or arithmetic justification. Reuse the existing TileLang compiler and export facilities; building a custom AST/compiler layer is outside this task.
+接触、模型、装配和求解所有者分别准备自己需要的场景数据与调用实参。AOT加载器不计算任务数量、不读Field布局、不分配场景张量、不修改张量视图。删除kernel_api及旧工厂兼容接口。必要的视图/标量适配属于调用者的数据准备；不能改变浮点算式、GPU参数顺序、同步边界或设备工作量。既有GPU编译选项和298项TileLang变体首先保持一致。
+
+本次不实施conda/发布CI，也不开展新发布平台及完整数值/性能验收；只做重构和构建本身所需的静态、接口与产物检查。未来发布验收仍遵守下文要求，不能把构建成功视为已完成发布认证。
 
 ## Compilation and throughput acceptance
 

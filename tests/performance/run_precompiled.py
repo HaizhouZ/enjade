@@ -1,4 +1,5 @@
 """Execute an existing end-to-end check with compiler imports/processes forbidden."""
+
 import importlib.abc
 import os
 from pathlib import Path
@@ -9,7 +10,6 @@ import torch
 
 library, script = sys.argv[1:3]
 os.environ["VERTEX_KERNEL_LIBRARY"] = str(Path(library).resolve())
-os.environ.pop("VERTEX_KERNEL_MODE", None)
 sys.path.insert(0, "src")
 torch.cuda.init()
 
