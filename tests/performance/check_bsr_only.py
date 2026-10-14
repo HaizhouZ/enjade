@@ -11,11 +11,11 @@ import sys
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 import numpy as np
 import torch
-from vertex_lab.model import cloth, Model
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
-from vertex_lab.burst.live import BSRBurst
-from vertex_lab import kernel_api
+from vertex_lab.model.model import cloth, Model
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.pcg import PCG
+from vertex_lab.aot import kernel_api
 from check_rigid import box
 from state_snapshot import snapshot, restore
 
@@ -132,7 +132,7 @@ def run():
             (
                 "tile_local_rf.",
                 "tile_local_resident.",
-                "tile_local_pcg.local_",
+                "solver.tile_local_pcg.local_",
                 "tile_body_action.",
             )
         )
@@ -145,7 +145,7 @@ def run():
         s = Simulation([m], sweeps=3, cache_capacity=4096)
         install_dual_state_local_pcg(s, 5, residual_forwarding=rf)
         p = s.runtime_batches[0].compact_local.pcg
-        assert isinstance(p, BSRBurst) and not hasattr(p, "base")
+        assert isinstance(p, PCG) and not hasattr(p, "base")
         s.step()
         p.initialize()
         A, M, free = matrix(p)
@@ -202,7 +202,7 @@ def run():
     s = Simulation(models, sweeps=3, cache_capacity=4096)
     install_dual_state_local_pcg(s, 5, residual_forwarding=True)
     assert len(s.runtime_batches) == 8
-    assert all(isinstance(b.compact_local.pcg, BSRBurst) for b in s.runtime_batches)
+    assert all(isinstance(b.compact_local.pcg, PCG) for b in s.runtime_batches)
     saved = snapshot(s)
     s.step()
     expected = np.array([w.body_pose.cpu().numpy() for w in s.worlds])

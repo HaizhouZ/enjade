@@ -10,8 +10,8 @@ from scipy.spatial.transform import Rotation
 
 sys.path[:0] = ["src", "tests/body"]
 from check_primitive_geometry import distance_program, evaluate
-from vertex_lab.primitive import Primitive
-from vertex_lab.body_model import rotation
+from vertex_lab.model.primitive import Primitive
+from vertex_lab.model.body_model import rotation
 
 outpath = Path(sys.argv[1])
 outpath.parent.mkdir(parents=True, exist_ok=True)

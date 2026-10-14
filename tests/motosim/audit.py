@@ -8,8 +8,8 @@ import argparse
 import json
 from pathlib import Path
 import numpy as np
-from vertex_lab.model import Model
-from vertex_lab.body_model import rotation
+from vertex_lab.model.model import Model
+from vertex_lab.model.body_model import rotation
 
 
 def geometry_checks(m, q, poses, case):

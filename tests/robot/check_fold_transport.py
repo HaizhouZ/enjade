@@ -8,8 +8,8 @@ import sys
 
 sys.path.insert(0, "src")
 import numpy as np
-from vertex_lab.body_model import rotation
-from vertex_lab.model import Model
+from vertex_lab.model.body_model import rotation
+from vertex_lab.model.model import Model
 
 
 def check(directory, reference=None):

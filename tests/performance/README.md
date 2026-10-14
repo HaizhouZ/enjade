@@ -2,7 +2,7 @@
 
 Run from the repository root. Triangle and analytic primitive contact use the
 shared production pipeline. VBD remains available; installing dual-state PCG
-selects BSR＋burst with RF (20×5 for the Franka benchmark).
+selects PCG with RF (20×5 for the Franka benchmark).
 Native PCG/resident executors are removed. Tetrahedra and condensed MPM are not
 supported by BSR and fail explicitly.
 
@@ -16,7 +16,7 @@ To reproduce the complete retained operation inventory offline:
 PYTHONPATH=src .venv/bin/python -m vertex_lab.aot.build \
   --output src/vertex_lab/aot/artifacts --architecture sm_89 \
   --selection configs/aot/production.json
-PYTHONPATH=src .venv/bin/python -m vertex_lab.burst.build --arch sm_89
+PYTHONPATH=src .venv/bin/python -m vertex_lab.aot.build_pcg --arch sm_89
 ```
 
 The selection contains operation/ABI choices, not scene or world counts. TileLang
@@ -87,7 +87,7 @@ The retired resident-refresh experiment is removed. Its source evidence is kept 
 
 `python tests/performance/check_contact_identity_index.py` checks adversarial hash collisions, duplicate producers, full-width carrier references and explicit full-table overflow; this isolated macro test uses the development compiler.
 
-The build emits only `live_assemble`, `live_assemble_analytic` and `live_burst`.
+The build emits only `live_assemble`, `live_assemble_analytic` and `pcg`.
 Frozen CSR/BSR, indexed-owner, prepared-assembly and native-PCG diagnostic
 entrypoints have been removed, including `--with-reference`. Independent
 matrix/RF oracles remain in the current BSR tests. Historical source and traces

@@ -13,8 +13,8 @@ import sys
 sys.path[:0] = ["src", "examples", "tests/grasp"]
 import torch
 from franka_cloth import build, targets, gravity_efforts
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from state_snapshot import snapshot, restore
 
 p = argparse.ArgumentParser(__doc__)

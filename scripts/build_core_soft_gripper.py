@@ -8,7 +8,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
-from vertex_lab.model import Model  # noqa: E402
+from vertex_lab.model.model import Model  # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("--coat-mm", type=float, default=0.5)

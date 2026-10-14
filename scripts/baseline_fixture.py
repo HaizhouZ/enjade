@@ -1,8 +1,8 @@
 """Recorded soft-gripper grasp input for baseline checks and Nsight."""
 
 import numpy as np
-from vertex_lab.runtime import Simulation
-from vertex_lab.model import Model
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.model.model import Model
 
 
 def build(worlds=8, sweeps=50):

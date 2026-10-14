@@ -17,11 +17,11 @@ from scipy.spatial.transform import Rotation
 from franka_pour import fk, smooth
 import franka_cloth as fixture
 from mpm_liquid_bag import revolved_surface
-from vertex_lab.robot import load_urdf
-from vertex_lab.body_model import BodyModel
-from vertex_lab.materials import ShellMaterial
-from vertex_lab.model import ContactSettings
-from vertex_lab.mpm_lite import MPMLite, MPMSand, MPMSettings
+from vertex_lab.model.robot import load_urdf
+from vertex_lab.model.body_model import BodyModel
+from vertex_lab.model.materials import ShellMaterial
+from vertex_lab.model.model import ContactSettings
+from vertex_lab.model.mpm_lite import MPMLite, MPMSand, MPMSettings
 
 
 def motion(t):

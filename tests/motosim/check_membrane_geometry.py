@@ -9,10 +9,10 @@ sys.path.insert(0, "src")
 import numpy as np
 import torch
 import tilelang.language.common as T
-from vertex_lab.tile_backend import jit
-from vertex_lab.tile_math import elastic_geometry, membrane_prepared
-from vertex_lab.tile_local_pcg import elastic_action, inverse3
-from vertex_lab.tile_types import ElementState, ElasticMaterial, LocalSystem
+from vertex_lab.aot.tile_backend import jit
+from vertex_lab.common.tile_math import elastic_geometry, membrane_prepared
+from vertex_lab.solver.tile_local_pcg import elastic_action, inverse3
+from vertex_lab.common.tile_types import ElementState, ElasticMaterial, LocalSystem
 
 
 @jit

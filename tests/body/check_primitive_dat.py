@@ -11,14 +11,14 @@ import torch
 import tilelang.language.common as T
 from check_rigid import box
 from check_primitive_geometry import hull
-from vertex_lab.model import Model
-from vertex_lab.primitive import Primitive, pack_geometry
-from vertex_lab.fields import Field
-from vertex_lab.shape_fields import ShapeField as S
-from vertex_lab.tile_backend import jit
-from vertex_lab.tile_primitive_geometry import primitive_coefficients
-from vertex_lab.retained_dat.tile_relative_accept import accept_pair
-from vertex_lab.body_model import rotation
+from vertex_lab.model.model import Model
+from vertex_lab.model.primitive import Primitive, pack_geometry
+from vertex_lab.common.fields import Field
+from vertex_lab.common.fields import ShapeField as S
+from vertex_lab.aot.tile_backend import jit
+from vertex_lab.contact.tile_primitive_geometry import primitive_coefficients
+from vertex_lab.contact.retained_dat.tile_relative_accept import accept_pair
+from vertex_lab.model.body_model import rotation
 
 
 @jit

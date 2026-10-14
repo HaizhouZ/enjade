@@ -8,7 +8,7 @@ import torch
 sys.path[:0] = ["src", "scripts", "tests/grasp"]
 from baseline_fixture import build
 from state_snapshot import snapshot, restore
-from vertex_lab.fields import Field
+from vertex_lab.common.fields import Field
 
 
 def main():

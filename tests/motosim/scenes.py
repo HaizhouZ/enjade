@@ -3,10 +3,10 @@
 from pathlib import Path
 import json
 import numpy as np
-from vertex_lab.model import Model, ContactSettings
-from vertex_lab.body_model import BodyModel
-from vertex_lab.robot import load_urdf
-from vertex_lab.cloth import rectangular_cloth as cloth_mesh, map_plate_bending
+from vertex_lab.model.model import Model, ContactSettings
+from vertex_lab.model.body_model import BodyModel
+from vertex_lab.model.robot import load_urdf
+from vertex_lab.model.cloth import rectangular_cloth as cloth_mesh, map_plate_bending
 
 ASSETS = Path(__file__).with_name("assets")
 CASES = (

@@ -10,10 +10,10 @@ import json
 import hashlib
 import numpy as np
 from scenes import CASES, ASSETS, build, control
-from vertex_lab.runtime import Simulation
-from vertex_lab.retained_dat.relative_accept import IDENTITY as DAT_ACCEPTANCE_IDENTITY
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
-from vertex_lab.body_model import rotation
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.contact.retained_dat.relative_accept import IDENTITY as DAT_ACCEPTANCE_IDENTITY
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.model.body_model import rotation
 from box_oracle import separating_gap
 
 
@@ -69,8 +69,8 @@ def main():
             for path in (
                 Path(__file__),
                 Path(__file__).with_name("scenes.py"),
-                Path("src/vertex_lab/tile_math.py"),
-                Path("src/vertex_lab/tile_local_pcg.py"),
+                Path("src/vertex_lab/common/tile_math.py"),
+                Path("src/vertex_lab/solver/tile_local_pcg.py"),
             )
         },
         executed_steps=steps,

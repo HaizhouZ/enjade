@@ -11,10 +11,10 @@ import numpy as np
 import torch
 from check_rigid import box
 from box_oracle import separating_gap
-from vertex_lab.model import cloth
-from vertex_lab.body_model import rotation
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.model.model import cloth
+from vertex_lab.model.body_model import rotation
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from state_snapshot import snapshot, restore
 
 

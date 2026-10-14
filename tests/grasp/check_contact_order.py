@@ -6,9 +6,9 @@ import numpy as np
 import torch
 
 sys.path.insert(0, "src")
-from vertex_lab.fields import Field
-from vertex_lab.tile_contact_order import make_contact_order
-from vertex_lab.tile_nonlocal_refresh import (
+from vertex_lab.common.fields import Field
+from vertex_lab.contact.tile_contact_order import make_contact_order
+from vertex_lab.contact.tile_nonlocal_refresh import (
     make_refresh_tiles,
     make_refresh_scan,
     make_refresh_scatter,

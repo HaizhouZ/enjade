@@ -9,10 +9,10 @@ import json
 from pathlib import Path
 import numpy as np
 from check_rigid import box
-from vertex_lab.model import Model
-from vertex_lab.joint_model import JointModel
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.model.model import Model
+from vertex_lab.model.joint_model import JointModel
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def make_box(center, size, mass):

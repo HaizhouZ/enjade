@@ -8,11 +8,11 @@ import numpy as np
 import torch
 import tilelang.language as T
 
-from vertex_lab.body_model import rotation
-from vertex_lab.convex import ConvexPolyhedron
-from vertex_lab.primitive import Primitive, pack_shapes
-from vertex_lab.tile_backend import jit
-from vertex_lab.tile_shape import pair_distance
+from vertex_lab.model.body_model import rotation
+from vertex_lab.model.primitive import ConvexPolyhedron
+from vertex_lab.model.primitive import Primitive, pack_shapes
+from vertex_lab.aot.tile_backend import jit
+from vertex_lab.contact.tile_shape import pair_distance
 
 
 @jit

@@ -6,8 +6,8 @@ import sys
 sys.path[:0] = ["src", "tests/motosim"]
 import numpy as np
 from scenes import build
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def check_concurrent_and_plane():
@@ -43,7 +43,7 @@ def check_concurrent_and_plane():
     plane.table.zero_()
     plane.table[0, 0, 2] = 1
     plane.table[0, 0, 3] = 0.002
-    from vertex_lab.fields import Field
+    from vertex_lab.common.fields import Field
 
     offset = int(gate.owner.batch.worlds[0].header[Field.old_q])
     gate.owner.batch.args[1].view(1, -1)[:, offset : offset + 3] = 0

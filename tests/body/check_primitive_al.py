@@ -9,14 +9,14 @@ sys.path.insert(0, "src")
 import numpy as np
 import torch
 import tilelang.language.common as T
-from vertex_lab.tile_backend import jit
-from vertex_lab.tile_contact_slots import (
+from vertex_lab.aot.tile_backend import jit
+from vertex_lab.contact.tile_contact_slots import (
     finish_slot_point,
     EPISODE_DECAY,
     EPISODE_GAP_TOLERANCE,
 )
-from vertex_lab.fields import Field
-from vertex_lab.body_model import rotation
+from vertex_lab.common.fields import Field
+from vertex_lab.model.body_model import rotation
 
 
 @jit

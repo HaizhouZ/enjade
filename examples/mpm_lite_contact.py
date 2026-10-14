@@ -11,8 +11,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import trimesh
-from vertex_lab.mpm_lite import MPMLite, MPMSettings
-from vertex_lab.body_model import BodyModel
+from vertex_lab.model.mpm_lite import MPMLite, MPMSettings
+from vertex_lab.model.body_model import BodyModel
 
 
 def make_scene(*, dynamic=False, sweeps=20, inner=5):

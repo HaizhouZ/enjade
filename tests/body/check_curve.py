@@ -9,8 +9,8 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 import torch
 from check_rigid import make_scene
-from vertex_lab.body_model import rotation
-from vertex_lab.tile_body_dat import make_body_plane_dat
+from vertex_lab.model.body_model import rotation
+from vertex_lab.model.tile_body_dat import make_body_plane_dat
 
 
 def quat(theta):

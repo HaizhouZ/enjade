@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import numpy as np
 import trimesh
-from vertex_lab.body_model import BodyModel
-from vertex_lab.materials import ShellMaterial
-from vertex_lab.model import ContactSettings
-from vertex_lab.mpm_lite import MPMLite, MPMSand, MPMSettings
+from vertex_lab.model.body_model import BodyModel
+from vertex_lab.model.materials import ShellMaterial
+from vertex_lab.model.model import ContactSettings
+from vertex_lab.model.mpm_lite import MPMLite, MPMSand, MPMSettings
 
 
 def sack_mesh(nx=25, ny=17):

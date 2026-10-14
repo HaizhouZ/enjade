@@ -7,8 +7,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, "src")
-from vertex_lab.fields import Field
-from vertex_lab.retained_dat.tile_relative_accept import (
+from vertex_lab.common.fields import Field
+from vertex_lab.contact.retained_dat.tile_relative_accept import (
     make_pairs,
     make_relax,
 )

@@ -13,14 +13,14 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
-from vertex_lab.robot import load_urdf
-from vertex_lab.model import ContactSettings
-from vertex_lab.cloth import rectangular_cloth_mesh
-from vertex_lab.materials import ShellMaterial
-from vertex_lab.modeling import SceneBuilder
-from vertex_lab.body_model import rotation
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.model.robot import load_urdf
+from vertex_lab.model.model import ContactSettings
+from vertex_lab.model.cloth import rectangular_cloth_mesh
+from vertex_lab.model.materials import ShellMaterial
+from vertex_lab.model.modeling import SceneBuilder
+from vertex_lab.model.body_model import rotation
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 ASSET = Path(__file__).with_name("assets") / "panda" / "panda.urdf"
 MATERIAL_CONFIG = Path(__file__).resolve().parents[1] / "configs/franka/cloth.json"

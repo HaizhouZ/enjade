@@ -3002,3 +3002,61 @@ GPU指令核验：用cuobjdump比较清理前后每个保留kernel的指令及�
 最终重建后重跑：动态容量、12epoch邻接/排序、BSR RF开关和8world、普通/primitive刚体算子、RF近零残差、VBD/BSR图重放均通过。冻结144/1200帧q与pose与清理前逐位一致；CUDA event中位5.3581/9.4484ms，符合已有速度范围，不宣称清理另有提速。265个Python文件语法/模块引用检查、所改测试ruff、diff空白检查通过；最终wheel含全部139份Python/CUDA/header源码，burst目录仅3份生产库，无旧源码/产物残留。此前301项AOT检查仍适用，AOT未变。详细日志和包在results/commit-preparation-20261014。
 
 最终提交涵盖完整累计改动，提交信息逐项说明删除/保留路径、动态行机制、实际收益、测试修正和未解决限制；不包含results/data、视频、预编译二进制或旧版本备份。
+
+### 2026-10-14：第二轮源文件归并
+
+用户要求“再清理一轮源文件，太多了”。只删除无人引用代码、归并同职责辅助模块；不改数值函数体、kernel边界、生产路径或ABI，不新建兼容转发层。
+- [x] 归并几何字段、接触拓扑、张量/刚体/形状辅助函数及预编译参数绑定；删除无人使用旧布局模块。
+- [x] 更新全部调用和文档，核对完整AOT输入指纹与打包源码无旧文件残留。
+- [x] 运行关键回归与静态检查，记录文件减少量并提交。
+
+归并前源码位于results/source-cleanup-20261014/before；基线提交59fa873。组件算法契约和数学不变，源码归属调整：ShapeField归fields；顶点接触特征编号归packing；primitive/convex输入合并；通用张量/刚体变换归各自math；形状运动归shape，平面几何归shape_bounds；DAT局部几何归retained_dat.tile_contact；主机BVH拓扑归morton；kernel参数绑定归aot.dispatch。
+
+完成：生产Python/CUDA/header源文件139→124（−15，−10.8%）；14个辅助模块归并，删除无人调用的compact_local_layout.py（旧ActionLayout及lane选择函数）。没有保留空壳或新转发文件。
+
+| 原模块 | 现归属 |
+| --- | --- |
+| shape_fields | fields |
+| precompute_math | tile_math |
+| world_pack_plan | storage_plan（PACK常量） |
+| world_pack | tile_material_tables（tet prior） |
+| contact_features | packing |
+| contact_plan | dual_state_local_pcg |
+| convex | primitive |
+| spatial | morton |
+| kernel_binding | aot.dispatch |
+| tile_contact_point | tile_body_math |
+| tile_shape_motion | tile_shape |
+| tile_shape_plane | tile_shape_bounds |
+| retained_dat.radius | tile_shape_bounds（local_pair_radius） |
+| retained_dat.tile_runtime | retained_dat.tile_contact（pair_geometry） |
+
+所有调用/测试import同步更新，README列出当前归属；公式、参数、kernel操作名和ABI不变。局部半径宏归shape_bounds，避免shape→DAT几何→shape_bounds的循环依赖。没有合并存在不同精度/单位语义的VBD和retained DAT几何实现。
+
+验证：清理前源码备份和当前源码分别生成全部301个AOT操作的IR，逐字比较301/301一致；compiler policy、强制include header和所有burst CUDA/header源码也相同。原始构建指纹包含绝对include路径，直接与历史manifest比较不作为本轮等价依据；对比文件见before/*.tir、after/*.tir和ir-comparison.json。现有301项预编译库检查通过，compiler_imports/subprocesses均0；BSR独立RF/矩阵、8world、12epoch接触更新、primitive输入/保存加载/URDF、VBD/BSR图重放和primitive刚体算子通过。无需为移动Python定义重编译相同GPU代码，也未重新宣称性能收益或完整轨迹回归。
+
+主机查询树测试发现旧SimpleNamespace fixture仍使用surface_triangles/surface_edges，而现生产接口为collision_triangles/collision_edges；仅更新fixture字段，原拓扑/排列断言不变，空树、单叶、不平衡树、分离子树、唯一边对及孤立点查询全部通过。源码语法/模块引用、相关生产文件F401/F811/F821/E402和diff空白检查通过；现有identity测试的历史E402布局未扩大修整。最终wheel准确包含124份源码/header，无已删模块残留。证据统一在results/source-cleanup-20261014。
+
+
+## 2026-10-14：源码按职责分目录，PCG 统一命名
+
+用户要求：公共/接触检测/矩阵装配/求解层/AOT 分目录；随后增加 model，模型定义、材料与对象专属实现归 model，通用流程仍按层归属。PCG 只保留当前唯一实现，移除 burst 命名及后端区分。用户明确要求暂留已禁用的 MPM–FEM 耦合。
+
+- [x] 将源码归入 common、model、contact、assembly、solver、aot；不添加旧路径转发。
+- [x] PCG 类、CUDA kernel、构建命令、库文件和计时标记统一命名；当前唯一执行实现保留。
+- [x] 更新所有调用方、构建输入和打包规则，重新编译原生装配/PCG 库。
+- [x] 验证全部保留 kernel IR、数值回归、纯预编译加载与安装包；检查目录迁移无数值更改。
+
+本次不改数学与调度契约。原始源码、模块移动清单、原库及验证日志在 `results/layer-cleanup-20261014/`。历史记录中的旧路径和旧实现名称保留为当时事实，当前目录归属以 README 为准。
+
+进一步按用户要求收拢 assembly：15 个实现文件缩为 7 个（另有包入口）。storage/compact/BSR 三份布局合为 plan；PlaneStore/CompactLocal 合为 local；接触方向缓存宏归已有 PCG 代数模块；CUDA 装配片段内联，生成的 FEM 材料实现归 model/fem_device.cuh。删除没有生产调用的 packed_header 编译实验及其专属测试。保留 CSR 形式的材料/接触邻接索引，它不是 CSR 矩阵求解器。
+
+最终验证：301/301 AOT 生成 IR 逐字一致。重编译后的普通/解析装配与 PCG 三份 GPU 指令编码分别为21632/22448/6512个字，与原库逐字一致；只有符号与文件名变化。禁止编译器和子进程的预编译检查通过，PCG/RF/8world、12轮接触槽位更新、VBD/PCG 图重放、primitive 输入与算子通过。行分配器96000次随机检查、主机query计划、模块解析和生产源码lint通过。最终wheel准确包含122份当前Python/CUDA/header源码、三份PCG/装配库，无旧包路径或旧求解器命名。没有宣称新的性能提升。
+
+审计发现自动迁移曾误改示例/脚本的 model.npz/robot.npz 文件名字面量；提交前已恢复，输出文件格式不变。两帧 fold 烟雾运行触发原示例 max(errors) 空列表（未进入 IK 阶段），改用覆盖 IK 的182帧检查，不为目录整理修改运动规划。历史输入profile检查的地面摩擦0.2/0.7不匹配另作基线核对，本轮不改物理配置。
+
+182帧 fold 执行完成，error/failed_frame均null，模型/轨迹和来源哈希文件成功输出；短轨迹报告passed=false且visual_review_pending，不能当作完整折布验收。历史输入检查：当前与清理前HEAD源码均为3项中2项通过、同一test_historical_recipe因plane_friction 0.2对0.7失败；原始前后日志已保存。这是已有配置/测试预期不一致，本次保持未解决，不扩大到物理配置修订。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+|---|---|---|---|---|---|---|
+| CLEANUP-INPUT-01 | P2 | 历史输入测试的地面摩擦预期0.2与现有profile 0.7不同；整理前后相同 | results/layer-cleanup-20261014/input-profile-before.log、input-profile.log | 如恢复该历史输入验收，先确认基准物理参数再同步测试；不属于本次源码整理 | open | |

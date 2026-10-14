@@ -8,8 +8,8 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.materials import ShellMaterial
-from vertex_lab.cloth import rectangular_cloth_mesh
+from vertex_lab.model.materials import ShellMaterial
+from vertex_lab.model.cloth import rectangular_cloth_mesh
 
 
 def bending_energy(model, x):

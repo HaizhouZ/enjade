@@ -104,7 +104,7 @@ Geometric support resolves competing retained carriers within the one current-ke
 There is no linked candidate array. Each occupied key has one aligned current geometry record and one retained owner. An occupied-position list drives publication. Capacity storage and alignment padding are counted explicitly; only unique geometry is written, without a separate repacking pass. Canonical corner IDs are decoded from static feature topology when publishing, replacing scratch ID loads with topology loads; account for both.
 
 Keep the existing four-corner consumer ABI: lower-dimensional features have
-canonical active corners and explicit invalid/zero padding. BSR+burst, force law,
+canonical active corners and explicit invalid/zero padding. PCG, force law,
 DAT candidate coverage and iteration counts retain their owners. This changes
 source identity/order and can change active support compared with parent-based
 zero corners; test every consumer rather than assuming an ABI match proves physics.

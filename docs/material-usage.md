@@ -3,9 +3,9 @@
 使用 MotoSim 的“命名材料 → 网格 → 物体绑定”方式。下面得到现有 `Model`，可以交给 VBD，也可以和机器人一起交给双状态 PCG。材料转换只发生在建模阶段。
 
 ```python
-from vertex_lab.cloth import rectangular_cloth_mesh
-from vertex_lab.model import ContactSettings
-from vertex_lab.modeling import SceneBuilder
+from vertex_lab.common.cloth import rectangular_cloth_mesh
+from vertex_lab.common.model import ContactSettings
+from vertex_lab.common.modeling import SceneBuilder
 
 vertices, faces = rectangular_cloth_mesh((0.2, -0.18, 0.0005), n=41, size=0.37)
 model = (
@@ -21,7 +21,7 @@ model = (
         bending_damping_time=0.01,    # s；省略时为 0
     )
     .add_mesh("sheet", vertices, faces)
-    .add_shell_object("cloth", "sheet", "fabric", pinned_vertices=[])
+    .add_shell_object("common.cloth", "sheet", "fabric", pinned_vertices=[])
     .add_plane("ground")
     .build(contact=ContactSettings(radius=0.0005, margin=0.001))
 )

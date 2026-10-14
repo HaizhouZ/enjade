@@ -4,15 +4,15 @@ import sys, json
 
 sys.path.insert(0, "src")
 import numpy as np, torch
-from vertex_lab.model import cloth
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
-from vertex_lab.primitive import Primitive
-from vertex_lab.fields import Field
-from vertex_lab.tile_backend import jit
+from vertex_lab.model.model import cloth
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.model.primitive import Primitive
+from vertex_lab.common.fields import Field
+from vertex_lab.aot.tile_backend import jit
 import tilelang.language as T
-from vertex_lab.tile_primitive_geometry import primitive_ids, primitive_distance
-from vertex_lab.tile_contact_identity import (
+from vertex_lab.contact.tile_primitive_geometry import primitive_ids, primitive_distance
+from vertex_lab.contact.tile_contact_identity import (
     feature_ids,
     mesh_geometry,
     physical_mesh_geometry,

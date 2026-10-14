@@ -9,8 +9,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from simulate_grasp import metrics, volumes
 from grasp_input import DEFAULT_PROFILE, load_input, save_run_config, sha256
 from assess_dual_state_grasp import assess

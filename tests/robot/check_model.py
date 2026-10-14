@@ -7,9 +7,9 @@ sys.path[:0] = ["src"]
 import tempfile
 from pathlib import Path
 import numpy as np
-from vertex_lab.robot import load_urdf
-from vertex_lab.model import Model
-from vertex_lab.joint_model import joint_geometry
+from vertex_lab.model.robot import load_urdf
+from vertex_lab.model.model import Model
+from vertex_lab.model.joint_model import joint_geometry
 
 
 def main():

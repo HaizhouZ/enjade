@@ -13,7 +13,7 @@ import traceback
 sys.path[:0] = ["src", "examples"]
 import numpy as np
 import franka_cloth as fixture
-from vertex_lab.convex import ConvexPolyhedron
+from vertex_lab.model.primitive import ConvexPolyhedron
 
 
 def identity(body):

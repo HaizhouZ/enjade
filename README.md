@@ -1,12 +1,12 @@
 # vertex_lab
 
-TileLang VBD/AVBD 与 BSR＋burst。PCG 只保留 BSR 装配与 burst 求解，共用现有材料和接触基础设施；双状态以 trial 求解、以 DAT anchor 提交位置和速度。VBD 使用原生逐色 DAT；双状态 PCG 使用实际 trial-anchor 位移的动态半径 DAT。动态半径 DAT 在 `src/vertex_lab/retained_dat/`，旧独立 PCG、粗空间实验和历史测试产物已删除。
+TileLang VBD/AVBD 与 PCG。PCG 使用唯一的 BSR 装配和 RF 求解实现，共用现有材料和接触基础设施；双状态以 trial 求解、以 DAT anchor 提交位置和速度。VBD 使用原生逐色 DAT；双状态 PCG 使用实际 trial-anchor 位移的动态半径 DAT。动态半径 DAT 在 `src/vertex_lab/contact/retained_dat/`，旧独立 PCG、粗空间实验和历史测试产物已删除。
 
 ## 当前生产版本与交接
 
 保留原生三角形接触通路及已验证的 AOT、材料装配、PCG/RF、BVH 优化。
 旧独立 shape 调度已移除；解析 primitive 通过原接触与 DAT 框架接入，不使用 GJK。
-`install_local_pcg` / `install_dual_state_local_pcg` 直接安装 BSR＋burst；native PCG 执行路径已移除。普通 `Simulation` 仍是独立的 VBD 入口。
+`install_local_pcg` / `install_dual_state_local_pcg` 直接安装 PCG；native PCG 执行路径已移除。普通 `Simulation` 仍是独立的 VBD 入口。
 多 world 使用现有单 world batch 调度；四面体和 condensed MPM 尚缺 BSR 装配，明确拒绝运行。
 删除前后数值回归和性能状态见[性能记录](docs/records/franka-coacd-performance.md)，不能将旧 frozen BSR 验收当作当前完整场景的速度或质量保证。
 当前状态、运行命令和待办见 [交接文档](docs/records/primitive-handoff.md)。
@@ -84,13 +84,23 @@ RF 默认开启，`--no-residual-forwarding` 显式关闭。RF 每帧清空、�
 
 [抓取输入身份](docs/contracts/grasp-input.md) · [运行流程](docs/contracts/runtime.md) · [Local PCG](docs/contracts/local-only-pcg.md) · [双状态](docs/contracts/dual-state-local-pcg.md) · [动态半径 DAT](docs/contracts/dynamic-radius-dual-local-pcg-experiment.md) · [RF](docs/contracts/local-pcg-residual-forwarding.md) · [材料与接触数学](docs/math/per-color.md)
 
-## 代码分工
+## 源码目录
 
-- `compact_local.py`：原生材料遍历与接触装配。
-- `compact_local_pcg.py`：安装 BSR＋burst；`burst/live.py`、`burst/bsr/`：动态行、装配与求解。
-- `dual_state_local_pcg.py`：trial/anchor 生命周期。
-- `retained_dat/`：动态半径 DAT 接入和实现。
-- `burst/bsr/burst.cu`：PCG 与跨 outer 的 RF 方向复用。
-- `tests/grasp/`：抓取核心检查。
+`src/vertex_lab/` 按以下六类归属组织；包根目录只保留 `__init__.py`。
 
-求解器源码位于 `src/vertex_lab/`；求解参数和材料模型不由清理操作改变。
+| 目录 | 职责 |
+|---|---|
+| `common/` | 公共字段、数据打包、数学工具、查看工具 |
+| `model/` | FEM/布料、刚体、关节、primitive、MPM 的模型输入、材料与对象专属实现 |
+| `contact/` | 通用接触几何、BVH/DAT、筛选、统一身份与历史维护 |
+| `assembly/` | 通用材料/接触装配、支撑索引、BSR 矩阵结构与写入 |
+| `solver/` | PCG/RF、VBD 调度、trial/anchor 状态推进与停止条件 |
+| `aot/` | 编译策略、预编译清单、构建、加载与参数绑定 |
+
+PCG 只有 `solver/pcg.py` 与 `solver/pcg.cu` 这一套实现，没有后端选择或旧名称转发。
+`assembly/` 只有 7 个实现文件：`plan.py`、`local.py`、两份 TileLang 装配文件及 `bsr/` 下三份 CUDA/header。CSR 形式的邻接索引用于查询关联项，不是另一套矩阵求解器。
+`assembly/bsr/` 持有对应装配 CUDA 源文件；`aot/build_pcg.py` 离线构建装配和求解库，产物位于 `aot/pcg_artifacts/`。
+`contact/retained_dat/` 持有动态半径 DAT。已禁用的 MPM–FEM 耦合按用户要求暂留在 `model/`，本次不恢复它。
+
+运行入口使用 `vertex_lab.solver.runtime`；模型使用 `vertex_lab.model.model`、`vertex_lab.model.modeling`。
+脚本、示例、测试和 AOT 操作清单同步使用新路径；不保留旧导入路径兼容层。

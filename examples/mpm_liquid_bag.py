@@ -11,9 +11,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import trimesh
-from vertex_lab.materials import ShellMaterial
-from vertex_lab.model import ContactSettings
-from vertex_lab.mpm_lite import MPMLite, MPMLiquid, MPMSettings
+from vertex_lab.model.materials import ShellMaterial
+from vertex_lab.model.model import ContactSettings
+from vertex_lab.model.mpm_lite import MPMLite, MPMLiquid, MPMSettings
 
 
 def revolved_surface(profile, sectors=24, center=(0.3, 0.3)):

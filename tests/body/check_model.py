@@ -8,8 +8,8 @@ import tempfile
 from pathlib import Path
 import numpy as np
 from check_rigid import box
-from vertex_lab.model import cloth, Model
-from vertex_lab.vertex_ordering import reorder_model
+from vertex_lab.model.model import cloth, Model
+from vertex_lab.common.vertex_ordering import reorder_model
 
 
 def check_contact_vertex_ordering():

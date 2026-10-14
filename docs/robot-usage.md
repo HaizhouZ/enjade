@@ -3,9 +3,9 @@
 机器人沿用 `Simulation` + 双状态 LocalPCG/RF + DAT。关节连杆是动态刚体，不是每帧写入规定姿态；关节限位和effort/速度饱和均不启用。
 
 ```python
-from vertex_lab.robot import load_urdf
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.common.robot import load_urdf
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 robot = load_urdf("tests/robot/fixtures/arm.urdf", fixed_base=True)
 model = robot.to_model()          # 可传入米单位软体 Model，共同求解接触

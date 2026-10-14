@@ -10,10 +10,10 @@ sys.path.insert(0, "src")
 import numpy as np
 import torch
 import tilelang.language as T
-from vertex_lab.fields import Field
-from vertex_lab.shape_fields import ShapeField as S
-from vertex_lab.tile_shape import pair_distance
-from vertex_lab.tile_backend import jit
+from vertex_lab.common.fields import Field
+from vertex_lab.common.fields import ShapeField as S
+from vertex_lab.contact.tile_shape import pair_distance
+from vertex_lab.aot.tile_backend import jit
 
 
 @jit

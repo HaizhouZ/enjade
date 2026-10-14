@@ -7,13 +7,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import torch
-from vertex_lab.contact_area import build_contact_areas
-from vertex_lab.cloth import rectangular_cloth_mesh
-from vertex_lab.materials import ShellMaterial
-from vertex_lab.model import ContactSettings
-from vertex_lab.packing import incidence
-from vertex_lab.fields import Field
-from vertex_lab.tile_contact_area import make_contact_area
+from vertex_lab.contact.contact_area import build_contact_areas
+from vertex_lab.model.cloth import rectangular_cloth_mesh
+from vertex_lab.model.materials import ShellMaterial
+from vertex_lab.model.model import ContactSettings
+from vertex_lab.common.packing import incidence
+from vertex_lab.common.fields import Field
+from vertex_lab.contact.tile_contact_area import make_contact_area
 
 
 def fixture(duplicate):
@@ -146,7 +146,7 @@ def fixture(duplicate):
 
 def check_response_order():
     from types import SimpleNamespace
-    from vertex_lab.compact_local import CompactLocal
+    from vertex_lab.assembly.local import CompactLocal
 
     calls = []
     owner = SimpleNamespace(
@@ -191,9 +191,9 @@ def main():
 
 # The plane path does not use the mesh-contact response buffer. Verify its
 # actual force/Hessian macro independently, including a nonzero multiplier.
-from vertex_lab.tile_backend import jit
-from vertex_lab.tile_plane_store import plane_force
-from vertex_lab.tile_types import PlaneContacts, LocalSystem
+from vertex_lab.aot.tile_backend import jit
+from vertex_lab.assembly.tile_plane_store import plane_force
+from vertex_lab.common.tile_types import PlaneContacts, LocalSystem
 import tilelang.language.common as T
 
 

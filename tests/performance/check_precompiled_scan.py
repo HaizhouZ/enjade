@@ -5,8 +5,8 @@ import sys
 
 sys.path.insert(0, "src")
 import torch
-from vertex_lab.fields import Field
-from vertex_lab.kernel_api import make_prefix_tiles, make_prefix_totals, make_prefix_add
+from vertex_lab.common.fields import Field
+from vertex_lab.aot.kernel_api import make_prefix_tiles, make_prefix_totals, make_prefix_add
 
 p = argparse.ArgumentParser(__doc__)
 p.add_argument("library")

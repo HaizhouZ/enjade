@@ -7,12 +7,12 @@ import numpy as np
 import torch
 
 sys.path.insert(0, "src")
-from vertex_lab.fields import Field
-from vertex_lab.retained_dat.tile_grouped_cache import (
+from vertex_lab.common.fields import Field
+from vertex_lab.contact.retained_dat.tile_grouped_cache import (
     make_group_prefix_tiles,
     make_group_prefix_offsets,
 )
-from vertex_lab.retained_dat.tile_search_cache import make_query_grow
+from vertex_lab.contact.retained_dat.tile_search_cache import make_query_grow
 
 
 def device(x):

@@ -6,8 +6,8 @@ import sys
 sys.path[:0] = ["src", "tests/motosim"]
 import torch
 from scenes import build, control
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def compare(reference, candidate, arguments):

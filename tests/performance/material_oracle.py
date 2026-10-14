@@ -3,7 +3,7 @@
 
 import numpy as np
 import torch
-from vertex_lab.fields import Field
+from vertex_lab.common.fields import Field
 
 
 def check_materials(library):

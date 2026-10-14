@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 import numpy as np
 import torch
 from mpm_liquid_bag import make_scene
-from vertex_lab.fields import Field
+from vertex_lab.common.fields import Field
 
 
 def main():

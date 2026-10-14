@@ -1,10 +1,10 @@
 """Topology plan equals original disjoint subtree walks, including early leaves."""
 
 from types import SimpleNamespace
-from vertex_lab.morton import query_order
+from vertex_lab.contact.morton import query_order
 import numpy as np
-from vertex_lab.spatial import build_tree
-from vertex_lab.retained_dat.query_plan import build_query_plan
+from vertex_lab.contact.morton import build_tree
+from vertex_lab.contact.retained_dat.query_plan import build_query_plan
 
 for count in (0, 1, 2, 3, 5, 8, 17, 129):
     rng = np.random.default_rng(count)
@@ -47,8 +47,8 @@ triangles = np.array([[3, 4, 5], [0, 1, 2]], np.int32)
 edges = np.array([[0, 0, 3, 4], [0, 0, 0, 1]], np.int32)
 model = SimpleNamespace(
     rest=rest,
-    surface_triangles=triangles,
-    surface_edges=edges,
+    collision_triangles=triangles,
+    collision_edges=edges,
     collision_vertex_mask=np.ones(7, np.int32),
 )
 order = np.array([5, 0, 6, 1, 4, 2, 3], np.int32)

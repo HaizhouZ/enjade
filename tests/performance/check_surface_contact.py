@@ -6,13 +6,13 @@ import sys
 sys.path[:0] = ["src"]
 import numpy as np
 import torch
-from vertex_lab.model import Model
-from vertex_lab.runtime import World
-from vertex_lab.kernel_api import (
+from vertex_lab.model.model import Model
+from vertex_lab.solver.runtime import World
+from vertex_lab.aot.kernel_api import (
     retained_make_guard_tiles,
     make_guard_tiles,
 )
-from vertex_lab.fields import Field
+from vertex_lab.common.fields import Field
 
 q = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0.2, 0.2, 0.2]], np.float32)
 tets = [[0, 2, 1, 4], [0, 1, 3, 4], [0, 3, 2, 4], [1, 2, 3, 4]]
@@ -97,7 +97,7 @@ print(
 )
 
 # Surface DAT plane clipping must not constrain the interior material node.
-from vertex_lab.kernel_api import make_dual_state
+from vertex_lab.aot.kernel_api import make_dual_state
 
 Q.copy_(torch.as_tensor(q, device="cuda").view(1, 5, 3))
 Q[:, :, 2] += 1

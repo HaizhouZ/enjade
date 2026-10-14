@@ -7,10 +7,10 @@ from pathlib import Path
 sys.path.insert(0, "src")
 import numpy as np
 import torch
-from vertex_lab.fields import Field
-from vertex_lab.kernel_api import make_slot_response
-from vertex_lab.model import Model
-from vertex_lab.runtime import Simulation
+from vertex_lab.common.fields import Field
+from vertex_lab.aot.kernel_api import make_slot_response
+from vertex_lab.model.model import Model
+from vertex_lab.solver.runtime import Simulation
 
 
 def check(worlds):

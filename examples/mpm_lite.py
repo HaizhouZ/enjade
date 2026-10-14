@@ -11,7 +11,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import numpy as np
-from vertex_lab.mpm_lite import MPMLite, MPMMaterial, MPMSettings
+from vertex_lab.model.mpm_lite import MPMLite, MPMMaterial, MPMSettings
 
 
 def main():

@@ -33,8 +33,8 @@ def main():
     )
     args = p.parse_args()
     import tilelang
-    from vertex_lab.tile_backend import _compile_flags, _pass_configs
-    from .inventory import inventory
+    from vertex_lab.aot.tile_backend import _compile_flags, _pass_configs
+    from vertex_lab.aot.inventory import inventory
     import importlib
 
     if args.cold:
@@ -42,9 +42,9 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     entries = inventory()
     if args.selection:
-        from .inventory import Entry
-        from vertex_lab.kernel_api import _programs
-        from .dispatch import dispatch_key
+        from vertex_lab.aot.inventory import Entry
+        from vertex_lab.aot.kernel_api import _programs
+        from vertex_lab.aot.dispatch import dispatch_key
 
         seen = {dispatch_key(e.program.operation, e.choices) for e in entries}
         for selected in json.loads(args.selection.read_text()):

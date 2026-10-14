@@ -68,7 +68,7 @@ class Library:
             self.modules[name] = module
             self.functions[name] = NativeKernel(module, entry)
             if "operation" in entry:
-                from .dispatch import dispatch_key
+                from vertex_lab.aot.dispatch import dispatch_key
 
                 key = dispatch_key(entry["operation"], entry["choices"])
                 if key in self.dispatch:
@@ -79,7 +79,7 @@ class Library:
         return self.functions[name]
 
     def resolve(self, operation, choices):
-        from .dispatch import dispatch_key
+        from vertex_lab.aot.dispatch import dispatch_key
 
         key = dispatch_key(operation, choices)
         if key not in self.dispatch:

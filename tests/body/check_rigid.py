@@ -7,10 +7,10 @@ import sys
 
 sys.path.insert(0, "src")
 import numpy as np
-from vertex_lab.model import cloth
-from vertex_lab.body_model import BodyModel, rotation
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.model.model import cloth
+from vertex_lab.model.body_model import BodyModel, rotation
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def box(mode="dynamic", center=(0, 0, 0.5), angular=(0, 0, 0)):

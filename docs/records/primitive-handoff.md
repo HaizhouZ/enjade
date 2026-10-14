@@ -6,17 +6,21 @@
 
 2026-10-12 C/D外端复测：已按用户确认部位补跑18组FP32及1组当前FP64。持续交错求和、无条件DAT余量、关闭RF、若干阻尼配置和清切向历史均能在C区重现显著拱起；当前生产第一夹紧仍逐位匹配旧20×5。见性能记录文末的C/D对照表与完整首次抓取视频。这里只更新诊断，未改生产，接触胶囊第二抓在该次复测时仍失败，现已由上方修复解决。
 
+## 当前目录（2026-10-14）
+
+源码已归入 `common/`、`model/`、`contact/`、`assembly/`、`solver/`、`aot/`。PCG 统一使用 `solver/pcg.py` 与 `solver/pcg.cu`；对象专属实现归 `model/`。完整归属见 [README](../../README.md#源码目录)。下文历史实验中的旧名字只用于定位当时证据。
+
 ## 当前状态
 
-- **BSR＋burst 是用户已接受的最佳性能路径**。误删代码已恢复，提交 `448c14d`；包含对称 BSR、indexed128 直接装配和融合回写。
-- 普通 `Simulation` 是 VBD 入口；显式安装 local/dual-state PCG 后统一走 BSR＋burst，没有 native PCG 备选。
-- 2026-10-13 用户要求只保留 BSR＋burst；现有 local/dual-state PCG 安装入口已直接创建 BSR，native PCG/RF 执行器与 resident native 备选已删除。当前动态接触入口在 `src/vertex_lab/burst/live.py`，验证入口为 `tests/performance/check_bsr_only.py`。历史 frozen 回放不是当前完整轨迹验收。
+- **PCG 是用户已接受的最佳性能路径**。误删代码已恢复，提交 `448c14d`；包含对称 BSR、indexed128 直接装配和融合回写。
+- 普通 `Simulation` 是 VBD 入口；显式安装 local/dual-state PCG 后统一走 PCG，没有 native PCG 备选。
+- 2026-10-13 用户要求只保留 PCG；现有 local/dual-state PCG 安装入口已直接创建 BSR，native PCG/RF 执行器与 resident native 备选已删除。当前动态接触入口在 `src/vertex_lab/solver/pcg.py`，验证入口为 `tests/performance/check_bsr_only.py`。历史 frozen 回放不是当前完整轨迹验收。
 - 当前 BSR 材料范围是膜/弯曲及刚体；四面体、condensed MPM 尚未实现，不自动退回 native。多个 world 使用原有独立 batch 调度。完整轨迹与速度以 [性能记录](franka-coacd-performance.md) 为准。
-- 预编译库分别在 `src/vertex_lab/aot/artifacts/`、`src/vertex_lab/burst/artifacts/`。本机为 sm_89，二进制未入 Git；改变 world 数无需重新编译。
+- 预编译库分别在 `src/vertex_lab/aot/artifacts/`、`src/vertex_lab/aot/pcg_artifacts/`。本机为 sm_89，二进制未入 Git；改变 world 数无需重新编译。
 
 ## 当前验收（2026-10-14）
 
-提交整理已移除旧冻结CSR/BSR、indexed和prepared assembly版本及其构建入口。生产burst构建只有普通装配、解析装配、共用求解三份库；清理后保留kernel的GPU指令逐项一致，密集帧复测9.448ms。历史源码/实验仅留在忽略的results归档。
+提交整理已移除旧冻结CSR/BSR、indexed和prepared assembly版本及其构建入口。生产PCG构建只有普通装配、解析装配、共用求解三份库；清理后保留kernel的GPU指令逐项一致，密集帧复测9.448ms。历史源码/实验仅留在忽略的results归档。
 
 - 普通、近处胶囊、远处胶囊各1260帧完整折布；最终动态行更新与更新前 q、body pose、controller 逐位一致，零诊断、无提前脱手。
 - 接触邻接稳定地址、BSR变化行更新、有效条目缓存读取已落实；没有新增kernel或grid同步。Franka额外持久存储约1.24MB。
@@ -37,8 +41,8 @@ Franka 45×45、20×5、RF、dt=1/120：
 在仓库根目录执行：
 
 ```sh
-# 离线构建当前三份 BSR＋burst 生产库
-PYTHONPATH=src NVCC=/home/harper/miniconda3/bin/nvcc .venv/bin/python -m vertex_lab.burst.build
+# 离线构建当前三份 PCG 生产库
+PYTHONPATH=src NVCC=/home/harper/miniconda3/bin/nvcc .venv/bin/python -m vertex_lab.aot.build_pcg
 # 当前 BSR、动态行与容量检查
 PYTHONPATH=src .venv/bin/python tests/performance/check_bsr_only.py --output results/bsr-only/contract.json
 PYTHONPATH=src .venv/bin/python tests/performance/check_contact_sources.py

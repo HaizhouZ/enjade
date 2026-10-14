@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 import numpy as np
 import torch
-from vertex_lab.mpm_lite import MPMLite, MPMLiquid, MPMSettings
+from vertex_lab.model.mpm_lite import MPMLite, MPMLiquid, MPMSettings
 
 
 def main():
@@ -47,7 +47,7 @@ def main():
 
 
 def check_step_bound():
-    from vertex_lab.tile_mpm_fem import make_hex_step_bound, make_scale_step
+    from vertex_lab.model.tile_mpm_fem import make_hex_step_bound, make_scale_step
 
     nn, h = 8, 0.1
     n, cells = nn**3, (nn - 1) ** 3

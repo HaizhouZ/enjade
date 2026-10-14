@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
-from vertex_lab.joint_model import JointModel, joint_geometry
+from vertex_lab.model.joint_model import JointModel, joint_geometry
 
 
 def perturb(pose, col, eps):
@@ -28,7 +28,7 @@ def perturb(pose, col, eps):
 
 def main(state_factory=None, contribute_factory=None):
     if state_factory is None or contribute_factory is None:
-        from vertex_lab.tile_joint import make_joint_state, make_joint_contribute
+        from vertex_lab.model.tile_joint import make_joint_state, make_joint_contribute
 
         state_factory = make_joint_state
         contribute_factory = make_joint_contribute

@@ -7,7 +7,7 @@ using std::max;
 using std::min;
 #define __device__
 #define __clz __builtin_clz
-#include "../../src/vertex_lab/burst/bsr/row_arena.cuh"
+#include "../../src/vertex_lab/assembly/bsr/row_arena.cuh"
 int main() {
   std::mt19937 random(71239);
   int checked = 0;

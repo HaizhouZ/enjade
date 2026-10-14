@@ -9,10 +9,10 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.cloth import rectangular_cloth_mesh  # noqa: E402
-from vertex_lab.materials import ShellMaterial  # noqa: E402
-from vertex_lab.model import ContactSettings, Model  # noqa: E402
-from vertex_lab.modeling import SceneBuilder  # noqa: E402
+from vertex_lab.model.cloth import rectangular_cloth_mesh  # noqa: E402
+from vertex_lab.model.materials import ShellMaterial  # noqa: E402
+from vertex_lab.model.model import ContactSettings, Model  # noqa: E402
+from vertex_lab.model.modeling import SceneBuilder  # noqa: E402
 
 
 class ShellApiChecks(unittest.TestCase):

@@ -36,8 +36,8 @@ def no_process(*args, **kwargs):
 
 sys.meta_path.insert(0, NoCompiler())
 subprocess.Popen = no_process
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from franka_cloth import build
 from vertex_lab.aot.dispatch import runtime_library
 

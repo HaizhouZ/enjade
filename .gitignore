@@ -17,3 +17,4 @@ results/
 
 # Explicit AOT build output is distributed in the platform wheel.
 src/vertex_lab/aot/artifacts/
+src/vertex_lab/aot/pcg_artifacts/

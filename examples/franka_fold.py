@@ -34,10 +34,10 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
-from vertex_lab.body_model import rotation
-from vertex_lab.materials import ShellMaterial
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.model.body_model import rotation
+from vertex_lab.model.materials import ShellMaterial
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def fk(model, angles):
@@ -229,7 +229,7 @@ def main():
         fold_release_s=3.5,
         source_hashes={
             s: hashlib.sha256((a.source / "vertex_lab" / s).read_bytes()).hexdigest()
-            for s in ("tile_math.py", "tile_local_pcg.py", "dual_state_local_pcg.py")
+            for s in ("common/tile_math.py", "solver/tile_local_pcg.py", "solver/dual_state_local_pcg.py")
         },
     )
     m.save(out / "model.npz")

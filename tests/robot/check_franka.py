@@ -12,8 +12,8 @@ from franka_cloth import (
     targets,
     gravity_efforts,
 )  # noqa: E402
-from vertex_lab.robot import load_urdf  # noqa: E402
-from vertex_lab.joint_model import joint_geometry  # noqa: E402
+from vertex_lab.model.robot import load_urdf  # noqa: E402
+from vertex_lab.model.joint_model import joint_geometry  # noqa: E402
 
 
 def main():

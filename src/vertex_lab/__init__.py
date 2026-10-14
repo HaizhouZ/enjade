@@ -1,1 +1,1 @@
-"""TileLang VBD/AVBD and native local PCG with dual-state DAT."""
+"""GPU VBD/AVBD and PCG with dual-state DAT."""

@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 import numpy as np
 import torch
-from vertex_lab.mpm_lite import MPMLite, MPMSettings
+from vertex_lab.model.mpm_lite import MPMLite, MPMSettings
 
 
 def energy(s):

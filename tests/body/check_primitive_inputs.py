@@ -10,10 +10,10 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
 from check_primitive_geometry import hull
-from vertex_lab.body_model import BodyModel, rotation
-from vertex_lab.primitive import Primitive, geometry_routes
-from vertex_lab.model import Model
-from vertex_lab.robot import load_urdf
+from vertex_lab.model.body_model import BodyModel, rotation
+from vertex_lab.model.primitive import Primitive, geometry_routes
+from vertex_lab.model.model import Model
+from vertex_lab.model.robot import load_urdf
 
 
 def main():

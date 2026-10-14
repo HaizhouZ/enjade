@@ -9,9 +9,9 @@ sys.path.insert(0, "src")
 import numpy as np
 import torch
 import tilelang.language.common as T
-from vertex_lab.tile_backend import jit
-from vertex_lab.tile_body_geometry import body_reference_geometry
-from vertex_lab.fields import Field
+from vertex_lab.aot.tile_backend import jit
+from vertex_lab.model.tile_body_geometry import body_reference_geometry
+from vertex_lab.common.fields import Field
 
 
 @jit

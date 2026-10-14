@@ -5,9 +5,9 @@ import sys
 
 sys.path.insert(0, "src")
 import torch
-from vertex_lab.fields import Field
-from vertex_lab.retained_dat.tile_relative_accept import make_vectors, make_prepare
-from vertex_lab.retained_dat.integration import make_reset
+from vertex_lab.common.fields import Field
+from vertex_lab.contact.retained_dat.tile_relative_accept import make_vectors, make_prepare
+from vertex_lab.contact.retained_dat.integration import make_reset
 
 for W in (1, 8):
     n, bodies, ni, original_ni, nf = 8, 1, 1364236, 53516, 69716

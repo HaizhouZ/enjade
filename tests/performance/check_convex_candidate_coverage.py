@@ -9,8 +9,8 @@ import sys
 sys.path.insert(0, "src")
 import numpy as np
 import torch
-from vertex_lab.fields import Field
-from vertex_lab.shape_fields import ShapeField as S
+from vertex_lab.common.fields import Field
+from vertex_lab.common.fields import ShapeField as S
 from inspect_convex_candidates import distances
 
 

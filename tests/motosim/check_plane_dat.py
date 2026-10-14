@@ -6,12 +6,12 @@ import sys
 sys.path.insert(0, "src")
 import numpy as np
 import torch
-from vertex_lab.fields import Field
+from vertex_lab.common.fields import Field
 
 
 def check(worlds, bodies, planes, factory=None):
     if factory is None:
-        from vertex_lab.tile_dual_local_pcg import make_dual_state
+        from vertex_lab.solver.tile_dual_local_pcg import make_dual_state
 
         factory = make_dual_state
     n, soft_n = 8, 6 if bodies else 8

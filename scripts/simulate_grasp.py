@@ -8,8 +8,8 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model import Model
-from vertex_lab.runtime import Simulation
+from vertex_lab.model.model import Model
+from vertex_lab.solver.runtime import Simulation
 
 
 def volumes(q, tet):

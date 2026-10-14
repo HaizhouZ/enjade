@@ -12,7 +12,7 @@ def dispatch_key(operation, choices):
 
 @lru_cache(maxsize=1)
 def runtime_library():
-    from .library import Library
+    from vertex_lab.aot.library import Library
 
     directory = os.environ.get("VERTEX_KERNEL_LIBRARY")
     if directory is None:
@@ -67,8 +67,47 @@ class Program:
         # Reached only by explicit developer opt-in, never missing-artifact fallback.
         import importlib
 
-        backend = importlib.import_module("vertex_lab.tile_backend")
+        backend = importlib.import_module("vertex_lab.aot.tile_backend")
         factory = getattr(
             importlib.import_module("vertex_lab." + self.module), self.factory
         )
         return getattr(backend, self.policy)(factory)(*choices)
+
+
+class BoundKernel:
+    def __init__(self, kernel, views, scalars):
+        self.kernel = kernel
+        self.views = tuple(views.items())
+        self.scalars = tuple(scalars)
+
+    def __call__(self, *args):
+        values = list(args)
+        for index, shape in self.views:
+            values[index] = values[index].view(shape)
+        return self.kernel(*values, *self.scalars)
+
+    @property
+    def argument_names(self):
+        names = argument_names(self.kernel)
+        if self.scalars:
+            names = names[: -len(self.scalars)]
+        return tuple(name.removeprefix("Arg") for name in names)
+
+    def get_kernel_source(self):
+        return self.kernel.get_kernel_source()
+
+
+def argument_names(kernel):
+    """Native metadata or development IR; no compiler import at runtime."""
+    if hasattr(kernel, "argument_names"):
+        return kernel.argument_names
+    function = kernel.prim_func
+    return tuple(
+        p.name.removesuffix("_handle") if p in function.buffer_map else p.name
+        for p in function.params
+    )
+
+
+def bind(kernel, *, views=None, scalars=()):
+    """Create storage views only; never allocate/copy or compile a program."""
+    return BoundKernel(kernel, views or {}, scalars)

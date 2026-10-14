@@ -16,11 +16,11 @@ import trimesh
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
-from vertex_lab.body_model import BodyModel, rotation
-from vertex_lab.joint_model import JointModel
-from vertex_lab.robot import load_urdf
-from vertex_lab.model import ContactSettings
-from vertex_lab.mpm_lite import MPMLite, MPMLiquid, MPMSettings
+from vertex_lab.model.body_model import BodyModel, rotation
+from vertex_lab.model.joint_model import JointModel
+from vertex_lab.model.robot import load_urdf
+from vertex_lab.model.model import ContactSettings
+from vertex_lab.model.mpm_lite import MPMLite, MPMLiquid, MPMSettings
 
 
 def quat(matrix):

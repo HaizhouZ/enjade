@@ -9,11 +9,11 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 import torch
 from check_rigid import box
-from vertex_lab.convex import ConvexPolyhedron
-from vertex_lab.body_model import rotation
-from vertex_lab.model import Model
-from vertex_lab.primitive import Primitive, pack_geometry, geometry_routes
-from vertex_lab.kernel_api import retained_make_guard_tiles
+from vertex_lab.model.primitive import ConvexPolyhedron
+from vertex_lab.model.body_model import rotation
+from vertex_lab.model.model import Model
+from vertex_lab.model.primitive import Primitive, pack_geometry, geometry_routes
+from vertex_lab.aot.kernel_api import retained_make_guard_tiles
 
 
 def hull():

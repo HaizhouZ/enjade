@@ -17,9 +17,9 @@ from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
 from franka_pour import fk, smooth, body_targets, quat
 from sealed_sand_bag import make_contents
-from vertex_lab.robot import load_urdf
-from vertex_lab.body_model import BodyModel, rotation
-from vertex_lab.mpm_lite import MPMLite, MPMSand, MPMSettings
+from vertex_lab.model.robot import load_urdf
+from vertex_lab.model.body_model import BodyModel, rotation
+from vertex_lab.model.mpm_lite import MPMLite, MPMSand, MPMSettings
 
 
 def trajectory(t, side):

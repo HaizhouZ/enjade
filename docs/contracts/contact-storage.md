@@ -1,6 +1,6 @@
 # Contact identity, history and publication
 
-Plane 使用直接顶点状态；mesh/analytic contact 使用统一最近特征身份和稳定存储 slot。身份决定唯一性和历史，slot 只表示存储位置。每轮完整刷新 AL 与 DAT 各自的集合，不能用 AL 子集代替 DAT。BSR+burst、接触力律、RF、DAT 覆盖与迭代预算保持各自组件的定义。
+Plane 使用直接顶点状态；mesh/analytic contact 使用统一最近特征身份和稳定存储 slot。身份决定唯一性和历史，slot 只表示存储位置。每轮完整刷新 AL 与 DAT 各自的集合，不能用 AL 子集代替 DAT。PCG、接触力律、RF、DAT 覆盖与迭代预算保持各自组件的定义。
 
 ## 有序流程与所有权
 

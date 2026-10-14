@@ -8,7 +8,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model import Model
+from vertex_lab.model.model import Model
 from grasp_input import verify_saved_input
 
 

@@ -73,5 +73,5 @@ matrix identities, prior slip/AL and slot lifecycle, whole-shape DAT, units,
 world isolation, reset and graph replay. Require unchanged triangle regressions
 and complete Franka 45x45, 20x5 RF, dt=1/120 trajectories at W1/W8. Compare full-step
 and stage Nsight measurements on identical builds/inputs; no speed claim follows
-from launch count alone. BSR/burst contact Jacobians must agree when used, without
+from launch count alone. PCG contact Jacobians must agree when used, without
 folding its separate general per-frame integration into this task.

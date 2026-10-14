@@ -10,7 +10,7 @@ sys.path[:0] = ["src", "tests/body", "tests/performance"]
 import numpy as np
 import torch
 from check_rigid import make_scene
-from vertex_lab.body_model import rotation
+from vertex_lab.model.body_model import rotation
 
 
 def skew(r):
@@ -24,10 +24,10 @@ def main():
     args = parser.parse_args()
     if args.primitive:
         from check_rigid import box
-        from vertex_lab.model import cloth
-        from vertex_lab.primitive import Primitive
-        from vertex_lab.runtime import Simulation
-        from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+        from vertex_lab.model.model import cloth
+        from vertex_lab.model.primitive import Primitive
+        from vertex_lab.solver.runtime import Simulation
+        from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
         model = cloth(3, height=2.0, ground=False)
         model.data["particle_flags"][:] = 0

@@ -7,9 +7,9 @@ sys.path.insert(0, "src")
 import numpy as np
 import torch
 import tilelang.language as T
-from vertex_lab.tile_backend import jit
-from vertex_lab.tile_contact_dedup import stage_response
-from vertex_lab.tile_types import ContactPair
+from vertex_lab.aot.tile_backend import jit
+from vertex_lab.contact.tile_contact_dedup import stage_response
+from vertex_lab.common.tile_types import ContactPair
 
 
 @jit

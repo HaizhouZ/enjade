@@ -7,8 +7,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, "src")
-from vertex_lab.fields import Field
-from vertex_lab.kernel_api import retained_make_query_grow as make_grow
+from vertex_lab.common.fields import Field
+from vertex_lab.aot.kernel_api import retained_make_query_grow as make_grow
 
 
 def make_query_grow(**kwargs):

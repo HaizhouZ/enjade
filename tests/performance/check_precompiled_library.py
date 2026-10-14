@@ -36,7 +36,7 @@ library = Library(a.library)
 second_library = Library(a.library)
 torch.manual_seed(31)
 checks = []
-from vertex_lab.fields import Field
+from vertex_lab.common.fields import Field
 
 for worlds, soft, bodies in ((1, 17, 2), (3, 29, 1)):
     n, cap = soft + 3 * bodies, 37
@@ -74,7 +74,7 @@ for worlds, soft, bodies in ((1, 17, 2), (3, 29, 1)):
             relative += weights[w, h, :, None] * pv
         # The slot pass caches Jp; each gather applies its ordered tangent.
         expected[w, :3, : cap - 3] = relative[: cap - 3].T
-    library.resolve("tile_contact_action.contact_action_program", (False,))(
+    library.resolve("solver.tile_local_pcg.contact_action_program", (False,))(
         integer,
         q.reshape(worlds, -1),
         pose,

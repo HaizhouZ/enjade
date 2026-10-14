@@ -5,8 +5,8 @@ import sys
 
 sys.path.insert(0, "src")
 import torch
-from vertex_lab.fields import Field
-from vertex_lab.retained_dat.tile_search_cache import (
+from vertex_lab.common.fields import Field
+from vertex_lab.contact.retained_dat.tile_search_cache import (
     make_query_grow,
     make_query_grow_small,
 )

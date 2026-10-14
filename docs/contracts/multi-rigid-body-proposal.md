@@ -37,7 +37,7 @@ BodyState分别拥有physical prior、惯性目标、trial、anchor、已提交�
 
 ## 联合PCG/RF与数据路径
 
-自由度为3N_soft+6N_dynamic_body。软体材料与body惯性/接触/关节共同装配到当前BSR，统一由burst消费。软硬和刚体间的非对角耦合由同一个接触Jacobian产生，不能先把body冻结再解软体。
+自由度为3N_soft+6N_dynamic_body。软体材料与body惯性/接触/关节共同装配到当前BSR，统一由PCG消费。软硬和刚体间的非对角耦合由同一个接触Jacobian产生，不能先把body冻结再解软体。
 
 保留顶点向量存储，增加紧凑body向量尾段；调用接口提供两个具名span，不把表面代理方向铺成全局3N_collision数组。刚体点方向在接触消费处由6维方向即时计算，结果在寄存器内映射回对应owner。按[local solve](local-only-pcg.md)存储当前稀疏BSR；不另存每接触6×6矩阵。
 

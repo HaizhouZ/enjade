@@ -2,7 +2,7 @@
 
 import numpy as np
 import torch
-from vertex_lab.fields import Field
+from vertex_lab.common.fields import Field
 
 
 def check_queries(
@@ -126,15 +126,15 @@ def check_queries(
             settings[:, 1] = 0.001
             kernel = (
                 library.resolve(
-                    "tile_search_cache.group_query_program", (kind, False, 128)
+                    "contact.tile_search_cache.group_query_program", (kind, False, 128)
                 )
                 if native
                 else library[f"query_{kind}_{int(curved)}"]
             )
             extra = ()
             if "QueryPlan" in kernel.argument_names:
-                from vertex_lab.morton import morton_order
-                from vertex_lab.retained_dat.query_plan import build_query_plan
+                from vertex_lab.contact.morton import morton_order
+                from vertex_lab.contact.retained_dat.query_plan import build_query_plan
 
                 plans = [
                     build_query_plan(
@@ -147,8 +147,8 @@ def check_queries(
                 ]
                 extra = (device(np.stack(plans)),)
             if "QueryIds" in kernel.argument_names:
-                from vertex_lab.morton import morton_order
-                from vertex_lab.retained_dat.query_plan import build_query_plan
+                from vertex_lab.contact.morton import morton_order
+                from vertex_lab.contact.retained_dat.query_plan import build_query_plan
 
                 ids = [
                     morton_order(q[w] if kind == 0 else q[w, edges].mean(axis=1))
@@ -289,9 +289,9 @@ def check_queries(
                             np.array([len(x) for x in directed_expected], np.int32)
                         )
                     operation = (
-                        "tile_search_cache."
+                        "contact.tile_search_cache."
                         if native
-                        else "retained_dat.tile_search_cache."
+                        else "contact.retained_dat.tile_search_cache."
                     ) + "group_pair_filter_program"
                     filt = lib.resolve(
                         operation, (kind, 128) if native else (kind, 128, True)

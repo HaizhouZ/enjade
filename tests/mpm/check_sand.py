@@ -3,8 +3,8 @@
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
-from vertex_lab.mpm_lite import MPMSand
-from vertex_lab.tile_mpm_sand import make_relax
+from vertex_lab.model.mpm_lite import MPMSand
+from vertex_lab.model.tile_mpm_sand import make_relax
 
 
 def main():

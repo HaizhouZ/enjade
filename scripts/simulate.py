@@ -8,8 +8,8 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model import Model, cloth, tetrahedron
-from vertex_lab.runtime import Simulation
+from vertex_lab.model.model import Model, cloth, tetrahedron
+from vertex_lab.solver.runtime import Simulation
 
 
 def main():
@@ -51,7 +51,7 @@ def main():
         sim.enable_graph()
     startup = time.perf_counter() - begin
     if args.viser:
-        from vertex_lab.viewer import serve
+        from vertex_lab.common.viewer import serve
 
         serve(sim, args.port, graph=not args.no_graph)
         return

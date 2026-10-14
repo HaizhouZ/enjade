@@ -14,14 +14,14 @@ from pathlib import Path
 sys.path[:0] = ["src", "tests/body"]
 import torch
 import numpy as np
-from vertex_lab.fields import Field
+from vertex_lab.common.fields import Field
 from check_rigid import box
 from vertex_lab.aot.library import Library
-from vertex_lab.kernel_binding import bind, argument_names
-from vertex_lab.model import cloth
-from vertex_lab.primitive import Primitive
-from vertex_lab.runtime import Simulation
-from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.aot.dispatch import bind, argument_names
+from vertex_lab.model.model import cloth
+from vertex_lab.model.primitive import Primitive
+from vertex_lab.solver.runtime import Simulation
+from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def check(library, analytic, area):
@@ -40,7 +40,7 @@ def check(library, analytic, area):
     old_kernel = local.kernels["contact_response"]
     jobs = max((sim.worlds[0].n + 127) // 128, min((1024 + 127) // 128, 128 // 8))
     oracle = bind(
-        library.resolve("tile_contact_slots.slot_response_program", (128, analytic)),
+        library.resolve("contact.tile_contact_slots.slot_response_program", (128, analytic)),
         scalars=(jobs,),
     )
     checked, births, survivors = 0, 0, 0

@@ -6,7 +6,7 @@ Run with tests/performance/run_precompiled.py and an updated artifact library.
 # ruff: noqa: E741
 import torch
 from vertex_lab.aot.dispatch import runtime_library
-from vertex_lab.fields import Field
+from vertex_lab.common.fields import Field
 
 library = runtime_library()
 
@@ -63,9 +63,9 @@ def run(worlds, n):
         0,
     )
     init_args = (I, counts, sizes, previous, next_, caps, active_count)
-    reset = kernel("retained_dat.integration.reset_program", (True,))
+    reset = kernel("contact.retained_dat.integration.reset_program", (True,))
     initialize = kernel(
-        "retained_dat.tile_relative_accept.vectors_program", ("initialize", False)
+        "contact.retained_dat.tile_relative_accept.vectors_program", ("initialize", False)
     )
 
     def old_init():
@@ -74,7 +74,7 @@ def run(worlds, n):
 
     compare(
         old_init,
-        lambda: kernel("retained_dat.tile_initialize.initialize_program")(*init_args),
+        lambda: kernel("contact.retained_dat.tile_initialize.initialize_program")(*init_args),
         list(init_args),
     )
     assert torch.all(counts[:, 2] == 7)
@@ -98,12 +98,12 @@ def run(worlds, n):
     for passes in (1, 2):
 
         def old_accept():
-            kernel("retained_dat.integration.header_program")(I, counts, cap)
-            kernel("retained_dat.tile_relative_accept.relax_program")(*args, passes)
+            kernel("contact.retained_dat.integration.header_program")(I, counts, cap)
+            kernel("contact.retained_dat.tile_relative_accept.relax_program")(*args, passes)
 
         compare(
             old_accept,
-            lambda: kernel("retained_dat.tile_relative_accept.relax_count_program")(
+            lambda: kernel("contact.retained_dat.tile_relative_accept.relax_count_program")(
                 *args, counts, passes
             ),
             list(args) + [counts],
@@ -150,15 +150,15 @@ def run(worlds, n):
     sizes.fill_(19)
 
     def separate_clear():
-        kernel("retained_dat.integration.reset_program", (False,))(I, counts, sizes)
-        kernel("tile_contact_slots.slot_stage_program", ("clear", 128, False))(
+        kernel("contact.retained_dat.integration.reset_program", (False,))(I, counts, sizes)
+        kernel("contact.tile_contact_slots.slot_stage_program", ("clear", 128, False))(
             *args, 0, 0, 1
         )
 
     compare(
         separate_clear,
         lambda: kernel(
-            "tile_contact_slots.slot_stage_program", ("clear_reset", 128, False)
+            "contact.tile_contact_slots.slot_stage_program", ("clear_reset", 128, False)
         )(*args, 0, 0, 1),
         args + [sizes],
     )
