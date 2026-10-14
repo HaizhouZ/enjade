@@ -9,7 +9,7 @@ import sys
 import numpy as np
 
 sys.path[:0] = ["src", "scripts", "tests/motosim"]
-from vertex_lab.contact.retained_dat.owner import RetainedDAT
+from vertex_lab.contact.dat import RetainedDAT
 from vertex_lab.common.fields import Field
 
 

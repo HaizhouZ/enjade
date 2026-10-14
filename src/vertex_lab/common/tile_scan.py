@@ -1,4 +1,6 @@
-"""Fixed-tile integer scans; scene size changes loop bounds, never storage."""
+# SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: E741
+"""Block scans and warp-aggregated integer reservations."""
 
 import tilelang.language.common as T
 
@@ -27,3 +29,19 @@ def block_offsets(Totals, Bases, world, blocks, tile=256):
         for owner in T.Parallel(1):
             carry[0] = values[tile - 1]
         T.sync_threads()
+
+
+@T.macro
+def warp_increment(counter, index, result):
+    mask = T.call_extern("uint32", "__activemask")
+    group = T.call_extern("uint32", "__match_any_sync", mask, index)
+    leader = T.call_extern("int32", "__ffs", group) - 1
+    lane = T.get_thread_binding() % 32
+    base = T.alloc_var("int32", init=0)
+    if lane == leader:
+        base = T.atomic_add(
+            counter[index], T.call_extern("int32", "__popc", group), return_prev=True
+        )
+    start = T.call_extern("int32", "__shfl_sync", group, base, leader, 32)
+    before = group & ((T.uint32(1) << T.uint32(lane)) - T.uint32(1))
+    result[0] = start + T.call_extern("int32", "__popc", before)

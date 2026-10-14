@@ -11,7 +11,7 @@ import hashlib
 import numpy as np
 from scenes import CASES, ASSETS, build, control
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.contact.retained_dat.relative_accept import IDENTITY as DAT_ACCEPTANCE_IDENTITY
+from vertex_lab.contact.dat import IDENTITY as DAT_ACCEPTANCE_IDENTITY
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from vertex_lab.model.body_model import rotation
 from box_oracle import separating_gap

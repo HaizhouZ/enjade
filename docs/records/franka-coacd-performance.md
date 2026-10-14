@@ -3060,3 +3060,26 @@ GPU指令核验：用cuobjdump比较清理前后每个保留kernel的指令及�
 | id | severity | finding | evidence | suggested action | done-status | user-action |
 |---|---|---|---|---|---|---|
 | CLEANUP-INPUT-01 | P2 | 历史输入测试的地面摩擦预期0.2与现有profile 0.7不同；整理前后相同 | results/layer-cleanup-20261014/input-profile-before.log、input-profile.log | 如恢复该历史输入验收，先确认基准物理参数再同步测试；不属于本次源码整理 | open | |
+
+
+## 2026-10-14：展开 DAT 并清理接触源码
+
+用户要求：删除接触目录中不再使用的代码，把 retained_dat 子目录展开，再清理一轮；延续之前保留唯一 PCG 与独立 VBD/MPM 的范围。本次只改变代码归属、删除无调用入口和合并等价辅助定义，不修改数值流程。
+
+- [x] 审计实际生产/测试/AOT引用，删除无调用的旧DAT截断与诊断入口。
+- [x] 展开 retained_dat，不保留旧导入兼容层；合并同职责的缓存、发布与小型几何辅助文件。
+- [x] 更新所有调用方、预编译清单和文档；保留VBD和动态DAT的不同数值语义。
+- [x] 对所有剩余kernel做整理前后IR对比，运行接触/PCG/DAT回归及打包校验。
+
+核对依据：contact-storage、dynamic-radius-dual-local-pcg-experiment、dual-state-dat-acceptance、nonlocal-pipeline；数学与迭代/发布边界不变。源码备份、删除清单和原始验证日志保存在results/contact-cleanup-20261014。
+
+
+结果：接触实现文件48→26，删除retained_dat子目录及其包入口，不保留兼容模块。主机slot/面积/响应/邻接归contact_state，VBD缓存归search，动态缓存归dat_search，owner/acceptance归dat；几何/持久化、身份/去重、邻接/prefix分别合并。相同clamp/norm/unit/diff_product/factor和pair_dirty共用定义；VBD/动态DAT不同几何与截断语义保持分开。
+
+删除证据：旧retained parallel/final DAT在全仓库只由无调用kernel_api包装器引用；geometry_dat_program亦无调用；group_prefix_program只是无调用的group_prefix_tiles别名。同步删除4个Program注册、4个host包装器和生产selection中的旧别名。integration.publish/metrics无任何调用，不属于现双状态发布，删除这两个旧JIT诊断函数。唯一多余已安装artifact为group_prefix别名，AOT清单301→300；其余300份原生文件名、sha256完全不变。清单见removed-operations.json。
+
+验证：最终300/300生成IR与前一提交逐字一致；预编译检查compiler_imports/subprocesses均0；12轮接触来源/slot回收、VBD W1/W2与PCG W1图重放、PCG/RF矩阵/8world、DAT计数与缓存/overflow保留、主机query计划通过。解析shape DAT为120条路径×51采样全部通过。前后各182帧fold的q、pose、control、dt逐字节相同；该短轨迹仅证明本轮无回归，不代替完整折布质量验收。更新了旧DAT测试仍从设备模块导入host factory的失效引用，直接指向现有aot绑定，不增加转发；未声称旧测试的全部历史ABI用例通过。源码、脚本、示例、测试的模块和导入符号审计无缺失，生产lint通过。
+
+本次未修改任何物理配置、公式、预算、调度、GPU二进制或CLEANUP-INPUT-01状态。没有新性能收益声明。证据在results/contact-cleanup-20261014。
+
+最终wheel准确包含99份当前Python/CUDA/header源码和300项AOT清单；所有源文件逐字节匹配工作区，无旧DAT包。

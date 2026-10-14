@@ -55,7 +55,7 @@ def traced(kernel, *values):
     if (
         args.counts
         and not captured
-        and entry["operation"] == "contact.tile_contact_dedup.response_geometry_program"
+        and entry["operation"] == "contact.tile_contact_identity.response_geometry_program"
     ):
         torch.save(
             dict(

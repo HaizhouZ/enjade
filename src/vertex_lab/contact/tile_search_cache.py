@@ -5,7 +5,7 @@ import tilelang.language.common as T
 from vertex_lab.model.tile_body_math import pair_ownership
 from vertex_lab.common.fields import Field
 from vertex_lab.solver.tile_runtime import pair_geometry
-from vertex_lab.contact.tile_bvh_query import edge_direction
+from vertex_lab.contact.tile_spatial import edge_direction
 
 
 from vertex_lab.aot.kernel_api import (

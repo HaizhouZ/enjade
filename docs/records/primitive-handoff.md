@@ -8,7 +8,7 @@
 
 ## 当前目录（2026-10-14）
 
-源码已归入 `common/`、`model/`、`contact/`、`assembly/`、`solver/`、`aot/`。PCG 统一使用 `solver/pcg.py` 与 `solver/pcg.cu`；对象专属实现归 `model/`。完整归属见 [README](../../README.md#源码目录)。下文历史实验中的旧名字只用于定位当时证据。
+源码已归入 `common/`、`model/`、`contact/`、`assembly/`、`solver/`、`aot/`。PCG 统一使用 `solver/pcg.py` 与 `solver/pcg.cu`；对象专属实现归 `model/`。接触目录已收拢为26个实现文件，`retained_dat/`已展开；入口为`contact/dat.py`，接触状态为`contact/contact_state.py`。完整归属见 [README](../../README.md#源码目录)。下文历史实验中的旧名字只用于定位当时证据。
 
 ## 当前状态
 

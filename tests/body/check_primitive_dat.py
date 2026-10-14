@@ -17,7 +17,7 @@ from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
 from vertex_lab.aot.tile_backend import jit
 from vertex_lab.contact.tile_primitive_geometry import primitive_coefficients
-from vertex_lab.contact.retained_dat.tile_relative_accept import accept_pair
+from vertex_lab.contact.tile_dat_accept import accept_pair
 from vertex_lab.model.body_model import rotation
 
 

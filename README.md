@@ -1,6 +1,6 @@
 # vertex_lab
 
-TileLang VBD/AVBD 与 PCG。PCG 使用唯一的 BSR 装配和 RF 求解实现，共用现有材料和接触基础设施；双状态以 trial 求解、以 DAT anchor 提交位置和速度。VBD 使用原生逐色 DAT；双状态 PCG 使用实际 trial-anchor 位移的动态半径 DAT。动态半径 DAT 在 `src/vertex_lab/contact/retained_dat/`，旧独立 PCG、粗空间实验和历史测试产物已删除。
+TileLang VBD/AVBD 与 PCG。PCG 使用唯一的 BSR 装配和 RF 求解实现，共用现有材料和接触基础设施；双状态以 trial 求解、以 DAT anchor 提交位置和速度。VBD 使用原生逐色 DAT；双状态 PCG 使用实际 trial-anchor 位移的动态半径 DAT。动态半径 DAT 在 `src/vertex_lab/contact/dat.py`，旧独立 PCG、粗空间实验和历史测试产物已删除。
 
 ## 当前生产版本与交接
 
@@ -100,7 +100,22 @@ RF 默认开启，`--no-residual-forwarding` 显式关闭。RF 每帧清空、�
 PCG 只有 `solver/pcg.py` 与 `solver/pcg.cu` 这一套实现，没有后端选择或旧名称转发。
 `assembly/` 只有 7 个实现文件：`plan.py`、`local.py`、两份 TileLang 装配文件及 `bsr/` 下三份 CUDA/header。CSR 形式的邻接索引用于查询关联项，不是另一套矩阵求解器。
 `assembly/bsr/` 持有对应装配 CUDA 源文件；`aot/build_pcg.py` 离线构建装配和求解库，产物位于 `aot/pcg_artifacts/`。
-`contact/retained_dat/` 持有动态半径 DAT。已禁用的 MPM–FEM 耦合按用户要求暂留在 `model/`，本次不恢复它。
+动态半径 DAT 已展开到 `contact/dat.py`、`dat_search.py` 和 `tile_dat_*.py`，不再有 `retained_dat/` 子目录。已禁用的 MPM–FEM 耦合按用户要求暂留在 `model/`，本次不恢复它。
 
 运行入口使用 `vertex_lab.solver.runtime`；模型使用 `vertex_lab.model.model`、`vertex_lab.model.modeling`。
 脚本、示例、测试和 AOT 操作清单同步使用新路径；不保留旧导入路径兼容层。
+
+
+接触目录只有 26 个实现文件（另有包入口），按以下职责阅读：
+
+| 文件 | 职责 |
+|---|---|
+| `contact_state.py` | slot/历史、响应发布、角点邻接与面积权重的主机侧管理 |
+| `search.py`、`pipeline.py` | VBD 的候选缓存与逐色 DAT 调度 |
+| `dat.py`、`dat_search.py` | PCG 的动态半径搜索与相对运动接受 |
+| `morton.py`、`tile_spatial.py`、`tile_search_guard.py` | 空间拓扑、BVH refit、查询与缓存覆盖判定 |
+| `tile_contact_*.py` | 几何、统一身份、历史更新和有序支撑发布 |
+| `tile_dat_*.py`、`tile_vbd_dat.py` | 动态 DAT 与 VBD DAT 的各自数值实现 |
+| `tile_shape*.py`、`tile_primitive_geometry.py` | 解析形状距离、运动界和接触系数 |
+
+VBD 与动态 DAT 中精度、单位或截断规则不同的函数继续分开；只有完全相同的辅助计算共用定义。

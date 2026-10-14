@@ -3,7 +3,7 @@
 
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.retained_dat.tile_dat_geometry import apply_geometry
+from vertex_lab.contact.tile_dat_contact import apply_geometry
 
 
 from vertex_lab.aot.kernel_api import (

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from vertex_lab.contact.morton import query_order
 import numpy as np
 from vertex_lab.contact.morton import build_tree
-from vertex_lab.contact.retained_dat.query_plan import build_query_plan
+from vertex_lab.contact.morton import build_query_plan
 
 for count in (0, 1, 2, 3, 5, 8, 17, 129):
     rng = np.random.default_rng(count)

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import tilelang.language.common as T
 from vertex_lab.aot.tile_backend import jit
-from vertex_lab.contact.tile_warp_contact import warp_increment
+from vertex_lab.common.tile_scan import warp_increment
 
 
 @jit

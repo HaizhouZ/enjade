@@ -134,7 +134,7 @@ def check_queries(
             extra = ()
             if "QueryPlan" in kernel.argument_names:
                 from vertex_lab.contact.morton import morton_order
-                from vertex_lab.contact.retained_dat.query_plan import build_query_plan
+                from vertex_lab.contact.morton import build_query_plan
 
                 plans = [
                     build_query_plan(
@@ -148,7 +148,7 @@ def check_queries(
                 extra = (device(np.stack(plans)),)
             if "QueryIds" in kernel.argument_names:
                 from vertex_lab.contact.morton import morton_order
-                from vertex_lab.contact.retained_dat.query_plan import build_query_plan
+                from vertex_lab.contact.morton import build_query_plan
 
                 ids = [
                     morton_order(q[w] if kind == 0 else q[w, edges].mean(axis=1))
@@ -291,7 +291,7 @@ def check_queries(
                     operation = (
                         "contact.tile_search_cache."
                         if native
-                        else "contact.retained_dat.tile_search_cache."
+                        else "contact.tile_dat_search."
                     ) + "group_pair_filter_program"
                     filt = lib.resolve(
                         operation, (kind, 128) if native else (kind, 128, True)

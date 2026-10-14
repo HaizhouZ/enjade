@@ -110,7 +110,7 @@ class RuntimeBatch:
         self.swept_prediction = w.model.contact.swept_prediction
         self.search_cache = None
         if search_reuse and self.trees:
-            from vertex_lab.contact.search_cache import SearchCache
+            from vertex_lab.contact.search import SearchCache
 
             self.search_cache = SearchCache(self, cache_slack, cache_capacity)
 

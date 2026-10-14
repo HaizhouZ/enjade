@@ -1,28 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E741
-"""Original DAT and dual laws in common TileLang; no device source imports.
-
-Numerical provenance is recorded in THIRD_PARTY.md.
-"""
+"""Dynamic DAT closest features and reference geometry; retain its precision rules."""
 
 import tilelang.language.common as T
-from vertex_lab.contact.tile_geometry import triangle_contact_geometry
+from vertex_lab.contact.tile_contact import triangle_contact_geometry
 from vertex_lab.common.tile_math import dot, cross
-
-
-def clamp(x, lo, hi):
-    return T.min(T.max(x, lo), hi)
-
-
-def norm(a):
-    return T.sqrt(dot(a, a))
-
-
-@T.macro
-def unit(a, out):
-    length = T.alloc_var("float32", init=norm(a))
-    for k in T.unroll(3):
-        out[k] = T.if_then_else(length > 0, a[k] * (1.0 / length), 0.0)
+from vertex_lab.contact.tile_contact import clamp, norm, unit, diff_product, factor
+from vertex_lab.common.fields import Field
 
 
 @T.macro
@@ -69,14 +53,6 @@ def closest_triangle(a, b, c, p, out, dtype="float32"):
         inv = T.alloc_var(dtype, init=1.0 / (va + vb + vc))
         for k in T.unroll(3):
             out[k] = a[k] + ab[k] * (vb * inv) + ac[k] * (vc * inv)
-
-
-@T.macro
-def diff_product(a, b, c, d, out):
-    # Keep the separately rounded product and both original fused operations.
-    cd = T.alloc_var("float32", init=c * d)
-    err = T.alloc_var("float32", init=T.ieee_fmaf(-c, d, cd))
-    out[0] = T.ieee_fmaf(a, b, -cd) + err
 
 
 @T.macro
@@ -194,19 +170,6 @@ def hit(v, delta, n, plane, far, out):
 
 
 @T.macro
-def factor(v, delta, n, plane, eps, gamma, out):
-    diff = T.alloc_local((3,), "float32")
-    for k in T.unroll(3):
-        diff[k] = plane[k] - v[k]
-    den = T.alloc_var("float32", init=dot(n, delta))
-    out[0] = 1.0
-    if T.abs(den) >= eps:
-        t = T.alloc_var("float32", init=dot(n, diff) / den)
-        if t >= 0:
-            out[0] = clamp(T.min(t * gamma, t - 1e-3), 0.0, 1.0)
-
-
-@T.macro
 def pair_geometry(kind, x, weights, normal, distance, epsilon):
     a = T.alloc_local((3,), "float32")
     b = T.alloc_local((3,), "float32")
@@ -247,3 +210,110 @@ def pair_geometry(kind, x, weights, normal, distance, epsilon):
         distance[0] = norm(point)
     for k in T.unroll(3):
         normal[k] /= T.max(magnitude, 1e-30)
+
+
+@T.macro
+def reference_geometry(e, I, F, Geometry):
+    r = T.alloc_local((4, 3), "float32")
+    a = T.alloc_local((3,), "float32")
+    b = T.alloc_local((3,), "float32")
+    c = T.alloc_local((3,), "float32")
+    d = T.alloc_local((3,), "float32")
+    close = T.alloc_local((3,), "float32")
+    c1 = T.alloc_local((3,), "float32")
+    c2 = T.alloc_local((3,), "float32")
+    sep = T.alloc_local((3,), "float32")
+    normal = T.alloc_local((3,), "float32")
+    base = T.alloc_local((3,), "float32")
+    st = T.alloc_local((2,), "float32")
+    for j in T.unroll(4):
+        v = I[I[Field.dat_candidates] + 5 * e + j + 1]
+        for k in T.unroll(3):
+            r[j, k] = F[I[Field.reference] + 3 * v + k]
+    for k in T.unroll(3):
+        a[k], b[k], c[k], d[k] = r[0, k], r[1, k], r[2, k], r[3, k]
+    if I[I[Field.dat_candidates] + 5 * e] == 0:
+        closest_triangle(b, c, d, a, close)
+        for k in T.unroll(3):
+            sep[k] = r[0, k] - close[k]
+        if norm(sep) < 1e-12:
+            for k in T.unroll(3):
+                normal[k] = 0.0
+                base[k] = r[0, k]
+        else:
+            unit(sep, normal)
+            for k in T.unroll(3):
+                base[k] = close[k]
+    else:
+        edge_st(a, b, c, d, st)
+        for k in T.unroll(3):
+            c1[k] = r[0, k] + (r[1, k] - r[0, k]) * st[0]
+            c2[k] = r[2, k] + (r[3, k] - r[2, k]) * st[1]
+            sep[k] = c1[k] - c2[k]
+        if norm(sep) < 1e-12:
+            robust_normal(a, b, c, d, normal)
+            for k in T.unroll(3):
+                base[k] = c1[k] * 0.5 + c2[k] * 0.5
+        else:
+            unit(sep, normal)
+            for k in T.unroll(3):
+                base[k] = c2[k]
+    for k in T.unroll(3):
+        Geometry[k] = normal[k]
+        Geometry[k + 3] = base[k]
+        Geometry[k + 6] = sep[k]
+    Geometry[9] = T.float32(norm(sep) < 1e-12)
+
+
+@T.macro
+def apply_geometry(e, I, F, D, Factors, Geometry):
+    normal = T.alloc_local((3,), "float32")
+    plane = T.alloc_local((3,), "float32")
+    sep = T.alloc_local((3,), "float32")
+    d0 = T.alloc_local((3,), "float32")
+    d1 = T.alloc_local((3,), "float32")
+    d2 = T.alloc_local((3,), "float32")
+    d3 = T.alloc_local((3,), "float32")
+    v = T.alloc_local((4, 3), "float32")
+    rr = T.alloc_local((3,), "float32")
+    dd = T.alloc_local((3,), "float32")
+    h = T.alloc_local((1,), "int32")
+    t = T.alloc_local((1,), "float32")
+    for j in T.unroll(4):
+        vertex = I[I[Field.dat_candidates] + 5 * e + j + 1]
+        for k in T.unroll(3):
+            v[j, k] = D[vertex, k]
+    for k in T.unroll(3):
+        normal[k], plane[k], sep[k] = Geometry[k], Geometry[k + 3], Geometry[k + 6]
+        d0[k], d1[k], d2[k], d3[k] = v[0, k], v[1, k], v[2, k], v[3, k]
+    kind = I[I[Field.dat_candidates] + 5 * e]
+    a = T.alloc_var("float32", init=0.0)
+    b = T.alloc_var("float32", init=0.0)
+    if Geometry[9] == 0:
+        if kind == 0:
+            a = T.max(-dot(normal, d0), 0.0)
+            b = T.max(
+                T.max(dot(normal, d1), dot(normal, d2)), T.max(dot(normal, d3), 0.0)
+            )
+        else:
+            a = T.max(T.max(-dot(normal, d0), -dot(normal, d1)), 0.0)
+            b = T.max(T.max(dot(normal, d2), dot(normal, d3)), 0.0)
+        for k in T.unroll(3):
+            plane[k] = plane[k] + sep[k] * T.if_then_else(
+                a + b == 0, 0.5, clamp(b / (a + b), 0.05, 0.95)
+            )
+    for j in T.unroll(4):
+        vertex = I[I[Field.dat_candidates] + 5 * e + j + 1]
+        for k in T.unroll(3):
+            rr[k] = F[I[Field.reference] + 3 * vertex + k]
+            dd[k] = v[j, k]
+        dummy = T.alloc_var("int32", init=0)
+        if Geometry[9] == 0:
+            hit(rr, dd, normal, plane, T.if_then_else(kind == 0, 1e-8, 1e-6), h)
+            dummy = T.int32(
+                T.if_then_else(T.if_then_else(kind == 0, j == 0, j < 2), a == 0, b == 0)
+                or h[0] == 0
+            )
+        if dummy == 0:
+            factor(rr, dd, normal, plane, F[I[Field.dat_eps]], F[I[Field.dat_gamma]], t)
+            T.atomic_min(Factors[vertex], t[0])

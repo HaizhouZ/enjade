@@ -8,11 +8,9 @@ import torch
 
 sys.path.insert(0, "src")
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.retained_dat.tile_grouped_cache import (
-    make_group_prefix_tiles,
-    make_group_prefix_offsets,
-)
-from vertex_lab.contact.retained_dat.tile_search_cache import make_query_grow
+from vertex_lab.aot.kernel_api import retained_make_group_prefix_tiles as make_group_prefix_tiles
+from vertex_lab.aot.kernel_api import retained_make_group_prefix_offsets as make_group_prefix_offsets
+from vertex_lab.aot.kernel_api import retained_make_query_grow as make_query_grow
 
 
 def device(x):

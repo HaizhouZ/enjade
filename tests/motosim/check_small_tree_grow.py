@@ -6,10 +6,8 @@ import sys
 sys.path.insert(0, "src")
 import torch
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.retained_dat.tile_search_cache import (
-    make_query_grow,
-    make_query_grow_small,
-)
+from vertex_lab.aot.kernel_api import retained_make_query_grow as make_query_grow
+from vertex_lab.aot.kernel_api import retained_make_query_grow_small as make_query_grow_small
 
 
 def main():

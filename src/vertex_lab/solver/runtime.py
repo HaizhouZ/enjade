@@ -80,7 +80,7 @@ class World:
         a["surface_edge_indices"] = model.collision_edges.copy()
         a["collision_vertex_mask"] = model.collision_vertex_mask
         if model.contact.reference_area > 0:
-            from vertex_lab.contact.contact_area import build_contact_areas
+            from vertex_lab.contact.contact_state import build_contact_areas
 
             area, component = build_contact_areas(model)
             a.update(
@@ -579,11 +579,11 @@ class Simulation:
     def _group(self):
         import hashlib
         from vertex_lab.assembly.local import CompactLocal
-        from vertex_lab.contact.contact_slots import ContactSlots
+        from vertex_lab.contact.contact_state import ContactSlots
         from vertex_lab.assembly.local import PlaneStore
-        from vertex_lab.contact.local_dat import LocalDAT
-        from vertex_lab.contact.nonlocal_pipeline import NonlocalPipeline
-        from vertex_lab.contact.nonlocal_refresh import NonlocalRefresh
+        from vertex_lab.contact.pipeline import LocalDAT
+        from vertex_lab.contact.pipeline import NonlocalPipeline
+        from vertex_lab.contact.contact_state import NonlocalRefresh
 
         buckets = defaultdict(list)
         for w in self.worlds:

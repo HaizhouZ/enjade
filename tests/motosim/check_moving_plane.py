@@ -8,10 +8,8 @@ import torch
 
 sys.path.insert(0, "src")
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.retained_dat.tile_relative_accept import (
-    make_pairs,
-    make_relax,
-)
+from vertex_lab.aot.kernel_api import retained_make_pairs as make_pairs
+from vertex_lab.aot.kernel_api import retained_make_relax as make_relax
 
 
 def run(

@@ -2,8 +2,8 @@
 
 # ruff: noqa: E741
 import tilelang.language.common as T
-from vertex_lab.contact.tile_warp_contact import warp_increment
-from vertex_lab.contact.retained_dat.tile_search_cache import pair_dirty
+from vertex_lab.common.tile_scan import warp_increment
+from vertex_lab.contact.tile_search_cache import pair_dirty
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.tile_shape_bounds import local_pair_radius
 
@@ -253,9 +253,6 @@ def group_prefix_offsets_program(tile=256):
     return main
 
 
-def group_prefix_program(tile=256):
-    # The release/allocation publication boundary is required for all group counts.
-    return group_prefix_tiles_program(tile)
 
 
 def group_scatter_program(wide=False, tile=128):

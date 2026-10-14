@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import torch
-from vertex_lab.contact.contact_area import build_contact_areas
+from vertex_lab.contact.contact_state import build_contact_areas
 from vertex_lab.model.cloth import rectangular_cloth_mesh
 from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.model import ContactSettings

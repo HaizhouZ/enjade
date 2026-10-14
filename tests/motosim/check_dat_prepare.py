@@ -6,8 +6,9 @@ import sys
 sys.path.insert(0, "src")
 import torch
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.retained_dat.tile_relative_accept import make_vectors, make_prepare
-from vertex_lab.contact.retained_dat.integration import make_reset
+from vertex_lab.aot.kernel_api import retained_make_vectors as make_vectors
+from vertex_lab.aot.kernel_api import retained_make_prepare as make_prepare
+from vertex_lab.aot.kernel_api import retained_make_reset as make_reset
 
 for W in (1, 8):
     n, bodies, ni, original_ni, nf = 8, 1, 1364236, 53516, 69716

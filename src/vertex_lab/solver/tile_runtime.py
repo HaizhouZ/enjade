@@ -4,7 +4,7 @@
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.tile_contact import norm, edge_st
-from vertex_lab.contact.tile_geometry import triangle_contact_geometry
+from vertex_lab.contact.tile_contact import triangle_contact_geometry
 
 
 from vertex_lab.aot.kernel_api import (

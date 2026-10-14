@@ -6,9 +6,9 @@ Negative IDs encode a triangle as -1-triangle_id or a standalone point as
 
 import tilelang.language as T
 from vertex_lab.model.tile_body_math import quaternion_matrix
-from vertex_lab.contact.tile_geometry import triangle_contact_geometry
+from vertex_lab.contact.tile_contact import triangle_contact_geometry
 from vertex_lab.contact.tile_contact_identity import reduce_key, feature_ids
-from vertex_lab.contact.retained_dat.tile_contact import edge_st
+from vertex_lab.contact.tile_dat_contact import edge_st
 
 
 @T.macro

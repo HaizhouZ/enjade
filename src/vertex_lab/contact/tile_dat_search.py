@@ -2,7 +2,7 @@
 """Conservative broad-phase reuse. All validity decisions remain on device."""
 
 import tilelang.language.common as T
-from vertex_lab.contact.tile_warp_contact import warp_increment
+from vertex_lab.common.tile_scan import warp_increment
 from vertex_lab.model.tile_body_math import pair_ownership
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.tile_shape_bounds import local_pair_radius
@@ -11,8 +11,8 @@ from vertex_lab.contact.tile_shape_bounds import (
     vertex_shape,
     shape_pair_eligible,
 )
-from vertex_lab.contact.retained_dat.tile_contact import pair_geometry
-from vertex_lab.contact.tile_bvh_query import edge_direction
+from vertex_lab.contact.tile_dat_contact import pair_geometry
+from vertex_lab.contact.tile_spatial import edge_direction
 
 
 @T.macro
@@ -37,25 +37,6 @@ def separating_gap(kind, ids, Q, normal, gap, scale):
         )
 
 
-@T.macro
-def pair_dirty(kind, left, right, I, Dirty, world, result):
-    result[0] = 0
-    if kind == 0:
-        result[0] = Dirty[world, left]
-        for j in T.unroll(3):
-            result[0] = T.max(
-                result[0], Dirty[world, I[I[Field.surface_tri_indices] + 3 * right + j]]
-            )
-    else:
-        for j in T.unroll(2):
-            result[0] = T.max(
-                result[0],
-                Dirty[world, I[I[Field.surface_edge_indices] + 4 * left + j + 2]],
-            )
-            result[0] = T.max(
-                result[0],
-                Dirty[world, I[I[Field.surface_edge_indices] + 4 * right + j + 2]],
-            )
 
 
 @T.macro

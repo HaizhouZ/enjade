@@ -12,7 +12,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from vertex_lab.model.model import ContactSettings, Model  # noqa: E402
-from vertex_lab.contact.retained_dat import relative_accept  # noqa: E402
+from vertex_lab.contact import dat as relative_accept  # noqa: E402
 
 DEFAULT_PROFILE = ROOT / "configs/grasp/high-stiffness-v1.json"
 

@@ -7,11 +7,11 @@ from vertex_lab.common.fields import ShapeField as S
 from vertex_lab.contact.tile_shape_bounds import vertex_shape
 from vertex_lab.contact.tile_shape import pair_distance
 from vertex_lab.model.tile_body_math import quaternion_matrix
-from vertex_lab.contact.tile_geometry import triangle_contact_geometry
+from vertex_lab.contact.tile_contact import triangle_contact_geometry
 from vertex_lab.contact.tile_contact_identity import geometry_support
 from vertex_lab.contact.tile_shape import rigid_support
 from vertex_lab.contact.tile_shape import shape_direction, round_down
-from vertex_lab.contact.retained_dat.tile_relative_accept import unknown, accept_pair
+from vertex_lab.contact.tile_dat_accept import unknown, accept_pair
 
 
 @T.macro

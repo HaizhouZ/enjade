@@ -1,5 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E741
-"""Monotone feasible acceptance of a frozen anchor-to-trial proposal."""
+"""Dynamic DAT preparation, relative-motion acceptance and count publication."""
 
 import tilelang.language.common as T
 from vertex_lab.common.fields import Field
@@ -8,7 +9,108 @@ from vertex_lab.contact.tile_shape import rigid_support
 from vertex_lab.contact.tile_shape_bounds import vertex_shape
 from vertex_lab.contact.tile_shape import shape_direction, round_down
 from vertex_lab.model.tile_body_dat import curve_fraction
-from vertex_lab.contact.retained_dat.tile_contact import closest_triangle, edge_st
+from vertex_lab.contact.tile_dat_contact import closest_triangle, edge_st
+
+
+def reset_program(reset_sizes=True):
+    worlds, ni = (T.dynamic(x) for x in ("worlds", "ni"))
+
+    @T.prim_func
+    def main(
+        I: T.Tensor((worlds, ni), "int32"),
+        Count: T.Tensor((worlds, 3), "int32"),
+        Sizes: T.Tensor((worlds, 2), "int32"),
+    ):
+        with T.Kernel(worlds) as w:
+            for j in T.Parallel(2):
+                Count[w, j] = 0
+                if reset_sizes:
+                    Sizes[w, j] = 0
+            I[w, Field.candidate_count] = 0
+            I[w, Field.contact_count] = 0
+
+    return main
+
+
+def header_program():
+    worlds, ni = (T.dynamic(x) for x in ("worlds", "ni"))
+
+    @T.prim_func
+    def main(
+        I: T.Tensor((worlds, ni), "int32"),
+        Count: T.Tensor((worlds, 3), "int32"),
+        cap: T.int32,
+    ):
+        with T.Kernel(worlds) as w:
+            I[w, Field.candidate_count] = T.min(Count[w, 0], cap)
+
+    return main
+
+
+def empty_refresh_program():
+    worlds, ni = (T.dynamic(x) for x in ("worlds", "ni"))
+    """Publish an empty mesh CSR and retain analytic-plane capacity failures."""
+
+    @T.prim_func
+    def main(
+        I: T.Tensor((worlds, ni), "int32"),
+        Count: T.Tensor((worlds, 3), "int32"),
+        Control: T.Tensor((worlds, 4), "int32"),
+        PlaneCounts: T.Tensor((worlds,), "int32"),
+        n: T.int32,
+        cap: T.int32,
+    ):
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
+        with T.Kernel(T.ceildiv(n + 1, 128), worlds, threads=128) as (block, w):
+            for lane in T.Parallel(128):
+                v = block * 128 + lane
+                if v <= n:
+                    I[w, layout[Field.contact_offsets] + v] = 0
+                if v == 0:
+                    I[w, Field.candidate_count] = 0
+                    I[w, Field.contact_count] = 0
+                    I[w, Field.dat_vertex_count] = 0
+                    Count[w, 0] = 0
+                    Count[w, 1] = 0
+                    if PlaneCounts[w] > cap:
+                        T.atomic_or(Count[w, 2], 1)
+                    if Control[w, 0] < 2147483647:
+                        Control[w, 0] += 1
+                    else:
+                        T.atomic_or(Count[w, 2], 2)
+                    Control[w, 1] = 0
+                    Control[w, 2] = 0
+                    Control[w, 3] = 0
+
+    return main
+
+
+def initialize_program():
+    worlds, ni, extent = (T.dynamic(x) for x in ("worlds", "ni", "extent"))
+
+    @T.prim_func
+    def main(
+        Header: T.Tensor((worlds, ni), "int32"),
+        Count: T.Tensor((worlds, 3), "int32"),
+        Sizes: T.Tensor((worlds, 2), "int32"),
+        Previous: T.Tensor((worlds, extent), "float32"),
+        Next: T.Tensor((worlds, extent), "float32"),
+        Caps: T.Tensor((worlds, extent), "float32"),
+        ActiveCount: T.Tensor((worlds,), "int32"),
+    ):
+        with T.Kernel(T.ceildiv(extent, 128), worlds, threads=128) as (block, w):
+            v = block * 128 + T.get_thread_binding()
+            if v < extent:
+                Previous[w, v], Next[w, v], Caps[w, v] = 0, 1, 1
+            if v < 2:
+                Count[w, v] = 0
+                Sizes[w, v] = 0
+            if v == 0:
+                Header[w, Field.candidate_count] = 0
+                Header[w, Field.contact_count] = 0
+                ActiveCount[w] = 0
+
+    return main
 
 
 @T.macro

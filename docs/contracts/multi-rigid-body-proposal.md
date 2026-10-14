@@ -82,7 +82,7 @@ Nsight分项必须包含：代理姿态更新、BVH/cache、接触与增量邻�
 | ContactSlots / NonlocalRefresh | body邻接、稳定身份与增量维护，原力律保留 |
 | CompactLocalPCG / local RF | body向量span、联合action/预条件/归约；原软体材料核复用 |
 | dual-state owner | 两种自由度统一trial/anchor生命周期 |
-| retained_dat | 沿原pair/plane流水线增加rigid运动界和body接受发布 |
+| dynamic DAT | 沿原pair/plane流水线增加rigid运动界和body接受发布 |
 
 新增body数学/存储由独立body模块拥有；不复制现有软体求解器或另建PCG运行时。
 

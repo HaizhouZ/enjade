@@ -4,7 +4,7 @@ import torch
 from vertex_lab.solver.compact_local_pcg import install_local_pcg
 from vertex_lab.aot.kernel_api import make_dual_state
 from vertex_lab.aot.kernel_api import make_vertex_complete
-from vertex_lab.contact.retained_dat.owner import RetainedDAT
+from vertex_lab.contact.dat import RetainedDAT
 
 
 class DualStateLocalPCG:
@@ -131,7 +131,7 @@ class DualStateLocalPCG:
         self.anchor_complete_args = list(self.complete.args)
         self.anchor_complete_args[18] = self.anchor
         self.retained_dat = RetainedDAT(batch)
-        from vertex_lab.contact.contact_area import ContactArea
+        from vertex_lab.contact.contact_state import ContactArea
 
         self.contact_area = ContactArea(self)
         if self.contact_area.enabled:
