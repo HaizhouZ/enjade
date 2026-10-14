@@ -1,4 +1,4 @@
-"""Dual trial/anchor lifecycle around the retained native LocalPCG kernels."""
+"""Dual trial/anchor lifecycle around the BSR + burst local solver."""
 
 import torch
 from .compact_local_pcg import install_local_pcg
@@ -19,6 +19,7 @@ class DualStateLocalPCG:
         self.stages = self.original.stages
         self.complete = self.original.complete
         local = batch.compact_local
+        self.complete.args[-2:] = [local.values["BodyPose"], local.values["BodyPrior"]]
         w, W = batch.worlds[0], batch.size
         self.q = batch.args[2].view(W, w.n, 3)
         self.trial = self.q.clone()
@@ -118,27 +119,30 @@ class DualStateLocalPCG:
                         "weights",
                         "data",
                         "state",
-                        "episode",
                         "rows",
                         "previous",
                         "control",
                     )
                 ),
+                local.values["BodyPose"],
+                local.values["BodyPrior"],
             )
 
         self.fused_anchor = self.outer_finish is None
         self.anchor_complete_args = list(self.complete.args)
         self.anchor_complete_args[18] = self.anchor
         self.retained_dat = RetainedDAT(batch)
-        from .nonlocal_refresh import NonlocalRefresh
-
-        batch.nonlocal_refresh = NonlocalRefresh(batch, preserve_csr=True)
-        self.contact_refresh = None
         from .contact_area import ContactArea
 
         self.contact_area = ContactArea(self)
         if self.contact_area.enabled:
             batch.compact_local.contact_area = self.contact_area
+        self.retained_dat.response_dedup.bind_trial(
+            self.trial,
+            self.bodies.trial
+            if self.bodies is not None
+            else self.retained_dat.batch.body_pose,
+        )
         # Keep every mutable retained-search buffer in native capture snapshots.
         owner = self.retained_dat
         cache = owner.batch.search_cache
@@ -193,21 +197,13 @@ class DualStateLocalPCG:
 
     def refresh(self, first):
         self.batch.compact_local.contact_response_ready = False
-        if self.contact_refresh is not None:
-            self.contact_refresh(first)
-            self.batch.compact_local.contact_response_ready = True
-            self.contact_area.apply()
-            return
-        else:
-            self.retained_dat.refresh(first)
-            # Publish native vertex-contact incidence after refreshing identities.
-            if self.mesh_contacts:
-                self.batch.nonlocal_refresh.publish()
-        prepared = getattr(self, "prepared_material", None)
-        if prepared is not None:
-            prepared.publish_trial()
-        else:
-            self.state("trial_bind")
+        self.retained_dat.refresh(first)
+        # Publish direct BSR support and ordered destination sources.
+        if self.mesh_contacts:
+            self.batch.compact_local.pcg.refresh_contacts()
+        self.batch.compact_local.contact_response_ready = True
+        self.contact_area.apply()
+        self.state("trial_bind")
         if self.mesh_contacts and "contact_prepare" in self.stages:
             self.stages["contact_prepare"](*self.batch.args)
 
@@ -282,7 +278,7 @@ def install_dual_state_local_pcg(
     simulation,
     inner=5,
     *,
-    residual_forwarding=False,
+    residual_forwarding=True,
     outer_atol=None,
     outer_torque_atol=1e-5,
     outer_gap_atol=1e-5,
@@ -298,21 +294,9 @@ def install_dual_state_local_pcg(
             raise ValueError(
                 "Outer absolute tolerances must be finite, nonnegative FP32 values"
             )
-    install_local_pcg(simulation, inner)
+    install_local_pcg(simulation, inner, residual_forwarding=residual_forwarding)
     for batch in simulation.runtime_batches:
         batch.nonlocal_step = DualStateLocalPCG(batch)
-    if residual_forwarding:
-        from .local_residual_forwarding import install_local_residual_forwarding
-
-        install_local_residual_forwarding(simulation)
-    from .prepared_material import PreparedMaterial
-
-    for batch in simulation.runtime_batches:
-        base = getattr(batch.compact_local.pcg, "base", batch.compact_local.pcg)
-        if PreparedMaterial.supported(base):
-            batch.nonlocal_step.prepared_material = PreparedMaterial(
-                batch.nonlocal_step
-            )
     if outer_atol is not None:
         from .outer_gate import OuterGate
 

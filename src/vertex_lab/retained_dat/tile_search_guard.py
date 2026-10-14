@@ -3,19 +3,22 @@
 
 import tilelang.language.common as T
 from vertex_lab.fields import Field
+from vertex_lab.tile_shape_bounds import vertex_shape, swept_shape_bounds
 from vertex_lab.tile_search_guard import make_coverage_publish as make_coverage_publish
 
 
-def guard_tiles_program(tile=256, curved=False):
+def guard_tiles_program(tile=256, curved=False, analytic=False):
     worlds, n, blocks = (T.dynamic(x) for x in ("worlds", "n", "blocks"))
 
-    ni = T.dynamic("ni")
+    ni, nf, bodies = (T.dynamic(x) for x in ("ni", "nf", "bodies"))
 
     @T.prim_func
     def main(
         ArgQ: T.Tensor((worlds, n, 3), "float32"),
         ArgD: T.Tensor((worlds, n, 3), "float32"),
-        Delta: T.Tensor((worlds, n, 4 if curved else 3), "float32"),
+        Delta: T.Tensor(
+            (worlds, n, 10 if analytic else (4 if curved else 3)), "float32"
+        ),
         Motion: T.Tensor((worlds, n), "float32"),
         CachedMotion: T.Tensor((worlds, n), "float32"),
         Anchor: T.Tensor((worlds, n, 3), "float32"),
@@ -29,6 +32,9 @@ def guard_tiles_program(tile=256, curved=False):
             (worlds if curved else 1, n if curved else 1, 5 if curved else 1), "float32"
         ),
         I: T.Tensor((worlds, ni), "int32"),
+        F: T.Tensor((worlds, nf), "float32"),
+        Pose: T.Tensor((worlds, bodies, 7), "float32"),
+        BodyMotion: T.Tensor((worlds, bodies, 6), "float32"),
         force: T.int32,
         dynamic_radius: T.int32,
     ):
@@ -63,6 +69,29 @@ def guard_tiles_program(tile=256, curved=False):
                     for k in T.unroll(3):
                         if T.abs(Q[world * n + v, k] - Anchor[world, v, k]) > slack:
                             changed[j] = 1
+                    shape_bounds = T.alloc_local((2, 3), "float32")
+                    shape = T.alloc_var("int32", init=-1)
+                    if analytic:
+                        ii = T.make_tensor(
+                            I.access_ptr("rw", offset=world * ni), (ni,), "int32"
+                        )
+                        ff = T.make_tensor(
+                            F.access_ptr("rw", offset=world * F.shape[1]),
+                            (F.shape[1],),
+                            "float32",
+                        )
+                        shape = vertex_shape(ii, v)
+                        if shape >= 0:
+                            swept_shape_bounds(
+                                ii, ff, Pose, BodyMotion, world, shape, shape_bounds
+                            )
+                            for k in T.unroll(3):
+                                if (
+                                    shape_bounds[0, k] < Delta[world, v, 4 + k] - slack
+                                    or shape_bounds[1, k]
+                                    > Delta[world, v, 7 + k] + slack
+                                ):
+                                    changed[j] = 1
                     length2 = T.alloc_var("float32", init=0.0)
                     for k in T.unroll(3):
                         if (
@@ -90,6 +119,12 @@ def guard_tiles_program(tile=256, curved=False):
                     Dirty[world, v] = changed[j]
                     if changed[j] != 0:
                         CachedMotion[world, v] = length
+                        if analytic and shape >= 0:
+                            for side in T.unroll(2):
+                                for k in T.unroll(3):
+                                    Delta[world, v, 4 + 3 * side + k] = shape_bounds[
+                                        side, k
+                                    ]
                     if changed[j] != 0:
                         for k in T.unroll(3):
                             Anchor[world, v, k] = Q[world * n + v, k]

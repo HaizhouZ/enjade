@@ -12,8 +12,8 @@ def query_order(world, kind, tree=None):
         )
         centers = model.rest[world.storage_order[ids]]
     else:
-        ids = np.arange(len(model.surface_edges), dtype=np.int32)
-        centers = model.rest[model.surface_edges[:, 2:]].mean(axis=1)
+        ids = np.arange(len(model.collision_edges), dtype=np.int32)
+        centers = model.rest[model.collision_edges[:, 2:]].mean(axis=1)
     if tree is None:
         return morton_order(centers, ids)
     leaves = np.asarray(tree)[np.asarray(tree)[:, 3] >= 0, 3]
@@ -23,7 +23,7 @@ def query_order(world, kind, tree=None):
     # for scheduling. Keep isolated collision particles rather than dropping them.
     ranks = np.full(len(model.rest), len(leaves), dtype=np.int32)
     for rank, primitive in enumerate(leaves):
-        vertices = model.surface_triangles[primitive]
+        vertices = model.collision_triangles[primitive]
         ranks[vertices] = np.minimum(ranks[vertices], rank)
     order = morton_order(centers, ids)
     connected = ranks[world.storage_order[ids]] < len(leaves)

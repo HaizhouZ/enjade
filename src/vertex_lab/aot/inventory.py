@@ -24,19 +24,12 @@ def inventory():
         program = Program(module, factory, parameters, defaults)
         result.append(Entry(name, program, program.choices(*args)))
 
-    # False is the retained ABI discriminator of the native contact kernels.
+    add("response_publish_fused", "tile_contact_dedup.response_publish_fused_program")
+    add("response_birth", "tile_contact_slots.response_birth_program")
+
+    # Geometry selection is static; native triangle kernels keep their arithmetic.
     add("contact_action_0", "tile_contact_action.contact_action_program", False)
     add("body_chunks_0", "tile_body_local.body_chunks_program", "init", False, False)
-    for cached in (False, True):
-        for rf in (False, True):
-            add(
-                f"body_action_{int(cached)}_{int(rf)}_0",
-                "tile_body_action.body_action_program",
-                cached,
-                rf,
-                False,
-            )
-
     for kind in (0, 1):
         for curved in (False, True):
             add(
@@ -75,12 +68,8 @@ def inventory():
             "tile_material_tables.material_prior_program",
             dtype,
         )
+    add("persistent_geometry", "tile_contact_persistence.persistent_geometry_program", False)
     for flag in (False, True):
-        add(
-            f"persistent_geometry_{int(flag)}",
-            "tile_contact_persistence.persistent_geometry_program",
-            flag,
-        )
         add(
             f"compact_apply_{int(flag)}",
             "tile_compact_apply.compact_apply_program",
@@ -93,23 +82,11 @@ def inventory():
         )
     for mode in ("predict", "reference", "velocity"):
         add(f"state_{mode}", "tile_runtime.state_program", mode)
-    for mode in ("clear", "history", "prefix", "scatter"):
-        add(f"contacts_{mode}", "tile_runtime.contacts_program", mode)
+    for clear in (True,False):
+        add("prediction_membership_"+str(int(clear)),"tile_runtime.prediction_membership_program",clear)
     for mode in ("clear", "retire", "birth", "finish"):
         add(f"slot_{mode}", "tile_contact_slots.slot_stage_program", mode)
-    add(
-        "slot_clear_dedup",
-        "tile_contact_slots.slot_stage_program",
-        "clear",
-        response_dedup=True,
-    )
-    for dedup in (False, True):
-        add(
-            f"slot_clear_reset_{int(dedup)}",
-            "tile_contact_slots.slot_stage_program",
-            "clear_reset",
-            response_dedup=dedup,
-        )
+    add("slot_clear_reset", "tile_contact_slots.slot_stage_program", "clear_reset")
     add("retained_initialize_counts", "retained_dat.tile_initialize.initialize_program")
     for threads in (32, 64, 128, 256, 512, 1024):
         for empty in (False, True):
@@ -128,12 +105,6 @@ def inventory():
                 kind,
                 flag,
             )
-            add(
-                f"slot_geometry_{kind}_{int(flag)}",
-                "tile_contact_geometry.slot_geometry_program",
-                kind,
-                cache_dat_geometry=flag,
-            )
             add(f"refit_{kind}_{int(flag)}", "tile_spatial.refit_program", kind, flag)
     for mode in ("prediction", "continue", "final"):
         add(f"vertex_{mode}", "tile_vertex_complete.vertex_complete_program", mode)
@@ -149,16 +120,16 @@ def inventory():
         add(f"joint_{mode}", "tile_joint.joint_state_program", mode)
     for mode in ("init", "action"):
         add(f"joint_contribute_{mode}", "tile_joint.joint_contribute_program", mode)
-    for rf in (False, True):
-        add(f"body_reduce_{int(rf)}", "tile_body_local.body_reduce_program", "init", rf)
+    add("body_reduce_0", "tile_body_local.body_reduce_program", "init", False)
     for mode in ("begin", "trial", "motion", "anchor", "commit"):
         add(f"body_{mode}", "tile_body_state.body_state_program", mode)
     for mode in ("trial_step", "trial_bind", "anchor_bind", "anchor_accept", "commit"):
         add(f"dual_{mode}", "tile_dual_local_pcg.dual_state_program", mode)
-    for kind in (0, 1):
-        add(
-            f"prepared_state_{kind}",
-            "tile_prepared_material.material_state_program",
-            kind,
-        )
+    for entry in tuple(result):
+        if "analytic" in entry.program.parameters:
+            choices = list(entry.choices)
+            choices[entry.program.parameters.index("analytic")] = True
+            result.append(
+                Entry(entry.name + "_analytic", entry.program, tuple(choices))
+            )
     return result

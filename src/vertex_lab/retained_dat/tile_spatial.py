@@ -3,9 +3,10 @@
 
 import tilelang.language.common as T
 from vertex_lab.fields import Field
+from vertex_lab.tile_shape_bounds import search_bound
 
 
-def refit_program(kind, leaf, tile=128, curved=False):
+def refit_program(kind, leaf, tile=128, curved=False, analytic=False):
     worlds, n, ni, nf, nn, count = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "nn", "count")
     )
@@ -19,7 +20,9 @@ def refit_program(kind, leaf, tile=128, curved=False):
         ArgAllLevel: T.Tensor((worlds, count), "int32"),
         ArgAllBounds: T.Tensor((worlds, nn, 2, 3), "float32"),
         predict: T.int32,
-        Delta: T.Tensor((worlds, n, 4 if curved else 3), "float32"),
+        Delta: T.Tensor(
+            (worlds, n, 10 if analytic else (4 if curved else 3)), "float32"
+        ),
     ):
         AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
         AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
@@ -85,13 +88,33 @@ def refit_program(kind, leaf, tile=128, curved=False):
                                 )
                                 lo = T.min(
                                     lo,
-                                    T.min(Q[vertex, k], future)
-                                    - (Delta[world, vertex, 3] if curved else 0),
+                                    search_bound(
+                                        I,
+                                        Delta,
+                                        world,
+                                        vertex,
+                                        k,
+                                        0,
+                                        Q[vertex, k],
+                                        future,
+                                        curved,
+                                        analytic,
+                                    ),
                                 )
                                 hi = T.max(
                                     hi,
-                                    T.max(Q[vertex, k], future)
-                                    + (Delta[world, vertex, 3] if curved else 0),
+                                    search_bound(
+                                        I,
+                                        Delta,
+                                        world,
+                                        vertex,
+                                        k,
+                                        1,
+                                        Q[vertex, k],
+                                        future,
+                                        curved,
+                                        analytic,
+                                    ),
                                 )
                             Bounds[node, 0, k] = lo
                             Bounds[node, 1, k] = hi

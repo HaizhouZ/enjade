@@ -45,6 +45,9 @@ class MPMFEMContact:
         contact=None,
         inner=5,
     ):
+        raise NotImplementedError(
+            "Condensed MPM coupling requires BSR assembly; native PCG has been removed"
+        )
         if mpm.steps or mpm.graph is not None:
             raise ValueError("Attach FEM contact before stepping or capture")
         cfg = mpm.settings

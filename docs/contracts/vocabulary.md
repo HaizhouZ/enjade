@@ -44,3 +44,13 @@
 | Morton query order | Morton-code execution permutation; used for isolated VT queries without incident tree leaves, not a substitute for actual BVH leaf order | runtime-search |
 | Leaf query order | Query execution order matching BVH preorder leaves, with VT assigned to the first incident triangle leaf | NVIDIA Thinking Parallel Part II; runtime-search |
 | Unordered EE leaf pair | One traversal result for two distinct edge leaves; the pair filter evaluates both original directed candidate predicates | runtime-search |
+
+| old-normal/new-tangent | Production membrane approximation: old positive normal block and corrected projected tangent-plane block; one law for all consumers | user2026-10-12; membrane-tangent |
+
+## Contact identity replacement
+
+| term | definition | source | owner | forbidden aliases |
+| --- | --- | --- | --- | --- |
+| physical key / 统一接触身份 | 两个静态最近特征编号组成的完整64位身份，负责唯一性、历史和顺序 | 用户完整替代要求 | contact-storage | primitive ID、slot ID 作为第二身份 |
+| geometric support / 几何支撑 | 下一次最近特征求值所需的完整几何引用，不建立独立身份索引 | 接触寿命合同 | contact-storage | 兼容身份、历史 fallback |
+| slot | 唯一历史记录的存储地址 | 仓库 | contact-storage | 物理身份 |

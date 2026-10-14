@@ -12,7 +12,7 @@ from vertex_lab.kernel_api import (
 )
 
 
-def outer_finish_program(threads):
+def outer_finish_program(threads, analytic=False):
     worlds, n, ni, nf, cap, planes = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap", "planes")
     )
@@ -26,7 +26,7 @@ def outer_finish_program(threads):
         Factors: T.Tensor((worlds, n), "float32"),
         Error: T.Tensor((1,), "int32"),
         Status: T.Tensor((worlds, 3), "int32"),
-        PlaneState: T.Tensor((planes, n, 4, worlds), "float32"),
+        PlaneState: T.Tensor((planes, n, 8 if analytic else 4, worlds), "float32"),
         Active: T.Tensor((planes, n, worlds), "int32"),
         Depth: T.Tensor((planes, n, worlds), "float32"),
         Table: T.Tensor((worlds, planes, 22), "float32"),
@@ -39,11 +39,26 @@ def outer_finish_program(threads):
         Ids: T.Tensor((worlds, 4, cap), "int32"),
         Weights: T.Tensor((worlds, 4, cap), "float32"),
         Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
-        State: T.Tensor((worlds, 4, cap), "float32"),
-        Episode: T.Tensor((worlds, cap), "float32"),
+        State: T.Tensor((worlds, cap, 8), "float32"),
         Rows: T.Tensor((worlds, cap), "int32"),
         Previous: T.Tensor((worlds, cap), "int32"),
         Control: T.Tensor((worlds, 4), "int32"),
+        BodyPose: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
+        BodyPrior: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
     ):
         layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(worlds, threads=threads) as w:
@@ -79,6 +94,8 @@ def outer_finish_program(threads):
                         v,
                         w,
                         live,
+                        BodyPose if analytic else None,
+                        BodyPrior if analytic else None,
                     )
                     Live[v] = live[0]
                     for k in T.unroll(3):
@@ -107,13 +124,13 @@ def outer_finish_program(threads):
                             Weights,
                             Data,
                             State,
-                            Episode,
                             Rows,
                             Previous,
                             layout,
                             w,
                             row,
                             0,
+                            pose=BodyPose if analytic else None,
                         )
 
     return main

@@ -1,0 +1,188 @@
+"""Swept support bounds and retained coverage under stationary-proxy rotation."""
+
+# ruff: noqa: E402, E741
+import json
+from pathlib import Path
+import sys
+
+sys.path[:0] = ["src", "tests/body"]
+import numpy as np
+import torch
+from check_rigid import box
+from vertex_lab.convex import ConvexPolyhedron
+from vertex_lab.body_model import rotation
+from vertex_lab.model import Model
+from vertex_lab.primitive import Primitive, pack_geometry, geometry_routes
+from vertex_lab.kernel_api import retained_make_guard_tiles
+
+
+def hull():
+    return ConvexPolyhedron(
+        [
+            [x, y, z]
+            for x in (-0.02, 0.02)
+            for y in (-0.02, 0.02)
+            for z in (-0.02, 0.02)
+        ],
+        [
+            [0, 1, 3, 2],
+            [4, 6, 7, 5],
+            [0, 4, 5, 1],
+            [2, 3, 7, 6],
+            [0, 2, 6, 4],
+            [1, 5, 7, 3],
+        ],
+    )
+
+
+def exp(v):
+    angle = np.linalg.norm(v)
+    return (
+        np.eye(3)
+        if angle == 0
+        else rotation(np.r_[np.cos(angle / 2), np.sin(angle / 2) * v / angle])
+    )
+
+
+def support(shape, direction):
+    return (
+        shape.support(direction)
+        if isinstance(shape, Primitive)
+        else shape.vertices[shape.support(direction)]
+    )
+
+
+def main():
+    shapes = [
+        Primitive.sphere(0.02).transformed(np.eye(3), [0.07, 0, 0]),
+        Primitive.box([0.02, 0.03, 0.06]),
+        Primitive.capsule(0.02, 0.06),
+        Primitive.cylinder(0.02, 0.06),
+        hull(),
+    ]
+    bodies = [box() for _ in shapes]
+    for body, shape in zip(bodies, shapes):
+        if isinstance(shape, Primitive):
+            body.primitives = [shape]
+        else:
+            body.convex_parts = [shape]
+    model = Model.mesh([], bodies=bodies)
+    n = len(model.rest)
+    integers, floats = pack_geometry(
+        model, np.zeros(64, np.int32), np.zeros(1, np.float32)
+    )
+    proxies, _ = geometry_routes(model)
+    device = dict(device="cuda")
+    I = torch.tensor(integers[None], **device)
+    F = torch.tensor(floats[None], **device)
+    W, B = 2, len(bodies)
+    I, F = I.repeat(W, 1), F.repeat(W, 1)
+    q = torch.zeros((W, n, 3), **device)
+    d, anchor = torch.zeros_like(q), torch.zeros_like(q)
+    delta = torch.zeros((W, n, 10), **device)
+    motion = torch.zeros((W, n), **device)
+    cached = torch.zeros_like(motion)
+    settings = torch.zeros((W, 14), **device)
+    saved = torch.zeros_like(settings)
+    dirty = torch.zeros((W, n), dtype=torch.int32, **device)
+    control = torch.zeros((W, 6), dtype=torch.int32, **device)
+    control[:, 2] = 1
+    partial = torch.zeros((W, (n + 255) // 256, 2), dtype=torch.int32, **device)
+    curve = torch.zeros((W, n, 5), **device)
+    pose = torch.zeros((W, B, 7), **device)
+    body_motion = torch.zeros((W, B, 6), **device)
+    kernel = retained_make_guard_tiles(W, n, curved=True, analytic=True)
+    args = (
+        q,
+        d,
+        delta,
+        motion,
+        cached,
+        anchor,
+        settings,
+        saved,
+        dirty,
+        control,
+        partial,
+        1e-5,
+        curve,
+        I,
+        F,
+        pose,
+        body_motion,
+    )
+    rng = np.random.default_rng(1342)
+    cases, minimum_reserve = 0, np.inf
+    for trial in range(16):
+        p = rng.normal(size=(W, B, 7)).astype(np.float32)
+        p[:, :, 3:] /= np.linalg.norm(p[:, :, 3:], axis=2, keepdims=True)
+        m = rng.normal(size=(W, B, 6)).astype(np.float32)
+        m[:, :, :3] *= 0.04
+        m[:, :, 3:] *= 0 if trial == 0 else 0.8
+        if trial == 0:
+            m[:] = 0
+        pose.copy_(torch.tensor(p, **device))
+        body_motion.copy_(torch.tensor(m, **device))
+        delta[:, :, 4:7] = float("inf")
+        delta[:, :, 7:10] = -float("inf")
+        kernel(*args)
+        bounds = delta[:, proxies, 4:].cpu().numpy().reshape(W, B, 2, 3)
+        assert (dirty[:, proxies] == 1).all(), (
+            "Rotation must invalidate a stationary proxy"
+        )
+        for w in range(W):
+            for b, shape in enumerate(shapes):
+                for t in np.linspace(0, 1, 51):
+                    r = exp(t * m[w, b, 3:]) @ rotation(p[w, b, 3:])
+                    origin = p[w, b, :3] + t * m[w, b, :3]
+                    for axis in range(3):
+                        for side in range(2):
+                            direction = np.eye(3)[axis] * (2 * side - 1)
+                            value = (origin + r @ support(shape, r.T @ direction))[axis]
+                            reserve = (value - bounds[w, b, side, axis]) * (
+                                1 - 2 * side
+                            )
+                            minimum_reserve = min(minimum_reserve, reserve)
+                            assert reserve >= -2e-7, (
+                                trial,
+                                w,
+                                b,
+                                t,
+                                side,
+                                axis,
+                                reserve,
+                            )
+                            if trial == 0:
+                                assert reserve < 4e-5, "Static bounds must be tight"
+                cases += 1
+        # The exact same covered proposal must reuse the original cache.
+        kernel(*args)
+        assert (dirty[:, proxies] == 0).all()
+    # Change only orientation: Q, D and Curve stay zero throughout this test.
+    body_motion.zero_()
+    pose.zero_()
+    pose[:, :, 3] = 1
+    kernel(*args)
+    pose[:, :, 3] = np.sqrt(0.5)
+    pose[:, :, 5] = np.sqrt(0.5)
+    kernel(*args)
+    assert (dirty[:, proxies[1]] == 1).all(), (
+        "Stationary-origin box rotation was missed"
+    )
+    result = dict(
+        status="pass",
+        paths=cases,
+        samples_per_path=51,
+        worlds=W,
+        minimum_reserve_m=float(minimum_reserve),
+        stationary_proxy_rotation=True,
+        unchanged_proposal_reused=True,
+    )
+    path = Path("results/franka-coacd/tight-bounds/bounds.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result, indent=2))
+    print(result)
+
+
+if __name__ == "__main__":
+    main()

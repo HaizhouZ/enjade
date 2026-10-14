@@ -673,6 +673,8 @@ def generic_local_program(
     prefetch_record=False,
     paired_centers=False,
 ):
+    if pcg or rf:
+        raise ValueError("Native PCG execution was removed; use BSR + burst")
     if assembled_material and pcg != "action":
         raise ValueError("Experimental assembled material input requires PCG action")
     prepared_kinds = 7 if prepared_material is True else int(prepared_material)
@@ -749,7 +751,9 @@ def generic_local_program(
         ArgAllQ: T.Tensor((batch_worlds, 3 * n), "float32"),
         ArgAllD: T.Tensor((batch_worlds, 3 * n), "float32"),
         ArgQ32: T.Tensor((n, batch_worlds, 4), "float32"),
-        ArgContactData: T.Tensor((batch_worlds, T.dynamic("contact_fields"), cap), "float32"),
+        ArgContactData: T.Tensor(
+            (batch_worlds, T.dynamic("contact_fields"), cap), "float32"
+        ),
         ArgContactResponse: T.Tensor((batch_worlds, 5, cap), "float32"),
         ArgInitMaterial: T.Tensor(
             (
@@ -803,7 +807,9 @@ def generic_local_program(
         ),
         color: T.int32,
         active_blocks: T.int32,
-        ArgPlaneState: T.Tensor((plane_storage, n, 4, batch_worlds), "float32"),
+        ArgPlaneState: T.Tensor(
+            (plane_storage, n, T.dynamic("plane_fields"), batch_worlds), "float32"
+        ),
         ArgPlaneActive: T.Tensor((plane_storage, n, batch_worlds), "int32"),
         ArgPlaneDepth: T.Tensor((plane_storage, n, batch_worlds), "float32"),
         ArgPlaneTable: T.Tensor((batch_worlds, plane_storage, 22), "float32"),

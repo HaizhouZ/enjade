@@ -6,7 +6,6 @@ explicit operation and hardware choices below select precompiled executables.
 
 from .aot.dispatch import Program
 from .kernel_binding import bind
-from .compact_local_layout import world_lane_tile
 from .fields import Field
 import torch
 
@@ -27,17 +26,10 @@ _programs = {
         "tile_contact_order", "reuse_parallel_contact_order_program", (), ()
     ),
     "tile_outer_gate.outer_metrics_program": Program(
-        "tile_outer_gate", "outer_metrics_program"
+        "tile_outer_gate", "outer_metrics_program", ("analytic",), (False,)
     ),
     "tile_outer_gate.outer_control_program": Program(
         "tile_outer_gate", "outer_control_program"
-    ),
-    "tile_body_action.body_action_program": Program(
-        "tile_body_action",
-        "body_action_program",
-        ("cached", "rf", "witnesses"),
-        (False, False, False),
-        "jit",
     ),
     "tile_body_dat.body_dat_program": Program(
         "tile_body_dat", "body_dat_program", (), (), "jit"
@@ -48,7 +40,7 @@ _programs = {
     "tile_body_local.body_chunks_program": Program(
         "tile_body_local",
         "body_chunks_program",
-        ("mode", "cached", "witnesses"),
+        ("mode", "cached", "analytic"),
         (False, False),
         "jit",
     ),
@@ -88,40 +80,31 @@ _programs = {
         (False, False, False, 2, False, 8, 2, "", False, 1),
         "compact_jit",
     ),
-    "tile_prepared_material.material_state_program": Program(
-        "tile_prepared_material", "material_state_program", ("kind",), (), "compact_jit"
-    ),
-    "tile_prepared_material.prepared_local_program": Program(
-        "tile_prepared_material",
-        "prepared_local_program",
-        (
-            "id_dtype",
-            "material_kinds",
-            "pcg",
-            "rf",
-            "bodies",
-            "contact_parts",
-            "cached_contacts",
-            "centers",
-            "material_parts",
-            "init_phase",
-            "patch",
-            "world_tile",
-        ),
-        (False, False, False, 2, False, 8, 2, "", False, 8),
-        "compact_jit",
-    ),
     "tile_contact_action.contact_action_program": Program(
-        "tile_contact_action", "contact_action_program", ("witnesses",), (False,), "jit"
+        "tile_contact_action", "contact_action_program", ("analytic",), (False,), "jit"
     ),
     "tile_contact_area.contact_area_program": Program(
         "tile_contact_area", "contact_area_program", (), (), "jit"
     ),
     "tile_contact_dedup.response_geometry_program": Program(
-        "tile_contact_dedup", "response_geometry_program", ("kind",), (), "jit"
+        "tile_contact_dedup",
+        "response_geometry_program",
+        ("kind", "analytic", "dat"),
+        (False, False),
+        "jit",
+    ),
+    "tile_contact_dedup.response_publish_fused_program": Program(
+        "tile_contact_dedup",
+        "response_publish_fused_program",
+        ("analytic",),
+        (False,),
+        "jit",
+    ),
+    "tile_contact_slots.response_birth_program": Program(
+        "tile_contact_slots", "response_birth_program", ("analytic",), (False,), "jit"
     ),
     "tile_contact_dedup.response_publish_program": Program(
-        "tile_contact_dedup", "response_publish_program", (), (), "jit"
+        "tile_contact_dedup", "response_publish_program", ("analytic",), (False,), "jit"
     ),
     "tile_contact_geometry.prediction_geometry_program": Program(
         "tile_contact_geometry",
@@ -130,13 +113,7 @@ _programs = {
         (128,),
         "jit",
     ),
-    "tile_contact_geometry.slot_geometry_program": Program(
-        "tile_contact_geometry",
-        "slot_geometry_program",
-        ("kind", "tile", "cache_dat_geometry"),
-        (128, True),
-        "jit",
-    ),
+
     "tile_contact_order.serial_contact_order_program": Program(
         "tile_contact_order", "serial_contact_order_program", ("tile",), (128,), "jit"
     ),
@@ -149,7 +126,7 @@ _programs = {
     "tile_contact_persistence.persistent_geometry_program": Program(
         "tile_contact_persistence",
         "persistent_geometry_program",
-        ("dedup",),
+        ("analytic",),
         (False,),
         "jit",
     ),
@@ -162,22 +139,20 @@ _programs = {
     "tile_contact_prefix.prefix_add_program": Program(
         "tile_contact_prefix", "prefix_add_program", ("tile",), (256,), "jit"
     ),
-    "tile_contact_refresh_resident.resident_refresh_program": Program(
-        "tile_contact_refresh_resident",
-        "resident_refresh_program",
-        ("threads",),
-        (512,),
-        "resident_jit",
-    ),
+
     "tile_contact_slots.slot_stage_program": Program(
         "tile_contact_slots",
         "slot_stage_program",
-        ("mode", "tile", "response_dedup"),
+        ("mode", "tile", "analytic"),
         (128, False),
         "jit",
     ),
     "tile_contact_slots.slot_response_program": Program(
-        "tile_contact_slots", "slot_response_program", ("response_tile",), (128,), "jit"
+        "tile_contact_slots",
+        "slot_response_program",
+        ("response_tile", "analytic"),
+        (128, False),
+        "jit",
     ),
     "tile_dat_geometry.geometry_dat_program": Program(
         "tile_dat_geometry", "geometry_dat_program", ("tile",), (128,), "jit"
@@ -228,54 +203,6 @@ _programs = {
     ),
     "tile_joint.joint_contribute_program": Program(
         "tile_joint", "joint_contribute_program", ("mode",), (), "jit"
-    ),
-    "tile_local_pcg.local_vectors_program": Program(
-        "tile_local_pcg",
-        "local_vectors_program",
-        ("mode", "bodies", "world_tile"),
-        (False, 1),
-        "jit",
-    ),
-    "tile_local_pcg.local_reduce_program": Program(
-        "tile_local_pcg", "local_reduce_program", (), (), "jit"
-    ),
-    "tile_local_resident.resident_local_program": Program(
-        "tile_local_resident",
-        "resident_local_program",
-        (
-            "id_dtype",
-            "material_kinds",
-            "bodies",
-            "threads",
-            "material_parts",
-            "body_parts",
-        ),
-        (False, 256, 4, 64),
-        "resident_jit",
-    ),
-    "tile_local_rf.rf_vectors_program": Program(
-        "tile_local_rf",
-        "rf_vectors_program",
-        ("mode", "bodies", "world_tile"),
-        (False, 1),
-        "jit",
-    ),
-    "tile_local_rf.rf_update_program": Program(
-        "tile_local_rf",
-        "rf_update_program",
-        ("bodies", "world_tile"),
-        (False, 1),
-        "jit",
-    ),
-    "tile_local_rf.rf_reduce_program": Program(
-        "tile_local_rf", "rf_reduce_program", ("mode", "bodies"), (False,), "jit"
-    ),
-    "tile_local_rf.rf_update_fused_program": Program(
-        "tile_local_rf",
-        "rf_update_fused_program",
-        ("bodies", "finish"),
-        (False, False),
-        "jit",
     ),
     "tile_material_state.material_state_program": Program(
         "tile_material_state", "material_state_program", ("tile",), (256,), "jit"
@@ -347,7 +274,11 @@ _programs = {
         "tile_nonlocal_refresh", "refresh_scatter_program", ("tile",), (128,), "jit"
     ),
     "tile_outer_finish.outer_finish_program": Program(
-        "tile_outer_finish", "outer_finish_program", ("threads",), (), "jit"
+        "tile_outer_finish",
+        "outer_finish_program",
+        ("threads", "analytic"),
+        (False,),
+        "jit",
     ),
     "tile_parallel_dat.parallel_dat_program": Program(
         "tile_parallel_dat",
@@ -368,9 +299,10 @@ _programs = {
     "tile_runtime.state_program": Program(
         "tile_runtime", "state_program", ("mode", "tile"), (256,), "jit"
     ),
-    "tile_runtime.contacts_program": Program(
-        "tile_runtime", "contacts_program", ("mode", "tile"), (128,), "jit"
+    "tile_runtime.prediction_membership_program": Program(
+        "tile_runtime","prediction_membership_program",("clear","tile"),(False,128),"jit"
     ),
+
     "tile_runtime.health_program": Program(
         "tile_runtime", "health_program", ("tile",), (256,), "jit"
     ),
@@ -410,8 +342,8 @@ _programs = {
     "tile_vertex_complete.vertex_complete_program": Program(
         "tile_vertex_complete",
         "vertex_complete_program",
-        ("mode", "tile", "update_search", "plane_predict"),
-        (128, True, False),
+        ("mode", "tile", "update_search", "plane_predict", "analytic"),
+        (128, True, False, False),
         "jit",
     ),
     "tile_vertex_complete.predict_planes_program": Program(
@@ -424,8 +356,8 @@ _programs = {
     "retained_dat.tile_contact_geometry.prediction_geometry_program": Program(
         "retained_dat.tile_contact_geometry",
         "prediction_geometry_program",
-        ("kind", "tile", "fused", "cached_projection", "aggregate"),
-        (128, False, False, True),
+        ("kind", "tile", "fused", "cached_projection", "aggregate", "analytic"),
+        (128, False, False, True, False),
         "jit",
     ),
     "retained_dat.tile_dat_geometry.geometry_dat_program": Program(
@@ -459,8 +391,8 @@ _programs = {
     "retained_dat.tile_grouped_cache.group_filter_program": Program(
         "retained_dat.tile_grouped_cache",
         "group_filter_program",
-        ("wide", "tile", "aggregate"),
-        (False, 128, True),
+        ("wide", "tile", "aggregate", "analytic"),
+        (False, 128, True, False),
         "jit",
     ),
     "retained_dat.tile_grouped_cache.group_prefix_tiles_program": Program(
@@ -488,7 +420,11 @@ _programs = {
         "retained_dat.tile_parallel_dat", "final_dat_program", ("pairs",), (32,), "jit"
     ),
     "retained_dat.tile_relative_accept.vectors_program": Program(
-        "retained_dat.tile_relative_accept", "vectors_program", ("mode",), (), "jit"
+        "retained_dat.tile_relative_accept",
+        "vectors_program",
+        ("mode", "analytic"),
+        (False,),
+        "jit",
     ),
     "retained_dat.tile_relative_accept.pairs_program": Program(
         "retained_dat.tile_relative_accept",
@@ -513,64 +449,64 @@ _programs = {
     "retained_dat.tile_relative_accept.prepare_program": Program(
         "retained_dat.tile_relative_accept",
         "prepare_program",
-        ("threads", "empty_mesh"),
-        (False,),
+        ("threads", "empty_mesh", "analytic"),
+        (False, False),
         "jit",
     ),
     "retained_dat.tile_search_cache.group_query_program": Program(
         "retained_dat.tile_search_cache",
         "group_query_program",
-        ("kind", "curved", "tile"),
-        (False, 128),
+        ("kind", "curved", "tile", "analytic"),
+        (False, 128, False),
         "jit",
     ),
     "retained_dat.tile_search_cache.group_pair_filter_program": Program(
         "retained_dat.tile_search_cache",
         "group_pair_filter_program",
-        ("kind", "tile", "aggregate"),
-        (128, True),
+        ("kind", "tile", "aggregate", "analytic"),
+        (128, True, False),
         "jit",
     ),
     "retained_dat.tile_search_cache.query_grow_warp_program": Program(
         "retained_dat.tile_search_cache",
         "query_grow_warp_program",
-        ("kind", "tile", "curved"),
-        (128, False),
+        ("kind", "tile", "curved", "analytic"),
+        (128, False, False),
         "jit",
     ),
     "retained_dat.tile_search_cache.query_grow_program": Program(
         "retained_dat.tile_search_cache",
         "query_grow_program",
-        ("kind", "tile", "curved"),
-        (128, False),
+        ("kind", "tile", "curved", "analytic"),
+        (128, False, False),
         "jit",
     ),
     "retained_dat.tile_search_cache.query_refit_program": Program(
         "retained_dat.tile_search_cache",
         "query_refit_program",
-        ("kind", "leaf", "tile", "curved"),
-        (128, False),
+        ("kind", "leaf", "tile", "curved", "analytic"),
+        (128, False, False),
         "jit",
     ),
     "retained_dat.tile_search_cache.query_grow_small_program": Program(
         "retained_dat.tile_search_cache",
         "query_grow_small_program",
-        ("kind", "curved", "packed"),
-        (False, True),
+        ("kind", "curved", "packed", "analytic"),
+        (False, True, False),
         "grouped_jit",
     ),
     "retained_dat.tile_search_guard.guard_tiles_program": Program(
         "retained_dat.tile_search_guard",
         "guard_tiles_program",
-        ("tile", "curved"),
-        (256, False),
+        ("tile", "curved", "analytic"),
+        (256, False, False),
         "jit",
     ),
     "retained_dat.tile_spatial.refit_program": Program(
         "retained_dat.tile_spatial",
         "refit_program",
-        ("kind", "leaf", "tile", "curved"),
-        (128, False),
+        ("kind", "leaf", "tile", "curved", "analytic"),
+        (128, False, False),
         "jit",
     ),
     "retained_dat.integration.reset_program": Program(
@@ -583,33 +519,6 @@ _programs = {
         "retained_dat.integration", "empty_refresh_program", (), (), "jit"
     ),
 }
-
-
-def make_body_action(
-    worlds,
-    n,
-    soft_n,
-    bodies,
-    ni,
-    nf,
-    cap,
-    layout,
-    chunks,
-    planes,
-    products,
-    offset,
-    joints=0,
-    joint_entries=1,
-    cached=False,
-    rf=False,
-    witnesses=False,
-):
-    from .kernel_binding import bind
-
-    return bind(
-        _programs["tile_body_action.body_action_program"](cached, rf, witnesses),
-        scalars=(planes, offset),
-    )
 
 
 def make_body_dat(worlds, n, ni, nf, bodies, cap):
@@ -642,12 +551,13 @@ def make_body_chunks(
     planes,
     mode,
     cached=False,
-    witnesses=False,
 ):
     from .kernel_binding import bind
 
     return bind(
-        _programs["tile_body_local.body_chunks_program"](mode, cached, witnesses),
+        _programs["tile_body_local.body_chunks_program"](
+            mode, cached, bool(layout[Field.shape_geometry])
+        ),
         scalars=(planes,),
     )
 
@@ -710,45 +620,19 @@ def make_generic_local(
     blocks,
     steps,
     planes,
-    pcg=False,
-    products_count=1,
-    product_offset=0,
-    patch_capacity=0,
-    rf=False,
-    solver_n=0,
-    bodies=0,
-    contact_parts=2,
-    cached_contacts=False,
-    centers=8,
-    material_parts=2,
-    init_phase="",
-    world_tile=1,
 ):
-    if pcg == "action" and world_tile == 1 and worlds != 1:
-        raise ValueError(
-            "The contiguous material tile requires a one-world buffer; use the strided eight-lane tile for a wider batch"
-        )
     return bind(
         _programs["tile_compact_material.generic_local_program"](
-            id_dtype,
-            material_kinds,
-            pcg,
-            rf,
-            bool(bodies),
-            contact_parts,
-            cached_contacts and pcg == "action",
-            centers,
-            material_parts,
-            init_phase,
-            bool(patch_capacity),
-            world_tile,
+            id_dtype, material_kinds
         )
     )
 
 
-def make_contact_action(worlds, n, soft_n, bodies, ni, cap, layout, witnesses=False):
+def make_contact_action(worlds, n, soft_n, bodies, ni, cap, layout):
     """Legacy binding to one runtime-sized coupled contact operator."""
-    return _programs["tile_contact_action.contact_action_program"](witnesses)
+    return _programs["tile_contact_action.contact_action_program"](
+        bool(layout[Field.shape_geometry])
+    )
 
 
 def make_contact_area(worlds, n, ni, nf, cap, layout):
@@ -760,25 +644,30 @@ def make_contact_area(worlds, n, ni, nf, cap, layout):
     )
 
 
-def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind):
+def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind, analytic=False, dat=False):
     from .kernel_binding import bind
 
     return bind(
-        _programs["tile_contact_dedup.response_geometry_program"](kind),
+        _programs["tile_contact_dedup.response_geometry_program"](kind, analytic, dat),
         views={
             0: (worlds, ni),
             1: (worlds, nf),
             2: (worlds, n, 3),
             3: (worlds, 3),
-            4: (worlds, cap, 3),
+            4: (worlds, cap, 2),
             5: (worlds, 14),
         },
-        scalars=(max(1, 128 // worlds) if n <= 1024 else 4,),
+        scalars=(max(1, 128 // worlds),),
     )
 
 
-def make_response_publish(worlds, n, ni, nf, cap, colors, layout):
-    kernel = _programs["tile_contact_dedup.response_publish_program"]()
+def make_response_publish(worlds, n, ni, nf, cap, colors, layout, *, fused=False):
+    operation = (
+        "tile_contact_dedup.response_publish_fused_program"
+        if fused
+        else "tile_contact_dedup.response_publish_program"
+    )
+    kernel = _programs[operation](bool(layout[Field.shape_geometry]))
     jobs = min((cap + 127) // 128, max(1, 128 // worlds))
 
     def launch(*args):
@@ -797,43 +686,12 @@ def make_prediction_geometry(cache_cap, cap, kind, n, nf, ni, tile, worlds):
             1: (worlds, nf),
             2: (worlds, n, 3),
             3: (worlds, 3),
-            4: (worlds, cap, 3),
+            4: (worlds, cap, 2),
             5: (worlds, 14),
         },
     )
 
 
-def make_slot_geometry(
-    cache_cap,
-    cap,
-    colors,
-    kind,
-    layout,
-    n,
-    nf,
-    ni,
-    tile,
-    worlds,
-    jobs_limit=4,
-    cache_dat_geometry=True,
-):
-    kernel = _programs["tile_contact_geometry.slot_geometry_program"](
-        kind, tile, cache_dat_geometry
-    )
-    shapes = (
-        (worlds, ni),
-        (worlds, nf),
-        (worlds, n, 3),
-        (worlds, 3),
-        (worlds, cap, 3),
-        (worlds, 14),
-    )
-
-    def launch(*args):
-        values = [value.view(shape) for value, shape in zip(args[:6], shapes)]
-        kernel(*values, *args[6:], jobs_limit)
-
-    return launch
 
 
 def make_contact_order(worlds, n, ni, cap, layout, tile=128, preserve_csr=False):
@@ -873,8 +731,10 @@ def make_parallel_contact_order(worlds, n, ni, cap, layout, preserve_csr=False):
     ]()
 
 
-def make_persistent_geometry(worlds, n, ni, nf, cap, colors, layout, dedup=False):
-    kernel = _programs["tile_contact_persistence.persistent_geometry_program"](dedup)
+def make_persistent_geometry(worlds, n, ni, nf, cap, colors, layout):
+    kernel = _programs["tile_contact_persistence.persistent_geometry_program"](
+        bool(layout[Field.shape_geometry])
+    )
     jobs = max(1, min((cap + 127) // 128, 128 // worlds))
 
     def launch(*args):
@@ -927,24 +787,18 @@ class ContactPrefix:
         self.add(args[0], self.bases)
 
 
-def make_resident_refresh(
-    worlds, n, ni, nf, cap, cache_cap, colors, layout, lookup_size, threads=512
-):
-    return bind(
-        _programs["tile_contact_refresh_resident.resident_refresh_program"](threads),
-        scalars=(1 << n.bit_length(), lookup_size, colors),
-    )
 
 
 def make_slot_stage(
-    worlds, n, ni, nf, cap, colors, layout, mode, tile=128, response_dedup=False
+    worlds, n, ni, nf, cap, colors, layout, mode, tile=128
 ):
-    """Legacy binding; only the operation and fixed tile specialize code."""
+    """Scene dimensions are runtime data; stage and tile select the executable."""
     jobs = max(1, (n + tile - 1) // tile)
-    if n <= 1024:
-        jobs = max(jobs, min((cap + tile - 1) // tile, max(1, 128 // worlds)))
+    jobs = max(jobs, min((cap + tile - 1) // tile, max(1, 128 // worlds)))
     kernel = _programs["tile_contact_slots.slot_stage_program"](
-        mode, tile, response_dedup and mode in ("clear", "clear_reset")
+        mode,
+        tile,
+        bool(layout[Field.shape_geometry]),
     )
 
     def launch(*args):
@@ -953,14 +807,24 @@ def make_slot_stage(
     return launch
 
 
-def make_slot_response(n, worlds, ni, cap, colors, bodies=0):
+def make_response_birth(worlds, n, cap, layout):
+    jobs = max((n + 127) // 128, min((cap + 127) // 128, max(1, 128 // worlds)))
+    return bind(
+        _programs["tile_contact_slots.response_birth_program"](
+            bool(layout[Field.shape_geometry])
+        ),
+        scalars=(jobs,),
+    )
+
+
+def make_slot_response(n, worlds, ni, cap, colors, bodies=0, analytic=False):
     from .kernel_binding import bind
 
     jobs = max(1, (n + 127) // 128)
-    if n <= 1024:
-        jobs = max(jobs, min((cap + 127) // 128, 128))
+    jobs = max(jobs, min((cap + 127) // 128, 128))
     return bind(
-        _programs["tile_contact_slots.slot_response_program"](), scalars=(jobs,)
+        _programs["tile_contact_slots.slot_response_program"](128, analytic),
+        scalars=(jobs,),
     )
 
 
@@ -1061,89 +925,6 @@ def make_joint_contribute(worlds, bodies, joints, soft_n, mode):
         kernel(*args, soft_n)
 
     return launch
-
-
-def make_local_vectors(n, worlds, products_count, mode, bodies=0, geometry_n=0):
-    return bind(
-        _programs["tile_local_pcg.local_vectors_program"](
-            mode, bool(bodies), world_lane_tile(worlds)
-        ),
-        scalars=(bodies,),
-    )
-
-
-def make_local_reduce(worlds, count, live_count, mode):
-    return bind(
-        _programs["tile_local_pcg.local_reduce_program"](),
-        scalars=(live_count, {"init": 0, "action": 1, "update": 2}[mode]),
-    )
-
-
-def make_resident_local(
-    n,
-    soft_n,
-    bodies,
-    worlds,
-    ni,
-    nf,
-    cap,
-    layout,
-    geo_counts,
-    mat_counts,
-    element_counts,
-    geometry_scales,
-    material_scales,
-    id_dtype,
-    sentinel,
-    steps,
-    material_kinds,
-    prepare_count,
-    planes,
-    joints,
-    joint_entries,
-    inner,
-    threads,
-    material_parts=4,
-    body_parts=64,
-):
-    return bind(
-        _programs["tile_local_resident.resident_local_program"](
-            id_dtype, material_kinds, bool(bodies), threads, material_parts, body_parts
-        ),
-        scalars=(planes, prepare_count, inner, joints),
-    )
-
-
-def make_rf_vectors(n, worlds, mode, bodies=0, geometry_n=0):
-    return bind(
-        _programs["tile_local_rf.rf_vectors_program"](
-            mode, bool(bodies), world_lane_tile(worlds)
-        ),
-        scalars=(bodies,),
-    )
-
-
-def make_rf_update(n, worlds, bodies=0):
-    return bind(
-        _programs["tile_local_rf.rf_update_program"](
-            bool(bodies), world_lane_tile(worlds)
-        ),
-        scalars=(bodies,),
-    )
-
-
-def make_rf_reduce(worlds, tiles, mode, bodies=0):
-    return _programs["tile_local_rf.rf_reduce_program"](mode, bool(bodies))
-
-
-def make_rf_update_fused(
-    n, worlds, bodies, products_count, geometry_n, finish, live_products=None
-):
-    live_products = products_count if live_products is None else live_products
-    return bind(
-        _programs["tile_local_rf.rf_update_fused_program"](bool(bodies), finish),
-        scalars=(bodies, live_products),
-    )
 
 
 def make_material_state(worlds, n, ni, nf, nt, ne, tile=256, nz=0):
@@ -1262,7 +1043,7 @@ def make_refresh_tiles(cap, n, ni, tile, worlds, layout, preserve_csr=False):
 
     size = 1 << (2 * cap - 1).bit_length()
     jobs = (n + tile) // tile
-    if n <= 1024:
+    if n <= 1024 or preserve_csr:
         jobs = max(jobs, min((size + tile - 1) // tile, max(1, 128 // worlds)))
     return bind(
         _programs[
@@ -1285,6 +1066,7 @@ def make_refresh_scan(cap, n, ni, tile, worlds, preserve_csr=False):
             + "refresh_scan_program"
         ](),
         views={0: (worlds, ni), 1: (worlds, 3)},
+        scalars=(cap,),
     )
 
 
@@ -1292,7 +1074,7 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds, preserve_csr=False):
     from .kernel_binding import bind
 
     jobs = max(1, (n + tile - 1) // tile)
-    if n <= 1024:
+    if n <= 1024 or preserve_csr:
         jobs = max(jobs, min((cap + tile - 1) // tile, max(1, 128 // worlds)))
     return bind(
         _programs[
@@ -1305,7 +1087,9 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds, preserve_csr=False):
 
 
 def make_outer_finish(worlds, n, ni, nf, cap, planes, layout, threads):
-    return _programs["tile_outer_finish.outer_finish_program"](threads)
+    return _programs["tile_outer_finish.outer_finish_program"](
+        threads, bool(layout[Field.shape_geometry])
+    )
 
 
 def make_parallel_dat(worlds, n, ni, nf, cap, prepare=False, pairs=32):
@@ -1338,41 +1122,8 @@ def make_state(n, ni, nf, mode, tile=256, worlds=1):
     )
 
 
-def make_contacts(
-    n, ni, nf, cap, mode, tile=128, hashed=True, worlds=1, membership=False
-):
-    from .kernel_binding import bind
-
-    if mode == "prefix" and n + 1 > 256:
-        raise ValueError("Use ContactPrefix for multi-tile contact CSR")
-    size = 1 << (2 * cap - 1).bit_length()
-    jobs = (
-        1
-        if mode == "prefix"
-        else ((cap if mode in ("history", "scatter") else n + 1) + tile - 1) // tile
-    )
-    shapes = {
-        0: (worlds, ni),
-        1: (worlds, nf),
-        2: (worlds, 3),
-        3: (worlds, cap, 3),
-        4: (worlds, cap, 3),
-        5: (worlds, cap, 3),
-        6: (worlds, cap, 3),
-        7: (worlds, cap),
-        8: (worlds, 1),
-        9: (worlds, cap, 3),
-        10: (worlds, cap),
-        11: (worlds, n + 1),
-        12: (worlds, n),
-        13: (worlds, 14),
-        15: (worlds, size),
-    }
-    return bind(
-        _programs["tile_runtime.contacts_program"](mode, tile),
-        views=shapes,
-        scalars=(jobs, int(hashed), int(membership)),
-    )
+def make_prediction_membership(worlds,n,ni,cap,clear):
+    return bind(_programs["tile_runtime.prediction_membership_program"](clear),scalars=(cap,max(1,min((max(n,cap)+127)//128,128//worlds)),))
 
 
 def make_health(n, cap, tile=256, worlds=1):
@@ -1424,7 +1175,7 @@ def make_group_query(
             2: (worlds, n, 3),
             3: (worlds, n, 3),
             4: (worlds, 3),
-            5: (worlds, cap, 3),
+            5: (worlds, cap, 2),
             6: (worlds, 14),
             7: (worlds, nn, 4),
             8: (worlds, nn, 2, 3),
@@ -1468,7 +1219,7 @@ def make_group_pair_filter(
             2: (worlds, n, 3),
             3: (worlds, n, 3),
             4: (worlds, 3),
-            5: (worlds, cap, 3),
+            5: (worlds, cap, 2),
             6: (worlds, 14),
             7: (worlds, nn, 4),
             8: (worlds, nn, 2, 3),
@@ -1579,7 +1330,7 @@ def make_vertex_complete(
     plane_predict=False,
 ):
     kernel = _programs["tile_vertex_complete.vertex_complete_program"](
-        mode, tile, update_search, plane_predict
+        mode, tile, update_search, plane_predict, bool(layout[Field.shape_geometry])
     )
 
     def launch(*args):
@@ -1626,14 +1377,19 @@ def retained_make_prediction_geometry(
 
     return bind(
         _programs["retained_dat.tile_contact_geometry.prediction_geometry_program"](
-            kind, tile, fused, cached_projection
+            kind,
+            tile,
+            fused,
+            cached_projection,
+            True,
+            bool(layout[Field.shape_geometry]),
         ),
         views={
             0: (worlds, ni),
             1: (worlds, nf),
             2: (worlds, n, 3),
             3: (worlds, 3),
-            4: (worlds, cap, 3),
+            4: (worlds, cap, 2),
             5: (worlds, 14),
             10: (worlds, 14),
         },
@@ -1658,18 +1414,23 @@ def retained_make_group_prefix(worlds, groups, tile=256):
     return _programs["retained_dat.tile_grouped_cache.group_prefix_program"](tile)
 
 
-def retained_make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
+def retained_make_group_scatter(
+    worlds, n, cap, groups, wide=False, tile=128, *, ni, triangles
+):
     return bind(
         _programs["retained_dat.tile_grouped_cache.group_scatter_program"](wide, tile),
-        scalars=(retained__group_jobs(n, cap, tile, worlds),),
+        views={0: (worlds, ni)},
+        scalars=(retained__group_jobs(n, cap, tile, worlds), triangles),
     )
 
 
 def retained_make_group_filter(
-    worlds, n, ni, cap, groups, triangles, wide=False, tile=128
+    worlds, n, ni, cap, groups, triangles, wide=False, tile=128, analytic=False
 ):
     return bind(
-        _programs["retained_dat.tile_grouped_cache.group_filter_program"](wide, tile),
+        _programs["retained_dat.tile_grouped_cache.group_filter_program"](
+            wide, tile, analytic=analytic
+        ),
         views={0: (worlds, ni), 1: (worlds, n, 3), 2: (worlds, 14), 11: (worlds, 14)},
         scalars=(retained__group_jobs(n, cap, tile, worlds), triangles),
     )
@@ -1679,16 +1440,16 @@ def retained_make_group_prefix_tiles(worlds, groups, tile=256):
     return _programs["retained_dat.tile_grouped_cache.group_prefix_tiles_program"](tile)
 
 
-def retained_make_group_prefix_offsets(worlds, groups, tile=256):
-    return _programs["retained_dat.tile_grouped_cache.group_prefix_offsets_program"](
-        tile
+def retained_make_group_prefix_offsets(worlds, groups, tile=256, *, capacity):
+    return bind(
+        _programs["retained_dat.tile_grouped_cache.group_prefix_offsets_program"](tile),
+        scalars=(capacity,),
     )
 
 
 def retained__group_jobs(n, cap, tile, worlds):
     jobs = max(1, (n + tile - 1) // tile)
-    if n <= 1024:
-        jobs = max(jobs, min((cap + tile - 1) // tile, max(1, 128 // worlds)))
+    jobs = max(jobs, min((cap + tile - 1) // tile, max(1, 128 // worlds)))
     return jobs
 
 
@@ -1702,11 +1463,11 @@ def retained_make_final_dat(cap, n, nf, ni, pairs, worlds):
     return _programs["retained_dat.tile_parallel_dat.final_dat_program"](pairs)
 
 
-def retained_make_vectors(worlds, n, bodies, ni, nf, planes, mode):
+def retained_make_vectors(worlds, n, bodies, ni, nf, planes, mode, analytic=False):
     from vertex_lab.kernel_binding import bind
 
     return bind(
-        _programs["retained_dat.tile_relative_accept.vectors_program"](mode),
+        _programs["retained_dat.tile_relative_accept.vectors_program"](mode, analytic),
         scalars=(planes,),
     )
 
@@ -1737,13 +1498,22 @@ def retained_make_relax(worlds, n, bodies, ni, nf, cap):
 
 
 def retained_make_prepare(
-    worlds, n, bodies, ni, original_ni, nf, planes, threads, empty_mesh=False
+    worlds,
+    n,
+    bodies,
+    ni,
+    original_ni,
+    nf,
+    planes,
+    threads,
+    empty_mesh=False,
+    analytic=False,
 ):
     from vertex_lab.kernel_binding import bind
 
     return bind(
         _programs["retained_dat.tile_relative_accept.prepare_program"](
-            threads, empty_mesh
+            threads, empty_mesh, analytic
         ),
         scalars=(planes,),
     )
@@ -1766,10 +1536,11 @@ def retained_make_group_query(
     curved=False,
     query_vertices=None,
     query_plan=None,
+    analytic=False,
 ):
     """Bind runtime scene extents to a fixed per-world traversal program."""
     kernel = _programs["retained_dat.tile_search_cache.group_query_program"](
-        kind, curved, tile
+        kind, curved, tile, analytic=analytic
     )
     # Old installed artifacts remain valid numerical references; the new ABI
     # consumes topology data without a runtime compiler or alternate search.
@@ -1785,7 +1556,7 @@ def retained_make_group_query(
         2: (worlds, n, 3),
         3: (worlds, n, 3),
         4: (worlds, 3),
-        5: (worlds, cap, 3),
+        5: (worlds, cap, 2),
         6: (worlds, 14),
         7: (worlds, nn, 4),
         8: (worlds, nn, 2, 3),
@@ -1822,6 +1593,7 @@ def retained_make_group_pair_filter(
     triangles,
     worlds,
     search_delta=None,
+    analytic=False,
 ):
     jobs = max(1, ((n if kind == 0 else ne) + tile - 1) // tile)
     if n <= 1024:
@@ -1829,7 +1601,7 @@ def retained_make_group_pair_filter(
     from .kernel_binding import argument_names
 
     kernel = _programs["retained_dat.tile_search_cache.group_pair_filter_program"](
-        kind, tile
+        kind, tile, analytic=analytic
     )
     extra = (search_delta,) if "SearchDelta" in argument_names(kernel) else ()
     if extra and search_delta is None:
@@ -1844,7 +1616,7 @@ def retained_make_group_pair_filter(
             2: (worlds, n, 3),
             3: (worlds, n, 3),
             4: (worlds, 3),
-            5: (worlds, cap, 3),
+            5: (worlds, cap, 2),
             6: (worlds, 14),
             7: (worlds, nn, 4),
             8: (worlds, nn, 2, 3),
@@ -1870,13 +1642,14 @@ def retained_make_query_grow(
     depth,
     curved=False,
     aggregate=True,
+    analytic=False,
 ):
     return bind(
         _programs[
             "retained_dat.tile_search_cache.query_grow_warp_program"
             if aggregate
             else "retained_dat.tile_search_cache.query_grow_program"
-        ](kind, tile, curved),
+        ](kind, tile, curved, analytic=analytic),
         views={
             0: (worlds, ni),
             1: (worlds, n, 3),
@@ -1889,11 +1662,11 @@ def retained_make_query_grow(
 
 
 def retained_make_query_refit(
-    count, kind, leaf, n, nf, ni, nn, tile, worlds, curved=False
+    count, kind, leaf, n, nf, ni, nn, tile, worlds, curved=False, analytic=False
 ):
     return bind(
         _programs["retained_dat.tile_search_cache.query_refit_program"](
-            kind, leaf, tile, curved
+            kind, leaf, tile, curved, analytic=analytic
         ),
         views={
             0: (worlds, ni),
@@ -1919,6 +1692,7 @@ def retained_make_query_grow_small(
     depth,
     curved=False,
     level_lengths=None,
+    analytic=False,
 ):
     import torch
 
@@ -1930,7 +1704,7 @@ def retained_make_query_grow_small(
     )
     return bind(
         _programs["retained_dat.tile_search_cache.query_grow_small_program"](
-            kind, curved, level_lengths is not None
+            kind, curved, level_lengths is not None, analytic=analytic
         ),
         views={
             0: (worlds, ni),
@@ -1944,12 +1718,14 @@ def retained_make_query_grow_small(
 
 
 def retained_make_guard_tiles(
-    worlds, n, force=False, tile=256, dynamic_radius=True, curved=False
+    worlds, n, force=False, tile=256, dynamic_radius=True, curved=False, analytic=False
 ):
     from vertex_lab.kernel_binding import bind
 
     return bind(
-        _programs["retained_dat.tile_search_guard.guard_tiles_program"](tile, curved),
+        _programs["retained_dat.tile_search_guard.guard_tiles_program"](
+            tile, curved, analytic
+        ),
         views={0: (worlds, n, 3), 1: (worlds, n, 3), 6: (worlds, 14)},
         scalars=(int(force), int(dynamic_radius)),
     )
@@ -1967,11 +1743,18 @@ class retained_CacheGuard:
         curved=False,
         *,
         integers,
+        scalars,
+        pose,
+        body_motion,
+        analytic=False,
     ):
+        self.geometry = (scalars, pose, body_motion)
         self.integers = integers
         self.partial = partial
         self.curve = curve
-        self.tiles = retained_make_guard_tiles(worlds, n, force, tile, curved=curved)
+        self.tiles = retained_make_guard_tiles(
+            worlds, n, force, tile, curved=curved, analytic=analytic
+        )
 
     def __call__(
         self,
@@ -2002,17 +1785,20 @@ class retained_CacheGuard:
             slack,
             self.curve,
             self.integers,
+            *self.geometry,
         )
         self.publish(settings, saved, control, self.partial)
 
 
 def retained_make_refit(
-    n, ni, nf, nn, count, kind, leaf, tile=128, worlds=1, curved=False
+    n, ni, nf, nn, count, kind, leaf, tile=128, worlds=1, curved=False, analytic=False
 ):
     from vertex_lab.kernel_binding import bind
 
     return bind(
-        _programs["retained_dat.tile_spatial.refit_program"](kind, leaf, tile, curved),
+        _programs["retained_dat.tile_spatial.refit_program"](
+            kind, leaf, tile, curved, analytic=analytic
+        ),
         views={
             0: (worlds, ni),
             1: (worlds, nf),

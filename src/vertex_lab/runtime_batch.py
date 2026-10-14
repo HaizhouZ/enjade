@@ -2,7 +2,7 @@
 """Batch runtime stages across independent, storage-compatible worlds."""
 
 import torch
-from vertex_lab.kernel_api import make_contacts, make_health
+from vertex_lab.kernel_api import make_prediction_membership, make_health
 from vertex_lab.kernel_api import make_refit
 from vertex_lab.kernel_api import make_material_state
 from vertex_lab.kernel_api import ContactPrefix
@@ -55,14 +55,8 @@ class RuntimeBatch:
             "settings",
             "count",
             "keys",
-            "oldkeys",
-            "oldnormals",
-            "oldlam",
-            "oldk",
-            "oldcount",
             "degrees",
             "cursor",
-            "history_table",
         ):
             all_values = torch.stack([getattr(x, name) for x in worlds])
             self.storage[name] = all_values
@@ -105,14 +99,8 @@ class RuntimeBatch:
             self.trees.append(
                 (nodes.flatten(0, 1), bounds.flatten(0, 1), refits, query)
             )
-        self.contacts = {
-            mode: ContactPrefix(self.size, n, ni, cap)
-            if mode == "prefix" and n + 1 > 256
-            else make_contacts(
-                n, ni, nf, cap, mode, worlds=self.size, membership=w.sparse_apply
-            )
-            for mode in ("clear", "history", "prefix", "scatter")
-        }
+        self.contacts = {"prefix":ContactPrefix(self.size,n,ni,cap)}
+        self.prediction_membership = [make_prediction_membership(self.size,n,ni,cap,clear) for clear in (True,False)]
         self.plane_store = None
         self.contact_slots = None
         if isinstance(self.contacts["prefix"], ContactPrefix):
@@ -147,26 +135,8 @@ class RuntimeBatch:
             self.contact_slots.run("birth", first=first)
             self.nonlocal_refresh.publish()
             return
-        contact_args = (
-            i,
-            f,
-            self.count,
-            self.keys,
-            self.oldkeys,
-            self.oldnormals,
-            self.oldlam,
-            self.oldk,
-            self.oldcount,
-            lam,
-            k,
-            self.degrees,
-            self.cursor,
-            self.settings,
-            int(first),
-            self.history_table,
-        )
-        for mode in ("clear", "history", "prefix", "scatter"):
-            self.contacts[mode](*contact_args)
+        for kernel in self.prediction_membership:
+            kernel(self.args[0].view(self.size,-1),self.storage["count"])
 
     def health(self):
         self.health_kernel(

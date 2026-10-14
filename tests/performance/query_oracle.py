@@ -173,7 +173,7 @@ def check_queries(
                 device(q),
                 device(q),
                 counts,
-                zeros((worlds, cap, 3)),
+                zeros((worlds, cap, 2)),
                 settings,
                 device(np.tile(tree, (worlds, 1, 1))),
                 device(boxes),

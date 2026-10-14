@@ -16,7 +16,11 @@ class VertexComplete:
         if plane is None:
             plane = SimpleNamespace(planes=0)
             for name, shape, dtype in (
-                ("plane_state", (0, w.n, 4, W), torch.float32),
+                (
+                    "plane_state",
+                    (0, w.n, 8 if w.model.analytic_collision else 4, W),
+                    torch.float32,
+                ),
                 ("plane_active", (0, w.n, W), torch.int32),
                 ("plane_depth", (0, w.n, W), torch.float32),
                 ("table", (W, 0, 22), torch.float32),
@@ -66,6 +70,8 @@ class VertexComplete:
             cache.control,
             cache.guard_partial,
             cache.slack,
+            local.values["BodyPose"],
+            local.values["BodyPrior"],
         ]
         self.last_dat = make_final_dat(
             worlds=W, n=w.n, ni=w.ni, nf=w.nf, cap=w.cap, pairs=32

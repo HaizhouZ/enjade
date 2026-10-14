@@ -29,7 +29,7 @@ def check(worlds, bodies, planes, factory=None):
         }
     )
     layout = tuple(layout.get(i, 0) for i in range(max(layout) + 1))
-    nf, ni = 3 * n + 1, 64
+    nf, ni = 3 * n + 1, len(layout)
     rng = np.random.default_rng(713)
     q = rng.uniform(0.01, 0.3, (worlds, n, 3)).astype("float32")
     q[:, 0, 2] = 0

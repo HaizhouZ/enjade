@@ -1,99 +1,70 @@
-# Baseline contact storage
+# Contact identity, history and publication
 
-Plane 使用直接顶点状态；self contact 使用稳定 slots。当前法向、权重、physical prior、lambda/k 和身份由各 slot 唯一拥有。持续接触原位刷新；退役完成后才分配出生 slot。每轮完整刷新 AL 与 DAT 各自的集合，不用 AL 子集代替 DAT。
+Plane 使用直接顶点状态；mesh/analytic contact 使用统一最近特征身份和稳定存储 slot。身份决定唯一性和历史，slot 只表示存储位置。每轮完整刷新 AL 与 DAT 各自的集合，不能用 AL 子集代替 DAT。BSR+burst、接触力律、RF、DAT 覆盖与迭代预算保持各自组件的定义。
 
-身份匹配按原完整身份和法向判据转移历史。子步首轮执行原缩放，其他轮不重复缩放；预测不推进持久历史。CSR 指向 slot/corner，容量不足使步骤失败，不丢弃接触。
+## 有序流程与所有权
 
-原打包预测候选/临时接触数组仍是预测流程工作区，不是可选的旧求解路径。对外通过 `World.contact_snapshot()` 导出当前 slot/plane 状态。
+1. 从上轮 live contact 的几何支撑重新计算当前最近特征；搜索生产者从当前候选产生同一命名空间的身份及规范几何。
+2. 在唯一的当前身份索引中合并相同身份，选定持续历史来源。每个身份仅发布一份几何；重复生产者不能形成候选链表。
+3. 在既有生产/发布边界之后，持续接触读取一次历史、更新同一 slot 并发布冻结响应；新接触只登记出生请求。
+4. 未被选用的旧 slot 退役并使旧邻接失效，再分配出生 slot、初始化历史及发布响应。
+5. 既有邻接边界完成支撑发布、排序和面积处理。endpoint AL 更新同一 slot 历史；下一轮继续使用上述身份规则。
 
-图捕获保存恢复持久存储；reset/拓扑替换重建绑定并冷启动该输入的历史。详细发布顺序见 [nonlocal 流水线](nonlocal-pipeline.md)。
+没有浮点响应匹配、旧 primitive 身份查找、第二套历史索引、独立历史搬运或重新打包阶段。几何支撑是下一次最近点求值的输入，不参与另一套身份查找。详细身份和有限容量协议见 [统一接触设计](contact-unified-chain-design.md)。详细 nonlocal 顺序见 [nonlocal 流水线](nonlocal-pipeline.md)。
 
-确定性要求：相同物理输入、同一GPU与编译环境下，重复执行的物理位置、速度与按完整身份对应的接触历史必须逐位一致。临时队列/slot编号可以不同，但不能改变物理计算结果。CSR发布完成后，每个顶点的接触邻接按完整(kind,left,right,corner)身份字典序排列，所有local及matrix action以该身份顺序确定分工和归约次序；刚体并行条带及固定归约树由多刚体合同定义。排序不得修改接触集合、几何、历史转移、力律、容量或预算；不得按非确定slot编号排序代替身份排序。保持发布边界，无跨block未同步读写。
+## 身份与持续接触
 
-诊断导出也按完整接触身份排列全部关联字段，使接触力统计不再随临时slot顺序改变；导出不写回仿真状态，不属于GPU步进路径。
+身份为两个非负32位特征编号；顶点、边、三角面、解析形状占不相交静态编号区间。对称两侧按特征编号规范排序；shape-mesh 保持 shape 在前。完整64位值才是身份，hash 只用于寻址，不能代替精确相等。静态三角边编号由模型准备阶段建立并验证容量。
 
-接触集合不变时复用已知邻接顺序；发生出生/退役时，持续接触按保存的旧邻接位置恢复顺序，退役项删除，仅对新增邻接按完整身份排序并与持续项合并。slot出生清除旧邻接位置，包含同轮退役后复用；CSR区间变化不改变逻辑顺序。旧位置读取与新CSR写入通过独立整数工作区及现有发布边界隔离。新增整数状态纳入原slot存储、图捕获恢复和reset生命周期。每轮几何/历史刷新及邻接累积系数清零照常执行，不以接触数量相同推断集合相同。
+只允许精确零权重降低特征维度。规范角点和几何运算必须由该身份决定，使不同 VT/EE 或 shape-mesh 生产者得到逐位一致的几何；不能用首次到达者决定物理结果。生成阶段重用最近特征计算的中间量，仅构造一次最终距离、法向及解析见证点。发布阶段不重新计算最近点。
 
-预测允许临时复用打包CSR。上次slot邻接区间必须保存在独立整数状态中，不能从预测改写后的CSR读取；每次slot发布从持久邻接位置恢复输出，包括集合未变化时。区间快照读取与更新分属现有kernel边界，禁止相邻顶点读写旧区间发生竞态。
+持续接触保存其完整几何支撑，避免只对降维后的点/边重算而错过向原三角面迁移。刷新后身份不变时原位保留 slot 与支撑；身份改变时由该持续支撑转移已有历史。多个旧接触归并到同一新身份时，旧身份已经等于新身份者优先，否则按完整支撑、旧身份的字典序选定唯一历史。历史不相加。此规则属于接触寿命定义，不能以旧 primitive 查找补救。
 
-2026-10-03授权高degree排序优化：小几何布局（每实例最多1024点）以单顶点协作块对新增邻接做并行归并排序，使用现有两半整数工作区；排序阶段O(b log² b)比较工作，固定block同步后交换两半。持续项通过单独的恢复kernel先全部保存在原CSR；kernel边界保证所有旧区间读取完成后，才允许协作排序复用第一半工作区。排序完成后复用第一半存持续项，最后并行二分归并发布，避免覆盖未读输入。大网格保持原已验证调度，避免低degree任务过度拆块。持续项恢复新增一个全局kernel边界，合并、排名及发布语义不变。排序结果须与原身份字典序完全相同，不改变浮点接触求和顺序。
+全新身份没有持续来源才冷启动。新身份的支撑由全部新生产者的完整支撑字典序确定。角点方向变化时同时变换旧乘子和旧法向；其后执行既有法向对齐大于0.5、切向投影和 Coulomb 截断规则。子步首轮仅执行一次 AVBD 缩放；预测不推进持久历史。
 
-2026-10-03授权接触响应吞吐优化：小几何布局(n<=1024)按接触行安排足够的固定任务块及满线程行映射，最多每批约128块并按world分摊，容量限制块数；大型布局保留原调度。slot birth/retire/finish的行遍历同样使用该并行规模，保持原模式间kernel边界；slot响应仍在原冻结状态计算一次且覆盖全部live行，禁止按零响应跳过，不改变颜色/力/历史。
+原检测距离只控制新生；持续接触仍按 episode 保留。每轮从 anchor 重算支撑，重新检出时续期。几何退化到零距离时仅可沿用该身份已有的有效法向/权重，新奇异接触遵守原距离/status 排除规则，不能借用其他身份的历史。
 
-prefix/哈希清理/CSR发布保留原边界；哈希表容量不变，维护工作随实际占用项变化。每次表重建的插入阶段，只有首次将空位置变为非空的线程把该位置追加到占用列表，每个非空位置恰好记录一次。下一次集合变化时，prefix阶段按此列表清空旧表；后续scan边界重置列表计数；scatter按原确定性插入规则重建。集合不变时保留表和列表。空集合、退役后同轮复用以及reset均遵循此生命周期；列表与计数纳入slot存储和图捕获恢复。不得在其他block仍读取旧列表长度时清零计数，不引入额外kernel。IncPrevious仍按完整live CSR范围置零，排序工作区按原区间维护。
+## 唯一索引与存储
 
-持续邻接的stage_survivors使用每顶点协作块与固定前缀和压缩，保持旧身份序列，整个stage的kernel边界后才允许排序复用work；不按slot分配次序归约浮点量。
+每个当前身份在开放寻址表中只有一个条目：完整身份、唯一持续历史来源。首次成功插入者追加一个占用位置并写出规范几何；重复生产者只参与必要的来源/支撑选择，不存原始候选链。生产者不读取尚未完成的几何，既有 kernel 边界保证发布可见性；无锁等待、跨 block 自旋同步或新增全局边界。
 
-小型混合PCG local完成软/刚体RHS装配后，ContactResponse前三个临时通道可由local复用为当前方向的接触action。物理力/AL状态仍由slot state/data拥有；下一次response装配覆盖前三通道后才允许再次初始化。系数通道3/4保持冻结。详见local-only-pcg中的生命周期，不为该复用新增存储。
+表在分配时初始化为空。持续项在唯一发布后、新生项在出生发布后，各自复位最后使用的 key、owner 和 carrier 哨兵；发布期间没有生产者再探测此表，唯一条目之间互不读取。几何 payload 留在原位，下一轮直接覆写。出生发布同时归零已消费的占用计数（其工作循环只读取独立出生计数），下一轮 clear 只重置既有顶点工作区和其他计数，不再遍历占用表，block 数也限制到覆盖顶点所需数量；既有 kernel 边界保证复位完成后才开始下一轮。无 cooperative kernel、跨 block 同步、新增轮次索引或暂存缓冲。有限次数探测耗尽或接触/索引容量溢出都使步骤失败，不得截断或静默继续。
 
-2026-10-03用户授权：带显式body的双状态路径在物理slot匹配之前抑制同批等价响应，不改DAT候选。将非零权重支持按顶点ID排序，比较支持、接触距离、每角点weight*normal及切向权重；法向/摩擦不同的接触不得合并。数值判据采用MotoSim的64*FP32 epsilon相对容差与1e-6标量底限，支持零判据为256*epsilon/(1-256*epsilon)。增加权重检查保护原AVBD切向响应，当前同模型radius和摩擦参数一致。plane不参与。
+同一 slot 的32字节历史记录唯一拥有 lambda3、k1、normal3、episode1。刷新和 endpoint 直接读取/写回，采用对齐16字节访问；不保留 AoS/SoA 镜像。当前几何缓存及 BSR 冻结输入是消费者所需视图，不是第二份可写历史。持续支撑未变时不重复写回。出生先初始化全部历史再计算响应。出生分配从已知source位置直接读取唯一身份，删除pending key中转；其索引条目仍在出生发布结束后复位。
 
-每个等价响应保留(kind,left,right)字典序最小的当前primitive。比较基于完整同批输入，只受更早且等价的primitive抑制，不能以不确定原子队列顺序决定代表。选中的primitive才执行原slot匹配、历史转移和新生；被抑制primitive沿原退役流程释放，不将其lambda/k累加或迁移给代表。代表改变时遵守原primitive历史策略。
+普通当前几何为12个 float 的对齐记录，解析几何为24个 float：权重4、法向3、距离1、完整64位新生支撑引用及解析见证点/填充。索引保存唯一当前身份，几何记录不再镜像它。占用位置列表仅供唯一发布遍历，不是另一套身份映射。
 
-物理响应入桶前，对最近点求值已返回精确零角点权重的VV/VE特征，按全局顶点ID统一端点方向，从该公共特征重新计算权重、距离与法向；不再由各自不同的完整VT/EE几何路径产生不同舍入。只有精确零参与此降维判定，不扩大已有支持容差、不将近边内部接触改为VE。输出映回原primitive角点和法向方向，因此slot身份、切向约定和历史策略不变。完整VT/EE响应仍沿原几何求值。此规范化仅在物理响应分组路径执行，DAT的候选、几何与截断不受影响。借鉴IPC Toolkit的最近特征分类与统一距离求值，不采用其重复barrier权重累加或势能。
+reset/拓扑替换冷启动该输入的历史并重建绑定；图捕获保存恢复全部持久及必要暂存状态，包括索引、占用位置、分配器和邻接。对外 `World.contact_snapshot()` 按统一身份导出，不写回仿真。
 
-物理geometry阶段保存同批原始响应并建立按非零支持顶点集合hash分桶的整数链表（桶数为几何顶点数，hash碰撞仍逐项比较），完成所有geometry后再选择和发布。生产每条响应时计算其支持顶点的稳定排序置换及顺序相关的整数混合hash；相同支持必然同hash，不按浮点距离/法向分桶。置换编码复用physical geometry第10个暂存通道，后续比较直接按置换读取原权重，避免在每次链式比较中重做排序；原始权重/法向及输出角点顺序不变。比较只扫描同组，精确比较和字典序代表规则不变，不能以等价关系传递性假设省略必要比较；不全表两两比较、不全局排序。距离/权重/法向及support hash复用原physical geometry暂存；整数分组暂存纳入batch capture/reset。head清理融合原slot clear，原geometry直接累计raw计数，VT/EE物理geometry合为一个生产kernel，选择与slot发布融合为一个消费kernel，不增加每outer的launch数，保留retire/birth/CSR边界。普通无body VBD路径保持既有语义；不引入trial回溯或改变dual更新。
+## Episode 与响应
 
-2026-10-04用户授权接触episode持久化：原物理距离阈值只控制新生，不立即退役已有接触。每轮先从上轮live slot重新计算anchor最近点/法向/权重；仍在检测距离内则续期，否则在episode保留期内继续发布并参与原接触装配、AL和CSR。当前搜索只追加未在旧live表中的primitive，避免同身份双重发布。到期但再次在检测距离内的旧身份直接续期，保持原历史转移规则。几何退化到零距离时沿用上一有效法向/权重，避免空法向；不更改DAT集合。
+episode 初值1。每次原 AL endpoint 更新后，若 trial 的冻结 gap 不超过64*FP32 epsilon*length_scale，或更新后的法向力为正，则恢复1，否则乘0.9。下一次刷新中未检出且 episode 小于0.01才退役。跨步不清零；reset/拓扑替换才冷启动。
 
-episode权重初值1；每次原AL endpoint更新后，若trial的冻结接触gap不超过64*FP32 epsilon*length_scale，或更新后的法向力为正，则恢复1；否则乘0.9。下一次刷新时，未重新检出且权重低于0.01才退役，即连续44轮张开且无力后退役。跨物理步不清零episode，只有reset/拓扑替换冷启动。阈值决定寿命，episode同时参与下述响应与矩阵加权。AVBD first-outer warmstart仍仅执行一次。
+每个 live slot 的 episode 同时乘原 AVBD 投影力及求解曲率：法向曲率始终为 episode*k，零力不清零法向曲率，不产生把间隙拉回零的弹簧力。受力且 mu>0 时 alpha=episode*k，beta 为加权接触阻尼；其他情况 alpha=0，beta 为 episode*k 加上受力时加权阻尼。lambda/k 历史不乘 episode，避免重复缩放。plane 仍由独立组件拥有。
 
-带body的等价响应去重对旧保留记录和新候选的并集进行，仍取完整身份字典序最小代表；被等价代表替代的slot立即退役，不因episode保留重复响应，不迁移/累加它的lambda。存续slot每轮从anchor重新线性化，不复用陈旧几何。episode纳入原存储capture/reset；新增发布边界只遍历previous live列表，不扫描全容量，不修改搜索缓存或增加全局排序。容量不足仍明确失败。
+此响应参考 MotoSim ScalarPdal 消元的法向块；不声称移植完整摩擦或 AL formulation。法向、摩擦、AL 更新及 episode 常数不由身份简化修改。
 
-2026-10-04用户纠正后补齐持久slot求解权重：episode权重同时用于物理响应和求解矩阵，不只作为退役时钟。每个live mesh slot在冻结epoch内以episode乘原AVBD投影力（包含切向响应），法向曲率始终为episode*k；零力时法向曲率不清零，切向曲率仍只在有法向响应时存在。对应现有alpha*I+beta*n*nᵀ存储：受力且mu>0时alpha=episode*k，beta仅为原接触阻尼；否则alpha=0，beta=episode*k加上受力时的原接触阻尼，各阻尼也乘episode。零力时force严格为0，不加入将间隙拉回零的弹簧力。
+## 直接发布与支撑顺序
 
-此法向矩阵/响应参考MotoSim默认global-only ScalarPdal消元后的法向块，不宣称移植它的完整摩擦/AL formulation；当前lambda/k仍由既有AVBD endpoint投影和beta更新，存储未乘episode的历史，避免下一轮重复缩放。episode续期/衰减仍在既有finish内发生并于下一次response冻结消费。所有mesh消费者（原生VBD、soft/body PCG diagonal/action/RF）使用同一response通道，无额外pass或矩阵存储。解析plane由独立直接顶点接触组件拥有，本次slot接入不改变其力律或制造永不退役的远距plane曲率。
+持续及出生发布从已加载的角点、权重、法向、physical prior、旋转后历史和解析点直接计算冻结响应，并写现有 BSR 输入；不能融合后再从全局内存重读同一数据。trial 坐标/body pose 明确只读；几何与历史传输仍使用 accepted anchor 与 physical prior。
+
+area-disabled BSR 的 packed 输入是 soft/rigid assembly 唯一冻结力和切线视图，既有80字节格式由 BSR 组件定义，不另写五通道响应副本或六通道法向外积。area-enabled 路径先保留未缩放响应，既有 area 边界发布最终加权输入。原生 VBD 保持自己的响应消费接口。只有所有出生和持续项完成后才允许宣告响应就绪。单颜色消费者处理所有live接触，生成与独立响应重算均不访问颜色mask；多颜色VBD继续生成、消费mask。
+
+BSR 接触支撑直接由当前 live contact 发布，不经标量矩阵 CSR 转换。现有角点邻接是 RHS、body、area 消费者必需的 offsets/indices，不是 BSR 矩阵构造输入。每个有效角点均保留，包括有效零权重/零力角点；降维无效角点明确为-1/0。
+
+所有邻接按统一(feature_a,feature_b,corner)字典序排列，不按 slot/原子到达顺序。相同物理输入、GPU与编译环境下，重复运行的位置、速度和按身份对应的历史必须逐位一致。统一身份替代旧近似匹配可改变旧版接触集合和求和顺序，不宣称所有旧轨迹逐位不变。
+
+BSR角点邻接采用稳定行区间：起点保留在既有contact_offsets，实际终点由行元数据保存。每行的有效项连续并按统一ID排序；容量内只更新变化行，未变行不复制或重写rank。出生暂存在既有整数工作区，变化行在原order block内排序新角点、稳定压缩旧角点并合并到本行。退役/改键按旧rank失效，slot复用前完成失效。
+
+现有reset按连续线程保存旧行区间，并按字直接覆写刚体静态支撑，不为每个顶点单独启动CTA；counts发布新长度并仅为容量不足行分配区间，emit写新增角点和刚体支撑，order写变化行和soft支撑。准备阶段从现有arena的一半空间为每行均分不超过预算的2次幂容量（不足8项则不预留）；空行保留其容量供后续原地复用，只有超过容量才增长。容量按2的幂取整，有界buddy空闲树由counts的一个warp独占维护，无跨block锁或新边界；回收已完成上一轮读取的旧区间。角点arena为8×cap整数，既有临时区仍服务排序，不保存第二份持久邻接。所有分配状态参与snapshot/reset。池容量/碎片导致分配失败时设置已有容量诊断、禁止后续消费；不得截断、全局重建或静默回退。有限容量与取整占用必须明确计入验证。
+
+原生 VBD 与 soft/rigid BSR 使用同一身份/历史发布者。原生 VBD 合并原两次物理 VT/EE 生产，在释放出的既有边界执行唯一发布，DAT 仍写独立工作区；无新增物理生产/发布边界。预测只维护 DAT 覆盖和 membership，不生成第二份物理历史。原生 CSR 区间/累积系数保留消费者所需恢复与清零，不再维护旧 primitive hash 表。
+
+局部BSR支撑：soft行在order已得到本行完整有序邻接后，按新增角点数或新旧长度变化判断重建；首次epoch也重建。未变行保留位图与degree；rigid广义行保留原reset/emit更新。变化行在同一block内用shared合并支撑；数值响应每轮刷新，不能把结构复用当作数值复用。
+
 
 ## Scene-sized capacity and collision membership
 
-Contact capacity 0 selects an allocation plan at scene preparation; positive
-values remain explicit user limits. The plan counts three DOFs per collision-
-eligible soft vertex and six per body, with body surface sampling providing a
-lower bound on geometric workload. Slot/candidate capacity is the next power of
-two above max(1024, 8 times this count); default search-cache capacity is the next
-power of two above max(32768, 32 times this count). These are allocation estimates,
-not collision completeness bounds. Overflow still invalidates the step; never
-truncate candidates, silently change physics, or resize inside a captured step.
+Contact capacity0 在场景准备时选择分配计划，正数保持显式上限。计划统计每个可碰撞 soft vertex 的3个 DOF、每个 body 的6个 DOF，body 表面采样给出几何工作量下界。slot/current-contact 容量取不小于 max(1024,8倍统计量)的2次幂；默认 search cache 为 max(32768,32倍统计量)的2次幂。此估计不是完整性证明，溢出仍失败，不在捕获步内调整。
 
-Volume interior membership is derived from tetrahedral support minus explicit
-surface triangles/edge endpoints. Interior vertices stay in material/inertia and
-linear solves, but do not enter VT query tasks or analytic-plane constraints.
-Existing explicit collision masks are intersected with this topology mask;
-standalone particles and shell vertices remain eligible. Reordering remaps the
-mask and packed query IDs. Runtime scene counts never select new executables.
-
-## Same-outer geometry reuse in force-only publication
-
-When retained DAT separately owns candidate generation and acceptance, the
-subsequent force-only candidate scan first looks up the complete primitive
-identity in the previous-live slot table. Persistent geometry has already
-refreshed each such identity at this same anchor; a table hit needs no second
-coordinate gather, closest-feature evaluation, or response publication. This
-also covers old identities that persistent refresh decides to retire: the
-existing no-rebirth-until-retirement behavior is preserved. No geometry is
-reused across changed anchors.
-
-Force-only scans do not emit the native VBD DAT candidate scratch or its count;
-retained DAT candidates and capacity remain independently owned and checked.
-Physical response capacity checks remain in force. Native VBD scans that also
-produce DAT reference geometry retain their original candidate generation and
-checks. New identities, response deduplication, AL history, and CSR ordering
-keep their existing rules.
-
-## Complete CSR reuse with independent retained DAT
-
-Dual-state PCG's retained DAT owns a separate candidate buffer and does not
-modify the physical CSR. Its refresh publisher therefore retains physical CSR
-indices/offsets, identity ranks, and the slot hash when the existing slot
-membership-change flag is zero. Birth/retirement, including same-count
-replacement, follows the full prefix/scatter/order publication. The first slot
-epoch must publish a valid CSR even when it is empty: packed capacity offsets
-are allocation placeholders, not an initialized adjacency cache. Reset restores
-this cold-epoch requirement. No decision uses contact count equality. Native VBD still restores
-CSR because its prediction may overwrite it.
-
-Even in a clean epoch, update public force/plane counts and capacity status,
-refresh physical geometry/response, and clear the full live ContactPrevious
-accumulator. Its extent comes from the preserved CSR. Do not consume fresh
-unsummed degrees as offsets. Dirty epochs retain all existing kernel boundaries
-and deterministic identity order. Runtime scene sizes do not compile kernels.
+四面体内部顶点由体支撑减去显式表面三角/边端点得到；继续参与材料、惯性和线性求解，但不进入 VT 查询或解析 plane。已有 collision mask 与拓扑 mask 相交；独立粒子/壳顶点仍可参与。重排必须同步 remap mask 与查询编号；运行时场景数量不能选择新可执行文件。

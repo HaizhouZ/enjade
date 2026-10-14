@@ -8,6 +8,8 @@ from vertex_lab.tile_body_geometry import body_reference_geometry
 from vertex_lab.tile_body_dat import body_dat_pair
 from vertex_lab.fields import Field
 from .radius import local_pair_radius
+from vertex_lab.tile_shape_bounds import vertex_shape
+from vertex_lab.tile_primitive_geometry import emit_primitive_dat
 from .tile_runtime import pair_geometry
 from .tile_dat_geometry import reference_geometry
 from vertex_lab.tile_types import GeometryState
@@ -51,136 +53,158 @@ def emit_pair(
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = state.integers, state.scalars, state.positions
     count = state.count
-    cap = state.dat_geometry.shape[1]
-    ids = T.alloc_local((4,), "int32")
-    x = T.alloc_local((4, 3), "float32")
-    lo = T.alloc_local((4, 3), "float32")
-    hi = T.alloc_local((4, 3), "float32")
-    if kind == 0:
-        ids[0] = left
-        for h in T.unroll(3):
-            ids[h + 1] = I[I[Field.surface_tri_indices] + right * 3 + h]
+    shape = T.alloc_var("bool", init=False)
+    if state.pose is not None and kind == 0:
+        sa = vertex_shape(I, left)
+        sb = vertex_shape(I, I[I[Field.surface_tri_indices] + 3 * right])
+        shape = sa >= 0 or sb >= 0
+    if state.pose is not None and shape:
+        emit_primitive_dat(
+            state,
+            left,
+            right,
+            world,
+            Proposal,
+            Curve,
+            Coefficients,
+            Previous,
+            Next,
+            Active,
+            ActiveCount,
+        )
     else:
-        for h in T.unroll(2):
-            ids[h] = I[I[Field.surface_edge_indices] + left * 4 + h + 2]
-            ids[h + 2] = I[I[Field.surface_edge_indices] + right * 4 + h + 2]
-    radius = T.alloc_local((1,), "float32")
-    local_pair_radius(kind, left, right, I, Motion, world, contact_margin, radius)
-    ownership = T.alloc_local((2,), "int32")
-    pair_ownership(I, ids, ownership)
-    valid = T.alloc_var("int32", init=1 - ownership[0])
-    if kind == 0:
-        for h in T.unroll(1, 4):
-            if ids[0] == ids[h]:
-                valid = 0
-    else:
-        if left == right:
-            valid = 0
-        for a in T.unroll(2):
-            for b in T.unroll(2):
-                if ids[a] == ids[b + 2]:
-                    valid = 0
-    for h in T.unroll(4):
-        for k in T.unroll(3):
-            x[h, k] = Q[ids[h], k]
-            future = T.if_then_else(
-                predict != 0, F[I[Field.inertia] + ids[h] * 3 + k], x[h, k]
-            )
-            lo[h, k] = T.min(x[h, k], future)
-            hi[h, k] = T.max(x[h, k], future)
-    for k in T.unroll(3):
-        gap = T.alloc_var("float32", init=0.0)
+        cap = state.dat_geometry.shape[1]
+        ids = T.alloc_local((4,), "int32")
+        x = T.alloc_local((4, 3), "float32")
+        lo = T.alloc_local((4, 3), "float32")
+        hi = T.alloc_local((4, 3), "float32")
         if kind == 0:
-            gap = T.max(
-                lo[0, k] - T.max(hi[1, k], T.max(hi[2, k], hi[3, k])),
-                T.min(lo[1, k], T.min(lo[2, k], lo[3, k])) - hi[0, k],
-            )
+            ids[0] = left
+            for h in T.unroll(3):
+                ids[h + 1] = I[I[Field.surface_tri_indices] + right * 3 + h]
         else:
-            gap = T.max(
-                T.min(lo[0, k], lo[1, k]) - T.max(hi[2, k], hi[3, k]),
-                T.min(lo[2, k], lo[3, k]) - T.max(hi[0, k], hi[1, k]),
-            )
-        if gap > radius[0]:
-            valid = 0
-    if valid != 0:
-        weights = T.alloc_local((4,), "float32")
-        normal = T.alloc_local((3,), "float32")
-        distance = T.alloc_local((1,), "float32")
-        pair_geometry(kind, x, weights, normal, distance, F[I[Field.dat_eps]])
-        if distance[0] < radius[0] or predict != 0:
-            row = T.alloc_var("int32", init=0)
-            if aggregate:
-                reserved = T.alloc_local((1,), "int32")
-                warp_increment(count, 0, reserved)
-                row = reserved[0]
+            for h in T.unroll(2):
+                ids[h] = I[I[Field.surface_edge_indices] + left * 4 + h + 2]
+                ids[h + 2] = I[I[Field.surface_edge_indices] + right * 4 + h + 2]
+        radius = T.alloc_local((1,), "float32")
+        local_pair_radius(kind, left, right, I, Motion, world, contact_margin, radius)
+        ownership = T.alloc_local((2,), "int32")
+        pair_ownership(I, ids, ownership)
+        valid = T.alloc_var("int32", init=1 - ownership[0])
+        if kind == 0:
+            for h in T.unroll(1, 4):
+                if ids[0] == ids[h]:
+                    valid = 0
+        else:
+            if left == right:
+                valid = 0
+            for a in T.unroll(2):
+                for b in T.unroll(2):
+                    if ids[a] == ids[b + 2]:
+                        valid = 0
+        for h in T.unroll(4):
+            for k in T.unroll(3):
+                x[h, k] = Q[ids[h], k]
+                future = T.if_then_else(
+                    predict != 0, F[I[Field.inertia] + ids[h] * 3 + k], x[h, k]
+                )
+                lo[h, k] = T.min(x[h, k], future)
+                hi[h, k] = T.max(x[h, k], future)
+        for k in T.unroll(3):
+            gap = T.alloc_var("float32", init=0.0)
+            if kind == 0:
+                gap = T.max(
+                    lo[0, k] - T.max(hi[1, k], T.max(hi[2, k], hi[3, k])),
+                    T.min(lo[1, k], T.min(lo[2, k], lo[3, k])) - hi[0, k],
+                )
             else:
-                row = T.atomic_add(count[0], 1, return_prev=True)
-            if row < cap:
-                I[I[Field.dat_candidates] + row * 5] = kind
-                for h in T.unroll(4):
-                    I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
-                prepared = T.alloc_local((10,), "float32")
-                if bodies > 0 and ownership[1] == 0:
-                    body_reference_geometry(row, I, F, prepared)
+                gap = T.max(
+                    T.min(lo[0, k], lo[1, k]) - T.max(hi[2, k], hi[3, k]),
+                    T.min(lo[2, k], lo[3, k]) - T.max(hi[0, k], hi[1, k]),
+                )
+            if gap > radius[0]:
+                valid = 0
+        if valid != 0:
+            weights = T.alloc_local((4,), "float32")
+            normal = T.alloc_local((3,), "float32")
+            distance = T.alloc_local((1,), "float32")
+            pair_geometry(kind, x, weights, normal, distance, F[I[Field.dat_eps]])
+            if distance[0] < radius[0] or predict != 0:
+                row = T.alloc_var("int32", init=0)
+                if aggregate:
+                    reserved = T.alloc_local((1,), "int32")
+                    warp_increment(count, 0, reserved)
+                    row = reserved[0]
                 else:
-                    reference_geometry(row, I, F, prepared)
-                for component in T.unroll(10):
-                    state.dat_geometry[world, row, component] = prepared[component]
-                owners = T.alloc_local((4,), "int32")
-                c = T.alloc_local((4,), "float32")
-                gaps = T.alloc_local((4,), "float32")
-                normal_ref = T.alloc_local((3,), "float32")
-                n = Proposal.shape[1]
-                for h in T.unroll(4):
-                    idx = T.alloc_local((1,), "int32")
-                    unknown(ids[h], I, n, bodies, idx)
-                    owners[h] = idx[0]
-                for k in T.unroll(3):
-                    normal_ref[k] = prepared[k]
-                prepare_pair(
-                    kind,
-                    ids,
-                    owners,
-                    normal_ref,
-                    c,
-                    gaps,
-                    I,
-                    F,
-                    Proposal,
-                    Curve,
-                    state.dat_geometry,
-                    Coefficients,
-                    Status,
-                    world,
-                    row,
-                    n,
-                    bodies,
-                )
-                changed = T.alloc_local((1,), "bool")
-                accept_pair(
-                    kind,
-                    c,
-                    gaps,
-                    F[I[Field.dat_gamma]],
-                    owners,
-                    Previous,
-                    Next,
-                    world,
-                    changed,
-                )
-                if changed[0]:
-                    if cached_projection:
-                        cache_projection(
-                            ids, normal_ref, I, F, Coefficients, world, row
-                        )
-                    active_row = T.atomic_add(ActiveCount[world], 1, return_prev=True)
-                    Active[world, active_row] = row
-                if fused:
-                    body_dat_pair(
-                        row, I, F, D, Factors, prepared, Curve, BodyFactors, world
+                    row = T.atomic_add(count[0], 1, return_prev=True)
+                if row < cap:
+                    I[I[Field.dat_candidates] + row * 5] = kind
+                    for h in T.unroll(4):
+                        I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
+                    prepared = T.alloc_local((10,), "float32")
+                    if bodies > 0 and ownership[1] == 0:
+                        body_reference_geometry(row, I, F, prepared)
+                    else:
+                        reference_geometry(row, I, F, prepared)
+                    for component in T.unroll(10):
+                        state.dat_geometry[world, row, component] = prepared[component]
+                    owners = T.alloc_local((4,), "int32")
+                    c = T.alloc_local((4,), "float32")
+                    gaps = T.alloc_local((4,), "float32")
+                    normal_ref = T.alloc_local((3,), "float32")
+                    n = Proposal.shape[1]
+                    for h in T.unroll(4):
+                        idx = T.alloc_local((1,), "int32")
+                        unknown(ids[h], I, n, bodies, idx)
+                        owners[h] = idx[0]
+                    for k in T.unroll(3):
+                        normal_ref[k] = prepared[k]
+                    prepare_pair(
+                        kind,
+                        ids,
+                        owners,
+                        normal_ref,
+                        c,
+                        gaps,
+                        I,
+                        F,
+                        Proposal,
+                        Curve,
+                        state.dat_geometry,
+                        Coefficients,
+                        Status,
+                        world,
+                        row,
+                        n,
+                        bodies,
                     )
-            else:
-                T.atomic_or(count[2], 1)
+                    changed = T.alloc_local((1,), "bool")
+                    accept_pair(
+                        kind,
+                        c,
+                        gaps,
+                        F[I[Field.dat_gamma]],
+                        owners,
+                        Previous,
+                        Next,
+                        world,
+                        changed,
+                    )
+                    if changed[0]:
+                        if cached_projection:
+                            cache_projection(
+                                ids, normal_ref, I, F, Coefficients, world, row
+                            )
+                        active_row = T.atomic_add(
+                            ActiveCount[world], 1, return_prev=True
+                        )
+                        Active[world, active_row] = row
+                    if fused:
+                        body_dat_pair(
+                            row, I, F, D, Factors, prepared, Curve, BodyFactors, world
+                        )
+                else:
+                    T.atomic_or(count[2], 1)
 
 
 @T.macro
@@ -241,12 +265,14 @@ def scan_geometry(
                 batch.count.access_ptr("rw", offset=world * 3), (3,), "int32"
             ),
             T.make_tensor(
-                batch.keys.access_ptr("rw", offset=world * cap * 3), (cap, 3), "int32"
+                batch.keys.access_ptr("rw", offset=world * cap * 2), (cap, 2), "int32"
             ),
             T.make_tensor(
                 batch.settings.access_ptr("rw", offset=world * 14), (14,), "float32"
             ),
             batch.dat_geometry,
+            batch.pose,
+            batch.motion,
         )
         if fused:
             motion = T.make_tensor(
@@ -302,6 +328,7 @@ def prediction_geometry_program(
     fused=False,
     cached_projection=False,
     aggregate=True,
+    analytic=False,
 ):
     (
         worlds,
@@ -340,7 +367,7 @@ def prediction_geometry_program(
         ArgAllF: T.Tensor((worlds, nf), "float32"),
         ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
         ArgAllCount: T.Tensor((worlds, 3), "int32"),
-        ArgAllKeys: T.Tensor((worlds, cap, 3), "int32"),
+        ArgAllKeys: T.Tensor((worlds, cap, 2), "int32"),
         ArgAllSettings: T.Tensor((worlds, 14), "float32"),
         predict: T.int32,
         Queue: T.Tensor((worlds, cache_cap, 2), "int32"),
@@ -360,12 +387,14 @@ def prediction_geometry_program(
         Active: T.Tensor((worlds, dat_cap), "int32"),
         ActiveCount: T.Tensor((worlds,), "int32"),
         Status: T.Tensor((worlds, 3), "int32"),
+        BodyPose: T.Tensor((worlds, body_storage, 7), "float32"),
+        BodyMotion: T.Tensor((worlds, body_storage, 6), "float32"),
     ):
         AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
         AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
         AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
         AllCount = T.make_tensor(ArgAllCount.access_ptr("rw"), (worlds * 3,), "int32")
-        AllKeys = T.make_tensor(ArgAllKeys.access_ptr("rw"), (worlds * cap, 3), "int32")
+        AllKeys = T.make_tensor(ArgAllKeys.access_ptr("rw"), (worlds * cap, 2), "int32")
         AllSettings = T.make_tensor(
             ArgAllSettings.access_ptr("rw"), (worlds * 14,), "float32"
         )
@@ -374,7 +403,15 @@ def prediction_geometry_program(
         )
         bodies = extent - n
         batch = GeometryState(
-            AllI, AllF, AllQ, AllCount, AllKeys, AllSettings, DATGeometry
+            AllI,
+            AllF,
+            AllQ,
+            AllCount,
+            AllKeys,
+            AllSettings,
+            DATGeometry,
+            BodyPose if analytic else None,
+            BodyMotion if analytic else None,
         )
         scan_geometry(
             batch,

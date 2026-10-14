@@ -8,10 +8,11 @@ import torch
 
 sys.path.insert(0, "src")
 from vertex_lab.fields import Field
+from vertex_lab.tile_backend import jit
 from vertex_lab.retained_dat.tile_relative_accept import (
-    make_pairs,
-    make_vectors,
-    make_relax,
+    pairs_program,
+    vectors_program,
+    relax_program,
 )
 
 
@@ -49,9 +50,8 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
     body_factor = torch.ones((worlds, 1), device="cuda")
     table = torch.zeros((worlds, 1, 22), device="cuda")
     status = torch.zeros((worlds, 3), dtype=torch.int32, device="cuda")
-    config = dict(worlds=worlds, n=n, bodies=0, ni=ni, nf=nf)
-    kernels = {p: make_pairs(**config, cap=capacity, prepare=p) for p in (True, False)}
-    reset = make_vectors(**config, planes=0, mode="reset")
+    kernels = {p: jit(pairs_program)(p) for p in (True, False)}
+    reset = jit(vectors_program)("reset")
     active = torch.empty((worlds, capacity), dtype=torch.int32, device="cuda")
     active_count = torch.zeros(worlds, dtype=torch.int32, device="cuda")
     pair_args = (
@@ -79,8 +79,11 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
         factors,
         body_factor,
         active_count,
+        torch.zeros((worlds, 1, 7), device="cuda"),
+        torch.zeros((worlds, 1, 6), device="cuda"),
+        0,
     )
-    fused = make_relax(**config, cap=capacity)
+    fused = jit(relax_program)()
     fused_previous = torch.empty_like(previous)
     fused_next = torch.empty_like(next_)
     first_alpha = None
@@ -88,7 +91,7 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
     for iteration in range(8):
         if iteration:
             reset(*vector_args)
-        kernels[iteration == 0](*pair_args)
+        kernels[iteration == 0](*pair_args, 1)
         if iteration == 0:
             first_alpha = next_.clone()
         fused_next.copy_(first_alpha)
@@ -145,7 +148,7 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
 def check_rounding():
     """Directed arithmetic never exceeds the FP64 constraint bound."""
     rng = np.random.default_rng(5123)
-    worlds, n, capacity, ni, nf = 8, 128, 256, 2048, 2
+    worlds, n, capacity, ni = 8, 128, 256, 2048
     ids = rng.integers(0, n, size=(capacity, 4), dtype=np.int32)
     ii = np.zeros((worlds, ni), np.int32)
     ii[:, Field.dat_candidates] = 256
@@ -170,9 +173,7 @@ def check_rounding():
     curve = torch.zeros((worlds, 1, 5), device="cuda")
     geom = torch.zeros((worlds, capacity, 10), device="cuda")
     status = torch.zeros((worlds, 3), dtype=torch.int32, device="cuda")
-    kernel = make_pairs(
-        worlds=worlds, n=n, bodies=0, ni=ni, nf=nf, cap=capacity, prepare=False
-    )
+    kernel = jit(pairs_program)(False)
     max_error = 0.0
     for _ in range(6):
         before = old.cpu().numpy().astype(float)
@@ -193,7 +194,7 @@ def check_rounding():
             for w in range(worlds):
                 np.minimum.at(oracle[w], ids[ca[w] < 0, a], bound[w, ca[w] < 0])
                 np.minimum.at(oracle[w], ids[cb[w] < 0, b], bound[w, cb[w] < 0])
-        kernel(i, ff, zero, curve, geom, cc, old, nxt, status, active, count)
+        kernel(i, ff, zero, curve, geom, cc, old, nxt, status, active, count, 1)
         actual = nxt.cpu().numpy().astype(float)
         assert np.all(actual <= oracle + 1e-15)
         assert np.all(actual >= before)
@@ -221,11 +222,11 @@ def main():
         np.testing.assert_array_equal(trace[1], 1)
         common = trace[1][0].tolist()
         trace = run(worlds, x, d, pairs, {0: 0.085})
-        np.testing.assert_allclose(trace[1][:, 1:], 0.085 + 0.85 * (0.05 - 8e-7), atol=2e-8)
+        np.testing.assert_allclose(trace[1][:, 1:], 0.085 + 0.85 * 0.05, atol=2e-8)
         third_party = trace[1][0].tolist()
         x[0, 2], d[0, 2] = 1, -1
         trace = run(worlds, x, d, pairs)
-        np.testing.assert_allclose(trace[0], 0.85 * (1.0 - 8e-7) / 2, atol=2e-8)
+        np.testing.assert_allclose(trace[0], 0.85 / 2, atol=2e-8)
         opposing = trace[0][0].tolist()
         chain = np.zeros((8, 3), np.float32)
         chain[:, 2] = np.arange(8) * 0.05

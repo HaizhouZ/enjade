@@ -114,12 +114,50 @@ class Model:
     @property
     def collision_triangles(self):
         triangles = self.surface_triangles
+        if self.analytic_collision:
+            owner = self.data["vertex_body"]
+            native = [triangles[owner[triangles[:, 0]] < 0]]
+            start = self.soft_vertex_count
+            for body in self.bodies:
+                native.append(body.collision_surface + start)
+                start += len(body.points)
+            # Shape leaves carry routing IDs, never triangle geometry. All
+            # geometry consumers decode their shape tag before evaluating them.
+            proxies = self.shape_proxies
+            triangles = np.concatenate(
+                (np.concatenate(native), np.repeat(proxies[:, None], 3, axis=1))
+            )
         return triangles
 
     @property
     def collision_edges(self):
         edges = self.surface_edges
+        if self.analytic_collision:
+            owner = self.data["vertex_body"][edges[:, 2]]
+            keep = owner < 0
+            start = self.soft_vertex_count
+            for body, b in enumerate(self.bodies):
+                surface = b.collision_surface + start
+                boundary = {
+                    tuple(sorted((int(t[i]), int(t[(i + 1) % 3]))))
+                    for t in surface
+                    for i in range(3)
+                }
+                for e in np.flatnonzero(owner == body):
+                    keep[e] = tuple(sorted(map(int, edges[e, 2:]))) in boundary
+                start += len(b.points)
+            edges = edges[keep]
         return edges
+
+    @property
+    def analytic_collision(self):
+        return any(b.primitives or b.convex_parts for b in self.bodies)
+
+    @property
+    def shape_proxies(self):
+        from .primitive import geometry_routes
+
+        return geometry_routes(self)[0]
 
     @property
     def collision_vertex_mask(self):
@@ -166,6 +204,10 @@ class Model:
         edges = [self.data["edge_indices"]]
         owners = [np.full(offset, -1, np.int32)]
         for body_id, body in enumerate(result.bodies):
+            if body.primitives or body.convex_parts:
+                from .primitive import prepare_body_geometry
+
+                prepare_body_geometry(body)
             body.validate()
             points.append(body.world_points())
             triangles.append(body.triangles + offset)

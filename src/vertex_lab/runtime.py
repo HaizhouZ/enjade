@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from .packing import pack, FLOAT
 from .model import Model
+from .fields import Field
 from vertex_lab.kernel_api import make_state
 from .spatial import build_tree
 from vertex_lab.kernel_api import make_refit
@@ -111,8 +112,18 @@ class World:
                     ] = 1
             a["body_collision_filter"] = mask
         ints, floats = pack(a, tet_state=compact_assembly)
+        if model.analytic_collision:
+            from .primitive import pack_geometry
+
+            ints, floats = pack_geometry(model, ints, floats)
+            from .shape_fields import ShapeField
+
+            feature_base = int(ints[ints[Field.contact_features] + 2])
+            shape_count = int(ints[ints[Field.shape_geometry] + ShapeField.count])
+            if feature_base + shape_count >= 2**31:
+                raise ValueError("Contact feature IDs exceed int32")
         ints[2:4] = 0
-        self.header = ints[:64].copy()
+        self.header = ints[:65].copy()
         self.ni, self.nf = (len(ints), len(floats))
         self.args = [
             device(ints),
@@ -155,12 +166,7 @@ class World:
             dtype=torch.float32,
         )
         self.count = torch.zeros(3, dtype=torch.int32, device="cuda")
-        self.keys = torch.full((self.cap, 3), -1, dtype=torch.int32, device="cuda")
-        self.oldkeys = torch.full_like(self.keys, -1)
-        self.oldnormals = torch.zeros((self.cap, 3), device="cuda")
-        self.oldlam = torch.zeros_like(self.oldnormals)
-        self.oldk = torch.zeros(self.cap, device="cuda")
-        self.oldcount = torch.zeros(1, dtype=torch.int32, device="cuda")
+        self.keys = torch.full((self.cap, 2), -1, dtype=torch.int32, device="cuda")
         self.degrees = torch.zeros(self.n + 1, dtype=torch.int32, device="cuda")
         self.cursor = torch.zeros(self.n, dtype=torch.int32, device="cuda")
         self.state_kernels = {
@@ -191,10 +197,6 @@ class World:
                 query = None
                 self.trees.append((nodes, bounds, refits, query))
                 self.tree_specs.append((kind, nn, tuple((len(ids) for ids in levels))))
-        self.hash_size = 1 << (2 * self.cap - 1).bit_length()
-        self.history_table = torch.full(
-            (self.hash_size,), self.cap, dtype=torch.int32, device="cuda"
-        )
         self.initial = (q_public.copy(), vel[self.public_order].copy())
 
     def state(self, mode):
@@ -321,12 +323,13 @@ class World:
                     .copy()
                 )
 
-            data, state = (selected("data"), selected("state"))
+            data = selected("data")
+            state = self.contact_slot_state[slots].cpu().numpy().copy()
             out.update(
                 keys=selected("keys"),
                 ids=selected("ids"),
                 weights=selected("weights"),
-                normals=data[:, 3:6],
+                normals=state[:, 4:7],
                 lam=state[:, :3],
                 stiffness=state[:, 3],
             )
@@ -350,10 +353,7 @@ class World:
                         * out["weights"][valid, corner]
                         * prior[ids[valid], k]
                     )
-            analytic = out["keys"][:, 0] >= 2
-            analytic_plane = analytic & (np.sum(out["weights"], axis=1) == 1)
-            params[analytic_plane, 1] = settings[11]
-            params[analytic_plane, 2] = settings[12]
+            analytic = out["keys"][:, 0] >= integers[integers[Field.contact_features]+2]
             depth[analytic] = data[analytic, 15] - np.einsum(
                 "ij,ij->i", out["normals"][analytic], data[analytic, :3]
             )
@@ -387,7 +387,7 @@ class World:
             params[:, 6] = table[planes, 11]
             added = dict(
                 keys=np.column_stack(
-                    (np.full(total, 2, np.int32), vertices, planes)
+                    (-1-planes, vertices)
                 ).astype(np.int32),
                 ids=ids,
                 weights=weights,
@@ -779,14 +779,8 @@ class Simulation:
                     w.velocity,
                     w.count,
                     w.keys,
-                    w.oldkeys,
-                    w.oldnormals,
-                    w.oldlam,
-                    w.oldk,
-                    w.oldcount,
                     w.degrees,
                     w.cursor,
-                    w.history_table,
                 ]
             )
         for batch in self.runtime_batches:
@@ -795,6 +789,12 @@ class Simulation:
                     value
                     for name, value in batch.storage.items()
                     if name.startswith(("plane_", "contact_slot_", "dual_state_"))
+                    or name in {
+                        "live_bsr_" + field for field in (
+                            "bits", "degrees", "rowptr", "metadata", "destinations",
+                            "contact_sources", "contact_ends", "reserve", "arena", "bsr_arena",
+                        )
+                    }
                 )
             )
             if self.nonlocal_pipeline:

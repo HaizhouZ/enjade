@@ -1,6 +1,9 @@
+# ruff: noqa: E741
 """Absolute nonlinear stationarity and AL projection residuals, in SI units."""
 
 import tilelang.language.common as T
+from .tile_contact_point import relative_position
+from .tile_shape_plane import plane_positions
 from .tile_math import dot
 
 
@@ -31,7 +34,7 @@ def contact_error(x, old, normal, lam, kn, depth, relaxed, mu, error):
         )
 
 
-def outer_metrics_program():
+def outer_metrics_program(analytic=False):
     n, W, g, nf, cap, planes, joints = (
         T.dynamic(k)
         for k in ("n", "worlds", "geometry_n", "nf", "cap", "planes", "joints")
@@ -46,11 +49,10 @@ def outer_metrics_program():
         Ids: T.Tensor((W, 4, cap), "int32"),
         Weights: T.Tensor((W, 4, cap), "float32"),
         Data: T.Tensor((W, T.dynamic("contact_fields"), cap), "float32"),
-        State: T.Tensor((W, 4, cap), "float32"),
-        Episode: T.Tensor((W, cap), "float32"),
+        State: T.Tensor((W, cap, 8), "float32"),
         Rows: T.Tensor((W, cap), "int32"),
         Counts: T.Tensor((W, 3), "int32"),
-        PlaneState: T.Tensor((planes, g, 4, W), "float32"),
+        PlaneState: T.Tensor((planes, g, 8 if analytic else 4, W), "float32"),
         PlaneActive: T.Tensor((planes, g, W), "int32"),
         PlaneDepth: T.Tensor((planes, g, W), "float32"),
         PlaneTable: T.Tensor((W, planes, 22), "float32"),
@@ -58,11 +60,36 @@ def outer_metrics_program():
         JointMultiplier: T.Tensor((W, joints, 12), "float32"),
         JointParams: T.Tensor((W, joints, 3), "float32"),
         Metrics: T.Tensor((W, 4), "float32"),
+        I: T.Tensor((W, T.dynamic("ni")), "int32"),
+        BodyPose: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
+        BodyPrior: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
         soft_n: T.int32,
         old_q_offset: T.int32,
         units_per_meter: T.float32,
     ):
         with T.Kernel(W, threads=128) as w:
+            if analytic:
+                ii = T.make_tensor(
+                    I.access_ptr("rw", offset=w * I.shape[1]), (I.shape[1],), "int32"
+                )
+                ff = T.make_tensor(F.access_ptr("rw", offset=w * nf), (nf,), "float32")
+                qq = T.make_tensor(
+                    Trial.access_ptr("rw", offset=w * g * 3), (g, 3), "float32"
+                )
             force = T.alloc_fragment((128,), "float32")
             torque = T.alloc_fragment((128,), "float32")
             gap = T.alloc_fragment((128,), "float32")
@@ -116,6 +143,20 @@ def outer_metrics_program():
                                     old[k] = F[w, old_q_offset + 3 * v + k]
                                     normal[k] = PlaneTable[w, p, k]
                                     lam[k] = PlaneState[p, v, k, w]
+                                if analytic:
+                                    plane_positions(
+                                        ii,
+                                        ff,
+                                        qq,
+                                        BodyPose,
+                                        BodyPrior,
+                                        PlaneState,
+                                        w,
+                                        p,
+                                        v,
+                                        x,
+                                        old,
+                                    )
                                 err[0] = 0
                                 contact_error(
                                     x,
@@ -136,7 +177,7 @@ def outer_metrics_program():
                     row = block * 128 + lane
                     if row < T.min(Counts[w, 1], cap):
                         slot = Rows[w, row]
-                        if slot >= 0 and slot < cap and Episode[w, slot] > 0:
+                        if slot >= 0 and slot < cap and State[w, slot, 7] > 0:
                             x = T.alloc_local((3,), "float32")
                             old = T.alloc_local((3,), "float32")
                             normal = T.alloc_local((3,), "float32")
@@ -145,20 +186,25 @@ def outer_metrics_program():
                             for k in T.unroll(3):
                                 x[k] = 0
                                 old[k] = Data[w, k, slot]
-                                normal[k] = Data[w, 3 + k, slot]
-                                lam[k] = State[w, k, slot]
-                            for c in T.unroll(4):
-                                v = Ids[w, c, slot]
-                                if v >= 0:
-                                    for k in T.unroll(3):
-                                        x[k] += Weights[w, c, slot] * Trial[w, v, k]
+                                normal[k] = State[w,slot,4+k]
+                                lam[k] = State[w, slot, k]
+                            if analytic:
+                                relative_position(
+                                    Data, BodyPose, qq, Ids, Weights, w, slot, x
+                                )
+                            else:
+                                for c in T.unroll(4):
+                                    v = Ids[w, c, slot]
+                                    if v >= 0:
+                                        for k in T.unroll(3):
+                                            x[k] += Weights[w, c, slot] * Trial[w, v, k]
                             err[0] = 0
                             contact_error(
                                 x,
                                 old,
                                 normal,
                                 lam,
-                                State[w, 3, slot],
+                                State[w, slot, 3],
                                 Data[w, 15, slot] - dot(normal, x),
                                 Data[w, 14, slot],
                                 Data[w, 12, slot],
@@ -166,7 +212,7 @@ def outer_metrics_program():
                             )
                             constraint[lane] = T.max(
                                 constraint[lane],
-                                Episode[w, slot] * err[0] / units_per_meter,
+                                State[w, slot, 7] * err[0] / units_per_meter,
                             )
             for block in T.serial(T.ceildiv(joints, 128)):
                 for lane in T.Parallel(128):

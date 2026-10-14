@@ -15,12 +15,24 @@ from vertex_lab.kernel_api import (
 
 
 @T.macro
-def plane_force(vertex, world, planes, F, Q, layout, system):
+def plane_force(
+    vertex,
+    world,
+    planes,
+    F,
+    Q,
+    layout,
+    system,
+    position=None,
+    previous=None,
+    plane_index=None,
+):
     area = plane_area(vertex, F, layout)
     State, Active = planes.state, planes.active
     Depth, Table = planes.depth, planes.table
     force, h = system.force, system.hessian
-    for plane in T.serial(planes.count):
+    for index in T.serial(planes.count if plane_index is None else 1):
+        plane = index if plane_index is None else plane_index
         if Active[plane, vertex, world] != 0:
             normal = T.alloc_local((3,), "float32")
             x = T.alloc_local((3,), "float32")
@@ -29,8 +41,12 @@ def plane_force(vertex, world, planes, F, Q, layout, system):
             tangent = T.alloc_local((3,), "float32")
             for k in T.unroll(3):
                 normal[k] = Table[world, plane, k]
-                x[k] = Q[vertex, k]
-                slip[k] = x[k] - F[layout[Field.old_q] + 3 * vertex + k]
+                x[k] = Q[vertex, k] if position is None else position[k]
+                slip[k] = x[k] - (
+                    F[layout[Field.old_q] + 3 * vertex + k]
+                    if previous is None
+                    else previous[k]
+                )
                 lam[k] = State[plane, vertex, k, world]
             depth = Table[world, plane, 3] - dot(normal, x)
             kn = State[plane, vertex, 3, world]
@@ -142,6 +158,7 @@ def plane_dual_point(
     PreviousNormals,
     Status,
     layout,
+    previous=None,
 ):
     if vertex == 0:
         for k in T.unroll(3):
@@ -157,7 +174,11 @@ def plane_dual_point(
             normal[k] = Table[world, plane, k]
             lam[k] = st[k]
             x[k] = position[k]
-            slip[k] = x[k] - F[world, layout[Field.old_q] + 3 * vertex + k]
+            slip[k] = x[k] - (
+                F[world, layout[Field.old_q] + 3 * vertex + k]
+                if previous is None
+                else previous[k]
+            )
         depth = Table[world, plane, 3] - dot(normal, x)
         kn = st[3]
         eff = T.if_then_else(
@@ -201,6 +222,8 @@ def plane_refresh_point(
     Counts,
     layout,
     first,
+    previous=None,
+    eligibility=None,
 ):
     dist = T.alloc_var("float32", init=-Table[world, plane, 7])
     future = T.alloc_var("float32", init=-Table[world, plane, 7])
@@ -208,20 +231,30 @@ def plane_refresh_point(
     for k in T.unroll(3):
         coord = T.if_then_else(
             Table[world, plane, 15] != 0,
-            F[world, layout[Field.old_q] + 3 * vertex + k],
+            (
+                F[world, layout[Field.old_q] + 3 * vertex + k]
+                if previous is None
+                else previous[k]
+            ),
             position[k],
         )
         dist += Table[world, plane, k] * coord
         future += (
             Table[world, plane, k] * F[world, layout[Field.inertia] + 3 * vertex + k]
         )
-        c0 -= Table[world, plane, k] * F[world, layout[Field.old_q] + 3 * vertex + k]
+        c0 -= Table[world, plane, k] * (
+            F[world, layout[Field.old_q] + 3 * vertex + k]
+            if previous is None
+            else previous[k]
+        )
     if Table[world, plane, 15] != 0:
         future = dist
     eligible = (
         layout[Field.collision_vertex_mask] == 0
         or I[world, layout[Field.collision_vertex_mask] + vertex] != 0
     )
+    if eligibility is not None:
+        eligible = eligibility
     live = (
         eligible
         and (

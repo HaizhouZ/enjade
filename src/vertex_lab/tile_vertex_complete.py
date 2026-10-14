@@ -3,6 +3,8 @@
 
 import tilelang.language.common as T
 from .fields import Field
+from .shape_fields import ShapeField as S
+from .tile_shape_plane import plane_sample, transform_point
 from .tile_plane_store import (
     plane_dual_point,
     plane_refresh_point,
@@ -33,23 +35,46 @@ def complete_plane_point(
     vertex,
     world,
     live_planes,
+    Pose=None,
+    Prior=None,
 ):
     live_planes[0] = 0
-    if (
-        layout[Field.collision_vertex_mask] == 0
-        or I[world, layout[Field.collision_vertex_mask] + vertex] != 0
-    ):
+    eligible = T.alloc_var(
+        "bool",
+        init=layout[Field.collision_vertex_mask] == 0
+        or I[world, layout[Field.collision_vertex_mask] + vertex] != 0,
+    )
+    shape = T.alloc_var("int32", init=-1)
+    if Pose is not None:
+        meta = I[world, Field.shape_geometry]
+        shape = I[world, I[world, meta + S.plane_map] + 2 * vertex]
+        eligible = T.if_then_else(shape == -1, eligible, shape >= 0)
+    if eligible:
         for plane in T.serial(planes):
             st = T.alloc_local((4,), "float32")
             was_active = Active[plane, vertex, world]
             for k in T.unroll(4):
                 st[k] = State[plane, vertex, k, world]
+            body = T.alloc_var("int32", init=-1)
+            point = T.alloc_local((3,), "float32")
+            previous = T.alloc_local((3,), "float32")
+            local = T.alloc_local((3,), "float32")
+            for k in T.unroll(3):
+                point[k] = position[k]
+                previous[k] = F[world, layout[Field.old_q] + 3 * vertex + k]
+            if Pose is not None and shape >= 0:
+                body = I[world, layout[Field.vertex_body] + vertex]
+                if State[plane, vertex, 7, world] > 0:
+                    for k in T.unroll(3):
+                        local[k] = State[plane, vertex, 4 + k, world]
+                    transform_point(Pose, world, body, local, point)
+                    transform_point(Prior, world, body, local, previous)
             if mode != "prediction":
                 plane_dual_point(
                     vertex,
                     world,
                     plane,
-                    position,
+                    point if Pose is not None else position,
                     st,
                     F,
                     Active,
@@ -58,13 +83,38 @@ def complete_plane_point(
                     PreviousNormals,
                     Status,
                     layout,
+                    previous=previous if Pose is not None else None,
                 )
+            sample_live = T.alloc_var("bool", init=eligible)
+            if Pose is not None and shape >= 0 and mode != "final":
+                ii = T.make_tensor(
+                    I.access_ptr("rw", offset=world * I.shape[1]),
+                    (I.shape[1],),
+                    "int32",
+                )
+                ff = T.make_tensor(
+                    F.access_ptr("rw", offset=world * F.shape[1]),
+                    (F.shape[1],),
+                    "float32",
+                )
+                normal = T.alloc_local((3,), "float32")
+                available = T.alloc_local((1,), "int32")
+                for k in T.unroll(3):
+                    normal[k] = Table[world, plane, k]
+                plane_sample(ii, ff, Pose, world, vertex, normal, local, available)
+                sample_live = available[0] > 0
+                State[plane, vertex, 7, world] = available[0]
+                if sample_live:
+                    for k in T.unroll(3):
+                        State[plane, vertex, 4 + k, world] = local[k]
+                    transform_point(Pose, world, body, local, point)
+                    transform_point(Prior, world, body, local, previous)
             if mode != "final":
                 plane_refresh_point(
                     vertex,
                     world,
                     plane,
-                    position,
+                    point if Pose is not None else position,
                     st,
                     I,
                     F,
@@ -74,6 +124,8 @@ def complete_plane_point(
                     live_planes,
                     layout,
                     mode == "prediction",
+                    previous=previous if Pose is not None else None,
+                    eligibility=sample_live if Pose is not None else None,
                 )
             if (
                 mode != "prediction"
@@ -84,7 +136,9 @@ def complete_plane_point(
                     State[plane, vertex, k, world] = st[k]
 
 
-def vertex_complete_program(mode, tile=128, update_search=True, plane_predict=False):
+def vertex_complete_program(
+    mode, tile=128, update_search=True, plane_predict=False, analytic=False
+):
     n, nf, ni, planes, worlds, blocks = (
         T.dynamic(name) for name in ("n", "nf", "ni", "planes", "worlds", "blocks")
     )
@@ -100,7 +154,7 @@ def vertex_complete_program(mode, tile=128, update_search=True, plane_predict=Fa
         Error: T.Tensor((1,), "int32"),
         Status: T.Tensor((worlds, 3), "int32"),
         Velocity: T.Tensor((worlds, n, 3), "float32"),
-        State: T.Tensor((planes, n, 4, worlds), "float32"),
+        State: T.Tensor((planes, n, 8 if analytic else 4, worlds), "float32"),
         Active: T.Tensor((planes, n, worlds), "int32"),
         Depth: T.Tensor((planes, n, worlds), "float32"),
         Table: T.Tensor((worlds, planes, 22), "float32"),
@@ -116,6 +170,22 @@ def vertex_complete_program(mode, tile=128, update_search=True, plane_predict=Fa
         Control: T.Tensor((worlds, 6), "int32"),
         Partial: T.Tensor((worlds, blocks, 2), "int32"),
         slack: T.float32,
+        BodyPose: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
+        BodyPrior: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
         color: T.int32,
     ):
         layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
@@ -234,6 +304,8 @@ def vertex_complete_program(mode, tile=128, update_search=True, plane_predict=Fa
                         vertex,
                         world,
                         live_planes,
+                        BodyPose if analytic else None,
+                        BodyPrior if analytic else None,
                     )
                     if mode != "final":
                         plane_totals[j, 0] = live_planes[0]

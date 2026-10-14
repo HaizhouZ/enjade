@@ -11,14 +11,12 @@ from vertex_lab.kernel_api import (
 from vertex_lab.kernel_api import (
     retained_make_prediction_geometry as make_prediction_geometry,
 )
-from vertex_lab.kernel_api import make_slot_geometry
 import torch
 from dataclasses import fields
 from vertex_lab.tile_types import ContactSlots
 from vertex_lab.fields import Field
 from vertex_lab.kernel_api import (
     retained_make_group_commit as make_group_commit,
-    retained_make_group_prefix as make_group_prefix,
     retained_make_group_prefix_tiles as make_group_prefix_tiles,
     retained_make_group_prefix_offsets as make_group_prefix_offsets,
     retained_make_group_scatter as make_group_scatter,
@@ -37,17 +35,20 @@ class GroupedCache:
         self.groups = max(1, self.triangles + len(w.model.collision_edges))
         self.wide = max(w.n, len(w.model.collision_edges)) >= 1 << 25
         W, P, G = (batch.size, cache.capacity, self.groups)
-        B = (P + 127) // 128
+        pages = (P + 15) // 16 + G
         self.raw = torch.empty((W, P, 4), dtype=torch.int32, device="cuda")
         self.canonical = torch.empty(
-            (W, P, 5 if self.wide else 4), dtype=torch.int32, device="cuda"
+            (W, pages * 16, 4), dtype=torch.int32, device="cuda"
         )
         self.queue = torch.empty((W, P, 2), dtype=torch.int32, device="cuda")
         self.counts = torch.empty((W, G), dtype=torch.int32, device="cuda")
-        self.offsets = torch.empty((W, G + 1), dtype=torch.int32, device="cuda")
-        self.ordinals = torch.empty_like(self.counts)
-        self.headers = torch.empty((W, G + B), dtype=torch.int32, device="cuda")
-        self.tiles = torch.empty((W, B, 2), dtype=torch.int32, device="cuda")
+        self.heads = torch.full((W, G), -1, dtype=torch.int32, device="cuda")
+        self.lengths = torch.zeros_like(self.heads)
+        self.mask = torch.zeros((W, G, 32), dtype=torch.int32, device="cuda")
+        self.changed = torch.zeros_like(self.heads)
+        self.pages = torch.empty((W, pages, 3), dtype=torch.int32, device="cuda")
+        self.free = torch.empty((W, pages), dtype=torch.int32, device="cuda")
+        self.page_state = torch.zeros((W, 3), dtype=torch.int32, device="cuda")
         self.sizes = torch.zeros((W, 2), dtype=torch.int32, device="cuda")
         self.commit = make_group_commit(
             W,
@@ -59,36 +60,40 @@ class GroupedCache:
             sum((x[1] for x in w.tree_specs)),
             self.wide,
         )
-        self.prefix_totals = None
-        self.prefix_offsets = None
-        if G > 256:
-            self.prefix_totals = torch.empty(
-                (W, (G + 255) // 256, 2), dtype=torch.int32, device="cuda"
-            )
-            batch.storage["grouped_prefix_totals"] = self.prefix_totals
-            self.prefix = make_group_prefix_tiles(W, G)
-            self.prefix_offsets = make_group_prefix_offsets(W, G)
-        else:
-            self.prefix = make_group_prefix(W, G)
-        self.scatter = make_group_scatter(W, w.n, P, G, self.wide)
+        self.prefix = make_group_prefix_tiles(W, G)
+        self.prefix_offsets = make_group_prefix_offsets(W, G, capacity=P)
+        self.scatter = make_group_scatter(
+            W, w.n, P, G, self.wide, ni=w.ni, triangles=self.triangles
+        )
         self.filter_kernel = make_group_filter(
-            W, w.n, w.ni, P, G, self.triangles, self.wide
+            W,
+            w.n,
+            w.ni,
+            P,
+            G,
+            self.triangles,
+            self.wide,
+            analytic=w.model.analytic_collision,
         )
         self.prediction = True
         self.first = False
         self.store = None
         self.geometry = None
-        for name in (
+        self.storage_names = (
             "raw",
             "canonical",
             "queue",
             "counts",
-            "offsets",
-            "ordinals",
-            "headers",
-            "tiles",
+            "heads",
+            "lengths",
+            "mask",
+            "changed",
+            "pages",
+            "free",
+            "page_state",
             "sizes",
-        ):
+        )
+        for name in self.storage_names:
             batch.storage["grouped_" + name] = getattr(self, name)
 
     def query(self, index, rows=None, sizes=None):
@@ -110,6 +115,7 @@ class GroupedCache:
             cache_cap=c.capacity,
             total_nodes=total,
             tile=128,
+            analytic=w.model.analytic_collision,
         )
         # Both rank order and subtree intervals depend only on immutable BVH
         # topology. Reuse them for prediction and every dirty query.
@@ -215,7 +221,11 @@ class GroupedCache:
             self.level_maps.append(level_map)
             extra = (level_map,)
             constants = constants | {"level_lengths": lengths}
-        kernel = factory(**constants, curved=self.batch.curved)
+        kernel = factory(
+            **constants,
+            curved=self.batch.curved,
+            analytic=self.batch.worlds[0].model.analytic_collision,
+        )
 
         def run(*args):
             kernel(*args, sizes, self.batch.search_delta, *extra)
@@ -259,14 +269,6 @@ class GroupedCache:
                     for field, value in enumerate(store.layout)
                 ),
             )
-            self.kernels[False, kind] = make_slot_geometry(
-                **config,
-                kind=kind,
-                colors=w.nc,
-                layout=store.layout,
-                cache_dat_geometry=False,
-                jobs_limit=max(1, 128 // b.size) if w.n <= 1024 else 4,
-            )
 
     def retain(self):
         b, c = (self.batch, self.cache)
@@ -275,34 +277,58 @@ class GroupedCache:
             c.vertex_dirty,
             c.node_dirty,
             self.canonical,
-            self.headers,
-            self.tiles,
+            self.heads,
+            self.lengths,
+            self.mask,
+            self.changed,
+            self.pages,
+            self.free,
+            self.page_state,
             self.raw,
             self.queue,
             self.counts,
             c.control,
+            b.count.view(b.size, 3),
         )
 
     def __call__(self, state, predict):
-        c = self.cache
-        if self.prefix_offsets is None:
-            self.prefix(c.control, self.counts, self.offsets, self.ordinals)
-        else:
-            self.prefix(
-                c.control, self.counts, self.offsets, self.ordinals, self.prefix_totals
-            )
-            self.prefix_offsets(
-                c.control, self.offsets, self.ordinals, self.prefix_totals
-            )
+        c, b = self.cache, self.batch
+        self.prefix(
+            c.control,
+            self.counts,
+            self.heads,
+            self.lengths,
+            self.changed,
+            self.canonical,
+            self.pages,
+            self.free,
+            self.page_state,
+            self.raw,
+            self.queue,
+            b.count.view(b.size, 3),
+        )
+        self.prefix_offsets(
+            c.control,
+            self.counts,
+            self.heads,
+            self.lengths,
+            self.changed,
+            self.mask,
+            self.pages,
+            self.free,
+            self.page_state,
+            b.count.view(b.size, 3),
+        )
         self.scatter(
+            b.args[0],
+            c.vertex_dirty,
             c.control,
             self.raw,
             self.queue,
-            self.offsets,
-            self.ordinals,
+            self.heads,
+            self.mask,
             self.canonical,
-            self.headers,
-            self.tiles,
+            self.pages,
             self.sizes,
         )
         self.filter_kernel(
@@ -311,8 +337,8 @@ class GroupedCache:
             state.settings,
             c.control,
             self.canonical,
-            self.headers,
-            self.tiles,
+            self.pages,
+            self.page_state,
             self.queue,
             self.sizes,
             predict,
@@ -320,17 +346,9 @@ class GroupedCache:
             self.batch.settings,
         )
         # Flatten only at the kernel ABI boundary. All callers use named views.
-        slot_args = (
-            ()
-            if self.prediction
-            else (
-                *(getattr(self.slots, field.name) for field in fields(ContactSlots)),
-                int(self.first),
-            )
-        )
         for kind in (0, 1):
-            self.kernels[self.prediction, kind](
-                self.batch.dat_i.flatten() if self.prediction else state.integers,
+            self.kernels[True, kind](
+                self.batch.dat_i.flatten(),
                 state.scalars,
                 state.positions,
                 state.count,
@@ -339,7 +357,6 @@ class GroupedCache:
                 predict,
                 self.queue,
                 self.sizes,
-                *slot_args,
                 state.dat_geometry,
                 self.batch.settings,
                 self.batch.search_motion,
@@ -355,27 +372,14 @@ class GroupedCache:
                         self.batch.relative_accept.active,
                         self.batch.relative_accept.active_count,
                         self.batch.storage["count"],
+                        self.batch.body_pose,
+                        self.batch.body_motion,
                     )
-                    if self.prediction
-                    else ()
                 ),
             )
 
     @property
     def bytes(self):
         return sum(t.numel() * t.element_size() for t in self.level_maps) + sum(
-            (
-                getattr(self, name).numel() * 4
-                for name in (
-                    "raw",
-                    "canonical",
-                    "queue",
-                    "counts",
-                    "offsets",
-                    "ordinals",
-                    "headers",
-                    "tiles",
-                    "sizes",
-                )
-            )
+            getattr(self, name).numel() * 4 for name in self.storage_names
         )

@@ -11,7 +11,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(__doc__)
 p.add_argument("--output", type=Path, required=True)
-p.add_argument("--source", type=Path, required=True)
+p.add_argument("--source", type=Path, default=ROOT / "src")
 p.add_argument("--frames", type=int)
 p.add_argument("--folds", type=int, choices=(1, 2), default=1)
 p.add_argument(
@@ -60,17 +60,61 @@ def smooth(x):
     return x * x * (3 - 2 * x)
 
 
-def second_fold(model, q, reference, hand_targets, r0, t0):
+def grasp_offset(model, hand_rotation, patch):
+    """Center the patch between the pads and insert to finger-plane clearance."""
+    hand = model.bodies[7]
+    pads = []
+    fingers = []
+    for index in (8, 9):
+        body, joint = model.bodies[index], model.joints[index - 1]
+        parent = model.bodies[joint.parent]
+        closing = -(rotation(parent.quaternion) @ rotation(joint.parent_quaternion))[
+            :, 2
+        ]
+        closing /= np.linalg.norm(closing)
+        points = body.points @ rotation(body.quaternion).T + body.translation
+        fingers.append((points - hand.translation) @ rotation(hand.quaternion))
+        triangles = points[body.triangles]
+        normals = np.cross(
+            triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
+        )
+        areas = np.linalg.norm(normals, axis=1)
+        centers = triangles.mean(axis=1)
+        facing = np.isclose((normals / areas[:, None]) @ closing, 1.0)
+        depth = centers @ closing
+        pad = facing & np.isclose(depth, depth[facing].max(), atol=1e-7, rtol=0)
+        center = np.average(centers[pad], axis=0, weights=areas[pad])
+        pads.append((center - hand.translation) @ rotation(hand.quaternion))
+    center = patch.mean(axis=0)
+    local = (patch - center) @ hand_rotation
+    midpoint = (local.min(axis=0) + local.max(axis=0)) / 2
+    offset = hand_rotation @ (midpoint - np.mean(pads, axis=0))
+    approach = hand_rotation[:, 2]
+    depth = float("inf")
+    points = np.concatenate(fingers) @ hand_rotation.T + center + offset
+    radius = model.contact.plane_radius
+    if radius < 0:
+        radius = model.contact.radius
+    for plane in model.planes:
+        closing = -float(plane[:3] @ approach)
+        if closing > 0:
+            clearance = np.min(points @ plane[:3]) - plane[3] - radius
+            depth = min(depth, clearance / closing)
+    if not np.isfinite(depth):
+        raise ValueError("Second grasp requires a plane opposing the approach")
+    return offset + depth * approach
+
+
+def second_fold(model, q, reference, hand_targets, r0):
     """Plan from accepted cloth patches; return joint targets, never edited poses."""
     rest = model.rest[: model.soft_vertex_count]
-    first = (abs(rest[:, 0] - 0.22) < 0.016) & (abs(rest[:, 1] + 0.17525) < 0.02)
     moving = (abs(rest[:, 0] - 0.55) < 0.016) & (abs(rest[:, 1] + 0.17525) < 0.02)
     receiving = (abs(rest[:, 0] - 0.22) < 0.016) & (abs(rest[:, 1] - 0.17525) < 0.02)
-    if not all(mask.any() for mask in (first, moving, receiving)):
-        raise ValueError("Cloth resolution must sample all three grasp patches")
+    if not all(mask.any() for mask in (moving, receiving)):
+        raise ValueError("Cloth resolution must sample both second-fold patches")
     source = q[: len(rest)][moving].mean(0).astype(float)
     destination = q[: len(rest)][receiving].mean(0).astype(float)
-    tool_offset = t0 - rest[first].mean(0)
+    tool_offset = grasp_offset(model, r0, q[: len(rest)][moving].astype(float))
     grab = source + tool_offset
     end = destination + tool_offset
     travel = end - grab
@@ -213,7 +257,7 @@ def main():
     for frame in range(1, a.frames + 1):
         if a.folds == 2 and frame == 601:
             meta["second_fold"] = second_fold(
-                m, positions[-1], reference, hand_targets, r0, t0
+                m, positions[-1], reference, hand_targets, r0
             )
             (out / "run.json").write_text(json.dumps(meta, indent=2))
             np.savez_compressed(

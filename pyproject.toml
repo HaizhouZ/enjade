@@ -20,5 +20,6 @@ render = ["Pillow>=10"]
 where = ["src"]
 
 [tool.setuptools.package-data]
+"vertex_lab" = ["*.cuh"]
 "vertex_lab.aot" = ["artifacts/*.json", "artifacts/*.so"]
-"vertex_lab.burst" = ["*.json", "bsr/*.cu", "common/*.cuh", "owner/*.cu", "owner/*.cuh", "artifacts/*.json", "artifacts/*.so"]
+"vertex_lab.burst" = ["bsr/*.cu", "bsr/*.cuh", "common/*.cuh", "artifacts/*.json", "artifacts/*.so"]

@@ -16,7 +16,7 @@ class PlaneStore:
         self.q = batch.args[2].view(batch.size, w.n, 3)
         self.status = batch.storage["count"]
         shapes = {
-            "plane_state": (self.planes, w.n, 4),
+            "plane_state": (self.planes, w.n, 8 if w.model.analytic_collision else 4),
             "plane_active": (self.planes, w.n),
             "plane_depth": (self.planes, w.n),
             "plane_old_normals": (self.planes, 3),

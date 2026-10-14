@@ -2,10 +2,12 @@
 """Rigid CSR rows run in parallel within fixed per-proxy reduction blocks."""
 
 import tilelang.language.common as T
+from .tile_contact_point import corner_position, corner_direction
 from .fields import Field
 from .precompute_math import sym_index
 from .tile_types import PlaneContacts, LocalSystem
 from .tile_plane_store import plane_force
+from .tile_shape_plane import plane_positions
 from .tile_body_math import point_jacobian, point_direction, quaternion_matrix, inverse6
 
 
@@ -24,6 +26,8 @@ def body_contact(
     SlotWeights,
     ContactData,
     ContactResponse,
+    ContactInputs,
+    ContactSources,
     PcgDirection,
     layout,
     body,
@@ -34,9 +38,9 @@ def body_contact(
     mode,
     cached,
     accum,
-    witnesses=False,
+    analytic=False,
 ):
-    entry = I[layout[Field.contact_inc] + pos]
+    entry = ContactSources[pos]
     slot, corner = entry // 4, entry % 4
     first = T.alloc_var("int32", init=4)
     weight = T.alloc_var("float32", init=0)
@@ -48,8 +52,18 @@ def body_contact(
         if v >= 0 and I[layout[Field.vertex_body] + v] == body:
             first = T.min(first, h)
             weight += SlotWeights[w, h, slot]
-            for i in T.unroll(3):
-                lever[i] += SlotWeights[w, h, slot] * (Q[v, i] - BodyPose[w, body, i])
+            if analytic:
+                point = T.alloc_local((3,), "float32")
+                corner_position(ContactData, BodyPose, Q, w, slot, h, v, point)
+                for i in T.unroll(3):
+                    lever[i] += SlotWeights[w, h, slot] * (
+                        point[i] - BodyPose[w, body, i]
+                    )
+            else:
+                for i in T.unroll(3):
+                    lever[i] += SlotWeights[w, h, slot] * (
+                        Q[v, i] - BodyPose[w, body, i]
+                    )
     if corner == first:
         J = T.alloc_local((3, 6), "float32")
         point_jacobian(lever, J)
@@ -58,37 +72,54 @@ def body_contact(
         K = T.alloc_local((3, 3), "float32")
         for i in T.unroll(3):
             for j in T.unroll(3):
-                K[i, j] = (
-                    T.float32(i == j) * ContactResponse[w, 3, slot]
-                    + ContactResponse[w, 4, slot]
-                    * ContactData[w, 6 + sym_index(i, j, 3), slot]
-                )
+                K[i, j] = ContactInputs[w, slot, 11 + sym_index(i, j, 3)]
         relative = T.alloc_local((3,), "float32")
         force = T.alloc_local((3,), "float32")
-        if mode != "init" and not cached:
-            for i in T.unroll(3):
-                relative[i] = 0
-            for h in T.unroll(4):
-                v = SlotIds[w, h, slot]
-                if v >= 0:
-                    p = T.alloc_local((3,), "float32")
-                    point_direction(
-                        v,
-                        I,
-                        layout,
-                        Q,
-                        BodyPose,
-                        PcgDirection,
-                        w,
-                        soft_n,
-                        bodies,
-                        p,
-                    )
-                    for i in T.unroll(3):
-                        relative[i] += SlotWeights[w, h, slot] * p[i]
+        if mode != "init":
+            if cached:
+                for i in T.unroll(3):
+                    relative[i] = ContactResponse[w, i, slot]
+            else:
+                for i in T.unroll(3):
+                    relative[i] = 0
+                for h in T.unroll(4):
+                    v = SlotIds[w, h, slot]
+                    if v >= 0:
+                        p = T.alloc_local((3,), "float32")
+                        if analytic:
+                            corner_direction(
+                                ContactData,
+                                BodyPose,
+                                Q,
+                                I,
+                                layout,
+                                PcgDirection,
+                                w,
+                                slot,
+                                h,
+                                v,
+                                soft_n,
+                                bodies,
+                                p,
+                            )
+                        else:
+                            point_direction(
+                                v,
+                                I,
+                                layout,
+                                Q,
+                                BodyPose,
+                                PcgDirection,
+                                w,
+                                soft_n,
+                                bodies,
+                                p,
+                            )
+                        for i in T.unroll(3):
+                            relative[i] += SlotWeights[w, h, slot] * p[i]
         for i in T.unroll(3):
-            if mode == "init" or cached:
-                force[i] = ContactResponse[w, i, slot]
+            if mode == "init":
+                force[i] = ContactInputs[w, slot, 8 + i]
             else:
                 force[i] = 0
                 for j in T.unroll(3):
@@ -126,61 +157,143 @@ def body_plane(
     tangent=None,
     tangent_offset=0,
     publish_tangent=None,
+    Prior=None,
 ):
-    cf = T.alloc_local((3,), "float32")
-    ch = T.alloc_local((3, 3), "float32")
-    lever = T.alloc_local((3,), "float32")
-    J = T.alloc_local((3, 6), "float32")
-    for i in T.unroll(3):
-        cf[i] = 0
-        lever[i] = Q[vertex, i] - BodyPose[w, body, i]
-        for j in T.unroll(3):
-            ch[i, j] = 0
-    if tangent is not None:
-        for i in T.unroll(3):
-            for j in T.unroll(3):
-                ch[i, j] = tangent[vertex - tangent_offset, sym_index(i, j, 3)]
+    if Prior is not None:
+        for plane in T.serial(planes):
+            if PlaneActive[plane, vertex, w] != 0:
+                cf = T.alloc_local((3,), "float32")
+                ch = T.alloc_local((3, 3), "float32")
+                point = T.alloc_local((3,), "float32")
+                previous = T.alloc_local((3,), "float32")
+                lever = T.alloc_local((3,), "float32")
+                J = T.alloc_local((3, 6), "float32")
+                plane_positions(
+                    I,
+                    F,
+                    Q,
+                    BodyPose,
+                    Prior,
+                    PlaneState,
+                    w,
+                    plane,
+                    vertex,
+                    point,
+                    previous,
+                )
+                for i in T.unroll(3):
+                    cf[i] = 0
+                    lever[i] = point[i] - BodyPose[w, body, i]
+                    for j in T.unroll(3):
+                        ch[i, j] = 0
+                point_jacobian(lever, J)
+                if tangent is not None:
+                    for i in T.unroll(3):
+                        for j in T.unroll(3):
+                            ch[i, j] = tangent[
+                                vertex - tangent_offset, 6 * plane + sym_index(i, j, 3)
+                            ]
+                else:
+                    plane_force(
+                        vertex,
+                        w,
+                        PlaneContacts(
+                            PlaneState, PlaneActive, PlaneDepth, PlaneTable, planes
+                        ),
+                        F,
+                        Q,
+                        layout,
+                        LocalSystem(cf, ch),
+                        point,
+                        previous,
+                        plane,
+                    )
+                if publish_tangent is not None:
+                    for i in T.unroll(3):
+                        for j in T.unroll(i, 3):
+                            publish_tangent[
+                                vertex - soft_n, 6 * plane + sym_index(i, j, 3)
+                            ] = ch[i, j]
+                if mode != "init":
+                    direction = T.alloc_local((3,), "float32")
+                    for i in T.unroll(3):
+                        j, k = (i + 1) % 3, (i + 2) % 3
+                        direction[i] = (
+                            PcgDirection[soft_n + 2 * body, i, w]
+                            + PcgDirection[soft_n + 2 * body + 1, j, w] * lever[k]
+                            - PcgDirection[soft_n + 2 * body + 1, k, w] * lever[j]
+                        )
+                    for i in T.unroll(3):
+                        cf[i] = 0
+                        for j in T.unroll(3):
+                            cf[i] += ch[i, j] * direction[j]
+                for a in T.unroll(6):
+                    for i in T.unroll(3):
+                        accum[a] += J[i, a] * cf[i]
+                    if mode == "init":
+                        for b in T.unroll(a, 6):
+                            for i in T.unroll(3):
+                                for j in T.unroll(3):
+                                    accum[6 + sym_index(a, b, 6)] += (
+                                        J[i, a] * ch[i, j] * J[j, b]
+                                    )
     else:
-        plane_force(
-            vertex,
-            w,
-            PlaneContacts(PlaneState, PlaneActive, PlaneDepth, PlaneTable, planes),
-            F,
-            Q,
-            layout,
-            LocalSystem(cf, ch),
-        )
-    if publish_tangent is not None:
-        for i in T.unroll(3):
-            for j in T.unroll(i, 3):
-                publish_tangent[vertex - soft_n, sym_index(i, j, 3)] = ch[i, j]
-    point_jacobian(lever, J)
-    if mode != "init":
-        p = T.alloc_local((3,), "float32")
-        point_direction(
-            vertex,
-            I,
-            layout,
-            Q,
-            BodyPose,
-            PcgDirection,
-            w,
-            soft_n,
-            bodies,
-            p,
-        )
+        cf = T.alloc_local((3,), "float32")
+        ch = T.alloc_local((3, 3), "float32")
+        lever = T.alloc_local((3,), "float32")
+        J = T.alloc_local((3, 6), "float32")
         for i in T.unroll(3):
             cf[i] = 0
+            lever[i] = Q[vertex, i] - BodyPose[w, body, i]
             for j in T.unroll(3):
-                cf[i] += ch[i, j] * p[j]
-    for a in T.unroll(6):
-        for i in T.unroll(3):
-            accum[a] += J[i, a] * cf[i]
-        if mode == "init":
-            for b in T.unroll(a, 6):
-                for i in T.unroll(3):
-                    for j in T.unroll(3):
-                        accum[6 + sym_index(a, b, 6)] += J[i, a] * ch[i, j] * J[j, b]
+                ch[i, j] = 0
+        if tangent is not None:
+            for i in T.unroll(3):
+                for j in T.unroll(3):
+                    ch[i, j] = tangent[vertex - tangent_offset, sym_index(i, j, 3)]
+        else:
+            plane_force(
+                vertex,
+                w,
+                PlaneContacts(PlaneState, PlaneActive, PlaneDepth, PlaneTable, planes),
+                F,
+                Q,
+                layout,
+                LocalSystem(cf, ch),
+            )
+        if publish_tangent is not None:
+            for i in T.unroll(3):
+                for j in T.unroll(i, 3):
+                    publish_tangent[vertex - soft_n, sym_index(i, j, 3)] = ch[i, j]
+        point_jacobian(lever, J)
+        if mode != "init":
+            p = T.alloc_local((3,), "float32")
+            point_direction(
+                vertex,
+                I,
+                layout,
+                Q,
+                BodyPose,
+                PcgDirection,
+                w,
+                soft_n,
+                bodies,
+                p,
+            )
+            for i in T.unroll(3):
+                cf[i] = 0
+                for j in T.unroll(3):
+                    cf[i] += ch[i, j] * p[j]
+        for a in T.unroll(6):
+            for i in T.unroll(3):
+                accum[a] += J[i, a] * cf[i]
+            if mode == "init":
+                for b in T.unroll(a, 6):
+                    for i in T.unroll(3):
+                        for j in T.unroll(3):
+                            accum[6 + sym_index(a, b, 6)] += (
+                                J[i, a] * ch[i, j] * J[j, b]
+                            )
 
 
 @T.macro
@@ -331,9 +444,7 @@ def body_publish(
         PcgProducts[0, offset + body, w] = dot
 
 
-def body_chunks_program(mode, cached=False, witnesses=False):
-    if witnesses:
-        raise ValueError("Only the native triangle contact ABI is supported")
+def body_chunks_program(mode, cached=False, analytic=False):
     threads = 32
     worlds, n, ni, nf, cap, bodies, chunks, size, plane_storage = (
         T.dynamic(x)
@@ -350,6 +461,7 @@ def body_chunks_program(mode, cached=False, witnesses=False):
         )
     )
     plane_vertices = T.dynamic("plane_vertices")
+    plane_channels = T.dynamic("plane_channels")
     channels = 27 if mode == "init" else 6
 
     @T.prim_func
@@ -358,18 +470,24 @@ def body_chunks_program(mode, cached=False, witnesses=False):
         AllF: T.Tensor((worlds, nf), "float32"),
         AllQ: T.Tensor((worlds, 3 * n), "float32"),
         BodyPose: T.Tensor((worlds, bodies, 7), "float32"),
+        BodyPrior: T.Tensor((worlds, bodies, 7), "float32"),
         BodyChunks: T.Tensor((chunks, 3), "int32"),
         BodyPartial: T.Tensor((worlds, chunks, 27), "float32"),
         SlotIds: T.Tensor((worlds, 4, cap), "int32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
-        ContactData: T.Tensor((worlds, 16, cap), "float32"),
+        ContactData: T.Tensor((worlds, 32 if analytic else 16, cap), "float32"),
         ContactResponse: T.Tensor((worlds, 5, cap), "float32"),
+        ContactInputs: T.Tensor((worlds, cap, 20), "float32"),
+        ContactSources: T.Tensor((worlds, 8 * cap), "int32"),
+        ContactEnds: T.Tensor((worlds, n), "int32"),
         PcgDirection: T.Tensor((size, 3, worlds), "float32"),
-        PlaneState: T.Tensor((plane_storage, n, 4, worlds), "float32"),
+        PlaneState: T.Tensor(
+            (plane_storage, n, 8 if analytic else 4, worlds), "float32"
+        ),
         PlaneActive: T.Tensor((plane_storage, n, worlds), "int32"),
         PlaneDepth: T.Tensor((plane_storage, n, worlds), "float32"),
         PlaneTable: T.Tensor((worlds, plane_storage, 22), "float32"),
-        BodyPlaneTangent: T.Tensor((worlds, plane_vertices, 6), "float32"),
+        BodyPlaneTangent: T.Tensor((worlds, plane_vertices, plane_channels), "float32"),
         planes: T.int32,
     ):
         layout = T.make_tensor(AllI.access_ptr("rw"), (ni,), "int32")
@@ -380,9 +498,16 @@ def body_chunks_program(mode, cached=False, witnesses=False):
             Q = T.make_tensor(
                 AllQ.access_ptr("rw", offset=w * 3 * n), (n, 3), "float32"
             )
+            contact_sources = T.make_tensor(
+                ContactSources.access_ptr("rw", offset=w * 8 * cap),
+                (8 * cap,),
+                "int32",
+            )
             tangent_cache = T.make_tensor(
-                BodyPlaneTangent.access_ptr("rw", offset=w * plane_vertices * 6),
-                (plane_vertices, 6),
+                BodyPlaneTangent.access_ptr(
+                    "rw", offset=w * plane_vertices * plane_channels
+                ),
+                (plane_vertices, plane_channels),
                 "float32",
             )
             values = T.alloc_fragment((threads, channels), "float32")
@@ -399,7 +524,7 @@ def body_chunks_program(mode, cached=False, witnesses=False):
                     accum[i] = 0
                 if vertex < end:
                     lo = I[layout[Field.contact_offsets] + vertex]
-                    hi = I[layout[Field.contact_offsets] + vertex + 1]
+                    hi = ContactEnds[w, vertex]
                     for idx in T.serial(T.ceildiv(hi - lo, threads)):
                         pos = lo + idx * threads + lane
                         if pos < hi:
@@ -411,6 +536,8 @@ def body_chunks_program(mode, cached=False, witnesses=False):
                                 SlotWeights,
                                 ContactData,
                                 ContactResponse,
+                                ContactInputs,
+                                contact_sources,
                                 PcgDirection,
                                 layout,
                                 body,
@@ -421,7 +548,7 @@ def body_chunks_program(mode, cached=False, witnesses=False):
                                 mode,
                                 cached,
                                 accum,
-                                witnesses,
+                                analytic,
                             )
                     if planes > 0 and lane == 0:
                         body_plane(
@@ -444,6 +571,7 @@ def body_chunks_program(mode, cached=False, witnesses=False):
                             mode,
                             accum,
                             publish_tangent=tangent_cache if mode == "init" else None,
+                            Prior=BodyPrior if analytic else None,
                         )
                 for i in T.unroll(channels):
                     values[lane, i] = accum[i]

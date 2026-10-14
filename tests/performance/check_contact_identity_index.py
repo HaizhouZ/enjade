@@ -1,0 +1,108 @@
+"""Exact-key collisions, duplicate insertion, full-width carriers and overflow."""
+
+# ruff: noqa: E402
+import sys
+
+sys.path.insert(0, "src")
+import numpy as np
+import torch
+import tilelang.language as T
+from vertex_lab.tile_backend import jit
+from vertex_lab.tile_contact_dedup import stage_response
+from vertex_lab.tile_types import ContactPair
+
+
+@jit
+def program():
+    n, cap = T.dynamic("n cap")
+
+    @T.prim_func
+    def main(
+        Records: T.Tensor((n, 4), "int32"),
+        Heads: T.Tensor((1, 4 * cap + 2), "int32"),
+        Geometry: T.Tensor((1, cap, 12), "float32"),
+        Count: T.Tensor((3,), "int32"),
+    ):
+        with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
+            row = block * 128 + T.get_thread_binding()
+            if row < n:
+                key = T.alloc_local((2,), "int32")
+                support = T.alloc_local((2,), "int32")
+                ids = T.alloc_local((4,), "int32")
+                weights = T.alloc_local((4,), "float32")
+                normal = T.alloc_local((3,), "float32")
+                for h in T.unroll(2):
+                    key[h], support[h] = Records[row, h], Records[row, 2 + h]
+                for h in T.unroll(4):
+                    ids[h], weights[h] = -1, 0
+                weights[0], weights[1] = 1, -1
+                for k in T.unroll(3):
+                    normal[k] = T.if_then_else(k == 2, 1, 0)
+                pair = ContactPair(0, 0, 0, ids, weights, normal)
+                stage_response(
+                    Count,
+                    pair,
+                    key,
+                    T.float32(key[0] + 1),
+                    0,
+                    Heads,
+                    Geometry,
+                    Count,
+                    support_given=support,
+                )
+
+    return main
+
+
+def hash_(a, b, cap):
+    v = ((a * 73856093) ^ (b * 19349663)) & 0xFFFFFFFF
+    v ^= v >> 16
+    v = v * 2246822507 & 0xFFFFFFFF
+    v ^= v >> 13
+    return v % cap
+
+
+fn = program()
+cap = 8
+keys = [(a, 10000 + a) for a in range(1, 1000) if hash_(a, 10000 + a, cap) == 0][
+    : cap + 1
+]
+assert len(keys) == cap + 1
+heads = torch.empty((1, 4 * cap + 2), device="cuda", dtype=torch.int32)
+geometry = torch.zeros((1, cap, 12), device="cuda")
+count = torch.zeros(3, device="cuda", dtype=torch.int32)
+rng = np.random.default_rng(17)
+for unique in (1, cap, cap + 1):
+    records = np.array(
+        [
+            [*key, 100000000 + copy, 200000000 + copy]
+            for key in keys[:unique]
+            for copy in range(32)
+        ],
+        np.int32,
+    )
+    for repeat in range(8):
+        heads.fill_(-1)
+        heads[0, 4 * cap] = 0
+        geometry.view(torch.int32)[:, :, 8:10] = -1
+        count.zero_()
+        values = torch.tensor(records[rng.permutation(len(records))], device="cuda")
+        fn(values, heads, geometry, count)
+        h = heads.cpu().numpy()[0]
+        g = geometry.cpu().numpy()[0]
+        occupied = h[3 * cap : 3 * cap + h[4 * cap]]
+        actual = [tuple(h[2 * i : 2 * i + 2]) for i in occupied]
+        assert len(actual) == len(set(actual)) == min(unique, cap)
+        assert int(count[2]) == int(unique > cap)
+        if unique <= cap:
+            assert set(actual) == set(keys[:unique])
+        for i, key in zip(occupied, actual):
+            assert g[i, 7] == key[0] + 1
+            # Stored word order is b then a; full32-bit references survive.
+            np.testing.assert_array_equal(
+                g[i, 8:10].view(np.int32), [200000000, 100000000]
+            )
+    print(
+        dict(unique=unique, duplicates=unique * 31, replays=8, overflow=unique > cap),
+        flush=True,
+    )

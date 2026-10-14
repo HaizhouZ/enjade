@@ -44,9 +44,11 @@ def load_urdf(
     packages=None,
     stiffness=1e5,
     length_scale=0.1,
+    analytic=False,
 ):
     """Load collision geometry/inertia and passive joints, with explicit live drives."""
     import trimesh
+    from .primitive import Primitive
 
     path = Path(path).resolve()
     root = ET.parse(path).getroot()
@@ -177,6 +179,8 @@ def load_urdf(
     body_t = []
     for leader, members in grouped.items():
         meshes = []
+        primitives, collision_faces = [], []
+        face_offset = 0
         inertials = []
         for name in members:
             node = links[name]
@@ -220,20 +224,31 @@ def load_urdf(
                 if geometry is None or len(geometry) != 1:
                     raise ValueError("Invalid collision geometry")
                 g = geometry[0]
+                primitive = None
                 if g.tag == "box":
                     mesh = trimesh.creation.box(
                         extents=positive(vector(g.get("size"), [0, 0, 0]))
                     )
+                    if analytic:
+                        primitive = Primitive.box(
+                            vector(g.get("size"), [0, 0, 0]) * 0.5
+                        )
                 elif g.tag == "sphere":
                     mesh = trimesh.creation.icosphere(
                         subdivisions=2, radius=positive(float(g.attrib["radius"]))
                     )
+                    if analytic:
+                        primitive = Primitive.sphere(float(g.attrib["radius"]))
                 elif g.tag == "cylinder":
                     mesh = trimesh.creation.cylinder(
                         radius=positive(float(g.attrib["radius"])),
                         height=positive(float(g.attrib["length"])),
                         sections=16,
                     )
+                    if analytic:
+                        primitive = Primitive.cylinder(
+                            float(g.attrib["radius"]), float(g.attrib["length"]) * 0.5
+                        )
                 elif g.tag == "mesh":
                     filename = g.attrib["filename"]
                     if filename.startswith("package://"):
@@ -249,7 +264,17 @@ def load_urdf(
                     mesh.apply_scale(vector(g.get("scale"), [1, 1, 1]))
                 else:
                     raise ValueError(f"Unsupported collision geometry: {g.tag}")
-                mesh.apply_transform(Tlink @ origin(collision.find("origin")))
+                transform = Tlink @ origin(collision.find("origin"))
+                if primitive is not None:
+                    primitives.append(
+                        primitive.transformed(transform[:3, :3], transform[:3, 3])
+                    )
+                else:
+                    collision_faces.extend(
+                        range(face_offset, face_offset + len(mesh.faces))
+                    )
+                face_offset += len(mesh.faces)
+                mesh.apply_transform(transform)
                 meshes.append(mesh)
         static = fixed_base and leader == base
         if not meshes and static:
@@ -293,6 +318,8 @@ def load_urdf(
             translation=center,
             quaternion=quat(R),
             name=leader,
+            primitives=[p.transformed(R.T, -R.T @ center) for p in primitives],
+            collision_faces=collision_faces if analytic else None,
         )
         bi = len(bodies)
         bodies.append(body)

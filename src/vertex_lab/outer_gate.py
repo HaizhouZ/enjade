@@ -50,7 +50,9 @@ class OuterGate:
             if len(self.local.local_names) > 1
             else None
         )
-        self.measure_kernel = _programs["tile_outer_gate.outer_metrics_program"]()
+        self.measure_kernel = _programs["tile_outer_gate.outer_metrics_program"](
+            w.model.analytic_collision
+        )
         self.control_kernel = _programs["tile_outer_gate.outer_control_program"]()
         slots = b.contact_slots.tensors
         plane = owner.complete.plane
@@ -64,7 +66,7 @@ class OuterGate:
             owner.trial,
             owner.anchor,
             b.args[1].view(b.size, w.nf),
-            *(slots[k] for k in ("ids", "weights", "data", "state", "episode", "rows")),
+            *(slots[k] for k in ("ids", "weights", "data", "state", "rows")),
             b.storage["count"],
             plane.plane_state,
             plane.plane_active,
@@ -74,6 +76,9 @@ class OuterGate:
             j.multiplier if j else dummy(12),
             j.params if j else dummy(3),
             self.metrics,
+            b.args[0].view(b.size, w.ni),
+            self.local.values["BodyPose"],
+            self.local.values["BodyPrior"],
             w.model.soft_vertex_count,
             int(w.header[Field.old_q]),
             w.model.units_per_meter,

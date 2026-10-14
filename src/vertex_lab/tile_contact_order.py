@@ -24,12 +24,6 @@ def identity_greater(keys, world, a, b):
         or (
             keys[world, 0, sa] == keys[world, 0, sb]
             and keys[world, 1, sa] == keys[world, 1, sb]
-            and keys[world, 2, sa] > keys[world, 2, sb]
-        )
-        or (
-            keys[world, 0, sa] == keys[world, 0, sb]
-            and keys[world, 1, sa] == keys[world, 1, sb]
-            and keys[world, 2, sa] == keys[world, 2, sb]
             and a % 4 > b % 4
         )
     )
@@ -50,58 +44,100 @@ def order_vertex(
     world,
     vertex,
     preserve_csr=False,
+    workers=1,
+    lane=0,
 ):
     if vertex < n and control[world, 3] != 0:
         lo = integers[world, layout[Field.contact_offsets] + vertex]
         hi = integers[world, layout[Field.contact_offsets] + vertex + 1]
-        kept = T.alloc_var("int32", init=0)
-        for old in T.serial(
-            old_offsets[world, 1, vertex], old_offsets[world, 1, vertex + 1]
+        # An unchanged span with no births still contains every old entry.
+        # No other publisher writes these preserved physical CSR entries.
+        if (
+            not preserve_csr
+            or births[world, vertex] != 0
+            or lo != old_offsets[world, 1, vertex]
+            or hi != old_offsets[world, 1, vertex + 1]
         ):
-            entry = work[world, old]
-            if entry >= 0:
-                integers[world, layout[Field.contact_inc] + lo + kept] = entry
-                kept += 1
-        new_count = births[world, vertex]
-        # Only births lack a known order. Their workspace is separate
-        # from both surviving entries and the relocated output CSR.
-        for offset in T.serial(1, new_count):
-            entry = work[world, 4 * cap + lo + offset]
-            position = T.alloc_var("int32", init=offset)
-            searching = T.alloc_var("int32", init=1)
-            while position > 0 and searching != 0:
-                previous = work[world, 4 * cap + lo + position - 1]
-                if identity_greater(keys, world, previous, entry):
-                    work[world, 4 * cap + lo + position] = previous
-                    position -= 1
-                else:
-                    searching = 0
-            work[world, 4 * cap + lo + position] = entry
-        # Merge backwards so a shifted survivor never overwrites an
-        # unread survivor. All writes belong to this vertex's span.
-        old_index = T.alloc_var("int32", init=kept - 1)
-        new_index = T.alloc_var("int32", init=new_count - 1)
-        output = T.alloc_var("int32", init=hi - 1)
-        while new_index >= 0:
-            merged = T.alloc_var("int32", init=work[world, 4 * cap + lo + new_index])
-            take_old = T.alloc_var("int32", init=0)
-            if old_index >= 0:
-                previous = integers[world, layout[Field.contact_inc] + lo + old_index]
-                if identity_greater(keys, world, previous, merged):
-                    take_old = 1
-                    merged = previous
-            integers[world, layout[Field.contact_inc] + output] = merged
-            output -= 1
-            if take_old != 0:
-                old_index -= 1
-            else:
-                new_index -= 1
-        for pos in T.serial(lo, hi):
-            entry = integers[world, layout[Field.contact_inc] + pos]
-            rank[world, entry] = pos
-        old_offsets[world, 0, vertex] = lo
-        if vertex == n - 1:
-            old_offsets[world, 0, n] = hi
+            kept = T.alloc_var("int32", init=0)
+            old_lo = old_offsets[world, 1, vertex]
+            old_hi = old_offsets[world, 1, vertex + 1]
+            if workers > 1:
+                warp_lane = T.get_thread_binding() % 32
+                group_mask = ((T.uint32(1) << workers) - 1) << (warp_lane - lane)
+            for step in T.serial(T.ceildiv(old_hi - old_lo, workers)):
+                old = old_lo + step * workers + lane
+                survivor_entry = T.alloc_var("int32", init=-1)
+                if old < old_hi:
+                    survivor_entry = work[world, old]
+                survivor_offset = T.alloc_var("int32", init=0)
+                survivor_count = T.alloc_var("int32", init=T.int32(survivor_entry >= 0))
+                if workers > 1:
+                    mask = (
+                        T.call_extern(
+                            "uint32", "__ballot_sync", group_mask, survivor_entry >= 0
+                        )
+                        & group_mask
+                    )
+                    before = mask & ((T.uint32(1) << warp_lane) - 1)
+                    survivor_offset = T.call_extern("int32", "__popc", before)
+                    survivor_count = T.call_extern("int32", "__popc", mask)
+                if survivor_entry >= 0:
+                    integers[
+                        world, layout[Field.contact_inc] + lo + kept + survivor_offset
+                    ] = survivor_entry
+                kept += survivor_count
+            if workers > 1:
+                T.evaluate(T.call_extern("void", "__syncwarp", group_mask))
+            if lane == 0:
+                new_count = births[world, vertex]
+                # Only births lack a known order. Their workspace is separate
+                # from both surviving entries and the relocated output CSR.
+                for offset in T.serial(1, new_count):
+                    entry = work[world, 4 * cap + lo + offset]
+                    position = T.alloc_var("int32", init=offset)
+                    searching = T.alloc_var("int32", init=1)
+                    while position > 0 and searching != 0:
+                        previous = work[world, 4 * cap + lo + position - 1]
+                        if identity_greater(keys, world, previous, entry):
+                            work[world, 4 * cap + lo + position] = previous
+                            position -= 1
+                        else:
+                            searching = 0
+                    work[world, 4 * cap + lo + position] = entry
+                # Merge backwards so a shifted survivor never overwrites an
+                # unread survivor. All writes belong to this vertex's span.
+                old_index = T.alloc_var("int32", init=kept - 1)
+                new_index = T.alloc_var("int32", init=new_count - 1)
+                output = T.alloc_var("int32", init=hi - 1)
+                while new_index >= 0:
+                    merged = T.alloc_var(
+                        "int32", init=work[world, 4 * cap + lo + new_index]
+                    )
+                    take_old = T.alloc_var("int32", init=0)
+                    if old_index >= 0:
+                        previous = integers[
+                            world, layout[Field.contact_inc] + lo + old_index
+                        ]
+                        if identity_greater(keys, world, previous, merged):
+                            take_old = 1
+                            merged = previous
+                    integers[world, layout[Field.contact_inc] + output] = merged
+                    output -= 1
+                    if take_old != 0:
+                        old_index -= 1
+                    else:
+                        new_index -= 1
+            if workers > 1:
+                T.evaluate(T.call_extern("void", "__syncwarp", group_mask))
+            for step in T.serial(T.ceildiv(hi - lo, workers)):
+                pos = lo + step * workers + lane
+                if pos < hi:
+                    entry = integers[world, layout[Field.contact_inc] + pos]
+                    rank[world, entry] = pos
+        if lane == 0:
+            old_offsets[world, 0, vertex] = lo
+            if vertex == n - 1:
+                old_offsets[world, 0, n] = hi
     elif vertex < n and not preserve_csr:
         # Prediction can reuse the packed CSR; reconstruct from
         # persistent ordinals without sorting unchanged contacts.
@@ -112,12 +148,13 @@ def order_vertex(
 
 
 def serial_contact_order_program(tile=128, preserve_csr=False):
+    workers = 8 if preserve_csr else 1
     worlds, n, ni, cap = (T.dynamic(x) for x in ("worlds", "n", "ni", "cap"))
 
     @T.prim_func
     def order_contacts(
         integers: T.Tensor((worlds, ni), "int32"),
-        keys: T.Tensor((worlds, 3, cap), "int32"),
+        keys: T.Tensor((worlds, 2, cap), "int32"),
         control: T.Tensor((worlds, 4), "int32"),
         old_offsets: T.Tensor((worlds, 2, n + 1), "int32"),
         rank: T.Tensor((worlds, 4 * cap), "int32"),
@@ -125,9 +162,9 @@ def serial_contact_order_program(tile=128, preserve_csr=False):
         births: T.Tensor((worlds, n), "int32"),
     ):
         layout = T.make_tensor(integers.access_ptr("rw"), (ni,), "int32")
-        with T.Kernel(T.ceildiv(n * worlds, tile), threads=128) as block:
+        with T.Kernel(T.ceildiv(n * worlds * workers, tile), threads=128) as block:
             for lane in T.Parallel(tile):
-                task = block * tile + lane
+                task = (block * tile + lane) // workers
                 world, vertex = task % worlds, task // worlds
                 order_vertex(
                     integers,
@@ -143,6 +180,8 @@ def serial_contact_order_program(tile=128, preserve_csr=False):
                     world,
                     vertex,
                     preserve_csr,
+                    workers,
+                    lane % workers,
                 )
 
     return order_contacts
@@ -206,7 +245,7 @@ def parallel_contact_order_program(preserve_csr=False):
     @T.prim_func
     def order_contacts_parallel(
         integers: T.Tensor((worlds, ni), "int32"),
-        keys: T.Tensor((worlds, 3, cap), "int32"),
+        keys: T.Tensor((worlds, 2, cap), "int32"),
         control: T.Tensor((worlds, 4), "int32"),
         old_offsets: T.Tensor((worlds, 2, n + 1), "int32"),
         rank: T.Tensor((worlds, 4 * cap), "int32"),

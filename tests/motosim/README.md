@@ -28,7 +28,7 @@ PYTHONPATH=src .venv/bin/python tests/motosim/render.py results/motosim/two_grip
 
 迁移壳的板弯曲模量按每条内部边映射为原生输入 `B*L/(A0+A1)`，角能量系数与源模型一致；`check_inputs.py`逐边验证。`cloth_sandwich`物理接触margin为0.5mm，DAT动态运动覆盖规则不变。显式body场景在slot匹配前去重同批等价物理响应，report分别记录raw/unique physical contacts；这不减少DAT安全候选，不引入trial回溯。
 
-数值回归：`check_membrane_geometry.py`覆盖166组膜面积/力/action/逆块输入，包括64组任意方向精确共线输入；`check_contact_features.py`将真实VT/EE最近特征经生产geometry、分组和slot发布，检查旋转VV/VE、反向边及多world的唯一响应，同时核对DAT候选完全保留。`check_response_dedup.py`另检查不同法向/距离、写入排列和历史归属。
+数值回归：`check_membrane_geometry.py`覆盖166组膜面积/力/action/逆块输入，包括64组任意方向精确共线输入；当前统一身份几何检查在`tests/body/check_contact_identity_geometry.py`，历史归属与发布对照在`tests/performance/check_contact_identity.py`和`check_contact_publication.py`；旧浮点响应匹配和native resident/RF测试入口已移除。
 
 独立步长实验可用 `run.py cloth_sandwich --cheap-trial --output <新目录>` 显式安装；默认关闭，仅在测试目录实现。它同时评估8个步长，用分段法向接触功替换冻结二次模型中的法向项，不重复材料装配。`check_cheap_trial.py`核对FP64公式及冻结失败状态，实验合同见 `docs/contracts/cheap-trial-globalization-experiment.md`。当前100帧结果减轻了撞击形变，但仍未通过原形变验收，不能当作生产修复；完整非线性摩擦、刚体转动及下一轮接触几何刷新不在该评分模型的保证范围内。
 

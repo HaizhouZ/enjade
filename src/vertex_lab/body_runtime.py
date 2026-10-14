@@ -1,10 +1,9 @@
-"""Rigid buffers and bindings owned by the existing LocalPCG/dual-state runtime."""
+"""Rigid state and force/inverse assembly shared by BSR and dual-state transitions."""
 
 import numpy as np
 import torch
 from .body_model import rotation
 from vertex_lab.kernel_api import make_body_chunks, make_body_reduce
-from vertex_lab.kernel_api import make_body_action
 from vertex_lab.kernel_api import make_body_state, make_body_points
 
 
@@ -83,10 +82,16 @@ class RigidBodies:
         self.ranges = device(ranges, torch.int32)
         self.partial = torch.zeros((W, len(chunks), 27), device="cuda")
         self.plane_tangent = torch.zeros(
-            (W, len(chunks) if len(model.planes) else 1, 6), device="cuda"
+            (
+                W,
+                len(chunks) if len(model.planes) else 1,
+                6 * max(1, len(model.planes)) if model.analytic_collision else 6,
+            ),
+            device="cuda",
         )
         local.values.update(
             BodyPose=self.trial,
+            BodyPrior=self.prior,
             BodyParams=self.params,
             BodyMode=self.mode,
             BodyChunks=self.chunks,
@@ -157,16 +162,6 @@ class RigidBodies:
         self.local_owner._register(
             "body_reduce_init", make_body_reduce(**self.reduce_config, mode="init")
         )
-        self.action_config = self.config | dict(
-            products=pcg.products_count,
-            offset=pcg.body_product_offset,
-            joints=self.joints.count if self.joints else 0,
-            joint_entries=len(self.joints.entries) if self.joints else 1,
-            cached=pcg.cached_contacts,
-        )
-        self.local_owner._register(
-            "body_action", make_body_action(**self.action_config)
-        )
         config = dict(
             worlds=self.worlds,
             bodies=self.count,
@@ -205,36 +200,12 @@ class RigidBodies:
             pcg.diagnostic,
         )
 
-    def bind_rf(self, rf):
-        dummy = {
-            name: self.local_owner.values[name]
-            for name in ("RFHistory", "RFImage", "RFSeed")
-        }
-        self.local_owner.bindings["body_reduce_init"] = dummy
-        self.local_owner.bindings["body_action"] = dummy
-        self.local_owner._register(
-            "body_rf_reduce_init",
-            make_body_reduce(**self.reduce_config, mode="init", rf=True),
-        )
-        self.local_owner._register(
-            "body_rf_action", make_body_action(**self.action_config, rf=True)
-        )
-
-    def local(self, mode, rf=False, contact_prepared=False):
-        if mode == "action" and not contact_prepared:
-            self.pcg.prepare_contact_action()
-        with torch.cuda.nvtx.range("stage/local_pcg/body_" + mode):
-            if mode == "action":
-                self.local_owner._run("body_rf_action" if rf else "body_action")
-                return
-            if self.joints is not None:
-                self.joints.local(mode)
-            with torch.cuda.nvtx.range("stage/body/chunks_" + mode):
-                self.local_owner._run("body_chunks_" + mode)
-            with torch.cuda.nvtx.range("stage/body/reduce_" + mode):
-                self.local_owner._run(
-                    ("body_rf_reduce_" if rf else "body_reduce_") + mode
-                )
+    def initialize(self):
+        """Shared rigid force/inverse assembly; no rigid PCG action backend."""
+        if self.joints is not None:
+            self.joints.local("init")
+        self.local_owner._run("body_chunks_init")
+        self.local_owner._run("body_reduce_init")
 
     def state(self, mode):
         with torch.cuda.nvtx.range("stage/dual_state/body_" + mode):

@@ -65,3 +65,7 @@ class Field:
     dat_group = 59
     collision_vertices = 60
     collision_vertex_count = 61
+    shape_geometry = 62
+    vertex_shape = 63
+
+    contact_features = 64

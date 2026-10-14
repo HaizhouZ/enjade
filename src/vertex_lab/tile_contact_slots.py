@@ -2,7 +2,10 @@
 """Stable self-contact slots; scalar state is updated in place."""
 
 import tilelang.language.common as T
+from .tile_body_math import quaternion_matrix
+from .tile_contact_point import relative_position
 from .fields import Field
+from .tile_contact_identity import feature_ids
 from .tile_math import dot
 from .precompute_math import sym_index
 from .tile_types import ContactModel, ContactSlots
@@ -16,54 +19,6 @@ from vertex_lab.kernel_api import (
 EPISODE_DECAY = 0.9
 EPISODE_THRESHOLD = 0.01
 EPISODE_GAP_TOLERANCE = 64 * 2**-23
-
-
-@T.macro
-def slot_hash(kind, left, right, size):
-    return T.int32(
-        (
-            T.uint32(kind) * T.uint32(73856093)
-            ^ T.uint32(left) * T.uint32(19349663)
-            ^ T.uint32(right) * T.uint32(83492791)
-        )
-        & T.uint32(size - 1)
-    )
-
-
-@T.macro
-def find_slot(
-    kind, left, right, world, keys, table, local_table=None, local_enabled=True
-):
-    cap = keys.shape[2]
-    size = T.alloc_var("int32", init=table.shape[1])
-    if local_table is not None:
-        if local_enabled:
-            size = local_table.shape[0]
-    location = T.alloc_var("int32", init=slot_hash(kind, left, right, size))
-    slot = T.alloc_var("int32", init=-1)
-    searching = T.alloc_var("int32", init=1)
-    attempts = T.alloc_var("int32", init=0)
-    while searching != 0 and attempts < size:
-        found = T.alloc_var("int32")
-        if local_table is None:
-            found = table[world, location]
-        else:
-            if local_enabled:
-                found = local_table[location]
-            else:
-                found = table[world, location]
-        if found >= cap:
-            searching = 0
-        elif (
-            keys[world, 0, found] == kind
-            and keys[world, 1, found] == left
-            and keys[world, 2, found] == right
-        ):
-            slot = found
-            searching = 0
-        location = (location + 1) & (size - 1)
-        attempts += 1
-    return slot
 
 
 @T.macro
@@ -107,15 +62,21 @@ def publish_geometry(
     prior=None,
     markers=None,
     local_points=None,
-    friction=None,
-    damping=None,
 ):
     I, F, Settings = model.integers, model.scalars, model.settings
     colors, layout = model.colors, model.layout
     Ids, Weights, Data, State = slots.ids, slots.weights, slots.data, slots.state
     Mask, Degrees = slots.mask, slots.degrees
-    mu = Settings[world, 2] if friction is None else friction
-    eta = Settings[world, 3] if damping is None else damping
+    history_packet = T.alloc_local((8,), "float32")
+    if born != 0:
+        for k in T.unroll(8):
+            history_packet[k] = 0
+        history_packet[7] = 1
+    else:
+        for packet in T.unroll(2):
+            T.evaluate(T.call_extern("void","contact_load4",T.address_of(history_packet[4*packet]),T.address_of(State[world,slot,4*packet])))
+    mu = Settings[world, 2]
+    eta = Settings[world, 3]
     if Data.shape[1] > 16:
         for corner in T.unroll(4):
             if markers is None:
@@ -124,37 +85,40 @@ def publish_geometry(
                 Data[world, 16 + corner, slot] = markers[corner]
                 for k in T.unroll(3):
                     Data[world, 20 + 3 * corner + k, slot] = local_points[corner, k]
+    history = T.alloc_local((3,), "float32")
     tangent = T.alloc_local((3,), "float32")
     old = T.alloc_local((3,), "float32")
     weighted_old = T.alloc_local((3,), "float32")
     alignment = T.alloc_var("float32", init=0.0)
     ln = T.alloc_var("float32", init=0.0)
     for k in T.unroll(3):
-        old[k] = Data[world, 3 + k, slot]
+        old[k] = history_packet[4+k]
         weighted_old[k] = 0.0
         alignment += old[k] * normal[k]
-        ln += State[world, k, slot] * old[k]
+        ln += history_packet[k] * old[k]
     stiff = T.alloc_var("float32", init=Settings[world, 7])
     if born == 0 and alignment > 0.5:
         ln = T.max(ln, 0.0)
         for k in T.unroll(3):
-            tangent[k] = State[world, k, slot] - ln * old[k]
+            tangent[k] = history_packet[k] - ln * old[k]
         projection = dot(tangent, normal)
         for k in T.unroll(3):
             tangent[k] -= projection * normal[k]
         scale = T.min(1.0, mu * ln / T.max(T.sqrt(dot(tangent, tangent)), 1e-30))
         for k in T.unroll(3):
-            State[world, k, slot] = T.if_then_else(
+            history[k] = T.if_then_else(
                 first != 0, Settings[world, 4] * Settings[world, 6], 1.0
             ) * (ln * normal[k] + tangent[k] * scale)
         stiff = T.max(
             stiff,
-            State[world, 3, slot] * T.if_then_else(first != 0, Settings[world, 6], 1.0),
+            history_packet[3] * T.if_then_else(first != 0, Settings[world, 6], 1.0),
         )
     else:
         for k in T.unroll(3):
-            State[world, k, slot] = 0.0
-    State[world, 3, slot] = stiff
+            history[k] = 0.0
+    for k in T.unroll(3):
+        history_packet[k] = history[k]
+    history_packet[3] = stiff
     depth = T.alloc_var("float32", init=rho)
     for corner in T.unroll(4):
         vertex = ids[corner]
@@ -179,50 +143,152 @@ def publish_geometry(
                     weighted_old[k] += weight * prior[corner, k]
     for k in T.unroll(3):
         Data[world, k, slot] = weighted_old[k]
-        Data[world, 3 + k, slot] = normal[k]
-    for a in T.unroll(3):
-        for b in T.unroll(3):
-            if b >= a:
-                Data[world, 6 + sym_index(a, b, 3), slot] = normal[a] * normal[b]
+        history_packet[4+k] = normal[k]
+    if model.response is None:
+        for a in T.unroll(3):
+            for b in T.unroll(3):
+                if b >= a:
+                    Data[world, 6 + sym_index(a, b, 3), slot] = normal[a] * normal[b]
+    else:
+        if I[world, Field.contact_area_enabled] != 0:
+            for a in T.unroll(3):
+                for b in T.unroll(3):
+                    if b >= a:
+                        Data[world, 6 + sym_index(a, b, 3), slot] = (
+                            normal[a] * normal[b]
+                        )
     Data[world, 12, slot] = mu
     Data[world, 13, slot] = eta / F[world, layout[Field.dt]]
     Data[world, 14, slot] = Settings[world, 4] * T.max(depth, 0.0)
     Data[world, 15, slot] = rho
-    if born != 0:
-        for word in T.serial(T.ceildiv(colors, 32)):
-            mask = T.alloc_var("uint32", init=0)
-            for corner in T.unroll(4):
-                vertex = Ids[world, corner, slot]
-                if vertex >= 0:
-                    pc = I[world, layout[Field.particle_colors] + vertex]
-                    if pc // 32 == word:
-                        mask = mask | T.uint32(1) << pc % 32
-            Mask[word, slot, world] = mask
+    if model.response is None:
+        if born != 0 and I[world, Field.color_count] > 1:
+            for word in T.serial(T.ceildiv(colors, 32)):
+                mask = T.alloc_var("uint32", init=0)
+                for corner in T.unroll(4):
+                    vertex = Ids[world, corner, slot]
+                    if vertex >= 0:
+                        pc = I[world, layout[Field.particle_colors] + vertex]
+                        if pc // 32 == word:
+                            mask = mask | T.uint32(1) << pc % 32
+                Mask[word, slot, world] = mask
+
+    if model.response is not None:
+        Trial, Response, Inputs, Pose = model.response
+        q = T.make_tensor(
+            Trial.access_ptr("rw", offset=world * Trial.shape[1] * 3),
+            (Trial.shape[1], 3),
+            "float32",
+        )
+        x = T.alloc_local((3,), "float32")
+        for k in T.unroll(3):
+            x[k] = 0.0
+        for h in T.unroll(4):
+            if ids[h] >= 0:
+                p = T.alloc_local((3,), "float32")
+                body = T.alloc_var("int32", init=-1)
+                if markers is not None:
+                    body = markers[h] - 1
+                if body >= 0:
+                    quat = T.alloc_local((4,), "float32")
+                    rotation = T.alloc_local((3, 3), "float32")
+                    for k in T.unroll(4):
+                        quat[k] = Pose[world, body, 3 + k]
+                    quaternion_matrix(quat, rotation)
+                    for k in T.unroll(3):
+                        p[k] = Pose[world, body, k]
+                        if local_points is not None:
+                            for j in T.unroll(3):
+                                p[k] += rotation[k, j] * local_points[h, j]
+                else:
+                    for k in T.unroll(3):
+                        p[k] = q[ids[h], k]
+                for k in T.unroll(3):
+                    x[k] += weights[h] * p[k]
+        data = T.alloc_local((16,), "float32")
+        state = T.alloc_local((4,), "float32")
+        for k in T.unroll(3):
+            data[k] = weighted_old[k]
+            data[3 + k] = normal[k]
+            state[k] = history[k]
+        state[3] = stiff
+        for a in T.unroll(3):
+            for j in T.unroll(3):
+                if j >= a:
+                    data[6 + sym_index(a, j, 3)] = normal[a] * normal[j]
+        data[12] = mu
+        data[13] = eta / F[world, layout[Field.dt]]
+        data[14] = Settings[world, 4] * T.max(depth, 0.0)
+        data[15] = rho
+        response = T.alloc_local((5,), "float32")
+        evaluate_response_values(x, data, state, history_packet[7], response)
+        if I[world, Field.contact_area_enabled] != 0:
+            for k in T.unroll(5):
+                Response[world, k, slot] = response[k]
+        else:
+            packed = T.alloc_local((20,), "float32")
+            for h in T.unroll(4):
+                packed[h] = T.reinterpret(ids[h], "float32")
+                packed[4 + h] = weights[h]
+            for k in T.unroll(3):
+                packed[8 + k] = response[k]
+            for j in T.unroll(6):
+                packed[11 + j] = T.call_extern(
+                    "float32",
+                    "__fmaf_rn",
+                    response[4],
+                    data[6 + j],
+                    response[3] if j == 0 or j == 3 or j == 5 else T.float32(0),
+                )
+            for j in T.unroll(17, 20):
+                packed[j] = 0.0
+            for packet in T.unroll(5):
+                for lane in T.vectorized(4):
+                    Inputs[world, slot, packet * 4 + lane] = packed[packet * 4 + lane]
+
+    for packet in T.unroll(2):
+        T.evaluate(T.call_extern("void","contact_store4",T.address_of(State[world,slot,4*packet]),T.address_of(history_packet[4*packet])))
 
 
 @T.macro
-def publish_slot(world, row, slot, new, first, model, slots):
+def publish_primitive(
+    world, normal, ids, weights, rho, points, slot, born, first, model, slots
+):
     I, F = model.integers, model.scalars
-    layout = model.layout
-    normal = T.alloc_local((3,), "float32")
-    ids = T.alloc_local((4,), "int32")
-    weights = T.alloc_local((4,), "float32")
-    for k in T.unroll(3):
-        normal[k] = F[world, layout[Field.contact_normals] + 3 * row + k]
+    markers = T.alloc_local((4,), "int32")
+    prior = T.alloc_local((4, 3), "float32")
     for h in T.unroll(4):
-        ids[h] = I[world, layout[Field.contact_ids] + 4 * row + h]
-        weights[h] = F[world, layout[Field.contact_weights] + 4 * row + h]
+        markers[h] = 0
+        if ids[h] >= 0:
+            if h == 0 or (h == 1 and slots.keys[world, 1, slot] >= I[world, I[world, Field.contact_features]+2]):
+                body = I[world, I[world, Field.vertex_body] + ids[h]]
+                markers[h] = body + 1
+                quat = T.alloc_local((4,), "float32")
+                R = T.alloc_local((3, 3), "float32")
+                for k in T.unroll(4):
+                    quat[k] = model.prior[world, body, 3 + k]
+                quaternion_matrix(quat, R)
+                for k in T.unroll(3):
+                    prior[h, k] = model.prior[world, body, k]
+                    for j in T.unroll(3):
+                        prior[h, k] += R[k, j] * points[h, j]
+            else:
+                for k in T.unroll(3):
+                    prior[h, k] = F[world, I[world, Field.old_q] + 3 * ids[h] + k]
     publish_geometry(
         world,
         normal,
         ids,
         weights,
-        F[world, layout[Field.contact_params] + 7 * row + 5],
+        rho,
         slot,
-        new,
+        born,
         first,
         model,
         slots,
+        prior=prior,
+        markers=markers,
+        local_points=points,
     )
 
 
@@ -236,7 +302,6 @@ def finish_slot_point(
     Weights,
     Data,
     State,
-    Episode,
     Rows,
     Previous,
     layout,
@@ -244,10 +309,14 @@ def finish_slot_point(
     row,
     q_world,
     position=None,
+    pose=None,
 ):
     slot = Rows[world, row]
     if slot >= 0:
         Previous[world, row] = slot
+        history_packet = T.alloc_local((8,), "float32")
+        for packet in T.unroll(2):
+            T.evaluate(T.call_extern("void","contact_load4",T.address_of(history_packet[4*packet]),T.address_of(State[world,slot,4*packet])))
         x = T.alloc_local((3,), "float32")
         slip = T.alloc_local((3,), "float32")
         normal = T.alloc_local((3,), "float32")
@@ -257,6 +326,13 @@ def finish_slot_point(
         if position is not None:
             for k in T.unroll(3):
                 x[k] = position[k]
+        elif pose is not None:
+            positions = T.make_tensor(
+                Q.access_ptr("rw", offset=q_world * Q.shape[1] * 3),
+                (Q.shape[1], 3),
+                "float32",
+            )
+            relative_position(Data, pose, positions, Ids, Weights, world, slot, x)
         else:
             for k in T.unroll(3):
                 x[k] = 0.0
@@ -266,11 +342,11 @@ def finish_slot_point(
                     for k in T.unroll(3):
                         x[k] += Weights[world, corner, slot] * Q[q_world, v, k]
         for k in T.unroll(3):
-            normal[k] = Data[world, 3 + k, slot]
-            lam[k] = State[world, k, slot]
+            normal[k] = history_packet[4+k]
+            lam[k] = history_packet[k]
             slip[k] = x[k] - Data[world, k, slot]
         depth = Data[world, 15, slot] - dot(normal, x)
-        kn = State[world, 3, slot]
+        kn = history_packet[3]
         eff = T.if_then_else(depth < 0, depth, depth - Data[world, 14, slot])
         oldn = dot(lam, normal)
         fn = T.max(0.0, oldn + kn * eff)
@@ -284,20 +360,43 @@ def finish_slot_point(
                 tangent[k] *= limit / length
         for k in T.unroll(3):
             force[k] = normal[k] * fn + tangent[k]
-            State[world, k, slot] = force[k]
+            history_packet[k] = force[k]
             if not T.abs(force[k]) < T.infinity("float32"):
                 T.atomic_or(Counts[world, 2], 2)
         # MotoSim episode lifetime, independent of AVBD warmstart gamma.
-        Episode[world, slot] = T.if_then_else(
+        history_packet[7] = T.if_then_else(
             depth >= -EPISODE_GAP_TOLERANCE * F[world, layout[Field.length_scale]]
             or fn > 0,
             1.0,
-            Episode[world, slot] * EPISODE_DECAY,
+            history_packet[7] * EPISODE_DECAY,
         )
         if dot(force, normal) > 0:
-            State[world, 3, slot] += Settings[world, 5] * T.max(depth, 0.0)
-        if not T.abs(State[world, 3, slot]) < T.infinity("float32"):
+            history_packet[3] += Settings[world, 5] * T.max(depth, 0.0)
+        if not T.abs(history_packet[3]) < T.infinity("float32"):
             T.atomic_or(Counts[world, 2], 2)
+
+        for packet in T.unroll(2):
+            T.evaluate(T.call_extern("void","contact_store4",T.address_of(State[world,slot,4*packet]),T.address_of(history_packet[4*packet])))
+
+
+@T.macro
+def release_response(Heads, Geometry, world, entry):
+    """Unique last consumer resets atomics; the next producer overwrites payload."""
+    cap = Geometry.shape[1]
+    keys = T.make_tensor(
+        Heads.access_ptr("rw", offset=world * Heads.shape[1]),
+        (2 * cap + 1,),
+        "uint64",
+    )
+    carriers = T.make_tensor(
+        Geometry.access_ptr("rw", offset=world * cap * Geometry.shape[2]),
+        (cap * Geometry.shape[2] // 2,),
+        "uint64",
+    )
+    empty = T.reinterpret(T.int64(-1), "uint64")
+    keys[entry] = empty
+    Heads[world, 2 * cap + entry] = -1
+    carriers[entry * (Geometry.shape[2] // 2) + 4] = empty
 
 
 @T.macro
@@ -307,10 +406,10 @@ def allocate_slot(
     Rows,
     Seen,
     Control,
-    Episode,
-    OrderRank,
+    History,
     Keys,
-    InputKeys,
+    Heads,
+    source,
     Counts,
     world,
     row,
@@ -322,14 +421,58 @@ def allocate_slot(
         slot = Free[world, available - 1]
         Rows[world, row] = slot
         Seen[world, slot] = Control[world, 0]
-        Episode[world, slot] = 1.0
-        for corner in T.unroll(4):
-            OrderRank[world, 4 * slot + corner] = -1
-        for k in T.unroll(3):
-            Keys[world, k, slot] = InputKeys[world, row, k]
+        History[world, slot, 7] = 1.0
+        for k in T.unroll(2):
+            Keys[world, k, slot] = Heads[world, 2 * source + k]
         result[0] = slot
     else:
         T.atomic_or(Counts[world, 2], 1)
+
+
+@T.macro
+def publish_candidate_birth(Geometry, source, world, slot, first, model, slots):
+    slots.data[world,3,slot] = Geometry[world,source,9]
+    slots.data[world,4,slot] = Geometry[world,source,8]
+    ids = T.alloc_local((4,), "int32")
+    weights = T.alloc_local((4,), "float32")
+    normal = T.alloc_local((3,), "float32")
+    integers = T.make_tensor(model.integers.access_ptr("rw", offset=world*model.integers.shape[1]),(model.integers.shape[1],),"int32")
+    feature_ids(integers,slots.keys[world,0,slot],slots.keys[world,1,slot],ids,analytic=model.prior is not None)
+    for h in T.unroll(4):
+        weights[h] = Geometry[world,source,h]
+    for k in T.unroll(3):
+        normal[k] = Geometry[world,source,4+k]
+    if model.prior is not None and slots.keys[world, 0, slot] >= integers[integers[Field.contact_features]+2]:
+        points = T.alloc_local((4, 3), "float32")
+        for h in T.unroll(4):
+            for k in T.unroll(3):
+                points[h, k] = Geometry[world,source,10+3*h+k]
+        publish_primitive(
+            world,
+            normal,
+            ids,
+            weights,
+            model.settings[world, 0],
+            points,
+            slot,
+            1,
+            first,
+            model,
+            slots,
+        )
+    else:
+        publish_geometry(
+            world,
+            normal,
+            ids,
+            weights,
+            model.settings[world, 0],
+            slot,
+            1,
+            first,
+            model,
+            slots,
+        )
 
 
 @T.macro
@@ -338,21 +481,21 @@ def birth_slots(
     slots,
     FreeCount,
     Free,
-    Episode,
-    OrderRank,
-    InputKeys,
     Counts,
     world,
     bx,
     jobs,
     tile,
     first,
+    geometry,
+    heads,
 ):
     for step in T.serial(T.ceildiv(slots.control[world, 2], jobs * tile)):
         for j in T.Parallel(tile):
             birth = (step * jobs + bx) * tile + j
             if birth < slots.control[world, 2]:
                 row = slots.births[world, birth]
+                source = T.alloc_var("int32", init=-2 - slots.rows[world, row])
                 allocated = T.alloc_local((1,), "int32")
                 allocate_slot(
                     FreeCount,
@@ -360,23 +503,26 @@ def birth_slots(
                     slots.rows,
                     slots.seen,
                     slots.control,
-                    Episode,
-                    OrderRank,
+                    slots.state,
                     slots.keys,
-                    InputKeys,
+                    heads,
+                    source,
                     Counts,
                     world,
                     row,
                     allocated,
                 )
                 if allocated[0] >= 0:
-                    if InputKeys[world, row, 0] < 2:
-                        publish_slot(world, row, allocated[0], 1, first, model, slots)
+                    publish_candidate_birth(
+                        geometry, source, world, allocated[0], first, model, slots
+                    )
+                release_response(heads, geometry, world, source)
     if bx == 0:
         slots.control[world, 1] = T.min(Counts[world, 1], slots.keys.shape[2])
+        heads[world, 4 * slots.keys.shape[2]] = 0
 
 
-def slot_stage_program(mode, tile=128, response_dedup=False):
+def slot_stage_program(mode, tile=128, analytic=False):
     worlds, n, ni, nf, cap, size, words = (
         T.dynamic(name) for name in ("worlds", "n", "ni", "nf", "cap", "size", "words")
     )
@@ -389,13 +535,13 @@ def slot_stage_program(mode, tile=128, response_dedup=False):
         D: T.Tensor((worlds, n, 3), "float32"),
         Factors: T.Tensor((worlds, n), "float32"),
         Counts: T.Tensor((worlds, 3), "int32"),
-        InputKeys: T.Tensor((worlds, cap, 3), "int32"),
+        InputKeys: T.Tensor((worlds, cap, 2), "int32"),
         Settings: T.Tensor((worlds, 14), "float32"),
-        Keys: T.Tensor((worlds, 3, cap), "int32"),
+        Keys: T.Tensor((worlds, 2, cap), "int32"),
         Ids: T.Tensor((worlds, 4, cap), "int32"),
         Weights: T.Tensor((worlds, 4, cap), "float32"),
         Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
-        State: T.Tensor((worlds, 4, cap), "float32"),
+        State: T.Tensor((worlds, cap, 8), "float32"),
         Seen: T.Tensor((worlds, cap), "int32"),
         Free: T.Tensor((worlds, cap), "int32"),
         FreeCount: T.Tensor((worlds,), "int32"),
@@ -403,22 +549,39 @@ def slot_stage_program(mode, tile=128, response_dedup=False):
         Control: T.Tensor((worlds, 4), "int32"),
         Rows: T.Tensor((worlds, cap), "int32"),
         Births: T.Tensor((worlds, cap), "int32"),
-        Table: T.Tensor((worlds, size), "int32"),
         Mask: T.Tensor((words, cap, worlds), "uint32"),
         Degrees: T.Tensor((worlds, n + 1), "int32"),
         Cursor: T.Tensor((worlds, n), "int32"),
         H: T.Tensor((1, n, 6, worlds), "float32"),
         IncPrevious: T.Tensor((1, cap * 4, 2, worlds), "float32"),
         OrderRank: T.Tensor((worlds, cap * 4), "int32"),
-        ResponseHeads: T.Tensor((worlds, n + 1), "int32"),
-        Episode: T.Tensor((worlds, cap), "float32"),
+        ResponseHeads: T.Tensor((worlds, 4 * cap + 2), "int32"),
+        ResponseGeometry: T.Tensor((worlds, cap, T.dynamic("response_geometry_fields")), "float32"),
+        BodyPose: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
+        BodyPrior: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
         first: T.int32,
         reference: T.int32,
         jobs: T.int32,
     ):
         # Grouped worlds share header offsets; values remain runtime data.
         layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
-        model = ContactModel(I, F, Settings, words * 32, layout)
+        model = ContactModel(
+            I, F, Settings, words * 32, layout, BodyPrior if analytic else None
+        )
         slots = ContactSlots(
             Keys,
             Ids,
@@ -429,44 +592,37 @@ def slot_stage_program(mode, tile=128, response_dedup=False):
             Control,
             Rows,
             Births,
-            Table,
             Mask,
             Degrees,
         )
-        with T.Kernel(
-            T.ceildiv(n * worlds, tile) if mode in ("clear", "clear_reset") else jobs,
-            1 if mode in ("clear", "clear_reset") else worlds,
-        ) as (bx, world_block):
+        blocks = T.min(jobs, T.max(1, T.ceildiv(n, tile))) if mode in ("clear", "clear_reset") else jobs
+        with T.Kernel(blocks,worlds,threads=tile) as (bx,world_block):
             world = world_block
             if mode in ("clear", "clear_reset"):
-                for j in T.Parallel(tile):
-                    task = bx * tile + j
-                    w = task % worlds
-                    v = task // worlds
-                    if v == 0:
-                        if mode == "clear_reset":
-                            Counts[w, 0] = 0
-                            Counts[w, 1] = 0
-                            I[w, Field.candidate_count] = 0
-                            I[w, Field.contact_count] = 0
-                        if Control[w, 0] < 2147483647:
-                            Control[w, 0] += 1
-                        else:
-                            T.atomic_or(Counts[w, 2], 2)
-                        Control[w, 2] = 0
-                        Control[w, 3] = 0
-                        I[w, Field.dat_vertex_count] = 0
-                        Degrees[w, n] = 0
-                        if response_dedup:
-                            ResponseHeads[w, n] = 0
-                    if v < n:
-                        if response_dedup:
-                            ResponseHeads[w, v] = -1
-                        Degrees[w, v] = 0
-                        Cursor[w, v] = 0
-                        I[w, layout[Field.dat_mask] + v] = 0
-                        for k in T.unroll(6):
-                            H[0, v, k, w] = 0.0
+                w = world_block
+                for step in T.serial(T.ceildiv(n,jobs*tile)):
+                    for j in T.Parallel(tile):
+                        v = (step*jobs+bx)*tile+j
+                        if v == 0:
+                            if mode == "clear_reset":
+                                Counts[w, 0] = 0
+                                Counts[w, 1] = 0
+                                I[w, Field.candidate_count] = 0
+                                I[w, Field.contact_count] = 0
+                            if Control[w, 0] < 2147483647:
+                                Control[w, 0] += 1
+                            else:
+                                T.atomic_or(Counts[w, 2], 2)
+                            Control[w, 2] = 0
+                            Control[w, 3] = 0
+                            I[w, Field.dat_vertex_count] = 0
+                            Degrees[w, n] = 0
+                        if v < n:
+                            Degrees[w, v] = 0
+                            Cursor[w, v] = 0
+                            I[w, layout[Field.dat_mask] + v] = 0
+                            for k in T.unroll(6):
+                                H[0, v, k, w] = 0.0
             if mode == "retire":
                 for step in T.serial(T.ceildiv(Control[world, 1], jobs * tile)):
                     for j in T.Parallel(tile):
@@ -474,29 +630,32 @@ def slot_stage_program(mode, tile=128, response_dedup=False):
                         if row < Control[world, 1]:
                             slot = Previous[world, row]
                             if Seen[world, slot] != Control[world, 0]:
-                                free = T.atomic_add(
-                                    FreeCount[world], 1, return_prev=True
-                                )
-                                if free < cap:
-                                    Free[world, free] = slot
+                                rekey = Seen[world, slot] == -Control[world, 0]
+                                if rekey:
+                                    Seen[world,slot] = Control[world,0]
                                 else:
-                                    T.atomic_or(Counts[world, 2], 1)
-                                T.atomic_or(Control[world, 3], 1)
+                                    free = T.atomic_add(FreeCount[world],1,return_prev=True)
+                                    if free < cap:
+                                        Free[world,free] = slot
+                                    else:
+                                        T.atomic_or(Counts[world,2],1)
+                                for h in T.unroll(4):
+                                    OrderRank[world,4*slot+h] = -1
+                                T.atomic_or(Control[world,3],1)
             if mode == "birth":
                 birth_slots(
                     model,
                     slots,
                     FreeCount,
                     Free,
-                    Episode,
-                    OrderRank,
-                    InputKeys,
                     Counts,
                     world,
                     bx,
                     jobs,
                     tile,
                     first,
+                    ResponseGeometry,
+                    ResponseHeads,
                 )
             if mode == "finish":
                 if reference != 0:
@@ -526,16 +685,41 @@ def slot_stage_program(mode, tile=128, response_dedup=False):
                                 Weights,
                                 Data,
                                 State,
-                                Episode,
                                 Rows,
                                 Previous,
                                 layout,
                                 world,
                                 row,
                                 world,
+                                pose=BodyPose if analytic else None,
                             )
 
     return main
+
+
+@T.macro
+def publish_contact_inputs(Inputs, Ids, Weights, History, response, w, e):
+    """Publish the assembly view at the final response's existing boundary."""
+    packed = T.alloc_local((20,), "float32")
+    for h in T.unroll(4):
+        packed[h] = T.reinterpret(Ids[w, h, e], "float32")
+        packed[4 + h] = Weights[w, h, e]
+    for k in T.unroll(3):
+        packed[8 + k] = response[k]
+    for j in T.unroll(6):
+        packed[11 + j] = T.call_extern(
+            "float32",
+            "__fmaf_rn",
+            response[4],
+            History[w,e,4+(0 if j < 3 else 1 if j < 5 else 2)]
+            * History[w,e,4+(j if j < 3 else j - 2 if j < 5 else 2)],
+            response[3] if j == 0 or j == 3 or j == 5 else T.float32(0),
+        )
+    for j in T.unroll(17, 20):
+        packed[j] = 0.0
+    for packet in T.unroll(5):
+        for lane in T.vectorized(4):
+            Inputs[w, e, packet * 4 + lane] = packed[packet * 4 + lane]
 
 
 @T.macro
@@ -546,20 +730,18 @@ def evaluate_slot_response(
     SlotIds,
     SlotState,
     SlotWeights,
-    SlotEpisode,
     w,
     e,
     position=None,
+    pose=None,
+    result=None,
 ):
     x = T.alloc_local((3,), "float32")
-    slip = T.alloc_local((3,), "float32")
-    normal = T.alloc_local((3,), "float32")
-    lam = T.alloc_local((3,), "float32")
-    tangent = T.alloc_local((3,), "float32")
-    fc = T.alloc_local((3,), "float32")
     if position is not None:
         for k in T.unroll(3):
             x[k] = position[k]
+    elif pose is not None:
+        relative_position(ContactData, pose, Q, SlotIds, SlotWeights, w, e, x)
     else:
         for k in T.unroll(3):
             x[k] = 0.0
@@ -569,44 +751,24 @@ def evaluate_slot_response(
                 weight = SlotWeights[w, j, e]
                 for k in T.unroll(3):
                     x[k] += weight * Q[vertex, k]
-    for k in T.unroll(3):
-        slip[k] = x[k] - ContactData[w, k, e] - 0.0
-        normal[k] = ContactData[w, 3 + k, e]
-        lam[k] = SlotState[w, (3 * e + k) % 3, e]
-    depth = ContactData[w, 15, e] - dot(normal, x)
-    kn = SlotState[w, 3, e]
-    mu = ContactData[w, 12, e]
-    eta = ContactData[w, 13, e]
-    eff = T.if_then_else(depth < 0, depth, depth - ContactData[w, 14, e])
-    oldn = dot(lam, normal)
-    fn = T.max(0.0, oldn + kn * eff)
-    ns = dot(normal, slip)
-    for k in T.unroll(3):
-        tangent[k] = lam[k] - normal[k] * oldn - kn * (slip[k] - normal[k] * ns)
-    length = T.sqrt(dot(tangent, tangent))
-    limit = mu * fn
-    if length > limit and length > 0:
-        for k in T.unroll(3):
-            tangent[k] *= limit / length
-    for k in T.unroll(3):
-        fc[k] = normal[k] * fn + tangent[k]
-    active = dot(fc, normal) > 0
-    episode = SlotEpisode[w, e]
-    # Complete normal primal/Schur block: gamma*k in
-    # both projection branches. Zero force is not a
-    # reason to discard a live row's normal curvature.
-    ContactResponse[w, 3, e] = T.if_then_else(active and mu > 0, episode * kn, 0.0)
-    ContactResponse[w, 4, e] = episode * (
-        T.if_then_else(active and mu > 0, 0.0, kn)
-        + T.if_then_else(active and ns < 0, eta, 0.0)
-    )
-    for k in T.unroll(3):
-        if active and ns < 0:
-            fc[k] += -eta * ns * normal[k]
-        ContactResponse[w, k, e] = episode * fc[k]
+    data = T.alloc_local((16,), "float32")
+    state = T.alloc_local((4,), "float32")
+    value = T.alloc_local((5,), "float32")
+    for k in T.unroll(16):
+        if k >= 3 and k < 6:
+            data[k] = SlotState[w,e,k+1]
+        else:
+            data[k] = ContactData[w, k, e]
+    for k in T.unroll(4):
+        state[k] = SlotState[w, e, k]
+    evaluate_response_values(x, data, state, SlotState[w, e, 7], value)
+    for k in T.unroll(5):
+        ContactResponse[w, k, e] = value[k]
+        if result is not None:
+            result[k] = value[k]
 
 
-def slot_response_program(response_tile=128):
+def slot_response_program(response_tile=128, analytic=False):
     worlds, n, ni, cap, mask_words = (
         T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "mask_words")
     )
@@ -621,10 +783,18 @@ def slot_response_program(response_tile=128):
         color: T.int32,
         SlotRows: T.Tensor((worlds, cap), "int32"),
         SlotIds: T.Tensor((worlds, 4, cap), "int32"),
-        SlotState: T.Tensor((worlds, 4, cap), "float32"),
+        SlotState: T.Tensor((worlds, cap, 8), "float32"),
         SlotWeights: T.Tensor((worlds, 4, cap), "float32"),
         ContactCounts: T.Tensor((worlds, 3), "int32"),
-        SlotEpisode: T.Tensor((worlds, cap), "float32"),
+        BodyPose: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
+        ContactInputs: T.Tensor((worlds, cap, 20), "float32"),
         response_blocks: T.int32,
     ):
         with T.Kernel(response_blocks, worlds, threads=128) as (bx, wp):
@@ -652,15 +822,19 @@ def slot_response_program(response_tile=128):
                             count = AllI[w, 3]
                         if idx < count:
                             e = SlotRows[w, idx]
-                            if (
-                                ColorMask[color // 32, e, w] & T.uint32(1) << color % 32
-                                != 0
-                            ):
+                            active = T.alloc_var("bool", init=True)
+                            if AllI[w, Field.color_count] > 1:
+                                active = (
+                                    ColorMask[color // 32, e, w]
+                                    & T.uint32(1) << color % 32
+                                ) != 0
+                            if active:
                                 q = T.make_tensor(
                                     AllQ.access_ptr("rw", offset=w * 3 * n),
                                     (n, 3),
                                     "float32",
                                 )
+                                response = T.alloc_local((5,), "float32")
                                 evaluate_slot_response(
                                     q,
                                     ContactData,
@@ -668,9 +842,169 @@ def slot_response_program(response_tile=128):
                                     SlotIds,
                                     SlotState,
                                     SlotWeights,
-                                    SlotEpisode,
                                     w,
                                     e,
+                                    pose=BodyPose if analytic else None,
+                                    result=response,
                                 )
+                                if AllI[w, Field.contact_area_enabled] == 0:
+                                    publish_contact_inputs(
+                                        ContactInputs,
+                                        SlotIds,
+                                        SlotWeights,
+                                        SlotState,
+                                        response,
+                                        w,
+                                        e,
+                                    )
 
     return main
+
+
+def response_birth_program(analytic=False):
+    tile = 128
+    worlds, n, ni, nf, cap, size, words = (
+        T.dynamic(name) for name in ("worlds", "n", "ni", "nf", "cap", "size", "words")
+    )
+
+    @T.prim_func
+    def main(
+        I: T.Tensor((worlds, ni), "int32"),
+        F: T.Tensor((worlds, nf), "float32"),
+        Q: T.Tensor((worlds, n, 3), "float32"),
+        D: T.Tensor((worlds, n, 3), "float32"),
+        Factors: T.Tensor((worlds, n), "float32"),
+        Counts: T.Tensor((worlds, 3), "int32"),
+        InputKeys: T.Tensor((worlds, cap, 2), "int32"),
+        Settings: T.Tensor((worlds, 14), "float32"),
+        Keys: T.Tensor((worlds, 2, cap), "int32"),
+        Ids: T.Tensor((worlds, 4, cap), "int32"),
+        Weights: T.Tensor((worlds, 4, cap), "float32"),
+        Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
+        State: T.Tensor((worlds, cap, 8), "float32"),
+        Seen: T.Tensor((worlds, cap), "int32"),
+        Free: T.Tensor((worlds, cap), "int32"),
+        FreeCount: T.Tensor((worlds,), "int32"),
+        Previous: T.Tensor((worlds, cap), "int32"),
+        Control: T.Tensor((worlds, 4), "int32"),
+        Rows: T.Tensor((worlds, cap), "int32"),
+        Births: T.Tensor((worlds, cap), "int32"),
+        Mask: T.Tensor((words, cap, worlds), "uint32"),
+        Degrees: T.Tensor((worlds, n + 1), "int32"),
+        Cursor: T.Tensor((worlds, n), "int32"),
+        H: T.Tensor((1, n, 6, worlds), "float32"),
+        IncPrevious: T.Tensor((1, cap * 4, 2, worlds), "float32"),
+        OrderRank: T.Tensor((worlds, cap * 4), "int32"),
+        ResponseHeads: T.Tensor((worlds, 4 * cap + 2), "int32"),
+        ResponseGeometry: T.Tensor((worlds, cap, T.dynamic("response_geometry_fields")), "float32"),
+        BodyPose: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
+        BodyPrior: T.Tensor(
+            (
+                T.dynamic("pose_worlds"),
+                T.dynamic("pose_bodies"),
+                T.dynamic("pose_fields"),
+            ),
+            "float32",
+        ),
+        first: T.int32,
+        reference: T.int32,
+        Trial: T.Tensor((worlds, n, 3), "float32"),
+        Response: T.Tensor((worlds, 5, cap), "float32"),
+        Inputs: T.Tensor((worlds, cap, 20), "float32"),
+        jobs: T.int32,
+    ):
+        # Grouped worlds share header offsets; values remain runtime data.
+        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
+        model = ContactModel(
+            I,
+            F,
+            Settings,
+            words * 32,
+            layout,
+            BodyPrior if analytic else None,
+            (Trial, Response, Inputs, BodyPose),
+        )
+        slots = ContactSlots(
+            Keys,
+            Ids,
+            Weights,
+            Data,
+            State,
+            Seen,
+            Control,
+            Rows,
+            Births,
+            Mask,
+            Degrees,
+        )
+        with T.Kernel(jobs, worlds, threads=128) as (bx, world):
+            birth_slots(
+                model,
+                slots,
+                FreeCount,
+                Free,
+                Counts,
+                world,
+                bx,
+                jobs,
+                tile,
+                first,
+                ResponseGeometry,
+                ResponseHeads,
+            )
+
+    return main
+
+
+@T.macro
+def evaluate_response_values(x, data, state, episode, result):
+    slip = T.alloc_local((3,), "float32")
+    normal = T.alloc_local((3,), "float32")
+    lam = T.alloc_local((3,), "float32")
+    tangent = T.alloc_local((3,), "float32")
+    fc = T.alloc_local((3,), "float32")
+    for k in T.unroll(3):
+        slip[k] = x[k] - data[k] - 0.0
+        normal[k] = data[3 + k]
+        lam[k] = state[k]
+    depth = data[15] - dot(normal, x)
+    kn = state[3]
+    mu = data[12]
+    eta = data[13]
+    eff = T.if_then_else(depth < 0, depth, depth - data[14])
+    oldn = dot(lam, normal)
+    fn = T.max(0.0, oldn + kn * eff)
+    ns = dot(normal, slip)
+    for k in T.unroll(3):
+        tangent[k] = lam[k] - normal[k] * oldn - kn * (slip[k] - normal[k] * ns)
+    length = T.sqrt(dot(tangent, tangent))
+    limit = mu * fn
+    if length > limit and length > 0:
+        for k in T.unroll(3):
+            tangent[k] *= limit / length
+    for k in T.unroll(3):
+        fc[k] = normal[k] * fn + tangent[k]
+    active = dot(fc, normal) > 0
+    # Complete normal primal/Schur block: gamma*k in
+    # both projection branches. Zero force is not a
+    # reason to discard a live row's normal curvature.
+    alpha = T.alloc_var("float32")
+    beta = T.alloc_var("float32")
+    alpha = T.if_then_else(active and mu > 0, episode * kn, 0.0)
+    beta = episode * (
+        T.if_then_else(active and mu > 0, 0.0, kn)
+        + T.if_then_else(active and ns < 0, eta, 0.0)
+    )
+    result[3] = alpha
+    result[4] = beta
+    for k in T.unroll(3):
+        if active and ns < 0:
+            fc[k] += -eta * ns * normal[k]
+        result[k] = episode * fc[k]

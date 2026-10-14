@@ -23,7 +23,9 @@ def compare(reference, candidate, tensors):
         t.copy_(value)
     candidate()
     for i, (t, value) in enumerate(zip(tensors, expected)):
-        torch.testing.assert_close(t, value, rtol=0, atol=0, msg=f"buffer {i}")
+        # Cleared64-bit carrier sentinels occupy float storage as all-one bits.
+        # Compare representation, including those intentional NaN bit patterns.
+        assert torch.equal(t.view(torch.uint8), value.view(torch.uint8)), f"buffer {i}"
 
 
 def run(worlds, n):
@@ -56,12 +58,14 @@ def run(worlds, n):
         factors,
         body_factors,
         active_count,
+        floats((worlds, bodies, 7)),
+        floats((worlds, bodies, 6)),
         0,
     )
     init_args = (I, counts, sizes, previous, next_, caps, active_count)
     reset = kernel("retained_dat.integration.reset_program", (True,))
     initialize = kernel(
-        "retained_dat.tile_relative_accept.vectors_program", ("initialize",)
+        "retained_dat.tile_relative_accept.vectors_program", ("initialize", False)
     )
 
     def old_init():
@@ -106,57 +110,60 @@ def run(worlds, n):
         )
         assert torch.all(I[:, Field.candidate_count] == cap)
 
-    for dedup in (False, True):
-        args = [
-            I,
-            F,
-            floats((worlds, n, 3)),
-            D,
-            factors,
-            counts,
-            ints((worlds, cap, 3)),
-            floats((worlds, 14)),
-            ints((worlds, 3, cap)),
-            ints((worlds, 4, cap)),
-            floats((worlds, 4, cap)),
-            floats((worlds, 16, cap)),
-            floats((worlds, 4, cap)),
-            ints((worlds, cap)),
-            ints((worlds, cap)),
-            ints((worlds,)),
-            ints((worlds, cap)),
-            ints((worlds, 4)),
-            ints((worlds, cap)),
-            ints((worlds, cap)),
-            ints((worlds, 64)),
-            torch.zeros((1, cap, worlds), dtype=torch.uint32, device="cuda"),
-            ints((worlds, n + 1)),
-            ints((worlds, n)),
-            floats((1, n, 6, worlds)),
-            floats((1, 4 * cap, 2, worlds)),
-            ints((worlds, 4 * cap)),
-            ints((worlds, n + 1)),
-            floats((worlds, cap)),
-        ]
-        args[17][0, 0] = 2147483647
-        counts[:, 2] = 8
-        sizes.fill_(19)
+    heads = ints((worlds, 4 * cap + 2))
+    heads[:, 3 * cap : 4 * cap] = torch.arange(cap, device="cuda")
+    control = ints((worlds, 4))
+    control[0, 0] = 2147483647
+    args = [
+        I,
+        F,
+        floats((worlds, n, 3)),
+        D,
+        factors,
+        counts,
+        ints((worlds, cap, 2)),
+        floats((worlds, 14)),
+        ints((worlds, 2, cap)),
+        ints((worlds, 4, cap)),
+        floats((worlds, 4, cap)),
+        floats((worlds, 16, cap)),
+        floats((worlds, cap, 8)),
+        ints((worlds, cap)),
+        ints((worlds, cap)),
+        ints((worlds,)),
+        ints((worlds, cap)),
+        control,
+        ints((worlds, cap)),
+        ints((worlds, cap)),
+        torch.zeros((1, cap, worlds), dtype=torch.uint32, device="cuda"),
+        ints((worlds, n + 1)),
+        ints((worlds, n)),
+        floats((1, n, 6, worlds)),
+        floats((1, 4 * cap, 2, worlds)),
+        ints((worlds, 4 * cap)),
+        heads,
+        floats((worlds, cap, 12)),
+        floats((worlds, 1, 7)),
+        floats((worlds, 1, 7)),
+    ]
+    counts[:, 2] = 8
+    sizes.fill_(19)
 
-        def old_clear():
-            kernel("retained_dat.integration.reset_program", (False,))(I, counts, sizes)
-            kernel("tile_contact_slots.slot_stage_program", ("clear", 128, dedup))(
-                *args, 0, 0, 1
-            )
-
-        compare(
-            old_clear,
-            lambda: kernel(
-                "tile_contact_slots.slot_stage_program", ("clear_reset", 128, dedup)
-            )(*args, 0, 0, 1),
-            args + [sizes],
+    def separate_clear():
+        kernel("retained_dat.integration.reset_program", (False,))(I, counts, sizes)
+        kernel("tile_contact_slots.slot_stage_program", ("clear", 128, False))(
+            *args, 0, 0, 1
         )
-        assert int(counts[0, 2]) == 10 and torch.all(counts[1:, 2] == 8)
-        assert torch.all(sizes == 19)
+
+    compare(
+        separate_clear,
+        lambda: kernel(
+            "tile_contact_slots.slot_stage_program", ("clear_reset", 128, False)
+        )(*args, 0, 0, 1),
+        args + [sizes],
+    )
+    assert int(counts[0, 2]) == 10 and torch.all(counts[1:, 2] == 8)
+    assert torch.all(sizes == 19)
     print(
         f"PASS packed W{worlds}, N{n}: exact init/accept/clear; overflow and cache preserved",
         flush=True,

@@ -15,8 +15,8 @@ from vertex_lab.tile_nonlocal_refresh import (
 )
 
 
-def check(worlds, cap=512):
-    n = 273  # Includes a prefix-tile boundary and empty vertices.
+def check(worlds, cap=512, n=273, preserve_csr=False):
+    # Include prefix-tile boundaries, empty vertices and both CSR owners.
     layout = [0] * 55
     layout[Field.contact_offsets] = 64
     layout[Field.contact_inc] = 64 + n + 1
@@ -27,13 +27,11 @@ def check(worlds, cap=512):
     blocks = (n + 256) // 256
     shapes = dict(
         integers=(worlds, ni),
-        keys=(worlds, 3, cap),
+        keys=(worlds, 2, cap),
         ids=(worlds, 4, cap),
         control=(worlds, 4),
         counts=(worlds, 3),
         rows=(worlds, cap),
-        table=(worlds, 2 * cap),
-        table_entries=(worlds, cap + 1),
         degrees=(worlds, n + 1),
         cursor=(worlds, n),
         totals=(worlds, blocks),
@@ -44,24 +42,26 @@ def check(worlds, cap=512):
         work=(worlds, 8 * cap),
     )
     t = {k: torch.zeros(s, dtype=torch.int32, device="cuda") for k, s in shapes.items()}
+    t["integers"][:, : len(layout)].copy_(torch.tensor(layout, device="cuda"))
     t["rank"].fill_(-1)
-    t["table"].fill_(cap)
     previous = torch.zeros((1, 4 * cap, 2, worlds), device="cuda")
-    tiles = make_refresh_tiles(cap, n, ni, 256, worlds, layout)
-    scan = make_refresh_scan(cap, n, ni, 256, worlds)
-    scatter = make_refresh_scatter(cap, layout, n, ni, 128, worlds)
-    order = make_contact_order(worlds, n, ni, cap, layout)
+    tiles = make_refresh_tiles(
+        cap, n, ni, 256, worlds, layout, preserve_csr=preserve_csr
+    )
+    scan = make_refresh_scan(cap, n, ni, 256, worlds, preserve_csr=preserve_csr)
+    scatter = make_refresh_scatter(
+        cap, layout, n, ni, 128, worlds, preserve_csr=preserve_csr
+    )
+    order = make_contact_order(worlds, n, ni, cap, layout, preserve_csr=preserve_csr)
 
     def publish():
         tiles(
             t["integers"].flatten(),
             t["degrees"].flatten(),
             t["totals"],
-            t["table"],
             t["control"],
             t["old_offsets"],
             t["work"],
-            t["table_entries"],
         )
         scan(
             t["integers"].flatten(),
@@ -70,7 +70,6 @@ def check(worlds, cap=512):
             t["bases"],
             t["planes"],
             t["control"],
-            t["table_entries"],
         )
         scatter(
             t["integers"],
@@ -79,7 +78,6 @@ def check(worlds, cap=512):
             t["ids"],
             t["control"],
             t["rows"],
-            t["table"],
             t["degrees"],
             t["cursor"],
             previous,
@@ -87,7 +85,6 @@ def check(worlds, cap=512):
             t["planes"],
             t["rank"],
             t["work"],
-            t["table_entries"],
         )
         order(
             t["integers"],
@@ -105,7 +102,7 @@ def check(worlds, cap=512):
         publish()
     rng = np.random.default_rng(71)
     live = [set() for _ in range(worlds)]
-    keys = np.zeros((worlds, 3, cap), np.int32)
+    keys = np.zeros((worlds, 2, cap), np.int32)
     ids = np.full((worlds, 4, cap), -1, np.int32)
     for cycle in range(6):
         wanted = []
@@ -131,7 +128,6 @@ def check(worlds, cap=512):
             control[w, 3] = int(active != live[w])
             for slot in born:
                 keys[w, :, slot] = (
-                    slot % 2,
                     cycle * 100000000 + slot * 100003,
                     999999937 - slot,
                 )
@@ -167,9 +163,10 @@ def check(worlds, cap=512):
         previous.fill_(37)
         # Native prediction owns this packed CSR temporarily between sweeps.
         # Persistent ordering must survive unrelated prediction contents.
-        t["integers"][:, 64 : 64 + n + 1].fill_(0)
-        start = layout[Field.contact_inc]
-        t["integers"][:, start : start + 4 * cap].fill_(-73)
+        if not preserve_csr:
+            t["integers"][:, 64 : 64 + n + 1].fill_(0)
+            start = layout[Field.contact_inc]
+            t["integers"][:, start : start + 4 * cap].fill_(-73)
         saved = {k: v.clone() for k, v in t.items()}
         for repeat in range(3):
             for k, value in saved.items():
@@ -178,31 +175,8 @@ def check(worlds, cap=512):
             graph.replay()
             actual = t["integers"].cpu().numpy()
             actual_rank = t["rank"].cpu().numpy()
-            table = t["table"].cpu().numpy()
-            occupied = t["table_entries"].cpu().numpy()
             coefficients = previous.cpu().numpy()
             for w, adj in enumerate(expected):
-                locations = np.flatnonzero(table[w] < cap)
-                np.testing.assert_array_equal(
-                    np.sort(occupied[w, : occupied[w, cap]]), locations
-                )
-                assert set(table[w, locations]) == wanted[w]
-                assert len(locations) == len(wanted[w])
-                # Lookup must survive clustered keys, retirement, empty sets,
-                # full capacity and reuse of retired slot IDs in the same step.
-                for slot in wanted[w]:
-                    kind, left, right = map(int, keys[w, :, slot])
-                    location = (
-                        kind * 73856093 ^ left * 19349663 ^ right * 83492791
-                    ) & (2 * cap - 1)
-                    for _ in range(2 * cap):
-                        found = table[w, location]
-                        assert found < cap
-                        if found == slot:
-                            break
-                        location = (location + 1) & (2 * cap - 1)
-                    else:
-                        raise AssertionError("Live slot missing from lookup table")
                 offsets = np.concatenate(([0], np.cumsum([len(a) for a in adj])))
                 entries = np.array([e for a in adj for e in a], np.int32)
                 np.testing.assert_array_equal(actual[w, 64 : 64 + n + 1], offsets)
@@ -216,7 +190,7 @@ def check(worlds, cap=512):
                 assert np.all(coefficients[0, : len(entries), :, w] == 0)
         live = wanted
     print(
-        f"PASS incremental contact CSR: {worlds} worlds, capacity {cap}, 6 transitions, 3 graph replays each"
+        f"PASS incremental contact CSR: {worlds} worlds, capacity {cap}, vertices {n}, preserve {preserve_csr}, 6 transitions, 3 graph replays each"
     )
 
 
@@ -225,3 +199,6 @@ if __name__ == "__main__":
         check(worlds)
 
     check(1, cap=2048)
+
+    for worlds in (1, 8):
+        check(worlds, cap=2048, n=1057, preserve_csr=True)

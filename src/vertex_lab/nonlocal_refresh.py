@@ -43,7 +43,6 @@ class NonlocalRefresh:
                 *args,
                 self.plane.counts,
                 store.tensors["control"],
-                store.tensors["table_entries"],
             )
 
         prefix.scan = scan_with_planes
@@ -68,11 +67,9 @@ class NonlocalRefresh:
                 b.args[0],
                 b.degrees,
                 p.totals,
-                s.tensors["table"],
                 s.tensors["control"],
                 s.tensors["order_offsets"],
                 s.tensors["order_work"],
-                s.tensors["table_entries"],
             )
         with torch.cuda.nvtx.range("stage/contact_refresh/csr_prefix"):
             p.scan(b.args[0], b.count, p.totals, p.bases)
@@ -84,7 +81,6 @@ class NonlocalRefresh:
                 s.tensors["ids"],
                 s.tensors["control"],
                 s.tensors["rows"],
-                s.tensors["table"],
                 b.storage["degrees"],
                 b.storage["cursor"],
                 b.compact_local.values["ContactPrevious"],
@@ -92,7 +88,6 @@ class NonlocalRefresh:
                 self.plane.counts,
                 s.tensors["order_rank"],
                 s.tensors["order_work"],
-                s.tensors["table_entries"],
             )
         with torch.cuda.nvtx.range("stage/contact_refresh/csr_order"):
             self.order(

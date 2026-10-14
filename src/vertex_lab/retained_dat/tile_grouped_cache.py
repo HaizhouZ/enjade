@@ -1,4 +1,4 @@
-"""Canonical grouped primitive pairs; raw storage is used only during rebuild."""
+"""Incremental primary groups; clean cache pages never move."""
 
 # ruff: noqa: E741
 import tilelang.language.common as T
@@ -8,253 +8,339 @@ from vertex_lab.fields import Field
 from .radius import local_pair_radius
 
 
+@T.macro
+def retain_row(Canonical, Raw, Queue, Counts, Control, Failure, w, e, primary, cap):
+    counters = T.make_tensor(Control.access_ptr("rw", offset=w * 6), (6,), "int32")
+    group_counts = T.make_tensor(Counts.access_ptr("rw", offset=w * Counts.shape[1]), (Counts.shape[1],), "int32")
+    reserved = T.alloc_local((1,), "int32")
+    order = T.alloc_local((1,), "int32")
+    warp_increment(counters, 1, reserved)
+    warp_increment(group_counts, primary, order)
+    row = reserved[0]
+    ordinal = order[0]
+    if row < cap:
+        for k in T.unroll(4):
+            Raw[w, row, k] = Canonical[w, e, k]
+        Queue[w, row, 0] = primary
+        Queue[w, row, 1] = ordinal
+    else:
+        T.atomic_or(Failure[w, 2], 5)
+
+
 def group_commit_program(wide=False, tile=128):
-    worlds, n, ni, cap, groups, nodes = (
-        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "nodes")
+    worlds, n, ni, cap, groups, nodes, pages = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "nodes", "pages")
     )
-    bins = T.ceildiv(cap, tile)
-    width = 5 if wide else 4
 
     @T.prim_func
     def main(
         ArgAllI: T.Tensor((worlds, ni), "int32"),
         Dirty: T.Tensor((worlds, n), "int32"),
         NodeDirty: T.Tensor((worlds, nodes), "int32"),
-        Canonical: T.Tensor((worlds, cap, width), "int32"),
-        Headers: T.Tensor((worlds, groups + bins), "int32"),
-        Tiles: T.Tensor((worlds, bins, 2), "int32"),
+        Canonical: T.Tensor((worlds, pages * 16, 4), "int32"),
+        Heads: T.Tensor((worlds, groups), "int32"),
+        Lengths: T.Tensor((worlds, groups), "int32"),
+        Mask: T.Tensor((worlds, groups, 32), "int32"),
+        Changed: T.Tensor((worlds, groups), "int32"),
+        Pages: T.Tensor((worlds, pages, 3), "int32"),
+        Free: T.Tensor((worlds, pages), "int32"),
+        State: T.Tensor((worlds, 3), "int32"),
         Raw: T.Tensor((worlds, cap, 4), "int32"),
         Queue: T.Tensor((worlds, cap, 2), "int32"),
         Counts: T.Tensor((worlds, groups), "int32"),
         Control: T.Tensor((worlds, 6), "int32"),
+        Failure: T.Tensor((worlds, 3), "int32"),
         jobs: T.int32,
         triangles: T.int32,
     ):
-        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
-        with T.Kernel(jobs, worlds) as (bx, world):
-            I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
-            if Control[world, 0] != 0:
-                for step in T.serial(T.ceildiv(nodes, jobs * tile)):
-                    for j in T.Parallel(tile):
-                        x = (step * jobs + bx) * tile + j
-                        if x < nodes:
-                            NodeDirty[world, x] = 0
-                for step in T.serial(
-                    T.ceildiv(T.min(Control[world, 4], cap), jobs * tile)
-                ):
-                    for j in T.Parallel(tile):
-                        e = (step * jobs + bx) * tile + j
-                        if e < T.min(Control[world, 4], cap):
-                            packed = T.uint32(Canonical[world, e, 3])
-                            secondary = T.int32(packed & T.uint32(33554431))
-                            tag = T.int32(packed >> 25)
-                            if wide:
-                                secondary = Canonical[world, e, 3]
-                                tag = Canonical[world, e, 4]
-                            b = e // tile
-                            g = Tiles[world, b, 0] + ((tag - Tiles[world, b, 0]) & 127)
-                            primary = Headers[world, g + b]
-                            kind = T.int32(primary >= triangles)
-                            left = T.if_then_else(
-                                kind == 0, secondary, primary - triangles
-                            )
-                            right = T.if_then_else(kind == 0, primary, secondary)
-                            changed = T.alloc_local((1,), "int32")
-                            if kind == 0:
-                                pair_dirty(0, left, right, I, Dirty, world, changed)
-                            else:
-                                pair_dirty(1, left, right, I, Dirty, world, changed)
-                            if changed[0] == 0:
-                                row = T.atomic_add(
-                                    Control[world, 1], 1, return_prev=True
-                                )
-                                for k in T.unroll(3):
-                                    Raw[world, row, k] = Canonical[world, e, k]
-                                Raw[world, row, 3] = secondary
-                                Queue[world, row, 0] = primary
-                                Queue[world, row, 1] = T.atomic_add(
-                                    Counts[world, primary], 1, return_prev=True
-                                )
-
-    return main
-
-
-def group_prefix_program(tile=256):
-    worlds, groups = (T.dynamic(x) for x in ("worlds", "groups"))
-
-    @T.prim_func
-    def main(
-        Control: T.Tensor((worlds, 6), "int32"),
-        Counts: T.Tensor((worlds, groups), "int32"),
-        Offsets: T.Tensor((worlds, groups + 1), "int32"),
-        Ordinals: T.Tensor((worlds, groups), "int32"),
-    ):
-        with T.Kernel(worlds) as w:
-            count = T.alloc_shared((tile,), "int32")
-            nonempty = T.alloc_shared((tile,), "int32")
-            carry = T.alloc_local((1,), "int32")
-            dense = T.alloc_local((1,), "int32")
-            carry[0] = 0
-            dense[0] = 0
+        with T.Kernel(jobs, worlds, threads=tile) as (bx, w):
+            t = T.get_thread_binding()
+            lane = t % 32
+            warp = t // 32
+            I = T.make_tensor(ArgAllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
+            dirty_mask = T.alloc_shared((32,), "int32")
             if Control[w, 0] != 0:
-                for step in T.serial(T.ceildiv(groups, tile)):
-                    for j in T.Parallel(tile):
-                        g = step * tile + j
-                        count[j] = 0
-                        if g < groups:
-                            count[j] = Counts[w, g]
-                        nonempty[j] = T.int32(count[j] > 0)
-                    T.cumsum(count, count)
-                    T.cumsum(nonempty, nonempty)
-                    for j in T.Parallel(tile):
-                        g = step * tile + j
-                        if g < groups:
-                            Offsets[w, g] = carry[0] + T.if_then_else(
-                                j == 0, 0, count[j - 1]
-                            )
-                            Ordinals[w, g] = dense[0] + nonempty[j] - 1
-                    carry[0] += count[tile - 1]
-                    dense[0] += nonempty[tile - 1]
-                Offsets[w, groups] = carry[0]
+                for stripe in T.serial(8):
+                    bucket = stripe * 128 + t
+                    bucket_dirty = T.alloc_var("int32", init=0)
+                    for v in T.serial(T.ceildiv(bucket * n, 1024), T.ceildiv((bucket + 1) * n, 1024)):
+                        bucket_dirty = bucket_dirty | Dirty[w, v]
+                    bits = T.call_extern("uint32", "__ballot_sync", T.uint32(4294967295), bucket_dirty != 0)
+                    if lane == 0:
+                        dirty_mask[stripe * 4 + warp] = T.int32(bits)
+                T.sync_threads()
+                for step in T.serial(T.ceildiv(nodes, jobs * tile)):
+                    x = (step * jobs + bx) * tile + t
+                    if x < nodes:
+                        NodeDirty[w, x] = 0
+                if Control[w, 5] != 0:
+                    for step in T.serial(T.ceildiv(pages, jobs * tile)):
+                        page = (step * jobs + bx) * tile + t
+                        if page < pages:
+                            Free[w, page] = pages - 1 - page
+                            Pages[w, page, 0] = -1
+                            Pages[w, page, 1] = -1
+                            Pages[w, page, 2] = 0
+                    if bx == 0 and t == 0:
+                        State[w, 0] = pages
+                        State[w, 1] = 0
+                        State[w, 2] = 0
+                for step in T.serial(T.ceildiv(groups, jobs * (tile // 32))):
+                    primary = (step * jobs + bx) * (tile // 32) + warp
+                    if primary < groups:
+                        affected = T.alloc_var(
+                            "int32", init=T.int32(Control[w, 5] != 0)
+                        )
+                        affected = affected | T.call_extern("int32", "__any_sync", T.uint32(4294967295), (Mask[w, primary, lane] & dirty_mask[lane]) != 0)
+                        if lane == 0:
+                            Changed[w, primary] = affected
+                        if Control[w, 5] != 0:
+                            if lane == 0:
+                                Heads[w, primary] = -1
+                                Lengths[w, primary] = 0
+                                for k in T.unroll(32):
+                                    Mask[w, primary, k] = 0
+                        elif affected != 0:
+                            page = T.alloc_var("int32", init=Heads[w, primary])
+                            while page >= 0:
+                                if lane < Pages[w, page, 2]:
+                                    e = page * 16 + lane
+                                    secondary = Canonical[w, e, 3]
+                                    changed = T.alloc_local((1,), "int32")
+                                    if primary < triangles:
+                                        pair_dirty(
+                                            0, secondary, primary, I, Dirty, w, changed
+                                        )
+                                    else:
+                                        pair_dirty(
+                                            1,
+                                            primary - triangles,
+                                            secondary,
+                                            I,
+                                            Dirty,
+                                            w,
+                                            changed,
+                                        )
+                                    if changed[0] == 0:
+                                        retain_row(
+                                            Canonical,
+                                            Raw,
+                                            Queue,
+                                            Counts,
+                                            Control,
+                                            Failure,
+                                            w,
+                                            e,
+                                            primary,
+                                            cap,
+                                        )
+                                page = Pages[w, page, 0]
 
     return main
 
 
 def group_prefix_tiles_program(tile=256):
-    worlds, groups = (T.dynamic(x) for x in ("worlds", "groups"))
-    chunks = T.ceildiv(groups, tile)
+    worlds, cap, groups, pages = (
+        T.dynamic(x) for x in ("worlds", "cap", "groups", "pages")
+    )
 
     @T.prim_func
     def main(
         Control: T.Tensor((worlds, 6), "int32"),
         Counts: T.Tensor((worlds, groups), "int32"),
-        Offsets: T.Tensor((worlds, groups + 1), "int32"),
-        Ordinals: T.Tensor((worlds, groups), "int32"),
-        Totals: T.Tensor((worlds, chunks, 2), "int32"),
+        Heads: T.Tensor((worlds, groups), "int32"),
+        Lengths: T.Tensor((worlds, groups), "int32"),
+        Changed: T.Tensor((worlds, groups), "int32"),
+        Canonical: T.Tensor((worlds, pages * 16, 4), "int32"),
+        Pages: T.Tensor((worlds, pages, 3), "int32"),
+        Free: T.Tensor((worlds, pages), "int32"),
+        State: T.Tensor((worlds, 3), "int32"),
+        Raw: T.Tensor((worlds, cap, 4), "int32"),
+        Queue: T.Tensor((worlds, cap, 2), "int32"),
+        Failure: T.Tensor((worlds, 3), "int32"),
     ):
-        with T.Kernel(chunks, worlds) as (block, w):
-            count = T.alloc_shared((tile,), "int32")
-            nonempty = T.alloc_shared((tile,), "int32")
-            if Control[w, 0] != 0:
-                for j in T.Parallel(tile):
-                    g = block * tile + j
-                    count[j] = T.if_then_else(g < groups, Counts[w, g], 0)
-                    nonempty[j] = T.int32(count[j] > 0)
-                T.cumsum(count, count)
-                T.cumsum(nonempty, nonempty)
-                for j in T.Parallel(tile):
-                    g = block * tile + j
-                    if g < groups:
-                        Offsets[w, g] = T.if_then_else(j == 0, 0, count[j - 1])
-                        Ordinals[w, g] = nonempty[j] - 1
-                for once in T.Parallel(1):
-                    Totals[w, block, 0] = count[tile - 1]
-                    Totals[w, block, 1] = nonempty[tile - 1]
+        with T.Kernel(T.ceildiv(groups, tile // 32), worlds, threads=tile) as (bx, w):
+            t = T.get_thread_binding()
+            lane = t % 32
+            primary = bx * (tile // 32) + t // 32
+            if Control[w, 0] != 0 and primary < groups:
+                # Query arrivals may touch a group with no old dirty dependency.
+                copy_old = T.alloc_var(
+                    "int32",
+                    init=T.int32(Changed[w, primary] == 0 and Counts[w, primary] > 0),
+                )
+                if Changed[w, primary] != 0 or copy_old != 0:
+                    page = T.alloc_var("int32", init=Heads[w, primary])
+                    while page >= 0:
+                        next_page = Pages[w, page, 0]
+                        if copy_old != 0 and lane < Pages[w, page, 2]:
+                            retain_row(
+                                Canonical,
+                                Raw,
+                                Queue,
+                                Counts,
+                                Control,
+                                Failure,
+                                w,
+                                page * 16 + lane,
+                                primary,
+                                cap,
+                            )
+                        T.evaluate(
+                            T.call_extern("int32", "__syncwarp", T.uint32(4294967295))
+                        )
+                        if lane == 0:
+                            slot = T.atomic_add(State[w, 0], 1, return_prev=True)
+                            Free[w, slot] = page
+                            Pages[w, page, 2] = 0
+                            Pages[w, page, 1] = -1
+                        page = next_page
+                    if lane == 0:
+                        Changed[w, primary] = 1
+                        Heads[w, primary] = -1
+                        T.atomic_add(State[w, 2], -Lengths[w, primary])
+                        Lengths[w, primary] = 0
 
     return main
 
 
 def group_prefix_offsets_program(tile=256):
-    worlds, groups = (T.dynamic(x) for x in ("worlds", "groups"))
-    chunks = T.ceildiv(groups, tile)
+    worlds, cap, groups, pages = (
+        T.dynamic(x) for x in ("worlds", "cap", "groups", "pages")
+    )
 
     @T.prim_func
     def main(
         Control: T.Tensor((worlds, 6), "int32"),
-        Offsets: T.Tensor((worlds, groups + 1), "int32"),
-        Ordinals: T.Tensor((worlds, groups), "int32"),
-        Totals: T.Tensor((worlds, chunks, 2), "int32"),
+        Counts: T.Tensor((worlds, groups), "int32"),
+        Heads: T.Tensor((worlds, groups), "int32"),
+        Lengths: T.Tensor((worlds, groups), "int32"),
+        Changed: T.Tensor((worlds, groups), "int32"),
+        Mask: T.Tensor((worlds, groups, 32), "int32"),
+        Pages: T.Tensor((worlds, pages, 3), "int32"),
+        Free: T.Tensor((worlds, pages), "int32"),
+        State: T.Tensor((worlds, 3), "int32"),
+        Failure: T.Tensor((worlds, 3), "int32"),
+        capacity: T.int32,
     ):
-        with T.Kernel(chunks, worlds) as (block, w):
-            partial = T.alloc_fragment((2, 128), "int32")
-            sums = T.alloc_fragment((2,), "int32")
-            offsets = T.alloc_shared((2,), "int32")
-            if Control[w, 0] != 0:
-                for k, j in T.Parallel(2, 128):
-                    partial[k, j] = 0
-                    for stripe in T.serial(T.ceildiv(chunks, 128)):
-                        index = stripe * 128 + j
-                        if index < block:
-                            partial[k, j] += Totals[w, index, k]
-                T.reduce_sum(partial, sums, dim=1)
-                for k in T.Parallel(2):
-                    offsets[k] = sums[k]
-                T.sync_threads()
-                for j in T.Parallel(tile):
-                    g = block * tile + j
-                    if g < groups:
-                        Offsets[w, g] += offsets[0]
-                        Ordinals[w, g] += offsets[1]
-                if block == chunks - 1:
-                    for once in T.Parallel(1):
-                        Offsets[w, groups] = offsets[0] + Totals[w, block, 0]
+        with T.Kernel(T.ceildiv(groups, tile), worlds, threads=tile) as (bx, w):
+            for t in T.Parallel(tile):
+                primary = bx * tile + t
+                if Control[w, 0] != 0 and primary < groups and Changed[w, primary] != 0:
+                    count = Counts[w, primary]
+                    needed = T.ceildiv(count, 16)
+                    end = T.atomic_add(State[w, 0], -needed, return_prev=True)
+                    old_total = T.atomic_add(State[w, 2], count, return_prev=True)
+                    if end >= needed and old_total + count <= capacity:
+                        Lengths[w, primary] = count
+                        previous = T.alloc_var("int32", init=-1)
+                        for j in T.serial(needed):
+                            page = Free[w, end - 1 - j]
+                            if j == 0:
+                                Heads[w, primary] = page
+                            else:
+                                Pages[w, previous, 0] = page
+                            Pages[w, page, 0] = -1
+                            Pages[w, page, 1] = primary
+                            Pages[w, page, 2] = T.min(16, count - j * 16)
+                            T.atomic_max(State[w, 1], page + 1)
+                            previous = page
+                    else:
+                        T.atomic_or(Failure[w, 2], 5)
+                    for k in T.unroll(32):
+                        Mask[w, primary, k] = 0
 
     return main
 
 
+def group_prefix_program(tile=256):
+    # The release/allocation publication boundary is required for all group counts.
+    return group_prefix_tiles_program(tile)
+
+
 def group_scatter_program(wide=False, tile=128):
-    worlds, cap, groups = (T.dynamic(x) for x in ("worlds", "cap", "groups"))
-    bins = T.ceildiv(cap, tile)
-    width = 5 if wide else 4
+    worlds, n, ni, cap, groups, pages = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "pages")
+    )
 
     @T.prim_func
     def main(
+        ArgAllI: T.Tensor((worlds, ni), "int32"),
+        Dirty: T.Tensor((worlds, n), "int32"),
         Control: T.Tensor((worlds, 6), "int32"),
         Raw: T.Tensor((worlds, cap, 4), "int32"),
         Queue: T.Tensor((worlds, cap, 2), "int32"),
-        Offsets: T.Tensor((worlds, groups + 1), "int32"),
-        Ordinals: T.Tensor((worlds, groups), "int32"),
-        Canonical: T.Tensor((worlds, cap, width), "int32"),
-        Headers: T.Tensor((worlds, groups + bins), "int32"),
-        Tiles: T.Tensor((worlds, bins, 2), "int32"),
+        Heads: T.Tensor((worlds, groups), "int32"),
+        Mask: T.Tensor((worlds, groups, 32), "int32"),
+        Canonical: T.Tensor((worlds, pages * 16, 4), "int32"),
+        Pages: T.Tensor((worlds, pages, 3), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
         jobs: T.int32,
+        triangles: T.int32,
     ):
-        with T.Kernel(jobs, worlds) as (bx, w):
+        with T.Kernel(jobs, worlds, threads=tile) as (bx, w):
+            I = T.make_tensor(ArgAllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             if bx == 0:
-                Sizes[w, 0] = 0
-                Sizes[w, 1] = 0
+                for k in T.Parallel(2):
+                    Sizes[w, k] = 0
             if Control[w, 0] != 0:
                 for step in T.serial(T.ceildiv(T.min(Control[w, 1], cap), jobs * tile)):
                     for j in T.Parallel(tile):
                         row = (step * jobs + bx) * tile + j
                         if row < T.min(Control[w, 1], cap):
                             primary = Queue[w, row, 0]
-                            start = Offsets[w, primary]
-                            target = start + Queue[w, row, 1]
-                            g = Ordinals[w, primary]
-                            b = target // tile
-                            record = T.alloc_local((4,), "int32")
-                            for k in T.vectorized(4):
-                                record[k] = Raw[w, row, k]
-                            if wide:
+                            ordinal = Queue[w, row, 1]
+                            page = T.alloc_var("int32", init=Heads[w, primary])
+                            for skip in T.serial(ordinal // 16):
+                                if page >= 0:
+                                    page = Pages[w, page, 0]
+                            if page >= 0:
                                 for k in T.unroll(4):
-                                    Canonical[w, target, k] = record[k]
-                                Canonical[w, target, 4] = g & 127
-                            else:
-                                record[3] = T.int32(
-                                    T.uint32(record[3]) | (T.uint32(g & 127) << 25)
-                                )
-                                for k in T.vectorized(4):
-                                    Canonical[w, target, k] = record[k]
-                            if target == start or target % tile == 0:
-                                Headers[w, g + b] = primary
-                            if target % tile == 0:
-                                Tiles[w, b, 0] = g
-                            if target % tile == tile - 1 or target + 1 == T.min(
-                                Control[w, 1], cap
-                            ):
-                                Tiles[w, b, 1] = g
+                                    Canonical[w, page * 16 + ordinal % 16, k] = Raw[
+                                        w, row, k
+                                    ]
+                                secondary = Raw[w, row, 3]
+                                ids = T.alloc_local((4,), "int32")
+                                if primary < triangles:
+                                    ids[0] = secondary
+                                    for k in T.unroll(3):
+                                        ids[k + 1] = I[
+                                            I[Field.surface_tri_indices]
+                                            + 3 * primary
+                                            + k
+                                        ]
+                                else:
+                                    for k in T.unroll(2):
+                                        ids[k] = I[
+                                            I[Field.surface_edge_indices]
+                                            + 4 * (primary - triangles)
+                                            + 2
+                                            + k
+                                        ]
+                                        ids[k + 2] = I[
+                                            I[Field.surface_edge_indices]
+                                            + 4 * secondary
+                                            + 2
+                                            + k
+                                        ]
+                                for k in T.unroll(4):
+                                    bucket = ids[k] * 1024 // n
+                                    bit = T.uint32(1) << (bucket % 32)
+                                    active = T.call_extern("uint32", "__activemask")
+                                    peers = T.call_extern("uint32", "__match_any_sync", active, primary * 32 + bucket // 32)
+                                    merged = T.call_extern("uint32", "__reduce_or_sync", peers, bit)
+                                    leader = T.call_extern("int32", "__ffs", peers) - 1
+                                    if T.get_thread_binding() % 32 == leader:
+                                        T.atomic_or(Mask[w, primary, bucket // 32], T.int32(merged))
+
 
     return main
 
 
-def group_filter_program(wide=False, tile=128, aggregate=True):
-    worlds, n, ni, cap, groups = (
-        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups")
+def group_filter_program(wide=False, tile=128, aggregate=True, analytic=False):
+    worlds, n, ni, cap, groups, pages = (
+        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "pages")
     )
-    bins = T.ceildiv(cap, tile)
-    width = 5 if wide else 4
 
     @T.prim_func
     def main(
@@ -262,9 +348,9 @@ def group_filter_program(wide=False, tile=128, aggregate=True):
         ArgQ: T.Tensor((worlds, n, 3), "float32"),
         ArgSettings: T.Tensor((worlds, 14), "float32"),
         Control: T.Tensor((worlds, 6), "int32"),
-        Canonical: T.Tensor((worlds, cap, width), "int32"),
-        Headers: T.Tensor((worlds, groups + bins), "int32"),
-        Tiles: T.Tensor((worlds, bins, 2), "int32"),
+        Canonical: T.Tensor((worlds, pages * 16, 4), "int32"),
+        Pages: T.Tensor((worlds, pages, 3), "int32"),
+        State: T.Tensor((worlds, 3), "int32"),
         Queue: T.Tensor((worlds, cap, 2), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
         predict: T.int32,
@@ -281,46 +367,40 @@ def group_filter_program(wide=False, tile=128, aggregate=True):
         with T.Kernel(jobs, worlds) as (bx, w):
             I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
             counter = T.make_tensor(Sizes.access_ptr("rw", offset=w * 2), (2,), "int32")
-            primary = T.alloc_shared((tile,), "int32")
-            points = T.alloc_shared((tile, 3, 3), "float32")
-            for step in T.serial(T.ceildiv(T.min(Control[w, 1], cap), jobs * tile)):
-                b = step * jobs + bx
-                if b * tile < T.min(Control[w, 1], cap):
-                    first = Tiles[w, b, 0]
-                    last = Tiles[w, b, 1]
-                    for j in T.Parallel(tile, coalesced_width=T.int32(1)):
-                        if j <= last - first:
-                            p = Headers[w, first + j + b]
-                            primary[j] = p
-                            for h in T.unroll(3):
-                                v = T.alloc_var("int32", init=0)
-                                if p < triangles:
-                                    v = I[I[Field.surface_tri_indices] + 3 * p + h]
-                                elif h < 2:
-                                    v = I[
-                                        I[Field.surface_edge_indices]
-                                        + 4 * (p - triangles)
-                                        + 2
-                                        + h
-                                    ]
-                                for k in T.unroll(3):
-                                    points[j, h, k] = Q[w * n + v, k]
-                    for j in T.Parallel(tile, coalesced_width=T.int32(1)):
-                        e = b * tile + j
-                        if e < T.min(Control[w, 1], cap):
-                            record = T.alloc_local((width,), "int32")
+            points = T.alloc_shared((tile // 16, 3, 3), "float32")
+            if bx == 0:
+                for once in T.Parallel(1):
+                    Control[w, 1] = State[w, 2]
+            for step in T.serial(T.ceildiv(State[w, 1], jobs * (tile // 16))):
+                for j in T.Parallel(tile // 16):
+                    page = (step * jobs + bx) * (tile // 16) + j
+                    if page < State[w, 1] and Pages[w, page, 2] > 0:
+                        p = Pages[w, page, 1]
+                        for h in T.unroll(3):
+                            v = T.alloc_var("int32", init=0)
+                            if p < triangles:
+                                v = I[I[Field.surface_tri_indices] + 3 * p + h]
+                            elif h < 2:
+                                v = I[
+                                    I[Field.surface_edge_indices]
+                                    + 4 * (p - triangles)
+                                    + 2
+                                    + h
+                                ]
+                            for k in T.unroll(3):
+                                points[j, h, k] = Q[w * n + v, k]
+                T.sync_threads()
+                for j in T.Parallel(tile, coalesced_width=T.int32(1)):
+                    g = j // 16
+                    page = (step * jobs + bx) * (tile // 16) + g
+                    if page < State[w, 1]:
+                        if j % 16 < Pages[w, page, 2]:
+                            p = Pages[w, page, 1]
+                            e = page * 16 + j % 16
+                            record = T.alloc_local((4,), "int32")
                             for component in T.vectorized(4):
                                 record[component] = Canonical[w, e, component]
-                            if wide:
-                                record[4] = Canonical[w, e, 4]
-                            packed = T.uint32(record[3])
-                            secondary = T.int32(packed & T.uint32(33554431))
-                            tag = T.int32(packed >> 25)
-                            if wide:
-                                secondary = record[3]
-                                tag = record[4]
-                            g = (tag - first) & 127
-                            p = primary[g]
+                            secondary = record[3]
                             kind = T.int32(p >= triangles)
                             axis = T.alloc_local((3,), "float32")
                             values = T.alloc_local((4,), "float32")
@@ -384,6 +464,7 @@ def group_filter_program(wide=False, tile=128, aggregate=True):
                                 w,
                                 Physical[w * 14 + 1],
                                 radius,
+                                analytic=analytic,
                             )
                             if predict != 0 or not (
                                 gap
@@ -408,5 +489,7 @@ def group_filter_program(wide=False, tile=128, aggregate=True):
                                 Queue[w, target, 1] = T.if_then_else(
                                     kind == 0, p, secondary
                                 )
+
+                T.sync_threads()
 
     return main

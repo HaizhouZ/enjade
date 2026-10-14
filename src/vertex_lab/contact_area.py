@@ -66,11 +66,14 @@ class ContactArea:
             dual.anchor,
             s.tensors["ids"],
             s.tensors["weights"],
-            s.tensors["data"],
+            s.tensors["state"],
             s.tensors["rows"],
             b.storage["count"],
             b.contact_slots.response,
             self.weight,
+            s.inputs,
+            b.compact_local.values["ContactSources"],
+            b.compact_local.values["ContactEnds"],
         )
 
     def apply(self):

@@ -33,6 +33,9 @@ class BodyModel:
     velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
     angular_velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
     name: str = "body"
+    convex_parts: tuple = ()
+    primitives: tuple = ()
+    collision_faces: np.ndarray | None = None
 
     def __post_init__(self):
         for key, shape in (
@@ -50,12 +53,41 @@ class BodyModel:
             )
         self.mass = float(self.mass)
         self.triangles = np.asarray(self.triangles, np.int32).reshape(-1, 3).copy()
+        from .convex import ConvexPolyhedron
+
+        self.convex_parts = tuple(
+            ConvexPolyhedron(**part)
+            if isinstance(part, dict)
+            else ConvexPolyhedron(part.vertices, part.faces)
+            for part in self.convex_parts
+        )
+        from .primitive import Primitive
+
+        self.primitives = tuple(
+            Primitive(**part) if isinstance(part, dict) else Primitive(**part.to_dict())
+            for part in self.primitives
+        )
+        if self.collision_faces is not None:
+            self.collision_faces = (
+                np.asarray(self.collision_faces, np.int32).reshape(-1).copy()
+            )
         self.validate()
 
     def validate(self):
+        for part in self.primitives:
+            part.validate()
+        for part in self.convex_parts:
+            part.validate()
+        if self.collision_faces is not None and (
+            np.any(self.collision_faces < 0)
+            or np.any(self.collision_faces >= len(self.triangles))
+        ):
+            raise ValueError("Collision face index out of bounds")
         if self.mode not in ("dynamic", "kinematic", "static"):
             raise ValueError("Body mode must be dynamic, kinematic or static")
-        if not len(self.points) or not len(self.triangles):
+        if not (self.primitives or self.convex_parts) and (
+            not len(self.points) or not len(self.triangles)
+        ):
             raise ValueError("Body needs a nonempty triangle surface")
         if not np.isfinite(self.mass) or self.mass <= 0:
             raise ValueError("Body mass must be finite and positive")
@@ -90,6 +122,16 @@ class BodyModel:
                 "Body inertia must be positive and satisfy triangle inequalities"
             )
 
+    @property
+    def collision_surface(self):
+        if self.collision_faces is not None:
+            return self.triangles[self.collision_faces]
+        return (
+            self.triangles[:0]
+            if self.primitives or self.convex_parts
+            else self.triangles
+        )
+
     def world_points(self):
         return (self.points @ rotation(self.quaternion).T + self.translation).astype(
             np.float32
@@ -100,9 +142,17 @@ class BodyModel:
         self.translation *= scale
         self.velocity *= scale
         self.inertia *= scale * scale
+        for part in self.convex_parts:
+            part.rescale(scale)
+        for part in self.primitives:
+            part.rescale(scale)
 
     def to_dict(self):
         return {
-            k: v.tolist() if isinstance(v, np.ndarray) else v
+            k: [part.to_dict() for part in v]
+            if k in ("convex_parts", "primitives")
+            else v.tolist()
+            if isinstance(v, np.ndarray)
+            else v
             for k, v in vars(self).items()
         }

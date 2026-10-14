@@ -44,8 +44,8 @@ def fixture(duplicate):
     area = np.array([2, 1, 1, 2, 1, 1, 1, 1], np.float32)
     component = np.array([0, 0, 0, 0, 1, 1, 2, 2], np.int32)
     layout = np.zeros(64, np.int32)
-    ints = []
-    offset = 0
+    ints = list(layout)
+    offset = len(layout)
     for key, arr in [
         (Field.tri_indices, tri),
         (Field.tri_offsets, to),
@@ -96,25 +96,30 @@ def fixture(duplicate):
     )
     # Slot IDs are sparse and reordered: current row extent is not a slot bound.
     ids, weights, normal = [x[np.argsort(slots)] for x in (ids, weights, normal)]
+    ints[: len(layout)] = layout
     I = torch.tensor(np.array(ints, np.int32)[None], device="cuda")
     F = torch.tensor(area[None], device="cuda")
-    dat = np.zeros((1, 16, cap), np.float32)
-    dat[0, 3:6] = normal.T
+    history = np.zeros((1, cap, 8), np.float32)
+    history[0, :, 4:7] = normal
     rows = slots[None]
     counts = np.array([[0, count, 0]], np.int32)
     response = torch.ones((1, 5, cap), device="cuda")
     actual = torch.zeros((1, cap), device="cuda")
+    inputs = torch.full((1, cap, 20), float("nan"), device="cuda")
     make_contact_area(1, n, len(ints), n, cap, tuple(map(int, layout)))(
         I,
         F,
         torch.tensor(q[None], device="cuda"),
         torch.tensor(ids.T[None].copy(), device="cuda"),
         torch.tensor(weights.T[None].copy(), device="cuda"),
-        torch.tensor(dat, device="cuda"),
+        torch.tensor(history, device="cuda"),
         torch.tensor(rows, device="cuda"),
         torch.tensor(counts, device="cuda"),
         response,
         actual,
+        inputs,
+        torch.empty((1, cap * 4), dtype=torch.int32, device="cuda"),
+        torch.zeros(1, dtype=torch.int32, device="cuda"),
     )
     result = actual.cpu().numpy()[0, slots[:count]]
     np.testing.assert_allclose(result, expected, rtol=2e-6)
@@ -124,6 +129,18 @@ def fixture(duplicate):
         rtol=2e-6,
     )
     np.testing.assert_array_equal(response.cpu().numpy()[0][:, slots[count:]], 1)
+    packed = inputs.cpu().numpy()[0]
+    active = slots[:count]
+    np.testing.assert_array_equal(packed[active, :4].view(np.int32), ids[active])
+    np.testing.assert_array_equal(packed[active, 4:8], weights[active])
+    np.testing.assert_array_equal(
+        packed[active, 8:11], response.cpu().numpy()[0, :3, active]
+    )
+    k = np.zeros((count, 6), np.float32)
+    k[:, [0, 3, 5]] = result[:, None]
+    k[:, 5] += result
+    np.testing.assert_array_equal(packed[active, 11:17], k)
+    assert np.isnan(packed[slots[count:], :17]).all()
     return result
 
 

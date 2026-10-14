@@ -101,7 +101,7 @@ def pack(a, *, tet_state=True):
     a["update_offsets"] = np.r_[0, np.cumsum([len(v) for v in updates])].astype(
         np.int32
     )
-    header = np.zeros(64, dtype=np.int32)
+    header = np.zeros(65, dtype=np.int32)
     header[57] = int(a.get("contact_area_enabled", False))
     header[24] = len(a["dat_vertices"])
     # Reserve room for GPU rebuilds when candidate membership changes.
@@ -109,7 +109,7 @@ def pack(a, *, tet_state=True):
     header[:4] = [n, nc, len(a["dat_candidates"]), len(a["contact_ids"])]
     ints = [header]
     floats = []
-    ni = 64
+    ni = 65
     nf = 0
     for key, index in INT.items():
         arr = np.asarray(a[key], dtype=np.int32).ravel()
@@ -151,6 +151,12 @@ def pack(a, *, tet_state=True):
     header[60], header[61] = ni, len(vertices)
     ints.append(vertices)
     ni += len(vertices)
+    from .contact_features import topology
+    features = topology(n, a.get("surface_tri_indices", a["tri_indices"]),
+                        a.get("surface_edge_indices", a["edge_indices"]))
+    header[64] = ni
+    ints.append(features)
+    ni += len(features)
     for key, index in FLOAT.items():
         arr = np.asarray(a[key], dtype=np.float32).ravel()
         header[index] = nf

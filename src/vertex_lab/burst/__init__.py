@@ -1,4 +1,4 @@
-"""Recovered symmetric BSR assembly and resident RF/PCG, compiled offline."""
+"""Production BSR assembly and RF/PCG burst, compiled offline."""
 
 from pathlib import Path
 

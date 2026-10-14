@@ -1,8 +1,7 @@
 # ruff: noqa: E741
-"""Matrix-free material actions and PCG vectors, owned by compact local."""
+"""Shared material/contact algebra and small inverse; no PCG execution backend."""
 
 import tilelang.language.common as T
-from .tile_world import world_view
 from .tile_math import (
     elastic_geometry,
     determinant,
@@ -13,14 +12,11 @@ from .tile_math import (
 from .precompute_math import sym_index
 from .fields import Field
 from .tile_types import LocalSystem
-from .tile_body_math import point_direction, block_precondition
+from .tile_body_math import point_direction
+from .tile_contact_point import corner_direction
 from .tile_plane_store import plane_force
 
 
-from vertex_lab.kernel_api import (
-    make_local_vectors as make_local_vectors,
-    make_local_reduce as make_local_reduce,
-)
 
 
 @T.macro
@@ -321,6 +317,7 @@ def contact_action(
     bodies=0,
     parts=2,
     cached=False,
+    analytic=False,
 ):
     I, layout = state.integers, state.layout
     lo = I[layout[Field.contact_offsets] + vertex]
@@ -330,46 +327,61 @@ def contact_action(
         if pos < hi:
             entry = I[layout[Field.contact_inc] + pos]
             slot, own = entry // 4, entry % 4
+            s = T.alloc_local((3,), "float32")
             if cached:
                 for i in T.unroll(3):
-                    acc[i] += (
-                        contacts.weights[w, own, slot] * contacts.response[w, i, slot]
-                    )
+                    s[i] = contacts.response[w, i, slot]
             else:
-                s = T.alloc_local((3,), "float32")
                 for j in T.unroll(3):
                     s[j] = 0
                 for c in T.unroll(4):
                     neighbor = ids[w, c, slot]
                     if neighbor >= 0:
                         p = T.alloc_local((3,), "float32")
-                        point_direction(
-                            neighbor,
-                            I,
-                            layout,
-                            state.positions,
-                            pose,
-                            direction,
-                            w,
-                            soft_n,
-                            bodies,
-                            p,
-                        )
+                        if analytic:
+                            corner_direction(
+                                contacts.data,
+                                pose,
+                                state.positions,
+                                I,
+                                layout,
+                                direction,
+                                w,
+                                slot,
+                                c,
+                                neighbor,
+                                soft_n,
+                                bodies,
+                                p,
+                            )
+                        else:
+                            point_direction(
+                                neighbor,
+                                I,
+                                layout,
+                                state.positions,
+                                pose,
+                                direction,
+                                w,
+                                soft_n,
+                                bodies,
+                                p,
+                            )
                         for j in T.unroll(3):
                             s[j] += contacts.weights[w, c, slot] * p[j]
-                for i in T.unroll(3):
+            for i in T.unroll(3):
+                acc[i] += (
+                    contacts.weights[w, own, slot]
+                    * contacts.response[w, 3, slot]
+                    * s[i]
+                )
+                for j in T.unroll(3):
                     acc[i] += (
                         contacts.weights[w, own, slot]
-                        * contacts.response[w, 3, slot]
-                        * s[i]
+                        * contacts.response[w, 4, slot]
+                        * contacts.data[w, 6 + sym_index(i, j, 3), slot]
+                        * s[j]
                     )
-                    for j in T.unroll(3):
-                        acc[i] += (
-                            contacts.weights[w, own, slot]
-                            * contacts.response[w, 4, slot]
-                            * contacts.data[w, 6 + sym_index(i, j, 3), slot]
-                            * s[j]
-                        )
 
 
 @T.macro
@@ -531,156 +543,3 @@ def inverse3(h, inv):
             inv[i, j] = T.if_then_else(
                 det > 0, (h[c, a] * h[d, b] - h[c, b] * h[d, a]) / det, 0.0
             )
-
-
-def local_vectors_program(mode, bodies=False, world_tile=1):
-    batch_worlds = T.dynamic("batch_worlds")
-    if world_tile not in (1, 8):
-        raise ValueError("Supported vector world tiles are 1 and 8")
-    worlds = world_tile
-    n, products_count, output_n, body_storage = (
-        T.dynamic(x) for x in ("n", "products_count", "output_n", "body_storage")
-    )
-    tile = 128 // worlds
-
-    @T.prim_func
-    def main(
-        ArgInv: T.Tensor((n, 6, batch_worlds), "float32"),
-        ArgOutput: T.Tensor((batch_worlds, output_n, 3), "float32"),
-        ArgDisplacement: T.Tensor((n, 3, batch_worlds), "float32"),
-        ArgResidual: T.Tensor((n, 3, batch_worlds), "float32"),
-        ArgDirection: T.Tensor((n, 3, batch_worlds), "float32"),
-        ArgAction: T.Tensor((n, 3, batch_worlds), "float32"),
-        ArgProducts: T.Tensor((1, products_count, batch_worlds), "float32"),
-        ArgScalars: T.Tensor((3, batch_worlds), "float32"),
-        ArgDiagnostic: T.Tensor((batch_worlds, 3), "int32"),
-        ArgBodyInv: T.Tensor(
-            (
-                body_storage,
-                6 if bodies else 1,
-                6 if bodies else 1,
-                batch_worlds if bodies else 1,
-            ),
-            "float32",
-        ),
-        parity: T.int32,
-        body_count: T.int32,
-    ):
-        soft_n = n - 2 * body_count
-        units = n - body_count
-        tiles = T.ceildiv(units, tile)
-        with T.Kernel(tiles, T.ceildiv(batch_worlds, worlds), threads=128) as (
-            bx,
-            world_block,
-        ):
-            world = world_block * worlds
-            Inv = world_view(ArgInv, 2, world, worlds)
-            Output = world_view(ArgOutput, 0, world, worlds)
-            Displacement = world_view(ArgDisplacement, 2, world, worlds)
-            Residual = world_view(ArgResidual, 2, world, worlds)
-            Direction = world_view(ArgDirection, 2, world, worlds)
-            Action = world_view(ArgAction, 2, world, worlds)
-            Products = world_view(ArgProducts, 2, world, worlds)
-            Scalars = world_view(ArgScalars, 1, world, worlds)
-            Diagnostic = world_view(ArgDiagnostic, 0, world, worlds)
-            BodyInv = world_view(ArgBodyInv, 3, world, worlds)
-            vals = T.alloc_fragment((tile, worlds), "float32")
-            reduced = T.alloc_fragment((worlds,), "float32")
-            for lane, w in T.Parallel(tile, worlds):
-                sums = T.alloc_local((6 if bodies else 3,), "float32")
-                for k in T.unroll(3):
-                    sums[k] = 0
-                if w < Inv.shape[2]:
-                    for k in T.unroll(3):
-                        sums[k] = Scalars[k, w]
-                unit = bx * tile + lane
-                v = T.if_then_else(unit < soft_n, unit, soft_n + 2 * (unit - soft_n))
-                dims = T.if_then_else(unit < soft_n, 3, 6) if bodies else 3
-                vals[lane, w] = 0
-                if unit < units and w < Inv.shape[2]:
-                    r = T.alloc_local((6 if bodies else 3,), "float32")
-                    z = T.alloc_local((6 if bodies else 3,), "float32")
-                    if mode != "direction":
-                        oldrz = sums[parity]
-                        curvature = sums[2]
-                        alpha = T.alloc_var("float32", init=0)
-                        if (
-                            oldrz > 0
-                            and curvature > 0
-                            and curvature < T.infinity("float32")
-                        ):
-                            alpha = oldrz / curvature
-                        elif v == 0 and oldrz > 0:
-                            T.atomic_add(Diagnostic[w, 1], 1)
-                        for i in T.unroll(6 if bodies else 3):
-                            if i < dims:
-                                r[i] = (
-                                    Residual[v + i // 3, i % 3, w]
-                                    - alpha * Action[v + i // 3, i % 3, w]
-                                )
-                                Residual[v + i // 3, i % 3, w] = r[i]
-                                if mode == "final" and unit < soft_n:
-                                    Output[w, v, i] = (
-                                        Displacement[v, i, w]
-                                        + alpha * Direction[v, i, w]
-                                    )
-                                else:
-                                    Displacement[v + i // 3, i % 3, w] += (
-                                        alpha * Direction[v + i // 3, i % 3, w]
-                                    )
-                        if mode == "update":
-                            block_precondition(Inv, BodyInv, v, w, soft_n, bodies, r, z)
-                            for i in T.unroll(6 if bodies else 3):
-                                if i < dims:
-                                    vals[lane, w] += r[i] * z[i]
-                                    Action[v + i // 3, i % 3, w] = z[i]
-                    else:
-                        beta = T.alloc_var("float32", init=0)
-                        if sums[parity] > 0 and sums[2] > 0:
-                            beta = sums[1 - parity] / sums[parity]
-                        for i in T.unroll(6 if bodies else 3):
-                            if i < dims:
-                                Direction[v + i // 3, i % 3, w] = T.if_then_else(
-                                    sums[2] > 0,
-                                    Action[v + i // 3, i % 3, w]
-                                    + beta * Direction[v + i // 3, i % 3, w],
-                                    0.0,
-                                )
-            if mode == "update":
-                T.reduce_sum(vals, reduced, dim=0)
-                for w in T.Parallel(worlds):
-                    if w < Inv.shape[2]:
-                        Products[0, bx, w] = reduced[w]
-
-    return main
-
-
-def local_reduce_program():
-    worlds, count = T.dynamic("worlds"), T.dynamic("count")
-    width = 256
-
-    @T.prim_func
-    def main(
-        Products: T.Tensor((1, count, worlds), "float32"),
-        Scalars: T.Tensor((3, worlds), "float32"),
-        parity: T.int32,
-        live_count: T.int32,
-        mode: T.int32,
-    ):
-        with T.Kernel(worlds, threads=256) as w:
-            values = T.alloc_fragment((width,), "float32")
-            total = T.alloc_fragment((1,), "float32")
-            row = T.if_then_else(mode == 0, 0, T.if_then_else(mode == 1, 2, 1 - parity))
-            T.clear(values)
-            for block in T.serial(T.ceildiv(live_count, width)):
-                for lane in T.Parallel(width):
-                    i = block * width + lane
-                    if i < live_count:
-                        values[lane] += Products[0, i, w]
-            T.reduce_sum(values, total, dim=0)
-            Scalars[row, w] = total[0]
-            if mode == 0:
-                Scalars[1, w] = 0
-                Scalars[2, w] = 0
-
-    return main

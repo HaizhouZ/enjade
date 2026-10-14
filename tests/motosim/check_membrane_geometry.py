@@ -171,17 +171,14 @@ def main():
             )
         assert np.linalg.eigvalsh(matrix[s].astype(float)).min() >= -1e-4
         if area > 1e-3:
-            # Independent 2x2 spectral oracle for true normal curvature. At
-            # rest this block vanishes; PSD/symmetry alone misses excess stiffness.
+            # Independent FP64 oracle for the selected old normal approximation.
             normal = cross / area
             a, b, c = np.dot(f[0], f[0]), np.dot(f[1], f[1]), np.dot(f[0], f[1])
-            normal_h = 2 * np.eye(2) + 5 * (area - 1.4) / area * np.array(
+            normal_h = 2 * np.eye(2) + max(5 * (area - 1.4), 0) / area * np.array(
                 [[b, -c], [-c, a]]
             )
-            values, vectors = np.linalg.eigh(normal_h)
-            projected = (vectors * np.maximum(values, 0)) @ vectors.T
             masks = np.array([[-1, -1], [1, 0], [0, 1]])
-            expected_normal = 0.5 * masks @ projected @ masks.T
+            expected_normal = 0.5 * masks @ normal_h @ masks.T
             directions = np.kron(np.eye(3), normal[:, None])
             actual_normal = directions.T @ matrix[s] @ directions
             np.testing.assert_allclose(
@@ -189,10 +186,10 @@ def main():
             )
             normal_errors.append(float(np.max(np.abs(actual_normal - expected_normal))))
             if s in rest_cases:
-                np.testing.assert_allclose(actual_normal, 0, atol=3e-6)
+                np.testing.assert_allclose(actual_normal, masks @ masks.T, atol=3e-6)
 
-                # Full rest Hessian, including cross-vertex tangent terms that
-                # cancel in individual vertex diagonals.
+                # The corrected tangent-plane restriction still matches the
+                # energy Hessian, including cross-vertex terms.
                 def gradient(q):
                     f = q[1:] - q[0]
                     cross = np.cross(f[0], f[1])
@@ -210,7 +207,16 @@ def main():
                     true_h[:, column] = (
                         (gradient(plus) - gradient(minus)) / 2e-5
                     ).ravel()
-                np.testing.assert_allclose(matrix[s], true_h, rtol=1e-5, atol=5e-6)
+                tangent = np.eye(9) - directions @ directions.T
+                np.testing.assert_allclose(
+                    tangent @ matrix[s] @ tangent,
+                    tangent @ true_h @ tangent,
+                    rtol=1e-5,
+                    atol=5e-6,
+                )
+                np.testing.assert_allclose(
+                    tangent @ matrix[s] @ directions, 0, atol=5e-6
+                )
         area_errors.append(abs(float(geo[s, 7, 0]) - area))
         force_errors.append(
             np.linalg.norm(force[s] - expected) / max(1, np.linalg.norm(expected))

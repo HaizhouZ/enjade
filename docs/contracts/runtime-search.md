@@ -12,7 +12,11 @@ VT/EE最近点及分离向量在共同局部原点下以FP32计算，避免重�
 
 物理预测进行初次 BVH refit/query。每轮设备 coverage 检查标记逃出缓存覆盖的顶点，仅重查受影响的 primitive，并保留未受影响 pair；不会每 sweep 无条件重做全量 broadphase。
 
-搜索最终缓存按 primary 分组，常规 pair 行 16B、超出身份范围时使用 20B。构建时 raw → canonical 发布；clean sweep 复用 canonical/header。当前候选每轮按实时坐标筛选，再进行精确 AL 几何、历史与 DAT reference 准备。
+搜索最终缓存按 primary 分组，由现有 GroupedCache 拥有固定容量页池。每页16行，每行16B（分离轴三分量的原始位和 secondary ID），primary 存在页元数据；身份不再借用行内位。缓存总有效行数仍受原容量 P 限制，页池最多 ceil(P/16)+G 页，容纳 G 个组的尾页碎片。所有存储在 capture 前分配并进入 snapshot/reset。
+
+每组记录覆盖两侧全部端点的1024桶依赖位。当前脏顶点映射到相同桶；交集为空才允许跳过旧行读取，桶冲突仅增加工作。交集非空时逐 pair 使用原四端点 dirty 判定，原轴位不变。新查询命中此前 clean 组时保留该组全部旧行，再重新发布该组。未变组的页和行原位不动。强制重建清空全部组和页池；释放与分配之间保留原 prefix 两阶段的设备发布边界。容量耗尽显式失败，不截断、不保留过期 pair、不扩大半径。
+
+当前候选每轮遍历全部有效缓存页，按实时坐标执行原分离轴筛选，再进行精确 AL 几何、历史与 DAT reference 准备。位掩码仅加速缓存失效判断，不能跳过当前几何筛选。
 
 初次查询、dirty grow/query、计数/前缀/scatter 之间保留跨 block 发布。缓存 slack 只影响覆盖，不限制位移；所有容量和非有限检查保留。拓扑或相关设置变动使相应缓存失效。
 

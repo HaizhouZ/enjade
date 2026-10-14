@@ -9,9 +9,7 @@ from .search_cache import SearchCache
 from vertex_lab.kernel_api import make_coverage_publish
 from vertex_lab.kernel_api import retained_make_refit as make_refit
 from vertex_lab.kernel_api import make_slot_stage
-from dataclasses import fields
 from vertex_lab.fields import Field
-from vertex_lab.tile_types import ContactSlots as SlotViews
 from .relative_accept import RelativeAcceptance
 from vertex_lab.kernel_api import (
     retained_make_reset as make_reset,
@@ -63,7 +61,10 @@ class RetainedDAT:
             if b.curved
             else torch.zeros((1, 1, 1), device="cuda")
         )
-        b.search_delta = torch.zeros((W, w.n, 4 if b.curved else 3), device="cuda")
+        b.search_delta = torch.zeros(
+            (W, w.n, 10 if w.model.analytic_collision else (4 if b.curved else 3)),
+            device="cuda",
+        )
         b.search_motion = torch.zeros((W, w.n), device="cuda")
         b.cache_motion = torch.zeros_like(b.search_motion)
         for (kind, nn, lengths), (nodes, bounds, refits, _) in zip(
@@ -81,6 +82,7 @@ class RetainedDAT:
                         depth == 0,
                         worlds=W,
                         curved=b.curved,
+                        analytic=w.model.analytic_collision,
                     ),
                     native(ids, (W * count,)),
                 )
@@ -94,6 +96,19 @@ class RetainedDAT:
                     None,
                 )
             )
+        self.body = getattr(source, "rigid_bodies", None)
+        b.rigid_bodies = self.body
+        b.body_pose = (
+            self.body.anchor if self.body else torch.empty((W, 1, 7), device="cuda")
+        )
+        b.body_motion = (
+            self.body.motion if self.body else torch.empty((W, 1, 6), device="cuda")
+        )
+        b.body_factor = (
+            self.body.factor
+            if self.body is not None
+            else torch.ones((W, 1), device="cuda")
+        )
         c = b.search_cache = SearchCache(
             b, source.search_cache.slack, source.search_cache.capacity
         )
@@ -117,12 +132,14 @@ class RetainedDAT:
                     w.nc,
                     slots.layout,
                     "clear_reset" if mode == "clear" else mode,
-                    response_dedup=bool(w.model.bodies),
                 ),
                 "contact_refresh/slot_" + mode,
             )
             for mode in ("clear", "retire", "birth", "finish")
         }
+        slots.kernels["retire"] = labelled(
+            source.contact_slots.kernels["retire"], "contact_refresh/slot_retire"
+        )
         ContactSlots.attach(slots, self.scratch)
         # Actual PCG proposals can require many more DAT pairs than force contacts.
         # Preserve the retained packed topology ABI, with an independent DAT queue.
@@ -134,13 +151,6 @@ class RetainedDAT:
         b.dat_i[:, : w.ni].copy_(b.args[0].view(W, w.ni))
         b.dat_i[:, Field.dat_candidates] = w.ni
         self.geometry = torch.empty((W, self.dat_capacity, 10), device="cuda")
-        self.contact_geometry = torch.empty((W, w.cap, 10), device="cuda")
-        self.body = getattr(source, "rigid_bodies", None)
-        b.body_factor = (
-            self.body.factor
-            if self.body is not None
-            else torch.ones((W, 1), device="cuda")
-        )
         b.fused_dat = False
         b.relative_accept = self.relative_accept = RelativeAcceptance(self)
         c.grouped.build_geometry(self.geometry, slots)
@@ -221,11 +231,8 @@ class RetainedDAT:
                 source.nonlocal_refresh.plane.counts,
             )
 
-        self.response_dedup = None
-        if self.body is not None:
-            from vertex_lab.contact_dedup import ResponseDedup
-
-            self.response_dedup = ResponseDedup(b, self.contact_geometry)
+        from vertex_lab.contact_dedup import ResponseDedup
+        self.response_dedup = ResponseDedup(b)
 
     def advance(self, reset):
         b, c = self.batch, self.batch.search_cache
@@ -254,28 +261,8 @@ class RetainedDAT:
             with torch.cuda.nvtx.range("stage/contact_refresh/empty_mesh"):
                 self.empty_refresh(*self.empty_refresh_args)
             return
-        b, c = self.batch, self.batch.search_cache
-        g = c.grouped
+        b = self.batch
         b.contact_slots.run("clear", first)
-        if self.response_dedup is not None:
-            self.response_dedup.refresh(first)
-        else:
-            b.contact_slots.retain(first)
-            slot_args = tuple(getattr(g.slots, f.name) for f in fields(SlotViews))
-            for kind in (0, 1):
-                g.kernels[False, kind](
-                    b.args[0],
-                    b.args[1],
-                    b.args[2],
-                    b.count,
-                    b.keys,
-                    b.settings,
-                    0,
-                    g.queue,
-                    g.sizes,
-                    *slot_args,
-                    int(first),
-                    self.contact_geometry,
-                )
+        self.response_dedup.refresh(first)
         b.contact_slots.run("retire", first)
         b.contact_slots.run("birth", first)

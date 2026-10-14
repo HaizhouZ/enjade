@@ -57,7 +57,6 @@ for worlds, soft, bodies in ((1, 17, 2), (3, 29, 1)):
     count[:, 1] = cap - 3
     direction = torch.randn(soft + 2 * bodies, 3, worlds, device="cuda")
     expected = response.clone()
-    packed = ((0, 1, 2), (1, 3, 4), (2, 4, 5))
     for w in range(worlds):
         relative = torch.zeros(cap, 3, device="cuda")
         for h in range(4):
@@ -73,14 +72,8 @@ for worlds, soft, bodies in ((1, 17, 2), (3, 29, 1)):
                 dim=1,
             )
             relative += weights[w, h, :, None] * pv
-        for i in range(3):
-            value = torch.zeros(cap, device="cuda")
-            for j in range(3):
-                value += (
-                    (i == j) * response[w, 3]
-                    + response[w, 4] * data[w, 6 + packed[i][j]]
-                ) * relative[:, j]
-            expected[w, i, : cap - 3] = value[: cap - 3]
+        # The slot pass caches Jp; each gather applies its ordered tangent.
+        expected[w, :3, : cap - 3] = relative[: cap - 3].T
     library.resolve("tile_contact_action.contact_action_program", (False,))(
         integer,
         q.reshape(worlds, -1),

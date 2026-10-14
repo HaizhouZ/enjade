@@ -38,6 +38,10 @@ class SearchCache:
                 self.completion_tile,
                 batch.curved,
                 integers=batch.args[0].view(batch.size, w.ni),
+                scalars=batch.args[1].view(batch.size, w.nf),
+                pose=batch.body_pose,
+                body_motion=batch.body_motion,
+                analytic=w.model.analytic_collision,
             )
             for force in (False, True)
         }
@@ -114,8 +118,12 @@ class SearchCache:
             node_offset += nn
         self.emit = self.grouped
         batch.storage.update(
-            search_query_rows=(self.trees[0][2].rows if self.trees else self.emit.queue),
-            search_query_sizes=(self.trees[0][2].sizes if self.trees else self.emit.sizes),
+            search_query_rows=(
+                self.trees[0][2].rows if self.trees else self.emit.queue
+            ),
+            search_query_sizes=(
+                self.trees[0][2].sizes if self.trees else self.emit.sizes
+            ),
             search_geometry_rows=self.emit.queue,
             search_geometry_sizes=self.emit.sizes,
         )

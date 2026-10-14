@@ -3,6 +3,10 @@
 
 import tilelang.language.common as T
 from vertex_lab.fields import Field
+from vertex_lab.shape_fields import ShapeField as S
+from vertex_lab.tile_shape import rigid_support
+from vertex_lab.tile_shape_bounds import vertex_shape
+from vertex_lab.tile_shape_motion import shape_direction, round_down
 from vertex_lab.tile_body_dat import curve_fraction
 from .tile_contact import closest_triangle, edge_st
 
@@ -182,9 +186,13 @@ def prepare_pair(
                 gaps[h],
             )
         # Preserve a positive separation through FP32 anchor publication.
-        gaps[h] = T.call_extern(
-            "float32", "__fsub_rd", gaps[h], 8e-7 * publication_scale
-        )
+        if (
+            T.call_extern("float32", "__fmul_rd", gaps[h], 1.0 - F[I[Field.dat_gamma]])
+            < 8e-7 * publication_scale
+        ):
+            gaps[h] = T.call_extern(
+                "float32", "__fsub_rd", gaps[h], 8e-7 * publication_scale
+            )
         closing = T.call_extern(
             "float32", "__fadd_ru", T.max(-c[a], 0.0), T.max(-c[b], 0.0)
         )
@@ -275,7 +283,8 @@ def prepare_pair(
                     value += T.float64(normal[k]) * (ra - rb)
             if value < -8e-7 * scales[h]:
                 T.atomic_or(Status[w, 2], 32)
-            value = T.max(T.float64(0), value - 8e-7 * scales[h])
+            if value * (1.0 - T.float64(F[I[Field.dat_gamma]])) < 8e-7 * scales[h]:
+                value = T.max(T.float64(0), value - 8e-7 * scales[h])
             gaps[h] = T.float32(value)
             if T.float64(gaps[h]) > value and value > 0:
                 gaps[h] = T.call_extern("float32", "nextafterf", gaps[h], 0.0)
@@ -301,7 +310,9 @@ def cache_projection(ids, normal, I, F, Coefficients, w, e):
 
 
 @T.macro
-def plane_accept_point(I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, planes):
+def plane_accept_point(
+    I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, planes, Pose=None, Motion=None
+):
     # Bind each world's packed arrays once. Besides shortening address chains,
     # this avoids treating the (potentially huge) world stride as a vector lane
     # count in the compiler's scalar-read pattern analysis.
@@ -327,35 +338,99 @@ def plane_accept_point(I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, plane
                 rigid = True
         cap = T.alloc_var("float32", init=1)
         for plane in T.serial(planes):
-            budget = T.alloc_var("float64", init=-T.float64(Table[w, plane, 7]))
-            closing = T.alloc_var("float64", init=0)
-            curvature = T.alloc_var("float32", init=0)
-            if bodies > 0:
-                if rigid:
-                    curvature = Curve[w, v, 3]
-            for k in T.unroll(3):
-                budget += T.float64(Table[w, plane, k]) * T.float64(
-                    scalars[integers[Field.reference] + 3 * v + k]
+            shape = T.alloc_var("int32", init=-1)
+            if Pose is not None:
+                shape = vertex_shape(integers, v)
+            t = T.alloc_local((1,), "float32")
+            if Pose is not None and shape >= 0:
+                meta = integers[Field.shape_geometry]
+                Shapes = T.make_tensor(
+                    integers.access_ptr("rw", offset=integers[meta + S.shapes]),
+                    (integers[meta + S.count], 4),
+                    "int32",
                 )
-                velocity = T.alloc_var("float32", init=D[w, v, k])
+                Data = T.make_tensor(
+                    scalars.access_ptr("rw", offset=integers[meta + S.data]),
+                    (integers[meta + S.count], 15),
+                    "float32",
+                )
+                Vertices = T.make_tensor(
+                    scalars.access_ptr("rw", offset=integers[meta + S.points]),
+                    (integers[meta + S.vertices], 3),
+                    "float32",
+                )
+                Radii = T.make_tensor(
+                    scalars.access_ptr("rw", offset=integers[meta + S.radii]),
+                    (integers[meta + S.count],),
+                    "float32",
+                )
+                normal = T.alloc_local((3,), "float32")
+                negative = T.alloc_local((3,), "float32")
+                origin = T.alloc_local((3,), "float32")
+                point = T.alloc_local((3,), "float32")
+                coefficient = T.alloc_local((1,), "float32")
+                for k in T.unroll(3):
+                    normal[k] = Table[w, plane, k]
+                    negative[k] = -normal[k]
+                    origin[k] = 0
+                rigid_support(
+                    Shapes, Data, Vertices, Pose, w, shape, negative, origin, point
+                )
+                shape_direction(
+                    Shapes,
+                    Data,
+                    Vertices,
+                    Pose,
+                    Motion,
+                    Radii,
+                    w,
+                    shape,
+                    normal,
+                    coefficient,
+                )
+                gap = T.alloc_var("float64", init=-T.float64(Table[w, plane, 7]))
+                scale = T.alloc_var(
+                    "float64", init=scalars[integers[Field.length_scale]]
+                )
+                for k in T.unroll(3):
+                    gap += T.float64(normal[k]) * T.float64(point[k])
+                    scale = T.max(scale, T.abs(T.float64(point[k])))
+                curve_fraction(
+                    -coefficient[0],
+                    0.0,
+                    T.max(0.0, round_down(gap - 8e-7 * scale)),
+                    scalars[integers[Field.dat_gamma]],
+                    t,
+                )
+            else:
+                budget = T.alloc_var("float64", init=-T.float64(Table[w, plane, 7]))
+                closing = T.alloc_var("float64", init=0)
+                curvature = T.alloc_var("float32", init=0)
                 if bodies > 0:
                     if rigid:
-                        velocity = Curve[w, v, k]
-                closing -= T.float64(Table[w, plane, k]) * T.float64(velocity)
-            t = T.alloc_local((1,), "float32")
-            curve_fraction(
-                T.float32(closing),
-                curvature,
-                T.float32(budget),
-                scalars[integers[Field.dat_gamma]],
-                t,
-            )
+                        curvature = Curve[w, v, 3]
+                for k in T.unroll(3):
+                    budget += T.float64(Table[w, plane, k]) * T.float64(
+                        scalars[integers[Field.reference] + 3 * v + k]
+                    )
+                    velocity = T.alloc_var("float32", init=D[w, v, k])
+                    if bodies > 0:
+                        if rigid:
+                            velocity = Curve[w, v, k]
+                    closing -= T.float64(Table[w, plane, k]) * T.float64(velocity)
+                curve_fraction(
+                    T.float32(closing),
+                    curvature,
+                    T.float32(budget),
+                    scalars[integers[Field.dat_gamma]],
+                    t,
+                )
             cap = T.min(cap, t[0])
         T.atomic_min(Caps[w, index], cap)
         T.atomic_min(Next[w, index], cap)
 
 
-def vectors_program(mode):
+def vectors_program(mode, analytic=False):
     worlds, n, ni, nf, extent, curve_n, plane_storage, body_storage = (
         T.dynamic(x)
         for x in (
@@ -383,6 +458,8 @@ def vectors_program(mode):
         Factors: T.Tensor((worlds, n), "float32"),
         BodyFactors: T.Tensor((worlds, body_storage), "float32"),
         ActiveCount: T.Tensor((worlds,), "int32"),
+        BodyPose: T.Tensor((worlds, body_storage, 7), "float32"),
+        BodyMotion: T.Tensor((worlds, body_storage, 6), "float32"),
         planes: T.int32,
     ):
         bodies = extent - n
@@ -411,7 +488,20 @@ def vectors_program(mode):
                         BodyFactors[w, v - n] = Next[w, v]
                 elif mode == "planes":
                     plane_accept_point(
-                        I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, planes
+                        I,
+                        F,
+                        D,
+                        Curve,
+                        Table,
+                        Caps,
+                        Next,
+                        w,
+                        v,
+                        n,
+                        bodies,
+                        planes,
+                        BodyPose if analytic else None,
+                        BodyMotion if analytic else None,
                     )
 
     return main
@@ -676,7 +766,7 @@ def relax_count_program():
     return main
 
 
-def prepare_program(threads, empty_mesh=False):
+def prepare_program(threads, empty_mesh=False, analytic=False):
     worlds, n, ni, original_ni, nf, extent, curve_n, plane_storage, body_storage = (
         T.dynamic(x)
         for x in (
@@ -708,6 +798,8 @@ def prepare_program(threads, empty_mesh=False):
         Header: T.Tensor((worlds, original_ni), "int32"),
         Count: T.Tensor((worlds, 3), "int32"),
         Sizes: T.Tensor((worlds, 2), "int32"),
+        BodyPose: T.Tensor((worlds, body_storage, 7), "float32"),
+        BodyMotion: T.Tensor((worlds, body_storage, 6), "float32"),
         planes: T.int32,
     ):
         bodies = extent - n
@@ -725,7 +817,20 @@ def prepare_program(threads, empty_mesh=False):
             T.sync_threads()
             if v < n:
                 plane_accept_point(
-                    I, F, D, Curve, Table, Caps, Next, w, v, n, bodies, planes
+                    I,
+                    F,
+                    D,
+                    Curve,
+                    Table,
+                    Caps,
+                    Next,
+                    w,
+                    v,
+                    n,
+                    bodies,
+                    planes,
+                    BodyPose if analytic else None,
+                    BodyMotion if analytic else None,
                 )
 
             if empty_mesh:

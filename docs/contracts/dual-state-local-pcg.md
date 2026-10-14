@@ -1,13 +1,13 @@
-# Dual state with retained local PCG
+# Dual state with BSR + burst
 
 Models with explicit rigid bodies additionally use the authorized [rigid-body lifecycle](multi-rigid-body-proposal.md). Prediction, trial update, DAT acceptance and commit invoke that component for poses alongside soft positions. Geometry proxies are not fixed particle targets or independently accepted vertices. The clauses below describe the unchanged soft-only specialization; the rigid extension does not introduce another outer loop.
 
-Explicitly installed path authorized 2026-10-02. Default VBD and local-only PCG remain unchanged. This document owns the new state lifecycle; the existing local-only PCG interface is used on trial with its kernels/layout unchanged. No coarse space, persistent trial, new tangent cache or world scheduler. RF remains off unless explicitly selected; the user-authorized RF extension follows [local RF](local-pcg-residual-forwarding.md) and resets history at physical-step entry.
+The existing installer uses the sole [BSR + burst local solve](local-only-pcg.md), authorized2026-10-13. Default VBD remains separate. This document owns the unchanged dual-state lifecycle. RF resets at physical-step entry; an explicit RF-off request changes only history use inside the same burst.
 
 1. At physical-step entry copy accepted position to anchor. Run existing prediction and material-prior preparation once from accepted state. Use [plane-aware initialization](plane-contact.md) for the soft starting iterate and publish the prediction as trial; keep physical old position/inertial target unchanged thereafter. This changes only initialization, never the PCG endpoint or accepted state directly.
 2. Bind anchor as current position/reference with displacement trial-anchor. Run the retained dynamic-radius search and the [dual-state DAT acceptance](dual-state-dat-acceptance.md) once, then publish its FP32 fused-multiply-add endpoint to anchor. The first acceptance resets motion coverage; subsequent outer acceptances use retained incremental coverage. DAT's prescribed endpoint is trial, not a separate prescribed target. Every collision-eligible surface soft vertex must also satisfy each analytic plane's geometric half-space throughout this accepted segment. Intersect its mesh DAT fraction with the plane fractions before publishing anchor; this applies to prediction and every outer, including soft-only worlds. Use the existing DAT safety factor, without inflating the geometric plane by the AL contact radius or changing trial/AL. The plane limit may be fused into endpoint publication, with no additional search or launch. An initially infeasible anchor is not repaired by this truncation. Preserve existing surface nonintersection scope; this path does not add the old standalone tetrahedral inversion guard.
 3. At each outer, refresh slot geometry at anchor from the retained DAT candidate queue, then publish native contact incidence; warmstart only on first outer. Search cache preparation is owned by anchor refresh and never by trial/dual publication. Bind trial to current position, Q32 and reference.
-4. Call LocalPCG with the configured inner budget. When explicitly enabled, [area-weighted contact](contact-area.md) supplies consistently integrated contact forces and curvature at the current outer; its pressure-equivalent history remains owned by contact response. Accept its complete displacement into trial, with fixed/massless vertices taking prescribed targets. Evaluate original plane and self-contact AL update once at this trial endpoint using the anchor contact geometry. Do not change physical old position/inertia/material prior.
+4. Call the local solve with the configured inner budget. When explicitly enabled, [area-weighted contact](contact-area.md) supplies consistently integrated contact forces and curvature at the current outer; its pressure-equivalent history remains owned by contact response. Accept its complete displacement into trial, with fixed/massless vertices taking prescribed targets. Evaluate original plane and self-contact AL update once at this trial endpoint using the anchor contact geometry. Do not change physical old position/inertia/material prior.
 5. Advance anchor toward trial through one DAT acceptance. Trial is immutable during DAT. No spring between states and no DAT overwrite of trial.
 6. After the outer budget or explicitly enabled absolute outer convergence, commit anchor and velocity (anchor-old_q)/dt without another dual update. Preserve trial contact histories for original next-step warmstart. Reset trial from prediction next step. Acceptance is a budgeted result, not a convergence claim.
 
@@ -21,7 +21,7 @@ transition semantics. Rigid proxy publication retains its own ownership. No allo
 
 Validate state transition identities, unchanged histories in DAT, trial-only assembly, anchor-only contact refresh, warmstart once, one DAT per prediction/outer, fixed targets, distinct worlds, failure latch, eager/captured equivalence and live inputs. Run fresh and loaded grasp W1/W8 at specified budget. Timing exclusively Nsight; include all added state work. Preserve failure artifacts and distinguish short-run validation from full grasp quality.
 
-This installed wrapper uses the native runtime. The standalone PCG runtime and its numerical helpers are removed. Source cleanup must preserve its local kernels, state transitions, budgets and parameters unchanged.
+This installed owner uses the existing runtime. Native PCG execution is removed; state transitions, budgets and physical parameters are preserved.
 
 ## Absolute outer termination (2026-10-09)
 
@@ -48,12 +48,6 @@ budget remains a cap, not a convergence guarantee. CUDA graphs use device
 conditional looping, with no host residual reads, allocation or runtime build.
 Fixed-budget execution stays unchanged when outer_atol is None. Measured
 residuals and actual completed outer counts are exposed for validation.
-
-For the prepared strided cloth layout, trial_bind publication is fused into the
-first material-state producer. This producer evaluates material inputs directly
-from immutable Trial, never a Q32 row another block may still be publishing. Its
-completion precedes the second producer and all contact/local consumers. No
-inter-block barrier, duplicated reduction, or additional world specialization.
 
 For multi-block dual completion, plane AL consumes its own trial row and then
 publishes that row's anchor/reference and trial-anchor displacement in the same

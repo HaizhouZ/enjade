@@ -2,16 +2,15 @@
 """Compare production body force/action/preconditioner to explicit J^T K J."""
 
 import json
+import argparse
 from pathlib import Path
 import sys
 
-sys.path[:0] = ["src", "tests/body"]
+sys.path[:0] = ["src", "tests/body", "tests/performance"]
 import numpy as np
 import torch
 from check_rigid import make_scene
-from vertex_lab.fields import Field
 from vertex_lab.body_model import rotation
-from vertex_lab.packing import incidence
 
 
 def skew(r):
@@ -20,7 +19,28 @@ def skew(r):
 
 
 def main():
-    sim = make_scene()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--primitive", action="store_true")
+    args = parser.parse_args()
+    if args.primitive:
+        from check_rigid import box
+        from vertex_lab.model import cloth
+        from vertex_lab.primitive import Primitive
+        from vertex_lab.runtime import Simulation
+        from vertex_lab.dual_state_local_pcg import install_dual_state_local_pcg
+
+        model = cloth(3, height=2.0, ground=False)
+        model.data["particle_flags"][:] = 0
+        model.contact.capacity = 256
+        bodies = [box(center=(0.2 * b, 0, 0.5)) for b in range(3)]
+        for body in bodies:
+            body.primitives = [Primitive.sphere(0.02)]
+        sim = Simulation(
+            [model.with_bodies(bodies)], dt=1 / 120, sweeps=3, cache_capacity=4096
+        )
+        install_dual_state_local_pcg(sim, 5)
+    else:
+        sim = make_scene()
     batch = sim.runtime_batches[0]
     body = batch.rigid_bodies
     local = batch.compact_local
@@ -54,20 +74,26 @@ def main():
     weights = np.array(
         [[0.3, 0.7, -0.4, -0.6], [1, -0.2, -0.3, -0.5], [0.8, 0.1, 0.1, -1]], np.float32
     )
-    offsets, inc = incidence(ids, body.geometry_n)
-    I = local.values["AllI"]
-    layout = local.layout
-    I[
-        0, layout[Field.contact_offsets] : layout[Field.contact_offsets] + len(offsets)
-    ] = torch.from_numpy(offsets).cuda()
-    I[0, layout[Field.contact_inc] : layout[Field.contact_inc] + len(inc)] = (
-        torch.from_numpy(inc).cuda()
-    )
     slots = batch.contact_slots.tensors
     slots["rows"][0, :3] = torch.arange(3, device="cuda")
     batch.storage["count"][0, 1] = 3
     slots["ids"][0, :, :3] = torch.from_numpy(ids.T.copy()).cuda()
     slots["weights"][0, :, :3] = torch.from_numpy(weights.T.copy()).cuda()
+    # Publish the production direct corner/support index for these synthetic rows.
+    slots["keys"][0, 0, :3] = 1
+    slots["keys"][0, 1, :3] = torch.arange(3, device="cuda")
+    slots["control"][0] = torch.tensor([1, 3, 3, 1], device="cuda")
+    slots["seen"][0, :3] = 1
+    batch.storage["degrees"][0].copy_(
+        torch.from_numpy(
+            np.r_[0, np.bincount(ids.ravel(), minlength=body.geometry_n)].astype(
+                np.int32
+            )
+        ).cuda()
+    )
+    # Preserve setup-owned row starts/capacities; publish births into empty rows.
+    pcg.refresh_contacts()
+
     rng = np.random.default_rng(42)
     normals = rng.normal(size=(3, 3))
     normals /= np.linalg.norm(normals, axis=1)[:, None]
@@ -86,9 +112,19 @@ def main():
         )
         K.append((2 + s) * np.eye(3) + (17 + s) * outer)
         J = np.zeros((3, 18))
-        for v, w in zip(ids[s], weights[s]):
+        for corner, (v, w) in enumerate(zip(ids[s], weights[s])):
             b = owners[v]
-            J[:, 6 * b : 6 * b + 6] += w * np.c_[np.eye(3), -skew(q[v] - pose[b, :3])]
+            position = q[v]
+            if args.primitive:
+                point = rng.normal(size=3).astype(np.float32) * 0.02
+                local.values["ContactData"][0, 16 + corner, s] = int(b) + 1
+                local.values["ContactData"][0, 20 + 3 * corner : 23 + 3 * corner, s] = (
+                    torch.from_numpy(point).cuda()
+                )
+                position = pose[b, :3] + rotations[b] @ point
+            J[:, 6 * b : 6 * b + 6] += (
+                w * np.c_[np.eye(3), -skew(position - pose[b, :3])]
+            )
         B.append(J)
     dt = sim.dt
     A = np.zeros((18, 18))
@@ -106,7 +142,10 @@ def main():
     for J, k, f in zip(B, K, forces):
         A += J.T @ k @ J
         rhs += J.T @ f
-    body.local("init")
+    from check_bsr_only import matrix as assembled_matrix, seed_contact_inputs
+
+    seed_contact_inputs(pcg)
+    body.initialize()
     gpu_rhs = pcg.residual[body.soft_n :, :, 0].cpu().numpy().ravel()
     np.testing.assert_allclose(gpu_rhs, rhs, rtol=2e-5, atol=2e-6)
     inv = body.inverse[:, :, :, 0].cpu().numpy()
@@ -117,47 +156,34 @@ def main():
             rtol=3e-5,
             atol=2e-6,
         )
+    # Consume the actual dynamic BSR publication, including its body cross blocks.
+    local.contact_response_ready = True
+    pcg.initialize()
+    published, _, _ = assembled_matrix(pcg)
+    published = published[body.soft_n * 3 :, body.soft_n * 3 :]
+    np.testing.assert_allclose(published, A, rtol=3e-5, atol=2e-4)
     direction = rng.normal(size=18).astype(np.float32)
-    pcg.direction.zero_()
-    pcg.direction[body.soft_n :, :, 0] = torch.from_numpy(
-        direction.reshape(6, 3)
-    ).cuda()
-    body.local("action")
-    actual = pcg.action[body.soft_n :, :, 0].cpu().numpy().ravel()
+    actual = published @ direction
     np.testing.assert_allclose(actual, A @ direction, rtol=3e-5, atol=2e-4)
     assert np.linalg.norm(A[:6, 6:12]) > 0
     np.testing.assert_allclose(rhs.reshape(3, 6)[:, :3].sum(0), 0, atol=1e-6)
-    # The action pass reused consumed response-force channels. Restore the
-    # independently supplied force before initializing a second linear solve.
-    local.values["ContactResponse"][0, :3, :3] = torch.from_numpy(
-        forces.T.copy()
-    ).cuda()
-    body.local("init")
-    pcg.reduce_kernels["init"](pcg.products, pcg.scalars, 0)
-    for iteration in range(6):
-        pcg.matrix_action()
-        pcg.vector_kernels["final" if iteration == 5 else "update"](
-            *pcg.vector_args, iteration % 2
-        )
-        if iteration != 5:
-            pcg.reduce_kernels["update"](pcg.products, pcg.scalars, iteration % 2)
-            pcg.vector_kernels["direction"](*pcg.vector_args, iteration % 2)
+    pcg.history.zero_()
+    pcg.solve()
     solved = pcg.displacement[body.soft_n :, :, 0].cpu().numpy().ravel()
     expected_solution = np.linalg.solve(A, rhs)
     np.testing.assert_allclose(solved, expected_solution, rtol=2e-5, atol=2e-7)
     # Check the rotational inertia RHS against the scalar energy, independently
     # of the contact Jacobian oracle above. B is a matrix target, not a rotation.
-    I[
-        0,
-        layout[Field.contact_offsets] : layout[Field.contact_offsets]
-        + body.geometry_n
-        + 1,
-    ] = 0
+    # Empty the active intervals without destroying their reserved addresses.
+    pcg.arrays["contact_ends"].copy_(pcg.arrays["contact_offsets"][:body.geometry_n])
     target = inertia.copy()
     target[0, :, :3] += rng.normal(size=(3, 3)).astype(np.float32) * 0.01
     target[0, :, 3:] += rng.normal(size=(3, 9)).astype(np.float32) * 0.03
     body.inertia.copy_(torch.from_numpy(target).cuda())
-    body.local("init")
+    from check_bsr_only import matrix as assembled_matrix, seed_contact_inputs
+
+    seed_contact_inputs(pcg)
+    body.initialize()
     inertial_force = pcg.residual[body.soft_n :, :, 0].cpu().numpy().ravel()
     fd_force = []
     for b, model in enumerate(sim.worlds[0].model.bodies):
@@ -189,13 +215,19 @@ def main():
     np.testing.assert_allclose(inertial_force, fd_force, rtol=5e-5, atol=1e-5)
     result = dict(
         status="pass",
+        primitive=args.primitive,
         inertia_gradient_max_abs=float(np.max(np.abs(inertial_force - fd_force))),
         solution_max_abs=float(np.max(np.abs(solved - expected_solution))),
         force_max_abs=float(np.max(np.abs(gpu_rhs - rhs))),
         action_max_abs=float(np.max(np.abs(actual - A @ direction))),
         offdiag_norm=float(np.linalg.norm(A[:6, 6:12])),
     )
-    out = Path("results/multi-rigid-body-design/operator.json")
+    out = Path(
+        "results/primitive-geometry-attempt/operator.json"
+        if args.primitive
+        else "results/multi-rigid-body-design/operator.json"
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=2))
     print(result)
 

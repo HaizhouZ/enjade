@@ -1,1 +1,1 @@
-"""Dynamic-radius DAT used by native dual-state LocalPCG."""
+"""Dynamic-radius DAT used by the dual-state BSR + burst runtime."""

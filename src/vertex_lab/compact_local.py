@@ -88,6 +88,8 @@ class CompactLocal:
             allocate(name, (1, 1, 1))
         allocate("InitMaterial", (1, 1, 1, 1))
         allocate("BodyPose", (1, 1, 1))
+        self.values["BodyPrior"] = self.values["BodyPose"]
+        allocate("BodyPlaneTangent", (1, 1, 6))
         allocate("RFScalars", (1, 1), "float64")
         allocate("PcgDiagnostic", (1, 1), "int32")
         allocate("PatchVertices", (1, 1, 1, 1), "int32")
@@ -122,7 +124,11 @@ class CompactLocal:
         planes = plane_store.planes if plane_store is not None else 0
         self.values.update(plane_count=planes, product_offset=0)
         if plane_store is None:
-            allocate("PlaneState", (1, N, 4, W), "float32")
+            allocate(
+                "PlaneState",
+                (1, N, 8 if w.model.analytic_collision else 4, W),
+                "float32",
+            )
             allocate("PlaneActive", (1, N, W), "int32")
             allocate("PlaneDepth", (1, N, W), "float32")
             allocate("PlaneTable", (W, 1, 22), "float32")
@@ -237,6 +243,7 @@ class CompactLocal:
                 cap=C,
                 colors=w.nc,
                 bodies=len(w.model.bodies),
+                analytic=w.model.analytic_collision,
             ),
         )
         self.local_names = []

@@ -86,12 +86,6 @@
     ]
   },
   {
-    "operation": "tile_contact_persistence.persistent_geometry_program",
-    "choices": [
-      false
-    ]
-  },
-  {
     "operation": "tile_compact_apply.compact_apply_program",
     "choices": [
       false,
@@ -110,7 +104,7 @@
   {
     "operation": "tile_contact_persistence.persistent_geometry_program",
     "choices": [
-      true
+      false
     ]
   },
   {
@@ -151,71 +145,31 @@
     ]
   },
   {
-    "operation": "tile_runtime.contacts_program",
-    "choices": [
-      "clear",
-      128
-    ]
-  },
-  {
-    "operation": "tile_runtime.contacts_program",
-    "choices": [
-      "history",
-      128
-    ]
-  },
-  {
-    "operation": "tile_runtime.contacts_program",
-    "choices": [
-      "prefix",
-      128
-    ]
-  },
-  {
-    "operation": "tile_runtime.contacts_program",
-    "choices": [
-      "scatter",
-      128
-    ]
-  },
-  {
     "operation": "tile_contact_slots.slot_stage_program",
     "choices": [
       "clear",
-      128,
-      false
+      128
     ]
   },
   {
     "operation": "tile_contact_slots.slot_stage_program",
     "choices": [
       "retire",
-      128,
-      false
+      128
     ]
   },
   {
     "operation": "tile_contact_slots.slot_stage_program",
     "choices": [
       "birth",
-      128,
-      false
+      128
     ]
   },
   {
     "operation": "tile_contact_slots.slot_stage_program",
     "choices": [
       "finish",
-      128,
-      false
-    ]
-  },
-  {
-    "operation": "tile_contact_slots.slot_stage_program",
-    "choices": [
-      "clear",
-      128,
-      true
+      128
     ]
   },
   {
@@ -224,14 +178,6 @@
       0,
       false,
       128
-    ]
-  },
-  {
-    "operation": "tile_contact_geometry.slot_geometry_program",
-    "choices": [
-      0,
-      128,
-      false
     ]
   },
   {
@@ -251,14 +197,6 @@
     ]
   },
   {
-    "operation": "tile_contact_geometry.slot_geometry_program",
-    "choices": [
-      0,
-      128,
-      true
-    ]
-  },
-  {
     "operation": "tile_spatial.refit_program",
     "choices": [
       0,
@@ -275,14 +213,6 @@
     ]
   },
   {
-    "operation": "tile_contact_geometry.slot_geometry_program",
-    "choices": [
-      1,
-      128,
-      false
-    ]
-  },
-  {
     "operation": "tile_spatial.refit_program",
     "choices": [
       1,
@@ -296,14 +226,6 @@
       1,
       true,
       128
-    ]
-  },
-  {
-    "operation": "tile_contact_geometry.slot_geometry_program",
-    "choices": [
-      1,
-      128,
-      true
     ]
   },
   {
@@ -400,13 +322,6 @@
     "choices": [
       "init",
       false
-    ]
-  },
-  {
-    "operation": "tile_body_local.body_reduce_program",
-    "choices": [
-      "init",
-      true
     ]
   },
   {
@@ -577,7 +492,6 @@
   {
     "operation": "tile_compact_material.generic_local_program",
     "choices": [
-      1,
       "uint16",
       3,
       false,
@@ -588,7 +502,8 @@
       8,
       2,
       "",
-      false
+      false,
+      1
     ]
   },
   {
@@ -646,75 +561,6 @@
     "operation": "tile_body_local.body_chunks_program",
     "choices": [
       "init",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      4,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      1,
-      "update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      1,
-      "final",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      1,
-      "direction",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_reduce_program",
-    "choices": []
-  },
-  {
-    "operation": "tile_body_action.body_action_program",
-    "choices": [
-      false,
       false
     ]
   },
@@ -804,7 +650,8 @@
     "operation": "retained_dat.tile_search_guard.guard_tiles_program",
     "choices": [
       256,
-      true
+      true,
+      false
     ]
   },
   {
@@ -912,115 +759,7 @@
   {
     "operation": "tile_contact_dedup.response_geometry_program",
     "choices": [
-      -1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "seed_update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "direction",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "project",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "finish",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "direction_finish",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_reduce_program",
-    "choices": [
-      "seed",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_reduce_program",
-    "choices": [
-      "seed_update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_reduce_program",
-    "choices": [
-      "update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_program",
-    "choices": [
-      1,
-      true
-    ]
-  },
-  {
-    "operation": "tile_body_action.body_action_program",
-    "choices": [
-      false,
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      false,
-      8,
-      4,
-      "",
+      -1,
       false
     ]
   },
@@ -1057,47 +796,6 @@
   {
     "operation": "tile_contact_order.parallel_contact_order_program",
     "choices": []
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      128,
-      true,
-      1,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      32,
-      true,
-      1,
-      32,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_body_action.body_action_program",
-    "choices": [
-      true,
-      false
-    ]
   },
   {
     "operation": "tile_dual_transition.dual_transition_program",
@@ -1157,75 +855,8 @@
     ]
   },
   {
-    "operation": "tile_local_rf.rf_update_fused_program",
-    "choices": [
-      true,
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_fused_program",
-    "choices": [
-      true,
-      true
-    ]
-  },
-  {
-    "operation": "tile_body_action.body_action_program",
-    "choices": [
-      true,
-      true
-    ]
-  },
-  {
     "operation": "tile_compact_material.generic_local_program",
     "choices": [
-      1,
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      128,
-      true,
-      1,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      32,
-      true,
-      1,
-      32,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_resident.resident_local_program",
-    "choices": [
-      "uint16",
-      3,
-      true,
-      512,
-      4,
-      64
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
       "uint16",
       0,
       false,
@@ -1236,41 +867,8 @@
       8,
       2,
       "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      0,
-      "init",
       false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      0,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false
+      1
     ]
   },
   {
@@ -1336,7 +934,6 @@
   {
     "operation": "tile_compact_material.generic_local_program",
     "choices": [
-      8,
       "uint16",
       3,
       false,
@@ -1347,153 +944,16 @@
       8,
       2,
       "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      8,
-      "uint16",
-      3,
-      "init",
       false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      8,
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      8,
-      "update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      8,
-      "final",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      8,
-      "direction",
-      true
+      8
     ]
   },
   {
     "operation": "retained_dat.tile_search_guard.guard_tiles_program",
     "choices": [
       32,
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      8,
-      "seed_update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      8,
-      "direction",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      8,
-      "project",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      8,
-      "finish",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      8,
-      "direction_finish",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_program",
-    "choices": [
-      8,
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      8,
-      "uint16",
-      3,
-      "init",
       true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      8,
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
+      false
     ]
   },
   {
@@ -1544,23 +1004,6 @@
     ]
   },
   {
-    "operation": "tile_local_resident.resident_local_program",
-    "choices": [
-      "uint16",
-      0,
-      true,
-      256,
-      4,
-      64
-    ]
-  },
-  {
-    "operation": "tile_contact_refresh_resident.resident_refresh_program",
-    "choices": [
-      512
-    ]
-  },
-  {
     "operation": "retained_dat.tile_relative_accept.prepare_program",
     "choices": [
       32,
@@ -1574,7 +1017,6 @@
   {
     "operation": "tile_compact_material.generic_local_program",
     "choices": [
-      1,
       "uint16",
       4,
       false,
@@ -1585,13 +1027,13 @@
       8,
       2,
       "",
-      false
+      false,
+      1
     ]
   },
   {
     "operation": "tile_compact_material.generic_local_program",
     "choices": [
-      1,
       "uint16",
       7,
       false,
@@ -1602,7 +1044,8 @@
       8,
       2,
       "",
-      false
+      false,
+      1
     ]
   },
   {
@@ -1610,166 +1053,6 @@
     "choices": [
       0,
       256
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "init",
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "action",
-      false,
-      false,
-      2,
-      false,
-      8,
-      4,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      4,
-      "init",
-      false,
-      false,
-      128,
-      false,
-      8,
-      2,
-      "material",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      4,
-      "init",
-      false,
-      false,
-      128,
-      false,
-      1,
-      2,
-      "contact",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      4,
-      "action",
-      false,
-      false,
-      32,
-      false,
-      1,
-      32,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      7,
-      "init",
-      false,
-      false,
-      128,
-      false,
-      8,
-      2,
-      "material",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      7,
-      "init",
-      false,
-      false,
-      128,
-      false,
-      1,
-      2,
-      "contact",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      7,
-      "action",
-      false,
-      false,
-      32,
-      false,
-      1,
-      32,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      1,
-      "update",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      1,
-      "final",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      1,
-      "direction",
-      false
     ]
   },
   {
@@ -1812,6 +1095,7 @@
     "operation": "retained_dat.tile_search_guard.guard_tiles_program",
     "choices": [
       256,
+      false,
       false
     ]
   },
@@ -1850,343 +1134,6 @@
     ]
   },
   {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "seed_update",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "direction",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "project",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "finish",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      1,
-      "direction_finish",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_reduce_program",
-    "choices": [
-      "seed",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_reduce_program",
-    "choices": [
-      "seed_update",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_reduce_program",
-    "choices": [
-      "update",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_program",
-    "choices": [
-      1,
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "init",
-      true,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      3,
-      "action",
-      true,
-      false,
-      2,
-      false,
-      8,
-      4,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      4,
-      "init",
-      true,
-      false,
-      128,
-      false,
-      1,
-      2,
-      "contact",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      4,
-      "action",
-      true,
-      false,
-      32,
-      false,
-      1,
-      32,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      7,
-      "init",
-      true,
-      false,
-      128,
-      false,
-      1,
-      2,
-      "contact",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      1,
-      "uint16",
-      7,
-      "action",
-      true,
-      false,
-      32,
-      false,
-      1,
-      32,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_local_resident.resident_local_program",
-    "choices": [
-      "uint16",
-      0,
-      true,
-      64,
-      4,
-      64
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      2,
-      "uint16",
-      3,
-      false,
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      2,
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      2,
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      2,
-      "update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      2,
-      "final",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      2,
-      "direction",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      2,
-      "seed_update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      2,
-      "direction",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      2,
-      "project",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      2,
-      "finish",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      2,
-      "direction_finish",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_program",
-    "choices": [
-      2,
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      2,
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      2,
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
     "operation": "tile_compact_material.generic_local_program",
     "choices": [
       "uint16",
@@ -2200,1704 +1147,6 @@
       2,
       "",
       false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "final",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "direction",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "seed_update",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "project",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "finish",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction_finish",
-      true
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_program",
-    "choices": [
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      4,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      false,
-      8,
-      4,
-      "",
-      false
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      false,
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      4,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      false,
-      8,
-      4,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      4
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      4
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      4
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      4
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "update",
-      true,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "update",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "final",
-      true,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "final",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "direction",
-      true,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "direction",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "seed_update",
-      true,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "seed_update",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction",
-      true,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "project",
-      true,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "project",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "finish",
-      true,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "finish",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction_finish",
-      true,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction_finish",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_program",
-    "choices": [
-      true,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_program",
-    "choices": [
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      0,
-      false,
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      0,
-      "init",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      0,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      128,
-      true,
-      1,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      32,
-      true,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      128,
-      true,
-      1,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      32,
-      true,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      false,
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      false,
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      false,
-      2,
-      false,
-      8,
-      4,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "init",
-      false,
-      false,
-      128,
-      false,
-      8,
-      2,
-      "material",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "init",
-      false,
-      false,
-      128,
-      false,
-      1,
-      2,
-      "contact",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "action",
-      false,
-      false,
-      32,
-      false,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "init",
-      false,
-      false,
-      128,
-      false,
-      8,
-      2,
-      "material",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "init",
-      false,
-      false,
-      128,
-      false,
-      1,
-      2,
-      "contact",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "action",
-      false,
-      false,
-      32,
-      false,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "update",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "final",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "direction",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "seed_update",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "project",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "finish",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction_finish",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_program",
-    "choices": [
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      false,
-      2,
-      false,
-      8,
-      4,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "init",
-      true,
-      false,
-      128,
-      false,
-      1,
-      2,
-      "contact",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "action",
-      true,
-      false,
-      32,
-      false,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "init",
-      true,
-      false,
-      128,
-      false,
-      1,
-      2,
-      "contact",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "action",
-      true,
-      false,
-      32,
-      false,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      true,
-      8,
-      4,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      true,
-      8,
-      4,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      true,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      true,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "init",
-      false,
-      false,
-      16,
-      false,
-      8,
-      2,
-      "material",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "init",
-      false,
-      false,
-      16,
-      false,
-      1,
-      2,
-      "contact",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "action",
-      false,
-      false,
-      4,
-      false,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "init",
-      false,
-      false,
-      16,
-      false,
-      8,
-      2,
-      "material",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "init",
-      false,
-      false,
-      16,
-      false,
-      1,
-      2,
-      "contact",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "action",
-      false,
-      false,
-      4,
-      false,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "update",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "final",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_pcg.local_vectors_program",
-    "choices": [
-      "direction",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "seed_update",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "project",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "finish",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_vectors_program",
-    "choices": [
-      "direction_finish",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_local_rf.rf_update_program",
-    "choices": [
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "init",
-      true,
-      false,
-      16,
-      false,
-      1,
-      2,
-      "contact",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "action",
-      true,
-      false,
-      4,
-      false,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "init",
-      true,
-      false,
-      16,
-      false,
-      1,
-      2,
-      "contact",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "action",
-      true,
-      false,
-      4,
-      false,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      false,
-      2,
-      true,
-      8,
-      4,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "action",
-      false,
-      false,
-      32,
-      true,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "action",
-      false,
-      false,
-      32,
-      true,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      false,
-      2,
-      true,
-      8,
-      4,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "action",
-      true,
-      false,
-      32,
-      true,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "action",
-      true,
-      false,
-      32,
-      true,
-      1,
-      32,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      false,
-      2,
-      true,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "action",
-      false,
-      false,
-      4,
-      true,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "action",
-      false,
-      false,
-      4,
-      true,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      false,
-      2,
-      true,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      4,
-      "action",
-      true,
-      false,
-      4,
-      true,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      7,
-      "action",
-      true,
-      false,
-      4,
-      true,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      16,
-      false,
-      1,
-      2,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      4,
-      true,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      4,
-      true,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      128,
-      false,
-      1,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      128,
-      false,
-      1,
-      2,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      16,
-      false,
-      1,
-      2,
-      "",
-      false,
-      8
     ]
   },
   {
@@ -3933,290 +1182,6 @@
   {
     "operation": "tile_contact_order.reuse_parallel_contact_order_program",
     "choices": []
-  },
-  {
-    "operation": "tile_prepared_material.material_state_program",
-    "choices": [
-      0
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.material_state_program",
-    "choices": [
-      1
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      2,
-      true,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      2,
-      true,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      false,
-      2,
-      false,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      false,
-      2,
-      true,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      false,
-      2,
-      true,
-      8,
-      2,
-      "",
-      true,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      false,
-      true,
-      16,
-      false,
-      1,
-      2,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      4,
-      true,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      4,
-      true,
-      1,
-      4,
-      "",
-      false,
-      8
-    ]
-  },
-  {
-    "operation": "tile_prepared_material.prepared_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "init",
-      true,
-      true,
-      16,
-      false,
-      1,
-      2,
-      "",
-      false,
-      8
-    ]
   },
   {
     "operation": "tile_vertex_complete.vertex_complete_program",
@@ -4263,16 +1228,7 @@
     "operation": "tile_contact_slots.slot_stage_program",
     "choices": [
       "clear_reset",
-      128,
-      false
-    ]
-  },
-  {
-    "operation": "tile_contact_slots.slot_stage_program",
-    "choices": [
-      "clear_reset",
-      128,
-      true
+      128
     ]
   },
   {
@@ -4300,57 +1256,6 @@
     ]
   },
   {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      false,
-      true,
-      32,
-      true,
-      1,
-      16,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "rf_action",
-      false,
-      true,
-      32,
-      true,
-      1,
-      16,
-      "",
-      false,
-      1
-    ]
-  },
-  {
-    "operation": "tile_compact_material.generic_local_program",
-    "choices": [
-      "uint16",
-      3,
-      "action",
-      true,
-      true,
-      32,
-      true,
-      1,
-      16,
-      "",
-      false,
-      1
-    ]
-  },
-  {
     "operation": "retained_dat.tile_relative_accept.prepare_program",
     "choices": [
       64,
@@ -4372,35 +1277,886 @@
     ]
   },
   {
-    "operation": "tile_body_action.body_action_program",
+    "operation": "tile_contact_action.contact_action_program",
+    "choices": [
+      true
+    ]
+  },
+  {
+    "operation": "tile_contact_dedup.response_publish_program",
+    "choices": [
+      true
+    ]
+  },
+  {
+    "operation": "tile_contact_slots.slot_response_program",
+    "choices": [
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "tile_contact_persistence.persistent_geometry_program",
+    "choices": [
+      true
+    ]
+  },
+  {
+    "operation": "tile_contact_slots.slot_stage_program",
+    "choices": [
+      "clear",
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "tile_contact_slots.slot_stage_program",
+    "choices": [
+      "retire",
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "tile_contact_slots.slot_stage_program",
+    "choices": [
+      "birth",
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "tile_contact_slots.slot_stage_program",
+    "choices": [
+      "finish",
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.group_query_program",
+    "choices": [
+      0,
+      false,
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.group_query_program",
+    "choices": [
+      0,
+      true,
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.group_query_program",
+    "choices": [
+      1,
+      false,
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.group_query_program",
+    "choices": [
+      1,
+      true,
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "tile_vertex_complete.vertex_complete_program",
+    "choices": [
+      "prediction",
+      128,
+      true,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "tile_vertex_complete.vertex_complete_program",
+    "choices": [
+      "continue",
+      128,
+      true,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "tile_vertex_complete.vertex_complete_program",
+    "choices": [
+      "final",
+      128,
+      true,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "tile_vertex_complete.vertex_complete_program",
+    "choices": [
+      "prediction",
+      128,
+      false,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "tile_vertex_complete.vertex_complete_program",
+    "choices": [
+      "dual",
+      128,
+      false,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "tile_body_local.body_chunks_program",
+    "choices": [
+      "init",
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_spatial.refit_program",
+    "choices": [
+      0,
+      true,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_spatial.refit_program",
+    "choices": [
+      0,
+      false,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_spatial.refit_program",
+    "choices": [
+      1,
+      true,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_spatial.refit_program",
+    "choices": [
+      1,
+      false,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_grouped_cache.group_filter_program",
     "choices": [
       false,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.group_pair_filter_program",
+    "choices": [
+      0,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_program",
+    "choices": [
+      0,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      0,
+      false,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.group_pair_filter_program",
+    "choices": [
+      1,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_program",
+    "choices": [
+      1,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      1,
+      false,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_relative_accept.vectors_program",
+    "choices": [
+      "initialize",
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_relative_accept.vectors_program",
+    "choices": [
+      "planes",
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_contact_geometry.prediction_geometry_program",
+    "choices": [
+      0,
+      128,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_contact_geometry.prediction_geometry_program",
+    "choices": [
+      1,
+      128,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "tile_contact_dedup.response_geometry_program",
+    "choices": [
+      -1,
+      true,
+      false
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      256,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_small_program",
+    "choices": [
+      0,
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_small_program",
+    "choices": [
+      1,
+      true,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_relative_accept.prepare_program",
+    "choices": [
+      256,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      32,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_relative_accept.prepare_program",
+    "choices": [
+      32,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_relative_accept.prepare_program",
+    "choices": [
+      32,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_spatial.refit_program",
+    "choices": [
+      0,
+      true,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_spatial.refit_program",
+    "choices": [
+      0,
+      false,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_spatial.refit_program",
+    "choices": [
+      1,
+      true,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_spatial.refit_program",
+    "choices": [
+      1,
+      false,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_program",
+    "choices": [
+      0,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      0,
+      false,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_program",
+    "choices": [
+      1,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      1,
+      false,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "tile_outer_gate.outer_metrics_program",
+    "choices": [
+      true
+    ]
+  },
+  {
+    "operation": "tile_vertex_complete.vertex_complete_program",
+    "choices": [
+      "dual_anchor",
+      128,
+      false,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_warp_program",
+    "choices": [
+      0,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_warp_program",
+    "choices": [
+      0,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_warp_program",
+    "choices": [
+      1,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_warp_program",
+    "choices": [
+      1,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "tile_contact_slots.slot_stage_program",
+    "choices": [
+      "clear_reset",
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_relative_accept.prepare_program",
+    "choices": [
+      64,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "trial_step",
+      64
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "anchor_bind",
+      64
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "anchor_accept",
+      64
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "commit",
+      64
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      64,
+      false
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      64,
+      true
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "trial_step",
+      128
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "anchor_bind",
+      128
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "anchor_accept",
+      128
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "commit",
+      128
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      128,
+      false
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      128,
+      true
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "trial_step",
+      512
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "anchor_bind",
+      512
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "anchor_accept",
+      512
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "commit",
+      512
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      512,
+      false
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      512,
+      true
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "trial_step",
+      1024
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "anchor_bind",
+      1024
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "anchor_accept",
+      1024
+    ]
+  },
+  {
+    "operation": "tile_dual_transition.dual_transition_program",
+    "choices": [
+      "commit",
+      1024
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      1024,
+      false
+    ]
+  },
+  {
+    "operation": "tile_outer_finish.outer_finish_program",
+    "choices": [
+      1024,
+      true
+    ]
+  },
+  {
+    "operation": "tile_search_cache.query_refit_program",
+    "choices": [
+      0,
+      true,
+      128
+    ]
+  },
+  {
+    "operation": "tile_search_cache.query_refit_program",
+    "choices": [
+      1,
+      true,
+      128
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      0,
+      false,
+      128,
       false,
       false
     ]
   },
   {
-    "operation": "tile_body_action.body_action_program",
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
     "choices": [
+      0,
+      false,
+      128,
+      true,
+      false
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      0,
+      true,
+      128,
+      false,
+      false
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      0,
+      true,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      0,
+      true,
+      128,
+      true,
+      false
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      0,
+      true,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      1,
+      false,
+      128,
+      false,
+      false
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      1,
+      false,
+      128,
+      true,
+      false
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      1,
+      true,
+      128,
+      false,
+      false
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      1,
+      true,
+      128,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      1,
+      true,
+      128,
+      true,
+      false
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_refit_program",
+    "choices": [
+      1,
+      true,
+      128,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "tile_compact_material.generic_local_program",
+    "choices": [
+      "uint16",
+      1,
+      false,
+      false,
+      false,
+      2,
+      false,
+      8,
+      2,
+      "",
+      false,
+      1
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_guard.guard_tiles_program",
+    "choices": [
+      256,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_guard.guard_tiles_program",
+    "choices": [
+      32,
+      true,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_guard.guard_tiles_program",
+    "choices": [
+      256,
+      false,
+      true
+    ]
+  },
+  {
+    "operation": "retained_dat.tile_search_cache.query_grow_small_program",
+    "choices": [
+      0,
       false,
       true,
       false
     ]
   },
   {
-    "operation": "tile_body_action.body_action_program",
+    "operation": "retained_dat.tile_search_cache.query_grow_small_program",
     "choices": [
-      true,
+      1,
       false,
+      true,
       false
     ]
   },
   {
-    "operation": "tile_body_action.body_action_program",
+    "operation": "tile_contact_dedup.response_geometry_program",
     "choices": [
+      -1,
+      false,
+      true
+    ],
+    "name": "response_geometry_dat_0"
+  },
+  {
+    "operation": "tile_contact_dedup.response_geometry_program",
+    "choices": [
+      -1,
       true,
-      true,
-      false
-    ]
+      true
+    ],
+    "name": "response_geometry_dat_1"
   }
 ]

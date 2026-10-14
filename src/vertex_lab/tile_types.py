@@ -86,6 +86,8 @@ class GeometryState:
     keys: Any
     settings: Any
     dat_geometry: Any
+    pose: Any = None
+    motion: Any = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,7 @@ class ContactPair:
     ids: Any
     weights: Any
     normal: Any
+    points: Any = None
 
 
 @dataclass(frozen=True)
@@ -109,7 +112,6 @@ class ContactSlots:
     control: Any
     rows: Any
     births: Any
-    table: Any
     mask: Any
     degrees: Any
 
@@ -121,6 +123,8 @@ class ContactModel:
     settings: Any
     colors: int
     layout: tuple
+    prior: Any = None
+    response: Any = None
 
 
 @dataclass(frozen=True)
@@ -161,14 +165,3 @@ class MaterialCatalog:
     geometry_tail: tuple
     coefficients: tuple
     coefficient_tail: tuple
-
-
-@dataclass(frozen=True)
-class ContactWitnesses:
-    ids: Any
-    bodies: Any
-    points: Any
-    pose: Any
-    prior_pose: Any
-    rows: Any
-    episode: Any

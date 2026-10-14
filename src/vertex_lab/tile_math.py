@@ -75,35 +75,23 @@ def prior_membrane_metric(e, I, F, metric, static_layout=None):
 
 @T.macro
 def membrane_tangent_coefficients(geometry, mu, s, normal, correction):
-    """Analytic PSD tangent/normal blocks, without an element matrix.
+    """Old normal approximation and corrected tangent-plane block.
 
     Tangent-plane base modes are mu +/- s; the area-gradient outer product
-    is added separately. Normal modes are mu + (s/J)*eig(cof(F.T F)).
-    Entries 0:3 remove excess normal curvature from the isotropic base;
+    is added separately. Normal block is mu I + max(s,0)/J cof(F.T F).
+    Entries 0:3 adjust normal curvature relative to the isotropic base;
     entries 3:5 are its projected tangent base and cross-column coefficient.
     """
     aa, bb, ab = geometry[6, 0], geometry[6, 1], geometry[6, 2]
     J = geometry[7, 0]
-    mid = T.alloc_var("float32", init=0.5 * (aa + bb))
-    half = T.alloc_var("float32", init=0.5 * (bb - aa))
-    radius = T.alloc_var("float32", init=T.sqrt(half * half + ab * ab))
     positive = T.alloc_var("float32", init=T.max(0.0, mu + s))
     negative = T.alloc_var("float32", init=T.max(0.0, mu - s))
     correction[3] = 0.5 * (positive + negative)
     correction[4] = 0.5 * (positive - negative)
-    scale = T.alloc_var("float32", init=s / J)
-    high = T.alloc_var(
-        "float32", init=correction[3] - T.max(0.0, mu + scale * (mid + radius))
-    )
-    low = T.alloc_var(
-        "float32",
-        init=correction[3] - T.max(0.0, mu + scale * T.max(0.0, mid - radius)),
-    )
-    average = T.alloc_var("float32", init=0.5 * (high + low))
-    slope = T.alloc_var("float32", init=0.5 * (high - low) / T.max(radius, 1e-20))
-    correction[0] = average + slope * half
-    correction[1] = -slope * ab
-    correction[2] = average - slope * half
+    scale = T.alloc_var("float32", init=T.max(0.0, s) / J)
+    correction[0] = correction[3] - mu - scale * bb
+    correction[1] = scale * ab
+    correction[2] = correction[3] - mu - scale * aa
     for k in T.unroll(3):
         normal[k] = geometry[2, k]
 

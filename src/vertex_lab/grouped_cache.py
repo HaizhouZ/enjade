@@ -7,7 +7,7 @@ from vertex_lab.kernel_api import (
     make_query_grow,
     make_query_refit,
 )
-from vertex_lab.kernel_api import make_prediction_geometry, make_slot_geometry
+from vertex_lab.kernel_api import make_prediction_geometry
 import torch
 from dataclasses import dataclass, fields
 from .tile_types import ContactSlots
@@ -202,9 +202,8 @@ class GroupedCache:
         )
         for kind in (0, 1):
             self.kernels[True, kind] = make_prediction_geometry(**config, kind=kind)
-            self.kernels[False, kind] = make_slot_geometry(
-                **config, kind=kind, colors=w.nc, layout=store.layout
-            )
+        from vertex_lab.contact_dedup import ResponseDedup
+        self.responses = ResponseDedup(b, dat_geometry)
 
     def retain(self):
         b, c = (self.batch, self.cache)
@@ -247,31 +246,15 @@ class GroupedCache:
             self.sizes,
             predict,
         )
-        if not self.prediction:
-            self.store.retain(self.first)
-        # Flatten only at the kernel ABI boundary. All callers use named views.
-        slot_args = (
-            ()
-            if self.prediction
-            else (
-                *(getattr(self.slots, field.name) for field in fields(ContactSlots)),
-                int(self.first),
-            )
-        )
-        for kind in (0, 1):
-            self.kernels[self.prediction, kind](
-                state.integers,
-                state.scalars,
-                state.positions,
-                state.count,
-                state.keys,
-                state.settings,
-                predict,
-                self.queue,
-                self.sizes,
-                *slot_args,
-                state.dat_geometry,
-            )
+        if self.prediction:
+            for kind in (0, 1):
+                self.kernels[True, kind](
+                    state.integers, state.scalars, state.positions, state.count,
+                    state.keys, state.settings, predict, self.queue, self.sizes,
+                    state.dat_geometry,
+                )
+        else:
+            self.responses.refresh(self.first)
 
     @property
     def bytes(self):

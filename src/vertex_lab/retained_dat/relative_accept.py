@@ -53,7 +53,9 @@ class RelativeAcceptance:
                 self.previous.device
             ).max_threads_per_block
         )
-        self.vector_config = common | dict(planes=planes)
+        self.vector_config = common | dict(
+            planes=planes, analytic=w.model.analytic_collision
+        )
         modes = (
             ()
             if can_prepare
@@ -83,6 +85,8 @@ class RelativeAcceptance:
             b.args[4].view(W, w.n),
             b.body_factor,
             self.active_count,
+            b.body_pose,
+            b.body_motion,
         )
         self.pair_args = (
             *self.vector_args[:4],
@@ -116,12 +120,15 @@ class RelativeAcceptance:
                 planes=planes,
                 threads=threads,
                 empty_mesh=not owner.mesh_contacts,
+                analytic=w.model.analytic_collision,
             )
             self.prepare_args = (
-                *self.vector_args,
+                *self.vector_args[:-2],
                 b.args[0].view(W, w.ni),
                 b.storage["count"],
                 b.search_cache.grouped.sizes,
+                b.body_pose,
+                b.body_motion,
             )
         self.initialize_counts_kernel = None if can_prepare else make_initialize()
         self.initialize_counts_args = (
@@ -135,7 +142,7 @@ class RelativeAcceptance:
         )
         self.publish_empty = None
         if not owner.mesh_contacts and self.prepare is None:
-            publish = make_vectors(**common, planes=planes, mode="publish")
+            publish = make_vectors(**self.vector_config, mode="publish")
             self.publish_empty = lambda: publish(*self.vector_args)
         self.planes = planes
 

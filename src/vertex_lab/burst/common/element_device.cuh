@@ -23,17 +23,10 @@ __device__ __forceinline__ void  element_device0(float* __restrict__ Blocks, con
   float bb = 0x0p+0f/*0.000000e+00*/;
   float ab = 0x0p+0f/*0.000000e+00*/;
   float normal[3];
-  float mid = 0x0p+0f/*0.000000e+00*/;
-  float half = 0x0p+0f/*0.000000e+00*/;
-  float radius = 0x0p+0f/*0.000000e+00*/;
   float positive = 0x0p+0f/*0.000000e+00*/;
   float negative = 0x0p+0f/*0.000000e+00*/;
   float correction[5];
   float scale = 0x0p+0f/*0.000000e+00*/;
-  float high = 0x0p+0f/*0.000000e+00*/;
-  float low = 0x0p+0f/*0.000000e+00*/;
-  float average = 0x0p+0f/*0.000000e+00*/;
-  float slope = 0x0p+0f/*0.000000e+00*/;
   float normal_1[3];
   float coefficients[5];
   float metric[3];
@@ -156,21 +149,15 @@ __device__ __forceinline__ void  element_device0(float* __restrict__ Blocks, con
     float bb_2 = geo[19];
     float ab_2 = geo[20];
     float J_1 = geo[21];
-    mid = (0x1p-1f/*5.000000e-01*/ * (aa_2 + bb_2));
-    half = (0x1p-1f/*5.000000e-01*/ * (bb_2 - aa_2));
-    radius = sqrtf(((half * half) + (ab_2 * ab_2)));
     positive = max(0x0p+0f/*0.000000e+00*/, (mu_1 + s_1));
     negative = max(0x0p+0f/*0.000000e+00*/, (mu_1 - s_1));
     correction[3] = (0x1p-1f/*5.000000e-01*/ * (positive + negative));
     correction[4] = (0x1p-1f/*5.000000e-01*/ * (positive - negative));
-    scale = (s_1 / J_1);
-    high = (correction[3] - max(0x0p+0f/*0.000000e+00*/, (mu_1 + (scale * (mid + radius)))));
-    low = (correction[3] - max(0x0p+0f/*0.000000e+00*/, (mu_1 + (scale * max(0x0p+0f/*0.000000e+00*/, (mid - radius))))));
-    average = (0x1p-1f/*5.000000e-01*/ * (high + low));
-    slope = ((0x1p-1f/*5.000000e-01*/ * (high - low)) / max(radius, 0x1.79ca10c924223p-67f/*1.000000e-20*/));
-    correction[0] = (average + (slope * half));
-    correction[1] = ((slope * -0x1p+0f/*-1.000000e+00*/) * ab_2);
-    correction[2] = (average - (slope * half));
+    // Production old-normal/new-tangent, shared with tile_math.py.
+    scale = max(0.0f, s_1) / J_1;
+    correction[0] = correction[3] - mu_1 - scale * bb_2;
+    correction[1] = scale * ab_2;
+    correction[2] = correction[3] - mu_1 - scale * aa_2;
     #pragma unroll
     for (int k_5 = 0; k_5 < 3; ++k_5) {
       normal_1[k_5] = geo[(k_5 + 6)];

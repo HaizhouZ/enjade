@@ -19,8 +19,22 @@ def main():
     model = sim.worlds[0].model.bodies[0]
     diagonal = np.r_[np.full(3, model.mass), np.diag(model.inertia)] / sim.dt**2
     diagonal = diagonal.astype(np.float32)
-    body.inverse.zero_()
-    body.inverse[0, :, :, 0] = torch.from_numpy(np.diag(1 / diagonal)).cuda()
+    sim.step()
+    a = rf.arrays
+    a["coefficients"].zero_()
+    a["inverse"].zero_()
+    rp = a["rowptr"].cpu().numpy()
+    cols = a["columns"].cpu().numpy()
+    refs = a["refs"].cpu().numpy()
+    lo = body.soft_n * 3
+    a["inverse"][lo : lo + 6] = torch.as_tensor(np.diag(1 / diagonal), device="cuda")
+    for node in range(body.soft_n, body.soft_n + 2):
+        begin, end = rp[4 * node : 4 * node + 2]
+        at = begin + int(np.flatnonzero(cols[begin:end] == node)[0])
+        assert not refs[at] & 3  # Rigid diagonal: full, untransposed 3x3.
+        offset = refs[at] >> 2
+        d = diagonal[(node - body.soft_n) * 3 : (node - body.soft_n + 1) * 3]
+        a["coefficients"][offset : offset + 9] = torch.as_tensor(np.diag(d).ravel(), device="cuda")
     start = body.soft_n
     records = []
     for name in ("parallel", "independent", "zero_rhs"):
@@ -36,34 +50,17 @@ def main():
             expected[:] = 0
         for tensor in (
             rf.residual,
-            rf.direction,
             rf.displacement,
             rf.history,
-            rf.image,
-            rf.parts,
-            rf.seed_parts,
             rf.diagnostic,
+            a["rhs"],
         ):
             tensor.zero_()
-        rf.residual[start : start + 2, :, 0] = torch.from_numpy(
-            rhs.reshape(2, 3)
-        ).cuda()
-        rf.history[start : start + 2, :, 0] = torch.from_numpy(
-            history.reshape(2, 3)
-        ).cuda()
-        rf.direction.copy_(rf.history)
-        rf.base.recycled_action()
-        rf.reduce("seed")
-        rf.vectors["seed_update"](*rf.rf_args, 0)
-        rf.reduce("seed_update")
-        rf.vectors["project"](*rf.rf_args, 0)
-        for it in range(4):
-            rf.matrix_action()
-            rf.update(*rf.update_args, it % 2)
-            rf.reduce("update", it % 2)
-            rf.vectors["direction_finish" if it == 3 else "direction"](
-                *rf.rf_args, it % 2
-            )
+        a["rhs"][lo : lo + 6] = torch.as_tensor(rhs, device="cuda")
+        rf.history[start : start + 2, :, 0] = torch.as_tensor(
+            history.reshape(2, 3), device="cuda"
+        )
+        rf.solve()
         actual = rf.displacement[start : start + 2, :, 0].cpu().numpy().ravel()
         np.testing.assert_allclose(actual, expected, rtol=3e-6, atol=2e-8)
         assert not bool(rf.diagnostic.any())
@@ -72,13 +69,13 @@ def main():
             dict(
                 case=name,
                 max_absolute_error=float(np.max(np.abs(actual - expected))),
-                rhs_norm_threshold=float(rf.rf_scalars[3, 0]),
+                rhs_norm_threshold=float(np.dot(rhs, rhs / diagonal) * 2**-40),
                 actions=5,
             )
         )
-    Path("results/multi-rigid-body-design/rf-convergence.json").write_text(
-        json.dumps(records, indent=2)
-    )
+    output = Path("results/multi-rigid-body-design/rf-convergence.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(records, indent=2))
     print(records)
 
 

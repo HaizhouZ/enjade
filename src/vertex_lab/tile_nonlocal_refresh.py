@@ -3,7 +3,6 @@
 
 import tilelang.language.common as T
 from .fields import Field
-from .tile_contact_slots import slot_hash
 from .tile_scan import block_offsets
 
 
@@ -24,11 +23,9 @@ def refresh_tiles_program(tile=256, preserve_csr=False):
         ArgAllI: T.Tensor((worlds, ni), "int32"),
         ArgDegrees: T.Tensor((worlds, n + 1), "int32"),
         Totals: T.Tensor((worlds, blocks), "int32"),
-        Table: T.Tensor((worlds, hash_size), "int32"),
         Control: T.Tensor((worlds, 4), "int32"),
         OldOffsets: T.Tensor((worlds, 2, n + 1), "int32"),
         OrderWork: T.Tensor((worlds, 8 * cap), "int32"),
-        TableEntries: T.Tensor((worlds, cap + 1), "int32"),
         jobs: T.int32,
     ):
         Degrees = T.make_tensor(
@@ -61,17 +58,12 @@ def refresh_tiles_program(tile=256, preserve_csr=False):
                         entry = (step * jobs + block) * tile + j
                         if entry < old_extent:
                             OrderWork[world, entry] = -1
-                for step in T.serial(T.ceildiv(TableEntries[world, cap], jobs * tile)):
-                    for j in T.Parallel(tile):
-                        entry = (step * jobs + block) * tile + j
-                        if entry < TableEntries[world, cap]:
-                            Table[world, TableEntries[world, entry]] = cap
 
     return main
 
 
 def refresh_scan_program(preserve_csr=False):
-    worlds, ni, cap, blocks = (T.dynamic(x) for x in ("worlds", "ni", "cap", "blocks"))
+    worlds, ni, blocks = (T.dynamic(x) for x in ("worlds", "ni", "blocks"))
 
     @T.prim_func
     def main(
@@ -81,7 +73,7 @@ def refresh_scan_program(preserve_csr=False):
         Bases: T.Tensor((worlds, blocks), "int32"),
         PlaneCounts: T.Tensor((worlds,), "int32"),
         Control: T.Tensor((worlds, 4), "int32"),
-        TableEntries: T.Tensor((worlds, cap + 1), "int32"),
+        cap: T.int32,
     ):
         AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
         Count = T.make_tensor(ArgCount.access_ptr("rw"), (worlds * 3,), "int32")
@@ -92,10 +84,6 @@ def refresh_scan_program(preserve_csr=False):
             AllI[world * ni + Field.contact_count] = T.min(Count[world * 3 + 1], cap)
             if Count[world * 3 + 1] + PlaneCounts[world] > cap:
                 T.atomic_or(Count[world * 3 + 2], 1)
-            if Control[world, 3] != 0:
-                # All old occupied locations were cleared by the preceding
-                # kernel. Never reset this in that parallel clearing kernel.
-                TableEntries[world, cap] = 0
 
     return main
 
@@ -109,11 +97,10 @@ def refresh_scatter_program(tile=128, preserve_csr=False):
     def main(
         I: T.Tensor((worlds, ni), "int32"),
         Counts: T.Tensor((worlds, 3), "int32"),
-        Keys: T.Tensor((worlds, 3, cap), "int32"),
+        Keys: T.Tensor((worlds, 2, cap), "int32"),
         Ids: T.Tensor((worlds, 4, cap), "int32"),
         Control: T.Tensor((worlds, 4), "int32"),
         Rows: T.Tensor((worlds, cap), "int32"),
-        Table: T.Tensor((worlds, size), "int32"),
         Degrees: T.Tensor((worlds, n + 1), "int32"),
         Cursor: T.Tensor((worlds, n), "int32"),
         IncPrevious: T.Tensor((1, cap * 4, 2, worlds), "float32"),
@@ -121,7 +108,6 @@ def refresh_scatter_program(tile=128, preserve_csr=False):
         PlaneCounts: T.Tensor((worlds,), "int32"),
         OrderRank: T.Tensor((worlds, 4 * cap), "int32"),
         OrderWork: T.Tensor((worlds, 8 * cap), "int32"),
-        TableEntries: T.Tensor((worlds, cap + 1), "int32"),
         jobs: T.int32,
     ):
         layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
@@ -178,39 +164,6 @@ def refresh_scatter_program(tile=128, preserve_csr=False):
                                                 + target
                                             )
                                             OrderWork[world, 4 * cap + inc] = entry
-                                if Control[world, 3] != 0:
-                                    value = T.alloc_var("int32", init=slot)
-                                    location = T.alloc_var(
-                                        "int32",
-                                        init=slot_hash(
-                                            Keys[world, 0, slot],
-                                            Keys[world, 1, slot],
-                                            Keys[world, 2, slot],
-                                            size,
-                                        ),
-                                    )
-                                    attempts = T.alloc_var("int32", init=0)
-                                    while value < cap and attempts < size:
-                                        previous = T.atomic_min(
-                                            Table[world, location],
-                                            value,
-                                            return_prev=True,
-                                        )
-                                        if previous == cap:
-                                            entry = T.atomic_add(
-                                                TableEntries[world, cap],
-                                                1,
-                                                return_prev=True,
-                                            )
-                                            if entry < cap:
-                                                TableEntries[world, entry] = location
-                                            else:
-                                                T.atomic_or(Counts[world, 2], 1)
-                                        value = T.max(value, previous)
-                                        location = location + 1 & size - 1
-                                        attempts += 1
-                                    if value < cap:
-                                        T.atomic_or(Counts[world, 2], 1)
             if bx == 0 and Counts[world, 1] + PlaneCounts[world] > cap:
                 T.atomic_or(Counts[world, 2], 1)
             extent = T.alloc_var("int32", init=0)

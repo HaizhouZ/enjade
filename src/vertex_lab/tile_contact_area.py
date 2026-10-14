@@ -3,6 +3,7 @@
 
 import tilelang.language.common as T
 from .fields import Field
+from .tile_contact_slots import publish_contact_inputs
 
 
 from vertex_lab.kernel_api import (
@@ -39,15 +40,23 @@ def contact_area_program():
         Q: T.Tensor((worlds, n, 3), "float32"),
         Ids: T.Tensor((worlds, 4, cap), "int32"),
         Weights: T.Tensor((worlds, 4, cap), "float32"),
-        Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
+        History: T.Tensor((worlds, cap, 8), "float32"),
         Rows: T.Tensor((worlds, cap), "int32"),
         Counts: T.Tensor((worlds, 3), "int32"),
         Response: T.Tensor((worlds, 5, cap), "float32"),
         Area: T.Tensor((worlds, cap), "float32"),
+        ContactInputs: T.Tensor((worlds, cap, 20), "float32"),
+        ContactSources: T.Tensor((worlds, 8 * cap), "int32"),
+        ContactEnds: T.Tensor((worlds, n), "int32"),
         jobs: T.int32,
     ):
         layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(jobs, worlds, threads=128) as (block, w):
+            sources = T.make_tensor(
+                ContactSources.access_ptr("rw", offset=w * 8 * cap),
+                (8 * cap,),
+                "int32",
+            )
             soft = T.if_then_else(
                 layout[Field.body_count] > 0, layout[Field.soft_vertex_count], n
             )
@@ -97,7 +106,7 @@ def contact_area_program():
                                         )
                                     dot = T.alloc_var("float32", init=0.0)
                                     for k in T.unroll(3):
-                                        dot += normal[k] * Data[w, 3 + k, slot]
+                                        dot += normal[k] * History[w,slot,4+k]
                                     side = dot * Weights[w, c, slot] >= 0
                                     group = opponent(
                                         w, slot, c, I, Ids, Weights, layout
@@ -105,16 +114,16 @@ def contact_area_program():
                                     denominator = T.alloc_var("float32", init=0.0)
                                     for p in T.serial(
                                         I[w, layout[Field.contact_offsets] + v],
-                                        I[w, layout[Field.contact_offsets] + v + 1],
+                                        ContactEnds[w, v],
                                     ):
-                                        entry = I[w, layout[Field.contact_inc] + p]
+                                        entry = sources[p]
                                         other = entry // 4
                                         oc = entry % 4
                                         weight = Weights[w, oc, other]
                                         other_dot = T.alloc_var("float32", init=0.0)
                                         for k in T.unroll(3):
                                             other_dot += (
-                                                normal[k] * Data[w, 3 + k, other]
+                                                normal[k] * History[w,other,4+k]
                                             )
                                         if (
                                             weight != 0
@@ -142,7 +151,12 @@ def contact_area_program():
                                         )
                                     )
                         Area[w, slot] = total
+                        response = T.alloc_local((5,), "float32")
                         for k in T.unroll(5):
-                            Response[w, k, slot] *= total
+                            response[k] = Response[w, k, slot] * total
+                            Response[w, k, slot] = response[k]
+                        publish_contact_inputs(
+                            ContactInputs, Ids, Weights, History, response, w, slot
+                        )
 
     return main
