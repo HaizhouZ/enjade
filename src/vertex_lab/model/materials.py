@@ -1,11 +1,13 @@
 """Physical shell inputs compiled once into the native material representation."""
 
-from dataclasses import asdict, dataclass
 import copy
+from dataclasses import asdict, dataclass
 
 import numpy as np
+from vertex_lab.common import runtime as gpu
 
-from vertex_lab.model.cloth import area_lumped_mass, map_plate_bending
+from vertex_lab.model.cloth import area_lumped_mass
+from vertex_lab.model.preparation import plate_bending, validate_array, tensor
 from vertex_lab.model.model import Model
 
 
@@ -75,19 +77,20 @@ class ShellMaterial:
         name="cloth",
     ):
         """Build a native metre-unit Model from stress-free 3D geometry."""
-        q = np.asarray(vertices, dtype=np.float64)
-        tri = np.asarray(faces)
-        if q.ndim != 2 or q.shape[1:] != (3,) or not np.isfinite(q).all():
+        q = tensor(vertices, "float64")
+        index_dtype = (
+            np.dtype(faces.dtype)
+            if isinstance(faces, gpu.Tensor)
+            else np.asarray(faces).dtype
+        )
+        if index_dtype.kind not in "iu":
+            raise ValueError("Triangle indices must be integers")
+        tri = tensor(faces, "int32")
+        if q.ndim != 2 or q.shape[1:] != (3,):
             raise ValueError("Expected finite (N,3) rest vertices")
-        if (
-            tri.ndim != 2
-            or tri.shape[1:] != (3,)
-            or not len(tri)
-            or not np.issubdtype(tri.dtype, np.integer)
-            or np.any(tri < 0)
-            or np.any(tri >= len(q))
-        ):
+        if tri.ndim != 2 or tri.shape[1:] != (3,) or not len(tri):
             raise ValueError("Expected nonempty (T,3) integer triangle indices")
+        validate_array(q)
         pins = np.asarray(pinned_vertices)
         if pins.ndim != 1 or (
             pins.size
@@ -99,10 +102,6 @@ class ShellMaterial:
         ):
             raise ValueError("Pinned vertex indices must be integers within the mesh")
         mass = area_lumped_mass(q, tri, self.areal_density)
-        if not np.isfinite(mass).all() or np.any(mass <= 0):
-            raise ValueError(
-                "Shell vertices must have positive finite incident area/mass"
-            )
         mu = self.membrane_modulus / (2 * (1 + self.poisson))
         lam = self.membrane_modulus * self.poisson / (1 - self.poisson**2)
         bending = self.bending_rigidity
@@ -117,11 +116,7 @@ class ShellMaterial:
             contact=copy.deepcopy(contact),
             name=name,
         )
-        map_plate_bending(result, bending)
-        properties = result.data["edge_bending_properties"]
-        properties[:, 1] = properties[:, 0] * self.bending_damping_time
-        if any(not np.isfinite(a).all() for a in result.data.values()):
-            raise ValueError("Shell geometry/material exceeds native numeric range")
-        if np.any(result.data["particle_mass"] <= 0):
-            raise ValueError("Shell mass is below native numeric range")
+        plate_bending(result, bending, self.bending_damping_time)
+        result.validate()
+        validate_array(result.data["particle_mass"], lower=1e-45)
         return result

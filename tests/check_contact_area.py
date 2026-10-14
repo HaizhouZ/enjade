@@ -9,7 +9,7 @@ from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.launch import bind
 from vertex_lab.common.fields import Field
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 from vertex_lab.contact.contact_state import build_contact_areas
 from vertex_lab.model.cloth import rectangular_cloth_mesh
 from vertex_lab.model.materials import ShellMaterial
@@ -38,8 +38,8 @@ def fixture(duplicate):
         weights[r, : len(v)] = w
         normal[r] = norm
     tri = np.array([[0, 1, 3], [0, 3, 2]], np.int32)
-    to, ti = incidence(tri, n)
-    co, ci = incidence(ids[:count], n)
+    to, ti = (v.numpy() for v in incidence(tri, n))
+    co, ci = (v.numpy() for v in incidence(ids[:count], n))
     slots = np.array([6, 1, 7, 2, 4, 0, 5, 3], np.int32)
     ci = 4 * slots[ci // 4] + ci % 4
     area = np.array([2, 1, 1, 2, 1, 1, 1, 1], np.float32)
@@ -98,48 +98,46 @@ def fixture(duplicate):
     # Slot IDs are sparse and reordered: current row extent is not a slot bound.
     ids, weights, normal = [x[np.argsort(slots)] for x in (ids, weights, normal)]
     ints[: len(layout)] = layout
-    I = torch.tensor(np.array(ints, np.int32)[None], device="cuda")
-    F = torch.tensor(area[None], device="cuda")
+    I = rt.tensor(np.array(ints, np.int32)[None], device="cuda")
+    F = rt.tensor(area[None], device="cuda")
     history = np.zeros((1, cap, 8), np.float32)
     history[0, :, 4:7] = normal
     rows = slots[None]
     counts = np.array([[0, count, 0]], np.int32)
-    response = torch.ones((1, 5, cap), device="cuda")
-    actual = torch.zeros((1, cap), device="cuda")
-    inputs = torch.full((1, cap, 20), float("nan"), device="cuda")
+    response = rt.ones((1, 5, cap), device="cuda")
+    actual = rt.zeros((1, cap), device="cuda")
+    inputs = rt.full((1, cap, 20), float("nan"), device="cuda")
     bind(
         load_kernel("contact.contact_area.contact_area_program"),
         scalars=(max(1, min((cap + 127) // 128, (n + 127) // 128)),),
     )(
         I,
         F,
-        torch.tensor(q[None], device="cuda"),
-        torch.tensor(ids.T[None].copy(), device="cuda"),
-        torch.tensor(weights.T[None].copy(), device="cuda"),
-        torch.tensor(history, device="cuda"),
-        torch.tensor(rows, device="cuda"),
-        torch.tensor(counts, device="cuda"),
+        rt.tensor(q[None], device="cuda"),
+        rt.tensor(ids.T[None].copy(), device="cuda"),
+        rt.tensor(weights.T[None].copy(), device="cuda"),
+        rt.tensor(history, device="cuda"),
+        rt.tensor(rows, device="cuda"),
+        rt.tensor(counts, device="cuda"),
         response,
         actual,
         inputs,
-        torch.empty((1, cap * 4), dtype=torch.int32, device="cuda"),
-        torch.zeros(1, dtype=torch.int32, device="cuda"),
+        rt.empty((1, cap * 4), dtype=rt.int32, device="cuda"),
+        rt.zeros(1, dtype=rt.int32, device="cuda"),
     )
-    result = actual.cpu().numpy()[0, slots[:count]]
+    result = actual.numpy()[0, slots[:count]]
     np.testing.assert_allclose(result, expected, rtol=2e-6)
     np.testing.assert_allclose(
-        response.cpu().numpy()[0][:, slots[:count]],
+        response.numpy()[0][:, slots[:count]],
         np.broadcast_to(expected, (5, count)),
         rtol=2e-6,
     )
-    np.testing.assert_array_equal(response.cpu().numpy()[0][:, slots[count:]], 1)
-    packed = inputs.cpu().numpy()[0]
+    np.testing.assert_array_equal(response.numpy()[0][:, slots[count:]], 1)
+    packed = inputs.numpy()[0]
     active = slots[:count]
     np.testing.assert_array_equal(packed[active, :4].view(np.int32), ids[active])
     np.testing.assert_array_equal(packed[active, 4:8], weights[active])
-    np.testing.assert_array_equal(
-        packed[active, 8:11], response.cpu().numpy()[0, :3, active]
-    )
+    np.testing.assert_array_equal(packed[active, 8:11], response.numpy()[0, :3, active])
     k = np.zeros((count, 6), np.float32)
     k[:, [0, 3, 5]] = result[:, None]
     k[:, 5] += result
@@ -176,10 +174,10 @@ def main():
         m = ShellMaterial().create_model(
             q, t, contact=ContactSettings(reference_area=25e-6)
         )
-        a, c = build_contact_areas(m)
+        a, c = (v.numpy() for v in build_contact_areas(m))
         masses.append(a.sum() * m.contact.reference_area)
         cm = m.to_length_unit("cm")
-        ac, cc = build_contact_areas(cm)
+        ac, cc = (v.numpy() for v in build_contact_areas(cm))
         np.testing.assert_allclose(a, ac, rtol=3e-6)
         np.testing.assert_array_equal(c, cc)
     np.testing.assert_allclose(masses, 0.01, rtol=2e-6)
@@ -247,7 +245,7 @@ def check_plane():
         m = ShellMaterial().create_model(
             q, t, contact=ContactSettings(reference_area=25e-6)
         )
-        area, _ = build_contact_areas(m)
+        area, _ = (v.numpy() for v in build_contact_areas(m))
         n = len(q)
         layout = [0] * 64
         layout[Field.contact_area] = 3 * n
@@ -261,17 +259,17 @@ def check_plane():
         table = np.zeros((1, 1, 22), np.float32)
         table[0, 0, 2] = 1
         table[0, 0, 21] = 1
-        out = torch.zeros((n, 12), device="cuda")
+        out = rt.zeros((n, 12), device="cuda")
         plane_probe(n, tuple(layout))(
-            torch.tensor(f, device="cuda"),
-            torch.tensor(x, device="cuda"),
-            torch.tensor(st, device="cuda"),
-            torch.ones((1, n, 1), device="cuda", dtype=torch.int32),
-            torch.zeros((1, n, 1), device="cuda"),
-            torch.tensor(table, device="cuda"),
+            rt.tensor(f, device="cuda"),
+            rt.tensor(x, device="cuda"),
+            rt.tensor(st, device="cuda"),
+            rt.ones((1, n, 1), device="cuda", dtype=rt.int32),
+            rt.zeros((1, n, 1), device="cuda"),
+            rt.tensor(table, device="cuda"),
             out,
         )
-        result = out.cpu().numpy()
+        result = out.numpy()
         np.testing.assert_allclose(result[:, 2], area * 0.17, rtol=2e-6)
         np.testing.assert_allclose(result[:, 11], area * 1600, rtol=2e-6)
         totals.append(result[:, 2].sum())

@@ -42,7 +42,7 @@ PYTHONPATH=src .venv/bin/python tests/motosim/suite.py --output results/motosim-
 
 当前接触持久化使用MotoSim默认episode衰减0.9、阈值0.01：未重新检出且连续44轮张开/无力后退役。mesh slot同时用episode加权响应及矩阵，零力仍保留法向曲率；保留AVBD未加权lambda/k更新和解析plane力律，不宣称完整ScalarPdal移植。`check_contact_persistence.py`覆盖W1/W8生命周期及128组显式法向primal/Schur消元。
 
-双状态DAT采用相对运动的两pass单调接受传播；仍使用anchor检测、从上次anchor走向独立trial，最后仅发布anchor一次。第三方约束参与传播，避免固定分离平面对共同运动的独立截断。数学和工作流见`docs/math/dual-state-dat.md`及`docs/contracts/dual-state-dat-acceptance.md`。原生VBD的DAT不变。
+双状态DAT采用相对运动的两pass单调接受传播；仍使用anchor检测、从上次anchor走向独立trial，最后仅发布anchor一次。第三方约束参与传播，避免固定分离平面对共同运动的独立截断。数学和工作流见`docs/math/dual-state-dat.md`及`docs/contracts/dual-state-dat-acceptance.md`。
 
 接受准备与候选几何融合，第二pass只处理可能限步的候选，小模型接受量驻留shared双缓冲；明确证明不限制的候选使用保守快速判定。可能限步的方向/曲线系数与法向修复保留FP64。传播预算用定向舍入FP32；精确定义、同步和大型模型调度见接受合同。
 

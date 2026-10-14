@@ -8,7 +8,6 @@ from pathlib import Path
 import sys
 
 import numpy as np
-import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts"), str(ROOT / "tests/grasp")]
@@ -26,7 +25,6 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--rf", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--worlds", type=int, default=1)
-    parser.add_argument("--solver", choices=("pcg", "vbd"), default="pcg")
     parser.add_argument("--outer", type=int, default=20)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
@@ -37,8 +35,7 @@ def main():
         sweeps=args.outer,
         cache_capacity=1048576,
     )
-    if args.solver == "pcg":
-        install_dual_state_local_pcg(sim, 5, residual_forwarding=args.rf)
+    install_dual_state_local_pcg(sim, 5, residual_forwarding=args.rf)
     sim.enable_graph()
     graph = sim.graph
     w, b = sim.worlds[0], sim.runtime_batches[0]
@@ -67,33 +64,29 @@ def main():
             if stage in ("refresh", "trial_step")
             else int(s["control"][0, 1].item())
         )
-        slots = s["rows"][0, :count].long()
-        keys = s["keys"][0, :, slots].T.cpu().numpy()
+        slots = s["rows"][0, :count].numpy().astype(np.int64)
+        keys = s["keys"].numpy()[0][:, slots].T
         order = np.lexsort(keys.T[::-1]) if len(keys) else np.empty(0, dtype=int)
         data = dict(
-            anchor=(owner.anchor if args.solver == "pcg" else b.args[2])
-            .cpu()
-            .numpy()
-            .copy(),
-            velocity=b.velocity.cpu().numpy().copy(),
+            anchor=(owner.anchor).numpy().copy(),
+            velocity=b.velocity.numpy().copy(),
             keys=keys[order],
         )
-        if args.solver == "pcg":
-            data["trial"] = owner.trial.cpu().numpy().copy()
+        data["trial"] = owner.trial.numpy().copy()
         if stage == "final":
             for wi, world in enumerate(sim.worlds):
                 for field, value in world.contact_snapshot().items():
                     data[f"export_w{wi}_{field}"] = value
         for field in ("weights", "data", "state"):
-            data[field] = s[field][0, :, slots].T.cpu().numpy()[order]
+            data[field] = s[field].numpy()[0][:, slots].T[order]
         for wi in range(1, b.size):
             current_count = (
                 int(b.args[0].view(b.size, -1)[wi, Field.contact_count].item())
                 if stage in ("refresh", "trial_step")
                 else int(s["control"][wi, 1].item())
             )
-            current_slots = s["rows"][wi, :current_count].long()
-            current_keys = s["keys"][wi, :, current_slots].T.cpu().numpy()
+            current_slots = s["rows"][wi, :current_count].numpy().astype(np.int64)
+            current_keys = s["keys"].numpy()[wi][:, current_slots].T
             current_order = (
                 np.lexsort(current_keys.T[::-1])
                 if len(current_keys)
@@ -102,7 +95,7 @@ def main():
             data[f"keys_w{wi}"] = current_keys[current_order]
             for field in ("weights", "data", "state"):
                 data[f"{field}_w{wi}"] = (
-                    s[field][wi, :, current_slots].T.cpu().numpy()[current_order]
+                    s[field].numpy()[wi][:, current_slots].T[current_order]
                 )
         if stage == "refresh":
             local = b.compact_local
@@ -110,10 +103,10 @@ def main():
             start = local.layout[Field.contact_offsets]
             end = int(ints[0, start + w.n].item())
             start = local.layout[Field.contact_inc]
-            inc = ints[0, start : start + end].long()
-            identity = s["keys"][0, :, inc // 4].T
-            data["incidence_order"] = (
-                torch.cat((identity, (inc % 4)[:, None]), dim=1).cpu().numpy()
+            inc = ints[0, start : start + end].numpy().astype(np.int64)
+            identity = s["keys"].numpy()[0][:, inc // 4].T
+            data["incidence_order"] = np.concatenate(
+                (identity, (inc % 4)[:, None]), axis=1
             )
         row = dict(
             run=run,
@@ -127,7 +120,7 @@ def main():
         arrays[run, index] = data
         all_rows.append(row)
 
-    modes = ("graph", "eager") if args.solver == "pcg" else ("graph",)
+    modes = ("graph", "eager")
     for mode in modes:
         for repeat in range(args.repeats):
             run = f"{mode}-{repeat}"
@@ -200,7 +193,7 @@ def main():
     result = dict(
         frame=args.frame,
         rf=args.rf,
-        solver=args.solver,
+        solver="pcg",
         worlds=args.worlds,
         rows=all_rows,
         differences=differences,

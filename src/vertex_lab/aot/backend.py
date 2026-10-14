@@ -5,9 +5,8 @@ Numerical macros do not depend on it. Other device runtimes are out of scope.
 """
 
 from pathlib import Path
-import tilelang
-import tilelang.cuda.language as CUDA
 
+import tilelang
 
 _compile_flags = [
     "--fmad=true",
@@ -25,9 +24,3 @@ jit = tilelang.jit(
     compile_flags=_compile_flags,
     pass_configs=_pass_configs,
 )
-
-
-@CUDA.macro
-def compact_local_residency():
-    """Selected compact2 CUDA compiler hint; numerical work/layout is unchanged."""
-    CUDA.annotate_min_blocks_per_sm(3)

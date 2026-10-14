@@ -151,9 +151,8 @@ gate.measure_kernel(*args)
 np.testing.assert_allclose(gate.metrics[:, 0].cpu(), [2])
 np.testing.assert_allclose(gate.metrics[:, 1].cpu(), [3])
 print("PASS projected contact constraint and centimetre force/torque units", flush=True)
-# Test the independent concurrent graph in a fresh process. Repeated fixtures
-# can wrap PyTorch's finite stream pool while older graphs remain alive; that
-# separate combined-simulation limitation is recorded, not hidden as a pass.
+# Isolate the concurrent graph fixture from the preceding allocator and
+# conditional-graph fixtures.
 import subprocess
 
 subprocess.run([sys.executable, __file__, "--concurrent-worker"], check=True)

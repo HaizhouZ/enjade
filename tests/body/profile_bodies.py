@@ -12,7 +12,7 @@ import sys
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 from check_rigid import box
 from vertex_lab.model.body_model import BodyModel
 from vertex_lab.model.model import Model, cloth
@@ -67,19 +67,19 @@ def build(worlds, bodies, boxes):
 def measure(a):
     sim = build(a.worlds, a.bodies, a.boxes)
     sim.step()  # Compile before profiling.
-    torch.cuda.synchronize()
+    rt.synchronize()
     if not a.matrix:
-        torch.cuda.cudart().cudaProfilerStart()
+        rt.cu.cudaProfilerStart()
     # One eager step gives direct NVTX stage-to-launch attribution.
-    with torch.cuda.nvtx.range("measure/eager"):
+    with rt.trace("measure/eager"):
         sim.step()
     sim.enable_graph()
-    with torch.cuda.nvtx.range("measure/graph"):
+    with rt.trace("measure/graph"):
         for _ in range(a.frames):
             sim.step()
-    torch.cuda.synchronize()
+    rt.synchronize()
     if not a.matrix:
-        torch.cuda.cudart().cudaProfilerStop()
+        rt.cu.cudaProfilerStop()
     result = dict(
         worlds=a.worlds,
         bodies=a.bodies,
@@ -98,7 +98,9 @@ def measure(a):
     )
     result["contacts_total"] = sum(len(w.contact_snapshot()["ids"]) for w in sim.worlds)
     result["surface_contact_slots"] = result["contacts_total"] - result["plane_active"]
-    result["finite"] = all(bool(torch.isfinite(w.args[2]).all()) for w in sim.worlds)
+    result["finite"] = all(
+        bool(np.isfinite(np.asarray(w.args[2])).all()) for w in sim.worlds
+    )
     assert result["finite"]
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_text(json.dumps(result, indent=2))
@@ -130,14 +132,14 @@ def main():
             case.worlds, case.bodies, case.boxes = worlds, bodies, boxes
             case.output = root / (name + ".json")
             print("START", name, flush=True)
-            with torch.cuda.nvtx.range("measure/case-" + name):
+            with rt.trace("measure/case-" + name):
                 row = measure(case)
             row["case"] = name
             rows.append(row)
             a.output.write_text(json.dumps(rows, indent=2))
             print("FINISH", name, flush=True)
             gc.collect()
-            torch.cuda.empty_cache()
+            pass
 
 
 if __name__ == "__main__":

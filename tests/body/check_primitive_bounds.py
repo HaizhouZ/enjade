@@ -9,7 +9,7 @@ sys.path[:0] = ["src", "tests/body"]
 from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.launch import bind
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 from check_rigid import box
 from vertex_lab.model.primitive import ConvexPolyhedron
 from vertex_lab.model.body_model import rotation
@@ -74,24 +74,24 @@ def main():
     )
     proxies, _ = geometry_routes(model)
     device = dict(device="cuda")
-    I = torch.tensor(integers[None], **device)
-    F = torch.tensor(floats[None], **device)
+    I = rt.tensor(integers[None], **device)
+    F = rt.tensor(floats[None], **device)
     W, B = 2, len(bodies)
-    I, F = I.repeat(W, 1), F.repeat(W, 1)
-    q = torch.zeros((W, n, 3), **device)
-    d, anchor = torch.zeros_like(q), torch.zeros_like(q)
-    delta = torch.zeros((W, n, 10), **device)
-    motion = torch.zeros((W, n), **device)
-    cached = torch.zeros_like(motion)
-    settings = torch.zeros((W, 14), **device)
-    saved = torch.zeros_like(settings)
-    dirty = torch.zeros((W, n), dtype=torch.int32, **device)
-    control = torch.zeros((W, 6), dtype=torch.int32, **device)
+    I, F = rt.tensor(np.tile(integers, (W, 1))), rt.tensor(np.tile(floats, (W, 1)))
+    q = rt.zeros((W, n, 3), **device)
+    d, anchor = rt.zeros_like(q), rt.zeros_like(q)
+    delta = rt.zeros((W, n, 10), **device)
+    motion = rt.zeros((W, n), **device)
+    cached = rt.zeros_like(motion)
+    settings = rt.zeros((W, 14), **device)
+    saved = rt.zeros_like(settings)
+    dirty = rt.zeros((W, n), dtype=rt.int32, **device)
+    control = rt.zeros((W, 6), dtype=rt.int32, **device)
     control[:, 2] = 1
-    partial = torch.zeros((W, (n + 255) // 256, 2), dtype=torch.int32, **device)
-    curve = torch.zeros((W, n, 5), **device)
-    pose = torch.zeros((W, B, 7), **device)
-    body_motion = torch.zeros((W, B, 6), **device)
+    partial = rt.zeros((W, (n + 255) // 256, 2), dtype=rt.int32, **device)
+    curve = rt.zeros((W, n, 5), **device)
+    pose = rt.zeros((W, B, 7), **device)
+    body_motion = rt.zeros((W, B, 6), **device)
     kernel = bind(
         load_kernel("contact.search_guard.dat_guard_tiles_program", 256, True, True),
         views={0: (W, n, 3), 1: (W, n, 3), 6: (W, 14)},
@@ -126,13 +126,13 @@ def main():
         m[:, :, 3:] *= 0 if trial == 0 else 0.8
         if trial == 0:
             m[:] = 0
-        pose.copy_(torch.tensor(p, **device))
-        body_motion.copy_(torch.tensor(m, **device))
+        pose.copy_(rt.tensor(p, **device))
+        body_motion.copy_(rt.tensor(m, **device))
         delta[:, :, 4:7] = float("inf")
         delta[:, :, 7:10] = -float("inf")
         kernel(*args)
-        bounds = delta[:, proxies, 4:].cpu().numpy().reshape(W, B, 2, 3)
-        assert (dirty[:, proxies] == 1).all(), (
+        bounds = delta.numpy()[:, proxies, 4:].reshape(W, B, 2, 3)
+        assert (dirty.numpy()[:, proxies] == 1).all(), (
             "Rotation must invalidate a stationary proxy"
         )
         for w in range(W):
@@ -162,7 +162,7 @@ def main():
                 cases += 1
         # The exact same covered proposal must reuse the original cache.
         kernel(*args)
-        assert (dirty[:, proxies] == 0).all()
+        assert (dirty.numpy()[:, proxies] == 0).all()
     # Change only orientation: Q, D and Curve stay zero throughout this test.
     body_motion.zero_()
     pose.zero_()
@@ -171,7 +171,7 @@ def main():
     pose[:, :, 3] = np.sqrt(0.5)
     pose[:, :, 5] = np.sqrt(0.5)
     kernel(*args)
-    assert (dirty[:, proxies[1]] == 1).all(), (
+    assert (dirty.numpy()[:, proxies[1]] == 1).all(), (
         "Stationary-origin box rotation was missed"
     )
     result = dict(

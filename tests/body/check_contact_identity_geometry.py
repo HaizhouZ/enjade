@@ -1,12 +1,17 @@
+# ruff: noqa: E402, E741
 """Direct producer and retained-feature geometry agreement, before deduplication."""
 
-import sys, json
+import sys
+import json
 
 sys.path.insert(0, "src")
-import numpy as np, torch
+import numpy as np
+from vertex_lab.common import runtime as rt
 import tilelang.language as T
 
 sys.path.append("tests/body")
+from vertex_lab.contact.arguments import ContactGeometry
+from vertex_lab.common.types import GeometryState
 from vertex_lab.model.model import cloth
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
@@ -50,20 +55,13 @@ def program(analytic):
                 if analytic:
                     primitive_ids(I, a, b, ids)
                     primitive_distance(
-                        I,
-                        F,
-                        Q,
-                        Pose,
+                        GeometryState(I, F, Q, None, None, None, None, Pose),
                         0,
                         a,
                         b,
-                        weights,
-                        normal,
-                        dist,
-                        points,
-                        status,
-                        key=key,
-                        ids=ids,
+                        ContactGeometry(
+                            ids, weights, normal, points, dist, status, key
+                        ),
                     )
                 else:
                     source = T.alloc_local((4,), "int32")
@@ -106,18 +104,13 @@ def program(analytic):
                             feature_ids(I, key[0], key[1], ids, analytic=True)
                             shape = I[I[Field.contact_features] + 2]
                             primitive_distance(
-                                I,
-                                F,
-                                Q,
-                                Pose,
+                                GeometryState(I, F, Q, None, None, None, None, Pose),
                                 0,
                                 key[0] - shape,
                                 T.if_then_else(key[1] >= shape, key[1] - shape, -1),
-                                weights,
-                                normal,
-                                dist,
-                                points,
-                                status,
+                                ContactGeometry(
+                                    None, weights, normal, points, dist, status, None
+                                ),
                                 feature=ids,
                             )
                         else:
@@ -157,7 +150,7 @@ for shape_name in ("mesh", "sphere", "capsule"):
     I = w.args[0].flatten()
     F = w.args[1].flatten()
     Q = w.args[2].reshape(-1, 3)
-    iv = I.cpu().numpy()
+    iv = I.numpy()
     meta = iv[Field.contact_features]
     edge, face, shape = iv[meta : meta + 3]
     nt = shape - face
@@ -187,18 +180,18 @@ for shape_name in ("mesh", "sphere", "capsule"):
         ]
         pairs += [(2, a, -1 - nt - v) for a in range(2) for v in range(16)]
         pairs += [(2, 0, 1)]
-    pairs = torch.tensor(pairs, device="cuda", dtype=torch.int32)
-    keys = torch.empty((len(pairs), 2), device="cuda", dtype=torch.int32)
-    out = torch.zeros((len(pairs), 2, 22), device="cuda")
+    pairs = rt.tensor(pairs, device="cuda", dtype=rt.int32)
+    keys = rt.empty((len(pairs), 2), device="cuda", dtype=rt.int32)
+    out = rt.zeros((len(pairs), 2, 22), device="cuda")
     fn = program(shape_name != "mesh")
     duplicate_count = 0
     worst = 0.0
     for move in ((0, 0, 0), (0.006, 0.01, 0.002), (-0.018, -0.02, 0)):
-        pose = w.body_pose.clone().unsqueeze(0)
-        pose[0, 0, :3] += torch.tensor(move, device="cuda")
+        pose = w.body_pose.clone().view((1,) + w.body_pose.shape)
+        pose[0, 0, :3] = pose.numpy()[0, 0, :3] + np.asarray(move, np.float32)
         fn(I, F, Q, pose, pairs, keys, out)
-        k = keys.cpu().numpy()
-        g = out.cpu().numpy()
+        k = keys.numpy()
+        g = out.numpy()
         valid = (g[:, 0, 8] == 1) & (g[:, 1, 8] == 1)
         indices = [*range(8), *range(10, 22)]
         values = g[:, 0, indices]

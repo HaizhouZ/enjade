@@ -8,7 +8,6 @@ import sys
 
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 import numpy as np
-import torch
 from check_rigid import box
 from box_oracle import separating_gap
 from vertex_lab.model.model import cloth
@@ -51,7 +50,7 @@ def main():
     peak_soft_contacts = 0
     for frame in range(args.frames):
         sim.step()
-        paths.append(np.stack([w.body_pose.cpu().numpy() for w in sim.worlds]))
+        paths.append(np.stack([w.body_pose.numpy() for w in sim.worlds]))
         for w in sim.worlds:
             contacts = w.contact_snapshot()
             ids = contacts["ids"][contacts["keys"][:, 0] < 2]
@@ -73,7 +72,7 @@ def main():
     max_pose_error = 0.0
     for frame in range(args.frames):
         sim.step()
-        actual = np.stack([w.body_pose.cpu().numpy() for w in sim.worlds])
+        actual = np.stack([w.body_pose.numpy() for w in sim.worlds])
         error = float(np.max(np.abs(actual - paths[frame])))
         max_pose_error = max(max_pose_error, error)
         if error and first_difference is None:
@@ -83,7 +82,8 @@ def main():
         flush=True,
     )
     assert all(
-        torch.equal(w.args[2], q) and torch.equal(w.body_pose, p)
+        np.array_equal(np.asarray(w.args[2]), np.asarray(q))
+        and np.array_equal(np.asarray(w.body_pose), np.asarray(p))
         for w, q, p in zip(sim.worlds, result_positions, result_poses)
     ), "graph replay nondeterministic"
     min_gap, min_floor = float("inf"), float("inf")
@@ -109,9 +109,10 @@ def main():
     assert peak_body_contacts > 0, "No rigid-rigid physical contact was formed"
     if args.soft:
         assert peak_soft_contacts > 0, "No soft-rigid physical contact was formed"
-    assert all(torch.equal(sim.worlds[0].body_pose, w.body_pose) for w in sim.worlds), (
-        "identical worlds diverged"
-    )
+    assert all(
+        np.array_equal(np.asarray(sim.worlds[0].body_pose), np.asarray(w.body_pose))
+        for w in sim.worlds
+    ), "identical worlds diverged"
     result = dict(
         status="pass",
         frames=args.frames,
@@ -129,7 +130,7 @@ def main():
     np.savez_compressed(
         args.output.with_suffix(".npz"),
         poses=np.array(paths),
-        positions=np.stack([x.cpu().numpy() for x in result_positions]),
+        positions=np.stack([x.numpy() for x in result_positions]),
     )
     print({k: v for k, v in result.items() if k != "final_pose"})
 

@@ -7,7 +7,6 @@ import sys
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
-import torch
 from check_rigid import box
 from vertex_lab.model.model import Model
 from vertex_lab.solver.runtime import Simulation
@@ -34,8 +33,8 @@ def main():
     w.set_body_target(1, [0.2, 0.01, 0.5], [1, 0, 0, 0])
     sim.enable_graph()
     sim.step()
-    assert torch.equal(w.args[2], expected_q)
-    assert torch.equal(w.body_pose, expected_pose)
+    np.testing.assert_array_equal(w.args[2].numpy(), expected_q.numpy())
+    np.testing.assert_array_equal(w.body_pose.numpy(), expected_pose.numpy())
     result = dict(
         status="pass", rigid_only=True, capture_preserves_state=True, reset_bitwise=True
     )

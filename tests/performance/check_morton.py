@@ -1,7 +1,7 @@
 """Independent bit-interleaving oracle and unchanged query identities."""
 
 import numpy as np
-from vertex_lab.contact.morton import morton_order
+from preparation_oracle import morton_order
 
 
 def oracle(points, ids):

@@ -1,11 +1,12 @@
-"""Three-dimensional implicit MPM Lite with native TileLang grid VBD."""
+"""MPM particle/material state and transfer operators for the retained coupling."""
+
+from dataclasses import asdict, dataclass
+
+import numpy as np
+from vertex_lab.common import runtime as gpu
 
 from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.launch import bind
-
-from dataclasses import dataclass, asdict
-import numpy as np
-import torch
 
 
 @dataclass(frozen=True)
@@ -93,11 +94,10 @@ class MPMSettings:
 
 
 class MPMLite:
-    """Particles in SI units; integration visits only grid nodes and cells.
+    """Particles in SI units; no standalone grid integrator.
 
-    Call step() for one physical dt, enable_graph() to cache dispatch, and
-    snapshot() for synchronized diagnostics. attach_fem_contact() explicitly
-    connects a material surface to the existing FEM/rigid solver.
+    Material and transfer operators remain available. Stepping requires the
+    retained MPM–FEM coupling, which is currently disabled for BSR.
     """
 
     def __init__(
@@ -106,48 +106,49 @@ class MPMLite:
         self.material = material or MPMMaterial()
         self.settings = settings or MPMSettings()
         cfg = self.settings
-        x = np.asarray(positions, np.float32)
-        v = (
-            np.zeros_like(x)
-            if velocities is None
-            else np.asarray(velocities, np.float32)
+        from vertex_lab.model.preparation import (
+            tensor,
+            broadcast,
+            scale,
+            validate_array,
         )
-        vol = np.broadcast_to(np.asarray(rest_volumes, np.float32), (len(x),)).copy()
+
+        x = tensor(positions, gpu.float32)
+        v = gpu.zeros_like(x) if velocities is None else tensor(velocities, gpu.float32)
+        vol = tensor(rest_volumes, gpu.float32)
+        if vol.ndim == 0 or vol.numel() == 1:
+            vol = broadcast(vol, len(x)).view(len(x))
         if x.ndim != 2 or x.shape[1] != 3 or not len(x) or v.shape != x.shape:
             raise ValueError("Require nonempty (N,3) positions/velocities")
-        if (
-            not np.isfinite(x).all()
-            or not np.isfinite(v).all()
-            or not np.isfinite(vol).all()
-            or (vol <= 0).any()
-        ):
-            raise ValueError("Invalid particle state/volume")
-        if (x < 0.5 * cfg.spacing).any() or (
-            x >= (cfg.nodes - 1.5) * cfg.spacing
-        ).any():
-            raise ValueError("Particle interpolation stencil leaves the grid")
-
-        def gpu(a):
-            return torch.tensor(
-                np.ascontiguousarray(a), device="cuda", dtype=torch.float32
-            )
-
+        validate_array(
+            x,
+            lower=float(np.float32(0.5 * cfg.spacing)),
+            upper=float(
+                np.nextafter(
+                    np.float32((cfg.nodes - 1.5) * cfg.spacing), np.float32(-np.inf)
+                )
+            ),
+        )
+        validate_array(v)
+        validate_array(vol, lower=float(np.nextafter(np.float32(0), np.float32(1))))
+        if vol.shape != (len(x),):
+            raise ValueError("Expected one rest volume per particle")
         n = len(x)
         nn = cfg.nodes
         nc = nn - 1
         mu, lam = self.material.lame
-        self.x, self.v = gpu(x), gpu(v)
-        self.F = gpu(np.broadcast_to(np.eye(3), (n, 3, 3)).reshape(n, 9))
-        self.G = torch.zeros_like(self.F)
-        self.volume = gpu(vol)
-        self.mass = gpu(vol * self.material.density)
-        self.centers = torch.zeros((nc**3, 23), device="cuda")
-        self.stretch = torch.empty((nc**3, 9), device="cuda")
-        self.grid_mass = torch.empty(nn**3, device="cuda")
-        self.target = torch.empty((nn**3, 3), device="cuda")
-        self.grid_v = torch.empty_like(self.target)
-        self.loaded = torch.empty((nc**3, 12), device="cuda")
-        self.status = torch.zeros(1, device="cuda", dtype=torch.int32)
+        self.x, self.v = x.clone(), v.clone()
+        self.F = broadcast([1, 0, 0, 0, 1, 0, 0, 0, 1], n)
+        self.G = gpu.zeros_like(self.F)
+        self.volume = vol.clone()
+        self.mass = scale(vol, self.material.density)
+        self.centers = gpu.zeros((nc**3, 23), device="cuda")
+        self.stretch = gpu.empty((nc**3, 9), device="cuda")
+        self.grid_mass = gpu.empty(nn**3, device="cuda")
+        self.target = gpu.empty((nn**3, 3), device="cuda")
+        self.grid_v = gpu.empty_like(self.target)
+        self.loaded = gpu.empty((nc**3, 12), device="cuda")
+        self.status = gpu.zeros(1, device="cuda", dtype=gpu.int32)
         self.unload = bind(
             load_kernel("model.mpm_kernels.unload_program"),
             scalars=(nc, cfg.spacing, mu, lam),
@@ -167,10 +168,6 @@ class MPMLite:
                 cfg.boundary,
             ),
         )
-        self.integrate = bind(
-            load_kernel("model.mpm_kernels.integrate_program"),
-            scalars=(nn, cfg.spacing, cfg.dt, mu, lam, cfg.boundary),
-        )
         self.load_centers = bind(
             load_kernel("model.mpm_kernels.load_centers_program"),
             scalars=(nn, cfg.spacing),
@@ -184,7 +181,7 @@ class MPMLite:
         self.plastic_volume = None
         self.relax = None
         if isinstance(self.material, MPMSand):
-            self.plastic_volume = torch.ones(n, device="cuda")
+            self.plastic_volume = gpu.ones(n, device="cuda")
             self.relax = bind(
                 load_kernel("model.mpm_kernels.relax_program"),
                 scalars=(mu, lam, self.material.alpha),
@@ -207,18 +204,6 @@ class MPMLite:
         )
         self.prepare(self.centers, self.stretch, self.status)
         self.nodes(self.centers, self.grid_mass, self.target, self.grid_v)
-
-    def integrate_sweep(self):
-        for color in range(8):
-            self.integrate(
-                self.centers,
-                self.stretch,
-                self.grid_mass,
-                self.target,
-                self.grid_v,
-                self.status,
-                color,
-            )
 
     def attach_fem_contact(
         self,
@@ -249,15 +234,11 @@ class MPMLite:
         return self.fem_contact
 
     def _step(self):
-        if self.fem_contact is not None:
-            self.fem_contact.step()
-            return
-        self.unload_grid()
-        for _ in range(self.settings.sweeps):
-            self.integrate_sweep()
-        self.load_centers(self.grid_v, self.loaded)
-        self.load(self.x, self.v, self.F, self.G, self.loaded, self.status)
-        self.relax_material()
+        if self.fem_contact is None:
+            raise NotImplementedError(
+                "Independent MPM grid solver has been removed; coupled MPM requires BSR assembly"
+            )
+        self.fem_contact.step()
 
     def relax_material(self):
         if self.relax is not None:
@@ -273,15 +254,15 @@ class MPMLite:
 
         saved = snapshot_storages(state)
         self._step()
-        torch.cuda.synchronize()
+        gpu.synchronize()
         for t, s in saved:
             t.copy_(s)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        graph = gpu.Graph()
+        with graph.capture():
             self._step()
         for t, s in saved:
             t.copy_(s)
-        torch.cuda.synchronize()
+        gpu.synchronize()
         self.graph = graph
 
     def step(self, count=1, *, check=True):
@@ -300,7 +281,7 @@ class MPMLite:
 
     def snapshot(self):
         self.check()
-        x, v, F = [t.detach().cpu().numpy().copy() for t in (self.x, self.v, self.F)]
+        x, v, F = [t.numpy().copy() for t in (self.x, self.v, self.F)]
         F = F.reshape(-1, 3, 3)
         if (
             not np.isfinite(x).all()
@@ -310,6 +291,6 @@ class MPMLite:
             raise RuntimeError("Nonfinite MPM state")
         result = dict(x=x, v=v, F=F, time=self.steps * self.settings.dt)
         if self.plastic_volume is not None:
-            result["Jp"] = self.plastic_volume.detach().cpu().numpy().copy()
+            result["Jp"] = self.plastic_volume.numpy().copy()
             result["J"] = np.linalg.det(F) * result["Jp"]
         return result

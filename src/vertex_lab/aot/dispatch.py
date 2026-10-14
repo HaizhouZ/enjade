@@ -1,8 +1,8 @@
 """Compiler-free kernel selection using generated artifact metadata."""
 
-from functools import lru_cache
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 
 

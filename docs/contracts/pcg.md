@@ -6,7 +6,7 @@
 
 ## Live topology publication (authorized 2026-10-12)
 
-The existing local owner may assemble the current outer operator once and reuse its BSR coefficients for the unchanged RF/PCG budget. Material topology and DOF partitions may be prepared on CPU; contact adjacency is emitted from current complete live physical contacts on device before numeric assembly. Future trajectory recordings are not symbolic input. Current zero-force episode rows remain operator contributors. All lookup and storage-capacity failures are explicit failures, never ignored coefficients or truncated contacts. Static preparation, symbolic publication, numeric assembly and cooperative solve have ordered publication boundaries. Full LHS/RHS, dynamic births/deaths, body coupling and complete trajectory tests precede promotion.
+The existing local owner may assemble the current outer operator once and reuse its BSR coefficients for the unchanged RF/PCG budget. Material topology and data-dependent DOF tables are prepared on GPU for HPC; contact adjacency is emitted from current complete live physical contacts on device before numeric assembly. Future trajectory recordings are not symbolic input. Current zero-force episode rows remain operator contributors. All lookup and storage-capacity failures are explicit failures, never ignored coefficients or truncated contacts. Static preparation, symbolic publication, numeric assembly and cooperative solve have ordered publication boundaries. Full LHS/RHS, dynamic births/deaths, body coupling and complete trajectory tests precede promotion.
 
 ## Direct contact block contributors (2026-10-13)
 
@@ -76,3 +76,13 @@ additional global index array, contact-factor action or extra solver barrier.
 All RF equations, output order, fixed-row masking and diagnostics remain unchanged.
 
 Dynamic row storage preserves coefficient formats and accumulation order. Block-cache publication derives a compact local prefix from effective row lengths and gathers direct global row addresses; reserved holes are never solver work.
+
+## 膜几何精度
+
+膜面积比使用形变梯度两列叉积的范数，避免Gram行列式两个近数相减。叉积分量的差积采用局部FP32补偿：显式round-to-nearest乘积与FMA恢复乘积舍入误差，禁止不对称收缩把精确相等的两个乘积变成虚假非零值；其他算子保留原FMA策略。面积梯度使用同一叉积归一化后的法向与形变梯度列再次叉积；force、局部块和PCG action共用该几何结果，不在force中重新求Gram差。保持原面积下限、材料能量、正曲率近似、FP32、局部生命周期和所有求解分支；不新增回溯、正则项或全局暂存。验证一般形变与近共线输入的面积/梯度对FP64参考、能量有限差分、局部块与完整action一致性及W1/W8性能。精确旋转共线输入必须得到零叉积、原面积下限和零面积梯度。
+
+## GPU 初始化（2026-10-15）
+
+材料和几何表、代表映射、静态邻接、贡献者和初始支撑的派生计算在设备完成，直接生成既有装配 ABI。主机只使用形状／资源和显式初始化容量元数据，不下载材料表重建装配数据。编号、每个目的地的贡献累加顺序、数值舍入和容量失败语义保持不变；排序／扫描依赖在准备接口内发布，不能加入 outer 链。
+
+GPU 准备按原始 uint32 位字典序去重，代表为原始最小元素号；几何归一化、尺度和表重建保留 FP32 舍入。材料元素先按种类、再按原始元素号排列；顶点 incidence 和每对材料块的贡献者保持原遍历次序。空行、非法材料 proxy、非有限输入和容量错误必须显式处理。准备接口可读取固定长度容量／错误元数据以精确分配原生 ABI，禁止下载物理或索引表参与 CPU 计算。初始化后仍为原 BSR、PCG/RF 和 DAT 单一路径。

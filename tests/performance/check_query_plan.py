@@ -1,10 +1,10 @@
 """Topology plan equals original disjoint subtree walks, including early leaves."""
 
 from types import SimpleNamespace
-from vertex_lab.contact.morton import query_order
+from preparation_oracle import query_order
 import numpy as np
-from vertex_lab.contact.morton import build_tree
-from vertex_lab.contact.morton import build_query_plan
+from preparation_oracle import build_tree
+from preparation_oracle import build_query_plan
 
 for count in (0, 1, 2, 3, 5, 8, 17, 129):
     rng = np.random.default_rng(count)

@@ -43,7 +43,7 @@ def main():
     for frame in range(180):
         sim.step()
         s = w.joint_snapshot()
-        poses = w.body_pose.cpu().numpy()
+        poses = w.body_pose.numpy()
         com = np.average(poses[:, :3], axis=0, weights=[b.mass for b in m.bodies])
         max_com = max(max_com, float(abs(com - initial).max()))
         max_constraint = max(max_constraint, float(abs(s["anchor_residual"]).max()))
@@ -52,7 +52,7 @@ def main():
     w.set_joint_control(0, kd=0, effort=0.01)
     for _ in range(10):
         sim.step()
-    assert np.isfinite(w.body_pose.cpu().numpy()).all()
+    assert np.isfinite(w.body_pose.numpy()).all()
     passed = bool(
         max_com < 2e-5
         and max_constraint < 2e-4

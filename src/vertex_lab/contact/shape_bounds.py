@@ -2,11 +2,13 @@
 """Shape tags and conservative bounds used by the native geometry queries."""
 
 import tilelang.language.common as T
-from vertex_lab.model.body_math import quaternion_matrix
+
+from vertex_lab.common.arguments import local_arrays
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
-from vertex_lab.contact.shape import rigid_support
-from vertex_lab.contact.shape import shape_direction, round_down
+from vertex_lab.contact.arguments import ShapeState, shape_arrays
+from vertex_lab.contact.shape import rigid_support, round_down, shape_direction
+from vertex_lab.model.body_math import quaternion_matrix
 
 
 @T.macro
@@ -43,24 +45,11 @@ def swept_shape_bounds(I, F, Pose, Motion, world, shape, bounds):
     # Support extrema plus whole-shape directional motion cover every fraction
     # of the existing rigid proposal, including rotation about a fixed origin.
     meta = I[Field.shape_geometry]
-    Shapes = T.make_tensor(
-        I.access_ptr("rw", offset=I[meta + S.shapes]), (I[meta + S.count], 4), "int32"
-    )
-    Data = T.make_tensor(
-        F.access_ptr("rw", offset=I[meta + S.data]), (I[meta + S.count], 15), "float32"
-    )
-    Vertices = T.make_tensor(
-        F.access_ptr("rw", offset=I[meta + S.points]),
-        (I[meta + S.vertices], 3),
-        "float32",
-    )
-    Radii = T.make_tensor(
-        F.access_ptr("rw", offset=I[meta + S.radii]), (I[meta + S.count],), "float32"
-    )
-    origin = T.alloc_local((3,), "float32")
-    normal = T.alloc_local((3,), "float32")
-    query = T.alloc_local((3,), "float32")
-    point = T.alloc_local((3,), "float32")
+    geometry = shape_arrays(I, F, meta, "shapes", "data", "vertices", "radii")
+    Shapes = geometry.shapes
+    Radii = geometry.radii
+    shape_state = ShapeState(geometry, Pose, motion=Motion)
+    origin, normal, query, point = local_arrays(4, (3,), "float32")
     motion = T.alloc_local((1,), "float32")
     body = Shapes[shape, 1]
     for k in T.unroll(3):
@@ -70,21 +59,8 @@ def swept_shape_bounds(I, F, Pose, Motion, world, shape, bounds):
             for k in T.unroll(3):
                 normal[k] = T.float32(k == axis) * (1 - 2 * side)
                 query[k] = -normal[k]
-            rigid_support(
-                Shapes, Data, Vertices, Pose, world, shape, query, origin, point
-            )
-            shape_direction(
-                Shapes,
-                Data,
-                Vertices,
-                Pose,
-                Motion,
-                Radii,
-                world,
-                shape,
-                normal,
-                motion,
-            )
+            rigid_support(shape_state, world, shape, query, origin, point)
+            shape_direction(shape_state, world, shape, normal, motion)
             pad = 64 * 2**-23 * T.max(1.0, T.abs(origin[axis]) + Radii[shape])
             value = T.float64(1 - 2 * side) * (
                 T.float64(origin[axis]) + T.float64(point[axis])
@@ -94,7 +70,9 @@ def swept_shape_bounds(I, F, Pose, Motion, world, shape, bounds):
 
 
 @T.macro
-def search_bound(I, Delta, world, vertex, axis, side, start, end, curved, analytic):
+def search_bound(motion, vertex, axis, side, start, end):
+    I, Delta, world = motion.integers, motion.displacement, motion.world
+    curved, analytic = motion.curved, motion.analytic
     value = T.alloc_var("float32", init=0)
     if side == 0:
         value = T.min(start, end) - (Delta[world, vertex, 3] if curved else 0)
@@ -131,9 +109,7 @@ def plane_sample(I, F, Pose, world, vertex, normal, point, available):
         kind = I[I[meta + S.shapes] + 4 * shape]
         quat = T.alloc_local((4,), "float32")
         R = T.alloc_local((3, 3), "float32")
-        d = T.alloc_local((3,), "float32")
-        local_d = T.alloc_local((3,), "float32")
-        p = T.alloc_local((3,), "float32")
+        d, local_d, p = local_arrays(3, (3,), "float32")
         for k in T.unroll(4):
             quat[k] = Pose[world, body, 3 + k]
         quaternion_matrix(quat, R)

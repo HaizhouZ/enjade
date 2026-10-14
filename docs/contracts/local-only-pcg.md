@@ -1,6 +1,6 @@
 # Local solve: PCG
 
-Authorized2026-10-13: remove the native matrix-free PCG backend. The existing local and dual-state installers construct PCG directly; there is no native solver selector, wrapper, monkey patch or fallback. The separate VBD method and shared material/contact/body formulas are not another PCG backend.
+Authorized2026-10-13: remove the native matrix-free PCG backend. The existing local and dual-state installers construct PCG directly; there is no native solver selector, wrapper, monkey patch or fallback. The independent FEM VBD method was removed on 2026-10-14; shared material/contact/body formulas remain.
 
 At each outer, freeze trial material state and anchor contact response. Assemble the complete current symmetric free-DOF operator, RHS and block-Jacobi inverse once, then consume them in the cooperative PCG. Material topology may be planned at setup; contact support comes from the complete current ordered physical contact incidence on device. Include all live episode terms, soft/body coupling, inertia, planes and joints. Geometry proxies are not solver DOFs. Soft inverse blocks are3x3, rigid blocks6x6. See [BSR publication](pcg.md) and [RF](local-pcg-residual-forwarding.md).
 

@@ -4,15 +4,15 @@
 import sys
 
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 
 sys.path.insert(0, "src")
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.dat_search import make_query_grow as prepare_grow
+from vertex_lab.contact.dat_search import TreeLayout
 
 
 def make_query_grow(**kwargs):
-    return prepare_grow(
+    return TreeLayout(
         kind=kwargs["kind"],
         leaves=kwargs["leaves"],
         n=kwargs["n"],
@@ -23,11 +23,11 @@ def make_query_grow(**kwargs):
         worlds=kwargs["worlds"],
         curved=kwargs.get("curved", False),
         analytic=kwargs.get("analytic", False),
-    )
+    ).grow()
 
 
 def device(x):
-    return torch.as_tensor(x.copy(), device="cuda")
+    return rt.tensor(x.copy(), device="cuda")
 
 
 def tree(leaves):
@@ -159,7 +159,7 @@ def check_grow():
                             node = world_parents[w, node]
                 for _ in range(3):
                     b, f = device(bounds.reshape(-1, 2, 3)), device(flags)
-                    sizes = torch.ones(worlds, dtype=torch.int32, device="cuda")
+                    sizes = rt.ones(worlds, dtype=rt.int32, device="cuda")
                     kernel(
                         static[0],
                         device(q.reshape(-1, 3)),
@@ -173,10 +173,10 @@ def check_grow():
                         device(delta),
                     )
                     np.testing.assert_array_equal(
-                        b.cpu().numpy().reshape(expected_b.shape), expected_b
+                        b.numpy().reshape(expected_b.shape), expected_b
                     )
-                    np.testing.assert_array_equal(f.cpu().numpy(), expected_f)
-                    assert not sizes.any().item()
+                    np.testing.assert_array_equal(f.numpy(), expected_f)
+                    assert not np.asarray(sizes).any()
                 bounds = expected_b
                 q += delta[:, :, :3]
 

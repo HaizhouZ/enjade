@@ -1,4 +1,5 @@
 """Compatibility entry point for the shared accepted-trajectory renderer."""
+
 import sys
 from pathlib import Path
 

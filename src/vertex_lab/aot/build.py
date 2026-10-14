@@ -1,16 +1,16 @@
 """Offline TileLang compilation, driven by CMake and device-local declarations."""
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
 import json
 import multiprocessing
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
 
 from vertex_lab.aot.dispatch import dispatch_key
 
@@ -23,7 +23,7 @@ def write_manifest(path, manifest):
 
 def dependency_stamp():
     import tilelang
-    from tilelang.contrib.nvcc import get_nvcc_compiler, get_cplus_compiler
+    from tilelang.contrib.nvcc import get_cplus_compiler, get_nvcc_compiler
 
     digest = hashlib.sha256(sys.version.encode())
     digest.update(tilelang.__version__.encode())
@@ -49,14 +49,13 @@ def initialize_worker(cold):
 
 def compile_entry(entry, output, architecture, old, reuse):
     import tilelang
+
     from vertex_lab.aot.backend import _compile_flags, _pass_configs
 
     started = time.perf_counter()
     function = entry.factory(*entry.choices)
     policies = dict(_pass_configs)
-    if entry.policy in ("compact_jit", "resident_jit"):
-        policies["tl.disable_shared_memory_reuse"] = True
-    if entry.policy in ("grouped_jit", "resident_jit"):
+    if entry.policy == "grouped_jit":
         policies["tl.disable_thread_storage_sync"] = True
     metadata = dict(
         operation=entry.operation,
@@ -124,6 +123,7 @@ def main():
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     import tilelang
+
     from vertex_lab.aot.declarations import entries
 
     started = time.perf_counter()

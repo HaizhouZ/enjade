@@ -44,7 +44,7 @@ def main():
     world.set_body_target(0, [0, 0, 0.3], [np.cos(theta / 2), 0, 0, np.sin(theta / 2)])
     sim.enable_graph()
     sim.step()
-    pose = world.body_pose.cpu().numpy()[0]
+    pose = world.body_pose.numpy()[0]
     accepted_angle = 2 * np.arctan2(abs(pose[6]), abs(pose[3]))
     assert 1e-5 < accepted_angle < theta * 0.9, (accepted_angle, theta)
     # Check the accepted rotation path against the wall's horizontal slab.

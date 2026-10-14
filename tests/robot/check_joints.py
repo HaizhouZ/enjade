@@ -10,7 +10,7 @@ from vertex_lab.common.fields import Field
 import json
 from pathlib import Path
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 from scipy.spatial.transform import Rotation
 from vertex_lab.model.joint_model import JointModel, joint_geometry
 
@@ -31,13 +31,19 @@ def perturb(pose, col, eps):
 
 def main(state_factory=None, contribute_factory=None):
     if state_factory is None or contribute_factory is None:
-        state_factory = lambda worlds, bodies, joints, nf, layout, mode: bind(
-            load_kernel("model.joint.joint_state_program", mode),
-            scalars=(layout[Field.dt],),
-        )
-        contribute_factory = lambda worlds, bodies, joints, soft_n, mode: bind(
-            load_kernel("model.joint.joint_contribute_program", mode), scalars=(soft_n,)
-        )
+
+        def state_factory(worlds, bodies, joints, nf, layout, mode):
+            return bind(
+                load_kernel("model.joint.joint_state_program", mode),
+                scalars=(layout[Field.dt],),
+            )
+
+        def contribute_factory(worlds, bodies, joints, soft_n, mode):
+            return bind(
+                load_kernel("model.joint.joint_contribute_program", mode),
+                scalars=(soft_n,),
+            )
+
     rng = np.random.default_rng(73)
     pose = np.array(
         [[0.1, 0.2, 0.3, 1, 0, 0, 0], [-0.12, 0.15, 0.31, 1, 0, 0, 0]], float
@@ -71,13 +77,13 @@ def main(state_factory=None, contribute_factory=None):
         errors.append(float(max(abs(J - finite).max(), abs(g - grad).max())))
         assert errors[-1] < 1e-8, errors
 
-    def dev(x, dtype=torch.float32):
-        return torch.as_tensor(np.asarray(x), dtype=dtype, device="cuda")
+    def dev(x, dtype=rt.float32):
+        return rt.tensor(np.asarray(x), dtype=dtype, device="cuda")
 
     n = len(joints)
     W = 2
     poses = dev(np.stack([pose, pose]))
-    ids = dev([[j.parent, j.child, i] for i, j in enumerate(joints)], torch.int32)
+    ids = dev([[j.parent, j.child, i] for i, j in enumerate(joints)], rt.int32)
     frames = dev(
         [
             [
@@ -102,7 +108,7 @@ def main(state_factory=None, contribute_factory=None):
     error = dev(np.zeros((W, n, 12)))
     F = dev(np.full((W, 1), 1 / 120))
     layout = [0] * 64
-    diag = dev(np.zeros((W, 3)), torch.int32)
+    diag = dev(np.zeros((W, 3)), rt.int32)
     status = diag.clone()
     kernel = state_factory(W, 2, n, 1, tuple(layout), "prepare")
     kernel(
@@ -121,18 +127,18 @@ def main(state_factory=None, contribute_factory=None):
         diag,
         status,
     )
-    assert not diag.any()
+    assert not diag.numpy().any()
     p = rng.normal(size=(4, 3, W)).astype(np.float32)
     direction = dev(p)
     partial = dev(np.zeros((W, 2 * n, 27)))
-    gpu_jac = jac.cpu().numpy()
-    gpu_response = response.cpu().numpy()
-    gpu_lam = lam.cpu().numpy()
+    gpu_jac = jac.numpy()
+    gpu_response = response.numpy()
+    gpu_lam = lam.numpy()
     references = []
     for wi in range(W):
         refs = []
         for ji, j in enumerate(joints):
-            C, J, q, g = joint_geometry(j, poses[wi].cpu().numpy())
+            C, J, q, g = joint_geometry(j, poses[wi].numpy())
             G = np.vstack([J, g])
             k = np.r_[np.full(12, j.stiffness), j.kp + j.kd * 120]
             force = np.r_[
@@ -148,7 +154,7 @@ def main(state_factory=None, contribute_factory=None):
         contribute_factory(W, 2, n, 0, mode)(
             ids, jac, weight, response, direction, partial
         )
-        actual = partial.cpu().numpy()
+        actual = partial.numpy()
         for wi in range(W):
             for ji, (H, f) in enumerate(references[wi]):
                 ref = f if mode == "init" else H @ p[:, :, wi].ravel()

@@ -1,42 +1,37 @@
 """Snapshot and restore native grasp state for graph replay checks."""
 
-import torch
+from vertex_lab.common import runtime as gpu
 
 
 def snapshot(sim, *, host=False):
     tensors = []
     for w in sim.worlds:
         tensors.extend(w.args)
-        tensors.extend(v for v in vars(w).values() if isinstance(v, torch.Tensor))
+        tensors.extend(v for v in vars(w).values() if isinstance(v, gpu.Tensor))
     for b in sim.runtime_batches:
         tensors.extend(b.args)
         tensors.extend(b.storage.values())
         tensors.extend(b.compact_local.values.values())
         for owner in (
-            b.search_cache,
-            b.search_cache.grouped,
+            b.nonlocal_step.retained_dat.batch.search_cache,
+            b.nonlocal_step.retained_dat.batch.search_cache.grouped,
             b.contact_slots,
-            b.nonlocal_refresh,
         ):
-            tensors.extend(
-                v for v in vars(owner).values() if isinstance(v, torch.Tensor)
-            )
+            tensors.extend(v for v in vars(owner).values() if isinstance(v, gpu.Tensor))
         for nodes, bounds, *_ in b.trees:
             tensors.extend([nodes, bounds])
     # Capture each allocation once: packed tensors and per-world views alias.
     # Cloning every view made large profiling snapshots multiply GPU usage.
     unique = {}
     for tensor in tensors:
-        if not isinstance(tensor, torch.Tensor):
+        if not isinstance(tensor, gpu.Tensor):
             continue
-        storage = tensor.untyped_storage()
-        key = (tensor.device, storage.data_ptr(), storage.nbytes())
-        if storage.nbytes() and key not in unique:
-            unique[key] = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
-                storage, 0, (storage.nbytes(),), (1,)
-            )
-    required = sum(t.numel() for t in unique.values() if t.is_cuda)
-    free, _ = torch.cuda.mem_get_info()
+        storage = tensor.allocation
+        key = (storage.device, storage.data_ptr())
+        if storage.numel() and key not in unique:
+            unique[key] = storage
+    required = sum(t.numel() * t.element_size() for t in unique.values())
+    free, _ = gpu.checked(gpu.cu.cudaMemGetInfo())
     if not host and required > free * 0.6:
         raise RuntimeError(
             f"Refusing snapshot of {required} bytes with {free} GPU bytes free"
@@ -49,4 +44,4 @@ def restore(sim, saved):
         t.copy_(old)
     sim.time = 0
     sim.failed = False
-    torch.cuda.synchronize()
+    gpu.synchronize()

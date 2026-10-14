@@ -22,7 +22,7 @@ def build(gap_mm=0.85):
     np.testing.assert_array_equal(cloth, np.arange(len(cloth)))
     model = source.clone()
     model.rest = source.rest[cloth].copy()
-    for key in ("particle_mass", "particle_flags", "particle_colors"):
+    for key in ("particle_mass", "particle_flags"):
         model.data[key] = source.data[key][cloth].copy()
     for prefix in ("tri", "tet", "edge"):
         topology = source.data[prefix + "_indices"]
@@ -182,8 +182,8 @@ def main():
         & (abs(model.rest[:, 0] / model.units_per_meter - 0.22) <= 0.01)
         & (abs(model.rest[:, 1] / model.units_per_meter + 0.175) <= 0.01)
     )
-    assert patch.any()
-    q, poses = [world.positions()], [world.body_pose.cpu().numpy().copy()]
+    assert np.asarray(patch).any()
+    q, poses = [world.positions()], [world.body_pose.numpy().copy()]
     rows, status = [], "complete"
     try:
         for frame in range(1, args.frames + 1):
@@ -193,7 +193,7 @@ def main():
                 )
             sim.step()
             q.append(world.positions())
-            poses.append(world.body_pose.cpu().numpy().copy())
+            poses.append(world.body_pose.numpy().copy())
             rows.append(metrics(world, group, patch, frame))
             if frame % 20 == 0 or frame == args.frames:
                 print(json.dumps(rows[-1]), flush=True)

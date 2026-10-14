@@ -2,6 +2,7 @@
 """Accurate rigid-pair separating normals; simulation state stays FP32."""
 
 import tilelang.language.common as T
+
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import dot
 from vertex_lab.contact.dat_contact import closest_triangle, edge_st
@@ -105,28 +106,6 @@ def point_jacobian(lever, J):
 
 
 @T.macro
-def point_direction(vertex, I, layout, Q, Pose, P, world, soft_n, bodies, out):
-    if bodies > 0:
-        owner = I[layout[Field.vertex_body] + vertex]
-        if owner >= 0:
-            for i in T.unroll(3):
-                j, k = (i + 1) % 3, (i + 2) % 3
-                out[i] = (
-                    P[soft_n + 2 * owner, i, world]
-                    + P[soft_n + 2 * owner + 1, j, world]
-                    * (Q[vertex, k] - Pose[world, owner, k])
-                    - P[soft_n + 2 * owner + 1, k, world]
-                    * (Q[vertex, j] - Pose[world, owner, j])
-                )
-        else:
-            for i in T.unroll(3):
-                out[i] = P[vertex, i, world]
-    else:
-        for i in T.unroll(3):
-            out[i] = P[vertex, i, world]
-
-
-@T.macro
 def inverse6(H, inv, valid):
     L = T.alloc_local((6, 6), "float32")
     V = T.alloc_local((6, 6), "float32")
@@ -190,22 +169,6 @@ def pair_ownership(I, ids, result):
 
 
 @T.macro
-def block_precondition(Inv, BodyInv, v, w, soft_n, bodies, r, z):
-    if bodies > 0 and v >= soft_n:
-        for i in T.unroll(6):
-            z[i] = 0
-            for j in T.unroll(6):
-                z[i] += BodyInv[(v - soft_n) // 2, i, j, w] * r[j]
-    else:
-        for i in T.unroll(3):
-            z[i] = 0
-            for j in T.unroll(3):
-                # Upper triangle row-major packing, identical to sym_index.
-                a, b = T.min(i, j), T.max(i, j)
-                z[i] += Inv[v, a * 3 - a * (a + 1) // 2 + b, w] * r[j]
-
-
-@T.macro
 def corner_position(Data, Pose, Q, world, slot, corner, vertex, out):
     body = T.alloc_var("int32", init=-1)
     if Data.shape[1] > 16:
@@ -236,24 +199,3 @@ def relative_position(Data, Pose, Q, Ids, Weights, world, slot, out):
             corner_position(Data, Pose, Q, world, slot, corner, vertex, p)
             for i in T.unroll(3):
                 out[i] += Weights[world, corner, slot] * p[i]
-
-
-@T.macro
-def corner_direction(
-    Data, Pose, Q, I, layout, P, world, slot, corner, vertex, soft_n, bodies, out
-):
-    body = T.alloc_var("int32", init=-1)
-    if Data.shape[1] > 16:
-        body = T.int32(Data[world, 16 + corner, slot]) - 1
-    if body >= 0:
-        p = T.alloc_local((3,), "float32")
-        corner_position(Data, Pose, Q, world, slot, corner, vertex, p)
-        for i in T.unroll(3):
-            j, k = (i + 1) % 3, (i + 2) % 3
-            out[i] = (
-                P[soft_n + 2 * body, i, world]
-                + P[soft_n + 2 * body + 1, j, world] * (p[k] - Pose[world, body, k])
-                - P[soft_n + 2 * body + 1, k, world] * (p[j] - Pose[world, body, j])
-            )
-    else:
-        point_direction(vertex, I, layout, Q, Pose, P, world, soft_n, bodies, out)

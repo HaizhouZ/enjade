@@ -7,8 +7,8 @@ by support or bounds. CPU methods are preparation/reference operations only.
 """
 
 from dataclasses import dataclass, field
-import numpy as np
 
+import numpy as np
 
 SHAPE_KINDS = {"sphere": 0, "box": 1, "capsule": 2, "cylinder": 3}
 
@@ -178,50 +178,58 @@ def pack_shapes(bodies):
 def pack_polygon_faces(bodies):
     """Box/hull faces used only by the existing plane-contact geometry."""
 
-    ranges, faces, corners, points, normals = [], [], [], [], []
+    from vertex_lab.common import runtime as gpu
+    from vertex_lab.model.preparation import operation, tensor
+
+    ranges, faces, corners, points, owners = [], [], [], [], []
+    box_faces = (
+        [0, 1, 3, 2],
+        [4, 6, 7, 5],
+        [0, 4, 5, 1],
+        [2, 3, 7, 6],
+        [0, 2, 6, 4],
+        [1, 5, 7, 3],
+    )
+    shape_id = 0
     for body in bodies:
         for shape in (*body.primitives, *body.convex_parts):
+            shape.validate()
             if isinstance(shape, Primitive):
-                shape.validate()
                 if shape.kind != "box":
                     ranges.append([len(faces), 0])
+                    shape_id += 1
                     continue
-                v = np.array(
-                    [[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)],
-                    float,
-                )
-                v = (v * shape.size) @ shape.rotation.T + shape.translation
-                # Outward winding, independent of rendering tessellation.
-                part = ConvexPolyhedron(
-                    v,
-                    (
-                        [0, 1, 3, 2],
-                        [4, 6, 7, 5],
-                        [0, 4, 5, 1],
-                        [2, 3, 7, 6],
-                        [0, 2, 6, 4],
-                        [1, 5, 7, 3],
-                    ),
-                )
+                vertices = [
+                    (x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)
+                ]
+                polygons = box_faces
+                owner = shape_id
             else:
-                part = shape
-            part.validate()
+                vertices, polygons, owner = shape.vertices, shape.faces, -1
             start = len(points)
-            points.extend(part.vertices)
-            ranges.append([len(faces), len(part.faces)])
-            for face in part.faces:
+            points.extend(vertices)
+            owners.extend([owner] * len(vertices))
+            ranges.append([len(faces), len(polygons)])
+            for face in polygons:
                 faces.append([len(corners), len(face)])
                 corners.extend(start + int(a) for a in face)
-                polygon = part.vertices[face].astype(float)
-                r = polygon - polygon.mean(axis=0)
-                normal = np.cross(r, np.roll(r, -1, axis=0)).sum(axis=0)
-                normals.append(normal / np.linalg.norm(normal))
+            shape_id += 1
+    raw = tensor(np.asarray(points or [[0, 0, 0]], np.float32))
+    result = gpu.empty_like(raw)
+    face_table = tensor(np.asarray(faces or [[0, 0]], np.int32))
+    corner_table = tensor(np.asarray(corners or [0], np.int32))
+    normals = gpu.empty((len(face_table), 3))
+    _, data, _ = pack_shapes(bodies)
+    operation("polygon_points")(
+        raw, tensor(owners or [-1], gpu.int32), tensor(data), result
+    )
+    operation("polygon_normals")(result, face_table, corner_table, normals)
     return (
-        np.asarray(ranges, np.int32).reshape(-1, 2),
-        np.asarray(faces or [[0, 0]], np.int32).reshape(-1, 2),
-        np.asarray(corners or [0], np.int32),
-        np.asarray(points or [[0, 0, 0]], np.float32).reshape(-1, 3),
-        np.asarray(normals or [[0, 0, 0]], np.float32).reshape(-1, 3),
+        tensor(np.asarray(ranges, np.int32).reshape(-1, 2)),
+        face_table,
+        corner_table,
+        result,
+        normals,
     )
 
 
@@ -234,53 +242,91 @@ def prepare_body_geometry(body):
     # Extra IDs are geometric routing points owned by the same existing body.
     # They do not add mass, elements, solver unknowns or a collision manager.
     count = sum(plane_samples(s) for s in (*body.primitives, *body.convex_parts))
-    available = len(body.points) - len(np.unique(body.collision_surface))
+    from vertex_lab.common import runtime as gpu
+    from vertex_lab.common import preparation as device
+    from vertex_lab.model.preparation import operation, tensor
+
+    mask = gpu.ones(len(body.points), dtype=gpu.int32)
+    tri = tensor(body.collision_surface, gpu.int32)
+    if len(tri):
+        operation("shape_routes", "mark")(
+            tri,
+            mask,
+            gpu.empty(len(mask), dtype=gpu.int32),
+            gpu.empty((0, 2), dtype=gpu.int32),
+            gpu.empty((len(mask), 2), dtype=gpu.int32),
+            gpu.empty(0, dtype=gpu.int32),
+            0,
+        )
+    available = int(device.scan(mask)[-1:].numpy()[0])
     if count > available:
         body.points = np.pad(body.points, ((0, count - available), (0, 0)))
 
 
 def geometry_routes(model):
-    proxies, plane = [], np.full((len(model.rest), 2), -1, np.int32)
+    from vertex_lab.common import runtime as gpu
+    from vertex_lab.common import preparation as device
+    from vertex_lab.model.preparation import concatenate, gather, operation, tensor
+
+    plane = gpu.full((len(model.rest), 2), -1, dtype=gpu.int32)
+    proxies = []
     start, shape_id = model.soft_vertex_count, 0
     for body in model.bodies:
         shapes = (*body.primitives, *body.convex_parts)
         if shapes:
-            plane[start : start + len(body.points)] = -2
-            native = np.unique(body.collision_surface)
-            plane[start + native] = -1
-            routes = np.setdiff1d(np.arange(len(body.points)), native) + start
-            cursor = 0
+            samples, first = [], []
             for shape in shapes:
-                proxies.append(routes[cursor])
-                for sample in range(plane_samples(shape)):
-                    plane[routes[cursor]] = shape_id, sample
-                    cursor += 1
+                first.append(len(samples))
+                samples.extend(
+                    (shape_id, sample) for sample in range(plane_samples(shape))
+                )
                 shape_id += 1
+            n = len(body.points)
+            mask = gpu.ones(n, dtype=gpu.int32)
+            tri = tensor(body.collision_surface, gpu.int32)
+            prefix = gpu.empty(n, dtype=gpu.int32)
+            routes = gpu.empty(len(samples), dtype=gpu.int32)
+            arguments = (
+                tri,
+                mask,
+                prefix,
+                tensor(samples, gpu.int32),
+                plane[start : start + n],
+                routes,
+                start,
+            )
+            if len(tri):
+                operation("shape_routes", "mark")(*arguments)
+            prefix.copy_(device.scan(mask))
+            operation("shape_routes", "publish")(*arguments)
+            proxies.append(gather(routes, tensor(first, gpu.int32)))
         start += len(body.points)
-    return np.asarray(proxies, np.int32), plane
+    return (concatenate(proxies) if proxies else gpu.empty(0, dtype=gpu.int32)), plane
 
 
 def pack_geometry(model, integers, scalars):
     from vertex_lab.common.fields import Field
     from vertex_lab.common.fields import ShapeField as S
+    from vertex_lab.common import runtime as gpu
+    from vertex_lab.model.preparation import concatenate, operation, tensor
 
+    header = integers.header.copy()
     meta = np.zeros(S.size, np.int32)
     iparts, fparts = [integers], [scalars]
     ni, nf = len(integers), len(scalars)
     geometry_offset = ni
-    iparts.append(meta)
     ni += S.size
 
     def ints(field, value):
         nonlocal ni
-        value = np.asarray(value, np.int32).ravel()
+        value = tensor(value, gpu.int32).view(-1)
         meta[field] = ni
         iparts.append(value)
         ni += len(value)
 
     def floats(field, value):
         nonlocal nf
-        value = np.asarray(value, np.float32).ravel()
+        value = tensor(value, gpu.float32).view(-1)
         meta[field] = nf
         fparts.append(value)
         nf += len(value)
@@ -305,36 +351,38 @@ def pack_geometry(model, integers, scalars):
     floats(S.points, vertices)
     floats(S.polygon_points, points)
     floats(S.normals, normals)
-    radii = []
-    for body in model.bodies:
-        for shape in (*body.primitives, *body.convex_parts):
-            if isinstance(shape, Primitive):
-                radii.append(shape.radius_from_body_origin())
-            else:
-                radii.append(
-                    np.nextafter(
-                        np.float32(np.linalg.norm(shape.vertices, axis=1).max()),
-                        np.float32(np.inf),
-                    )
-                )
+    radii = gpu.empty(len(shapes))
+    operation("shape_radii")(tensor(shapes), tensor(data), tensor(vertices), radii)
     floats(S.radii, radii)
-    floats(S.contacts, np.zeros((model.contact_capacity, 12), np.float32))
-    tags = np.zeros((len(model.rest), 2), np.int32)
-    triangles = model.collision_triangles[: meta[S.triangles]]
-    tags[np.unique(triangles), 0] = -1
-    for shape, proxy in enumerate(proxies):
-        tags[proxy, 0] = shape + 1
-        body = shapes[shape, 1]
-        origin = model.bodies[body].translation
-        extent = np.float32(radii[shape] + np.linalg.norm(model.rest[proxy] - origin))
-        tags[proxy, 1] = np.nextafter(extent, np.float32(np.inf)).view(np.int32)
+    floats(S.contacts, gpu.zeros((model.contact_capacity, 12)))
+    tags = gpu.zeros((len(model.rest), 2), dtype=gpu.int32)
+    triangles = tensor(model.collision_triangles[: meta[S.triangles]], gpu.int32)
+    origins = tensor([b.translation for b in model.bodies], gpu.float32)
+    args = (
+        triangles,
+        tensor(shapes),
+        proxies,
+        radii,
+        origins,
+        tensor(model.rest, gpu.float32),
+        tags,
+    )
+    if len(triangles):
+        operation("shape_tags", "native")(*args)
+    operation("shape_tags", "proxy")(*args)
     tag_offset = ni
-    iparts.append(tags.ravel())
-    packed_i, packed_f = np.concatenate(iparts), np.concatenate(fparts)
+    iparts.append(tags.view(-1))
+    iparts.insert(1, tensor(meta))
+    packed_i, packed_f = concatenate(iparts), concatenate(fparts)
     packed_i[Field.shape_geometry], packed_i[Field.vertex_shape] = (
         geometry_offset,
         tag_offset,
     )
+    header[Field.shape_geometry], header[Field.vertex_shape] = (
+        geometry_offset,
+        tag_offset,
+    )
+    packed_i.header = header
     return packed_i, packed_f
 
 

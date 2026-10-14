@@ -1,9 +1,9 @@
 """Build-only discovery of bounded variants declared on device factories."""
 
-from dataclasses import dataclass
 import hashlib
 import importlib
 import inspect
+from dataclasses import dataclass
 from pathlib import Path
 
 from vertex_lab.aot.dispatch import dispatch_key

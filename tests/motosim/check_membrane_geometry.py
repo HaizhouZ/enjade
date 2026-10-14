@@ -2,17 +2,24 @@
 """Production membrane force/action versus FP64 area and energy derivatives."""
 
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path.insert(0, "src")
+from types import SimpleNamespace
+
 import numpy as np
-import torch
 import tilelang.language.common as T
+from vertex_lab.common import runtime as rt
+
 from vertex_lab.aot.backend import jit
-from vertex_lab.common.math import elastic_geometry, membrane_prepared
-from vertex_lab.common.math import elastic_action, inverse3
-from vertex_lab.common.types import ElementState, ElasticMaterial, LocalSystem
+from vertex_lab.common.math import (
+    elastic_action,
+    elastic_geometry,
+    inverse3,
+    membrane_prepared,
+)
+from vertex_lab.common.types import LocalSystem
 
 
 @jit
@@ -44,7 +51,13 @@ def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), directions=9, mu=2.0, l
                     p[2], p[3] = rest_inverse[2], rest_inverse[3]
                     coefficients[0], coefficients[1], coefficients[2] = mu, lam, 0
                     coefficients[3], coefficients[4] = mu + lam, 1.0 + mu / (mu + lam)
-                    material = ElasticMaterial(coefficients, p, prior, 0.5, 1)
+                    material = SimpleNamespace(
+                        coefficients=coefficients,
+                        rest_inverse=p,
+                        previous_metric=prior,
+                        measure=0.5,
+                        flags=1,
+                    )
                     elastic_geometry(0, x, p, geometry)
                     for i in T.unroll(8):
                         for j in T.unroll(3):
@@ -63,7 +76,9 @@ def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), directions=9, mu=2.0, l
                             force[i] = 0
                             for j in T.unroll(3):
                                 hessian[i, j] = 0
-                        element = ElementState(0, corner, x, ids)
+                        element = SimpleNamespace(
+                            index=0, corner=corner, positions=x, vertices=ids
+                        )
                         membrane_prepared(
                             element,
                             material,
@@ -131,13 +146,13 @@ def main():
     x = np.array(shapes, dtype=np.float32)
     n = len(x)
     out = [
-        torch.zeros(shape, device="cuda")
+        rt.zeros(shape, device="cuda")
         for shape in ((n, 8, 3), (n, 3, 3), (n, 3, 3, 3), (n, 9, 9), (n, 3, 3, 3))
     ]
-    make_check(n)(torch.from_numpy(x).cuda(), *out)
-    geo, force, diagonal, matrix, inverse = [v.cpu().numpy() for v in out]
+    make_check(n)(rt.tensor(x), *out)
+    geo, force, diagonal, matrix, inverse = [v.numpy() for v in out]
     for v in out:
-        assert torch.isfinite(v).all()
+        assert np.isfinite(np.asarray(v)).all()
     np.testing.assert_array_equal(geo[exact_start:, 7, 0], np.float32(1e-10))
     np.testing.assert_array_equal(geo[exact_start:, 3:5], 0)
     area_errors, force_errors, fd_errors, normal_errors = [], [], [], []

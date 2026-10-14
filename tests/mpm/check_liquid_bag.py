@@ -6,7 +6,6 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 import numpy as np
-import torch
 from mpm_liquid_bag import make_scene
 from vertex_lab.common.fields import Field
 
@@ -20,7 +19,7 @@ def main():
     ):
         np.testing.assert_array_equal(actual.cpu(), expected.cpu())
     sim.step(20)
-    q = bridge.fem_positions.cpu().numpy()
+    q = bridge.fem_positions.numpy()
     np.testing.assert_array_equal(q[rim], fem.rest[rim])
     assert np.linalg.norm(q - fem.rest, axis=1).max() > 1e-5
     assert bridge.world.contact_slot_control[1].item() > 0
@@ -43,9 +42,9 @@ def main():
         a[bridge.nodes : bridge.nodes + bridge.surface] = 0
     actions = []
     for a in (u, v):
-        pcg.direction.copy_(torch.tensor(a, device="cuda"))
+        pcg.direction.copy_(np.asarray(a))
         pcg.matrix_action(reduce=False)
-        actions.append(pcg.action.cpu().numpy().copy())
+        actions.append(pcg.action.numpy().copy())
     uv = float((u.astype(float) * actions[1]).sum())
     vu = float((v.astype(float) * actions[0]).sum())
     uu = float((u.astype(float) * actions[0]).sum())
@@ -54,9 +53,9 @@ def main():
     # A shell-only perturbation must drive grid rows through the contact cross block.
     perturb = u.copy()
     perturb[: bridge.fem_offset] = 0
-    pcg.direction.copy_(torch.tensor(perturb, device="cuda"))
+    pcg.direction.copy_(np.asarray(perturb))
     pcg.matrix_action(reduce=False)
-    cross = float(np.linalg.norm(pcg.action[: bridge.nodes].cpu().numpy()))
+    cross = float(np.linalg.norm(pcg.action[: bridge.nodes].numpy()))
     assert cross > 1e-5, cross
     print(
         "PASS capture restores state; rim fixed; liquid/shell contact cross block nonzero:",

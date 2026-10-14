@@ -8,8 +8,9 @@ import runpy
 import sys
 
 sys.path[:0] = ["src", "examples", "tests/grasp", "tests/performance"]
-import torch
+from vertex_lab.common import runtime as rt
 import state_snapshot
+from capture import save
 from vertex_lab.aot.dispatch import runtime_library
 from vertex_lab.aot.library import NativeKernel
 
@@ -57,19 +58,9 @@ def traced(kernel, *values):
         and not captured
         and entry["operation"] == "contact.contact_identity.response_geometry_program"
     ):
-        torch.save(
-            dict(
-                entry=entry,
-                arguments=kernel.argument_names,
-                values=[
-                    v.detach().cpu().clone() if isinstance(v, torch.Tensor) else v
-                    for v in values
-                ],
-            ),
-            output.with_suffix(".geometry.pt"),
-        )
+        save(output.with_suffix(".geometry.npz"), entry, kernel.argument_names, values)
         captured = True
-    with torch.cuda.nvtx.range("operation/" + name):
+    with rt.trace("operation/" + name):
         result = original_invoke(kernel, *values)
     if args.counts and any(
         s in entry["operation"]
@@ -90,7 +81,7 @@ def traced(kernel, *values):
                 "SlotControl",
                 "ArgCount",
                 "Control",
-            ) and isinstance(value, torch.Tensor):
+            ) and isinstance(value, rt.Tensor):
                 row[key] = value.detach().cpu().tolist()
             elif key == "jobs":
                 row[key] = value

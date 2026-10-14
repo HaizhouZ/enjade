@@ -6,7 +6,7 @@
 ## 构建
 
 当前支持 Linux/CUDA，需要 Python 3.11+、CUDA Toolkit（含 nvcc）及 C++ 编译器。默认目标 `sm_89`。
-Python 构建依赖由 `pyproject.toml` 声明，隔离构建会安装 TileLang、Torch、tvm-ffi 和 scikit-build-core。
+Python 构建依赖由 `pyproject.toml` 声明。TileLang 0.1.14 上游强制依赖 Torch 及其适配扩展，隔离构建会间接安装；项目自身没有 Torch 调用，也不单独声明它。普通 wheel 安装不包含这些编译器依赖。
 CMake/Ninja 由构建后端按需提供。
 
 ```sh
@@ -23,13 +23,13 @@ CMAKE_BUILD_PARALLEL_LEVEL=4 .venv/bin/python -m build --wheel --no-isolation
 ```
 
 输出为 `dist/vertex_lab-*.whl`，编译缓存和产物在 `build/cmake/`、`build/native/`。
-源码树不存储生成的 `.so` 或 manifest。三个 CUDA 目标与 TileLang 内核由同一构建入口完成。
+源码树不存储生成的 `.so` 或 manifest。三个 CUDA 目标、原生 Tensor 元数据接口与 TileLang 内核由同一构建入口完成。
 Ninja 跟踪 CUDA 的头文件依赖；TileLang 逐项核对 IR、编译策略、头文件及工具链指纹。
 中断后的构建可复用已完成项目。缺少变体、库损坏或两类库目标架构不一致时，打包失败。
 
 ## 运行
 
-安装 wheel 后不需要 TileLang 或 nvcc；需要运行依赖和兼容的 NVIDIA 驱动/GPU。
+安装 wheel 后不需要 Torch、TileLang 或 nvcc；使用随包原生 TVM runtime、tvm-ffi、CUDA bindings、NumPy 和兼容的 NVIDIA 驱动/GPU。NVTX 由独立 nvidia-nvtx 包提供。张量直接传给内核，不使用 DLPack 互操作；现有 Simulation 用户 API 保留。
 源码运行默认使用 `build/native/`，也可通过 `VERTEX_NATIVE_DIR` 指向另一份完整构建。
 `VERTEX_KERNEL_LIBRARY` 仅覆盖 TileLang 库位置，保留给已有对照工具。运行时没有 JIT 回退。
 
@@ -54,4 +54,4 @@ def example_program(tile=128):
 生成变体与 GPU 参数清单；无 inventory、production.json 或 kernel_api 注册步骤。
 编译策略需要特殊处理时在同一声明中指定 `policy`，不增加运行时分支。
 
-本次只落实构建解耦和 wheel 构建。conda 配方、发布 CI、架构发布矩阵、干净环境及完整物理/性能验收留待后续。
+conda 配方、发布 CI 和架构发布矩阵尚未实现。当前 wheel 已有实际无 Torch／编译器环境的运行验证，具体物理／性能范围及开放项见 docs/records/repository-structured-inputs.md。

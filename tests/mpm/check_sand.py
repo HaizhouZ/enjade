@@ -4,7 +4,7 @@ from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.launch import bind
 
 import numpy as np
-import torch
+from vertex_lab.common import runtime as gpu
 from scipy.spatial.transform import Rotation
 from vertex_lab.model.mpm_lite import MPMSand
 
@@ -25,14 +25,14 @@ def main():
     )
     r = Rotation.from_rotvec([0.4, -0.3, 0.2]).as_matrix().astype(np.float32)
     x = np.concatenate([base, r @ base])
-    f = torch.tensor(x.reshape(-1, 9), device="cuda")
-    jp = torch.ones(len(x), device="cuda")
-    status = torch.zeros(1, device="cuda", dtype=torch.int32)
+    f = gpu.tensor(x.reshape(-1, 9), device="cuda")
+    jp = gpu.ones(len(x), device="cuda")
+    status = gpu.zeros(1, device="cuda", dtype=gpu.int32)
     run = bind(
         load_kernel("model.mpm_kernels.relax_program"), scalars=(mu, lam, m.alpha)
     )
     run(f, jp, status)
-    out = f.cpu().numpy().reshape(-1, 3, 3)
+    out = f.numpy().reshape(-1, 3, 3)
     assert status.item() == 0
     j = np.linalg.det(out)
     tau = mu * (out @ out.transpose(0, 2, 1) - np.eye(3)) + lam * np.log(j)[
@@ -50,21 +50,21 @@ def main():
         return mu / 2 * ((a * a).sum((1, 2)) - 3) - mu * log_j + lam / 2 * log_j * log_j
 
     assert (energy(out) - energy(x)).max() < 0.02
-    np.testing.assert_allclose(j * jp.cpu().numpy(), np.linalg.det(x), atol=2e-6)
+    np.testing.assert_allclose(j * jp.numpy(), np.linalg.det(x), atol=2e-6)
     np.testing.assert_allclose(out[6:], r @ out[:6], atol=2e-6)
     np.testing.assert_allclose(out[:2], base[:2], atol=2e-6)
     expected_f, expected_jp = f.clone(), jp.clone()
-    original = torch.tensor(x.reshape(-1, 9), device="cuda")
+    original = gpu.tensor(x.reshape(-1, 9), device="cuda")
     f.copy_(original)
     jp.fill_(1)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = gpu.Graph()
+    with graph.capture():
         run(f, jp, status)
     f.copy_(original)
     jp.fill_(1)
     graph.replay()
-    torch.testing.assert_close(f, expected_f, atol=2e-6, rtol=0)
-    torch.testing.assert_close(jp, expected_jp, atol=2e-6, rtol=0)
+    np.testing.assert_allclose(f.numpy(), expected_f.numpy(), atol=2e-6, rtol=0)
+    np.testing.assert_allclose(jp.numpy(), expected_jp.numpy(), atol=2e-6, rtol=0)
     print(
         "PASS yield, no-yield preservation, energy, objectivity, total volume",
         yield_f.max(),

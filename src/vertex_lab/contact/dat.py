@@ -2,17 +2,15 @@
 # ruff: noqa: E741
 """Dynamic-radius search and relative-motion DAT ownership."""
 
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-from vertex_lab.common.fields import Field
-
-import torch
-from copy import copy
-from functools import wraps
+from functools import partial, wraps
 from types import SimpleNamespace
-from vertex_lab.contact.contact_state import ContactSlots
-from vertex_lab.contact.dat_search import SearchCache
 
+from vertex_lab.common import runtime as gpu
+
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.fields import Field
+from vertex_lab.common.launch import arguments_for, bind
+from vertex_lab.contact.dat_search import SearchCache
 
 DEFAULT_PASSES = 2
 
@@ -21,24 +19,20 @@ IDENTITY = f"relative-motion-monotone-{DEFAULT_PASSES}-pass"
 
 
 class RelativeAcceptance:
-    def __init__(
-        self, owner, passes=DEFAULT_PASSES, *, coefficient_dtype=torch.float32
-    ):
+    def __init__(self, owner, passes=DEFAULT_PASSES):
         self.owner, self.passes = owner, passes
         b, local = owner.batch, owner.scratch
         w, W = b.worlds[0], b.size
         bodies = len(w.model.bodies)
-        self.previous = torch.zeros((W, w.n + bodies), device="cuda")
-        self.next = torch.ones_like(self.previous)
-        self.caps = torch.ones_like(self.previous)
-        self.coefficients = torch.empty(
-            (W, owner.dat_capacity, 8), dtype=coefficient_dtype, device="cuda"
+        self.previous = gpu.zeros((W, w.n + bodies), device="cuda")
+        self.next = gpu.ones_like(self.previous)
+        self.caps = gpu.ones_like(self.previous)
+        self.coefficients = gpu.empty(
+            (W, owner.dat_capacity, 8), dtype=gpu.float32, device="cuda"
         )
-        self.active = torch.empty(
-            (W, owner.dat_capacity), dtype=torch.int32, device="cuda"
-        )
-        self.active_count = torch.zeros((W,), dtype=torch.int32, device="cuda")
-        self.curve = b.curve if bodies else torch.zeros((W, 1, 5), device="cuda")
+        self.active = gpu.empty((W, owner.dat_capacity), dtype=gpu.int32, device="cuda")
+        self.active_count = gpu.zeros((W,), dtype=gpu.int32, device="cuda")
+        self.curve = b.curve if bodies else gpu.zeros((W, 1, 5), device="cuda")
         for name in (
             "previous",
             "next",
@@ -50,17 +44,36 @@ class RelativeAcceptance:
         ):
             b.storage["relative_accept_" + name] = getattr(self, name)
         planes = len(w.model.planes)
-        common = dict(worlds=W, n=w.n, bodies=bodies, ni=owner.dat_ni, nf=w.nf)
+        self.planes, self.analytic = planes, w.model.analytic_collision
+        self.values = dict(
+            I=owner.dat_i,
+            F=b.args[1].view(W, -1),
+            D=b.args[3].view(W, w.n, 3),
+            Curve=self.curve,
+            Table=local.values["PlaneTable"],
+            Previous=self.previous,
+            Next=self.next,
+            Caps=self.caps,
+            Factors=b.args[4].view(W, w.n),
+            BodyFactors=b.body_factor,
+            ActiveCount=self.active_count,
+            BodyPose=b.body_pose,
+            BodyMotion=b.body_motion,
+            Geometry=owner.geometry,
+            Coefficients=self.coefficients,
+            Active=self.active,
+            Count=b.storage["count"],
+            Status=b.storage["count"],
+            Header=b.args[0].view(W, w.ni),
+            Sizes=b.search_cache.grouped.sizes,
+            planes=planes,
+            Passes=passes,
+            jobs=min((owner.dat_capacity + 127) // 128, max(8, 128 // W)),
+        )
         compact = w.n + bodies <= 8192
         threads = 1 << (max(32, w.n + bodies) - 1).bit_length()
         can_prepare = (
-            threads
-            <= torch.cuda.get_device_properties(
-                self.previous.device
-            ).max_threads_per_block
-        )
-        self.vector_config = common | dict(
-            planes=planes, analytic=w.model.analytic_collision
+            threads <= gpu.device_properties(self.previous.device).max_threads_per_block
         )
         modes = (
             ()
@@ -72,163 +85,70 @@ class RelativeAcceptance:
             )
         )
         self.vectors = {
-            mode: bind(
-                load_kernel(
-                    "contact.dat_accept.vectors_program",
-                    mode,
-                    self.vector_config.get("analytic", False),
-                ),
-                scalars=(self.vector_config["planes"],),
-            )
-            for mode in modes
+            mode: self.call("vectors_program", mode, self.analytic) for mode in modes
         }
         self.propagate = (
-            None
-            if compact or not owner.mesh_contacts
-            else bind(
-                load_kernel(
-                    "contact.dat_accept.pairs_program",
-                    False,
-                    common.get("cached_projection", False),
-                ),
-                scalars=(
-                    min(
-                        (owner.dat_capacity + 127) // 128,
-                        max(8, 128 // common["worlds"]),
-                    ),
-                ),
-            )
-        )
-        self.vector_args = (
-            owner.dat_i,
-            b.args[1].view(W, -1),
-            b.args[3].view(W, w.n, 3),
-            self.curve,
-            local.values["PlaneTable"],
-            self.previous,
-            self.next,
-            self.caps,
-            b.args[4].view(W, w.n),
-            b.body_factor,
-            self.active_count,
-            b.body_pose,
-            b.body_motion,
-        )
-        self.pair_args = (
-            *self.vector_args[:4],
-            owner.geometry,
-            self.coefficients,
-            self.previous,
-            self.next,
-            b.storage["count"],
-            self.active,
-            self.active_count,
+            self.call("pairs_program", False)
+            if not compact and owner.mesh_contacts
+            else None
         )
         self.relax = (
-            load_kernel("contact.dat_accept.relax_count_program")
+            self.call("relax_program", True)
             if compact and owner.mesh_contacts
             else None
         )
-        self.relax_args = (
-            owner.dat_i,
-            b.args[1].view(W, -1),
-            self.coefficients,
-            self.previous,
-            self.next,
-            self.caps,
-            self.active,
-            self.active_count,
-            b.args[4].view(W, w.n),
-            b.body_factor,
-            b.storage["count"],
-        )
-        self.prepare = None
-        if can_prepare:
-            self.prepare = bind(
-                load_kernel(
-                    "contact.dat_accept.prepare_program",
-                    threads,
-                    not owner.mesh_contacts,
-                    w.model.analytic_collision,
-                ),
-                scalars=(planes,),
+        self.prepare = (
+            self.call(
+                "prepare_program", threads, not owner.mesh_contacts, self.analytic
             )
-            self.prepare_args = (
-                *self.vector_args[:-2],
-                b.args[0].view(W, w.ni),
-                b.storage["count"],
-                b.search_cache.grouped.sizes,
-                b.body_pose,
-                b.body_motion,
-            )
-        self.initialize_counts_kernel = (
-            None
             if can_prepare
-            else load_kernel("contact.dat_accept.initialize_program")
+            else None
         )
-        self.initialize_counts_args = (
-            b.args[0].view(W, w.ni),
-            b.storage["count"],
-            b.search_cache.grouped.sizes,
-            self.previous,
-            self.next,
-            self.caps,
-            self.active_count,
+        self.initialize_counts_kernel = self.call("initialize_program")
+        self.publish_empty = (
+            self.call("vectors_program", "publish", self.analytic)
+            if not owner.mesh_contacts and not can_prepare
+            else None
         )
-        self.publish_empty = None
-        if not owner.mesh_contacts and self.prepare is None:
-            publish = bind(
-                load_kernel(
-                    "contact.dat_accept.vectors_program",
-                    "publish",
-                    self.vector_config.get("analytic", False),
-                ),
-                scalars=(self.vector_config["planes"],),
-            )
-            self.publish_empty = lambda: publish(*self.vector_args)
-        self.planes = planes
+
+    def call(self, operation, *choices):
+        kernel = load_kernel("contact.dat_accept." + operation, *choices)
+        return partial(kernel, *arguments_for(kernel, self.values))
 
     def initialize(self):
-        # Resource-qualified production uses prepare; build the separated oracle
-        # only if explicitly called, outside capture. Do not compile dead stages.
+        # Explicit separated oracle; production uses the resource-qualified preparation.
         for mode in ("initialize", "planes"):
             if mode not in self.vectors:
-                self.vectors[mode] = bind(
-                    load_kernel(
-                        "contact.dat_accept.vectors_program",
-                        mode,
-                        self.vector_config.get("analytic", False),
-                    ),
-                    scalars=(self.vector_config["planes"],),
-                )
-        with torch.cuda.nvtx.range("stage/dat_anchor/relative_initialize"):
-            self.vectors["initialize"](*self.vector_args)
+                self.vectors[mode] = self.call("vectors_program", mode, self.analytic)
+        with gpu.trace("stage/dat_anchor/relative_initialize"):
+            self.vectors["initialize"]()
             if self.planes:
-                self.vectors["planes"](*self.vector_args)
+                self.vectors["planes"]()
 
     def initialize_counts(self):
-        """The separate planes pass may reduce several vertices into one body."""
-        self.initialize_counts_kernel(*self.initialize_counts_args)
+        self.initialize_counts_kernel()
         if self.planes:
-            self.vectors["planes"](*self.vector_args)
+            self.vectors["planes"]()
 
     def __call__(self):
-        with torch.cuda.nvtx.range("stage/dat_anchor/relative_accept"):
+        with gpu.trace("stage/dat_anchor/relative_accept"):
             if self.relax is not None:
-                self.relax(*self.relax_args, self.passes)
+                self.relax()
             else:
                 for _ in range(self.passes - 1):
-                    self.vectors["reset"](*self.vector_args)
-                    self.propagate(*self.pair_args)
-                self.vectors["publish"](*self.vector_args)
+                    self.vectors["reset"]()
+                    self.propagate()
+                self.vectors["publish"]()
 
 
 def labelled(kernel, name):
     @wraps(kernel)
     def call(*args):
-        with torch.cuda.nvtx.range("stage/" + name):
+        with gpu.trace("stage/" + name):
             return kernel(*args)
 
+    if hasattr(kernel, "argument_names"):
+        call.argument_names = kernel.argument_names
     return call
 
 
@@ -265,14 +185,14 @@ class RetainedDAT:
         b.curve = (
             source.rigid_bodies.curve
             if b.curved
-            else torch.zeros((1, 1, 1), device="cuda")
+            else gpu.zeros((1, 1, 1), device="cuda")
         )
-        b.search_delta = torch.zeros(
+        b.search_delta = gpu.zeros(
             (W, w.n, 10 if w.model.analytic_collision else (4 if b.curved else 3)),
             device="cuda",
         )
-        b.search_motion = torch.zeros((W, w.n), device="cuda")
-        b.cache_motion = torch.zeros_like(b.search_motion)
+        b.search_motion = gpu.zeros((W, w.n), device="cuda")
+        b.cache_motion = gpu.zeros_like(b.search_motion)
         for (kind, nn, lengths), (nodes, bounds, refits, _) in zip(
             w.tree_specs, source.trees
         ):
@@ -280,7 +200,7 @@ class RetainedDAT:
                 (
                     bind(
                         load_kernel(
-                            "contact.spatial.dat_refit_program",
+                            "contact.spatial.refit_program",
                             kind,
                             depth == 0,
                             128,
@@ -303,7 +223,7 @@ class RetainedDAT:
             b.trees.append(
                 (
                     native(nodes, (W * nn, 4)),
-                    torch.empty((W * nn, 2, 3), device="cuda"),
+                    gpu.empty((W * nn, 2, 3), device="cuda"),
                     native_refits,
                     None,
                 )
@@ -311,28 +231,21 @@ class RetainedDAT:
         self.body = getattr(source, "rigid_bodies", None)
         b.rigid_bodies = self.body
         b.body_pose = (
-            self.body.anchor if self.body else torch.empty((W, 1, 7), device="cuda")
+            self.body.anchor if self.body else gpu.empty((W, 1, 7), device="cuda")
         )
         b.body_motion = (
-            self.body.motion if self.body else torch.empty((W, 1, 6), device="cuda")
+            self.body.motion if self.body else gpu.empty((W, 1, 6), device="cuda")
         )
         b.body_factor = (
             self.body.factor
             if self.body is not None
-            else torch.ones((W, 1), device="cuda")
+            else gpu.ones((W, 1), device="cuda")
         )
-        c = b.search_cache = SearchCache(
-            b, source.search_cache.slack, source.search_cache.capacity
-        )
-        slots = b.contact_slots = copy(source.contact_slots)
-        slots.batch = b
-        slots.tensors = {
-            name: native(value, (W, *value.shape[1:]))
-            for name, value in source.contact_slots.tensors.items()
-            if name != "mask"
-        }
-        slots.tensors["mask"] = source.contact_slots.tensors["mask"]
+        c = b.search_cache = SearchCache(b, source.cache_slack, source.cache_capacity)
+        source.search_cache = c
+        slots = b.contact_slots = source.contact_slots
         self.scratch = source.compact_local
+        retire = slots.kernels["retire"]
         slots.kernels = {
             mode: labelled(
                 bind(
@@ -351,26 +264,21 @@ class RetainedDAT:
                 ),
                 "contact_refresh/slot_" + mode,
             )
-            for mode in ("clear", "retire", "birth", "finish")
+            for mode in ("clear", "finish")
         }
-        slots.kernels["retire"] = labelled(
-            source.contact_slots.kernels["retire"], "contact_refresh/slot_retire"
-        )
-        ContactSlots.attach(slots, self.scratch)
+        slots.kernels["retire"] = labelled(retire, "contact_refresh/slot_retire")
         # Actual PCG proposals can require many more DAT pairs than force contacts.
         # Preserve the retained packed topology ABI, with an independent DAT queue.
         b.dat_capacity = self.dat_capacity = c.capacity
         self.dat_ni = w.ni + 5 * self.dat_capacity
-        b.dat_i = self.dat_i = torch.empty(
-            (W, self.dat_ni), dtype=torch.int32, device="cuda"
+        b.dat_i = self.dat_i = gpu.empty(
+            (W, self.dat_ni), dtype=gpu.int32, device="cuda"
         )
         b.dat_i[:, : w.ni].copy_(b.args[0].view(W, w.ni))
         b.dat_i[:, Field.dat_candidates] = w.ni
-        self.geometry = torch.empty((W, self.dat_capacity, 10), device="cuda")
-        b.fused_dat = False
+        self.geometry = gpu.empty((W, self.dat_capacity, 10), device="cuda")
         b.relative_accept = self.relative_accept = RelativeAcceptance(self)
-        c.grouped.build_geometry(self.geometry, slots)
-        self.reset = load_kernel("contact.dat_accept.reset_program", True)
+        c.grouped.build_geometry(self.geometry)
         self.header = bind(
             load_kernel("contact.dat_accept.header_program"),
             scalars=(self.dat_capacity,),
@@ -385,15 +293,25 @@ class RetainedDAT:
                 "dat_anchor/retained_coverage_publish",
             )
 
-            def bound(*args, _publish=publish):
-                _publish(
-                    *args,
-                    c.grouped.counts,
-                    slots.tensors["control"],
-                    b.storage["count"],
-                    b.args[0].view(W, w.ni),
-                    int(c.prepared),
+            inputs = dict(
+                Settings=b.dat_settings.view(W, 14),
+                Saved=c.saved_settings,
+                Control=c.control,
+                Partial=c.guard_partial,
+                GroupCounts=c.grouped.counts,
+                SlotControl=slots.tensors["control"],
+                Count=b.storage["count"],
+                I=b.args[0].view(W, w.ni),
+            )
+            calls = tuple(
+                partial(
+                    publish, *arguments_for(publish, inputs | dict(prepared=prepared))
                 )
+                for prepared in (0, 1)
+            )
+
+            def bound(_calls=calls):
+                _calls[int(c.prepared)]()
 
             guard.publish = bound
             guard.tiles = labelled(guard.tiles, "dat_anchor/retained_coverage_tiles")
@@ -401,16 +319,8 @@ class RetainedDAT:
         for name in ("commit", "prefix", "scatter", "filter_kernel"):
             setattr(g, name, labelled(getattr(g, name), "dat_anchor/retained_" + name))
         g.kernels = {
-            key: labelled(
-                kernel,
-                (
-                    "dat_anchor/retained_geometry_"
-                    if key[0]
-                    else "contact_refresh/geometry_"
-                )
-                + str(key[1]),
-            )
-            for key, kernel in g.kernels.items()
+            kind: labelled(kernel, "dat_anchor/retained_geometry_" + str(kind))
+            for kind, kernel in g.kernels.items()
         }
         for index, (parents, grow, query) in enumerate(c.trees):
             query.traverse = labelled(
@@ -446,7 +356,7 @@ class RetainedDAT:
                 b.args[0].view(W, w.ni),
                 b.storage["count"],
                 slots.tensors["control"],
-                source.nonlocal_refresh.plane.counts,
+                source.nonlocal_step.complete.plane.counts,
             )
 
         from vertex_lab.contact.contact_state import ResponseDedup
@@ -455,9 +365,9 @@ class RetainedDAT:
 
     def advance(self, reset):
         b, c = self.batch, self.batch.search_cache
-        with torch.cuda.nvtx.range("stage/dat_anchor/prepare"):
+        with gpu.trace("stage/dat_anchor/prepare"):
             if self.relative_accept.prepare is not None:
-                self.relative_accept.prepare(*self.relative_accept.prepare_args)
+                self.relative_accept.prepare()
             else:
                 self.relative_accept.initialize_counts()
         if not self.mesh_contacts:
@@ -465,7 +375,6 @@ class RetainedDAT:
                 self.header(self.dat_i, b.storage["count"])
                 self.relative_accept.publish_empty()
             return
-        c.grouped.prediction = True
         if b.trees:
             c.refresh(b, predict=0, force=reset)
         if self.relative_accept.relax is None:
@@ -477,7 +386,7 @@ class RetainedDAT:
         # queue already covers every physical contact at the accepted anchor.
         # Keep that queue; only recompute the physical geometry at the new state.
         if self.empty_refresh is not None:
-            with torch.cuda.nvtx.range("stage/contact_refresh/empty_mesh"):
+            with gpu.trace("stage/contact_refresh/empty_mesh"):
                 self.empty_refresh(*self.empty_refresh_args)
             return
         b = self.batch

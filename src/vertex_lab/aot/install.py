@@ -2,9 +2,9 @@
 
 import hashlib
 import json
-from pathlib import Path
 import shutil
 import sys
+from pathlib import Path
 
 
 def install(source, target):
@@ -23,6 +23,7 @@ def install(source, target):
         "live_assemble",
         "live_assemble_analytic",
         "pcg",
+        "runtime",
     }:
         raise RuntimeError("Incomplete native CUDA library")
     compiled = manifests["artifacts"]

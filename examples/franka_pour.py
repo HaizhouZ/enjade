@@ -11,7 +11,6 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples")]
 import numpy as np
-import torch
 import trimesh
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
@@ -309,11 +308,7 @@ def main():
                         )
                     if args.motion == "kinematic":
                         target = body_targets(bodies, bridge.world.model.joints, ref)
-                        bridge.world.body_target.copy_(
-                            torch.as_tensor(
-                                target, device=bridge.world.body_target.device
-                            )
-                        )
+                        bridge.world.body_target.copy_(target)
                     sim.step()
             state = sim.snapshot()
             pose = bridge.world.body_pose.cpu().numpy().copy()

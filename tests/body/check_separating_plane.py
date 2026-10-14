@@ -7,7 +7,7 @@ import sys
 
 sys.path.insert(0, "src")
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 import tilelang.language.common as T
 from vertex_lab.aot.backend import jit
 from vertex_lab.model.body_math import body_reference_geometry
@@ -55,9 +55,9 @@ def main():
     I[Field.dat_candidates] = 64
     I[64:] = data["pairs"].ravel()
     F = data["positions"].ravel()
-    out = torch.empty((count, 10), device="cuda")
-    make_check(count, n)(torch.from_numpy(I).cuda(), torch.from_numpy(F).cuda(), out)
-    geom = out.cpu().numpy()
+    out = rt.empty((count, 10), device="cuda")
+    make_check(count, n)(rt.tensor(I), rt.tensor(F), out)
+    geom = out.numpy()
     xyz = data["positions"][data["pairs"][:, 1:]].astype(float)
     front = np.where(
         data["pairs"][:, 0, None] == 0,

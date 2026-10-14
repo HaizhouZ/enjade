@@ -1,32 +1,22 @@
 """Scene construction and per-world material ownership; no Newton/Warp dependency."""
 
-from dataclasses import dataclass, field
 import copy
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
+
 import numpy as np
+from vertex_lab.common.runtime import Tensor
+
 from vertex_lab.model.body_model import BodyModel
 
 
 def array(x, width, dtype=np.float32):
+    from vertex_lab.common import runtime as gpu
+    from vertex_lab.model.preparation import tensor
+
+    if isinstance(x, gpu.Tensor):
+        return tensor(x, np.dtype(dtype).name).view(-1, width).clone()
     return np.asarray(x, dtype=dtype).reshape(-1, width).copy()
-
-
-def colors_for(n, elements):
-    neighbors = [set() for _ in range(n)]
-    for rows in elements:
-        for row in rows:
-            ids = [int(v) for v in row if v >= 0]
-            for v in ids:
-                neighbors[v].update(u for u in ids if u != v)
-    colors = np.full(n, -1, np.int32)
-    for v in sorted(range(n), key=lambda v: (-len(neighbors[v]), v)):
-        used = {colors[u] for u in neighbors[v]}
-        c = 0
-        while c in used:
-            c += 1
-        colors[v] = c
-    return colors
 
 
 @dataclass
@@ -90,9 +80,11 @@ class ContactSettings:
 
 @dataclass
 class Model:
-    rest: np.ndarray
-    data: dict
-    planes: np.ndarray = field(default_factory=lambda: np.empty((0, 4), np.float32))
+    rest: np.ndarray | Tensor
+    data: dict[str, np.ndarray | Tensor]
+    planes: np.ndarray | Tensor = field(
+        default_factory=lambda: np.empty((0, 4), np.float32)
+    )
     contact: ContactSettings = field(default_factory=ContactSettings)
     name: str = "world"
     length_unit: str = "m"
@@ -113,41 +105,15 @@ class Model:
 
     @property
     def collision_triangles(self):
-        triangles = self.surface_triangles
-        if self.analytic_collision:
-            owner = self.data["vertex_body"]
-            native = [triangles[owner[triangles[:, 0]] < 0]]
-            start = self.soft_vertex_count
-            for body in self.bodies:
-                native.append(body.collision_surface + start)
-                start += len(body.points)
-            # Shape leaves carry routing IDs, never triangle geometry. All
-            # geometry consumers decode their shape tag before evaluating them.
-            proxies = self.shape_proxies
-            triangles = np.concatenate(
-                (np.concatenate(native), np.repeat(proxies[:, None], 3, axis=1))
-            )
-        return triangles
+        from vertex_lab.model.preparation import collision_surfaces
+
+        return collision_surfaces(self)[0]
 
     @property
     def collision_edges(self):
-        edges = self.surface_edges
-        if self.analytic_collision:
-            owner = self.data["vertex_body"][edges[:, 2]]
-            keep = owner < 0
-            start = self.soft_vertex_count
-            for body, b in enumerate(self.bodies):
-                surface = b.collision_surface + start
-                boundary = {
-                    tuple(sorted((int(t[i]), int(t[(i + 1) % 3]))))
-                    for t in surface
-                    for i in range(3)
-                }
-                for e in np.flatnonzero(owner == body):
-                    keep[e] = tuple(sorted(map(int, edges[e, 2:]))) in boundary
-                start += len(b.points)
-            edges = edges[keep]
-        return edges
+        from vertex_lab.model.preparation import collision_surfaces
+
+        return collision_surfaces(self)[1]
 
     @property
     def analytic_collision(self):
@@ -162,23 +128,16 @@ class Model:
     @property
     def collision_vertex_mask(self):
         """Topological exterior, intersected with explicit collision membership."""
-        mask = np.ones(len(self.rest), dtype=np.int32)
-        mask[np.asarray(self.data["tet_indices"]).ravel()] = 0
-        mask[self.soft_vertex_count :] = 0
-        mask[np.asarray(self.collision_triangles).ravel()] = 1
-        ends = np.asarray(self.collision_edges)[:, 2:].ravel()
-        mask[ends[ends >= 0]] = 1
-        if "collision_vertex_mask" in self.data:
-            mask &= np.asarray(self.data["collision_vertex_mask"], dtype=np.int32)
-        return mask
+        from vertex_lab.model.preparation import collision_mask
+
+        return collision_mask(self)
 
     @property
     def contact_dofs(self):
         """Allocation scale includes rigid surface sampling, not only 6-DOF state."""
-        mask = self.collision_vertex_mask
-        soft = int(mask[: self.soft_vertex_count].sum())
-        proxies = int(mask[self.soft_vertex_count :].sum())
-        return max(1, 3 * soft + max(6 * len(self.bodies), proxies))
+        from vertex_lab.model.preparation import contact_dofs
+
+        return contact_dofs(self)
 
     @property
     def contact_capacity(self):
@@ -199,38 +158,43 @@ class Model:
         if not result.bodies:
             return result
         offset = len(self.rest)
-        points = [self.rest]
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.preparation import (
+            body_points,
+            concatenate,
+            offset_indices,
+            rigid_edges,
+            tensor,
+        )
+
+        points = [tensor(self.rest, gpu.float32)]
         triangles = [self.data["tri_indices"]]
         edges = [self.data["edge_indices"]]
-        owners = [np.full(offset, -1, np.int32)]
+        owners = [gpu.full(offset, -1, dtype=gpu.int32)]
         for body_id, body in enumerate(result.bodies):
             if body.primitives or body.convex_parts:
                 from vertex_lab.model.primitive import prepare_body_geometry
 
                 prepare_body_geometry(body)
             body.validate()
-            points.append(body.world_points())
-            triangles.append(body.triangles + offset)
-            pairs = np.sort(
-                np.concatenate(
-                    [
-                        body.triangles[:, [0, 1]],
-                        body.triangles[:, [1, 2]],
-                        body.triangles[:, [2, 0]],
-                    ]
-                ),
-                axis=1,
-            )
-            pairs = np.unique(pairs, axis=0) + offset
-            edges.append(np.column_stack([np.full_like(pairs, -1), pairs]))
-            owners.append(np.full(len(body.points), body_id, np.int32))
+            points.append(body_points(body))
+            triangles.append(offset_indices(body.triangles, offset))
+            edges.append(rigid_edges(body.triangles, offset))
+            owners.append(gpu.full(len(body.points), body_id, dtype=gpu.int32))
             offset += len(body.points)
-        result.rest = np.concatenate(points)
-        result.data["surface_tri_indices"] = np.concatenate(triangles)
-        result.data["surface_edge_indices"] = np.concatenate(edges)
-        result.data["vertex_body"] = np.concatenate(owners)
-        for key in ("particle_mass", "particle_flags", "particle_colors"):
-            result.data[key] = np.pad(result.data[key], (0, offset - len(self.rest)))
+        result.rest = concatenate(points)
+        result.data["surface_tri_indices"] = concatenate(triangles)
+        result.data["surface_edge_indices"] = concatenate(edges)
+        result.data["vertex_body"] = concatenate(owners)
+        for key in ("particle_mass", "particle_flags"):
+            result.data[key] = concatenate(
+                [
+                    tensor(result.data[key]),
+                    gpu.zeros(
+                        offset - len(self.rest), dtype=str(result.data[key].dtype)
+                    ),
+                ]
+            )
         result.validate()
         return result
 
@@ -252,8 +216,10 @@ class Model:
         result = self.clone()
         result.length_unit = unit
         scale = result.units_per_meter / self.units_per_meter
-        result.rest *= scale
-        result.planes[:, 3] *= scale
+        from vertex_lab.model.preparation import scale as scale_array, scale_planes
+
+        result.rest = scale_array(result.rest, scale)
+        result.planes = scale_planes(result.planes, scale)
         for body in result.bodies:
             body.rescale(scale)
         for joint in result.joints:
@@ -266,7 +232,7 @@ class Model:
             "edge_rest_length": 1,
             "edge_bending_properties": 1,
         }.items():
-            result.data[key] *= scale**power
+            result.data[key] = scale_array(result.data[key], scale**power)
         for key in (
             "radius",
             "margin",
@@ -287,12 +253,20 @@ class Model:
         return copy.deepcopy(self)
 
     def validate(self):
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.preparation import validate_model
+
+        if isinstance(self.rest, gpu.Tensor) or any(
+            isinstance(v, gpu.Tensor) for v in self.data.values()
+        ):
+            validate_model(self)
+            return
         _ = self.units_per_meter
         for joint in self.joints:
             joint.validate(self.bodies)
         self.contact.validate()
         n = len(self.rest)
-        for key in ("particle_mass", "particle_flags", "particle_colors"):
+        for key in ("particle_mass", "particle_flags"):
             if self.data[key].shape != (n,):
                 raise ValueError(f"Invalid {key} shape")
         if n == 0 or not np.isfinite(self.rest).all():
@@ -309,11 +283,6 @@ class Model:
                 valid = row[row >= 0]
                 if len(np.unique(valid)) != len(valid):
                     raise ValueError(f"Repeated vertex in {key}")
-                cs = self.data["particle_colors"][valid]
-                # Native Newton permits equal colors at opposite bending vertices;
-                # the color-local stage reads one completed Q before DAT/apply.
-                if key != "edge_indices" and len(np.unique(cs)) != len(cs):
-                    raise ValueError("Material neighbors share a color")
         if "collision_vertex_mask" in self.data:
             mask = self.data["collision_vertex_mask"]
             if mask.shape != (n,) or not np.isin(mask, (0, 1)).all():
@@ -383,8 +352,10 @@ class Model:
     def save(self, path):
         np.savez_compressed(
             path,
-            rest=self.rest,
-            planes=self.planes,
+            rest=self.rest.numpy() if hasattr(self.rest, "numpy") else self.rest,
+            planes=self.planes.numpy()
+            if hasattr(self.planes, "numpy")
+            else self.planes,
             metadata=np.array(
                 json.dumps(
                     dict(
@@ -396,7 +367,9 @@ class Model:
                     )
                 )
             ),
-            **self.data,
+            **{
+                k: v.numpy() if hasattr(v, "numpy") else v for k, v in self.data.items()
+            },
         )
 
     @classmethod
@@ -441,91 +414,56 @@ class Model:
         q = array(positions, 3)
         tri, tet = array(triangles, 3, np.int32), array(tets, 4, np.int32)
         if len(tet) and not len(tri):
-            boundary = {}
-            for ids in tet:
-                for local in ((0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)):
-                    face = tuple(int(ids[i]) for i in local)
-                    boundary.setdefault(tuple(sorted(face)), []).append(face)
-            if any(len(faces) > 2 for faces in boundary.values()):
-                raise ValueError("Nonmanifold tetrahedral boundary")
-            tri = array(
-                [faces[0] for faces in boundary.values() if len(faces) == 1],
-                3,
-                np.int32,
-            )
+            from vertex_lab.model.preparation import tet_boundary
+
+            tri = tet_boundary(tet)
         if membrane is None:
             membrane = (0.0, 0.0, 0.0) if len(tet) else (20.0, 20.0, 0.0)
         if bending is None:
             bending = (0.0, 0.0) if len(tet) else (1e-4, 0.0)
         n = len(q)
-        if any(np.any(x < 0) or np.any(x >= n) for x in (tri, tet)):
-            raise ValueError("Mesh index out of range")
-        poses, areas = [], []
-        for a, b, c in tri:
-            u, v = q[b].astype(float) - q[a], q[c].astype(float) - q[a]
-            length, area2 = np.linalg.norm(u), np.linalg.norm(np.cross(u, v))
-            if area2 < 1e-12:
-                raise ValueError("Degenerate rest triangle")
-            dm = np.array([[length, np.dot(u, v) / length], [0, area2 / length]])
-            poses.append(np.linalg.inv(dm))
-            areas.append(area2 * 0.5)
-        tetpose = []
-        for e in tet:
-            dm = (q[e[1:]].astype(float) - q[e[0]]).T
-            if np.linalg.det(dm) <= 1e-12:
-                raise ValueError("Tetrahedra require positive nonzero rest volume")
-            tetpose.append(np.linalg.inv(dm))
-        edges = {}
-        for a, b, c in tri:
-            for u, v, opposite in ((a, b, c), (b, c, a), (c, a, b)):
-                key = tuple(sorted((int(u), int(v))))
-                if key not in edges:
-                    edges[key] = [int(opposite), -1, int(u), int(v)]
-                elif edges[key][1] == -1:
-                    row = edges[key]
-                    if (u, v) != (row[3], row[2]):
-                        raise ValueError("Surface winding must be consistent")
-                    row[1] = int(opposite)
-                else:
-                    raise ValueError("Nonmanifold surface edge")
-        edge = array(list(edges.values()), 4, np.int32)
-        angles, lengths = [], []
-        for a, b, c, d in edge:
-            ev = q[d].astype(float) - q[c]
-            lengths.append(np.linalg.norm(ev))
-            theta = 0.0
-            if a >= 0 and b >= 0:
-                n1 = np.cross(q[c] - q[a], q[d] - q[a]).astype(float)
-                n2 = np.cross(q[d] - q[b], q[c] - q[b]).astype(float)
-                n1 /= np.linalg.norm(n1)
-                n2 /= np.linalg.norm(n2)
-                theta = np.arctan2(
-                    np.dot(np.cross(n1, n2), ev / lengths[-1]),
-                    np.clip(np.dot(n1, n2), -1, 1),
-                )
-            angles.append(theta)
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.preparation import broadcast, operation, tensor, pins
+
+        q, tri, tet = (
+            tensor(q, gpu.float32),
+            tensor(tri, gpu.int32),
+            tensor(tet, gpu.int32),
+        )
+        error = gpu.zeros(1, dtype=gpu.int32)
+        for rows in (tri, tet):
+            if len(rows):
+                operation("validate_indices")(tensor(rows, gpu.int32), error, n, 0)
+        if int(error.numpy()[0]):
+            raise ValueError("Mesh index out of range or repeated vertex")
+        from vertex_lab.model.preparation import mesh_geometry
+
+        geometry = mesh_geometry(q, tri, tet)
+        edge = geometry["edge_indices"]
         E, nu, kd = solid
         if E < 0 or not -1 < nu < 0.5 or kd < 0:
             raise ValueError("Invalid isotropic solid coefficients")
         mu, lam = E / (2 * (1 + nu)), E * nu / ((1 + nu) * (1 - 2 * nu))
-        flags = np.ones(n, np.int32)
-        flags[np.asarray(pinned, dtype=np.int32)] = 0
+        flags = pins(n, pinned)
         data = dict(
-            particle_mass=np.broadcast_to(mass, (n,)).astype(np.float32).copy(),
+            particle_mass=mass
+            if hasattr(mass, "device")
+            else gpu.full(n, float(mass))
+            if np.ndim(mass) == 0
+            else tensor(mass, gpu.float32),
             particle_flags=flags,
             tri_indices=tri,
-            tri_poses=np.asarray(poses, np.float32).reshape(-1, 2, 2),
-            tri_areas=np.asarray(areas, np.float32),
-            tri_materials=np.tile([*membrane, 0, 0], (len(tri), 1)).astype(np.float32),
+            tri_poses=geometry["tri_poses"],
+            tri_areas=geometry["tri_areas"],
+            tri_materials=broadcast([*membrane, 0, 0], len(tri)),
             tet_indices=tet,
-            tet_poses=np.asarray(tetpose, np.float32).reshape(-1, 3, 3),
-            tet_materials=np.tile([mu, lam, kd], (len(tet), 1)).astype(np.float32),
+            tet_poses=geometry["tet_poses"],
+            tet_materials=broadcast([mu, lam, kd], len(tet)),
             edge_indices=edge,
-            edge_rest_angle=np.asarray(angles, np.float32),
-            edge_rest_length=np.asarray(lengths, np.float32),
-            edge_bending_properties=np.tile(bending, (len(edge), 1)).astype(np.float32),
+            edge_rest_angle=geometry["edge_rest_angle"],
+            edge_rest_length=geometry["edge_rest_length"],
+            edge_bending_properties=broadcast(bending, len(edge)),
         )
-        data["particle_colors"] = colors_for(n, [tri, tet, edge])
         model = cls(q, data, array(planes, 4), contact or ContactSettings(), name)
         if bodies:
             model = model.with_bodies(bodies)
@@ -534,16 +472,11 @@ class Model:
 
 
 def cloth(resolution=9, size=0.24, height=0.2, pinned=True, ground=True):
-    x = np.linspace(-size / 2, size / 2, resolution)
-    q = np.array([[a, b, height] for b in x for a in x], np.float32)
-    faces = []
-    for j in range(resolution - 1):
-        for i in range(resolution - 1):
-            a = j * resolution + i
-            faces += [
-                (a, a + 1, a + resolution + 1),
-                (a, a + resolution + 1, a + resolution),
-            ]
+    from vertex_lab.model.preparation import grid
+
+    if resolution < 2 or size <= 0:
+        raise ValueError("Expected positive size and at least two nodes")
+    q, faces = grid((-size / 2, -size / 2, height), resolution, size, alternating=False)
     return Model.mesh(
         q,
         faces,

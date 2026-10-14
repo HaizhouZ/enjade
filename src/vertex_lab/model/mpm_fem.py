@@ -1,11 +1,10 @@
 """Hexahedral MPM bulk operator and dependent collision-surface interpolation."""
 
 # ruff: noqa: E741
-from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
+
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.math import determinant
-
-
 
 
 @variants(())
@@ -297,8 +296,7 @@ def hex_accumulate_program(action=False):
     solver_n = T.dynamic("solver_n")
     ni = T.dynamic("ni")
     from vertex_lab.common.fields import Field
-    from vertex_lab.common.math import inverse3
-    from vertex_lab.common.math import sym_index
+    from vertex_lab.common.math import inverse3, sym_index
 
     @T.prim_func
     def main(

@@ -2,16 +2,27 @@
 """Primitive algebra called inside the ordinary candidate/slot kernels."""
 
 import tilelang.language.common as T
+
+from vertex_lab.common.arguments import local_arrays, view, with_fields
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
-from vertex_lab.contact.shape_bounds import vertex_shape
-from vertex_lab.contact.shape import pair_distance
-from vertex_lab.model.body_math import quaternion_matrix
-from vertex_lab.contact.contact import triangle_contact_geometry
+from vertex_lab.contact.arguments import (
+    ContactGeometry,
+    DatPair,
+    ShapeState,
+    shape_arrays,
+)
+from vertex_lab.contact.contact import closest_triangle
 from vertex_lab.contact.contact_identity import geometry_support
-from vertex_lab.contact.shape import rigid_support
-from vertex_lab.contact.shape import shape_direction, round_down
-from vertex_lab.contact.dat_accept import unknown, accept_pair
+from vertex_lab.contact.dat_accept import accept_pair, unknown
+from vertex_lab.contact.shape import (
+    pair_distance,
+    rigid_support,
+    round_down,
+    shape_direction,
+)
+from vertex_lab.contact.shape_bounds import vertex_shape
+from vertex_lab.model.body_math import quaternion_matrix
 
 
 @T.macro
@@ -48,52 +59,38 @@ def primitive_ids(I, a, b, ids):
 
 
 @T.macro
-def primitive_distance(
-    I,
-    F,
-    Q,
-    BodyPose,
-    w,
-    a,
-    b,
-    weights,
-    normal,
-    distance,
-    points,
-    status,
-    feature=None,
-    key=None,
-    ids=None,
-):
+def primitive_distance(state, w, a, b, result_geometry, feature=None):
+    ids, weights, normal = (
+        result_geometry.ids,
+        result_geometry.weights,
+        result_geometry.normal,
+    )
+    points, distance, status = (
+        result_geometry.points,
+        result_geometry.distance,
+        result_geometry.status,
+    )
+    key = result_geometry.key
+    I, F, Q, BodyPose = state.integers, state.scalars, state.positions, state.pose
     meta = I[Field.shape_geometry]
-    Shapes = T.make_tensor(
-        I.access_ptr("rw", offset=I[meta + S.shapes]), (I[meta + S.count], 4), "int32"
-    )
-    Data = T.make_tensor(
-        F.access_ptr("rw", offset=I[meta + S.data]), (I[meta + S.count], 15), "float32"
-    )
-    Triangles = T.make_tensor(
-        I.access_ptr("rw", offset=I[Field.surface_tri_indices]),
-        (I[meta + S.triangles], 3),
-        "int32",
-    )
-    Pose = T.make_tensor(
-        BodyPose.access_ptr("rw", offset=w * BodyPose.shape[1] * 7),
+    geometry = shape_arrays(I, F, meta, "shapes", "data", "triangles")
+    Shapes = geometry.shapes
+    Triangles = geometry.triangles
+    Pose = view(
+        BodyPose,
         (1, BodyPose.shape[1], 7),
-        "float32",
+        offset=w * BodyPose.shape[1] * 7,
+        dtype="float32",
     )
-    Positions = T.make_tensor(Q.access_ptr("rw"), (1, Q.shape[0], 3), "float32")
+    Positions = view(Q, (1, Q.shape[0], 3), dtype="float32")
+    shape_state = ShapeState(geometry, Pose, Positions)
     result = T.alloc_local((1, 1, 7), "float32")
     flags = T.alloc_local((1, 1, 2), "int32")
     normals = T.alloc_local((1, 1, 3), "float32")
     if key is not None and feature is None:
         geometry_support(I, 2, a, b, key)
     pair_distance(
-        Shapes,
-        Data,
-        Triangles,
-        Positions,
-        Pose,
+        shape_state,
         result,
         flags,
         0,
@@ -135,12 +132,7 @@ def primitive_distance(
         if b < 0 and (
             (-1 - b < Triangles.shape[0]) if feature is None else (feature[3] >= 0)
         ):
-            target = T.alloc_local((3,), "float32")
-            aa = T.alloc_local((3,), "float32")
-            bb = T.alloc_local((3,), "float32")
-            cc = T.alloc_local((3,), "float32")
-            closest = T.alloc_local((3,), "float32")
-            bary = T.alloc_local((3,), "float32")
+            target, aa, bb, cc, closest, bary = local_arrays(6, (3,), "float32")
             for k in T.unroll(3):
                 origin = Q[Triangles[-1 - b, 0] if feature is None else feature[1], k]
                 aa[k] = 0
@@ -153,7 +145,7 @@ def primitive_distance(
                     - origin
                 )
                 target[k] = result[0, 0, 4 + k] - origin
-            triangle_contact_geometry(aa, bb, cc, target, closest, bary)
+            closest_triangle(aa, bb, cc, target, closest, bary=bary)
             for h in T.unroll(3):
                 weights[1 + h] = -bary[h]
 
@@ -170,61 +162,35 @@ def primitive_distance(
 
 @T.macro
 def primitive_coefficients(
-    I,
-    F,
-    Q,
-    BodyPose,
-    BodyMotion,
-    D,
-    Curve,
-    a,
-    b,
-    normal,
-    ids,
-    owners,
-    c,
-    gaps,
-    valid,
-    kind,
-    w,
+    state, acceptance, a, b, normal, ids, owners, c, gaps, valid, kind, w
 ):
+    I, F, Q = state.integers, state.scalars, state.positions
+    BodyPose, BodyMotion = state.pose, state.motion
+    D, Curve = acceptance.proposal, acceptance.curve
     meta = I[Field.shape_geometry]
-    Shapes = T.make_tensor(
-        I.access_ptr("rw", offset=I[meta + S.shapes]), (I[meta + S.count], 4), "int32"
-    )
-    Data = T.make_tensor(
-        F.access_ptr("rw", offset=I[meta + S.data]), (I[meta + S.count], 15), "float32"
-    )
-    Vertices = T.make_tensor(
-        F.access_ptr("rw", offset=I[meta + S.points]),
-        (I[meta + S.vertices], 3),
-        "float32",
-    )
-    Pose = T.make_tensor(
-        BodyPose.access_ptr("rw", offset=w * BodyPose.shape[1] * 7),
+    geometry = shape_arrays(I, F, meta, "shapes", "data", "vertices")
+    Shapes = geometry.shapes
+    Pose = view(
+        BodyPose,
         (1, BodyPose.shape[1], 7),
-        "float32",
+        offset=w * BodyPose.shape[1] * 7,
+        dtype="float32",
     )
-    Motion = T.make_tensor(
-        BodyMotion.access_ptr("rw", offset=w * BodyMotion.shape[1] * 6),
+    Motion = view(
+        BodyMotion,
         (1, BodyMotion.shape[1], 6),
-        "float32",
+        offset=w * BodyMotion.shape[1] * 6,
+        dtype="float32",
     )
-    Radii = T.make_tensor(
-        F.access_ptr("rw", offset=I[meta + S.radii]), (I[meta + S.count],), "float32"
-    )
-    origin = T.alloc_local((3,), "float32")
-    neg = T.alloc_local((3,), "float32")
-    pa = T.alloc_local((3,), "float32")
-    pb = T.alloc_local((3,), "float32")
+    Radii = shape_arrays(I, F, meta, "radii").radii
+    shape_state = ShapeState(with_fields(geometry, radii=Radii), Pose, motion=Motion)
+    origin, neg, pa, pb = local_arrays(4, (3,), "float32")
     coefficient = T.alloc_local((1,), "float32")
     for k in T.unroll(3):
         origin[k] = Pose[0, Shapes[a, 1], k]
         neg[k] = -normal[k]
-    rigid_support(Shapes, Data, Vertices, Pose, 0, a, neg, origin, pa)
-    shape_direction(
-        Shapes, Data, Vertices, Pose, Motion, Radii, 0, a, normal, coefficient
-    )
+    rigid_support(shape_state, 0, a, neg, origin, pa)
+    shape_direction(shape_state, 0, a, normal, coefficient)
     ids[0] = I[I[meta + S.proxies] + a]
     c[0] = coefficient[0]
     kind[0] = 0
@@ -233,11 +199,9 @@ def primitive_coefficients(
         ids[1], c[1] = ids[0], c[0]
         ids[2] = I[I[meta + S.proxies] + b]
         ids[3] = ids[2]
-        shape_direction(
-            Shapes, Data, Vertices, Pose, Motion, Radii, 0, b, neg, coefficient
-        )
+        shape_direction(shape_state, 0, b, neg, coefficient)
         c[2], c[3] = coefficient[0], coefficient[0]
-        rigid_support(Shapes, Data, Vertices, Pose, 0, b, normal, origin, pb)
+        rigid_support(shape_state, 0, b, normal, origin, pb)
     else:
         for h in T.unroll(3):
             vertex = T.alloc_var("int32", init=-1 - b - I[meta + S.triangles])
@@ -285,7 +249,7 @@ def primitive_coefficients(
 
 @T.macro
 def emit_primitive_dat(acceptance, state, left, right, world):
-    I, F, Q = state.integers, state.scalars, state.positions
+    I, F = state.integers, state.scalars
     pair = T.alloc_local((2,), "int32")
     primitive_pair(I, left, right, pair)
     weights = T.alloc_local((4,), "float32")
@@ -294,18 +258,11 @@ def emit_primitive_dat(acceptance, state, left, right, world):
     points = T.alloc_local((4, 3), "float32")
     status = T.alloc_local((1,), "int32")
     primitive_distance(
-        I,
-        F,
-        Q,
-        state.pose,
+        state,
         world,
         pair[0],
         pair[1],
-        weights,
-        normal,
-        distance,
-        points,
-        status,
+        ContactGeometry(None, weights, normal, points, distance, status, None),
     )
     ids = T.alloc_local((4,), "int32")
     owners = T.alloc_local((4,), "int32")
@@ -316,13 +273,8 @@ def emit_primitive_dat(acceptance, state, left, right, world):
     valid[0] = status[0] == 1
     if valid[0]:
         primitive_coefficients(
-            I,
-            F,
-            Q,
-            state.pose,
-            state.motion,
-            acceptance.proposal,
-            acceptance.curve,
+            state,
+            acceptance,
             pair[0],
             pair[1],
             normal,
@@ -345,14 +297,11 @@ def emit_primitive_dat(acceptance, state, left, right, world):
                 acceptance.coefficients[world, row, h] = gaps[h]
                 acceptance.coefficients[world, row, 4 + h] = c[h]
             changed = T.alloc_local((1,), "bool")
+            pair_kind = kind[0]
             accept_pair(
-                kind[0],
-                c,
-                gaps,
+                DatPair(pair_kind, c, gaps, owners),
                 F[I[Field.dat_gamma]],
-                owners,
-                acceptance.previous,
-                acceptance.next,
+                acceptance,
                 world,
                 changed,
             )

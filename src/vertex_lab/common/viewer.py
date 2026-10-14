@@ -1,9 +1,12 @@
 """Viser interaction. Callbacks enqueue actions; physics mutates on one thread."""
 
-from queue import SimpleQueue, Empty
 import time
+from queue import Empty, SimpleQueue
+
 import numpy as np
 import viser
+from vertex_lab.model.preparation import tensor, operation
+from vertex_lab.common import runtime as gpu
 
 
 class Viewer:
@@ -20,17 +23,13 @@ class Viewer:
         self.single = False
         self.drag = False
         self.selected_world = 0
-        self.selected_vertex = (
-            int(
-                np.flatnonzero(simulation.worlds[0].model.data["particle_flags"] & 1)[0]
-            )
-            if np.any(simulation.worlds[0].model.data["particle_flags"] & 1)
-            else 0
-        )
+        flags = simulation.worlds[0].model.data["particle_flags"].numpy()
+        selected = np.flatnonzero(flags & 1)
+        self.selected_vertex = int(selected[0]) if len(selected) else 0
         self.force_gain = 2.0
         self.materials = [
             {
-                k: w.model.data[k].copy()
+                k: tensor(w.model.data[k]).clone()
                 for k in ("tri_materials", "tet_materials", "edge_bending_properties")
             }
             for w in simulation.worlds
@@ -45,7 +44,7 @@ class Viewer:
                 self.server.scene.add_mesh_simple(
                     f"/world{i}",
                     w.positions() / self.units_per_meter,
-                    w.model.data["tri_indices"],
+                    tensor(w.model.data["tri_indices"], gpu.int32).numpy(),
                     color=(80, 170, 230),
                     side="double",
                     position=self.offsets[i],
@@ -148,8 +147,11 @@ class Viewer:
             elif action == "material":
                 w = self.sim.worlds[self.selected_world]
                 for key, base in self.materials[self.selected_world].items():
-                    values = base.copy()
-                    values[:, : 1 if key == "edge_bending_properties" else 2] *= value
+                    values = base.clone()
+                    if len(values):
+                        operation("scale_columns")(
+                            values, 1 if key == "edge_bending_properties" else 2, value
+                        )
                     w.update_material(key, values)
             elif action == "gain":
                 self.force_gain = value
@@ -158,12 +160,18 @@ class Viewer:
                     value - self.offsets[self.selected_world]
                 ) * self.units_per_meter
         for i, w in enumerate(self.sim.worlds):
-            force = np.zeros((w.n, 3), np.float32)
             if self.drag and i == self.selected_world:
-                v = self.selected_vertex
-                if w.model.data["particle_flags"][v] & 1:
-                    force[v] = self.force_gain * (self.drag_target - w.positions()[v])
-            w.set_forces(force)
+                operation("drag_force")(
+                    w.args[2],
+                    tensor(w.model.data["particle_flags"], gpu.int32),
+                    w.public_order,
+                    w.force,
+                    self.selected_vertex,
+                    self.force_gain,
+                    *self.drag_target,
+                )
+            else:
+                w.force.zero_()
         if not self.paused or self.single:
             self.single = False
             try:

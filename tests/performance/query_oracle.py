@@ -1,7 +1,7 @@
 """Independent exhaustive broad-phase oracle for the precompiled BVH query."""
 
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
 
 
@@ -11,7 +11,6 @@ def check_queries(
     capacity=4096,
     scrambled=False,
     conservative=False,
-    native=False,
     expanded=False,
     reference=None,
 ):
@@ -34,8 +33,6 @@ def check_queries(
         )
         if curved:
             delta[:, :, 3] = abs(delta[:, :, 3])
-        if native:
-            delta.fill(0)
         triangles = np.arange(3 * leaves).reshape(-1, 3)
         edges = triangles[:, :2]
         integer = np.zeros((worlds, ni), np.int32)
@@ -112,31 +109,25 @@ def check_queries(
                             expected[w].append((left, right))
 
             def device(x):
-                return torch.as_tensor(x.copy(), device="cuda")
+                return rt.tensor(x.copy(), device="cuda")
 
-            def zeros(shape, dtype=torch.int32):
-                return torch.zeros(shape, dtype=dtype, device="cuda")
+            def zeros(shape, dtype=rt.int32):
+                return rt.zeros(shape, dtype=dtype, device="cuda")
 
             counts, rows, sizes = (
                 zeros((worlds, 3)),
                 zeros((worlds, cap, 2)),
                 zeros((worlds,)),
             )
-            settings = zeros((worlds, 14), torch.float32)
+            settings = zeros((worlds, 14), rt.float32)
             settings[:, 1] = 0.001
-            kernel = (
-                library.resolve(
-                    "contact.search_cache.group_query_program", (kind, False, 128)
-                )
-                if native
-                else library.select(
-                    "contact.dat_queries.group_query_program", kind, curved
-                )
+            kernel = library.select(
+                "contact.dat_queries.group_query_program", kind, curved
             )
             extra = ()
             if "QueryPlan" in kernel.argument_names:
-                from vertex_lab.contact.morton import morton_order
-                from vertex_lab.contact.morton import build_query_plan
+                from preparation_oracle import morton_order
+                from preparation_oracle import build_query_plan
 
                 plans = [
                     build_query_plan(
@@ -148,30 +139,10 @@ def check_queries(
                     for w in range(worlds)
                 ]
                 extra = (device(np.stack(plans)),)
-            if "QueryIds" in kernel.argument_names:
-                from vertex_lab.contact.morton import morton_order
-                from vertex_lab.contact.morton import build_query_plan
-
-                ids = [
-                    morton_order(q[w] if kind == 0 else q[w, edges].mean(axis=1))
-                    for w in range(worlds)
-                ]
-                if kind == 1:
-                    ids = [
-                        build_query_plan(tree, order, 1, symmetric=True)[
-                            :jobs
-                        ].T.reshape(-1)
-                        for order in ids
-                    ]
-                extra = (device(np.stack(ids)),)
-            motion_args = (
-                ()
-                if native
-                else (zeros((worlds, n), torch.float32), settings, device(delta))
-            )
+            motion_args = (zeros((worlds, n), rt.float32), settings, device(delta))
             base_args = (
                 device(integer),
-                zeros((worlds, 3 * n), torch.float32),
+                zeros((worlds, 3 * n), rt.float32),
                 device(q),
                 device(q),
                 counts,
@@ -180,7 +151,7 @@ def check_queries(
                 device(np.tile(tree, (worlds, 1, 1))),
                 device(boxes),
                 zeros((worlds, cap, 4)),
-                zeros((worlds, cap, 4), torch.float32),
+                zeros((worlds, cap, 4), rt.float32),
                 device(dirty),
                 device(node_dirty),
                 device(control),
@@ -290,15 +261,11 @@ def check_queries(
                         state[17] = device(
                             np.array([len(x) for x in directed_expected], np.int32)
                         )
-                    operation = (
-                        "contact.search_cache." if native else "contact.dat_queries."
-                    ) + "group_pair_filter_program"
-                    filt = lib.resolve(
-                        operation, (kind, 128) if native else (kind, 128, True)
+                    filt = lib.select(
+                        "contact.dat_queries.group_pair_filter_program", kind, 128
                     )
                     inputs = (*state, group_rows, group_counts)
-                    if not native:
-                        inputs += (zeros((worlds, n), torch.float32), settings)
+                    inputs += (zeros((worlds, n), rt.float32), settings)
                     inputs += (1, leaves)
                     if "SearchDelta" in filt.argument_names:
                         inputs += (device(delta),)
@@ -309,13 +276,10 @@ def check_queries(
                     for w, count in enumerate(state[13][:, 1].cpu().tolist()):
                         assert count <= cap
                         value = np.column_stack(
-                            (
-                                group_rows[w, :count, 0].cpu().numpy(),
-                                raw[w, :count].cpu().numpy(),
-                            )
+                            (group_rows[w, :count, 0].numpy(), raw[w, :count].numpy())
                         )
                         values.append(value[np.lexsort((value[:, 4], value[:, 0]))])
-                    assert not state[4][:, 2].any().item()
+                    assert not state[4].numpy()[:, 2].any()
                     output_cache.append(values)
                 for old, current in zip(*output_cache):
                     np.testing.assert_array_equal(

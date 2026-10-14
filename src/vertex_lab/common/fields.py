@@ -3,13 +3,9 @@
 
 class Field:
     vertex_count = 0
-    color_count = 1
     candidate_count = 2
     contact_count = 3
     particle_flags = 4
-    particle_colors = 5
-    color_offsets = 6
-    color_ids = 7
     tri_indices = 8
     tet_indices = 9
     edge_indices = 10
@@ -23,8 +19,6 @@ class Field:
     contact_offsets = 18
     contact_inc = 19
     dat_candidates = 20
-    update_offsets = 21
-    update_ids = 22
     dat_vertices = 23
     dat_vertex_count = 24
     dat_mask = 25

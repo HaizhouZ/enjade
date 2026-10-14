@@ -7,35 +7,52 @@ sys.path.insert(0, "src")
 from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.launch import bind
 from vertex_lab.common.fields import Field
-import torch
+from vertex_lab.common import runtime as rt
+import numpy as np
 
 for W in (1, 8):
     n, bodies, ni, original_ni, nf = 8, 1, 1364236, 53516, 69716
-    I = torch.zeros((W, ni), dtype=torch.int32, device="cuda")
-    F = torch.zeros((W, nf), device="cuda")
+    I = rt.zeros((W, ni), dtype=rt.int32, device="cuda")
+    F = rt.zeros((W, nf), device="cuda")
     I[:, Field.vertex_body] = 64
     I[:, Field.reference] = 64
     I[:, Field.dat_gamma] = 100
     F[:, 100] = 0.85
-    D = torch.zeros((W, n, 3), device="cuda")
-    curve = torch.zeros((W, n, 5), device="cuda")
-    table = torch.zeros((W, 1, 22), device="cuda")
+    D = rt.zeros((W, n, 3), device="cuda")
+    curve = rt.zeros((W, n, 5), device="cuda")
+    table = rt.zeros((W, 1, 22), device="cuda")
     table[:, 0, 2] = 1
     for w in range(W):
         for v in range(n):
             F[w, 64 + 3 * v + 2] = 0.01 * (v + 1)
             curve[w, v, 2] = -0.1 * (w + 1)
             curve[w, v, 3] = 0.03 * (v + 1)
-    previous = torch.zeros((W, n + bodies), device="cuda")
-    next_ = torch.zeros_like(previous)
-    caps = torch.zeros_like(previous)
-    factors = torch.zeros((W, n), device="cuda")
-    body_factor = torch.zeros((W, bodies), device="cuda")
-    active = torch.zeros(W, dtype=torch.int32, device="cuda")
-    header = torch.ones((W, original_ni), dtype=torch.int32, device="cuda")
-    count = torch.ones((W, 3), dtype=torch.int32, device="cuda")
-    sizes = torch.ones((W, 2), dtype=torch.int32, device="cuda")
-    args = (I, F, D, curve, table, previous, next_, caps, factors, body_factor, active)
+    previous = rt.zeros((W, n + bodies), device="cuda")
+    next_ = rt.zeros_like(previous)
+    caps = rt.zeros_like(previous)
+    factors = rt.zeros((W, n), device="cuda")
+    body_factor = rt.zeros((W, bodies), device="cuda")
+    active = rt.zeros(W, dtype=rt.int32, device="cuda")
+    header = rt.ones((W, original_ni), dtype=rt.int32, device="cuda")
+    count = rt.ones((W, 3), dtype=rt.int32, device="cuda")
+    sizes = rt.ones((W, 2), dtype=rt.int32, device="cuda")
+    pose = rt.zeros((W, bodies, 7))
+    motion = rt.zeros((W, bodies, 6))
+    args = (
+        I,
+        F,
+        D,
+        curve,
+        table,
+        previous,
+        next_,
+        caps,
+        factors,
+        body_factor,
+        active,
+        pose,
+        motion,
+    )
     config = dict(worlds=W, n=n, bodies=bodies, ni=ni, nf=nf, planes=1)
     outputs = (
         previous,
@@ -49,7 +66,9 @@ for W in (1, 8):
         sizes,
     )
     saved = [x.clone() for x in outputs]
-    load_kernel("contact.dat_accept.reset_program", True)(header, count, sizes)
+    load_kernel("contact.dat_accept.initialize_program")(
+        header, count, sizes, previous, next_, caps, active
+    )
     for mode in ("initialize", "planes", "publish"):
         bind(
             load_kernel(
@@ -70,12 +89,12 @@ for W in (1, 8):
             config.get("analytic", False),
         ),
         scalars=(config["planes"],),
-    )(*args, header, count, sizes)
+    )(*args[:11], header, count, sizes, *args[11:])
     for x, y in zip(outputs, reference):
-        torch.testing.assert_close(x, y, rtol=0, atol=0)
-    assert (body_factor > 0).all() and (body_factor < 1).all()
+        np.testing.assert_allclose(np.asarray(x), np.asarray(y), rtol=0, atol=0)
+    assert (body_factor.numpy() > 0).all() and (body_factor.numpy() < 1).all()
     if W > 1:
-        assert torch.unique(body_factor).numel() == W
+        assert np.unique(np.asarray(body_factor)).size == W
     print(
         f"PASS W{W}: packed-stride compilation, exact plane caps/publication and independent worlds",
         flush=True,

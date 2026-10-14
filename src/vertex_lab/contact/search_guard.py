@@ -1,76 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # ruff: noqa: E741
-"""VBD and dynamic-radius cache guards with shared coverage publication."""
+"""Dynamic-radius cache guards with shared coverage publication."""
+
+import tilelang.language.common as T
 
 from vertex_lab.aot.declarations import variants
-import tilelang.language.common as T
+from vertex_lab.common.arguments import view
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.shape_bounds import vertex_shape, swept_shape_bounds
-
-
-@variants((128,))
-def guard_tiles_program(tile=256):
-    worlds, n, blocks = (T.dynamic(x) for x in ("worlds", "n", "blocks"))
-
-    ni = T.dynamic("ni")
-
-    @T.prim_func
-    def main(
-        ArgQ: T.Tensor((worlds, n, 3), "float32"),
-        Anchor: T.Tensor((worlds, n, 3), "float32"),
-        ArgSettings: T.Tensor((worlds, 14), "float32"),
-        Saved: T.Tensor((worlds, 14), "float32"),
-        Dirty: T.Tensor((worlds, n), "int32"),
-        Control: T.Tensor((worlds, 6), "int32"),
-        Partial: T.Tensor((worlds, blocks, 2), "int32"),
-        slack: T.float32,
-        I: T.Tensor((worlds, ni), "int32"),
-        force: T.int32,
-    ):
-        Q = T.make_tensor(ArgQ.access_ptr("rw"), (worlds * n, 3), "float32")
-        Settings = T.make_tensor(
-            ArgSettings.access_ptr("rw"), (worlds * 14,), "float32"
-        )
-        with T.Kernel(blocks, worlds) as (block, world):
-            settings_changed = T.alloc_fragment((tile,), "int32")
-            forced = T.alloc_fragment((1,), "int32")
-            changed = T.alloc_fragment((tile,), "int32")
-            any_changed = T.alloc_fragment((1,), "int32")
-            for j in T.Parallel(tile):
-                settings_changed[j] = T.int32(force) | T.int32(Control[world, 2] == 0)
-                if j < 14:
-                    if Settings[world * 14 + j] != Saved[world, j]:
-                        settings_changed[j] = 1
-            T.reduce_max(settings_changed, forced, dim=0)
-            for j in T.Parallel(tile):
-                v = block * tile + j
-                changed[j] = 0
-                if v < n:
-                    Dirty[world, v] = 0
-                if v < n and (
-                    I[world, Field.collision_vertex_mask] == 0
-                    or I[world, I[world, Field.collision_vertex_mask] + v] != 0
-                ):
-                    changed[j] = forced[0]
-                    for k in T.unroll(3):
-                        if T.abs(Q[world * n + v, k] - Anchor[world, v, k]) > slack:
-                            changed[j] = 1
-                    Dirty[world, v] = changed[j]
-                    if changed[j] != 0:
-                        for k in T.unroll(3):
-                            Anchor[world, v, k] = Q[world * n + v, k]
-            T.reduce_max(changed, any_changed, dim=0)
-            Partial[world, block, 0] = any_changed[0]
-            Partial[world, block, 1] = forced[0]
-
-    return main
+from vertex_lab.contact.shape_bounds import swept_shape_bounds, vertex_shape
 
 
 @variants(())
 def coverage_publish_program():
-    worlds, groups, ni, blocks = (
-        T.dynamic(x) for x in ("worlds", "groups", "ni", "blocks")
-    )
+    worlds, groups, ni, blocks = T.dynamic("worlds groups ni blocks")
     extent = 128
 
     @T.prim_func
@@ -86,9 +28,7 @@ def coverage_publish_program():
         prepared: T.int32,
         force: T.int32,
     ):
-        Settings = T.make_tensor(
-            ArgSettings.access_ptr("rw"), (worlds * 14,), "float32"
-        )
+        Settings = view(ArgSettings, (worlds * 14,), dtype="float32")
         with T.Kernel(worlds) as world:
             changed = T.alloc_fragment((extent,), "int32")
             any_changed = T.alloc_fragment((1,), "int32")
@@ -145,9 +85,9 @@ def coverage_publish_program():
     (256, False, True),
 )
 def dat_guard_tiles_program(tile=256, curved=False, analytic=False):
-    worlds, n, blocks = (T.dynamic(x) for x in ("worlds", "n", "blocks"))
+    worlds, n, blocks = T.dynamic("worlds n blocks")
 
-    ni, nf, bodies = (T.dynamic(x) for x in ("ni", "nf", "bodies"))
+    ni, nf, bodies = T.dynamic("ni nf bodies")
 
     @T.prim_func
     def main(
@@ -175,11 +115,9 @@ def dat_guard_tiles_program(tile=256, curved=False, analytic=False):
         force: T.int32,
         dynamic_radius: T.int32,
     ):
-        Q = T.make_tensor(ArgQ.access_ptr("rw"), (worlds * n, 3), "float32")
-        Settings = T.make_tensor(
-            ArgSettings.access_ptr("rw"), (worlds * 14,), "float32"
-        )
-        D = T.make_tensor(ArgD.access_ptr("rw"), (worlds * n, 3), "float32")
+        Q = view(ArgQ, (worlds * n, 3), dtype="float32")
+        Settings = view(ArgSettings, (worlds * 14,), dtype="float32")
+        D = view(ArgD, (worlds * n, 3), dtype="float32")
         # A 32-vertex tile must have one warp: duplicated fragment lanes in
         # a 128-thread block otherwise race while reading/updating cache endpoints.
         with T.Kernel(blocks, worlds, threads=min(128, tile)) as (block, world):
@@ -209,13 +147,9 @@ def dat_guard_tiles_program(tile=256, curved=False, analytic=False):
                     shape_bounds = T.alloc_local((2, 3), "float32")
                     shape = T.alloc_var("int32", init=-1)
                     if analytic:
-                        ii = T.make_tensor(
-                            I.access_ptr("rw", offset=world * ni), (ni,), "int32"
-                        )
-                        ff = T.make_tensor(
-                            F.access_ptr("rw", offset=world * F.shape[1]),
-                            (F.shape[1],),
-                            "float32",
+                        ii = view(I, (ni,), offset=world * ni, dtype="int32")
+                        ff = view(
+                            F, (F.shape[1],), offset=world * F.shape[1], dtype="float32"
                         )
                         shape = vertex_shape(ii, v)
                         if shape >= 0:

@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 sys.path[:0] = ["src", "examples"]
 import numpy as np
-import torch
 import franka_cloth as fixture
 from vertex_lab.model.body_model import rotation
 from vertex_lab.model.primitive import Primitive
@@ -56,7 +55,7 @@ def run(model, worlds, frames, baseline=None):
     for frame in range(1, frames + 1):
         now, previous = fixture.targets(frame / 120), fixture.targets((frame - 1) / 120)
         for world in sim.worlds:
-            efforts = fixture.gravity_efforts(model, world.body_pose.cpu().numpy())
+            efforts = fixture.gravity_efforts(model, world.body_pose.numpy())
             for joint in range(len(model.joints)):
                 world.set_joint_control(
                     joint,
@@ -68,7 +67,7 @@ def run(model, worlds, frames, baseline=None):
         states = []
         for index, world in enumerate(sim.worlds):
             q = world.positions()[: model.soft_vertex_count]
-            pose = world.body_pose.cpu().numpy().copy()
+            pose = world.body_pose.numpy().copy()
             assert np.isfinite(q).all() and np.isfinite(pose).all()
             assert q[:, 2].min() >= -20e-6, (frame, index, q[:, 2].min())
             error = float(np.abs(world.joint_snapshot()["anchor_residual"]).max())
@@ -78,13 +77,18 @@ def run(model, worlds, frames, baseline=None):
                 np.testing.assert_array_equal(q, baseline[frame - 1][index][0])
                 np.testing.assert_array_equal(pose, baseline[frame - 1][index][1])
                 count = int(world.contact_slot_control[1].item())
-                slots = world.contact_slot_rows[:count].long()
-                assert torch.all(world.contact_slot_keys[0, slots] < 2)
+                slots = world.contact_slot_rows[:count].numpy().astype(np.int64)
+                assert np.all(
+                    (
+                        np.asarray(world.contact_slot_keys.numpy()[0, slots])
+                        < np.asarray(2)
+                    )
+                )
             states.append((q.copy(), pose))
         trajectory.append(states)
     del sim
     gc.collect()
-    torch.cuda.empty_cache()
+    pass
     return trajectory, max_joint_error
 
 

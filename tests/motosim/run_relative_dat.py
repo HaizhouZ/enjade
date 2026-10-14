@@ -43,25 +43,25 @@ def main():
             for number, owner in enumerate(owners):
                 b = owner.batch
                 if int(b.storage["count"][0, 2].item()) & 32:
-                    ii = owner.dat_i[0].cpu().numpy()
+                    ii = owner.dat_i[0].numpy()
                     nc, start = (
                         int(ii[Field.candidate_count]),
                         int(ii[Field.dat_candidates]),
                     )
-                    f = b.args[1].view(b.size, -1)[0].cpu().numpy()
+                    f = b.args[1].view(b.size, -1)[0].numpy()
                     n = b.worlds[0].n
                     np.savez_compressed(
                         output / f"relative-failure-{number}.npz",
                         pairs=ii[start : start + 5 * nc].reshape(-1, 5),
-                        geometry=owner.geometry[0, :nc].cpu().numpy(),
+                        geometry=owner.geometry[0, :nc].numpy(),
                         coefficients=owner.relative_accept.coefficients[0, :nc]
                         .cpu()
                         .numpy(),
                         q=f[ii[Field.reference] : ii[Field.reference] + 3 * n].reshape(
                             -1, 3
                         ),
-                        delta=b.args[3].view(b.size, n, 3)[0].cpu().numpy(),
-                        factors=owner.relative_accept.next[0].cpu().numpy(),
+                        delta=b.args[3].view(b.size, n, 3)[0].numpy(),
+                        factors=owner.relative_accept.next[0].numpy(),
                         storage_order=b.worlds[0].storage_order,
                     )
             (output / "relative-dat-experiment.json").write_text(

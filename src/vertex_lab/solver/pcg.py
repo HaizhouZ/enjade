@@ -2,12 +2,14 @@
 
 # ruff: noqa: E741
 import ctypes
+
 import numpy as np
-import torch
-from vertex_lab.common.fields import Field
-from vertex_lab.common.packing import INT
+from vertex_lab.common import runtime as gpu
+
 from vertex_lab.aot.library import artifact_directory
 from vertex_lab.assembly.plan import Assembly, ContactIndex, material_plan
+from vertex_lab.common.fields import Field
+from vertex_lab.solver.data import SolverVectors
 
 
 class PCG:
@@ -33,24 +35,28 @@ class PCG:
         if nodes == 0:
             raise ValueError("PCG requires at least one solver node")
         # These published vectors are also the existing rigid/state-transition ABI.
-        self.residual = torch.zeros((nodes, 3, 1), device="cuda")
-        self.displacement = torch.zeros_like(self.residual)
-        self.history = torch.zeros_like(self.residual)
-        self.direction = torch.zeros_like(self.residual)
-        self.action = torch.zeros_like(self.residual)
-        self.diagnostic = torch.zeros((1, 3), dtype=torch.int32, device="cuda")
+        self.residual = gpu.zeros((nodes, 3, 1), device="cuda")
+        self.displacement = gpu.zeros_like(self.residual)
+        self.history = gpu.zeros_like(self.residual)
+        self.direction = gpu.zeros_like(self.residual)
+        self.action = gpu.zeros_like(self.residual)
+        self.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32, device="cuda")
         self.body_product_offset = 0
         self.products_count = max(1, self.bodies)
-        self.products = torch.zeros((1, self.products_count, 1), device="cuda")
+        self.products = gpu.zeros((1, self.products_count, 1), device="cuda")
         self.soft_result = local.values["AllD"].view(1, local.n, 3)
-        local.values.update(
-            PcgResidual=self.residual,
-            PcgDisplacement=self.displacement,
-            PcgDirection=self.direction,
-            PcgAction=self.action,
-            PcgDiagnostic=self.diagnostic,
-            PcgProducts=self.products,
+        self.vectors = SolverVectors.from_owner(
+            self,
+            (
+                "residual",
+                "displacement",
+                "direction",
+                "action",
+                "diagnostic",
+                "products",
+            ),
         )
+        local.values.update(self.vectors.named_values())
         if self.body_owner is not None:
             self.body_owner.bind_pcg(self)
         for name in (
@@ -63,20 +69,30 @@ class PCG:
             "products",
         ):
             batch.storage["bsr_" + name] = getattr(self, name)
-        plan = material_plan(local, soft)
+        world = batch.worlds[0]
+        plan = world.preparation.get(
+            "material-plan",
+            (world.input_key, world.material_revision, soft),
+            lambda: material_plan(local, soft),
+            reuse=lambda: local._run("tables"),
+        )
         self.arrays = {}
 
-        def array(name, value=None, *, shape=None, dtype=torch.float32):
+        def array(name, value=None, *, shape=None, dtype=gpu.float32):
             tensor = (
-                torch.as_tensor(value, device="cuda")
+                (
+                    value
+                    if isinstance(value, gpu.Tensor)
+                    else gpu.tensor(value, device="cuda")
+                )
                 if value is not None
-                else torch.empty(shape, dtype=dtype, device="cuda")
+                else gpu.empty(shape, dtype=dtype, device="cuda")
             )
             self.arrays[name] = tensor
             return tensor
 
         for name, value in plan.items():
-            if name != "records":
+            if name not in ("records", "static_capacity"):
                 array(name, value)
         records = [
             array(f"record{k}", value) for k, value in enumerate(plan["records"])
@@ -90,10 +106,7 @@ class PCG:
             len(plan["material_cols"]) + 64 * self.cap + (2 * self.bodies) ** 2,
         )
         if capacity < nodes * nodes:
-            static = sum(
-                1 << (max(8, int(d)) - 1).bit_length()
-                for d in np.diff(plan["material_rows"])
-            )
+            static = plan["static_capacity"]
             required = (
                 static
                 + 128 * self.cap
@@ -113,7 +126,7 @@ class PCG:
             "reserve": (4 * self.geometry_n,),
             "contact_ends": (self.geometry_n,),
         }.items():
-            array(name, shape=shape, dtype=torch.int32)
+            array(name, shape=shape, dtype=gpu.int32)
         self.arrays["columns"] = self.arrays["metadata"][:, 0]
         self.arrays["refs"] = self.arrays["metadata"][:, 1]
         integers = local.values["AllI"][0]
@@ -130,36 +143,24 @@ class PCG:
             "old_offsets": slots["order_offsets"].view(-1)[: 2 * self.geometry_n],
         }.items():
             self.arrays[name] = tensor
-        support = np.zeros((nodes, words), np.uint32)
-        for row in range(nodes):
-            peers = (
-                plan["material_cols"][
-                    plan["material_rows"][row] : plan["material_rows"][row + 1]
-                ]
-                if row < soft
-                else range(soft, nodes)
+        from vertex_lab.assembly.preparation import operation
+
+        for mode in ("bits", "degrees"):
+            operation("support", mode)(
+                self.arrays["material_rows"],
+                self.arrays["material_cols"],
+                self.arrays["bits"],
+                self.arrays["degrees"],
             )
-            for col in peers:
-                if row != col or row >= soft:
-                    support[row, int(col) // 32] |= np.uint32(1 << (int(col) % 32))
-        self.arrays["bits"].copy_(torch.from_numpy(support.view(np.int32)))
-        self.arrays["degrees"].copy_(
-            torch.from_numpy(
-                np.unpackbits(support.view(np.uint8), axis=1)
-                .sum(axis=1)
-                .astype(np.int32)
-            )
-        )
-        self.arrays["degrees"].bitwise_not_()
-        self.arrays["contact_ends"].zero_()
-        self.arrays["reserve"].zero_()
         self.contact_pool = 1 << ((8 * self.cap).bit_length() - 1)
         self.row_pool = (
             capacity if capacity == nodes * nodes else 1 << (capacity.bit_length() - 1)
         )
-        for name, pool, unit in (
-            ("arena", self.contact_pool, 8),
-            ("bsr_arena", self.row_pool, min(8, self.row_pool)),
+        reserve = self.contact_pool // (2 * self.geometry_n) if self.geometry_n else 0
+        reserve = 1 << (reserve.bit_length() - 1) if reserve >= 8 else 0
+        for name, pool, unit, occupied in (
+            ("arena", self.contact_pool, 8, self.geometry_n * reserve),
+            ("bsr_arena", self.row_pool, min(8, self.row_pool), 0),
         ):
             tree = array(
                 name,
@@ -168,42 +169,21 @@ class PCG:
                     if name == "bsr_arena" and capacity == nodes * nodes
                     else 2 * pool // unit,
                 ),
-                dtype=torch.int8,
+                dtype=gpu.int8,
             )
-            tree.fill_(-1)
-            tree[1] = (pool // unit).bit_length() - 1
+            operation("arena")(tree, pool, unit, occupied)
         local.values.update(
             ContactSources=self.arrays["contact_sources"].view(1, -1),
             ContactEnds=self.arrays["contact_ends"].view(1, -1),
         )
-        self.arrays["contact_offsets"].zero_()
-        reserve = self.contact_pool // (2 * self.geometry_n) if self.geometry_n else 0
-        reserve = 1 << (reserve.bit_length() - 1) if reserve >= 8 else 0
-        if reserve:
-            starts = np.arange(self.geometry_n, dtype=np.int32) * reserve
-            self.arrays["contact_offsets"][:-1].copy_(torch.from_numpy(starts))
-            self.arrays["contact_ends"].copy_(torch.from_numpy(starts))
-            self.arrays["reserve"][: self.geometry_n].fill_(reserve)
-            tree = np.full(2 * self.contact_pool // 8, -1, np.int8)
-            occupied = self.geometry_n * reserve
-
-            def mark(node, base, span):
-                if base >= occupied:
-                    tree[node] = (span // 8).bit_length() - 1
-                elif base + span > occupied:
-                    mark(node * 2, base, span // 2)
-                    mark(node * 2 + 1, base + span // 2, span // 2)
-                    tree[node] = max(tree[node * 2], tree[node * 2 + 1])
-
-            mark(1, 0, self.contact_pool)
-            self.arrays["arena"].copy_(torch.from_numpy(tree))
-        self.arrays["rowptr"].zero_()
-        if capacity == nodes * nodes:
-            intervals = self.arrays["rowptr"][:-1].view(nodes, 4)
-            starts = torch.arange(nodes, device="cuda", dtype=torch.int32) * nodes
-            intervals[:, 0] = starts
-            intervals[:, 1] = starts
-            intervals[:, 2] = nodes
+        operation("intervals")(
+            self.arrays["contact_offsets"],
+            self.arrays["contact_ends"],
+            self.arrays["reserve"],
+            self.arrays["rowptr"],
+            reserve,
+            int(capacity == nodes * nodes),
+        )
         coefficient_count = 6 * capacity + (
             (9 * (self.tasks + nodes * (nodes - soft)) + 1) & ~1
         )
@@ -226,38 +206,44 @@ class PCG:
             array(name, shape=shape)
         self.arrays["contact_inputs"] = batch.contact_slots.inputs[0]
         self.arrays["error"] = self.diagnostic.reshape(-1)[:1]
-        device = torch.cuda.get_device_properties(self.residual.device)
-        units = np.r_[np.arange(0, soft * 3 + 1, 3), np.arange(soft * 3 + 6, n + 1, 6)]
-        bounds = [0]
-        for start, end in zip(units[:-1], units[1:]):
-            if end - bounds[-1] > 288:
-                bounds.append(int(start))
-        bounds.append(n)
-        # Keep at least one CTA per SM where the DOF count permits it.
-        if (
-            len(bounds) - 1 < device.multi_processor_count
-            and len(units) - 1 >= device.multi_processor_count
-        ):
-            indices = np.linspace(
-                0, len(units) - 1, device.multi_processor_count + 1, dtype=np.int32
-            )
-            proposal = units[indices]
-            if np.diff(proposal).max() <= 288:
-                bounds = proposal.tolist()
-        self.blocks = len(bounds) - 1
-        array("bounds", np.array(bounds, np.int32))
-        self.shared = 4 * (max(np.diff(bounds)) + 5 * (288 // 32) + 5)
+        device = gpu.device_properties(self.residual.device)
+        full = soft // 96
+        remaining = n - full * 288
+        first_mixed = min(remaining, 288 - 3 * (soft % 2))
+        self.blocks = full + (
+            1 + (remaining - first_mixed + 287) // 288 if remaining else 0
+        )
+        maximum = max(
+            288 if full else 0, first_mixed, min(288, remaining - first_mixed)
+        )
+        partition_step = 0.0
+        if self.blocks < device.multi_processor_count <= soft + self.bodies:
+            step = (soft + self.bodies) / device.multi_processor_count
+            units = [int(k * step) for k in range(device.multi_processor_count)] + [
+                soft + self.bodies
+            ]
+            proposal = [min(unit, soft) * 3 + max(unit - soft, 0) * 6 for unit in units]
+            extent = max(last - first for first, last in zip(proposal, proposal[1:]))
+            if extent <= 288:
+                self.blocks = device.multi_processor_count
+                maximum = extent
+                partition_step = step
+        array("bounds", shape=(self.blocks + 1,), dtype=gpu.int32)
+        self.shared = 4 * (maximum + 5 * (288 // 32) + 5)
         base_shared = self.shared
-        self.cache_blocks = min(2048, (max(np.diff(bounds)) // 3) * nodes)
+        self.cache_blocks = min(2048, (maximum // 3) * nodes)
         self.shared += 40 * self.cache_blocks
         array("work", shape=(2 * self.blocks * 5,))
-        start = np.empty(n, np.int32)
-        size = np.empty(n, np.int32)
-        for first, last in zip(units[:-1], units[1:]):
-            start[first:last] = first
-            size[first:last] = last - first
-        array("unit_start", start)
-        array("unit_size", size)
+        array("unit_start", shape=(n,), dtype=gpu.int32)
+        array("unit_size", shape=(n,), dtype=gpu.int32)
+        operation("work_plan")(
+            self.arrays["bounds"],
+            self.arrays["unit_start"],
+            self.arrays["unit_size"],
+            soft,
+            first_mixed,
+            partition_step,
+        )
         array("unused", np.array([self.cache_blocks], np.int32))
         native_names = [
             "Q32",
@@ -330,8 +316,7 @@ class PCG:
         )
         for field, name in fields.items():
             setattr(s, field, self.arrays[name].data_ptr())
-        I = local.values["AllI"][0].cpu().numpy()
-        F = local.values["AllF"][0].cpu().numpy()
+        I = batch.worlds[0].header
         s.coff = self.arrays["contact_offsets"].data_ptr()
         s.cinc = self.arrays["corner_births"].data_ptr()
         slots = batch.contact_slots.tensors
@@ -354,8 +339,8 @@ class PCG:
             geometry_n=self.geometry_n,
         ).items():
             setattr(s, field, value)
-        s.dt = float(F[I[Field.dt]])
-        s.length_scale = float(F[I[Field.length_scale]])
+        s.dt = float(np.float32(batch.worlds[0].initial_dt))
+        s.length_scale = float(np.float32(batch.worlds[0].model.units_per_meter))
         suffix = "_analytic" if batch.worlds[0].model.analytic_collision else ""
         self.assembly = ctypes.CDLL(
             str(artifact_directory() / f"live_assemble{suffix}.so")
@@ -505,12 +490,12 @@ class PCG:
         """Diagnostic host view; never called during GPU execution/capture."""
         return self.arrays["contact_sources"]
 
-    def retire_contacts(self, *unused):
+    def retire_contacts(self):
         code = self.assembly.live_contact_refresh(
             ctypes.addressof(self.spec),
             ctypes.addressof(self.contact_index),
             4,
-            torch.cuda.current_stream().cuda_stream,
+            gpu.current_stream().cuda_stream,
         )
         if code:
             raise RuntimeError(f"Contact retirement failed: {code}")
@@ -519,12 +504,12 @@ class PCG:
         for stage, name in enumerate(
             ("support_reset", "support_counts", "support_emit", "support_order")
         ):
-            with torch.cuda.nvtx.range("stage/contact_refresh/" + name):
+            with gpu.trace("stage/contact_refresh/" + name):
                 code = self.assembly.live_contact_refresh(
                     ctypes.addressof(self.spec),
                     ctypes.addressof(self.contact_index),
                     stage,
-                    torch.cuda.current_stream().cuda_stream,
+                    gpu.current_stream().cuda_stream,
                 )
                 if code:
                     raise RuntimeError(f"Contact support publication failed: {code}")
@@ -535,21 +520,21 @@ class PCG:
             self.history.zero_()
         local = self.local
         if not local.contact_response_ready:
-            local._run("contact_response", 0)
+            local._run("contact_response")
             if hasattr(local, "contact_area"):
                 local.contact_area.apply()
         local.contact_response_ready = False
         if self.body_owner is not None:
             self.body_owner.initialize()
         code = self.assembly.live_assemble(
-            *self.assembly_args, torch.cuda.current_stream().cuda_stream
+            *self.assembly_args, gpu.current_stream().cuda_stream
         )
         if code:
             raise RuntimeError(f"Live BSR assembly launch failed: {code}")
 
     def solve(self):
         code = self.solver.launch(
-            self.argv, self.blocks, self.shared, torch.cuda.current_stream().cuda_stream
+            self.argv, self.blocks, self.shared, gpu.current_stream().cuda_stream
         )
         if code:
             raise RuntimeError(f"Live BSR solve launch failed: {code}")
@@ -558,59 +543,31 @@ class PCG:
         self.history.zero_()
 
     def normalized_history(self):
-        norm = self.history.norm(dim=(0, 1))
-        return self.history / torch.where(norm > 0, norm, 1)
+        history = self.history.numpy()
+        norm = np.linalg.norm(history, axis=(0, 1))
+        return history / np.where(norm > 0, norm, 1)
 
     def __call__(self, *args):
-        if args[-1] != 0:
-            raise ValueError("PCG requires one color")
         if self.material_revisions != tuple(
             w.material_revision for w in self.pcg_group
         ):
             raise RuntimeError("Reinstall PCG after material changes")
-        with torch.cuda.nvtx.range("stage/bsr/assembly"):
+        with gpu.trace("stage/bsr/assembly"):
             self.initialize(*args)
-        with torch.cuda.nvtx.range("stage/pcg/solve"):
+        with gpu.trace("stage/pcg/solve"):
             self.solve()
 
 
-def install_local_pcg(simulation, inner=5, *, residual_forwarding=False):
-    """Change only color data and local. Install before advancing/capturing.
-
-    Rebuilding via the existing runtime is necessary because its unchanged
-    kernels specialize on color count. No nonlocal method is wrapped/replaced.
-    """
-    if simulation.graph is not None or simulation.time != 0:
-        raise ValueError("Install local PCG before the first step and graph capture")
+def prepare_local_pcg(simulation, inner=5, *, residual_forwarding=False):
+    """Build the sole BSR solver; validation belongs to its public installer."""
     if inner < 1:
         raise ValueError("inner must be positive")
     if any(len(w.model.data["tet_indices"]) for w in simulation.worlds):
         raise ValueError("PCG does not yet assemble tetrahedral materials")
     # BSR consumes contiguous world-owned arrays through the existing batching API.
     simulation.group_size = 1
-    for w in simulation.worlds:
-        integers = w.args[0]
-        n = w.n
-        integers[1] = 1
-        w.header[1] = 1
-        for field in ("particle_colors",):
-            start = int(w.header[INT[field]])
-            integers[start : start + n].zero_()
-        for field in ("color_offsets", "update_offsets"):
-            start = int(w.header[INT[field]])
-            integers[start : start + w.nc + 1].fill_(n)
-            integers[start] = 0
-        for field in ("color_ids", "update_ids"):
-            start = int(w.header[INT[field]])
-            integers[start : start + n].copy_(
-                torch.arange(n, device="cuda", dtype=torch.int32)
-            )
-        w.nc = 1
-        w.blocks = max(1, (n + 39) // 40, (n + 319) // 320)
     simulation._group()
-    for (group, _, stages, _), batch in zip(
-        simulation.groups, simulation.runtime_batches
-    ):
+    for (group, _, stages), batch in zip(simulation.groups, simulation.runtime_batches):
         local = batch.compact_local
         if group[0].model.bodies:
             from vertex_lab.model.body_runtime import RigidBodies

@@ -1,14 +1,14 @@
 # ruff: noqa: E741
 """Direct (plane, vertex, world) state; no contact rows or history mirrors."""
 
-from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
+
+from vertex_lab.aot.declarations import variants
+from vertex_lab.assembly.data import PlaneState
+from vertex_lab.common.arguments import arguments
 from vertex_lab.common.fields import Field
-from vertex_lab.common.math import dot
-from vertex_lab.common.math import sym_index
+from vertex_lab.common.math import dot, sym_index
 from vertex_lab.contact.contact_area import plane_area
-
-
 
 
 @T.macro
@@ -88,42 +88,57 @@ def plane_force(
 
 @variants(())
 def plane_table_program():
-    worlds, planes, nf = (T.dynamic(name) for name in ("worlds", "planes", "nf"))
+    worlds, planes, nf = T.dynamic("worlds planes nf")
+
+    dimensions = dict(worlds=worlds, plane_storage=planes)
 
     @T.prim_func
-    def main(
-        F: T.Tensor((worlds, nf), "float32"),
-        Planes: T.Tensor((worlds, planes, 4), "float32"),
-        Settings: T.Tensor((worlds, 14), "float32"),
-        PreviousNormals: T.Tensor((worlds, planes, 3), "float32"),
-        Table: T.Tensor((worlds, planes, 22), "float32"),
-        Counts: T.Tensor((worlds,), "int32"),
-        dt_offset: T.int32,
-    ):
+    def main():
+        inputs = arguments(F=T.Tensor((worlds, nf), "float32"))
+        plane_state = PlaneState.declare(
+            dimensions,
+            (
+                "planes",
+                "settings",
+                "previous_normals",
+                "table",
+                "counts",
+            ),
+            names={"table": "Table"},
+        )
+        inputs2 = arguments(dt_offset=T.int32)
         with T.Kernel(worlds, threads=32) as world:
             if T.get_thread_binding() == 0:
                 for p in T.serial(planes):
                     for k in T.unroll(3):
-                        Table[world, p, k] = Planes[world, p, k]
-                        Table[world, p, 4 + k] = PreviousNormals[world, p, k]
-                    Table[world, p, 3] = Settings[world, 9] + Planes[world, p, 3]
-                    Table[world, p, 7] = Planes[world, p, 3]
-                    Table[world, p, 8] = Settings[world, 11]
-                    Table[world, p, 9] = Settings[world, 12] / F[world, dt_offset]
-                    Table[world, p, 10] = Settings[world, 4]
-                    Table[world, p, 11] = Settings[world, 5]
-                    Table[world, p, 12] = Settings[world, 6]
-                    Table[world, p, 13] = Settings[world, 7]
-                    Table[world, p, 14] = Settings[world, 10]
-                    Table[world, p, 15] = Settings[world, 13]
+                        plane_state.table[world, p, k] = plane_state.planes[world, p, k]
+                        plane_state.table[world, p, 4 + k] = (
+                            plane_state.previous_normals[world, p, k]
+                        )
+                    plane_state.table[world, p, 3] = (
+                        plane_state.settings[world, 9] + plane_state.planes[world, p, 3]
+                    )
+                    plane_state.table[world, p, 7] = plane_state.planes[world, p, 3]
+                    plane_state.table[world, p, 8] = plane_state.settings[world, 11]
+                    plane_state.table[world, p, 9] = (
+                        plane_state.settings[world, 12]
+                        / inputs.F[world, inputs2.dt_offset]
+                    )
+                    plane_state.table[world, p, 10] = plane_state.settings[world, 4]
+                    plane_state.table[world, p, 11] = plane_state.settings[world, 5]
+                    plane_state.table[world, p, 12] = plane_state.settings[world, 6]
+                    plane_state.table[world, p, 13] = plane_state.settings[world, 7]
+                    plane_state.table[world, p, 14] = plane_state.settings[world, 10]
+                    plane_state.table[world, p, 15] = plane_state.settings[world, 13]
                     for a in T.unroll(3):
                         for b in T.unroll(3):
                             if b >= a:
-                                Table[world, p, 16 + sym_index(a, b, 3)] = (
-                                    Planes[world, p, a] * Planes[world, p, b]
+                                plane_state.table[world, p, 16 + sym_index(a, b, 3)] = (
+                                    plane_state.planes[world, p, a]
+                                    * plane_state.planes[world, p, b]
                                 )
                     if p == 0:
-                        Counts[world] = 0
+                        plane_state.counts[world] = 0
 
     return main
 
@@ -132,13 +147,15 @@ def plane_table_program():
 def plane_count_program():
     worlds = T.dynamic("worlds")
 
+    dimensions = dict(worlds=worlds)
+
     @T.prim_func
-    def main(
-        Counts: T.Tensor((worlds,), "int32"), Status: T.Tensor((worlds, 3), "int32")
-    ):
+    def main():
+        plane_state = PlaneState.declare(dimensions, ("counts",))
+        inputs = arguments(Status=T.Tensor((worlds, 3), "int32"))
         with T.Kernel(1):
             for w in T.Parallel(worlds):
-                Status[w, 1] += Counts[w]
+                inputs.Status[w, 1] += plane_state.counts[w]
 
     return main
 

@@ -5,13 +5,7 @@ import sys
 
 sys.path[:0] = ["src", "examples"]
 import numpy as np  # noqa: E402
-from franka_cloth import (
-    ASSET,
-    JOINT_NAMES,
-    build,
-    targets,
-    gravity_efforts,
-)  # noqa: E402
+from franka_cloth import ASSET, JOINT_NAMES, build, targets, gravity_efforts  # noqa: E402
 from vertex_lab.model.robot import load_urdf  # noqa: E402
 from vertex_lab.model.joint_model import joint_geometry  # noqa: E402
 

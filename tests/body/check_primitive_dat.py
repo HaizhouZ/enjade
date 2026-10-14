@@ -2,23 +2,26 @@
 
 # ruff: noqa: E402, E741
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
-import torch
 import tilelang.language.common as T
-from check_rigid import box
+from vertex_lab.common import runtime as rt
 from check_primitive_geometry import hull
-from vertex_lab.model.model import Model
-from vertex_lab.model.primitive import Primitive, pack_geometry
+from check_rigid import box
+
+from vertex_lab.aot.backend import jit
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
-from vertex_lab.aot.backend import jit
-from vertex_lab.contact.primitive_geometry import primitive_coefficients
+from vertex_lab.common.types import DatAcceptance, GeometryState
+from vertex_lab.contact.arguments import DatPair
 from vertex_lab.contact.dat_accept import accept_pair
+from vertex_lab.contact.primitive_geometry import primitive_coefficients
 from vertex_lab.model.body_model import rotation
+from vertex_lab.model.model import Model
+from vertex_lab.model.primitive import Primitive, pack_geometry
 
 
 @jit
@@ -50,13 +53,8 @@ def program():
                 kind = T.alloc_local((1,), "int32")
                 valid[0] = True
                 primitive_coefficients(
-                    I,
-                    F,
-                    Q,
-                    Pose,
-                    Motion,
-                    D,
-                    Curve,
+                    GeometryState(I, F, Q, None, None, None, None, Pose, Motion),
+                    DatAcceptance(proposal=D, curve=Curve),
                     0,
                     right,
                     Normal,
@@ -72,7 +70,13 @@ def program():
                     Output[h], Output[4 + h] = gaps[h], c[h]
                 Output[8] = T.float32(valid[0])
                 changed = T.alloc_local((1,), "bool")
-                accept_pair(kind[0], c, gaps, 0.8, owners, Previous, Next, 0, changed)
+                accept_pair(
+                    DatPair(kind[0], c, gaps, owners),
+                    0.8,
+                    DatAcceptance(previous=Previous, next=Next),
+                    0,
+                    changed,
+                )
 
     return main
 
@@ -155,7 +159,7 @@ def main():
                     d = rng.normal(size=(n, 3)).astype(np.float32) * 0.2 * scale
                     curve = np.zeros((1, n, 4), np.float32)
                     tensors = [
-                        torch.as_tensor(x, device="cuda")
+                        rt.tensor(x, device="cuda")
                         for x in (
                             I,
                             F,
@@ -167,16 +171,16 @@ def main():
                             normal,
                         )
                     ]
-                    out = torch.zeros(9, device="cuda")
-                    prev = torch.ones((1, n + 2), device="cuda")
+                    out = rt.zeros(9, device="cuda")
+                    prev = rt.ones((1, n + 2), device="cuda")
                     next_ = prev.clone()
                     kernel(*tensors, out, prev, next_, -1 if triangle else 1)
-                    coeff = out.cpu().numpy()
+                    coeff = out.numpy()
                     assert coeff[8] == 1, coeff
                     # Original two passes, with the same body-wide unknowns.
                     prev.copy_(next_)
                     kernel(*tensors, out, prev, next_, -1 if triangle else 1)
-                    factors = next_.cpu().numpy()[0]
+                    factors = next_.numpy()[0]
                     aa = float(factors[n])
                     bb = float(factors[n + 1])
                     shape = (*m.bodies[0].primitives, *m.bodies[0].convex_parts)[0]
@@ -210,7 +214,7 @@ def main():
     result = dict(
         status="pass", cases=cases, samples_per_path=51, minimum_gap_m=minimum
     )
-    path = Path("results/primitive-geometry-attempt/dat.json")
+    path = Path(sys.argv[1] if len(sys.argv) > 1 else "build/checks/primitive-dat.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2))
     print(result, flush=True)

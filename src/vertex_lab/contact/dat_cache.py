@@ -1,18 +1,21 @@
 """Incremental primary groups; clean cache pages never move."""
 
 # ruff: noqa: E741
-from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
+
+from vertex_lab.aot.declarations import variants
+from vertex_lab.common.arguments import view
 from vertex_lab.common.device import warp_increment
-from vertex_lab.contact.search_cache import pair_dirty
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.shape_bounds import local_pair_radius
 
 
 @T.macro
 def retain_row(Canonical, Raw, Queue, Counts, Control, Failure, w, e, primary, cap):
-    counters = T.make_tensor(Control.access_ptr("rw", offset=w * 6), (6,), "int32")
-    group_counts = T.make_tensor(Counts.access_ptr("rw", offset=w * Counts.shape[1]), (Counts.shape[1],), "int32")
+    counters = view(Control, (6,), offset=w * 6, dtype="int32")
+    group_counts = view(
+        Counts, (Counts.shape[1],), offset=w * Counts.shape[1], dtype="int32"
+    )
     reserved = T.alloc_local((1,), "int32")
     order = T.alloc_local((1,), "int32")
     warp_increment(counters, 1, reserved)
@@ -28,10 +31,31 @@ def retain_row(Canonical, Raw, Queue, Counts, Control, Failure, w, e, primary, c
         T.atomic_or(Failure[w, 2], 5)
 
 
-@variants((False, 128))
-def group_commit_program(wide=False, tile=128):
-    worlds, n, ni, cap, groups, nodes, pages = (
-        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "nodes", "pages")
+@T.macro
+def pair_dirty(kind, left, right, I, Dirty, world, result):
+    result[0] = 0
+    if kind == 0:
+        result[0] = Dirty[world, left]
+        for j in T.unroll(3):
+            result[0] = T.max(
+                result[0], Dirty[world, I[I[Field.surface_tri_indices] + 3 * right + j]]
+            )
+    else:
+        for j in T.unroll(2):
+            result[0] = T.max(
+                result[0],
+                Dirty[world, I[I[Field.surface_edge_indices] + 4 * left + j + 2]],
+            )
+            result[0] = T.max(
+                result[0],
+                Dirty[world, I[I[Field.surface_edge_indices] + 4 * right + j + 2]],
+            )
+
+
+@variants((128,))
+def group_commit_program(tile=128):
+    worlds, n, ni, cap, groups, nodes, pages = T.dynamic(
+        "worlds n ni cap groups nodes pages"
     )
 
     @T.prim_func
@@ -59,15 +83,22 @@ def group_commit_program(wide=False, tile=128):
             t = T.get_thread_binding()
             lane = t % 32
             warp = t // 32
-            I = T.make_tensor(ArgAllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
+            I = view(ArgAllI, (ni,), offset=w * ni, dtype="int32")
             dirty_mask = T.alloc_shared((32,), "int32")
             if Control[w, 0] != 0:
                 for stripe in T.serial(8):
                     bucket = stripe * 128 + t
                     bucket_dirty = T.alloc_var("int32", init=0)
-                    for v in T.serial(T.ceildiv(bucket * n, 1024), T.ceildiv((bucket + 1) * n, 1024)):
+                    for v in T.serial(
+                        T.ceildiv(bucket * n, 1024), T.ceildiv((bucket + 1) * n, 1024)
+                    ):
                         bucket_dirty = bucket_dirty | Dirty[w, v]
-                    bits = T.call_extern("uint32", "__ballot_sync", T.uint32(4294967295), bucket_dirty != 0)
+                    bits = T.call_extern(
+                        "uint32",
+                        "__ballot_sync",
+                        T.uint32(4294967295),
+                        bucket_dirty != 0,
+                    )
                     if lane == 0:
                         dirty_mask[stripe * 4 + warp] = T.int32(bits)
                 T.sync_threads()
@@ -93,7 +124,12 @@ def group_commit_program(wide=False, tile=128):
                         affected = T.alloc_var(
                             "int32", init=T.int32(Control[w, 5] != 0)
                         )
-                        affected = affected | T.call_extern("int32", "__any_sync", T.uint32(4294967295), (Mask[w, primary, lane] & dirty_mask[lane]) != 0)
+                        affected = affected | T.call_extern(
+                            "int32",
+                            "__any_sync",
+                            T.uint32(4294967295),
+                            (Mask[w, primary, lane] & dirty_mask[lane]) != 0,
+                        )
                         if lane == 0:
                             Changed[w, primary] = affected
                         if Control[w, 5] != 0:
@@ -143,9 +179,7 @@ def group_commit_program(wide=False, tile=128):
 
 @variants((256,))
 def group_prefix_tiles_program(tile=256):
-    worlds, cap, groups, pages = (
-        T.dynamic(x) for x in ("worlds", "cap", "groups", "pages")
-    )
+    worlds, cap, groups, pages = T.dynamic("worlds cap groups pages")
 
     @T.prim_func
     def main(
@@ -209,9 +243,7 @@ def group_prefix_tiles_program(tile=256):
 
 @variants((256,))
 def group_prefix_offsets_program(tile=256):
-    worlds, cap, groups, pages = (
-        T.dynamic(x) for x in ("worlds", "cap", "groups", "pages")
-    )
+    worlds, cap, groups, pages = T.dynamic("worlds cap groups pages")
 
     @T.prim_func
     def main(
@@ -257,13 +289,9 @@ def group_prefix_offsets_program(tile=256):
     return main
 
 
-
-
-@variants((False, 128))
-def group_scatter_program(wide=False, tile=128):
-    worlds, n, ni, cap, groups, pages = (
-        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "pages")
-    )
+@variants((128,))
+def group_scatter_program(tile=128):
+    worlds, n, ni, cap, groups, pages = T.dynamic("worlds n ni cap groups pages")
 
     @T.prim_func
     def main(
@@ -281,7 +309,7 @@ def group_scatter_program(wide=False, tile=128):
         triangles: T.int32,
     ):
         with T.Kernel(jobs, worlds, threads=tile) as (bx, w):
-            I = T.make_tensor(ArgAllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
+            I = view(ArgAllI, (ni,), offset=w * ni, dtype="int32")
             if bx == 0:
                 for k in T.Parallel(2):
                     Sizes[w, k] = 0
@@ -329,21 +357,28 @@ def group_scatter_program(wide=False, tile=128):
                                     bucket = ids[k] * 1024 // n
                                     bit = T.uint32(1) << (bucket % 32)
                                     active = T.call_extern("uint32", "__activemask")
-                                    peers = T.call_extern("uint32", "__match_any_sync", active, primary * 32 + bucket // 32)
-                                    merged = T.call_extern("uint32", "__reduce_or_sync", peers, bit)
+                                    peers = T.call_extern(
+                                        "uint32",
+                                        "__match_any_sync",
+                                        active,
+                                        primary * 32 + bucket // 32,
+                                    )
+                                    merged = T.call_extern(
+                                        "uint32", "__reduce_or_sync", peers, bit
+                                    )
                                     leader = T.call_extern("int32", "__ffs", peers) - 1
                                     if T.get_thread_binding() % 32 == leader:
-                                        T.atomic_or(Mask[w, primary, bucket // 32], T.int32(merged))
-
+                                        T.atomic_or(
+                                            Mask[w, primary, bucket // 32],
+                                            T.int32(merged),
+                                        )
 
     return main
 
 
-@variants((False, 128, True, False), (False, 128, True, True))
-def group_filter_program(wide=False, tile=128, aggregate=True, analytic=False):
-    worlds, n, ni, cap, groups, pages = (
-        T.dynamic(x) for x in ("worlds", "n", "ni", "cap", "groups", "pages")
-    )
+@variants((128, False), (128, True))
+def group_filter_program(tile=128, analytic=False):
+    worlds, n, ni, cap, groups, pages = T.dynamic("worlds n ni cap groups pages")
 
     @T.prim_func
     def main(
@@ -362,14 +397,12 @@ def group_filter_program(wide=False, tile=128, aggregate=True, analytic=False):
         jobs: T.int32,
         triangles: T.int32,
     ):
-        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
-        Q = T.make_tensor(ArgQ.access_ptr("rw"), (worlds * n, 3), "float32")
-        Physical = T.make_tensor(
-            ArgPhysical.access_ptr("rw"), (worlds * 14,), "float32"
-        )
+        AllI = view(ArgAllI, (worlds * ni,), dtype="int32")
+        Q = view(ArgQ, (worlds * n, 3), dtype="float32")
+        Physical = view(ArgPhysical, (worlds * 14,), dtype="float32")
         with T.Kernel(jobs, worlds) as (bx, w):
-            I = T.make_tensor(AllI.access_ptr("rw", offset=w * ni), (ni,), "int32")
-            counter = T.make_tensor(Sizes.access_ptr("rw", offset=w * 2), (2,), "int32")
+            I = view(AllI, (ni,), offset=w * ni, dtype="int32")
+            counter = view(Sizes, (2,), offset=w * 2, dtype="int32")
             points = T.alloc_shared((tile // 16, 3, 3), "float32")
             if bx == 0:
                 for once in T.Parallel(1):
@@ -475,14 +508,9 @@ def group_filter_program(wide=False, tile=128, aggregate=True, analytic=False):
                                 + 1e-6 * scale * T.max(1.0, one_norm)
                             ):
                                 index = T.alloc_var("int32", init=0)
-                                if aggregate:
-                                    reserved = T.alloc_local((1,), "int32")
-                                    warp_increment(counter, kind, reserved)
-                                    index = reserved[0]
-                                else:
-                                    index = T.atomic_add(
-                                        Sizes[w, kind], 1, return_prev=True
-                                    )
+                                reserved = T.alloc_local((1,), "int32")
+                                warp_increment(counter, kind, reserved)
+                                index = reserved[0]
                                 target = T.if_then_else(
                                     kind == 0, index, cap - 1 - index
                                 )

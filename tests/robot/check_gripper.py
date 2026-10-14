@@ -99,7 +99,7 @@ def main():
             w.set_joint_control(1, target=close)
             w.set_joint_control(2, target=-close)
         sim.step()
-        pose = np.array([w.body_pose.cpu().numpy() for w in sim.worlds])
+        pose = np.array([w.body_pose.numpy() for w in sim.worlds])
         poses.append(pose)
         snapshots = [w.joint_snapshot() for w in sim.worlds]
         error = max(abs(s["anchor_residual"]).max() for s in snapshots)

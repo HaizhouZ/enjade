@@ -1,0 +1,263 @@
+# 仓库结构化内核数据
+
+## 完整模型初始化 GPU 迁移（2026-10-15，进行中）
+
+### 追加的六项交付（2026-10-15）
+
+用户继续要求：
+
+1. [ ] 确保初始化计算全在 GPU、高效且 multiworld 复用，完成验收后 commit。
+2. [ ] 以 Franka 2fold 为后续基准，重新跑全部全场景 timing；保持输入、预算和场景范围一致，分离准备/运行/输出。
+3. [ ] 在线 Morton 改善 BVH 查询，排序 overhead 最小，优先融合与复用。不能将 refit 或初始排序冒充在线排序。
+4. [ ] 用 TileLang 替换 PCG 及 BSR 装配 CUDA，消除冗余参数，以生成代码/内存访问/寄存器/同步和实测验证性能不退步。
+5. [ ] 继续移除 CUDA-specific 数值实现；存储/图提交与算法代码的边界须明确，不以改名或外部源码注入冒充迁移。
+6. [ ] 恢复并优化 MPM 的现有 BSR 耦合推进，材料及接触都纳入整场景计时，与普通 FEM 同规模对照。当前独立 MPM VBD 已删除、MPM–FEM 构造入口显式禁用；禁止为提速恢复旧 VBD/native PCG，也不能仅测孤立材料核。
+
+执行顺序按用户六项；每阶段更新其组件合同再实现，分别保留基线/失败/修正证据。当前未全部完成，不以初始化或孤立测试关闭其余项。用户本次授权初始化验收后提交；提交信息写明实际变更、测试和遗留事项。
+
+用户要求：“继续移动，我要求是除了 urdf 读取和基本的模型加载计算检查，不要保留任何在 cpu”。不将初始化排除出范围，不以 GPU 计算后回读重打包作为迁移完成。CPU 保留输入、检查、资源配置、绑定与命令提交；显式文件/诊断输出单独标记。
+
+- [x] 参考矩阵、面积、hinge 拓扑/角度/长度、质量与物性映射由 GPU 生成。
+- [x] 模型拼接、单位转换、表面/碰撞拓扑与特征、packed 输入/初始 incidence 在 GPU 生成，删除 CPU 数值构造。
+- [x] 接触参考面积与连通标签 GPU 初始化，保留顺序。
+- [x] 刚体初始旋转速率、顶点分工和关节初态/incidence GPU 初始化。
+- [ ] 审计其余准备及应用路径，仅保留用户允许的加载/检查与显式输出边界。
+- [x] 独立 NumPy oracle、非法/空/异构/单位输入、Franka 完整抓取、初始化 timing 和无框架 wheel。
+
+依据：runtime、shell-material-api、contact-area、multi-rigid-body-proposal、robot-articulation、vocabulary；数学仍遵守 runtime、units、contact-area、robot-articulation，不更改物理定义。迁移前源文件冻结于 build/gpu-model-initialization，已有 421 帧源数据作为场景参考。各项仅通过验收后关闭；CPU01/02/03/09/10/11 未因此提前关闭。
+
+2026-10-14 用户要求：消除大段平铺 Tensor 参数，把改进扩展到整个仓库，采用类似 OOP 的结构，节省代码并便于维护。
+
+- [x] 公共结构同时定义成员、张量形状和设备参数名，支持编译期声明与主机准备，运行时不依赖 TileLang。
+- [x] 首先替换用户指出的刚体装配/归约签名、内部展开传参和运行时重复绑定。
+- [ ] 推广到模型、接触、装配和求解层，删除可合并的重复声明/参数组。
+- [ ] 更新已有消费者并验证完整声明变体、运行时 ABI、抓取及性能。
+- [x] 用户补充：不压行，保留正常排版；材料计算中的手写展开和重复准备也纳入清理。
+
+依据：precompiled-simulation-library、contact-storage、pcg、dual-state-local-pcg、multi-rigid-body-proposal 及对应数学定义。授权是代码组织和接口重构；保持数值公式、计算次序、存储、内核阶段和迭代预算。沿用 mathematical-algorithm-development 工作流。旧的 contact 3000 行预算仍由 contact-source-budget 记录，本任务不能通过迁移接触逻辑规避该预算。
+
+冻结本轮开始时所有声明变体到 build/structured-inputs/ir，后续按真实参数顺序核对 IR 和 ABI；不以结构相等代替场景回归。
+
+## 已落实的结构化接口
+
+`common/arguments.py` 提供 Tensor / Struct；组件分别在 model/data.py、solver/data.py、assembly/data.py 和 contact/arguments.py 拥有布局。构建声明和主机数据读取同一份字段定义。结构在 Python 准备／编译展开期间存在，设备没有新增指针表、打包、同步或 kernel。运行时参数按产物声明在准备阶段解析一次。
+
+26 个原平铺入口已迁移，覆盖刚体装配／状态／表面、关节、软体状态及融合过渡、顶点完成／预测、积分、平面输入、材料表／历史、六个 MPM 设备入口以及部分接触入口。平铺 main 形式从 56 个、702 项下降到 30 个、333 项；这是源码接口的统计，不是 GPU 总参数数或性能收益。仍有入口待清理，不标记“全仓完成”。
+
+主机侧 PCG、刚体、关节和双状态采用所属结构准备参数；删除重复绑定字典、每次调用的无用合并、无工作 refresh 及假 contact_prepare 阶段。通用数组／view 工具从 contact 迁至 common；接触数值逻辑未迁移出目录。
+
+## model 的实际删除与材料共用
+
+用户补充明确要求清理 model。刚体局部装配删除不被声明变体执行的旧 action、RF 和缓存分支，删除相应无用形参及运行时 RF dummy 视图。初始化继续写原 BSR 输入，实际 PCG/RF 不变。body_chunks 删除 ContactResponse 与仅用于推导尺寸的 PcgDirection，改为绑定 soft_n 标量；body_reduce 删除 PcgAction 及三个 RF 输入。对应三个变体 ABI 明确变化，无兼容层。
+
+body_math 删除仓库内无调用的 point_direction、corner_direction、block_precondition；接触和地面接触的三处刚体 Jᵀf / JᵀKJ 累加共用 project_contact，保持原循环与浮点累加次序。body_local.py 671→447，body_math.py 260→201，两文件共减少 283 行（基线是 build/structured-inputs/before-model-src）。
+
+材料表共用膜／四面体的系数归一化函数；材料状态与 prior 共用四面体准备。六项手写 prior 输出改为两个正常排版的固定循环，复用已校验的编码临时量。material_tables.py 在该项改动前后 469→369 行。正常格式化，不通过压行满足预算。MPM 的六个入口已接入 ParticleState / GridState；禁用的 MPM–FEM 耦合按之前用户要求保留，不把它重新启用。
+
+生成式材料头文件 fem_device.cuh 本轮未改写；不能把表／prior 清理描述成全部材料代码均已消除重复。仍有平铺入口和布局重复需要继续处理。旧 contact 3000 行目标仍未达成，当前按文件逐行计数为 7760 行（包含参数声明正常展开），不能宣称达标。
+
+## 验证与已发现错误
+
+冻结本轮开始时全部 227 个 TileLang 变体。最终核对：222 个原始 IR 结构相同；5 个差异是两个材料 prior 变体及三个刚体初始化变体。后者 ABI 变化已明确审查；前者展开／简化后差异为编码局部变量分配与复用，算术和输出相同。没有参数 buffer 重名。合并三处刚体投影宏未再引入 IR 差异。
+
+曾发现候选键错误复用了 slot 键布局（W,C,2 与 W,2,C），已由 IR 审查定位修正；平面局部变量与结构名冲突、漏迁移 view 导入亦已修复。保留这些失败证据，不把“结构化”当作自动正确。
+
+AOT 最终增量构建成功：227 变体、5.74 s（缓存存在，非冷构建）。此前完成 16 项回归：无编译器预编译库／独立材料及关节 oracle、BSR、W8 多尺寸、mesh/primitive 刚体矩阵、生命周期、sand/liquid 材料、AL、身份、DAT、W8 episode、四组发布、bookkeeping、曲线、Franka 420 帧。最终宏共用后重跑同一组，16 项全部通过；Franka 整份报告与 build/contact-cleanup/franka-before.json 相等，仅代表报告记录的采样，不能推断未记录的全部状态逐位一致。证据在 build/structured-inputs/verification.json 与各 log。
+
+## 性能问题保持开放
+
+最初结构化后同一 frame144（Franka45、44 接触、20×5、RF）图计时出现 3.9%～6.6% 差距。node trace 两版均 1187 次 GPU 调用、843 次 TileLang 调用，寄存器、block/grid、shared/local 资源未变；差距也出现在未修改的原生 kernel。尚不能归因于结构封装，也不能未经复测就宣称无退化。原始图和 node trace 在 build/structured-inputs，后续用各自匹配的主机源码及产物配对复测。
+
+刚体删除的专项配对（前后均为匹配的主机源码＋产物，两个相反顺序，各 21 次图回放）：5.441506→5.205310 ms；反向组旧版 4.990865、当前 5.199522 ms。两组方向相反，没有得到稳定加速或无退化的充分证据；性能问题保持开放，不能平均掩盖差异。首轮旧主机对照误由示例的 sys.path 导入当前源码，触发缺少旧 choices 错误，未产生有效 trace；改为复制示例、固定旧源码根后上述两组成功。文件为 model-before/after-frame144-0/1.*。
+
+静态检查：ruff check src、compileall、git diff --check 通过。results 目录无修改。未提交为全仓清理或 3000 行目标已完成。
+
+补充 model 主机清理：关节运行时删除 action 分派与恒定 init 的模式判断，仅准备并运行 initialize；独立 joint action 设备变体仍由已有矩阵 oracle 使用，不将其冒称生产 PCG 路径。该主机清理后重跑 420 帧抓取通过，整份报告仍与基线相等。材料额外检查 check_membrane_geometry 共 214 案例通过（common/math 共享公式的 FP64 能量／力／作用核对，非直接 native header 验证），输出在隔离工作目录，未改 results。
+
+## 原生存储与流（2026-10-15）
+
+用户最终范围：项目的源码、测试、示例、工具全部去掉 Torch，使用 TVM / TileLang，不允许 DLPack 互操作。用户随后明确接受 TileLang 上游必需的编译器依赖。保留 Model / Simulation 用户接口，不更改数值公式、计算顺序或 GPU 求解阶段；不构造另一套 GPU 算术库。
+
+最初提出过 DLPack 共享方案，已被用户否决并完全作废。最终实现不进行 DLPack 导入／导出，直接把原生 ffi.Tensor 传给预编译入口。
+
+- [x] 使用 AOT 随包的 TVM runtime 分配、复制和管理持久显存，运行时不导入 TileLang / TVM 编译器。
+- [x] native Tensor::as_strided 元数据视图保留所有权，直接传原生 Tensor；仅离线增加视图、地址和显式流复制的 C++ 导出，不增加 GPU 计算 kernel。
+- [x] 基本流由 TVM runtime 创建／同步／释放；已有 CUDA bindings 负责图捕获、回放、销毁和条件图。视图和图参数在准备阶段创建，保持生产 GPU 阶段。
+- [x] src、examples、scripts、tests 中没有直接 Torch 导入或调用。测试夹具使用原生 Tensor；CPU 参考计算／断言使用 NumPy；输入快照从 .pt 改为 NPZ 数组与 JSON 元数据，不提供旧格式读取回退。
+- [x] 项目的运行依赖和显式构建声明中移除 Torch 与 torch-c-dlpack-ext；TileLang 0.1.14 自身仍强制依赖两者，仅随离线编译器安装，未修改上游包或制造框架替身。
+- [x] 无框架存储／流／图／别名生命周期检查、核心 oracle、完整 Franka420 及独立 wheel 安装运行验证。
+
+原生 Tensor 类只增加存储视图与显式传输操作；不实现 GPU 算术、求导或高级索引。CPU 诊断导出 NumPy 后处理。普通连续 D2D 复制使用原生 Tensor::CopyFromTo 的显式流参数；TVM 的普通注册复制入口固定使用默认流，不能拿来替换图内复制。
+
+迁移中发现并修复：本地上传辅助函数与模块名冲突；空的非连续视图被传入只接受连续张量的字节复制；编译器导入会覆盖 FFI 的 Python Tensor 类型注册，现对原生分配／视图确保类型；最新 nvidia-nvtx 的库布局已变，改从其发行包清单查找实际库。独立安装验证发现后者，不能由开发环境中恰好存在的旧库掩盖。
+
+TVM-FFI 0.1.12 会探测可选 Torch。无框架测试用 ImportError 模拟该包不存在，并检查 sys.modules 没有 Torch；这不是生产导入拦截。最终另建真正未安装 Torch、TileLang、TVM 编译器的干净 venv，只安装 wheel 及其声明依赖和 robot 可选依赖，验证实际独立分发，不把开发环境的导入拦截当作安装验证。
+
+验证证据在 build/native-storage：native-runtime、full-library、BSR、mesh/primitive 刚体矩阵 oracle、生命周期、W8 多尺寸及其他接触/DAT/oracle 日志。full-library 的 227 变体运行验证无编译器导入／子进程；W8 是八个独立 PCG batch，不宣称单个 PCG kernel 支持八世界。材料 sand/liquid 独立 oracle 通过，不重新启用用户要求删除的 MPM VBD 求解器。迁移旧测试的历史接口时，清理了已删除的 reset/响应 mask 调用，并对现有 batch 布局逐个检查生命周期。
+
+wheel 构建成功，最新增量构建为 227 变体、5.92 s（已有缓存，非冷构建）。干净环境运行实际安装包的 Franka45，20×5+RF、420 帧完成，整份采样报告与 build/structured-inputs/franka.json 相等；所有 vertex_lab 模块和内核产物均来自 site-packages。运行中显式封禁 DLPack 导入／导出。证据：wheel-build-final.log、wheel-install.log、wheel-smoke.log、wheel-grasp.json 和 clean-wheel.py。
+
+性能用同一进程交替执行冻结旧源码和当前原生存储源码，各 21 次，Franka45 第 144 帧、44 接触、20×5+RF：图执行中位数 5.211608 → 5.122327 ms；平均数 5.351989 → 5.292037 ms。测量前接受位置逐位相同。该工作负载未见退化，不据此宣称密集接触加速。paired.nsys-rep / paired.sqlite / paired.timing.json 保存原始依据。之后只修正原生存储类型／空视图及 NVTX 主机加载，未增加 GPU 阶段。
+
+另一个已有测试 check_contact_identity_routes 仍在第一帧触发 PCG diagnostic [[1,0,0]]。已用迁移前冻结源码和当前源码分别运行相同独立夹具，二者在同一帧报相同错误；没有删除或放宽该检查，也不将全套测试宣称为全部通过。证据：route-before.log、route-current.log、route_fixture.py。该旧用例的动力学／求解诊断未在此次去除 Torch 的任务中修改。
+
+源码清理的其他开放项（全仓结构化推广、contact 3000 行预算）仍按上文与 contact-source-budget 保留未完成状态，此处仅完成原生运行与去除项目自身 Torch 的范围。
+
+## outer 数据流审计（2026-10-15）
+
+针对用户担心 plan 在每个 outer 进行 CPU 往返，核对调用链：build_compact_static_plan 由 CompactLocal 构造调用，material_plan 由 PCG 构造调用；初始化／显式重建会执行，不在 outer 循环。每帧 material_prepare 是 GPU tables/prior 入口，不是 CPU material_plan。当前 CPU plan 存在初始化回读后再上传，不应将其描述为每轮 outer 的开销。
+
+实际运行 Franka45、20×5+RF：初始化后封禁 Tensor.numpy/cpu/item/__array__、主机数据 copy_ 上传及三个静态 plan 构建入口。eager _advance、图预热／捕获及回放通过，未触发这些入口。该审计覆盖此初始帧执行，不代替完整场景所有分支覆盖。证据为 build/native-storage/audit_outer_transfers.py / audit_outer_transfers.log。公开 step 在 outer 全部结束后仍同步并回读状态；示例控制／显式导出还存在 CPU 处理，这些与 outer 内 GPU 求解应分开报告。
+
+## 全仓 CPU 计算清点（2026-10-15）
+
+用户追问 Morton 和其他残留 CPU 计算，授权本轮清点；不以清点代替此前已接受的 GPU 迁移。静态扫描 src/vertex_lab，24 个 Python 文件仍引用 np；此数包含类型、输入校验、主机分配及禁用路径，不等于 24 条热点或 24 个每帧算法。按职责将可运行主链及模型准备的 CPU 派生计算归并为下列 12 组，原始函数位置在 build/native-storage/host-inventory.json。未把所有 NumPy 词匹配当作设备回读。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+| --- | --- | --- | --- | --- | --- | --- |
+| CPU01 | scope | 网格参考几何、质量、边拓扑仍 CPU 计算 | model/model.py:Model.mesh；model/cloth.py:area_lumped_mass/map_plate_bending | GPU 准备派生几何，保持参考值和拓扑编号 | done | |
+| CPU02 | scope | URDF 固定链接合并、惯量及 primitive 静态几何仍 CPU 计算 | model/robot.py:load_urdf；model/primitive.py:bounds/pack_geometry | 文件解析留主机，派生几何按 GPU 准备接口迁移 | open | |
+| CPU03 | scope | Morton 和可选顶点空间重排仍 CPU | contact/morton.py:morton_order；common/packing.py:reorder_model | GPU 排序，保留 ID 的稳定次序；color_spatial 不是当前默认路径 | done | |
+| CPU04 | scope | 初始 BVH 中心、轴选择、递归建树和层次表仍 CPU | contact/morton.py:build_tree；solver/runtime.py:World.__init__ | GPU 初始构建；动态 refit/查询已经是 GPU，不混作此项 | done | |
+| CPU05 | traffic | 查询编排、子树区间及父节点表仍 CPU，部分先下载 GPU 树再上传 | contact/morton.py:query_order/build_query_plan；contact/dat_search.py:GroupedCache.query/SearchCache.__init__ | 在 GPU 树上生成调度表 | done | |
+| CPU06 | scope | 几何／材料去重、尺度和代表索引仍 CPU | assembly/plan.py:build_storage_plan/build_compact_static_plan | GPU 去重和缩放，明确初始化元数据和容量管理 | done | y |
+| CPU07 | traffic | BSR 静态材料记录、邻接和贡献者索引仍 CPU，表先下载后上传 | assembly/plan.py:material_plan；solver/pcg.py:PCG.__init__ | 直接 GPU 生成现有装配输入，不改累加顺序 | done | y |
+| CPU08 | scope | PCG 初始支撑位图、分配器状态和工作划分仍 CPU | solver/pcg.py:PCG.__init__ | GPU 初始化数据；主机保留发射所需尺寸／资源配置边界 | done | |
+| CPU09 | scope | 接触参考面积、连通分组仍 CPU | contact/contact_state.py:build_contact_areas | GPU 面积和连通分量准备 | done | |
+| CPU10 | scope | 刚体／关节初始变换、连接索引、初始关节几何仍 CPU | model/body_runtime.py:RigidBodies.__init__；model/joint_runtime.py:Joints.__init__ | GPU 初始化，保留状态定义 | done | |
+| CPU11 | frame | 示例重力前馈以及部分 FK/IK/轨迹生成仍 CPU | examples/franka_cloth.py:gravity_efforts/targets；franka_fold.py；franka_pour.py | 动态反馈留 GPU；预生成轨迹与逐帧反馈分开标明 | open | y |
+| CPU12 | frame | 导出、统计、显示及 step 状态解释仍 CPU | solver/runtime.py:*_snapshot/positions/step；common/viewer.py；示例统计 | 按需显式导出，GPU 先归约统计，统一错误状态边界 | open | y |
+
+CPU01–CPU10 为初始化／模型更新工作，CPU11–CPU12 为应用调用或帧级工作，不是在每个 outer 执行。输入校验、dtype/shape 元数据及纯文件编解码另存在主机操作，不冒称 GPU 数值工作。保留但不能推进的 MPM 准备、表面细分、网格坐标和质量构造仍使用 NumPy，另列为禁用路径残留，不将其算作当前 Franka 稳态成本，也不借此重新启用 MPM。
+
+本轮没有迁移或删除以上实现；前一阶段完成的是项目自身 Torch 依赖替换，不是全 GPU 准备链。已接受的四项迁移仍未完成，不标记完成。
+
+补充在线 Morton 核对：当前并未实现在线 Morton 重排。contact/morton.py:morton_order 只用于初始化 query_order 和可选静态空间编排；World.__init__ 中的 build_tree 是最大跨度轴的稳定中位数递归划分，不是 Morton LBVH。SearchCache.refresh 的 force 分支仅 refit，其他分支 grow 后查询；均不修改树拓扑或重新生成 Morton key。不能将 GPU 动态包围盒更新描述成在线 Morton 重建。代码依据为 solver/runtime.py:World.__init__、contact/morton.py:build_tree/query_order、contact/dat_search.py:SearchCache.refresh。
+
+Morton 实际作用验证：Franka45 的 2323 个碰撞查询顶点均有关联三角片，孤立点为 0。将 morton_order 替换成完全倒序的 IDs 后，query_order 最终输出仍逐项相同。原因是有关联顶点重新按叶序 rank / ID 排列，Morton 结果仅用于孤立点。故当前该场景的 Morton 计算是冗余初始化工作，既不是在线重排，也没有影响最终初始查询顺序。该发现细化 CPU03，仍为 open，未改生产实现。证据：build/native-storage/audit_morton_effect.py / audit_morton_effect.log。
+
+## HPC GPU 计算迁移（2026-10-15，用户明确授权）
+
+用户明确要求几乎所有计算移到 GPU，因为 HPC 的 CPU 资源极少。本项 supersedes 原来允许 CPU 计划构建的准备边界；不更改物理数学、RF、DAT、接触身份、累加顺序及外层预算。CPU 负责读取输入、分配／绑定／提交命令和显式结果输出。设备工作结果不得经 NumPy 计算后上传；初始化所需容量计数必须明确标记，不能混成每步状态回读。用户典型 HPC 顶点／世界规模已异步询问，未回复前继续处理与规模无关的基础设施。
+
+- [x] 禁止 GPU Tensor 隐式转 NumPy；显式导出有明确边界，设备推进启动验收封禁主机转换。
+- [x] GPU 生成几何／材料的去重、尺度与代表索引。
+- [x] GPU 生成 BSR 初始材料记录、邻接与贡献者索引，消除设备表下载后上传。
+- [x] GPU 初始化支撑位图、分配器状态及与数据规模相关的工作表。
+- [ ] GPU 构建初始空间结构与查询编排；在线 Morton 重排必须真正驱动空间结构，不能仅计算无效键。
+- [ ] GPU 准备网格参考几何／质量／拓扑、接触面积连通组及刚体／关节派生状态。
+- [ ] GPU 执行依赖当前状态的控制／重力前馈，常规推进不读回姿态。
+- [ ] GPU 归约运行统计、显式按需导出；保持错误锁存行为。
+- [ ] 独立索引与矩阵 oracle、初始化／steady timing、完整抓取和实际无 Torch wheel 验证。
+
+相关合同：runtime、precompiled-simulation-library、pcg、local-only-pcg、runtime-search、contact-area、multi-rigid-body-proposal、robot-articulation。数学依据为 runtime、membrane-tangent、dual-state-dat、robot-articulation；本项不授权修改物理方程。原 CPU 清点 CPU01–CPU12 保持 open，只有迁移及验证完成才闭合。
+
+用户补充确认：不论 world 数，关键要求是 graph 启动后完全由 GPU 操作，先按 Franka 规模实现。优先验收单次发射的多步设备图，包括设备时钟、轨迹／重力控制、原物理子步链、错误锁存和退出；禁止每步 Python 循环、同步／回读／控制上传。初始化 GPU 迁移仍保留为另一项 open，不拿它替代运行期 CPU 工作清除。
+
+设备多帧图补充验证发现嵌套 outer WHILE 的条件句柄只在整个 graph 发射时恢复默认值；上一物理帧退出为 0 后，下一帧原来的 outer 状态 reset 没有同步恢复该句柄，导致少做 outer。先记录并更新 runtime 合同，再修复为复用原 outer reset kernel 同时设置句柄；不增加 reset kernel，不改变停止条件。该问题由串行／并发双 world、每帧两个子步与原单帧 graph 的逐位轨迹对照触发，不能以放宽比较消除。
+
+### HPC 设备运行已落地的范围
+
+新增 `Simulation.capture_run` / `DeviceRun`：准备阶段复用原 `_advance` 捕获条件 WHILE；`launch(N)` 一次异步发射，设备累计帧号，依次执行控制、原物理子步链、错误锁存和循环退出。默认 record=0 不增加录制内核；启用 record=N 才增加设备轨迹与接触归约。所有具名绑定在准备时展开，运行图没有 Python 每帧分发、plan 重建或 CPU 状态判断。重复发射时设备时钟连续；跨流在 GPU 串接依赖；reset／重建／材料和预算变化拒绝旧图，普通 step 不可绕过设备时钟。图预热／捕获在 finally 中恢复原持久状态。
+
+JointTrajectory 在 GPU 插值关键帧、计算有限差分目标速度和原来的树重力前馈，原始关键帧及质量只上传一次；后代次序由 GPU 生成。Franka cloth 示例改为一次发射，结束后显式导出，再生成离线报告。禁止 GPU Tensor 的隐式 NumPy 转换；显式 CPU Tensor 转换保留为已选定的输出边界，GPU Tensor 复制仍直接设备复制。
+
+| 验收 | 结果 | 证据 |
+| --- | --- | --- |
+| 时钟连续、记录容量、reset 失效、非有限状态首帧停止、启动封禁回读／同步／主机物理与控制调用 | pass | tests/performance/check_device_run.py；build/gpu-prepare/device-validated.log |
+| 双 world 串行／并发、每帧两子步、嵌套 outer WHILE、跨流连续启动，与单帧图逐位对照 | pass；修复条件句柄逐次 reset | 同上 |
+| GPU 关键帧／速度／重力前馈独立 FP64 oracle、非法关键帧 GPU 检查 | pass | 同上 |
+| Franka45，2323 总顶点、2025 布点，20×5+RF，420 帧一次发射，300–420 帧双指载荷／抬升 | pass | franka-final.json/.npz |
+| 完整 CPU 控制旧例与设备控制：421 帧 q／pose | 逐位相同；控制最大差 5.33e-14 | franka-cpu/trajectory.npz；franka-example/trajectory.npz |
+| 旧示例额外物理检查 | startup_rest、cloth_strain 在旧 CPU 和新 GPU 两版均失败；其他检查相同；未改阈值和动力学 | franka-cpu/report.json；franka-example/report.json |
+| 既有 outer gate、BSR+RF／8 world 隔离、235 原生库查询／材料／关节 oracle、无框架原生存储 | pass | outer-gate-final.log、bsr.log、full-library.log、native-runtime.log |
+| wheel 在真正未安装 Torch／TileLang／TVM 编译器的 venv，封禁 DLPack，GPU 多帧回归 | pass；实际安装包物理轨迹逐位一致，不以开发环境替代 | wheel-final-build.log、wheel-final-install.log、clean-wheel.py |
+
+独立 GPU 接触摘要只用于记录，不反馈求解。它按 live slot 行做 FP32 归约，导出摘要不承诺逐位相同；完整物理位置／姿态／控制／关节状态必须逐位相同。无框架 wheel 与源码比对中，body load／force 全记录最大绝对差约 7.63e-6／1.53e-5 N，保举双指最大差约 5.96e-8 N；物理轨迹全帧逐位相同。增加末帧独立 NumPy 快照归约 oracle，不通过放宽物理轨迹断言掩盖摘要差异。
+
+Nsight 单次完整 420 帧，初始化和最终导出不计入范围：
+
+| 路径 | host 范围 ms（包含显式等待完成） | GPU graph 总 ms | 平均每帧 GPU ms | graph 发射 | 数据拷贝 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 旧 CPU 控制／逐帧 step | 3181.479 | 2719.321 | 6.475 | 420 | 840 次 D2H，122640 B |
+| 设备循环，无录制 | 2574.558 | 2574.311 | 6.129 | 1 | 0 |
+| 设备循环，含全轨迹与接触摘要 | 2616.210 | 2615.886 | 6.228 | 1 | 0 |
+
+原路径还含 1680 次 stream sync、420 次 device sync；设备路径只有测试末尾主动执行的 1 次 device sync，启动前写步数的 1 次 memset。这里比较整段同一运动，不把稀疏与密集帧混称同一负载。单次测量不宣称普适加速，且并非把全部 CPU 初始化工作迁走。raw profile-{cpu,gpu,gpu-record}.nsys-rep/.sqlite、timing.json、profile_run.py 保存于 build/gpu-prepare。
+
+状态：GPU Tensor 隐式下载防护、Franka 的运行期 CPU 控制和多帧 GPU 生命周期已完成；CPU01–CPU10 初始化 plan／BVH／参考几何迁移、在线 Morton、其他应用的 CPU FK/IK／控制仍 open。CPU12 中显式输出属于调用者选择；常规设备推进已不需要逐帧状态输出。contact 3000 行预算及全仓其他清理目标仍 open，不借本阶段完成关闭。
+
+### 用户授权 plan / BVH 初始化迁移（2026-10-15）
+
+用户明确要求将两者移到 GPU：先保持原有排序、树划分和材料／BSR 累加顺序，不更换空间算法或数学。准备阶段派生数组全部设备生成；不再下载材料／树／索引表后做 CPU 计算。允许构造器读取固定长度的容量／错误元数据用于现有精确分配和 ABI 尺寸，必须单独记录，不得混成物理状态回读；不以过量预留稀疏矩阵和逐轮空洞遍历换取无计数回读。
+
+- [x] GPU 几何／材料去重、尺度、代表映射与元素记录。
+- [x] GPU BSR 元素 ABI、静态邻接、贡献者及初始支撑／分配器数据，删除整表下载。
+- [x] GPU 稳定中位数 BVH 构造、层级、父节点与查询编排，保持原始树逐项一致。
+- [x] 独立 CPU 索引／树 oracle、空／重复／异构输入、完整 Franka 轨迹、初始化与稳态 timing、无框架 wheel。
+
+GPU 初始化迁移实现核对：CPU04/05/06/07/08 的当前生产准备链已移到 GPU；固定中位数树形仍由输入叶数定义，最长轴和稳定排序在设备决定，节点／escape／层级／parents／VT/EE QueryPlan 均不读回。原 CPU spatial 实现及 plan 的 CPU 参考代码仅移至 tests/performance/preparation_oracle.py，用于独立对照；生产 contact/morton.py 已删除。build_storage_plan 中没有消费者的独立物性打包表一并删除，不在 GPU 重建冗余数据。
+
+GPU 稳定字典序归并排序、分层前缀扫描、位模式去重与 compaction 共用 common/preparation。材料和 BSR 直接输出原 ABI，包括 FP32 重建舍入、种类／元素／顶点角点／块贡献者原顺序。CPU 不再下载 GeometryScale、MaterialScale、Geo/Mat、AllI、AllF 或 BVH 表构建计划。PCG 初始 bits/degrees、contact offsets/reserve、buddy arena、行区间和逐 DOF start/size/bounds 也由 GPU 生成；主机仅做形状／设备 SM／共享内存占用配置。每个 compact batch 有三次固定长度初始化元数据读取（10、3、3 个 int32，共 64 B），只用于紧凑分配、错误检查和原有容量公式；与物理图运行的零回读分开计量。BVH／parents／query plan 无结果回读。
+
+独立初始化 oracle 已通过：稳定排序／扫描／unique（含空和 128 边界）、0–3000 叶的两种 primitive arity 的完整树／层级／parent、孤立 VT Morton／leaf 顺序与 EE 子树区间、三个物性不同 world 的代表／尺度／元素 ABI／CSR incidence／块来源、非有限材料拒绝，以及 buddy 状态与原 PCG 分块。封禁准备接口下载任何表，只允许上述固定长度 int32 元数据。命令：tests/performance/check_gpu_preparation.py。证据：build/gpu-initialization/preparation-final.log。
+
+完整 Franka45 20×5+RF、420 帧一次设备发射通过。与迁移前保存的 franka-before.npz 比较，421 帧 positions/poses/controls/joint_states/joint_errors 全部逐位一致，未修改物理公式和求解阶段。时钟、错误停止、记录容量、reset、跨流、多 world 和嵌套 outer 回归通过。证据：device-final.log、franka-final.json/.npz。
+
+此前 GPU 初始化初编译暴露了 TileLang 不接受 tuple 遍历、无符号索引简化和 fragment 归约布局约束；均在离线内核实现中修复，不添加运行时 JIT 或 CPU fallback。保留 build-*.log、compile-probe.log 等原始失败和后续通过证据。初始化／稳态 Nsight、完整既有 oracle 和实际 wheel 验证继续在下方记录后再关闭本轮清单。
+
+本轮最终验收：
+
+- [x] GPU 几何／材料去重、尺度、代表映射与元素记录。
+- [x] GPU BSR 元素 ABI、静态邻接、贡献者、初始支撑／分配器／DOF 工作表，删除整表下载。
+- [x] GPU 稳定中位数 BVH、层级、parents、VT/EE query plan；原始节点与排序不变。
+- [x] 初始化独立 oracle、空／重复／异构物性／非法输入与 proxy 拒绝、完整 Franka 逐位轨迹、Nsight、既有回归与实际 wheel。
+
+最终构建 281 个原生变体。preparation-final.log、bsr.log、full-library.log、native-runtime.log、outer-gate.log 和 wheel-device.log 通过；全仓 Ruff、compileall、git diff --check 通过，干净 venv 的 pip check 通过。wheel 中没有安装 Torch／TileLang／TVM 编译器，运行封禁 DLPack；所有 vertex_lab 模块来自 site-packages，完整物理轨迹与源码运行逐位一致。wheel-build.log、wheel-install.log、clean-wheel.py 保存证据。
+
+Nsight 冷初始化（模型原始输入已构造，额外在测量组件末尾同步以确定归属）：三角／边 BVH 分别 281 次 GPU 发射，kernel 时间和 0.984／1.082 ms，主机范围 9.371／8.214 ms，回读均为 0；compact plan 为 90 次发射、GPU 0.339 ms、主机范围 4.135 ms、仅回读 40 B；BSR material plan 为 91 次发射、GPU 0.923 ms、主机范围 4.449 ms、仅回读 24 B。整个 Simulation 初始化主机范围 1506.414 ms，GPU kernel 时间和 3.446 ms；该整体还包含首次产物加载、输入／模型准备和绑定，不把它称作全 GPU 初始化或 GPU 启动速度。profile.nsys-rep/.sqlite、initialization-timing.json 保存原始依据。
+
+稳态单次完整 420 帧 GPU 图 2677.041 ms（平均 6.374 ms/帧），不与先前不同测量条件直接相减宣称退化／加速。进一步在同一进程交替执行已冻结的旧 wheel（CPU 准备、GPU 多帧运行）和当前源码：均推进到相同 Franka45 第 144 帧，位置逐位一致，恢复同一冻结状态后各测 21 次。旧／新均值 5.543101／5.558283 ms，中位数 5.484542／5.577887 ms；均值差 +0.015182 ms（约 0.27%）。当前未增加任何每帧数值／准备阶段，不据此宣称稳态加速或密集帧 7 ms 达标。证据：paired.py、before-package（冻结旧 wheel）、paired.nsys-rep/.sqlite/.timing.json。
+
+本轮仅完成上述 plan／BVH 及关联工作表的 GPU 准备；CPU01/02/09/10 的模型原始参考量／URDF／面积与刚体关节建模派生工作、可选物理顶点重排、其他应用控制和在线 Morton 仍 open。此前 contact 行数与物理诊断开放项不因此关闭。保留原数学、累计次序、原高速三角片／无 GJK primitive／BSR+PCG 主链；不新增生产 CPU fallback。
+
+用户反馈“这部分工作变得非常慢，这不好”。继续本轮性能修正，不以 GPU kernel 时间和代替初始化延迟。已确认首版每棵 BVH 有 281 次准备发射：每层对全体 primitive 从单元素归并，且重复扫描节点生成 refit 层级。授权范围内减少准备发射：固定块内稳定排序作为归并起点，小子树在其原 CTA 内排序，refit 位置在建树时直接生成；保持最长轴、稳定 tie、原节点／查询次序和所有数值行为。并按旧 wheel / 当前代码同条件测初始化与运行，分离首次加载、输入准备和设备计算。
+
+进一步核对完整初始化的 CUDA API：热初始化出现 109904 次 cuMemsetD32Async，主机 API 时间和约 399 ms，整体约 1.49 s；库加载仅约 53 ms（仅首次）。根因是原生 Tensor.fill_ 对非连续二维切片逐行递归：两棵 BVH 的上下界分别填充约 44348 行，以及 contact response_geometry[:,8:10] 的 65536 行。该既有存储行为不能归因于 GPU 物理算量。修正为对行内连续、行间有 pitch 的 32-bit 视图使用单次原生二维异步 memset；严格保留切片外数据、当前流、图捕获及原有位模式，不增加临时数组或数值 kernel。
+
+### 初始化发射开销修正验收
+
+采用固定 128 行块内稳定 bitonic 排序作为全局归并起点；BVH 子树的最大叶数不超过 128 时，在原建树 CTA 内完成排序。原叶位置直接写 leaf map，满 internal 层按 job 顺序写 refit map，最后 internal 层按 first-job 写紧凑位置；不再逐层扫描全树。树／refit／query oracle 和完整 421 帧物理输出保持逐位一致。每棵 Franka BVH 的准备发射从 281 次减到 64 次，compact plan 从 90 次减到 62 次，BSR material plan 从 91 次减到 63 次；全部初始化 GPU 发射从 770 次减到 273 次。主因仍是随后消除的逐行 storage.fill_ 主机循环，不把准备 kernel 减少冒称解决了全部 1.5 秒。
+
+初始化 slow path 已修正：对行内连续、pitch 覆盖行宽的二维 32-bit 视图，用原生 cuMemsetD2D32Async 一次完成，不再对 109884 行分别调用 D32。原来的 109904 次 D32 变为 20 次 D32 + 5 次 D2D32，切片外数据、当前流和 graph capture 不变。原生 alias/捕获回放测试新增直接验证。
+
+同输入 Franka45、模型原始输入预先构造，Nsight 测每进程三次 Simulation 构造，各组件末尾显式同步保证归属：
+
+| 实现 | 第一次构造 ms | 后两次构造 ms | 两棵 BVH kernel 数 | compact / BSR plan kernel 数 |
+| --- | ---: | ---: | ---: | ---: |
+| 冻结旧 wheel：CPU plan/BVH，原逐行 fill | 2028.766 | 1881.807 / 1958.814 | 0 / 0 | 0 / 1 |
+| 首版 GPU plan/BVH，原逐行 fill | 1506.414 | 未测 | 281 / 281 | 90 / 91 |
+| 块排序／直接 refit map，原逐行 fill | 1569.219 | 1488.332 / 1491.125 | 64 / 64 | 62 / 63 |
+| 块排序／直接 refit map，加 pitched fill | 140.889 | 80.411 / 77.000 | 64 / 64 | 62 / 63 |
+
+最后一版首次内核库加载 45.198 ms。原生 CPU plan/BVH 是冻结的 before-package；纠正测量脚本先导入 fixture 导致 src 抢占旧包的错误后，使用 setup-before-correct.nsys-rep。最早误标 before 的 setup-before / setup-comparison.json 保留为失败测量，不用于结论；两个被测对象相同，不能作旧／新比较。最终有效证据为 setup-before-correct、setup-optimized、setup-final-comparison.json 和修正后的 profile_setup.py。warm 与 cold 区分，模型文件解析和原始模型构建不计入这里的 Simulation 构造范围。
+
+最终构建为 280 个变体（删除两种旧 refit-map 扫描程序、增加一个共用块排序程序）。preparation-sort.log、native-pitched.log、full-library-optimized.log、bsr-optimized.log、outer-gate-optimized.log 通过；device-pitched.log 的完整 Franka420 通过，franka-pitched.npz 与迁移前 franka-before.npz 的 positions/poses/controls/joint_states/joint_errors 全部逐位相同。wheel-optimized-build.log / wheel-optimized-install.log 记录最新包，真实无 Torch／编译器 venv 的最终结果在 wheel-optimized-device.log。不把本次初始化降低解释成稳态密集帧加速；原 outer 工作链未增加数值阶段。
+
+### 模型初始化与 multiworld 验收（2026-10-15）
+
+CPU01/03/09/10 已移到 GPU：参考矩阵/面积、稳定 first-occurrence hinge 构造、四面体外表面、质量归集和 plate 系数、网格生成/物体拼接/平面与单位变换、incidence/碰撞特征/成员 mask、接触参考面积和连通分量、刚体旋转速率与分工、初始关节坐标和连接索引。连通分量用最小顶点代表；只改变标签编号，分量等价关系和下游仅基于等值的分区保持。可选物理空间排序保留原根与 Morton 顺序：根的顺序相关 union 在设备串行执行，编码/排序/重映射在设备并行；它不是在线 BVH 重建。CPU02 的 URDF 读取/固定链接及惯量、原始输入归一化/加载检查保留在用户新授权的加载边界；没有设备表下载后重算再上传。
+
+准备事务 GPU 精确比较完整数值输入，复用不可变 packed 模板、BVH、compact material 和 BSR 静态计划，以及初始 query plan。packed 输入和 query plan 的可写使用者获得独立存储，接触 slot、矩阵值、求解向量、刚体和控制始终独立。同一材料 revision 数字不足以证明相同：update_material 后重新识别完整输入，两个 world 各自更新成不同材料不会误共享。事务结束清空模板持有引用；reset 再建事务。Franka W8 实测 inputs=1、BVH=2、compact-plan=1、material-plan=1、query-plan=2，不重复构建八次。
+
+独立 model_preparation_oracle/check_model_preparation 通过：参考量与 hinge 顺序、质量及 plate 映射、连通面积、tet 边界、原 spatial permutation、多个物体/单位、非法输入、异构 world、共享只读计划/独立可写状态、同 revision 不同材料及 reset。准备封禁物理表导出，仅允许 1–10 个 int32 的容量/错误与一个显式质量摘要。迁移前后小曲面全部模型及 packed 字段、Franka45 全部模型及 packed 字段、多种解析体同体场景的 packed I/F 全部逐位相同。完整 Franka420（421 帧）positions/poses/controls/joint_states/joint_errors 与迁移前源数据逐位相同；单球/胶囊/圆柱和平放 box 双 world 的30帧、图 replay/reset 通过。
+
+存储检查中一次未追踪运行出现旧循环引用的 CUDA 分配在捕获中释放，追踪运行不复现。Graph.capture 现在暂缓自动循环 GC 并恢复原设置，避免捕获中自动 cudaFree；原生存储测试核对该保护及 pitched device copy/fill、跨流、reset、并发 world。数值 kernel 和物理阶段未改变。
+
+Nsight 完整初始化包含 URDF 加载（不是只测 Simulation）：旧快 wheel 两次 warm 为576.412/568.086 ms，其中模型495.956/487.624 ms、Simulation80.422/80.433 ms；初次 GPU 准备为102.241/102.308 ms；加完整输入鉴别和复用后的最终 W1 为116.097/115.561 ms（含测试显式 clone），模型55.126/61.685 ms、Simulation60.941/53.846 ms。W8 只构建一次模型/各类静态计划，完整381.335/511.608 ms，Simulation320.319/448.977 ms；保留两次差异，不宣称稳定成8倍加速。第一次加载 W1 496.666 ms、W8 750.837 ms。原始 report/sqlite 和 initialization-final-timing.json 在 build/gpu-model-initialization。当前主要剩余初始化成本是分配/逐 world 状态与绑定，不把它报告成物理推进成本。
+
+model-final.log、preparation-final.log、native-reuse.log、bsr-reuse.log、outer-gate-final.log、device-reuse.log 和 full-library.log 通过。实际无 Torch/TileLang/TVM 编译器的 clean venv 运行 wheel，封禁 DLPack、全部模块必须来自 site-packages，模型准备/multiworld 和完整420帧验证通过（wheel-final-test.log）；随后同 revision 缓存保护的最终打包复验继续记录。保留旧的 startup_rest/cloth_strain 与 contact_identity_routes 已知问题，不以本次相同轨迹将它们标成已修复。
+
+六项任务的第2–6项尚未完成。CPU11 中历史 fold 示例的在线二次规划/离线 IK 尚在旧工具中；后续 timing 从已保存的2fold输入加载参考轨迹，设备控制重放，不拿 CPU 规划耗时掺入 solver timing。保存/渲染/诊断为显式输出边界。禁用的 MPM–FEM 后置代码仍按此前“暂留”要求保留，不能宣称 MPM 已可推进；第6项必须重建现有BSR接口后验收。
+
+最终打包复验：wheel-verified-build/install/test.log、wheel-pip-check.log 通过；352 个变体，真实无框架环境的同 revision 不同材料、多world隔离/reset及完整420帧源轨迹逐位对照通过。第1项的实现/验证完成，下一步提交；第2–6项维持 open。

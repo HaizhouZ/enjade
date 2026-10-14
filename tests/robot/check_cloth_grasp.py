@@ -22,9 +22,7 @@ from types import SimpleNamespace
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("results/robot-articulation/cloth-grasp"),
+        "--output", type=Path, default=Path("results/robot-articulation/cloth-grasp")
     )
     cli = parser.parse_args()
     spec = importlib.util.spec_from_file_location(
@@ -40,7 +38,7 @@ def main():
     n = original.soft_vertex_count
     soft.bodies = []
     soft.rest = soft.rest[:n].copy()
-    for k in ["particle_mass", "particle_flags", "particle_colors"]:
+    for k in ["particle_mass", "particle_flags"]:
         soft.data[k] = soft.data[k][:n].copy()
     for k in ["surface_tri_indices", "surface_edge_indices", "vertex_body"]:
         del soft.data[k]
@@ -150,7 +148,7 @@ def main():
             )
         sim.step()
         q.append(w.positions())
-        pose.append(w.body_pose.cpu().numpy())
+        pose.append(w.body_pose.numpy())
         snapshot = w.joint_snapshot()
         err = float(abs(snapshot["anchor_residual"]).max() * 10)
         error.append(err)

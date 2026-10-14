@@ -50,31 +50,34 @@ def main():
         batch.body_pose[:, :, 3] = 1
         batch.body_pose[:, 0, 2] = 0.081
         prepare_probe()
-        slots.retain(False, geometry=dedup.geometry)
-        gap = (batch.body_pose[:, 0, 2] - batch.body_pose[:, 1, 2] - 0.04).cpu().numpy()
+        slots.run("retain", False)
+        gap = batch.body_pose.numpy()[:, 0, 2] - batch.body_pose.numpy()[:, 1, 2] - 0.04
         counts = dedup.heads[:, 4 * slots.cap].cpu().tolist()
         for world, count in enumerate(counts):
             assert count == 1, ("premature pair retirement", world, count)
-            positions = dedup.heads[world, 3 * slots.cap : 3 * slots.cap + count].long()
+            positions = (
+                dedup.heads[world, 3 * slots.cap : 3 * slots.cap + count]
+                .numpy()
+                .astype(np.int64)
+            )
             got = (
                 dedup.heads[world, : 2 * slots.cap]
-                .reshape(slots.cap, 2)[positions]
-                .cpu()
                 .numpy()
+                .reshape(slots.cap, 2)[positions]
             )
             got = got[np.lexsort(got.T[::-1])]
             np.testing.assert_array_equal(got, expected)
             np.testing.assert_allclose(
-                dedup.geometry[world, positions, 7].cpu(), gap[world], atol=1e-6
+                dedup.geometry.numpy()[world, positions, 7], gap[world], atol=1e-6
             )
         # Move the analytic witness while retaining the same physical pair.
-        batch.body_pose[:, 0, 0] += 0.06
+        batch.body_pose[:, 0, 0] = batch.body_pose.numpy()[:, 0, 0] + np.float32(0.06)
         prepare_probe()
-        slots.retain(False, geometry=dedup.geometry)
+        slots.run("retain", False)
         edge_gap = np.sqrt((gap + 0.04) ** 2 + 0.06**2) - 0.04
         for world in range(batch.size):
-            assert dedup.heads[world, 4 * slots.cap] == 1
-            position = dedup.heads[world, 3 * slots.cap].long()
+            assert int(dedup.heads[world, 4 * slots.cap]) == 1
+            position = int(dedup.heads[world, 3 * slots.cap])
             np.testing.assert_array_equal(
                 dedup.heads[world, : 2 * slots.cap]
                 .reshape(slots.cap, 2)[position : position + 1]
@@ -88,26 +91,28 @@ def main():
         for world in range(batch.size):
             slot = int(slots.tensors["previous"][world, 0])
             slots.tensors["state"][world, slot, :3] = (
-                2 * slots.tensors["state"][world, slot, 4:7]
+                2 * slots.tensors["state"].numpy()[world, slot, 4:7]
             )
         prepare_probe()
         dedup.refresh(False)
-        assert (dedup.heads[:, 4 * slots.cap] == 1).all(), (
+        assert (dedup.heads.numpy()[:, 4 * slots.cap] == 1).all(), (
             "candidate duplicated a retained pair"
         )
-        assert (slots.tensors["control"][:, 2] == 0).all(), (
+        assert (slots.tensors["control"].numpy()[:, 2] == 0).all(), (
             "feature change rebirthed a pair"
         )
         for world in range(batch.size):
             slot = int(slots.tensors["previous"][world, 0])
             normal = slots.tensors["state"][world, slot, 4:7]
             force = slots.tensors["state"][world, slot, :3]
-            assert float((normal * force).sum()) > 1, "retained force history was reset"
+            assert float(np.dot(normal.numpy(), force.numpy())) > 1, (
+                "retained force history was reset"
+            )
         # The existing episode rule still retires separated expired contacts.
         slots.tensors["state"][:, :, 7].fill_(0.005)
         prepare_probe()
-        slots.retain(False, geometry=dedup.geometry)
-        assert (dedup.heads[:, 4 * slots.cap] == 0).all()
+        slots.run("retain", False)
+        assert (dedup.heads.numpy()[:, 4 * slots.cap] == 0).all()
         return counts
 
     counts = [count for source in sim.runtime_batches for count in check(source)]
@@ -121,7 +126,9 @@ def main():
         duplicate_births=0,
         expired_contacts_retired=True,
     )
-    p = Path("results/franka-coacd/geometry-only/episode.json")
+    p = Path(
+        sys.argv[1] if len(sys.argv) > 1 else "build/checks/primitive-episode.json"
+    )
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(result, indent=2))
     print(result)

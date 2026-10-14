@@ -1,6 +1,6 @@
 """MotoSim-style named shell materials, mesh assets and object bindings.
 
-Build-time only: produces the existing Model for VBD or dual-state LocalPCG.
+Build-time only: produces the existing Model for dual-state BSR+PCG.
 Contact settings remain model-wide; this is not MotoSim API compatibility.
 """
 
@@ -67,7 +67,20 @@ class SceneBuilder:
     def add_mesh(self, name, vertices, faces):
         """Register a reusable stress-free 3D triangle mesh; copy caller arrays."""
         self._check_name(name, self._meshes)
-        self._meshes[name] = (np.array(vertices, copy=True), np.array(faces, copy=True))
+        from vertex_lab.model.preparation import tensor
+        from vertex_lab.common import runtime as gpu
+
+        index_dtype = (
+            np.dtype(faces.dtype)
+            if isinstance(faces, gpu.Tensor)
+            else np.asarray(faces).dtype
+        )
+        if index_dtype.kind not in "iu":
+            raise ValueError("Triangle indices must be integers")
+        self._meshes[name] = (
+            tensor(vertices, "float64").clone(),
+            tensor(faces, "int32").clone(),
+        )
         return self
 
     def add_shell_object(
@@ -92,7 +105,7 @@ class SceneBuilder:
         length = np.linalg.norm(n)
         if length <= 0 or not np.isfinite(length):
             raise ValueError("Plane normal must have nonzero finite length")
-        self._planes[name] = np.r_[n / length, offset / length]
+        self._planes[name] = np.r_[n, offset]
         return self
 
     def build(self, *, contact=None, name="world"):
@@ -103,6 +116,13 @@ class SceneBuilder:
         """
         if not self._objects:
             raise ValueError("Declare at least one shell object before build")
+        from vertex_lab.model.preparation import (
+            concatenate,
+            offset_indices,
+            translate,
+            planes,
+        )
+
         models = []
         for object_name, obj in self._objects.items():
             if obj.mesh not in self._meshes:
@@ -114,7 +134,7 @@ class SceneBuilder:
             q, tri = self._meshes[obj.mesh]
             models.append(
                 self._materials[obj.material].create_model(
-                    q + obj.position,
+                    translate(q, obj.position),
                     tri,
                     pinned_vertices=obj.pinned,
                     name=object_name,
@@ -124,12 +144,12 @@ class SceneBuilder:
         for model in models:
             for key in ("tri_indices", "tet_indices", "edge_indices"):
                 indices = model.data[key]
-                indices[indices >= 0] += offset
+                model.data[key] = offset_indices(indices, offset)
             offset += len(model.rest)
         result = Model(
-            np.concatenate([m.rest for m in models]),
-            {k: np.concatenate([m.data[k] for m in models]) for k in models[0].data},
-            np.asarray(list(self._planes.values()), np.float32).reshape(-1, 4),
+            concatenate([m.rest for m in models]),
+            {k: concatenate([m.data[k] for m in models]) for k in models[0].data},
+            planes(np.asarray(list(self._planes.values()), np.float64).reshape(-1, 4)),
             copy.deepcopy(contact) if contact is not None else ContactSettings(),
             name,
         )

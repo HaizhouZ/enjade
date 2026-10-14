@@ -1,12 +1,16 @@
 """Dual trial/anchor lifecycle around the PCG local solver."""
 
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-from vertex_lab.common.fields import Field
+import numpy as np
 
-import torch
-from vertex_lab.solver.pcg import install_local_pcg
+from vertex_lab.common import runtime as gpu
+
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.fields import Field
+from vertex_lab.common.launch import arguments_for, bind
 from vertex_lab.contact.dat import RetainedDAT
+from vertex_lab.model.data import BODY_TRANSITION_NAMES
+from vertex_lab.solver.data import SoftState
+from vertex_lab.solver.pcg import prepare_local_pcg
 
 
 class DualStateLocalPCG:
@@ -16,11 +20,12 @@ class DualStateLocalPCG:
         self.mesh_contacts = any(has_mesh_contact_pairs(w.model) for w in batch.worlds)
         batch.mesh_contacts = self.mesh_contacts
         self.bodies = getattr(batch, "rigid_bodies", None)
-        self.original = batch.nonlocal_step
-        self.stages = self.original.stages
-        self.complete = self.original.complete
+        self.stages = batch.nonlocal_step.stages
+        self.complete = batch.nonlocal_step.complete
         local = batch.compact_local
-        self.complete.args[-2:] = [local.values["BodyPose"], local.values["BodyPrior"]]
+        self.complete.values.update(
+            BodyPose=local.values["BodyPose"], BodyPrior=local.values["BodyPrior"]
+        )
         w, W = batch.worlds[0], batch.size
         self.q = batch.args[2].view(W, w.n, 3)
         self.trial = self.q.clone()
@@ -44,26 +49,27 @@ class DualStateLocalPCG:
                 "commit",
             )
         }
-        self.state_args = (
-            batch.args[0].view(W, w.ni),
-            batch.args[1].view(W, w.nf),
-            self.q,
-            batch.args[3].view(W, w.n, 3),
-            batch.args[4].view(W, w.n),
-            local.values["Q32"],
-            self.trial,
-            self.anchor,
-            batch.target.view(W, w.n, 3),
-            batch.velocity.view(W, w.n, 3),
-            batch.storage["count"],
-            local.pcg.diagnostic,
-            local.values["PlaneTable"],
+        self.soft_state = SoftState(
+            integers=batch.args[0].view(W, w.ni),
+            scalars=batch.args[1].view(W, w.nf),
+            positions=self.q,
+            displacement=batch.args[3].view(W, w.n, 3),
+            factors=batch.args[4].view(W, w.n),
+            aligned=local.values["Q32"],
+            trial=self.trial,
+            anchor=self.anchor,
+            target=batch.target.view(W, w.n, 3),
+            velocity=batch.velocity.view(W, w.n, 3),
+            status=batch.storage["count"],
+            diagnostic=local.pcg.diagnostic,
+            plane_table=local.values["PlaneTable"],
         )
+        self.state_args = arguments_for(self.states["trial_step"], self.soft_state)
         self.transitions = {}
         if self.bodies is not None:
             bodies = self.bodies
             threads = 1 << (max(32, w.n, bodies.count) - 1).bit_length()
-            device = torch.cuda.get_device_properties(self.q.device)
+            device = gpu.device_properties(self.q.device)
             if threads <= device.max_threads_per_block:
                 self.transitions = {
                     mode: bind(
@@ -74,30 +80,35 @@ class DualStateLocalPCG:
                     )
                     for mode in ("trial_step", "anchor_bind", "anchor_accept", "commit")
                 }
-                self.transition_args = (
-                    *self.state_args,
-                    *bodies.state_args[1:-2],
-                    bodies.points,
-                    bodies.curve,
+                self.transition_args = arguments_for(
+                    self.transitions["trial_step"],
+                    self.soft_state,
+                    bodies.lifecycle.named_values(BODY_TRANSITION_NAMES),
+                    dict(
+                        Displacement=local.pcg.displacement,
+                        Local=bodies.points,
+                        Curve=bodies.curve,
+                    ),
                 )
         self.completion = {
             mode: bind(
                 load_kernel(
                     "solver.vertex_kernels.vertex_complete_program",
                     mode,
-                    batch.search_cache.completion_tile,
-                    False,
-                    mode == "prediction",
+                    128,
                     bool(config["layout"][Field.shape_geometry]),
                 ),
-                views={19: (config["worlds"], 14)},
             )
             for mode in ("prediction", "dual", "dual_anchor")
         }
 
+        self.complete.args = arguments_for(
+            self.completion["dual"], self.complete.values
+        )
+
         self.outer_finish = None
         threads = 1 << (max(32, w.n) - 1).bit_length()
-        device = torch.cuda.get_device_properties(self.q.device)
+        device = gpu.device_properties(self.q.device)
         if (
             threads <= device.max_threads_per_block
             and 12 * w.n <= device.shared_memory_per_block
@@ -107,32 +118,21 @@ class DualStateLocalPCG:
                 threads,
                 bool(config["layout"][Field.shape_geometry]),
             )
-            ca, slots = self.complete.args, batch.contact_slots.tensors
-            self.finish_args = (
-                *ca[:5],
-                ca[6],
-                ca[7],
-                *ca[9:18],
-                batch.storage["settings"],
-                *(
-                    slots[name]
-                    for name in (
-                        "ids",
-                        "weights",
-                        "data",
-                        "state",
-                        "rows",
-                        "previous",
-                        "control",
-                    )
-                ),
-                local.values["BodyPose"],
-                local.values["BodyPrior"],
+            slots = batch.contact_slots
+            values = self.complete.values | slots.values
+            values.update(
+                PlaneState=self.complete.values["State"],
+                Status=batch.storage["count"],
+                BodyPose=local.values["BodyPose"],
+                BodyPrior=local.values["BodyPrior"],
             )
+            self.finish_args = arguments_for(self.outer_finish, values)
 
         self.fused_anchor = self.outer_finish is None
         self.anchor_complete_args = list(self.complete.args)
-        self.anchor_complete_args[18] = self.anchor
+        self.anchor_complete_args[
+            self.completion["dual_anchor"].argument_names.index("Anchor")
+        ] = self.anchor
         self.retained_dat = RetainedDAT(batch)
         from vertex_lab.contact.contact_state import ContactArea
 
@@ -153,7 +153,7 @@ class DualStateLocalPCG:
             tensors.update(
                 (prefix + "_" + name, value)
                 for name, value in vars(obj).items()
-                if isinstance(value, torch.Tensor)
+                if isinstance(value, gpu.Tensor)
             )
         for index, (_, bounds, _, _) in enumerate(owner.batch.trees):
             tensors[f"bounds_{index}"] = bounds
@@ -162,12 +162,12 @@ class DualStateLocalPCG:
         )
 
     def state(self, mode):
-        with torch.cuda.nvtx.range("stage/dual_state/" + mode):
+        with gpu.trace("stage/dual_state/" + mode):
             self.states[mode](*self.state_args)
 
     def transition(self, mode):
         if self.transitions:
-            with torch.cuda.nvtx.range("stage/dual_state/transition_" + mode):
+            with gpu.trace("stage/dual_state/transition_" + mode):
                 self.transitions[mode](*self.transition_args)
             return
         self.state(mode)
@@ -206,12 +206,8 @@ class DualStateLocalPCG:
         self.batch.compact_local.contact_response_ready = True
         self.contact_area.apply()
         self.state("trial_bind")
-        if self.mesh_contacts and "contact_prepare" in self.stages:
-            self.stages["contact_prepare"](*self.batch.args)
 
-    def advance(self, args, nc, sweeps):
-        if nc != 1:
-            raise ValueError("Dual-state local PCG requires its single color")
+    def advance(self, args, sweeps):
         b = self.batch
         b.in_nonlocal_step = True
         try:
@@ -228,17 +224,17 @@ class DualStateLocalPCG:
                 self.bodies.state("begin")
                 self.bodies.publish(self.bodies.trial, self.trial)
             self.complete.plane.counts.zero_()
-            self.completion["prediction"](*self.complete.args, 0)
+            self.completion["prediction"](*self.complete.args)
             self.trial.copy_(self.q)
             self.advance_anchor(first=True)
             if hasattr(self, "outer_gate"):
                 self.refresh(first=True)
-                self.stages["local"](*args, 0)
+                self.stages["local"](*args)
                 self.finish_outer()
 
                 def prepare():
                     self.refresh(first=False)
-                    b.compact_local.pcg.initialize(*args, 0)
+                    b.compact_local.pcg.initialize(*args)
 
                 def solve_finish():
                     b.compact_local.pcg.solve()
@@ -248,7 +244,7 @@ class DualStateLocalPCG:
             else:
                 for outer in range(sweeps):
                     self.refresh(first=outer == 0)
-                    self.stages["local"](*args, 0)
+                    self.stages["local"](*args)
                     self.finish_outer()
             self.transition("commit")
             if self.bodies is not None and self.bodies.joints is not None:
@@ -262,17 +258,17 @@ class DualStateLocalPCG:
         self.transition("trial_step")
         if self.bodies is not None and self.bodies.joints is not None:
             self.bodies.joints.state("dual")
-        with torch.cuda.nvtx.range("stage/dual_state/outer_finish"):
+        with gpu.trace("stage/dual_state/outer_finish"):
             if self.outer_finish is not None:
                 self.outer_finish(*self.finish_args)
             else:
                 self.complete.plane.counts.zero_()
                 if self.fused_anchor:
-                    self.completion["dual_anchor"](*self.anchor_complete_args, 0)
-                    self.batch.contact_slots.finish(False, positions=self.trial)
+                    self.completion["dual_anchor"](*self.anchor_complete_args)
+                    self.batch.contact_slots.finish(positions=self.trial)
                 else:
-                    self.completion["dual"](*self.complete.args, 0)
-                    self.batch.contact_slots.finish(False)
+                    self.completion["dual"](*self.complete.args)
+                    self.batch.contact_slots.finish()
         self.advance_anchor(bound=self.fused_anchor)
 
 
@@ -286,26 +282,52 @@ def install_dual_state_local_pcg(
     outer_gap_atol=1e-5,
 ):
     """Absolute outer tolerances: force N, torque Nm, AL/anchor gap metres."""
+    if simulation.graph is not None or simulation.time != 0:
+        raise ValueError("Install PCG before the first step and graph capture")
     if outer_atol is not None:
         import math
 
         if not all(
-            math.isfinite(x) and 0 <= x <= torch.finfo(torch.float32).max
+            math.isfinite(x) and 0 <= x <= np.finfo(gpu.float32).max
             for x in (outer_atol, outer_torque_atol, outer_gap_atol)
         ):
             raise ValueError(
                 "Outer absolute tolerances must be finite, nonnegative FP32 values"
             )
-    install_local_pcg(simulation, inner, residual_forwarding=residual_forwarding)
+    options = dict(
+        inner=inner,
+        residual_forwarding=residual_forwarding,
+        outer_atol=outer_atol,
+        outer_torque_atol=outer_torque_atol,
+        outer_gap_atol=outer_gap_atol,
+    )
+    if getattr(simulation, "pcg_options", None) == options and all(
+        batch.compact_local.material_revisions
+        == tuple(w.material_revision for w in batch.worlds)
+        for batch in simulation.runtime_batches
+    ):
+        return simulation
+    simulation.pcg_options = options
+    return rebuild_solver(simulation)
+
+
+def rebuild_solver(simulation):
+    options = simulation.pcg_options
+    prepare_local_pcg(
+        simulation, options["inner"], residual_forwarding=options["residual_forwarding"]
+    )
     for batch in simulation.runtime_batches:
         batch.nonlocal_step = DualStateLocalPCG(batch)
-    if outer_atol is not None:
+    if options["outer_atol"] is not None:
         from vertex_lab.solver.outer_gate import OuterGate
 
         for batch in simulation.runtime_batches:
             owner = batch.nonlocal_step
             owner.outer_gate = OuterGate(
-                owner, outer_atol, outer_torque_atol, outer_gap_atol
+                owner,
+                options["outer_atol"],
+                options["outer_torque_atol"],
+                options["outer_gap_atol"],
             )
     return simulation
 

@@ -30,7 +30,7 @@ def main():
         sim.enable_graph()
         sim.step()
         np.testing.assert_array_equal(sim.worlds[0].positions(), expected)
-        assert not owner.diagnostic.any().item()
+        assert not np.asarray(owner.diagnostic).any()
         assert not owner.batch.storage["count"][0, 2].item()
         results.append(
             dict(
@@ -49,10 +49,10 @@ def main():
         owner.refresh_contacts()
         assert owner.batch.storage["count"][0, 2].item() != 0
         owner.initialize()
-        assert owner.diagnostic.any().item()
+        assert np.asarray(owner.diagnostic).any()
         owner.displacement.fill_(42)
         owner.solve()
-        assert (owner.displacement == 42).all().item()
+        assert (owner.displacement.numpy() == 42).all()
     print(json.dumps(results))
 
 

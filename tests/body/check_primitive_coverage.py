@@ -38,7 +38,7 @@ def main():
     sim.step()
     # All bodies lie over the large triangle's interior, far from its vertices.
     expected = {(a, -1) for a in range(3)}
-    threshold = sim.worlds[0].settings.cpu().numpy().reshape(-1)[1]
+    threshold = sim.worlds[0].settings.numpy().reshape(-1)[1]
     for a in range(4):
         for b in range(a + 1, 4):
             if np.linalg.norm(centers[a] - centers[b]) - 0.04 < threshold:

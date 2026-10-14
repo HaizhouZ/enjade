@@ -8,7 +8,6 @@ import sys
 
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 import numpy as np
-import torch
 from check_rigid import box
 from vertex_lab.model.primitive import Primitive
 from vertex_lab.model.primitive import ConvexPolyhedron
@@ -90,7 +89,7 @@ def main():
     path = []
     for _ in range(args.frames):
         sim.step()
-        path.append(np.stack([w.body_pose.cpu().numpy() for w in sim.worlds]))
+        path.append(np.stack([w.body_pose.numpy() for w in sim.worlds]))
     path = np.asarray(path)
     drift = float(np.abs(path[:, :, 0, :2]).max())
     tilt = float(np.abs(path[:, :, 0, 3:] - initial_rotation).max())
@@ -99,7 +98,7 @@ def main():
     assert tilt < 2e-5, ("spurious torque", tilt)
     assert minimum >= -2e-6, ("penetration", minimum)
     for w in sim.worlds[1:]:
-        assert torch.equal(w.body_pose, sim.worlds[0].body_pose)
+        assert np.array_equal(w.body_pose.numpy(), sim.worlds[0].body_pose.numpy())
     if args.replay:
         from state_snapshot import snapshot, restore
 
@@ -111,13 +110,15 @@ def main():
         for _ in range(5):
             sim.step()
         for w, expected in zip(sim.worlds, poses):
-            assert torch.equal(w.body_pose, expected), "graph replay changed body state"
+            assert np.array_equal(w.body_pose.numpy(), expected.numpy()), (
+                "graph replay changed body state"
+            )
         sim.reset()
         install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
         sim.enable_graph()
         for frame in range(args.frames):
             sim.step()
-            actual = np.stack([w.body_pose.cpu().numpy() for w in sim.worlds])
+            actual = np.stack([w.body_pose.numpy() for w in sim.worlds])
             np.testing.assert_array_equal(actual, path[frame])
     result = dict(
         status="pass",

@@ -1,14 +1,17 @@
 # ruff: noqa: E741
 """World-owned plane/mesh AL completion, with one resident geometry load."""
 
-from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
+
+from vertex_lab.aot.declarations import variants
+from vertex_lab.assembly.data import PlaneState
+from vertex_lab.common.arguments import arguments, with_fields
 from vertex_lab.common.fields import Field
-from vertex_lab.solver.vertex_kernels import complete_plane_point
-from vertex_lab.contact.contact_slots import finish_slot_point
-from vertex_lab.model.body_math import relative_position
-from vertex_lab.contact.shape_bounds import plane_positions
 from vertex_lab.common.math import dot
+from vertex_lab.contact.contact_slots import finish_slot_point
+from vertex_lab.contact.shape_bounds import plane_positions
+from vertex_lab.model.body_math import relative_position
+from vertex_lab.solver.vertex_kernels import complete_plane_point
 
 
 @variants(
@@ -26,54 +29,52 @@ from vertex_lab.common.math import dot
     (1024, True),
 )
 def outer_finish_program(threads, analytic=False):
-    worlds, n, ni, nf, cap, planes = (
-        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap", "planes")
-    )
+    worlds, n, ni, nf, cap, planes = T.dynamic("worlds n ni nf cap planes")
 
     @T.prim_func
-    def main(
-        I: T.Tensor((worlds, ni), "int32"),
-        F: T.Tensor((worlds, nf), "float32"),
-        Q: T.Tensor((worlds, n, 3), "float32"),
-        D: T.Tensor((worlds, n, 3), "float32"),
-        Factors: T.Tensor((worlds, n), "float32"),
-        Error: T.Tensor((1,), "int32"),
-        Status: T.Tensor((worlds, 3), "int32"),
-        PlaneState: T.Tensor((planes, n, 8 if analytic else 4, worlds), "float32"),
-        Active: T.Tensor((planes, n, worlds), "int32"),
-        Depth: T.Tensor((planes, n, worlds), "float32"),
-        Table: T.Tensor((worlds, planes, 22), "float32"),
-        PreviousNormals: T.Tensor((worlds, planes, 3), "float32"),
-        PlaneCounts: T.Tensor((worlds,), "int32"),
-        H: T.Tensor((1, n, 6, worlds), "float32"),
-        Degrees: T.Tensor((worlds, n + 1), "int32"),
-        Cursor: T.Tensor((worlds, n), "int32"),
-        Settings: T.Tensor((worlds, 14), "float32"),
-        Ids: T.Tensor((worlds, 4, cap), "int32"),
-        Weights: T.Tensor((worlds, 4, cap), "float32"),
-        Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
-        State: T.Tensor((worlds, cap, 8), "float32"),
-        Rows: T.Tensor((worlds, cap), "int32"),
-        Previous: T.Tensor((worlds, cap), "int32"),
-        Control: T.Tensor((worlds, 4), "int32"),
-        BodyPose: T.Tensor(
-            (
-                T.dynamic("pose_worlds"),
-                T.dynamic("pose_bodies"),
-                T.dynamic("pose_fields"),
+    def main():
+        p = arguments(
+            I=T.Tensor((worlds, ni), "int32"),
+            F=T.Tensor((worlds, nf), "float32"),
+            Q=T.Tensor((worlds, n, 3), "float32"),
+            D=T.Tensor((worlds, n, 3), "float32"),
+            Factors=T.Tensor((worlds, n), "float32"),
+            Error=T.Tensor((1,), "int32"),
+            Status=T.Tensor((worlds, 3), "int32"),
+            PlaneState=T.Tensor((planes, n, 8 if analytic else 4, worlds), "float32"),
+            Active=T.Tensor((planes, n, worlds), "int32"),
+            Depth=T.Tensor((planes, n, worlds), "float32"),
+            Table=T.Tensor((worlds, planes, 22), "float32"),
+            PreviousNormals=T.Tensor((worlds, planes, 3), "float32"),
+            PlaneCounts=T.Tensor((worlds,), "int32"),
+            Degrees=T.Tensor((worlds, n + 1), "int32"),
+            Cursor=T.Tensor((worlds, n), "int32"),
+            Settings=T.Tensor((worlds, 14), "float32"),
+            Ids=T.Tensor((worlds, 4, cap), "int32"),
+            Weights=T.Tensor((worlds, 4, cap), "float32"),
+            Data=T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
+            State=T.Tensor((worlds, cap, 8), "float32"),
+            Rows=T.Tensor((worlds, cap), "int32"),
+            Previous=T.Tensor((worlds, cap), "int32"),
+            Control=T.Tensor((worlds, 4), "int32"),
+            BodyPose=T.Tensor(
+                (
+                    T.dynamic("pose_worlds"),
+                    T.dynamic("pose_bodies"),
+                    T.dynamic("pose_fields"),
+                ),
+                "float32",
             ),
-            "float32",
-        ),
-        BodyPrior: T.Tensor(
-            (
-                T.dynamic("pose_worlds"),
-                T.dynamic("pose_bodies"),
-                T.dynamic("pose_fields"),
+            BodyPrior=T.Tensor(
+                (
+                    T.dynamic("pose_worlds"),
+                    T.dynamic("pose_bodies"),
+                    T.dynamic("pose_fields"),
+                ),
+                "float32",
             ),
-            "float32",
-        ),
-    ):
-        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
+        )
+        layout = T.make_tensor(p.I.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(worlds, threads=threads) as w:
             Positions = T.alloc_shared((1, n, 3), "float32")
             Live = T.alloc_fragment((threads,), "int32")
@@ -82,24 +83,26 @@ def outer_finish_program(threads, analytic=False):
                 Live[v] = 0
                 if v < n:
                     if v == 0:
-                        if Error[0] != 0:
-                            T.atomic_or(Status[w, 2], 2)
-                        Degrees[w, n] = 0
+                        if p.Error[0] != 0:
+                            T.atomic_or(p.Status[w, 2], 2)
+                        p.Degrees[w, n] = 0
                     position = T.alloc_local((3,), "float32")
                     for k in T.unroll(3):
-                        position[k] = Q[w, v, k]
+                        position[k] = p.Q[w, v, k]
                         Positions[0, v, k] = position[k]
-                    Factors[w, v] = 1.0
+                    p.Factors[w, v] = 1.0
                     live = T.alloc_local((1,), "int32")
                     complete_plane_point(
-                        I,
-                        F,
-                        PlaneState,
-                        Active,
-                        Depth,
-                        Table,
-                        PreviousNormals,
-                        Status,
+                        p.I,
+                        p.F,
+                        PlaneState(
+                            state=p.PlaneState,
+                            active=p.Active,
+                            depth=p.Depth,
+                            table=p.Table,
+                            previous_normals=p.PreviousNormals,
+                        ),
+                        p.Status,
                         layout,
                         "dual",
                         planes,
@@ -107,43 +110,33 @@ def outer_finish_program(threads, analytic=False):
                         v,
                         w,
                         live,
-                        BodyPose if analytic else None,
-                        BodyPrior if analytic else None,
+                        p.BodyPose if analytic else None,
+                        p.BodyPrior if analytic else None,
                     )
                     Live[v] = live[0]
                     for k in T.unroll(3):
-                        F[w, layout[Field.reference] + 3 * v + k] = position[k]
-                        D[w, v, k] = 0.0
-                    Degrees[w, v] = 0
-                    Cursor[w, v] = 0
-                    I[w, layout[Field.dat_mask] + v] = 0
-                    for k in T.unroll(6):
-                        H[0, v, k, w] = 0.0
+                        p.F[w, layout[Field.reference] + 3 * v + k] = position[k]
+                        p.D[w, v, k] = 0.0
+                    p.Degrees[w, v] = 0
+                    p.Cursor[w, v] = 0
+                    p.I[w, layout[Field.dat_mask] + v] = 0
+                    pass
             T.reduce_sum(Live, Total, dim=0)
             for once in T.Parallel(1):
-                PlaneCounts[w] = Total[0]
-                Control[w, 1] = T.min(Status[w, 1], cap)
+                p.PlaneCounts[w] = Total[0]
+                p.Control[w, 1] = T.min(p.Status[w, 1], cap)
             T.sync_threads()
-            for step in T.serial(T.ceildiv(T.min(Status[w, 1], cap), threads)):
+            for step in T.serial(T.ceildiv(T.min(p.Status[w, 1], cap), threads)):
                 for lane in T.Parallel(threads):
                     row = step * threads + lane
-                    if row < T.min(Status[w, 1], cap):
+                    if row < T.min(p.Status[w, 1], cap):
                         finish_slot_point(
-                            F,
-                            Positions,
-                            Status,
-                            Settings,
-                            Ids,
-                            Weights,
-                            Data,
-                            State,
-                            Rows,
-                            Previous,
+                            with_fields(p, Q=Positions, Counts=p.Status),
                             layout,
                             w,
                             row,
                             0,
-                            pose=BodyPose if analytic else None,
+                            pose=p.BodyPose if analytic else None,
                         )
 
     return main
@@ -178,9 +171,8 @@ def contact_error(x, old, normal, lam, kn, depth, relaxed, mu, error):
 
 @variants((False,), (True,))
 def outer_metrics_program(analytic=False):
-    n, W, g, nf, cap, planes, joints = (
-        T.dynamic(k)
-        for k in ("n", "worlds", "geometry_n", "nf", "cap", "planes", "joints")
+    n, W, g, nf, cap, planes, joints = T.dynamic(
+        "n worlds geometry_n nf cap planes joints"
     )
 
     @T.prim_func
@@ -329,7 +321,7 @@ def outer_metrics_program(analytic=False):
                             for k in T.unroll(3):
                                 x[k] = 0
                                 old[k] = Data[w, k, slot]
-                                normal[k] = State[w,slot,4+k]
+                                normal[k] = State[w, slot, 4 + k]
                                 lam[k] = State[w, slot, k]
                             if analytic:
                                 relative_position(

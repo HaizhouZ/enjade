@@ -2,29 +2,43 @@
 # ruff: noqa: E741
 """Current and persistent contact geometry with stable-slot publication."""
 
-from vertex_lab.aot.declarations import variants
 import tilelang.language.common as T
-from vertex_lab.model.body_math import pair_ownership
+
+from vertex_lab.aot.declarations import variants
+from vertex_lab.common.arguments import arguments, local_arrays, view
 from vertex_lab.common.fields import Field
-from vertex_lab.solver.integration import pair_geometry
-from vertex_lab.contact.vbd_dat import reference_geometry
+from vertex_lab.common.types import (
+    ContactModel,
+    ContactPair,
+    GeometryState,
+)
+from vertex_lab.contact.arguments import (
+    ContactGeometry,
+    GeometryBuffers,
+    SlotBuffers,
+    geometry_world,
+    packet4,
+)
+from vertex_lab.contact.contact import mesh_ids
+from vertex_lab.contact.contact_identity import (
+    feature_ids,
+    mesh_geometry,
+    physical_mesh_geometry,
+    stage_response,
+)
 from vertex_lab.contact.contact_slots import (
+    EPISODE_THRESHOLD,
     publish_geometry,
     publish_primitive,
     release_response,
 )
-from vertex_lab.contact.shape_bounds import vertex_shape
 from vertex_lab.contact.primitive_geometry import (
-    primitive_pair,
-    primitive_ids,
     primitive_distance,
+    primitive_ids,
+    primitive_pair,
 )
-from vertex_lab.contact.contact_identity import stage_response
-from vertex_lab.contact.contact_identity import feature_ids, physical_mesh_geometry
-from vertex_lab.common.types import GeometryState, ContactPair
-from vertex_lab.contact.contact_slots import EPISODE_THRESHOLD
-from vertex_lab.contact.contact_identity import mesh_geometry
-from vertex_lab.common.types import ContactSlots, ContactModel
+from vertex_lab.contact.shape_bounds import vertex_shape
+from vertex_lab.model.body_math import pair_ownership
 
 
 @T.macro
@@ -79,19 +93,6 @@ def write_slot_contact(
         for h in T.unroll(4):
             slots.ids[world, h, slot] = pair.ids[h]
         T.atomic_or(slots.control[world, 3], 1)
-        if model.response is None:
-            if model.integers[world, Field.color_count] > 1:
-                for word in T.serial(T.ceildiv(model.colors, 32)):
-                    mask = T.alloc_var("uint32", init=0)
-                    for h in T.unroll(4):
-                        vertex = pair.ids[h]
-                        if vertex >= 0:
-                            color = model.integers[
-                                world, model.layout[Field.particle_colors] + vertex
-                            ]
-                            if color // 32 == word:
-                                mask = mask | T.uint32(1) << color % 32
-                    slots.mask[word, slot, world] = mask
     ids = T.alloc_local((4,), "int32")
     weights = T.alloc_local((4,), "float32")
     for h in T.unroll(4):
@@ -101,11 +102,8 @@ def write_slot_contact(
     if pair.points is not None:
         publish_primitive(
             world,
-            pair.normal,
-            ids,
-            weights,
+            ContactGeometry(ids, weights, pair.normal, pair.points),
             state.settings[0],
-            pair.points,
             slot,
             0,
             first,
@@ -115,9 +113,7 @@ def write_slot_contact(
     else:
         publish_geometry(
             world,
-            pair.normal,
-            ids,
-            weights,
+            ContactGeometry(ids, weights, pair.normal),
             state.settings[0],
             slot,
             0,
@@ -128,20 +124,7 @@ def write_slot_contact(
 
 
 @T.macro
-def publish_response(
-    I,
-    F,
-    Geometry,
-    Heads,
-    batch,
-    slots,
-    model,
-    count,
-    n,
-    w,
-    row,
-    first,
-):
+def publish_response(I, Geometry, Heads, batch, slots, model, w, row, first):
     cap = Geometry.shape[1]
     source = Heads[w, 3 * cap + row]
     a, b = Heads[w, 2 * source], Heads[w, 2 * source + 1]
@@ -157,14 +140,7 @@ def publish_response(
         normal = T.alloc_local((3,), "float32")
         packet = T.alloc_local((8,), "float32")
         for part in T.unroll(2):
-            T.evaluate(
-                T.call_extern(
-                    "void",
-                    "contact_load4",
-                    T.address_of(packet[4 * part]),
-                    T.address_of(Geometry[w, source, 4 * part]),
-                )
-            )
+            packet4(packet[4 * part], Geometry[w, source, 4 * part])
         feature_ids(I, a, b, ids, analytic=model.prior is not None)
         for h in T.unroll(4):
             weights[h] = packet[h]
@@ -189,21 +165,9 @@ def publish_response(
 
 
 @T.macro
-def emit_pair(
-    state,
-    kind,
-    left,
-    right,
-    predict,
-    world,
-    slots,
-    model,
-    first,
-    cache_dat_geometry=True,
-    response_groups=None,
-):
+def emit_pair(state, kind, left, right, world, response_groups):
     shape = T.alloc_var("bool", init=False)
-    if state.pose is not None and response_groups is not None and kind == 0:
+    if state.pose is not None and kind == 0:
         sa = vertex_shape(state.integers, left)
         sb = vertex_shape(
             state.integers,
@@ -214,54 +178,19 @@ def emit_pair(
         pair = T.alloc_local((2,), "int32")
         primitive_pair(state.integers, left, right, pair, canonical=True)
         emit_pair_geometry(
-            state,
-            2,
-            pair[0],
-            pair[1],
-            predict,
-            world,
-            slots,
-            model,
-            first,
-            cache_dat_geometry,
-            response_groups,
-            primitive=True,
+            state, 2, pair[0], pair[1], world, response_groups, primitive=True
         )
-    elif cache_dat_geometry or kind == 0 or left < right:
-        emit_pair_geometry(
-            state,
-            kind,
-            left,
-            right,
-            predict,
-            world,
-            slots,
-            model,
-            first,
-            cache_dat_geometry,
-            response_groups,
-        )
+    elif kind == 0 or left < right:
+        emit_pair_geometry(state, kind, left, right, world, response_groups)
 
 
 @T.macro
 def emit_pair_geometry(
-    state,
-    kind,
-    left,
-    right,
-    predict,
-    world,
-    slots,
-    model,
-    first,
-    cache_dat_geometry=True,
-    response_groups=None,
-    primitive=False,
+    state, kind, left, right, world, response_groups, primitive=False
 ):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = state.integers, state.scalars, state.positions
     settings, count = state.settings, state.count
-    cap = state.keys.shape[0]
     physical_key = T.alloc_local((2,), "int32")
     physical_ids = T.alloc_local((4,), "int32")
     ids = T.alloc_local((4,), "int32")
@@ -274,36 +203,20 @@ def emit_pair_geometry(
         status = T.alloc_local((1,), "int32")
         primitive_ids(I, left, right, ids)
         primitive_distance(
-            I,
-            F,
-            Q,
-            state.pose,
+            state,
             world,
             left,
             right,
-            weights,
-            normal,
-            distance,
-            points,
-            status,
-            key=physical_key,
-            ids=ids,
+            ContactGeometry(
+                ids, weights, normal, points, distance, status, physical_key
+            ),
         )
         valid = T.int32(status[0] == 1)
         if valid == 0:
             T.atomic_or(count[2], 32)
     else:
-        x = T.alloc_local((4, 3), "float32")
-        lo = T.alloc_local((4, 3), "float32")
-        hi = T.alloc_local((4, 3), "float32")
-        if kind == 0:
-            ids[0] = left
-            for h in T.unroll(3):
-                ids[h + 1] = I[I[Field.surface_tri_indices] + right * 3 + h]
-        else:
-            for h in T.unroll(2):
-                ids[h] = I[I[Field.surface_edge_indices] + left * 4 + h + 2]
-                ids[h + 2] = I[I[Field.surface_edge_indices] + right * 4 + h + 2]
+        x, lo, hi = local_arrays(3, (4, 3), "float32")
+        mesh_ids(I, kind, left, right, ids)
         if kind == 1:
             for side in T.unroll(2):
                 aa, bb = ids[2 * side], ids[2 * side + 1]
@@ -328,7 +241,7 @@ def emit_pair_geometry(
             for k in T.unroll(3):
                 x[h, k] = Q[ids[h], k]
                 future = T.if_then_else(
-                    predict != 0, F[I[Field.inertia] + ids[h] * 3 + k], x[h, k]
+                    0 != 0, F[I[Field.inertia] + ids[h] * 3 + k], x[h, k]
                 )
                 lo[h, k] = T.min(x[h, k], future)
                 hi[h, k] = T.max(x[h, k], future)
@@ -346,43 +259,24 @@ def emit_pair_geometry(
             ):
                 valid = 0
         if valid != 0:
-            if response_groups is not None:
-                physical_mesh_geometry(
-                    I,
-                    Q,
-                    kind,
-                    left,
-                    right,
-                    x,
-                    ids,
-                    physical_key,
-                    physical_ids,
-                    weights,
-                    normal,
-                    distance,
-                )
-            else:
-                pair_geometry(kind, x, weights, normal, distance)
+            physical_mesh_geometry(
+                I,
+                Q,
+                kind,
+                left,
+                right,
+                x,
+                ids,
+                physical_key,
+                physical_ids,
+                weights,
+                normal,
+                distance,
+            )
     if valid != 0:
-        if distance[0] < settings[1] or predict != 0:
-            if cache_dat_geometry:
-                row = T.alloc_var(
-                    "int32", init=T.atomic_add(count[0], 1, return_prev=True)
-                )
-                if row < cap:
-                    I[I[Field.dat_candidates] + row * 5] = kind
-                    for h in T.unroll(4):
-                        I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
-                    prepared = T.alloc_local((10,), "float32")
-                    reference_geometry(row, I, F, prepared)
-                    for component in T.unroll(10):
-                        state.dat_geometry[world, row, component] = prepared[component]
-                else:
-                    T.atomic_or(count[2], 1)
-            if (
-                response_groups is not None
-                and distance[0] > 1e-12 * F[I[Field.length_scale]]
-                and (primitive or kind == 0 or left < right)
+        if distance[0] < settings[1] or 0 != 0:
+            if distance[0] > 1e-12 * F[I[Field.length_scale]] and (
+                primitive or kind == 0 or left < right
             ):
                 pair = ContactPair(
                     kind,
@@ -406,20 +300,8 @@ def emit_pair_geometry(
 
 
 @T.macro
-def scan_geometry(
-    batch,
-    queue,
-    sizes,
-    kind,
-    predict,
-    tile,
-    slots=None,
-    model=None,
-    first=0,
-    jobs_limit=4,
-    cache_dat_geometry=True,
-    response_groups=None,
-):
+def scan_geometry(batch, queue, sizes, jobs_limit, response_groups):
+    tile = 128
     worlds = sizes.shape[0]
     n, ni, nf = (
         batch.positions.shape[0] // worlds,
@@ -429,99 +311,29 @@ def scan_geometry(
     cap, cache_cap = batch.keys.shape[0] // worlds, queue.shape[1]
     jobs = T.min(T.ceildiv(cap, tile), jobs_limit)
     with T.Kernel(jobs, worlds) as (bx, world):
-        state = GeometryState(
-            T.make_tensor(
-                batch.integers.access_ptr("rw", offset=world * ni), (ni,), "int32"
-            ),
-            T.make_tensor(
-                batch.scalars.access_ptr("rw", offset=world * nf), (nf,), "float32"
-            ),
-            T.make_tensor(
-                batch.positions.access_ptr("rw", offset=world * n * 3),
-                (n, 3),
-                "float32",
-            ),
-            T.make_tensor(
-                batch.count.access_ptr("rw", offset=world * 3), (3,), "int32"
-            ),
-            T.make_tensor(
-                batch.keys.access_ptr("rw", offset=world * cap * 2), (cap, 2), "int32"
-            ),
-            T.make_tensor(
-                batch.settings.access_ptr("rw", offset=world * 14), (14,), "float32"
-            ),
-            batch.dat_geometry,
-            batch.pose,
-            batch.motion,
-        )
+        state = geometry_world(batch, world, (n, ni, nf, cap))
         total = T.alloc_var("int32", init=0)
-        if kind < 0:
-            total = sizes[world, 0] + sizes[world, 1]
-        else:
-            total = sizes[world, kind]
+        total = sizes[world, 0] + sizes[world, 1]
         for step in T.serial(T.ceildiv(total, jobs * tile)):
             for j in T.Parallel(tile):
                 slot = (step * jobs + bx) * tile + j
                 if slot < total:
-                    pair_kind = T.alloc_var("int32", init=kind)
+                    pair_kind = T.alloc_var("int32", init=-1)
                     source = T.alloc_var("int32", init=0)
-                    if kind < 0:
-                        pair_kind = T.int32(slot >= sizes[world, 0])
-                        source = T.if_then_else(
-                            pair_kind == 0,
-                            slot,
-                            cache_cap - 1 - (slot - sizes[world, 0]),
-                        )
-                    else:
-                        source = slot if kind == 0 else cache_cap - 1 - slot
+                    pair_kind = T.int32(slot >= sizes[world, 0])
+                    source = T.if_then_else(
+                        pair_kind == 0,
+                        slot,
+                        cache_cap - 1 - (slot - sizes[world, 0]),
+                    )
                     emit_pair(
                         state,
-                        pair_kind if kind < 0 else kind,
+                        pair_kind,
                         queue[world, source, 0],
                         queue[world, source, 1],
-                        predict,
                         world,
-                        slots,
-                        model,
-                        first,
-                        cache_dat_geometry,
                         response_groups,
                     )
-
-
-@variants((0, 128), (1, 128))
-def prediction_geometry_program(kind, tile=128):
-    worlds, n, ni, nf, cap, cache_cap = (
-        T.dynamic(x) for x in ("worlds", "n", "ni", "nf", "cap", "cache_cap")
-    )
-
-    @T.prim_func
-    def main(
-        ArgAllI: T.Tensor((worlds, ni), "int32"),
-        ArgAllF: T.Tensor((worlds, nf), "float32"),
-        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
-        ArgAllCount: T.Tensor((worlds, 3), "int32"),
-        ArgAllKeys: T.Tensor((worlds, cap, 2), "int32"),
-        ArgAllSettings: T.Tensor((worlds, 14), "float32"),
-        predict: T.int32,
-        Queue: T.Tensor((worlds, cache_cap, 2), "int32"),
-        Sizes: T.Tensor((worlds, 2), "int32"),
-        DATGeometry: T.Tensor((worlds, cap, T.dynamic("geometry_fields")), "float32"),
-    ):
-        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
-        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
-        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
-        AllCount = T.make_tensor(ArgAllCount.access_ptr("rw"), (worlds * 3,), "int32")
-        AllKeys = T.make_tensor(ArgAllKeys.access_ptr("rw"), (worlds * cap, 2), "int32")
-        AllSettings = T.make_tensor(
-            ArgAllSettings.access_ptr("rw"), (worlds * 14,), "float32"
-        )
-        batch = GeometryState(
-            AllI, AllF, AllQ, AllCount, AllKeys, AllSettings, DATGeometry
-        )
-        scan_geometry(batch, Queue, Sizes, kind, predict, tile)
-
-    return main
 
 
 @T.macro
@@ -548,21 +360,12 @@ def persistent_contact(
     if primitive:
         feature_ids(batch.integers, key[0], key[1], ids, analytic=True)
         primitive_distance(
-            batch.integers,
-            batch.scalars,
-            batch.positions,
-            batch.pose,
+            batch,
             w,
             key[0] - shape,
             T.if_then_else(key[1] >= shape, key[1] - shape, -1),
-            weights,
-            normal,
-            distance,
-            points,
-            status,
+            ContactGeometry(ids, weights, normal, points, distance, status, key),
             feature=ids,
-            key=key,
-            ids=ids,
         )
         if status[0] == 3:
             T.atomic_or(Count[w, 2], 32)
@@ -619,96 +422,92 @@ def persistent_contact(
 
 @variants((False,), (True,))
 def persistent_geometry_program(analytic=False):
-    worlds, n, ni, nf, cap, size, words = (
-        T.dynamic(name) for name in ("worlds", "n", "ni", "nf", "cap", "size", "words")
+    worlds, n, ni, nf, cap, size, words = T.dynamic("worlds n ni nf cap size words")
+
+    dimensions = dict(
+        worlds=worlds,
+        n=n,
+        ni=ni,
+        nf=nf,
+        cap=cap,
+        contact_fields=T.dynamic("contact_fields"),
     )
 
     @T.prim_func
-    def main(
-        I: T.Tensor((worlds, ni), "int32"),
-        F: T.Tensor((worlds, nf), "float32"),
-        Q: T.Tensor((worlds, n, 3), "float32"),
-        Count: T.Tensor((worlds, 3), "int32"),
-        Keys: T.Tensor((worlds, cap, 2), "int32"),
-        Settings: T.Tensor((worlds, 14), "float32"),
-        SlotKeys: T.Tensor((worlds, 2, cap), "int32"),
-        Ids: T.Tensor((worlds, 4, cap), "int32"),
-        Weights: T.Tensor((worlds, 4, cap), "float32"),
-        Data: T.Tensor((worlds, T.dynamic("contact_fields"), cap), "float32"),
-        State: T.Tensor((worlds, cap, 8), "float32"),
-        Seen: T.Tensor((worlds, cap), "int32"),
-        Control: T.Tensor((worlds, 4), "int32"),
-        Rows: T.Tensor((worlds, cap), "int32"),
-        Births: T.Tensor((worlds, cap), "int32"),
-        Mask: T.Tensor((words, cap, worlds), "uint32"),
-        Degrees: T.Tensor((worlds, n + 1), "int32"),
-        Previous: T.Tensor((worlds, cap), "int32"),
-        Geometry: T.Tensor((worlds, cap, T.dynamic("geometry_fields")), "float32"),
-        Heads: T.Tensor((worlds, 4 * cap + 2), "int32"),
-        first: T.int32,
-        BodyPose: T.Tensor(
-            (
-                T.dynamic("pose_worlds"),
-                T.dynamic("pose_bodies"),
-                T.dynamic("pose_fields"),
+    def main():
+        geometry_buffers = GeometryBuffers.declare(dimensions)
+        slot_buffers = SlotBuffers.declare(
+            dimensions,
+            names={"keys": "SlotKeys"},
+        )
+        kernel_inputs = arguments(
+            Geometry=T.Tensor((worlds, cap, T.dynamic("geometry_fields")), "float32"),
+            Heads=T.Tensor((worlds, 4 * cap + 2), "int32"),
+            first=T.int32,
+            BodyPose=T.Tensor(
+                (
+                    T.dynamic("pose_worlds"),
+                    T.dynamic("pose_bodies"),
+                    T.dynamic("pose_fields"),
+                ),
+                "float32",
             ),
-            "float32",
-        ),
-        BodyPrior: T.Tensor(
-            (
-                T.dynamic("pose_worlds"),
-                T.dynamic("pose_bodies"),
-                T.dynamic("pose_fields"),
+            BodyPrior=T.Tensor(
+                (
+                    T.dynamic("pose_worlds"),
+                    T.dynamic("pose_bodies"),
+                    T.dynamic("pose_fields"),
+                ),
+                "float32",
             ),
-            "float32",
-        ),
-        jobs: T.int32,
-    ):
-        layout = T.make_tensor(I.access_ptr("rw"), (ni,), "int32")
-        with T.Kernel(jobs, worlds, threads=128) as (block, w):
-            ii = T.make_tensor(I.access_ptr("rw", offset=w * ni), (ni,), "int32")
-            ff = T.make_tensor(F.access_ptr("rw", offset=w * nf), (nf,), "float32")
-            qq = T.make_tensor(Q.access_ptr("rw", offset=w * n * 3), (n, 3), "float32")
-            cc = T.make_tensor(Count.access_ptr("rw", offset=w * 3), (3,), "int32")
-            kk = T.make_tensor(
-                Keys.access_ptr("rw", offset=w * cap * 2), (cap, 2), "int32"
+            jobs=T.int32,
+        )
+        layout = view(geometry_buffers.integers, (ni,), dtype="int32")
+        with T.Kernel(kernel_inputs.jobs, worlds, threads=128) as (block, w):
+            ii = view(geometry_buffers.integers, (ni,), offset=w * ni, dtype="int32")
+            ff = view(geometry_buffers.scalars, (nf,), offset=w * nf, dtype="float32")
+            qq = view(
+                geometry_buffers.positions, (n, 3), offset=w * n * 3, dtype="float32"
             )
-            ss = T.make_tensor(
-                Settings.access_ptr("rw", offset=w * 14), (14,), "float32"
+            cc = view(geometry_buffers.count, (3,), offset=w * 3, dtype="int32")
+            kk = view(
+                geometry_buffers.keys, (cap, 2), offset=w * cap * 2, dtype="int32"
             )
+            ss = view(geometry_buffers.settings, (14,), offset=w * 14, dtype="float32")
             batch = GeometryState(
-                ii, ff, qq, cc, kk, ss, Geometry, BodyPose if analytic else None
+                ii,
+                ff,
+                qq,
+                cc,
+                kk,
+                ss,
+                kernel_inputs.Geometry,
+                kernel_inputs.BodyPose if analytic else None,
             )
-            slots = ContactSlots(
-                SlotKeys,
-                Ids,
-                Weights,
-                Data,
-                State,
-                Seen,
-                Control,
-                Rows,
-                Births,
-                Mask,
-                Degrees,
-            )
+            slots = slot_buffers
             model = ContactModel(
-                I, F, Settings, words * 32, layout, BodyPrior if analytic else None
+                geometry_buffers.integers,
+                geometry_buffers.scalars,
+                geometry_buffers.settings,
+                layout,
+                kernel_inputs.BodyPrior if analytic else None,
             )
-            for step in T.serial(T.ceildiv(Control[w, 1], jobs * 128)):
+            for step in T.serial(
+                T.ceildiv(slot_buffers.control[w, 1], kernel_inputs.jobs * 128)
+            ):
                 for lane in T.Parallel(128):
-                    row = (step * jobs + block) * 128 + lane
-                    if row < Control[w, 1]:
+                    row = (step * kernel_inputs.jobs + block) * 128 + lane
+                    if row < slot_buffers.control[w, 1]:
                         if (
                             analytic
-                            and SlotKeys[w, 0, Previous[w, row]]
+                            and slot_buffers.keys[w, 0, slot_buffers.previous[w, row]]
                             >= ii[ii[Field.contact_features] + 2]
                         ):
                             persistent_contact(
-                                Count,
-                                Previous,
-                                Geometry,
-                                Heads,
+                                geometry_buffers.count,
+                                slot_buffers.previous,
+                                kernel_inputs.Geometry,
+                                kernel_inputs.Heads,
                                 batch,
                                 slots,
                                 model,
@@ -718,10 +517,10 @@ def persistent_geometry_program(analytic=False):
                             )
                         else:
                             persistent_contact(
-                                Count,
-                                Previous,
-                                Geometry,
-                                Heads,
+                                geometry_buffers.count,
+                                slot_buffers.previous,
+                                kernel_inputs.Geometry,
+                                kernel_inputs.Heads,
                                 batch,
                                 slots,
                                 model,

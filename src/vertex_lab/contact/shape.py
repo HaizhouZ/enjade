@@ -5,15 +5,12 @@ Negative IDs encode a triangle as -1-triangle_id or a standalone point as
 """
 
 import tilelang.language as T
+
+from vertex_lab.common.arguments import local_arrays
+from vertex_lab.common.math import dot
+from vertex_lab.contact.contact import closest_triangle, edge_st
+from vertex_lab.contact.contact_identity import feature_ids, reduce_key
 from vertex_lab.model.body_math import quaternion_matrix
-from vertex_lab.contact.contact import triangle_contact_geometry
-from vertex_lab.contact.contact_identity import reduce_key, feature_ids
-from vertex_lab.contact.dat_contact import edge_st
-
-
-@T.macro
-def dot3(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
 @T.macro
@@ -24,17 +21,18 @@ def cross3(a, b, result):
 
 
 @T.macro
-def rigid_support(
-    Shapes, Data, Vertices, Pose, w, shape, d, origin, out, centered=False
-):
+def rigid_support(state, w, shape, d, origin, out):
+    Shapes, Data, Vertices = (
+        state.tables.shapes,
+        state.tables.data,
+        state.tables.vertices,
+    )
+    Pose = state.pose
     body = Shapes[shape, 1]
     kind = Shapes[shape, 0]
     quat = T.alloc_local((4,), "float32")
     rotation = T.alloc_local((3, 3), "float32")
-    body_d = T.alloc_local((3,), "float32")
-    local_d = T.alloc_local((3,), "float32")
-    point = T.alloc_local((3,), "float32")
-    local = T.alloc_local((3,), "float32")
+    body_d, local_d, point, local = local_arrays(4, (3,), "float32")
     for k in T.unroll(4):
         quat[k] = Pose[w, body, 3 + k]
     quaternion_matrix(quat, rotation)
@@ -48,7 +46,6 @@ def rigid_support(
             local_d[k] += Data[shape, 3 + 3 * j + k] * body_d[j]
     if kind == 4:
         best = T.alloc_var("float32", init=-3.402823466e38)
-        ties = T.alloc_var("int32", init=0)
         for j in T.serial(Shapes[shape, 3]):
             vertex = Shapes[shape, 2] + j
             value = T.alloc_var("float32", init=0)
@@ -56,23 +53,13 @@ def rigid_support(
                 value += Vertices[vertex, k] * local_d[k]
             if value > best:
                 best = value
-                ties = 1
                 for k in T.unroll(3):
                     point[k] = Vertices[vertex, k]
-            elif centered and value == best:
-                ties += 1
-                for k in T.unroll(3):
-                    point[k] += Vertices[vertex, k]
-        if centered:
-            for k in T.unroll(3):
-                point[k] /= T.float32(ties)
     elif kind == 1:
         for k in T.unroll(3):
             point[k] = T.if_then_else(
                 local_d[k] >= 0, Data[shape, 12 + k], -Data[shape, 12 + k]
             )
-            if centered and local_d[k] == 0:
-                point[k] = 0
     elif kind == 3:
         length = T.sqrt(local_d[0] * local_d[0] + local_d[1] * local_d[1])
         for k in T.unroll(2):
@@ -81,7 +68,7 @@ def rigid_support(
             )
         point[2] = T.if_then_else(local_d[2] >= 0, Data[shape, 13], -Data[shape, 13])
     else:
-        spherical_length = T.sqrt(dot3(local_d, local_d))
+        spherical_length = T.sqrt(dot(local_d, local_d))
         for k in T.unroll(3):
             point[k] = T.if_then_else(
                 spherical_length > 0,
@@ -103,7 +90,8 @@ def rigid_support(
 
 
 @T.macro
-def shape_axis(Shapes, Data, Pose, w, shape, origin, center, axis):
+def shape_axis(state, w, shape, origin, center, axis):
+    Shapes, Data, Pose = state.tables.shapes, state.tables.data, state.pose
     body = Shapes[shape, 1]
     q = T.alloc_local((4,), "float32")
     R = T.alloc_local((3, 3), "float32")
@@ -153,13 +141,11 @@ def segment_witness(p0, p1, q0, q1, left, right, centered=False):
 @T.macro
 def segment_triangle(p0, p1, a, b, c, left, right):
     best = T.alloc_var("float32", init=3.402823466e38)
-    x = T.alloc_local((3,), "float32")
-    y = T.alloc_local((3,), "float32")
-    bary = T.alloc_local((3,), "float32")
+    x, y, bary = local_arrays(3, (3,), "float32")
     for endpoint in T.unroll(2):
         for k in T.unroll(3):
             x[k] = p0[k] if endpoint == 0 else p1[k]
-        triangle_contact_geometry(a, b, c, x, y, bary)
+        closest_triangle(a, b, c, x, y, bary=bary)
         square = T.alloc_var("float32", init=0)
         for k in T.unroll(3):
             square += (x[k] - y[k]) * (x[k] - y[k])
@@ -182,20 +168,16 @@ def segment_triangle(p0, p1, a, b, c, left, right):
             for k in T.unroll(3):
                 left[k], right[k] = x[k], y[k]
     # The remaining closest feature is a segment crossing the face interior.
-    u = T.alloc_local((3,), "float32")
-    v = T.alloc_local((3,), "float32")
-    d = T.alloc_local((3,), "float32")
-    r = T.alloc_local((3,), "float32")
-    cross = T.alloc_local((3,), "float32")
+    u, v, d, r, cross = local_arrays(5, (3,), "float32")
     for k in T.unroll(3):
         u[k], v[k], d[k], r[k] = b[k] - a[k], c[k] - a[k], p1[k] - p0[k], p0[k] - a[k]
     cross3(d, v, cross)
-    det = dot3(u, cross)
+    det = dot(u, cross)
     if det != 0:
-        s = dot3(r, cross) / det
+        s = dot(r, cross) / det
         cross3(r, u, cross)
-        t = dot3(d, cross) / det
-        along = dot3(v, cross) / det
+        t = dot(d, cross) / det
+        along = dot(v, cross) / det
         if s >= 0 and t >= 0 and s + t <= 1 and along >= 0 and along <= 1:
             for k in T.unroll(3):
                 left[k] = p0[k] + along * d[k]
@@ -204,11 +186,7 @@ def segment_triangle(p0, p1, a, b, c, left, right):
 
 @T.macro
 def pair_distance(
-    Shapes,
-    Data,
-    Triangles,
-    Q,
-    Pose,
+    state,
     Result,
     Status,
     w,
@@ -220,6 +198,12 @@ def pair_distance(
     feature=None,
     canonical=None,
 ):
+    Shapes, Data, Triangles = (
+        state.tables.shapes,
+        state.tables.data,
+        state.tables.triangles,
+    )
+    Q, Pose = state.positions, state.pose
     valid = T.alloc_var("bool", init=False)
     if a_id >= 0:
         if Shapes[a_id, 0] == 0 or Shapes[a_id, 0] == 2:
@@ -228,7 +212,11 @@ def pair_distance(
             else:
                 valid = Shapes[b_id, 0] == 0 or Shapes[b_id, 0] == 2
         elif Shapes[a_id, 0] == 3 and b_id < 0:
-            valid = (-1 - b_id >= Triangles.shape[0]) if feature is None else (feature[2] < 0)
+            valid = (
+                (-1 - b_id >= Triangles.shape[0])
+                if feature is None
+                else (feature[2] < 0)
+            )
     Status[w, row, 0], Status[w, row, 1] = 3, 0
     for k in T.unroll(7):
         Result[w, row, k] = 0
@@ -236,16 +224,10 @@ def pair_distance(
         for k in T.unroll(3):
             Normals[w, row, k] = 0
     if valid:
-        origin = T.alloc_local((3,), "float32")
-        p0 = T.alloc_local((3,), "float32")
-        p1 = T.alloc_local((3,), "float32")
-        center = T.alloc_local((3,), "float32")
-        axis = T.alloc_local((3,), "float32")
-        left = T.alloc_local((3,), "float32")
-        right = T.alloc_local((3,), "float32")
+        origin, p0, p1, center, axis, left, right = local_arrays(7, (3,), "float32")
         for k in T.unroll(3):
             origin[k] = Pose[w, Shapes[a_id, 1], k]
-        shape_axis(Shapes, Data, Pose, w, a_id, origin, center, axis)
+        shape_axis(state, w, a_id, origin, center, axis)
         half = T.if_then_else(Shapes[a_id, 0] == 2, Data[a_id, 13], 0)
         for k in T.unroll(3):
             p0[k] = center[k] - half * axis[k]
@@ -253,35 +235,67 @@ def pair_distance(
         rb = T.alloc_var("float32", init=0)
         if b_id < 0:
             triangle = -1 - b_id
-            if (triangle >= Triangles.shape[0]) if feature is None else (feature[2] < 0):
+            if (
+                (triangle >= Triangles.shape[0])
+                if feature is None
+                else (feature[2] < 0)
+            ):
                 for k in T.unroll(3):
-                    right[k] = Q[w, triangle - Triangles.shape[0] if feature is None else feature[1], k] - origin[k]
+                    right[k] = (
+                        Q[
+                            w,
+                            triangle - Triangles.shape[0]
+                            if feature is None
+                            else feature[1],
+                            k,
+                        ]
+                        - origin[k]
+                    )
                 if Shapes[a_id, 0] != 3:
                     segment_witness(p0, p1, right, right, left, right)
             elif feature is not None and feature[3] < 0:
                 q0 = T.alloc_local((3,), "float32")
                 q1 = T.alloc_local((3,), "float32")
                 for k in T.unroll(3):
-                    q0[k] = Q[w,feature[1],k] - origin[k]
-                    q1[k] = Q[w,feature[2],k] - origin[k]
-                segment_witness(p0,p1,q0,q1,left,right)
+                    q0[k] = Q[w, feature[1], k] - origin[k]
+                    q1[k] = Q[w, feature[2], k] - origin[k]
+                segment_witness(p0, p1, q0, q1, left, right)
             else:
-                a = T.alloc_local((3,), "float32")
-                b = T.alloc_local((3,), "float32")
-                c = T.alloc_local((3,), "float32")
+                a, b, c = local_arrays(3, (3,), "float32")
                 for k in T.unroll(3):
-                    a[k] = Q[w, Triangles[triangle, 0] if feature is None else feature[1], k] - origin[k]
-                    b[k] = Q[w, Triangles[triangle, 1] if feature is None else feature[2], k] - origin[k]
-                    c[k] = Q[w, Triangles[triangle, 2] if feature is None else feature[3], k] - origin[k]
+                    a[k] = (
+                        Q[
+                            w,
+                            Triangles[triangle, 0] if feature is None else feature[1],
+                            k,
+                        ]
+                        - origin[k]
+                    )
+                    b[k] = (
+                        Q[
+                            w,
+                            Triangles[triangle, 1] if feature is None else feature[2],
+                            k,
+                        ]
+                        - origin[k]
+                    )
+                    c[k] = (
+                        Q[
+                            w,
+                            Triangles[triangle, 2] if feature is None else feature[3],
+                            k,
+                        ]
+                        - origin[k]
+                    )
                 if Shapes[a_id, 0] == 0:
                     bary = T.alloc_local((3,), "float32")
-                    triangle_contact_geometry(a, b, c, center, right, bary)
+                    closest_triangle(a, b, c, center, right, bary=bary)
                     for k in T.unroll(3):
                         left[k] = center[k]
                 else:
                     segment_triangle(p0, p1, a, b, c, left, right)
         else:
-            shape_axis(Shapes, Data, Pose, w, b_id, origin, center, axis)
+            shape_axis(state, w, b_id, origin, center, axis)
             half_b = T.if_then_else(Shapes[b_id, 0] == 2, Data[b_id, 13], 0)
             q0 = T.alloc_local((3,), "float32")
             q1 = T.alloc_local((3,), "float32")
@@ -294,46 +308,56 @@ def pair_distance(
             ci, key, contact_ids, contact_weights = canonical
             for h in T.unroll(4):
                 contact_weights[h] = 0
-            contact_weights[0],contact_weights[1] = 1,-1
+            contact_weights[0], contact_weights[1] = 1, -1
             if b_id < 0:
                 # Classify with the existing world-space witness, before the
                 # single final gap/normal and body-local witness construction.
                 if contact_ids[3] >= 0:
-                    aa = T.alloc_local((3,),"float32")
-                    bb = T.alloc_local((3,),"float32")
-                    cc = T.alloc_local((3,),"float32")
-                    target = T.alloc_local((3,),"float32")
-                    closest = T.alloc_local((3,),"float32")
-                    bary = T.alloc_local((3,),"float32")
+                    aa, bb, cc, target, closest, bary = local_arrays(6, (3,), "float32")
                     for k in T.unroll(3):
-                        mesh_origin = Q[w,contact_ids[1],k]
+                        mesh_origin = Q[w, contact_ids[1], k]
                         aa[k] = 0
-                        bb[k] = Q[w,contact_ids[2],k]-mesh_origin
-                        cc[k] = Q[w,contact_ids[3],k]-mesh_origin
-                        world_witness = T.alloc_var("float32",init=origin[k]+right[k])
-                        target[k] = world_witness-mesh_origin
-                    triangle_contact_geometry(aa,bb,cc,target,closest,bary)
+                        bb[k] = Q[w, contact_ids[2], k] - mesh_origin
+                        cc[k] = Q[w, contact_ids[3], k] - mesh_origin
+                        world_witness = T.alloc_var(
+                            "float32", init=origin[k] + right[k]
+                        )
+                        target[k] = world_witness - mesh_origin
+                    closest_triangle(aa, bb, cc, target, closest, bary=bary)
                     for h in T.unroll(3):
-                        contact_weights[1+h] = -bary[h]
+                        contact_weights[1 + h] = -bary[h]
                 elif contact_ids[2] >= 0:
-                    numerator = T.alloc_var("float32",init=0)
-                    denominator = T.alloc_var("float32",init=0)
+                    numerator = T.alloc_var("float32", init=0)
+                    denominator = T.alloc_var("float32", init=0)
                     for k in T.unroll(3):
-                        direction = Q[w,contact_ids[2],k]-Q[w,contact_ids[1],k]
-                        world_witness = T.alloc_var("float32",init=origin[k]+right[k])
-                        numerator += (world_witness-Q[w,contact_ids[1],k])*direction
-                        denominator += direction*direction
-                    t = T.min(1.0,T.max(0.0,numerator/T.max(denominator,1e-30)))
-                    contact_weights[1],contact_weights[2] = -(1-t),-t
-                reduce_key(ci,key,contact_ids,contact_weights)
-                feature_ids(ci,key[0],key[1],contact_ids,analytic=True)
-                if contact_ids[3] < 0 and Shapes[a_id,0] != 3:
-                    q0 = T.alloc_local((3,),"float32")
-                    q1 = T.alloc_local((3,),"float32")
+                        direction = Q[w, contact_ids[2], k] - Q[w, contact_ids[1], k]
+                        world_witness = T.alloc_var(
+                            "float32", init=origin[k] + right[k]
+                        )
+                        numerator += (
+                            world_witness - Q[w, contact_ids[1], k]
+                        ) * direction
+                        denominator += direction * direction
+                    t = T.min(1.0, T.max(0.0, numerator / T.max(denominator, 1e-30)))
+                    contact_weights[1], contact_weights[2] = -(1 - t), -t
+                reduce_key(ci, key, contact_ids, contact_weights)
+                feature_ids(ci, key[0], key[1], contact_ids, analytic=True)
+                if contact_ids[3] < 0 and Shapes[a_id, 0] != 3:
+                    q0 = T.alloc_local((3,), "float32")
+                    q1 = T.alloc_local((3,), "float32")
                     for k in T.unroll(3):
-                        q0[k] = Q[w,contact_ids[1],k]-origin[k]
-                        q1[k] = Q[w,T.if_then_else(contact_ids[2]>=0,contact_ids[2],contact_ids[1]),k]-origin[k]
-                    segment_witness(p0,p1,q0,q1,left,right)
+                        q0[k] = Q[w, contact_ids[1], k] - origin[k]
+                        q1[k] = (
+                            Q[
+                                w,
+                                T.if_then_else(
+                                    contact_ids[2] >= 0, contact_ids[2], contact_ids[1]
+                                ),
+                                k,
+                            ]
+                            - origin[k]
+                        )
+                    segment_witness(p0, p1, q0, q1, left, right)
         gap = T.alloc_var("float32", init=0)
         if Shapes[a_id, 0] == 3:
             z = T.alloc_var("float32", init=0)
@@ -342,7 +366,7 @@ def pair_distance(
                 z += (right[k] - center[k]) * axis[k]
             for k in T.unroll(3):
                 radial[k] = right[k] - center[k] - z * axis[k]
-            length = T.sqrt(dot3(radial, radial))
+            length = T.sqrt(dot(radial, radial))
             dr, dz = length - Data[a_id, 12], T.abs(z) - Data[a_id, 13]
             gap = T.sqrt(
                 T.max(dr, 0) * T.max(dr, 0) + T.max(dz, 0) * T.max(dz, 0)
@@ -382,19 +406,21 @@ def pair_distance(
             )
 
         if canonical is not None and b_id < 0 and canonical[2][3] < 0:
-            contact_ids,contact_weights = canonical[2],canonical[3]
+            contact_ids, contact_weights = canonical[2], canonical[3]
             for h in T.unroll(4):
                 contact_weights[h] = 0
-            contact_weights[0],contact_weights[1] = 1,-1
+            contact_weights[0], contact_weights[1] = 1, -1
             if contact_ids[2] >= 0:
-                numerator = T.alloc_var("float32",init=0)
-                denominator = T.alloc_var("float32",init=0)
+                numerator = T.alloc_var("float32", init=0)
+                denominator = T.alloc_var("float32", init=0)
                 for k in T.unroll(3):
-                    direction = Q[w,contact_ids[2],k]-Q[w,contact_ids[1],k]
-                    numerator += (Result[w,row,4+k]-Q[w,contact_ids[1],k])*direction
-                    denominator += direction*direction
-                t = T.min(1.0,T.max(0.0,numerator/T.max(denominator,1e-30)))
-                contact_weights[1],contact_weights[2] = -(1-t),-t
+                    direction = Q[w, contact_ids[2], k] - Q[w, contact_ids[1], k]
+                    numerator += (
+                        Result[w, row, 4 + k] - Q[w, contact_ids[1], k]
+                    ) * direction
+                    denominator += direction * direction
+                t = T.min(1.0, T.max(0.0, numerator / T.max(denominator, 1e-30)))
+                contact_weights[1], contact_weights[2] = -(1 - t), -t
 
 
 @T.macro
@@ -406,25 +432,23 @@ def round_down(value):
 
 
 @T.macro
-def shape_direction(Shapes, Data, Vertices, Pose, Motion, Radii, w, shape, normal, out):
+def shape_direction(state, w, shape, normal, out):
+    Shapes, Radii = state.tables.shapes, state.tables.radii
+    Pose = state.pose
     body = Shapes[shape, 1]
-    origin = T.alloc_local((3,), "float32")
-    theta = T.alloc_local((3,), "float32")
-    angular_direction = T.alloc_local((3,), "float32")
-    query = T.alloc_local((3,), "float32")
-    point = T.alloc_local((3,), "float32")
+    origin, theta, angular_direction, query, point = local_arrays(5, (3,), "float32")
     for i in T.unroll(3):
         origin[i] = Pose[w, body, i]
-        theta[i] = Motion[w, body, 3 + i]
+        theta[i] = state.motion[w, body, 3 + i]
     cross3(normal, theta, angular_direction)
     for i in T.unroll(3):
         query[i] = -angular_direction[i]
-    rigid_support(Shapes, Data, Vertices, Pose, w, shape, query, origin, point)
+    rigid_support(state, w, shape, query, origin, point)
     value = T.alloc_var("float64", init=0)
     theta2 = T.alloc_var("float64", init=0)
     normal2 = T.alloc_var("float64", init=0)
     for i in T.unroll(3):
-        value += T.float64(normal[i]) * T.float64(Motion[w, body, i])
+        value += T.float64(normal[i]) * T.float64(state.motion[w, body, i])
         value += T.float64(angular_direction[i]) * T.float64(point[i])
         theta2 += T.float64(theta[i]) * T.float64(theta[i])
         normal2 += T.float64(normal[i]) * T.float64(normal[i])

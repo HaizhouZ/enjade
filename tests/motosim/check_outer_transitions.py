@@ -4,16 +4,15 @@
 import sys
 
 sys.path[:0] = ["src", "tests/motosim"]
-import torch
+import numpy as np
+from vertex_lab.common import runtime as rt
 from scenes import build, control
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def compare(reference, candidate, arguments):
-    tensors = list(
-        {id(x): x for x in arguments if isinstance(x, torch.Tensor)}.values()
-    )
+    tensors = list({id(x): x for x in arguments if isinstance(x, rt.Tensor)}.values())
     saved = [x.clone() for x in tensors]
     reference()
     expected = [x.clone() for x in tensors]
@@ -21,13 +20,13 @@ def compare(reference, candidate, arguments):
         x.copy_(value)
     candidate()
     for index, (x, value) in enumerate(zip(tensors, expected)):
-        torch.testing.assert_close(
-            x,
-            value,
+        np.testing.assert_allclose(
+            np.asarray(x),
+            np.asarray(value),
             rtol=0,
             atol=0,
             equal_nan=True,
-            msg=lambda msg: f"argument {index}: {msg}",
+            err_msg=f"argument {index}",
         )
     for x, value in zip(tensors, saved):
         x.copy_(value)
@@ -74,8 +73,8 @@ def run(worlds):
 
     def reference_finish():
         owner.complete.plane.counts.zero_()
-        owner.completion["dual"](*owner.complete.args, 0)
-        b.contact_slots.finish(False)
+        owner.completion["dual"](*owner.complete.args)
+        b.contact_slots.finish()
 
     compare(
         reference_finish,
@@ -88,18 +87,10 @@ def run(worlds):
     assert accept.prepare is not None
 
     def reference_prepare():
-        dat.reset(
-            dat.batch.args[0].view(worlds, -1),
-            dat.batch.storage["count"],
-            dat.batch.search_cache.grouped.sizes,
-        )
+        accept.initialize_counts_kernel()
         accept.initialize()
 
-    compare(
-        reference_prepare,
-        lambda: accept.prepare(*accept.prepare_args),
-        accept.prepare_args,
-    )
+    compare(reference_prepare, accept.prepare, accept.prepare.args)
     print(
         f"PASS W{worlds}: exact transitions, failed-diagnostic gating, plane/mesh AL and DAT preparation",
         flush=True,
@@ -112,4 +103,4 @@ if __name__ == "__main__":
     for worlds in (1, 8):
         run(worlds)
         gc.collect()
-        torch.cuda.empty_cache()
+        pass

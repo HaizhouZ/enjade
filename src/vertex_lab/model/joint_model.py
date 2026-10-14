@@ -1,7 +1,9 @@
 """Maximal-coordinate joint inputs and CPU diagnostic geometry (not a solver)."""
 
 from dataclasses import dataclass, field
+
 import numpy as np
+
 from vertex_lab.model.body_model import rotation
 
 KINDS = {"fixed": 0, "revolute": 1, "prismatic": 2, "ball": 3}

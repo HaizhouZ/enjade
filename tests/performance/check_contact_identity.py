@@ -1,10 +1,13 @@
+# ruff: noqa: E402
 """Unique current records, history transitions and frozen-response oracle.
 
 Duplicate producer geometry is checked before deduplication by
 check_contact_identity_geometry.py. Old ABI conversion is test-only.
 """
 
-import sys, os, json
+import sys
+import os
+import json
 from pathlib import Path
 import argparse
 
@@ -12,7 +15,8 @@ parser = argparse.ArgumentParser(__doc__)
 parser.add_argument("--baseline-artifacts", type=Path)
 args = parser.parse_args()
 sys.path.insert(0, "src")
-import numpy as np, torch
+import numpy as np
+from vertex_lab.common import runtime as rt
 
 sys.path.append("tests/body")
 from vertex_lab.model.model import cloth
@@ -56,13 +60,16 @@ dedup = dual.retained_dat.response_dedup
 publish = dedup.publish
 
 
-def inspect_publish(*arguments):
-    # Current index entries cease to be live once publication consumes them.
-    produced["heads"] = dedup.heads[0].cpu().numpy().copy()
-    return publish(*arguments)
+def inspect_publish(call):
+    def invoke(*arguments):
+        # Publication consumes the live index entries.
+        produced["heads"] = dedup.heads.numpy()[0].copy()
+        return call(*arguments)
+
+    return invoke
 
 
-dedup.publish = inspect_publish
+dedup.publish = tuple(inspect_publish(call) for call in publish)
 jobs = max((s.worlds[0].n + 127) // 128, min((1024 + 127) // 128, 128))
 oracle = bind(
     library.resolve("contact.contact_slots.slot_response_program", (128, analytic)),
@@ -72,19 +79,28 @@ oracle = bind(
 
 def refresh(first):
     global checked, unique_total, prior, kept, retained_only, rekeys
-    old_history = slots.tensors["state"][0].cpu().numpy().copy()
-    old_keys = slots.tensors["keys"][0].cpu().numpy().copy()
-    old_ids = slots.tensors["ids"][0].cpu().numpy().copy()
-    old_weights = slots.tensors["weights"][0].cpu().numpy().copy()
+    old_history = slots.tensors["state"][0].numpy().copy()
+    old_keys = slots.tensors["keys"][0].numpy().copy()
+    old_ids = slots.tensors["ids"][0].numpy().copy()
+    old_weights = slots.tensors["weights"][0].numpy().copy()
     original(first)
     dedup = dual.retained_dat.response_dedup
     heads = produced["heads"]
     cap = slots.cap
-    assert torch.all(dedup.heads[0, : 3 * cap] == -1)
-    assert torch.all(dedup.geometry.view(torch.int32)[0, :, 8:10] == -1)
+    assert np.all((np.asarray(dedup.heads[0, : 3 * cap]) == np.asarray(-1)))
+    assert np.all(
+        (np.asarray(dedup.geometry.view(rt.int32)[0, :, 8:10]) == np.asarray(-1))
+    )
     free_count = int(slots.tensors["free_count"][0])
-    free_slots = slots.tensors["free"][0, :free_count].long()
-    assert torch.all(slots.tensors["order_rank"][0].view(cap, 4)[free_slots] == -1)
+    free_slots = slots.tensors["free"][0, :free_count].numpy().astype(np.int64)
+    assert np.all(
+        (
+            np.asarray(
+                slots.tensors["order_rank"].numpy()[0].reshape(cap, 4)[free_slots]
+            )
+            == np.asarray(-1)
+        )
+    )
     extent = int(heads[4 * cap])
     positions = heads[3 * cap : 3 * cap + extent]
     records = np.zeros((extent, 4), dtype=np.int32)
@@ -99,32 +115,32 @@ def refresh(first):
             else -2 - int(owner)
         )
     g = dedup.geometry
-    geom = g[0, positions].cpu().numpy()
+    geom = g.numpy()[0, positions]
 
     groups = {}
     for i, key in enumerate(records[:extent, :2]):
         groups.setdefault(tuple(key), []).append(i)
     unique_total += extent
     count = int(b.storage["count"][0, 1])
-    live = slots.tensors["rows"][0, :count].long()
-    keys = slots.tensors["keys"][0, :, live].T.cpu().numpy()
+    live = slots.tensors["rows"][0, :count].numpy().astype(np.int64)
+    keys = slots.tensors["keys"].numpy()[0][:, live].T
     assert len(set(map(tuple, keys))) == count
     assert count == extent, (count, extent)
-    current = {tuple(key): int(slot) for key, slot in zip(keys, live.cpu().numpy())}
-    new_history = slots.tensors["state"][0].cpu().numpy()
-    new_ids = slots.tensors["ids"][0].cpu().numpy()
-    new_weights = slots.tensors["weights"][0].cpu().numpy()
-    settings = b.storage["settings"][0].cpu().numpy()
-    offsets = local.pcg.arrays["contact_offsets"].cpu().numpy()
-    ends = local.pcg.arrays["contact_ends"].cpu().numpy()
-    entries = local.pcg.current_contact_sources().cpu().numpy()
+    current = {tuple(key): int(slot) for key, slot in zip(keys, live)}
+    new_history = slots.tensors["state"][0].numpy()
+    new_ids = slots.tensors["ids"][0].numpy()
+    new_weights = slots.tensors["weights"][0].numpy()
+    settings = b.storage["settings"][0].numpy()
+    offsets = local.pcg.arrays["contact_offsets"].numpy()
+    ends = local.pcg.arrays["contact_ends"].numpy()
+    entries = local.pcg.current_contact_sources().numpy()
     sources = [[] for _ in range(b.worlds[0].n)]
     for slot in current.values():
         for h in range(4):
             v = int(new_ids[h, slot])
             if v >= 0:
                 sources[v].append(slot * 4 + h)
-    current_keys = slots.tensors["keys"][0].cpu().numpy()
+    current_keys = slots.tensors["keys"][0].numpy()
     for v, codes in enumerate(sources):
         expected = sorted(
             codes, key=lambda code: (*current_keys[:, code // 4], code % 4)
@@ -194,7 +210,7 @@ def refresh(first):
         if key not in discovered and distances[key] < float(
             b.storage["settings"][0, 0]
         ):
-            force = slots.inputs[0, slot, 8:11].cpu().numpy()
+            force = slots.inputs[0, slot, 8:11].numpy()
             if np.linalg.norm(force) > 1e-8:
                 retained_only.append(
                     dict(
@@ -209,33 +225,35 @@ def refresh(first):
         local.values,
         color=0,
         AllQ=dual.trial.flatten(1),
-        ContactResponse=torch.empty_like(slots.response),
-        ContactInputs=torch.empty_like(slots.inputs),
+        ContactResponse=rt.empty_like(slots.response),
+        ContactInputs=rt.empty_like(slots.inputs),
     )
     values["BodyPose"] = dual.bodies.trial
     # Old oracle requires a mask even for its single-color fixture.
-    values["ColorMask"] = torch.ones_like(local.values["ColorMask"])
+    values["ColorMask"] = rt.ones(
+        (1, slots.cap, b.size), dtype=rt.uint32, device="cuda"
+    )
     names = argument_names(oracle)
     if "SlotEpisode" in names:
         hist = slots.tensors["state"]
         data = slots.tensors["data"].clone()
-        data[:, 3:6] = hist[:, :, 4:7].transpose(1, 2)
+        data[:, 3:6] = hist.numpy()[:, :, 4:7].transpose(0, 2, 1)
         for j, (a, bb) in enumerate(((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))):
-            data[:, 6 + j] = data[:, 3 + a] * data[:, 3 + bb]
+            data[:, 6 + j] = data.numpy()[:, 3 + a] * data.numpy()[:, 3 + bb]
         values.update(
             ContactData=data,
-            SlotState=hist[:, :, :4].transpose(1, 2).contiguous(),
+            SlotState=rt.tensor(hist.numpy()[:, :, :4].transpose(0, 2, 1)),
             SlotEpisode=hist[:, :, 7].contiguous(),
         )
     oracle(*(values[name] for name in names))
     if not area:
         np.testing.assert_allclose(
-            slots.inputs[0, live, 4:17].cpu(),
-            values["ContactInputs"][0, live, 4:17].cpu(),
+            slots.inputs.numpy()[0, live, 4:17],
+            values["ContactInputs"].numpy()[0, live, 4:17],
             rtol=2e-5,
             atol=2e-7,
         )
-    assert torch.isfinite(slots.inputs[0, live, 4:17]).all()
+    assert np.isfinite(np.asarray(slots.inputs.numpy()[0, live, 4:17])).all()
     checked += 1
 
 

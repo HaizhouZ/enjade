@@ -4,16 +4,12 @@
 import json
 import sys
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 
 sys.path.insert(0, "src")
 from vertex_lab.common.fields import Field
 from vertex_lab.aot.backend import jit
-from vertex_lab.contact.dat_accept import (
-    pairs_program,
-    vectors_program,
-    relax_program,
-)
+from vertex_lab.contact.dat_accept import pairs_program, vectors_program, relax_program
 
 
 def run(worlds, positions, displacement, pairs, cap_at=None):
@@ -30,30 +26,30 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
     ff[:, : 3 * n] = np.asarray(positions).reshape(-1)
     ff[:, 3 * n] = 0.85
     ff[:, 3 * n + 1] = 1
-    integers = torch.tensor(ii, device="cuda")
-    F = torch.tensor(ff, device="cuda")
-    D = torch.tensor(
-        np.tile(displacement, (worlds, 1, 1)), dtype=torch.float32, device="cuda"
+    integers = rt.tensor(ii, device="cuda")
+    F = rt.tensor(ff, device="cuda")
+    D = rt.tensor(
+        np.tile(displacement, (worlds, 1, 1)), dtype=rt.float32, device="cuda"
     )
-    curve = torch.zeros((worlds, 1, 5), device="cuda")
-    geom = torch.zeros((worlds, capacity, 10), device="cuda")
+    curve = rt.zeros((worlds, 1, 5), device="cuda")
+    geom = rt.zeros((worlds, capacity, 10), device="cuda")
     geom[:, :, 2] = 1
-    coefficients = torch.empty((worlds, capacity, 8), device="cuda")
-    previous = torch.zeros((worlds, n), device="cuda")
-    next_ = torch.ones_like(previous)
-    caps = torch.ones_like(previous)
+    coefficients = rt.empty((worlds, capacity, 8), device="cuda")
+    previous = rt.zeros((worlds, n), device="cuda")
+    next_ = rt.ones_like(previous)
+    caps = rt.ones_like(previous)
     if cap_at:
         for vertex, value in cap_at.items():
             caps[:, vertex] = value
     next_.copy_(caps)
-    factors = torch.zeros_like(previous)
-    body_factor = torch.ones((worlds, 1), device="cuda")
-    table = torch.zeros((worlds, 1, 22), device="cuda")
-    status = torch.zeros((worlds, 3), dtype=torch.int32, device="cuda")
+    factors = rt.zeros_like(previous)
+    body_factor = rt.ones((worlds, 1), device="cuda")
+    table = rt.zeros((worlds, 1, 22), device="cuda")
+    status = rt.zeros((worlds, 3), dtype=rt.int32, device="cuda")
     kernels = {p: jit(pairs_program)(p) for p in (True, False)}
     reset = jit(vectors_program)("reset")
-    active = torch.empty((worlds, capacity), dtype=torch.int32, device="cuda")
-    active_count = torch.zeros(worlds, dtype=torch.int32, device="cuda")
+    active = rt.empty((worlds, capacity), dtype=rt.int32, device="cuda")
+    active_count = rt.zeros(worlds, dtype=rt.int32, device="cuda")
     pair_args = (
         integers,
         F,
@@ -79,13 +75,13 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
         factors,
         body_factor,
         active_count,
-        torch.zeros((worlds, 1, 7), device="cuda"),
-        torch.zeros((worlds, 1, 6), device="cuda"),
+        rt.zeros((worlds, 1, 7), device="cuda"),
+        rt.zeros((worlds, 1, 6), device="cuda"),
         0,
     )
     fused = jit(relax_program)()
-    fused_previous = torch.empty_like(previous)
-    fused_next = torch.empty_like(next_)
+    fused_previous = rt.empty_like(previous)
+    fused_next = rt.empty_like(next_)
     first_alpha = None
     traces = []
     for iteration in range(8):
@@ -109,12 +105,14 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
             body_factor,
             iteration + 1,
         )
-        assert torch.equal(fused_next, next_), "Fused pass changed the acceptance"
-        alpha = next_.cpu().numpy().astype(float)
+        assert np.array_equal(np.asarray(fused_next), np.asarray(next_)), (
+            "Fused pass changed the acceptance"
+        )
+        alpha = next_.numpy().astype(float)
         if traces:
             assert np.all(alpha >= traces[-1])
-        coeff = coefficients.cpu().numpy().astype(float)
-        normals = geom.cpu().numpy()[:, :, :3].astype(float)
+        coeff = coefficients.numpy().astype(float)
+        normals = geom.numpy()[:, :, :3].astype(float)
         x64, d64 = (
             np.asarray(positions, dtype=float),
             np.asarray(displacement, dtype=float),
@@ -141,7 +139,7 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
                 )
                 assert np.all(sep >= -1e-12), (iteration, row, sep)
         traces.append(alpha)
-    assert not bool(status.any())
+    assert not bool(np.asarray(status).any())
     return traces
 
 
@@ -164,19 +162,19 @@ def check_rounding():
     coeff[:, :, 4:] = (10 ** rng.uniform(-6, 3, (worlds, capacity, 4))) * rng.choice(
         [-1, 1], (worlds, capacity, 4)
     )
-    i, ff, cc = [torch.tensor(x, device="cuda") for x in (ii, f, coeff)]
-    old = torch.zeros((worlds, n), device="cuda")
-    nxt = torch.ones_like(old)
-    active = torch.arange(capacity, dtype=torch.int32, device="cuda").repeat(worlds, 1)
-    count = torch.full((worlds,), capacity, dtype=torch.int32, device="cuda")
-    zero = torch.zeros((worlds, n, 3), device="cuda")
-    curve = torch.zeros((worlds, 1, 5), device="cuda")
-    geom = torch.zeros((worlds, capacity, 10), device="cuda")
-    status = torch.zeros((worlds, 3), dtype=torch.int32, device="cuda")
+    i, ff, cc = [rt.tensor(x, device="cuda") for x in (ii, f, coeff)]
+    old = rt.zeros((worlds, n), device="cuda")
+    nxt = rt.ones_like(old)
+    active = rt.tensor(np.tile(np.arange(capacity, dtype=np.int32), (worlds, 1)))
+    count = rt.full((worlds,), capacity, dtype=rt.int32, device="cuda")
+    zero = rt.zeros((worlds, n, 3), device="cuda")
+    curve = rt.zeros((worlds, 1, 5), device="cuda")
+    geom = rt.zeros((worlds, capacity, 10), device="cuda")
+    status = rt.zeros((worlds, 3), dtype=rt.int32, device="cuda")
     kernel = jit(pairs_program)(False)
     max_error = 0.0
     for _ in range(6):
-        before = old.cpu().numpy().astype(float)
+        before = old.numpy().astype(float)
         oracle = np.ones_like(before)
         for h in range(4):
             a, b = h // 2, 2 + h % 2
@@ -195,7 +193,7 @@ def check_rounding():
                 np.minimum.at(oracle[w], ids[ca[w] < 0, a], bound[w, ca[w] < 0])
                 np.minimum.at(oracle[w], ids[cb[w] < 0, b], bound[w, cb[w] < 0])
         kernel(i, ff, zero, curve, geom, cc, old, nxt, status, active, count, 1)
-        actual = nxt.cpu().numpy().astype(float)
+        actual = nxt.numpy().astype(float)
         assert np.all(actual <= oracle + 1e-15)
         assert np.all(actual >= before)
         max_error = max(max_error, float(np.max(oracle - actual)))

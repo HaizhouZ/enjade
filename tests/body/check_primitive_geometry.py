@@ -5,14 +5,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-import torch
 import tilelang.language as T
+from vertex_lab.common import runtime as rt
 
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.primitive import ConvexPolyhedron
-from vertex_lab.model.primitive import Primitive, pack_shapes
 from vertex_lab.aot.backend import jit
+from vertex_lab.contact.arguments import ShapeState
 from vertex_lab.contact.shape import pair_distance
+from vertex_lab.model.body_model import rotation
+from vertex_lab.model.primitive import ConvexPolyhedron, Primitive, pack_shapes
 
 
 @jit
@@ -36,11 +36,11 @@ def distance_program():
         with T.Kernel(1, threads=32):
             if T.get_thread_binding() == 0:
                 pair_distance(
-                    Shapes,
-                    Data,
-                    Triangles,
-                    Q,
-                    Pose,
+                    ShapeState(
+                        SimpleNamespace(shapes=Shapes, data=Data, triangles=Triangles),
+                        Pose,
+                        Q,
+                    ),
                     Result,
                     Status,
                     0,
@@ -90,7 +90,7 @@ def evaluate(kernel, shapes, pose, right=1, q=None, tolerance=1e-7):
     if q is None:
         q = np.zeros((3, 3), np.float32)
     tensors = [
-        torch.as_tensor(a, device="cuda")
+        rt.tensor(a, device="cuda")
         for a in (
             integers,
             values,
@@ -100,24 +100,17 @@ def evaluate(kernel, shapes, pose, right=1, q=None, tolerance=1e-7):
             np.asarray(pose, np.float32)[None],
         )
     ]
-    out = torch.empty((1, 1, 7), device="cuda")
-    status = torch.empty((1, 1, 2), dtype=torch.int32, device="cuda")
-    normal = torch.empty((1, 1, 3), device="cuda")
+    out = rt.empty((1, 1, 7), device="cuda")
+    status = rt.empty((1, 1, 2), dtype=rt.int32, device="cuda")
+    normal = rt.empty((1, 1, 3), device="cuda")
     kernel(*tensors, out, status, normal, right, tolerance)
-    return (
-        out.cpu().numpy().ravel(),
-        status.cpu().numpy().ravel(),
-        normal.cpu().numpy().ravel(),
-    )
+    return (out.numpy().ravel(), status.numpy().ravel(), normal.numpy().ravel())
 
 
 def main():
     kernel = distance_program()
     results = []
-    shapes = [
-        Primitive.sphere(0.02),
-        Primitive.capsule(0.02, 0.01),
-    ]
+    shapes = [Primitive.sphere(0.02), Primitive.capsule(0.02, 0.01)]
     for shape in shapes:
         name = getattr(shape, "kind", "convex")
         for scale in (1.0, 1000.0):

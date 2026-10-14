@@ -2,7 +2,7 @@
 
 ## DAT 候选
 
-VBD 复用原生搜索产生的候选与 reference geometry，在每色及预测发布前执行原生 DAT。没有独立逐色运动搜索、FP64 几何验证或舍入后端点验证通路。PCG 的实际 trial-anchor 运动由 [动态半径 DAT](dynamic-radius-dual-local-pcg-experiment.md) 覆盖；两者不得混称为相同候选完备性保证。
+PCG 的实际 trial-anchor 运动由 [动态半径 DAT](dynamic-radius-dual-local-pcg-experiment.md) 覆盖。候选几何生成和相对运动接受共用当前 anchor 与提议。
 
 ## 力接触搜索
 
@@ -20,7 +20,7 @@ VT/EE最近点及分离向量在共同局部原点下以FP32计算，避免重�
 
 初次查询、dirty grow/query、计数/前缀/scatter 之间保留跨 block 发布。缓存 slack 只影响覆盖，不限制位移；所有容量和非有限检查保留。拓扑或相关设置变动使相应缓存失效。
 
-队列与 scratch 在 graph capture 前分配；没有动态设备分配、无限自旋或截断接触兜底。[完整阶段](nonlocal-pipeline.md)
+队列与 scratch 在 graph capture 前分配；没有动态设备分配、无限自旋或截断接触兜底。[完整阶段](dual-state-local-pcg.md)
 
 2026-10-09 scheduling: stackless traversal may load the adjacent escape/leaf
 metadata together before AABB arithmetic, overlapping the next-node dependency
@@ -115,3 +115,9 @@ Query and pair-filter artifacts publish matching leaf-pair ABI metadata. Scene
 preparation rejects mixed old/new query and filter artifacts before execution.
 Replacing both artifacts requires an explicit library build, never runtime JIT.
 Historical paired artifact sets remain available as diagnostic references.
+
+## GPU topology preparation
+
+Initial BVH and immutable query plans are prepared on device. Preserve the existing longest-center-span axis (first axis wins ties), stable median split, preorder node IDs and escape indices. Leaf/refit levels, parent maps and query rank/subtree ranges are device outputs, never downloaded for host reconstruction. Stable ties inherit the parent's primitive order. Empty trees and isolated VT Morton ties retain their defined behavior. Host allocation uses input extents and fixed-size capacity/error metadata only. No change to refit/grow/query execution or additional outer work is authorized.
+
+GPU topology preparation may fuse bounded subtree sorting and refit-map output into the existing level builder. Use fixed hardware tiles for block sorting, stable original-position ties, and disjoint segment ownership. Preorder leaves write their own primitive-order slot; internal refit rows follow the existing preorder at each depth. No alternative tree, persistent extra index or numerical/traversal change is permitted. Large segments retain device stable merge passes; small segments finish within their owning block.

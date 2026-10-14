@@ -1,26 +1,93 @@
 # ruff: noqa: E741
 """Continuous deformable simulation. Numerical device work is TileLang.
 
-Torch owns storage/transfers and stream submission only. No Newton/Warp runtime.
+Native TVM owns storage and transfers; the execution owner manages CUDA graphs.
 """
 
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-from vertex_lab.common.fields import Field
-
-from collections import defaultdict
 import copy
 import time
+from collections import defaultdict
+
 import numpy as np
-import torch
-from vertex_lab.common.packing import pack, FLOAT
+from vertex_lab.common import runtime as gpu
+
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.fields import Field
+from vertex_lab.common.launch import bind
+from vertex_lab.common.packing import FLOAT, pack
+from vertex_lab.contact.preparation import build_tree
 from vertex_lab.model.model import Model
-from vertex_lab.contact.morton import build_tree
+from vertex_lab.model.preparation import (
+    tensor,
+    gather,
+    equal,
+    validate_array,
+    operation,
+    concatenate,
+)
 from vertex_lab.solver.runtime_batch import RuntimeBatch, layout
 
 
 def device(x, dtype=None):
-    return torch.as_tensor(np.array(x), dtype=dtype, device="cuda")
+    return tensor(x, dtype)
+
+
+def prepare_inputs(model, q, dt, capacity):
+    a = dict(model.data)
+    a["surface_tri_indices"] = tensor(model.collision_triangles, gpu.int32)
+    a["surface_edge_indices"] = tensor(model.collision_edges, gpu.int32)
+    a["collision_vertex_mask"] = model.data.get(
+        "collision_vertex_mask", gpu.ones(len(model.rest), dtype=gpu.int32)
+    )
+    a["_bodies"], a["_soft"] = len(model.bodies), model.soft_vertex_count
+    if model.contact.reference_area > 0:
+        from vertex_lab.contact.contact_state import build_contact_areas
+
+        area, component = build_contact_areas(model)
+        a.update(
+            contact_area=area,
+            contact_component=component,
+            contact_area_enabled=True,
+        )
+    a.update(
+        reference=q.clone(),
+        old_q=q.clone(),
+        inertia=q.clone(),
+        dt=np.float32(dt),
+        length_scale=np.float32(model.units_per_meter),
+        dat_eps=np.float32(model.contact.dat_epsilon),
+        dat_gamma=np.float32(model.contact.dat_gamma),
+        dat_candidates=gpu.zeros((capacity, 5), dtype=gpu.int32),
+        contact_ids=gpu.zeros((capacity, 4), dtype=gpu.int32),
+        contact_weights=gpu.zeros((capacity, 4), dtype=gpu.float32),
+        contact_normals=gpu.zeros((capacity, 3), dtype=gpu.float32),
+        contact_params=gpu.zeros((capacity, 7), dtype=gpu.float32),
+        contact_slip_offset=gpu.zeros((capacity, 3), dtype=gpu.float32),
+    )
+    if model.joints:
+        mask = gpu.zeros((len(model.bodies), len(model.bodies)), dtype=gpu.int32)
+        ids = tensor(
+            [[j.parent, j.child, int(j.collide_connected)] for j in model.joints],
+            gpu.int32,
+        )
+        operation("collision_filter")(ids, mask)
+        a["body_collision_filter"] = mask
+    ints, floats = pack(a)
+    if model.analytic_collision:
+        from vertex_lab.model.primitive import pack_geometry
+
+        ints, floats = pack_geometry(model, ints, floats)
+        feature_base = (
+            len(model.rest)
+            + len(model.collision_edges)
+            + len(model.collision_triangles)
+        )
+        shape_count = sum(len(b.primitives) + len(b.convex_parts) for b in model.bodies)
+        if feature_base + shape_count >= 2**31:
+            raise ValueError("Contact feature IDs exceed int32")
+    ints[2:4] = 0
+    ints.header[2:4] = 0
+    return ints, floats
 
 
 class World:
@@ -31,11 +98,13 @@ class World:
         velocities=None,
         dt=1 / 240,
         gravity=None,
-        sparse_apply=False,
-        compact_assembly=False,
         vertex_order="original",
+        preparation=None,
     ):
-        self.sparse_apply = bool(sparse_apply)
+        from vertex_lab.common.preparation import Initialization
+
+        self.preparation = preparation if preparation is not None else Initialization()
+        self.initial_dt = dt
         self.material_revision = 0
         self.model = model.clone()
         self.model.validate()
@@ -46,101 +115,53 @@ class World:
             model, vertex_order
         )
         self.n = len(model.rest)
-        self.nc = int(model.data["particle_colors"].max()) + 1
         self.cap = model.contact_capacity
-        self.blocks = max(
-            1,
-            (np.bincount(model.data["particle_colors"]).max() + 39) // 40,
-            (self.n + 319) // 320,
-        )
-        q_public = np.array(
-            self.model.rest if positions is None else positions, dtype=np.float32
+        q_public = tensor(
+            self.model.rest if positions is None else positions, gpu.float32
         )
         v_public = (
-            np.zeros_like(q_public)
+            gpu.zeros_like(q_public)
             if velocities is None
-            else np.array(velocities, dtype=np.float32)
+            else tensor(velocities, gpu.float32)
         )
-        if (
-            q_public.shape != (self.n, 3)
-            or v_public.shape != q_public.shape
-            or (not np.isfinite(q_public).all())
-            or (not np.isfinite(v_public).all())
-        ):
+        if q_public.shape != (self.n, 3) or v_public.shape != q_public.shape:
             raise ValueError("Invalid initial state")
+        validate_array(q_public)
+        validate_array(v_public)
         if model.bodies and (
-            not np.array_equal(q_public, self.model.rest) or np.any(v_public)
+            not equal(q_public, tensor(self.model.rest, gpu.float32))
+            or not equal(v_public, gpu.zeros_like(v_public))
         ):
             raise ValueError(
                 "Set rigid initial poses/velocities in BodyModel, not proxy arrays"
             )
-        q = q_public[self.storage_order].copy()
-        vel = v_public[self.storage_order].copy()
-        a = copy.deepcopy(model.data)
-        a["surface_tri_indices"] = model.collision_triangles.copy()
-        a["surface_edge_indices"] = model.collision_edges.copy()
-        a["collision_vertex_mask"] = model.collision_vertex_mask
-        if model.contact.reference_area > 0:
-            from vertex_lab.contact.contact_state import build_contact_areas
-
-            area, component = build_contact_areas(model)
-            a.update(
-                contact_area=area,
-                contact_component=component,
-                contact_area_enabled=True,
-            )
-        a.update(
-            reference=q.copy(),
-            old_q=q.copy(),
-            inertia=q.copy(),
-            dt=np.float32(dt),
-            length_scale=np.float32(model.units_per_meter),
-            dat_eps=np.float32(model.contact.dat_epsilon),
-            dat_gamma=np.float32(model.contact.dat_gamma),
-            dat_candidates=np.zeros((self.cap, 5), np.int32),
-            contact_ids=np.zeros((self.cap, 4), np.int32),
-            contact_weights=np.zeros((self.cap, 4), np.float32),
-            contact_normals=np.zeros((self.cap, 3), np.float32),
-            contact_params=np.zeros((self.cap, 7), np.float32),
-            contact_slip_offset=np.zeros((self.cap, 3), np.float32),
+        q, vel = (
+            gather(q_public, self.storage_order),
+            gather(v_public, self.storage_order),
         )
-        if model.joints:
-            mask = np.zeros((len(model.bodies), len(model.bodies)), np.int32)
-            for joint in model.joints:
-                if joint.parent >= 0 and not joint.collide_connected:
-                    mask[joint.parent, joint.child] = mask[
-                        joint.child, joint.parent
-                    ] = 1
-            a["body_collision_filter"] = mask
-        ints, floats = pack(a, tet_state=compact_assembly)
-        if model.analytic_collision:
-            from vertex_lab.model.primitive import pack_geometry
-
-            ints, floats = pack_geometry(model, ints, floats)
-            from vertex_lab.common.fields import ShapeField
-
-            feature_base = int(ints[ints[Field.contact_features] + 2])
-            shape_count = int(ints[ints[Field.shape_geometry] + ShapeField.count])
-            if feature_base + shape_count >= 2**31:
-                raise ValueError("Contact feature IDs exceed int32")
-        ints[2:4] = 0
-        self.header = ints[:65].copy()
+        self.input_key = self.preparation.identify(model, q, dt, self.cap)
+        template_i, template_f = self.preparation.get(
+            "inputs", self.input_key, lambda: prepare_inputs(model, q, dt, self.cap)
+        )
+        ints, floats = template_i.clone(), template_f.clone()
+        ints.header = template_i.header.copy()
+        self.header = ints.header.copy()
         self.ni, self.nf = (len(ints), len(floats))
         self.args = [
             device(ints),
             device(floats),
             device(q),
-            torch.zeros((self.n, 3), device="cuda"),
-            torch.ones(self.n, device="cuda"),
-            torch.zeros((self.cap, 3), device="cuda"),
-            torch.zeros(self.cap, device="cuda"),
+            gpu.zeros((self.n, 3), device="cuda"),
+            gpu.ones(self.n, device="cuda"),
+            gpu.zeros((self.cap, 3), device="cuda"),
+            gpu.zeros(self.cap, device="cuda"),
         ]
         self.velocity = device(vel)
-        self.force = torch.zeros_like(self.velocity)
+        self.force = gpu.zeros_like(self.velocity)
         self.target = device(q)
         self.gravity = device(
             (0, 0, -9.81 * model.units_per_meter) if gravity is None else gravity,
-            dtype=torch.float32,
+            dtype=gpu.float32,
         )
         self.rest = device(model.rest)
         self.planes = device(
@@ -164,12 +185,12 @@ class World:
                 c.damping if c.plane_damping < 0 else c.plane_damping,
                 float(c.plane_frozen),
             ],
-            dtype=torch.float32,
+            dtype=gpu.float32,
         )
-        self.count = torch.zeros(3, dtype=torch.int32, device="cuda")
-        self.keys = torch.full((self.cap, 2), -1, dtype=torch.int32, device="cuda")
-        self.degrees = torch.zeros(self.n + 1, dtype=torch.int32, device="cuda")
-        self.cursor = torch.zeros(self.n, dtype=torch.int32, device="cuda")
+        self.count = gpu.zeros(3, dtype=gpu.int32, device="cuda")
+        self.keys = gpu.full((self.cap, 2), -1, dtype=gpu.int32, device="cuda")
+        self.degrees = gpu.zeros(self.n + 1, dtype=gpu.int32, device="cuda")
+        self.cursor = gpu.zeros(self.n, dtype=gpu.int32, device="cuda")
         self.state_kernels = {
             s: bind(
                 load_kernel("solver.integration.state_program", s, 256),
@@ -191,33 +212,20 @@ class World:
             ):
                 if not len(primitives):
                     continue
-                tree, levels = build_tree(model.rest, primitives)
+                tree, levels = self.preparation.tree(
+                    self.rest,
+                    primitives,
+                    kind,
+                    lambda: build_tree(self.rest, primitives),
+                )
                 nn = len(tree)
-                nodes = device(tree)
-                bounds = torch.empty((nn, 2, 3), device="cuda")
-                refits = [
-                    (
-                        bind(
-                            load_kernel(
-                                "contact.spatial.refit_program", kind, i == 0, 128
-                            ),
-                            views={
-                                0: (1, self.ni),
-                                1: (1, self.nf),
-                                2: (1, self.n, 3),
-                                3: (1, nn, 4),
-                                4: (1, len(ids)),
-                                5: (1, nn, 2, 3),
-                            },
-                        ),
-                        device(ids),
-                    )
-                    for i, ids in enumerate(levels)
-                ]
+                nodes = tree
+                bounds = gpu.empty((nn, 2, 3), device="cuda")
+                refits = [(None, ids) for ids in levels]
                 query = None
                 self.trees.append((nodes, bounds, refits, query))
                 self.tree_specs.append((kind, nn, tuple((len(ids) for ids in levels))))
-        self.initial = (q_public.copy(), vel[self.public_order].copy())
+        self.initial = (q_public.clone(), v_public.clone())
 
     def state(self, mode):
         if mode == "drive":
@@ -283,7 +291,7 @@ class World:
 
         poses = self.body_snapshot()
         result = {
-            name: getattr(self, "joint_" + name).detach().cpu().numpy().copy()
+            name: getattr(self, "joint_" + name).numpy().copy()
             for name in ("state", "control", "multiplier", "error")
         }
         for state in ("trial", "anchor"):
@@ -301,7 +309,7 @@ class World:
                 "Install dual-state local PCG before exporting body state"
             )
         return {
-            name: getattr(self, "body_" + name).detach().cpu().numpy().copy()
+            name: getattr(self, "body_" + name).numpy().copy()
             for name in ("pose", "trial", "anchor", "velocity", "rotation_rate")
         }
 
@@ -309,8 +317,8 @@ class World:
         """Explicit diagnostic export; no compatibility rows in the GPU sweep."""
         from vertex_lab.common.packing import INT
 
-        integers = self.args[0].cpu().numpy()
-        floats = self.args[1].cpu().numpy()
+        integers = self.args[0].numpy()
+        floats = self.args[1].numpy()
         count = int(integers[3])
         if hasattr(self, "contact_slot_control"):
             # DAT reuses/clears the public search counts after the last contact
@@ -323,28 +331,23 @@ class World:
             return values[start : start + count * width].reshape(count, width).copy()
 
         out = dict(
-            keys=self.keys[:count].cpu().numpy().copy(),
+            keys=self.keys[:count].numpy().copy(),
             ids=field("contact_ids", 4, True),
             weights=field("contact_weights", 4),
             normals=field("contact_normals", 3),
             params=field("contact_params", 7),
             slip=field("contact_slip_offset", 3),
-            lam=self.args[5][:count].cpu().numpy().copy(),
-            stiffness=self.args[6][:count].cpu().numpy().copy(),
+            lam=self.args[5][:count].numpy().copy(),
+            stiffness=self.args[6][:count].numpy().copy(),
         )
         if hasattr(self, "contact_slot_rows"):
-            slots = self.contact_slot_rows[:count].long()
+            slots = self.contact_slot_rows[:count].numpy().astype(np.int64)
 
             def selected(name):
-                return (
-                    getattr(self, "contact_slot_" + name)[:, slots]
-                    .T.cpu()
-                    .numpy()
-                    .copy()
-                )
+                return getattr(self, "contact_slot_" + name).numpy()[:, slots].T.copy()
 
             data = selected("data")
-            state = self.contact_slot_state[slots].cpu().numpy().copy()
+            state = self.contact_slot_state.numpy()[slots].copy()
             out.update(
                 keys=selected("keys"),
                 ids=selected("ids"),
@@ -353,7 +356,7 @@ class World:
                 lam=state[:, :3],
                 stiffness=state[:, 3],
             )
-            settings = self.settings.cpu().numpy()
+            settings = self.settings.numpy()
             params = out["params"]
             params[:, 0] = settings[7]
             params[:, 1] = settings[2]
@@ -382,17 +385,17 @@ class World:
             params[:, 3] = np.maximum(depth, 0)
             out["slip"].fill(0)
             if self.model.contact.reference_area > 0:
-                area = self.contact_slot_area_weight[slots].cpu().numpy()
+                area = self.contact_slot_area_weight.numpy()[slots]
                 out["lam"] *= area[:, None]
                 out["stiffness"] *= area
                 params[:, [0, 2, 6]] *= area[:, None]
         if hasattr(self, "plane_state"):
-            active = self.plane_active.cpu().numpy()
+            active = self.plane_active.numpy()
             planes, vertices = np.nonzero(active)
             total = len(vertices)
-            table = self.plane_table.cpu().numpy()
-            state = self.plane_state.cpu().numpy()
-            depth = self.plane_depth.cpu().numpy()
+            table = self.plane_table.numpy()
+            state = self.plane_state.numpy()
+            depth = self.plane_depth.numpy()
             ids = np.full((total, 4), -1, np.int32)
             ids[:, 0] = vertices
             weights = np.zeros((total, 4), np.float32)
@@ -433,35 +436,34 @@ class World:
         return {key: value[order] for key, value in out.items()}
 
     def positions(self):
-        return self.args[2].detach().cpu().numpy()[self.public_order].copy()
+        return self.args[2].numpy()[self.public_order.numpy()].copy()
 
     def velocities(self):
-        return self.velocity.detach().cpu().numpy()[self.public_order].copy()
+        return self.velocity.numpy()[self.public_order.numpy()].copy()
 
     def set_kinematics(self, positions, velocities):
         """Set public-ID state before stepping; internal device arrays use storage IDs."""
-        q, v = (np.asarray(positions, np.float32), np.asarray(velocities, np.float32))
-        if (
-            q.shape != (self.n, 3)
-            or v.shape != q.shape
-            or (not np.isfinite(q).all())
-            or (not np.isfinite(v).all())
-        ):
+        q, v = tensor(positions, gpu.float32), tensor(velocities, gpu.float32)
+        if q.shape != (self.n, 3) or v.shape != q.shape:
             raise ValueError("Invalid kinematics")
-        self.args[2].copy_(device(q[self.storage_order]))
-        self.velocity.copy_(device(v[self.storage_order]))
+        validate_array(q)
+        validate_array(v)
+        self.args[2].copy_(gather(q, self.storage_order))
+        self.velocity.copy_(gather(v, self.storage_order))
 
     def set_forces(self, forces):
-        x = np.asarray(forces, dtype=np.float32)
-        if x.shape != (self.n, 3) or not np.isfinite(x).all():
+        x = tensor(forces, gpu.float32)
+        if x.shape != (self.n, 3):
             raise ValueError("Invalid external force")
-        self.force.copy_(device(x[self.storage_order]))
+        validate_array(x)
+        self.force.copy_(gather(x, self.storage_order))
 
     def set_targets(self, positions):
-        x = np.asarray(positions, dtype=np.float32)
-        if x.shape != (self.n, 3) or not np.isfinite(x).all():
+        x = tensor(positions, gpu.float32)
+        if x.shape != (self.n, 3):
             raise ValueError("Invalid targets")
-        self.target.copy_(device(x[self.storage_order]))
+        validate_array(x)
+        self.target.copy_(gather(x, self.storage_order))
 
     def update_contact(self, **values):
         """Update coefficients in place; capacity/topology changes require replacement."""
@@ -508,7 +510,7 @@ class World:
                     else contact.plane_damping,
                     float(contact.plane_frozen),
                 ],
-                dtype=torch.float32,
+                dtype=gpu.float32,
             )
         )
         self.model.contact = contact
@@ -528,17 +530,27 @@ class World:
             raise ValueError(
                 "Topology changes require replace_world; unsupported material field"
             )
-        x = np.asarray(values, np.float32)
-        if x.shape != self.model.data[key].shape or not np.isfinite(x).all():
+        x = tensor(values, gpu.float32)
+        if x.shape != self.model.data[key].shape:
             raise ValueError("Invalid material field shape/value")
-        if key in ("tri_poses", "tet_poses") and np.any(np.linalg.det(x) <= 0):
-            raise ValueError("Reference matrices must have positive determinant")
-        if key not in ("tri_poses", "tet_poses", "edge_rest_angle") and np.any(x < 0):
-            raise ValueError("Negative material coefficient")
+        lower = (
+            float("-inf")
+            if key in ("tri_poses", "tet_poses", "edge_rest_angle")
+            else 0.0
+        )
+        validate_array(x, lower=lower)
+        if key in ("tri_poses", "tet_poses") and len(x):
+            error = gpu.zeros(1, dtype=gpu.int32)
+            operation("validate_matrices")(x, error)
+            if int(error.numpy()[0]):
+                raise ValueError("Reference matrices must have positive determinant")
         start = int(self.header[FLOAT[key]])
-        self.args[1][start : start + x.size].copy_(device(x.ravel()))
-        self.model.data[key] = x.copy()
+        self.args[1][start : start + x.numel()].copy_(x.view(-1))
+        self.model.data[key] = x.clone()
         self.material_revision += 1
+        self.input_key = self.preparation.identify(
+            self.model, self.args[2], self.initial_dt, self.cap
+        )
 
 
 class Simulation:
@@ -570,23 +582,19 @@ class Simulation:
             raise ValueError("Invalid step budget")
         if not np.isfinite(cache_slack) or cache_slack < 0 or cache_capacity < 0:
             raise ValueError("Invalid search cache settings")
-        self.pipeline = "compact2"
-        self.contact_storage = "slots"
-        self.nonlocal_pipeline = True
-        self.search_reuse = self.local_dat = self.fused_history = True
-        self.sparse_apply = self.dat_fused = False
+        self.pipeline = "bsr-pcg"
         self.vertex_order = "original"
-        self.local_schedule = "contiguous"
         self.cache_slack, self.cache_capacity = (
             float(cache_slack),
             int(cache_capacity),
         )
         self.dt, self.sweeps, self.substeps = (float(dt), int(sweeps), int(substeps))
         self.gravity, self.group_size = (gravity, int(group_size))
+        from vertex_lab.common.preparation import Initialization
+
+        self.preparation = Initialization()
         self.worlds = [
-            World(
-                m, dt=self.dt, gravity=gravity, sparse_apply=True, compact_assembly=True
-            )
+            World(m, dt=self.dt, gravity=gravity, preparation=self.preparation)
             for m in models
         ]
         if not self.worlds:
@@ -594,50 +602,56 @@ class Simulation:
         if any((not w.trees for w in self.worlds)):
             raise ValueError("Baseline requires self-contact search topology")
         self.time, self.failed = (0.0, False)
-        self._group()
+        self.graph = None
+        from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+
+        install_dual_state_local_pcg(self)
+        self.preparation.finish()
+
+    def _rebuild_solver(self):
+        self.device_run = None
+        from vertex_lab.solver.dual_state_local_pcg import rebuild_solver
+
+        rebuild_solver(self)
+        self.preparation.finish()
 
     def _group(self):
-        import hashlib
-        from vertex_lab.assembly.local import CompactLocal
+        from types import SimpleNamespace
+
+        from vertex_lab.assembly.local import CompactLocal, PlaneStore
         from vertex_lab.contact.contact_state import ContactSlots
-        from vertex_lab.assembly.local import PlaneStore
-        from vertex_lab.contact.pipeline import LocalDAT
-        from vertex_lab.contact.pipeline import NonlocalPipeline
-        from vertex_lab.contact.contact_state import NonlocalRefresh
+        from vertex_lab.solver.vertex_complete import VertexComplete
 
         buckets = defaultdict(list)
         for w in self.worlds:
             if not w.trees:
                 raise ValueError("Baseline requires self-contact search topology")
-            digest = hashlib.sha256()
-            for name in (
-                "tri_indices",
-                "edge_indices",
-                "tet_indices",
-                "particle_colors",
-            ):
-                digest.update(w.model.data[name].tobytes())
+            names = ["tri_indices", "edge_indices", "tet_indices"]
             if w.model.bodies:
-                for name in (
-                    "surface_tri_indices",
-                    "surface_edge_indices",
-                    "vertex_body",
-                ):
-                    digest.update(w.model.data[name].tobytes())
-                digest.update(str([b.mode for b in w.model.bodies]).encode())
-                digest.update(
-                    str(
-                        [
-                            (j.parent, j.child, j.kind, j.collide_connected)
-                            for j in w.model.joints
-                        ]
-                    ).encode()
-                )
-            buckets[layout(w) + (digest.digest(),)].append(w)
+                names += ["surface_tri_indices", "surface_edge_indices", "vertex_body"]
+            topology = concatenate(
+                [tensor(w.model.data[name], gpu.int32).view(-1) for name in names]
+            )
+            signature = (
+                tuple(b.mode for b in w.model.bodies),
+                tuple(
+                    (j.parent, j.child, j.kind, j.collide_connected)
+                    for j in w.model.joints
+                ),
+            )
+            key = layout(w) + signature
+            candidates = buckets[key]
+            for representative, group in candidates:
+                if equal(topology, representative):
+                    group.append(w)
+                    break
+            else:
+                candidates.append((topology, [w]))
         self.graph = None
         self.groups, self.runtime_batches = ([], [])
-        for key, worlds in buckets.items():
-            n, ni, nf, cap, nc = key[:5]
+        for worlds in (
+            group for candidates in buckets.values() for _, group in candidates
+        ):
             start = 0
             while start < len(worlds):
                 size = (
@@ -645,17 +659,14 @@ class Simulation:
                 )
                 group = worlds[start : start + size]
                 start += size
-                args = [torch.stack([w.args[i] for w in group]) for i in range(7)]
+                args = [gpu.stack([w.args[i] for w in group]) for i in range(7)]
                 for i, w in enumerate(group):
                     w.args = [a[i] for a in args]
                 batch = RuntimeBatch(
                     group,
                     args,
-                    True,
                     self.cache_slack,
                     self.cache_capacity,
-                    compact_assembly=True,
-                    nonlocal_pipeline=True,
                 )
                 if len(group[0].model.planes):
                     batch.plane_store = PlaneStore(batch)
@@ -672,21 +683,14 @@ class Simulation:
                 stages = dict(
                     local=local,
                     material_prepare=local.prepare,
-                    contact_prepare=local.refresh,
-                    dat=LocalDAT(len(group), n, ni, nf, cap),
-                    apply=local.apply,
-                    prediction_apply=local.prediction_apply,
                 )
-                batch.search_cache.grouped.build_geometry(
-                    stages["dat"].geometry, batch.contact_slots
+                batch.nonlocal_step = SimpleNamespace(
+                    stages=stages, complete=VertexComplete(batch, local)
                 )
-                stages["dat"].prepared = True
-                batch.nonlocal_step = NonlocalPipeline(batch, stages)
-                batch.nonlocal_refresh = NonlocalRefresh(batch)
-                self.groups.append((group, args, stages, nc))
+                self.groups.append((group, args, stages))
                 self.runtime_batches.append(batch)
         self._batch_streams = (
-            [torch.cuda.Stream() for _ in self.runtime_batches]
+            [gpu.Stream() for _ in self.runtime_batches]
             if len(self.runtime_batches) > 1
             else []
         )
@@ -704,28 +708,28 @@ class Simulation:
             )
         if self.batch_execution == "serial" or len(self.runtime_batches) == 1:
             for _ in range(self.substeps):
-                for (_, args, stages, nc), batch in zip(
-                    self.groups, self.runtime_batches
-                ):
-                    batch.nonlocal_step.advance(args, nc, self.sweeps)
+                for (_, args, stages), batch in zip(self.groups, self.runtime_batches):
+                    batch.nonlocal_step.advance(args, self.sweeps)
         else:
-            caller = torch.cuda.current_stream()
+            caller = gpu.current_stream()
             # Join only after every independent chain has been enqueued. Each
             # chain owns its state, reductions and internal material streams.
-            for (_, args, stages, nc), batch, stream in zip(
+            for (_, args, stages), batch, stream in zip(
                 self.groups, self.runtime_batches, self._batch_streams
             ):
                 stream.wait_stream(caller)
-                with torch.cuda.stream(stream):
+                with gpu.stream(stream):
                     for _ in range(self.substeps):
-                        batch.nonlocal_step.advance(args, nc, self.sweeps)
+                        batch.nonlocal_step.advance(args, self.sweeps)
             for stream in self._batch_streams:
                 caller.wait_stream(stream)
 
     def step(self):
+        if getattr(self, "device_run", None) is not None:
+            raise RuntimeError("Device graph owns this simulation; reset before step")
         if self.failed:
             raise RuntimeError("Simulation invalid after failed step; reset required")
-        if self.pipeline == "compact2" and any(
+        if any(
             (
                 batch.compact_local.material_revisions
                 != tuple((w.material_revision for w in batch.worlds))
@@ -739,7 +743,7 @@ class Simulation:
                     "Reinstall dual-state local PCG after material changes"
                 )
             recapture = self.graph is not None
-            self._group()
+            self._rebuild_solver()
             if recapture:
                 self.enable_graph()
         begin = time.perf_counter()
@@ -749,13 +753,10 @@ class Simulation:
             self._advance()
         else:
             self.graph.replay()
-        torch.cuda.synchronize()
+        gpu.synchronize()
         elapsed = time.perf_counter() - begin
         statuses = np.concatenate(
-            [
-                batch.storage["count"].cpu().numpy()[:, 2]
-                for batch in self.runtime_batches
-            ]
+            [batch.storage["count"].numpy()[:, 2] for batch in self.runtime_batches]
         )
         for status in statuses:
             if status & 32:
@@ -789,8 +790,14 @@ class Simulation:
             "physical_time": self.time,
         }
 
-    def enable_graph(self):
-        """Capture fixed-capacity complete steps; preserve state during warmup/capture."""
+    def capture_run(self, *, controller=None, record=0):
+        """Prepare an asynchronous device-owned multi-step graph."""
+        from vertex_lab.solver.run import DeviceRun
+
+        return DeviceRun(self, controller=controller, record=record)
+
+    def capture_tensors(self):
+        """Mutable state restored after graph preparation."""
         tensors = []
         for w in self.worlds:
             tensors.extend(
@@ -808,7 +815,9 @@ class Simulation:
                 (
                     value
                     for name, value in batch.storage.items()
-                    if name.startswith(("plane_", "contact_slot_", "dual_state_"))
+                    if name.startswith(
+                        ("plane_", "contact_slot_", "dual_state_", "outer_gate_")
+                    )
                     or name
                     in {
                         "live_bsr_" + field
@@ -827,38 +836,44 @@ class Simulation:
                     }
                 )
             )
-            if self.nonlocal_pipeline:
-                tensors.extend(
-                    (
-                        value
-                        for name, value in batch.storage.items()
-                        if name.startswith(("grouped_", "search_"))
-                    )
+            tensors.extend(
+                (
+                    value
+                    for name, value in batch.storage.items()
+                    if name.startswith(("grouped_", "search_"))
                 )
-                cache = batch.search_cache
-                tensors.extend(
-                    [
-                        cache.anchor,
-                        cache.saved_settings,
-                        cache.control,
-                        cache.vertex_dirty,
-                        cache.node_dirty,
-                        cache.guard_partial,
-                    ]
-                )
+            )
+            cache = batch.nonlocal_step.retained_dat.batch.search_cache
+            tensors.extend(
+                [
+                    cache.anchor,
+                    cache.saved_settings,
+                    cache.control,
+                    cache.vertex_dirty,
+                    cache.node_dirty,
+                    cache.guard_partial,
+                ]
+            )
+        return tensors
+
+    def enable_graph(self):
+        """Capture complete fixed steps without changing persistent state."""
+        if getattr(self, "device_run", None) is not None:
+            raise RuntimeError("Device graph already owns this simulation")
+        tensors = self.capture_tensors()
         from vertex_lab.common.packing import snapshot_storages
 
         saved = snapshot_storages(tensors)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
+        stream = gpu.Stream()
+        stream.wait_stream(gpu.current_stream())
+        with gpu.stream(stream):
             self._advance()
-        torch.cuda.current_stream().wait_stream(stream)
+        gpu.current_stream().wait_stream(stream)
         for t, x in saved:
             t.copy_(x)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        gpu.synchronize()
+        graph = gpu.Graph()
+        with graph.capture():
             self._advance()
         for t, x in saved:
             t.copy_(x)
@@ -874,26 +889,27 @@ class Simulation:
             velocities,
             self.dt,
             self.gravity,
-            sparse_apply=True,
-            compact_assembly=True,
             vertex_order=self.vertex_order,
+            preparation=self.preparation,
         )
-        self._group()
+        self._rebuild_solver()
 
     def reset(self):
+        from vertex_lab.common.preparation import Initialization
+
         old = self.worlds
+        self.preparation = Initialization()
         self.worlds = [
             World(
                 w.model,
                 *w.initial,
                 self.dt,
                 self.gravity,
-                sparse_apply=True,
-                compact_assembly=True,
                 vertex_order=self.vertex_order,
+                preparation=self.preparation,
             )
             for w in old
         ]
-        self._group()
+        self._rebuild_solver()
         self.failed = False
         self.time = 0.0

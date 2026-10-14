@@ -9,9 +9,6 @@ import subprocess
 import sys
 
 sys.path.insert(0, "src")
-import torch
-from vertex_lab.aot import Library
-from vertex_lab.common.fields import Field
 
 p = argparse.ArgumentParser(__doc__)
 p.add_argument("library", type=Path)
@@ -20,6 +17,9 @@ a = p.parse_args()
 
 class NoCompiler(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] == "torch":
+            # TVM FFI probes for an optional framework; model its absence.
+            raise ImportError("Torch is unavailable")
         if fullname.split(".")[0] in ("tilelang", "tvm"):
             raise AssertionError("Runtime imported compiler: " + fullname)
 
@@ -28,36 +28,50 @@ def no_process(*args, **kwargs):
     raise AssertionError("Runtime started a subprocess")
 
 
-torch.cuda.init()
-assert not any(n == "tilelang" or n.startswith("tilelang.") for n in sys.modules)
 sys.meta_path.insert(0, NoCompiler())
+from vertex_lab.common import runtime as rt
+import numpy as np
+from vertex_lab.aot import Library
+from vertex_lab.common.fields import Field
+
+rt.checked(rt.cu.cudaFree(0))
+assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm") for n in sys.modules)
 subprocess.Popen = no_process
 library = Library(a.library)
 # A second simulator may load the same library in one Python process.
 second_library = Library(a.library)
-torch.manual_seed(31)
+rng = np.random.default_rng(31)
 checks = []
 for worlds, planes, nf, offset in ((1, 1, 17, 3), (8, 3, 137, 91)):
-    f = torch.ones(worlds, nf, device="cuda")
+    f = rt.ones((worlds, nf), device="cuda")
     f[:, offset] = 0.0125
-    plane = torch.randn(worlds, planes, 4, device="cuda")
-    settings = torch.randn(worlds, 14, device="cuda")
-    previous = torch.randn(worlds, planes, 3, device="cuda")
-    table = torch.empty(worlds, planes, 22, device="cuda")
-    counts = torch.full((worlds,), 7, device="cuda", dtype=torch.int32)
+    plane = rt.tensor(rng.standard_normal(size=(worlds, planes, 4)).astype(np.float32))
+    settings = rt.tensor(rng.standard_normal(size=(worlds, 14)).astype(np.float32))
+    previous = rt.tensor(
+        rng.standard_normal(size=(worlds, planes, 3)).astype(np.float32)
+    )
+    table = rt.empty((worlds, planes, 22), device="cuda")
+    counts = rt.full((worlds,), 7, device="cuda", dtype=rt.int32)
     library.select("assembly.plane_store.plane_table_program")(
         f, plane, settings, previous, table, counts, offset
     )
-    torch.testing.assert_close(table[:, :, :3], plane[:, :, :3])
-    torch.testing.assert_close(table[:, :, 4:7], previous)
-    torch.testing.assert_close(
-        table[:, :, 9], (settings[:, 12] / 0.0125)[:, None].expand(-1, planes)
+    np.testing.assert_allclose(
+        table[:, :, :3].numpy(), plane[:, :, :3].numpy(), rtol=1.3e-6, atol=1e-5
     )
-    assert (counts == 0).all()
-    status = torch.zeros(worlds, 3, device="cuda", dtype=torch.int32)
+    np.testing.assert_allclose(
+        table[:, :, 4:7].numpy(), previous.numpy(), rtol=1.3e-6, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        table[:, :, 9].numpy(),
+        np.broadcast_to((settings.numpy()[:, 12] / 0.0125)[:, None], (worlds, planes)),
+        rtol=1.3e-6,
+        atol=1e-5,
+    )
+    assert (counts.numpy() == 0).all()
+    status = rt.zeros((worlds, 3), device="cuda", dtype=rt.int32)
     counts.fill_(planes)
     second_library.select("assembly.plane_store.plane_count_program")(counts, status)
-    assert (status[:, 1] == planes).all()
+    assert (status.numpy()[:, 1] == planes).all()
     checks.append(dict(plane_worlds=worlds, planes=planes, nf=nf))
 from query_oracle import check_queries
 
@@ -107,3 +121,5 @@ print(
         )
     )
 )
+
+assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm") for n in sys.modules)

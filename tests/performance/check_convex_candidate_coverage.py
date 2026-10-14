@@ -8,7 +8,8 @@ import sys
 
 sys.path.insert(0, "src")
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
+from capture import load
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
 from inspect_convex_candidates import distances
@@ -18,10 +19,9 @@ p = argparse.ArgumentParser(__doc__)
 p.add_argument("capture", type=Path)
 p.add_argument("--output", type=Path, required=True)
 a = p.parse_args()
-x = torch.load(a.capture, weights_only=False)
-v = dict(zip(x["arguments"], x["values"]))
-i = v["ArgI"][0].numpy()
-f = v["ArgF"][0].numpy()
+v = load(a.capture)
+i = v["ArgI"][0]
+f = v["ArgF"][0]
 m = i[Field.shape_geometry]
 ns, nv, nt = int(i[m + S.count]), int(i[m + S.vertices]), int(i[m + S.triangles])
 shapes = i[i[m + S.shapes] : i[m + S.shapes] + 4 * ns].reshape(-1, 4)
@@ -40,7 +40,7 @@ pairs = np.array([(s, -1 - int(t)) for s in range(ns) for t in soft_tri], np.int
 kernel = distances()
 reports = []
 for world in [0]:
-    queue = v["Queue"][world, : int(v["Sizes"][world, 0])].numpy()
+    queue = v["Queue"][world, : int(v["Sizes"][world, 0])]
     present = {
         (int(tags[left, 0] - 1), -1 - int(right))
         for left, right in queue
@@ -48,22 +48,22 @@ for world in [0]:
     }
     n = len(pairs)
     inputs = [
-        torch.as_tensor(z, device="cuda")
+        rt.tensor(z, device="cuda")
         for z in [
             shapes,
             params,
             vertices,
             triangles,
-            v["ArgQ"][world : world + 1].numpy(),
-            v["BodyPose"][world : world + 1].numpy(),
+            v["ArgQ"][world : world + 1],
+            v["BodyPose"][world : world + 1],
             pairs,
         ]
     ]
-    result = torch.empty((1, n, 7), device="cuda")
-    status = torch.empty((1, n, 2), device="cuda", dtype=torch.int32)
-    normals = torch.empty((1, n, 3), device="cuda")
+    result = rt.empty((1, n, 7), device="cuda")
+    status = rt.empty((1, n, 2), device="cuda", dtype=rt.int32)
+    normals = rt.empty((1, n, 3), device="cuda")
     kernel(*inputs, result, status, normals, 1e-7 * float(f[i[Field.length_scale]]))
-    r, s = result.cpu().numpy()[0], status.cpu().numpy()[0]
+    r, s = result.numpy()[0], status.numpy()[0]
     near = np.flatnonzero(
         (s[:, 0] == 1) & (r[:, 0] < float(v["ArgSettings"][world, 1]))
     )

@@ -4,10 +4,12 @@ URDF limits are deliberately not enforced. No IK or trajectory planner is implie
 Requires the optional `robot` dependency for collision mesh loading/tessellation.
 """
 
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-import xml.etree.ElementTree as ET
+
 import numpy as np
+
 from vertex_lab.model.body_model import BodyModel, rotation
 from vertex_lab.model.joint_model import JointModel
 from vertex_lab.model.model import Model
@@ -48,6 +50,7 @@ def load_urdf(
 ):
     """Load collision geometry/inertia and passive joints, with explicit live drives."""
     import trimesh
+
     from vertex_lab.model.primitive import Primitive
 
     path = Path(path).resolve()

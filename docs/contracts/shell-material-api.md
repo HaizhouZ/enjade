@@ -13,6 +13,8 @@ The only supported shell constitutive model is the existing `stable_neo_hookean`
 
 ## Material compilation
 
+Compilation is device preparation: reference geometry, hinge topology, area-lumped mass and mapped bending coefficients are generated on GPU and remain there. CPU handles declaration/loading/checks and resource metadata only. GPU construction retains source triangle/corner and accumulation order; serialization and independent diagnostics use explicit export. No CPU numerical fallback or compatibility download is permitted.
+
 `ShellMaterial` owns validation and conversion. Preserve the existing plane-stress mapping: surface modulus S=young×thickness, mu=S/(2(1+poisson)), lambda=S×poisson/(1-poisson²), and native metric damping mu×membrane_damping_time. Plate rigidity defaults to young×thickness³/(12(1-poisson²)). Optional bending_modulus replaces only this rigidity. Map it with the existing rest-edge-length/adjacent-area helper; set hinge damping to the resulting native hinge coefficient×bending_damping_time. Area-lump density×thickness from the input rest geometry. Pinning changes flags, not mass. No tuning based on time step, PCG budget or contact load.
 
 Construct in metres; `Model.to_length_unit` remains the sole whole-model conversion. Material values must be finite, young/thickness/density positive, -1<poisson<0.5, and damping/optional bending nonnegative. Meshes must contain valid nondegenerate consistently wound triangles and no massless isolated vertices.

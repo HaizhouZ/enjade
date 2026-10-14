@@ -43,7 +43,7 @@ def main():
     gaps = []
     for _ in range(10):
         sim.step()
-        pose = sim.worlds[0].body_pose.cpu().numpy()
+        pose = sim.worlds[0].body_pose.numpy()
         step = []
         for b, s in enumerate(shapes):
             R = rotation(pose[b, 3:])

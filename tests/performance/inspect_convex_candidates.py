@@ -3,17 +3,21 @@
 # ruff: noqa: E402
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, "src")
 import numpy as np
-import torch
 import tilelang.language as T
+from vertex_lab.common import runtime as rt
+
+from vertex_lab.aot.backend import jit
+from capture import load
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
+from vertex_lab.contact.arguments import ShapeState
 from vertex_lab.contact.shape import pair_distance
-from vertex_lab.aot.backend import jit
 
 
 @jit
@@ -39,11 +43,13 @@ def distances():
                 row = block * 32 + lane
                 if row < nc:
                     pair_distance(
-                        Shapes,
-                        Data,
-                        Triangles,
-                        Q,
-                        Pose,
+                        ShapeState(
+                            SimpleNamespace(
+                                shapes=Shapes, data=Data, triangles=Triangles
+                            ),
+                            Pose,
+                            Q,
+                        ),
                         Result,
                         Status,
                         0,
@@ -62,10 +68,9 @@ def main():
     p.add_argument("capture", type=Path)
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args()
-    x = torch.load(a.capture, weights_only=False)
-    v = dict(zip(x["arguments"], x["values"]))
-    i = v["ArgI"][0].numpy()
-    f = v["ArgF"][0].numpy()
+    v = load(a.capture)
+    i = v["ArgI"][0]
+    f = v["ArgF"][0]
     m = i[Field.shape_geometry]
     ns, nv, nt = int(i[m + S.count]), int(i[m + S.vertices]), int(i[m + S.triangles])
     shapes = i[i[m + S.shapes] : i[m + S.shapes] + 4 * ns].reshape(-1, 4)
@@ -77,7 +82,7 @@ def main():
     tags = i[
         i[Field.vertex_shape] : i[Field.vertex_shape] + 2 * v["ArgQ"].shape[1]
     ].reshape(-1, 2)
-    q = v["Queue"][0, : v["Sizes"][0, 0]].numpy()
+    q = v["Queue"][0, : v["Sizes"][0, 0]]
     pairs = []
     for left, right in q:
         sa = tags[left, 0] - 1
@@ -89,25 +94,17 @@ def main():
     pairs = np.array(pairs, np.int32)
     n = len(pairs)
     values = [
-        torch.as_tensor(z, device="cuda")
-        for z in [
-            shapes,
-            params,
-            vertices,
-            triangles,
-            v["ArgQ"].numpy(),
-            v["BodyPose"].numpy(),
-            pairs,
-        ]
+        rt.tensor(z, device="cuda")
+        for z in [shapes, params, vertices, triangles, v["ArgQ"], v["BodyPose"], pairs]
     ]
-    result = torch.empty((1, n, 7), device="cuda")
-    status = torch.empty((1, n, 2), device="cuda", dtype=torch.int32)
-    normals = torch.empty((1, n, 3), device="cuda")
+    result = rt.empty((1, n, 7), device="cuda")
+    status = rt.empty((1, n, 2), device="cuda", dtype=rt.int32)
+    normals = rt.empty((1, n, 3), device="cuda")
     distances()(
         *values, result, status, normals, 1e-7 * float(f[i[Field.length_scale]])
     )
-    r = result.cpu().numpy()[0]
-    s = status.cpu().numpy()[0]
+    r = result.numpy()[0]
+    s = status.numpy()[0]
     margin = float(v["ArgSettings"][0, 1])
     good = s[:, 0] == 1
     report = dict(
@@ -134,7 +131,7 @@ def main():
         pairs=pairs,
         results=r,
         status=s,
-        normals=normals.cpu().numpy()[0],
+        normals=normals.numpy()[0],
     )
     print(report)
 

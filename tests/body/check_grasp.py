@@ -51,15 +51,11 @@ def main():
             for body, sign in [(2, -1), (3, 1)]:
                 world.set_body_target(
                     body,
-                    [
-                        sign * (0.06 + (a.half_span - 0.06) * close),
-                        0,
-                        0.026 + lift,
-                    ],
+                    [sign * (0.06 + (a.half_span - 0.06) * close), 0, 0.026 + lift],
                     [1, 0, 0, 0],
                 )
         sim.step()
-        poses.append(np.stack([w.body_pose.cpu().numpy() for w in sim.worlds]))
+        poses.append(np.stack([w.body_pose.numpy() for w in sim.worlds]))
         forces.append([len(w.contact_snapshot()["ids"]) for w in sim.worlds])
         if f >= 160:
             totals = []
@@ -67,16 +63,16 @@ def main():
                 slots = batch.contact_slots.tensors
                 # PCG overwrites ContactResponse[:3] with matrix actions. The
                 # completed AL multipliers retain the actual force estimate.
-                response = slots["state"].cpu().numpy()
+                response = slots["state"].numpy()
                 for wi, world in enumerate(batch.worlds):
                     # After final DAT, public search counts are cleared. Stable
                     # slots retain the last force rows for diagnostic export.
                     count = int(slots["control"][wi, 1])
-                    rows = slots["rows"][wi, :count].cpu().numpy()
-                    keys = slots["keys"][wi].cpu().numpy()[:, rows]
+                    rows = slots["rows"][wi, :count].numpy()
+                    keys = slots["keys"][wi].numpy()[:, rows]
                     rows = rows[np.lexsort((keys[2], keys[1], keys[0]))]
-                    ids = slots["ids"][wi].cpu().numpy()[:, rows].T
-                    weights = slots["weights"][wi].cpu().numpy()[:, rows].T
+                    ids = slots["ids"][wi].numpy()[:, rows].T
+                    weights = slots["weights"][wi].numpy()[:, rows].T
                     owner = world.model.data["vertex_body"][ids]
                     relative = response[wi, :3, :][:, rows].T
                     totals.append(
@@ -108,7 +104,7 @@ def main():
                         [1, 0, 0, 0],
                     )
             sim.step()
-            actual = np.stack([w.body_pose.cpu().numpy() for w in sim.worlds])
+            actual = np.stack([w.body_pose.numpy() for w in sim.worlds])
             replay_error = max(replay_error, float(np.max(np.abs(actual - poses[f]))))
     result = dict(
         analytic=a.analytic,

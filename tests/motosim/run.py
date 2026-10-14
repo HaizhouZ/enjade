@@ -95,7 +95,7 @@ def main():
     sim.enable_graph()
     w = sim.worlds[0]
     q = [w.positions()]
-    poses = [w.body_pose.cpu().numpy().copy()]
+    poses = [w.body_pose.numpy().copy()]
     rows = []
     controls = []
     for f in range(1, steps + 1):
@@ -123,7 +123,7 @@ def main():
                 json.dumps(result, indent=2) + "\n"
             )
             raise
-        p = w.body_pose.cpu().numpy().copy()
+        p = w.body_pose.numpy().copy()
         xyz = w.positions()
         poses.append(p)
         q.append(xyz)
@@ -152,7 +152,7 @@ def main():
             row["joint_error_m"] = float(
                 abs(w.joint_snapshot()["anchor_residual"]).max()
             )
-            controls.append(w.joint_control.cpu().numpy().copy())
+            controls.append(w.joint_control.numpy().copy())
             row["cloth_center_z_m"] = float(xyz[: m.soft_vertex_count, 2].mean())
             row["cloth_min_z_m"] = float(xyz[: m.soft_vertex_count, 2].min())
             # Candidate identities alone do not certify load; save force response too.

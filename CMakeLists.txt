@@ -44,6 +44,18 @@ foreach(name IN ITEMS live_assemble live_assemble_analytic pcg)
     DEPFILE "${output}.d" VERBATIM)
   list(APPEND NATIVE_OUTPUTS "${output}")
 endforeach()
+execute_process(COMMAND "${Python_EXECUTABLE}" -m tvm_ffi.config --includedir
+  OUTPUT_VARIABLE FFI_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${Python_EXECUTABLE}" -m tvm_ffi.config --libfiles
+  OUTPUT_VARIABLE FFI_LIBRARY OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+set(RUNTIME_SUPPORT "${VERTEX_NATIVE_DIR}/pcg_artifacts/runtime.so")
+add_custom_command(OUTPUT "${RUNTIME_SUPPORT}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${VERTEX_NATIVE_DIR}/pcg_artifacts"
+  COMMAND "${HOST_CXX}" -O2 -std=c++17 -shared -fPIC "-I${FFI_INCLUDE}"
+    "-I${TILELANG_DIR}/3rdparty/tvm/include"
+    "${SOURCE_ROOT}/common/runtime.cc" "${FFI_LIBRARY}" -o "${RUNTIME_SUPPORT}"
+  DEPENDS "${SOURCE_ROOT}/common/runtime.cc" "${FFI_LIBRARY}" VERBATIM)
+list(APPEND NATIVE_OUTPUTS "${RUNTIME_SUPPORT}")
 add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/pcg_artifacts/manifest.json"
   COMMAND "${Python_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/src/vertex_lab/aot/native_manifest.py"
     "${VERTEX_NATIVE_DIR}/pcg_artifacts" "${VERTEX_CUDA_ARCH}"

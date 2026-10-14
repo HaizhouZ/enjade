@@ -20,7 +20,7 @@ def check_boundary(directory, frame):
     import sys
 
     sys.path.insert(0, "src")
-    import torch
+    from vertex_lab.common import runtime as rt
 
     trace = np.load(directory / f"dual-impact-frame{frame}.npz")
     meta = json.loads((directory / "run.json").read_text())
@@ -43,19 +43,19 @@ def check_boundary(directory, frame):
     jump, outer, index, q, ids, weights, data, pre = chosen
     n, cap, ni = len(q), 1, 64
 
-    def gpu(x, dtype=torch.float32):
-        return torch.as_tensor(x, dtype=dtype, device="cuda").contiguous()
+    def gpu(x, dtype=rt.float32):
+        return rt.tensor(x, dtype=dtype, device="cuda").contiguous()
 
-    integers = gpu(np.zeros((1, ni)), torch.int32)
+    integers = gpu(np.zeros((1, ni)), rt.int32)
     Q = gpu(q.reshape(1, -1))
     Data = gpu(data[index].reshape(1, 16, cap))
     State = gpu(np.concatenate((pre[index], data[index, 3:6], [1])).reshape(1, cap, 8))
     Response = gpu(np.zeros((1, 5, cap)))
-    Mask = gpu(np.ones((1, cap, 1)), torch.uint32)
-    Rows = gpu(np.zeros((1, cap)), torch.int32)
-    Ids = gpu(ids[index].reshape(1, 4, cap), torch.int32)
+    Mask = gpu(np.ones((1, cap, 1)), rt.uint32)
+    Rows = gpu(np.zeros((1, cap)), rt.int32)
+    Ids = gpu(ids[index].reshape(1, 4, cap), rt.int32)
     Weights = gpu(weights[index].reshape(1, 4, cap))
-    Counts = gpu([[0, 1, 0]], torch.int32)
+    Counts = gpu([[0, 1, 0]], rt.int32)
     episode = trace[f"o{outer}_preAL_episode"][index]
     State[:, :, 7] = float(episode)
     integers[:, Field.contact_count] = 1
@@ -86,7 +86,7 @@ def check_boundary(directory, frame):
             pose,
             inputs,
         )
-        actual = Response.cpu().numpy()[0, :, 0]
+        actual = Response.numpy()[0, :, 0]
         modified = data[index : index + 1].copy()
         modified[0, 15] = Data[0, 15, 0].item()
         expected = evaluate(

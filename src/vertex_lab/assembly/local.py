@@ -1,16 +1,16 @@
 # ruff: noqa: E741
 """Runtime assembly ownership, material/contact inputs and direct plane state."""
 
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-
-import torch
 import hashlib
 import time
-import numpy as np
-from vertex_lab.assembly.plan import build_compact_static_plan
-from vertex_lab.common.packing import reorder_model
+
+from vertex_lab.common import runtime as gpu
+
 from vertex_lab.aot.dispatch import argument_names
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.assembly.plan import build_compact_static_plan
+from vertex_lab.common.launch import bind
+from vertex_lab.common.packing import reorder_model
 
 
 class PlaneStore:
@@ -36,17 +36,15 @@ class PlaneStore:
                     setattr(
                         world,
                         key,
-                        torch.zeros(
+                        gpu.zeros(
                             shape,
                             device="cuda",
-                            dtype=torch.int32
-                            if key == "plane_active"
-                            else torch.float32,
+                            dtype=gpu.int32 if key == "plane_active" else gpu.float32,
                         ),
                     )
                 values.append(getattr(world, key))
             axis = -1 if key != "plane_old_normals" else 0
-            combined = torch.stack(values, dim=axis)
+            combined = gpu.stack(values, dim=axis)
             batch.storage[key] = combined
             for index, world in enumerate(batch.worlds):
                 setattr(
@@ -55,8 +53,8 @@ class PlaneStore:
                     combined.select(combined.ndim - 1 if axis == -1 else 0, index),
                 )
             setattr(self, key, combined)
-        self.table = torch.empty((batch.size, self.planes, 22), device="cuda")
-        self.counts = torch.zeros((batch.size,), dtype=torch.int32, device="cuda")
+        self.table = gpu.empty((batch.size, self.planes, 22), device="cuda")
+        self.counts = gpu.zeros((batch.size,), dtype=gpu.int32, device="cuda")
         for index, world in enumerate(batch.worlds):
             world.plane_table = self.table[index]
             world.direct_contacts = True
@@ -100,10 +98,17 @@ class CompactLocal:
         for world in group:
             model, _, _ = reorder_model(world.model, world.vertex_order)
             payload = dict(model.data, reference=model.rest)
-            if world.nc == 1:
-                payload["particle_colors"] = np.zeros(world.n, dtype=np.int32)
             payloads.append(payload)
-        self.plan = build_compact_static_plan(payloads)
+        self.plan = w.preparation.get(
+            "compact-plan",
+            (
+                tuple(x.input_key for x in group),
+                tuple(x.material_revision for x in group),
+            ),
+            lambda: build_compact_static_plan(
+                payloads, args[0].view(len(group), -1), args[1].view(len(group), -1)
+            ),
+        )
         self.material_revisions = tuple((x.material_revision for x in group))
         self.values = dict(
             zip(
@@ -118,36 +123,29 @@ class CompactLocal:
             contact_slots.bind(self)
         if plane_store is not None:
             plane_store.bind(self)
-        self.kernels, self.bindings, self.hashes = ({}, {}, {})
+        self.kernels, self.hashes = ({}, {})
         reps = {f"GRep{k}": x for k, x in enumerate(self.plan["greps"])}
         reps.update({f"MRep{k}": x for k, x in enumerate(self.plan["mreps"])})
-        reps["BendGeoIds"] = self.plan["gi"][1].astype(
-            self.plan["metadata"]["id_dtype"]
-        )
+        dtype = self.plan["metadata"]["id_dtype"]
+        reps["BendGeoIds"] = self.plan["gi"][1]
         spec = self.plan["spec"]
-        W, N, C = (self.worlds, self.n, self.cap)
-        geometry_counts = tuple((len(x) for x in self.plan["greps"]))
-        material_counts = tuple((len(x) for x in self.plan["mreps"]))
-        element_counts = (spec.nt, spec.ne, spec.nz)
-        self.values["MaterialCounts"] = torch.tensor(
-            [geometry_counts, material_counts, element_counts],
-            dtype=torch.int32,
-            device="cuda",
+        W, N, C = self.worlds, self.n, self.cap
+        geometry_counts = tuple(len(x) for x in self.plan["greps"])
+        material_counts = tuple(len(x) for x in self.plan["mreps"])
+        element_counts = spec.nt, spec.ne, spec.nz
+        self.values["MaterialCounts"] = gpu.tensor(
+            [geometry_counts, material_counts, (spec.nt, spec.ne, spec.nz)],
+            dtype=gpu.int32,
         )
-        self.values["GeometryScale"] = torch.tensor(
-            spec.scales, dtype=torch.float32, device="cuda"
-        )
-        scales = np.ones((3, 6), dtype=np.float32)
-        for kind, values in enumerate(self.plan["mat_scales"]):
-            scales[kind, : len(values)] = values
-        self.values["MaterialScale"] = torch.as_tensor(scales, device="cuda")
+        self.values["GeometryScale"] = self.plan["geometry_scale"]
+        self.values["MaterialScale"] = self.plan["material_scale"]
 
         def allocate(name, shape, dtype="float32"):
             if name not in self.values:
-                self.values[name] = torch.zeros(
+                self.values[name] = gpu.zeros(
                     tuple((max(1, int(x)) for x in shape)),
                     device="cuda",
-                    dtype=getattr(torch, dtype),
+                    dtype=getattr(gpu, dtype),
                 )
 
         allocate("BodyPose", (1, 1, 1))
@@ -157,8 +155,6 @@ class CompactLocal:
         allocate("PatchCounts", (1, 1, 1), "int32")
         allocate("Q32", (N, W, 4))
         allocate("Error", (1,), "int32")
-        allocate("ContactH", (1, N, 6, W), "float32")
-        allocate("ContactPrevious", (1, C * 4, 2, W), "float32")
         for kind in range(3):
             ng, nm, ne = (
                 geometry_counts[kind],
@@ -180,8 +176,13 @@ class CompactLocal:
         allocate("Prior2Tail", (spec.nz, W, 2))
         allocate("BendGeoIds", (spec.ne,), self.plan["metadata"]["id_dtype"])
         for name, data in reps.items():
-            if data.size:
-                self.values[name].copy_(torch.as_tensor(data, device="cuda"))
+            if data.numel():
+                if name != "BendGeoIds":
+                    self.values[name].copy_(data)
+                else:
+                    from vertex_lab.assembly.preparation import operation
+
+                    operation("cast_ids", dtype)(data, self.values[name])
         planes = plane_store.planes if plane_store is not None else 0
         self.values.update(plane_count=planes)
         if plane_store is None:
@@ -204,60 +205,6 @@ class CompactLocal:
             ),
         )
 
-        apply_kernel = load_kernel("solver.apply.compact_apply_program", True, 32, 8)
-        self.kernels["apply"] = (
-            apply_kernel,
-            (
-                "AllI",
-                "AllF",
-                "AllQ",
-                "AllD",
-                "Factors",
-                "Q32",
-                "Error",
-                "Status",
-                "color",
-            ),
-        )
-        self.hashes["apply"] = hashlib.sha256(
-            apply_kernel.get_kernel_source().encode()
-        ).hexdigest()
-        self.kernels["prediction_apply"] = self.kernels["apply"]
-        self.hashes["prediction_apply"] = self.hashes["apply"]
-
-        max_color = max(
-            (int(np.bincount(payload["particle_colors"]).max()) for payload in payloads)
-        )
-        prescribed = [
-            np.flatnonzero((a["particle_flags"] & 1 == 0) | (a["particle_mass"] == 0))
-            for a in payloads
-        ]
-        max_prescribed = max(1, max(map(len, prescribed)))
-        allocate("PrescribedIds", (W, max_prescribed), "int32")
-        self.values["PrescribedCounts"] = torch.tensor(
-            list(map(len, prescribed)), dtype=torch.int32, device="cuda"
-        )
-        for index, ids in enumerate(prescribed):
-            self.values["PrescribedIds"][index, : len(ids)].copy_(
-                torch.as_tensor(ids, dtype=torch.int32, device="cuda")
-            )
-        apply_kernel = bind(
-            load_kernel(
-                "solver.apply.indexed_apply_program",
-                w.vertex_order == "color_spatial",
-                8,
-                8,
-            ),
-            scalars=(max_color,),
-        )
-        self.kernels["apply"] = (
-            apply_kernel,
-            self.kernels["apply"][1][:-1]
-            + ("PrescribedIds", "PrescribedCounts", "color"),
-        )
-        self.hashes["apply"] = hashlib.sha256(
-            apply_kernel.get_kernel_source().encode()
-        ).hexdigest()
         self._register(
             "contact_response",
             bind(
@@ -269,29 +216,6 @@ class CompactLocal:
                 scalars=(max(max(1, (N + 127) // 128), min((C + 127) // 128, 128)),),
             ),
         )
-        self.local_names = []
-        self.active_blocks = {}
-        for grouping in self.plan["groups"]:
-            name = f"generic_{grouping.material_kinds}"
-            self._register(
-                name,
-                bind(
-                    load_kernel(
-                        "assembly.compact_material.generic_local_program",
-                        self.plan["metadata"]["id_dtype"],
-                        grouping.material_kinds,
-                    )
-                ),
-            )
-            self.bindings[name] = {
-                k: torch.as_tensor(v, device="cuda") for k, v in grouping.arrays.items()
-            }
-            self.local_names.append(name)
-            self.active_blocks[name] = grouping.active_blocks
-        self.local_names.sort(key=lambda name: name != "generic_4")
-        self.fork = torch.cuda.Event()
-        self.streams = {name: torch.cuda.Stream() for name in self.local_names}
-        self.done = {name: torch.cuda.Event() for name in self.local_names}
         self.setup_seconds = time.perf_counter() - started
 
     def _register(self, name, kernel):
@@ -300,67 +224,17 @@ class CompactLocal:
             kernel.get_kernel_source().encode()
         ).hexdigest()
 
-    def _run(self, name, color=0):
-        prerequisite = getattr(self, "init_prerequisites", {}).get(name)
-        if prerequisite is not None:
-            self._run(prerequisite, color)
+    def _run(self, name):
         kernel, names = self.kernels[name]
-        values = self.values | self.bindings.get(name, {})
-        kernel(
-            *(
-                color
-                if key == "color"
-                else self.active_blocks[name][color]
-                if key == "active_blocks"
-                else values[key]
-                for key in names
-            )
-        )
+        kernel(*(self.values[key] for key in names))
 
     def prepare(self, *args):
         self.values["Error"].zero_()
         self._run("tables")
         self._run("prior")
 
-    def refresh(self, *args):
-        pass
-
-    def __call__(self, i, f, q, d, factors, lam, ks, color):
-        if hasattr(self, "pcg"):
-            return self.pcg(i, f, q, d, factors, lam, ks, color)
-        return self._assemble(i, f, q, d, factors, lam, ks, color)
-
-    def _assemble(self, i, f, q, d, factors, lam, ks, color):
-        if not self.contact_response_ready:
-            self._run("contact_response", color)
-            if hasattr(self, "contact_area"):
-                self.contact_area.apply()
-        self.contact_response_ready = False
-        self._dispatch_local(color)
-
-    def _dispatch_local(self, color, suffix=""):
-        # A single producer has no parallel sibling: keep its dependencies on
-        # the caller stream instead of materializing redundant graph events.
-        if len(self.local_names) <= 1:
-            for name in self.local_names:
-                self._run(name + suffix, color)
-            return
-        main = torch.cuda.current_stream()
-        self.fork.record(main)
-        for name in self.local_names:
-            stream = self.streams[name]
-            stream.wait_event(self.fork)
-            with torch.cuda.stream(stream):
-                self._run(name + suffix, color)
-                self.done[name].record(stream)
-        for event in self.done.values():
-            main.wait_event(event)
-
-    def apply(self, *args):
-        self._run("apply", args[-1])
-
-    def prediction_apply(self, *args):
-        self._run("prediction_apply", -1)
+    def __call__(self, *args):
+        return self.pcg()
 
     @property
     def bytes(self):
@@ -368,7 +242,8 @@ class CompactLocal:
             (
                 x.numel() * x.element_size()
                 for k, x in self.values.items()
-                if k
+                if isinstance(x, gpu.Tensor)
+                and k
                 not in (
                     "AllI",
                     "AllF",
@@ -379,11 +254,5 @@ class CompactLocal:
                     "AllKs",
                     "Status",
                 )
-            )
-        ) + sum(
-            (
-                x.numel() * x.element_size()
-                for b in self.bindings.values()
-                for x in b.values()
             )
         )

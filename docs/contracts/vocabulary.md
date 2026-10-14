@@ -2,12 +2,12 @@
 
 |term|definition|owner|
 |---|---|---|
-|baseline|compact2 双线程 local＋slots＋nonlocal 的唯一保留实现|runtime|
+|baseline|BSR＋PCG、双状态 DAT 与持久 slot 的唯一运行实现|runtime|
 |substep|一次物理时间推进，包含指定次数的 sweeps|runtime|
-|sweep|按固定颜色顺序完成一轮 nonlinear GS、逐色 DAT 和原 dual|runtime|
-|local|当前色各顶点即时材料/接触装配和 3×3 更新|compact-local|
+|sweep|完成一轮接触刷新、BSR＋PCG 提议与 dual 更新|runtime|
+|local|当轮材料/接触装配与 BSR+PCG 提议|local-only-pcg|
 |slot|拥有完整 self-contact 身份与持久状态的记录|contact-storage|
-|DAT|基于碰撞 reference 和所选候选集的半空间 displacement truncation|per-color math|
+|DAT|基于碰撞 reference 和所选候选集的半空间 displacement truncation|dual-state-dat math|
 |animated deformation|规定目标与当前接受位置之差，按 DAT 原文 §3.7 接受相同截断；目标和实际位置分别保存|runtime math|
 |canonical|按 primary 分组的权威搜索缓存|runtime-search|
 |physical prior|本物理子步入口位置，区别于每轮 reference|runtime math|

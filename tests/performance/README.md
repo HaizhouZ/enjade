@@ -1,10 +1,7 @@
 # Production regressions and timing
 
 Run from the repository root. Triangle and analytic primitive contact use the
-shared production pipeline. VBD remains available; installing dual-state PCG
-selects PCG with RF (20×5 for the Franka benchmark).
-Native PCG/resident executors are removed. Tetrahedra and condensed MPM are not
-supported by BSR and fail explicitly.
+shared production pipeline. Simulation constructs BSR+PCG directly; independent FEM VBD has been removed.
 
 The source checkout loads `build/native/artifacts` and `build/native/pcg_artifacts`.
 Installed wheels load their bundled libraries. `VERTEX_NATIVE_DIR` selects a build
@@ -84,7 +81,7 @@ Contact identity replacement checks (production unified keys and32-byte history)
 - `python tests/performance/check_contact_identity.py`: lifetime/feature transitions and frozen-response oracle; `ANALYTIC=1 CAPSULE=1` selects capsule coverage. `--baseline-artifacts PATH` explicitly converts only oracle inputs to the saved old ABI.
 - `python tests/body/check_contact_identity_geometry.py`: pre-dedup mesh/sphere/capsule producer geometry, bitwise duplicate consistency and canonical-feature oracle.
 - `python tests/performance/check_contact_identity_routes.py`: native/soft BSR, multiple worlds and repeatable graph replay.
-- `python tests/grasp/check_contact_order.py` and `python tests/performance/check_contact_sources.py`: consumer order, retirement, same-slot reuse and direct BSR support.
+- `python tests/performance/check_contact_sources.py`: consumer order, retirement, same-slot reuse and direct BSR support.
 - `python tests/motosim/check_contact_persistence.py`:44-decay lifecycle and independent normal Schur/friction/episode tests.
 
 The retired resident-refresh experiment is removed. Its source evidence is kept offline; it is not a runtime option. The old fast package used for matched performance comparison is also an offline reference only.
@@ -96,3 +93,21 @@ Frozen CSR/BSR, indexed-owner, prepared-assembly and native-PCG diagnostic
 entrypoints have been removed, including `--with-reference`. Independent
 matrix/RF oracles remain in the current BSR tests. Historical source and traces
 are retained outside the package under `results/`.
+
+HPC 设备多帧运行验收（先完成原生库构建）：
+
+```sh
+.venv/bin/python tests/performance/check_device_run.py --franka build/gpu-prepare/franka.json
+```
+
+覆盖启动时封禁 CPU 回读／同步／逐帧物理与控制分发、设备错误停止、容量与 reset、跨流连续发射、串行／并发 world 与嵌套 outer 条件循环，以及完整 Franka45 420 帧抓取。轨迹与摘要只在运行完成后显式导出。
+
+GPU 初始化 oracle：
+
+```sh
+.venv/bin/python tests/performance/check_gpu_preparation.py
+```
+
+覆盖设备排序、扫描、位模式去重、稳定中位数 BVH／层级／parents、VT 孤立点 Morton 与 EE 子树编排、异构物性和原 BSR ABI／贡献顺序、初始化分配器与 PCG 分块。生产准备禁止下载表；仅允许固定长度的容量／错误元数据。CPU oracle 仅在测试中。
+
+`PYTHONPATH=src .venv/bin/python tests/performance/check_model_preparation.py` 检查参考矩阵、稳定 hinge 编号、质量和弯曲系数、接触面积及分组、四面体边界、物理空间排列、单位和多个物体，并封禁准备过程下载物理表。multiworld 核对同输入共享静态计划、不同材料分开、矩阵值和接触历史独立及 reset。

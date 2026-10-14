@@ -4,7 +4,9 @@ Run with tests/performance/run_precompiled.py and an updated artifact library.
 """
 
 # ruff: noqa: E741
-import torch
+from vertex_lab.common import runtime as rt
+import numpy as np
+
 from vertex_lab.aot.dispatch import runtime_library
 from vertex_lab.common.fields import Field
 
@@ -25,7 +27,9 @@ def compare(reference, candidate, tensors):
     for i, (t, value) in enumerate(zip(tensors, expected)):
         # Cleared64-bit carrier sentinels occupy float storage as all-one bits.
         # Compare representation, including those intentional NaN bit patterns.
-        assert torch.equal(t.view(torch.uint8), value.view(torch.uint8)), f"buffer {i}"
+        assert np.array_equal(
+            np.asarray(t.view(rt.uint8)), np.asarray(value.view(rt.uint8))
+        ), f"buffer {i}"
 
 
 def run(worlds, n):
@@ -34,50 +38,32 @@ def run(worlds, n):
     ni, nf, extent = header + n, 8, n + bodies
 
     def ints(shape):
-        return torch.full(shape, 7, dtype=torch.int32, device="cuda")
+        return rt.full(shape, 7, dtype=rt.int32, device="cuda")
 
     def floats(shape):
-        return torch.full(shape, 0.5, dtype=torch.float32, device="cuda")
+        return rt.full(shape, 0.5, dtype=rt.float32, device="cuda")
 
-    I = torch.zeros((worlds, ni), dtype=torch.int32, device="cuda")
+    I = rt.zeros((worlds, ni), dtype=rt.int32, device="cuda")
     I[:, Field.dat_mask] = header
-    F, D = floats((worlds, nf)), floats((worlds, n, 3))
+    F = floats((worlds, nf))
     counts, sizes = ints((worlds, 3)), ints((worlds, 2))
     previous, next_, caps = [floats((worlds, extent)) for _ in range(3)]
     factors, body_factors = floats((worlds, n)), floats((worlds, bodies))
     active_count = ints((worlds,))
-    vector_args = (
-        I,
-        F,
-        D,
-        floats((worlds, n, 5)),
-        floats((worlds, 1, 22)),
-        previous,
-        next_,
-        caps,
-        factors,
-        body_factors,
-        active_count,
-        floats((worlds, bodies, 7)),
-        floats((worlds, bodies, 6)),
-        0,
-    )
     init_args = (I, counts, sizes, previous, next_, caps, active_count)
-    reset = kernel("contact.dat_accept.reset_program", (True,))
-    initialize = kernel(
-        "contact.dat_accept.vectors_program", ("initialize", False)
+    kernel("contact.dat_accept.initialize_program")(*init_args)
+    assert np.all((np.asarray(counts[:, :2]) == np.asarray(0))) and np.all(
+        (np.asarray(counts[:, 2]) == np.asarray(7))
     )
-
-    def old_init():
-        reset(I, counts, sizes)
-        initialize(*vector_args)
-
-    compare(
-        old_init,
-        lambda: kernel("contact.dat_accept.initialize_program")(*init_args),
-        list(init_args),
+    assert np.all((np.asarray(sizes) == np.asarray(0))) and np.all(
+        (np.asarray(previous) == np.asarray(0))
     )
-    assert torch.all(counts[:, 2] == 7)
+    assert np.all((np.asarray(next_) == np.asarray(1))) and np.all(
+        (np.asarray(caps) == np.asarray(1))
+    )
+    assert np.all((np.asarray(active_count) == np.asarray(0)))
+    assert np.all((np.asarray(I[:, Field.contact_count]) == np.asarray(0)))
+    assert np.all((np.asarray(I[:, Field.candidate_count]) == np.asarray(0)))
 
     # Live counts must clamp, and the zero-active-pair case must still publish.
     counts[:, 0] = cap + 5
@@ -99,71 +85,46 @@ def run(worlds, n):
 
         def old_accept():
             kernel("contact.dat_accept.header_program")(I, counts, cap)
-            kernel("contact.dat_accept.relax_program")(*args, passes)
+            kernel("contact.dat_accept.relax_program", (False,))(*args, passes)
 
         compare(
             old_accept,
-            lambda: kernel("contact.dat_accept.relax_count_program")(
+            lambda: kernel("contact.dat_accept.relax_program", (True,))(
                 *args, counts, passes
             ),
             list(args) + [counts],
         )
-        assert torch.all(I[:, Field.candidate_count] == cap)
+        assert np.all((np.asarray(I[:, Field.candidate_count]) == np.asarray(cap)))
 
     heads = ints((worlds, 4 * cap + 2))
-    heads[:, 3 * cap : 4 * cap] = torch.arange(cap, device="cuda")
+    heads[:, 3 * cap : 4 * cap] = np.arange(cap, dtype=np.int32)[None]
     control = ints((worlds, 4))
     control[0, 0] = 2147483647
-    args = [
-        I,
-        F,
-        floats((worlds, n, 3)),
-        D,
-        factors,
-        counts,
-        ints((worlds, cap, 2)),
-        floats((worlds, 14)),
-        ints((worlds, 2, cap)),
-        ints((worlds, 4, cap)),
-        floats((worlds, 4, cap)),
-        floats((worlds, 16, cap)),
-        floats((worlds, cap, 8)),
-        ints((worlds, cap)),
-        ints((worlds, cap)),
-        ints((worlds,)),
-        ints((worlds, cap)),
-        control,
-        ints((worlds, cap)),
-        ints((worlds, cap)),
-        torch.zeros((1, cap, worlds), dtype=torch.uint32, device="cuda"),
-        ints((worlds, n + 1)),
-        ints((worlds, n)),
-        floats((1, n, 6, worlds)),
-        floats((1, 4 * cap, 2, worlds)),
-        ints((worlds, 4 * cap)),
-        heads,
-        floats((worlds, cap, 12)),
-        floats((worlds, 1, 7)),
-        floats((worlds, 1, 7)),
-    ]
+    degrees, cursor = ints((worlds, n + 1)), ints((worlds, n))
     counts[:, 2] = 8
     sizes.fill_(19)
 
-    def separate_clear():
-        kernel("contact.dat_accept.reset_program", (False,))(I, counts, sizes)
-        kernel("contact.contact_slots.slot_stage_program", ("clear", 128, False))(
-            *args, 0, 0, 1
-        )
-
-    compare(
-        separate_clear,
-        lambda: kernel(
-            "contact.contact_slots.slot_stage_program", ("clear_reset", 128, False)
-        )(*args, 0, 0, 1),
-        args + [sizes],
+    kernel("contact.contact_slots.slot_stage_program", ("clear_reset", 128, False))(
+        I, counts, control, degrees, cursor, 1
     )
-    assert int(counts[0, 2]) == 10 and torch.all(counts[1:, 2] == 8)
-    assert torch.all(sizes == 19)
+    assert np.all((np.asarray(counts[:, :2]) == np.asarray(0)))
+    assert int(control[0, 0]) == 2147483647 and np.all(
+        (np.asarray(control[1:, 0]) == np.asarray(8))
+    )
+    assert np.all((np.asarray(control[:, 1]) == np.asarray(7))) and np.all(
+        (np.asarray(control[:, 2:]) == np.asarray(0))
+    )
+    assert np.all((np.asarray(I[:, header:]) == np.asarray(0)))
+    assert np.all((np.asarray(degrees) == np.asarray(0))) and np.all(
+        (np.asarray(cursor) == np.asarray(0))
+    )
+    assert np.all(
+        (np.asarray(heads[:, 3 * cap : 4 * cap]) == np.arange(cap, dtype=np.int32))
+    )
+    assert int(counts[0, 2]) == 10 and np.all(
+        (np.asarray(counts[1:, 2]) == np.asarray(8))
+    )
+    assert np.all((np.asarray(sizes) == np.asarray(19)))
     print(
         f"PASS packed W{worlds}, N{n}: exact init/accept/clear; overflow and cache preserved",
         flush=True,

@@ -1,1 +1,1 @@
-"""GPU VBD/AVBD and PCG with dual-state DAT."""
+"""GPU BSR+PCG with dual-state DAT."""

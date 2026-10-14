@@ -2,7 +2,7 @@
 """Independent affine membrane/tet and dihedral prior checks for native tables."""
 
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
 
 
@@ -43,26 +43,24 @@ def check_materials(library):
             end += len(values)
 
         def gpu(x):
-            return torch.as_tensor(np.asarray(x), device="cuda")
+            return rt.tensor(np.asarray(x), device="cuda")
 
         I = gpu(np.tile(header, (worlds, 1)))
         F = gpu(np.tile(np.asarray(floats, np.float32), (worlds, 1)))
-        error = torch.zeros(1, dtype=torch.int32, device="cuda")
+        error = rt.zeros(1, dtype=rt.int32, device="cuda")
         reps = gpu(np.arange(count, dtype=np.int32))
         geo, mat, tail, gtail = [], [], [], []
         for k in range(3):
-            geo.append(torch.zeros(count, worlds, (4, 2, 8)[k], device="cuda"))
-            mat.append(torch.zeros(count, worlds, 2 if k == 1 else 4, device="cuda"))
+            geo.append(rt.zeros((count, worlds, (4, 2, 8)[k]), device="cuda"))
+            mat.append(rt.zeros((count, worlds, 2 if k == 1 else 4), device="cuda"))
             tail.append(
-                torch.zeros(
-                    count,
-                    worlds,
-                    1 if k == 1 else 2,
-                    dtype=torch.uint32 if k == 1 else torch.float32,
+                rt.zeros(
+                    (count, worlds, 1 if k == 1 else 2),
+                    dtype=rt.uint32 if k == 1 else rt.float32,
                     device="cuda",
                 )
             )
-            gtail.append(torch.zeros(count, worlds, device="cuda"))
+            gtail.append(rt.zeros((count, worlds), device="cuda"))
         counts = gpu(np.full((3, 3), count, np.int32))
         gs = gpu(np.array([2, 4, 8, 16, 32], np.float32))
         ms = gpu(np.tile(np.array([2, 4, 8, 16, 32, 1], np.float32), (3, 1)))
@@ -94,7 +92,7 @@ def check_materials(library):
         np.testing.assert_allclose(mat[0][0, 0].cpu(), [1, 0.75, 0.0125, 0.3125])
         np.testing.assert_allclose(mat[2][0, 0].cpu(), [3.5, 2.75, 0.025, 1.125])
         np.testing.assert_allclose(geo[2][0, 0].cpu(), np.eye(3).ravel()[:8] / 32)
-        prior = [torch.zeros(count, worlds, k, device="cuda") for k in (4, 2, 4, 2)]
+        prior = [rt.zeros((count, worlds, k), device="cuda") for k in (4, 2, 4, 2)]
         bendids = gpu(np.arange(count, dtype=dtype))
         library.select("model.material_tables.material_prior_program", dtype)(
             I,
@@ -113,11 +111,13 @@ def check_materials(library):
             np.testing.assert_allclose(
                 prior[0][:, w].cpu(), np.tile(membrane, (count, 1)), atol=3e-7
             )
-            actual = torch.cat((prior[2][:, w], prior[3][:, w]), dim=1).cpu()
+            actual = np.concatenate(
+                (prior[2].numpy()[:, w], prior[3].numpy()[:, w]), axis=1
+            )
             np.testing.assert_allclose(actual, np.tile(tet, (count, 1)), atol=3e-7)
             np.testing.assert_allclose(
                 prior[1][:, w, 0].cpu(), -np.pi / 2 - 0.2, atol=3e-7
             )
-        assert not error.any()
+        assert not error.numpy().any()
         checks.append(dict(material_worlds=worlds, elements=count, id_dtype=dtype))
     return checks

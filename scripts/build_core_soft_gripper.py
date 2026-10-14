@@ -86,7 +86,6 @@ if a.coat_mm or a.inner_mm:
         np.testing.assert_array_equal(rebuilt.data[key], m.data[key])
     rebuilt.data["tri_materials"] = m.data["tri_materials"].copy()
     rebuilt.data["edge_bending_properties"] = m.data["edge_bending_properties"].copy()
-    rebuilt.data["particle_colors"] = m.data["particle_colors"].copy()
     rebuilt.data["particle_flags"][g == 0] = m.data["particle_flags"][g == 0]
     # Preserve original cloth rest quantities bitwise, including its material arrays.
     for key in ["tri_poses", "tri_areas"]:

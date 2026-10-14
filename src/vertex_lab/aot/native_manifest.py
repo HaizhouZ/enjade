@@ -2,12 +2,12 @@
 
 import hashlib
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 if __name__ == "__main__":
     directory, architecture = Path(sys.argv[1]), sys.argv[2]
-    names = ("live_assemble", "live_assemble_analytic", "pcg")
+    names = ("live_assemble", "live_assemble_analytic", "pcg", "runtime")
     manifest = {
         "architecture": architecture,
         "kernels": {

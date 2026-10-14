@@ -1,4 +1,4 @@
-"""The conditional outer graph preserves parallel mixed-material forks."""
+"""The conditional outer graph matches the fixed BSR+PCG budget."""
 
 # ruff: noqa: E402
 import sys
@@ -25,8 +25,6 @@ for gated in (False, True):
     for _ in range(2):
         s.step()
     outputs.append(s.worlds[0].positions())
-    print(
-        "mixed", gated, len(s.runtime_batches[0].compact_local.local_names), flush=True
-    )
+    print("mixed", gated, s.worlds[0].n, flush=True)
 np.testing.assert_array_equal(*outputs)
 print("PASS mixed cloth/tet conditional graph equals fixed budget")

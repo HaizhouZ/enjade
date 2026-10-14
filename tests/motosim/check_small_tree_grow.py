@@ -4,16 +4,17 @@
 import sys
 
 sys.path.insert(0, "src")
+from vertex_lab.common import runtime as rt
+import numpy as np
+
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.dat_search import make_query_grow
-from vertex_lab.contact.dat_search import make_query_grow_small
-import torch
+from vertex_lab.contact.dat_search import TreeLayout
 
 
 def main():
-    torch.manual_seed(83)
+    rng = np.random.default_rng(83)
     n, ni, nn = 9, 512, 7
-    tree = torch.tensor(
+    tree = rt.tensor(
         [
             [1, 4, 7, -1],
             [2, 3, 4, -1],
@@ -23,27 +24,23 @@ def main():
             [-1, -1, 6, 2],
             [-1, -1, 7, 3],
         ],
-        dtype=torch.int32,
+        dtype=rt.int32,
         device="cuda",
     )
     for worlds in (1, 8):
-        integer = torch.zeros((worlds, ni), dtype=torch.int32, device="cuda")
+        integer = rt.zeros((worlds, ni), dtype=rt.int32, device="cuda")
         integer[:, Field.surface_tri_indices] = 300
         integer[:, Field.surface_edge_indices] = 350
-        integer[:, 300:312] = torch.arange(12, device="cuda") % n
-        edges = torch.zeros((4, 4), dtype=torch.int32, device="cuda")
-        edges[:, 2:] = torch.arange(8, device="cuda").reshape(4, 2)
-        integer[:, 350:366] = edges.flatten()
-        nodes = tree.repeat(worlds, 1)
-        leaf = torch.tensor([2, 3, 5, 6], dtype=torch.int32, device="cuda").repeat(
-            worlds
+        integer[:, 300:312] = np.arange(12, dtype=np.int32)[None] % n
+        edges = np.zeros((4, 4), np.int32)
+        edges[:, 2:] = np.arange(8, dtype=np.int32).reshape(4, 2)
+        integer[:, 350:366] = edges.ravel()[None]
+        nodes = rt.tensor(np.tile(tree.numpy(), (worlds, 1)))
+        leaf = rt.tensor(np.tile(np.array([2, 3, 5, 6], np.int32), worlds))
+        parent = rt.tensor(
+            np.tile(np.array([-1, 0, 1, 1, 0, 4, 4], np.int32), (worlds, 1))
         )
-        parent = torch.tensor(
-            [-1, 0, 1, 1, 0, 4, 4], dtype=torch.int32, device="cuda"
-        ).repeat(worlds, 1)
-        levels = torch.tensor(
-            [2, 1, 0, 0, 1, 0, 0], dtype=torch.int32, device="cuda"
-        ).repeat(worlds, 1)
+        levels = np.tile([2, 1, 0, 0, 1, 0, 0], (worlds, 1))
         for kind in (0, 1):
             for curved in (False, True):
                 config = dict(
@@ -59,7 +56,7 @@ def main():
                     depth=3,
                     curved=curved,
                 )
-                old = make_query_grow(
+                old = TreeLayout(
                     kind=config["kind"],
                     leaves=config["leaves"],
                     n=config["n"],
@@ -70,8 +67,8 @@ def main():
                     worlds=config["worlds"],
                     curved=config.get("curved", False),
                     analytic=config.get("analytic", False),
-                )
-                new = make_query_grow_small(
+                ).grow()
+                new = TreeLayout(
                     kind=config["kind"],
                     leaves=config["leaves"],
                     n=config["n"],
@@ -79,48 +76,54 @@ def main():
                     nn=config["nn"],
                     node_offset=config["node_offset"],
                     worlds=config["worlds"],
-                    depth=config["depth"],
                     curved=config.get("curved", False),
-                    level_lengths=(4, 2, 1),
                     analytic=config.get("analytic", False),
+                ).grow((4, 2, 1))
+                order = rt.tensor(
+                    np.argsort(levels, axis=1, kind="stable").astype(np.int32)
                 )
-                order = torch.argsort(levels, dim=1, stable=True).int()
-                bounds = torch.empty((worlds * nn, 2, 3), device="cuda")
+                bounds = rt.empty((worlds * nn, 2, 3), device="cuda")
                 bounds[:, 0] = float("inf")
                 bounds[:, 1] = -float("inf")
-                q = torch.randn((worlds * n, 3), device="cuda")
+                q = rt.tensor(
+                    rng.standard_normal(size=(worlds * n, 3)).astype(np.float32)
+                )
                 for step in range(8):
-                    delta = (
-                        torch.randn((worlds, n, 4 if curved else 3), device="cuda")
-                        * 0.05
-                    )
+                    delta_host = (
+                        rng.standard_normal((worlds, n, 4 if curved else 3)) * 0.05
+                    ).astype(np.float32)
                     if curved:
-                        delta[:, :, 3].abs_()
-                    dirty = (torch.rand((worlds, n), device="cuda") > 0.5).int()
+                        delta_host[:, :, 3] = np.abs(delta_host[:, :, 3])
+                    delta = rt.tensor(delta_host)
+                    dirty = rt.tensor((rng.random((worlds, n)) > 0.5).astype(np.int32))
                     if step == 0:
                         dirty.fill_(1)
-                    control = torch.ones((worlds, 6), dtype=torch.int32, device="cuda")
+                    control = rt.ones((worlds, 6), dtype=rt.int32, device="cuda")
                     if step == 7:
                         control[:, 0] = 0
-                    flags = torch.zeros(
-                        (worlds, nn + 2), dtype=torch.int32, device="cuda"
-                    )
+                    flags = rt.zeros((worlds, nn + 2), dtype=rt.int32, device="cuda")
                     flags[:, :2] = 31
-                    sizes = torch.ones(worlds, dtype=torch.int32, device="cuda")
+                    sizes = rt.ones(worlds, dtype=rt.int32, device="cuda")
                     b2, f2, s2 = bounds.clone(), flags.clone(), sizes.clone()
                     args = (integer.flatten(), q, nodes, leaf, parent)
                     old(*args, bounds, dirty, flags, control, 0.01, sizes, delta)
                     new(*args, b2, dirty, f2, control, 0.01, s2, delta, order)
-                    assert torch.equal(bounds, b2), (
+                    assert np.array_equal(np.asarray(bounds), np.asarray(b2)), (
                         worlds,
                         kind,
                         curved,
                         step,
                         "bounds",
                     )
-                    assert torch.equal(flags, f2), (worlds, kind, curved, step, "dirty")
-                    assert torch.equal(sizes, s2)
-                    q.add_(delta[:, :, :3].flatten(0, 1))
+                    assert np.array_equal(np.asarray(flags), np.asarray(f2)), (
+                        worlds,
+                        kind,
+                        curved,
+                        step,
+                        "dirty",
+                    )
+                    assert np.array_equal(np.asarray(sizes), np.asarray(s2))
+                    q.copy_(q.numpy() + delta.numpy()[:, :, :3].reshape(-1, 3))
     print(
         "PASS: bounds/dirty exact across W1/W8, VT/EE, curved/linear, inactive and incremental updates"
     )

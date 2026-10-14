@@ -158,7 +158,7 @@ def main():
             (20, 12),
             "MPM Lite | native FEM + rigid contact"
             if coupled
-            else "MPM Lite | implicit grid VBD | 3D elastic collision",
+            else "MPM Lite | archived 3D elastic collision",
             font=font,
             fill="white",
         )

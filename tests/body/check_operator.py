@@ -8,7 +8,6 @@ import sys
 
 sys.path[:0] = ["src", "tests/body", "tests/performance"]
 import numpy as np
-import torch
 from check_rigid import make_scene
 from vertex_lab.model.body_model import rotation
 
@@ -51,9 +50,9 @@ def main():
     body.state("begin")
     # Rotated anisotropic inertia and a matching target isolate contact while
     # checking the frame convention used by the actual body operator.
-    pose = body.committed.cpu().numpy()[0]
+    pose = body.committed.numpy()[0]
     rotations, inertias = [], []
-    params = body.params.cpu().numpy()
+    params = body.params.numpy()
     for b in range(3):
         axis = np.array([1 + b, 2 - b, 3.0])
         axis /= np.linalg.norm(axis)
@@ -63,33 +62,29 @@ def main():
         inertia_body = np.diag([2e-5, 3e-5, 4e-5]) * (1 + b * 0.2)
         params[0, b, 1:] = inertia_body.ravel()
         inertias.append(rotations[-1] @ inertia_body @ rotations[-1].T)
-    body.params.copy_(torch.from_numpy(params).cuda())
-    body.trial.copy_(torch.from_numpy(pose[None]).cuda())
+    body.params.copy_(params)
+    body.trial.copy_(pose[None])
     inertia = np.zeros((1, 3, 12), np.float32)
     inertia[0, :, :3] = pose[:, :3]
     inertia[0, :, 3:] = np.array(rotations).reshape(3, 9)
-    body.inertia.copy_(torch.from_numpy(inertia).cuda())
+    body.inertia.copy_(inertia)
     body.publish(body.trial, pipeline.trial)
     ids = np.array([[9, 10, 17, 18], [11, 19, 25, 26], [9, 12, 13, 27]], np.int32)
     weights = np.array(
         [[0.3, 0.7, -0.4, -0.6], [1, -0.2, -0.3, -0.5], [0.8, 0.1, 0.1, -1]], np.float32
     )
     slots = batch.contact_slots.tensors
-    slots["rows"][0, :3] = torch.arange(3, device="cuda")
+    slots["rows"][0, :3] = np.arange(3)
     batch.storage["count"][0, 1] = 3
-    slots["ids"][0, :, :3] = torch.from_numpy(ids.T.copy()).cuda()
-    slots["weights"][0, :, :3] = torch.from_numpy(weights.T.copy()).cuda()
+    slots["ids"][0, :, :3] = ids.T.copy()
+    slots["weights"][0, :, :3] = weights.T.copy()
     # Publish the production direct corner/support index for these synthetic rows.
     slots["keys"][0, 0, :3] = 1
-    slots["keys"][0, 1, :3] = torch.arange(3, device="cuda")
-    slots["control"][0] = torch.tensor([1, 3, 3, 1], device="cuda")
+    slots["keys"][0, 1, :3] = np.arange(3)
+    slots["control"][0] = np.array([1, 3, 3, 1])
     slots["seen"][0, :3] = 1
     batch.storage["degrees"][0].copy_(
-        torch.from_numpy(
-            np.r_[0, np.bincount(ids.ravel(), minlength=body.geometry_n)].astype(
-                np.int32
-            )
-        ).cuda()
+        np.r_[0, np.bincount(ids.ravel(), minlength=body.geometry_n)].astype(np.int32)
     )
     # Preserve setup-owned row starts/capacities; publish births into empty rows.
     pcg.refresh_contacts()
@@ -100,15 +95,15 @@ def main():
     K = []
     B = []
     forces = rng.normal(size=(3, 3)).astype(np.float32)
-    q = batch.args[2].view(1, body.geometry_n, 3)[0].cpu().numpy()
+    q = batch.args[2].view(1, body.geometry_n, 3)[0].numpy()
     owners = sim.worlds[0].model.data["vertex_body"]
     for s in range(3):
         normal = normals[s]
         outer = np.outer(normal, normal)
         packed = outer[np.triu_indices(3)].astype(np.float32)
-        local.values["ContactData"][0, 6:12, s] = torch.from_numpy(packed).cuda()
-        local.values["ContactResponse"][0, :, s] = torch.tensor(
-            [*forces[s], 2.0 + s, 17.0 + s], device="cuda"
+        local.values["ContactData"][0, 6:12, s] = packed
+        local.values["ContactResponse"][0, :, s] = np.array(
+            [*forces[s], 2.0 + s, 17.0 + s]
         )
         K.append((2 + s) * np.eye(3) + (17 + s) * outer)
         J = np.zeros((3, 18))
@@ -119,7 +114,7 @@ def main():
                 point = rng.normal(size=3).astype(np.float32) * 0.02
                 local.values["ContactData"][0, 16 + corner, s] = int(b) + 1
                 local.values["ContactData"][0, 20 + 3 * corner : 23 + 3 * corner, s] = (
-                    torch.from_numpy(point).cuda()
+                    point
                 )
                 position = pose[b, :3] + rotations[b] @ point
             J[:, 6 * b : 6 * b + 6] += (
@@ -146,9 +141,9 @@ def main():
 
     seed_contact_inputs(pcg)
     body.initialize()
-    gpu_rhs = pcg.residual[body.soft_n :, :, 0].cpu().numpy().ravel()
+    gpu_rhs = pcg.residual[body.soft_n :, :, 0].numpy().ravel()
     np.testing.assert_allclose(gpu_rhs, rhs, rtol=2e-5, atol=2e-6)
-    inv = body.inverse[:, :, :, 0].cpu().numpy()
+    inv = body.inverse[:, :, :, 0].numpy()
     for b in range(3):
         np.testing.assert_allclose(
             inv[b],
@@ -169,22 +164,22 @@ def main():
     np.testing.assert_allclose(rhs.reshape(3, 6)[:, :3].sum(0), 0, atol=1e-6)
     pcg.history.zero_()
     pcg.solve()
-    solved = pcg.displacement[body.soft_n :, :, 0].cpu().numpy().ravel()
+    solved = pcg.displacement[body.soft_n :, :, 0].numpy().ravel()
     expected_solution = np.linalg.solve(A, rhs)
     np.testing.assert_allclose(solved, expected_solution, rtol=2e-5, atol=2e-7)
     # Check the rotational inertia RHS against the scalar energy, independently
     # of the contact Jacobian oracle above. B is a matrix target, not a rotation.
     # Empty the active intervals without destroying their reserved addresses.
-    pcg.arrays["contact_ends"].copy_(pcg.arrays["contact_offsets"][:body.geometry_n])
+    pcg.arrays["contact_ends"].copy_(pcg.arrays["contact_offsets"][: body.geometry_n])
     target = inertia.copy()
     target[0, :, :3] += rng.normal(size=(3, 3)).astype(np.float32) * 0.01
     target[0, :, 3:] += rng.normal(size=(3, 9)).astype(np.float32) * 0.03
-    body.inertia.copy_(torch.from_numpy(target).cuda())
+    body.inertia.copy_(target)
     from check_bsr_only import matrix as assembled_matrix, seed_contact_inputs
 
     seed_contact_inputs(pcg)
     body.initialize()
-    inertial_force = pcg.residual[body.soft_n :, :, 0].cpu().numpy().ravel()
+    inertial_force = pcg.residual[body.soft_n :, :, 0].numpy().ravel()
     fd_force = []
     for b, model in enumerate(sim.worlds[0].model.bodies):
         inertia_body = params[0, b, 1:].reshape(3, 3).astype(float)

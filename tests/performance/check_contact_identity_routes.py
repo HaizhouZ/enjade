@@ -1,8 +1,10 @@
-import sys, json
+# ruff: noqa: E402
+import sys
+import json
 
 sys.path[:0] = ["src", "tests/grasp"]
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 from vertex_lab.model.model import Model, cloth
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
@@ -37,17 +39,33 @@ def case(bsr, worlds):
                 for wi in range(b.size):
                     count = int(slots["control"][wi, 1])
                     counts.append(count)
-                    live = slots["rows"][wi, :count].long()
-                    keys = slots["keys"][wi, :, live].T.cpu().numpy()
-                    assert len(set(map(tuple, keys))) == count, (bsr, worlds, repeat, frame, count, keys.tolist(), slots["rows"][wi,:count].tolist())
-                    cap = b.worlds[0].cap
-                    assert torch.all(slots["response_heads"][wi, :3 * cap] == -1)
-                    assert torch.all(
-                        slots["response_geometry"].view(torch.int32)[wi, :, 8:10] == -1
+                    live = slots["rows"][wi, :count].numpy().astype(np.int64)
+                    keys = slots["keys"].numpy()[wi][:, live].T
+                    assert len(set(map(tuple, keys))) == count, (
+                        bsr,
+                        worlds,
+                        repeat,
+                        frame,
+                        count,
+                        keys.tolist(),
+                        slots["rows"][wi, :count].tolist(),
                     )
-                    assert (
-                        int(slots["response_heads"][wi, 4 * b.worlds[0].cap]) == 0
-                    ), (
+                    cap = b.worlds[0].cap
+                    assert np.all(
+                        (
+                            np.asarray(slots["response_heads"][wi, : 3 * cap])
+                            == np.asarray(-1)
+                        )
+                    )
+                    assert np.all(
+                        (
+                            np.asarray(
+                                slots["response_geometry"].view(rt.int32)[wi, :, 8:10]
+                            )
+                            == np.asarray(-1)
+                        )
+                    )
+                    assert int(slots["response_heads"][wi, 4 * b.worlds[0].cap]) == 0, (
                         bsr,
                         worlds,
                         frame,

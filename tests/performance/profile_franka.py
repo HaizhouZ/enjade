@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 
 sys.path[:0] = ["src", "examples", "tests/grasp"]
-import torch
+from vertex_lab.common import runtime as gpu
 from franka_cloth import build, targets, gravity_efforts
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
@@ -56,7 +56,7 @@ if a.nodes:
     invoke = NativeKernel.__call__
 
     def tracked(kernel, *args):
-        if torch.cuda.is_current_stream_capturing():
+        if gpu.is_current_stream_capturing():
             entry = entries[kernel.source_hash]
             calls.append(dict(operation=entry["operation"], choices=entry["choices"]))
         return invoke(kernel, *args)
@@ -74,7 +74,7 @@ else:
 for frame in range(1, a.frame + 1):
     goal, prior = targets(frame / 120), targets((frame - 1) / 120)
     for w in sim.worlds:
-        efforts = gravity_efforts(m, w.body_pose.cpu().numpy())
+        efforts = gravity_efforts(m, w.body_pose.numpy())
         for j in range(len(m.joints)):
             w.set_joint_control(
                 j,
@@ -85,12 +85,12 @@ for frame in range(1, a.frame + 1):
     if frame < a.frame:
         sim.step()
 saved = snapshot(sim, host=a.host_snapshot)
-torch.cuda.cudart().cudaProfilerStart()
+gpu.checked(gpu.cu.cudaProfilerStart())
 for repeat in range(a.repeats):
     restore(sim, saved)
-    with torch.cuda.nvtx.range(f"measure/{label}/{a.worlds}/{repeat}"):
+    with gpu.trace(f"measure/{label}/{a.worlds}/{repeat}"):
         sim.step()
-torch.cuda.cudart().cudaProfilerStop()
+gpu.checked(gpu.cu.cudaProfilerStop())
 report = dict(
     worlds=a.worlds,
     variant=label,
@@ -107,7 +107,7 @@ report = dict(
     soft_vertices=m.soft_vertex_count,
     searched_triangles=len(m.collision_triangles),
     source_triangles=len(m.surface_triangles),
-    gpu_memory_allocated=torch.cuda.memory_allocated(),
+    gpu_memory_used=(lambda x: x[1] - x[0])(gpu.checked(gpu.cu.cudaMemGetInfo())),
     contacts=[int(w.contact_slot_control[1]) for w in sim.worlds],
 )
 a.output.parent.mkdir(parents=True, exist_ok=True)

@@ -1,26 +1,24 @@
 # ruff: noqa: E741
 """Shared candidate geometry, with prediction and stable-slot publication."""
 
-from vertex_lab.aot.declarations import variants
-from vertex_lab.common.types import DatAcceptance
 import tilelang.language.common as T
+
+from vertex_lab.aot.declarations import variants
+from vertex_lab.common.arguments import arguments, local_arrays, view
 from vertex_lab.common.device import warp_increment
-from vertex_lab.model.body_math import pair_ownership
-from vertex_lab.model.body_math import body_reference_geometry
-from vertex_lab.model.body_dat import body_dat_pair
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.shape_bounds import local_pair_radius
-from vertex_lab.contact.shape_bounds import vertex_shape
-from vertex_lab.contact.primitive_geometry import emit_primitive_dat
-from vertex_lab.contact.dat_contact import pair_geometry
-from vertex_lab.contact.dat_contact import reference_geometry
-from vertex_lab.common.types import GeometryState
+from vertex_lab.common.types import DatAcceptance, GeometryState
+from vertex_lab.contact.arguments import DatPair, GeometryBuffers, geometry_world
+from vertex_lab.contact.contact import mesh_ids, pair_geometry
 from vertex_lab.contact.dat_accept import (
-    unknown,
-    prepare_pair,
     accept_pair,
-    cache_projection,
+    prepare_pair,
+    unknown,
 )
+from vertex_lab.contact.dat_contact import reference_geometry
+from vertex_lab.contact.primitive_geometry import emit_primitive_dat
+from vertex_lab.contact.shape_bounds import local_pair_radius, vertex_shape
+from vertex_lab.model.body_math import body_reference_geometry, pair_ownership
 
 
 @T.macro
@@ -35,12 +33,6 @@ def emit_pair(
     contact_margin,
     Motion,
     bodies=0,
-    D=None,
-    Factors=None,
-    BodyFactors=None,
-    fused=False,
-    aggregate=False,
-    cached_projection=False,
 ):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I, F, Q = (state.integers, state.scalars, state.positions)
@@ -55,17 +47,8 @@ def emit_pair(
     else:
         cap = state.dat_geometry.shape[1]
         ids = T.alloc_local((4,), "int32")
-        x = T.alloc_local((4, 3), "float32")
-        lo = T.alloc_local((4, 3), "float32")
-        hi = T.alloc_local((4, 3), "float32")
-        if kind == 0:
-            ids[0] = left
-            for h in T.unroll(3):
-                ids[h + 1] = I[I[Field.surface_tri_indices] + right * 3 + h]
-        else:
-            for h in T.unroll(2):
-                ids[h] = I[I[Field.surface_edge_indices] + left * 4 + h + 2]
-                ids[h + 2] = I[I[Field.surface_edge_indices] + right * 4 + h + 2]
+        x, lo, hi = local_arrays(3, (4, 3), "float32")
+        mesh_ids(I, kind, left, right, ids)
         radius = T.alloc_local((1,), "float32")
         local_pair_radius(kind, left, right, I, Motion, world, contact_margin, radius)
         ownership = T.alloc_local((2,), "int32")
@@ -111,12 +94,9 @@ def emit_pair(
             pair_geometry(kind, x, weights, normal, distance, F[I[Field.dat_eps]])
             if distance[0] < radius[0] or predict != 0:
                 row = T.alloc_var("int32", init=0)
-                if aggregate:
-                    reserved = T.alloc_local((1,), "int32")
-                    warp_increment(count, 0, reserved)
-                    row = reserved[0]
-                else:
-                    row = T.atomic_add(count[0], 1, return_prev=True)
+                reserved = T.alloc_local((1,), "int32")
+                warp_increment(count, 0, reserved)
+                row = reserved[0]
                 if row < cap:
                     I[I[Field.dat_candidates] + row * 5] = kind
                     for h in T.unroll(4):
@@ -139,14 +119,10 @@ def emit_pair(
                         owners[h] = idx[0]
                     for k in T.unroll(3):
                         normal_ref[k] = prepared[k]
+                    pair = DatPair(kind, c, gaps, owners, ids, normal_ref)
                     prepare_pair(
                         acceptance,
-                        kind,
-                        ids,
-                        owners,
-                        normal_ref,
-                        c,
-                        gaps,
+                        pair,
                         I,
                         F,
                         state.dat_geometry,
@@ -157,43 +133,17 @@ def emit_pair(
                     )
                     changed = T.alloc_local((1,), "bool")
                     accept_pair(
-                        kind,
-                        c,
-                        gaps,
+                        pair,
                         F[I[Field.dat_gamma]],
-                        owners,
-                        acceptance.previous,
-                        acceptance.next,
+                        acceptance,
                         world,
                         changed,
                     )
                     if changed[0]:
-                        if cached_projection:
-                            cache_projection(
-                                ids,
-                                normal_ref,
-                                I,
-                                F,
-                                acceptance.coefficients,
-                                world,
-                                row,
-                            )
                         active_row = T.atomic_add(
                             acceptance.count[world], 1, return_prev=True
                         )
                         acceptance.active[world, active_row] = row
-                    if fused:
-                        body_dat_pair(
-                            row,
-                            I,
-                            F,
-                            D,
-                            Factors,
-                            prepared,
-                            acceptance.curve,
-                            BodyFactors,
-                            world,
-                        )
                 else:
                     T.atomic_or(count[2], 1)
 
@@ -210,12 +160,6 @@ def scan_geometry(
     PhysicalSettings,
     Motion,
     bodies=0,
-    D=None,
-    Factors=None,
-    BodyFactors=None,
-    fused=False,
-    aggregate=False,
-    cached_projection=False,
 ):
     worlds = sizes.shape[0]
     n, ni, nf = (
@@ -227,43 +171,7 @@ def scan_geometry(
     tile = 32
     jobs = T.min(T.ceildiv(cap, tile), T.max(1, 512 // worlds))
     with T.Kernel(jobs, worlds, threads=32) as (bx, world):
-        state = GeometryState(
-            T.make_tensor(
-                batch.integers.access_ptr("rw", offset=world * ni), (ni,), "int32"
-            ),
-            T.make_tensor(
-                batch.scalars.access_ptr("rw", offset=world * nf), (nf,), "float32"
-            ),
-            T.make_tensor(
-                batch.positions.access_ptr("rw", offset=world * n * 3),
-                (n, 3),
-                "float32",
-            ),
-            T.make_tensor(
-                batch.count.access_ptr("rw", offset=world * 3), (3,), "int32"
-            ),
-            T.make_tensor(
-                batch.keys.access_ptr("rw", offset=world * cap * 2), (cap, 2), "int32"
-            ),
-            T.make_tensor(
-                batch.settings.access_ptr("rw", offset=world * 14), (14,), "float32"
-            ),
-            batch.dat_geometry,
-            batch.pose,
-            batch.motion,
-        )
-        if fused:
-            motion = T.make_tensor(
-                D.access_ptr("rw", offset=world * n * 3), (n, 3), "float32"
-            )
-            factors = T.make_tensor(
-                Factors.access_ptr("rw", offset=world * n), (n,), "float32"
-            )
-            body_factors = T.make_tensor(
-                BodyFactors.access_ptr("rw", offset=world * bodies),
-                (bodies,),
-                "float32",
-            )
+        state = geometry_world(batch, world, (n, ni, nf, cap))
         total = T.alloc_var("int32", init=sizes[world, kind])
         for step in T.serial(T.ceildiv(total, jobs * tile)):
             for j in T.Parallel(tile):
@@ -281,24 +189,16 @@ def scan_geometry(
                         PhysicalSettings[world * 14 + 1],
                         Motion,
                         bodies,
-                        motion if fused else None,
-                        factors if fused else None,
-                        body_factors if fused else None,
-                        fused,
-                        aggregate,
-                        cached_projection,
                     )
 
 
 @variants(
-    (0, 128, False, False, True, False),
-    (1, 128, False, False, True, False),
-    (0, 128, False, False, True, True),
-    (1, 128, False, False, True, True),
+    (0, False),
+    (1, False),
+    (0, True),
+    (1, True),
 )
-def prediction_geometry_program(
-    kind, tile=128, fused=False, cached_projection=False, aggregate=True, analytic=False
-):
+def prediction_geometry_program(kind, analytic=False):
     (
         worlds,
         n,
@@ -312,63 +212,60 @@ def prediction_geometry_program(
         curve_channels,
         body_storage,
         extent,
-    ) = (
-        T.dynamic(x)
-        for x in (
-            "worlds",
-            "n",
-            "ni",
-            "nf",
-            "cap",
-            "cache_cap",
-            "dat_cap",
-            "curve_worlds",
-            "curve_n",
-            "curve_channels",
-            "body_storage",
-            "extent",
-        )
+    ) = T.dynamic(
+        "worlds n ni nf cap cache_cap dat_cap curve_worlds curve_n curve_channels body_storage extent"
+    )
+
+    dimensions = dict(
+        worlds=worlds,
+        n=n,
+        ni=ni,
+        nf=nf,
+        cap=cap,
+        contact_fields=T.dynamic("contact_fields"),
     )
 
     @T.prim_func
-    def main(
-        ArgAllI: T.Tensor((worlds, ni), "int32"),
-        ArgAllF: T.Tensor((worlds, nf), "float32"),
-        ArgAllQ: T.Tensor((worlds, n, 3), "float32"),
-        ArgAllCount: T.Tensor((worlds, 3), "int32"),
-        ArgAllKeys: T.Tensor((worlds, cap, 2), "int32"),
-        ArgAllSettings: T.Tensor((worlds, 14), "float32"),
-        predict: T.int32,
-        Queue: T.Tensor((worlds, cache_cap, 2), "int32"),
-        Sizes: T.Tensor((worlds, 2), "int32"),
-        DATGeometry: T.Tensor((worlds, dat_cap, 10), "float32"),
-        ArgPhysicalSettings: T.Tensor((worlds, 14), "float32"),
-        Motion: T.Tensor((worlds, n), "float32"),
-        D: T.Tensor((worlds, n, 3), "float32"),
-        Factors: T.Tensor((worlds, n), "float32"),
-        Curve: T.Tensor((curve_worlds, curve_n, curve_channels), "float32"),
-        BodyFactors: T.Tensor((worlds, body_storage), "float32"),
-        Coefficients: T.Tensor(
-            (worlds, dat_cap, 8), "float64" if cached_projection else "float32"
-        ),
-        Previous: T.Tensor((worlds, extent), "float32"),
-        Next: T.Tensor((worlds, extent), "float32"),
-        Active: T.Tensor((worlds, dat_cap), "int32"),
-        ActiveCount: T.Tensor((worlds,), "int32"),
-        Status: T.Tensor((worlds, 3), "int32"),
-        BodyPose: T.Tensor((worlds, body_storage, 7), "float32"),
-        BodyMotion: T.Tensor((worlds, body_storage, 6), "float32"),
-    ):
-        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
-        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
-        AllQ = T.make_tensor(ArgAllQ.access_ptr("rw"), (worlds * n, 3), "float32")
-        AllCount = T.make_tensor(ArgAllCount.access_ptr("rw"), (worlds * 3,), "int32")
-        AllKeys = T.make_tensor(ArgAllKeys.access_ptr("rw"), (worlds * cap, 2), "int32")
-        AllSettings = T.make_tensor(
-            ArgAllSettings.access_ptr("rw"), (worlds * 14,), "float32"
+    def main():
+        geometry_buffers = GeometryBuffers.declare(
+            dimensions,
+            names={
+                "integers": "ArgAllI",
+                "scalars": "ArgAllF",
+                "positions": "ArgAllQ",
+                "count": "ArgAllCount",
+                "keys": "ArgAllKeys",
+                "settings": "ArgAllSettings",
+            },
         )
-        PhysicalSettings = T.make_tensor(
-            ArgPhysicalSettings.access_ptr("rw"), (worlds * 14,), "float32"
+        kernel_inputs = arguments(
+            predict=T.int32,
+            Queue=T.Tensor((worlds, cache_cap, 2), "int32"),
+            Sizes=T.Tensor((worlds, 2), "int32"),
+            DATGeometry=T.Tensor((worlds, dat_cap, 10), "float32"),
+            ArgPhysicalSettings=T.Tensor((worlds, 14), "float32"),
+            Motion=T.Tensor((worlds, n), "float32"),
+            D=T.Tensor((worlds, n, 3), "float32"),
+            Factors=T.Tensor((worlds, n), "float32"),
+            Curve=T.Tensor((curve_worlds, curve_n, curve_channels), "float32"),
+            BodyFactors=T.Tensor((worlds, body_storage), "float32"),
+            Coefficients=T.Tensor((worlds, dat_cap, 8), "float32"),
+            Previous=T.Tensor((worlds, extent), "float32"),
+            Next=T.Tensor((worlds, extent), "float32"),
+            Active=T.Tensor((worlds, dat_cap), "int32"),
+            ActiveCount=T.Tensor((worlds,), "int32"),
+            Status=T.Tensor((worlds, 3), "int32"),
+            BodyPose=T.Tensor((worlds, body_storage, 7), "float32"),
+            BodyMotion=T.Tensor((worlds, body_storage, 6), "float32"),
+        )
+        AllI = view(geometry_buffers.integers, (worlds * ni,), dtype="int32")
+        AllF = view(geometry_buffers.scalars, (worlds * nf,), dtype="float32")
+        AllQ = view(geometry_buffers.positions, (worlds * n, 3), dtype="float32")
+        AllCount = view(geometry_buffers.count, (worlds * 3,), dtype="int32")
+        AllKeys = view(geometry_buffers.keys, (worlds * cap, 2), dtype="int32")
+        AllSettings = view(geometry_buffers.settings, (worlds * 14,), dtype="float32")
+        PhysicalSettings = view(
+            kernel_inputs.ArgPhysicalSettings, (worlds * 14,), dtype="float32"
         )
         bodies = extent - n
         batch = GeometryState(
@@ -378,36 +275,30 @@ def prediction_geometry_program(
             AllCount,
             AllKeys,
             AllSettings,
-            DATGeometry,
-            BodyPose if analytic else None,
-            BodyMotion if analytic else None,
+            kernel_inputs.DATGeometry,
+            kernel_inputs.BodyPose if analytic else None,
+            kernel_inputs.BodyMotion if analytic else None,
         )
         scan_geometry(
             DatAcceptance(
-                proposal=D,
-                curve=Curve,
-                coefficients=Coefficients,
-                previous=Previous,
-                next=Next,
-                active=Active,
-                count=ActiveCount,
-                status=Status,
+                proposal=kernel_inputs.D,
+                curve=kernel_inputs.Curve,
+                coefficients=kernel_inputs.Coefficients,
+                previous=kernel_inputs.Previous,
+                next=kernel_inputs.Next,
+                active=kernel_inputs.Active,
+                count=kernel_inputs.ActiveCount,
+                status=kernel_inputs.Status,
             ),
             batch,
-            Queue,
-            Sizes,
+            kernel_inputs.Queue,
+            kernel_inputs.Sizes,
             kind,
-            predict,
-            tile,
+            kernel_inputs.predict,
+            32,
             PhysicalSettings,
-            Motion,
+            kernel_inputs.Motion,
             bodies=bodies,
-            D=D,
-            Factors=Factors,
-            BodyFactors=BodyFactors,
-            fused=fused,
-            aggregate=aggregate,
-            cached_projection=cached_projection,
         )
 
     return main

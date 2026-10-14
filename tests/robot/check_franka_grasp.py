@@ -30,12 +30,12 @@ def main():
     patch = (abs(model.rest[: model.soft_vertex_count, 0] - 0.22) < 0.016) & (
         abs(model.rest[: model.soft_vertex_count, 1] + 0.17525) < 0.02
     )
-    assert patch.any()
+    assert np.asarray(patch).any()
     reference = np.array([fixture.targets(i / 120) for i in range(421)])
     samples = []
     for frame in range(1, 421):
         for world in sim.worlds:
-            efforts = fixture.gravity_efforts(model, world.body_pose.cpu().numpy())
+            efforts = fixture.gravity_efforts(model, world.body_pose.numpy())
             for joint in range(len(model.joints)):
                 world.set_joint_control(
                     joint,

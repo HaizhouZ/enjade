@@ -5,8 +5,35 @@ import ctypes
 import hashlib
 import json
 from pathlib import Path
-import torch
+
 import tvm_ffi
+from functools import lru_cache
+
+
+@lru_cache(maxsize=None)
+def load_runtime(directory=None):
+    from vertex_lab.aot.dispatch import artifact_directory
+
+    directory = Path(directory) if directory is not None else artifact_directory()
+    manifest = json.loads((directory / "manifest.json").read_text())
+    loaded = tvm_ffi.get_global_func(
+        "runtime.TVMTensorAllocWithScope", allow_missing=True
+    )
+    libraries = []
+    for entry in manifest["runtime_libraries"]:
+        path = directory / entry["file"]
+        if hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
+            raise RuntimeError(f"Invalid runtime artifact: {path.name}")
+        if loaded is None:
+            libraries.append(ctypes.CDLL(str(path.resolve()), mode=ctypes.RTLD_GLOBAL))
+    if tvm_ffi.get_global_func("vertex.tensor_view", allow_missing=True) is None:
+        support = artifact_directory("pcg_artifacts")
+        info = json.loads((support / "manifest.json").read_text())["kernels"]["runtime"]
+        path = support / info["file"]
+        if hashlib.sha256(path.read_bytes()).hexdigest() != info["sha256"]:
+            raise RuntimeError("Invalid native Tensor support library")
+        libraries.append(ctypes.CDLL(str(path.resolve()), mode=ctypes.RTLD_GLOBAL))
+    return libraries
 
 
 class NativeKernel:
@@ -16,8 +43,7 @@ class NativeKernel:
         self.source_hash = entry["input_sha256"]
 
     def __call__(self, *args):
-        with tvm_ffi.use_torch_stream():
-            return self.function(*args)
+        return self.function(*args)
 
     def get_kernel_source(self):
         # Runtime consumers use this identity for diagnostics, not compilation.
@@ -34,29 +60,15 @@ class Library:
             raise RuntimeError(
                 "Vertex Lab requires artifact ABI 2 (surface query lists and coverage masks); rebuild the kernel library"
             )
-        arch = "sm_" + "".join(map(str, torch.cuda.get_device_capability()))
+        from vertex_lab.common.runtime import device_properties
+
+        props = device_properties()
+        arch = f"sm_{props.major}{props.minor}"
         if self.manifest["architecture"] != arch:
             raise RuntimeError(
                 f"Library target {self.manifest['architecture']} does not match {arch}"
             )
-        self.runtime_libraries = []
-        # TileLang's development runtime may already own these registrations.
-        # Loading a second copy aborts in its static initializers. The deployed
-        # compiler-free process loads the bundled runtime exactly once.
-        runtime_loaded = (
-            tvm_ffi.get_global_func(
-                "ffi.Module.load_from_bytes.cuda", allow_missing=True
-            )
-            is not None
-        )
-        for entry in self.manifest["runtime_libraries"]:
-            path = self.directory / entry["file"]
-            if hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
-                raise RuntimeError(f"Invalid runtime artifact: {path.name}")
-            if not runtime_loaded:
-                self.runtime_libraries.append(
-                    ctypes.CDLL(str(path.resolve()), mode=ctypes.RTLD_GLOBAL)
-                )
+        self.runtime_libraries = load_runtime(self.directory)
         self.modules = {}
         self.functions = {}
         self.dispatch = {}

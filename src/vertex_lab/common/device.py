@@ -1,8 +1,9 @@
 # ruff: noqa: E741
 """Block scans and warp-aggregated integer reservations."""
 
-import tilelang.language.common as T
 from math import prod
+
+import tilelang.language.common as T
 
 
 @T.macro

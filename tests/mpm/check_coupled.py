@@ -6,7 +6,6 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 import numpy as np
-import torch
 from mpm_lite_contact import make_scene
 
 
@@ -18,8 +17,8 @@ def main():
     sim.step()
     state = sim.snapshot()
     bv = bridge.world.body_snapshot()["velocity"][0]
-    before = (sim.mass.cpu().numpy()[:, None] * initial["v"]).sum(0)
-    after = (sim.mass.cpu().numpy()[:, None] * state["v"]).sum(0) + body.mass * bv
+    before = (sim.mass.numpy()[:, None] * initial["v"]).sum(0)
+    after = (sim.mass.numpy()[:, None] * state["v"]).sum(0) + body.mass * bv
     assert bv[2] < -1e-7, bv
     assert 0 < bv[0] <= 0.501 * (-bv[2]), bv
     assert state["v"][:, 2].mean() > initial["v"][:, 2].mean(), state["v"][:, 2].mean()
@@ -41,9 +40,9 @@ def main():
         vector[bridge.nodes : bridge.nodes + bridge.surface] = 0
     actions = []
     for vector in (u, v):
-        pcg.direction.copy_(torch.as_tensor(vector, device="cuda"))
+        pcg.direction.copy_(np.asarray(vector))
         pcg.matrix_action(reduce=False)
-        actions.append(pcg.action.cpu().numpy().copy())
+        actions.append(pcg.action.numpy().copy())
     uv = float((u.astype(float) * actions[1]).sum())
     vu = float((v.astype(float) * actions[0]).sum())
     uu = float((u.astype(float) * actions[0]).sum())
@@ -85,7 +84,7 @@ def main():
     sim.steps -= 1
     sim.enable_graph()
     for a, b in zip(tensors, saved):
-        np.testing.assert_array_equal(a.cpu().numpy(), b.cpu().numpy())
+        np.testing.assert_array_equal(a.numpy(), b.numpy())
     sim.step()
     assert sim.status.item() == 0
     differences = {}
@@ -96,7 +95,7 @@ def main():
         scale = sim.settings.dt if index in (1, 3, 6) else 1.0
         atol = 2e-6 if index in (0, 1, 4, 5, 6) else 2e-4
         actual_np, expected_np, repeat_np = [
-            t.cpu().numpy() * scale for t in (actual, expected, repeat)
+            t.numpy() * scale for t in (actual, expected, repeat)
         ]
         differences[index] = dict(
             graph=float(np.max(np.abs(actual_np - expected_np))),
@@ -105,7 +104,9 @@ def main():
         print("Capture tensor", index, differences[index], flush=True)
         np.testing.assert_allclose(actual_np, expected_np, rtol=2e-4, atol=atol)
         np.testing.assert_allclose(repeat_np, expected_np, rtol=2e-4, atol=atol)
-    print("Capture comparison (velocities and G scaled by dt):", differences, flush=True)
+    print(
+        "Capture comparison (velocities and G scaled by dt):", differences, flush=True
+    )
     print(
         "PASS coupled capture restores particles, material surface and rigid state; replay completes",
         flush=True,

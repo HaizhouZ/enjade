@@ -76,7 +76,7 @@ def main():
     angles = []
     for f in range(a.frames):
         sim.step()
-        poses.append(np.array([w.body_pose.cpu().numpy() for w in sim.worlds]))
+        poses.append(np.array([w.body_pose.numpy() for w in sim.worlds]))
         snapshots = [w.joint_snapshot() for w in sim.worlds]
         errors.append(max(abs(s["anchor_residual"]).max() for s in snapshots))
         angles.append([s["state"][:, 0].tolist() for s in snapshots])
@@ -96,7 +96,7 @@ def main():
     for f in range(a.frames):
         sim.step()
         np.testing.assert_array_equal(
-            np.array([w.body_pose.cpu().numpy() for w in sim.worlds]), saved[f]
+            np.array([w.body_pose.numpy() for w in sim.worlds]), saved[f]
         )
     result = dict(
         status="pass",

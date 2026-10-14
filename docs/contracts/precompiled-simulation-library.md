@@ -32,7 +32,7 @@ Partition each VT query's binary BVH into eight disjoint subtrees and each EE qu
 
 ## Contact lifecycle interface
 
-Slot clear, retire, birth and finish use runtime tensor extents and packed header offsets. The operation and fixed worker tile are build choices; vertex count, capacity, color words, table extent and launch work count are runtime data. Grouped worlds must share header offsets. The clear operation has separate response-dedup storage initialization when required; the other operations share the same executable regardless of this setting.
+Slot clear, retire, birth and finish use runtime tensor extents and packed header offsets. The operation and fixed worker tile are build choices; vertex count, capacity, table extent and launch work count are runtime data. Grouped worlds must share header offsets. The clear operation has separate response-dedup storage initialization when required; the other operations share the same executable regardless of this setting.
 
 Vertex completion assigns one world to each128-vertex block. Its integer plane/search reductions have fixed block extents independent of world count. World count increases the grid only, not a block's register or shared-memory footprint. The same128-vertex partition defines the cache guard partials. Prediction, continuation, dual update and final publication retain their original state transitions and formulas.
 
@@ -41,6 +41,10 @@ Vertex completion assigns one world to each128-vertex block. Its integer plane/s
 Material table and prior preparation receive geometry/material/element counts, packed header offsets and scale factors as runtime data. Empty material families retain dummy storage with an explicit zero active count. IDs may use the two existing storage widths; this is an ABI variant, not a scene-specialized count. Each block owns one world and a fixed element tile. Table preparation preserves the same normalization and prior formulas consumed by local assembly.
 
 ## Native dispatch
+
+用户授权的仓库结构化接口：组件拥有自己的数据结构及其张量布局声明。相同字段组由同一个定义提供主机成员和编译期参数声明；设备程序和数值宏通过该结构访问字段，避免逐层重复平铺传参。结构只在 Python 准备或编译展开时存在，设备仍使用现有平坦 ABI；不引入设备指针表、数据重打包、运行时 TileLang 导入、额外同步或 kernel。运行时绑定在准备阶段按产物参数名解析一次；场景变化只更新数据。结构化改写保留仍被消费字段的参数顺序、维度和 dtype，保持数值顺序和既有状态所有权。允许删除无消费者的参数及不可达的旧求解分支；只用于推导尺寸的旧张量改为显式尺寸标量，并同步更新编译声明和调用者，不保留兼容参数。
+
+材料准备共用膜/四面体的系数归一化及四面体 prior 计算；机械重复的分量存储用循环表达。按普通排版维护源码。编译器展开只影响生成形式，不改变浮点计算顺序或内核阶段；源码和展开后语义需分别验证。
 
 Runtime component owners request named prebuilt operations through a compiler-free factory interface. That interface binds scalar counts, tensor views and packed offsets only; it must not import device program definitions. The artifact manifest supplies argument names and executable identities for local dispatch. The explicit library build imports TileLang device programs and owns all lowering. Kernel layout choices are bounded hardware tiles; arbitrary scene sizes enter loop bounds and launch descriptors, never executable keys.
 
@@ -81,3 +85,21 @@ binds their declared inputs only. Missing artifacts still raise an installation
 error and never trigger runtime compilation. VT world-lane packing and EE
 primitive-lane packing are fixed per-operation schedules described by the search
 component contract. The artifact inventory remains four query executables.
+
+## Native storage and streams
+
+用户授权使用 TileLang 随带的原生 TVM runtime 替代 torch，并明确禁止 DLPack 互操作。原生 TVM Tensor 负责持久显存分配与数据复制，直接传入预编译内核；通过 Tensor::as_strided 创建保留所有权的元数据视图，不新增设备分配或重打包。Python 未暴露的原生视图／地址接口由离线构建的薄层导出，不引入 GPU 计算 kernel。运行时不导入 tilelang 或 tvm 编译器。
+
+基本流创建、释放、同步使用 TVM runtime；图捕获、条件图、回放和销毁由已有 CUDA bindings 集中管理。所有设备调用使用同一个当前流上下文。单 batch 不增加事件或同步，图捕获前准备所有分配和参数。生产代码不再依赖 Torch 的张量、流、图或分析标记；CPU 诊断显式导出 NumPy。模型和 Simulation 的现有用户接口保留。
+
+测试、示例和诊断工具也不直接使用 Torch；GPU 夹具使用原生 Tensor，参考计算／断言使用 NumPy，内核输入快照使用 NPZ 数组与 JSON 元数据。仅保留用户明确接受的 TileLang 上游离线编译依赖，不在项目中另行依赖 Torch 或 torch-c-dlpack-ext。运行检查显式禁止 Torch 和编译器导入。
+
+## HPC 准备与执行边界（2026-10-15）
+
+模型派生计算、设备输入布局和稀疏计划在 GPU 准备，输出直接保留设备存储；主机仅解析原始输入、配置资源、分配与绑定并提交命令。不得把设备表完整下载到主机进行去重、排序、索引构建或控制计算后再上传。容量精确分配所需的初始化计数应单独定义为准备元数据，不是每轮状态导出；所有临时空间在图捕获前准备。数据相关的排序、扫描和分组属于 GPU 准备接口；不以 Python 遍历数据实现。
+
+隐式 Tensor→NumPy 转换禁止；主机导出仅可显式调用。正常物理计算与控制保持设备状态，既有 outer 数值阶段及同步边界不因准备迁移而增加。真实文件输入／结果输出保留主机边界；独立 CPU 数学 oracle 不作为生产计算路径。
+
+GPU preparation uses fixed block sorting before global stable merge passes. Kernel tile extent is a hardware choice, not an input-dependent executable key. Tail sentinels participate in barriers but never access key storage; original row index resolves equal keys. Sort and refit fusion must preserve the old exact output and be verified against independent CPU oracles before performance acceptance.
+
+Native storage fills of a two-dimensional 32-bit view with contiguous inner rows use a single pitched asynchronous device memset. Row pitch, view pointer offset and original value bits define the destination; padding and unrelated aliases must remain unchanged. This replaces per-row host dispatch without additional allocation, copies or arithmetic kernels. Preserve the current stream and CUDA graph capture behavior; validate aliases and captured replay.

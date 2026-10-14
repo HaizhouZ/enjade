@@ -2,14 +2,10 @@
 """Check actual GPU rigid path bounds and plane acceptance against sampled SO(3)."""
 
 import json
-from pathlib import Path
 import sys
 
 sys.path[:0] = ["src", "tests/body"]
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
 import numpy as np
-import torch
 from check_rigid import make_scene
 from vertex_lab.model.body_model import rotation
 
@@ -22,7 +18,7 @@ def quat(theta):
 
 
 def main():
-    sim = make_scene()
+    sim = make_scene(planes=True)
     b = sim.runtime_batches[0]
     owner = b.rigid_bodies
     p = b.nonlocal_step
@@ -31,12 +27,9 @@ def main():
     owner.anchor.copy_(owner.committed)
     owner.publish(owner.anchor, p.anchor)
     w = sim.worlds[0]
-    layout = b.compact_local.layout
-    kernel = bind(
-        load_kernel("model.body_dat.body_plane_dat_program"),
-        scalars=(w.model.soft_vertex_count, 1),
-    )
-    table = torch.zeros((1, 1, 22), device="cuda")
+    acceptance = p.retained_dat.relative_accept
+    kernel = acceptance.call("vectors_program", "planes", acceptance.analytic)
+    table = acceptance.values["Table"]
     rng = np.random.default_rng(87)
     points = w.model.bodies[0].points.astype(np.float64)
     origin = w.model.bodies[0].translation.astype(np.float64)
@@ -47,10 +40,10 @@ def main():
         theta = rng.normal(size=3)
         theta *= rng.uniform(0.01, np.pi) / np.linalg.norm(theta)
         delta = rng.normal(size=3) * 0.03
-        trial = owner.committed.cpu().numpy()
+        trial = owner.committed.numpy()
         trial[0, 0, :3] = origin + delta
         trial[0, 0, 3:] = quat(theta)
-        owner.trial.copy_(torch.from_numpy(trial).cuda())
+        owner.trial.copy_(np.asarray(trial))
         owner.state("motion")
         owner.publish(owner.anchor, p.anchor, curve=True)
         curve = (
@@ -61,16 +54,12 @@ def main():
         n = rng.normal(size=3)
         n /= np.linalg.norm(n)
         offset = np.min((points + origin) @ n) - rng.uniform(0.0, 0.01)
-        table[0, 0, :3] = torch.from_numpy(n.astype(np.float32)).cuda()
+        table[0, 0, :3] = np.asarray(n.astype(np.float32))
         table[0, 0, 7] = offset
-        kernel(
-            b.compact_local.values["AllI"],
-            b.compact_local.values["AllF"],
-            owner.curve,
-            table,
-            owner.factor,
-        )
-        alpha = float(owner.factor[0, 0])
+        acceptance.caps.fill_(1)
+        acceptance.next.fill_(1)
+        kernel()
+        alpha = float(acceptance.caps[0, w.n])
         min_alpha = min(min_alpha, alpha)
         end = points @ rotation(quat(theta)).T + origin + delta
         for t in np.linspace(0, 1, 201):
@@ -96,10 +85,7 @@ def main():
         max_pad_excess=max_pad_error,
         min_alpha=min_alpha,
     )
-    Path("results/multi-rigid-body-design/curve.json").write_text(
-        json.dumps(result, indent=2)
-    )
-    print(result)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

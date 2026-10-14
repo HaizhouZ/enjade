@@ -7,7 +7,6 @@ import sys
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
-import torch
 from check_rigid import make_scene
 
 
@@ -23,18 +22,18 @@ def main():
     a = rf.arrays
     a["coefficients"].zero_()
     a["inverse"].zero_()
-    rp = a["rowptr"].cpu().numpy()
-    cols = a["columns"].cpu().numpy()
-    refs = a["refs"].cpu().numpy()
+    rp = a["rowptr"].numpy()
+    cols = a["columns"].numpy()
+    refs = a["refs"].numpy()
     lo = body.soft_n * 3
-    a["inverse"][lo : lo + 6] = torch.as_tensor(np.diag(1 / diagonal), device="cuda")
+    a["inverse"][lo : lo + 6] = np.asarray(np.diag(1 / diagonal))
     for node in range(body.soft_n, body.soft_n + 2):
         begin, end = rp[4 * node : 4 * node + 2]
         at = begin + int(np.flatnonzero(cols[begin:end] == node)[0])
         assert not refs[at] & 3  # Rigid diagonal: full, untransposed 3x3.
         offset = refs[at] >> 2
         d = diagonal[(node - body.soft_n) * 3 : (node - body.soft_n + 1) * 3]
-        a["coefficients"][offset : offset + 9] = torch.as_tensor(np.diag(d).ravel(), device="cuda")
+        a["coefficients"][offset : offset + 9] = np.asarray(np.diag(d).ravel())
     start = body.soft_n
     records = []
     for name in ("parallel", "independent", "zero_rhs"):
@@ -56,15 +55,13 @@ def main():
             a["rhs"],
         ):
             tensor.zero_()
-        a["rhs"][lo : lo + 6] = torch.as_tensor(rhs, device="cuda")
-        rf.history[start : start + 2, :, 0] = torch.as_tensor(
-            history.reshape(2, 3), device="cuda"
-        )
+        a["rhs"][lo : lo + 6] = np.asarray(rhs)
+        rf.history[start : start + 2, :, 0] = np.asarray(history.reshape(2, 3))
         rf.solve()
-        actual = rf.displacement[start : start + 2, :, 0].cpu().numpy().ravel()
+        actual = rf.displacement[start : start + 2, :, 0].numpy().ravel()
         np.testing.assert_allclose(actual, expected, rtol=3e-6, atol=2e-8)
-        assert not bool(rf.diagnostic.any())
-        assert torch.count_nonzero(rf.history) == 0
+        assert not bool(np.asarray(rf.diagnostic).any())
+        assert np.count_nonzero(np.asarray(rf.history)) == 0
         records.append(
             dict(
                 case=name,

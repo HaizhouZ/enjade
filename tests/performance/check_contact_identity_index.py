@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, "src")
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 import tilelang.language as T
 from vertex_lab.aot.backend import jit
 from vertex_lab.contact.contact_identity import stage_response
@@ -68,9 +68,9 @@ keys = [(a, 10000 + a) for a in range(1, 1000) if hash_(a, 10000 + a, cap) == 0]
     : cap + 1
 ]
 assert len(keys) == cap + 1
-heads = torch.empty((1, 4 * cap + 2), device="cuda", dtype=torch.int32)
-geometry = torch.zeros((1, cap, 12), device="cuda")
-count = torch.zeros(3, device="cuda", dtype=torch.int32)
+heads = rt.empty((1, 4 * cap + 2), device="cuda", dtype=rt.int32)
+geometry = rt.zeros((1, cap, 12), device="cuda")
+count = rt.zeros(3, device="cuda", dtype=rt.int32)
 rng = np.random.default_rng(17)
 for unique in (1, cap, cap + 1):
     records = np.array(
@@ -84,12 +84,12 @@ for unique in (1, cap, cap + 1):
     for repeat in range(8):
         heads.fill_(-1)
         heads[0, 4 * cap] = 0
-        geometry.view(torch.int32)[:, :, 8:10] = -1
+        geometry.view(rt.int32)[:, :, 8:10] = -1
         count.zero_()
-        values = torch.tensor(records[rng.permutation(len(records))], device="cuda")
+        values = rt.tensor(records[rng.permutation(len(records))], device="cuda")
         fn(values, heads, geometry, count)
-        h = heads.cpu().numpy()[0]
-        g = geometry.cpu().numpy()[0]
+        h = heads.numpy()[0]
+        g = geometry.numpy()[0]
         occupied = h[3 * cap : 3 * cap + h[4 * cap]]
         actual = [tuple(h[2 * i : 2 * i + 2]) for i in occupied]
         assert len(actual) == len(set(actual)) == min(unique, cap)

@@ -8,15 +8,18 @@ from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.launch import bind
 from vertex_lab.common.fields import Field
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 
 
 def check(worlds, bodies, planes, factory=None):
     if factory is None:
-        factory = lambda worlds, n, ni, nf, layout, mode, tile=128, planes=0: bind(
-            load_kernel("solver.dual_state.dual_state_program", mode, tile),
-            scalars=(planes,),
-        )
+
+        def factory(worlds, n, ni, nf, layout, mode, tile=128, planes=0):
+            return bind(
+                load_kernel("solver.dual_state.dual_state_program", mode, tile),
+                scalars=(planes,),
+            )
+
     n, soft_n = 8, 6 if bodies else 8
     layout = {
         value: 0
@@ -71,21 +74,21 @@ def check(worlds, bodies, planes, factory=None):
     expected[:, soft_n:] = q[:, soft_n:]
 
     def gpu(x):
-        return torch.tensor(x, device="cuda")
+        return rt.tensor(x, device="cuda")
 
     I = gpu(np.zeros((worlds, ni), dtype="int32"))
-    I[:, : len(layout)] = gpu(np.asarray(layout, dtype="int32"))
+    I[:, : len(layout)] = np.asarray(layout, dtype=np.int32)[None]
     F = gpu(f)
     Q = gpu(q)
     D = gpu(d)
     factors = gpu(mesh)
-    q32 = torch.zeros((n, worlds, 4), device="cuda")
+    q32 = rt.zeros((n, worlds, 4), device="cuda")
     trial = gpu(q + d)
     anchor = gpu(q)
     target = gpu(q)
-    velocity = torch.zeros_like(Q)
-    status = torch.zeros((worlds, 3), dtype=torch.int32, device="cuda")
-    diagnostic = torch.zeros_like(status)
+    velocity = rt.zeros_like(Q)
+    status = rt.zeros((worlds, 3), dtype=rt.int32, device="cuda")
+    diagnostic = rt.zeros_like(status)
     kernel = factory(worlds, n, ni, nf, layout, "anchor_accept", planes=planes)
     kernel(
         I,
@@ -102,9 +105,9 @@ def check(worlds, bodies, planes, factory=None):
         diagnostic,
         gpu(table),
     )
-    result = anchor.cpu().numpy()
+    result = anchor.numpy()
     np.testing.assert_allclose(result, expected, atol=8e-8, rtol=2e-6)
-    np.testing.assert_array_equal(trial.cpu().numpy(), q + d)
+    np.testing.assert_array_equal(trial.numpy(), q + d)
     np.testing.assert_array_equal(result[:, soft_n:], q[:, soft_n:])
     for p in range(planes):
         gaps = (
@@ -116,7 +119,7 @@ def check(worlds, bodies, planes, factory=None):
             - table[:, p, 7, None]
         )
         assert gaps.min() >= -8e-8, gaps.min()
-    assert not status.any()
+    assert not status.numpy().any()
     print(
         dict(
             worlds=worlds,

@@ -39,8 +39,8 @@ def run(kind):
     for _ in range(120):
         sim.step()
         world = sim.worlds[0]
-        path.append(world.body_pose.cpu().numpy().copy())
-        velocities.append(world.body_velocity.cpu().numpy().copy())
+        path.append(world.body_pose.numpy().copy())
+        velocities.append(world.body_velocity.numpy().copy())
         peak_contacts = max(peak_contacts, len(world.contact_snapshot()["ids"]))
     path, velocities = np.array(path), np.array(velocities)
     assert np.isfinite(path).all() and np.isfinite(velocities).all()

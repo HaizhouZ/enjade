@@ -1,14 +1,14 @@
 """MPM hexahedra and embedded surfaces in the existing joint FEM/rigid solve."""
 
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-from vertex_lab.common.fields import Field
-
 import numpy as np
-import torch
-from vertex_lab.model.model import Model, ContactSettings
-from vertex_lab.solver.runtime import Simulation
+from vertex_lab.common import runtime as gpu
+
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.fields import Field
+from vertex_lab.common.launch import bind
+from vertex_lab.model.model import ContactSettings, Model
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.runtime import Simulation
 
 
 def refine_surface(vertices, triangles, spacing):
@@ -68,7 +68,7 @@ class MPMFEMContact:
                 raise ValueError(
                     "Particle contact requires FEM or rigid collision geometry"
                 )
-            vertices = mpm.x.detach().cpu().numpy().copy()
+            vertices = mpm.x.numpy().copy()
             triangles = np.empty((0, 3), np.int32)
         else:
             vertices = np.asarray(surface_vertices, np.float32).reshape(-1, 3)
@@ -131,7 +131,6 @@ class MPMFEMContact:
             "edge_rest_length",
         ):
             base.data[name] = base.data[name][:0].copy()
-        base.data["particle_colors"][:] = 0
         self.fem_offset = nodes + surface
         self.fem_count = 0
         if fem is not None:
@@ -177,12 +176,12 @@ class MPMFEMContact:
         self.world = w = self.simulation.worlds[0]
         self.batch = b = self.simulation.runtime_batches[0]
         self.pcg = pcg = b.compact_local.pcg
-        self.ids = torch.empty((surface, 27), device="cuda", dtype=torch.int32)
-        self.weights = torch.empty((surface, 27), device="cuda")
-        self.diagonal = torch.zeros((nodes, 3, 3), device="cuda")
-        self.cache = torch.empty(((nn - 1) ** 3, 90), device="cuda")
-        self.surface_initial = torch.empty((surface, 3), device="cuda")
-        self.proxy_mass = torch.full((surface,), auxiliary_mass, device="cuda")
+        self.ids = gpu.empty((surface, 27), device="cuda", dtype=gpu.int32)
+        self.weights = gpu.empty((surface, 27), device="cuda")
+        self.diagonal = gpu.zeros((nodes, 3, 3), device="cuda")
+        self.cache = gpu.empty(((nn - 1) ** 3, 90), device="cuda")
+        self.surface_initial = gpu.empty((surface, 3), device="cuda")
+        self.proxy_mass = gpu.full((surface,), auxiliary_mass, device="cuda")
         self.q = w.args[2]
         self.surface_positions = self.q[nodes : nodes + surface]
         self.fem_positions = self.q[self.fem_offset : self.fem_offset + self.fem_count]
@@ -212,7 +211,7 @@ class MPMFEMContact:
             load_kernel("model.mpm_fem.lift_direction_program"), scalars=(nodes,)
         )
         self.products = load_kernel("model.mpm_fem.products_program")
-        self.step_fraction = torch.ones(1, device="cuda")
+        self.step_fraction = gpu.ones(1, device="cuda")
         self.step_bound = bind(
             load_kernel("model.mpm_fem.hex_step_bound_program"),
             scalars=(nn, cfg.spacing),
@@ -322,7 +321,7 @@ class MPMFEMContact:
     def state_tensors(self):
         b = self.batch
         tensors = list(self.world.args) + [self.world.velocity, self.world.target]
-        tensors += [v for v in b.storage.values() if isinstance(v, torch.Tensor)]
+        tensors += [v for v in b.storage.values() if isinstance(v, gpu.Tensor)]
         for obj in (
             b.search_cache,
             b.nonlocal_step,
@@ -330,5 +329,5 @@ class MPMFEMContact:
             b.nonlocal_step.retained_dat.batch.search_cache,
             self,
         ):
-            tensors += [v for v in vars(obj).values() if isinstance(v, torch.Tensor)]
+            tensors += [v for v in vars(obj).values() if isinstance(v, gpu.Tensor)]
         return tensors

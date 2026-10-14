@@ -11,7 +11,6 @@ import sys
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 from vertex_lab.aot.dispatch import runtime_library
 import numpy as np
-import torch
 from vertex_lab.model.model import cloth, Model
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
@@ -33,10 +32,10 @@ def no_process(*args, **kwargs):
 def seed_contact_inputs(owner):
     """Synthetic response producers must seed the same assembly view."""
     slots = owner.batch.contact_slots
-    ids = slots.tensors["ids"][0].cpu().numpy().T.copy()
-    weights = slots.tensors["weights"][0].cpu().numpy().T
-    response = slots.response[0].cpu().numpy().T
-    normal_tensor = slots.tensors["data"][0, 6:12].cpu().numpy().T
+    ids = slots.tensors["ids"][0].numpy().T.copy()
+    weights = slots.tensors["weights"][0].numpy().T
+    response = slots.response[0].numpy().T
+    normal_tensor = slots.tensors["data"][0, 6:12].numpy().T
     # Float64 intermediates emulate one FP32 multiply-add for these fixtures.
     k = response[:, 4:5].astype(np.float64) * normal_tensor.astype(np.float64)
     k[:, [0, 3, 5]] += response[:, 3:4].astype(np.float64)
@@ -45,7 +44,7 @@ def seed_contact_inputs(owner):
     packed[:, 4:8] = weights
     packed[:, 8:11] = response[:, :3]
     packed[:, 11:17] = k.astype(np.float32)
-    owner.arrays["contact_inputs"].copy_(torch.from_numpy(packed).cuda())
+    owner.arrays["contact_inputs"].copy_(packed)
 
 
 def matrix(owner):
@@ -57,8 +56,7 @@ def matrix(owner):
         )
         assert "live_bsr_contact_inputs" not in owner.batch.storage
     rp, cols, refs, values, inv = [
-        a[k].cpu().numpy()
-        for k in ("rowptr", "columns", "refs", "coefficients", "inverse")
+        a[k].numpy() for k in ("rowptr", "columns", "refs", "coefficients", "inverse")
     ]
     A = np.zeros((owner.dofs, owner.dofs))
     M = np.zeros_like(A)
@@ -124,7 +122,6 @@ def reference(A, M, f, e, iterations, bodies):
 
 
 def run():
-    torch.cuda.init()
     sys.meta_path.insert(0, NoCompiler())
     subprocess.Popen = no_process
     assert not any(
@@ -149,19 +146,19 @@ def run():
         s.step()
         p.initialize()
         A, M, free = matrix(p)
-        f = p.arrays["rhs"].cpu().numpy().astype(float)
-        e = p.history.cpu().numpy().ravel().astype(float)
+        f = p.arrays["rhs"].numpy().astype(float)
+        e = p.history.numpy().ravel().astype(float)
         expected, _ = reference(A, M, f, e, 4 if rf else 5, False)
         p.solve()
-        actual = p.displacement.cpu().numpy().ravel()
+        actual = p.displacement.numpy().ravel()
         relative = float(
             np.linalg.norm(actual - expected) / max(np.linalg.norm(expected), 1e-20)
         )
         assert relative < 2e-4, relative
         assert not actual[~free].any()
-        assert not p.history.cpu().numpy().ravel()[~free].any()
-        assert not p.residual.cpu().numpy().ravel()[~free].any()
-        assert not p.diagnostic.any().item()
+        assert not p.history.numpy().ravel()[~free].any()
+        assert not p.residual.numpy().ravel()[~free].any()
+        assert not p.diagnostic.numpy().any()
         # Compression reuses the two original index words; views must alias them.
         arrays = p.arrays
         assert arrays["metadata"].shape == (p.capacity, 2)
@@ -171,23 +168,23 @@ def run():
         # Cached and direct decoders apply exactly the same frozen operator.
         for cached in (0, 1, p.cache_blocks):
             arrays["unused"].fill_(cached)
-            p.history.copy_(torch.from_numpy(e).to(p.history).reshape_as(p.history))
+            p.history.copy_(e.reshape(p.history.shape))
             p.solve()
-            np.testing.assert_array_equal(p.displacement.cpu().numpy().ravel(), actual)
-            assert not p.diagnostic.any().item()
+            np.testing.assert_array_equal(p.displacement.numpy().ravel(), actual)
+            assert not p.diagnostic.numpy().any()
         # A missing symbolic capacity rejects before publishing a solve result.
         counts = p.batch.storage["count"]
         counts[0, 2] = 1
         p.initialize()
-        assert p.diagnostic.any().item()
+        assert p.diagnostic.numpy().any()
         p.displacement.fill_(123)
         p.solve()
-        assert (p.displacement == 123).all().item()
+        assert (p.displacement.numpy() == 123).all()
         counts[0, 2] = 0
         p.initialize()
         p.arrays["rhs"][int(np.flatnonzero(free)[0])] = float("nan")
         p.solve()
-        assert p.diagnostic.any().item()
+        assert p.diagnostic.numpy().any()
         checks.append(
             dict(
                 rf=rf,
@@ -205,11 +202,11 @@ def run():
     assert all(isinstance(b.compact_local.pcg, PCG) for b in s.runtime_batches)
     saved = snapshot(s)
     s.step()
-    expected = np.array([w.body_pose.cpu().numpy() for w in s.worlds])
+    expected = np.array([w.body_pose.numpy() for w in s.worlds])
     restore(s, saved)
     s.enable_graph()
     s.step()
-    actual = np.array([w.body_pose.cpu().numpy() for w in s.worlds])
+    actual = np.array([w.body_pose.numpy() for w in s.worlds])
     np.testing.assert_array_equal(actual, expected)
     np.testing.assert_allclose(actual[:, 0, 2], 0.5 - 9.81 * s.dt**2, atol=2e-6)
     np.testing.assert_allclose(actual[:, 0, 0], np.arange(8) * 0.2, atol=1e-7)

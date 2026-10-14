@@ -6,7 +6,6 @@ from pathlib import Path
 import sys
 
 import numpy as np
-import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vertex_lab.solver.runtime import Simulation
@@ -92,7 +91,7 @@ def main():
         sim.enable_graph()
     w = sim.worlds[0]
     p = sim.runtime_batches[0].nonlocal_step
-    public = torch.as_tensor(w.public_order, device="cuda")
+    public = w.public_order
     q, trial = [w.positions()], [w.positions()]
     rows, status = [], "complete"
     rest_volume = volumes(model.rest, motion["tet"])
@@ -118,17 +117,13 @@ def main():
                 world.set_targets(target)
             sim.step()
             q.append(w.positions())
-            trial.append(p.trial[0, public].cpu().numpy().copy())
+            trial.append(p.trial.numpy()[0, public].copy())
             row = metrics(w, motion, rest_volume, frame)
             row["gap_max_mm_per_world"] = (
-                (
-                    (p.trial - p.anchor).norm(dim=-1).max(dim=1).values
-                    * 1000
-                    / model.units_per_meter
-                )
-                .cpu()
-                .tolist()
-            )
+                np.linalg.norm(p.trial.numpy() - p.anchor.numpy(), axis=-1).max(axis=1)
+                * 1000
+                / model.units_per_meter
+            ).tolist()
             row["trial_negative_tets"] = int(
                 (volumes(trial[-1], motion["tet"]) / rest_volume <= 0).sum()
             )
@@ -137,15 +132,13 @@ def main():
                 print(json.dumps(row), flush=True)
     except Exception as exc:
         status = repr(exc)
-        torch.save(
-            {
-                "trial": p.trial.cpu(),
-                "anchor": p.anchor.cpu(),
-                "status": p.batch.storage["count"].cpu(),
-                "pcg_diagnostic": p.batch.compact_local.pcg.diagnostic.cpu(),
-                "radius_control": p.retained_dat.batch.search_cache.control.cpu(),
-            },
-            args.output / "failure.pt",
+        np.savez_compressed(
+            args.output / "failure.npz",
+            trial=p.trial.numpy(),
+            anchor=p.anchor.numpy(),
+            status=p.batch.storage["count"].numpy(),
+            pcg_diagnostic=p.batch.compact_local.pcg.diagnostic.numpy(),
+            radius_control=p.retained_dat.batch.search_cache.control.numpy(),
         )
     finally:
         np.savez_compressed(

@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body"]
-import torch
+from vertex_lab.common import runtime as rt
 import numpy as np
 from vertex_lab.common.fields import Field
 from check_rigid import box
@@ -54,12 +54,10 @@ def check(library, analytic, area):
 
     def check_support():
         count = int(batch.storage["count"][0, 1])
-        live = slots.tensors["rows"][0, :count].long()
-        ids = slots.tensors["ids"][0, :, live].T.cpu().numpy()
-        keys = slots.tensors["keys"][0].cpu().numpy()
-        mr, mc = (
-            pcg.arrays[k].cpu().numpy() for k in ("material_rows", "material_cols")
-        )
+        live = slots.tensors["rows"][0, :count].numpy().astype(np.int64)
+        ids = slots.tensors["ids"].numpy()[0][:, live].T
+        keys = slots.tensors["keys"][0].numpy()
+        mr, mc = (pcg.arrays[k].numpy() for k in ("material_rows", "material_cols"))
         bits = np.zeros((pcg.nodes, pcg.contact_index.words), np.uint32)
         sources = [[] for _ in range(pcg.geometry_n)]
         for row in range(pcg.nodes):
@@ -71,7 +69,7 @@ def check(library, analytic, area):
             for col in peers:
                 if col != row or row >= pcg.soft:
                     bits[row, col // 32] |= np.uint32(1) << np.uint32(col % 32)
-        for slot, corners in zip(live.cpu().tolist(), ids):
+        for slot, corners in zip(live.tolist(), ids):
             nodes = set()
             for corner, vertex in enumerate(corners):
                 if vertex >= 0:
@@ -86,12 +84,10 @@ def check(library, analytic, area):
                 for col in nodes:
                     if row != col or row >= pcg.soft:
                         bits[row, col // 32] |= np.uint32(1) << np.uint32(col % 32)
-        np.testing.assert_array_equal(
-            bits, pcg.arrays["bits"].cpu().numpy().view(np.uint32)
-        )
-        offsets = pcg.arrays["contact_offsets"].cpu().numpy()
-        ends = pcg.arrays["contact_ends"].cpu().numpy()
-        entries = pcg.current_contact_sources().cpu().numpy()
+        np.testing.assert_array_equal(bits, pcg.arrays["bits"].numpy().view(np.uint32))
+        offsets = pcg.arrays["contact_offsets"].numpy()
+        ends = pcg.arrays["contact_ends"].numpy()
+        entries = pcg.current_contact_sources().numpy()
         for vertex, codes in enumerate(sources):
             expected = sorted(codes, key=lambda code: (*keys[:, code // 4], code % 4))
             assert entries[offsets[vertex] : ends[vertex]].tolist() == expected, (
@@ -113,9 +109,7 @@ def check(library, analytic, area):
         original(first)
         assert local.contact_response_ready
         check_support()
-        assert not slots.tensors["mask"].view(torch.int32).any(), (
-            "single-color publication wrote mask"
-        )
+        assert "mask" not in slots.tensors
         force = slots.response.clone()
         inputs = slots.inputs.clone()
         # Keep the independent old-formula oracle usable without a production
@@ -123,30 +117,36 @@ def check(library, analytic, area):
         values = dict(local.values, color=0)
         values["ContactData"] = slots.tensors["data"].clone()
         # Old oracle requires a mask even for its single-color fixture.
-        values["ColorMask"] = torch.ones_like(local.values["ColorMask"])
+        values["ColorMask"] = rt.ones(
+            (1, slots.cap, batch.size), dtype=rt.uint32, device="cuda"
+        )
         names = argument_names(oracle)
         if "SlotEpisode" in names:
             history = slots.tensors["state"]
-            values["SlotState"] = history[:, :, :4].transpose(1, 2).contiguous()
+            values["SlotState"] = np.asarray(
+                history.numpy()[:, :, :4].transpose(0, 2, 1)
+            )
             values["SlotEpisode"] = history[:, :, 7].contiguous()
-            values["ContactData"][:, 3:6] = history[:, :, 4:7].transpose(1, 2)
+            values["ContactData"][:, 3:6] = history.numpy()[:, :, 4:7].transpose(
+                0, 2, 1
+            )
         if not area:
-            assert torch.isnan(slots.tensors["data"][:, 6:12]).all()
+            assert np.isnan(np.asarray(slots.tensors["data"][:, 6:12])).all()
             if "SlotEpisode" in names:
                 data = values["ContactData"]
                 for j, (a, b) in enumerate(
                     ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
                 ):
-                    data[:, 6 + j] = data[:, 3 + a] * data[:, 3 + b]
+                    data[:, 6 + j] = data.numpy()[:, 3 + a] * data.numpy()[:, 3 + b]
         # The current standalone consumer must also work with an empty mask.
-        local._run("contact_response", 0)
+        local._run("contact_response")
         for world in range(batch.size):
             count = int(batch.storage["count"][world, 1])
-            active = slots.tensors["rows"][world, :count].long()
+            active = slots.tensors["rows"][world, :count].numpy().astype(np.int64)
             if not area:
-                torch.testing.assert_close(
-                    slots.inputs[world, active, 8:17],
-                    inputs[world, active, 8:17],
+                np.testing.assert_allclose(
+                    np.asarray(slots.inputs.numpy()[world, active, 8:17]),
+                    np.asarray(inputs.numpy()[world, active, 8:17]),
                     rtol=2e-5,
                     atol=2e-5,
                 )
@@ -158,16 +158,19 @@ def check(library, analytic, area):
             birth_count = int(slots.tensors["control"][w, 2])
             births += birth_count
             survivors += count - birth_count
-            ids = slots.tensors["rows"][w, :count].long()
+            ids = slots.tensors["rows"][w, :count].numpy().astype(np.int64)
             if area:
-                assert torch.equal(
-                    force[w, :, ids].view(torch.int32),
-                    slots.response[w, :, ids].view(torch.int32),
+                assert np.array_equal(
+                    np.asarray(force.numpy()[w][:, ids].view(np.int32)),
+                    np.asarray(slots.response.numpy()[w][:, ids].view(np.int32)),
                 ), (analytic, area, checked, "response")
             else:
-                assert torch.isnan(force[w, :, ids]).all(), "redundant response write"
-            assert torch.equal(
-                inputs[w, ids].view(torch.int32), slots.inputs[w, ids].view(torch.int32)
+                assert np.isnan(np.asarray(force.numpy()[w][:, ids])).all(), (
+                    "redundant response write"
+                )
+            assert np.array_equal(
+                np.asarray(inputs.numpy()[w, ids].view(np.int32)),
+                np.asarray(slots.inputs.numpy()[w, ids].view(np.int32)),
             ), (analytic, area, checked, "assembly inputs")
             checked += count
         if not area:
@@ -178,7 +181,7 @@ def check(library, analytic, area):
     for _ in range(16):
         sim.step()
     assert checked > 0 and births > 0 and survivors > 0, (checked, births, survivors)
-    assert not local.pcg.diagnostic.any().item()
+    assert not np.asarray(local.pcg.diagnostic).any()
     print(
         dict(
             analytic=analytic,
@@ -198,7 +201,7 @@ if __name__ == "__main__":
         "--baseline-artifacts", type=Path, default=Path("build/native/artifacts")
     )
     args = parser.parse_args()
-    torch.set_num_threads(1)
+    pass
     library = Library(args.baseline_artifacts)
     for analytic in (False, True):
         for area in (False, True):

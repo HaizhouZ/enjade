@@ -1,7 +1,8 @@
 # ruff: noqa: E402, E741
 """Isolated lifetime transitions plus independent Schur/friction oracles."""
 
-import sys, json
+import sys
+import json
 from pathlib import Path
 
 sys.path.insert(0, "src")
@@ -9,7 +10,7 @@ from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.launch import bind
 from vertex_lab.common.fields import Field
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 from vertex_lab.model.model import Model
 from vertex_lab.solver.runtime import Simulation
 
@@ -24,24 +25,26 @@ def check(worlds):
         gravity=(0, 0, 0),
         cache_capacity=1024,
     )
-    b = sim.runtime_batches[0]
+    return [check_batch(batch) for batch in sim.runtime_batches]
+
+
+def check_batch(b):
+    worlds = b.size
     slots = b.contact_slots
     t = slots.tensors
-    w = sim.worlds[0]
+    w = b.worlds[0]
     Q = b.args[2].view(worlds, 4, 3)
     I = b.args[0].view(worlds, w.ni)
     # Models reorder vertices. Locate the isolated point and its triangle.
-    tri = I[0, w.header[Field.surface_tri_indices] :][:3].long()
-    point = next(v for v in range(4) if v not in tri.cpu().tolist())
-    ids = torch.cat((torch.tensor([point], device="cuda"), tri)).int()
+    tri = I[0, w.header[Field.surface_tri_indices] :][:3].numpy().astype(np.int64)
+    point = next(v for v in range(4) if v not in tri.tolist())
+    ids = np.r_[point, tri].astype(np.int32)[None]
     meta = int(I[0, Field.contact_features])
     face = int(I[0, meta + 1])
-    t["keys"][:, :, 0] = torch.tensor([point, face], device="cuda")
+    t["keys"][:, :, 0] = np.array([[point, face]], np.int32)
     t["ids"][:, :, 0] = ids
-    t["weights"][:, :, 0] = torch.tensor([1, -0.5, -0.25, -0.25], device="cuda")
-    t["data"][:, 3:5, 0] = torch.tensor(
-        [point, face], device="cuda", dtype=torch.int32
-    ).view(torch.float32)
+    t["weights"][:, :, 0] = np.array([[1, -0.5, -0.25, -0.25]], np.float32)
+    t["data"][:, 3:5, 0] = np.array([[point, face]], np.int32).view(np.float32)
     state = t["state"]
     state[:, 0, 3] = 200
     state[:, 0, 6] = 1
@@ -66,7 +69,7 @@ def check(worlds):
     def refresh(first=0):
         b.storage["count"].zero_()
         slots.run("clear", first)
-        g.responses.refresh(first)
+        b.nonlocal_step.retained_dat.response_dedup.refresh(first)
         slots.run("retire")
         slots.run("birth")
 
@@ -106,8 +109,8 @@ def check(worlds):
     t["previous"][:, 0] = 0
     t["free_count"].fill_(15)
     episode.fill_(1)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    graph = rt.Graph()
+    with graph.capture():
         finish()
     episode.fill_(1)
     for _ in range(43):
@@ -143,19 +146,18 @@ def check_schur():
     W, n, cap, ni = 8, 4, 16, 64
     rng = np.random.default_rng(934)
 
-    def gpu(a, dtype=torch.float32):
-        return torch.as_tensor(a, device="cuda", dtype=dtype).contiguous()
+    def gpu(a, dtype=rt.float32):
+        return rt.tensor(a, device="cuda", dtype=dtype).contiguous()
 
-    I = gpu(np.zeros((W, ni)), torch.int32)
+    I = gpu(np.zeros((W, ni)), rt.int32)
     q = gpu(np.zeros((W, 3 * n)))
     data = gpu(np.zeros((W, 16, cap)))
-    response = torch.zeros((W, 5, cap), device="cuda")
-    mask = gpu(np.ones((1, cap, W)), torch.uint32)
-    rows = gpu(np.tile(np.arange(cap), (W, 1)), torch.int32)
-    ids = gpu(np.tile(np.arange(4)[None, :, None], (W, 1, cap)), torch.int32)
+    response = rt.zeros((W, 5, cap), device="cuda")
+    rows = gpu(np.tile(np.arange(cap), (W, 1)), rt.int32)
+    ids = gpu(np.tile(np.arange(4)[None, :, None], (W, 1, cap)), rt.int32)
     weights = gpu(np.tile(np.array([1.0, -1.0, 0.0, 0.0])[None, :, None], (W, 1, cap)))
-    state = torch.zeros((W, cap, 8), device="cuda")
-    count = gpu(np.tile([0, cap, 0], (W, 1)), torch.int32)
+    state = rt.zeros((W, cap, 8), device="cuda")
+    count = gpu(np.tile([0, cap, 0], (W, 1)), rt.int32)
     normal = rng.normal(size=(W, 3, cap))
     normal /= np.linalg.norm(normal, axis=1, keepdims=True)
     kn = rng.uniform(500, 2000, (W, cap))
@@ -163,54 +165,40 @@ def check_schur():
     depth = rng.uniform(0.001, 0.003, (W, cap))
     depth[:, ::2] = -0.004
     gamma = rng.uniform(0.011, 1, (W, cap))
-    state[:, :, 7] = gpu(gamma)
+    state[:, :, 7] = np.asarray(gamma, dtype=np.float32)
     episode = state[:, :, 7]
-    data[:, 3:6] = gpu(normal)
+    data[:, 3:6] = np.asarray(normal, dtype=np.float32)
     normal32 = normal.astype(np.float32)
     nn = normal32[:, :, None, :] * normal32[:, None, :, :]
-    data[:, 6:12] = gpu(nn[:, np.triu_indices(3)[0], np.triu_indices(3)[1]])
-    data[:, 15] = gpu(depth)
-    state[:, :, :3] = gpu(normal * lam[:, None]).transpose(1, 2)
-    state[:, :, 4:7] = gpu(normal).transpose(1, 2)
-    state[:, :, 3] = gpu(kn)
+    data[:, 6:12] = np.asarray(
+        nn[:, np.triu_indices(3)[0], np.triu_indices(3)[1]], dtype=np.float32
+    )
+    data[:, 15] = np.asarray(depth, dtype=np.float32)
+    state[:, :, :3] = (normal * lam[:, None]).transpose(0, 2, 1).astype(np.float32)
+    state[:, :, 4:7] = normal.transpose(0, 2, 1).astype(np.float32)
+    state[:, :, 3] = np.asarray(kn, dtype=np.float32)
     I[:, Field.contact_count] = cap
-    pose = torch.zeros((W, 1, 7), device="cuda")
-    inputs = torch.empty((W, cap, 20), device="cuda")
+    pose = rt.zeros((W, 1, 7), device="cuda")
+    inputs = rt.empty((W, cap, 20), device="cuda")
     kernel = bind(
         load_kernel("contact.contact_slots.slot_response_program", 128, False),
         scalars=(max(max(1, (n + 127) // 128), min((cap + 127) // 128, 128)),),
     )
 
     def run():
-        kernel(
-            I,
-            q,
-            data,
-            response,
-            mask,
-            0,
-            rows,
-            ids,
-            state,
-            weights,
-            count,
-            pose,
-            inputs,
-        )
-        out = response.cpu().numpy()
-        published = inputs.cpu().numpy()
+        kernel(I, q, data, response, rows, ids, state, weights, count, pose, inputs)
+        out = response.numpy()
+        published = inputs.numpy()
         np.testing.assert_array_equal(
-            published[:, :, :4].view(np.int32), ids.cpu().numpy().transpose(0, 2, 1)
+            published[:, :, :4].view(np.int32), ids.numpy().transpose(0, 2, 1)
         )
         np.testing.assert_array_equal(
-            published[:, :, 4:8], weights.cpu().numpy().transpose(0, 2, 1)
+            published[:, :, 4:8], weights.numpy().transpose(0, 2, 1)
         )
         np.testing.assert_array_equal(
             published[:, :, 8:11], out[:, :3].transpose(0, 2, 1)
         )
-        k = out[:, 4:5].astype(np.float64) * data[:, 6:12].cpu().numpy().astype(
-            np.float64
-        )
+        k = out[:, 4:5].astype(np.float64) * data[:, 6:12].numpy().astype(np.float64)
         k[:, [0, 3, 5]] += out[:, 3:4].astype(np.float64)
         np.testing.assert_array_equal(
             published[:, :, 11:17], k.astype(np.float32).transpose(0, 2, 1)
@@ -237,27 +225,27 @@ def check_schur():
             np.testing.assert_allclose(actual, H, rtol=2e-6, atol=2e-4)
             np.testing.assert_allclose(out[w, :3, c], force, rtol=1e-5, atol=3e-6)
     # Changing gamma scales force AND operator, leaving dual storage immutable.
-    episode.mul_(0.5)
+    episode.copy_(episode.numpy() * 0.5)
     before = state.clone()
     half = run()
     np.testing.assert_array_equal(half, out * 0.5)
-    assert torch.equal(before, state)
+    assert np.array_equal(np.asarray(before), np.asarray(state))
     # Retained but unloaded rows exert no tensile or friction force.
     assert np.count_nonzero(out[:, :3, ::2]) == 0
     # Positive friction keeps the existing isotropic loaded approximation,
     # and projection stays in the Coulomb cone after common episode scaling.
     data[:, 12] = 0.5
-    state[:, :, 0] += 0.3
+    state[:, :, 0] = state.numpy()[:, :, 0] + np.float32(0.3)
     out = run()
-    N = data[:, 3:6].cpu().numpy()
-    L = state[:, :, :3].transpose(1, 2).cpu().numpy()
+    N = data[:, 3:6].numpy()
+    L = state.numpy()[:, :, :3].transpose(0, 2, 1)
     oldn = np.sum(N * L, axis=1)
-    fn = np.maximum(0, oldn + state[:, :, 3].cpu().numpy() * depth)
+    fn = np.maximum(0, oldn + state[:, :, 3].numpy() * depth)
     tangent = L - N * oldn[:, None]
     tangent *= np.minimum(
         1, 0.5 * fn / np.maximum(np.linalg.norm(tangent, axis=1), 1e-30)
     )[:, None]
-    expected = (N * fn[:, None] + tangent) * episode.cpu().numpy()[:, None]
+    expected = (N * fn[:, None] + tangent) * episode.numpy()[:, None]
     np.testing.assert_allclose(out[:, :3], expected, rtol=1e-5, atol=3e-6)
     return dict(
         cases=W * cap,

@@ -4,7 +4,7 @@
 import json
 import sys
 import numpy as np
-import torch
+from vertex_lab.common import runtime as rt
 
 sys.path.insert(0, "src")
 from vertex_lab.aot.dispatch import kernel as load_kernel
@@ -39,41 +39,37 @@ def run(
     ff[:, : 3 * n] = np.asarray(positions).reshape(-1)
     ff[:, 3 * n] = 0.85
     ff[:, 3 * n + 1] = 1
-    integers = torch.tensor(ii, device="cuda")
-    F = torch.tensor(ff, device="cuda")
-    D = torch.tensor(
-        np.tile(displacement, (worlds, 1, 1)), dtype=torch.float32, device="cuda"
+    integers = rt.tensor(ii, device="cuda")
+    F = rt.tensor(ff, device="cuda")
+    D = rt.tensor(
+        np.tile(displacement, (worlds, 1, 1)), dtype=rt.float32, device="cuda"
     )
-    curve = torch.zeros((worlds, n if bodies else 1, 5), device="cuda")
+    curve = rt.zeros((worlds, n if bodies else 1, 5), device="cuda")
     if curves is not None:
-        curve.copy_(torch.tensor(np.tile(curves, (worlds, 1, 1)), device="cuda"))
-    geom = torch.zeros((worlds, capacity, 10), device="cuda")
+        curve.copy_(np.asarray(np.tile(curves, (worlds, 1, 1))))
+    geom = rt.zeros((worlds, capacity, 10), device="cuda")
     geom[:, :, 2] = 1
-    coefficients = torch.empty((worlds, capacity, 8), device="cuda")
-    previous = torch.zeros((worlds, n + bodies), device="cuda")
-    next_ = torch.ones_like(previous)
-    caps = torch.ones_like(previous)
+    coefficients = rt.empty((worlds, capacity, 8), device="cuda")
+    previous = rt.zeros((worlds, n + bodies), device="cuda")
+    next_ = rt.ones_like(previous)
+    caps = rt.ones_like(previous)
     if cap_at:
         for vertex, value in cap_at.items():
             caps[:, vertex] = value
     next_.copy_(caps)
-    factors = torch.zeros((worlds, n), device="cuda")
-    body_factor = torch.ones((worlds, 1), device="cuda")
-    status = torch.zeros((worlds, 3), dtype=torch.int32, device="cuda")
+    factors = rt.zeros((worlds, n), device="cuda")
+    body_factor = rt.ones((worlds, 1), device="cuda")
+    status = rt.zeros((worlds, 3), dtype=rt.int32, device="cuda")
     config = dict(worlds=worlds, n=n, bodies=bodies, ni=ni, nf=nf)
     kernels = {
         p: bind(
-            load_kernel(
-                "contact.dat_accept.pairs_program",
-                p,
-                config.get("cached_projection", False),
-            ),
+            load_kernel("contact.dat_accept.pairs_program", p),
             scalars=(min((capacity + 127) // 128, max(8, 128 // config["worlds"])),),
         )
         for p in (True, False)
     }
-    active = torch.empty((worlds, capacity), dtype=torch.int32, device="cuda")
-    active_count = torch.zeros(worlds, dtype=torch.int32, device="cuda")
+    active = rt.empty((worlds, capacity), dtype=rt.int32, device="cuda")
+    active_count = rt.zeros(worlds, dtype=rt.int32, device="cuda")
     pair_args = (
         integers,
         F,
@@ -106,30 +102,25 @@ def run(
                 body_factor,
                 2,
             )
-        alpha = next_.cpu().numpy().astype(float)
+        alpha = next_.numpy().astype(float)
         if traces:
             assert np.all(alpha >= traces[-1])
-        coeff = coefficients.cpu().numpy().astype(float)
-        normals = geom.cpu().numpy()[:, :, :3].astype(float)
+        coeff = coefficients.numpy().astype(float)
+        normals = geom.numpy()[:, :, :3].astype(float)
         x64, d64 = (
             np.asarray(positions, dtype=float),
             np.asarray(displacement, dtype=float),
         )
         if iteration:
             expected = pair_oracle(
-                coeff,
-                pairs,
-                traces[0],
-                caps.cpu().numpy(),
-                owner_ids,
-                float(ff[0, 3 * n]),
+                coeff, pairs, traces[0], caps.numpy(), owner_ids, float(ff[0, 3 * n])
             )
             np.testing.assert_allclose(alpha, expected, rtol=3e-7, atol=1e-12)
             assert np.all(alpha <= expected + 1e-12)
             baseline = next_.clone()
-            next_.copy_(torch.tensor(traces[0], dtype=torch.float32, device="cuda"))
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            next_.copy_(np.asarray(traces[0], dtype=rt.float32))
+            graph = rt.Graph()
+            with graph.capture():
                 shift(
                     integers,
                     F,
@@ -144,9 +135,9 @@ def run(
                     2,
                 )
             for _ in range(3):
-                next_.copy_(torch.tensor(traces[0], dtype=torch.float32, device="cuda"))
+                next_.copy_(np.asarray(traces[0], dtype=rt.float32))
                 graph.replay()
-                assert torch.equal(next_, baseline)
+                assert np.array_equal(np.asarray(next_), np.asarray(baseline))
         effective = alpha[:, owner_ids]
         for row, pair in enumerate(pairs):
             kind, *ids = pair
@@ -180,7 +171,7 @@ def run(
                 )
                 assert np.all(sep >= -1e-12), (iteration, row, sep)
         traces.append(alpha)
-    assert not bool(status.any())
+    assert not bool(np.asarray(status).any())
     return traces
 
 

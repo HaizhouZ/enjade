@@ -7,6 +7,7 @@ from vertex_lab.model.model import Model, ContactSettings
 from vertex_lab.model.body_model import BodyModel
 from vertex_lab.model.robot import load_urdf
 from vertex_lab.model.cloth import rectangular_cloth as cloth_mesh, map_plate_bending
+from vertex_lab.model.preparation import sum_value
 
 ASSETS = Path(__file__).with_name("assets")
 CASES = (
@@ -189,7 +190,7 @@ def build(case):
                 "cloth_between_two_boxes.py" if sandwich else "box_on_grounded_cloth.py"
             ),
             cloth_vertices=121,
-            cloth_mass_kg=float(mass.sum()),
+            cloth_mass_kg=sum_value(mass),
             E_Pa=E,
             thickness_m=h,
             bending_Nm=B,
@@ -251,7 +252,7 @@ def build(case):
             frames=408,
             source="cloth_gripper_lift.py",
             cloth_vertices=121,
-            cloth_mass_kg=float(mass.sum()),
+            cloth_mass_kg=sum_value(mass),
             E_Pa=E,
             thickness_m=h,
             bending_Nm=B,

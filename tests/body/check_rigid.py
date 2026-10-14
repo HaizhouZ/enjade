@@ -88,8 +88,8 @@ def main():
     result = {"frames": args.frames, "worlds": args.worlds, "rf": args.rf}
     max_rigid = 0
     for wi, w in enumerate(sim.worlds):
-        q = w.args[2].cpu().numpy()
-        pose = w.body_pose.cpu().numpy()
+        q = w.args[2].numpy()
+        pose = w.body_pose.numpy()
         start = w.model.soft_vertex_count
         for bi, b in enumerate(w.model.bodies):
             expected = b.points @ rotation(pose[bi, 3:]).T + pose[bi, :3]

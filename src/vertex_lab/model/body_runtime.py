@@ -1,12 +1,13 @@
 """Rigid state and force/inverse assembly shared by BSR and dual-state transitions."""
 
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-from vertex_lab.common.fields import Field
-
 import numpy as np
-import torch
-from vertex_lab.model.body_model import rotation
+from vertex_lab.common import runtime as gpu
+
+from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.common.fields import Field
+from vertex_lab.common.launch import arguments_for, bind
+from vertex_lab.model.data import BodyState, RigidSystem
+from vertex_lab.model.preparation import body_initialization, tensor
 
 
 class RigidBodies:
@@ -19,15 +20,15 @@ class RigidBodies:
         self.soft_n = model.soft_vertex_count
         self.geometry_n = n = len(model.rest)
         self.layout = local.layout
-        self.inverse = torch.zeros((B, 6, 6, W), device="cuda")
-        self.mass_matrix = torch.zeros((B, 10, W), device="cuda")
+        self.inverse = gpu.zeros((B, 6, 6, W), device="cuda")
+        self.mass_matrix = gpu.zeros((B, 10, W), device="cuda")
 
         def device(values, dtype=None):
-            return torch.as_tensor(np.asarray(values), dtype=dtype, device="cuda")
+            return gpu.tensor(np.asarray(values), dtype=dtype, device="cuda")
 
         self.mode = device(
             [{"dynamic": 0, "kinematic": 1, "static": 2}[b.mode] for b in model.bodies],
-            torch.int32,
+            gpu.int32,
         )
         self.committed = device(
             [
@@ -42,29 +43,19 @@ class RigidBodies:
         self.velocity = device(
             [[b.velocity for b in w.model.bodies] for w in batch.worlds]
         )
-        rdots = []
-        for world in batch.worlds:
-            rows = []
-            for b in world.model.bodies:
-                x, y, z = b.angular_velocity
-                rows.append(
-                    np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
-                    @ rotation(b.quaternion)
-                )
-            rdots.append(rows)
-        self.rdot = device(rdots, torch.float32)
+        self.rdot = gpu.empty((W, B, 3, 3))
         self.params = device(
             [
                 [np.r_[b.mass, b.inertia.ravel()] for b in w.model.bodies]
                 for w in batch.worlds
             ],
-            torch.float32,
+            gpu.float32,
         )
-        self.force = torch.zeros((W, B, 3), device="cuda")
-        self.inertia = torch.zeros((W, B, 12), device="cuda")
-        self.motion = torch.zeros((W, B, 6), device="cuda")
-        self.factor = torch.ones((W, B), device="cuda")
-        self.curve = torch.zeros((W, n, 5), device="cuda")
+        self.force = gpu.zeros((W, B, 3), device="cuda")
+        self.inertia = gpu.zeros((W, B, 12), device="cuda")
+        self.motion = gpu.zeros((W, B, 6), device="cuda")
+        self.factor = gpu.ones((W, B), device="cuda")
+        self.curve = gpu.zeros((W, n, 5), device="cuda")
         self.points = device(
             np.stack(
                 [
@@ -74,36 +65,31 @@ class RigidBodies:
                 axis=-1,
             )
         )
-        chunks, ranges, start = [], [0], self.soft_n
-        for body, b in enumerate(model.bodies):
-            end = start + len(b.points)
-            chunks.extend((body, v, v + 1) for v in range(start, end))
-            ranges.append(len(chunks))
-            start = end
-        self.chunks = device(chunks, torch.int32)
-        self.ranges = device(ranges, torch.int32)
-        self.partial = torch.zeros((W, len(chunks), 27), device="cuda")
-        self.plane_tangent = torch.zeros(
+        # Sizes are allocation metadata, not per-vertex host work.
+        ranges = [0]
+        for body in model.bodies:
+            ranges.append(ranges[-1] + len(body.points))
+        chunks = n - self.soft_n
+        self.chunks = gpu.empty((chunks, 3), dtype=gpu.int32)
+        self.ranges = device(ranges, gpu.int32)
+        body_initialization(
+            self,
+            device(
+                [[b.angular_velocity for b in w.model.bodies] for w in batch.worlds]
+            ),
+            tensor(self.committed, "float64"),
+        )
+        self.partial = gpu.zeros((W, chunks, 27), device="cuda")
+        self.plane_tangent = gpu.zeros(
             (
                 W,
-                len(chunks) if len(model.planes) else 1,
+                chunks if len(model.planes) else 1,
                 6 * max(1, len(model.planes)) if model.analytic_collision else 6,
             ),
             device="cuda",
         )
-        local.values.update(
-            BodyPose=self.trial,
-            BodyPrior=self.prior,
-            BodyParams=self.params,
-            BodyMode=self.mode,
-            BodyChunks=self.chunks,
-            BodyRanges=self.ranges,
-            BodyPartial=self.partial,
-            BodyPlaneTangent=self.plane_tangent,
-            BodyTargetInertia=self.inertia,
-            BodyInverse=self.inverse,
-            BodyMassMatrix=self.mass_matrix,
-        )
+        self.system = RigidSystem.from_owner(self, pose=self.trial)
+        local.values.update(self.system.named_values())
         self.joints = None
         if model.joints:
             from vertex_lab.model.joint_runtime import Joints
@@ -111,12 +97,12 @@ class RigidBodies:
             self.joints = Joints(self)
         else:
             local.values.update(
-                JointIds=torch.zeros((1, 3), device="cuda", dtype=torch.int32),
-                JointJacobian=torch.zeros((W, 1, 13, 12), device="cuda"),
-                JointWeight=torch.zeros((W, 1, 13), device="cuda"),
-                JointPartial=torch.zeros((W, 1, 27), device="cuda"),
-                JointOffsets=torch.zeros((B + 1,), device="cuda", dtype=torch.int32),
-                JointEntries=torch.zeros((1,), device="cuda", dtype=torch.int32),
+                JointIds=gpu.zeros((1, 3), device="cuda", dtype=gpu.int32),
+                JointJacobian=gpu.zeros((W, 1, 13, 12), device="cuda"),
+                JointWeight=gpu.zeros((W, 1, 13), device="cuda"),
+                JointPartial=gpu.zeros((W, 1, 27), device="cuda"),
+                JointOffsets=gpu.zeros((B + 1,), device="cuda", dtype=gpu.int32),
+                JointEntries=gpu.zeros((1,), device="cuda", dtype=gpu.int32),
             )
         self.planes = len(model.planes)
         local._register(
@@ -124,11 +110,9 @@ class RigidBodies:
             bind(
                 load_kernel(
                     "model.body_local.body_chunks_program",
-                    "init",
-                    False,
                     bool(local.layout[Field.shape_geometry]),
                 ),
-                scalars=(self.planes,),
+                scalars=(self.planes, self.soft_n),
             ),
         )
         for index, w in enumerate(batch.worlds):
@@ -140,26 +124,17 @@ class RigidBodies:
             w.body_velocity = self.velocity[index]
             w.body_rotation_rate = self.rdot[index]
         for name, value in vars(self).items():
-            if isinstance(value, torch.Tensor):
+            if isinstance(value, gpu.Tensor):
                 batch.storage["dual_state_body_" + name] = value
 
     def bind_pcg(self, pcg):
         self.pcg = pcg
-        # The rigid initializer uses rf=False; satisfy its explicit ABI with
-        # existing solver storage views, without separate dummy allocations.
-        self.local_owner.values.update(
-            offset=pcg.body_product_offset,
-            RFHistory=pcg.history[:1, :1, :1],
-            RFImage=pcg.action[:1, :1, :1],
-            RFSeed=pcg.products[:1, :1, :1],
-        )
+        if self.joints is not None:
+            self.joints.bind_pcg(pcg)
+        self.local_owner.values["offset"] = pcg.body_product_offset
         self.local_owner._register(
             "body_reduce_init",
-            load_kernel(
-                "model.body_local.body_reduce_program",
-                "init",
-                False,
-            ),
+            load_kernel("model.body_local.body_reduce_program"),
         )
         self.states = {
             mode: bind(
@@ -172,43 +147,34 @@ class RigidBodies:
             mode: load_kernel("model.body_state.body_points_program", mode)
             for mode in ("publish", "curve")
         }
-        self.state_args = (
-            self.local_owner.values["AllF"],
-            self.mode,
-            self.committed,
-            self.prior,
-            self.trial,
-            self.anchor,
-            self.target,
-            self.velocity,
-            self.rdot,
-            self.inertia,
-            self.motion,
-            self.factor,
-            self.batch.storage["gravity"],
-            self.force,
-            self.params,
-            pcg.displacement,
-            self.batch.storage["count"],
-            pcg.diagnostic,
+        self.lifecycle = BodyState.from_owner(
+            self, gravity=self.batch.storage["gravity"]
+        )
+        self.state_args = arguments_for(
+            self.states["begin"],
+            self.lifecycle,
+            dict(
+                F=self.local_owner.values["AllF"],
+                Displacement=pcg.displacement,
+                Status=self.batch.storage["count"],
+                Diagnostic=pcg.diagnostic,
+            ),
         )
 
     def initialize(self):
         """Shared rigid force/inverse assembly; no rigid PCG action backend."""
         if self.joints is not None:
-            self.joints.local("init")
+            self.joints.initialize()
         self.local_owner._run("body_chunks_init")
         self.local_owner._run("body_reduce_init")
 
     def state(self, mode):
-        with torch.cuda.nvtx.range("stage/dual_state/body_" + mode):
+        with gpu.trace("stage/dual_state/body_" + mode):
             self.states[mode](*self.state_args)
 
     def publish(self, pose, surface, curve=False):
         b, local = self.batch, self.local_owner
-        with torch.cuda.nvtx.range(
-            "stage/body/curve" if curve else "stage/body/publish"
-        ):
+        with gpu.trace("stage/body/curve" if curve else "stage/body/publish"):
             self.point_kernels["curve" if curve else "publish"](
                 local.values["AllI"],
                 local.values["AllF"],

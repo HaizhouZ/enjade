@@ -6,16 +6,19 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
-import torch
+from cuda.bindings import runtime as cu
 
 library, script = sys.argv[1:3]
 os.environ["VERTEX_KERNEL_LIBRARY"] = str(Path(library).resolve())
 sys.path.insert(0, "src")
-torch.cuda.init()
+assert int(cu.cudaFree(0)[0]) == 0
 
 
 class NoCompiler(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] == "torch":
+            # TVM FFI probes for an optional framework; model its absence.
+            raise ImportError("Torch is unavailable")
         if fullname.split(".")[0] in ("tilelang", "tvm"):
             raise AssertionError("Runtime imported compiler: " + fullname)
 
@@ -28,5 +31,5 @@ sys.meta_path.insert(0, NoCompiler())
 subprocess.Popen = no_process
 sys.argv = sys.argv[2:]
 runpy.run_path(script, run_name="__main__")
-assert not any(n.split(".")[0] in ("tilelang", "tvm") for n in sys.modules)
+assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm") for n in sys.modules)
 print("PASS: compiler imports=0, subprocesses=0")

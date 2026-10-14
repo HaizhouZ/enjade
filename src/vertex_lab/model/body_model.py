@@ -5,6 +5,7 @@ length unit, inertia uses kg * length_unit**2, angular velocity uses rad/s.
 """
 
 from dataclasses import dataclass, field
+
 import numpy as np
 
 
