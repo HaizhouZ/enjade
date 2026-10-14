@@ -1,10 +1,10 @@
+# ruff: noqa: E741
 """Load native TileLang artifacts without importing the TileLang compiler."""
 
 import ctypes
 import hashlib
 import json
 from pathlib import Path
-
 import torch
 import tvm_ffi
 
@@ -88,3 +88,8 @@ class Library:
                 "Install a matching library build; runtime JIT is disabled."
             )
         return self[self.dispatch[key]]
+
+
+def artifact_directory():
+    """Installed offline artifacts. Importing this module never invokes a compiler."""
+    return Path(__file__).resolve().parent / "pcg_artifacts"

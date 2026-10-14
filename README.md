@@ -100,7 +100,7 @@ RF 默认开启，`--no-residual-forwarding` 显式关闭。RF 每帧清空、�
 PCG 只有 `solver/pcg.py` 与 `solver/pcg.cu` 这一套实现，没有后端选择或旧名称转发。
 `assembly/` 只有 7 个实现文件：`plan.py`、`local.py`、两份 TileLang 装配文件及 `bsr/` 下三份 CUDA/header。CSR 形式的邻接索引用于查询关联项，不是另一套矩阵求解器。
 `assembly/bsr/` 持有对应装配 CUDA 源文件；`aot/build_pcg.py` 离线构建装配和求解库，产物位于 `aot/pcg_artifacts/`。
-动态半径 DAT 已展开到 `contact/dat.py`、`dat_search.py` 和 `tile_dat_*.py`，不再有 `retained_dat/` 子目录。已禁用的 MPM–FEM 耦合按用户要求暂留在 `model/`，本次不恢复它。
+动态半径 DAT 已展开到 `contact/dat.py`、`dat_search.py` 和 `dat_*.py`，不再有 `retained_dat/` 子目录。已禁用的 MPM–FEM 耦合按用户要求暂留在 `model/`，本次不恢复它。
 
 运行入口使用 `vertex_lab.solver.runtime`；模型使用 `vertex_lab.model.model`、`vertex_lab.model.modeling`。
 脚本、示例、测试和 AOT 操作清单同步使用新路径；不保留旧导入路径兼容层。
@@ -113,9 +113,13 @@ PCG 只有 `solver/pcg.py` 与 `solver/pcg.cu` 这一套实现，没有后端选
 | `contact_state.py` | slot/历史、响应发布、角点邻接与面积权重的主机侧管理 |
 | `search.py`、`pipeline.py` | VBD 的候选缓存与逐色 DAT 调度 |
 | `dat.py`、`dat_search.py` | PCG 的动态半径搜索与相对运动接受 |
-| `morton.py`、`tile_spatial.py`、`tile_search_guard.py` | 空间拓扑、BVH refit、查询与缓存覆盖判定 |
-| `tile_contact_*.py` | 几何、统一身份、历史更新和有序支撑发布 |
-| `tile_dat_*.py`、`tile_vbd_dat.py` | 动态 DAT 与 VBD DAT 的各自数值实现 |
-| `tile_shape*.py`、`tile_primitive_geometry.py` | 解析形状距离、运动界和接触系数 |
+| `morton.py`、`spatial.py`、`search_guard.py` | 空间拓扑、BVH refit、查询与缓存覆盖判定 |
+| `contact_*.py` | 几何、统一身份、历史更新和有序支撑发布 |
+| `dat_*.py`、`vbd_dat.py` | 动态 DAT 与 VBD DAT 的各自数值实现 |
+| `shape*.py`、`primitive_geometry.py` | 解析形状距离、运动界和接触系数 |
 
 VBD 与动态 DAT 中精度、单位或截断规则不同的函数继续分开；只有完全相同的辅助计算共用定义。
+
+文件按职责命名，不使用 `tile_` 前缀。主机管理与编译器依赖分开：如 `contact/dat_search.py` 管理搜索，`contact/dat_queries.py` 定义 GPU 查询；`solver/runtime.py` 管理运行，`solver/integration.py` 定义推进核。
+公共编译期视图在 `common/types.py`，由宏展开消除，不创建 GPU 结构体副本。DAT 接受状态、搜索缓存、刚体状态与材料装配按命名视图传递；原生 kernel 的张量 ABI 仍显式声明。
+小模块按职责归并：world/warp 辅助归 `common/device.py`，存储快照/顶点排列归 `common/packing.py`；刚体参考几何归 `model/body_math.py`，关节几何归 `model/joint.py`，材料历史归 `model/material_tables.py`，MPM sand 计算归 `model/mpm_kernels.py`；apply、dual state、convergence 各自收拢在 solver 同名文件，PCG 安装归 `solver/pcg.py`。

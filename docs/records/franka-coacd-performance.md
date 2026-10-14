@@ -3083,3 +3083,33 @@ GPU指令核验：用cuobjdump比较清理前后每个保留kernel的指令及�
 本次未修改任何物理配置、公式、预算、调度、GPU二进制或CLEANUP-INPUT-01状态。没有新性能收益声明。证据在results/contact-cleanup-20261014。
 
 最终wheel准确包含99份当前Python/CUDA/header源码和300项AOT清单；所有源文件逐字节匹配工作区，无旧DAT包。
+
+
+## 2026-10-14：统一文件命名、收拢参数及删除不可达展开
+
+用户要求：移除 tile_ 文件名前缀，全局归并文件，删除无用代码，减少手工展开和长参数列表，优先结构体传参，保持性能。保留已授权的唯一 PCG、独立 VBD/MPM，以及暂留的禁用 MPM–FEM。
+
+- [x] 统一命名，合并同职责小文件，直接更新调用方，不保留转发模块。
+- [x] 删除被入口禁止、没有有效调用者的旧分支；消除重复展开。
+- [x] 用编译期命名视图收拢宏参数；不新增 GPU 存储、访问、同步或 kernel。
+- [x] 对照现有 300 项生成代码，完成数值、预编译加载与打包验证，记录数量及限制。
+
+依据 contact-storage、nonlocal-pipeline、dual-state-dat-acceptance 与现有材料定义；本轮不变更物理公式、调度、存储布局与算法契约。原始源码/清单、模块映射和验证日志保存在 results/naming-cleanup-20261014。
+
+结果：Python/CUDA/header 源文件99→86，总代码31639→30085行（−1554）；所有 tile_ 文件前缀移除。移除旧路径及设备模块对host factory的转发，直接更新调用者。公共world/warp、packing/snapshot/order、刚体参考几何、关节几何、材料历史、MPM sand、apply、dual state、convergence 和PCG安装按职责归并。独立VBD/MPM与暂留MPM–FEM保持原范围。
+
+参数清理：DAT emit/scan各26→16，搜索filter23→13，刚体state24→11，persistent contact21→10，material consume21→9，host make_generic_local18→2。DatAcceptance/SearchCache/BodyStateView/RigidContacts/MaterialAssembly使用编译期命名视图；已有slots/model直接复用，避免重复传递同一指针。三种材料共享load/assemble宏，保留原分支顺序和向量宽度。手写数学中的不同精度和浮点结合顺序未为了行数改写。
+
+删除被VBD入口禁止的旧PCG/init/action/RF与预备缓存分支及无调用的finish_action/contact_action/bending_action宏；独立elastic_action仍供膜切线oracle使用，与inverse3归公共数学。删除生产无人调用的旧Jp缓存核及其专属测试段，AOT300→298（普通/解析两份）。不删除当前接触/PCG测试。VBD native ABI54→39参数，删掉15个旧占位参数和12份占位分配；刚体initializer仍存在RF占位ABI，改绑定已有PCG存储的视图，仅构造期，无额外分配、每帧步骤或流量。6份VBD装配库离线重编译；其余292份AOT操作IR逐字一致，现有BSR/PCG二进制未变。
+
+性能证据：六份重编译kernel反汇编，所有指令及调度控制位一致，只因参数删除改变constant参数地址偏移（映射一一对应）。寄存器分别120/82/128/102/142/100，前后完全相同，stack/local均0，静态shared相同；没有新增GPU拷贝、访存、同步或kernel。625点材料3装配，100次graph内调用、预热后20组交错计时：W1中位19.927→19.958μs，W8中位18.606→18.657μs，差异0.15%/0.28%，不能声称加速；输出逐位一致。日志及指令映射见material-timing.json、cubin-comparison.json、sass-comparison.json。
+
+验证：预编译加载（298项，禁止compiler/subprocess）、12epoch有序角点/slot回收、BSR/RF/8world、DAT计数与overflow、query计划、primitive DAT120路径×51采样、primitive输入/刚体算子和膜切线oracle通过。Franka前后182帧q/pose/control/dt逐字节相同；该短轨迹不作为完整折布质量验收。模块/符号审计、lint、production selection和wheel校验通过：86份源码逐字匹配、298份库hash有效，无旧源码路径。
+
+验证限制：check_contact_identity_routes的VBD W1/W2通过，PCG W1在首帧出现diagnostic[1,0,0]。独立原始源码备份也曾出现相同失败，后续另一次原始源码通过，故旧基线存在间歇性问题；未把它算作通过，也未用恢复占位分配/放宽诊断掩盖。实验记录包括原始与当前日志、逐阶段诊断；尚未定位根因，本轮不改变求解器或物理参数。10项检查9项通过，1项保留失败，见checks.json。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+|---|---|---|---|---|---|---|
+| CLEANUP-PCG-01 | P2 | 小型双层布PCG首帧diagnostic失败；当前复现，原始源码也间歇复现，尚未定位根因 | results/naming-cleanup-20261014/identity-before.log、identity-before-evidence.log、identity-current-evidence.log、identity-stages.log | 独立定位PCG diagnostic来源与初始存储/捕获敏感性；不改容差、不靠冗余分配掩盖 | open | |
+
+本轮清理未解决CLEANUP-INPUT-01，未更改材料、摩擦、DT、DAT、接触历史或数值求和规则。打包前清除14份已被当前清单淘汰的原生库文件；旧证据通过硬链接保存在本次before目录，不进入安装包。

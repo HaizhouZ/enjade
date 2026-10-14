@@ -4,7 +4,7 @@ import sys
 
 sys.path.insert(0, "src")
 import torch  # noqa: E402
-from vertex_lab.common.storage_snapshot import snapshot_storages  # noqa: E402
+from vertex_lab.common.packing import snapshot_storages  # noqa: E402
 
 
 for device in ("cpu", "cuda"):

@@ -66,7 +66,7 @@ def main():
         bridge.world.body_pose,
         bridge.world.body_velocity,
     )
-    from vertex_lab.common.storage_snapshot import snapshot_storages
+    from vertex_lab.common.packing import snapshot_storages
 
     full = snapshot_storages(
         [sim.x, sim.v, sim.F, sim.G, sim.status, *bridge.state_tensors()]

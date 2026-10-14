@@ -5,7 +5,8 @@ import ctypes
 import numpy as np
 import torch
 from vertex_lab.common.fields import Field
-from vertex_lab.aot.pcg_library import artifact_directory
+from vertex_lab.common.packing import INT
+from vertex_lab.aot.library import artifact_directory
 from vertex_lab.assembly.plan import Assembly, ContactIndex, material_plan
 
 
@@ -84,11 +85,21 @@ class PCG:
         self.tasks = len(plan["pairs"])
         # An all-to-all bound is finite and covers every legal current contact.
         # The tighter contact bound counts up to eight generalized corner nodes.
-        capacity = min(nodes * nodes, len(plan["material_cols"]) + 64 * self.cap + (2 * self.bodies) ** 2)
+        capacity = min(
+            nodes * nodes,
+            len(plan["material_cols"]) + 64 * self.cap + (2 * self.bodies) ** 2,
+        )
         if capacity < nodes * nodes:
-            static = sum(1 << (max(8, int(d))-1).bit_length() for d in np.diff(plan["material_rows"]))
-            required = static + 128*self.cap + 2*self.bodies*(1 << (max(8, 2*self.bodies)-1).bit_length())
-            capacity = min(nodes*nodes, 1 << (required-1).bit_length())
+            static = sum(
+                1 << (max(8, int(d)) - 1).bit_length()
+                for d in np.diff(plan["material_rows"])
+            )
+            required = (
+                static
+                + 128 * self.cap
+                + 2 * self.bodies * (1 << (max(8, 2 * self.bodies) - 1).bit_length())
+            )
+            capacity = min(nodes * nodes, 1 << (required - 1).bit_length())
         self.capacity = capacity
         words = (nodes + 31) // 32
         for name, shape in {
@@ -142,39 +153,54 @@ class PCG:
         self.arrays["degrees"].bitwise_not_()
         self.arrays["contact_ends"].zero_()
         self.arrays["reserve"].zero_()
-        self.contact_pool = 1 << ((8*self.cap).bit_length()-1)
-        self.row_pool = capacity if capacity == nodes*nodes else 1 << (capacity.bit_length() - 1)
-        for name, pool, unit in (("arena", self.contact_pool, 8), ("bsr_arena", self.row_pool, min(8, self.row_pool))):
-            tree = array(name, shape=(2 if name == "bsr_arena" and capacity == nodes*nodes else 2*pool//unit,), dtype=torch.int8)
+        self.contact_pool = 1 << ((8 * self.cap).bit_length() - 1)
+        self.row_pool = (
+            capacity if capacity == nodes * nodes else 1 << (capacity.bit_length() - 1)
+        )
+        for name, pool, unit in (
+            ("arena", self.contact_pool, 8),
+            ("bsr_arena", self.row_pool, min(8, self.row_pool)),
+        ):
+            tree = array(
+                name,
+                shape=(
+                    2
+                    if name == "bsr_arena" and capacity == nodes * nodes
+                    else 2 * pool // unit,
+                ),
+                dtype=torch.int8,
+            )
             tree.fill_(-1)
-            tree[1] = (pool//unit).bit_length()-1
+            tree[1] = (pool // unit).bit_length() - 1
         local.values.update(
             ContactSources=self.arrays["contact_sources"].view(1, -1),
             ContactEnds=self.arrays["contact_ends"].view(1, -1),
         )
         self.arrays["contact_offsets"].zero_()
-        reserve = self.contact_pool//(2*self.geometry_n) if self.geometry_n else 0
-        reserve = 1 << (reserve.bit_length()-1) if reserve >= 8 else 0
+        reserve = self.contact_pool // (2 * self.geometry_n) if self.geometry_n else 0
+        reserve = 1 << (reserve.bit_length() - 1) if reserve >= 8 else 0
         if reserve:
-            starts = np.arange(self.geometry_n, dtype=np.int32)*reserve
+            starts = np.arange(self.geometry_n, dtype=np.int32) * reserve
             self.arrays["contact_offsets"][:-1].copy_(torch.from_numpy(starts))
             self.arrays["contact_ends"].copy_(torch.from_numpy(starts))
-            self.arrays["reserve"][:self.geometry_n].fill_(reserve)
-            tree = np.full(2*self.contact_pool//8, -1, np.int8)
-            occupied = self.geometry_n*reserve
+            self.arrays["reserve"][: self.geometry_n].fill_(reserve)
+            tree = np.full(2 * self.contact_pool // 8, -1, np.int8)
+            occupied = self.geometry_n * reserve
+
             def mark(node, base, span):
                 if base >= occupied:
-                    tree[node] = (span//8).bit_length()-1
-                elif base+span > occupied:
-                    mark(node*2, base, span//2)
-                    mark(node*2+1, base+span//2, span//2)
-                    tree[node] = max(tree[node*2], tree[node*2+1])
+                    tree[node] = (span // 8).bit_length() - 1
+                elif base + span > occupied:
+                    mark(node * 2, base, span // 2)
+                    mark(node * 2 + 1, base + span // 2, span // 2)
+                    tree[node] = max(tree[node * 2], tree[node * 2 + 1])
+
             mark(1, 0, self.contact_pool)
             self.arrays["arena"].copy_(torch.from_numpy(tree))
         self.arrays["rowptr"].zero_()
-        if capacity == nodes*nodes:
+        if capacity == nodes * nodes:
             intervals = self.arrays["rowptr"][:-1].view(nodes, 4)
-            starts = torch.arange(nodes, device="cuda", dtype=torch.int32)*nodes
+            starts = torch.arange(nodes, device="cuda", dtype=torch.int32) * nodes
             intervals[:, 0] = starts
             intervals[:, 1] = starts
             intervals[:, 2] = nodes
@@ -546,3 +572,51 @@ class PCG:
             self.initialize(*args)
         with torch.cuda.nvtx.range("stage/pcg/solve"):
             self.solve()
+
+
+def install_local_pcg(simulation, inner=5, *, residual_forwarding=False):
+    """Change only color data and local. Install before advancing/capturing.
+
+    Rebuilding via the existing runtime is necessary because its unchanged
+    kernels specialize on color count. No nonlocal method is wrapped/replaced.
+    """
+    if simulation.graph is not None or simulation.time != 0:
+        raise ValueError("Install local PCG before the first step and graph capture")
+    if inner < 1:
+        raise ValueError("inner must be positive")
+    if any(len(w.model.data["tet_indices"]) for w in simulation.worlds):
+        raise ValueError("PCG does not yet assemble tetrahedral materials")
+    # BSR consumes contiguous world-owned arrays through the existing batching API.
+    simulation.group_size = 1
+    for w in simulation.worlds:
+        integers = w.args[0]
+        n = w.n
+        integers[1] = 1
+        w.header[1] = 1
+        for field in ("particle_colors",):
+            start = int(w.header[INT[field]])
+            integers[start : start + n].zero_()
+        for field in ("color_offsets", "update_offsets"):
+            start = int(w.header[INT[field]])
+            integers[start : start + w.nc + 1].fill_(n)
+            integers[start] = 0
+        for field in ("color_ids", "update_ids"):
+            start = int(w.header[INT[field]])
+            integers[start : start + n].copy_(
+                torch.arange(n, device="cuda", dtype=torch.int32)
+            )
+        w.nc = 1
+        w.blocks = max(1, (n + 39) // 40, (n + 319) // 320)
+    simulation._group()
+    for (group, _, stages, _), batch in zip(
+        simulation.groups, simulation.runtime_batches
+    ):
+        local = batch.compact_local
+        if group[0].model.bodies:
+            from vertex_lab.model.body_runtime import RigidBodies
+
+            batch.rigid_bodies = local.body_owner = RigidBodies(batch)
+        # Existing nonlocal owners keep the same local object and buffers.
+        local.pcg = PCG(batch, inner, residual_forwarding=residual_forwarding)
+        assert stages["local"] is local
+    return simulation

@@ -11,6 +11,7 @@ import sys
 sys.path.insert(0, "src")
 import torch
 from vertex_lab.aot import Library
+from vertex_lab.common.fields import Field
 
 p = argparse.ArgumentParser(__doc__)
 p.add_argument("library", type=Path)
@@ -36,59 +37,6 @@ library = Library(a.library)
 second_library = Library(a.library)
 torch.manual_seed(31)
 checks = []
-from vertex_lab.common.fields import Field
-
-for worlds, soft, bodies in ((1, 17, 2), (3, 29, 1)):
-    n, cap = soft + 3 * bodies, 37
-    integer = torch.zeros(worlds, 60 + n, dtype=torch.int32, device="cuda")
-    integer[:, Field.vertex_body] = 60
-    integer[:, Field.soft_vertex_count] = soft
-    integer[:, Field.body_count] = bodies
-    integer[:, 60 : 60 + soft] = -1
-    integer[:, 60 + soft :] = torch.arange(bodies, device="cuda").repeat_interleave(3)
-    q = torch.randn(worlds, n, 3, device="cuda")
-    pose = torch.randn(worlds, bodies, 7, device="cuda")
-    ids = torch.randint(0, n, (worlds, 4, cap), device="cuda", dtype=torch.int32)
-    weights = torch.randn(worlds, 4, cap, device="cuda")
-    rows = torch.arange(cap, device="cuda", dtype=torch.int32)[None].repeat(worlds, 1)
-    data = torch.randn(worlds, 16, cap, device="cuda")
-    response = torch.randn(worlds, 5, cap, device="cuda")
-    count = torch.zeros(worlds, 3, device="cuda", dtype=torch.int32)
-    count[:, 1] = cap - 3
-    direction = torch.randn(soft + 2 * bodies, 3, worlds, device="cuda")
-    expected = response.clone()
-    for w in range(worlds):
-        relative = torch.zeros(cap, 3, device="cuda")
-        for h in range(4):
-            vertices = ids[w, h].long()
-            owners = integer[w, 60 + vertices].long()
-            pv = torch.empty(cap, 3, device="cuda")
-            mask = owners < 0
-            pv[mask] = direction[vertices[mask], :, w]
-            b = owners[~mask]
-            pv[~mask] = direction[soft + 2 * b, :, w] + torch.cross(
-                direction[soft + 2 * b + 1, :, w],
-                q[w, vertices[~mask]] - pose[w, b, :3],
-                dim=1,
-            )
-            relative += weights[w, h, :, None] * pv
-        # The slot pass caches Jp; each gather applies its ordered tangent.
-        expected[w, :3, : cap - 3] = relative[: cap - 3].T
-    library.resolve("solver.tile_local_pcg.contact_action_program", (False,))(
-        integer,
-        q.reshape(worlds, -1),
-        pose,
-        rows,
-        ids,
-        weights,
-        data,
-        response,
-        count,
-        direction,
-        4,
-    )
-    torch.testing.assert_close(response, expected, atol=2e-5, rtol=1e-5)
-    checks.append(dict(contact_worlds=worlds, soft=soft, bodies=bodies))
 for worlds, planes, nf, offset in ((1, 1, 17, 3), (8, 3, 137, 91)):
     f = torch.ones(worlds, nf, device="cuda")
     f[:, offset] = 0.0125

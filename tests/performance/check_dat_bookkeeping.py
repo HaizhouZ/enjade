@@ -63,9 +63,9 @@ def run(worlds, n):
         0,
     )
     init_args = (I, counts, sizes, previous, next_, caps, active_count)
-    reset = kernel("contact.tile_dat_accept.reset_program", (True,))
+    reset = kernel("contact.dat_accept.reset_program", (True,))
     initialize = kernel(
-        "contact.tile_dat_accept.vectors_program", ("initialize", False)
+        "contact.dat_accept.vectors_program", ("initialize", False)
     )
 
     def old_init():
@@ -74,7 +74,7 @@ def run(worlds, n):
 
     compare(
         old_init,
-        lambda: kernel("contact.tile_dat_accept.initialize_program")(*init_args),
+        lambda: kernel("contact.dat_accept.initialize_program")(*init_args),
         list(init_args),
     )
     assert torch.all(counts[:, 2] == 7)
@@ -98,12 +98,12 @@ def run(worlds, n):
     for passes in (1, 2):
 
         def old_accept():
-            kernel("contact.tile_dat_accept.header_program")(I, counts, cap)
-            kernel("contact.tile_dat_accept.relax_program")(*args, passes)
+            kernel("contact.dat_accept.header_program")(I, counts, cap)
+            kernel("contact.dat_accept.relax_program")(*args, passes)
 
         compare(
             old_accept,
-            lambda: kernel("contact.tile_dat_accept.relax_count_program")(
+            lambda: kernel("contact.dat_accept.relax_count_program")(
                 *args, counts, passes
             ),
             list(args) + [counts],
@@ -150,15 +150,15 @@ def run(worlds, n):
     sizes.fill_(19)
 
     def separate_clear():
-        kernel("contact.tile_dat_accept.reset_program", (False,))(I, counts, sizes)
-        kernel("contact.tile_contact_slots.slot_stage_program", ("clear", 128, False))(
+        kernel("contact.dat_accept.reset_program", (False,))(I, counts, sizes)
+        kernel("contact.contact_slots.slot_stage_program", ("clear", 128, False))(
             *args, 0, 0, 1
         )
 
     compare(
         separate_clear,
         lambda: kernel(
-            "contact.tile_contact_slots.slot_stage_program", ("clear_reset", 128, False)
+            "contact.contact_slots.slot_stage_program", ("clear_reset", 128, False)
         )(*args, 0, 0, 1),
         args + [sizes],
     )

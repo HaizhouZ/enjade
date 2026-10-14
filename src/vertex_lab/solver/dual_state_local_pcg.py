@@ -1,7 +1,7 @@
 """Dual trial/anchor lifecycle around the PCG local solver."""
 
 import torch
-from vertex_lab.solver.compact_local_pcg import install_local_pcg
+from vertex_lab.solver.pcg import install_local_pcg
 from vertex_lab.aot.kernel_api import make_dual_state
 from vertex_lab.aot.kernel_api import make_vertex_complete
 from vertex_lab.contact.dat import RetainedDAT

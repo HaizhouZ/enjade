@@ -8,8 +8,8 @@ import torch
 
 sys.path.insert(0, "src")
 from vertex_lab.common.fields import Field
-from vertex_lab.aot.tile_backend import jit
-from vertex_lab.contact.tile_dat_accept import (
+from vertex_lab.aot.backend import jit
+from vertex_lab.contact.dat_accept import (
     pairs_program,
     vectors_program,
     relax_program,

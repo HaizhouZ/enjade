@@ -69,8 +69,8 @@ def main():
             for path in (
                 Path(__file__),
                 Path(__file__).with_name("scenes.py"),
-                Path("src/vertex_lab/common/tile_math.py"),
-                Path("src/vertex_lab/solver/tile_local_pcg.py"),
+                Path("src/vertex_lab/common/math.py"),
+                Path("src/vertex_lab/solver/local_pcg.py"),
             )
         },
         executed_steps=steps,

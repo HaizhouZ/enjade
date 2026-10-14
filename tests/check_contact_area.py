@@ -13,7 +13,7 @@ from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.model import ContactSettings
 from vertex_lab.common.packing import incidence
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.tile_contact_area import make_contact_area
+from vertex_lab.aot.kernel_api import make_contact_area
 
 
 def fixture(duplicate):
@@ -191,9 +191,9 @@ def main():
 
 # The plane path does not use the mesh-contact response buffer. Verify its
 # actual force/Hessian macro independently, including a nonzero multiplier.
-from vertex_lab.aot.tile_backend import jit
-from vertex_lab.assembly.tile_plane_store import plane_force
-from vertex_lab.common.tile_types import PlaneContacts, LocalSystem
+from vertex_lab.aot.backend import jit
+from vertex_lab.assembly.plane_store import plane_force
+from vertex_lab.common.types import PlaneContacts, LocalSystem
 import tilelang.language.common as T
 
 

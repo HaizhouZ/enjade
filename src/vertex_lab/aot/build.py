@@ -33,7 +33,7 @@ def main():
     )
     args = p.parse_args()
     import tilelang
-    from vertex_lab.aot.tile_backend import _compile_flags, _pass_configs
+    from vertex_lab.aot.backend import _compile_flags, _pass_configs
     from vertex_lab.aot.inventory import inventory
     import importlib
 

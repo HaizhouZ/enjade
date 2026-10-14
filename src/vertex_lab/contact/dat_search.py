@@ -14,7 +14,7 @@ from vertex_lab.aot.kernel_api import (
 )
 import torch
 from dataclasses import fields
-from vertex_lab.common.tile_types import ContactSlots
+from vertex_lab.common.types import ContactSlots
 from vertex_lab.common.fields import Field
 from vertex_lab.aot.kernel_api import (
     retained_make_group_commit as make_group_commit,
@@ -25,7 +25,7 @@ from vertex_lab.aot.kernel_api import (
 )
 import numpy as np
 from vertex_lab.aot.kernel_api import retained_CacheGuard as CacheGuard
-from vertex_lab.common.tile_types import GeometryState
+from vertex_lab.common.types import GeometryState
 
 
 class GroupedCache:

@@ -11,8 +11,8 @@ import tilelang.language as T
 from vertex_lab.model.body_model import rotation
 from vertex_lab.model.primitive import ConvexPolyhedron
 from vertex_lab.model.primitive import Primitive, pack_shapes
-from vertex_lab.aot.tile_backend import jit
-from vertex_lab.contact.tile_shape import pair_distance
+from vertex_lab.aot.backend import jit
+from vertex_lab.contact.shape import pair_distance
 
 
 @jit

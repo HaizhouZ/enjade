@@ -1,92 +1,88 @@
 [
   {
-    "operation": "assembly.tile_plane_store.plane_table_program",
+    "operation": "assembly.plane_store.plane_table_program",
     "choices": []
   },
   {
-    "operation": "assembly.tile_plane_store.plane_count_program",
+    "operation": "assembly.plane_store.plane_count_program",
     "choices": []
   },
   {
-    "operation": "solver.tile_local_pcg.contact_action_program",
+    "operation": "contact.contact_identity.response_publish_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_contact_identity.response_publish_program",
+    "operation": "model.material_tables.material_tables_program",
     "choices": []
   },
   {
-    "operation": "model.tile_material_tables.material_tables_program",
-    "choices": []
-  },
-  {
-    "operation": "model.tile_material_state.material_state_program",
+    "operation": "model.material_tables.material_state_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "solver.tile_runtime.health_program",
+    "operation": "solver.integration.health_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_response_program",
+    "operation": "contact.contact_slots.slot_response_program",
     "choices": [
       128
     ]
   },
   {
-    "operation": "contact.tile_contact_area.contact_area_program",
+    "operation": "contact.contact_area.contact_area_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_contact_index.prefix_tiles_program",
+    "operation": "contact.contact_index.prefix_tiles_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "contact.tile_contact_index.prefix_totals_program",
+    "operation": "contact.contact_index.prefix_totals_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_contact_index.prefix_add_program",
+    "operation": "contact.contact_index.prefix_add_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "contact.tile_contact_index.refresh_tiles_program",
+    "operation": "contact.contact_index.refresh_tiles_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "contact.tile_contact_index.refresh_scan_program",
+    "operation": "contact.contact_index.refresh_scan_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_contact_index.refresh_scatter_program",
+    "operation": "contact.contact_index.refresh_scatter_program",
     "choices": [
       128
     ]
   },
   {
-    "operation": "model.tile_material_tables.material_prior_program",
+    "operation": "model.material_tables.material_prior_program",
     "choices": [
       "uint16"
     ]
   },
   {
-    "operation": "model.tile_material_tables.material_prior_program",
+    "operation": "model.material_tables.material_prior_program",
     "choices": [
       "uint32"
     ]
   },
   {
-    "operation": "solver.tile_compact_apply.compact_apply_program",
+    "operation": "solver.apply.compact_apply_program",
     "choices": [
       false,
       32,
@@ -94,7 +90,7 @@
     ]
   },
   {
-    "operation": "solver.tile_indexed_apply.indexed_apply_program",
+    "operation": "solver.apply.indexed_apply_program",
     "choices": [
       false,
       8,
@@ -102,13 +98,13 @@
     ]
   },
   {
-    "operation": "contact.tile_contact_geometry.persistent_geometry_program",
+    "operation": "contact.contact_geometry.persistent_geometry_program",
     "choices": [
       false
     ]
   },
   {
-    "operation": "solver.tile_compact_apply.compact_apply_program",
+    "operation": "solver.apply.compact_apply_program",
     "choices": [
       true,
       32,
@@ -116,7 +112,7 @@
     ]
   },
   {
-    "operation": "solver.tile_indexed_apply.indexed_apply_program",
+    "operation": "solver.apply.indexed_apply_program",
     "choices": [
       true,
       8,
@@ -124,56 +120,56 @@
     ]
   },
   {
-    "operation": "solver.tile_runtime.state_program",
+    "operation": "solver.integration.state_program",
     "choices": [
       "predict",
       256
     ]
   },
   {
-    "operation": "solver.tile_runtime.state_program",
+    "operation": "solver.integration.state_program",
     "choices": [
       "reference",
       256
     ]
   },
   {
-    "operation": "solver.tile_runtime.state_program",
+    "operation": "solver.integration.state_program",
     "choices": [
       "velocity",
       256
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "clear",
       128
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "retire",
       128
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "birth",
       128
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "finish",
       128
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_query_program",
+    "operation": "contact.dat_queries.group_query_program",
     "choices": [
       0,
       false,
@@ -181,7 +177,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.refit_program",
+    "operation": "contact.spatial.refit_program",
     "choices": [
       0,
       false,
@@ -189,7 +185,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_query_program",
+    "operation": "contact.dat_queries.group_query_program",
     "choices": [
       0,
       true,
@@ -197,7 +193,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.refit_program",
+    "operation": "contact.spatial.refit_program",
     "choices": [
       0,
       true,
@@ -205,7 +201,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_query_program",
+    "operation": "contact.dat_queries.group_query_program",
     "choices": [
       1,
       false,
@@ -213,7 +209,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.refit_program",
+    "operation": "contact.spatial.refit_program",
     "choices": [
       1,
       false,
@@ -221,7 +217,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_query_program",
+    "operation": "contact.dat_queries.group_query_program",
     "choices": [
       1,
       true,
@@ -229,7 +225,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.refit_program",
+    "operation": "contact.spatial.refit_program",
     "choices": [
       1,
       true,
@@ -237,7 +233,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "prediction",
       128,
@@ -246,7 +242,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "continue",
       128,
@@ -255,7 +251,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "final",
       128,
@@ -264,7 +260,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "prediction",
       128,
@@ -273,7 +269,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "dual",
       128,
@@ -282,155 +278,155 @@
     ]
   },
   {
-    "operation": "model.tile_joint.joint_state_program",
+    "operation": "model.joint.joint_state_program",
     "choices": [
       "begin"
     ]
   },
   {
-    "operation": "model.tile_joint.joint_state_program",
+    "operation": "model.joint.joint_state_program",
     "choices": [
       "prepare"
     ]
   },
   {
-    "operation": "model.tile_joint.joint_state_program",
+    "operation": "model.joint.joint_state_program",
     "choices": [
       "dual"
     ]
   },
   {
-    "operation": "model.tile_joint.joint_state_program",
+    "operation": "model.joint.joint_state_program",
     "choices": [
       "commit"
     ]
   },
   {
-    "operation": "model.tile_joint.joint_contribute_program",
+    "operation": "model.joint.joint_contribute_program",
     "choices": [
       "init"
     ]
   },
   {
-    "operation": "model.tile_joint.joint_contribute_program",
+    "operation": "model.joint.joint_contribute_program",
     "choices": [
       "action"
     ]
   },
   {
-    "operation": "model.tile_body_local.body_reduce_program",
+    "operation": "model.body_local.body_reduce_program",
     "choices": [
       "init",
       false
     ]
   },
   {
-    "operation": "model.tile_body_state.body_state_program",
+    "operation": "model.body_state.body_state_program",
     "choices": [
       "begin"
     ]
   },
   {
-    "operation": "model.tile_body_state.body_state_program",
+    "operation": "model.body_state.body_state_program",
     "choices": [
       "trial"
     ]
   },
   {
-    "operation": "model.tile_body_state.body_state_program",
+    "operation": "model.body_state.body_state_program",
     "choices": [
       "motion"
     ]
   },
   {
-    "operation": "model.tile_body_state.body_state_program",
+    "operation": "model.body_state.body_state_program",
     "choices": [
       "anchor"
     ]
   },
   {
-    "operation": "model.tile_body_state.body_state_program",
+    "operation": "model.body_state.body_state_program",
     "choices": [
       "commit"
     ]
   },
   {
-    "operation": "solver.tile_dual_local_pcg.dual_state_program",
+    "operation": "solver.dual_state.dual_state_program",
     "choices": [
       "trial_step",
       128
     ]
   },
   {
-    "operation": "solver.tile_dual_local_pcg.dual_state_program",
+    "operation": "solver.dual_state.dual_state_program",
     "choices": [
       "trial_bind",
       128
     ]
   },
   {
-    "operation": "solver.tile_dual_local_pcg.dual_state_program",
+    "operation": "solver.dual_state.dual_state_program",
     "choices": [
       "anchor_bind",
       128
     ]
   },
   {
-    "operation": "solver.tile_dual_local_pcg.dual_state_program",
+    "operation": "solver.dual_state.dual_state_program",
     "choices": [
       "anchor_accept",
       128
     ]
   },
   {
-    "operation": "solver.tile_dual_local_pcg.dual_state_program",
+    "operation": "solver.dual_state.dual_state_program",
     "choices": [
       "commit",
       128
     ]
   },
   {
-    "operation": "solver.tile_runtime.state_program",
+    "operation": "solver.integration.state_program",
     "choices": [
       "drive",
       256
     ]
   },
   {
-    "operation": "contact.tile_grouped_cache.group_commit_program",
+    "operation": "contact.grouped_cache.group_commit_program",
     "choices": [
       false,
       128
     ]
   },
   {
-    "operation": "contact.tile_grouped_cache.group_prefix_program",
+    "operation": "contact.grouped_cache.group_prefix_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "contact.tile_grouped_cache.group_scatter_program",
+    "operation": "contact.grouped_cache.group_scatter_program",
     "choices": [
       false,
       128
     ]
   },
   {
-    "operation": "contact.tile_grouped_cache.group_filter_program",
+    "operation": "contact.grouped_cache.group_filter_program",
     "choices": [
       false,
       128
     ]
   },
   {
-    "operation": "contact.tile_search_guard.guard_tiles_program",
+    "operation": "contact.search_guard.guard_tiles_program",
     "choices": [
       128
     ]
   },
   {
-    "operation": "contact.tile_search_cache.group_query_program",
+    "operation": "contact.search_cache.group_query_program",
     "choices": [
       0,
       false,
@@ -438,21 +434,21 @@
     ]
   },
   {
-    "operation": "contact.tile_search_cache.group_pair_filter_program",
+    "operation": "contact.search_cache.group_pair_filter_program",
     "choices": [
       0,
       128
     ]
   },
   {
-    "operation": "contact.tile_search_cache.query_grow_program",
+    "operation": "contact.search_cache.query_grow_program",
     "choices": [
       0,
       128
     ]
   },
   {
-    "operation": "contact.tile_search_cache.query_refit_program",
+    "operation": "contact.search_cache.query_refit_program",
     "choices": [
       0,
       false,
@@ -460,7 +456,7 @@
     ]
   },
   {
-    "operation": "contact.tile_search_cache.group_query_program",
+    "operation": "contact.search_cache.group_query_program",
     "choices": [
       1,
       false,
@@ -468,21 +464,21 @@
     ]
   },
   {
-    "operation": "contact.tile_search_cache.group_pair_filter_program",
+    "operation": "contact.search_cache.group_pair_filter_program",
     "choices": [
       1,
       128
     ]
   },
   {
-    "operation": "contact.tile_search_cache.query_grow_program",
+    "operation": "contact.search_cache.query_grow_program",
     "choices": [
       1,
       128
     ]
   },
   {
-    "operation": "contact.tile_search_cache.query_refit_program",
+    "operation": "contact.search_cache.query_refit_program",
     "choices": [
       1,
       false,
@@ -490,94 +486,88 @@
     ]
   },
   {
-    "operation": "assembly.tile_compact_material.generic_local_program",
+    "operation": "assembly.compact_material.generic_local_program",
     "choices": [
       "uint16",
       3,
-      false,
-      false,
-      false,
-      2,
-      false,
       8,
       2,
-      "",
       false,
       1
     ]
   },
   {
-    "operation": "contact.tile_vbd_dat.parallel_dat_program",
+    "operation": "contact.vbd_dat.parallel_dat_program",
     "choices": [
       true,
       32
     ]
   },
   {
-    "operation": "contact.tile_vbd_dat.parallel_dat_program",
+    "operation": "contact.vbd_dat.parallel_dat_program",
     "choices": [
       false,
       32
     ]
   },
   {
-    "operation": "contact.tile_contact_geometry.prediction_geometry_program",
+    "operation": "contact.contact_geometry.prediction_geometry_program",
     "choices": [
       0,
       128
     ]
   },
   {
-    "operation": "contact.tile_contact_geometry.prediction_geometry_program",
+    "operation": "contact.contact_geometry.prediction_geometry_program",
     "choices": [
       1,
       128
     ]
   },
   {
-    "operation": "contact.tile_vbd_dat.final_dat_program",
+    "operation": "contact.vbd_dat.final_dat_program",
     "choices": [
       32
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.predict_planes_program",
+    "operation": "solver.vertex_kernels.predict_planes_program",
     "choices": [
       1,
       256
     ]
   },
   {
-    "operation": "contact.tile_search_guard.coverage_publish_program",
+    "operation": "contact.search_guard.coverage_publish_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_contact_index.serial_contact_order_program",
+    "operation": "contact.contact_index.serial_contact_order_program",
     "choices": [
       128
     ]
   },
   {
-    "operation": "model.tile_body_local.body_chunks_program",
+    "operation": "model.body_local.body_chunks_program",
     "choices": [
       "init",
       false
     ]
   },
   {
-    "operation": "model.tile_body_state.body_points_program",
+    "operation": "model.body_state.body_points_program",
     "choices": [
       "publish"
     ]
   },
   {
-    "operation": "model.tile_body_state.body_points_program",
+    "operation": "model.body_state.body_points_program",
     "choices": [
       "curve"
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       0,
       true,
@@ -586,7 +576,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       0,
       false,
@@ -595,7 +585,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       1,
       true,
@@ -604,7 +594,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       1,
       false,
@@ -613,33 +603,33 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_cache.group_commit_program",
+    "operation": "contact.dat_cache.group_commit_program",
     "choices": [
       false,
       128
     ]
   },
   {
-    "operation": "contact.tile_dat_cache.group_prefix_tiles_program",
+    "operation": "contact.dat_cache.group_prefix_tiles_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "contact.tile_dat_cache.group_prefix_offsets_program",
+    "operation": "contact.dat_cache.group_prefix_offsets_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "contact.tile_dat_cache.group_scatter_program",
+    "operation": "contact.dat_cache.group_scatter_program",
     "choices": [
       false,
       128
     ]
   },
   {
-    "operation": "contact.tile_dat_cache.group_filter_program",
+    "operation": "contact.dat_cache.group_filter_program",
     "choices": [
       false,
       128,
@@ -647,7 +637,7 @@
     ]
   },
   {
-    "operation": "contact.tile_search_guard.dat_guard_tiles_program",
+    "operation": "contact.search_guard.dat_guard_tiles_program",
     "choices": [
       256,
       true,
@@ -655,7 +645,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_pair_filter_program",
+    "operation": "contact.dat_queries.group_pair_filter_program",
     "choices": [
       0,
       128,
@@ -663,7 +653,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_program",
+    "operation": "contact.dat_queries.query_grow_program",
     "choices": [
       0,
       128,
@@ -671,7 +661,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       false,
@@ -680,7 +670,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_pair_filter_program",
+    "operation": "contact.dat_queries.group_pair_filter_program",
     "choices": [
       1,
       128,
@@ -688,7 +678,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_program",
+    "operation": "contact.dat_queries.query_grow_program",
     "choices": [
       1,
       128,
@@ -696,7 +686,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       false,
@@ -705,23 +695,23 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.vectors_program",
+    "operation": "contact.dat_accept.vectors_program",
     "choices": [
       "initialize"
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.vectors_program",
+    "operation": "contact.dat_accept.vectors_program",
     "choices": [
       "planes"
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.relax_program",
+    "operation": "contact.dat_accept.relax_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_dat_geometry.prediction_geometry_program",
+    "operation": "contact.dat_geometry.prediction_geometry_program",
     "choices": [
       0,
       128,
@@ -731,7 +721,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_geometry.prediction_geometry_program",
+    "operation": "contact.dat_geometry.prediction_geometry_program",
     "choices": [
       1,
       128,
@@ -741,98 +731,98 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.reset_program",
+    "operation": "contact.dat_accept.reset_program",
     "choices": [
       true
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.reset_program",
+    "operation": "contact.dat_accept.reset_program",
     "choices": [
       false
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.header_program",
+    "operation": "contact.dat_accept.header_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_contact_identity.response_geometry_program",
+    "operation": "contact.contact_identity.response_geometry_program",
     "choices": [
       -1,
       false
     ]
   },
   {
-    "operation": "model.tile_mpm_lite.unload_program",
+    "operation": "model.mpm_kernels.unload_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_lite.centers_program",
+    "operation": "model.mpm_kernels.centers_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_lite.nodes_program",
+    "operation": "model.mpm_kernels.nodes_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_lite.integrate_program",
+    "operation": "model.mpm_kernels.integrate_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_lite.load_centers_program",
+    "operation": "model.mpm_kernels.load_centers_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_lite.load_program",
+    "operation": "model.mpm_kernels.load_program",
     "choices": [
       false
     ]
   },
   {
-    "operation": "contact.tile_contact_index.stage_survivors_program",
+    "operation": "contact.contact_index.stage_survivors_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_contact_index.parallel_contact_order_program",
+    "operation": "contact.contact_index.parallel_contact_order_program",
     "choices": []
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "trial_step",
       256
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_bind",
       256
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_accept",
       256
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "commit",
       256
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_small_program",
+    "operation": "contact.dat_queries.query_grow_small_program",
     "choices": [
       0,
       true,
@@ -840,7 +830,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_small_program",
+    "operation": "contact.dat_queries.query_grow_small_program",
     "choices": [
       1,
       true,
@@ -848,108 +838,96 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.prepare_program",
+    "operation": "contact.dat_accept.prepare_program",
     "choices": [
       256,
       false
     ]
   },
   {
-    "operation": "assembly.tile_compact_material.generic_local_program",
+    "operation": "assembly.compact_material.generic_local_program",
     "choices": [
       "uint16",
       0,
-      false,
-      false,
-      false,
-      2,
-      false,
       8,
       2,
-      "",
       false,
       1
     ]
   },
   {
-    "operation": "model.tile_mpm_fem.embedding_program",
+    "operation": "model.mpm_fem.embedding_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_fem.hex_tangent_program",
+    "operation": "model.mpm_fem.hex_tangent_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_fem.surface_condense_program",
+    "operation": "model.mpm_fem.surface_condense_program",
     "choices": [
       false
     ]
   },
   {
-    "operation": "model.tile_mpm_fem.surface_condense_program",
+    "operation": "model.mpm_fem.surface_condense_program",
     "choices": [
       true
     ]
   },
   {
-    "operation": "model.tile_mpm_fem.hex_accumulate_program",
+    "operation": "model.mpm_fem.hex_accumulate_program",
     "choices": [
       false
     ]
   },
   {
-    "operation": "model.tile_mpm_fem.hex_accumulate_program",
+    "operation": "model.mpm_fem.hex_accumulate_program",
     "choices": [
       true
     ]
   },
   {
-    "operation": "model.tile_mpm_fem.lift_direction_program",
+    "operation": "model.mpm_fem.lift_direction_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_fem.products_program",
+    "operation": "model.mpm_fem.products_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_fem.hex_step_bound_program",
+    "operation": "model.mpm_fem.hex_step_bound_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_fem.scale_step_program",
+    "operation": "model.mpm_fem.scale_step_program",
     "choices": []
   },
   {
-    "operation": "model.tile_mpm_fem.bridge_state_program",
+    "operation": "model.mpm_fem.bridge_state_program",
     "choices": [
       false
     ]
   },
   {
-    "operation": "model.tile_mpm_fem.bridge_state_program",
+    "operation": "model.mpm_fem.bridge_state_program",
     "choices": [
       true
     ]
   },
   {
-    "operation": "assembly.tile_compact_material.generic_local_program",
+    "operation": "assembly.compact_material.generic_local_program",
     "choices": [
       "uint16",
       3,
-      false,
-      false,
-      false,
-      2,
-      false,
       8,
       2,
-      "",
       false,
       8
     ]
   },
   {
-    "operation": "contact.tile_search_guard.dat_guard_tiles_program",
+    "operation": "contact.search_guard.dat_guard_tiles_program",
     "choices": [
       32,
       true,
@@ -957,100 +935,88 @@
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "trial_step",
       32
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_bind",
       32
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_accept",
       32
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "commit",
       32
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       32
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.prepare_program",
+    "operation": "contact.dat_accept.prepare_program",
     "choices": [
       32,
       false
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.prepare_program",
+    "operation": "contact.dat_accept.prepare_program",
     "choices": [
       32,
       true
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.empty_refresh_program",
+    "operation": "contact.dat_accept.empty_refresh_program",
     "choices": []
   },
   {
-    "operation": "assembly.tile_compact_material.generic_local_program",
+    "operation": "assembly.compact_material.generic_local_program",
     "choices": [
       "uint16",
       4,
-      false,
-      false,
-      false,
-      2,
-      false,
       8,
       2,
-      "",
       false,
       1
     ]
   },
   {
-    "operation": "assembly.tile_compact_material.generic_local_program",
+    "operation": "assembly.compact_material.generic_local_program",
     "choices": [
       "uint16",
       7,
-      false,
-      false,
-      false,
-      2,
-      false,
       8,
       2,
-      "",
       false,
       1
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.predict_planes_program",
+    "operation": "solver.vertex_kernels.predict_planes_program",
     "choices": [
       0,
       256
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       0,
       true,
@@ -1059,7 +1025,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       0,
       false,
@@ -1068,7 +1034,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       1,
       true,
@@ -1077,7 +1043,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       1,
       false,
@@ -1086,7 +1052,7 @@
     ]
   },
   {
-    "operation": "contact.tile_search_guard.dat_guard_tiles_program",
+    "operation": "contact.search_guard.dat_guard_tiles_program",
     "choices": [
       256,
       false,
@@ -1094,7 +1060,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_program",
+    "operation": "contact.dat_queries.query_grow_program",
     "choices": [
       0,
       128,
@@ -1102,7 +1068,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       false,
@@ -1111,7 +1077,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_program",
+    "operation": "contact.dat_queries.query_grow_program",
     "choices": [
       1,
       128,
@@ -1119,7 +1085,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       false,
@@ -1128,57 +1094,52 @@
     ]
   },
   {
-    "operation": "assembly.tile_compact_material.generic_local_program",
+    "operation": "assembly.compact_material.generic_local_program",
     "choices": [
       "uint16",
       3,
-      false,
-      false,
-      false,
-      2,
-      false,
       8,
       2,
-      "",
-      false
+      false,
+      1
     ]
   },
   {
-    "operation": "solver.tile_outer_gate.outer_metrics_program",
+    "operation": "solver.convergence.outer_metrics_program",
     "choices": []
   },
   {
-    "operation": "solver.tile_outer_gate.outer_control_program",
+    "operation": "solver.convergence.outer_control_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_contact_index.reuse_refresh_tiles_program",
+    "operation": "contact.contact_index.reuse_refresh_tiles_program",
     "choices": [
       256
     ]
   },
   {
-    "operation": "contact.tile_contact_index.reuse_refresh_scan_program",
+    "operation": "contact.contact_index.reuse_refresh_scan_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_contact_index.reuse_refresh_scatter_program",
+    "operation": "contact.contact_index.reuse_refresh_scatter_program",
     "choices": [
       128
     ]
   },
   {
-    "operation": "contact.tile_contact_index.reuse_serial_contact_order_program",
+    "operation": "contact.contact_index.reuse_serial_contact_order_program",
     "choices": [
       128
     ]
   },
   {
-    "operation": "contact.tile_contact_index.reuse_parallel_contact_order_program",
+    "operation": "contact.contact_index.reuse_parallel_contact_order_program",
     "choices": []
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "dual_anchor",
       128,
@@ -1187,7 +1148,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_warp_program",
+    "operation": "contact.dat_queries.query_grow_warp_program",
     "choices": [
       0,
       128,
@@ -1195,7 +1156,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_warp_program",
+    "operation": "contact.dat_queries.query_grow_warp_program",
     "choices": [
       0,
       128,
@@ -1203,7 +1164,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_warp_program",
+    "operation": "contact.dat_queries.query_grow_warp_program",
     "choices": [
       1,
       128,
@@ -1211,7 +1172,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_warp_program",
+    "operation": "contact.dat_queries.query_grow_warp_program",
     "choices": [
       1,
       128,
@@ -1219,22 +1180,22 @@
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "clear_reset",
       128
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.initialize_program",
+    "operation": "contact.dat_accept.initialize_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_dat_accept.relax_count_program",
+    "operation": "contact.dat_accept.relax_count_program",
     "choices": []
   },
   {
-    "operation": "contact.tile_search_cache.group_query_program",
+    "operation": "contact.search_cache.group_query_program",
     "choices": [
       0,
       true,
@@ -1242,7 +1203,7 @@
     ]
   },
   {
-    "operation": "contact.tile_search_cache.group_query_program",
+    "operation": "contact.search_cache.group_query_program",
     "choices": [
       1,
       true,
@@ -1250,20 +1211,14 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.prepare_program",
+    "operation": "contact.dat_accept.prepare_program",
     "choices": [
       64,
       false
     ]
   },
   {
-    "operation": "solver.tile_local_pcg.contact_action_program",
-    "choices": [
-      false
-    ]
-  },
-  {
-    "operation": "model.tile_body_local.body_chunks_program",
+    "operation": "model.body_local.body_chunks_program",
     "choices": [
       "init",
       false,
@@ -1271,32 +1226,26 @@
     ]
   },
   {
-    "operation": "solver.tile_local_pcg.contact_action_program",
+    "operation": "contact.contact_identity.response_publish_program",
     "choices": [
       true
     ]
   },
   {
-    "operation": "contact.tile_contact_identity.response_publish_program",
-    "choices": [
-      true
-    ]
-  },
-  {
-    "operation": "contact.tile_contact_slots.slot_response_program",
+    "operation": "contact.contact_slots.slot_response_program",
     "choices": [
       128,
       true
     ]
   },
   {
-    "operation": "contact.tile_contact_geometry.persistent_geometry_program",
+    "operation": "contact.contact_geometry.persistent_geometry_program",
     "choices": [
       true
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "clear",
       128,
@@ -1304,7 +1253,7 @@
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "retire",
       128,
@@ -1312,7 +1261,7 @@
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "birth",
       128,
@@ -1320,7 +1269,7 @@
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "finish",
       128,
@@ -1328,7 +1277,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_query_program",
+    "operation": "contact.dat_queries.group_query_program",
     "choices": [
       0,
       false,
@@ -1337,7 +1286,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_query_program",
+    "operation": "contact.dat_queries.group_query_program",
     "choices": [
       0,
       true,
@@ -1346,7 +1295,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_query_program",
+    "operation": "contact.dat_queries.group_query_program",
     "choices": [
       1,
       false,
@@ -1355,7 +1304,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_query_program",
+    "operation": "contact.dat_queries.group_query_program",
     "choices": [
       1,
       true,
@@ -1364,7 +1313,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "prediction",
       128,
@@ -1374,7 +1323,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "continue",
       128,
@@ -1384,7 +1333,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "final",
       128,
@@ -1394,7 +1343,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "prediction",
       128,
@@ -1404,7 +1353,7 @@
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "dual",
       128,
@@ -1414,7 +1363,7 @@
     ]
   },
   {
-    "operation": "model.tile_body_local.body_chunks_program",
+    "operation": "model.body_local.body_chunks_program",
     "choices": [
       "init",
       false,
@@ -1422,7 +1371,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       0,
       true,
@@ -1432,7 +1381,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       0,
       false,
@@ -1442,7 +1391,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       1,
       true,
@@ -1452,7 +1401,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       1,
       false,
@@ -1462,7 +1411,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_cache.group_filter_program",
+    "operation": "contact.dat_cache.group_filter_program",
     "choices": [
       false,
       128,
@@ -1471,7 +1420,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_pair_filter_program",
+    "operation": "contact.dat_queries.group_pair_filter_program",
     "choices": [
       0,
       128,
@@ -1480,7 +1429,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_program",
+    "operation": "contact.dat_queries.query_grow_program",
     "choices": [
       0,
       128,
@@ -1489,7 +1438,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       false,
@@ -1499,7 +1448,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.group_pair_filter_program",
+    "operation": "contact.dat_queries.group_pair_filter_program",
     "choices": [
       1,
       128,
@@ -1508,7 +1457,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_program",
+    "operation": "contact.dat_queries.query_grow_program",
     "choices": [
       1,
       128,
@@ -1517,7 +1466,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       false,
@@ -1527,21 +1476,21 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.vectors_program",
+    "operation": "contact.dat_accept.vectors_program",
     "choices": [
       "initialize",
       true
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.vectors_program",
+    "operation": "contact.dat_accept.vectors_program",
     "choices": [
       "planes",
       true
     ]
   },
   {
-    "operation": "contact.tile_dat_geometry.prediction_geometry_program",
+    "operation": "contact.dat_geometry.prediction_geometry_program",
     "choices": [
       0,
       128,
@@ -1552,7 +1501,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_geometry.prediction_geometry_program",
+    "operation": "contact.dat_geometry.prediction_geometry_program",
     "choices": [
       1,
       128,
@@ -1563,7 +1512,7 @@
     ]
   },
   {
-    "operation": "contact.tile_contact_identity.response_geometry_program",
+    "operation": "contact.contact_identity.response_geometry_program",
     "choices": [
       -1,
       true,
@@ -1571,14 +1520,14 @@
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       256,
       true
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_small_program",
+    "operation": "contact.dat_queries.query_grow_small_program",
     "choices": [
       0,
       true,
@@ -1587,7 +1536,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_small_program",
+    "operation": "contact.dat_queries.query_grow_small_program",
     "choices": [
       1,
       true,
@@ -1596,7 +1545,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.prepare_program",
+    "operation": "contact.dat_accept.prepare_program",
     "choices": [
       256,
       false,
@@ -1604,14 +1553,14 @@
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       32,
       true
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.prepare_program",
+    "operation": "contact.dat_accept.prepare_program",
     "choices": [
       32,
       false,
@@ -1619,7 +1568,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.prepare_program",
+    "operation": "contact.dat_accept.prepare_program",
     "choices": [
       32,
       true,
@@ -1627,7 +1576,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       0,
       true,
@@ -1637,7 +1586,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       0,
       false,
@@ -1647,7 +1596,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       1,
       true,
@@ -1657,7 +1606,7 @@
     ]
   },
   {
-    "operation": "contact.tile_spatial.dat_refit_program",
+    "operation": "contact.spatial.dat_refit_program",
     "choices": [
       1,
       false,
@@ -1667,7 +1616,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_program",
+    "operation": "contact.dat_queries.query_grow_program",
     "choices": [
       0,
       128,
@@ -1676,7 +1625,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       false,
@@ -1686,7 +1635,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_program",
+    "operation": "contact.dat_queries.query_grow_program",
     "choices": [
       1,
       128,
@@ -1695,7 +1644,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       false,
@@ -1705,13 +1654,13 @@
     ]
   },
   {
-    "operation": "solver.tile_outer_gate.outer_metrics_program",
+    "operation": "solver.convergence.outer_metrics_program",
     "choices": [
       true
     ]
   },
   {
-    "operation": "solver.tile_vertex_complete.vertex_complete_program",
+    "operation": "solver.vertex_kernels.vertex_complete_program",
     "choices": [
       "dual_anchor",
       128,
@@ -1721,7 +1670,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_warp_program",
+    "operation": "contact.dat_queries.query_grow_warp_program",
     "choices": [
       0,
       128,
@@ -1730,7 +1679,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_warp_program",
+    "operation": "contact.dat_queries.query_grow_warp_program",
     "choices": [
       0,
       128,
@@ -1739,7 +1688,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_warp_program",
+    "operation": "contact.dat_queries.query_grow_warp_program",
     "choices": [
       1,
       128,
@@ -1748,7 +1697,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_warp_program",
+    "operation": "contact.dat_queries.query_grow_warp_program",
     "choices": [
       1,
       128,
@@ -1757,7 +1706,7 @@
     ]
   },
   {
-    "operation": "contact.tile_contact_slots.slot_stage_program",
+    "operation": "contact.contact_slots.slot_stage_program",
     "choices": [
       "clear_reset",
       128,
@@ -1765,7 +1714,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_accept.prepare_program",
+    "operation": "contact.dat_accept.prepare_program",
     "choices": [
       64,
       false,
@@ -1773,175 +1722,175 @@
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "trial_step",
       64
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_bind",
       64
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_accept",
       64
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "commit",
       64
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       64,
       false
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       64,
       true
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "trial_step",
       128
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_bind",
       128
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_accept",
       128
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "commit",
       128
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       128,
       false
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       128,
       true
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "trial_step",
       512
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_bind",
       512
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_accept",
       512
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "commit",
       512
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       512,
       false
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       512,
       true
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "trial_step",
       1024
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_bind",
       1024
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "anchor_accept",
       1024
     ]
   },
   {
-    "operation": "solver.tile_dual_transition.dual_transition_program",
+    "operation": "solver.dual_state.dual_transition_program",
     "choices": [
       "commit",
       1024
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       1024,
       false
     ]
   },
   {
-    "operation": "solver.tile_outer_finish.outer_finish_program",
+    "operation": "solver.convergence.outer_finish_program",
     "choices": [
       1024,
       true
     ]
   },
   {
-    "operation": "contact.tile_search_cache.query_refit_program",
+    "operation": "contact.search_cache.query_refit_program",
     "choices": [
       0,
       true,
@@ -1949,7 +1898,7 @@
     ]
   },
   {
-    "operation": "contact.tile_search_cache.query_refit_program",
+    "operation": "contact.search_cache.query_refit_program",
     "choices": [
       1,
       true,
@@ -1957,7 +1906,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       false,
@@ -1967,7 +1916,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       false,
@@ -1977,7 +1926,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       true,
@@ -1987,7 +1936,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       true,
@@ -1997,7 +1946,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       true,
@@ -2007,7 +1956,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       0,
       true,
@@ -2017,7 +1966,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       false,
@@ -2027,7 +1976,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       false,
@@ -2037,7 +1986,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       true,
@@ -2047,7 +1996,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       true,
@@ -2057,7 +2006,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       true,
@@ -2067,7 +2016,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_refit_program",
+    "operation": "contact.dat_queries.query_refit_program",
     "choices": [
       1,
       true,
@@ -2077,24 +2026,18 @@
     ]
   },
   {
-    "operation": "assembly.tile_compact_material.generic_local_program",
+    "operation": "assembly.compact_material.generic_local_program",
     "choices": [
       "uint16",
       1,
-      false,
-      false,
-      false,
-      2,
-      false,
       8,
       2,
-      "",
       false,
       1
     ]
   },
   {
-    "operation": "contact.tile_search_guard.dat_guard_tiles_program",
+    "operation": "contact.search_guard.dat_guard_tiles_program",
     "choices": [
       256,
       true,
@@ -2102,7 +2045,7 @@
     ]
   },
   {
-    "operation": "contact.tile_search_guard.dat_guard_tiles_program",
+    "operation": "contact.search_guard.dat_guard_tiles_program",
     "choices": [
       32,
       true,
@@ -2110,7 +2053,7 @@
     ]
   },
   {
-    "operation": "contact.tile_search_guard.dat_guard_tiles_program",
+    "operation": "contact.search_guard.dat_guard_tiles_program",
     "choices": [
       256,
       false,
@@ -2118,7 +2061,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_small_program",
+    "operation": "contact.dat_queries.query_grow_small_program",
     "choices": [
       0,
       false,
@@ -2127,7 +2070,7 @@
     ]
   },
   {
-    "operation": "contact.tile_dat_search.query_grow_small_program",
+    "operation": "contact.dat_queries.query_grow_small_program",
     "choices": [
       1,
       false,
@@ -2136,7 +2079,7 @@
     ]
   },
   {
-    "operation": "contact.tile_contact_identity.response_geometry_program",
+    "operation": "contact.contact_identity.response_geometry_program",
     "choices": [
       -1,
       false,
@@ -2145,7 +2088,7 @@
     "name": "response_geometry_dat_0"
   },
   {
-    "operation": "contact.tile_contact_identity.response_geometry_program",
+    "operation": "contact.contact_identity.response_geometry_program",
     "choices": [
       -1,
       true,

@@ -40,7 +40,7 @@ def check(library, analytic, area):
     old_kernel = local.kernels["contact_response"]
     jobs = max((sim.worlds[0].n + 127) // 128, min((1024 + 127) // 128, 128 // 8))
     oracle = bind(
-        library.resolve("contact.tile_contact_slots.slot_response_program", (128, analytic)),
+        library.resolve("contact.contact_slots.slot_response_program", (128, analytic)),
         scalars=(jobs,),
     )
     checked, births, survivors = 0, 0, 0

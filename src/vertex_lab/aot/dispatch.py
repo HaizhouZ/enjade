@@ -67,7 +67,7 @@ class Program:
         # Reached only by explicit developer opt-in, never missing-artifact fallback.
         import importlib
 
-        backend = importlib.import_module("vertex_lab.aot.tile_backend")
+        backend = importlib.import_module("vertex_lab.aot.backend")
         factory = getattr(
             importlib.import_module("vertex_lab." + self.module), self.factory
         )

@@ -229,7 +229,7 @@ def main():
         fold_release_s=3.5,
         source_hashes={
             s: hashlib.sha256((a.source / "vertex_lab" / s).read_bytes()).hexdigest()
-            for s in ("common/tile_math.py", "solver/tile_local_pcg.py", "solver/dual_state_local_pcg.py")
+            for s in ("common/math.py", "solver/pcg.py", "solver/dual_state_local_pcg.py")
         },
     )
     m.save(out / "model.npz")

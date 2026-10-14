@@ -2,7 +2,7 @@
 // Numeric and RF formulas are shared with the existing BSR implementation.
 #include <cuda_runtime.h>
 #include <cmath>
-// Shared production assembly geometry. Formulas follow tile_math and tile_contact_slots.
+// Shared production assembly geometry. Formulas follow common/math.py and contact/contact_slots.py.
 struct Element { int v[4],kind,prior,flags; float rest[4],c[5],measure; };
 struct Assembly {
  const Element* elements; const int *offsets,*inc,*dest;

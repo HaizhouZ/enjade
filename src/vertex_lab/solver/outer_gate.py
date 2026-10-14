@@ -50,10 +50,10 @@ class OuterGate:
             if len(self.local.local_names) > 1
             else None
         )
-        self.measure_kernel = _programs["solver.tile_outer_gate.outer_metrics_program"](
+        self.measure_kernel = _programs["solver.convergence.outer_metrics_program"](
             w.model.analytic_collision
         )
-        self.control_kernel = _programs["solver.tile_outer_gate.outer_control_program"]()
+        self.control_kernel = _programs["solver.convergence.outer_control_program"]()
         slots = b.contact_slots.tensors
         plane = owner.complete.plane
         j = owner.bodies.joints if owner.bodies is not None else None

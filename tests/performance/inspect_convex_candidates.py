@@ -12,8 +12,8 @@ import torch
 import tilelang.language as T
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
-from vertex_lab.contact.tile_shape import pair_distance
-from vertex_lab.aot.tile_backend import jit
+from vertex_lab.contact.shape import pair_distance
+from vertex_lab.aot.backend import jit
 
 
 @jit

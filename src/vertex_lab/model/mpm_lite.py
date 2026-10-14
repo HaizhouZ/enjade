@@ -245,7 +245,7 @@ class MPMLite:
             state = (*state, self.plastic_volume)
         if self.fem_contact is not None:
             state = (*state, *self.fem_contact.state_tensors())
-        from vertex_lab.common.storage_snapshot import snapshot_storages
+        from vertex_lab.common.packing import snapshot_storages
 
         saved = snapshot_storages(state)
         self._step()

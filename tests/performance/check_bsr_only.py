@@ -132,7 +132,7 @@ def run():
             (
                 "tile_local_rf.",
                 "tile_local_resident.",
-                "solver.tile_local_pcg.local_",
+                "solver.local_pcg.local_",
                 "tile_body_action.",
             )
         )

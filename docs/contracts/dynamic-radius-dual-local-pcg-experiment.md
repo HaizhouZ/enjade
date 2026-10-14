@@ -8,7 +8,7 @@ The single retained dual-state PCG DAT path, selected by the user (2026-10-02). 
 4. Alias native batch buffers directly; no world replication/repacking or old PCG executor. Contact slots and material caches remain owned by current native runtime. The experiment registers its mutable retained-search buffers under dual-state storage for graph capture restoration.
 5. Validate actual D/norm binding, fixed-anchor changing-trial coverage, retained same-candidate relative-acceptance oracle, trial/history isolation, one prediction plus one DAT per outer, contact on anchor, world failure isolation, and eager/graph replay. Nsight only for timing: paired restored original-grasp-v3 frame109, dt1/120,20x5,W1/W8,capacity262144, identical inputs except DAT owner. Report nonlinear trajectory differences without claiming equal outputs or equal grasp quality.
 
-The active DAT owner is `src/vertex_lab/contact/dat.py`, with search in `dat_search.py` and numerical kernels in `tile_dat_*.py` in the same directory. It accepts a native runtime batch only; the retired standalone-workspace adapter is removed.
+The active DAT owner is `src/vertex_lab/contact/dat.py`, with search in `dat_search.py` and numerical kernels in `dat_*.py` in the same directory. It accepts a native runtime batch only; the retired standalone-workspace adapter is removed.
 
 2026-10-03授权小几何布局(n<=1024)的候选行调度优化：缓存commit/scatter/filter、pair过滤、候选几何及DAT截断保留同一输入范围/原公式/发布边界，固定任务块以候选容量及world数提供足够并行度，容量内最多约128块/批。不调整搜索margin、motion范围、缓存失效判据、FEM材料调度或跳过零响应。工作队列次序可变化，身份排序后的物理计算和重复确定性必须保持。大布局保持原调度。
 

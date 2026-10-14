@@ -11,7 +11,7 @@ from vertex_lab.aot.kernel_api import (
 from vertex_lab.aot.kernel_api import make_prediction_geometry
 import torch
 from dataclasses import dataclass, fields
-from vertex_lab.common.tile_types import ContactSlots
+from vertex_lab.common.types import ContactSlots
 from vertex_lab.common.fields import Field
 from vertex_lab.aot.kernel_api import (
     make_group_commit,
@@ -21,7 +21,7 @@ from vertex_lab.aot.kernel_api import (
 )
 import numpy as np
 from vertex_lab.aot.kernel_api import CacheGuard
-from vertex_lab.common.tile_types import GeometryState
+from vertex_lab.common.types import GeometryState
 
 
 @dataclass

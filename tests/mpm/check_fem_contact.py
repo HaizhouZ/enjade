@@ -7,11 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 import numpy as np
 import torch
-from vertex_lab.model.tile_mpm_fem import (
-    make_embedding,
-    make_embedding_apply,
-    make_hex_tangent,
-)
+from vertex_lab.aot.kernel_api import make_embedding, make_embedding_apply, make_hex_tangent
 
 
 def main():

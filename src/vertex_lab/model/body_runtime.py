@@ -146,7 +146,14 @@ class RigidBodies:
 
     def bind_pcg(self, pcg):
         self.pcg = pcg
-        self.local_owner.values["offset"] = pcg.body_product_offset
+        # The rigid initializer uses rf=False; satisfy its explicit ABI with
+        # existing solver storage views, without separate dummy allocations.
+        self.local_owner.values.update(
+            offset=pcg.body_product_offset,
+            RFHistory=pcg.history[:1, :1, :1],
+            RFImage=pcg.action[:1, :1, :1],
+            RFSeed=pcg.products[:1, :1, :1],
+        )
         self.reduce_config = dict(
             worlds=self.worlds,
             bodies=self.count,

@@ -9,8 +9,8 @@ sys.path.insert(0, "src")
 import numpy as np
 import torch
 import tilelang.language.common as T
-from vertex_lab.aot.tile_backend import jit
-from vertex_lab.contact.tile_contact_slots import (
+from vertex_lab.aot.backend import jit
+from vertex_lab.contact.contact_slots import (
     finish_slot_point,
     EPISODE_DECAY,
     EPISODE_GAP_TOLERANCE,

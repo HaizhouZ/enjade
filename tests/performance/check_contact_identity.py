@@ -64,7 +64,7 @@ def inspect_publish(*arguments):
 dedup.publish = inspect_publish
 jobs = max((s.worlds[0].n + 127) // 128, min((1024 + 127) // 128, 128))
 oracle = bind(
-    library.resolve("contact.tile_contact_slots.slot_response_program", (128, analytic)),
+    library.resolve("contact.contact_slots.slot_response_program", (128, analytic)),
     scalars=(jobs,),
 )
 

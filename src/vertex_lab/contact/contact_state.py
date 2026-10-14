@@ -6,7 +6,7 @@ import torch
 from vertex_lab.aot.kernel_api import make_slot_stage
 import numpy as np
 from dataclasses import fields
-from vertex_lab.common.tile_types import ContactSlots as SlotFields
+from vertex_lab.common.types import ContactSlots as SlotFields
 from vertex_lab.aot.kernel_api import make_response_geometry, make_response_publish
 from vertex_lab.aot.kernel_api import (
     make_refresh_tiles,
@@ -163,7 +163,7 @@ class ContactSlots:
     def retain(self, first, *, geometry=None):
         """Publish previous live identities before discovering new contacts."""
         from dataclasses import fields
-        from vertex_lab.common.tile_types import ContactSlots as Views
+        from vertex_lab.common.types import ContactSlots as Views
         from vertex_lab.aot.kernel_api import make_persistent_geometry
 
         b, w = self.batch, self.batch.worlds[0]

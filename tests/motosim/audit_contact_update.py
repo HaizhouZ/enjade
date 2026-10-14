@@ -17,7 +17,7 @@ def check_boundary(directory, frame):
 
     sys.path.insert(0, "src")
     import torch
-    from vertex_lab.contact.tile_contact_slots import make_slot_response
+    from vertex_lab.aot.kernel_api import make_slot_response
     from vertex_lab.common.fields import Field
 
     trace = np.load(directory / f"dual-impact-frame{frame}.npz")

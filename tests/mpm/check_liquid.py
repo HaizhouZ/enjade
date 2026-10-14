@@ -47,7 +47,7 @@ def main():
 
 
 def check_step_bound():
-    from vertex_lab.model.tile_mpm_fem import make_hex_step_bound, make_scale_step
+    from vertex_lab.aot.kernel_api import make_hex_step_bound, make_scale_step
 
     nn, h = 8, 0.1
     n, cells = nn**3, (nn - 1) ** 3

@@ -10,489 +10,493 @@ from vertex_lab.common.fields import Field
 import torch
 
 _programs = {
-    "contact.tile_contact_index.reuse_refresh_tiles_program": Program(
-        "contact.tile_contact_index", "reuse_refresh_tiles_program", ("tile",), (256,)
+    "contact.contact_index.reuse_refresh_tiles_program": Program(
+        "contact.contact_index", "reuse_refresh_tiles_program", ("tile",), (256,)
     ),
-    "contact.tile_contact_index.reuse_refresh_scan_program": Program(
-        "contact.tile_contact_index", "reuse_refresh_scan_program", (), ()
+    "contact.contact_index.reuse_refresh_scan_program": Program(
+        "contact.contact_index", "reuse_refresh_scan_program", (), ()
     ),
-    "contact.tile_contact_index.reuse_refresh_scatter_program": Program(
-        "contact.tile_contact_index", "reuse_refresh_scatter_program", ("tile",), (128,)
+    "contact.contact_index.reuse_refresh_scatter_program": Program(
+        "contact.contact_index", "reuse_refresh_scatter_program", ("tile",), (128,)
     ),
-    "contact.tile_contact_index.reuse_serial_contact_order_program": Program(
-        "contact.tile_contact_index", "reuse_serial_contact_order_program", ("tile",), (128,)
+    "contact.contact_index.reuse_serial_contact_order_program": Program(
+        "contact.contact_index", "reuse_serial_contact_order_program", ("tile",), (128,)
     ),
-    "contact.tile_contact_index.reuse_parallel_contact_order_program": Program(
-        "contact.tile_contact_index", "reuse_parallel_contact_order_program", (), ()
+    "contact.contact_index.reuse_parallel_contact_order_program": Program(
+        "contact.contact_index", "reuse_parallel_contact_order_program", (), ()
     ),
-    "solver.tile_outer_gate.outer_metrics_program": Program(
-        "solver.tile_outer_gate", "outer_metrics_program", ("analytic",), (False,)
+    "solver.convergence.outer_metrics_program": Program(
+        "solver.convergence", "outer_metrics_program", ("analytic",), (False,)
     ),
-    "solver.tile_outer_gate.outer_control_program": Program(
-        "solver.tile_outer_gate", "outer_control_program"
+    "solver.convergence.outer_control_program": Program(
+        "solver.convergence", "outer_control_program"
     ),
-    "model.tile_body_dat.body_dat_program": Program(
-        "model.tile_body_dat", "body_dat_program", (), (), "jit"
+    "model.body_dat.body_dat_program": Program(
+        "model.body_dat", "body_dat_program", (), (), "jit"
     ),
-    "model.tile_body_dat.body_plane_dat_program": Program(
-        "model.tile_body_dat", "body_plane_dat_program", (), (), "jit"
+    "model.body_dat.body_plane_dat_program": Program(
+        "model.body_dat", "body_plane_dat_program", (), (), "jit"
     ),
-    "model.tile_body_local.body_chunks_program": Program(
-        "model.tile_body_local",
+    "model.body_local.body_chunks_program": Program(
+        "model.body_local",
         "body_chunks_program",
         ("mode", "cached", "analytic"),
         (False, False),
         "jit",
     ),
-    "model.tile_body_local.body_reduce_program": Program(
-        "model.tile_body_local", "body_reduce_program", ("mode", "rf"), (False,), "jit"
+    "model.body_local.body_reduce_program": Program(
+        "model.body_local", "body_reduce_program", ("mode", "rf"), (False,), "jit"
     ),
-    "model.tile_body_state.body_state_program": Program(
-        "model.tile_body_state", "body_state_program", ("mode",), (), "jit"
+    "model.body_state.body_state_program": Program(
+        "model.body_state", "body_state_program", ("mode",), (), "jit"
     ),
-    "model.tile_body_state.body_points_program": Program(
-        "model.tile_body_state", "body_points_program", ("mode",), (), "jit"
+    "model.body_state.body_points_program": Program(
+        "model.body_state", "body_points_program", ("mode",), (), "jit"
     ),
-    "solver.tile_compact_apply.compact_apply_program": Program(
-        "solver.tile_compact_apply",
+    "solver.apply.compact_apply_program": Program(
+        "solver.apply",
         "compact_apply_program",
         ("sparse", "vertices", "world_tile"),
         (True, 32, 8),
         "jit",
     ),
-    "assembly.tile_compact_material.generic_local_program": Program(
-        "assembly.tile_compact_material",
+    "assembly.compact_material.generic_local_program": Program(
+        "assembly.compact_material",
         "generic_local_program",
         (
             "id_dtype",
             "material_kinds",
-            "pcg",
-            "rf",
-            "bodies",
-            "contact_parts",
-            "cached_contacts",
             "centers",
             "material_parts",
-            "init_phase",
             "patch",
             "world_tile",
         ),
-        (False, False, False, 2, False, 8, 2, "", False, 1),
+        (8, 2, False, 1),
         "compact_jit",
     ),
-    "solver.tile_local_pcg.contact_action_program": Program(
-        "solver.tile_local_pcg", "contact_action_program", ("analytic",), (False,), "jit"
+    "contact.contact_area.contact_area_program": Program(
+        "contact.contact_area", "contact_area_program", (), (), "jit"
     ),
-    "contact.tile_contact_area.contact_area_program": Program(
-        "contact.tile_contact_area", "contact_area_program", (), (), "jit"
-    ),
-    "contact.tile_contact_identity.response_geometry_program": Program(
-        "contact.tile_contact_identity",
+    "contact.contact_identity.response_geometry_program": Program(
+        "contact.contact_identity",
         "response_geometry_program",
         ("kind", "analytic", "dat"),
         (False, False),
         "jit",
     ),
-    "contact.tile_contact_identity.response_publish_fused_program": Program(
-        "contact.tile_contact_identity",
+    "contact.contact_identity.response_publish_fused_program": Program(
+        "contact.contact_identity",
         "response_publish_fused_program",
         ("analytic",),
         (False,),
         "jit",
     ),
-    "contact.tile_contact_slots.response_birth_program": Program(
-        "contact.tile_contact_slots", "response_birth_program", ("analytic",), (False,), "jit"
+    "contact.contact_slots.response_birth_program": Program(
+        "contact.contact_slots",
+        "response_birth_program",
+        ("analytic",),
+        (False,),
+        "jit",
     ),
-    "contact.tile_contact_identity.response_publish_program": Program(
-        "contact.tile_contact_identity", "response_publish_program", ("analytic",), (False,), "jit"
+    "contact.contact_identity.response_publish_program": Program(
+        "contact.contact_identity",
+        "response_publish_program",
+        ("analytic",),
+        (False,),
+        "jit",
     ),
-    "contact.tile_contact_geometry.prediction_geometry_program": Program(
-        "contact.tile_contact_geometry",
+    "contact.contact_geometry.prediction_geometry_program": Program(
+        "contact.contact_geometry",
         "prediction_geometry_program",
         ("kind", "tile"),
         (128,),
         "jit",
     ),
-
-    "contact.tile_contact_index.serial_contact_order_program": Program(
-        "contact.tile_contact_index", "serial_contact_order_program", ("tile",), (128,), "jit"
+    "contact.contact_index.serial_contact_order_program": Program(
+        "contact.contact_index",
+        "serial_contact_order_program",
+        ("tile",),
+        (128,),
+        "jit",
     ),
-    "contact.tile_contact_index.stage_survivors_program": Program(
-        "contact.tile_contact_index", "stage_survivors_program", (), (), "jit"
+    "contact.contact_index.stage_survivors_program": Program(
+        "contact.contact_index", "stage_survivors_program", (), (), "jit"
     ),
-    "contact.tile_contact_index.parallel_contact_order_program": Program(
-        "contact.tile_contact_index", "parallel_contact_order_program", (), (), "jit"
+    "contact.contact_index.parallel_contact_order_program": Program(
+        "contact.contact_index", "parallel_contact_order_program", (), (), "jit"
     ),
-    "contact.tile_contact_geometry.persistent_geometry_program": Program(
-        "contact.tile_contact_geometry",
+    "contact.contact_geometry.persistent_geometry_program": Program(
+        "contact.contact_geometry",
         "persistent_geometry_program",
         ("analytic",),
         (False,),
         "jit",
     ),
-    "contact.tile_contact_index.prefix_tiles_program": Program(
-        "contact.tile_contact_index", "prefix_tiles_program", ("tile",), (256,), "jit"
+    "contact.contact_index.prefix_tiles_program": Program(
+        "contact.contact_index", "prefix_tiles_program", ("tile",), (256,), "jit"
     ),
-    "contact.tile_contact_index.prefix_totals_program": Program(
-        "contact.tile_contact_index", "prefix_totals_program", (), (), "jit"
+    "contact.contact_index.prefix_totals_program": Program(
+        "contact.contact_index", "prefix_totals_program", (), (), "jit"
     ),
-    "contact.tile_contact_index.prefix_add_program": Program(
-        "contact.tile_contact_index", "prefix_add_program", ("tile",), (256,), "jit"
+    "contact.contact_index.prefix_add_program": Program(
+        "contact.contact_index", "prefix_add_program", ("tile",), (256,), "jit"
     ),
-
-    "contact.tile_contact_slots.slot_stage_program": Program(
-        "contact.tile_contact_slots",
+    "contact.contact_slots.slot_stage_program": Program(
+        "contact.contact_slots",
         "slot_stage_program",
         ("mode", "tile", "analytic"),
         (128, False),
         "jit",
     ),
-    "contact.tile_contact_slots.slot_response_program": Program(
-        "contact.tile_contact_slots",
+    "contact.contact_slots.slot_response_program": Program(
+        "contact.contact_slots",
         "slot_response_program",
         ("response_tile", "analytic"),
         (128, False),
         "jit",
     ),
-    "contact.tile_vbd_dat.geometry_dat_program": Program(
-        "contact.tile_vbd_dat", "geometry_dat_program", ("tile",), (128,), "jit"
+    "contact.vbd_dat.geometry_dat_program": Program(
+        "contact.vbd_dat", "geometry_dat_program", ("tile",), (128,), "jit"
     ),
-    "solver.tile_dual_local_pcg.dual_state_program": Program(
-        "solver.tile_dual_local_pcg", "dual_state_program", ("mode", "tile"), (128,), "jit"
+    "solver.dual_state.dual_state_program": Program(
+        "solver.dual_state", "dual_state_program", ("mode", "tile"), (128,), "jit"
     ),
-    "solver.tile_dual_transition.dual_transition_program": Program(
-        "solver.tile_dual_transition",
+    "solver.dual_state.dual_transition_program": Program(
+        "solver.dual_state",
         "dual_transition_program",
         ("mode", "threads"),
         (),
         "jit",
     ),
-    "contact.tile_grouped_cache.group_commit_program": Program(
-        "contact.tile_grouped_cache",
+    "contact.grouped_cache.group_commit_program": Program(
+        "contact.grouped_cache",
         "group_commit_program",
         ("wide", "tile"),
         (False, 128),
         "jit",
     ),
-    "contact.tile_grouped_cache.group_prefix_program": Program(
-        "contact.tile_grouped_cache", "group_prefix_program", ("tile",), (256,), "jit"
+    "contact.grouped_cache.group_prefix_program": Program(
+        "contact.grouped_cache", "group_prefix_program", ("tile",), (256,), "jit"
     ),
-    "contact.tile_grouped_cache.group_scatter_program": Program(
-        "contact.tile_grouped_cache",
+    "contact.grouped_cache.group_scatter_program": Program(
+        "contact.grouped_cache",
         "group_scatter_program",
         ("wide", "tile"),
         (False, 128),
         "jit",
     ),
-    "contact.tile_grouped_cache.group_filter_program": Program(
-        "contact.tile_grouped_cache",
+    "contact.grouped_cache.group_filter_program": Program(
+        "contact.grouped_cache",
         "group_filter_program",
         ("wide", "tile"),
         (False, 128),
         "jit",
     ),
-    "solver.tile_indexed_apply.indexed_apply_program": Program(
-        "solver.tile_indexed_apply",
+    "solver.apply.indexed_apply_program": Program(
+        "solver.apply",
         "indexed_apply_program",
         ("contiguous", "vertices", "world_tile"),
         (True, 8, 8),
         "jit",
     ),
-    "model.tile_joint.joint_state_program": Program(
-        "model.tile_joint", "joint_state_program", ("mode",), (), "jit"
+    "model.joint.joint_state_program": Program(
+        "model.joint", "joint_state_program", ("mode",), (), "jit"
     ),
-    "model.tile_joint.joint_contribute_program": Program(
-        "model.tile_joint", "joint_contribute_program", ("mode",), (), "jit"
+    "model.joint.joint_contribute_program": Program(
+        "model.joint", "joint_contribute_program", ("mode",), (), "jit"
     ),
-    "model.tile_material_state.material_state_program": Program(
-        "model.tile_material_state", "material_state_program", ("tile",), (256,), "jit"
+    "model.material_tables.material_state_program": Program(
+        "model.material_tables", "material_state_program", ("tile",), (256,), "jit"
     ),
-    "model.tile_material_tables.material_tables_program": Program(
-        "model.tile_material_tables", "material_tables_program", (), (), "jit"
+    "model.material_tables.material_tables_program": Program(
+        "model.material_tables", "material_tables_program", (), (), "jit"
     ),
-    "model.tile_material_tables.material_prior_program": Program(
-        "model.tile_material_tables", "material_prior_program", ("id_dtype",), (), "jit"
+    "model.material_tables.material_prior_program": Program(
+        "model.material_tables", "material_prior_program", ("id_dtype",), (), "jit"
     ),
-    "model.tile_mpm_fem.embedding_program": Program(
-        "model.tile_mpm_fem", "embedding_program", (), (), "jit"
+    "model.mpm_fem.embedding_program": Program(
+        "model.mpm_fem", "embedding_program", (), (), "jit"
     ),
-    "model.tile_mpm_fem.embedding_apply_program": Program(
-        "model.tile_mpm_fem", "embedding_apply_program", ("transpose",), (False,), "jit"
+    "model.mpm_fem.embedding_apply_program": Program(
+        "model.mpm_fem", "embedding_apply_program", ("transpose",), (False,), "jit"
     ),
-    "model.tile_mpm_fem.hex_tangent_program": Program(
-        "model.tile_mpm_fem", "hex_tangent_program", (), (), "jit"
+    "model.mpm_fem.hex_tangent_program": Program(
+        "model.mpm_fem", "hex_tangent_program", (), (), "jit"
     ),
-    "model.tile_mpm_fem.surface_condense_program": Program(
-        "model.tile_mpm_fem", "surface_condense_program", ("action",), (False,), "jit"
+    "model.mpm_fem.surface_condense_program": Program(
+        "model.mpm_fem", "surface_condense_program", ("action",), (False,), "jit"
     ),
-    "model.tile_mpm_fem.lift_direction_program": Program(
-        "model.tile_mpm_fem", "lift_direction_program", (), (), "jit"
+    "model.mpm_fem.lift_direction_program": Program(
+        "model.mpm_fem", "lift_direction_program", (), (), "jit"
     ),
-    "model.tile_mpm_fem.hex_accumulate_program": Program(
-        "model.tile_mpm_fem", "hex_accumulate_program", ("action",), (False,), "jit"
+    "model.mpm_fem.hex_accumulate_program": Program(
+        "model.mpm_fem", "hex_accumulate_program", ("action",), (False,), "jit"
     ),
-    "model.tile_mpm_fem.products_program": Program(
-        "model.tile_mpm_fem", "products_program", (), (), "jit"
+    "model.mpm_fem.products_program": Program(
+        "model.mpm_fem", "products_program", (), (), "jit"
     ),
-    "model.tile_mpm_fem.bridge_state_program": Program(
-        "model.tile_mpm_fem", "bridge_state_program", ("finish",), (False,), "jit"
+    "model.mpm_fem.bridge_state_program": Program(
+        "model.mpm_fem", "bridge_state_program", ("finish",), (False,), "jit"
     ),
-    "model.tile_mpm_fem.hex_step_bound_program": Program(
-        "model.tile_mpm_fem", "hex_step_bound_program", (), (), "jit"
+    "model.mpm_fem.hex_step_bound_program": Program(
+        "model.mpm_fem", "hex_step_bound_program", (), (), "jit"
     ),
-    "model.tile_mpm_fem.scale_step_program": Program(
-        "model.tile_mpm_fem", "scale_step_program", (), (), "jit"
+    "model.mpm_fem.scale_step_program": Program(
+        "model.mpm_fem", "scale_step_program", (), (), "jit"
     ),
-    "model.tile_mpm_lite.unload_program": Program(
-        "model.tile_mpm_lite", "unload_program", (), (), "jit"
+    "model.mpm_kernels.unload_program": Program(
+        "model.mpm_kernels", "unload_program", (), (), "jit"
     ),
-    "model.tile_mpm_lite.centers_program": Program(
-        "model.tile_mpm_lite", "centers_program", (), (), "jit"
+    "model.mpm_kernels.centers_program": Program(
+        "model.mpm_kernels", "centers_program", (), (), "jit"
     ),
-    "model.tile_mpm_lite.nodes_program": Program(
-        "model.tile_mpm_lite", "nodes_program", (), (), "jit"
+    "model.mpm_kernels.nodes_program": Program(
+        "model.mpm_kernels", "nodes_program", (), (), "jit"
     ),
-    "model.tile_mpm_lite.integrate_program": Program(
-        "model.tile_mpm_lite", "integrate_program", (), (), "jit"
+    "model.mpm_kernels.integrate_program": Program(
+        "model.mpm_kernels", "integrate_program", (), (), "jit"
     ),
-    "model.tile_mpm_lite.load_centers_program": Program(
-        "model.tile_mpm_lite", "load_centers_program", (), (), "jit"
+    "model.mpm_kernels.load_centers_program": Program(
+        "model.mpm_kernels", "load_centers_program", (), (), "jit"
     ),
-    "model.tile_mpm_lite.load_program": Program(
-        "model.tile_mpm_lite", "load_program", ("volume_only",), (False,), "jit"
+    "model.mpm_kernels.load_program": Program(
+        "model.mpm_kernels", "load_program", ("volume_only",), (False,), "jit"
     ),
-    "model.tile_mpm_sand.relax_program": Program(
-        "model.tile_mpm_sand", "relax_program", (), (), "jit"
+    "model.mpm_kernels.relax_program": Program(
+        "model.mpm_kernels", "relax_program", (), (), "jit"
     ),
-    "contact.tile_contact_index.refresh_tiles_program": Program(
-        "contact.tile_contact_index", "refresh_tiles_program", ("tile",), (256,), "jit"
+    "contact.contact_index.refresh_tiles_program": Program(
+        "contact.contact_index", "refresh_tiles_program", ("tile",), (256,), "jit"
     ),
-    "contact.tile_contact_index.refresh_scan_program": Program(
-        "contact.tile_contact_index", "refresh_scan_program", (), (), "jit"
+    "contact.contact_index.refresh_scan_program": Program(
+        "contact.contact_index", "refresh_scan_program", (), (), "jit"
     ),
-    "contact.tile_contact_index.refresh_scatter_program": Program(
-        "contact.tile_contact_index", "refresh_scatter_program", ("tile",), (128,), "jit"
+    "contact.contact_index.refresh_scatter_program": Program(
+        "contact.contact_index", "refresh_scatter_program", ("tile",), (128,), "jit"
     ),
-    "solver.tile_outer_finish.outer_finish_program": Program(
-        "solver.tile_outer_finish",
+    "solver.convergence.outer_finish_program": Program(
+        "solver.convergence",
         "outer_finish_program",
         ("threads", "analytic"),
         (False,),
         "jit",
     ),
-    "contact.tile_vbd_dat.parallel_dat_program": Program(
-        "contact.tile_vbd_dat",
+    "contact.vbd_dat.parallel_dat_program": Program(
+        "contact.vbd_dat",
         "parallel_dat_program",
         ("prepare", "pairs"),
         (False, 32),
         "jit",
     ),
-    "contact.tile_vbd_dat.final_dat_program": Program(
-        "contact.tile_vbd_dat", "final_dat_program", ("pairs",), (32,), "jit"
+    "contact.vbd_dat.final_dat_program": Program(
+        "contact.vbd_dat", "final_dat_program", ("pairs",), (32,), "jit"
     ),
-    "assembly.tile_plane_store.plane_table_program": Program(
-        "assembly.tile_plane_store", "plane_table_program", (), (), "jit"
+    "assembly.plane_store.plane_table_program": Program(
+        "assembly.plane_store", "plane_table_program", (), (), "jit"
     ),
-    "assembly.tile_plane_store.plane_count_program": Program(
-        "assembly.tile_plane_store", "plane_count_program", (), (), "jit"
+    "assembly.plane_store.plane_count_program": Program(
+        "assembly.plane_store", "plane_count_program", (), (), "jit"
     ),
-    "solver.tile_runtime.state_program": Program(
-        "solver.tile_runtime", "state_program", ("mode", "tile"), (256,), "jit"
+    "solver.integration.state_program": Program(
+        "solver.integration", "state_program", ("mode", "tile"), (256,), "jit"
     ),
-    "solver.tile_runtime.prediction_membership_program": Program(
-        "solver.tile_runtime","prediction_membership_program",("clear","tile"),(False,128),"jit"
+    "solver.integration.prediction_membership_program": Program(
+        "solver.integration",
+        "prediction_membership_program",
+        ("clear", "tile"),
+        (False, 128),
+        "jit",
     ),
-
-    "solver.tile_runtime.health_program": Program(
-        "solver.tile_runtime", "health_program", ("tile",), (256,), "jit"
+    "solver.integration.health_program": Program(
+        "solver.integration", "health_program", ("tile",), (256,), "jit"
     ),
-    "contact.tile_search_cache.group_query_program": Program(
-        "contact.tile_search_cache",
+    "contact.search_cache.group_query_program": Program(
+        "contact.search_cache",
         "group_query_program",
         ("kind", "tight_leaves", "tile"),
         (False, 128),
         "jit",
     ),
-    "contact.tile_search_cache.group_pair_filter_program": Program(
-        "contact.tile_search_cache",
+    "contact.search_cache.group_pair_filter_program": Program(
+        "contact.search_cache",
         "group_pair_filter_program",
         ("kind", "tile"),
         (128,),
         "jit",
     ),
-    "contact.tile_search_cache.query_grow_program": Program(
-        "contact.tile_search_cache", "query_grow_program", ("kind", "tile"), (128,), "jit"
+    "contact.search_cache.query_grow_program": Program(
+        "contact.search_cache", "query_grow_program", ("kind", "tile"), (128,), "jit"
     ),
-    "contact.tile_search_cache.query_refit_program": Program(
-        "contact.tile_search_cache",
+    "contact.search_cache.query_refit_program": Program(
+        "contact.search_cache",
         "query_refit_program",
         ("kind", "leaf", "tile"),
         (128,),
         "jit",
     ),
-    "contact.tile_search_guard.guard_tiles_program": Program(
-        "contact.tile_search_guard", "guard_tiles_program", ("tile",), (256,), "jit"
+    "contact.search_guard.guard_tiles_program": Program(
+        "contact.search_guard", "guard_tiles_program", ("tile",), (256,), "jit"
     ),
-    "contact.tile_search_guard.coverage_publish_program": Program(
-        "contact.tile_search_guard", "coverage_publish_program", (), (), "jit"
+    "contact.search_guard.coverage_publish_program": Program(
+        "contact.search_guard", "coverage_publish_program", (), (), "jit"
     ),
-    "contact.tile_spatial.refit_program": Program(
-        "contact.tile_spatial", "refit_program", ("kind", "leaf", "tile"), (128,), "jit"
+    "contact.spatial.refit_program": Program(
+        "contact.spatial", "refit_program", ("kind", "leaf", "tile"), (128,), "jit"
     ),
-    "solver.tile_vertex_complete.vertex_complete_program": Program(
-        "solver.tile_vertex_complete",
+    "solver.vertex_kernels.vertex_complete_program": Program(
+        "solver.vertex_kernels",
         "vertex_complete_program",
         ("mode", "tile", "update_search", "plane_predict", "analytic"),
         (128, True, False, False),
         "jit",
     ),
-    "solver.tile_vertex_complete.predict_planes_program": Program(
-        "solver.tile_vertex_complete",
+    "solver.vertex_kernels.predict_planes_program": Program(
+        "solver.vertex_kernels",
         "predict_planes_program",
         ("swept", "tile"),
         (False, 128),
         "jit",
     ),
-    "contact.tile_dat_geometry.prediction_geometry_program": Program(
-        "contact.tile_dat_geometry",
+    "contact.dat_geometry.prediction_geometry_program": Program(
+        "contact.dat_geometry",
         "prediction_geometry_program",
         ("kind", "tile", "fused", "cached_projection", "aggregate", "analytic"),
         (128, False, False, True, False),
         "jit",
     ),
-    "contact.tile_dat_cache.group_commit_program": Program(
-        "contact.tile_dat_cache",
+    "contact.dat_cache.group_commit_program": Program(
+        "contact.dat_cache",
         "group_commit_program",
         ("wide", "tile"),
         (False, 128),
         "jit",
     ),
-    "contact.tile_dat_cache.group_scatter_program": Program(
-        "contact.tile_dat_cache",
+    "contact.dat_cache.group_scatter_program": Program(
+        "contact.dat_cache",
         "group_scatter_program",
         ("wide", "tile"),
         (False, 128),
         "jit",
     ),
-    "contact.tile_dat_cache.group_filter_program": Program(
-        "contact.tile_dat_cache",
+    "contact.dat_cache.group_filter_program": Program(
+        "contact.dat_cache",
         "group_filter_program",
         ("wide", "tile", "aggregate", "analytic"),
         (False, 128, True, False),
         "jit",
     ),
-    "contact.tile_dat_cache.group_prefix_tiles_program": Program(
-        "contact.tile_dat_cache",
+    "contact.dat_cache.group_prefix_tiles_program": Program(
+        "contact.dat_cache",
         "group_prefix_tiles_program",
         ("tile",),
         (256,),
         "jit",
     ),
-    "contact.tile_dat_cache.group_prefix_offsets_program": Program(
-        "contact.tile_dat_cache",
+    "contact.dat_cache.group_prefix_offsets_program": Program(
+        "contact.dat_cache",
         "group_prefix_offsets_program",
         ("tile",),
         (256,),
         "jit",
     ),
-    "contact.tile_dat_accept.vectors_program": Program(
-        "contact.tile_dat_accept",
+    "contact.dat_accept.vectors_program": Program(
+        "contact.dat_accept",
         "vectors_program",
         ("mode", "analytic"),
         (False,),
         "jit",
     ),
-    "contact.tile_dat_accept.pairs_program": Program(
-        "contact.tile_dat_accept",
+    "contact.dat_accept.pairs_program": Program(
+        "contact.dat_accept",
         "pairs_program",
         ("prepare", "cached_projection"),
         (False,),
         "jit",
     ),
-    "contact.tile_dat_accept.initialize_program": Program(
-        "contact.tile_dat_accept", "initialize_program", (), (), "jit"
+    "contact.dat_accept.initialize_program": Program(
+        "contact.dat_accept", "initialize_program", (), (), "jit"
     ),
-    "contact.tile_dat_accept.relax_count_program": Program(
-        "contact.tile_dat_accept",
+    "contact.dat_accept.relax_count_program": Program(
+        "contact.dat_accept",
         "relax_count_program",
         (),
         (),
         "grouped_jit",
     ),
-    "contact.tile_dat_accept.relax_program": Program(
-        "contact.tile_dat_accept", "relax_program", (), (), "grouped_jit"
+    "contact.dat_accept.relax_program": Program(
+        "contact.dat_accept", "relax_program", (), (), "grouped_jit"
     ),
-    "contact.tile_dat_accept.prepare_program": Program(
-        "contact.tile_dat_accept",
+    "contact.dat_accept.prepare_program": Program(
+        "contact.dat_accept",
         "prepare_program",
         ("threads", "empty_mesh", "analytic"),
         (False, False),
         "jit",
     ),
-    "contact.tile_dat_search.group_query_program": Program(
-        "contact.tile_dat_search",
+    "contact.dat_queries.group_query_program": Program(
+        "contact.dat_queries",
         "group_query_program",
         ("kind", "curved", "tile", "analytic"),
         (False, 128, False),
         "jit",
     ),
-    "contact.tile_dat_search.group_pair_filter_program": Program(
-        "contact.tile_dat_search",
+    "contact.dat_queries.group_pair_filter_program": Program(
+        "contact.dat_queries",
         "group_pair_filter_program",
         ("kind", "tile", "aggregate", "analytic"),
         (128, True, False),
         "jit",
     ),
-    "contact.tile_dat_search.query_grow_warp_program": Program(
-        "contact.tile_dat_search",
+    "contact.dat_queries.query_grow_warp_program": Program(
+        "contact.dat_queries",
         "query_grow_warp_program",
         ("kind", "tile", "curved", "analytic"),
         (128, False, False),
         "jit",
     ),
-    "contact.tile_dat_search.query_grow_program": Program(
-        "contact.tile_dat_search",
+    "contact.dat_queries.query_grow_program": Program(
+        "contact.dat_queries",
         "query_grow_program",
         ("kind", "tile", "curved", "analytic"),
         (128, False, False),
         "jit",
     ),
-    "contact.tile_dat_search.query_refit_program": Program(
-        "contact.tile_dat_search",
+    "contact.dat_queries.query_refit_program": Program(
+        "contact.dat_queries",
         "query_refit_program",
         ("kind", "leaf", "tile", "curved", "analytic"),
         (128, False, False),
         "jit",
     ),
-    "contact.tile_dat_search.query_grow_small_program": Program(
-        "contact.tile_dat_search",
+    "contact.dat_queries.query_grow_small_program": Program(
+        "contact.dat_queries",
         "query_grow_small_program",
         ("kind", "curved", "packed", "analytic"),
         (False, True, False),
         "grouped_jit",
     ),
-    "contact.tile_search_guard.dat_guard_tiles_program": Program(
-        "contact.tile_search_guard",
+    "contact.search_guard.dat_guard_tiles_program": Program(
+        "contact.search_guard",
         "dat_guard_tiles_program",
         ("tile", "curved", "analytic"),
         (256, False, False),
         "jit",
     ),
-    "contact.tile_spatial.dat_refit_program": Program(
-        "contact.tile_spatial",
+    "contact.spatial.dat_refit_program": Program(
+        "contact.spatial",
         "dat_refit_program",
         ("kind", "leaf", "tile", "curved", "analytic"),
         (128, False, False),
         "jit",
     ),
-    "contact.tile_dat_accept.reset_program": Program(
-        "contact.tile_dat_accept", "reset_program", ("reset_sizes",), (True,), "jit"
+    "contact.dat_accept.reset_program": Program(
+        "contact.dat_accept", "reset_program", ("reset_sizes",), (True,), "jit"
     ),
-    "contact.tile_dat_accept.header_program": Program(
-        "contact.tile_dat_accept", "header_program", (), (), "jit"
+    "contact.dat_accept.header_program": Program(
+        "contact.dat_accept", "header_program", (), (), "jit"
     ),
-    "contact.tile_dat_accept.empty_refresh_program": Program(
-        "contact.tile_dat_accept", "empty_refresh_program", (), (), "jit"
+    "contact.dat_accept.empty_refresh_program": Program(
+        "contact.dat_accept", "empty_refresh_program", (), (), "jit"
     ),
 }
 
@@ -501,7 +505,7 @@ def make_body_dat(worlds, n, ni, nf, bodies, cap):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["model.tile_body_dat.body_dat_program"](),
+        _programs["model.body_dat.body_dat_program"](),
         scalars=(min(max(1, 128 // worlds) if n <= 1024 else 8, (cap + 127) // 128),),
     )
 
@@ -510,7 +514,7 @@ def make_body_plane_dat(worlds, n, soft_n, bodies, ni, nf, layout, planes):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["model.tile_body_dat.body_plane_dat_program"](), scalars=(soft_n, planes)
+        _programs["model.body_dat.body_plane_dat_program"](), scalars=(soft_n, planes)
     )
 
 
@@ -531,7 +535,7 @@ def make_body_chunks(
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["model.tile_body_local.body_chunks_program"](
+        _programs["model.body_local.body_chunks_program"](
             mode, cached, bool(layout[Field.shape_geometry])
         ),
         scalars=(planes,),
@@ -552,11 +556,11 @@ def make_body_reduce(
     joints=0,
     joint_entries=1,
 ):
-    return _programs["model.tile_body_local.body_reduce_program"](mode, rf)
+    return _programs["model.body_local.body_reduce_program"](mode, rf)
 
 
 def make_body_state(worlds, bodies, soft_n, nf, layout, mode):
-    kernel = _programs["model.tile_body_state.body_state_program"](mode)
+    kernel = _programs["model.body_state.body_state_program"](mode)
     dt_offset = layout[Field.dt]
 
     def launch(*args):
@@ -566,48 +570,20 @@ def make_body_state(worlds, bodies, soft_n, nf, layout, mode):
 
 
 def make_body_points(worlds, bodies, n, soft_n, ni, nf, layout, mode):
-    return _programs["model.tile_body_state.body_points_program"](mode)
+    return _programs["model.body_state.body_points_program"](mode)
 
 
 def make_compact_apply(
     worlds, n, ni, nf, layout, sparse=True, vertices=32, world_tile=8
 ):
-    return _programs["solver.tile_compact_apply.compact_apply_program"](
-        sparse, vertices, world_tile
-    )
+    return _programs["solver.apply.compact_apply_program"](sparse, vertices, world_tile)
 
 
-def make_generic_local(
-    n,
-    worlds,
-    ni,
-    nf,
-    cap,
-    layout,
-    geo_counts,
-    mat_counts,
-    element_counts,
-    geometry_scales,
-    material_scales,
-    id_dtype,
-    sentinel,
-    material_kinds,
-    colors,
-    blocks,
-    steps,
-    planes,
-):
+def make_generic_local(id_dtype, material_kinds):
     return bind(
-        _programs["assembly.tile_compact_material.generic_local_program"](
+        _programs["assembly.compact_material.generic_local_program"](
             id_dtype, material_kinds
         )
-    )
-
-
-def make_contact_action(worlds, n, soft_n, bodies, ni, cap, layout):
-    """Legacy binding to one runtime-sized coupled contact operator."""
-    return _programs["solver.tile_local_pcg.contact_action_program"](
-        bool(layout[Field.shape_geometry])
     )
 
 
@@ -615,16 +591,20 @@ def make_contact_area(worlds, n, ni, nf, cap, layout):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_contact_area.contact_area_program"](),
+        _programs["contact.contact_area.contact_area_program"](),
         scalars=(max(1, min((cap + 127) // 128, (n + 127) // 128)),),
     )
 
 
-def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind, analytic=False, dat=False):
+def make_response_geometry(
+    worlds, n, ni, nf, cap, cache_cap, kind, analytic=False, dat=False
+):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_contact_identity.response_geometry_program"](kind, analytic, dat),
+        _programs["contact.contact_identity.response_geometry_program"](
+            kind, analytic, dat
+        ),
         views={
             0: (worlds, ni),
             1: (worlds, nf),
@@ -639,9 +619,9 @@ def make_response_geometry(worlds, n, ni, nf, cap, cache_cap, kind, analytic=Fal
 
 def make_response_publish(worlds, n, ni, nf, cap, colors, layout, *, fused=False):
     operation = (
-        "contact.tile_contact_identity.response_publish_fused_program"
+        "contact.contact_identity.response_publish_fused_program"
         if fused
-        else "contact.tile_contact_identity.response_publish_program"
+        else "contact.contact_identity.response_publish_program"
     )
     kernel = _programs[operation](bool(layout[Field.shape_geometry]))
     jobs = min((cap + 127) // 128, max(1, 128 // worlds))
@@ -656,7 +636,7 @@ def make_prediction_geometry(cache_cap, cap, kind, n, nf, ni, tile, worlds):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_contact_geometry.prediction_geometry_program"](kind, tile),
+        _programs["contact.contact_geometry.prediction_geometry_program"](kind, tile),
         views={
             0: (worlds, ni),
             1: (worlds, nf),
@@ -687,26 +667,26 @@ def make_contact_order(worlds, n, ni, cap, layout, tile=128, preserve_csr=False)
 
 def make_serial_contact_order(worlds, n, ni, cap, layout, tile=128, preserve_csr=False):
     return _programs[
-        "contact.tile_contact_index."
+        "contact.contact_index."
         + ("reuse_" if preserve_csr else "")
         + "serial_contact_order_program"
     ](tile)
 
 
 def make_stage_survivors(worlds, n, ni, cap, layout):
-    return _programs["contact.tile_contact_index.stage_survivors_program"]()
+    return _programs["contact.contact_index.stage_survivors_program"]()
 
 
 def make_parallel_contact_order(worlds, n, ni, cap, layout, preserve_csr=False):
     return _programs[
-        "contact.tile_contact_index."
+        "contact.contact_index."
         + ("reuse_" if preserve_csr else "")
         + "parallel_contact_order_program"
     ]()
 
 
 def make_persistent_geometry(worlds, n, ni, nf, cap, colors, layout):
-    kernel = _programs["contact.tile_contact_geometry.persistent_geometry_program"](
+    kernel = _programs["contact.contact_geometry.persistent_geometry_program"](
         bool(layout[Field.shape_geometry])
     )
     jobs = max(1, min((cap + 127) // 128, 128 // worlds))
@@ -721,7 +701,7 @@ def make_prefix_tiles(worlds, n, ni, tile=256):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_contact_index.prefix_tiles_program"](tile),
+        _programs["contact.contact_index.prefix_tiles_program"](tile),
         views={0: (worlds, ni), 1: (worlds, n + 1)},
     )
 
@@ -730,7 +710,7 @@ def make_prefix_totals(worlds, n, ni, cap, tile=256):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_contact_index.prefix_totals_program"](),
+        _programs["contact.contact_index.prefix_totals_program"](),
         views={0: (worlds, ni), 1: (worlds, 3)},
         scalars=(cap,),
     )
@@ -740,7 +720,7 @@ def make_prefix_add(worlds, n, ni, tile=256):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_contact_index.prefix_add_program"](tile),
+        _programs["contact.contact_index.prefix_add_program"](tile),
         views={0: (worlds, ni)},
         scalars=(n,),
     )
@@ -761,13 +741,11 @@ class ContactPrefix:
         self.add(args[0], self.bases)
 
 
-def make_slot_stage(
-    worlds, n, ni, nf, cap, colors, layout, mode, tile=128
-):
+def make_slot_stage(worlds, n, ni, nf, cap, colors, layout, mode, tile=128):
     """Scene dimensions are runtime data; stage and tile select the executable."""
     jobs = max(1, (n + tile - 1) // tile)
     jobs = max(jobs, min((cap + tile - 1) // tile, max(1, 128 // worlds)))
-    kernel = _programs["contact.tile_contact_slots.slot_stage_program"](
+    kernel = _programs["contact.contact_slots.slot_stage_program"](
         mode,
         tile,
         bool(layout[Field.shape_geometry]),
@@ -782,7 +760,7 @@ def make_slot_stage(
 def make_response_birth(worlds, n, cap, layout):
     jobs = max((n + 127) // 128, min((cap + 127) // 128, max(1, 128 // worlds)))
     return bind(
-        _programs["contact.tile_contact_slots.response_birth_program"](
+        _programs["contact.contact_slots.response_birth_program"](
             bool(layout[Field.shape_geometry])
         ),
         scalars=(jobs,),
@@ -795,17 +773,17 @@ def make_slot_response(n, worlds, ni, cap, colors, bodies=0, analytic=False):
     jobs = max(1, (n + 127) // 128)
     jobs = max(jobs, min((cap + 127) // 128, 128))
     return bind(
-        _programs["contact.tile_contact_slots.slot_response_program"](128, analytic),
+        _programs["contact.contact_slots.slot_response_program"](128, analytic),
         scalars=(jobs,),
     )
 
 
 def make_geometry_dat(worlds, n, ni, nf, cap, tile=128):
-    return _programs["contact.tile_vbd_dat.geometry_dat_program"](tile)
+    return _programs["contact.vbd_dat.geometry_dat_program"](tile)
 
 
 def make_dual_state(worlds, n, ni, nf, layout, mode, tile=128, planes=0):
-    kernel = _programs["solver.tile_dual_local_pcg.dual_state_program"](mode, tile)
+    kernel = _programs["solver.dual_state.dual_state_program"](mode, tile)
 
     def launch(*args):
         kernel(*args, planes)
@@ -817,7 +795,7 @@ def make_dual_transition(
     worlds, n, ni, nf, bodies, soft_n, layout, planes, mode, threads
 ):
     return bind(
-        _programs["solver.tile_dual_transition.dual_transition_program"](mode, threads),
+        _programs["solver.dual_state.dual_transition_program"](mode, threads),
         scalars=(planes,),
     )
 
@@ -826,19 +804,19 @@ def make_group_commit(
     worlds, n, ni, cap, groups, triangles, nodes, wide=False, tile=128
 ):
     return bind(
-        _programs["contact.tile_grouped_cache.group_commit_program"](wide, tile),
+        _programs["contact.grouped_cache.group_commit_program"](wide, tile),
         views={0: (worlds, ni)},
         scalars=(_group_jobs(n, cap, tile, worlds), triangles),
     )
 
 
 def make_group_prefix(worlds, groups, tile=256):
-    return _programs["contact.tile_grouped_cache.group_prefix_program"](tile)
+    return _programs["contact.grouped_cache.group_prefix_program"](tile)
 
 
 def make_group_scatter(worlds, n, cap, groups, wide=False, tile=128):
     return bind(
-        _programs["contact.tile_grouped_cache.group_scatter_program"](wide, tile),
+        _programs["contact.grouped_cache.group_scatter_program"](wide, tile),
         scalars=(_group_jobs(n, cap, tile, worlds),),
     )
 
@@ -847,7 +825,7 @@ def make_group_filter(
     worlds, n, ni, cap, groups, triangles, wide=False, tile=128, length_scale=1.0
 ):
     return bind(
-        _programs["contact.tile_grouped_cache.group_filter_program"](wide, tile),
+        _programs["contact.grouped_cache.group_filter_program"](wide, tile),
         views={0: (worlds, ni), 1: (worlds, n, 3), 2: (worlds, 14)},
         scalars=(_group_jobs(n, cap, tile, worlds), triangles, length_scale),
     )
@@ -873,7 +851,7 @@ def make_indexed_apply(
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["solver.tile_indexed_apply.indexed_apply_program"](
+        _programs["solver.apply.indexed_apply_program"](
             contiguous, vertices, world_tile
         ),
         scalars=(max_color_vertices,),
@@ -881,7 +859,7 @@ def make_indexed_apply(
 
 
 def make_joint_state(worlds, bodies, joints, nf, layout, mode):
-    kernel = _programs["model.tile_joint.joint_state_program"](mode)
+    kernel = _programs["model.joint.joint_state_program"](mode)
     dt_offset = layout[Field.dt]
 
     def launch(*args):
@@ -891,7 +869,7 @@ def make_joint_state(worlds, bodies, joints, nf, layout, mode):
 
 
 def make_joint_contribute(worlds, bodies, joints, soft_n, mode):
-    kernel = _programs["model.tile_joint.joint_contribute_program"](mode)
+    kernel = _programs["model.joint.joint_contribute_program"](mode)
 
     def launch(*args):
         kernel(*args, soft_n)
@@ -903,7 +881,7 @@ def make_material_state(worlds, n, ni, nf, nt, ne, tile=256, nz=0):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["model.tile_material_state.material_state_program"](tile),
+        _programs["model.material_tables.material_state_program"](tile),
         views={0: (worlds, ni), 1: (worlds, nf), 2: (worlds, n, 3)},
         scalars=(nt, ne, nz),
     )
@@ -912,102 +890,106 @@ def make_material_state(worlds, n, ni, nf, nt, ne, tile=256, nz=0):
 def make_material_tables(
     worlds, nf, layout, geo_counts, mat_counts, geometry_scales, material_scales
 ):
-    return _programs["model.tile_material_tables.material_tables_program"]()
+    return _programs["model.material_tables.material_tables_program"]()
 
 
 def make_material_prior(
     n, worlds, ni, nf, layout, geo_counts, element_counts, geometry_scales, id_dtype
 ):
-    return _programs["model.tile_material_tables.material_prior_program"](id_dtype)
+    return _programs["model.material_tables.material_prior_program"](id_dtype)
 
 
 def make_embedding(count, nn, h):
-    return bind(_programs["model.tile_mpm_fem.embedding_program"](), scalars=(nn, h))
+    return bind(_programs["model.mpm_fem.embedding_program"](), scalars=(nn, h))
 
 
 def make_embedding_apply(count, nodes, transpose=False):
     return bind(
-        _programs["model.tile_mpm_fem.embedding_apply_program"](transpose), scalars=()
+        _programs["model.mpm_fem.embedding_apply_program"](transpose), scalars=()
     )
 
 
 def make_hex_tangent(nn, h, mu, lam, geometry_n):
     return bind(
-        _programs["model.tile_mpm_fem.hex_tangent_program"](), scalars=(nn, h, mu, lam)
+        _programs["model.mpm_fem.hex_tangent_program"](), scalars=(nn, h, mu, lam)
     )
 
 
 def make_surface_condense(nodes, surface, solver_n, dt, action=False, geometry_n=0):
     return bind(
-        _programs["model.tile_mpm_fem.surface_condense_program"](action), scalars=(dt,)
+        _programs["model.mpm_fem.surface_condense_program"](action), scalars=(dt,)
     )
 
 
 def make_lift_direction(nodes, surface, solver_n):
-    return bind(_programs["model.tile_mpm_fem.lift_direction_program"](), scalars=(nodes,))
+    return bind(_programs["model.mpm_fem.lift_direction_program"](), scalars=(nodes,))
 
 
 def make_hex_accumulate(nn, h, solver_n, ni, layout, action=False):
     return bind(
-        _programs["model.tile_mpm_fem.hex_accumulate_program"](action), scalars=(nn, h)
+        _programs["model.mpm_fem.hex_accumulate_program"](action), scalars=(nn, h)
     )
 
 
 def make_products(n, products):
-    return bind(_programs["model.tile_mpm_fem.products_program"](), scalars=())
+    return bind(_programs["model.mpm_fem.products_program"](), scalars=())
 
 
 def make_bridge_state(
     nn, h, dt, boundary, surface, geometry_n, ni, nf, layout, gravity, finish=False
 ):
     return bind(
-        _programs["model.tile_mpm_fem.bridge_state_program"](finish),
+        _programs["model.mpm_fem.bridge_state_program"](finish),
         scalars=(nn, h, dt, boundary, gravity[0], gravity[1], gravity[2]),
     )
 
 
 def make_hex_step_bound(nn, h, geometry_n):
-    return bind(_programs["model.tile_mpm_fem.hex_step_bound_program"](), scalars=(nn, h))
+    return bind(_programs["model.mpm_fem.hex_step_bound_program"](), scalars=(nn, h))
 
 
 def make_scale_step(geometry_n, solver_n):
-    return bind(_programs["model.tile_mpm_fem.scale_step_program"](), scalars=())
+    return bind(_programs["model.mpm_fem.scale_step_program"](), scalars=())
 
 
 def make_unload(n, nc, h, mu, lam):
-    return bind(_programs["model.tile_mpm_lite.unload_program"](), scalars=(nc, h, mu, lam))
+    return bind(
+        _programs["model.mpm_kernels.unload_program"](), scalars=(nc, h, mu, lam)
+    )
 
 
 def make_centers(cells, mu, lam):
-    return bind(_programs["model.tile_mpm_lite.centers_program"](), scalars=(mu, lam))
+    return bind(_programs["model.mpm_kernels.centers_program"](), scalars=(mu, lam))
 
 
 def make_nodes(nn, h, dt, gravity, boundary):
     return bind(
-        _programs["model.tile_mpm_lite.nodes_program"](),
+        _programs["model.mpm_kernels.nodes_program"](),
         scalars=(nn, h, dt, gravity[0], gravity[1], gravity[2], boundary),
     )
 
 
 def make_integrate(nn, h, dt, mu, lam, boundary):
     return bind(
-        _programs["model.tile_mpm_lite.integrate_program"](),
+        _programs["model.mpm_kernels.integrate_program"](),
         scalars=(nn, h, dt, mu, lam, boundary),
     )
 
 
 def make_load_centers(nn, h):
-    return bind(_programs["model.tile_mpm_lite.load_centers_program"](), scalars=(nn, h))
+    return bind(_programs["model.mpm_kernels.load_centers_program"](), scalars=(nn, h))
 
 
 def make_load(n, nc, h, dt, volume_only=False):
     return bind(
-        _programs["model.tile_mpm_lite.load_program"](volume_only), scalars=(nc, h, dt)
+        _programs["model.mpm_kernels.load_program"](volume_only), scalars=(nc, h, dt)
     )
 
 
 def make_relax(n, mu, lam, alpha):
-    return bind(_programs["model.tile_mpm_sand.relax_program"](), scalars=(mu, lam, alpha))
+    return bind(
+        _programs["model.mpm_kernels.relax_program"](), scalars=(mu, lam, alpha)
+    )
 
 
 def make_refresh_tiles(cap, n, ni, tile, worlds, layout, preserve_csr=False):
@@ -1019,7 +1001,7 @@ def make_refresh_tiles(cap, n, ni, tile, worlds, layout, preserve_csr=False):
         jobs = max(jobs, min((size + tile - 1) // tile, max(1, 128 // worlds)))
     return bind(
         _programs[
-            "contact.tile_contact_index."
+            "contact.contact_index."
             + ("reuse_" if preserve_csr else "")
             + "refresh_tiles_program"
         ](tile),
@@ -1033,7 +1015,7 @@ def make_refresh_scan(cap, n, ni, tile, worlds, preserve_csr=False):
 
     return bind(
         _programs[
-            "contact.tile_contact_index."
+            "contact.contact_index."
             + ("reuse_" if preserve_csr else "")
             + "refresh_scan_program"
         ](),
@@ -1050,7 +1032,7 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds, preserve_csr=False):
         jobs = max(jobs, min((cap + tile - 1) // tile, max(1, 128 // worlds)))
     return bind(
         _programs[
-            "contact.tile_contact_index."
+            "contact.contact_index."
             + ("reuse_" if preserve_csr else "")
             + "refresh_scatter_program"
         ](tile),
@@ -1059,25 +1041,25 @@ def make_refresh_scatter(cap, layout, n, ni, tile, worlds, preserve_csr=False):
 
 
 def make_outer_finish(worlds, n, ni, nf, cap, planes, layout, threads):
-    return _programs["solver.tile_outer_finish.outer_finish_program"](
+    return _programs["solver.convergence.outer_finish_program"](
         threads, bool(layout[Field.shape_geometry])
     )
 
 
 def make_parallel_dat(worlds, n, ni, nf, cap, prepare=False, pairs=32):
-    return _programs["contact.tile_vbd_dat.parallel_dat_program"](prepare, pairs)
+    return _programs["contact.vbd_dat.parallel_dat_program"](prepare, pairs)
 
 
 def make_final_dat(cap, n, nf, ni, pairs, worlds):
-    return _programs["contact.tile_vbd_dat.final_dat_program"](pairs)
+    return _programs["contact.vbd_dat.final_dat_program"](pairs)
 
 
 def make_plane_table():
-    return _programs["assembly.tile_plane_store.plane_table_program"]()
+    return _programs["assembly.plane_store.plane_table_program"]()
 
 
 def make_plane_count():
-    return _programs["assembly.tile_plane_store.plane_count_program"]()
+    return _programs["assembly.plane_store.plane_count_program"]()
 
 
 def make_state(n, ni, nf, mode, tile=256, worlds=1):
@@ -1089,13 +1071,19 @@ def make_state(n, ni, nf, mode, tile=256, worlds=1):
         + ((worlds, n), (worlds, 3))
     )
     return bind(
-        _programs["solver.tile_runtime.state_program"](mode, tile),
+        _programs["solver.integration.state_program"](mode, tile),
         views=dict(enumerate(shapes)),
     )
 
 
-def make_prediction_membership(worlds,n,ni,cap,clear):
-    return bind(_programs["solver.tile_runtime.prediction_membership_program"](clear),scalars=(cap,max(1,min((max(n,cap)+127)//128,128//worlds)),))
+def make_prediction_membership(worlds, n, ni, cap, clear):
+    return bind(
+        _programs["solver.integration.prediction_membership_program"](clear),
+        scalars=(
+            cap,
+            max(1, min((max(n, cap) + 127) // 128, 128 // worlds)),
+        ),
+    )
 
 
 def make_health(n, cap, tile=256, worlds=1):
@@ -1109,7 +1097,8 @@ def make_health(n, cap, tile=256, worlds=1):
         (worlds, 3),
     )
     return bind(
-        _programs["solver.tile_runtime.health_program"](tile), views=dict(enumerate(shapes))
+        _programs["solver.integration.health_program"](tile),
+        views=dict(enumerate(shapes)),
     )
 
 
@@ -1133,7 +1122,7 @@ def make_group_query(
 ):
     from vertex_lab.aot.dispatch import argument_names
 
-    kernel = _programs["contact.tile_search_cache.group_query_program"](
+    kernel = _programs["contact.search_cache.group_query_program"](
         kind, tight_leaves, tile
     )
     planned = "QueryIds" in argument_names(kernel)
@@ -1182,7 +1171,7 @@ def make_group_pair_filter(
     jobs = max(1, ((n if kind == 0 else ne) + tile - 1) // tile)
     from vertex_lab.aot.dispatch import argument_names
 
-    kernel = _programs["contact.tile_search_cache.group_pair_filter_program"](kind, tile)
+    kernel = _programs["contact.search_cache.group_pair_filter_program"](kind, tile)
     result = bind(
         kernel,
         views={
@@ -1206,7 +1195,7 @@ def make_group_pair_filter(
 
 def make_query_grow(kind, leaves, n, ni, nn, node_offset, tile, total_nodes, worlds):
     return bind(
-        _programs["contact.tile_search_cache.query_grow_program"](kind, tile),
+        _programs["contact.search_cache.query_grow_program"](kind, tile),
         views={
             0: (worlds, ni),
             1: (worlds, n, 3),
@@ -1220,7 +1209,7 @@ def make_query_grow(kind, leaves, n, ni, nn, node_offset, tile, total_nodes, wor
 
 def make_query_refit(count, kind, leaf, n, nf, ni, nn, tile, worlds):
     return bind(
-        _programs["contact.tile_search_cache.query_refit_program"](kind, leaf, tile),
+        _programs["contact.search_cache.query_refit_program"](kind, leaf, tile),
         views={
             0: (worlds, ni),
             1: (worlds, nf),
@@ -1236,7 +1225,7 @@ def make_guard_tiles(worlds, n, force=False, tile=256):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_search_guard.guard_tiles_program"](tile),
+        _programs["contact.search_guard.guard_tiles_program"](tile),
         views={0: (worlds, n, 3), 2: (worlds, 14)},
         scalars=(int(force),),
     )
@@ -1246,7 +1235,7 @@ def make_coverage_publish(force, groups, n, ni, tile, worlds):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_search_guard.coverage_publish_program"](),
+        _programs["contact.search_guard.coverage_publish_program"](),
         views={0: (worlds, 14)},
         scalars=(int(force),),
     )
@@ -1277,7 +1266,7 @@ def make_refit(n, ni, nf, nn, count, kind, leaf, tile=128, worlds=1):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_spatial.refit_program"](kind, leaf, tile),
+        _programs["contact.spatial.refit_program"](kind, leaf, tile),
         views={
             0: (worlds, ni),
             1: (worlds, nf),
@@ -1301,7 +1290,7 @@ def make_vertex_complete(
     update_search=True,
     plane_predict=False,
 ):
-    kernel = _programs["solver.tile_vertex_complete.vertex_complete_program"](
+    kernel = _programs["solver.vertex_kernels.vertex_complete_program"](
         mode, tile, update_search, plane_predict, bool(layout[Field.shape_geometry])
     )
 
@@ -1315,7 +1304,7 @@ def make_vertex_complete(
 
 def make_predict_planes(layout, n, nf, ni, planes, swept, tile, worlds):
     return bind(
-        _programs["solver.tile_vertex_complete.predict_planes_program"](swept, tile),
+        _programs["solver.vertex_kernels.predict_planes_program"](swept, tile),
         views={
             0: (worlds, ni),
             1: (worlds, nf),
@@ -1348,7 +1337,7 @@ def retained_make_prediction_geometry(
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_dat_geometry.prediction_geometry_program"](
+        _programs["contact.dat_geometry.prediction_geometry_program"](
             kind,
             tile,
             fused,
@@ -1368,25 +1357,21 @@ def retained_make_prediction_geometry(
     )
 
 
-
-
 def retained_make_group_commit(
     worlds, n, ni, cap, groups, triangles, nodes, wide=False, tile=128
 ):
     return bind(
-        _programs["contact.tile_dat_cache.group_commit_program"](wide, tile),
+        _programs["contact.dat_cache.group_commit_program"](wide, tile),
         views={0: (worlds, ni)},
         scalars=(retained__group_jobs(n, cap, tile, worlds), triangles),
     )
-
-
 
 
 def retained_make_group_scatter(
     worlds, n, cap, groups, wide=False, tile=128, *, ni, triangles
 ):
     return bind(
-        _programs["contact.tile_dat_cache.group_scatter_program"](wide, tile),
+        _programs["contact.dat_cache.group_scatter_program"](wide, tile),
         views={0: (worlds, ni)},
         scalars=(retained__group_jobs(n, cap, tile, worlds), triangles),
     )
@@ -1396,7 +1381,7 @@ def retained_make_group_filter(
     worlds, n, ni, cap, groups, triangles, wide=False, tile=128, analytic=False
 ):
     return bind(
-        _programs["contact.tile_dat_cache.group_filter_program"](
+        _programs["contact.dat_cache.group_filter_program"](
             wide, tile, analytic=analytic
         ),
         views={0: (worlds, ni), 1: (worlds, n, 3), 2: (worlds, 14), 11: (worlds, 14)},
@@ -1405,12 +1390,12 @@ def retained_make_group_filter(
 
 
 def retained_make_group_prefix_tiles(worlds, groups, tile=256):
-    return _programs["contact.tile_dat_cache.group_prefix_tiles_program"](tile)
+    return _programs["contact.dat_cache.group_prefix_tiles_program"](tile)
 
 
 def retained_make_group_prefix_offsets(worlds, groups, tile=256, *, capacity):
     return bind(
-        _programs["contact.tile_dat_cache.group_prefix_offsets_program"](tile),
+        _programs["contact.dat_cache.group_prefix_offsets_program"](tile),
         scalars=(capacity,),
     )
 
@@ -1421,15 +1406,11 @@ def retained__group_jobs(n, cap, tile, worlds):
     return jobs
 
 
-
-
-
-
 def retained_make_vectors(worlds, n, bodies, ni, nf, planes, mode, analytic=False):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_dat_accept.vectors_program"](mode, analytic),
+        _programs["contact.dat_accept.vectors_program"](mode, analytic),
         scalars=(planes,),
     )
 
@@ -1440,23 +1421,21 @@ def retained_make_pairs(
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_dat_accept.pairs_program"](
-            prepare, cached_projection
-        ),
+        _programs["contact.dat_accept.pairs_program"](prepare, cached_projection),
         scalars=(min((cap + 127) // 128, max(8, 128 // worlds)),),
     )
 
 
 def retained_make_initialize():
-    return _programs["contact.tile_dat_accept.initialize_program"]()
+    return _programs["contact.dat_accept.initialize_program"]()
 
 
 def retained_make_relax_count():
-    return _programs["contact.tile_dat_accept.relax_count_program"]()
+    return _programs["contact.dat_accept.relax_count_program"]()
 
 
 def retained_make_relax(worlds, n, bodies, ni, nf, cap):
-    return _programs["contact.tile_dat_accept.relax_program"]()
+    return _programs["contact.dat_accept.relax_program"]()
 
 
 def retained_make_prepare(
@@ -1474,9 +1453,7 @@ def retained_make_prepare(
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_dat_accept.prepare_program"](
-            threads, empty_mesh, analytic
-        ),
+        _programs["contact.dat_accept.prepare_program"](threads, empty_mesh, analytic),
         scalars=(planes,),
     )
 
@@ -1501,7 +1478,7 @@ def retained_make_group_query(
     analytic=False,
 ):
     """Bind runtime scene extents to a fixed per-world traversal program."""
-    kernel = _programs["contact.tile_dat_search.group_query_program"](
+    kernel = _programs["contact.dat_queries.group_query_program"](
         kind, curved, tile, analytic=analytic
     )
     # Old installed artifacts remain valid numerical references; the new ABI
@@ -1562,7 +1539,7 @@ def retained_make_group_pair_filter(
         jobs = max(jobs, min((cache_cap + tile - 1) // tile, max(1, 128 // worlds)))
     from vertex_lab.aot.dispatch import argument_names
 
-    kernel = _programs["contact.tile_dat_search.group_pair_filter_program"](
+    kernel = _programs["contact.dat_queries.group_pair_filter_program"](
         kind, tile, analytic=analytic
     )
     extra = (search_delta,) if "SearchDelta" in argument_names(kernel) else ()
@@ -1608,9 +1585,9 @@ def retained_make_query_grow(
 ):
     return bind(
         _programs[
-            "contact.tile_dat_search.query_grow_warp_program"
+            "contact.dat_queries.query_grow_warp_program"
             if aggregate
-            else "contact.tile_dat_search.query_grow_program"
+            else "contact.dat_queries.query_grow_program"
         ](kind, tile, curved, analytic=analytic),
         views={
             0: (worlds, ni),
@@ -1627,7 +1604,7 @@ def retained_make_query_refit(
     count, kind, leaf, n, nf, ni, nn, tile, worlds, curved=False, analytic=False
 ):
     return bind(
-        _programs["contact.tile_dat_search.query_refit_program"](
+        _programs["contact.dat_queries.query_refit_program"](
             kind, leaf, tile, curved, analytic=analytic
         ),
         views={
@@ -1665,7 +1642,7 @@ def retained_make_query_grow_small(
         device="cuda",
     )
     return bind(
-        _programs["contact.tile_dat_search.query_grow_small_program"](
+        _programs["contact.dat_queries.query_grow_small_program"](
             kind, curved, level_lengths is not None, analytic=analytic
         ),
         views={
@@ -1685,7 +1662,7 @@ def retained_make_guard_tiles(
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_search_guard.dat_guard_tiles_program"](
+        _programs["contact.search_guard.dat_guard_tiles_program"](
             tile, curved, analytic
         ),
         views={0: (worlds, n, 3), 1: (worlds, n, 3), 6: (worlds, 14)},
@@ -1758,7 +1735,7 @@ def retained_make_refit(
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_spatial.dat_refit_program"](
+        _programs["contact.spatial.dat_refit_program"](
             kind, leaf, tile, curved, analytic=analytic
         ),
         views={
@@ -1773,18 +1750,18 @@ def retained_make_refit(
 
 
 def retained_make_reset(worlds, ni, cap, reset_sizes=True):
-    return _programs["contact.tile_dat_accept.reset_program"](reset_sizes)
+    return _programs["contact.dat_accept.reset_program"](reset_sizes)
 
 
 def retained_make_header(worlds, ni, cap):
     from vertex_lab.aot.dispatch import bind
 
-    return bind(_programs["contact.tile_dat_accept.header_program"](), scalars=(cap,))
+    return bind(_programs["contact.dat_accept.header_program"](), scalars=(cap,))
 
 
 def retained_make_empty_refresh(worlds, n, ni, cap, layout):
     from vertex_lab.aot.dispatch import bind
 
     return bind(
-        _programs["contact.tile_dat_accept.empty_refresh_program"](), scalars=(n, cap)
+        _programs["contact.dat_accept.empty_refresh_program"](), scalars=(n, cap)
     )

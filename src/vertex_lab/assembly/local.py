@@ -10,7 +10,7 @@ from vertex_lab.assembly.plan import build_compact_static_plan
 from vertex_lab.aot.kernel_api import make_material_tables, make_material_prior
 from vertex_lab.aot.kernel_api import make_slot_response
 from vertex_lab.aot.kernel_api import make_generic_local
-from vertex_lab.common.vertex_ordering import reorder_model
+from vertex_lab.common.packing import reorder_model
 from vertex_lab.aot.dispatch import argument_names
 
 
@@ -151,24 +151,9 @@ class CompactLocal:
                     dtype=getattr(torch, dtype),
                 )
 
-        for name in (
-            "PcgInv",
-            "PcgResidual",
-            "PcgDirection",
-            "PcgAction",
-            "PcgDisplacement",
-            "PcgProducts",
-            "RFHistory",
-            "RFImage",
-            "RFSeed",
-        ):
-            allocate(name, (1, 1, 1))
-        allocate("InitMaterial", (1, 1, 1, 1))
         allocate("BodyPose", (1, 1, 1))
         self.values["BodyPrior"] = self.values["BodyPose"]
         allocate("BodyPlaneTangent", (1, 1, 6))
-        allocate("RFScalars", (1, 1), "float64")
-        allocate("PcgDiagnostic", (1, 1), "int32")
         allocate("PatchVertices", (1, 1, 1, 1), "int32")
         allocate("PatchCounts", (1, 1, 1), "int32")
         allocate("Q32", (N, W, 4))
@@ -199,7 +184,7 @@ class CompactLocal:
             if data.size:
                 self.values[name].copy_(torch.as_tensor(data, device="cuda"))
         planes = plane_store.planes if plane_store is not None else 0
-        self.values.update(plane_count=planes, product_offset=0)
+        self.values.update(plane_count=planes)
         if plane_store is None:
             allocate(
                 "PlaneState",
@@ -209,22 +194,6 @@ class CompactLocal:
             allocate("PlaneActive", (1, N, W), "int32")
             allocate("PlaneDepth", (1, N, W), "float32")
             allocate("PlaneTable", (W, 1, 22), "float32")
-        config = dict(
-            n=N,
-            worlds=W,
-            ni=self.ni,
-            nf=self.nf,
-            cap=C,
-            layout=self.layout,
-            geo_counts=geometry_counts,
-            mat_counts=material_counts,
-            element_counts=element_counts,
-            geometry_scales=spec.scales,
-            material_scales=self.plan["mat_scales"],
-            id_dtype=self.plan["metadata"]["id_dtype"],
-            colors=w.nc,
-            planes=planes,
-        )
         self._register(
             "tables",
             make_material_tables(
@@ -327,13 +296,12 @@ class CompactLocal:
         self.active_blocks = {}
         for grouping in self.plan["groups"]:
             name = f"generic_{grouping.material_kinds}"
-            cfg = config | dict(
-                blocks=grouping.blocks,
-                steps=grouping.steps,
-                sentinel=self.plan["metadata"]["sentinel"],
-                material_kinds=grouping.material_kinds,
+            self._register(
+                name,
+                make_generic_local(
+                    self.plan["metadata"]["id_dtype"], grouping.material_kinds
+                ),
             )
-            self._register(name, make_generic_local(**cfg))
             self.bindings[name] = {
                 k: torch.as_tensor(v, device="cuda") for k, v in grouping.arrays.items()
             }

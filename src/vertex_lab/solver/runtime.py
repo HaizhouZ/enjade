@@ -38,7 +38,7 @@ class World:
         self.material_revision = 0
         self.model = model.clone()
         self.model.validate()
-        from vertex_lab.common.vertex_ordering import reorder_model
+        from vertex_lab.common.packing import reorder_model
 
         self.vertex_order = vertex_order
         model, self.storage_order, self.public_order = reorder_model(
@@ -816,7 +816,7 @@ class Simulation:
                         cache.guard_partial,
                     ]
                 )
-        from vertex_lab.common.storage_snapshot import snapshot_storages
+        from vertex_lab.common.packing import snapshot_storages
 
         saved = snapshot_storages(tensors)
         stream = torch.cuda.Stream()

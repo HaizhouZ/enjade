@@ -28,7 +28,7 @@ def perturb(pose, col, eps):
 
 def main(state_factory=None, contribute_factory=None):
     if state_factory is None or contribute_factory is None:
-        from vertex_lab.model.tile_joint import make_joint_state, make_joint_contribute
+        from vertex_lab.aot.kernel_api import make_joint_state, make_joint_contribute
 
         state_factory = make_joint_state
         contribute_factory = make_joint_contribute

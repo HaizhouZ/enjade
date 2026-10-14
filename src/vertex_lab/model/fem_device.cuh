@@ -153,7 +153,7 @@ __device__ __forceinline__ void  element_device0(float* __restrict__ Blocks, con
     negative = max(0x0p+0f/*0.000000e+00*/, (mu_1 - s_1));
     correction[3] = (0x1p-1f/*5.000000e-01*/ * (positive + negative));
     correction[4] = (0x1p-1f/*5.000000e-01*/ * (positive - negative));
-    // Production old-normal/new-tangent, shared with tile_math.py.
+    // Production old-normal/new-tangent, shared with common/math.py.
     scale = max(0.0f, s_1) / J_1;
     correction[0] = correction[3] - mu_1 - scale * bb_2;
     correction[1] = scale * ab_2;
