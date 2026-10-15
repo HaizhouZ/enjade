@@ -34,6 +34,19 @@ def check_primitives():
         keys = rng.integers(0, 10, size=(n, 3), dtype=np.uint32)
         expected = np.lexsort((np.arange(n), keys[:, 2], keys[:, 1], keys[:, 0]))
         np.testing.assert_array_equal(device.order(gpu.tensor(keys)).numpy(), expected)
+        words = rng.integers(-10, 10, size=n, dtype=np.int64)
+        if n >= 3:
+            words[:3] = [
+                np.iinfo(np.int64).min,
+                np.iinfo(np.int64).max,
+                np.iinfo(np.int64).max,
+            ]
+        ordering = device.Order(gpu.tensor(words))
+        for _ in range(3):
+            ordering()
+            np.testing.assert_array_equal(
+                ordering.result.numpy(), np.argsort(words, kind="stable")
+            )
         values = rng.integers(0, 4, size=n, dtype=np.int32)
         np.testing.assert_array_equal(
             device.scan(gpu.tensor(values)).numpy(), np.cumsum(values)

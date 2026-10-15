@@ -81,8 +81,8 @@ class GroupedCache:
         kind, nn, _ = w.tree_specs[index]
         offset = sum((x[1] for x in w.tree_specs[:index]))
         ne = len(w.model.collision_edges)
-        # Both rank order and subtree intervals depend only on immutable BVH
-        # topology. Reuse them for prediction and every dirty query.
+        # Initial plans share preparation; frame-start Morton publication updates
+        # ranges and EE identities in each world's private allocation.
         from vertex_lab.contact.preparation import query_plan as prepare_query_plan
 
         query_count = int(w.header[Field.collision_vertex_count])
@@ -98,7 +98,6 @@ class GroupedCache:
                 "contact.dat_queries.group_query_program",
                 kind,
                 b.curved,
-                128,
                 analytic=w.model.analytic_collision,
             ),
             scalars=(query_count if kind == 0 else ne, offset, query_plan),
@@ -312,7 +311,7 @@ class SearchCache:
         for (kind, nn, lengths), (nodes, bounds, refits, _) in zip(
             w.tree_specs, batch.trees
         ):
-            from vertex_lab.contact.preparation import parents
+            from vertex_lab.contact.preparation import OnlineMorton, parents
 
             parent = parents(nodes.reshape(batch.size, nn, 4))
             bounds[:, 0].fill_(float("inf"))
@@ -334,17 +333,7 @@ class SearchCache:
                 batch.curved,
                 w.model.analytic_collision,
             )
-            small = (1 << (nn - 1).bit_length()) * 28 <= gpu.device_properties(
-                batch.args[2].device
-            ).shared_memory_per_block
-            extra = ()
-            if small:
-                level_map = gpu.cat(
-                    [ids.reshape(batch.size, -1) for _, ids in refits], dim=1
-                ).contiguous()
-                self.grouped.level_maps.append(level_map)
-                extra = (level_map,)
-            grow = spec.grow(tuple(lengths) if small else None)
+            grow = spec.grow()
             refits[-1] = (
                 spec.refit(w.nf, lengths[-1], len(lengths) == 1),
                 refits[-1][1],
@@ -362,7 +351,6 @@ class SearchCache:
                 self.slack,
                 query.sizes,
                 batch.search_delta,
-                *extra,
             )
             query.refit_args = {
                 predict: tuple(
@@ -379,6 +367,9 @@ class SearchCache:
                 )
                 for predict in (0, 1)
             }
+            query.morton = OnlineMorton(
+                batch, len(self.trees), query.plan, query.sizes, parent
+            )
             self.trees.append((parent, grow, query))
             node_offset += nn
         self.emit = self.grouped
@@ -400,10 +391,10 @@ class SearchCache:
             self.guards[force]()
         self.prepared = False
         self.grouped.commit(*self.grouped.call_args["commit"])
-        for (_, _, refits, _), (_, grow, query) in zip(batch.trees, self.trees):
+        for _, grow, query in self.trees:
             if force:
-                for (kernel, _), args in zip(refits, query.refit_args[predict]):
-                    kernel(*args)
+                with gpu.trace("stage/search/morton"):
+                    query.morton(predict)
             else:
                 grow(*query.grow_args)
             query(predict)

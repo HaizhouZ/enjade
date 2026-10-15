@@ -104,17 +104,13 @@ def leaf_bounds(I, Q, Delta, bounds_state, world, n, kind, primitive, lo, hi):
             )
 
 
-@variants(
-    *(
-        (kind, curved, 128, analytic)
-        for kind, curved, analytic in product((0, 1), (False, True), (False, True))
-    )
-)
-def group_query_program(kind, curved=False, tile=128, analytic=False):
+@variants(*product((0, 1), (False, True), (False, True)))
+def group_query_program(kind, curved=False, analytic=False):
     worlds, ni, nf, n, cap, nn, cache_cap, total_nodes = T.dynamic(
         "worlds ni nf n cap nn cache_cap total_nodes"
     )
     # A single layout per primitive operation, independent of batch extent.
+    tile = 64 if kind == 0 else 128
     query_lanes = 8 if kind == 0 else 2
     query_tile = tile // query_lanes
 
@@ -321,7 +317,7 @@ def group_query_program(kind, curved=False, tile=128, analytic=False):
                         else:
                             node = links[0]
 
-    return main
+    return main.with_attr("global_symbol", f"bvh_query_{kind}")
 
 
 @T.macro
@@ -589,7 +585,7 @@ def group_pair_filter_program(kind, tile=128, analytic=False):
     )
 )
 def query_grow_warp_program(kind, tile=128, curved=False, analytic=False):
-    """Stable AOT entry: unique leaf stores and non-returning ancestor unions."""
+    """Unique leaf stores and non-returning monotone ancestor unions."""
     worlds, n, ni, nn, leaves, total_nodes = T.dynamic(
         "worlds n ni nn leaves total_nodes"
     )

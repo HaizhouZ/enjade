@@ -1,7 +1,7 @@
 """Incremental primary groups; clean cache pages never move."""
 
 # ruff: noqa: E741
-import tilelang.language.common as T
+import tilelang.language as T
 
 from vertex_lab.aot.declarations import variants
 from vertex_lab.common.arguments import view
@@ -93,12 +93,7 @@ def group_commit_program(tile=128):
                         T.ceildiv(bucket * n, 1024), T.ceildiv((bucket + 1) * n, 1024)
                     ):
                         bucket_dirty = bucket_dirty | Dirty[w, v]
-                    bits = T.call_extern(
-                        "uint32",
-                        "__ballot_sync",
-                        T.uint32(4294967295),
-                        bucket_dirty != 0,
-                    )
+                    bits = T.uint32(T.ballot_sync(bucket_dirty != 0))
                     if lane == 0:
                         dirty_mask[stripe * 4 + warp] = T.int32(bits)
                 T.sync_threads()
@@ -124,11 +119,8 @@ def group_commit_program(tile=128):
                         affected = T.alloc_var(
                             "int32", init=T.int32(Control[w, 5] != 0)
                         )
-                        affected = affected | T.call_extern(
-                            "int32",
-                            "__any_sync",
-                            T.uint32(4294967295),
-                            (Mask[w, primary, lane] & dirty_mask[lane]) != 0,
+                        affected = affected | T.any_sync(
+                            (Mask[w, primary, lane] & dirty_mask[lane]) != 0
                         )
                         if lane == 0:
                             Changed[w, primary] = affected
@@ -223,9 +215,7 @@ def group_prefix_tiles_program(tile=256):
                                 primary,
                                 cap,
                             )
-                        T.evaluate(
-                            T.call_extern("int32", "__syncwarp", T.uint32(4294967295))
-                        )
+                        T.evaluate(T.sync_warp())
                         if lane == 0:
                             slot = T.atomic_add(State[w, 0], 1, return_prev=True)
                             Free[w, slot] = page
@@ -356,12 +346,9 @@ def group_scatter_program(tile=128):
                                 for k in T.unroll(4):
                                     bucket = ids[k] * 1024 // n
                                     bit = T.uint32(1) << (bucket % 32)
-                                    active = T.call_extern("uint32", "__activemask")
-                                    peers = T.call_extern(
-                                        "uint32",
-                                        "__match_any_sync",
-                                        active,
-                                        primary * 32 + bucket // 32,
+                                    active = T.uint32(T.activemask())
+                                    peers = T.match_any_sync(
+                                        primary * 32 + bucket // 32, mask=active
                                     )
                                     merged = T.call_extern(
                                         "uint32", "__reduce_or_sync", peers, bit

@@ -6,9 +6,6 @@
 __device__ __forceinline__ uint64_t contact_key_cas(uint64_t* p, uint64_t expected, uint64_t value) {
  return atomicCAS(reinterpret_cast<unsigned long long*>(p),static_cast<unsigned long long>(expected),static_cast<unsigned long long>(value));
 }
-__device__ __forceinline__ uint64_t contact_support_min(uint64_t* p, uint64_t value) {
- return atomicMin(reinterpret_cast<unsigned long long*>(p),static_cast<unsigned long long>(value));
-}
 #endif
 
 #ifndef VERTEX_CONTACT_PACKET_ACCESS

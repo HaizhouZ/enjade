@@ -1,5 +1,7 @@
 # Franka cloth fold demonstration
 
+2026-10-15 性能基准采用已保存的1260帧2fold模型及关节参考作为不可变输入，固定20×5+RF、dt=1/120、材料和碰撞几何。设备直接读取逐帧关节参考并基于实时已提交姿态计算原重力前馈，实际姿态和布仍由同一求解器推进，不重放保存的物理位置。初始化、完整推进、显式输出分别计时；不得用只测稀疏/密集单帧代替全场景。在线第二次规划的计算不是求解器计时的一部分；保存的参考输入和动态闭环规划须明确区分。所有后续性能替换先对比这个固定输入基线。
+
 Authorized2026-10-06: run old-normal/new-tangent and show Franka folding; use the independent-finger cloth material with lower stiffness, retaining Franka fingers. The old-normal/new-tangent approximation is now production under the2026-10-12 authorization in [membrane tangent](membrane-tangent.md).
 
 1. Use the production old-normal/new-tangent membrane implementation directly. Do not copy or patch a private material implementation for this example. Record source hashes.

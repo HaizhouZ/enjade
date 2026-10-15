@@ -3,7 +3,7 @@
 
 from math import prod
 
-import tilelang.language.common as T
+import tilelang.language as T
 
 
 @T.macro
@@ -34,18 +34,18 @@ def block_offsets(Totals, Bases, world, blocks, tile=256):
 
 @T.macro
 def warp_increment(counter, index, result):
-    mask = T.call_extern("uint32", "__activemask")
-    group = T.call_extern("uint32", "__match_any_sync", mask, index)
+    mask = T.uint32(T.activemask())
+    group = T.match_any_sync(index, mask=mask)
     leader = T.call_extern("int32", "__ffs", group) - 1
     lane = T.get_thread_binding() % 32
     base = T.alloc_var("int32", init=0)
     if lane == leader:
         base = T.atomic_add(
-            counter[index], T.call_extern("int32", "__popc", group), return_prev=True
+            counter[index], T.int32(T.popcount(group)), return_prev=True
         )
-    start = T.call_extern("int32", "__shfl_sync", group, base, leader, 32)
+    start = T.shfl_sync(base, leader, mask=group)
     before = group & ((T.uint32(1) << T.uint32(lane)) - T.uint32(1))
-    result[0] = start + T.call_extern("int32", "__popc", before)
+    result[0] = start + T.int32(T.popcount(before))
 
 
 def world_view(tensor, axis, world, width=1):

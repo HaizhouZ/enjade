@@ -325,13 +325,8 @@ def stage_response(
             support_token = (T.uint64(T.uint32(support[0])) << 32) | T.uint64(
                 T.uint32(support[1])
             )
-            T.evaluate(
-                T.call_extern(
-                    "uint64",
-                    "contact_support_min",
-                    T.address_of(references[index * (Geometry.shape[2] // 2) + 4]),
-                    support_token,
-                )
+            T.atomic_min(
+                references[index * (Geometry.shape[2] // 2) + 4], support_token
             )
         if inserted:
             output = T.atomic_add(Heads[w, 4 * cap], 1, return_prev=True)

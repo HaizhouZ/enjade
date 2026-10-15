@@ -1,6 +1,7 @@
 """Device joint trajectories and the existing tree gravity feedforward."""
 
 import tilelang.language as T
+from itertools import product
 
 from vertex_lab.aot.declarations import variants
 from vertex_lab.common.arguments import arguments
@@ -64,29 +65,37 @@ def trajectory_position(drive, joint, time, result):
             found = True
 
 
-@variants((False,), (True,))
-def joint_drive_program(gravity_compensation):
+@variants(*product((False, True), repeat=3))
+def joint_drive_program(gravity_compensation, sampled=False, update_velocity=True):
     worlds, joints, bodies, keys = T.dynamic("worlds joints bodies keys")
     dimensions = dict(worlds=worlds, joints=joints, bodies=bodies, keys=keys)
 
     @T.prim_func
     def main():
-        drive = JointDrive.declare(dimensions)
+        drive = JointDrive.declare(
+            dimensions,
+            tuple(
+                name for name in JointDrive.schema() if not sampled or name != "keys"
+            ),
+        )
         state = JointState.declare(dimensions, ("ids", "frames", "control"))
         params = arguments(Status=T.Tensor((worlds, 3), "int32"), dt=T.float64)
         with T.Kernel(joints, worlds, threads=32) as (joint, w):
             for lane in T.Parallel(1):
                 valid = T.alloc_var("bool", init=True)
-                for key in T.serial(keys):
-                    if not T.call_extern(
-                        "bool", "isfinite", drive.keys[key]
-                    ) or not T.call_extern(
-                        "bool", "isfinite", drive.targets[key, joint]
-                    ):
-                        valid = False
-                    if key > 0:
-                        if drive.keys[key] <= drive.keys[key - 1]:
+                if sampled:
+                    valid = drive.clock[1] + 1 < keys
+                else:
+                    for key in T.serial(keys):
+                        if not T.call_extern(
+                            "bool", "isfinite", drive.keys[key]
+                        ) or not T.call_extern(
+                            "bool", "isfinite", drive.targets[key, joint]
+                        ):
                             valid = False
+                        if key > 0:
+                            if drive.keys[key] <= drive.keys[key - 1]:
+                                valid = False
                 if gravity_compensation:
                     if drive.descendants[joint, bodies] < 0:
                         valid = False
@@ -97,12 +106,17 @@ def joint_drive_program(gravity_compensation):
                     previous = T.float64(drive.clock[1]) * params.dt
                     target = T.alloc_local((1,), "float64")
                     old_target = T.alloc_local((1,), "float64")
-                    trajectory_position(drive, joint, time, target)
-                    trajectory_position(drive, joint, previous, old_target)
+                    if sampled:
+                        target[0] = drive.targets[drive.clock[1] + 1, joint]
+                        old_target[0] = drive.targets[drive.clock[1], joint]
+                    else:
+                        trajectory_position(drive, joint, time, target)
+                        trajectory_position(drive, joint, previous, old_target)
                     state.control[w, joint, 0] = T.float32(target[0])
-                    state.control[w, joint, 1] = T.float32(
-                        (target[0] - old_target[0]) / params.dt
-                    )
+                    if update_velocity:
+                        state.control[w, joint, 1] = T.float32(
+                            (target[0] - old_target[0]) / params.dt
+                        )
                     if gravity_compensation:
                         q = T.alloc_local((4,), "float64")
                         R = T.alloc_local((3, 3), "float64")

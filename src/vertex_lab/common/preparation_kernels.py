@@ -34,22 +34,32 @@ def block_sort(Keys, Indices):
             T.sync_threads()
 
 
-@variants(())
-def block_order_program():
+@variants((False,), (True,))
+def block_order_program(packed=False):
     n, width = T.dynamic("n width")
+    dtype = "int64" if packed else "uint32"
 
     @T.prim_func
-    def main(Keys: T.Tensor((n, width), "uint32"), Order: T.Tensor((n,), "int32")):
+    def main(Keys: T.Tensor((n, width), dtype), Order: T.Tensor((n,), "int32")):
         with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
             indices = T.alloc_shared((128,), "int32")
+            local_keys = T.alloc_shared((128, width), dtype)
+            for field in T.serial(width):
+                for lane in T.Parallel(128):
+                    i = block * 128 + lane
+                    local_keys[lane, field] = T.if_then_else(
+                        i < n,
+                        Keys[i, field],
+                        T.int64(0x7FFFFFFFFFFFFFFF) if packed else T.uint32(0xFFFFFFFF),
+                    )
             for lane in T.Parallel(128):
-                indices[lane] = T.min(n, block * 128 + lane)
+                indices[lane] = lane
             T.sync_threads()
-            block_sort(Keys, indices)
+            block_sort(local_keys, indices)
             for lane in T.Parallel(128):
                 i = block * 128 + lane
                 if i < n:
-                    Order[i] = indices[lane]
+                    Order[i] = block * 128 + indices[lane]
 
     return main
 
@@ -69,13 +79,15 @@ def order_program():
     return main
 
 
-@variants(())
-def merge_program():
+@variants((False,), (True,))
+def merge_program(packed=False):
     n, width = T.dynamic("n width")
+    columns = 1 if packed else width
+    dtype = "int64" if packed else "uint32"
 
     @T.prim_func
     def main(
-        Keys: T.Tensor((n, width), "uint32"),
+        Keys: T.Tensor((n, columns), dtype),
         Input: T.Tensor((n,), "int32"),
         Output: T.Tensor((n,), "int32"),
         half: T.int32,
@@ -95,13 +107,24 @@ def merge_program():
                     )
                     base = T.alloc_var("int32", init=left)
                     own = T.if_then_else(i < middle, start, middle)
+                    identity = Input[i]
+                    if packed:
+                        key = Keys[identity, 0]
                     while left < right:
                         mid = (left + right) // 2
-                        if before(Keys, Input[mid], Input[i]):
+                        if packed:
+                            candidate = Input[mid]
+                            other = Keys[candidate, 0]
+                            precedes = other < key or (
+                                other == key and candidate < identity
+                            )
+                        else:
+                            precedes = before(Keys, Input[mid], identity)
+                        if precedes:
                             left = mid + 1
                         else:
                             right = mid
-                    Output[start + i - own + left - base] = Input[i]
+                    Output[start + i - own + left - base] = identity
 
     return main
 

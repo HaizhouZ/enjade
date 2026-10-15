@@ -389,7 +389,10 @@ def device_properties(device=None):
         major=props.major,
         minor=props.minor,
         max_threads_per_block=props.maxThreadsPerBlock,
+        max_threads_per_sm=props.maxThreadsPerMultiProcessor,
         shared_memory_per_block=props.sharedMemPerBlock,
+        shared_memory_per_sm=props.sharedMemPerMultiprocessor,
+        shared_memory_per_block_optin=props.sharedMemPerBlockOptin,
     )
 
 

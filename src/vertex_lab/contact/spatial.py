@@ -75,6 +75,15 @@ def edge_direction(
 def refit_program(
     kind, leaf, tile=128, curved=False, analytic=False, clear_query=False
 ):
+    return make_refit(kind, leaf, tile, curved, analytic, clear_query)
+
+
+@variants(*product((0, 1), (False, True), (False, True)))
+def morton_refit_program(kind, curved=False, analytic=False):
+    return make_refit(kind, True, 128, curved, analytic, False, ordered=True)
+
+
+def make_refit(kind, leaf, tile, curved, analytic, clear_query, ordered=False):
     worlds, n, ni, nf, nn, count = T.dynamic("worlds n ni nf nn count")
 
     @T.prim_func
@@ -90,6 +99,11 @@ def refit_program(
         )
         if clear_query:
             QuerySizes = argument("QuerySizes", T.Tensor((worlds,), "int32"))
+        if ordered:
+            LeafBounds = argument(
+                "LeafBounds", T.Tensor((worlds, count, 2, 3), "float32")
+            )
+            LeafIds = argument("LeafIds", T.Tensor((worlds, count), "int32"))
         Delta = argument(
             "Delta",
             T.Tensor((worlds, n, 10 if analytic else 4 if curved else 3), "float32"),
@@ -123,6 +137,8 @@ def refit_program(
                     for k in T.unroll(3):
                         if leaf:
                             primitive = T.alloc_var("int32", init=Tree[node, 3])
+                            if ordered and k == 0:
+                                LeafIds[world, index] = primitive
                             lo = T.alloc_var("float32", init=T.infinity("float32"))
                             hi = T.alloc_var("float32", init=-T.infinity("float32"))
                             for h in T.unroll(3 if kind == 0 else 2):
@@ -159,8 +175,12 @@ def refit_program(
                                         bounds_state, vertex, k, 1, Q[vertex, k], future
                                     ),
                                 )
-                            Bounds[node, 0, k] = lo
-                            Bounds[node, 1, k] = hi
+                            if ordered:
+                                LeafBounds[world, index, 0, k] = lo
+                                LeafBounds[world, index, 1, k] = hi
+                            else:
+                                Bounds[node, 0, k] = lo
+                                Bounds[node, 1, k] = hi
                         else:
                             a = T.alloc_var("int32", init=Tree[node, 0])
                             b = T.alloc_var("int32", init=Tree[node, 1])

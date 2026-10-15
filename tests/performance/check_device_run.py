@@ -13,7 +13,7 @@ import numpy as np
 import franka_cloth as fixture
 from vertex_lab.common import runtime as gpu
 from vertex_lab.model.model import cloth
-from vertex_lab.model.control import JointTrajectory
+from vertex_lab.model.control import JointTrajectory, RecordedJointTrajectory
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
@@ -140,6 +140,46 @@ def check_controller(sim, model):
             )
         ).astype(np.float32)
         np.testing.assert_allclose(actual, reference, rtol=2e-6, atol=2e-6)
+    targets = rng.normal(0, 0.2, (8, len(model.joints)))
+    for gravity in (False, True):
+        for velocity in (False, True):
+            recorded = RecordedJointTrajectory(
+                targets, gravity_compensation=gravity, update_velocity=velocity
+            ).bind(sim, clock)
+            for frame in (1, 4, 7):
+                before = sim.worlds[0].joint_control.numpy()
+                before[:, 1] = np.float32(0.17)
+                before[:, 2] = np.float32(0.29)
+                sim.worlds[0].joint_control.copy_(before)
+                clock[1] = frame - 1
+                recorded.apply()
+                expected = before.copy()
+                expected[:, 0] = targets[frame]
+                if velocity:
+                    expected[:, 1] = (targets[frame] - targets[frame - 1]) / sim.dt
+                if gravity:
+                    expected[:, 2] = fixture.gravity_efforts(model, pose)
+                np.testing.assert_allclose(
+                    sim.worlds[0].joint_control.numpy(),
+                    expected,
+                    rtol=2e-6,
+                    atol=2e-6,
+                )
+            before = sim.worlds[0].joint_control.numpy()
+            clock[1] = len(targets) - 1
+            recorded.apply()
+            np.testing.assert_array_equal(sim.worlds[0].joint_control.numpy(), before)
+            status = sim.runtime_batches[0].storage["count"]
+            assert status.numpy()[0, 2] & 2
+            status[:, 2:].zero_()
+    invalid_targets = targets.copy()
+    invalid_targets[3, 0] = np.nan
+    try:
+        RecordedJointTrajectory(invalid_targets)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Nonfinite recorded targets must fail at preparation")
     sim.worlds[0].body_pose.copy_(initial)
     # Restore controls changed by this independent oracle before capture.
     controls = sim.worlds[0].joint_control.numpy()
@@ -153,7 +193,8 @@ def check_controller(sim, model):
     assert sim.runtime_batches[0].storage["count"].numpy()[0, 2] & 2
     sim.runtime_batches[0].storage["count"][:, 2:].zero_()
     print(
-        "PASS GPU keyframes, finite-difference velocity and tree gravity oracle",
+        "PASS GPU keyframes/recorded targets, velocity preservation, bounds, "
+        "finite inputs and tree gravity oracle",
         flush=True,
     )
 

@@ -22,7 +22,6 @@ def install(source, target):
     if set(manifests["pcg_artifacts"]["kernels"]) != {
         "live_assemble",
         "live_assemble_analytic",
-        "pcg",
         "runtime",
     }:
         raise RuntimeError("Incomplete native CUDA library")

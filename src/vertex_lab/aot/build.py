@@ -55,8 +55,11 @@ def compile_entry(entry, output, architecture, old, reuse):
     started = time.perf_counter()
     function = entry.factory(*entry.choices)
     policies = dict(_pass_configs)
-    if entry.policy == "grouped_jit":
+    flags = list(_compile_flags)
+    if entry.policy in ("grouped_jit", "pcg"):
         policies["tl.disable_thread_storage_sync"] = True
+    if entry.policy == "pcg":
+        flags.append("--maxrregcount=72")
     metadata = dict(
         operation=entry.operation,
         choices=entry.choices,
@@ -69,7 +72,7 @@ def compile_entry(entry, output, architecture, old, reuse):
     fingerprint = hashlib.sha256(
         (
             function.script()
-            + str(_compile_flags)
+            + str(flags)
             + str(policies)
             + architecture
             + tilelang.__version__
@@ -91,7 +94,7 @@ def compile_entry(entry, output, architecture, old, reuse):
         function,
         target={"kind": "cuda", "arch": architecture},
         execution_backend="tvm_ffi",
-        compile_flags=_compile_flags,
+        compile_flags=flags,
         pass_configs=policies,
     )
     path = output / (entry.name + "-" + fingerprint[:16] + ".so")

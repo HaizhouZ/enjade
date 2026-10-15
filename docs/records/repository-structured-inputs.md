@@ -6,7 +6,7 @@
 
 用户继续要求：
 
-1. [ ] 确保初始化计算全在 GPU、高效且 multiworld 复用，完成验收后 commit。
+1. [x] 确保初始化计算全在 GPU、高效且 multiworld 复用，完成验收后 commit（4390c9c）。
 2. [ ] 以 Franka 2fold 为后续基准，重新跑全部全场景 timing；保持输入、预算和场景范围一致，分离准备/运行/输出。
 3. [ ] 在线 Morton 改善 BVH 查询，排序 overhead 最小，优先融合与复用。不能将 refit 或初始排序冒充在线排序。
 4. [ ] 用 TileLang 替换 PCG 及 BSR 装配 CUDA，消除冗余参数，以生成代码/内存访问/寄存器/同步和实测验证性能不退步。
@@ -261,3 +261,87 @@ model-final.log、preparation-final.log、native-reuse.log、bsr-reuse.log、out
 六项任务的第2–6项尚未完成。CPU11 中历史 fold 示例的在线二次规划/离线 IK 尚在旧工具中；后续 timing 从已保存的2fold输入加载参考轨迹，设备控制重放，不拿 CPU 规划耗时掺入 solver timing。保存/渲染/诊断为显式输出边界。禁用的 MPM–FEM 后置代码仍按此前“暂留”要求保留，不能宣称 MPM 已可推进；第6项必须重建现有BSR接口后验收。
 
 最终打包复验：wheel-verified-build/install/test.log、wheel-pip-check.log 通过；352 个变体，真实无框架环境的同 revision 不同材料、多world隔离/reset及完整420帧源轨迹逐位对照通过。第1项的实现/验证完成，下一步提交；第2–6项维持 open。
+
+初始化阶段已提交：4390c9c。第2项固定输入使用 results/franka-double-fold/run1/{model,motion}.npz 的1979几何顶点、1681布顶点、10刚体/9关节、1260帧、dt=1/120、20×5+RF；保存参考角度作为输入，原实际 trajectory 仅作独立诊断，不作为状态重放。新增逐帧设备控制避免每帧扫描1261个关键帧，不改变目标/有限差分/重力前馈定义。阶段1 wheel 冻结在 build/six-stage-baseline/initialization-4390c9c.whl。
+
+### 全场景基线与在线 Morton（2026-10-15）
+
+当前可运行的八个场景均通过完整设备推进，每例三次独立恢复初态运行；使用 Nsight graph trace，初始化/捕获/输出在测量范围外。固定物理预算，均开 RF。原始 report/sqlite、input/status/calls、whole-run timing 在 build/six-stage-baseline；表内每帧为完整运行均值除以总帧数，并非单帧 p95。
+
+| 场景 | 帧数 | outer×inner | ms/帧 |
+| --- | ---: | ---: | ---: |
+| Franka 2fold（后续基准） | 1260 | 20×5 | 9.0343 |
+| Franka cloth | 420 | 20×5 | 6.2430 |
+| box_stacking | 40 | 20×5 | 4.4602 |
+| two_gripper_grasping | 408 | 20×10 | 4.8345 |
+| free_flyer_drop | 240 | 20×5 | 13.4940 |
+| two_robot_contact | 120 | 20×5 | 2.2235 |
+| cloth_sandwich | 100 | 20×10 | 10.6319 |
+| cloth_ground_box | 120 | 20×5 | 7.7194 |
+
+完整2fold设备记录1261帧有限，所有目标和目标有限差分速度逐项等于保存参考的FP32转换。MPM尚无推进器，未计入已完成范围。逐kernel node trace完整运行出现非法访存；单帧同方式通过，完整graph trace三次及无追踪记录运行通过。该差异尚未定位，不使用失败node trace报告分项。
+
+在线Morton实现遵循新增搜索合同：每物理帧强制refit入口排序一次；叶子几何只算一次，复用scratch同时发布重排后的bound/primitive及EE查询身份，再跑既有内部节点refit。沿用平衡preorder拓扑，不冒称radix LBVH；VT保留初始邻接顺序。所有数据留GPU，排序scratch固定分配。当前实施与验证中，尚未证明性能收益，不能提前关闭第3项。
+
+Morton平衡叶序首版：完整2fold 3次平均8.9972 ms/帧，对比9.0343，差异未越过波动；positions/poses/controls/joint_states/joint_errors全部逐位一致，接触摘要归约误差最多7.63e-6。不能据此关闭第3项。独立oracle通过所有叶子bounds/内部union、稳定身份、异构3world及VT/EE穷举覆盖。shared块排序只加载一次key，现有初始化排序/plan oracle通过。
+
+用户补充强调驻留、寄存器/shared、L2、launch overhead和融合/局部复用，并特别要求Morton的查询/局部性证据。NCU不支持条件图逐节点；新增诊断在GPU真实前缀后的当前查询调用处克隆GPU输入，再单独测该查询。第300帧outer10的首轮短样本命中率出现102.6%，视为无效，不能据此证明L2命中改善；所有原始值保留balanced-morton-counters.json。需要更稳定的范围/重复采样。进一步实现真正radix LBVH：旧bounds作临时Karras拓扑，排序keys复用为到达计数，按preorder发布后第二子节点到达时逐级发布union，替代逐层refit。尚未验证、不可先报收益。
+
+PCG TileLang候选独立RF/noRF oracle相对误差9.01e-8/9.68e-8，固定行、overflow/nonfinite、8world与eager/graph一致性通过。首版完整2fold 3次通过，8.9276 ms/帧（同Morton首版）；尚未生产替换。生成代码初版92寄存器，原因是TileLang默认launch_bounds(288,1)覆盖全局maxrregcount=72。使用其原生min_blocks_per_sm(3)提示后编译为72寄存器，与原版相同；两者24B stack、无编译器spill stores/loads，不能把stack称为无local流量。该候选仍需完整物理和性能复验及清理旧host绑定，装配CUDA尚未迁移。
+
+用户追加要求：特别优化 LBVH，评价驻留、寄存器/shared、L2、launch 开销及局部复用；必须以查询收益扣除排序/建树成本后的完整2fold为准。真正radix LBVH初版已通过完整1260帧，positions/poses/controls/joint_states/joint_errors与基线逐位一致，接触数/地面载荷一致；刚体接触摘要并行归约最多差7.63e-6。新增独立oracle包含1/2/3/17/129叶VT/EE穷举、1025/4096叶、3个异构world、重复覆写重建及全部Morton码重合的稳定ID退化；测试通过。排序编码与首轮128项shared排序已融合；不再独立发布再读key。旧bounds暂存拓扑、keys暂存到达计数，无新持久索引。
+
+性能纠正：早期9.0343 ms/帧不能作为当前同条件加速幅度。交错复测，静态树8.3465，LBVH最大子树拆分版两组8.2954/8.3034 ms/帧，差距仅约0.6%，不能宣传8%改善。均为三次完整1260帧，原始证据 static-subtree-2fold、lbvh-subtree-2fold{,-recheck}。等叶数森林区间版VT访问197253节点，对比旧树149414，虽然warp唯一bound sectors少，查询仍慢约10%；改为VT优先拆最大子树的8个独立空间子树，EE保留2个等叶数区间。无额外发布kernel、全局索引或bounds表。
+
+第300帧node诊断（有instrumentation，不是生产帧延时）：原树refit27次0.0678ms；LBVH含排序/建树23次0.1495ms；所有42次query1.2004→1.1572ms，grow40次0.2104→0.2575ms。因此建树和更深祖先更新会抵消查询收益，不能只报独立重复query加速。继续验证dirty-only祖先去重：包围盒不扩张时使用现有0/1 dirty标记的atomic-max返回值，遇已标记祖先即结束；首个标记者继续到根；发生bounds扩张时仍独立完整走到根。不增加状态/同步/launch，也不在并发更新过程中偷读父bounds作剪枝。合同先行更新，完整bounds/dirty独立oracle、物理与性能复验尚待完成。
+
+dirty-only atomic-max返回版本的精确bounds/flags W1/W8独立oracle通过，但第300帧grow0.2575→0.2793ms，完整2fold三次8.3799ms/帧，未提速，不予保留。改测relaxed atomic-load：已标记则跳过，未标记才OR并继续；并发重复首写只多做工作，全部祖先仍覆盖，独立oracle通过。该版尚待端到端验收。
+
+查询布局独立诊断（128次连发、100组预热、同一真实frame300/outer0或10，单位us/查询，含相同计数重置）：128线程VT55.926/9.835、EE66.877/11.547；256线程VT61.160/10.013、EE66.630/11.510；64线程VT48.570/9.739、EE64.924/11.639。256线程未带来收益。接下来采用64线程候选做完整/多world验证，不将独立重复查询等同完整帧加速；同时把Morton和ID合成同一个64-bit排序字，归并时每线程缓存自己的key，减少间接重复读取。保留现有排序临时索引与scratch数量，新的key总字节数不变；非Morton初始化排序仍沿用原通用实现。
+
+固定SM1800MHz/显存8001MHz、同一进程四个独立Simulation/初态snapshot、每种先完整预热1260帧，再交错/反向轮换3次完整推进：旧搜索11.30604 ms/帧，LBVH128线程11.32118、64线程11.24806、256线程11.29540。全部1260帧完成，最终全部物理顶点逐位一致；核心与显存频率在运行期间均核对，结束已恢复。证据lbvh-round-robin.{nsys-rep,sqlite,timing.json}/status/log。64线程仅0.51%净收益，不能称大幅加速。
+
+有效NCU单pass、128次无条件query链/100组预热，原始计数与单位在lbvh-packed-traffic.json。64线程对旧查询：强制VT/EE的L2读分别+7.18%/+10.79%，dirty VT/EE分别+24.53%/+10.43%；L1全局请求分别-4.76%/-9.63%/-28.96%/+16.73%。候选数、真实Q/Delta/Physical/Dirty/Control及按物理ID排的leaf bounds全部逐位相同，实际unordered物理pair集合一致。不能说Morton改善了所有局部性。实际节点访问：强制VT149414→108018，EE250826→234251；dirty VT20966→16906，EE34704→73218。EE等叶数区间的森林遍历造成额外访问，旧radix根子树划分仅55252；故撤销EE等分，回到两个真实根子树。VT保留8子树按最大规模拆分。查询硬件布局按primitive固定：VT64线程、EE128线程，不开放并存的tile选择。继续完整验证与复测。
+
+前一轮八场景对照的original诊断只恢复了旧force refit和旧query/large grow，没有恢复旧小树shared grow，所以小场景不能标注为完整旧快版对照。新的reference_search诊断直接加载4390c9c wheel中冻结的SearchCache/RetainedDAT和query/refit/grow原生程序，保留其真实小树调度，仅在build/下用于对照；不回流生产。
+
+最终收尾采用VT64线程/最大子树拆分8区间、EE128线程/两个真实根子树；删除两个未提速的dirty祖先提前结束实验，grow仍完整更新祖先。没有新增持久索引或发布阶段。最终376变体构建、独立在线树oracle、无编译器完整库验证通过；完整1260帧的positions/poses/controls/joint_states/joint_errors与原基线逐位相同，接触数量与地面载荷相同，接触摘要归约误差最多7.63e-6 N。证据lbvh-space-{oracle,library,record}.log和lbvh-space-validation。
+
+同进程、固定SM1800MHz/显存8001MHz、各自完整预热后交错3次完整2fold：旧搜索11.84745 ms/帧，最终LBVH11.74520 ms/帧，均值约0.86%差异；各次范围重叠，新版最慢的一次仍慢于旧版最慢的一次，因此没有证明稳定的明显净提速。结束恢复两个时钟锁定。原始依据lbvh-space-robin.{nsys-rep,sqlite,timing.json}/status/log。不再扩展LBVH实验，也不以独立query加速代替端到端收益。
+
+最终EE单pass NCU链复测（同真实frame300，128次查询、相同计数重置）：强制/dirty查询L2读取分别-1.46%/-3.38%，全局L1请求分别-5.82%/+31.39%；节点访问250826→217176、34704→55252。GPU输入Q/Delta/Physical/Dirty/Control和按物理ID排的叶bounds逐位相同，物理pair集合相同（9568/12对）。VT实现与上轮相同，L2读取仍+7.18%/+24.53%；不能宣称整体局部性改善。证据lbvh-space-traffic.json及对应四份ncu-rep/npz。瓶颈是建树开销与深树后续更新抵消查询减少，同时dirty遍历和缓存事务没有一致改善。第3项功能/正确性已实现，但性能目标仍未达到；第4–6项仍开放。
+
+### PCG生产替换（2026-10-15）
+
+TileLang PCG已接入唯一生产求解路径，删除solver/pcg.cu及其CMake/native manifest/install目标。原生装配仍在，不把第4项整体标为完成。operator/workspace结构一次绑定，运行时直接调用预编译TileLang程序；删除三处重复cache参数、重复输出指针表、ctypes求解argv和四个未消费输出数组。设备元数据选择缓存/协作驻留，不再加载旧pcg.so查询新内核资源。保留288线程、双缓冲全局归约工作区、原有shared块系数缓存和RF预算；Franka仍24 CTA/cache2048。
+
+生产独立RF/noRF算子oracle误差9.01e-8/9.68e-8，cache0/1/全容量、固定行、overflow/nonfinite、纯刚体W8与eager/graph通过（pcg-production-oracle.json/log）。完整2fold 1260帧无错误，positions/poses/controls/joint_states/joint_errors与旧CUDA求解器逐位一致，接触计数/地面载荷相同，摘要归约最大差7.63e-6 N（pcg-tilelang-validation）。编译驻留提示后72寄存器、24B stack、无编译器spill stores/loads；保留local流量，不称零spill成本。
+
+同进程两个独立Simulation、相同当前LBVH/装配、固定SM1800MHz/显存8001MHz，各完整预热1260帧后交错3次完整2fold：CUDA求解器11.2250 ms/帧，TileLang11.1317 ms/帧（平均约0.83%差异）；最终全部物理顶点逐位一致。没有观察到端到端降速，也不宣称明显加速。时钟已恢复，原始pcg-pair.{nsys-rep,sqlite,timing.json}/status/log及冻结reference_pcg.py保留在build，仅诊断加载旧库。下一步仍是装配CUDA、其余设备专用入口和MPM，未以PCG替换冒称全部完成。
+
+第300帧node trace确认TileLang求解20次、72寄存器、83696 B shared；Nsight的localMemoryPerThread字段为0，不能抹去ptxas报告的24 B stack。资源与分项记录于pcg-tilelang-node300.attribution.json，该有instrumentation的0.6391 ms不与完整图平均帧耗时混用。
+
+进一步将接触warp投票/匹配/shuffle/同步、popcount和无符号64位support atomic_min改用TileLang原生接口；保持32位mask、原参与线程集合与relaxed顺序。CAS和向量packet桥仍保留，装配CUDA仍保留。T.clz替换失败：生成CUDA把分配器层级计算错误折叠为value=0，独立arena oracle立即报错；uint32显式转换仍失败，已撤销两处T.clz，恢复原__clz调用，没有放宽oracle或改变分配规则。失败代码生成证据arena-tilelang-clz.cu及verify-pcg-production{,-final}.log。另一首次构建失败因language.common未导出match_any_sync，改用完整language命名空间后修复。
+
+最终376变体完整构建；pcg-native-library/preparation/oracle/episode/device/2fold全部通过，最终1260帧核心轨迹仍逐位相同；verify-pcg-production-accepted.log保存各结果。wheel重新构建，仅打包两个装配库和runtime支持，PCG来自TileLang manifest；无Torch/编译器/DLPack环境验收继续记录。
+
+实际安装wheel的完整Franka420、设备生命周期/控制/多world/跨流/reset通过，与源码轨迹逐位一致，全部vertex_lab模块来自site-packages；显式禁止Torch/TileLang/TVM编译器与DLPack，测试通过（pcg-wheel-test.log）。三个构建/完整性/wheel内容测试通过（pcg-aot-test.log）。PCG局部行状态和归约状态也使用编译期记录，matrix_action从14个参数改为4个，sums从9个改为3个；源码428→371行，保持正常排版。旧/新完整PrimFunc经结构等价检查通过，只有变量名变化，不增加设备结构、指针表或运算。
+
+局部记录清理后的生成CUDA与清理前逐字相同（pcg-generated-records.cu对pcg-generated-resident.cu）；最终wheel再次安装，完整420帧/设备生命周期/多world/跨流/reset与源码逐位对照通过（pcg-records-wheel-test.log），构建内容三个测试通过（pcg-records-aot-test.log）。因此没有为参数封装重跑相同的大范围性能实验；上方完整图和资源证据仍对应同一设备代码。
+
+### 当前八个可运行场景完整计时
+
+最终TileLang PCG+当前LBVH，固定SM1800MHz/显存8001MHz，每例独立进程、三次完整运行、GPU图总时间除以帧数；所有场景三次完成且error=0。不是密集单帧指标，也不能与上方自动频率的旧表直接相减。两种时钟锁定在finally中恢复。
+
+| 场景 | 帧数 | outer×inner | ms/帧 |
+| --- | ---: | ---: | ---: |
+| Franka 2fold | 1260 | 20×5 | 11.1602 |
+| Franka cloth | 420 | 20×5 | 7.9921 |
+| box_stacking | 40 | 20×5 | 4.9664 |
+| two_gripper_grasping | 408 | 20×10 | 6.1569 |
+| free_flyer_drop | 240 | 20×5 | 17.5955 |
+| two_robot_contact | 120 | 20×5 | 2.7381 |
+| cloth_sandwich | 100 | 20×10 | 14.0624 |
+| cloth_ground_box | 120 | 20×5 | 9.9961 |
+
+原始report/sqlite、完整输入/预算/状态和timing.json在build/six-stage-baseline/pcg-current-scenes。MPM当前仍明确拒绝推进，未冒称全场景已覆盖；第2项的MPM部分、第3项明显端到端加速、第4项装配迁移、第5项剩余设备专用实现、第6项MPM完整恢复及性能保持开放。

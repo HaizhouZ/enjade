@@ -167,7 +167,7 @@ def run():
         assert "value_offsets" not in arrays
         # Cached and direct decoders apply exactly the same frozen operator.
         for cached in (0, 1, p.cache_blocks):
-            arrays["unused"].fill_(cached)
+            arrays["cache_control"].fill_(cached)
             p.history.copy_(e.reshape(p.history.shape))
             p.solve()
             np.testing.assert_array_equal(p.displacement.numpy().ravel(), actual)

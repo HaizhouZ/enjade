@@ -7,9 +7,11 @@ import numpy as np
 from vertex_lab.common import runtime as gpu
 
 from vertex_lab.aot.library import artifact_directory
+from vertex_lab.aot.dispatch import kernel
+from vertex_lab.common.launch import arguments_for
 from vertex_lab.assembly.plan import Assembly, ContactIndex, material_plan
 from vertex_lab.common.fields import Field
-from vertex_lab.solver.data import SolverVectors
+from vertex_lab.solver.data import BsrOperator, PcgWorkspace, SolverVectors
 
 
 class PCG:
@@ -198,10 +200,6 @@ class PCG:
             "factors": (32, nt),
             "forces": (12, nt),
             "exchange": (n,),
-            "output": (n,),
-            "history_out": (n,),
-            "residual_out": (n,),
-            "reductions": (5,),
         }.items():
             array(name, shape=shape)
         self.arrays["contact_inputs"] = batch.contact_slots.inputs[0]
@@ -229,10 +227,20 @@ class PCG:
                 maximum = extent
                 partition_step = step
         array("bounds", shape=(self.blocks + 1,), dtype=gpu.int32)
-        self.shared = 4 * (maximum + 5 * (288 // 32) + 5)
-        base_shared = self.shared
+        resident = (
+            self.blocks + device.multi_processor_count - 1
+        ) // device.multi_processor_count
+        if resident > min(3, device.max_threads_per_sm // 288):
+            raise ValueError("PCG partition exceeds the compiled cooperative residency")
+        shared_limit = min(
+            device.shared_memory_per_block_optin,
+            device.shared_memory_per_sm // resident,
+        )
         self.cache_blocks = min(2048, (maximum // 3) * nodes)
-        self.shared += 40 * self.cache_blocks
+        while 2048 + 40 * self.cache_blocks > shared_limit:
+            if self.cache_blocks == 0:
+                raise ValueError("Insufficient shared memory for cooperative PCG")
+            self.cache_blocks //= 2
         array("work", shape=(2 * self.blocks * 5,))
         array("unit_start", shape=(n,), dtype=gpu.int32)
         array("unit_size", shape=(n,), dtype=gpu.int32)
@@ -244,7 +252,7 @@ class PCG:
             first_mixed,
             partition_step,
         )
-        array("unused", np.array([self.cache_blocks], np.int32))
+        array("cache_control", shape=(1,), dtype=gpu.int32).fill_(self.cache_blocks)
         native_names = [
             "Q32",
             "GeometryScale",
@@ -386,69 +394,37 @@ class PCG:
             + [ctypes.c_int] * 2
             + [ctypes.c_void_p] * 6
         )
-        self.solver = ctypes.CDLL(str(artifact_directory() / "pcg.so"))
-        self.solver.launch.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        self.solver.resources.argtypes = [ctypes.c_int, ctypes.c_void_p]
-        resources = np.zeros(4, np.int32)
-        while True:
-            code = self.solver.resources(self.shared, resources.ctypes.data)
-            if code and self.cache_blocks == 0:
-                raise ValueError(f"Live BSR resource query failed: {code}")
-            if not code and resources[3] * device.multi_processor_count >= self.blocks:
-                break
-            if self.cache_blocks == 0:
-                raise ValueError(
-                    f"Live BSR cooperative occupancy insufficient: {resources.tolist()}"
-                )
-            self.cache_blocks //= 2
-            self.shared = base_shared + 40 * self.cache_blocks
-        self.arrays["unused"].fill_(self.cache_blocks)
-        self.resources = resources.tolist()
         a = self.arrays
-        inputs = [
-            a[k]
-            for k in (
-                "rowptr",
-                "columns",
-                "coefficients",
-                "bounds",
-                "refs",
-                "unused",
-                "unused",
-                "unused",
-                "inverse",
-                "unit_start",
-                "unit_size",
-                "rhs",
-            )
-        ] + [self.history]
-        outputs = [
-            a[k]
-            for k in (
-                "exchange",
-                "work",
-                "reductions",
-                "output",
-                "history_out",
-                "residual_out",
-            )
-        ]
-        self.solve_args = [ctypes.c_void_p(t.data_ptr()) for t in inputs + outputs] + [
-            ctypes.c_int(n),
-            ctypes.c_int(self.inner - int(self.residual_forwarding)),
-        ]
-        self.solve_args += [
-            ctypes.c_void_p(t.data_ptr())
-            for t in (self.displacement, self.soft_result, self.history, self.residual)
-        ] + [ctypes.c_int(soft)]
-        self.solve_args.append(ctypes.c_void_p(a["error"].data_ptr()))
-        self.argv = (ctypes.c_void_p * len(self.solve_args))(
-            *[ctypes.addressof(x) for x in self.solve_args]
+        self.operator = BsrOperator(
+            rows=a["rowptr"],
+            metadata=a["metadata"],
+            coefficients=a["coefficients"],
+            bounds=a["bounds"],
+            inverse=a["inverse"],
+            unit_start=a["unit_start"],
+            unit_size=a["unit_size"],
+            cache_control=a["cache_control"],
+        )
+        self.workspace = PcgWorkspace(
+            rhs=a["rhs"],
+            history=self.history.view(-1),
+            exchange=a["exchange"],
+            work=a["work"].view(2, 5, self.blocks),
+            solution=self.displacement.view(-1),
+            residual=self.residual.view(-1),
+            soft_solution=self.soft_result.view(self.geometry_n, 3),
+            error=a["error"],
+        )
+        self.program = kernel("solver.pcg_kernels.pcg_program")
+        self.solve_args = arguments_for(
+            self.program,
+            self.operator,
+            self.workspace,
+            dict(
+                cache_size=self.cache_blocks,
+                iterations=self.inner - int(self.residual_forwarding),
+                soft=self.soft,
+            ),
         )
         self.assembly_args = (
             [ctypes.addressof(s), nt, self.tasks]
@@ -533,11 +509,7 @@ class PCG:
             raise RuntimeError(f"Live BSR assembly launch failed: {code}")
 
     def solve(self):
-        code = self.solver.launch(
-            self.argv, self.blocks, self.shared, gpu.current_stream().cuda_stream
-        )
-        if code:
-            raise RuntimeError(f"Live BSR solve launch failed: {code}")
+        self.program(*self.solve_args)
 
     def begin_frame(self):
         self.history.zero_()

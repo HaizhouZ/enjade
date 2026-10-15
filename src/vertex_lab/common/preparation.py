@@ -5,16 +5,37 @@ from vertex_lab.common import runtime as gpu
 
 
 def order(keys):
-    n = keys.shape[0]
-    current = gpu.empty(n, dtype=gpu.int32)
-    if n:
-        kernel("common.preparation_kernels.block_order_program")(keys, current)
-        scratch = gpu.empty_like(current)
-        merge = kernel("common.preparation_kernels.merge_program")
-        for bit in range(7, (n - 1).bit_length()):
-            merge(keys, current, scratch, 1 << bit)
-            current, scratch = scratch, current
-    return current
+    operation = Order(keys)
+    operation()
+    return operation.result
+
+
+class Order:
+    """A reusable fixed-extent stable sort, including capture-owned scratch."""
+
+    def __init__(self, keys, *, initializer=None):
+        n = keys.shape[0]
+        self.result = current = gpu.empty(n, dtype=gpu.int32)
+        self.scratch = scratch = gpu.empty_like(current)
+        self.calls = []
+        if n:
+            packed = keys.ndim == 1
+            values = keys.view(n, 1) if packed else keys
+            block = kernel("common.preparation_kernels.block_order_program", packed)
+            merge = kernel("common.preparation_kernels.merge_program", packed)
+            self.calls.append(
+                (block, (values, current))
+                if initializer is None
+                else (initializer[0], (*initializer[1], keys, current))
+            )
+            for bit in range(7, (n - 1).bit_length()):
+                self.calls.append((merge, (values, current, scratch, 1 << bit)))
+                current, scratch = scratch, current
+            self.result = current
+
+    def __call__(self):
+        for program, args in self.calls:
+            program(*args)
 
 
 def scan(values):

@@ -7,7 +7,11 @@ from vertex_lab.model.data import JointDrive, JointState
 
 
 class JointTrajectory:
-    def __init__(self, times, targets, *, gravity_compensation=False):
+    sampled = False
+
+    def __init__(
+        self, times, targets, *, gravity_compensation=False, update_velocity=True
+    ):
         self.keys = self._upload(times)
         self.targets = self._upload(targets)
         if self.keys.ndim != 1 or self.keys.shape[0] < 2:
@@ -15,6 +19,7 @@ class JointTrajectory:
         if self.targets.ndim != 2 or self.targets.shape[0] != self.keys.shape[0]:
             raise ValueError("Targets must have shape (keys, joints)")
         self.gravity_compensation = bool(gravity_compensation)
+        self.update_velocity = bool(update_velocity)
 
     @staticmethod
     def _upload(value):
@@ -28,11 +33,30 @@ class JointTrajectory:
         return BoundTrajectory(self, simulation, clock)
 
 
+class RecordedJointTrajectory(JointTrajectory):
+    """A stored target for each physical frame, including initial frame zero."""
+
+    sampled = True
+
+    def __init__(self, targets, *, gravity_compensation=False, update_velocity=True):
+        from vertex_lab.model.preparation import validate_array
+
+        self.targets = self._upload(targets)
+        if self.targets.ndim != 2 or self.targets.shape[0] < 2:
+            raise ValueError("Recorded targets require (frames + 1, joints)")
+        validate_array(self.targets)
+        self.gravity_compensation = bool(gravity_compensation)
+        self.update_velocity = bool(update_velocity)
+
+
 class BoundTrajectory:
     def __init__(self, trajectory, simulation, clock):
         prepare = kernel("model.control_kernels.joint_descendants_program")
         self.kernel = kernel(
-            "model.control_kernels.joint_drive_program", trajectory.gravity_compensation
+            "model.control_kernels.joint_drive_program",
+            trajectory.gravity_compensation,
+            trajectory.sampled,
+            trajectory.update_velocity,
         )
         self.inputs = []
         for batch in simulation.runtime_batches:
@@ -51,8 +75,7 @@ class BoundTrajectory:
             descendants = gpu.empty((joints.count, body.count + 1), dtype=gpu.int32)
             scratch = gpu.empty((joints.count, body.count), dtype=gpu.int32)
             prepare(joints.ids, scratch, descendants)
-            drive = JointDrive(
-                keys=trajectory.keys,
+            values = dict(
                 clock=clock,
                 targets=trajectory.targets,
                 descendants=descendants,
@@ -63,6 +86,9 @@ class BoundTrajectory:
                 gravity=gpu.tensor([simulation.gravity] * batch.size, dtype="float64"),
                 pose=body.committed,
             )
+            if not trajectory.sampled:
+                values["keys"] = trajectory.keys
+            drive = JointDrive(**values)
             state = JointState.from_owner(joints, ("ids", "frames", "control"))
             self.inputs.append(
                 arguments_for(

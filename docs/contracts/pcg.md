@@ -4,6 +4,21 @@
 
 构建只生成普通和解析接触装配，以及共用的 PCG 求解器。保留现有数值公式、身份/列累加顺序、RF预算、错误锁存和同步边界；清理不重新选择求解方案或改变物理参数。
 
+2026-10-15 用户授权将自写 CUDA 数值实现迁移为 TileLang。PCG 使用
+TileLang 原生 warp shuffle、block/grid 同步及其 cooperative launch；保留
+288-thread 分工、现有 BSR shared 缓存、局部行前缀、归约树和双缓冲工作区。
+接口按 operator、vectors/workspace 归属声明，不传入未使用的索引和重复输出。
+移除旧实现之前须通过独立 operator/RF oracle、故障/图/reset、多world、完整
+2fold 和含装配的全帧性能对照；编译成功不构成性能验收。记录实际寄存器、
+shared、local spill、驻留条件与分项时间，不以代码变短推断性能等价。
+
+TileLang求解器以288线程、至少3 CTA/SM的编译驻留约束限制寄存器。
+初始化按设备线程/shared上限与实际分区CTA数量选择缓存容量，shared预留
+上界为2048+40×缓存块数；不足则逐次减半至零，不截断矩阵。该上界覆盖
+固定归约/行前缀和16字节对齐，不能沿用旧CUDA内核较小的shared偏移。
+拒绝超过编译驻留保证的分区；不加载旧CUDA求解库查询新内核资源。
+运行时只有operator/workspace绑定和一次TileLang调用，不保留重复输出数组。
+
 ## Live topology publication (authorized 2026-10-12)
 
 The existing local owner may assemble the current outer operator once and reuse its BSR coefficients for the unchanged RF/PCG budget. Material topology and data-dependent DOF tables are prepared on GPU for HPC; contact adjacency is emitted from current complete live physical contacts on device before numeric assembly. Future trajectory recordings are not symbolic input. Current zero-force episode rows remain operator contributors. All lookup and storage-capacity failures are explicit failures, never ignored coefficients or truncated contacts. Static preparation, symbolic publication, numeric assembly and cooperative solve have ordered publication boundaries. Full LHS/RHS, dynamic births/deaths, body coupling and complete trajectory tests precede promotion.

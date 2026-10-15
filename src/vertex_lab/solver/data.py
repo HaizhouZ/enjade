@@ -17,6 +17,28 @@ class SolverVectors(Struct):
     seed = Tensor("RFSeed", lambda d: (3, d.products, d.worlds) if d.rf else (1, 1, 1))
 
 
+class BsrOperator(Struct):
+    rows = Tensor("Rows", lambda d: (4 * d.nodes + 1,), "int32")
+    metadata = Tensor("Metadata", "capacity 2", "int32")
+    coefficients = Tensor("Coefficients", "coefficient_count")
+    bounds = Tensor("Bounds", lambda d: (d.blocks + 1,), "int32")
+    inverse = Tensor("Inverse", "dofs 6")
+    unit_start = Tensor("UnitStart", "dofs", "int32")
+    unit_size = Tensor("UnitSize", "dofs", "int32")
+    cache_control = Tensor("CacheControl", "1", "int32")
+
+
+class PcgWorkspace(Struct):
+    rhs = Tensor("Rhs", "dofs")
+    history = Tensor("History", "dofs")
+    exchange = Tensor("Exchange", "dofs")
+    work = Tensor("Work", lambda d: (2, 5, d.blocks))
+    solution = Tensor("Solution", "dofs")
+    residual = Tensor("Residual", "dofs")
+    soft_solution = Tensor("SoftSolution", "geometry_n 3")
+    error = Tensor("Error", "1", "int32")
+
+
 class SoftState(WorldBuffers):
     displacement = Tensor("D", "worlds n 3")
     factors = Tensor("Factors", "worlds n")

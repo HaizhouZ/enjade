@@ -176,7 +176,7 @@ def check_grow():
                         b.numpy().reshape(expected_b.shape), expected_b
                     )
                     np.testing.assert_array_equal(f.numpy(), expected_f)
-                    assert not np.asarray(sizes).any()
+                    assert not sizes.numpy().any()
                 bounds = expected_b
                 q += delta[:, :, :3]
 

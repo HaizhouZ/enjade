@@ -7,6 +7,13 @@ Numerical macros do not depend on it. Other device runtimes are out of scope.
 from pathlib import Path
 
 import tilelang
+import tilelang.language as T
+
+
+@T.macro
+def pcg_residency():
+    T.annotate_min_blocks_per_sm(3)
+
 
 _compile_flags = [
     "--fmad=true",
