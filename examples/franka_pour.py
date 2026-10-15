@@ -12,7 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples")]
 import numpy as np
 import trimesh
-from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
 from vertex_lab.model.body_model import BodyModel, rotation
@@ -20,6 +19,7 @@ from vertex_lab.model.joint_model import JointModel
 from vertex_lab.model.robot import load_urdf
 from vertex_lab.model.model import ContactSettings
 from vertex_lab.model.mpm_lite import MPMLite, MPMLiquid, MPMSettings
+from vertex_lab.model.control import KinematicJointTrajectory
 
 
 def quat(matrix):
@@ -109,52 +109,13 @@ def plan(t):
 
 
 def make_scene(frames=260, steps_per_frame=4, motion="kinematic"):
-    initial = np.r_[fixture.GRASP, 0.029, 0.029]
-    robot = load_urdf(
-        fixture.ASSET,
-        position=(-0.08, 0.475, 0.04),
-        joint_positions=dict(zip(fixture.JOINT_NAMES, initial)),
-        stiffness=1e7,
-    )
-    r0, _ = fk(robot, initial[:7])
-    r0 = Rotation.from_rotvec([0, -np.pi / 2, 0]).as_matrix() @ r0
-    offset = np.array([0.11, 0.002224, -0.00026])
-    refs, errors = [], []
-    angles = np.array([-0.5, -0.4, 0, -2, 0, 1.6, 0.7])
-    # Planning bounds choose an unfolded IK branch; the dynamics still has no joint limits.
-    bounds = (
-        [-2.8, -1.7, -2.8, -3.05, -2.8, 0.3, -2.8],
-        [2.8, 1.7, 2.8, -0.07, 2.8, 3.1, 2.8],
-    )
-    for frame in range(frames + 1):
-        center, tilt = plan(frame / 60)
-        target = center - tilt @ offset
-        orientation = tilt @ r0
-
-        def residual(q):
-            r, p = fk(robot, q)
-            return np.r_[
-                p - target, 0.15 * Rotation.from_matrix(orientation.T @ r).as_rotvec()
-            ]
-
-        fit = least_squares(
-            residual,
-            angles,
-            bounds=bounds if frame == 0 else (-np.inf, np.inf),
-            max_nfev=100,
-            gtol=1e-10,
-            ftol=1e-10,
-            xtol=1e-10,
+    # Load declared controls from the retained successful scene; never replay its state.
+    path = ROOT / "examples/assets/panda/franka_pour_targets.npy"
+    refs = np.load(path, allow_pickle=False)[: frames + 1].copy()
+    if refs.shape != (frames + 1, 9) or not np.isfinite(refs).all():
+        raise ValueError(
+            "The stored pour reference does not cover the requested frames"
         )
-        angles = fit.x
-        if frame == 0:
-            # Native initial revolute coordinates are principal angles; later
-            # targets remain continuous relative to this same initial branch.
-            angles = (angles + np.pi) % (2 * np.pi) - np.pi
-        errors.append(float(np.linalg.norm(residual(angles))))
-        refs.append(np.r_[angles, 0.029, 0.029])
-    if max(errors) > 2e-5:
-        raise RuntimeError(f"Unreachable pour path: {max(errors)}")
     robot = load_urdf(
         fixture.ASSET,
         position=(-0.08, 0.475, 0.04),
@@ -243,7 +204,7 @@ def make_scene(frames=260, steps_per_frame=4, motion="kinematic"):
         initial_liquid_ml=len(p) * dp**3 * 1e6,
         inner=5,
         steps_per_frame=steps_per_frame,
-        ik_max_error=max(errors),
+        reference_input=str(path),
         source_body=10,
         receiver_body=11,
         source_com=source_com.tolist(),
@@ -279,7 +240,15 @@ def main():
     )
     print("Built", meta, flush=True)
     before = bridge.world.body_pose.cpu().numpy().copy()
-    sim.enable_graph()
+    run = None
+    if args.motion == "kinematic":
+        run = sim.capture_run(
+            controller=KinematicJointTrajectory(
+                refs, steps_per_key=args.steps_per_frame
+            )
+        )
+    else:
+        sim.enable_graph()
     after = bridge.world.body_pose.cpu().numpy()
     assert np.max(abs(before - after)) < 1e-7, "Graph capture changed body state"
     print("Graph captured", flush=True)
@@ -289,27 +258,32 @@ def main():
     for frame in range(args.frames + 1):
         try:
             if frame:
-                pose = bridge.world.body_pose.cpu().numpy()
-                efforts = (
-                    fixture.gravity_efforts(bridge.world.model, pose)
-                    if args.motion == "dynamic"
-                    else np.zeros(9)
-                )
-                for sub in range(args.steps_per_frame):
-                    ref = refs[frame - 1] + (sub + 1) / args.steps_per_frame * (
-                        refs[frame] - refs[frame - 1]
+                if run is not None:
+                    run.launch(args.steps_per_frame)
+                    status = run.result()
+                    if status["error"]:
+                        raise RuntimeError(f"Device MPM run failed: {status}")
+                else:
+                    pose = bridge.world.body_pose.cpu().numpy()
+                    efforts = (
+                        fixture.gravity_efforts(bridge.world.model, pose)
+                        if args.motion == "dynamic"
+                        else np.zeros(9)
                     )
-                    for j in range(9):
-                        bridge.world.set_joint_control(
-                            j,
-                            target=float(ref[j]),
-                            velocity=float((refs[frame, j] - refs[frame - 1, j]) * 60),
-                            effort=float(efforts[j]),
+                    for sub in range(args.steps_per_frame):
+                        ref = refs[frame - 1] + (sub + 1) / args.steps_per_frame * (
+                            refs[frame] - refs[frame - 1]
                         )
-                    if args.motion == "kinematic":
-                        target = body_targets(bodies, bridge.world.model.joints, ref)
-                        bridge.world.body_target.copy_(target)
-                    sim.step()
+                        for j in range(9):
+                            bridge.world.set_joint_control(
+                                j,
+                                target=float(ref[j]),
+                                velocity=float(
+                                    (refs[frame, j] - refs[frame - 1, j]) * 60
+                                ),
+                                effort=float(efforts[j]),
+                            )
+                        sim.step()
             state = sim.snapshot()
             pose = bridge.world.body_pose.cpu().numpy().copy()
             snap = bridge.world.joint_snapshot()

@@ -170,3 +170,103 @@ def joint_drive_program(gravity_compensation, sampled=False, update_velocity=Tru
                         state.control[w, joint, 2] = T.float32(effort)
 
     return main
+
+
+@variants(())
+def kinematic_drive_program():
+    from vertex_lab.model.body_math import quaternion_multiply
+
+    worlds, bodies, joints, keys, movable = T.dynamic(
+        "worlds bodies joints keys movable"
+    )
+
+    @T.prim_func
+    def main():
+        state = JointState.declare(
+            dict(worlds=worlds, joints=joints), ("ids", "frames", "control")
+        )
+        inputs = arguments(
+            Clock=T.Tensor((4,), "int32"),
+            References=T.Tensor((keys, movable), "float64"),
+            Target=T.Tensor((worlds, bodies, 7), "float32"),
+            Status=T.Tensor((worlds, 3), "int32"),
+            steps_per_key=T.int32,
+            dt=T.float64,
+        )
+        with T.Kernel(worlds, threads=32) as w:
+            if T.get_thread_binding() == 0:
+                key = inputs.Clock[1] // inputs.steps_per_key
+                alpha = (
+                    T.float64(inputs.Clock[1] % inputs.steps_per_key + 1)
+                    / inputs.steps_per_key
+                )
+                if key + 1 >= keys:
+                    T.atomic_or(inputs.Status[w, 2], 2)
+                else:
+                    column = T.alloc_var("int32", init=0)
+                    parent_q = T.alloc_local((4,), "float64")
+                    frame_q = T.alloc_local((4,), "float64")
+                    turn = T.alloc_local((4,), "float64")
+                    inverse = T.alloc_local((4,), "float64")
+                    child_q = T.alloc_local((4,), "float64")
+                    temporary = T.alloc_local((4,), "float64")
+                    parent_r = T.alloc_local((3, 3), "float64")
+                    frame_r = T.alloc_local((3, 3), "float64")
+                    child_r = T.alloc_local((3, 3), "float64")
+                    for joint in T.serial(joints):
+                        parent, child, kind = (
+                            state.ids[joint, 0],
+                            state.ids[joint, 1],
+                            state.ids[joint, 2],
+                        )
+                        angle = T.alloc_var("float64", init=0)
+                        if kind != 0:
+                            old, following = (
+                                inputs.References[key, column],
+                                inputs.References[key + 1, column],
+                            )
+                            angle = old + alpha * (following - old)
+                            state.control[w, joint, 0] = T.float32(angle)
+                            state.control[w, joint, 1] = T.float32(
+                                (following - old) / (inputs.steps_per_key * inputs.dt)
+                            )
+                            column += 1
+                        for k in T.unroll(4):
+                            parent_q[k] = T.float64(inputs.Target[w, parent, 3 + k])
+                            temporary[k] = T.float64(state.frames[w, joint, 0, 3 + k])
+                            inverse[k] = T.float64(
+                                state.frames[w, joint, 1, 3 + k]
+                            ) * T.if_then_else(k == 0, 1, -1)
+                            turn[k] = T.float64(k == 0)
+                        quaternion_matrix(parent_q, parent_r)
+                        quaternion_multiply(parent_q, temporary, frame_q)
+                        quaternion_matrix(frame_q, frame_r)
+                        if kind == 1:
+                            turn[0], turn[3] = T.cos(angle / 2), T.sin(angle / 2)
+                        quaternion_multiply(frame_q, turn, temporary)
+                        quaternion_multiply(temporary, inverse, child_q)
+                        norm = T.sqrt(
+                            child_q[0] * child_q[0]
+                            + child_q[1] * child_q[1]
+                            + child_q[2] * child_q[2]
+                            + child_q[3] * child_q[3]
+                        )
+                        for k in T.unroll(4):
+                            child_q[k] /= norm
+                            inputs.Target[w, child, 3 + k] = T.float32(child_q[k])
+                        quaternion_matrix(child_q, child_r)
+                        for k in T.unroll(3):
+                            value = T.alloc_var(
+                                "float64", init=T.float64(inputs.Target[w, parent, k])
+                            )
+                            for axis in T.unroll(3):
+                                value += parent_r[k, axis] * T.float64(
+                                    state.frames[w, joint, 0, axis]
+                                ) - child_r[k, axis] * T.float64(
+                                    state.frames[w, joint, 1, axis]
+                                )
+                            if kind == 2:
+                                value += frame_r[k, 2] * angle
+                            inputs.Target[w, child, k] = T.float32(value)
+
+    return main

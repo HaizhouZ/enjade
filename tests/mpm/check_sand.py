@@ -11,7 +11,8 @@ from vertex_lab.model.mpm_lite import MPMSand
 
 def main():
     m = MPMSand()
-    mu, lam = m.lame
+    _, parameters = m.device_values(1.0)
+    mu, lam, alpha = parameters.numpy()[:3]
     base = np.array(
         [
             np.eye(3),
@@ -28,9 +29,7 @@ def main():
     f = gpu.tensor(x.reshape(-1, 9), device="cuda")
     jp = gpu.ones(len(x), device="cuda")
     status = gpu.zeros(1, device="cuda", dtype=gpu.int32)
-    run = bind(
-        load_kernel("model.mpm_kernels.relax_program"), scalars=(mu, lam, m.alpha)
-    )
+    run = bind(load_kernel("model.mpm_kernels.relax_program"), scalars=(parameters,))
     run(f, jp, status)
     out = f.numpy().reshape(-1, 3, 3)
     assert status.item() == 0
@@ -41,7 +40,7 @@ def main():
     tr = np.trace(tau, axis1=1, axis2=2)
     yield_f = (
         np.linalg.norm(tau - tr[:, None, None] / 3 * np.eye(3), axis=(1, 2))
-        + m.alpha * tr
+        + alpha * tr
     )
     assert yield_f.max() < 0.03, yield_f
 

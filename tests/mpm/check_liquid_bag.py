@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
 import numpy as np
 from mpm_liquid_bag import make_scene
-from vertex_lab.common.fields import Field
+from operator_oracle import matrix
 
 
 def main():
@@ -20,31 +20,17 @@ def main():
         np.testing.assert_array_equal(actual.cpu(), expected.cpu())
     sim.step(20)
     q = bridge.fem_positions.numpy()
-    np.testing.assert_array_equal(q[rim], fem.rest[rim])
-    assert np.linalg.norm(q - fem.rest, axis=1).max() > 1e-5
+    rest = fem.rest.numpy()
+    np.testing.assert_array_equal(q[rim], rest[rim])
+    assert np.linalg.norm(q - rest, axis=1).max() > 1e-5
     assert bridge.world.contact_slot_control[1].item() > 0
     pcg = bridge.pcg
     pcg.initialize(*bridge.batch.args, 0)
-    flags = (
-        bridge.world.args[0][
-            bridge.world.header[Field.particle_flags] : bridge.world.header[
-                Field.particle_flags
-            ]
-            + pcg.n
-        ]
-        .cpu()
-        .numpy()
-    )
+    active_grid, _, nodes = bridge.operator.data.layout.numpy()
     rng = np.random.default_rng(291)
-    u, v = [rng.normal(size=(pcg.n, 3, 1)).astype(np.float32) for _ in range(2)]
-    for a in (u, v):
-        a[flags == 0] = 0
-        a[bridge.nodes : bridge.nodes + bridge.surface] = 0
-    actions = []
-    for a in (u, v):
-        pcg.direction.copy_(np.asarray(a))
-        pcg.matrix_action(reduce=False)
-        actions.append(pcg.action.numpy().copy())
+    u, v = [rng.normal(size=(nodes, 3, 1)).astype(np.float32) for _ in range(2)]
+    assembled = matrix(pcg)
+    actions = [(assembled @ a.ravel()).reshape(a.shape) for a in (u, v)]
     uv = float((u.astype(float) * actions[1]).sum())
     vu = float((v.astype(float) * actions[0]).sum())
     uu = float((u.astype(float) * actions[0]).sum())
@@ -52,10 +38,9 @@ def main():
     assert uu > 0
     # A shell-only perturbation must drive grid rows through the contact cross block.
     perturb = u.copy()
-    perturb[: bridge.fem_offset] = 0
-    pcg.direction.copy_(np.asarray(perturb))
-    pcg.matrix_action(reduce=False)
-    cross = float(np.linalg.norm(pcg.action[: bridge.nodes].numpy()))
+    perturb[:active_grid] = 0
+    action = (assembled @ perturb.ravel()).reshape(perturb.shape)
+    cross = float(np.linalg.norm(action[:active_grid]))
     assert cross > 1e-5, cross
     print(
         "PASS capture restores state; rim fixed; liquid/shell contact cross block nonzero:",
@@ -63,6 +48,17 @@ def main():
         flush=True,
     )
     print("PASS condensed joint symmetry:", uv, vu, "positive action:", uu, flush=True)
+    for _ in range(3):
+        previous = sim.x.numpy()
+        sim.step()
+        np.testing.assert_array_equal(sim.x.numpy(), bridge.surface_positions.numpy())
+        np.testing.assert_allclose(
+            sim.v.numpy() * sim.settings.dt,
+            sim.x.numpy() - previous,
+            rtol=2e-6,
+            atol=2e-9,
+        )
+    print("PASS captured liquid steps retain position/velocity consistency", flush=True)
 
 
 if __name__ == "__main__":

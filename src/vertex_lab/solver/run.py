@@ -8,7 +8,9 @@ from vertex_lab.solver.data import RunRecording
 
 
 class DeviceRun:
-    def __init__(self, simulation, *, controller=None, record=0):
+    def __init__(
+        self, simulation, *, controller=None, record=0, advance=None, tensors=()
+    ):
         if simulation.failed or simulation.time != 0:
             raise ValueError("Prepare device execution before advancing the simulation")
         if getattr(simulation, "device_run", None) is not None:
@@ -16,6 +18,8 @@ class DeviceRun:
         if not isinstance(record, int) or not 0 <= record < 2**31 - 1:
             raise ValueError("Record capacity must be a nonnegative int32")
         self.simulation = simulation
+        self.advance = simulation._advance if advance is None else advance
+        self.tensors = tuple(tensors)
         self.batches = tuple(simulation.runtime_batches)
         self.revisions = tuple(w.material_revision for w in simulation.worlds)
         self.settings = self._settings()
@@ -105,13 +109,15 @@ class DeviceRun:
             batch.storage["count"][:, 2:].zero_()
         if self.controller is not None:
             self.controller.apply()
-        self.simulation._advance()
+        self.advance()
         for batch in self.batches:
             self.latch(batch.storage["count"], self.state)
         self._record(0)
 
     def _capture(self):
-        saved = snapshot_storages(self.simulation.capture_tensors() + [self.state])
+        saved = snapshot_storages(
+            self.simulation.capture_tensors() + [self.state, *self.tensors]
+        )
         try:
             self._frame()
         finally:

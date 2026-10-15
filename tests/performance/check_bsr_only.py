@@ -47,17 +47,18 @@ def seed_contact_inputs(owner):
     owner.arrays["contact_inputs"].copy_(packed)
 
 
-def matrix(owner):
-    a = owner.arrays
+def matrix(owner, operator=None):
+    operator = owner.operator if operator is None else operator
     if hasattr(owner.batch.contact_slots, "inputs"):
         assert (
-            a["contact_inputs"].data_ptr()
+            owner.arrays["contact_inputs"].data_ptr()
             == owner.batch.contact_slots.inputs.data_ptr()
         )
         assert "live_bsr_contact_inputs" not in owner.batch.storage
-    rp, cols, refs, values, inv = [
-        a[k].numpy() for k in ("rowptr", "columns", "refs", "coefficients", "inverse")
-    ]
+    rp = operator.rows.numpy()
+    metadata = operator.metadata.numpy()
+    cols, refs = metadata[:, 0], metadata[:, 1]
+    values, inv = operator.coefficients.numpy(), operator.inverse.numpy()
     A = np.zeros((owner.dofs, owner.dofs))
     M = np.zeros_like(A)
     for row in range(owner.nodes):
@@ -77,7 +78,7 @@ def matrix(owner):
                 block.T if ref & 1 else block
             )
         if row < owner.soft:
-            A[row * 3 : row * 3 + 3, row * 3 : row * 3 + 3] = inv[
+            A[row * 3 : row * 3 + 3, row * 3 : row * 3 + 3] += inv[
                 row * 3 : row * 3 + 3, 3:6
             ]
             M[row * 3 : row * 3 + 3, row * 3 : row * 3 + 3] = inv[

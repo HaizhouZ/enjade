@@ -19,11 +19,22 @@ def main():
     def gpu(x):
         return rt.tensor(np.asarray(x), device="cuda", dtype=rt.float32)
 
-    nn, h, count = 8, 0.1, 15
+    nn, h = 8, 0.125
     nodes, cells = nn**3, (nn - 1) ** 3
-    x = rng.uniform(0.16, 0.51, (count, 3))
-    ids = rt.empty((count, 27), device="cuda", dtype=rt.int32)
-    weights = rt.empty((count, 27), device="cuda")
+    x = np.vstack(
+        (
+            rng.uniform(0.16, 0.51, (15, 3)),
+            [0.25, 0.28125, 0.296875],
+            [0.28125, 0.25, 0.296875],
+            [0.28125, 0.296875, 0.25],
+            [0.28125, 0.28125, 0.28125],
+            [0.3125, 0.3125, 0.3125],
+            [0.25, 0.25, 0.25],
+        )
+    ).astype(np.float32)
+    count = len(x)
+    ids = rt.empty((count, 4), device="cuda", dtype=rt.int32)
+    weights = rt.empty((count, 4), device="cuda")
     status = rt.zeros(1, device="cuda", dtype=rt.int32)
     bind(load_kernel("model.mpm_fem.embedding_program"), scalars=(nn, h))(
         gpu(x), ids, weights, status
@@ -32,7 +43,47 @@ def main():
     ii, ww = ids.numpy(), weights.numpy()
     q = np.indices((nn, nn, nn)).reshape(3, -1).T * h
     np.testing.assert_allclose(ww.sum(1), 1, atol=2e-7)
-    np.testing.assert_allclose((q[ii] * ww[:, :, None]).sum(1), x, atol=1e-7)
+    assert ii.shape == (count, 4)
+    assert np.all(ww >= 0)
+    # Independent nearest-face oracle, including deterministic axis/side ties.
+    for point, corners, weights_ in zip(x, ii, ww):
+        base = np.floor(point / h).astype(int)
+        fraction = point / h - base
+        axis = np.argmin(np.minimum(fraction, 1 - fraction))
+        expected_ids, expected_weights = [], []
+        for a, b in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            corner = base.copy()
+            corner[axis] += int(fraction[axis] > 0.5)
+            tangents = [k for k in range(3) if k != axis]
+            corner[tangents] += [a, b]
+            expected_ids.append(np.ravel_multi_index(corner, (nn, nn, nn)))
+            expected_weights.append(
+                np.prod(
+                    [
+                        fraction[k] if bit else 1 - fraction[k]
+                        for k, bit in zip(tangents, (a, b))
+                    ]
+                )
+            )
+        np.testing.assert_array_equal(corners, expected_ids)
+        np.testing.assert_allclose(weights_, expected_weights, atol=8e-7)
+        face = q[corners]
+        assert len(np.unique(corners)) == 4
+        assert np.all(face[:, axis] == face[0, axis])
+        projected = (face * weights_[:, None]).sum(0)
+        np.testing.assert_allclose(projected[tangents], point[tangents], atol=1e-7)
+        assert abs(projected[axis] - point[axis]) <= 0.5 * h + 1e-7
+    # General affine motion is evaluated at the projected face location, while
+    # the sample retains its original geometric offset.
+    linear = rng.normal(size=(3, 3))
+    translation = rng.normal(size=3)
+    affine = gpu(q @ linear.T + translation)
+    predicted = rt.zeros((count, 3), device="cuda")
+    jit(embedding_apply_program)(False)(ids, weights, affine, predicted)
+    projected = (q[ii] * ww[:, :, None]).sum(1)
+    np.testing.assert_allclose(
+        predicted.numpy(), projected @ linear.T + translation, atol=3e-7
+    )
     grid = gpu(rng.normal(size=(nodes, 3)))
     surface = rt.zeros((count, 3), device="cuda")
     jit(embedding_apply_program)(False)(ids, weights, grid, surface)
@@ -44,14 +95,14 @@ def main():
         (surface.numpy() * force.numpy()).sum(),
         atol=2e-6,
     )
-    print("PASS interpolation partition/affine reproduction and adjoint virtual work")
+    print("PASS four coplanar corners, bilinear weights and adjoint virtual work")
     F = np.array([[0.75, 0.12, 0], [0, 1.2, 0.05], [0, 0, 0.95]])
     S = np.broadcast_to(np.eye(3), (cells, 3, 3)).copy()
     C = np.zeros((cells, 23))
     C[:, 1] = 0.001
     cache = rt.zeros((cells, 90), device="cuda")
     mu, lam = 8000.0, 8000.0
-    bind(jit(hex_tangent_program)(), scalars=(nn, h, mu, lam))(
+    bind(jit(hex_tangent_program)(), scalars=(nn, h, gpu([mu, lam, 0, 0])))(
         gpu(q @ F.T), gpu(S.reshape(-1, 9)), gpu(C), cache, status
     )
     assert status.item() == 0

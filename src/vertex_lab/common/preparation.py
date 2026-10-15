@@ -38,20 +38,40 @@ class Order:
             program(*args)
 
 
-def scan(values):
-    n = values.shape[0]
-    result = gpu.empty_like(values)
-    if n:
-        totals = gpu.empty((n + 127) // 128, dtype=gpu.int32)
-        kernel("common.preparation_kernels.scan_program", "local")(
-            values, result, totals
-        )
-        if len(totals) > 1:
-            prefix = scan(totals)
-            kernel("common.preparation_kernels.scan_program", "add")(
-                values, result, prefix
+class Scan:
+    """Reusable inclusive scan; allocation and recursion occur only at setup."""
+
+    def __init__(self, values):
+        n = len(values)
+        self.result = gpu.empty_like(values)
+        self.calls = []
+        if n:
+            totals = gpu.empty((n + 127) // 128, dtype=gpu.int32)
+            self.calls.append(
+                (
+                    kernel("common.preparation_kernels.scan_program", "local"),
+                    (values, self.result, totals),
+                )
             )
-    return result
+            if len(totals) > 1:
+                prefix = Scan(totals)
+                self.calls.extend(prefix.calls)
+                self.calls.append(
+                    (
+                        kernel("common.preparation_kernels.scan_program", "add"),
+                        (values, self.result, prefix.result),
+                    )
+                )
+
+    def __call__(self):
+        for program, args in self.calls:
+            program(*args)
+
+
+def scan(values):
+    operation = Scan(values)
+    operation()
+    return operation.result
 
 
 def unique(keys, metadata, offset, *, exclude_sentinel=False):

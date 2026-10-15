@@ -268,7 +268,11 @@ def contact_blocks(s, p, tile, row, thread, h, force, analytic):
                 for corner in T.unroll(4):
                     vertex = tile.ids[corner, thread]
                     if vertex >= 0:
-                        body = s.integers[s.integers[Field.vertex_body] + vertex]
+                        body = T.if_then_else(
+                            vertex < p.soft,
+                            -1,
+                            s.integers[s.integers[Field.vertex_body] + vertex],
+                        )
                         for part in T.serial(T.if_then_else(body < 0, 1, 2)):
                             target = T.if_then_else(
                                 body < 0, vertex, p.soft + 2 * body + part

@@ -16,9 +16,12 @@ class PCG:
     def __getattr__(self, name):
         return getattr(self.local, name)
 
-    def __init__(self, batch, inner, *, residual_forwarding=True):
+    def __init__(
+        self, batch, inner, *, residual_forwarding=True, assembly_factory=None
+    ):
         self.batch = batch
         self.local = local = batch.compact_local
+        self.integration = None
         self.inner = int(inner)
         self.residual_forwarding = bool(residual_forwarding)
         self.pcg_group = batch.worlds
@@ -97,6 +100,11 @@ class PCG:
         records = plan["records"]
         self.nt = nt = sum(len(r) for r in records)
         self.tasks = len(plan["pairs"])
+        if assembly_factory is not None:
+            self.assembly = assembly_factory(self)
+            self.integration = self.assembly
+            batch.contact_slots.kernels["retire"] = self.retire_contacts
+            return
         # An all-to-all bound is finite and covers every legal current contact.
         # The tighter contact bound counts up to eight generalized corner nodes.
         capacity = min(
@@ -271,6 +279,19 @@ class PCG:
             error=a["error"],
         )
         self.program = kernel("solver.pcg_kernels.pcg_program")
+        self.bind_operator()
+        self.assembly = Assembly(self)
+        batch.contact_slots.kernels["retire"] = self.retire_contacts
+        batch.storage.update(
+            {"live_bsr_" + k: v for k, v in a.items() if k != "contact_inputs"}
+        )
+
+    def bind_operator(self, operator=None, *, rhs=None):
+        """Bind one assembled BSR operator before stepping or graph capture."""
+        if operator is not None:
+            self.operator = operator
+        if rhs is not None:
+            self.workspace = self.workspace.replace(rhs=rhs)
         self.solve_args = arguments_for(
             self.program,
             self.operator,
@@ -280,11 +301,6 @@ class PCG:
                 iterations=self.inner - int(self.residual_forwarding),
                 soft=self.soft,
             ),
-        )
-        self.assembly = Assembly(self)
-        batch.contact_slots.kernels["retire"] = self.retire_contacts
-        batch.storage.update(
-            {"live_bsr_" + k: v for k, v in a.items() if k != "contact_inputs"}
         )
 
     def current_contact_sources(self):
@@ -300,7 +316,7 @@ class PCG:
     def initialize(self, *args):
         self.diagnostic.zero_()
         if not self.residual_forwarding:
-            self.history.zero_()
+            self.workspace.history.zero_()
         local = self.local
         if not local.contact_response_ready:
             local._run("contact_response")
@@ -313,6 +329,8 @@ class PCG:
 
     def solve(self):
         self.program(*self.solve_args)
+        if self.integration is not None:
+            self.integration.finish_solve()
 
     def begin_frame(self):
         self.history.zero_()
@@ -333,7 +351,9 @@ class PCG:
             self.solve()
 
 
-def prepare_local_pcg(simulation, inner=5, *, residual_forwarding=False):
+def prepare_local_pcg(
+    simulation, inner=5, *, residual_forwarding=False, assembly_factory=None
+):
     """Build the sole BSR solver; validation belongs to its public installer."""
     if inner < 1:
         raise ValueError("inner must be positive")
@@ -349,6 +369,11 @@ def prepare_local_pcg(simulation, inner=5, *, residual_forwarding=False):
 
             batch.rigid_bodies = local.body_owner = RigidBodies(batch)
         # Existing nonlocal owners keep the same local object and buffers.
-        local.pcg = PCG(batch, inner, residual_forwarding=residual_forwarding)
+        local.pcg = PCG(
+            batch,
+            inner,
+            residual_forwarding=residual_forwarding,
+            assembly_factory=assembly_factory,
+        )
         assert stages["local"] is local
     return simulation

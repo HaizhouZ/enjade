@@ -75,7 +75,6 @@ def make_contents():
     )
     shell = ShellMaterial(young=5e7, poisson=0.35, thickness=0.0002, density=920)
     fem = shell.create_model(bag, faces, contact=contact, name="sealed_woven_sack")
-    assert np.all(fem.data["particle_flags"] == 1)
     dx = 0.0125
     q = np.stack(
         np.meshgrid(
@@ -130,7 +129,7 @@ def main():
         particle_spacing=dx,
         initial_volume_ml=float(volumes.sum() * 1e6),
         rest_cavity_ml=float(mesh.volume * 1e6),
-        sand_mass_kg=float(sim.mass.sum().item()),
+        sand_mass_kg=float(sim.mass.numpy().sum()),
         floor_top=0.071,
         pinned_vertices=0,
         rendering="Opaque woven sealed exterior; no unconstrained sand isosurface. Interior MPM diagnostics remain separate.",

@@ -7,7 +7,7 @@ from vertex_lab.common.launch import arguments_for
 
 
 class Assembly:
-    def __init__(self, solver):
+    def __init__(self, solver, *, indices_only=False):
         self.solver = solver
         local, batch, arrays = solver.local, solver.batch, solver.arrays
         slots = batch.contact_slots.tensors
@@ -133,15 +133,28 @@ class Assembly:
             "destinations",
             "references",
         ):
+            if indices_only and mode not in (
+                "retire",
+                "reset",
+                "counts",
+                "emit",
+                "order",
+            ):
+                continue
             if mode == "destinations" and not solver.tasks:
                 continue
-            program = kernel("assembly.bsr.support.support_program", mode)
+            program = kernel(
+                "assembly.bsr.support.support_program",
+                *((mode, True) if indices_only else (mode,)),
+            )
             pool = solver.contact_pool if mode == "counts" else solver.row_pool
             self.support[mode] = (
                 program,
                 arguments_for(program, values | dict(pool=pool)),
             )
         self.numeric = []
+        if indices_only:
+            return
         analytic = batch.worlds[0].model.analytic_collision
         for name, enabled, choices in (
             ("material.factors", solver.nt, ()),

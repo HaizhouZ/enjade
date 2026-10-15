@@ -565,6 +565,7 @@ class Simulation:
         cache_slack=None,
         cache_capacity=0,
         batch_execution="serial",
+        solver_options=None,
     ):
         models = list(models)
         if not models:
@@ -605,7 +606,7 @@ class Simulation:
         self.graph = None
         from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
-        install_dual_state_local_pcg(self)
+        install_dual_state_local_pcg(self, **(solver_options or {}))
         self.preparation.finish()
 
     def _rebuild_solver(self):

@@ -17,6 +17,7 @@ def summarize(path, calls_path):
         "max(k.staticSharedMemory+k.dynamicSharedMemory) shared_bytes, "
         "max(k.localMemoryPerThread) local_bytes "
         "from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on k.demangledName=s.id "
+        "where k.graphNodeId is not null "
         "group by k.graphNodeId,s.value order by first"
     ).fetchall()
     symbols = {call.get("symbol", "main_kernel") for call in calls}

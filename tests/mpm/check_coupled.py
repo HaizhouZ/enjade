@@ -4,7 +4,10 @@
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
+sys.path[:0] = [
+    str(Path(__file__).resolve().parents[2] / name)
+    for name in ("examples", "tests/performance")
+]
 import numpy as np
 from mpm_lite_contact import make_scene
 
@@ -26,23 +29,17 @@ def main():
     assert np.linalg.norm(after - before) < 0.002
     pcg = bridge.pcg
     pcg.initialize(*bridge.batch.args, 0)
+    from operator_oracle import matrix
+
+    assembled = matrix(pcg)
     rng = np.random.default_rng(124)
-    u, v = [rng.normal(size=(pcg.n, 3, 1)).astype(np.float32) for _ in range(2)]
-    flags = (
-        bridge.world.args[0][
-            bridge.world.header[4] : bridge.world.header[4] + bridge.nodes
-        ]
-        .cpu()
-        .numpy()
-    )
-    for vector in (u, v):
-        vector[: bridge.nodes][flags == 0] = 0
-        vector[bridge.nodes : bridge.nodes + bridge.surface] = 0
+    u, v = [
+        rng.normal(size=(assembled.shape[0] // 3, 3, 1)).astype(np.float32)
+        for _ in range(2)
+    ]
     actions = []
     for vector in (u, v):
-        pcg.direction.copy_(np.asarray(vector))
-        pcg.matrix_action(reduce=False)
-        actions.append(pcg.action.numpy().copy())
+        actions.append((assembled @ vector.ravel()).reshape(vector.shape))
     uv = float((u.astype(float) * actions[1]).sum())
     vu = float((v.astype(float) * actions[0]).sum())
     uu = float((u.astype(float) * actions[0]).sum())

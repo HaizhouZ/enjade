@@ -391,3 +391,277 @@ TileLang PCG已接入唯一生产求解路径，删除solver/pcg.cu及其CMake/n
 | cloth_ground_box | 120 | 20×5 | 9.9961 |
 
 原始report/sqlite、完整输入/预算/状态和timing.json在build/six-stage-baseline/pcg-current-scenes。MPM当前仍明确拒绝推进，未冒称全场景已覆盖；第2项的MPM部分、第3项明显端到端加速、第4项装配迁移、第5项剩余设备专用实现、第6项MPM完整恢复及性能保持开放。
+
+
+2026-10-15 MPM 接入设计：在每步 P2C 后压紧有质量网格节点，几何中的固定网格
+槽位保持现有 solver ABI；dependent surface 方向由 B 提升。源 BSR 在 local 边界
+按 TᵀAT/Tᵀf 凝聚并加入六面体切线，PCG 不执行附加 matrix-free action。
+先验证完整正确性，再优化占用单元切线、共享装配输入与支撑复用。全部为 open；
+显式报告源矩阵与凝聚矩阵的显存成本，不以现有历史视频替代当前验收。
+
+
+用户补充“mpmlite的内容也要到挪到gpu上，不要在cpu上”。逐项清点发现原材料
+Lamé/alpha 属性、临时质量与 snapshot determinant 仍 CPU 计算；本轮将它们连同粒子
+初始化融合到设备接口，保留原始配置有限性及范围检查，材料常数由后续 kernel 直接消费。
+
+## 2026-10-15 MPM Lite 官方结构对照后的直接装配
+
+用户“改”授权：遵循官方网格积分结构，保留唯一 BSR+PCG，删除代理点源矩阵及
+凝聚；无粒子/代理独立求解行，运行计数与映射由 GPU 维护。官方代码参考固定为
+f1shel/mpm-lite@3c0d06fa44efe93735f1dc2d21a8385c6604ae5a。
+
+- [ ] 直接组装最终 BSR，复用现有材料、接触输入和刚体局部量。
+- [ ] GPU 压紧实际自由度，剔除代理/空行，映射回原 DAT/刚体状态。
+- [ ] 移除第二矩阵及无用支撑、辅助惯性相减；不恢复 matrix-free/VBD。
+- [ ] 独立数学、GPU 生命周期、四场景和普通 FEM 回归。
+- [ ] 同条件测量总时间/分项/实际节点与接触量，报告未满足项。
+
+依据 contracts/mpm-fem-contact、mpm-lite、local-only-pcg 和 math/mpm-fem-contact。
+数学投影保持 TᵀAT/Tᵀf；改变的是装配位置和变量编号，不修改材料/接触模型。
+旧对称引用实验尚未验收；冻结于 build/mpm-direct/reference，仅作比较不作为正确性依据。
+
+用户进一步明确验收必须接近**同等有效自由度的 FEM**；相对旧 MPM 加速不等于达标。
+本轮继续开放该目标。新增 profile_mpm_fem.py：相同 dt=1/240、20×5、RF 关闭，
+液袋第 20 步快照与普通 FEM 薄膜/三角片刚体接触对照，恢复完整状态后重复测一个完整步。
+GPU 会在下一步重编号，故不能用前帧150网格节点误当被计时步的自由度；实测下一步
+120网格+265壳节点、24固定点，共1083有效标量自由度。FEM385节点、24固定点及静态刚体
+也是1083有效自由度。测试显式断言该数，不把预留容量或代理点算作独立自由度。
+材料与接触拓扑并不相同，必须同时报告保留接触和BSR块数量，不作为物理等价测试。
+
+当前直接装配通过矩阵/RHS独立oracle（1.58e-8/4.31e-8相对误差），设备生命周期、
+动态刚体/关节/液袋、完整四例及普通Franka2fold1260帧验证。普通FEM的positions/poses/
+controls/joint_states/joint_errors与ba36c40轨迹逐位一致。证据build/mpm-direct/final-*、
+scatter-liquid.log、franka-compare.txt。旧基准倒水在514步出现error32，未作为完整1040步
+有效速度基准。MPM原子归约不承诺逐位一致；设备复播按位移与dt*G比较，位移容差2e-6，
+形变增量2e-5，未放宽独立矩阵oracle。旧raw-G绝对误差检验不具备一致时间量纲。
+
+前20步node trace：support3.3826、numeric2.5038、contact0.8733、PCG2.3298 ms/步。
+代理支撑按warp展开后support1.5668，整个装配7.0682→5.2303 ms/步；仍不达标。
+该修改只改变整数OR调度、独立矩阵oracle通过。进一步在同一CTA中复用行梯度与材料切线
+的乘积，将8×90+8×9 shared记录替换为8×36+8×9，3168→1440 B；公式和求解预算不变。
+此缓存优化在当前直接装配合同范围内，仅改变乘法结合次序，必须重验oracle和完整例子。
+
+行梯度投影缓存试验没有明确收益：numeric2.447→2.523 ms/步，寄存器111→114，
+完整单步30次均值18.295→18.119ms处于自动频率差异内。撤回，不保留理论优化当结果。
+同有效1083DOF：FEM11.6627ms/步、474接触/5696块；MPM18.1187ms/步、约407接触/13843块。
+未达标。进一步在现有finish边界用BSR前缀平衡PCG分工（保持行上限和刚体对齐），
+不新增kernel/表/CPU工作。验证结果待补。
+
+本轮最终保留warp支撑展开与基于已有行前缀的PCG分工，撤回投影缓存。编译命令--only
+为nargs，重复写--only会覆盖前项；已纠正并单独重建numeric，最终manifest与源码一致。
+最终独立矩阵/RHS误差1.5785e-8/4.3078e-8；新增GPU极端行负载分工测试通过：连续覆盖、
+每CTA≤288标量行、刚体6DOF不跨CTA。设备运行、动态刚体、关节、液袋回归通过；四完整
+例elastic480/liquid480/pour1040/sand480均error0且最终状态finite。完整计时原始数据
+accepted-full-timings.json；accepted前缀仅指本轮正确性回归，不表示FEM性能目标达标。
+
+最终相同1083有效DOF的固定状态30次图计时：MPM15.3698、FEM11.6627ms/步，自动频率，
+约慢31.8%；MPM27CTA各最多587块，全部落在1024块本地缓存容量内。矩阵13843对5696块，
+接触406对474。独立node trace在同一第21步：MPM支撑3.5081、接触散写3.1755、numeric2.1535、
+PCG2.6597ms；不能混用前20步平均的低接触阶段时间。性能目标仍开放，不以减少时长冒称达标。
+
+用户进一步质疑“为什么会关联这么多？adapt有问题”：重新核对官方固定commit。
+官方kernel_lite.py的lite_g2c_kernel将8网格角点平均到中心，lite_c2p_kernel再采样8中心；
+组合覆盖27网格节点。**这是传输支撑，不等于官方要求在粒子上构造27点接触矩阵**。
+官方boundary_utils.py和kernel_lite_implicit.py在网格节点施加边界速度/残差投影。
+当前27点JᵀKJ是本项目为粒子/依赖表面双向FEM接触与DAT选用的适配；虽满足当前B/Bᵀ
+数学oracle，但它扩大了接触耦合，是需重新审查的离散选择，不能作为MPM必然成本推脱。
+本轮不因诊断问题直接更改粒子传输或裁掉权重；接触表示改动需同时保持加载后几何一致性、
+不穿透和双向反力。记录此设计问题open，性能验收仍未达到。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+| --- | --- | --- | --- | --- | --- | --- |
+| MPM-CONTACT-27 | high | 将复合粒子传输支撑作为接触支撑，扩大矩阵耦合；非官方节点边界路径的必然成本 | math/mpm-fem-contact.md；model/mpm_fem.py:embedding_program；官方boundary_utils.py:boundary_projection_kernel；同DOF块数13843/5696 | 重审网格/单元层接触离散并验证加载后几何、双向功与DAT，不直接截断27权重 | open | 用户质疑adapt |
+
+完整场景自动频率最终时长elastic6.3147、liquid17.3124、pour24.0990、sand82.7098ms/步。
+相比此前scatter单次全程6.4204/25.2987/22.0593/65.7044，液袋改善而倒水/沙袋变慢。
+不能据此宣称全场景性能保住：还需固定状态/频率拆分分工成本与浮点轨迹导致的工作量差异。
+所有相关改动尚未commit；四场景通过仅指完成、无错误与finite，不关闭性能问题。
+
+## 2026-10-15 单元层接触替换（八点提议已撤回）
+
+用户在指出27点adapt问题后授权“做吧”；当时拟议八点Q1位置输运，后被用户的
+四点表面要求取代。八点提议没有进入源码，其临时合同/数学修改也已撤回。
+旧27点源码与AOT冻结于build/mpm-q1/reference，作为后续四点替换的对照。
+
+用户随即明确“表面接触最多4角点”，取代8节点体内插值提议。8点方案尚未改源码；
+本轮刚写入的Q1位置输运合同/数学修改已撤回，不改变粒子位置/速度传输。保留现有
+未达标实现，先核验材料表面与背景单元面的几何差异，再落实真正的单元边界面接触。
+
+### 2026-10-15 六面体表面与 DAT 覆盖范围核对
+
+用户随后明确授权“做成4点表面接触，未来出问题再说，快点做”。当前实现范围：
+既有表面采样位置绑定最近网格面的四角双线性位移，保留参考偏移，不新建体素外壳。
+接触装配、提升、预测和 DAT 采用同一四点映射；材料及中心速度/历史传输保留。
+- [x] 四点绑定、工作区及直接 BSR 替换，删除27点接触展开。
+- [x] 四角共面/权重、虚功及独立 BSR 数值验证。
+- [x] 液袋与刚体基本图运行回归、同口径性能对照。
+不以本轮基本回归宣称完整轨迹/边界精度/性能目标均已通过。
+
+用户提出直接用六面体表面接触并由 DAT 防穿透，允许讨论粗网格几何误差。
+- [x] 核对当前粒子最终运动与 DAT 检查几何的对应关系；本轮仅解释，不修改生产算法。
+- 当前 mpm_preparation.py:lift_solution 仍由27项生成依赖点位移；
+  mpm_fem_contact.py:step 在 load 后把粒子位置复制为 DAT 接受的 surface_positions。
+  mpm_kernels.py 的 load_centers/load 仍是节点到中心再到粒子的复合传输。
+- 结论：封闭六面体碰撞代理可作为保守接触离散；防穿透结论须以粒子初始被代理包围、
+  运动始终被代理覆盖、表面检查与实际推进一致为前提。当前复合传输不能直接推出
+  粒子始终位于其单个所在单元内。网格重建还须验证代理初始可行性，DAT 步长限制
+  不自动修复已存在的代理重叠。粗网格造成的提前接触属于可量化的代理几何误差。
+  这些是待实现验证的条件，不是六面体表面路线不可用的结论；MPM-CONTACT-27仍open。
+
+四点实现结果（上述外壳方案未实施，实际采用保留几何偏移的四角面绑定）：
+- ids/weights/mapped 与支撑索引容量27→4；接触 CTA 临时条目108→16，线程128→32。
+  支撑维护按4线程分组；bulk 网格的27邻接和刚体27字段是原有数学/ABI，不删除。
+  没有新增阶段，普通 FEM 路径未修改。非线性摩擦/法向模型未改。
+- `check_fem_contact.py`：四角共面、轴/面选取（含平面/边/角和等距情况）、权重、
+  面内仿射场、虚功和bulk应力/PSD检查通过。
+- `check_bsr_coupling.py`：独立矩阵相对误差2.2243e-8，RHS相对误差2.7111e-8；
+  对称差2.8610e-6；实际GPU行分工容量/刚体对齐检查通过。
+- `check_liquid_bag.py`、`check_coupled.py`、`check_device_run.py`、
+  `check_articulated.py`通过，涵盖固定袋口、交叉块、反作用力/摩擦、图快照、
+  sealed GPU多步执行/失败停止、刚体关节与矩阵对称性。
+- 自动GPU频率，原27点与新4点分别推进到第20步，各自冻结状态重复第21步12次，
+  CUDA event测完整GPU步：中位15.4071→7.4112ms（均值15.4219→7.5762ms）。
+  均120活跃网格节点、385求解节点块；BSR块13843→6547；接触406→394。
+  两版本轨迹已不同，不能称为完全相同物理状态下的单核比较；未测L2流量。
+- 两版本均继续完成480步，error=0且最终粒子/几何finite。第22—480步完整图平均
+  17.5238→8.0229ms/步，不把它称作整480步平均或严格几何包含性证明。
+- 原始日志/数据在build/mpm-face4/，包括baseline27.json、face4.json、各测试日志。
+  本轮没有重跑完整Franka倒水/沙袋或视频视觉验收；此前全场景性能事项仍开放。
+
+### 2026-10-15 四点接触完整场景复测
+
+用户要求“测试”。本轮只收集验证与性能证据，不改生产算法。沿用数学算法开发技能。
+- [x] 重测 elastic480、liquid480、pour1040、sand480；记录倒水未稳定通过。
+- [x] 重测同自由度 FEM 对照；区分拓扑不同，不宣称物理等价。
+- [x] 检查完整沙袋包含性及倒水结果，记录未通过项。
+相关合同：mpm-fem-contact、mpm-liquid-bag；数学：mpm-fem-contact、mpm-lite。
+
+本轮复测：CUDA event 覆盖完整 device graph，初始化/导出排除；自动GPU频率，场景逐个运行。
+- elastic480：4.8639 ms/步，error0，最终minJ=0.97443。
+- liquid480：7.9035 ms/步，error0，最终minJ=0.94307。
+- sand480：58.0525 ms/步，error0，最终minJ=0.96310，最终1568粒子全部在袋内。
+  最终786活跃网格节点、1558求解节点块、38554矩阵块、2659接触。
+- pour1040重复5次：3次完成（15.2687/16.2213/15.5278 ms/步）；2次分别在625/689步失败。
+  失败运行不计为全程性能。第689步捕获mpm_status=2，PCG诊断全0；这是load位置域检查。
+  最终canonical四点位置中粒子434的z=0.0123231569，小于传输有效域下界0.0125，超出0.176843mm。
+  最终状态全finite；因此不能仅归咎于被覆写的临时位置检查，真正accepted位置也越域。
+  此证据不是穿透容器的证明，未定位造成越域的上游运动。错误32是共享错误位，首个625步
+  失败未导出mpm_status，不能自动归为同一原因。完整倒水稳定性不通过。
+- 另做同1083有效DOF、第21步冻结状态各12次：FEM中位11.3787、均值11.4697ms；
+  liquid中位7.5745、均值7.7901ms。材料与拓扑不同，只能说明此液袋速度量级已达标。
+- 原始记录：build/mpm-face4/full-*、fem-retest.json、liquid-retest.json。
+  无生产源码修改；没有对失败放宽阈值或调整物理参数。
+- 旧examples/sealed_sand_bag.py CLI的诊断汇总还用sim.mass.sum()，当前GPU Tensor没有此方法，
+  在推进前失败。改用独立测试驱动录制GPU轨迹，离线检测包含性；不把该CLI报错混为求解失败。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+| --- | --- | --- | --- | --- | --- | --- |
+| MPM-FACE4-DOMAIN | high | 完整倒水存在运行间差异及有效域越界失败，未稳定通过 | full-pour/status.json、full-pour-5/failure.json和domain-check.json；5次中2次失败 | 定位accepted四点位置越域的运动及网格边界处理，保持失败门禁 | open | 本轮仅要求测试 |
+| MPM-DEMO-EXPORT | medium | 沙袋示例CLI元数据调用不存在的Tensor.sum | final-sand-cli.log：0帧启动/捕获/导出通过 | 已修正显式诊断汇总 | done | 用户要求清理并提交 |
+
+额外GPU全程录制后离线包含性：沙袋、液袋均480步完成，每4步采样，共121帧，
+每帧outside=0；不是每一个连续时刻的包含性证明。原始数据分别为
+sand-containment-device/containment.json和liquid-containment-device/containment.json。
+汇总build/mpm-face4/full-summary.json。测试任务完成，倒水稳定性与旧CLI接口问题保持open。
+
+### 2026-10-15 越出网格原因核对
+用户问“为什么会超出网格”，本轮只读检查。
+- [x] 核对触发位置、场景障碍范围和网格边界语义。
+网格25节点、h=.025，物理节点覆盖[0,.6]；中心传输完整支撑要求粒子位于
+[.0125,.5875)。boundary=1只固定最外一层节点（z=0或.6），不等于在z=.0125
+施加不可穿越碰撞面。四点插值可包含z=.025的自由节点，固定z=0节点不能保证
+粒子始终高于中心传输下界。DAT现有几何中没有网格有效域边界碰撞面。
+捕获粒子434最终x=.215625,z=.012323；桌面x范围[.24,.60]，粒子位于桌面左外侧，
+不能假设桌面会托住它。最后速度z=-.062665。失败是中心传输所需的有效支撑域越界，
+不是越过整个[0,.6]网格，更不是仅凭该证据就能断言穿桌/穿杯。
+当前证据说明边界处理未保证有效域不变性；粒子此前为何离开倒水/承接区域仍未追溯。
+未改代码、扩大网格、夹紧粒子或关闭检查。MPM-FACE4-DOMAIN继续open。
+
+### 2026-10-15 官方网格边界实现核对
+用户问官方如何做；只读本地固定commit 3c0d06f与GitHub main源文件。
+- [x] 检查boundary_utils、sp_grid和kernel_lite的P2C/C2P。
+官方通过paint_boundary/paint_hf_boundary给节点指定sticky/slippy条件，投影速度及求解增量。
+网格块按粒子3×3×3支撑激活，但仍受固定grid_size限制，并非无限自动扩域。
+关键差别：lite_p2c_kernel_1和lite_c2p_kernel对域外center执行continue；C2P仍按原权重累加，
+没有重新归一化，最后ptc_x+=dt*v_pic。未设置本项目的半格有效域越界立即终止门禁。
+因此官方不会在同一几何位置必然触发我们这个错误，但跳过支撑不能作为边界物理正确的证明；
+截断P2C会丢失网格上的粒子质量贡献，C2P也不再完整复现常速度。此为代码数学推论。
+官方snow示例将ramp网格体素化、paint sticky节点作为障碍；不是依靠有效域外缘自动碰撞。
+来源：https://github.com/f1shel/mpm-lite/blob/main/engine/kernel/d3/kernel_lite.py
+https://github.com/f1shel/mpm-lite/blob/main/engine/boundary_utils.py
+https://github.com/f1shel/mpm-lite/blob/main/engine/sp_grid.py
+无生产代码修改。
+
+### 2026-10-15 四点版与冻结27点版失败归因
+用户要求“查”：只诊断，不修改场景、门禁或生产算法。
+- [x] 相同倒水输入，冻结27点源码/AOT重复运行，与四点版比较完成和失败类型。
+- [x] 核对四点接触/位置推进与保留中心速度传输的差异，检查失败位置历史。
+- [x] 区分已证实的旧版失败、新版差异及尚未建立的因果关系，记录未决项。
+合同/mpm-fem-contact、math/mpm-fem-contact；沿用数学算法开发技能。
+
+冻结比较结果（old27-pour-{1..5}）：确认加载reference包与27列ids，旧AOT单独目录。
+5次中4次完成，1次936步error37/mpm_status256/PCG诊断0；dat_queries.py:432的
+缓存溢出设置位5，finish把既有solver错误转成MPM位256，再传播位32，合计37。
+它不是四点版本捕获的MPM位2越域。不能拿“旧版也失败”证明新越域是旧问题。
+源码相比冻结27只有6个MPM文件改变；mpm_kernels.py（中心速度/F加载）逐字一致。
+
+独立诊断在load前后仅复制GPU观测缓冲，GPU记录每步依赖点和刚体轨迹，不改算法。
+- 27点额外诊断跑满1040步，最后一步accepted位置与中心加载位置最大差2.9951e-7m；
+  对应速度差最大7.1882e-5m/s，属于FP32归约/位置相减量级。
+- 四点诊断1跑满1040步，最后一步最大位置差1.6034e-4m（0.160mm）；
+  四点诊断2在607步越域，最大位置差1.5364e-3m（1.536mm），速度差0.36874m/s。
+  这些是各次自身同一步两条映射的差，不是把不同状态的性能/轨迹误差当成对照。
+- 607步越域粒子167：上步z=.01263448，accepted z=.01240266，center advected
+  z=.01236237。两者都越过.0125；该粒子本身最后一步两映射差仅0.0645mm（向量范数），
+  不能用全粒子最大1.536mm冒充该粒子的偏差，也不能说只恢复最后一步中心位置即可修复。
+- 该粒子每步轨迹：442步从源杯口离开（杯局部z=.051437>.05，半径.020166<.025），
+  接收杯圆柱腔体诊断从未包含它；510步其接收杯半径.083614大于外半径.065，
+  此时还略高于杯口。550/560步桌面上z=.045510/.045502（桌面z=.045，接触半径.0005）；
+  570步x=.238355低于桌面左边界.24，随后下落到607步触发有效域门禁。
+  当前逐步轨迹支持“出杯口、错过接杯、落桌滑出边缘”，不是直接穿杯底/桌面的证据。
+- 已确认新增位置/速度映射不一致，但尚未通过受控消融建立它与向左运动/越域的因果关系。
+  单次和5次样本不构成错误概率结论；不能断言27点永不越域，也不能归咎四点是唯一原因。
+- 证据：causality-comparison.json、diagnostic4-2/history-analysis.json及trajectory.npz，
+  diagnostic27-1/diagnostic.json。没有改生产代码、场景、阈值或加入补丁。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+| --- | --- | --- | --- | --- | --- | --- |
+| MPM-FACE4-KINEMATICS | high | 四点位置推进与保留的27点中心速度传输不一致 | final-liquid-oracle.log及final-check_liquid_bag.log：accepted位置和位移速度在现有load中一致写出；G/F独立oracle未变 | 已移除中心临时位置、其域检查和随后覆盖拷贝；更广的动量/材料离散等价性不在此关闭范围 | done | 用户授权修复后停止MPM改动并提交 |
+| MPM-OLD27-DAT-CAPACITY | medium | 冻结27点版完整倒水仍会DAT缓存溢出 | old27-pour-1:936步error37，mpm_status256，dat_queries.py:432 | 单独保留为旧版鲁棒性问题，不能与新越域混为一谈 | open | 本轮仅要求查 |
+
+### 2026-10-15 最后修复与提交
+用户明确要求“改。然后就这样吧，不再改mpm了 清理暂存区然后提交”。
+- [x] 修复四点位置/速度一致性，保持现有材料G/F更新，融合现有load，不新增阶段。
+- [x] 独立加载oracle、GPU生命周期及相关完整场景回归；倒水重复越域仍记录为open。
+- [x] 清理待提交源文件/文档/测试，排除build诊断和旧实验，详细提交并停止MPM扩展。
+本轮授权：粒子接触模式直接发布accepted位置，v=(accepted-x_old)/dt；域检查针对
+实际发布位置。显式弹性表面模式保留中心粒子传输，F/G仍用中心梯度。此修复仅消除
+位置与平移速度矛盾，不声称恢复原Lite动量守恒、仿射再现或解决所有倒水问题。
+
+最终实现/验证：
+- load_program增加构建期particle_contacts选择（非运行时兼容分支）。液体/砂粒子模式
+  在现有load内写accepted位置及位移/dt速度，域检查直接检查accepted位置；删除随后
+  m.x.copy_(surface_positions)，因此比修复前少一次GPU拷贝，无新kernel/同步/每步CPU计算。
+  弹性材料独立表面模式不改原粒子中心传输。F/G、正行列式检查和域门禁均保留。
+- check_liquid新增独立oracle：中心速度故意令临时位置出域，accepted仍合法时必须通过；
+  accepted真正出域仍置位2。两类材料加载均检查位置/速度一致性及原F/G更新。
+  check_liquid_bag在已捕获图的多个物理步检查v*dt=delta_x（atol2e-9m）。
+- check_liquid、check_liquid_bag、check_fem_contact、check_bsr_coupling、check_coupled、
+  check_device_run、check_articulated、check_constitutive、check_sand、check_kinematic全部通过。
+  普通BSR RF关/开、固定行、溢出/非有限值门禁、8world纯刚体eager/graph逐位回归通过。
+- 完整首轮elastic480=4.8408、liquid480=7.8633、pour1040=14.5359、sand480=58.7422 ms/步；
+  全部error0、finite、minJ>0。CUDA event，自动频率，初始化/导出排除。不是新旧相同轨迹。
+- 沙袋和液袋另跑GPU全程录制，每4步采样，121帧全部outside=0。
+- 倒水追加2次：一次637步mpm_status2越域，另一次1040步完成13.9319ms/步。
+  总计本轮3次中2次完成、1次越域；一致性修复没有消除网格域边界问题。
+  MPM-FACE4-DOMAIN继续open，不加地面、不扩大网格、不关闭门禁，按用户要求停止后续MPM改动。
+- 暂存整理：将倒水261×9关节参考原样抽出为examples/assets/panda/franka_pour_targets.npy，
+  不提交模拟轨迹，去掉示例对ignored results目录的依赖；去掉不可达运动学分支。
+  沙袋质量汇总改为显式诊断导出；数学文档删除已删除VBD求解器的旧推导段。
+- 全量AOT构建415变体完成（9.21s，复用缓存），清除部分构建manifest中残留旧签名。
+  不删除旧不可变.so，保留冻结对照引用。AOT所有变体签名/不完整包拒绝两项检查通过。
+  未构建发行wheel。全库ruff check通过；本次改动Python文件format检查通过；diff --check通过。
+  全库format检查另有未修改examples/franka_fold.py的既存格式差异，本轮不改。
+- 全部原始证据build/mpm-face4/final-*；build实验、旧版本、profile产物不进入暂存提交。
+  沙袋同规模FEM性能目标、完整接触离散物理等价性、旧27点DAT容量与新网格域边界仍未解决，
+  不把提交与用户停止进一步工作视为这些问题已经修复。

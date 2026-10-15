@@ -10,7 +10,7 @@ Keep the configured inner budget: RF uses one recycled action and inner-1 PCG ac
 
 Install before stepping/capture and reject material regrouping until reinstallation. All mutable arrays belong to existing batch snapshots. The contiguous BSR ABI uses one world per existing runtime batch; multiple worlds retain independent state and the existing serial/concurrent batch execution policy. This changes packing, not physical steps or world coupling. No claim of preserved packed-W8 throughput follows from functional support.
 
-Current assembled materials are membrane/bending, plus material-free soft and rigid bodies. Tetrahedral and condensed MPM terms are unsupported and must reject explicitly before stepping; they cannot fall back to the deleted native PCG. Complete support for those operators remains unfinished work.
+Current assembled materials are membrane/bending, plus material-free soft and rigid bodies. Tetrahedral terms remain unsupported and must reject before stepping. MPM contributes directly through the grid assembly interface in mpm-fem-contact; it uses the same BSR PCG, with device-owned packed active rows. Neither path can fall back to deleted native PCG or VBD.
 
 Acceptance requires independent LHS/RHS and RF reference tests, changing-contact coverage, fixed rows, failure latching, eager/captured/reset equivalence and full Franka/capsule trajectories. Report full physical-step timing including symbolic and numeric assembly;7ms remains a separate performance requirement.
 

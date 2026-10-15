@@ -31,7 +31,7 @@
 
 | MPM Lite | — | Particle→cell-center→grid resampling with integration only on grid quadrature | Feng et al.2026/user | MPM Lite component | MLS-MPM as an alias |
 
-| dependent collision surface | Material surface whose motion is the MPM composite grid interpolation; contact forces use its transpose | MPM FEM/contact |
+| dependent collision surface | Material surface whose displacement uses four-corner grid-face interpolation; contact forces use its transpose | MPM FEM/contact |
 | dat_group | Vertices sharing one DAT acceptance unknown to preserve their dependent motion | retained DAT |
 | collision_vertex_mask | Geometry membership for collision queries; independent of integration-node mass | mesh contact |
 

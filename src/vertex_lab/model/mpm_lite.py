@@ -2,48 +2,61 @@
 
 from dataclasses import asdict, dataclass
 
-import numpy as np
+from math import isfinite
 from vertex_lab.common import runtime as gpu
 
 from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
+from vertex_lab.common.launch import arguments_for, bind
+
+
+class _DeviceMaterial:
+    kind = 0
+
+    def device_values(self, spacing):
+        """Upload declarations; all derived coefficients stay on the device."""
+        raw = gpu.tensor(
+            [
+                self.bulk_modulus if self.kind == 1 else self.young,
+                0.0 if self.kind == 1 else self.poisson,
+                self.density,
+                self.friction_angle if self.kind == 2 else 0.0,
+            ],
+            dtype="float64",
+        )
+        values = gpu.empty(4)
+        load_kernel("model.mpm_preparation.material_program")(
+            raw, values, float(spacing), self.kind
+        )
+        return raw, values
 
 
 @dataclass(frozen=True)
-class MPMMaterial:
+class MPMMaterial(_DeviceMaterial):
     young: float = 2e4
     poisson: float = 0.25
     density: float = 500.0
 
     def __post_init__(self):
-        if not all(np.isfinite(v) for v in asdict(self).values()):
+        if not all(isfinite(v) for v in asdict(self).values()):
             raise ValueError("Material values must be finite")
         if self.young <= 0 or self.density <= 0 or not 0 < self.poisson < 0.5:
             raise ValueError("Require E,rho>0 and 0<nu<0.5")
 
-    @property
-    def lame(self):
-        return self.young / (2 * (1 + self.poisson)), self.young * self.poisson / (
-            (1 + self.poisson) * (1 - 2 * self.poisson)
-        )
-
 
 @dataclass(frozen=True)
-class MPMLiquid:
+class MPMLiquid(_DeviceMaterial):
     """Barotropic liquid: zero shear modulus, log-volume bulk energy (SI)."""
 
     bulk_modulus: float = 5e4
     density: float = 1000.0
 
     def __post_init__(self):
-        if not all(np.isfinite(v) and v > 0 for v in asdict(self).values()):
+        if not all(isfinite(v) and v > 0 for v in asdict(self).values()):
             raise ValueError(
                 "Liquid bulk modulus and density must be finite and positive"
             )
 
-    @property
-    def lame(self):
-        return 0.0, self.bulk_modulus
+    kind = 1
 
 
 @dataclass(frozen=True)
@@ -60,10 +73,7 @@ class MPMSand(MPMMaterial):
         if not 0 < self.friction_angle < 60:
             raise ValueError("Require friction angle in (0,60) degrees")
 
-    @property
-    def alpha(self):
-        sine = np.sin(np.deg2rad(self.friction_angle))
-        return float(np.sqrt(2 / 3) * 2 * sine / (3 - sine))
+    kind = 2
 
 
 @dataclass(frozen=True)
@@ -85,7 +95,7 @@ class MPMSettings:
         ):
             raise ValueError("Invalid iteration count/boundary band")
         if (
-            not np.isfinite([self.spacing, self.dt, *self.gravity]).all()
+            not all(isfinite(value) for value in (self.spacing, self.dt, *self.gravity))
             or self.spacing <= 0
             or self.dt <= 0
             or len(self.gravity) != 3
@@ -96,8 +106,8 @@ class MPMSettings:
 class MPMLite:
     """Particles in SI units; no standalone grid integrator.
 
-    Material and transfer operators remain available. Stepping requires the
-    retained MPM–FEM coupling, which is currently disabled for BSR.
+    The joint BSR solver owns integration and contact. Device execution encloses
+    particle transfers, material history and the complete coupled solve.
     """
 
     def __init__(
@@ -109,8 +119,6 @@ class MPMLite:
         from vertex_lab.model.preparation import (
             tensor,
             broadcast,
-            scale,
-            validate_array,
         )
 
         x = tensor(positions, gpu.float32)
@@ -120,28 +128,17 @@ class MPMLite:
             vol = broadcast(vol, len(x)).view(len(x))
         if x.ndim != 2 or x.shape[1] != 3 or not len(x) or v.shape != x.shape:
             raise ValueError("Require nonempty (N,3) positions/velocities")
-        validate_array(
-            x,
-            lower=float(np.float32(0.5 * cfg.spacing)),
-            upper=float(
-                np.nextafter(
-                    np.float32((cfg.nodes - 1.5) * cfg.spacing), np.float32(-np.inf)
-                )
-            ),
-        )
-        validate_array(v)
-        validate_array(vol, lower=float(np.nextafter(np.float32(0), np.float32(1))))
         if vol.shape != (len(x),):
             raise ValueError("Expected one rest volume per particle")
         n = len(x)
         nn = cfg.nodes
         nc = nn - 1
-        mu, lam = self.material.lame
+        self.raw_material, self.parameters = self.material.device_values(cfg.spacing)
         self.x, self.v = x.clone(), v.clone()
-        self.F = broadcast([1, 0, 0, 0, 1, 0, 0, 0, 1], n)
-        self.G = gpu.zeros_like(self.F)
+        self.F = gpu.empty((n, 9))
+        self.G = gpu.empty_like(self.F)
         self.volume = vol.clone()
-        self.mass = scale(vol, self.material.density)
+        self.mass = gpu.empty(n)
         self.centers = gpu.zeros((nc**3, 23), device="cuda")
         self.stretch = gpu.empty((nc**3, 9), device="cuda")
         self.grid_mass = gpu.empty(nn**3, device="cuda")
@@ -151,10 +148,10 @@ class MPMLite:
         self.status = gpu.zeros(1, device="cuda", dtype=gpu.int32)
         self.unload = bind(
             load_kernel("model.mpm_kernels.unload_program"),
-            scalars=(nc, cfg.spacing, mu, lam),
+            scalars=(nc, cfg.spacing, self.parameters),
         )
         self.prepare = bind(
-            load_kernel("model.mpm_kernels.centers_program"), scalars=(mu, lam)
+            load_kernel("model.mpm_kernels.centers_program"), scalars=(self.parameters,)
         )
         self.nodes = bind(
             load_kernel("model.mpm_kernels.nodes_program"),
@@ -174,7 +171,9 @@ class MPMLite:
         )
         self.load = bind(
             load_kernel(
-                "model.mpm_kernels.load_program", isinstance(self.material, MPMLiquid)
+                "model.mpm_kernels.load_program",
+                isinstance(self.material, MPMLiquid),
+                False,
             ),
             scalars=(nc, cfg.spacing, cfg.dt),
         )
@@ -184,8 +183,31 @@ class MPMLite:
             self.plastic_volume = gpu.ones(n, device="cuda")
             self.relax = bind(
                 load_kernel("model.mpm_kernels.relax_program"),
-                scalars=(mu, lam, self.material.alpha),
+                scalars=(self.parameters,),
             )
+        self.determinant = gpu.empty(n)
+        values = dict(
+            X=self.x,
+            V=self.v,
+            F=self.F,
+            G=self.G,
+            M=self.mass,
+            Vol=self.volume,
+            Status=self.status,
+            Raw=self.raw_material,
+            Plastic=self.plastic_volume
+            if self.plastic_volume is not None
+            else gpu.empty(0),
+            Determinant=self.determinant,
+            h=cfg.spacing,
+            nn=nn,
+        )
+        initialize = load_kernel("model.mpm_preparation.particles_program", False)
+        initialize(*arguments_for(initialize, values))
+        if int(self.status.numpy()[0]):
+            raise ValueError("Invalid MPM particle position, velocity or rest volume")
+        self.report = load_kernel("model.mpm_preparation.particles_program", True)
+        self.report_args = arguments_for(self.report, values)
         self.graph = None
         self.fem_contact = None
         self.steps = 0
@@ -235,16 +257,27 @@ class MPMLite:
 
     def _step(self):
         if self.fem_contact is None:
-            raise NotImplementedError(
-                "Independent MPM grid solver has been removed; coupled MPM requires BSR assembly"
-            )
+            raise NotImplementedError("Attach FEM/rigid contact before advancing MPM")
         self.fem_contact.step()
 
     def relax_material(self):
         if self.relax is not None:
             self.relax(self.F, self.plastic_volume, self.status)
 
+    def capture_run(self, *, controller=None, record=0):
+        """Capture transfers, coupled solves and particle loading in a GPU loop."""
+        from vertex_lab.model.mpm_solver import MpmDeviceRun
+
+        if self.fem_contact is None or self.graph is not None or self.steps:
+            raise ValueError(
+                "Attach contact and capture device execution before stepping"
+            )
+        self.device_run = MpmDeviceRun(self, controller=controller, record=record)
+        return self.device_run
+
     def enable_graph(self):
+        if getattr(self, "device_run", None) is not None:
+            raise RuntimeError("A device run owns this MPM state")
         state = (self.x, self.v, self.F, self.G, self.status)
         if self.plastic_volume is not None:
             state = (*state, self.plastic_volume)
@@ -266,6 +299,8 @@ class MPMLite:
         self.graph = graph
 
     def step(self, count=1, *, check=True):
+        if getattr(self, "device_run", None) is not None:
+            raise RuntimeError("Use the owning device run to advance MPM")
         if not isinstance(count, int) or count < 1:
             raise ValueError("count must be a positive integer")
         for _ in range(count):
@@ -280,17 +315,16 @@ class MPMLite:
             raise RuntimeError(f"MPM Lite invalid state/domain (status={status})")
 
     def snapshot(self):
+        """Explicit export; finite checks and determinant computation stay on GPU."""
+        self.report(*self.report_args)
         self.check()
-        x, v, F = [t.numpy().copy() for t in (self.x, self.v, self.F)]
-        F = F.reshape(-1, 3, 3)
-        if (
-            not np.isfinite(x).all()
-            or not np.isfinite(v).all()
-            or not np.isfinite(F).all()
-        ):
-            raise RuntimeError("Nonfinite MPM state")
-        result = dict(x=x, v=v, F=F, time=self.steps * self.settings.dt)
+        result = dict(
+            x=self.x.numpy(),
+            v=self.v.numpy(),
+            F=self.F.numpy().reshape(-1, 3, 3),
+            time=self.steps * self.settings.dt,
+        )
         if self.plastic_volume is not None:
-            result["Jp"] = self.plastic_volume.numpy().copy()
-            result["J"] = np.linalg.det(F) * result["Jp"]
+            result["Jp"] = self.plastic_volume.numpy()
+            result["J"] = self.determinant.numpy()
         return result

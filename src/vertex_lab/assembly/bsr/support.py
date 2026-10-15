@@ -184,7 +184,7 @@ def reset(s, p, layout, block, thread):
             s.cursor[at] = 0
             s.old_offsets[at] = s.contact_offsets[at]
             s.old_offsets[layout.n + at] = s.contact_ends[at]
-        if at < (layout.nodes - p.soft) * layout.words:
+        if not layout.indices_only and at < (layout.nodes - p.soft) * layout.words:
             word = at % layout.words
             lo = T.max(0, T.min(32, p.soft - word * 32))
             hi = T.max(0, T.min(32, layout.nodes - word * 32))
@@ -338,7 +338,7 @@ def emit(s, p, layout, block, thread):
                                     s.cursor[vertex], 1, return_prev=True
                                 )
                                 s.births[at] = code
-                            if rigid:
+                            if rigid and not layout.indices_only:
                                 body = T.if_then_else(
                                     vertex < p.soft,
                                     -1,
@@ -351,38 +351,41 @@ def emit(s, p, layout, block, thread):
                                 if body >= 0:
                                     targets[count] = p.soft + 2 * body + 1
                                     count += 1
-                    for a in T.serial(count):
-                        node = targets[a]
-                        duplicate = T.alloc_var("bool", init=False)
-                        for k in T.serial(a):
-                            duplicate = duplicate or targets[k] == node
-                        if node >= p.soft and not duplicate:
-                            for b in T.serial(count):
-                                column = targets[b]
-                                word = column // 32
-                                if column != node and column < p.soft:
-                                    prior = T.alloc_var("bool", init=False)
-                                    for k in T.serial(b):
-                                        prior = prior or (
-                                            targets[k] // 32 == word
-                                            and targets[k] != node
-                                            and targets[k] < p.soft
-                                        )
-                                    if not prior:
-                                        bits = T.alloc_var("uint32", init=0)
-                                        for k in T.serial(b, count):
-                                            if (
+                    if not layout.indices_only:
+                        for a in T.serial(count):
+                            node = targets[a]
+                            duplicate = T.alloc_var("bool", init=False)
+                            for k in T.serial(a):
+                                duplicate = duplicate or targets[k] == node
+                            if node >= p.soft and not duplicate:
+                                for b in T.serial(count):
+                                    column = targets[b]
+                                    word = column // 32
+                                    if column != node and column < p.soft:
+                                        prior = T.alloc_var("bool", init=False)
+                                        for k in T.serial(b):
+                                            prior = prior or (
                                                 targets[k] // 32 == word
                                                 and targets[k] != node
                                                 and targets[k] < p.soft
-                                            ):
-                                                bits |= T.uint32(1) << (targets[k] % 32)
-                                        T.atomic_or(s.bits[node, word], bits)
+                                            )
+                                        if not prior:
+                                            bits = T.alloc_var("uint32", init=0)
+                                            for k in T.serial(b, count):
+                                                if (
+                                                    targets[k] // 32 == word
+                                                    and targets[k] != node
+                                                    and targets[k] < p.soft
+                                                ):
+                                                    bits |= T.uint32(1) << (
+                                                        targets[k] % 32
+                                                    )
+                                            T.atomic_or(s.bits[node, word], bits)
 
 
 @T.macro
 def order(s, p, layout, block, thread):
-    bits = T.alloc_shared((layout.words,), "uint32")
+    bits = T.alloc_shared((T.max(1, layout.words),), "uint32")
     scratch = T.alloc_shared((4,), "int32")
     kept = T.alloc_shared((1,), "int32")
     scan = T.alloc_local((2,), "int32")
@@ -394,7 +397,7 @@ def order(s, p, layout, block, thread):
             or s.contact_ends[row] - s.contact_offsets[row]
             != s.old_offsets[layout.n + row] - s.old_offsets[row]
         )
-        rebuild = row < p.soft and changed
+        rebuild = not layout.indices_only and row < p.soft and changed
         if changed:
             begin, births = s.contact_offsets[row], s.cursor[row]
             old_begin, old_end = s.old_offsets[row], s.old_offsets[layout.n + row]
@@ -442,55 +445,64 @@ def order(s, p, layout, block, thread):
                 at = begin + own + low
                 s.contact_sources[at] = code
                 s.rank[code] = at
-        if rebuild:
-            for word in T.serial(thread, layout.words, step=128):
-                bits[word] = T.uint32(0)
-            T.sync_threads()
-            for j in T.serial(
-                s.material_rows[row] + thread,
-                s.material_rows[row + 1],
-                step=128,
+        if not layout.indices_only:
+            if rebuild:
+                for word in T.serial(thread, layout.words, step=128):
+                    bits[word] = T.uint32(0)
+                T.sync_threads()
+                for j in T.serial(
+                    s.material_rows[row] + thread,
+                    s.material_rows[row + 1],
+                    step=128,
+                ):
+                    column = s.material_cols[j]
+                    if column != row:
+                        shared_or(bits[column // 32], T.uint32(1) << (column % 32))
+                for at in T.serial(
+                    s.contact_offsets[row] + thread,
+                    s.contact_ends[row],
+                    step=128,
+                ):
+                    slot = s.contact_sources[at] // 4
+                    for corner in T.unroll(4):
+                        vertex = s.ids[corner, slot]
+                        if vertex >= 0:
+                            body = T.if_then_else(
+                                vertex < p.soft,
+                                -1,
+                                s.integers[s.integers[Field.vertex_body] + vertex],
+                            )
+                            if body < 0:
+                                if vertex != row:
+                                    shared_or(
+                                        bits[vertex // 32],
+                                        T.uint32(1) << (vertex % 32),
+                                    )
+                            else:
+                                for part in T.unroll(2):
+                                    column = p.soft + 2 * body + part
+                                    shared_or(
+                                        bits[column // 32],
+                                        T.uint32(1) << (column % 32),
+                                    )
+                T.sync_threads()
+                for word in T.serial(thread, layout.words, step=128):
+                    s.bits[row, word] = bits[word]
+            if not layout.indices_only and (
+                rebuild or (row >= p.soft and row < layout.nodes)
             ):
-                column = s.material_cols[j]
-                if column != row:
-                    shared_or(bits[column // 32], T.uint32(1) << (column % 32))
-            for at in T.serial(
-                s.contact_offsets[row] + thread,
-                s.contact_ends[row],
-                step=128,
-            ):
-                slot = s.contact_sources[at] // 4
-                for corner in T.unroll(4):
-                    vertex = s.ids[corner, slot]
-                    if vertex >= 0:
-                        body = s.integers[s.integers[Field.vertex_body] + vertex]
-                        if body < 0:
-                            if vertex != row:
-                                shared_or(
-                                    bits[vertex // 32],
-                                    T.uint32(1) << (vertex % 32),
-                                )
-                        else:
-                            for part in T.unroll(2):
-                                column = p.soft + 2 * body + part
-                                shared_or(
-                                    bits[column // 32],
-                                    T.uint32(1) << (column % 32),
-                                )
-            T.sync_threads()
-            for word in T.serial(thread, layout.words, step=128):
-                s.bits[row, word] = bits[word]
-        if rebuild or (row >= p.soft and row < layout.nodes):
-            count = T.alloc_var("int32", init=0)
-            for word in T.serial(thread, layout.words, step=128):
-                count += T.int32(T.popcount(s.bits[row, word]))
-            for level in T.unroll(5):
-                count += T.shfl_down(count, 16 >> level)
-            if thread % 32 == 0:
-                scratch[thread // 32] = count
-            T.sync_threads()
-            if thread == 0:
-                s.degrees[row] = ~(scratch[0] + scratch[1] + scratch[2] + scratch[3])
+                count = T.alloc_var("int32", init=0)
+                for word in T.serial(thread, layout.words, step=128):
+                    count += T.int32(T.popcount(s.bits[row, word]))
+                for level in T.unroll(5):
+                    count += T.shfl_down(count, 16 >> level)
+                if thread % 32 == 0:
+                    scratch[thread // 32] = count
+                T.sync_threads()
+                if thread == 0:
+                    s.degrees[row] = ~(
+                        scratch[0] + scratch[1] + scratch[2] + scratch[3]
+                    )
 
 
 @T.macro
@@ -681,17 +693,30 @@ _emitters = {
 }
 
 
-@variants(*((mode,) for mode in _fields), policy="grouped_jit")
-def support_program(mode):
+@variants(
+    *((mode,) for mode in _fields),
+    *((mode, True) for mode in ("retire", "reset", "counts", "emit", "order")),
+    policy="grouped_jit",
+)
+def support_program(mode, indices_only=False):
     d = dimensions()
     n, nodes, cap = (d[name] for name in ("geometry_n", "nodes", "cap"))
+    if indices_only:
+        nodes = 0
     words = T.ceildiv(nodes, 32)
     tile = 256 if mode in ("counts", "prefix") else 128
     emit = _emitters[mode]
 
     @T.prim_func
     def main():
-        s = AssemblyData.declare(d, _fields[mode].split())
+        fields = _fields[mode].split()
+        if indices_only:
+            fields = [
+                name
+                for name in fields
+                if name not in ("bits", "degrees", "material_rows", "material_cols")
+            ]
+        s = AssemblyData.declare(d, fields)
         p = arguments(
             **{
                 name: T.int32
@@ -720,7 +745,13 @@ def support_program(mode):
         }[mode]
 
         layout = SimpleNamespace(
-            n=n, nodes=nodes, cap=cap, words=words, jobs=jobs, tasks=d["tasks"]
+            n=n,
+            nodes=nodes,
+            cap=cap,
+            words=words,
+            jobs=jobs,
+            tasks=d["tasks"],
+            indices_only=indices_only,
         )
         with T.Kernel(jobs, threads=tile) as block:
             thread = T.get_thread_binding()

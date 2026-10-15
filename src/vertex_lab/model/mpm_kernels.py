@@ -25,7 +25,7 @@ def relax_program():
                 "status",
             ),
         )
-        inputs = arguments(mu=T.float32, lam=T.float32, alpha=T.float32)
+        inputs = arguments(Material=T.Tensor((4,), "float32"))
         with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 p = block * 128 + lane
@@ -57,9 +57,9 @@ def relax_program():
                                 a = T.if_then_else(it == 0, 1.0, 0.5 * (lo + hi))
                                 for i in T.unroll(3):
                                     tau[i] = (
-                                        inputs.mu
+                                        inputs.Material[0]
                                         * (T.exp(2 * (mean + a * (e[i] - mean))) - 1)
-                                        + inputs.lam * 3 * mean
+                                        + inputs.Material[1] * 3 * mean
                                     )
                                 tm = (tau[0] + tau[1] + tau[2]) / 3
                                 norm = T.sqrt(
@@ -67,7 +67,7 @@ def relax_program():
                                     + (tau[1] - tm) * (tau[1] - tm)
                                     + (tau[2] - tm) * (tau[2] - tm)
                                 )
-                                if norm + inputs.alpha * 3 * tm <= 0:
+                                if norm + inputs.Material[2] * 3 * tm <= 0:
                                     lo = a
                                 else:
                                     hi = a
@@ -150,7 +150,7 @@ def unload_program():
         )
         grid = GridState.declare(dimensions, ("centers",))
         particles2 = ParticleState.declare(dimensions, ("status",))
-        inputs = arguments(nc=T.int32, h=T.float32, mu=T.float32, lam=T.float32)
+        inputs = arguments(nc=T.int32, h=T.float32, Material=T.Tensor((4,), "float32"))
         with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 p = block * 128 + lane
@@ -175,10 +175,12 @@ def unload_program():
                         for i in T.unroll(3):
                             for j in T.unroll(3):
                                 tau[i, j] = T.if_then_else(
-                                    i == j, inputs.lam * T.log(J) - inputs.mu, 0.0
+                                    i == j,
+                                    inputs.Material[1] * T.log(J) - inputs.Material[0],
+                                    0.0,
                                 )
                                 for k in T.unroll(3):
-                                    tau[i, j] += inputs.mu * f[i, k] * f[j, k]
+                                    tau[i, j] += inputs.Material[0] * f[i, k] * f[j, k]
                         for corner in T.unroll(8):
                             bits = T.alloc_local((3,), "int32")
                             bits[0], bits[1], bits[2] = (
@@ -243,7 +245,7 @@ def centers_program():
             ),
         )
         particles = ParticleState.declare(dimensions, ("status",))  # noqa: F841 - ABI input
-        inputs = arguments(mu=T.float32, lam=T.float32)
+        inputs = arguments(Material=T.Tensor((4,), "float32"))
         with T.Kernel(T.ceildiv(cells, 128), threads=128) as block:
             for lane in T.Parallel(128):
                 c = block * 128 + lane
@@ -254,13 +256,13 @@ def centers_program():
                     if grid.centers[c, 0] > 0:
                         for k in T.unroll(12):
                             grid.centers[c, 2 + k] /= grid.centers[c, 0]
-                        if inputs.mu == 0:
+                        if inputs.Material[0] == 0:
                             mean_stress = (
                                 grid.centers[c, 14]
                                 + grid.centers[c, 18]
                                 + grid.centers[c, 22]
                             ) / (3 * grid.centers[c, 1])
-                            stretch = T.exp(mean_stress / (3 * inputs.lam))
+                            stretch = T.exp(mean_stress / (3 * inputs.Material[1]))
                             for k in T.unroll(3):
                                 grid.stress[c, 4 * k] = stretch
                         else:
@@ -276,7 +278,7 @@ def centers_program():
                             high = T.alloc_var(
                                 "float32",
                                 init=T.min(A[0, 0], T.min(A[1, 1], A[2, 2]))
-                                + inputs.mu,
+                                + inputs.Material[0],
                             )
                             low = T.alloc_var(
                                 "float32",
@@ -284,17 +286,21 @@ def centers_program():
                                     T.abs(A[0, 0]),
                                     T.max(T.abs(A[1, 1]), T.abs(A[2, 2])),
                                 )
-                                - inputs.mu
-                                - inputs.lam,
+                                - inputs.Material[0]
+                                - inputs.Material[1],
                             )
                             z = T.alloc_var("float32", init=0.0)
                             for iteration in T.serial(40):
                                 z = (low + high) * 0.5
-                                value = T.alloc_var("float32", init=-2 * z / inputs.lam)
+                                value = T.alloc_var(
+                                    "float32", init=-2 * z / inputs.Material[1]
+                                )
                                 for k in T.unroll(3):
                                     value += T.log(
                                         T.max(
-                                            (A[k, k] + inputs.mu - z) / inputs.mu, 1e-30
+                                            (A[k, k] + inputs.Material[0] - z)
+                                            / inputs.Material[0],
+                                            1e-30,
                                         )
                                     )
                                 if value > 0:
@@ -309,8 +315,8 @@ def centers_program():
                                             U[i, k]
                                             * T.sqrt(
                                                 T.max(
-                                                    (A[k, k] + inputs.mu - z)
-                                                    / inputs.mu,
+                                                    (A[k, k] + inputs.Material[0] - z)
+                                                    / inputs.Material[0],
                                                     1e-30,
                                                 )
                                             )
@@ -454,8 +460,8 @@ def load_centers_program():
     return main
 
 
-@variants((False,), (True,))
-def load_program(volume_only=False):
+@variants((False, False), (True, False), (False, True), (True, True))
+def load_program(volume_only=False, particle_contacts=False):
     n = T.dynamic("n")
     cells = T.dynamic("cells")
 
@@ -474,6 +480,8 @@ def load_program(volume_only=False):
         )
         grid = GridState.declare(dimensions, ("center_velocity",))
         particles2 = ParticleState.declare(dimensions, ("status",))
+        if particle_contacts:
+            contact = arguments(Accepted=T.Tensor((n, 3), "float32"))
         inputs = arguments(nc=T.int32, h=T.float32, dt=T.float32)
         with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
             for lane in T.Parallel(128):
@@ -520,8 +528,15 @@ def load_program(volume_only=False):
                         J = determinant(newF)
                         if J > 0 and J < 1e10:
                             for i in T.unroll(3):
-                                particles.velocity[p, i] = values[i]
-                                particles.positions[p, i] += inputs.dt * values[i]
+                                if particle_contacts:
+                                    particles.velocity[p, i] = (
+                                        contact.Accepted[p, i]
+                                        - particles.positions[p, i]
+                                    ) / inputs.dt
+                                    particles.positions[p, i] = contact.Accepted[p, i]
+                                else:
+                                    particles.velocity[p, i] = values[i]
+                                    particles.positions[p, i] += inputs.dt * values[i]
                                 if (
                                     particles.positions[p, i] < 0.5 * inputs.h
                                     or particles.positions[p, i]

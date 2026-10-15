@@ -280,6 +280,7 @@ def install_dual_state_local_pcg(
     outer_atol=None,
     outer_torque_atol=1e-5,
     outer_gap_atol=1e-5,
+    assembly_factory=None,
 ):
     """Absolute outer tolerances: force N, torque Nm, AL/anchor gap metres."""
     if simulation.graph is not None or simulation.time != 0:
@@ -300,6 +301,7 @@ def install_dual_state_local_pcg(
         outer_atol=outer_atol,
         outer_torque_atol=outer_torque_atol,
         outer_gap_atol=outer_gap_atol,
+        assembly_factory=assembly_factory,
     )
     if getattr(simulation, "pcg_options", None) == options and all(
         batch.compact_local.material_revisions
@@ -314,7 +316,10 @@ def install_dual_state_local_pcg(
 def rebuild_solver(simulation):
     options = simulation.pcg_options
     prepare_local_pcg(
-        simulation, options["inner"], residual_forwarding=options["residual_forwarding"]
+        simulation,
+        options["inner"],
+        residual_forwarding=options["residual_forwarding"],
+        assembly_factory=options["assembly_factory"],
     )
     for batch in simulation.runtime_batches:
         batch.nonlocal_step = DualStateLocalPCG(batch)

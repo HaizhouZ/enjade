@@ -77,6 +77,50 @@ def check_step_bound():
     )
 
 
+def check_contact_loading():
+    """Accepted displacement owns velocity; center gradients still own history."""
+    dt, h, nn = 1 / 240, 0.1, 8
+    old = np.array([[0.3, 0.3, 0.3]], np.float32)
+    accepted = np.array([[0.301, 0.298, 0.303]], np.float32)
+    gradient = np.diag([-1.0, 2.0, 3.0]).astype(np.float32)
+    history = np.diag([0.9, 1.1, 1.05]).astype(np.float32)
+    # A discarded center-velocity position would leave the domain. It must
+    # neither replace the accepted position nor trip its domain check.
+    centers = np.tile(
+        np.r_[1000.0, -1000.0, 500.0, gradient.ravel()], ((nn - 1) ** 3, 1)
+    )
+    centers = gpu.tensor(centers, dtype=gpu.float32)
+    for volume_only in (False, True):
+        run = bind(
+            load_kernel("model.mpm_kernels.load_program", volume_only, True),
+            scalars=(nn - 1, h, dt),
+        )
+        x = gpu.tensor(old)
+        v = gpu.zeros_like(x)
+        f = gpu.tensor(history.reshape(1, 9))
+        g = gpu.empty_like(f)
+        status = gpu.zeros(1, dtype=gpu.int32)
+        target = gpu.tensor(accepted)
+        run(x, v, f, g, centers, status, target)
+        assert status.item() == 0
+        np.testing.assert_array_equal(x.numpy(), accepted)
+        np.testing.assert_allclose(v.numpy() * dt, accepted - old, rtol=1e-6, atol=1e-9)
+        np.testing.assert_allclose(g.numpy().reshape(3, 3), gradient, atol=1e-6)
+        expected = (np.eye(3) + dt * gradient) @ history
+        if volume_only:
+            expected = np.eye(3) * np.linalg.det(expected) ** (1 / 3)
+        np.testing.assert_allclose(f.numpy().reshape(3, 3), expected, atol=2e-6)
+        x.copy_(old)
+        f.copy_(history.reshape(1, 9))
+        target.copy_(np.array([[0.3, 0.3, 0.049]], np.float32))
+        run(x, v, f, g, centers, status, target)
+        assert status.item() & 2, "Accepted position must retain the domain gate"
+    print(
+        "PASS contact position/velocity consistency, unchanged history and accepted-domain checks"
+    )
+
+
 if __name__ == "__main__":
     main()
     check_step_bound()
+    check_contact_loading()
