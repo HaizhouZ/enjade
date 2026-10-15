@@ -120,34 +120,33 @@ def main():
         clean_rows_checked += len(poison)
         saved_material = p.arrays["material_cols"].clone()
         saved_bits = p.arrays["bits"].clone()
-        native_refresh = p.assembly.live_contact_refresh
+        refresh_stage = p.assembly.stage
 
-        def inspect_reset(*args):
-            if args[2] in (0, 3):
+        def inspect_reset(name):
+            if name in ("reset", "order"):
                 for v, begin, end in poison:
                     p.arrays["material_cols"][begin:end].fill_(v)
-            code = native_refresh(*args)
-            if args[2] in (0, 3):
+            refresh_stage(name)
+            if name in ("reset", "order"):
                 for v, _, _ in poison:
                     assert np.array_equal(
-                        np.asarray(p.arrays["bits"][v]), np.asarray(saved_bits[v])
+                        p.arrays["bits"][v].numpy(), saved_bits[v].numpy()
                     ), (epoch, v)
                     assert p.arrays["degrees"][v].item() >= 0
                 p.arrays["material_cols"].copy_(saved_material)
-            return code
 
-        p.assembly.live_contact_refresh = inspect_reset
+        p.assembly.stage = inspect_reset
         try:
             p.refresh_contacts()
         finally:
-            p.assembly.live_contact_refresh = native_refresh
+            p.assembly.stage = refresh_stage
         for v in clean if epoch > 1 else []:
             assert int(p.arrays["contact_offsets"][v]) == int(previous_starts[v])
             begin = int(previous_starts[v])
             end = int(p.arrays["contact_ends"][v])
             assert np.array_equal(
-                np.asarray(p.current_contact_sources()[begin:end]),
-                np.asarray(previous_sources[begin:end]),
+                p.current_contact_sources()[begin:end].numpy(),
+                previous_sources[begin:end].numpy(),
             )
             for code in previous_sources[begin:end].cpu().tolist():
                 assert int(s["order_rank"][0, code]) == int(previous_ranks[0, code])
@@ -176,14 +175,13 @@ def main():
         p.arrays["rhs"].fill_(float("nan"))
         p.local.contact_response_ready = True
         p.initialize()
-        assert np.isfinite(np.asarray(p.arrays["rhs"])).all(), (
-            "numeric work was skipped"
-        )
+        assert np.isfinite(p.arrays["rhs"].numpy()).all(), "numeric work was skipped"
         if not dirty:
             for k in symbolic_names:
-                assert np.array_equal(
-                    np.asarray(p.arrays[k]), np.asarray(symbolic[k])
-                ), (epoch, k)
+                assert np.array_equal(p.arrays[k].numpy(), symbolic[k].numpy()), (
+                    epoch,
+                    k,
+                )
             p.arrays["degrees"].copy_(degrees)
             p.arrays["bits"].copy_(bits)
             from check_bsr_only import matrix
@@ -198,7 +196,7 @@ def main():
             rebuilt_matrix, rebuilt_inverse, _ = matrix(p)
             np.testing.assert_array_equal(reused_matrix, rebuilt_matrix)
             np.testing.assert_array_equal(reused_inverse, rebuilt_inverse)
-            assert np.array_equal(np.asarray(p.arrays["rhs"]), np.asarray(reused_rhs))
+            assert np.array_equal(p.arrays["rhs"].numpy(), reused_rhs.numpy())
             s["control"][0, 3] = 0
         assert p.diagnostic[0, 0].item() == 0
         a = {

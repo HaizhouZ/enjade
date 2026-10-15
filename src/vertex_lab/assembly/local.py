@@ -8,7 +8,7 @@ from vertex_lab.common import runtime as gpu
 
 from vertex_lab.aot.dispatch import argument_names
 from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.assembly.plan import build_compact_static_plan
+from vertex_lab.assembly.preparation import build_compact_static_plan
 from vertex_lab.common.launch import bind
 from vertex_lab.common.packing import reorder_model
 
@@ -148,7 +148,7 @@ class CompactLocal:
                     dtype=getattr(gpu, dtype),
                 )
 
-        allocate("BodyPose", (1, 1, 1))
+        allocate("BodyPose", (1, 1, 7))
         self.values["BodyPrior"] = self.values["BodyPose"]
         allocate("BodyPlaneTangent", (1, 1, 6))
         allocate("PatchVertices", (1, 1, 1, 1), "int32")

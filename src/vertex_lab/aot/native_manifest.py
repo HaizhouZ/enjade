@@ -1,4 +1,4 @@
-"""Record the native CUDA targets built by CMake."""
+"""Record native tensor runtime support built by CMake."""
 
 import hashlib
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 
 if __name__ == "__main__":
     directory, architecture = Path(sys.argv[1]), sys.argv[2]
-    names = ("live_assemble", "live_assemble_analytic", "runtime")
+    names = ("runtime",)
     manifest = {
         "architecture": architecture,
         "kernels": {

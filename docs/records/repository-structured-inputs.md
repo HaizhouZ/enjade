@@ -1,5 +1,51 @@
 # 仓库结构化内核数据
 
+2026-10-15 用户再次要求“完成所有”：继续原六项，不缩减为PCG或Morton。
+本轮先完整迁移BSR发布/动态行/数值装配，消除原生参数结构与指针表；再接通
+MPM的现有六面体及接触凝聚，并用全场景实际推进验收性能。所有尚未通过的项
+维持open。冻结7fbc8c9 wheel、两个装配库和旧所有者于build/assembly-tilelang/reference。
+
+## BSR 装配 TileLang 迁移验收（2026-10-15）
+
+当前 PCG 与全部 BSR 支撑／数值装配均走预编译 TileLang。删除 assemble.cu、
+contact_index.cuh、row_arena.cuh、生成材料头 fem_device.cuh，以及 Assembly / ContactIndex
+ctypes 描述符和 native_args 设备指针表；PCG 所有者减少 211 行绑定／转发。
+新 AssemblyData 在编译期间展开命名字段；主机只准备一次实际阶段所需的参数。
+无兼容装配入口、无新全局矩阵、无浮点原子、无新增 grid 同步。
+原 active 计数清零融合到已有 prefix，删除每轮 cudaMemset；正常阶段及累加顺序保留。
+
+- 17 个新增装配变体编译成功；完整 wheel 393 个变体，构建 254.31s。
+- RF/noRF 独立 PCG 参考相对误差 9.014e-8 / 9.679e-8；固定行、overflow/nonfinite、
+  W8 纯刚体 eager/graph 逐位等价。证据 production-oracle.log。
+- 普通／primitive 刚体独立 JᵀKJ、惯量能量梯度、交叉块及 solve 检查通过；
+  冻结同一输入与旧装配矩阵、inverse、RHS 逐位相同。operator-compare2 / primitive-compare。
+- 12 轮 births、retirement、same-slot reuse、dirty 内 clean 行、原位容量与有序源通过；
+  另有 48233 次 GPU buddy 分配／回收／完全合并，对独立占用图参考通过。
+  capacity2 覆盖 cap=3 非全图池及 cap=300 非二次幂容量、图恢复和溢出拒绝。
+- 完整 Franka 2fold 1260 帧无错误；positions、poses、controls、joint_states、joint_errors
+  与 7fbc8c9 逐位相同。body summary 最大差 7.63e-6N，归约诊断不影响轨迹。
+- 无 Torch／编译器的已安装 wheel 完整 Franka420 与冻结轨迹逐位相同，封禁 DLPack；
+  设备时钟、跨流、嵌套 outer、reset、失败停止通过。三个构建合同测试通过。
+
+同频 SM1800 / memory8001，完整 1260 帧各预热一次、交替三次：旧 CUDA 装配均值
+11.3107 ms/frame、中位 11.2485；TileLang 装配均值 11.3902、中位 11.2428。
+均值相差 +0.70%，中位 -0.05%，样本范围重叠；证据不足以声称整场景加速，未观察
+稳定退步。密集第301帧单独 node profile（不作全图绝对计时），全部装配／支撑核
+每 outer 平均合计 136.87→114.32 us；其中材料因子 6.60→5.68、材料装配27.80→26.35、
+接触30.65→25.39、刚体21.72→16.56、counts5.89→8.41。counts 是已知局部退步，
+其余下降；不能掩盖为全部 kernel 更快。新接触72 regs/shared5680B，旧56/5424B；
+新材料因子72 regs，旧92；新刚体85，旧48，Nsight localMemoryPerThread 均为0。
+寄存器有所增加但该密集帧实际接触／刚体时间下降。pair / nodes / nodes-summary 为原始证据。
+
+调试中 TileLang 0.1.14 的 int32/uint32 atomic_or 会硬编码 global PTX，shared 输入
+触发 INVALID_ADDRESS_SPACE。使用集中后端 helper 保留 shared 指针调用原子指令，
+不新增缓存、fence 或 kernel。测试另暴露 collision_vertex_count=0 的初始化零 grid
+launch，已在 query plan 准备跳过空排序；低容量／无碰撞 oracle 验证修复。
+逐调用 native 对照器不能直接用于错误状态／capture 生命周期：其主机读取和双重装配
+会改变夹具边界，故完整回归使用真正单路径执行与冻结整条轨迹，不声称该对照器完整通过。
+
+本项完成不表示 MPM、全场景 MPM timing 或 Morton 的明确加速目标已完成。
+
 ## 完整模型初始化 GPU 迁移（2026-10-15，进行中）
 
 ### 追加的六项交付（2026-10-15）
@@ -9,7 +55,7 @@
 1. [x] 确保初始化计算全在 GPU、高效且 multiworld 复用，完成验收后 commit（4390c9c）。
 2. [ ] 以 Franka 2fold 为后续基准，重新跑全部全场景 timing；保持输入、预算和场景范围一致，分离准备/运行/输出。
 3. [ ] 在线 Morton 改善 BVH 查询，排序 overhead 最小，优先融合与复用。不能将 refit 或初始排序冒充在线排序。
-4. [ ] 用 TileLang 替换 PCG 及 BSR 装配 CUDA，消除冗余参数，以生成代码/内存访问/寄存器/同步和实测验证性能不退步。
+4. [x] 用 TileLang 替换 PCG 及 BSR 装配 CUDA，消除冗余参数，以生成代码/内存访问/寄存器/同步和实测验证性能不退步。
 5. [ ] 继续移除 CUDA-specific 数值实现；存储/图提交与算法代码的边界须明确，不以改名或外部源码注入冒充迁移。
 6. [ ] 恢复并优化 MPM 的现有 BSR 耦合推进，材料及接触都纳入整场景计时，与普通 FEM 同规模对照。当前独立 MPM VBD 已删除、MPM–FEM 构造入口显式禁用；禁止为提速恢复旧 VBD/native PCG，也不能仅测孤立材料核。
 

@@ -20,11 +20,9 @@ def install(source, target):
     ):
         raise RuntimeError("Missing TileLang kernel declarations")
     if set(manifests["pcg_artifacts"]["kernels"]) != {
-        "live_assemble",
-        "live_assemble_analytic",
         "runtime",
     }:
-        raise RuntimeError("Incomplete native CUDA library")
+        raise RuntimeError("Incomplete native runtime library")
     compiled = manifests["artifacts"]
     expected = {
         (op, json.dumps(choices))

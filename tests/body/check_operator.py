@@ -96,7 +96,7 @@ def main():
     B = []
     forces = rng.normal(size=(3, 3)).astype(np.float32)
     q = batch.args[2].view(1, body.geometry_n, 3)[0].numpy()
-    owners = sim.worlds[0].model.data["vertex_body"]
+    owners = sim.worlds[0].model.data["vertex_body"].numpy()
     for s in range(3):
         normal = normals[s]
         outer = np.outer(normal, normal)

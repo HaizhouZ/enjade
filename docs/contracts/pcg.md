@@ -2,7 +2,7 @@
 
 当前生产只保留动态接触 BSR 装配和压缩系数 PCG 求解，遵循 [local solve](local-only-pcg.md)。原冻结 CSR/BSR、indexed owner、prepared assembly 和打包布局实验不再提供构建或运行入口；历史证据归档到结果目录，不是生产分支。
 
-构建只生成普通和解析接触装配，以及共用的 PCG 求解器。保留现有数值公式、身份/列累加顺序、RF预算、错误锁存和同步边界；清理不重新选择求解方案或改变物理参数。
+TileLang 构建生成普通和解析接触装配，以及共用的 PCG 求解器。保留现有数值公式、身份/列累加顺序、RF预算、错误锁存和同步边界；清理不重新选择求解方案或改变物理参数。
 
 2026-10-15 用户授权将自写 CUDA 数值实现迁移为 TileLang。PCG 使用
 TileLang 原生 warp shuffle、block/grid 同步及其 cooperative launch；保留
@@ -18,6 +18,14 @@ TileLang求解器以288线程、至少3 CTA/SM的编译驻留约束限制寄存�
 固定归约/行前缀和16字节对齐，不能沿用旧CUDA内核较小的shared偏移。
 拒绝超过编译驻留保证的分区；不加载旧CUDA求解库查询新内核资源。
 运行时只有operator/workspace绑定和一次TileLang调用，不保留重复输出数组。
+
+装配迁移保留当前发布边界和CTA分工：接触支撑reset/counts/emit/order及退役，
+动态行分配/列/材料目标/转置引用，材料因子/有序块、共享接触tile、刚体块和
+残差发布。采用组件拥有的张量记录、一次主机绑定；不传设备指针表或旧ctypes
+描述符，不增加阶段、全局索引、浮点原子或贡献者重排。块内整数scan、buddy
+分配和有序merge用TileLang表达；shared接触记录及mask在原CTA内复用。
+以冻结装配库和独立矩阵为oracle，确认动态出生/消失/扩容、解析接触、空材料、
+刚体、故障、图恢复与完整2fold。测试通过及全帧性能不退步后删除原生源码。
 
 ## Live topology publication (authorized 2026-10-12)
 

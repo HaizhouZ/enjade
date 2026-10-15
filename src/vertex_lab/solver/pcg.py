@@ -1,15 +1,13 @@
 """Sole local solver: current-contact BSR assembly and RF/PCG."""
 
 # ruff: noqa: E741
-import ctypes
-
 import numpy as np
 from vertex_lab.common import runtime as gpu
 
-from vertex_lab.aot.library import artifact_directory
 from vertex_lab.aot.dispatch import kernel
 from vertex_lab.common.launch import arguments_for
-from vertex_lab.assembly.plan import Assembly, ContactIndex, material_plan
+from vertex_lab.assembly.preparation import material_plan
+from vertex_lab.assembly.bsr.runtime import Assembly
 from vertex_lab.common.fields import Field
 from vertex_lab.solver.data import BsrOperator, PcgWorkspace, SolverVectors
 
@@ -96,9 +94,7 @@ class PCG:
         for name, value in plan.items():
             if name not in ("records", "static_capacity"):
                 array(name, value)
-        records = [
-            array(f"record{k}", value) for k, value in enumerate(plan["records"])
-        ]
+        records = plan["records"]
         self.nt = nt = sum(len(r) for r in records)
         self.tasks = len(plan["pairs"])
         # An all-to-all bound is finite and covers every legal current contact.
@@ -253,147 +249,6 @@ class PCG:
             partition_step,
         )
         array("cache_control", shape=(1,), dtype=gpu.int32).fill_(self.cache_blocks)
-        native_names = [
-            "Q32",
-            "GeometryScale",
-            "MaterialScale",
-            None,
-            "Geo0",
-            "Geo0Tail",
-            "Mat0",
-            "Mat0Tail",
-            "Prior0",
-            None,
-            "Geo1",
-            "Mat1",
-            "Mat1Tail",
-            "Prior1",
-        ]
-        native_ptrs = [
-            (
-                records[0] if i == 3 else records[1] if i == 9 else local.values[name]
-            ).data_ptr()
-            for i, name in enumerate(native_names)
-        ]
-        array("native_args", np.array(native_ptrs, np.uint64))
-        s = self.spec = Assembly()
-        names = dict(
-            q="AllQ",
-            prior0="Prior0",
-            prior1="Prior1",
-            F="AllF",
-            I="AllI",
-            ids="SlotIds",
-            weights="SlotWeights",
-            response="ContactResponse",
-            data="ContactData",
-            pose="BodyPose",
-            plane_state="PlaneState",
-            plane_active="PlaneActive",
-            plane_depth="PlaneDepth",
-            plane_table="PlaneTable",
-            body_mass="BodyMassMatrix",
-            body_mode="BodyMode",
-            body_plane="BodyPlaneTangent",
-            joint_ids="JointIds",
-            joint_jac="JointJacobian",
-            joint_weight="JointWeight",
-            body_inverse="BodyInverse",
-            body_ranges="BodyRanges",
-            joint_offsets="JointOffsets",
-            joint_entries="JointEntries",
-            body_partial="BodyPartial",
-            joint_partial="JointPartial",
-        )
-        for field, name in names.items():
-            if name in local.values:
-                setattr(s, field, local.values[name].data_ptr())
-        fields = dict(
-            elements="elements",
-            offsets="offsets",
-            inc="inc",
-            native_args="native_args",
-            resident_offsets="active",
-            resident_elements="factors",
-            resident_inc="forces",
-            contact_inputs="contact_inputs",
-            contact_sources="contact_sources",
-            contact_ends="contact_ends",
-            block_targets="rowptr",
-            block_sources="refs",
-        )
-        for field, name in fields.items():
-            setattr(s, field, self.arrays[name].data_ptr())
-        I = batch.worlds[0].header
-        s.coff = self.arrays["contact_offsets"].data_ptr()
-        s.cinc = self.arrays["corner_births"].data_ptr()
-        slots = batch.contact_slots.tensors
-        s.slot_rows = slots["rows"].data_ptr()
-        for field, value in dict(
-            membrane_elements=len(records[0]),
-            native_nf=self.nf,
-            native_ni=self.ni,
-            joints=len(batch.worlds[0].model.joints),
-            soft=soft,
-            cap=self.cap,
-            body_offset=int(I[Field.vertex_body]),
-            mass_offset=int(I[Field.particle_mass]),
-            inertia_offset=int(I[Field.inertia]),
-            old_offset=int(I[Field.old_q]),
-            area_offset=int(I[Field.contact_area])
-            if I[Field.contact_area_enabled]
-            else 0,
-            planes=local.values["PlaneState"].shape[0],
-            geometry_n=self.geometry_n,
-        ).items():
-            setattr(s, field, value)
-        s.dt = float(np.float32(batch.worlds[0].initial_dt))
-        s.length_scale = float(np.float32(batch.worlds[0].model.units_per_meter))
-        suffix = "_analytic" if batch.worlds[0].model.analytic_collision else ""
-        self.assembly = ctypes.CDLL(
-            str(artifact_directory() / f"live_assemble{suffix}.so")
-        )
-        self.assembly.live_contact_refresh.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        index = self.contact_index = ContactIndex()
-        sources = dict(
-            keys=slots["keys"],
-            rows=slots["rows"],
-            counts=batch.storage["count"],
-            control=slots["control"],
-            seen=slots["seen"],
-            corner_counts=batch.storage["degrees"],
-            free=slots["free"],
-            free_count=slots["free_count"],
-            previous=slots["previous"],
-            rank=slots["order_rank"],
-            plane_counts=batch.nonlocal_step.complete.plane.counts,
-        )
-        for name in (
-            "cursor",
-            "corner_work",
-            "old_offsets",
-            "bits",
-            "degrees",
-            "material_rows",
-            "material_cols",
-            "reserve",
-            "arena",
-        ):
-            sources[name] = self.arrays[name]
-        for name, tensor in sources.items():
-            setattr(index, name, tensor.data_ptr())
-        index.nodes, index.words, index.pool = nodes, words, self.contact_pool
-        self.assembly.live_assemble.argtypes = (
-            [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-            + [ctypes.c_void_p] * 14
-            + [ctypes.c_int] * 2
-            + [ctypes.c_void_p] * 6
-        )
         a = self.arrays
         self.operator = BsrOperator(
             rows=a["rowptr"],
@@ -426,37 +281,7 @@ class PCG:
                 soft=self.soft,
             ),
         )
-        self.assembly_args = (
-            [ctypes.addressof(s), nt, self.tasks]
-            + [
-                a[k].data_ptr()
-                for k in (
-                    "pairs",
-                    "contributions",
-                    "sources",
-                    "material_rows",
-                    "material_cols",
-                    "bits",
-                    "degrees",
-                    "rowptr",
-                    "columns",
-                    "refs",
-                    "destinations",
-                    "coefficients",
-                    "inverse",
-                    "rhs",
-                )
-            ]
-            + [
-                nodes,
-                self.row_pool,
-                self.residual.data_ptr(),
-                a["error"].data_ptr(),
-                slots["control"].data_ptr(),
-                a["bsr_arena"].data_ptr(),
-                batch.storage["count"].data_ptr(),
-            ]
-        )
+        self.assembly = Assembly(self)
         batch.contact_slots.kernels["retire"] = self.retire_contacts
         batch.storage.update(
             {"live_bsr_" + k: v for k, v in a.items() if k != "contact_inputs"}
@@ -467,28 +292,10 @@ class PCG:
         return self.arrays["contact_sources"]
 
     def retire_contacts(self):
-        code = self.assembly.live_contact_refresh(
-            ctypes.addressof(self.spec),
-            ctypes.addressof(self.contact_index),
-            4,
-            gpu.current_stream().cuda_stream,
-        )
-        if code:
-            raise RuntimeError(f"Contact retirement failed: {code}")
+        self.assembly.retire()
 
     def refresh_contacts(self):
-        for stage, name in enumerate(
-            ("support_reset", "support_counts", "support_emit", "support_order")
-        ):
-            with gpu.trace("stage/contact_refresh/" + name):
-                code = self.assembly.live_contact_refresh(
-                    ctypes.addressof(self.spec),
-                    ctypes.addressof(self.contact_index),
-                    stage,
-                    gpu.current_stream().cuda_stream,
-                )
-                if code:
-                    raise RuntimeError(f"Contact support publication failed: {code}")
+        self.assembly.refresh()
 
     def initialize(self, *args):
         self.diagnostic.zero_()
@@ -502,11 +309,7 @@ class PCG:
         local.contact_response_ready = False
         if self.body_owner is not None:
             self.body_owner.initialize()
-        code = self.assembly.live_assemble(
-            *self.assembly_args, gpu.current_stream().cuda_stream
-        )
-        if code:
-            raise RuntimeError(f"Live BSR assembly launch failed: {code}")
+        self.assembly()
 
     def solve(self):
         self.program(*self.solve_args)

@@ -15,6 +15,13 @@ def pcg_residency():
     T.annotate_min_blocks_per_sm(3)
 
 
+def shared_or(destination, value):
+    """Preserve shared address space; upstream int32 atomic_or emits global PTX."""
+    T.evaluate(
+        T.call_extern(destination.dtype, "atomicOr", T.address_of(destination), value)
+    )
+
+
 _compile_flags = [
     "--fmad=true",
     "-lineinfo",

@@ -58,7 +58,7 @@ def check(library, analytic, area):
         ids = slots.tensors["ids"].numpy()[0][:, live].T
         keys = slots.tensors["keys"][0].numpy()
         mr, mc = (pcg.arrays[k].numpy() for k in ("material_rows", "material_cols"))
-        bits = np.zeros((pcg.nodes, pcg.contact_index.words), np.uint32)
+        bits = np.zeros((pcg.nodes, pcg.arrays["bits"].shape[1]), np.uint32)
         sources = [[] for _ in range(pcg.geometry_n)]
         for row in range(pcg.nodes):
             peers = (

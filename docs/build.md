@@ -23,8 +23,8 @@ CMAKE_BUILD_PARALLEL_LEVEL=4 .venv/bin/python -m build --wheel --no-isolation
 ```
 
 输出为 `dist/vertex_lab-*.whl`，编译缓存和产物在 `build/cmake/`、`build/native/`。
-源码树不存储生成的 `.so` 或 manifest。两个 CUDA 装配目标、原生 Tensor 元数据接口与 TileLang 内核由同一构建入口完成；PCG 已归入 TileLang。
-Ninja 跟踪 CUDA 的头文件依赖；TileLang 逐项核对 IR、编译策略、头文件及工具链指纹。
+源码树不存储生成的 `.so` 或 manifest。原生 Tensor 元数据接口与 TileLang 内核由同一构建入口完成；PCG、BSR 数值装配及支撑维护均由 TileLang 编译。
+TileLang 逐项核对 IR、编译策略、头文件及工具链指纹。
 中断后的构建可复用已完成项目。缺少变体、库损坏或两类库目标架构不一致时，打包失败。
 
 ## 运行

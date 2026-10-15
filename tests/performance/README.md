@@ -32,9 +32,7 @@ PYTHONPATH=src .venv/bin/python tests/performance/check_row_capacity.py
 PYTHONPATH=src .venv/bin/python tests/body/check_operator.py
 PYTHONPATH=src .venv/bin/python tests/body/check_operator.py --primitive
 PYTHONPATH=src .venv/bin/python tests/body/check_rf_convergence.py
-mkdir -p results/row-arena
-c++ -std=c++17 -O2 tests/performance/check_row_arena.cpp -o results/row-arena/check
-results/row-arena/check
+PYTHONPATH=src .venv/bin/python tests/performance/check_row_arena.py
 PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_library.py build/native/artifacts
 PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_simulation.py build/native/artifacts --grids 43 45 --worlds 8 --group-size 8
 PYTHONPATH=src .venv/bin/python tests/performance/run_precompiled.py build/native/artifacts tests/robot/check_franka_grasp.py --worlds 1 --output results/production-validation/grasp-w1.json
@@ -88,7 +86,7 @@ The retired resident-refresh experiment is removed. Its source evidence is kept 
 
 `python tests/performance/check_contact_identity_index.py` checks adversarial hash collisions, duplicate producers, full-width carrier references and explicit full-table overflow; this isolated macro test uses the development compiler.
 
-The build emits only `live_assemble`, `live_assemble_analytic` and `pcg`.
+The build emits TileLang assembly/PCG kernels and native tensor runtime support.
 Frozen CSR/BSR, indexed-owner, prepared-assembly and native-PCG diagnostic
 entrypoints have been removed, including `--with-reference`. Independent
 matrix/RF oracles remain in the current BSR tests. Historical source and traces

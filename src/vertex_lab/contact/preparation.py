@@ -80,7 +80,7 @@ def query_plan(batch, index):
     for w in range(batch.size):
         integers = batch.args[0].view(batch.size, world.ni)[w]
         order = gpu.empty(count, dtype=gpu.int32)
-        if kind == 0:
+        if kind == 0 and count:
             rest = batch.rest.view(batch.size, world.n, 3)[w]
             ranks = gpu.full(world.n, lengths[0], dtype=gpu.int32)
             operation("leaf_ranks")(integers, trees[w], leaves[w], ranks)
