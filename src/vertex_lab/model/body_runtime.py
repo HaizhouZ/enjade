@@ -6,7 +6,7 @@ from vertex_lab.common import runtime as gpu
 from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.fields import Field
 from vertex_lab.common.launch import arguments_for, bind
-from vertex_lab.model.data import BodyState, RigidSystem
+from vertex_lab.model.data import BODY_UPDATE_NAMES, BodyState, RigidSystem
 from vertex_lab.model.preparation import body_initialization, tensor
 
 
@@ -98,8 +98,7 @@ class RigidBodies:
         else:
             local.values.update(
                 JointIds=gpu.zeros((1, 3), device="cuda", dtype=gpu.int32),
-                JointJacobian=gpu.zeros((W, 1, 13, 12), device="cuda"),
-                JointWeight=gpu.zeros((W, 1, 13), device="cuda"),
+                JointCross=gpu.zeros((W, 1, 6, 6), device="cuda"),
                 JointPartial=gpu.zeros((W, 1, 27), device="cuda"),
                 JointOffsets=gpu.zeros((B + 1,), device="cuda", dtype=gpu.int32),
                 JointEntries=gpu.zeros((1,), device="cuda", dtype=gpu.int32),
@@ -161,10 +160,19 @@ class RigidBodies:
             ),
         )
 
+    def update_values(self):
+        values = self.lifecycle.named_values(BODY_UPDATE_NAMES)
+        values.update(
+            Displacement=self.pcg.displacement,
+            Status=self.batch.storage["count"],
+            Diagnostic=self.pcg.diagnostic,
+        )
+        return values
+
     def initialize(self):
         """Shared rigid force/inverse assembly; no rigid PCG action backend."""
         if self.joints is not None:
-            self.joints.initialize()
+            self.joints.state("prepare")
         self.local_owner._run("body_chunks_init")
         self.local_owner._run("body_reduce_init")
 

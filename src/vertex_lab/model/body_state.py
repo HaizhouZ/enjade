@@ -1,6 +1,8 @@
 # ruff: noqa: E741
 """Rigid dual-state pose lifecycle and surface caches. No contact force law."""
 
+from types import SimpleNamespace
+
 import tilelang.language.common as T
 
 from vertex_lab.aot.declarations import variants
@@ -12,7 +14,7 @@ from vertex_lab.model.body_math import (
     quaternion_multiply,
     rotation_increment,
 )
-from vertex_lab.model.data import BodyState, BodySurface
+from vertex_lab.model.data import BODY_UPDATE_NAMES, BodyState, BodySurface
 
 
 @T.macro
@@ -258,3 +260,47 @@ def body_points_program(mode):
                     )
 
     return main
+
+
+def declare_update(dimensions, mode, scalars, status=None, diagnostic=None):
+    d = dimensions | dict(zip(("bodies", "size"), T.dynamic("bodies size")))
+    physical = BodyState.declare(d, names=BODY_UPDATE_NAMES)
+    if status is None:
+        status = arguments(Status=T.Tensor((d["worlds"], 3), "int32")).Status
+    if diagnostic is None:
+        diagnostic = arguments(
+            Diagnostic=T.Tensor((d["worlds"], 3), "int32")
+        ).Diagnostic
+    displacement = scalars
+    if mode == "trial":
+        step = arguments(Displacement=T.Tensor((d["size"], 3, d["worlds"]), "float32"))
+        displacement = step.Displacement
+    jobs = T.ceildiv(d["bodies"], 128)
+
+    return SimpleNamespace(
+        physical=physical,
+        displacement=displacement,
+        status=status,
+        diagnostic=diagnostic,
+        scalars=scalars,
+        jobs=jobs,
+    )
+
+
+@T.macro
+def update_block(update, layout, mode, soft, world, job):
+    for lane in T.Parallel(128):
+        body = job * 128 + lane
+        if body < update.physical.mode.shape[0]:
+            body_state_point(
+                update.physical,
+                update.scalars,
+                update.displacement,
+                update.status,
+                update.diagnostic,
+                layout,
+                mode,
+                soft,
+                body,
+                world,
+            )

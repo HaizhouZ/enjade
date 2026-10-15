@@ -80,7 +80,7 @@ def main():
     ap.add_argument("--output", type=Path, required=True)
     args = ap.parse_args()
     sim = make_scene(args.worlds, args.rf)
-    initial = [w.model.rest.copy() for w in sim.worlds]
+    initial = [w.model.rest.numpy() for w in sim.worlds]
     for w in sim.worlds:
         w.set_body_target(1, [0.2, 0.02, 0.5], [np.cos(0.2), 0, 0, np.sin(0.2)])
     for _ in range(args.frames):

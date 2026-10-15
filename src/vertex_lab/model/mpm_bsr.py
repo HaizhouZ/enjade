@@ -462,7 +462,7 @@ def numeric_program(analytic=False):
         s = declare(
             d,
             "integers scalars positions layout grid_ids ids stretch cache rhs body_rhs error status",
-            "contact_offsets contact_ends contact_sources inputs pose offsets incidence elements factors forces body_mode body_mass body_inverse body_ranges body_partial joint_ids joint_jacobian joint_weight joint_offsets joint_entries joint_partial"
+            "contact_offsets contact_ends contact_sources inputs pose offsets incidence elements factors forces body_mode body_mass body_inverse body_ranges body_partial joint_ids joint_cross joint_offsets joint_entries joint_partial"
             + (" contact_data" if analytic else ""),
         )
         contact = AssemblyData.declare(d, ("ids", "weights"))

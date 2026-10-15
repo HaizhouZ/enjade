@@ -20,7 +20,11 @@ def skew(r):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--primitive", action="store_true")
+    parser.add_argument("--contacts", type=int, default=3)
     args = parser.parse_args()
+    if not 3 <= args.contacts <= 128:
+        parser.error("contacts must be between 3 and 128")
+    count = args.contacts
     if args.primitive:
         from check_rigid import box
         from vertex_lab.model.model import cloth
@@ -73,16 +77,18 @@ def main():
     weights = np.array(
         [[0.3, 0.7, -0.4, -0.6], [1, -0.2, -0.3, -0.5], [0.8, 0.1, 0.1, -1]], np.float32
     )
+    ids = np.resize(ids, (count, 4))
+    weights = np.resize(weights, (count, 4))
     slots = batch.contact_slots.tensors
-    slots["rows"][0, :3] = np.arange(3)
-    batch.storage["count"][0, 1] = 3
-    slots["ids"][0, :, :3] = ids.T.copy()
-    slots["weights"][0, :, :3] = weights.T.copy()
+    slots["rows"][0, :count] = np.arange(count)
+    batch.storage["count"][0, 1] = count
+    slots["ids"][0, :, :count] = ids.T.copy()
+    slots["weights"][0, :, :count] = weights.T.copy()
     # Publish the production direct corner/support index for these synthetic rows.
-    slots["keys"][0, 0, :3] = 1
-    slots["keys"][0, 1, :3] = np.arange(3)
-    slots["control"][0] = np.array([1, 3, 3, 1])
-    slots["seen"][0, :3] = 1
+    slots["keys"][0, 0, :count] = 1
+    slots["keys"][0, 1, :count] = np.arange(count)
+    slots["control"][0] = np.array([1, count, count, 1])
+    slots["seen"][0, :count] = 1
     batch.storage["degrees"][0].copy_(
         np.r_[0, np.bincount(ids.ravel(), minlength=body.geometry_n)].astype(np.int32)
     )
@@ -90,14 +96,14 @@ def main():
     pcg.refresh_contacts()
 
     rng = np.random.default_rng(42)
-    normals = rng.normal(size=(3, 3))
+    normals = rng.normal(size=(count, 3))
     normals /= np.linalg.norm(normals, axis=1)[:, None]
     K = []
     B = []
-    forces = rng.normal(size=(3, 3)).astype(np.float32)
+    forces = rng.normal(size=(count, 3)).astype(np.float32)
     q = batch.args[2].view(1, body.geometry_n, 3)[0].numpy()
     owners = sim.worlds[0].model.data["vertex_body"].numpy()
-    for s in range(3):
+    for s in range(count):
         normal = normals[s]
         outer = np.outer(normal, normal)
         packed = outer[np.triu_indices(3)].astype(np.float32)
@@ -165,7 +171,25 @@ def main():
     pcg.history.zero_()
     pcg.solve()
     solved = pcg.displacement[body.soft_n :, :, 0].numpy().ravel()
-    expected_solution = np.linalg.solve(A, rhs)
+    if count == 3:
+        expected_solution = np.linalg.solve(A, rhs)
+    else:
+        # The larger fixture is not solved exactly in the fixed inner budget.
+        # Compare the same finite PCG iteration against an independent matrix.
+        from check_bsr_only import reference
+
+        preconditioner = np.zeros_like(A)
+        for b in range(3):
+            block = slice(6 * b, 6 * b + 6)
+            preconditioner[block, block] = np.linalg.inv(A[block, block])
+        expected_solution, _ = reference(
+            A,
+            preconditioner,
+            rhs,
+            np.zeros(18),
+            pcg.inner - int(pcg.residual_forwarding),
+            True,
+        )
     np.testing.assert_allclose(solved, expected_solution, rtol=2e-5, atol=2e-7)
     # Check the rotational inertia RHS against the scalar energy, independently
     # of the contact Jacobian oracle above. B is a matrix target, not a rotation.
@@ -211,6 +235,7 @@ def main():
     result = dict(
         status="pass",
         primitive=args.primitive,
+        contacts=count,
         inertia_gradient_max_abs=float(np.max(np.abs(inertial_force - fd_force))),
         solution_max_abs=float(np.max(np.abs(solved - expected_solution))),
         force_max_abs=float(np.max(np.abs(gpu_rhs - rhs))),

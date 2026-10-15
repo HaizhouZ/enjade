@@ -6,7 +6,7 @@
 
 1. 模型提供两个端点owner、质心局部关节框架、关节类型、约束参数和驱动初值。parent=-1表示世界；child必须是body。静态/运动学端点不增加未知量，规定运动仍进入约束。
 2. 物理步从已提交状态保存关节坐标prior，对约束乘子仅执行一次显式warmstart缩放。驱动目标由调用者设置，捕获后仍可修改。
-3. 每个outer在trial计算关节残差、Jacobian、驱动力和正半定切线，贡献到原body块预条件及统一PCG/RF系统。inner冻结这些量，保留父子交叉块，不先求关节再解接触。
+3. 每个outer在trial计算关节残差、Jacobian、驱动力和正半定切线，贡献到原body块预条件及统一PCG/RF系统。inner冻结这些量，保留父子交叉块，不先求关节再解接触。软体、自由刚体和有关节刚体的状态更新在同次发射中并行执行。
 4. trial更新后，在该trial更新等式约束AL乘子一次，然后由既有DAT推进anchor。DAT不更改trial，关节不在DAT后另做投影。
 5. 提交anchor后导出已接受的关节坐标/速度和约束误差；连续旋转坐标按物理步prior展开。重置重新安装，所有可变关节状态纳入graph快照。
 
@@ -16,13 +16,13 @@
 
 JointModel拥有parent/child、kind、parent/child局部position/quaternion（关节z轴为自由轴）、length_scale、stiffness、warmstart、drive目标与系数、collide_connected。模型保存全部输入并按物理单位转换。joint拓扑决定分组兼容性，实例参数与状态独立。允许多个机器人及独立body共享场景。
 
-JointState拥有乘子、物理步prior坐标、已提交坐标/速度、端点Jacobian、当前响应及诊断。World提供set_joint_control和joint_snapshot；控制只对旋转/移动关节开放，明确拒绝给fixed/ball标量控制。effort可与位置/速度驱动叠加；无力矩饱和、无关节限位。角度rad、速度rad/s；移动坐标用model长度单位。系数单位见数学文档。
+JointState拥有乘子、物理步prior坐标、已提交坐标/速度、当前响应、两端装配块及诊断。World提供set_joint_control和joint_snapshot；控制只对旋转/移动关节开放，明确拒绝给fixed/ball标量控制。effort可与位置/速度驱动叠加；无力矩饱和、无关节限位。角度rad、速度rad/s；移动坐标用model长度单位。系数单位见数学文档。
 
 相邻碰撞默认由关节collide_connected=False排除该body对；非邻接连杆仍正常自碰撞。world-parent不生成过滤。过滤在原search/contact/DAT共同pair归属入口生效，不添加另一套搜索器。
 
 ## 求解数据路径
 
-仅缓存小关节的行Jacobian/权重，不存全场矩阵。初始化时每joint生成两端贡献，body按固定邻接顺序合并。action在body消费其邻接关节行并执行固定块内归并，不使用全局partial或浮点atomic求和。接触/惯性/关节共享同一6x6块预条件和PCG/RF标量。生产内无主机回读、numpy求解或按机器人Python循环。
+每个outer在关节block内计算一次Jacobian与权重，shared内复用后直接生成两端6维RHS、对称对角块和父子交叉块。Jacobian/权重不写全局缓存，不另行发射关节贡献kernel。body按固定邻接顺序把这些块与惯性、接触共同装入BSR；PCG只消费完整BSR，不再计算关节拉回。接触/惯性/关节共享同一6x6块预条件和PCG/RF标量。生产内无主机回读、numpy求解或按机器人Python循环。
 
 ## URDF输入
 
@@ -46,3 +46,6 @@ HPC 控制使用设备步计数和用户输入的关节关键帧，按既有 smo
 父先于子的树顺序完成 FK，写现有 BodyTarget 与 JointControl。固定关节不消耗参考
 列。根位姿保持输入值，子体使用原 parent frame × axis rotation × inverse child frame，
 prismatic 沿 parent frame 的 z 轴平移。图内无 Python FK、参考回读或逐关节主机写入。
+
+刚体状态声明与更新辅助函数由既有刚体生命周期组件统一拥有；只传递消费者使用的
+字段。删除主机端无效转发及不可达完成分支不改变设备阶段、同步和物理状态顺序。

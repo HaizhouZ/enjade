@@ -60,8 +60,8 @@ def main():
         rf.solve()
         actual = rf.displacement[start : start + 2, :, 0].numpy().ravel()
         np.testing.assert_allclose(actual, expected, rtol=3e-6, atol=2e-8)
-        assert not bool(np.asarray(rf.diagnostic).any())
-        assert np.count_nonzero(np.asarray(rf.history)) == 0
+        assert not bool(rf.diagnostic.numpy().any())
+        assert np.count_nonzero(rf.history.numpy()) == 0
         records.append(
             dict(
                 case=name,

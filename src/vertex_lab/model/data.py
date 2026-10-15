@@ -24,8 +24,7 @@ class JointSystem(Struct):
     offsets = Tensor("JointOffsets", lambda d: (d.bodies + 1,), "int32")
     entries = Tensor("JointEntries", "joint_entries", "int32")
     ids = Tensor("JointIds", "joints 3", "int32")
-    jacobian = Tensor("JointJacobian", "worlds joints 13 12")
-    weight = Tensor("JointWeight", "worlds joints 13")
+    cross = Tensor("JointCross", "worlds joints 6 6")
 
 
 class BodyState(Struct):
@@ -52,6 +51,11 @@ BODY_TRANSITION_NAMES = dict(
     velocity="BodyVelocity",
     factor="BodyFactor",
 )
+
+
+BODY_UPDATE_NAMES = {
+    field: "Rigid" + tensor.name for field, tensor in BodyState.schema().items()
+}
 
 
 class BodySurface(Struct):
@@ -89,8 +93,7 @@ class JointState(Struct):
     control = Tensor("Control", "worlds joints 5")
     values = Tensor("State", "worlds joints 3")
     multiplier = Tensor("Multiplier", "worlds joints 12")
-    jacobian = Tensor("Jacobian", "worlds joints 13 12")
-    weight = Tensor("Weight", "worlds joints 13")
+    cross = Tensor("Cross", "worlds joints 6 6")
     response = Tensor("Response", "worlds joints 13")
     error = Tensor("Error", "worlds joints 12")
     partial = Tensor("Partial", lambda d: (d.worlds, 2 * d.joints, 27))

@@ -57,17 +57,15 @@ class Joints:
         self.values = gpu.empty((W, count, 3))
         joint_initialization(self, tensor(bodies.committed, "float64"), raw_frames)
         self.multiplier = gpu.zeros((W, count, 12), device="cuda")
-        self.jacobian = gpu.zeros((W, count, 13, 12), device="cuda")
-        self.weight = gpu.zeros((W, count, 13), device="cuda")
-        self.response = gpu.zeros_like(self.weight)
+        self.cross = gpu.empty((W, count, 6, 6))
+        self.response = gpu.zeros((W, count, 13))
         self.error = gpu.zeros_like(self.multiplier)
         self.partial = gpu.zeros((W, 2 * count, 27), device="cuda")
         self.system = JointSystem.from_owner(
             self,
             (
                 "ids",
-                "jacobian",
-                "weight",
+                "cross",
                 "partial",
                 "offsets",
                 "entries",
@@ -81,10 +79,6 @@ class Joints:
             )
             for mode in ("begin", "prepare", "dual", "commit")
         }
-        self.contribute = bind(
-            load_kernel("model.joint.joint_contribute_program", "init"),
-            scalars=(bodies.soft_n,),
-        )
         for wi, w in enumerate(batch.worlds):
             w.joint_control = self.control[wi]
             w.joint_state = self.values[wi]
@@ -114,15 +108,7 @@ class Joints:
             )
             for mode, kernel in self.states.items()
         }
-        self.contribution_args = arguments_for(
-            self.contribute, self.lifecycle, dict(Direction=pcg.direction)
-        )
 
     def state(self, mode):
         with gpu.trace("stage/joint/" + mode):
             self.states[mode](*self.state_args[mode])
-
-    def initialize(self):
-        self.state("prepare")
-        with gpu.trace("stage/joint/init"):
-            self.contribute(*self.contribution_args)

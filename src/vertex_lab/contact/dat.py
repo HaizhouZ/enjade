@@ -357,6 +357,7 @@ class RetainedDAT:
                 b.storage["count"],
                 slots.tensors["control"],
                 source.nonlocal_step.complete.plane.counts,
+                self.scratch.values["ContactEnds"],
             )
 
         from vertex_lab.contact.contact_state import ResponseDedup

@@ -665,3 +665,45 @@ https://github.com/f1shel/mpm-lite/blob/main/engine/sp_grid.py
 - 全部原始证据build/mpm-face4/final-*；build实验、旧版本、profile产物不进入暂存提交。
   沙袋同规模FEM性能目标、完整接触离散物理等价性、旧27点DAT容量与新网格域边界仍未解决，
   不把提交与用户停止进一步工作视为这些问题已经修复。
+
+## 非 MPM 全场景慢项复核（2026-10-15）
+
+用户要求解释全场景表为何比旧表慢，重点是 free_flyer_drop 与 cloth_sandwich。本轮仅取证，不修改生产算法。
+
+- [x] 核对旧自动频率与新 SM1800MHz 表，以及同频旧搜索对照。
+- [x] 在 ae0b26b 抽取两个场景单帧 node trace，定位主要 kernel。
+- [x] 检查刚体接触支撑实际区间，区分真实负载与冗余扫描。
+- [x] 修复发现的空接触区间不一致并验证（随后用户授权“修刚体”，见下方）。
+
+参考：contracts/motosim-scenes.md、math/solver-cost-model.md。原始新报告位于 build/nonmpm-timing-audit。
+同频历史旧搜索 vs PCG/LBVH 全场景表：Franka2fold 11.32360→11.1602，Franka cloth 8.01841→7.9921，自由落体17.55077→17.5955，夹层13.59087→14.0624 ms/帧。旧自动频率自由落体13.4940、夹层10.6319不能直接作为同频回归基准；夹层同频差约+3.47%，没有单独隔离具体改动的因果。
+
+当前提交自动频率单帧 node trace：自由落体推进150帧后采样1帧；夹层推进70帧后采样1帧。均error=0。node插桩与完整锁频均值不同口径，不用其合计替代整场景表。自由落体 body_program 7.93148ms、body_chunks 0.79951ms、PCG0.320105ms；夹层 body_program7.8132ms、PCG2.6406ms、contact装配0.3108ms、material装配0.1499ms。
+
+发现空mesh路径的具体不一致：自由落体仅1刚体、8几何点、6求解自由度，BodyRanges=[0,8]。运行后contact_offsets全0，contact_ends=[0,512,1024,1536,2048,2560,3072,3584]，导致每outer各顶点区间合计14336项，实际没有mesh接触。dat_accept.empty_refresh_program把起点归零，却没有同步原位分配的ends；body_program与body_chunks按此区间读取。这是失效区间读取，不能归为真实接触负载，结果正确性也需修复后验证。
+
+夹层仅121布顶点+2个8顶点刚体；采样最终支撑区间合计1028项，其中两个刚体分别465/213项，均无负索引。numeric.body_program一个block处理一个body，先扫描其顶点接触并shared原子标记peer；交叉块的每个矩阵分量再次串行遍历该刚体的支撑，重复判peer、collect_lever和JᵀKJ。确定热点是该核；共享原子、重复读取/计算各自占比尚未用NCU隔离，不能将其全部称L2带宽瓶颈。
+
+用户随后授权“修刚体”：修复空mesh区间，优化刚体块的接触重复读取和无用shared原子。保持BSR/PCG、物理参数、求和顺序；验证普通/解析刚体矩阵与RF oracle、空mesh故障回归、完整自由落体/夹层及Franka2fold性能与状态。生产改动前更新pcg/contact-storage合同。
+- [x] 修复空mesh发布并增加独立空区间回归。
+- [x] 去掉自身peer标记；真实body交叉块在原CTA内共享接触记录。
+- [x] 普通/解析矩阵及完整场景同口径验证。
+
+实现：空mesh发布保留分配起点并令ends=starts，已有发布kernel直接覆写，不增加阶段。刚体peer标记排除自身与下三角；每warp协作扫描一个顶点行。上三角body交叉块使用32接触/14浮点字段shared记录，合并后的权重/力臂/K供36个分量复用；保持顶点/角点/乘积顺序，关节贡献先于接触。MPM的既有逐块装配仍调用相同共享标量公式，编译期contact_terms默认保持其原路径；没有修改MPM源文件、数学或执行路径。全量415变体构建通过，输入hash对照仅2个body_program变体和empty_refresh改变，MPM产物hash未变。
+
+验证：check_empty_support.py在保留非零起点并把未使用响应填NaN后，eager/graph/reset均通过，空行无消费且自由落体解析高度一致。BSR RF/noRF相对误差9.014e-8/9.679e-8，固定行与溢出/非有限失败门、W8纯刚体eager/graph逐位通过。check_operator普通/解析3接触和97接触的显式JᵀKJ、RHS、惯性梯度、有限预算PCG oracle通过；97接触跨共享tile，和旧body内核矩阵逐位相同。扩展97接触后，原测试5步PCG与精确解的比较不成立，改为同预算独立PCG参考，3接触精确解检查保持；未增加生产迭代预算。
+
+AOT全量构建最初暴露MPM也调用body_coefficient，修复了共享宏接口而非删除该消费者。最终全量构建7.46s、415变体；两个构建合同测试通过，未构建新wheel。
+
+新shared tile增加约1.9KiB shared/block；普通body寄存器85→72，Nsight local bytes仍0。当前夹层第71帧body核7.8132→1.1808ms/帧（20次），自由落体第151帧初版修复7.9315→0.0822ms，body_chunks0.7995→0.0602ms。node插桩仅定位，不作全场景均值。原每分量接触扫描在普通刚体装配中消除，MPM单独块消费者保持原实现；未测NCU L2字节，不声称具体流量比例。
+
+最终同进程交替计时：RTX4060Laptop、自动频率（不是此前SM1800锁频表）、W1、RF、原20×5/20×10预算；新旧各完整预热一次，再交替/反向顺序各3次。旧基线为本轮改动前ae0b26b内核；全部运行完成/error=0。四场景最终全部物理顶点及body pose逐位相同；这是最终状态比较，不冒称记录了每帧逐位差。原始final-pair-*和final-summary.json在build/nonmpm-timing-audit。
+
+| 场景 | 帧数 | 旧 ms/帧 | 新 ms/帧 | 降幅 |
+| --- | ---: | ---: | ---: | ---: |
+| franka_2fold | 1260 | 8.2358 | 8.0983 | 1.67% |
+| cloth_sandwich | 100 | 13.5978 | 6.9039 | 49.23% |
+| free_flyer_drop | 240 | 10.0980 | 1.0341 | 89.76% |
+| two_robot_contact | 120 | 2.0422 | 2.0159 | 1.29% |
+
+本次没有增加kernel、全局暂存/索引、浮点原子或grid同步，仍为既有BSR＋PCG路径。Franka约1.7%差异不宣称明显提速；两个慢场景的冗余装配开销显著下降。未修改MPM功能或其编译产物，未提交Git commit。

@@ -26,9 +26,9 @@ from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from vertex_lab.common.packing import snapshot_storages
 
 
-def load_case(name):
+def load_case(name, franka_input=None):
     if name == "franka_2fold":
-        source = ROOT / "results/franka-double-fold/run1"
+        source = franka_input or ROOT / "results/franka-double-fold/run1"
         model = Model.load(source / "model.npz")
         with np.load(source / "motion.npz", allow_pickle=False) as data:
             targets = data["joint_targets"].copy()
@@ -155,9 +155,14 @@ def main():
         help="Diagnostic truncation only; defaults to the complete scene",
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--franka-input",
+        type=Path,
+        help="Explicit saved Franka model and planned joint targets",
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    model, metadata, controller = load_case(args.case)
+    model, metadata, controller = load_case(args.case, args.franka_input)
     frames = metadata["frames"] if args.frames is None else args.frames
     if (
         min(frames, args.worlds, args.repeats) < 1

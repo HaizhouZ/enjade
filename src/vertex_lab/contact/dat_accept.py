@@ -44,6 +44,7 @@ def empty_refresh_program():
         Count: T.Tensor((worlds, 3), "int32"),
         Control: T.Tensor((worlds, 4), "int32"),
         PlaneCounts: T.Tensor((worlds,), "int32"),
+        ContactEnds: T.Tensor((worlds, T.dynamic("vertices")), "int32"),
         n: T.int32,
         cap: T.int32,
     ):
@@ -51,8 +52,10 @@ def empty_refresh_program():
         with T.Kernel(T.ceildiv(n + 1, 128), worlds, threads=128) as (block, w):
             for lane in T.Parallel(128):
                 v = block * 128 + lane
-                if v <= n:
-                    I[w, layout[Field.contact_offsets] + v] = 0
+                if v < n:
+                    ContactEnds[w, v] = I[w, layout[Field.contact_offsets] + v]
+                if v == n:
+                    I[w, layout[Field.contact_offsets] + n] = 0
                 if v == 0:
                     I[w, Field.candidate_count] = 0
                     I[w, Field.contact_count] = 0

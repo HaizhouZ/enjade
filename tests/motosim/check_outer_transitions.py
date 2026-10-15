@@ -9,6 +9,8 @@ from vertex_lab.common import runtime as rt
 from scenes import build, control
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.aot.backend import jit
+from vertex_lab.solver.vertex_kernels import vertex_complete_program
 
 
 def compare(reference, candidate, arguments):
@@ -21,8 +23,8 @@ def compare(reference, candidate, arguments):
     candidate()
     for index, (x, value) in enumerate(zip(tensors, expected)):
         np.testing.assert_allclose(
-            np.asarray(x),
-            np.asarray(value),
+            x.numpy(),
+            value.numpy(),
             rtol=0,
             atol=0,
             equal_nan=True,
@@ -58,22 +60,34 @@ def run(worlds):
         for mode in kernels:
 
             def reference(mode=mode):
-                owner.transitions = {}
-                try:
-                    owner.transition(mode)
-                finally:
-                    owner.transitions = kernels
+                owner.state(mode)
+                bodies = owner.bodies
+                body_mode = dict(
+                    trial_step="trial",
+                    anchor_bind="motion",
+                    anchor_accept="anchor",
+                    commit="commit",
+                )[mode]
+                bodies.state(body_mode)
+                if mode == "trial_step":
+                    bodies.publish(bodies.trial, owner.trial)
+                elif mode == "anchor_bind":
+                    bodies.publish(bodies.anchor, owner.anchor, curve=True)
+                elif mode == "anchor_accept":
+                    bodies.publish(bodies.anchor, owner.anchor)
 
             compare(
                 reference,
                 lambda mode=mode: owner.transition(mode),
-                owner.transition_args,
+                owner.transitions[mode][1],
             )
     b.compact_local.pcg.diagnostic.zero_()
+    # Compile the unfused reference only here; production has no dual-only stage.
+    reference_dual = jit(vertex_complete_program)("dual", 128, False)
 
     def reference_finish():
         owner.complete.plane.counts.zero_()
-        owner.completion["dual"](*owner.complete.args)
+        reference_dual(*owner.complete.args)
         b.contact_slots.finish()
 
     compare(
@@ -103,4 +117,3 @@ if __name__ == "__main__":
     for worlds in (1, 8):
         run(worlds)
         gc.collect()
-        pass

@@ -10,6 +10,7 @@ from vertex_lab.common.math import cross, dot, determinant, sym_index
 from vertex_lab.assembly.bsr.data import AssemblyData, dimensions
 from vertex_lab.assembly.bsr.material import factor_add
 from vertex_lab.solver.pcg_kernels import packed_read
+from vertex_lab.assembly.bsr.support import find_column
 
 
 @T.macro
@@ -432,7 +433,7 @@ def contact_program(analytic=False):
 
 
 @T.macro
-def body_coefficient(s, p, body, a, peer, b, peers, result, analytic):
+def body_coefficient(s, p, body, a, peer, b, peers, result, analytic, contact_terms=True):
     result[0] = 0
     if s.body_mode[body] == 0:
         if body == peer:
@@ -451,13 +452,12 @@ def body_coefficient(s, p, body, a, peer, b, peers, result, analytic):
                 entry = s.joint_entries[k]
                 joint, side = entry // 2, entry % 2
                 if s.joint_ids[joint, 1 - side] == peer:
-                    for t in T.serial(13):
-                        result[0] += (
-                            s.joint_jacobian[joint, t, side * 6 + a]
-                            * s.joint_weight[joint, t]
-                            * s.joint_jacobian[joint, t, (1 - side) * 6 + b]
-                        )
-            if peers[peer] != 0:
+                    result[0] += T.if_then_else(
+                        body < peer,
+                        s.joint_cross[joint, a, b],
+                        s.joint_cross[joint, b, a],
+                    )
+            if contact_terms and peers[peer] != 0:
                 wa = T.alloc_local((1,), "float32")
                 wb = T.alloc_local((1,), "float32")
                 la = T.alloc_local((3,), "float32")
@@ -515,10 +515,89 @@ def body_coefficient(s, p, body, a, peer, b, peers, result, analytic):
                                         )
 
 
+@T.macro
+def body_cross_contacts(s, p, body, peer, thread, records, valid, analytic):
+    """One shared contact record supplies all 36 ordered cross coefficients."""
+    total = T.alloc_var("float32", init=0)
+    destination = T.alloc_var("int32", init=0)
+    a, b = thread // 6, thread % 6
+    if thread < 36:
+        node = p.soft + 2 * body + a // 3
+        column = p.soft + 2 * peer + b // 3
+        at = find_column(s.metadata, s.rows[4 * node], s.rows[4 * node + 1], column)
+        destination = (s.metadata[at, 1] >> 2) + (a % 3) * 3 + b % 3
+        total = s.coefficients[destination]
+    for vertex in T.serial(
+        p.soft + s.body_ranges[body], p.soft + s.body_ranges[body + 1]
+    ):
+        begin, end = s.contact_offsets[vertex], s.contact_ends[vertex]
+        for base in T.serial(begin, end, step=32):
+            if thread < 32:
+                valid[thread] = 0
+                if base + thread < end:
+                    code = s.contact_sources[base + thread]
+                    slot = code // 4
+                    wa = T.alloc_local((1,), "float32")
+                    wb = T.alloc_local((1,), "float32")
+                    la = T.alloc_local((3,), "float32")
+                    lb = T.alloc_local((3,), "float32")
+                    first_a = T.alloc_local((1,), "int32")
+                    first_b = T.alloc_local((1,), "int32")
+                    present_a = T.alloc_local((1,), "int32")
+                    present_b = T.alloc_local((1,), "int32")
+                    ra = SimpleNamespace(
+                        weight=wa, lever=la, first=first_a, present=present_a
+                    )
+                    rb = SimpleNamespace(
+                        weight=wb, lever=lb, first=first_b, present=present_b
+                    )
+                    contact = SimpleNamespace(
+                        ids=s.ids, weights=s.weights, slot=slot, index=slot
+                    )
+                    collect_lever(s, contact, body, ra, analytic)
+                    collect_lever(s, contact, peer, rb, analytic)
+                    if code % 4 == first_a[0] and present_b[0] != 0:
+                        valid[thread] = 1
+                        records[0, thread] = wa[0]
+                        records[1, thread] = wb[0]
+                        for k in T.unroll(3):
+                            records[2 + k, thread] = la[k]
+                            records[5 + k, thread] = lb[k]
+                        for k in T.unroll(6):
+                            records[8 + k, thread] = s.inputs[slot, 11 + k]
+            T.sync_threads()
+            if thread < 36:
+                la = T.alloc_local((3,), "float32")
+                lb = T.alloc_local((3,), "float32")
+                for j in T.serial(T.min(32, end - base)):
+                    if valid[j] != 0:
+                        for k in T.unroll(3):
+                            la[k] = records[2 + k, j]
+                            lb[k] = records[5 + k, j]
+                        for i in T.unroll(3):
+                            for k in T.unroll(3):
+                                left = T.if_then_else(
+                                    a < 3,
+                                    records[0, j] * T.float32(i == a),
+                                    jacobian(la, i, a),
+                                )
+                                right = T.if_then_else(
+                                    b < 3,
+                                    records[1, j] * T.float32(k == b),
+                                    jacobian(lb, k, b),
+                                )
+                                total += (
+                                    left * records[8 + sym_index(i, k, 3), j] * right
+                                )
+            T.sync_threads()
+    if thread < 36:
+        s.coefficients[destination] = total
+
+
 @variants((False,), (True,), policy="grouped_jit")
 def body_program(analytic=False):
     d = dimensions() | dict(analytic=analytic)
-    fields = "integers positions rows metadata coefficients inverse rhs residual error body_mode body_mass body_inverse body_ranges body_partial joint_ids joint_jacobian joint_weight joint_offsets joint_entries joint_partial contact_offsets contact_ends contact_sources ids weights inputs pose".split()
+    fields = "integers positions rows metadata coefficients inverse rhs residual error body_mode body_mass body_inverse body_ranges body_partial joint_ids joint_cross joint_offsets joint_entries joint_partial contact_offsets contact_ends contact_sources ids weights inputs pose".split()
     if analytic:
         fields.append("contact_data")
 
@@ -535,19 +614,21 @@ def body_program(analytic=False):
                     peers[j] = 0
                 T.sync_threads()
                 for vertex in T.serial(
-                    p.soft + s.body_ranges[body] + thread,
+                    p.soft + s.body_ranges[body] + thread // 32,
                     p.soft + s.body_ranges[body + 1],
-                    step=128,
+                    step=4,
                 ):
                     for at in T.serial(
-                        s.contact_offsets[vertex], s.contact_ends[vertex]
+                        s.contact_offsets[vertex] + thread % 32,
+                        s.contact_ends[vertex],
+                        step=32,
                     ):
                         slot = s.contact_sources[at] // 4
                         for corner in T.unroll(4):
                             u = s.ids[corner, slot]
                             if u >= 0:
                                 peer = s.integers[s.integers[Field.vertex_body] + u]
-                                if peer >= 0:
+                                if peer > body:
                                     shared_or(peers[peer], 1)
                 T.sync_threads()
                 for part in T.unroll(2):
@@ -569,8 +650,18 @@ def body_program(analytic=False):
                                 peers,
                                 result,
                                 analytic,
+                                contact_terms=False,
                             )
                             s.coefficients[(s.metadata[at, 1] >> 2) + j % 9] = result[0]
+                T.sync_threads()
+                records = T.alloc_shared((14, 32), "float32")
+                valid = T.alloc_shared((32,), "int32")
+                if s.body_mode[body] == 0:
+                    for peer in T.serial(body + 1, d["bodies"]):
+                        if peers[peer] != 0:
+                            body_cross_contacts(
+                                s, p, body, peer, thread, records, valid, analytic
+                            )
                 if thread < 36:
                     row = p.soft * 3 + body * 6 + thread // 6
                     s.inverse[row, thread % 6] = s.body_inverse[

@@ -1,5 +1,5 @@
 # ruff: noqa: E741
-"""Small joint rows contribute to the existing rigid PCG without a global matrix."""
+"""Joint geometry and coupled blocks, formed once for the shared BSR solve."""
 
 import tilelang.language.common as T
 
@@ -10,193 +10,128 @@ from vertex_lab.model.body_math import quaternion_matrix
 from vertex_lab.model.data import JointState
 
 
-@variants(("begin",), ("prepare",), ("dual",), ("commit",))
+@variants(("begin",), ("prepare",), ("dual",), ("commit",), policy="grouped_jit")
 def joint_state_program(mode):
     worlds, bodies, joints, nf = T.dynamic("worlds bodies joints nf")
-
     dimensions = dict(worlds=worlds, bodies=bodies, joints=joints)
+    fields = "ids frames params values".split()
+    fields += {
+        "begin": ["multiplier"],
+        "prepare": ["control", "multiplier", "response", "partial", "cross"],
+        "dual": ["multiplier"],
+        "commit": ["error"],
+    }[mode]
 
     @T.prim_func
     def main():
         inputs = arguments(Pose=T.Tensor((worlds, bodies, 7), "float32"))
-        joint_state = JointState.declare(
-            dimensions,
-            (
-                "ids",
-                "frames",
-                "params",
-                "control",
-                "values",
-                "multiplier",
-                "jacobian",
-                "weight",
-                "response",
-                "error",
-            ),
-        )
-        inputs2 = arguments(
+        state = JointState.declare(dimensions, fields)
+        p = arguments(
             F=T.Tensor((worlds, nf), "float32"),
             Diagnostic=T.Tensor((worlds, 3), "int32"),
             Status=T.Tensor((worlds, 3), "int32"),
             dt_offset=T.int32,
         )
-        with T.Kernel(joints, worlds, threads=32) as (joint, w):
-            for lane in T.Parallel(1):
-                if lane == 0:
-                    C = T.alloc_local((12,), "float32")
-                    J = T.alloc_local((12, 12), "float32")
-                    q = T.alloc_local((1,), "float32")
-                    g = T.alloc_local((12,), "float32")
-                    valid = T.alloc_local((1,), "int32")
-                    joint_geometry_gpu(
-                        inputs.Pose, joint_state, w, joint, C, J, q, g, valid
+        with T.Kernel(joints, worlds, threads=128 if mode == "prepare" else 32) as (
+            joint,
+            w,
+        ):
+            thread = T.get_thread_binding()
+            if mode == "prepare":
+                rows = T.alloc_shared((13, 12), "float32")
+                weights = T.alloc_shared((13,), "float32")
+                forces = T.alloc_shared((13,), "float32")
+            if thread == 0:
+                C = T.alloc_local((12,), "float32")
+                J = rows if mode == "prepare" else T.alloc_local((12, 12), "float32")
+                q = T.alloc_local((1,), "float32")
+                g = T.alloc_local((12,), "float32")
+                valid = T.alloc_local((1,), "int32")
+                joint_geometry_gpu(inputs.Pose, state, w, joint, C, J, q, g, valid)
+                dt = p.F[w, p.dt_offset]
+                angle = T.alloc_var("float32", init=q[0])
+                if state.ids[joint, 2] == 1:
+                    reference = state.values[w, joint, 0 if mode == "begin" else 1]
+                    delta = angle - reference
+                    angle = reference + T.atan2(T.sin(delta), T.cos(delta))
+                if valid[0] == 0:
+                    T.atomic_add(p.Diagnostic[w, 0], 1)
+                if mode == "begin":
+                    state.values[w, joint, 1] = state.values[w, joint, 0]
+                    for r in T.unroll(12):
+                        state.multiplier[w, joint, r] *= state.params[w, joint, 2]
+                elif mode == "prepare":
+                    for r in T.unroll(12):
+                        weights[r] = state.params[w, joint, 1]
+                        forces[r] = (
+                            -state.multiplier[w, joint, r]
+                            - state.params[w, joint, 1] * C[r]
+                        )
+                    kp, kd = state.control[w, joint, 3], state.control[w, joint, 4]
+                    weights[12] = kp + kd / dt
+                    forces[12] = (
+                        state.control[w, joint, 2]
+                        - kp * (angle - state.control[w, joint, 0])
+                        - kd
+                        * (
+                            (angle - state.values[w, joint, 1]) / dt
+                            - state.control[w, joint, 1]
+                        )
                     )
-                    dt = inputs2.F[w, inputs2.dt_offset]
-                    angle = T.alloc_var("float32", init=q[0])
-                    if joint_state.ids[joint, 2] == 1:
-                        reference = (
-                            joint_state.values[w, joint, 0]
-                            if mode == "begin"
-                            else joint_state.values[w, joint, 1]
-                        )
-                        delta = angle - reference
-                        angle = reference + T.atan2(T.sin(delta), T.cos(delta))
-                    if valid[0] == 0:
-                        T.atomic_add(inputs2.Diagnostic[w, 0], 1)
-                    if mode == "begin":
-                        joint_state.values[w, joint, 1] = joint_state.values[
-                            w, joint, 0
-                        ]
+                    for a in T.unroll(12):
+                        rows[12, a] = g[a]
+                    for r in T.unroll(13):
+                        state.response[w, joint, r] = forces[r]
+                elif mode == "dual":
+                    if (
+                        p.Status[w, 2] == 0
+                        and p.Diagnostic[w, 0] == 0
+                        and p.Diagnostic[w, 1] == 0
+                        and p.Diagnostic[w, 2] == 0
+                    ):
                         for r in T.unroll(12):
-                            joint_state.multiplier[w, joint, r] *= joint_state.params[
-                                w, joint, 2
-                            ]
-                    elif mode == "prepare":
+                            state.multiplier[w, joint, r] += (
+                                state.params[w, joint, 1] * C[r]
+                            )
+                elif mode == "commit":
+                    if p.Status[w, 2] == 0:
+                        state.values[w, joint, 0] = angle
+                        state.values[w, joint, 2] = (
+                            angle - state.values[w, joint, 1]
+                        ) / dt
                         for r in T.unroll(12):
-                            joint_state.weight[w, joint, r] = joint_state.params[
-                                w, joint, 1
-                            ]
-                            joint_state.response[w, joint, r] = (
-                                -joint_state.multiplier[w, joint, r]
-                                - joint_state.params[w, joint, 1] * C[r]
+                            state.error[w, joint, r] = C[r]
+            if mode == "prepare":
+                T.sync_threads()
+                value = T.alloc_var("float32", init=0)
+                if thread < 72:
+                    side, a, b = thread // 36, thread % 36 // 6, thread % 6
+                    if a <= b:
+                        for r in T.serial(13):
+                            value += (
+                                weights[r]
+                                * rows[r, 6 * side + a]
+                                * rows[r, 6 * side + b]
                             )
-                            for a in T.unroll(12):
-                                joint_state.jacobian[w, joint, r, a] = J[r, a]
-                        kp, kd = (
-                            joint_state.control[w, joint, 3],
-                            joint_state.control[w, joint, 4],
+                        state.partial[w, 2 * joint + side, 6 + sym_index(a, b, 6)] = (
+                            value
                         )
-                        joint_state.weight[w, joint, 12] = kp + kd / dt
-                        joint_state.response[w, joint, 12] = (
-                            joint_state.control[w, joint, 2]
-                            - kp * (angle - joint_state.control[w, joint, 0])
-                            - kd
-                            * (
-                                (angle - joint_state.values[w, joint, 1]) / dt
-                                - joint_state.control[w, joint, 1]
-                            )
-                        )
-                        for a in T.unroll(12):
-                            joint_state.jacobian[w, joint, 12, a] = g[a]
-                    elif mode == "dual":
-                        if (
-                            inputs2.Status[w, 2] == 0
-                            and inputs2.Diagnostic[w, 0] == 0
-                            and inputs2.Diagnostic[w, 1] == 0
-                            and inputs2.Diagnostic[w, 2] == 0
-                        ):
-                            for r in T.unroll(12):
-                                joint_state.multiplier[w, joint, r] += (
-                                    joint_state.params[w, joint, 1] * C[r]
-                                )
-                    elif mode == "commit":
-                        if inputs2.Status[w, 2] == 0:
-                            joint_state.values[w, joint, 0] = angle
-                            joint_state.values[w, joint, 2] = (
-                                angle - joint_state.values[w, joint, 1]
-                            ) / dt
-                            for r in T.unroll(12):
-                                joint_state.error[w, joint, r] = C[r]
-
-    return main
-
-
-@T.macro
-def joint_action_row(joint_state, Direction, soft_n, joint, w, r, out):
-    out[0] = 0
-    for s in T.unroll(2):
-        body = joint_state.ids[joint, s]
-        if body >= 0:
-            for a in T.unroll(6):
-                out[0] += (
-                    joint_state.jacobian[w, joint, r, 6 * s + a]
-                    * Direction[soft_n + 2 * body + a // 3, a % 3, w]
-                )
-    out[0] *= joint_state.weight[w, joint, r]
-
-
-@variants(("init",), ("action",))
-def joint_contribute_program(mode):
-    worlds, joints, size = T.dynamic("worlds joints size")
-
-    dimensions = dict(worlds=worlds, joints=joints)
-
-    @T.prim_func
-    def main():
-        joint_state = JointState.declare(
-            dimensions,
-            (
-                "ids",
-                "jacobian",
-                "weight",
-                "response",
-            ),
-        )
-        inputs = arguments(Direction=T.Tensor((size, 3, worlds), "float32"))
-        joint_state2 = JointState.declare(dimensions, ("partial",))
-        inputs2 = arguments(soft_n=T.int32)
-        with T.Kernel(joints, worlds, threads=32) as (joint, w):
-            for lane in T.Parallel(1):
-                if lane == 0:
-                    value = T.alloc_local((2, 27), "float32")
-                    for s in T.unroll(2):
-                        for a in T.unroll(27):
-                            value[s, a] = 0
+                elif thread < 108:
+                    a, b = (thread - 72) // 6, (thread - 72) % 6
+                    # Store the globally upper body block, preserving its product order.
+                    side = T.int32(state.ids[joint, 0] > state.ids[joint, 1])
                     for r in T.serial(13):
-                        force = T.alloc_var(
-                            "float32", init=joint_state.response[w, joint, r]
+                        value += (
+                            rows[r, 6 * side + a]
+                            * weights[r]
+                            * rows[r, 6 * (1 - side) + b]
                         )
-                        if mode != "init":
-                            row_action = T.alloc_local((1,), "float32")
-                            joint_action_row(
-                                joint_state,
-                                inputs.Direction,
-                                inputs2.soft_n,
-                                joint,
-                                w,
-                                r,
-                                row_action,
-                            )
-                            force = row_action[0]
-                        for s in T.unroll(2):
-                            for a in T.unroll(6):
-                                value[s, a] += (
-                                    joint_state.jacobian[w, joint, r, 6 * s + a] * force
-                                )
-                                if mode == "init":
-                                    for b in T.unroll(a, 6):
-                                        value[s, 6 + sym_index(a, b, 6)] += (
-                                            joint_state.weight[w, joint, r]
-                                            * joint_state.jacobian[
-                                                w, joint, r, 6 * s + a
-                                            ]
-                                            * joint_state.jacobian[
-                                                w, joint, r, 6 * s + b
-                                            ]
-                                        )
-                    for s in T.unroll(2):
-                        for a in T.unroll(27 if mode == "init" else 6):
-                            joint_state2.partial[w, 2 * joint + s, a] = value[s, a]
+                    state.cross[w, joint, a, b] = value
+                elif thread < 120:
+                    dof = thread - 108
+                    for r in T.serial(13):
+                        value += rows[r, dof] * forces[r]
+                    state.partial[w, 2 * joint + dof // 6, dof % 6] = value
 
     return main
 

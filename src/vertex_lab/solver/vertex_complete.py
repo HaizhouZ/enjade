@@ -7,7 +7,8 @@ from vertex_lab.common import runtime as gpu
 
 from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.fields import Field
-from vertex_lab.common.launch import bind
+from vertex_lab.common.launch import arguments_for, bind
+from vertex_lab.solver.data import IntegrationState
 
 
 class VertexComplete:
@@ -70,6 +71,38 @@ class VertexComplete:
                 8: (W, 3),
             },
         )
+        self.parallel_predict = None
+
+    def configure_bodies(self, bodies):
+        b, p = self.batch, self.plane
+        w, W = b.worlds[0], b.size
+        i, f, q, d, factors, _, _ = b.args
+        state = IntegrationState(
+            integers=i.view(W, w.ni),
+            scalars=f.view(W, w.nf),
+            positions=q.view(W, w.n, 3),
+            displacement=d.view(W, w.n, 3),
+            velocity=b.velocity.view(W, w.n, 3),
+            force=b.force.view(W, w.n, 3),
+            target=b.target.view(W, w.n, 3),
+            factors=factors.view(W, w.n),
+            gravity=b.gravity.view(W, 3),
+        )
+        program = load_kernel(
+            "solver.vertex_kernels.predict_planes_program",
+            int(b.swept_prediction),
+            256,
+            1,
+        )
+        self.parallel_predict = (
+            program,
+            arguments_for(
+                program,
+                state,
+                bodies.update_values(),
+                dict(Table=p.table, PlaneCounts=p.counts),
+            ),
+        )
 
     def predict(self):
         b, p = (self.batch, self.plane)
@@ -83,6 +116,10 @@ class VertexComplete:
                 p.counts,
                 p.layout[Field.dt],
             )
+        if self.parallel_predict is not None:
+            program, args = self.parallel_predict
+            program(*args)
+            return
         i, f, q, d, factors, _, _ = b.args
         self.predict_kernel(
             i,

@@ -66,29 +66,40 @@ class DualStateLocalPCG:
         )
         self.state_args = arguments_for(self.states["trial_step"], self.soft_state)
         self.transitions = {}
+        self.inline_surface = False
         if self.bodies is not None:
             bodies = self.bodies
-            threads = 1 << (max(32, w.n, bodies.count) - 1).bit_length()
-            device = gpu.device_properties(self.q.device)
-            if threads <= device.max_threads_per_block:
-                self.transitions = {
-                    mode: bind(
-                        load_kernel(
-                            "solver.dual_state.dual_transition_program", mode, threads
-                        ),
-                        scalars=(self.complete.plane.planes,),
+            self.complete.configure_bodies(bodies)
+            threads = 1 << (
+                (max(32, (w.n + 31) // 32 * 32 + bodies.count) - 1).bit_length()
+            )
+            self.inline_surface = (
+                threads <= gpu.device_properties(self.q.device).max_threads_per_block
+            )
+            if self.inline_surface:
+                update_values = bodies.lifecycle.named_values(BODY_TRANSITION_NAMES)
+                update_values.update(
+                    Displacement=local.pcg.displacement,
+                    Local=bodies.points,
+                    Curve=bodies.curve,
+                )
+            else:
+                update_values = bodies.update_values()
+            for mode in ("trial_step", "anchor_bind", "anchor_accept", "commit"):
+                program = bind(
+                    load_kernel(
+                        "solver.dual_state.dual_transition_program", mode, threads
                     )
-                    for mode in ("trial_step", "anchor_bind", "anchor_accept", "commit")
-                }
-                self.transition_args = arguments_for(
-                    self.transitions["trial_step"],
-                    self.soft_state,
-                    bodies.lifecycle.named_values(BODY_TRANSITION_NAMES),
-                    dict(
-                        Displacement=local.pcg.displacement,
-                        Local=bodies.points,
-                        Curve=bodies.curve,
+                    if self.inline_surface
+                    else load_kernel(
+                        "solver.dual_state.parallel_transition_program",
+                        mode,
                     ),
+                    scalars=(self.complete.plane.planes,),
+                )
+                self.transitions[mode] = (
+                    program,
+                    arguments_for(program, self.soft_state, update_values),
                 )
         self.completion = {
             mode: bind(
@@ -97,13 +108,18 @@ class DualStateLocalPCG:
                     mode,
                     128,
                     bool(config["layout"][Field.shape_geometry]),
+                    *(
+                        (1,)
+                        if mode == "dual_anchor" and self.bodies is not None
+                        else ()
+                    ),
                 ),
             )
-            for mode in ("prediction", "dual", "dual_anchor")
+            for mode in ("prediction", "dual_anchor")
         }
 
         self.complete.args = arguments_for(
-            self.completion["dual"], self.complete.values
+            self.completion["prediction"], self.complete.values
         )
 
         self.outer_finish = None
@@ -128,8 +144,13 @@ class DualStateLocalPCG:
             )
             self.finish_args = arguments_for(self.outer_finish, values)
 
-        self.fused_anchor = self.outer_finish is None
-        self.anchor_complete_args = list(self.complete.args)
+        self.anchor_complete_args = list(
+            arguments_for(
+                self.completion["dual_anchor"],
+                self.bodies.update_values() if self.bodies is not None else {},
+                self.complete.values,
+            )
+        )
         self.anchor_complete_args[
             self.completion["dual_anchor"].argument_names.index("Anchor")
         ] = self.anchor
@@ -166,21 +187,15 @@ class DualStateLocalPCG:
             self.states[mode](*self.state_args)
 
     def transition(self, mode):
-        if self.transitions:
-            with gpu.trace("stage/dual_state/transition_" + mode):
-                self.transitions[mode](*self.transition_args)
-            return
-        self.state(mode)
         bodies = self.bodies
         if bodies is None:
+            self.state(mode)
             return
-        body_mode = {
-            "trial_step": "trial",
-            "anchor_bind": "motion",
-            "anchor_accept": "anchor",
-            "commit": "commit",
-        }[mode]
-        bodies.state(body_mode)
+        program, args = self.transitions[mode]
+        with gpu.trace("stage/dual_state/transition_" + mode):
+            program(*args)
+        if self.inline_surface:
+            return
         if mode == "trial_step":
             bodies.publish(bodies.trial, self.trial)
         elif mode == "anchor_bind":
@@ -192,7 +207,6 @@ class DualStateLocalPCG:
         if not bound:
             self.transition("anchor_bind")
         elif self.bodies is not None:
-            self.bodies.state("motion")
             self.bodies.publish(self.bodies.anchor, self.anchor, curve=True)
         self.retained_dat.advance(reset=first)
         self.transition("anchor_accept")
@@ -215,13 +229,13 @@ class DualStateLocalPCG:
             if begin_frame is not None:
                 begin_frame()
             self.anchor.copy_(self.q)
+            if self.bodies is not None:
+                self.bodies.pcg.diagnostic.zero_()
+            if self.bodies is not None and self.bodies.joints is not None:
+                self.bodies.joints.state("begin")
             self.complete.predict()
             self.stages["material_prepare"](*args)
             if self.bodies is not None:
-                self.bodies.pcg.diagnostic.zero_()
-                if self.bodies.joints is not None:
-                    self.bodies.joints.state("begin")
-                self.bodies.state("begin")
                 self.bodies.publish(self.bodies.trial, self.trial)
             self.complete.plane.counts.zero_()
             self.completion["prediction"](*self.complete.args)
@@ -263,13 +277,9 @@ class DualStateLocalPCG:
                 self.outer_finish(*self.finish_args)
             else:
                 self.complete.plane.counts.zero_()
-                if self.fused_anchor:
-                    self.completion["dual_anchor"](*self.anchor_complete_args)
-                    self.batch.contact_slots.finish(positions=self.trial)
-                else:
-                    self.completion["dual"](*self.complete.args)
-                    self.batch.contact_slots.finish()
-        self.advance_anchor(bound=self.fused_anchor)
+                self.completion["dual_anchor"](*self.anchor_complete_args)
+                self.batch.contact_slots.finish(positions=self.trial)
+        self.advance_anchor(bound=self.outer_finish is None)
 
 
 def install_dual_state_local_pcg(

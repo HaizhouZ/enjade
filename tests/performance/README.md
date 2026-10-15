@@ -32,6 +32,9 @@ PYTHONPATH=src .venv/bin/python tests/performance/check_row_capacity.py
 PYTHONPATH=src .venv/bin/python tests/body/check_operator.py
 PYTHONPATH=src .venv/bin/python tests/body/check_operator.py --primitive
 PYTHONPATH=src .venv/bin/python tests/body/check_rf_convergence.py
+PYTHONPATH=src .venv/bin/python tests/robot/check_joints.py
+PYTHONPATH=src .venv/bin/python tests/robot/check_parallel_updates.py
+PYTHONPATH=src .venv/bin/python tests/robot/check_joint_operator.py
 PYTHONPATH=src .venv/bin/python tests/performance/check_row_arena.py
 PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_library.py build/native/artifacts
 PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_simulation.py build/native/artifacts --grids 43 45 --worlds 8 --group-size 8
@@ -40,7 +43,7 @@ PYTHONPATH=src .venv/bin/python tests/performance/run_precompiled.py build/nativ
 ```
 
 The native library check covers independent material, contact action, BVH query,
-plane DAT and joint derivative oracles. The grasp check runs all 420 frames and
+plane DAT, maximal joint derivatives, RHS and coupled blocks. The grasp check runs all 420 frames and
 requires elevation and bilateral finger load in every world over frames 300–420.
 Other retained checks cover Morton/query plans, contact allocation/exterior DOFs,
 scan, cache growth, residual gates and DAT bookkeeping. Original

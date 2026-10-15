@@ -32,8 +32,7 @@ class Assembly:
             "body_ranges": "BodyRanges",
             "body_partial": "BodyPartial",
             "joint_ids": "JointIds",
-            "joint_jacobian": "JointJacobian",
-            "joint_weight": "JointWeight",
+            "joint_cross": "JointCross",
             "joint_offsets": "JointOffsets",
             "joint_entries": "JointEntries",
             "joint_partial": "JointPartial",
@@ -89,8 +88,7 @@ class Assembly:
             "body_inverse": (-1, 6, 6),
             "body_partial": (-1, 27),
             "joint_ids": (-1, 3),
-            "joint_jacobian": (-1, 13, 12),
-            "joint_weight": (-1, 13),
+            "joint_cross": (-1, 6, 6),
             "joint_partial": (-1, 27),
         }
         for field, tensor in fields.items():

@@ -32,7 +32,6 @@ sys.meta_path.insert(0, NoCompiler())
 from vertex_lab.common import runtime as rt
 import numpy as np
 from vertex_lab.aot import Library
-from vertex_lab.common.fields import Field
 
 rt.checked(rt.cu.cudaFree(0))
 assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm") for n in sys.modules)
@@ -92,23 +91,15 @@ def dual_factory(worlds, n, ni, nf, layout, mode, planes=0):
     )
 
 
-def joint_state_factory(worlds, bodies, joints, nf, layout, mode):
-    return lambda *args: library.select("model.joint.joint_state_program", mode)(
-        *args, layout[Field.dt]
-    )
-
-
-def joint_contribute_factory(worlds, bodies, joints, soft_n, mode):
-    return lambda *args: library.select("model.joint.joint_contribute_program", mode)(
-        *args, soft_n
-    )
+def joint_state_factory(mode):
+    return library.select("model.joint.joint_state_program", mode)
 
 
 for worlds in (1, 8):
     for bodies in (0, 1):
         for planes in (0, 1, 2):
             check_plane(worlds, bodies, planes, dual_factory)
-check_joints(joint_state_factory, joint_contribute_factory)
+check_joints(joint_state_factory)
 checks.append(dict(native_plane_and_joint_oracles=True))
 
 print(

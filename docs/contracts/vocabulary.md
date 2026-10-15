@@ -24,7 +24,7 @@
 |BodyState|刚体的已提交、physical prior、trial、anchor、运动学目标及速度历史|multi-rigid-body-proposal|
 |body proxy vertex|由刚体姿态生成的碰撞表面点；只拥有几何身份，其求解方向通过所属刚体的Jacobian获得|multi-rigid-body-proposal|
 |JointModel|两个刚体/世界端点的局部框架、约束类型及驱动输入，无关节限位|robot-articulation|
-|JointState|关节AL乘子、坐标prior、已提交坐标/速度及当前线性化状态|robot-articulation|
+|JointState|关节乘子、坐标/速度、驱动控制、残差及装配块|robot-articulation|
 |ShellMaterial|SI 单位的膜/弯曲材料输入与建模期系数转换，density 为体密度，damping_time 为材料耗散时间|shell-material-api；MotoSim 字段命名|
 |SceneBuilder|命名材料、网格资产与物体绑定的构造接口，输出既有 Model|shell-material-api；MotoSim|
 |contact reference area|fixed physical area defining the pressure normalization of existing contact coefficients; zero disables area weighting|contact-area|

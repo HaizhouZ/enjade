@@ -5,8 +5,8 @@ import sys
 
 sys.path[:0] = ["src"]
 from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-from vertex_lab.common.fields import Field
+from vertex_lab.common.launch import arguments_for
+from vertex_lab.model.data import JointState
 import json
 from pathlib import Path
 import numpy as np
@@ -29,20 +29,11 @@ def perturb(pose, col, eps):
     return p
 
 
-def main(state_factory=None, contribute_factory=None):
-    if state_factory is None or contribute_factory is None:
+def main(state_factory=None):
+    if state_factory is None:
 
-        def state_factory(worlds, bodies, joints, nf, layout, mode):
-            return bind(
-                load_kernel("model.joint.joint_state_program", mode),
-                scalars=(layout[Field.dt],),
-            )
-
-        def contribute_factory(worlds, bodies, joints, soft_n, mode):
-            return bind(
-                load_kernel("model.joint.joint_contribute_program", mode),
-                scalars=(soft_n,),
-            )
+        def state_factory(mode):
+            return load_kernel("model.joint.joint_state_program", mode)
 
     rng = np.random.default_rng(73)
     pose = np.array(
@@ -102,36 +93,30 @@ def main(state_factory=None, contribute_factory=None):
     )
     state = dev(np.zeros((W, n, 3)))
     lam = dev(rng.normal(size=(W, n, 12)))
-    jac = dev(np.zeros((W, n, 13, 12)))
-    weight = dev(np.zeros((W, n, 13)))
+    cross = dev(np.zeros((W, n, 6, 6)))
+    partial = dev(np.zeros((W, 2 * n, 27)))
     response = dev(np.zeros((W, n, 13)))
     error = dev(np.zeros((W, n, 12)))
     F = dev(np.full((W, 1), 1 / 120))
-    layout = [0] * 64
     diag = dev(np.zeros((W, 3)), rt.int32)
     status = diag.clone()
-    kernel = state_factory(W, 2, n, 1, tuple(layout), "prepare")
-    kernel(
-        poses,
-        ids,
-        frames,
-        params,
-        controls,
-        state,
-        lam,
-        jac,
-        weight,
-        response,
-        error,
-        F,
-        diag,
-        status,
+    kernel = state_factory("prepare")
+    owner = JointState(
+        ids=ids,
+        frames=frames,
+        params=params,
+        control=controls,
+        values=state,
+        multiplier=lam,
+        cross=cross,
+        response=response,
+        error=error,
+        partial=partial,
     )
+    operands = dict(Pose=poses, F=F, Diagnostic=diag, Status=status, dt_offset=0)
+    kernel(*arguments_for(kernel, owner, operands))
     assert not diag.numpy().any()
-    p = rng.normal(size=(4, 3, W)).astype(np.float32)
-    direction = dev(p)
-    partial = dev(np.zeros((W, 2 * n, 27)))
-    gpu_jac = jac.numpy()
+    p = rng.normal(size=(12, W)).astype(np.float32)
     gpu_response = response.numpy()
     gpu_lam = lam.numpy()
     references = []
@@ -144,41 +129,52 @@ def main(state_factory=None, contribute_factory=None):
             force = np.r_[
                 -gpu_lam[wi, ji] - j.stiffness * C, -j.kp * q - j.kd * q * 120
             ]
-            np.testing.assert_allclose(gpu_jac[wi, ji], G, rtol=3e-5, atol=2e-7)
             np.testing.assert_allclose(
                 gpu_response[wi, ji], force, rtol=3e-5, atol=0.02
             )
             refs.append((G.T @ (k[:, None] * G), G.T @ force))
         references.append(refs)
-    for mode in ("init", "action"):
-        contribute_factory(W, 2, n, 0, mode)(
-            ids, jac, weight, response, direction, partial
-        )
-        actual = partial.numpy()
-        for wi in range(W):
-            for ji, (H, f) in enumerate(references[wi]):
-                ref = f if mode == "init" else H @ p[:, :, wi].ravel()
-                np.testing.assert_allclose(
-                    actual[wi, 2 * ji : 2 * ji + 2, :6].ravel(),
-                    ref,
-                    rtol=1e-4,
-                    atol=0.03,
-                )
-                if mode == "init":
-                    for side in range(2):
-                        block = H[6 * side : 6 * side + 6, 6 * side : 6 * side + 6]
-                        np.testing.assert_allclose(
-                            actual[wi, 2 * ji + side, 6:],
-                            block[np.triu_indices(6)],
-                            rtol=1e-4,
-                            atol=0.03,
-                        )
+    actual, offdiagonal = partial.numpy(), cross.numpy()
+    for wi in range(W):
+        for ji, (H, f) in enumerate(references[wi]):
+            reconstructed = np.zeros((12, 12))
+            np.testing.assert_allclose(
+                actual[wi, 2 * ji : 2 * ji + 2, :6].ravel(),
+                f,
+                rtol=1e-4,
+                atol=0.03,
+            )
+            for side in range(2):
+                block = np.zeros((6, 6))
+                block[np.triu_indices(6)] = actual[wi, 2 * ji + side, 6:]
+                block += np.triu(block, 1).T
+                reconstructed[6 * side : 6 * side + 6, 6 * side : 6 * side + 6] = block
+            reconstructed[:6, 6:] = offdiagonal[wi, ji]
+            reconstructed[6:, :6] = offdiagonal[wi, ji].T
+            np.testing.assert_allclose(reconstructed, H, rtol=1e-4, atol=0.03)
+            np.testing.assert_allclose(
+                reconstructed @ p[:, wi], H @ p[:, wi], rtol=1e-4, atol=0.03
+            )
+    for mode in ("begin", "dual", "commit"):
+        kernel = state_factory(mode)
+        kernel(*arguments_for(kernel, owner, operands))
+    assert not diag.numpy().any()
+    for wi in range(W):
+        for ji, j in enumerate(joints):
+            C = joint_geometry(j, poses[wi].numpy())[0]
+            np.testing.assert_allclose(error.numpy()[wi, ji], C, rtol=3e-5, atol=2e-7)
+            np.testing.assert_allclose(
+                lam.numpy()[wi, ji],
+                gpu_lam[wi, ji] * j.warmstart + j.stiffness * C,
+                rtol=3e-5,
+                atol=0.02,
+            )
     result = dict(
         status="pass",
         derivative_max=max(errors),
         kinds=[j.kind for j in joints],
         worlds=W,
-        gpu_jacobian_rhs_diagonal_action=True,
+        gpu_rhs_diagonal_cross_action=True,
     )
     Path("results/robot-articulation").mkdir(parents=True, exist_ok=True)
     Path("results/robot-articulation/joint-oracle.json").write_text(

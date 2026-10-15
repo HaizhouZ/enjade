@@ -7,7 +7,12 @@ from vertex_lab.aot.declarations import variants
 from vertex_lab.common.arguments import argument
 from vertex_lab.common.fields import Field
 from vertex_lab.model.body_dat import curve_fraction
-from vertex_lab.model.body_state import body_point, body_state_point
+from vertex_lab.model.body_state import (
+    body_point,
+    body_state_point,
+    declare_update,
+    update_block,
+)
 from vertex_lab.model.data import BODY_TRANSITION_NAMES, BodyState, BodySurface
 from vertex_lab.solver.data import SoftState
 
@@ -195,32 +200,27 @@ def dual_transition_program(mode, threads):
         planes = argument("planes", T.int32)
         layout = T.make_tensor(state.integers.access_ptr("rw"), (ni,), "int32")
         with T.Kernel(worlds, threads=threads) as w:
-            for v in T.Parallel(threads):
-                if v < n:
-                    dual_state_point(
-                        state,
-                        layout,
-                        mode,
-                        planes,
-                        v,
-                        w,
-                    )
-            # Status writes from vertex publication precede pose validity checks.
-            T.sync_threads()
-            for body in T.Parallel(threads):
-                if body < bodies:
-                    body_state_point(
-                        body_state,
-                        state.scalars,
-                        Displacement,
-                        state.status,
-                        state.diagnostic,
-                        layout,
-                        body_mode,
-                        soft_n,
-                        body,
-                        w,
-                    )
+            soft_threads = T.ceildiv(n, 32) * 32
+            for lane in T.Parallel(threads):
+                if lane < soft_threads:
+                    if lane < n:
+                        dual_state_point(state, layout, mode, planes, lane, w)
+                else:
+                    body = lane - soft_threads
+                    if body < bodies:
+                        # Both work groups gate directly on completed PCG diagnostics.
+                        body_state_point(
+                            body_state,
+                            state.scalars,
+                            Displacement,
+                            state.status,
+                            state.diagnostic,
+                            layout,
+                            body_mode,
+                            soft_n,
+                            body,
+                            w,
+                        )
             T.sync_threads()
             if mode != "commit":
                 for p in T.Parallel(threads):
@@ -273,5 +273,50 @@ def dual_transition_program(mode, threads):
                                 p,
                                 w,
                             )
+
+    return main
+
+
+@variants(
+    *(
+        (mode,)
+        for mode in ("trial_step", "anchor_bind", "anchor_accept", "commit")
+    )
+)
+def parallel_transition_program(mode):
+    worlds, n, ni, nf, plane_storage = T.dynamic("worlds n ni nf plane_storage")
+    dimensions = dict(worlds=worlds, n=n, ni=ni, nf=nf, plane_storage=plane_storage)
+    body_mode = dict(
+        trial_step="trial",
+        anchor_bind="motion",
+        anchor_accept="anchor",
+        commit="commit",
+    )[mode]
+
+    @T.prim_func
+    def main():
+        state = SoftState.declare(dimensions)
+        update = declare_update(
+            dimensions,
+            body_mode,
+            state.scalars,
+            state.status,
+            state.diagnostic,
+        )
+        planes = argument("planes", T.int32)
+        layout = T.make_tensor(state.integers.access_ptr("rw"), (ni,), "int32")
+        with T.Kernel(update.jobs + T.ceildiv(n, 128), worlds, threads=128) as (
+            block,
+            w,
+        ):
+            if block < update.jobs:
+                update_block(
+                    update, layout, body_mode, layout[Field.soft_vertex_count], w, block
+                )
+            else:
+                for lane in T.Parallel(128):
+                    vertex = (block - update.jobs) * 128 + lane
+                    if vertex < n:
+                        dual_state_point(state, layout, mode, planes, vertex, w)
 
     return main
