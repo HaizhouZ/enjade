@@ -34,7 +34,7 @@ class RuntimeBatch:
         self.worlds = worlds
         self.size = len(worlds)
         w = worlds[0]
-        n, ni, nf, cap = (w.n, w.ni, w.nf, w.cap)
+        n, cap = w.n, w.cap
         self.args = [x.flatten(0, 1) for x in core_args]
         self.storage = {}
         for name in (
@@ -55,15 +55,6 @@ class RuntimeBatch:
             for index, item in enumerate(worlds):
                 setattr(item, name, all_values[index])
             setattr(self, name, all_values.flatten(0, 1))
-        self.material_state = bind(
-            load_kernel("model.material_tables.material_state_program", 256),
-            views={0: (self.size, ni), 1: (self.size, nf), 2: (self.size, n, 3)},
-            scalars=(
-                len(w.model.data["tri_indices"]),
-                len(w.model.data["edge_indices"]),
-                len(w.model.data["tet_indices"]),
-            ),
-        )
         self.trees = []
         for index, (kind, nn, lengths) in enumerate(w.tree_specs):
             nodes = gpu.stack([x.trees[index][0] for x in worlds])
@@ -103,9 +94,6 @@ class RuntimeBatch:
         self.cache_slack, self.cache_capacity = cache_slack, cache_capacity
         self.search_cache = None
         self.plane_store = self.contact_slots = None
-
-    def prepare_material(self):
-        self.material_state(*self.args[:3])
 
     def health(self):
         self.health_kernel(

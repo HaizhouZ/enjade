@@ -69,7 +69,7 @@ def measure(a):
     sim.step()  # Compile before profiling.
     rt.synchronize()
     if not a.matrix:
-        rt.cu.cudaProfilerStart()
+        rt.profiler(True)
     # One eager step gives direct NVTX stage-to-launch attribution.
     with rt.trace("measure/eager"):
         sim.step()
@@ -79,7 +79,7 @@ def measure(a):
             sim.step()
     rt.synchronize()
     if not a.matrix:
-        rt.cu.cudaProfilerStop()
+        rt.profiler(False)
     result = dict(
         worlds=a.worlds,
         bodies=a.bodies,

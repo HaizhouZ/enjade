@@ -1,3 +1,4 @@
+# ruff: noqa: E402
 """Execute an existing end-to-end check with compiler imports/processes forbidden."""
 
 import importlib.abc
@@ -6,12 +7,10 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
-from cuda.bindings import runtime as cu
 
 library, script = sys.argv[1:3]
 os.environ["VERTEX_KERNEL_LIBRARY"] = str(Path(library).resolve())
 sys.path.insert(0, "src")
-assert int(cu.cudaFree(0)[0]) == 0
 
 
 class NoCompiler(importlib.abc.MetaPathFinder):
@@ -28,6 +27,9 @@ def no_process(*args, **kwargs):
 
 
 sys.meta_path.insert(0, NoCompiler())
+from vertex_lab.common import runtime as gpu
+
+gpu.device_properties()
 subprocess.Popen = no_process
 sys.argv = sys.argv[2:]
 runpy.run_path(script, run_name="__main__")

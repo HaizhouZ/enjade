@@ -5,6 +5,7 @@ import importlib.abc
 import gc
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples")]
@@ -12,7 +13,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples")]
 
 class NoFramework(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split(".")[0] in ("torch", "tilelang", "tvm"):
+        if fullname.split(".")[0] in ("torch", "tilelang", "tvm", "cuda"):
             raise ImportError("Forbidden runtime dependency: " + fullname)
 
 
@@ -23,6 +24,18 @@ from vertex_lab.common import runtime as gpu
 from vertex_lab.common.packing import snapshot_storages
 from vertex_lab.solver.runtime import Simulation
 from franka_cloth import build
+
+
+# The complete regression below must also work without the profiling extra.
+with patch.object(gpu, "distribution", side_effect=gpu.PackageNotFoundError):
+    with gpu.trace("optional marker"):
+        assert gpu._nvtx() is None
+
+properties = gpu.device_properties()
+assert properties.max_threads_per_block > 0
+assert properties.multi_processor_count > 0
+free, total = gpu.memory_info()
+assert 0 < free <= total
 
 
 def no_interop(*args, **kwargs):
@@ -96,6 +109,57 @@ view.allocation.fill_(11)
 graph.replay()
 np.testing.assert_array_equal(result.numpy(), np.full_like(source, 11))
 
+# TVM owns graph destruction and must discard both parent and conditional bodies
+# after a Python exception, preserving the original exception and stream state.
+aborted = gpu.Graph()
+child = gpu.Stream()
+before_abort = result.numpy()
+try:
+    aborted.replay()
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("An uncaptured graph was launched")
+try:
+    with aborted.capture():
+        with gpu.conditional("If", child):
+            result.fill_(29)
+            raise ValueError("capture aborted by caller")
+except ValueError as error:
+    assert str(error) == "capture aborted by caller"
+else:
+    raise AssertionError("Capture swallowed the caller's exception")
+assert gc.isenabled()
+for candidate in (aborted.stream, child):
+    with gpu.stream(candidate):
+        assert not gpu.is_current_stream_capturing()
+np.testing.assert_array_equal(result.numpy(), before_abort)
+with aborted.capture():
+    with gpu.conditional("If", child):
+        result.fill_(13)
+aborted.replay()
+np.testing.assert_array_equal(result.numpy(), np.full_like(source, 13))
+
+invalidated = gpu.Graph()
+try:
+    with invalidated.capture():
+        gpu.synchronize()  # Device synchronization is forbidden during capture.
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("Invalid capture synchronization was accepted")
+with gpu.stream(invalidated.stream):
+    assert not gpu.is_current_stream_capturing()
+with invalidated.capture():
+    result.fill_(17)
+invalidated.replay()
+np.testing.assert_array_equal(result.numpy(), np.full_like(source, 17))
+
+# A single strided outer row is contiguous; zero-fill must also work for FP64.
+wide = gpu.full((2, 8), 0, dtype="float64")
+wide[:1, :3].zero_()
+np.testing.assert_array_equal(wide.numpy(), np.zeros((2, 8)))
+
 saved = snapshot_storages([view, view.allocation, view.T])
 assert len(saved) == 1
 view.fill_(0)
@@ -123,7 +187,9 @@ for worlds, concurrent in ((1, False), (3, True)):
     sim.enable_graph()
     sim.step()
 
-assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm") for n in sys.modules)
+assert not any(
+    n.split(".")[0] in ("torch", "tilelang", "tvm", "cuda") for n in sys.modules
+)
 print(
-    "PASS: native Tensor, aliases, streams, graph replay, reset, concurrent worlds; no Torch, compiler or DLPack"
+    "PASS: native Tensor, aliases, streams, graph replay, reset, concurrent worlds; no Torch, compiler, CUDA Python bindings or DLPack"
 )

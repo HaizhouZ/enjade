@@ -184,12 +184,23 @@ class DualStateLocalPCG:
 
     def state(self, mode):
         with gpu.trace("stage/dual_state/" + mode):
-            self.states[mode](*self.state_args)
+            if self.q.numel():
+                self.states[mode](*self.state_args)
 
     def transition(self, mode):
         bodies = self.bodies
         if bodies is None:
             self.state(mode)
+            return
+        if not self.q.numel():
+            bodies.state(
+                dict(
+                    trial_step="trial",
+                    anchor_bind="motion",
+                    anchor_accept="anchor",
+                    commit="commit",
+                )[mode]
+            )
             return
         program, args = self.transitions[mode]
         with gpu.trace("stage/dual_state/transition_" + mode):
@@ -238,7 +249,8 @@ class DualStateLocalPCG:
             if self.bodies is not None:
                 self.bodies.publish(self.bodies.trial, self.trial)
             self.complete.plane.counts.zero_()
-            self.completion["prediction"](*self.complete.args)
+            if self.q.numel():
+                self.completion["prediction"](*self.complete.args)
             self.trial.copy_(self.q)
             self.advance_anchor(first=True)
             if hasattr(self, "outer_gate"):
@@ -349,6 +361,10 @@ def rebuild_solver(simulation):
 
 def has_mesh_contact_pairs(model):
     """Conservative proof: soft vertices or any unfiltered body pair need search."""
+    if not model.contact.self_contact or (
+        not len(model.collision_triangles) and not len(model.collision_edges)
+    ):
+        return False
     if model.soft_vertex_count:
         return True
     excluded = {
@@ -356,6 +372,11 @@ def has_mesh_contact_pairs(model):
         for joint in model.joints
         if joint.parent >= 0 and not joint.collide_connected
     }
+    pairs = model.data.get("excluded_body_pairs", ())
+    if len(pairs):
+        # Input topology metadata, never read during graph execution.
+        pairs = pairs.numpy() if hasattr(pairs, "numpy") else pairs
+        excluded.update(tuple(sorted(map(int, pair))) for pair in pairs)
     return any(
         (a, b) not in excluded
         for a in range(len(model.bodies))

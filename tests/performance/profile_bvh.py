@@ -89,12 +89,12 @@ def main():
     for _ in range(100):
         graph.replay()
     gpu.synchronize()
-    gpu.checked(gpu.cu.cudaProfilerStart())
+    gpu.profiler(True)
     for repeat in range(args.repeats):
         with gpu.trace(f"measure/bvh/{args.kind}/{repeat}"):
             graph.replay()
         gpu.synchronize()
-    gpu.checked(gpu.cu.cudaProfilerStop())
+    gpu.profiler(False)
     import json
 
     result = dict(

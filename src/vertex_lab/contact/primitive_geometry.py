@@ -304,6 +304,7 @@ def emit_primitive_dat(acceptance, state, left, right, world):
                 acceptance,
                 world,
                 changed,
+                I,
             )
             if changed[0]:
                 active_row = T.atomic_add(acceptance.count[world], 1, return_prev=True)

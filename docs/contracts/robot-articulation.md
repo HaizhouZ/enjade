@@ -26,7 +26,7 @@ JointState拥有乘子、物理步prior坐标、已提交坐标/速度、当前�
 
 ## URDF输入
 
-加载常见tree URDF的link质量/惯量、碰撞几何与局部变换，fixed/revolute/continuous/prismatic关节；floating base由入口参数指定。URDF长度m、惯量kg m²，加载后可整体转cm。使用collision而非visual网格求接触。固定link先做刚性合并与平行轴惯量合并，不引入多余fixed未知量；程序接口仍支持fixed约束。无几何的固定world根可映射为世界，每个动态合并组需显式提供有效质量/惯量与collision几何。静态合并组无惯量时使用不进入未知方程的正定存储占位值。URDF limit按照用户要求不作为限制执行；不将其effort/velocity字段当隐含饱和。mimic/transmission等未实现扩展须拒绝而不是静默删除。关节驱动由调用者显式设置。资源路径必须解析到实际文件，package路径由明确映射给出，缺失即报错。
+加载常见tree URDF的link质量/惯量、碰撞几何与局部变换，fixed/revolute/continuous/prismatic关节；floating base由入口参数指定。URDF长度m、惯量kg m²，加载后可整体转cm。使用collision而非visual网格求接触。固定link先做刚性合并与平行轴惯量合并，不引入多余fixed未知量；程序接口仍支持fixed约束。无几何的固定world根可映射为世界，每个动态合并组需显式提供有效质量/惯量；允许没有collision几何，仍参与惯性、关节与驱动，表面数组为空，不创建替代碰撞点或虚假三角形。场景可以仅包含这种刚体而没有几何顶点。静态合并组无惯量时使用不进入未知方程的正定存储占位值。URDF limit按照用户要求不作为限制执行；不将其effort/velocity字段当隐含饱和。mimic/transmission等未实现扩展须拒绝而不是静默删除。关节驱动由调用者显式设置。资源路径必须解析到实际文件，package路径由明确映射给出，缺失即报错。
 
 ## 验收
 
@@ -49,3 +49,27 @@ prismatic 沿 parent frame 的 z 轴平移。图内无 Python FK、参考回读�
 
 刚体状态声明与更新辅助函数由既有刚体生命周期组件统一拥有；只传递消费者使用的
 字段。删除主机端无效转发及不可达完成分支不改变设备阶段、同步和物理状态顺序。
+
+`load_urdf(..., self_collision=False)` disables pairs within that robot instance;
+contact with soft bodies and external objects remains enabled. The resulting
+model carries explicit excluded body pairs through cloning and save/load. This
+uses the same exclusion mechanism as non-colliding connected joints.
+
+`ContactSettings.rigid_dat=False` disables DAT acceptance constraints involving
+any rigid body, including rigid/plane constraints. Soft/soft and soft/plane DAT
+remain active. Detection, normal/friction response and joints are unchanged.
+This setting deliberately relinquishes continuous nonpenetration for interactions
+involving a rigid body; it does not claim that a soft endpoint remains certified
+against an untruncated rigid endpoint. Default is enabled.
+
+## G1 无碰撞对照条件
+
+同URDF不等于已验证的同动力学输入。参考端保留原始固定link，逐固定连接组
+独立汇总质量、质心和完整惯量，与加载结果比较；初速应在同一个合并质心处
+用Jacobian求得。输入不等价须在计时前拒绝，不以质量相等替代完整核验。
+GPU Euler实现作为性能对照；高速精度另用细分RK4参考，并核对步长细化误差。
+
+G1基准默认1ms、20 outer×10 PCG、关节罚刚度1e7、warmstart=0.95。
+罚刚度是本基准的显式数值设置，不是物理材料参数；命令行保留1e5等值的复现能力。
+不修改通用JointModel默认值，不据此宣称任意机器人或步长下AL稳定。
+分别报告关节连接残差与相对参考的运动误差，前者小不代表后者已合格。

@@ -85,12 +85,12 @@ for frame in range(1, a.frame + 1):
     if frame < a.frame:
         sim.step()
 saved = snapshot(sim, host=a.host_snapshot)
-gpu.checked(gpu.cu.cudaProfilerStart())
+gpu.profiler(True)
 for repeat in range(a.repeats):
     restore(sim, saved)
     with gpu.trace(f"measure/{label}/{a.worlds}/{repeat}"):
         sim.step()
-gpu.checked(gpu.cu.cudaProfilerStop())
+gpu.profiler(False)
 report = dict(
     worlds=a.worlds,
     variant=label,
@@ -107,7 +107,7 @@ report = dict(
     soft_vertices=m.soft_vertex_count,
     searched_triangles=len(m.collision_triangles),
     source_triangles=len(m.surface_triangles),
-    gpu_memory_used=(lambda x: x[1] - x[0])(gpu.checked(gpu.cu.cudaMemGetInfo())),
+    gpu_memory_used=(lambda x: x[1] - x[0])(gpu.memory_info()),
     contacts=[int(w.contact_slot_control[1]) for w in sim.worlds],
 )
 a.output.parent.mkdir(parents=True, exist_ok=True)

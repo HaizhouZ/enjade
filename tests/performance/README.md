@@ -9,6 +9,9 @@ root containing both directories; `VERTEX_KERNEL_LIBRARY` selects just the
 TileLang library for existing comparison tools. Missing artifacts fail; runtime
 compilation is disabled.
 
+NVTX stage labels are optional: install `vertex-lab[profiling]` for Nsight runs.
+Without that extra, simulation runs with no NVTX labels or NVIDIA marker library.
+
 Build both libraries and the platform wheel together:
 
 ```sh
@@ -37,6 +40,8 @@ PYTHONPATH=src .venv/bin/python tests/robot/check_parallel_updates.py
 PYTHONPATH=src .venv/bin/python tests/robot/check_joint_operator.py
 PYTHONPATH=src .venv/bin/python tests/performance/check_row_arena.py
 PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_library.py build/native/artifacts
+PYTHONPATH=src .venv/bin/python tests/performance/check_storage_kernels.py
+PYTHONPATH=src .venv/bin/python tests/performance/check_shared_atomic.py
 PYTHONPATH=src .venv/bin/python tests/performance/check_precompiled_simulation.py build/native/artifacts --grids 43 45 --worlds 8 --group-size 8
 PYTHONPATH=src .venv/bin/python tests/performance/run_precompiled.py build/native/artifacts tests/robot/check_franka_grasp.py --worlds 1 --output results/production-validation/grasp-w1.json
 PYTHONPATH=src .venv/bin/python tests/performance/run_precompiled.py build/native/artifacts tests/robot/check_franka_grasp.py --worlds 8 --output results/production-validation/grasp-w8.json
@@ -49,6 +54,13 @@ Other retained checks cover Morton/query plans, contact allocation/exterior DOFs
 scan, cache growth, residual gates and DAT bookkeeping. Original
 `tests/grasp`, `tests/body`, `tests/robot`, `tests/motosim` mathematical and scene
 checks remain; not every historical standalone numerical test is compiler-free.
+
+Storage checks cover 11 dtypes, exact value bits, unaligned offsets, strided
+aliases and captured replay. The shared atomic check is an offline compiler test:
+it verifies shared/global OR for signed/unsigned words and relaxed/ordered updates.
+For repeated identical Franka states, use `profile_scenes.py --case franka_cloth
+--prefix 29 --frames 1 --repeats 40` (prefix 299 for frame 300), with an output
+directory. Snapshot restoration and result export are outside the measured graph.
 
 The row tests cover births/retirement, same-slot reuse, clean-row address and
 rank preservation, forced growth, bounded allocation/reclaim, non-power-of-two
@@ -109,6 +121,6 @@ GPU 初始化 oracle：
 .venv/bin/python tests/performance/check_gpu_preparation.py
 ```
 
-覆盖设备排序、扫描、位模式去重、稳定中位数 BVH／层级／parents、VT 孤立点 Morton 与 EE 子树编排、异构物性和原 BSR ABI／贡献顺序、初始化分配器与 PCG 分块。生产准备禁止下载表；仅允许固定长度的容量／错误元数据。CPU oracle 仅在测试中。
+覆盖设备排序、扫描、位模式去重、稳定中位数 BVH／层级／parents、VT 孤立点 Morton 与 EE 子树编排、异构物性和原 BSR ABI／贡献顺序、PCG 分块。生产准备禁止下载表；仅允许固定长度的容量／错误元数据。CPU oracle 仅在测试中。
 
 `PYTHONPATH=src .venv/bin/python tests/performance/check_model_preparation.py` 检查参考矩阵、稳定 hinge 编号、质量和弯曲系数、接触面积及分组、四面体边界、物理空间排列、单位和多个物体，并封禁准备过程下载物理表。multiworld 核对同输入共享静态计划、不同材料分开、矩阵值和接触历史独立及 reset。

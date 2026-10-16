@@ -10,7 +10,7 @@ The user imports the installed Python package, configures a scene through the si
 
 2026-10-14 用户授权构建方案前四步。设备程序在定义旁声明支持的静态变体和编译策略；参数名和默认值由真实函数签名提取。该声明是唯一构建清单，不在运行时导入设备模块，不另设手写注册表。动态场景尺寸、物理参数和容量不形成编译键。
 
-CMake/Ninja拥有TileLang导出和原生CUDA构建的依赖关系，scikit-build-core负责wheel安装。构建输出位于build目录；已安装包从包内产物目录加载。缺少声明要求的产物、架构或ABI不匹配均报错；不隐式JIT，不生成缺内核的纯Python发布包。源码、公共设备宏、头文件、编译策略和工具链版本参与失效判断。
+CMake/Ninja拥有TileLang导出和原生后端构建的依赖关系，scikit-build-core负责wheel安装。原生后端共享库通过tilelang.contrib.cc构建，工具包库目录通过tilelang.contrib.nvcc查询；CMake保留工具包版本、头文件与链接库的依赖检查。contrib仅在离线构建时导入，不进入模拟运行时。构建输出位于build目录；已安装包从包内产物目录加载。缺少声明要求的产物、架构或ABI不匹配均报错；不隐式JIT，不生成缺内核的纯Python发布包。源码、公共设备宏、头文件、编译策略和工具链版本参与失效判断。
 
 接触、模型、装配和求解所有者分别准备自己需要的场景数据与调用实参。AOT加载器不计算任务数量、不读Field布局、不分配场景张量、不修改张量视图。删除kernel_api及旧工厂兼容接口。必要的视图/标量适配属于调用者的数据准备；不能改变浮点算式、GPU参数顺序、同步边界或设备工作量。既有GPU编译选项和298项TileLang变体首先保持一致。
 
@@ -71,7 +71,7 @@ Artifact ABI 2 includes packed exterior query IDs/count and collision masks in
 coverage checks. Older libraries are rejected explicitly to prevent silent use
 of dense vertex indexing with compact query extents. The optional absolute outer residual
 gate uses prebuilt nonlinear residual/condition kernels and CUDA conditional
-WHILE/IF graph nodes. Runtime construction depends on CUDA Python bindings, not a kernel
+WHILE/IF graph nodes. Runtime construction uses the precompiled TVM FFI device backend, not a kernel
 compiler. Thresholds, world counts, and graph conditional handles are runtime
 inputs; no scene-dependent executable is generated.
 
@@ -90,7 +90,7 @@ component contract. The artifact inventory remains four query executables.
 
 用户授权使用 TileLang 随带的原生 TVM runtime 替代 torch，并明确禁止 DLPack 互操作。原生 TVM Tensor 负责持久显存分配与数据复制，直接传入预编译内核；通过 Tensor::as_strided 创建保留所有权的元数据视图，不新增设备分配或重打包。Python 未暴露的原生视图／地址接口由离线构建的薄层导出，不引入 GPU 计算 kernel。运行时不导入 tilelang 或 tvm 编译器。
 
-基本流创建、释放、同步使用 TVM runtime；图捕获、条件图、回放和销毁由已有 CUDA bindings 集中管理。所有设备调用使用同一个当前流上下文。单 batch 不增加事件或同步，图捕获前准备所有分配和参数。生产代码不再依赖 Torch 的张量、流、图或分析标记；CPU 诊断显式导出 NumPy。模型和 Simulation 的现有用户接口保留。
+基本流创建、释放、同步使用 TVM runtime；图捕获、条件图、回放和销毁由原生 TVM FFI 扩展集中管理。所有设备调用使用同一个当前流上下文。单 batch 不增加事件或同步，图捕获前准备所有分配和参数。生产代码不再依赖 Torch 的张量、流、图或分析标记；CPU 诊断显式导出 NumPy。模型和 Simulation 的现有用户接口保留。
 
 测试、示例和诊断工具也不直接使用 Torch；GPU 夹具使用原生 Tensor，参考计算／断言使用 NumPy，内核输入快照使用 NPZ 数组与 JSON 元数据。仅保留用户明确接受的 TileLang 上游离线编译依赖，不在项目中另行依赖 Torch 或 torch-c-dlpack-ext。运行检查显式禁止 Torch 和编译器导入。
 
@@ -102,4 +102,32 @@ component contract. The artifact inventory remains four query executables.
 
 GPU preparation uses fixed block sorting before global stable merge passes. Kernel tile extent is a hardware choice, not an input-dependent executable key. Tail sentinels participate in barriers but never access key storage; original row index resolves equal keys. Sort and refit fusion must preserve the old exact output and be verified against independent CPU oracles before performance acceptance.
 
-Native storage fills of a two-dimensional 32-bit view with contiguous inner rows use a single pitched asynchronous device memset. Row pitch, view pointer offset and original value bits define the destination; padding and unrelated aliases must remain unchanged. This replaces per-row host dispatch without additional allocation, copies or arithmetic kernels. Preserve the current stream and CUDA graph capture behavior; validate aliases and captured replay.
+GPU storage fill and strided copy use precompiled TileLang kernels with runtime extents and element strides. Each contiguous or at-most-two-dimensional view is one launch; original value bits, pointer offsets and padding are preserved without temporary device storage. Contiguous copies retain the TVM runtime copy interface. Higher-rank noncontiguous views retain the existing decomposition into lower-rank views. Runtime dispatch never imports the compiler, including the first allocation and graph capture.
+
+2026-10-16 用户授权以TVM接口隐藏CUDA后端。TVM已有的设备属性与显存查询
+直接使用其runtime接口。主机graph生命周期、条件节点、TVM缺失的驻留资源属性由离线构建的
+TVM FFI runtime扩展拥有。存储计算归预编译TileLang库。
+Python不导入cuda-bindings，不公开CUDA枚举、节点结构或裸graph销毁调用。
+原生graph对象拥有图和执行实例，异常捕获应结束捕获并释放未完成对象，禁止回放
+未成功实例化的图。保留原流依赖、GPU条件WHILE/IF与同一GPU调用顺序；
+不得增加CPU逐步循环或设备同步，不改变物理数值kernel。底层CUDA实现仍是平台后端，
+此迁移不声称去掉CUDA依赖或实现跨硬件移植。设备intrinsic继续归AOT后端所有。
+
+NVTX是可选性能工具依赖，不是模拟安装依赖。安装profiling extra时保留阶段标记；
+未安装时trace只执行原计算，不加载NVIDIA标记库。profiler采集开关仍只供显式
+诊断使用。原生张量视图和GPU执行顺序保持；全设备同步仅作为显式诊断接口，
+不能用单流同步冒充全设备等待。
+
+2026-10-16 后续授权：预编译TileLang存储操作允许替代原生填充/带pitch复制，
+条件是位模式、步长、边界与当前流语义保持，且性能比较通过。维度、步长和
+填充值是运行数据，dtype为有限编译变体；不能在第一次填充或图捕获时编译。
+shared位图合并允许使用验证正确的TileLang原子接口，保持更新前后的block屏障。
+同步清理必须按执行所有权：batch子流已join至调用流后仅等待该流；DeviceRun
+结果读取等待最后一次launch的流。不得删掉跨流依赖，也不得新增每帧CPU控制。
+诊断工具若需要全设备等待，保留明确的全设备接口，不改变其语义。
+
+2026-10-16 用户授权common/aot/model源码删减：公共逐元素准备操作允许共用
+编译期工厂和类型声明，删除重复实现及不可达工具。工厂只在离线编译展开，
+保持每个原操作的参数顺序、计算顺序、线程布局、边界和零长度处理；不得增加
+设备动态分派、指针表、中间数据搬运、运行阶段或主机数值计算。模型与物理
+接口保留；不以移动源码或压缩排版达成删减。

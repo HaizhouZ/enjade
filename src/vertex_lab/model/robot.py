@@ -22,6 +22,7 @@ class RobotModel:
     body_ids: dict
     joint_ids: dict
     name: str
+    self_collision: bool = True
 
     def to_model(self, soft=None):
         """Attach to a soft scene; all outputs own independent model inputs."""
@@ -33,7 +34,14 @@ class RobotModel:
                     "URDF inputs are metres; convert the complete model afterward"
                 )
             model = soft.with_bodies(self.bodies)
-        return model.with_joints(self.joints)
+        model = model.with_joints(self.joints)
+        if not self.self_collision:
+            from itertools import combinations
+
+            model.data["excluded_body_pairs"] = np.asarray(
+                list(combinations(range(len(self.bodies)), 2)), dtype=np.int32
+            ).reshape(-1, 2)
+        return model
 
 
 def load_urdf(
@@ -47,6 +55,7 @@ def load_urdf(
     stiffness=1e5,
     length_scale=0.1,
     analytic=False,
+    self_collision=True,
 ):
     """Load collision geometry/inertia and passive joints, with explicit live drives."""
     import trimesh
@@ -119,7 +128,10 @@ def load_urdf(
         if parent not in links or child not in links or child in incoming:
             raise ValueError("URDF must be a tree of known links")
         axisnode = node.find("axis")
-        axis = vector(None if axisnode is None else axisnode.get("xyz"), [1, 0, 0])
+        axis = vector(
+            None if axisnode is None or kind == "fixed" else axisnode.get("xyz"),
+            [1, 0, 0],
+        )
         if np.linalg.norm(axis) == 0:
             raise ValueError("Zero joint axis")
         axis /= np.linalg.norm(axis)
@@ -284,10 +296,6 @@ def load_urdf(
             for name in members:
                 body_ids[name] = -1
             continue
-        if not meshes:
-            raise ValueError(
-                f"Moving fixed-link cluster {leader} requires collision geometry"
-            )
         mass = sum(row[0] for row in inertials)
         if mass <= 0:
             if not static:
@@ -307,14 +315,20 @@ def load_urdf(
                     np.dot(r, r) * np.eye(3) - np.outer(r, r)
                 )
         R = transforms[leader][:3, :3]
-        mesh = trimesh.util.concatenate(meshes)
-        # Weld coincident vertices using trimesh's mesh precision.
-        mesh.merge_vertices()
+        if meshes:
+            mesh = trimesh.util.concatenate(meshes)
+            # Weld coincident vertices using trimesh's mesh precision.
+            mesh.merge_vertices()
+            points = (np.asarray(mesh.vertices) - center) @ R
+            triangles = np.asarray(mesh.faces)
+        else:
+            points = np.empty((0, 3), np.float32)
+            triangles = np.empty((0, 3), np.int32)
         inertia_body = R.T @ Iworld @ R
         inertia_body = (inertia_body + inertia_body.T) * 0.5
         body = BodyModel(
-            (np.asarray(mesh.vertices) - center) @ R,
-            np.asarray(mesh.faces),
+            points,
+            triangles,
             mass,
             inertia_body,
             mode="static" if static else "dynamic",
@@ -358,4 +372,6 @@ def load_urdf(
                 name=name,
             )
         )
-    return RobotModel(bodies, joints, body_ids, joint_ids, root.get("name", path.stem))
+    return RobotModel(
+        bodies, joints, body_ids, joint_ids, root.get("name", path.stem), self_collision
+    )

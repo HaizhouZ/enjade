@@ -99,7 +99,7 @@ RF 默认开启，`--no-residual-forwarding` 显式关闭。RF 每帧清空、�
 
 检查抓取状态归属、动态半径绑定、接触发布和 CUDA Graph 重放。分项计时使用 Nsight，整帧 CUDA event 单列报告；不混用两种口径。
 
-运行使用原生 TVM Tensor、CUDA bindings 和安装好的原生库，不需要 Torch；TileLang 0.1.14 和 nvcc 仅用于显式离线构建，Torch 只作为 TileLang 上游的强制依赖存在。渲染需要 NumPy、Pillow、ffmpeg；交互查看需要可选的 viser。安装求解路径须在首次推进或图捕获之前完成；重置或替换模型自动按当前设置重建。
+运行使用原生 TVM Tensor、TVM FFI 设备/graph 后端和安装好的原生库，不需要 Torch；TileLang 0.1.14 和 nvcc 仅用于显式离线构建，Torch 只作为 TileLang 上游的强制依赖存在。渲染需要 NumPy、Pillow、ffmpeg；交互查看需要可选的 viser。安装求解路径须在首次推进或图捕获之前完成；重置或替换模型自动按当前设置重建。
 
 [抓取输入身份](docs/contracts/grasp-input.md) · [运行流程](docs/contracts/runtime.md) · [Local PCG](docs/contracts/local-only-pcg.md) · [双状态](docs/contracts/dual-state-local-pcg.md) · [动态半径 DAT](docs/contracts/dynamic-radius-dual-local-pcg-experiment.md) · [RF](docs/contracts/local-pcg-residual-forwarding.md) · [接触接受数学](docs/math/dual-state-dat.md)
 

@@ -123,7 +123,7 @@ class DeviceRun:
         finally:
             for target, value in saved:
                 target.copy_(value)
-        gpu.synchronize()
+        gpu.current_stream().synchronize()
         try:
             with self.graph.capture():
                 self._record(1)
@@ -169,7 +169,7 @@ class DeviceRun:
     def result(self):
         """Explicit synchronization/export boundary after a device run."""
         self._check_current()
-        gpu.synchronize()
+        self.previous_stream.synchronize()
         remaining, completed, error, failed_frame = self.state.numpy().tolist()
         self.simulation.time = completed * self.simulation.dt * self.simulation.substeps
         self.simulation.failed = bool(error)

@@ -114,9 +114,3 @@ class Library:
                 "Install a matching library build; runtime JIT is disabled."
             )
         return self[self.dispatch[key]]
-
-
-def artifact_directory():
-    from vertex_lab.aot.dispatch import artifact_directory as directory
-
-    return directory("pcg_artifacts")

@@ -3,6 +3,7 @@
 
 import tilelang.language.common as T
 
+from vertex_lab.aot.backend import set_conditional
 from vertex_lab.aot.declarations import variants
 from vertex_lab.assembly.data import PlaneState
 from vertex_lab.common.arguments import arguments, with_fields
@@ -163,9 +164,7 @@ def contact_error(x, old, normal, lam, kn, depth, relaxed, mu, error):
         value = T.abs(projected - lam[k]) / T.max(kn, 1e-30)
         error[0] = T.max(
             error[0],
-            T.if_then_else(
-                T.call_extern("bool", "isfinite", value), value, T.infinity("float32")
-            ),
+            T.if_then_else(T.isfinite(value), value, T.infinity("float32")),
         )
 
 
@@ -241,7 +240,7 @@ def outer_metrics_program(analytic=False):
                         for k in T.unroll(3):
                             r = T.abs(R[v, k, w])
                             r = T.if_then_else(
-                                T.call_extern("bool", "isfinite", r),
+                                T.isfinite(r),
                                 r,
                                 T.infinity("float32"),
                             )
@@ -261,7 +260,7 @@ def outer_metrics_program(analytic=False):
                             gap[lane] = T.max(
                                 gap[lane],
                                 T.if_then_else(
-                                    T.call_extern("bool", "isfinite", delta),
+                                    T.isfinite(delta),
                                     delta,
                                     T.infinity("float32"),
                                 ),
@@ -362,7 +361,7 @@ def outer_metrics_program(analytic=False):
                             constraint[lane] = T.max(
                                 constraint[lane],
                                 T.if_then_else(
-                                    T.call_extern("bool", "isfinite", c),
+                                    T.isfinite(c),
                                     c,
                                     T.infinity("float32"),
                                 ),
@@ -414,7 +413,7 @@ def outer_control_program():
                                 T.if_then_else(k == 1, torque_atol, gap_atol),
                             )
                             if (
-                                not T.call_extern("bool", "isfinite", Metrics[w, k])
+                                not T.isfinite(Metrics[w, k])
                                 or Metrics[w, k] > threshold
                             ):
                                 active = 1
@@ -430,11 +429,6 @@ def outer_control_program():
                     State[1] += State[0]
                     active = T.Cast("int32", State[0] != 0 and State[1] < maximum)
                 if handle != T.int64(0):
-                    T.call_extern(
-                        "void",
-                        "cudaGraphSetConditional",
-                        handle,
-                        T.Cast("uint32", active),
-                    )
+                    set_conditional(handle, T.Cast("uint32", active))
 
     return main

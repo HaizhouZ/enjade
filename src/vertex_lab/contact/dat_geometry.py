@@ -138,6 +138,7 @@ def emit_pair(
                         acceptance,
                         world,
                         changed,
+                        I,
                     )
                     if changed[0]:
                         active_row = T.atomic_add(

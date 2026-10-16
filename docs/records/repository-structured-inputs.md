@@ -707,3 +707,95 @@ AOT全量构建最初暴露MPM也调用body_coefficient，修复了共享宏接�
 | two_robot_contact | 120 | 2.0422 | 2.0159 | 1.29% |
 
 本次没有增加kernel、全局暂存/索引、浮点原子或grid同步，仍为既有BSR＋PCG路径。Franka约1.7%差异不宣称明显提速；两个慢场景的冗余装配开销显著下降。未修改MPM功能或其编译产物，未提交Git commit。
+
+
+### 撤销在线 Morton/LBVH（2026-10-16）
+
+用户明确要求“撤掉在线 Morton/LBVH，保留其他优化”。本次仅撤销在线排序与 radix 重建，恢复初始化中位数树的 refit 和按规模选择的 grow；不回退包含 TileLang PCG 的整个 7fbc8c9 提交，不修改后续装配、MPM 或 maximal 刚体优化。数学候选与 DAT 判据不变；依据 runtime-search 契约，保留初始化 GPU 构建、VT64/EE128 查询和共享数据准备。
+
+- [x] 删除在线构建入口、专属内核、scratch、可变拓扑快照与专属测试；恢复静态树更新。
+- [x] 重新生成完整 AOT 清单，确认在线内核不再发布，其他优化保留。
+- [x] 验证 GPU 准备、大小树更新、候选覆盖、多 world 和完整 Franka 2fold。
+- [x] 对照修改前后完整轨迹和 timing，记录差异与限制。
+
+修改前源码为 0546071；本轮基线、测试和性能产物位于 build/search-rollback/。
+
+实施：恢复固定中位数拓扑的逐层 refit；恢复原 shared 小树/独立祖先大树 grow 调度；保留 VT64/EE128、方向过滤、GPU 初始化、缓存/身份/装配/PCG。查询表恢复不可变共享，删除 OnlineMorton 及六类专属 AOT 操作（15 个变体）；419→404 变体，所有保留二进制 sha256 与撤回前完全相同（artifact-diff.json）。共用 Order 的 packed 排序仍被 MPM 使用，只删除在线编码专用 initializer 钩子，不回退公共排序优化。
+
+完整 Franka2fold（1260帧、20×5、RF）修改前后 error=0。positions/poses/controls/joint_states/joint_errors/body_contacts/plane_load 全部逐位一致；body_loads/body_forces 的并行统计归约最大绝对差 7.62939453125e-6 N，不改变求解状态（trajectory-diff.json）。after/calls.json 中无 Morton/radix 调用。
+
+验证命令：
+- `PYTHONPATH=src .venv/bin/python tests/performance/check_grow_warp.py`：大小树独立 bounds/dirty oracle，1/17/512叶、W1/W8、异构节点映射、曲线与线性、部分/停用更新。
+- `.venv/bin/python tests/performance/check_gpu_preparation.py`：排序、初始化中位数树/层级/parents、查询计划、异构物性/装配、分配器通过，禁止表回读。
+- `.venv/bin/python tests/performance/check_precompiled_library.py build/native/artifacts`：404个原生变体加载，W1–16候选穷举及材料/平面/关节oracle通过，运行期无编译器或子进程。
+- `.venv/bin/python tests/performance/profile_scenes.py --case franka_2fold --record --output build/search-rollback/after`：完整轨迹对照。
+
+构建时首次误将输出目录写为 build/native，随后中止并删除误生成文件，改为 build/native/artifacts 完成构建。一次库检查也因同一路径错误未执行；已在正确目录重跑通过。此前初始化/grow测试使用原库；保留内核字节完全一致，最终仍重新核对当前库。
+
+最终复验：新增 refit 独立 oracle 覆盖预测/outer、线性/曲线、W1/W8、1/17/512叶，所有叶/内部包围盒逐位一致且末层清零 query sizes；两种 grow 同样通过。当前完整库下重新执行初始化检查通过，Ruff/diff检查通过。
+
+性能：同一进程两个独立Simulation，同一当前 maximal/装配/TileLang PCG，各完整预热1260帧后按AB/BA/AB交错三次，自动GPU频率，GPU graph总时间除以1260。LBVH均值8.08333、中位8.06932 ms/帧；恢复refit均值8.35579、中位8.40290 ms/帧。当前基线本次均值慢3.37%，不能复用旧基线的“无明显差异”作为本轮测量结论，也不宣传撤回提高速度。该撤回按用户明确指令保留；全部六次运行error=0。原始依据interleaved.{nsys-rep,sqlite,timing.json}、interleaved-status.json，诊断前版代码与库只留在build/search-rollback，不进入生产。未新增生产兼容开关，未提交。
+
+### 2026-10-16 源码体积审计
+
+用户指出代码由约18000行增至26000行。本轮只核对体积/增长与重复实现，
+不修改数学、生产算法或删除功能，不压行。
+- [x] 同口径统计当前src及可追溯提交。
+- [x] 给出源码证据支持的重复实现位置。
+- [ ] 对应用户所指18000行节点；当前尚未识别，不能伪造8000行来源分解。
+
+口径：src下.py/.cc/.cpp/.cu/.cuh/.h物理行，含空行注释，不含测试/文档/build。
+当前29036：model9870、contact7967、solver4282、assembly3512、common2723、
+aot681及顶层1。4390c9c为26477，7fbc8c9为27195，ba36c40为27511，
+ae0b26b为29010，HEAD0546071为29212。当前较最近提交净减少176行，
+不等于长期复杂度问题已解决。9个preparation文件合计4325行；不能全部视为冗余。
+
+|id|severity|finding|evidence|suggested action|done-status|user-action|
+|---|---|---|---|---|---|---|
+|SIZE-01|P2|相同逐元素类型转换分别实现|model/preparation_kernels.py:16 cast_program、assembly/preparation_kernels.py:494 cast_ids_program|统一公共转换工厂，保留有限dtype变体和零长度语义，验证生成代码及调用数|done|y|
+|SIZE-02|P2|一维整数gather是已有通用gather的特例，却单独实现|contact/preparation_kernels.py:145、model/preparation_kernels.py:855|统一公共索引读取实现，1D只使用元数据view，不增加搬运/同步|done|y|
+|SIZE-03|P2|初始化序列重复实现|common/preparation_kernels.py:68 order_program、model/preparation_kernels.py:46 range_program|统一范围生成，反序为编译/运行参数，保留原launch语义|done|y|
+|SIZE-04|P2|接触源码仍显著超过用户曾给出的3000行预算|当前contact7967物理行|单独列检测、DAT、身份维护等职责及共用几何，先证明可合并处；不能仅移动文件冒充达标|open||
+
+这些是可确认的审查项，不证明全部增长都是重复，也不授权改物理或以降低性能换行数。
+
+### 2026-10-16 执行common/aot/model删减
+用户明确要求“就是common+aot/model增加的多 想办法大删”。授权删冗余实现和包装，
+不删除物理功能、不压行、不挪到其他目录伪造下降，不改变GPU执行与20×5/RF预算。
+- [x] 合并基础GPU准备操作及逐元素kernel重复启动结构，移除无消费者工具。
+- [x] 收敛重复分配/绑定和模型准备代码；范围以实际净删减为准。
+- [x] 对照原产物参数/线程布局、初始化oracle、完整Franka2fold和原口径性能。
+- [x] 汇报各目录净行数和仍未合并内容。
+基线源码及426变体产物保存在build/source-cleanup/before-{src,native}。
+参考precompiled-simulation-library、vocabulary；本轮不改变数学公式。
+
+本轮实际净删673物理行（含空行注释），29036→28363；不含测试/文档/build。
+
+|目录|修改前|修改后|净删|
+|---|---:|---:|---:|
+|common|2723|2356|367|
+|model|9870|9614|256|
+|aot|681|675|6|
+|其余生产目录|15762|15718|44|
+
+- 删除无消费者的旧逐顶点tet/bending/membrane包装、旧elastic_action及inverse3，旧material_state_program及无人调用的运行入口；膜测试改为生产BSR的membrane_factors/factor_add/inverse_row，保留FP64能量/梯度、切向/法向及退化几何oracle。
+- 33个工厂的逐元素启动模板共享编译期实现；转换/gather/range各只保留一套。无运行期结构体、设备分派、中间搬运或新同步。空结果由既有主机形状检查跳过；补齐gather零宽度的空结果处理。
+- 删除CPU/GPU两套Model数值校验，GPU单一路径保留形状、二值mask、整数DAT组及代表元检查；原始文件的非标准整数/布尔数组按上传表示转换后在GPU校验。公共分配拼接复用，packed字段名从原ABI定义派生；映射与基线完全相等。
+- 全库426→423变体。407个保留变体编译输入指纹不变；其余7个为scale/incidence的局部变量命名与validate二值检查。所有生产求解内核指纹不变。保留准备工厂除validate外PrimFunc结构等价；7个改归属工厂与原函数结构等价。
+
+验证产物均在build/source-cleanup：model-test（包括新增host/device校验、multiworld共享/隔离）、gpu-test、native-test（禁止Torch/编译器/CUDA Python/DLPack）、precompiled-test（2 worlds）、mpm-test、storage-test（11dtype、空输出、尾部、重复索引、转换边界）、membrane-test（214组，含64组旋转共线）通过；Ruff及diff空白检查通过。
+
+完整Franka2fold旧/新各1260帧，原20×5/RF、W1、error=0。positions/poses/controls/joint_states/joint_errors/body_contacts/plane_load逐位相等；body_loads/body_forces统计最大差7.62939453125e-6 N，不能宣称全部导出数组逐位一致。自动GPU频率，分别3次完整运行，Nsight graph总时长除1260：旧均值8.44169、新8.32184 ms/帧；中位8.48021→8.32388。分进程顺序测量，约1.4%差异不作为明确提速证据。未使用普通Franka第30/300帧混充此基准。
+
+失败/调整记录：结构体声明放入逐元素宏会违反T.Arg顶层要求，该尝试已全部撤回；旧膜测试隐式np.asarray(GPU Tensor)失效，改为检查已有显式导出。直接调用零长range内核被编译器化简为零grid，测试改为验证实际公共API的跳过语义，未新增kernel修补路径。旧分配器测试在改前源码/库同样断言失败（根值0 vs3），用户明确要求删除；仅删除该段，保留PCG分工等其余测试。该断言差异未查明，不算修复生产分配器。
+
+剩余限制：本轮没有把代码恢复到18000行，亦没有完成contact的3000行目标；GPU初始化/材料和物理实现仍占model主体。没有移动遗留实现到测试里伪造净减，没有修改物理参数或求解预算，未提交commit。
+
+### 2026-10-16 清理并提交当前改动
+
+用户要求“清理改动然后提交”。提交范围为当前已授权工作区：静态BVH恢复、无碰撞几何刚体与碰撞开关、TileLang/TVM运行后端整理、源码删减，以及对应测试、G1/OBB实验和记录。实验仍独立于生产；build/results等产物不入库。
+
+- [x] 检查全部73个改动Python文件语法与Ruff，清理失效引用、构建依赖和空行。
+- [x] 删除runtime_support对未使用CUDA driver库的构建依赖；保留实际使用的cudart依赖并重建通过。
+- [x] 最终库检查423变体、无几何刚体/URDF开关、软体/刚体DAT开关回归通过；上一轮完整Franka2fold证据继续有效，未改数值实现。
+- [x] 详细提交说明区分生产变更、独立实验和未解决问题；不把删除分配器测试称为修复，不把既有MPM oracle失败或G1精度问题称为通过。

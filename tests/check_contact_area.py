@@ -14,7 +14,7 @@ from vertex_lab.contact.contact_state import build_contact_areas
 from vertex_lab.model.cloth import rectangular_cloth_mesh
 from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.model import ContactSettings
-from vertex_lab.common.packing import incidence
+from vertex_lab.model.preparation import incidence
 
 
 def fixture(duplicate):

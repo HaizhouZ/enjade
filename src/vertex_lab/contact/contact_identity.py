@@ -4,6 +4,7 @@
 
 import tilelang.language.common as T
 
+from vertex_lab.aot.backend import atomic_cas
 from vertex_lab.aot.declarations import variants
 from vertex_lab.common.arguments import arguments, view
 from vertex_lab.common.fields import Field
@@ -248,9 +249,7 @@ def stage_response(
     inserted = T.alloc_var("bool", init=False)
     attempts = T.alloc_var("int32", init=0)
     while not found and attempts < cap:
-        prior = T.call_extern(
-            "uint64", "contact_key_cas", T.address_of(table[index]), empty, token
-        )
+        prior = atomic_cas(table[index], empty, token)
         if prior == empty or prior == token:
             found = True
             inserted = prior == empty
@@ -264,13 +263,7 @@ def stage_response(
             own = known_slot
             current = T.alloc_var(
                 "int32",
-                init=T.call_extern(
-                    "int32",
-                    "atomicCAS",
-                    T.address_of(Heads[w, 2 * cap + index]),
-                    -1,
-                    own,
-                ),
+                init=atomic_cas(Heads[w, 2 * cap + index], -1, own),
             )
             done = T.alloc_var("bool", init=current == -1 or current == own)
             while not done:
@@ -304,13 +297,7 @@ def stage_response(
                     )
                 )
                 if (own_same and not old_same) or (own_same == old_same and before):
-                    observed = T.call_extern(
-                        "int32",
-                        "atomicCAS",
-                        T.address_of(Heads[w, 2 * cap + index]),
-                        current,
-                        own,
-                    )
+                    observed = atomic_cas(Heads[w, 2 * cap + index], current, own)
                     done = observed == current
                     current = observed
                 else:

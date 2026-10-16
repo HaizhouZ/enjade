@@ -32,6 +32,7 @@ class ContactSettings:
     rest_exclusion: float = 0.0
     capacity: int = 0
     self_contact: bool = True
+    rigid_dat: bool = True
     # Negative values inherit the self-contact setting; native scene exports supply all four.
     plane_radius: float = -1.0
     plane_margin: float = -1.0
@@ -253,101 +254,9 @@ class Model:
         return copy.deepcopy(self)
 
     def validate(self):
-        from vertex_lab.common import runtime as gpu
         from vertex_lab.model.preparation import validate_model
 
-        if isinstance(self.rest, gpu.Tensor) or any(
-            isinstance(v, gpu.Tensor) for v in self.data.values()
-        ):
-            validate_model(self)
-            return
-        _ = self.units_per_meter
-        for joint in self.joints:
-            joint.validate(self.bodies)
-        self.contact.validate()
-        n = len(self.rest)
-        for key in ("particle_mass", "particle_flags"):
-            if self.data[key].shape != (n,):
-                raise ValueError(f"Invalid {key} shape")
-        if n == 0 or not np.isfinite(self.rest).all():
-            raise ValueError("Expected nonempty finite rest positions")
-        for key, width in (("tri_indices", 3), ("tet_indices", 4), ("edge_indices", 4)):
-            rows = self.data[key]
-            if (
-                rows.shape[1:] != (width,)
-                or np.any(rows >= n)
-                or np.any(rows < (-1 if key == "edge_indices" else 0))
-            ):
-                raise ValueError(f"Invalid {key}")
-            for row in rows:
-                valid = row[row >= 0]
-                if len(np.unique(valid)) != len(valid):
-                    raise ValueError(f"Repeated vertex in {key}")
-        if "collision_vertex_mask" in self.data:
-            mask = self.data["collision_vertex_mask"]
-            if mask.shape != (n,) or not np.isin(mask, (0, 1)).all():
-                raise ValueError("Invalid collision vertex mask")
-        if "dat_group" in self.data:
-            groups = self.data["dat_group"]
-            if (
-                groups.shape != (n,)
-                or groups.dtype.kind not in "iu"
-                or np.any(groups < 0)
-                or np.any(groups >= n)
-            ):
-                raise ValueError("Invalid DAT group ownership")
-            if not np.array_equal(groups[groups], groups):
-                raise ValueError(
-                    "DAT groups must point directly to representative vertices"
-                )
-        if np.any(self.data["particle_mass"] < 0):
-            raise ValueError("Negative mass")
-        if self.bodies:
-            soft = self.soft_vertex_count
-            expected = np.concatenate(
-                [np.full(soft, -1, np.int32)]
-                + [
-                    np.full(len(b.points), i, np.int32)
-                    for i, b in enumerate(self.bodies)
-                ]
-            )
-            if not np.array_equal(self.data.get("vertex_body"), expected):
-                raise ValueError(
-                    "Body proxy vertices must follow the soft vertex prefix"
-                )
-            if any(
-                np.any(self.data[k] >= soft)
-                for k in ("tri_indices", "tet_indices", "edge_indices")
-            ):
-                raise ValueError(
-                    "Rigid surface must not appear in elastic material topology"
-                )
-            if np.any(self.data["particle_mass"][soft:]) or np.any(
-                self.data["particle_flags"][soft:]
-            ):
-                raise ValueError(
-                    "Rigid proxies must not carry particle inertia or free DOFs"
-                )
-            for body in self.bodies:
-                body.validate()
-            expected_points = np.concatenate([b.world_points() for b in self.bodies])
-            if not np.allclose(
-                self.rest[soft:],
-                expected_points,
-                rtol=1e-6,
-                atol=1e-7 * self.units_per_meter,
-            ):
-                raise ValueError("Body rest proxies disagree with initial poses")
-            for rows in (self.surface_triangles, self.surface_edges[:, 2:]):
-                if np.any(rows < 0) or np.any(rows >= n):
-                    raise ValueError("Invalid body surface topology")
-        for k, v in self.data.items():
-            if not np.isfinite(v).all():
-                raise ValueError(f"Nonfinite {k}")
-        if len(self.planes) and not np.allclose(
-            np.linalg.norm(self.planes[:, :3], axis=1), 1, atol=1e-6
-        ):
-            raise ValueError("Plane normals must be unit length")
+        validate_model(self)
 
     def save(self, path):
         np.savez_compressed(

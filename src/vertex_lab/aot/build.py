@@ -23,7 +23,8 @@ def write_manifest(path, manifest):
 
 def dependency_stamp():
     import tilelang
-    from tilelang.contrib.nvcc import get_cplus_compiler, get_nvcc_compiler
+    from tilelang.contrib.cc import get_cplus_compiler
+    from tilelang.contrib.nvcc import get_nvcc_compiler
 
     digest = hashlib.sha256(sys.version.encode())
     digest.update(tilelang.__version__.encode())

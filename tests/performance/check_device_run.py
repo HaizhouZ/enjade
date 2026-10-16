@@ -269,7 +269,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--franka", type=Path)
     args = parser.parse_args()
-    check_lifecycle()
-    check_nested_worlds()
-    if args.franka:
-        check_franka(args.franka)
+    with patch.object(gpu, "synchronize", forbidden):
+        check_lifecycle()
+        check_nested_worlds()
+        if args.franka:
+            check_franka(args.franka)

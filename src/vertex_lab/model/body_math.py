@@ -119,7 +119,7 @@ def inverse6(H, inv, valid):
             for k in T.unroll(j):
                 a -= L[i, k] * L[j, k]
             if i == j:
-                if a <= 0 or not T.call_extern("bool", "isfinite", a):
+                if a <= 0 or not T.isfinite(a):
                     valid[0] = 0
                 L[i, j] = T.sqrt(T.max(a, 1e-30))
             else:

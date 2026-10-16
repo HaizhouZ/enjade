@@ -2,7 +2,6 @@
 
 from types import SimpleNamespace
 import tilelang.language as T
-from vertex_lab.aot.backend import shared_or
 from vertex_lab.aot.declarations import variants
 from vertex_lab.assembly.bsr.data import AssemblyData, dimensions as assembly_dimensions
 from vertex_lab.assembly.bsr.material import factor_add
@@ -62,15 +61,15 @@ def mark_vertex(bits, s, vertex, soft):
         for part in T.serial(4):
             node = s.mapped[vertex - capacity, part]
             if node >= 0:
-                shared_or(bits[node // 32], T.uint32(1) << (node % 32))
+                T.atomic_or(bits[node // 32], T.uint32(1) << (node % 32))
     elif vertex >= soft:
         body = s.integers[s.integers[Field.vertex_body] + vertex]
         for part in T.unroll(2):
             node = s.layout[1] + 2 * body + part
-            shared_or(bits[node // 32], T.uint32(1) << (node % 32))
+            T.atomic_or(bits[node // 32], T.uint32(1) << (node % 32))
     elif vertex >= capacity + s.ids.shape[0]:
         node = s.layout[0] + vertex - capacity - s.ids.shape[0]
-        shared_or(bits[node // 32], T.uint32(1) << (node % 32))
+        T.atomic_or(bits[node // 32], T.uint32(1) << (node % 32))
 
 
 @T.macro
@@ -89,7 +88,7 @@ def mark_contact(bits, s, slot, lane, soft):
         elif vertex >= capacity + s.ids.shape[0] and lane == 0:
             node = s.layout[0] + vertex - capacity - s.ids.shape[0]
         if node >= 0:
-            shared_or(bits[node // 32], T.uint32(1) << (node % 32))
+            T.atomic_or(bits[node // 32], T.uint32(1) << (node % 32))
 
 
 @T.macro
@@ -127,7 +126,7 @@ def support_program():
                 T.sync_threads()
                 if row < s.layout[2]:
                     if thread == 0:
-                        shared_or(bits[row // 32], T.uint32(1) << (row % 32))
+                        T.atomic_or(bits[row // 32], T.uint32(1) << (row % 32))
                     if row < s.layout[0]:
                         grid = s.grid_ids[row]
                         if thread < 27:
@@ -144,7 +143,7 @@ def support_program():
                             ):
                                 node = s.grid_map[(x * p.nn + y) * p.nn + z]
                                 if node >= 0:
-                                    shared_or(
+                                    T.atomic_or(
                                         bits[node // 32], T.uint32(1) << (node % 32)
                                     )
                         for at in T.serial(
@@ -176,7 +175,7 @@ def support_program():
                         for column in T.serial(
                             s.layout[1] + thread, s.layout[2], step=128
                         ):
-                            shared_or(bits[column // 32], T.uint32(1) << (column % 32))
+                            T.atomic_or(bits[column // 32], T.uint32(1) << (column % 32))
                         body = (row - s.layout[1]) // 2
                         for vertex in T.serial(
                             extra.soft + s.body_ranges[body] + thread // 4,
@@ -249,11 +248,7 @@ def columns_program():
                             )
                             at = T.alloc_var("int32", init=carry[0] + offsets[0])
                             while word != 0:
-                                column = (
-                                    (base + thread) * 32
-                                    + T.call_extern("int32", "__ffs", word)
-                                    - 1
-                                )
+                                column = (base + thread) * 32 + T.__ffs(word) - 1
                                 word &= word - T.uint32(1)
                                 op.metadata[at, 0] = column
                                 op.metadata[at, 1] = (9 * at) << 2

@@ -33,7 +33,7 @@ from vertex_lab.common import runtime as rt
 import numpy as np
 from vertex_lab.aot import Library
 
-rt.checked(rt.cu.cudaFree(0))
+rt.device_properties()
 assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm") for n in sys.modules)
 subprocess.Popen = no_process
 library = Library(a.library)

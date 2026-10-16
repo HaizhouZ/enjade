@@ -3,6 +3,7 @@
 
 class Field:
     vertex_count = 0
+    rigid_dat_disabled = 1
     candidate_count = 2
     contact_count = 3
     particle_flags = 4

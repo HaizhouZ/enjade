@@ -15,22 +15,17 @@ def tensor(value, dtype=None):
             return value
         result = gpu.empty(value.shape, dtype=dtype)
         if value.numel():
-            operation("cast", value.dtype, dtype)(value.view(-1), result.view(-1))
+            kernel("common.storage_kernels.cast_program", value.dtype, dtype)(
+                value.view(-1), result.view(-1)
+            )
         return result
     return gpu.tensor(value, dtype=dtype)
 
 
 def concatenate(values, axis=0):
-    values = [tensor(v) for v in values]
     if axis != 0:
         raise ValueError("Model concatenation uses the leading dimension")
-    shape = (sum(len(v) for v in values), *values[0].shape[1:])
-    result = gpu.empty(shape, dtype=values[0].dtype)
-    start = 0
-    for value in values:
-        result[start : start + len(value)].copy_(value)
-        start += len(value)
-    return result
+    return gpu.cat([tensor(v) for v in values])
 
 
 def scale(value, factor):
@@ -43,7 +38,7 @@ def scale(value, factor):
 def arange(n, *, reverse=False):
     result = gpu.empty(n, dtype=gpu.int32)
     if n:
-        operation("range")(result, int(reverse))
+        kernel("common.storage_kernels.range_program")(result, int(reverse))
     return result
 
 
@@ -183,40 +178,79 @@ def validate_array(value, *, lower=float("-inf"), upper=float("inf")):
     if not value.numel():
         return
     error = gpu.zeros(1, dtype=gpu.int32)
-    operation("validate", value.dtype)(value.contiguous().view(-1), error, lower, upper)
+    operation("validate", value.dtype)(
+        value.contiguous().view(-1), error, lower, upper, 0
+    )
     if int(error.numpy()[0]):
         raise ValueError("Invalid model array: nonfinite or out of range")
 
 
 def validate_model(model):
     n = len(model.rest)
-    if not n:
-        raise ValueError("Expected nonempty rest positions")
+    if not n and not model.bodies:
+        raise ValueError("Expected at least one vertex or body")
     model.contact.validate()
     _ = model.units_per_meter
     for body in model.bodies:
         body.validate()
     for joint in model.joints:
         joint.validate(model.bodies)
+    for key in ("collision_vertex_mask", "dat_group"):
+        if key in model.data:
+            value = model.data[key]
+            if value.shape != (n,):
+                raise ValueError(f"Invalid {key} shape")
+            if key == "dat_group" and str(value.dtype) not in (
+                "int8",
+                "uint8",
+                "int16",
+                "uint16",
+                "int32",
+                "uint32",
+                "int64",
+                "uint64",
+            ):
+                raise ValueError("DAT group ownership must use integers")
     error = gpu.zeros(1, dtype=gpu.int32)
-    operation("validate", "float32")(
-        tensor(model.rest, gpu.float32).view(-1), error, float("-inf"), float("inf")
-    )
+    if n:
+        operation("validate", "float32")(
+            tensor(model.rest, gpu.float32).view(-1),
+            error,
+            float("-inf"),
+            float("inf"),
+            0,
+        )
     if len(model.planes):
         operation("validate_planes")(tensor(model.planes, gpu.float32), error)
     for key, value in model.data.items():
-        value = tensor(value)
-        if not value.numel():
+        # Raw model files can contain small integers or binary boolean masks.
+        # Convert their upload representation, then validate on the device.
+        checked = tensor(
+            value,
+            "float64"
+            if not isinstance(value, gpu.Tensor)
+            and str(value.dtype) not in ("int32", "float32", "float64")
+            else None,
+        )
+        if not checked.numel():
             continue
         lower, upper = float("-inf"), float("inf")
         if key == "particle_mass":
             lower = 0.0
         elif key == "collision_vertex_mask":
             lower, upper = 0.0, 1.0
+        elif key == "excluded_body_pairs":
+            if value.shape[1:] != (2,) or str(value.dtype) != "int32":
+                raise ValueError("Expected int32 excluded body pairs")
+            lower, upper = 0.0, float(len(model.bodies) - 1)
         elif key == "dat_group":
             lower, upper = 0.0, float(n - 1)
-        operation("validate", value.dtype)(
-            value.contiguous().view(-1), error, lower, upper
+        operation("validate", checked.dtype)(
+            checked.contiguous().view(-1),
+            error,
+            lower,
+            upper,
+            int(key == "collision_vertex_mask"),
         )
     for key, width in (("tri_indices", 3), ("tet_indices", 4), ("edge_indices", 4)):
         rows = tensor(model.data[key], gpu.int32)
@@ -238,21 +272,24 @@ def validate_model(model):
             *(body_points(body) for body in model.bodies),
         ]
     )
-    operation("validate_ownership")(
-        tensor(
-            model.data.get("vertex_body", gpu.full(n, -1, dtype=gpu.int32)), gpu.int32
-        ),
-        tensor(ranges, gpu.int32),
-        tensor(model.data["particle_mass"], gpu.float32),
-        tensor(model.data["particle_flags"], gpu.int32),
-        tensor(model.rest, gpu.float32),
-        expected,
-        tensor(model.data.get("dat_group", arange(n)), gpu.int32),
-        error,
-        model.soft_vertex_count,
-        int("dat_group" in model.data),
-        float(1e-7 * model.units_per_meter),
-    )
+    if n:
+        operation("validate_ownership")(
+            tensor(
+                model.data.get("vertex_body", gpu.full(n, -1, dtype=gpu.int32)),
+                gpu.int32,
+            ),
+            tensor(ranges, gpu.int32),
+            tensor(model.data["particle_mass"], gpu.float32),
+            tensor(model.data["particle_flags"], gpu.int32),
+            tensor(model.rest, gpu.float32),
+            expected,
+            tensor(model.data.get("dat_group", arange(n)), gpu.int32),
+            error,
+            model.soft_vertex_count,
+            int("dat_group" in model.data),
+            float(1e-7 * model.units_per_meter),
+        )
+
     if model.bodies:
         for rows in (model.surface_triangles, model.surface_edges[:, 2:]):
             validate_array(tensor(rows, gpu.int32), lower=0, upper=n - 1)
@@ -275,6 +312,8 @@ def offset_indices(rows, offset):
 def body_points(body):
     points = tensor(body.points, gpu.float32)
     result = gpu.empty_like(points)
+    if not len(points):
+        return result
     pose = tensor([*body.translation, *body.quaternion], gpu.float32)
     dummy = gpu.empty((0, 3), dtype=gpu.int32)
     operation("append_body", "points")(points, pose, result, dummy, dummy, 0)
@@ -336,9 +375,9 @@ def gather(value, order):
     value, order = tensor(value), tensor(order, gpu.int32)
     shape = (len(order), *value.shape[1:])
     result = gpu.empty(shape, dtype=value.dtype)
-    if not len(order):
+    if not result.numel():
         return result
-    operation("gather", value.dtype)(
+    kernel("common.storage_kernels.gather_program", value.dtype)(
         value.view(len(value), -1), order, result.view(len(order), -1)
     )
     return result
@@ -348,6 +387,8 @@ def equal(first, second):
     first, second = tensor(first), tensor(second)
     if first.shape != second.shape or first.dtype != second.dtype:
         return False
+    if not first.numel():
+        return True
     error = gpu.zeros(1, dtype=gpu.int32)
     operation("equal", first.dtype)(
         first.contiguous().view(-1), second.contiguous().view(-1), error
@@ -378,6 +419,8 @@ def collision_mask(model):
 
 
 def contact_dofs(model):
+    if not len(model.rest):
+        return max(1, 6 * len(model.bodies))
     mask = collision_mask(model)
     prefix = device.scan(mask)
     counts = gpu.empty(4, dtype=gpu.int32)

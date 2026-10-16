@@ -3,65 +3,26 @@
 
 import numpy as np
 
+from vertex_lab.common.fields import Field
+
+# The preserved ABI places scalar-array offsets contiguously at 32..55.
+# Integer-array offsets occupy the listed slots; names come from one owner.
 INT = {
-    "particle_flags": 4,
-    "tri_indices": 8,
-    "tet_indices": 9,
-    "edge_indices": 10,
-    "tri_offsets": 11,
-    "tri_inc": 12,
-    "tet_offsets": 13,
-    "tet_inc": 14,
-    "edge_offsets": 15,
-    "edge_inc": 16,
-    "contact_ids": 17,
-    "contact_offsets": 18,
-    "contact_inc": 19,
-    "dat_candidates": 20,
-    "dat_vertices": 23,
-    "dat_mask": 25,
-    "contact_component": 56,
+    name: slot
+    for name, slot in vars(Field).items()
+    if isinstance(slot, int) and slot in (4, *range(8, 21), 23, 25, 56)
 }
-
-
 FLOAT = {
-    "particle_mass": 32,
-    "old_q": 33,
-    "inertia": 34,
-    "reference": 35,
-    "tri_poses": 36,
-    "tri_materials": 37,
-    "tri_areas": 38,
-    "tet_poses": 39,
-    "tet_materials": 40,
-    "edge_bending_properties": 41,
-    "edge_rest_angle": 42,
-    "edge_rest_length": 43,
-    "contact_weights": 44,
-    "contact_normals": 45,
-    "contact_params": 46,
-    "contact_slip_offset": 47,
-    "dt": 48,
-    "dat_eps": 49,
-    "dat_gamma": 50,
-    "prior_tri_metric": 51,
-    "prior_edge_angle": 52,
-    "prior_tet_state": 53,
-    "length_scale": 54,
-    "contact_area": 55,
+    name: slot
+    for name, slot in vars(Field).items()
+    if isinstance(slot, int) and 32 <= slot <= 55
 }
-
-
-def incidence(rows, n):
-    from vertex_lab.model.preparation import incidence as build
-
-    return build(rows, n)
 
 
 def pack(a, *, tet_state=True):
     from vertex_lab.common import runtime as gpu
     from vertex_lab.common import preparation as device
-    from vertex_lab.model.preparation import concatenate, operation, tensor
+    from vertex_lab.model.preparation import concatenate, incidence, operation, tensor
 
     a = dict(a)
     n = len(a["reference"])
@@ -79,7 +40,11 @@ def pack(a, *, tet_state=True):
         ] = gpu.zeros((len(a[name + "_indices"]) if enabled else 0, width))
     for name in ("tri", "tet", "edge", "contact"):
         key = name + ("_ids" if name == "contact" else "_indices")
-        a[name + "_offsets"], a[name + "_inc"] = incidence(a[key], n)
+        a[name + "_offsets"], a[name + "_inc"] = (
+            incidence(a[key], n)
+            if n
+            else (gpu.zeros(1, dtype=gpu.int32), gpu.empty(0, dtype=gpu.int32))
+        )
     tri = tensor(a.get("surface_tri_indices", a["tri_indices"]), gpu.int32)
     edge = tensor(a.get("surface_edge_indices", a["edge_indices"]), gpu.int32)
     mask, dat_mask = gpu.empty(n, dtype=gpu.int32), gpu.empty(n, dtype=gpu.int32)
@@ -97,16 +62,18 @@ def pack(a, *, tet_state=True):
         dat_mask,
         soft,
     )
-    for phase in range(4):
-        operation("pack_membership")(*inputs, phase)
+    if n:
+        for phase in range(4):
+            operation("pack_membership")(*inputs, phase)
     a["collision_vertex_mask"], a["dat_mask"] = mask, dat_mask
     metadata = gpu.zeros(4, dtype=gpu.int32)
     vertices = gpu.empty(n, dtype=gpu.int32)
     dat_vertices = gpu.zeros(n, dtype=gpu.int32)
-    operation("pack_vertices")(mask, device.scan(mask), vertices, metadata, 0)
-    operation("pack_vertices")(
-        dat_mask, device.scan(dat_mask), dat_vertices, metadata, 1
-    )
+    if n:
+        operation("pack_vertices")(mask, device.scan(mask), vertices, metadata, 0)
+        operation("pack_vertices")(
+            dat_mask, device.scan(dat_mask), dat_vertices, metadata, 1
+        )
     counts = metadata.numpy().tolist()
     a["dat_vertices"] = dat_vertices
     header = np.zeros(65, dtype=np.int32)
@@ -169,6 +136,8 @@ def topology(n, triangles, edges):
     triangles, edges = tensor(triangles, gpu.int32), tensor(edges, gpu.int32)
     if n + len(edges) + len(triangles) >= 2**31:
         raise ValueError("Contact feature IDs exceed int32")
+    if not len(edges) and not len(triangles):
+        return gpu.full(3, n, dtype=gpu.int32)
     keys = gpu.empty((len(edges), 2), dtype=gpu.uint32)
     features = gpu.empty(3 + 3 * len(triangles), dtype=gpu.int32)
     error = gpu.zeros(1, dtype=gpu.int32)

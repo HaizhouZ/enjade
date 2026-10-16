@@ -427,7 +427,7 @@ def pair_distance(
 def round_down(value):
     result = T.alloc_var("float32", init=T.float32(value))
     if T.float64(result) > value:
-        result = T.call_extern("float32", "nextafterf", result, -T.infinity("float32"))
+        result = T.nextafter(result, -T.infinity("float32"))
     return result
 
 

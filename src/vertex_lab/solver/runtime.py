@@ -64,13 +64,20 @@ def prepare_inputs(model, q, dt, capacity):
         contact_params=gpu.zeros((capacity, 7), dtype=gpu.float32),
         contact_slip_offset=gpu.zeros((capacity, 3), dtype=gpu.float32),
     )
-    if model.joints:
+    exclusions = model.data.get("excluded_body_pairs", ())
+    if model.joints or len(exclusions):
         mask = gpu.zeros((len(model.bodies), len(model.bodies)), dtype=gpu.int32)
         ids = tensor(
             [[j.parent, j.child, int(j.collide_connected)] for j in model.joints],
             gpu.int32,
         )
-        operation("collision_filter")(ids, mask)
+        if model.joints:
+            operation("collision_filter")(ids, mask)
+        if len(exclusions):
+            pairs = tensor(exclusions, gpu.int32)
+            disabled = gpu.zeros((len(pairs), 3), dtype=gpu.int32)
+            disabled[:, :2].copy_(pairs)
+            operation("collision_filter")(disabled, mask)
         a["body_collision_filter"] = mask
     ints, floats = pack(a)
     if model.analytic_collision:
@@ -85,6 +92,8 @@ def prepare_inputs(model, q, dt, capacity):
         shape_count = sum(len(b.primitives) + len(b.convex_parts) for b in model.bodies)
         if feature_base + shape_count >= 2**31:
             raise ValueError("Contact feature IDs exceed int32")
+    ints[Field.rigid_dat_disabled] = int(not model.contact.rigid_dat)
+    ints.header[Field.rigid_dat_disabled] = int(not model.contact.rigid_dat)
     ints[2:4] = 0
     ints.header[2:4] = 0
     return ints, floats
@@ -600,8 +609,6 @@ class Simulation:
         ]
         if not self.worlds:
             raise ValueError("Need at least one world")
-        if any((not w.trees for w in self.worlds)):
-            raise ValueError("Baseline requires self-contact search topology")
         self.time, self.failed = (0.0, False)
         self.graph = None
         from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
@@ -625,11 +632,11 @@ class Simulation:
 
         buckets = defaultdict(list)
         for w in self.worlds:
-            if not w.trees:
-                raise ValueError("Baseline requires self-contact search topology")
             names = ["tri_indices", "edge_indices", "tet_indices"]
             if w.model.bodies:
                 names += ["surface_tri_indices", "surface_edge_indices", "vertex_body"]
+            if "excluded_body_pairs" in w.model.data:
+                names.append("excluded_body_pairs")
             topology = concatenate(
                 [tensor(w.model.data[name], gpu.int32).view(-1) for name in names]
             )
@@ -754,7 +761,7 @@ class Simulation:
             self._advance()
         else:
             self.graph.replay()
-        gpu.synchronize()
+        gpu.current_stream().synchronize()
         elapsed = time.perf_counter() - begin
         statuses = np.concatenate(
             [batch.storage["count"].numpy()[:, 2] for batch in self.runtime_batches]
@@ -872,7 +879,7 @@ class Simulation:
         gpu.current_stream().wait_stream(stream)
         for t, x in saved:
             t.copy_(x)
-        gpu.synchronize()
+        gpu.current_stream().synchronize()
         graph = gpu.Graph()
         with graph.capture():
             self._advance()

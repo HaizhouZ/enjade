@@ -19,11 +19,7 @@ parser.add_argument("--worlds", type=int, default=1)
 parser.add_argument("--group-size", type=int, default=1)
 args = parser.parse_args()
 os.environ["VERTEX_KERNEL_LIBRARY"] = str(args.library.resolve())
-# Load the CUDA driver before forbidding subprocesses: its platform loader
-# may query ldconfig for libdl.
-from cuda.bindings import runtime as cu
-
-assert int(cu.cudaFree(0)[0]) == 0
+# Resolve native TVM runtime dependencies before forbidding subprocesses.
 
 
 class NoCompiler(importlib.abc.MetaPathFinder):
@@ -40,6 +36,9 @@ def no_process(*args, **kwargs):
 
 
 sys.meta_path.insert(0, NoCompiler())
+from vertex_lab.common import runtime as gpu
+
+gpu.device_properties()
 subprocess.Popen = no_process
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg

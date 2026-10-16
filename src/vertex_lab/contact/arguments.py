@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
-import tilelang.language.common as T
+import tilelang.language as T
 
 from vertex_lab.common.arguments import Struct, Tensor, WorldBuffers, arguments, view
 
@@ -128,14 +128,13 @@ class MotionBounds:
 
 
 def packet4(destination, source, store=False):
-    T.evaluate(
-        T.call_extern(
-            "void",
-            "contact_store4" if store else "contact_load4",
-            T.address_of(destination),
-            T.address_of(source),
-        )
-    )
+    if store:
+        value = source.buffer.vload(source.indices, "float32x4")
+        T.evaluate(T.stg128(destination, T.reinterpret(value, "uint32x4")))
+    else:
+        value = T.reinterpret(T.ldg128(source), "float32x4")
+        statement = destination.buffer.vstore(destination.indices, value)
+        T.buffer_store(statement.buffer, statement.value, statement.indices)
 
 
 @dataclass(frozen=True)

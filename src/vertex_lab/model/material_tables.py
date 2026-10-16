@@ -15,54 +15,6 @@ from vertex_lab.common.math import (
 from vertex_lab.model.data import MaterialData, MaterialHistory
 
 
-@variants((256,))
-def material_state_program(tile=256):
-    worlds, n, ni, nf = T.dynamic("worlds n ni nf")
-
-    @T.prim_func
-    def main(
-        ArgAllI: T.Tensor((worlds, ni), "int32"),
-        ArgAllF: T.Tensor((worlds, nf), "float32"),
-        AllQ: T.Tensor((worlds, n, 3), "float32"),
-        nt: T.int32,
-        ne: T.int32,
-        nz: T.int32,
-    ):
-        AllI = T.make_tensor(ArgAllI.access_ptr("rw"), (worlds * ni,), "int32")
-        AllF = T.make_tensor(ArgAllF.access_ptr("rw"), (worlds * nf,), "float32")
-        with T.Kernel(T.ceildiv(T.max(T.max(nt, ne), T.max(nz, 1)), tile), worlds) as (
-            bx,
-            world,
-        ):
-            I = T.make_tensor(AllI.access_ptr("rw", offset=world * ni), (ni,), "int32")
-            F = T.make_tensor(
-                AllF.access_ptr("rw", offset=world * nf), (nf,), "float32"
-            )
-            for j in T.Parallel(tile):
-                e = bx * tile + j
-                if e < nt:
-                    metric = T.alloc_local((3,), "float32")
-                    prior_membrane_metric(e, I, F, metric)
-                    for k in T.unroll(3):
-                        F[I[Field.prior_tri_metric] + 3 * e + k] = metric[k]
-                if e < nz:
-                    prepare_tet(e, I, F)
-                if e < ne:
-                    theta = T.alloc_local((1,), "float32")
-                    valid = T.alloc_local((1,), "int32")
-                    theta[0] = 0.0
-                    valid[0] = 0
-                    if (
-                        I[I[Field.edge_indices] + 4 * e] >= 0
-                        and I[I[Field.edge_indices] + 4 * e + 1] >= 0
-                    ):
-                        prior_bending_angle(e, I, F, theta, valid)
-                    F[I[Field.prior_edge_angle] + 2 * e] = theta[0]
-                    F[I[Field.prior_edge_angle] + 2 * e + 1] = T.float32(valid[0])
-
-    return main
-
-
 @T.macro
 def checked_float(value, Error):
     encoded = T.alloc_var("float32", init=T.float32(value))

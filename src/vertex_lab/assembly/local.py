@@ -143,7 +143,12 @@ class CompactLocal:
         def allocate(name, shape, dtype="float32"):
             if name not in self.values:
                 self.values[name] = gpu.zeros(
-                    tuple((max(1, int(x)) for x in shape)),
+                    tuple(
+                        int(x)
+                        if name in ("Q32", "PlaneState", "PlaneActive", "PlaneDepth")
+                        else max(1, int(x))
+                        for x in shape
+                    ),
                     device="cuda",
                     dtype=getattr(gpu, dtype),
                 )
@@ -180,9 +185,9 @@ class CompactLocal:
                 if name != "BendGeoIds":
                     self.values[name].copy_(data)
                 else:
-                    from vertex_lab.assembly.preparation import operation
-
-                    operation("cast_ids", dtype)(data, self.values[name])
+                    load_kernel("common.storage_kernels.cast_program", "int32", dtype)(
+                        data, self.values[name]
+                    )
         planes = plane_store.planes if plane_store is not None else 0
         self.values.update(plane_count=planes)
         if plane_store is None:

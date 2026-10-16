@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import tilelang.language as T
 from vertex_lab.aot.declarations import variants
-from vertex_lab.aot.backend import shared_or
 from vertex_lab.common.arguments import arguments
 from vertex_lab.common.fields import Field
 from vertex_lab.assembly.bsr.data import AssemblyData, dimensions
@@ -12,9 +11,7 @@ from vertex_lab.assembly.bsr.data import AssemblyData, dimensions
 
 @T.macro
 def size_order(size):
-    return T.if_then_else(
-        size <= 1, 0, 32 - T.call_extern("int32", "__clz", T.uint32(size - 1))
-    )
+    return T.if_then_else(size <= 1, 0, 32 - T.clz(T.uint32(size - 1)))
 
 
 @T.macro
@@ -263,7 +260,7 @@ def counts(s, p, layout, block, thread):
                 )
                 pending = T.alloc_var("uint32", init=T.uint32(T.ballot_sync(size > 0)))
                 while pending != 0:
-                    lane = T.call_extern("int32", "__ffs", pending) - 1
+                    lane = T.__ffs(pending) - 1
                     pending &= pending - T.uint32(1)
                     base = T.shfl_sync(
                         T.if_then_else(
@@ -289,7 +286,7 @@ def counts(s, p, layout, block, thread):
                 resize = vertex < layout.n and length > capacity
                 pending = T.alloc_var("uint32", init=T.uint32(T.ballot_sync(resize)))
                 while pending != 0:
-                    lane = T.call_extern("int32", "__ffs", pending) - 1
+                    lane = T.__ffs(pending) - 1
                     pending &= pending - T.uint32(1)
                     requested = T.shfl_sync(length, lane)
                     allocated[0] = 0
@@ -457,7 +454,7 @@ def order(s, p, layout, block, thread):
                 ):
                     column = s.material_cols[j]
                     if column != row:
-                        shared_or(bits[column // 32], T.uint32(1) << (column % 32))
+                        T.atomic_or(bits[column // 32], T.uint32(1) << (column % 32))
                 for at in T.serial(
                     s.contact_offsets[row] + thread,
                     s.contact_ends[row],
@@ -474,14 +471,14 @@ def order(s, p, layout, block, thread):
                             )
                             if body < 0:
                                 if vertex != row:
-                                    shared_or(
+                                    T.atomic_or(
                                         bits[vertex // 32],
                                         T.uint32(1) << (vertex % 32),
                                     )
                             else:
                                 for part in T.unroll(2):
                                     column = p.soft + 2 * body + part
-                                    shared_or(
+                                    T.atomic_or(
                                         bits[column // 32],
                                         T.uint32(1) << (column % 32),
                                     )
@@ -535,7 +532,7 @@ def prefix(s, p, layout, block, thread):
                     ),
                 )
                 while pending != 0:
-                    lane = T.call_extern("int32", "__ffs", pending) - 1
+                    lane = T.__ffs(pending) - 1
                     pending &= pending - T.uint32(1)
                     target, size, old = (
                         T.shfl_sync(row, lane),
@@ -597,9 +594,7 @@ def columns(s, p, layout, block, thread):
             block_scan(T.int32(T.popcount(word)), scan, offsets, thread, 128)
             at = T.alloc_var("int32", init=carry[0] + offsets[0])
             while word != 0:
-                column = (
-                    (base + thread) * 32 + T.call_extern("int32", "__ffs", word) - 1
-                )
+                column = (base + thread) * 32 + T.__ffs(word) - 1
                 word &= word - T.uint32(1)
                 s.metadata[at, 0] = column
                 if row < p.soft and column > row and column < p.soft:

@@ -3,6 +3,7 @@
 # ruff: noqa: E741
 import tilelang.language as T
 
+from vertex_lab.aot.backend import warp_bitor
 from vertex_lab.aot.declarations import variants
 from vertex_lab.common.arguments import view
 from vertex_lab.common.device import warp_increment
@@ -350,10 +351,8 @@ def group_scatter_program(tile=128):
                                     peers = T.match_any_sync(
                                         primary * 32 + bucket // 32, mask=active
                                     )
-                                    merged = T.call_extern(
-                                        "uint32", "__reduce_or_sync", peers, bit
-                                    )
-                                    leader = T.call_extern("int32", "__ffs", peers) - 1
+                                    merged = warp_bitor(bit, peers)
+                                    leader = T.__ffs(peers) - 1
                                     if T.get_thread_binding() % 32 == leader:
                                         T.atomic_or(
                                             Mask[w, primary, bucket // 32],

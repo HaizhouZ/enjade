@@ -139,25 +139,9 @@ def check_isolated_queries():
     )
 
 
-def check_layouts():
+def check_work_partitions():
     from vertex_lab.assembly.preparation import operation
 
-    for pool in (64, 128, 8192):
-        for occupied in (0, 8, 24, pool // 2 + 8, pool - 8, pool):
-            expected = np.full(2 * pool // 8, -1, np.int8)
-
-            def mark(node, base, span):
-                if base >= occupied:
-                    expected[node] = (span // 8).bit_length() - 1
-                elif base + span > occupied:
-                    mark(node * 2, base, span // 2)
-                    mark(node * 2 + 1, base + span // 2, span // 2)
-                    expected[node] = max(expected[node * 2], expected[node * 2 + 1])
-
-            mark(1, 0, pool)
-            actual = gpu.empty(len(expected), dtype=gpu.int8)
-            operation("arena")(actual, pool, 8, occupied)
-            np.testing.assert_array_equal(actual.numpy(), expected)
     for soft, bodies in ((0, 1), (1, 0), (95, 1), (97, 48), (2025, 10)):
         dofs = soft * 3 + bodies * 6
         units = np.r_[
@@ -194,7 +178,7 @@ def check_layouts():
                 expected_start[a:b], expected_size[a:b] = a, b - a
             np.testing.assert_array_equal(start.numpy(), expected_start)
             np.testing.assert_array_equal(size.numpy(), expected_size)
-    print("PASS GPU allocator state and unchanged PCG work partitions", flush=True)
+    print("PASS unchanged PCG work partitions", flush=True)
 
 
 def check_materials():
@@ -290,5 +274,5 @@ if __name__ == "__main__":
     check_trees()
     check_isolated_queries()
     check_materials()
-    check_layouts()
+    check_work_partitions()
     print("PASS GPU initialization; no table readback", flush=True)

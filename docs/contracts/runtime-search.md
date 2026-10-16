@@ -50,9 +50,9 @@ values; no early termination, additional read or cross-lane propagation owner.
 Leaf and parent addressing remains world-indexed, with existing
 traversal-ordered leaf maps. Queries begin after completion of the update launch.
 The cached bound, dirty mask and candidate set must match the original schedule;
-capacity/failure behavior remains unchanged. Online radix trees use this
-independent ancestor schedule at every size; their depth is not the initial
-median tree's level schedule.
+capacity/failure behavior remains unchanged. Small trees whose complete bounds
+and dirty flags fit the existing shared-memory budget use one block per world
+and the immutable level schedule; larger trees use independent ancestor walks.
 
 Large-tree extrema use sign-aware signed/unsigned integer atomics on aliases of
 the original FP32 bound storage. This is IEEE bit-order selection, not numeric
@@ -67,8 +67,9 @@ has independent ancestor walks, not same-node warp aggregation.
 entry/escape ranges during topology preparation. The resulting per-tree integer
 QueryPlan contains each original VT surface vertex / EE preorder leaf exactly
 once and VT8/EE2 subtree ranges. EE query rows additionally store one plus their
-preorder leaf-node index in the second integer column. Online Morton replaces
-the ranges and EE identities at each frame boundary, as specified below.
+preorder leaf-node index in the second integer column. Tree topology, query
+identities and subtree ranges remain immutable during simulation and may share
+preparation across matching worlds.
 Runtime traversal still evaluates the current bounds, dirty flags, motion,
 ownership and overflow conditions. Persistent directed candidate eligibility is unchanged.
 
@@ -89,8 +90,8 @@ edge leaf order. VT queries use the first incident triangle's leaf rank, with
 stable vertex-ID ties; vertices without incident triangles follow in Morton
 order. This is an execution permutation, with unchanged physical identities.
 Prepare the VT execution permutation once with topology, without per-outer
-sorting or a new executable per scene/world count. Online Morton changes tree
-leaf ownership and the matching EE permutation at the physical-frame boundary.
+sorting or a new executable per scene/world count. Leaf ownership and the
+matching EE permutation remain fixed with the prepared topology.
 
 For EE, each query owns only leaves after its own leaf in preorder. Clip each
 disjoint subtree interval's start to the node immediately following that leaf;
@@ -122,41 +123,22 @@ Historical paired artifact sets remain available as diagnostic references.
 
 ## GPU topology preparation
 
-Initial BVH and query plans are prepared on device. Preserve the existing longest-center-span axis (first axis wins ties), stable median split, preorder node IDs and escape indices. Leaf/refit levels, parent maps and query rank/subtree ranges are device outputs, never downloaded for host reconstruction. Stable ties inherit the parent's primitive order. Empty trees and isolated VT Morton ties retain their defined behavior. Host allocation uses input extents and fixed-size capacity/error metadata only. This defines the initial topology; subsequent rebuilding follows the separately authorized online Morton contract below. No per-outer sorting is added.
+Initial BVH and query plans are prepared on device. Preserve the existing longest-center-span axis (first axis wins ties), stable median split, preorder node IDs and escape indices. Leaf/refit levels, parent maps and query rank/subtree ranges are device outputs, never downloaded for host reconstruction. Stable ties inherit the parent's primitive order. Empty trees and isolated VT Morton ties retain their defined behavior. Host allocation uses input extents and fixed-size capacity/error metadata only. This topology remains fixed during simulation. No frame-start or per-outer sorting or topology rebuilding is performed.
 
-GPU topology preparation may fuse bounded subtree sorting and refit-map output into the existing level builder. Use fixed hardware tiles for block sorting, stable original-position ties, and disjoint segment ownership. Preorder leaves write their own primitive-order slot; internal refit rows follow the existing preorder at each depth. No persistent extra index or numerical change is introduced by initial preparation. Large segments retain device stable merge passes; small segments finish within their owning block. Online radix topology is a separate frame-boundary operation.
+GPU topology preparation may fuse bounded subtree sorting and refit-map output into the existing level builder. Use fixed hardware tiles for block sorting, stable original-position ties, and disjoint segment ownership. Preorder leaves write their own primitive-order slot; internal refit rows follow the existing preorder at each depth. No persistent extra index or numerical change is introduced by initial preparation. Large segments retain device stable merge passes; small segments finish within their owning block.
 
-## Online Morton ordering (authorized 2026-10-15)
+## Runtime tree updates
 
-At the existing forced frame-start refit, compute each swept leaf bound once into
-reusable scratch, sort its center by a 30-bit Morton key with primitive-ID ties
-packed together into one 64-bit word, and construct the binary radix tree using
-that complete key. Merge threads retain their own word in a
-register and load only the opposing word at each binary-search step; the same
-word is consumed by radix prefix construction. Key storage size is unchanged. Publish
-preorder nodes, parents, leaf order and matching EE identities; VT retains its
-initial neighboring-vertex execution order. Partition VT traversal into eight
-disjoint subtrees by repeatedly splitting the largest remaining subtree (stable
-preorder ties); pad unused parts with empty intervals for small trees. This
-retains subtree spatial pruning without assigning the entire cloth to one of
-the first eight radix prefixes. EE uses the root's two actual child subtrees;
-equal-count cuts inside a larger radix subtree add traversal and are not used.
-Every leaf is covered exactly once; single-leaf trees use one empty part.
-No extra bounds table, scheduling index or launch. Dirty updates
-during subsequent outer iterations reuse
-this tree and independent ancestor extrema, with the original coverage logic.
+At each forced frame-start refresh, refit swept leaf bounds in the existing
+preorder tree and union internal bounds through the prepared bottom-up levels.
+The final level also clears the query count. Subsequent outer iterations grow
+only dirty coverage using the existing small-tree shared schedule or large-tree
+ancestor schedule. Queries run after bound updates complete. Physical candidate
+identities, directed predicates, history, capacity checks and failure behavior
+are unchanged.
 
-Reuse obsolete bound storage as temporary radix topology; finish all topology
-reads before overwriting it with numeric bounds. Reuse consumed sorting keys as
-arrival counters. The second child arriving at a parent acquires the first
-child's published bounds, writes their exact union and continues upward. Release/
-acquire device atomics publish dependent bounds; no grid spin, cooperative kernel
-or host state read. Sorted leaf publication also clears query counts and updates
-subtree ranges. The existing bounds layout, physical IDs, directed predicates,
-contact history and capacity/failure behavior remain unchanged.
-
-Allocate scratch before capture. Require radix topology/parent/escape/permutation
-and bound oracles, exhaustive directed candidate coverage, heterogeneous worlds,
-complete 2fold physical validation and timing including all sorting, construction
-and publication. Report L2 sectors, registers, shared and kernel overhead; a
-Morton permutation alone is not evidence of improved traversal locality.
+No online Morton keys, sorting, radix construction, mutable query-plan copies,
+or topology snapshot buffers are allocated or launched. The initialization-only
+Morton ordering for isolated VT queries remains part of GPU preparation. Verify
+refit and both grow schedules against independent bounds/dirty oracles, directed
+query coverage on heterogeneous worlds, and the complete Franka 2fold trajectory.

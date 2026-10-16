@@ -87,9 +87,11 @@ class BodyModel:
         if self.mode not in ("dynamic", "kinematic", "static"):
             raise ValueError("Body mode must be dynamic, kinematic or static")
         if not (self.primitives or self.convex_parts) and (
-            not len(self.points) or not len(self.triangles)
+            bool(len(self.points)) != bool(len(self.triangles))
         ):
-            raise ValueError("Body needs a nonempty triangle surface")
+            raise ValueError(
+                "Body surface must have both points and triangles, or neither"
+            )
         if not np.isfinite(self.mass) or self.mass <= 0:
             raise ValueError("Body mass must be finite and positive")
         for key in (

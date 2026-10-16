@@ -173,7 +173,8 @@ class RigidBodies:
         """Shared rigid force/inverse assembly; no rigid PCG action backend."""
         if self.joints is not None:
             self.joints.state("prepare")
-        self.local_owner._run("body_chunks_init")
+        if len(self.chunks):
+            self.local_owner._run("body_chunks_init")
         self.local_owner._run("body_reduce_init")
 
     def state(self, mode):
@@ -181,6 +182,8 @@ class RigidBodies:
             self.states[mode](*self.state_args)
 
     def publish(self, pose, surface, curve=False):
+        if not self.geometry_n:
+            return
         b, local = self.batch, self.local_owner
         with gpu.trace("stage/body/curve" if curve else "stage/body/publish"):
             self.point_kernels["curve" if curve else "publish"](

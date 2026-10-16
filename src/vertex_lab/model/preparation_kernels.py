@@ -3,56 +3,18 @@
 import tilelang.language.common as T
 
 from vertex_lab.aot.declarations import variants
+from vertex_lab.common.device import elementwise
 from vertex_lab.common.arguments import arguments
 from vertex_lab.model.body_math import quaternion_matrix
-
-
-@variants(
-    ("float64", "float32"),
-    ("float32", "float64"),
-    ("int64", "int32"),
-    ("int32", "float32"),
-)
-def cast_program(source, target):
-    n = T.dynamic("n")
-
-    @T.prim_func
-    def main(A: T.Tensor((n,), source), B: T.Tensor((n,), target)):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for i in T.Parallel(128):
-                index = block * 128 + i
-                if index < n:
-                    B[index] = T.Cast(target, A[index])
-
-    return main
 
 
 @variants(("float32",), ("float64",))
 def scale_program(dtype):
     n = T.dynamic("n")
 
-    @T.prim_func
-    def main(A: T.Tensor((n,), dtype), factor: T.float64):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for i in T.Parallel(128):
-                index = block * 128 + i
-                if index < n:
-                    A[index] = A[index] * T.Cast(dtype, factor)
-
-    return main
-
-
-@variants(())
-def range_program():
-    n = T.dynamic("n")
-
-    @T.prim_func
-    def main(A: T.Tensor((n,), "int32"), reverse: T.int32):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for i in T.Parallel(128):
-                index = block * 128 + i
-                if index < n:
-                    A[index] = T.if_then_else(reverse != 0, n - 1 - index, index)
+    @elementwise(n, minimum_blocks=1)
+    def main(index, A: T.Tensor((n,), dtype), factor: T.float64):
+        A[index] = A[index] * T.Cast(dtype, factor)
 
     return main
 
@@ -61,21 +23,18 @@ def range_program():
 def incidence_program(mode):
     n, rows = T.dynamic("n rows")
 
-    @T.prim_func
+    @elementwise(rows, minimum_blocks=1)
     def main(
+        index,
         Rows: T.Tensor((rows,), "int32"),
         Keys: T.Tensor((rows, 1), "uint32"),
         Offsets: T.Tensor((n,), "int32"),
     ):
-        with T.Kernel(T.max(T.ceildiv(rows, 128), 1), threads=128) as block:
-            for i in T.Parallel(128):
-                index = block * 128 + i
-                if index < rows:
-                    vertex = Rows[index]
-                    if mode == "keys":
-                        Keys[index, 0] = T.Cast("uint32", vertex)
-                    elif vertex >= 0:
-                        T.atomic_add(Offsets[vertex + 1], 1)
+        vertex = Rows[index]
+        if mode == "keys":
+            Keys[index, 0] = T.Cast("uint32", vertex)
+        elif vertex >= 0:
+            T.atomic_add(Offsets[vertex + 1], 1)
 
     return main
 
@@ -192,32 +151,30 @@ def joint_initial_program():
 def components_program():
     vertices, triangles = T.dynamic("vertices triangles")
 
-    @T.prim_func
+    @elementwise(triangles, minimum_blocks=1)
     def main(
-        Tri: T.Tensor((triangles, 3), "int32"), Parent: T.Tensor((vertices,), "int32")
+        triangle,
+        Tri: T.Tensor((triangles, 3), "int32"),
+        Parent: T.Tensor((vertices,), "int32"),
     ):
-        with T.Kernel(T.max(T.ceildiv(triangles, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                triangle = block * 128 + lane
-                if triangle < triangles:
-                    for corner in T.unroll(1, 3):
-                        a = T.alloc_var("int32", init=Tri[triangle, 0])
-                        b = T.alloc_var("int32", init=Tri[triangle, corner])
-                        done = T.alloc_var("bool", init=False)
-                        while not done:
-                            while Parent[a] != a:
-                                a = Parent[a]
-                            while Parent[b] != b:
-                                b = Parent[b]
-                            if a == b:
-                                done = True
-                            else:
-                                high, low = T.max(a, b), T.min(a, b)
-                                old = T.atomic_min(Parent[high], low, return_prev=True)
-                                if old == high:
-                                    done = True
-                                else:
-                                    a, b = old, low
+        for corner in T.unroll(1, 3):
+            a = T.alloc_var("int32", init=Tri[triangle, 0])
+            b = T.alloc_var("int32", init=Tri[triangle, corner])
+            done = T.alloc_var("bool", init=False)
+            while not done:
+                while Parent[a] != a:
+                    a = Parent[a]
+                while Parent[b] != b:
+                    b = Parent[b]
+                if a == b:
+                    done = True
+                else:
+                    high, low = T.max(a, b), T.min(a, b)
+                    old = T.atomic_min(Parent[high], low, return_prev=True)
+                    if old == high:
+                        done = True
+                    else:
+                        a, b = old, low
 
     return main
 
@@ -226,16 +183,12 @@ def components_program():
 def component_keys_program():
     n = T.dynamic("n")
 
-    @T.prim_func
-    def main(Parent: T.Tensor((n,), "int32"), Keys: T.Tensor((n, 1), "uint32")):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    root = T.alloc_var("int32", init=index)
-                    while Parent[root] != root:
-                        root = Parent[root]
-                    Keys[index, 0] = T.uint32(root)
+    @elementwise(n, minimum_blocks=1)
+    def main(index, Parent: T.Tensor((n,), "int32"), Keys: T.Tensor((n, 1), "uint32")):
+        root = T.alloc_var("int32", init=index)
+        while Parent[root] != root:
+            root = Parent[root]
+        Keys[index, 0] = T.uint32(root)
 
     return main
 
@@ -418,22 +371,19 @@ def pack_membership_program():
 def pack_vertices_program():
     n = T.dynamic("n")
 
-    @T.prim_func
+    @elementwise(n, minimum_blocks=1)
     def main(
+        index,
         Mask: T.Tensor((n,), "int32"),
         Prefix: T.Tensor((n,), "int32"),
         Vertices: T.Tensor((n,), "int32"),
         Meta: T.Tensor((4,), "int32"),
         slot: T.int32,
     ):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    if Mask[index] != 0:
-                        Vertices[Prefix[index] - 1] = index
-                    if index == n - 1:
-                        Meta[slot] = Prefix[index]
+        if Mask[index] != 0:
+            Vertices[Prefix[index] - 1] = index
+        if index == n - 1:
+            Meta[slot] = Prefix[index]
 
     return main
 
@@ -498,13 +448,9 @@ def mesh_edges_program(mode):
 def representative_keys_program():
     n = T.dynamic("n")
 
-    @T.prim_func
-    def main(Reps: T.Tensor((n,), "int32"), Keys: T.Tensor((n, 1), "uint32")):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    Keys[index, 0] = T.uint32(Reps[index])
+    @elementwise(n, minimum_blocks=1)
+    def main(index, Reps: T.Tensor((n,), "int32"), Keys: T.Tensor((n, 1), "uint32")):
+        Keys[index, 0] = T.uint32(Reps[index])
 
     return main
 
@@ -650,24 +596,23 @@ def mesh_reference_program():
 def validate_program(dtype):
     n = T.dynamic("n")
 
-    @T.prim_func
+    @elementwise(n, minimum_blocks=1)
     def main(
+        index,
         A: T.Tensor((n,), dtype),
         Error: T.Tensor((1,), "int32"),
         lower: T.float64,
         upper: T.float64,
+        binary: T.int32,
     ):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    value = T.float64(A[index])
-                    if (
-                        not T.call_extern("bool", "isfinite", value)
-                        or value < lower
-                        or value > upper
-                    ):
-                        T.atomic_or(Error[0], 1)
+        value = T.float64(A[index])
+        if (
+            not T.isfinite(value)
+            or value < lower
+            or value > upper
+            or (binary != 0 and value != 0 and value != 1)
+        ):
+            T.atomic_or(Error[0], 1)
 
     return main
 
@@ -676,25 +621,22 @@ def validate_program(dtype):
 def validate_indices_program():
     rows, width = T.dynamic("rows width")
 
-    @T.prim_func
+    @elementwise(rows, minimum_blocks=1)
     def main(
+        index,
         Rows: T.Tensor((rows, width), "int32"),
         Error: T.Tensor((1,), "int32"),
         vertices: T.int32,
         lower: T.int32,
     ):
-        with T.Kernel(T.max(T.ceildiv(rows, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < rows:
-                    for i in T.serial(width):
-                        value = Rows[index, i]
-                        if value < lower or value >= vertices:
-                            T.atomic_or(Error[0], 1)
-                        if value >= 0:
-                            for j in T.serial(i):
-                                if Rows[index, j] == value:
-                                    T.atomic_or(Error[0], 1)
+        for i in T.serial(width):
+            value = Rows[index, i]
+            if value < lower or value >= vertices:
+                T.atomic_or(Error[0], 1)
+            if value >= 0:
+                for j in T.serial(i):
+                    if Rows[index, j] == value:
+                        T.atomic_or(Error[0], 1)
 
     return main
 
@@ -745,20 +687,17 @@ def append_body_program(mode):
 def rigid_edges_program():
     edges, corners = T.dynamic("edges corners")
 
-    @T.prim_func
+    @elementwise(edges, minimum_blocks=1)
     def main(
+        index,
         Keys: T.Tensor((corners, 2), "uint32"),
         Reps: T.Tensor((edges,), "int32"),
         Edges: T.Tensor((edges, 4), "int32"),
         offset: T.int32,
     ):
-        with T.Kernel(T.max(T.ceildiv(edges, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < edges:
-                    Edges[index, 0], Edges[index, 1] = -1, -1
-                    Edges[index, 2] = T.int32(Keys[Reps[index], 0]) + offset
-                    Edges[index, 3] = T.int32(Keys[Reps[index], 1]) + offset
+        Edges[index, 0], Edges[index, 1] = -1, -1
+        Edges[index, 2] = T.int32(Keys[Reps[index], 0]) + offset
+        Edges[index, 3] = T.int32(Keys[Reps[index], 1]) + offset
 
     return main
 
@@ -856,42 +795,18 @@ def plate_bending_program():
 
 
 @variants(("float32",), ("int32",))
-def gather_program(dtype):
-    rows, width, count = T.dynamic("rows width count")
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((rows, width), dtype),
-        Order: T.Tensor((count,), "int32"),
-        B: T.Tensor((count, width), dtype),
-    ):
-        with T.Kernel(T.max(T.ceildiv(count * width, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < count * width:
-                    B[index // width, index % width] = A[
-                        Order[index // width], index % width
-                    ]
-
-    return main
-
-
-@variants(("float32",), ("int32",))
 def equal_program(dtype):
     n = T.dynamic("n")
 
-    @T.prim_func
+    @elementwise(n, minimum_blocks=1)
     def main(
+        index,
         A: T.Tensor((n,), dtype),
         B: T.Tensor((n,), dtype),
         Error: T.Tensor((1,), "int32"),
     ):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    if A[index] != B[index]:
-                        T.atomic_or(Error[0], 1)
+        if A[index] != B[index]:
+            T.atomic_or(Error[0], 1)
 
     return main
 
@@ -900,17 +815,15 @@ def equal_program(dtype):
 def collision_filter_program():
     joints, bodies = T.dynamic("joints bodies")
 
-    @T.prim_func
+    @elementwise(joints, minimum_blocks=1)
     def main(
-        Ids: T.Tensor((joints, 3), "int32"), Filter: T.Tensor((bodies, bodies), "int32")
+        index,
+        Ids: T.Tensor((joints, 3), "int32"),
+        Filter: T.Tensor((bodies, bodies), "int32"),
     ):
-        with T.Kernel(T.max(T.ceildiv(joints, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < joints:
-                    parent, child = Ids[index, 0], Ids[index, 1]
-                    if parent >= 0 and Ids[index, 2] == 0:
-                        Filter[parent, child], Filter[child, parent] = 1, 1
+        parent, child = Ids[index, 0], Ids[index, 1]
+        if parent >= 0 and Ids[index, 2] == 0:
+            Filter[parent, child], Filter[child, parent] = 1, 1
 
     return main
 
@@ -936,15 +849,14 @@ def contact_counts_program():
 def soft_faces_program():
     n = T.dynamic("n")
 
-    @T.prim_func
+    @elementwise(n, minimum_blocks=1)
     def main(
-        Tri: T.Tensor((n, 3), "int32"), Flags: T.Tensor((n,), "int32"), soft: T.int32
+        index,
+        Tri: T.Tensor((n, 3), "int32"),
+        Flags: T.Tensor((n,), "int32"),
+        soft: T.int32,
     ):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    Flags[index] = T.int32(Tri[index, 0] < soft)
+        Flags[index] = T.int32(Tri[index, 0] < soft)
 
     return main
 
@@ -953,14 +865,10 @@ def soft_faces_program():
 def proxy_faces_program():
     n = T.dynamic("n")
 
-    @T.prim_func
-    def main(Proxies: T.Tensor((n,), "int32"), Tri: T.Tensor((n, 3), "int32")):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    for i in T.unroll(3):
-                        Tri[index, i] = Proxies[index]
+    @elementwise(n, minimum_blocks=1)
+    def main(index, Proxies: T.Tensor((n,), "int32"), Tri: T.Tensor((n, 3), "int32")):
+        for i in T.unroll(3):
+            Tri[index, i] = Proxies[index]
 
     return main
 
@@ -969,37 +877,32 @@ def proxy_faces_program():
 def collision_edges_program():
     n, corners = T.dynamic("n corners")
 
-    @T.prim_func
+    @elementwise(n, minimum_blocks=1)
     def main(
+        index,
         Edges: T.Tensor((n, 4), "int32"),
         Keys: T.Tensor((corners, 2), "uint32"),
         Order: T.Tensor((corners,), "int32"),
         Flags: T.Tensor((n,), "int32"),
         soft: T.int32,
     ):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    u, v = Edges[index, 2], Edges[index, 3]
-                    low, high = T.uint32(T.min(u, v)), T.uint32(T.max(u, v))
-                    begin = T.alloc_var("int32", init=0)
-                    end = T.alloc_var("int32", init=corners)
-                    while begin < end:
-                        middle = (begin + end) // 2
-                        row = Order[middle]
-                        before = Keys[row, 0] < low or (
-                            Keys[row, 0] == low and Keys[row, 1] < high
-                        )
-                        if before:
-                            begin = middle + 1
-                        else:
-                            end = middle
-                    found = T.alloc_var("bool", init=u < soft)
-                    if begin < corners:
-                        row = Order[begin]
-                        found = found or (Keys[row, 0] == low and Keys[row, 1] == high)
-                    Flags[index] = T.int32(found)
+        u, v = Edges[index, 2], Edges[index, 3]
+        low, high = T.uint32(T.min(u, v)), T.uint32(T.max(u, v))
+        begin = T.alloc_var("int32", init=0)
+        end = T.alloc_var("int32", init=corners)
+        while begin < end:
+            middle = (begin + end) // 2
+            row = Order[middle]
+            before = Keys[row, 0] < low or (Keys[row, 0] == low and Keys[row, 1] < high)
+            if before:
+                begin = middle + 1
+            else:
+                end = middle
+        found = T.alloc_var("bool", init=u < soft)
+        if begin < corners:
+            row = Order[begin]
+            found = found or (Keys[row, 0] == low and Keys[row, 1] == high)
+        Flags[index] = T.int32(found)
 
     return main
 
@@ -1047,30 +950,27 @@ def shape_routes_program(mode):
 def polygon_points_program():
     points, shapes = T.dynamic("points shapes")
 
-    @T.prim_func
+    @elementwise(points, minimum_blocks=1)
     def main(
+        index,
         Raw: T.Tensor((points, 3), "float32"),
         Owners: T.Tensor((points,), "int32"),
         Data: T.Tensor((shapes, 15), "float32"),
         Result: T.Tensor((points, 3), "float32"),
     ):
-        with T.Kernel(T.max(T.ceildiv(points, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < points:
-                    shape = Owners[index]
-                    for i in T.unroll(3):
-                        value = T.alloc_var("float64", init=T.float64(Raw[index, i]))
-                        if shape >= 0:
-                            value = 0
-                            for j in T.unroll(3):
-                                value += (
-                                    T.float64(Raw[index, j])
-                                    * T.float64(Data[shape, 12 + j])
-                                    * T.float64(Data[shape, 3 + 3 * i + j])
-                                )
-                            value += T.float64(Data[shape, i])
-                        Result[index, i] = T.float32(value)
+        shape = Owners[index]
+        for i in T.unroll(3):
+            value = T.alloc_var("float64", init=T.float64(Raw[index, i]))
+            if shape >= 0:
+                value = 0
+                for j in T.unroll(3):
+                    value += (
+                        T.float64(Raw[index, j])
+                        * T.float64(Data[shape, 12 + j])
+                        * T.float64(Data[shape, 3 + 3 * i + j])
+                    )
+                value += T.float64(Data[shape, i])
+            Result[index, i] = T.float32(value)
 
     return main
 
@@ -1079,47 +979,44 @@ def polygon_points_program():
 def polygon_normals_program():
     points, faces, corners = T.dynamic("points faces corners")
 
-    @T.prim_func
+    @elementwise(faces, minimum_blocks=1)
     def main(
+        index,
         Points: T.Tensor((points, 3), "float32"),
         Faces: T.Tensor((faces, 2), "int32"),
         Corners: T.Tensor((corners,), "int32"),
         Normals: T.Tensor((faces, 3), "float32"),
     ):
-        with T.Kernel(T.max(T.ceildiv(faces, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < faces:
-                    start, count = Faces[index, 0], Faces[index, 1]
-                    center = T.alloc_local((3,), "float64")
-                    normal = T.alloc_local((3,), "float64")
-                    for i in T.unroll(3):
-                        center[i], normal[i] = 0, 0
-                        h = T.alloc_var("int32", init=0)
-                        while h < count:
-                            center[i] += T.float64(Points[Corners[start + h], i])
-                            h += 1
-                        center[i] /= T.float64(T.max(count, 1))
-                    h = T.alloc_var("int32", init=0)
-                    while h < count:
-                        a, b = Corners[start + h], Corners[start + (h + 1) % count]
-                        for i in T.unroll(3):
-                            j, k = (i + 1) % 3, (i + 2) % 3
-                            normal[i] += (T.float64(Points[a, j]) - center[j]) * (
-                                T.float64(Points[b, k]) - center[k]
-                            ) - (T.float64(Points[a, k]) - center[k]) * (
-                                T.float64(Points[b, j]) - center[j]
-                            )
-                        h += 1
-                    square = T.alloc_var("float64", init=0)
-                    for i in T.unroll(3):
-                        square += normal[i] * normal[i]
-                    for i in T.unroll(3):
-                        Normals[index, i] = T.if_then_else(
-                            count > 0,
-                            T.float32(normal[i] / T.sqrt(square)),
-                            T.float32(0),
-                        )
+        start, count = Faces[index, 0], Faces[index, 1]
+        center = T.alloc_local((3,), "float64")
+        normal = T.alloc_local((3,), "float64")
+        for i in T.unroll(3):
+            center[i], normal[i] = 0, 0
+            h = T.alloc_var("int32", init=0)
+            while h < count:
+                center[i] += T.float64(Points[Corners[start + h], i])
+                h += 1
+            center[i] /= T.float64(T.max(count, 1))
+        h = T.alloc_var("int32", init=0)
+        while h < count:
+            a, b = Corners[start + h], Corners[start + (h + 1) % count]
+            for i in T.unroll(3):
+                j, k = (i + 1) % 3, (i + 2) % 3
+                normal[i] += (T.float64(Points[a, j]) - center[j]) * (
+                    T.float64(Points[b, k]) - center[k]
+                ) - (T.float64(Points[a, k]) - center[k]) * (
+                    T.float64(Points[b, j]) - center[j]
+                )
+            h += 1
+        square = T.alloc_var("float64", init=0)
+        for i in T.unroll(3):
+            square += normal[i] * normal[i]
+        for i in T.unroll(3):
+            Normals[index, i] = T.if_then_else(
+                count > 0,
+                T.float32(normal[i] / T.sqrt(square)),
+                T.float32(0),
+            )
 
     return main
 
@@ -1128,58 +1025,53 @@ def polygon_normals_program():
 def shape_radii_program():
     shapes, points = T.dynamic("shapes points")
 
-    @T.prim_func
+    @elementwise(shapes, minimum_blocks=1)
     def main(
+        index,
         Shapes: T.Tensor((shapes, 4), "int32"),
         Data: T.Tensor((shapes, 15), "float32"),
         Vertices: T.Tensor((points, 3), "float32"),
         Radii: T.Tensor((shapes,), "float32"),
     ):
-        with T.Kernel(T.max(T.ceildiv(shapes, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < shapes:
-                    kind = Shapes[index, 0]
-                    t = T.alloc_local((3,), "float64")
-                    for i in T.unroll(3):
-                        t[i] = 0
-                        for j in T.unroll(3):
-                            t[i] += T.float64(Data[index, 3 + 3 * j + i]) * T.float64(
-                                Data[index, j]
-                            )
-                    radius = T.alloc_var("float64", init=0)
-                    size0, size1 = (
-                        T.float64(Data[index, 12]),
-                        T.float64(Data[index, 13]),
-                    )
-                    if kind == 0:
-                        radius = T.sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]) + size0
-                    elif kind == 1:
-                        for i in T.unroll(3):
-                            value = T.abs(t[i]) + T.float64(Data[index, 12 + i])
-                            radius += value * value
-                        radius = T.sqrt(radius)
-                    elif kind == 2:
-                        z = T.abs(t[2]) + size1
-                        radius = T.sqrt(t[0] * t[0] + t[1] * t[1] + z * z) + size0
-                    elif kind == 3:
-                        radial = T.sqrt(t[0] * t[0] + t[1] * t[1]) + size0
-                        z = T.abs(t[2]) + size1
-                        radius = T.sqrt(radial * radial + z * z)
-                    else:
-                        vertex = T.alloc_var("int32", init=0)
-                        while vertex < Shapes[index, 3]:
-                            square = T.alloc_var("float32", init=0)
-                            for i in T.unroll(3):
-                                value = Vertices[Shapes[index, 2] + vertex, i]
-                                square += value * value
-                            radius = T.max(radius, T.float64(T.sqrt(square)))
-                            vertex += 1
-                    if kind < 4:
-                        radius *= T.float64(1.00000095367431640625)
-                    Radii[index] = T.call_extern(
-                        "float", "nextafterf", T.float32(radius), T.infinity("float32")
-                    )
+        kind = Shapes[index, 0]
+        t = T.alloc_local((3,), "float64")
+        for i in T.unroll(3):
+            t[i] = 0
+            for j in T.unroll(3):
+                t[i] += T.float64(Data[index, 3 + 3 * j + i]) * T.float64(
+                    Data[index, j]
+                )
+        radius = T.alloc_var("float64", init=0)
+        size0, size1 = (
+            T.float64(Data[index, 12]),
+            T.float64(Data[index, 13]),
+        )
+        if kind == 0:
+            radius = T.sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]) + size0
+        elif kind == 1:
+            for i in T.unroll(3):
+                value = T.abs(t[i]) + T.float64(Data[index, 12 + i])
+                radius += value * value
+            radius = T.sqrt(radius)
+        elif kind == 2:
+            z = T.abs(t[2]) + size1
+            radius = T.sqrt(t[0] * t[0] + t[1] * t[1] + z * z) + size0
+        elif kind == 3:
+            radial = T.sqrt(t[0] * t[0] + t[1] * t[1]) + size0
+            z = T.abs(t[2]) + size1
+            radius = T.sqrt(radial * radial + z * z)
+        else:
+            vertex = T.alloc_var("int32", init=0)
+            while vertex < Shapes[index, 3]:
+                square = T.alloc_var("float32", init=0)
+                for i in T.unroll(3):
+                    value = Vertices[Shapes[index, 2] + vertex, i]
+                    square += value * value
+                radius = T.max(radius, T.float64(T.sqrt(square)))
+                vertex += 1
+        if kind < 4:
+            radius *= T.float64(1.00000095367431640625)
+        Radii[index] = T.nextafter(T.float32(radius), T.infinity("float32"))
 
     return main
 
@@ -1216,11 +1108,8 @@ def shape_tags_program(mode):
                         for i in T.unroll(3):
                             value = a.Rest[proxy, i] - a.Origins[body, i]
                             square += value * value
-                        extent = T.call_extern(
-                            "float",
-                            "nextafterf",
-                            a.Radii[index] + T.sqrt(square),
-                            T.infinity("float32"),
+                        extent = T.nextafter(
+                            a.Radii[index] + T.sqrt(square), T.infinity("float32")
                         )
                         a.Tags[proxy, 0] = index + 1
                         a.Tags[proxy, 1] = T.reinterpret("int32", extent)
@@ -1255,18 +1144,15 @@ def sum_program(dtype):
 def translate_program():
     n = T.dynamic("n")
 
-    @T.prim_func
+    @elementwise(n)
     def main(
+        index,
         Q: T.Tensor((n, 3), "float64"),
         Translation: T.Tensor((3,), "float64"),
         Result: T.Tensor((n, 3), "float64"),
     ):
-        with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    for i in T.unroll(3):
-                        Result[index, i] = Q[index, i] + Translation[i]
+        for i in T.unroll(3):
+            Result[index, i] = Q[index, i] + Translation[i]
 
     return main
 
@@ -1398,42 +1284,38 @@ def reorder_extent_program():
 def reorder_keys_program():
     n = T.dynamic("n")
 
-    @T.prim_func
+    @elementwise(n)
     def main(
+        index,
         Q: T.Tensor((n, 3), "float32"),
         Parent: T.Tensor((n,), "int32"),
         Extent: T.Tensor((2, 3), "float64"),
         Keys: T.Tensor((n, 3), "uint32"),
     ):
-        with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    root = T.alloc_var("int32", init=index)
-                    while Parent[root] != root:
-                        root = Parent[root]
-                    quantized = T.alloc_local((3,), "uint64")
-                    for i in T.unroll(3):
-                        quantized[i] = T.Cast(
-                            "uint64",
-                            T.floor(
-                                (T.float64(Q[index, i]) - Extent[0, i])
-                                / T.max(Extent[1, i] - Extent[0, i], T.float64(1e-30))
-                                * T.float64(4095)
-                            ),
-                        )
-                    morton = T.alloc_var("uint64", init=0)
-                    for bit in T.serial(12):
-                        for axis in T.unroll(3):
-                            morton = morton | (
-                                ((quantized[axis] >> bit) & T.uint64(1))
-                                << (3 * bit + axis)
-                            )
-                    Keys[index, 0], Keys[index, 1], Keys[index, 2] = (
-                        T.uint32(root),
-                        T.uint32(morton >> 32),
-                        T.uint32(morton & T.uint64(0xFFFFFFFF)),
-                    )
+        root = T.alloc_var("int32", init=index)
+        while Parent[root] != root:
+            root = Parent[root]
+        quantized = T.alloc_local((3,), "uint64")
+        for i in T.unroll(3):
+            quantized[i] = T.Cast(
+                "uint64",
+                T.floor(
+                    (T.float64(Q[index, i]) - Extent[0, i])
+                    / T.max(Extent[1, i] - Extent[0, i], T.float64(1e-30))
+                    * T.float64(4095)
+                ),
+            )
+        morton = T.alloc_var("uint64", init=0)
+        for bit in T.serial(12):
+            for axis in T.unroll(3):
+                morton = morton | (
+                    ((quantized[axis] >> bit) & T.uint64(1)) << (3 * bit + axis)
+                )
+        Keys[index, 0], Keys[index, 1], Keys[index, 2] = (
+            T.uint32(root),
+            T.uint32(morton >> 32),
+            T.uint32(morton & T.uint64(0xFFFFFFFF)),
+        )
 
     return main
 
@@ -1474,13 +1356,11 @@ def remap_program(mode):
 def broadcast_program(dtype):
     rows, width = T.dynamic("rows width")
 
-    @T.prim_func
-    def main(Values: T.Tensor((width,), dtype), Result: T.Tensor((rows, width), dtype)):
-        with T.Kernel(T.max(T.ceildiv(rows * width, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < rows * width:
-                    Result[index // width, index % width] = Values[index % width]
+    @elementwise(rows * width, minimum_blocks=1)
+    def main(
+        index, Values: T.Tensor((width,), dtype), Result: T.Tensor((rows, width), dtype)
+    ):
+        Result[index // width, index % width] = Values[index % width]
 
     return main
 
@@ -1489,13 +1369,9 @@ def broadcast_program(dtype):
 def pins_program():
     pins, n = T.dynamic("pins n")
 
-    @T.prim_func
-    def main(Pins: T.Tensor((pins,), "int32"), Flags: T.Tensor((n,), "int32")):
-        with T.Kernel(T.max(T.ceildiv(pins, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < pins:
-                    Flags[Pins[index]] = 0
+    @elementwise(pins, minimum_blocks=1)
+    def main(index, Pins: T.Tensor((pins,), "int32"), Flags: T.Tensor((n,), "int32")):
+        Flags[Pins[index]] = 0
 
     return main
 
@@ -1504,24 +1380,21 @@ def pins_program():
 def planes_program(mode):
     n = T.dynamic("n")
 
-    @T.prim_func
+    @elementwise(n, minimum_blocks=1)
     def main(
+        index,
         Raw: T.Tensor((n, 4), "float64"),
         Planes: T.Tensor((n, 4), "float32"),
         factor: T.float32,
     ):
-        with T.Kernel(T.max(T.ceildiv(n, 128), 1), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    if mode == "normalize":
-                        square = T.alloc_var("float64", init=0)
-                        for i in T.unroll(3):
-                            square += Raw[index, i] * Raw[index, i]
-                        for i in T.unroll(4):
-                            Planes[index, i] = T.float32(Raw[index, i] / T.sqrt(square))
-                    else:
-                        Planes[index, 3] *= factor
+        if mode == "normalize":
+            square = T.alloc_var("float64", init=0)
+            for i in T.unroll(3):
+                square += Raw[index, i] * Raw[index, i]
+            for i in T.unroll(4):
+                Planes[index, i] = T.float32(Raw[index, i] / T.sqrt(square))
+        else:
+            Planes[index, 3] *= factor
 
     return main
 
@@ -1583,17 +1456,15 @@ def validate_ownership_program():
 def validate_planes_program():
     n = T.dynamic("n")
 
-    @T.prim_func
-    def main(Planes: T.Tensor((n, 4), "float32"), Error: T.Tensor((1,), "int32")):
-        with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    square = T.alloc_var("float32", init=0)
-                    for i in T.unroll(3):
-                        square += Planes[index, i] * Planes[index, i]
-                    if not T.abs(T.sqrt(square) - T.float32(1)) <= T.float32(1.1e-5):
-                        T.atomic_or(Error[0], 1)
+    @elementwise(n)
+    def main(
+        index, Planes: T.Tensor((n, 4), "float32"), Error: T.Tensor((1,), "int32")
+    ):
+        square = T.alloc_var("float32", init=0)
+        for i in T.unroll(3):
+            square += Planes[index, i] * Planes[index, i]
+        if not T.abs(T.sqrt(square) - T.float32(1)) <= T.float32(1.1e-5):
+            T.atomic_or(Error[0], 1)
 
     return main
 
@@ -1602,8 +1473,9 @@ def validate_planes_program():
 def drag_force_program():
     n = T.dynamic("n")
 
-    @T.prim_func
+    @elementwise(n)
     def main(
+        index,
         Q: T.Tensor((n, 3), "float32"),
         Flags: T.Tensor((n,), "int32"),
         Order: T.Tensor((n,), "int32"),
@@ -1614,16 +1486,12 @@ def drag_force_program():
         y: T.float32,
         z: T.float32,
     ):
-        with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < n:
-                    for i in T.unroll(3):
-                        value = T.alloc_var("float32", init=0)
-                        if index == Order[vertex] and (Flags[vertex] & 1) != 0:
-                            target = x if i == 0 else y if i == 1 else z
-                            value = gain * (target - Q[index, i])
-                        Force[index, i] = value
+        for i in T.unroll(3):
+            value = T.alloc_var("float32", init=0)
+            if index == Order[vertex] and (Flags[vertex] & 1) != 0:
+                target = x if i == 0 else y if i == 1 else z
+                value = gain * (target - Q[index, i])
+            Force[index, i] = value
 
     return main
 
@@ -1632,16 +1500,15 @@ def drag_force_program():
 def scale_columns_program():
     rows, width = T.dynamic("rows width")
 
-    @T.prim_func
+    @elementwise(rows)
     def main(
-        Values: T.Tensor((rows, width), "float32"), columns: T.int32, factor: T.float32
+        index,
+        Values: T.Tensor((rows, width), "float32"),
+        columns: T.int32,
+        factor: T.float32,
     ):
-        with T.Kernel(T.ceildiv(rows, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < rows:
-                    for i in T.serial(columns):
-                        Values[index, i] *= factor
+        for i in T.serial(columns):
+            Values[index, i] *= factor
 
     return main
 
@@ -1650,30 +1517,27 @@ def scale_columns_program():
 def validate_matrices_program():
     rows, width = T.dynamic("rows width")
 
-    @T.prim_func
+    @elementwise(rows)
     def main(
+        index,
         Values: T.Tensor((rows, width, width), "float32"),
         Error: T.Tensor((1,), "int32"),
     ):
-        with T.Kernel(T.ceildiv(rows, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                if index < rows:
-                    det = T.alloc_var("float32", init=0)
-                    if width == 2:
-                        det = (
-                            Values[index, 0, 0] * Values[index, 1, 1]
-                            - Values[index, 0, 1] * Values[index, 1, 0]
-                        )
-                    else:
-                        for i in T.unroll(3):
-                            j, k = (i + 1) % 3, (i + 2) % 3
-                            det += Values[index, 0, i] * (
-                                Values[index, 1, j] * Values[index, 2, k]
-                                - Values[index, 1, k] * Values[index, 2, j]
-                            )
-                    if not det > 0:
-                        T.atomic_or(Error[0], 1)
+        det = T.alloc_var("float32", init=0)
+        if width == 2:
+            det = (
+                Values[index, 0, 0] * Values[index, 1, 1]
+                - Values[index, 0, 1] * Values[index, 1, 0]
+            )
+        else:
+            for i in T.unroll(3):
+                j, k = (i + 1) % 3, (i + 2) % 3
+                det += Values[index, 0, i] * (
+                    Values[index, 1, j] * Values[index, 2, k]
+                    - Values[index, 1, k] * Values[index, 2, j]
+                )
+        if not det > 0:
+            T.atomic_or(Error[0], 1)
 
     return main
 
@@ -1702,14 +1566,7 @@ def grid_program(alternating):
                         origin = x if axis == 0 else y
                         position = T.alloc_var(
                             "float64",
-                            init=T.call_extern(
-                                "float64",
-                                "__dadd_rn",
-                                origin,
-                                T.call_extern(
-                                    "float64", "__dmul_rn", T.float64(i), step
-                                ),
-                            ),
+                            init=T.ieee_add(origin, T.ieee_mul(T.float64(i), step)),
                         )
                         if not alternating:
                             if i == resolution - 1:

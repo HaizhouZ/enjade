@@ -171,6 +171,38 @@ def invalid_inputs():
     print("PASS invalid index, repeated corner, winding and nonmanifold rejection")
 
 
+def validation_inputs():
+    model = Model.mesh(np.eye(3), [[0, 1, 2]])
+    invalid = (
+        ("collision_vertex_mask", np.array([1, 0.5, 0], np.float32)),
+        ("collision_vertex_mask", np.ones(2, np.int32)),
+        ("dat_group", np.array([1, 2, 0], np.int32)),
+        ("dat_group", np.array([0, 1, 3], np.int32)),
+        ("dat_group", np.arange(3, dtype=np.float32)),
+        ("particle_mass", np.array([1, -1, 1], np.float32)),
+        ("particle_mass", np.array([1, np.nan, 1], np.float32)),
+    )
+    for on_device in (False, True):
+        for key, value in invalid:
+            candidate = model.clone()
+            candidate.rest = host(candidate.rest)
+            candidate.data = {k: host(v) for k, v in candidate.data.items()}
+            candidate.data[key] = gpu.tensor(value) if on_device else value
+            try:
+                candidate.validate()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(("accepted invalid field", key, on_device))
+    raw = model.clone()
+    raw.rest = host(raw.rest)
+    raw.data = {k: host(v) for k, v in raw.data.items()}
+    raw.data["collision_vertex_mask"] = np.array([True, False, True])
+    raw.data["dat_group"] = np.arange(3, dtype=np.uint64)
+    raw.validate()
+    print("PASS host/device validation parity, binary masks and DAT representatives")
+
+
 def multiworld_reuse():
     from vertex_lab.model.model import cloth
     from vertex_lab.solver.runtime import Simulation
@@ -228,4 +260,5 @@ if __name__ == "__main__":
     compare_tets()
     compare_builder()
     invalid_inputs()
+    validation_inputs()
     multiworld_reuse()

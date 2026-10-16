@@ -31,7 +31,7 @@ def snapshot(sim, *, host=False):
         if storage.numel() and key not in unique:
             unique[key] = storage
     required = sum(t.numel() * t.element_size() for t in unique.values())
-    free, _ = gpu.checked(gpu.cu.cudaMemGetInfo())
+    free, _ = gpu.memory_info()
     if not host and required > free * 0.6:
         raise RuntimeError(
             f"Refusing snapshot of {required} bytes with {free} GPU bytes free"

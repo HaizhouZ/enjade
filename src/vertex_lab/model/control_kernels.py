@@ -87,10 +87,8 @@ def joint_drive_program(gravity_compensation, sampled=False, update_velocity=Tru
                     valid = drive.clock[1] + 1 < keys
                 else:
                     for key in T.serial(keys):
-                        if not T.call_extern(
-                            "bool", "isfinite", drive.keys[key]
-                        ) or not T.call_extern(
-                            "bool", "isfinite", drive.targets[key, joint]
+                        if not T.isfinite(drive.keys[key]) or not T.isfinite(
+                            drive.targets[key, joint]
                         ):
                             valid = False
                         if key > 0:

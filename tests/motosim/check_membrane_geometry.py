@@ -14,16 +14,16 @@ from vertex_lab.common import runtime as rt
 
 from vertex_lab.aot.backend import jit
 from vertex_lab.common.math import (
-    elastic_action,
     elastic_geometry,
-    inverse3,
     membrane_prepared,
 )
 from vertex_lab.common.types import LocalSystem
+from vertex_lab.assembly.bsr.material import membrane_factors, factor_add
+from vertex_lab.assembly.bsr.numeric import inverse_row
 
 
 @jit
-def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), directions=9, mu=2.0, lam=3.0):
+def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), mu=2.0, lam=3.0):
     @T.prim_func
     def main(
         X: T.Tensor((count, 3, 3), "float32"),
@@ -59,6 +59,31 @@ def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), directions=9, mu=2.0, l
                         flags=1,
                     )
                     elastic_geometry(0, x, p, geometry)
+                    elements = T.alloc_local((1, 17), "int32")
+                    aligned = T.alloc_local((3, 4), "float32")
+                    factors = T.alloc_local((32, 1), "float32")
+                    forces = T.alloc_local((9, 1), "float32")
+                    history = T.alloc_local((1, 4), "float32")
+                    for k in T.unroll(17):
+                        elements[0, k] = 0
+                    for c in T.unroll(3):
+                        elements[0, c] = c
+                        for k in T.unroll(4):
+                            aligned[c, k] = X[sample, c, k] if k < 3 else 0
+                    elements[0, 6] = 1
+                    for k in T.unroll(4):
+                        elements[0, 7 + k] = T.reinterpret(p[k], "int32")
+                        history[0, k] = 0
+                    for k in T.unroll(5):
+                        elements[0, 11 + k] = T.reinterpret(coefficients[k], "int32")
+                    elements[0, 16] = T.reinterpret(T.float32(0.5), "int32")
+                    state = SimpleNamespace(
+                        elements=elements,
+                        aligned=aligned,
+                        factors=factors,
+                        forces=forces,
+                    )
+                    membrane_factors(state, SimpleNamespace(membrane=history), 0, 0.01)
                     for i in T.unroll(8):
                         for j in T.unroll(3):
                             if (
@@ -93,22 +118,22 @@ def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), directions=9, mu=2.0, l
                         inverse = T.alloc_local((3, 3), "float32")
                         for i in T.unroll(3):
                             hessian[i, i] += 1.0
-                        inverse3(hessian, inverse)
+                        for axis in T.unroll(3):
+                            inverse_row(hessian, inverse, 0, axis)
                         for i in T.unroll(3):
                             for j in T.unroll(3):
                                 Inverse[sample, corner, i, j] = inverse[i, j]
-                        for column in T.serial(directions):
-                            direction = T.alloc_local((3, 3, 1), "float32")
-                            action = T.alloc_local((3,), "float32")
+                        for peer in T.unroll(3):
+                            block = T.alloc_local((3, 3), "float32")
                             for i in T.unroll(3):
-                                action[i] = 0
                                 for j in T.unroll(3):
-                                    direction[i, j, 0] = T.float32(3 * i + j == column)
-                            elastic_action(
-                                0, element, material, 0.01, direction, 0, action
-                            )
+                                    block[i, j] = 0
+                            factor_add(state, 0, corner, peer, block, 1)
                             for i in T.unroll(3):
-                                Matrix[sample, 3 * corner + i, column] = action[i]
+                                for j in T.unroll(3):
+                                    Matrix[sample, 3 * corner + i, 3 * peer + j] = (
+                                        block[i, j]
+                                    )
 
     return main
 
@@ -151,8 +176,8 @@ def main():
     ]
     make_check(n)(rt.tensor(x), *out)
     geo, force, diagonal, matrix, inverse = [v.numpy() for v in out]
-    for v in out:
-        assert np.isfinite(np.asarray(v)).all()
+    for v in (geo, force, diagonal, matrix, inverse):
+        assert np.isfinite(v).all()
     np.testing.assert_array_equal(geo[exact_start:, 7, 0], np.float32(1e-10))
     np.testing.assert_array_equal(geo[exact_start:, 3:5], 0)
     area_errors, force_errors, fd_errors, normal_errors = [], [], [], []

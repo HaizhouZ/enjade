@@ -1,4 +1,4 @@
-"""Native TVM tensors and streams; CUDA graph execution where TVM has no wrapper.
+"""TVM runtime tensors, streams and device-owned graph execution.
 
 Tensor views retain native storage ownership. No DLPack conversion, compiler
 imports, runtime compilation, or tensor arithmetic implementation lives here.
@@ -10,24 +10,17 @@ import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, distribution
 from numbers import Integral
 from types import SimpleNamespace
 
 import numpy as np
 import tvm_ffi
-from cuda.bindings import driver, runtime as cu
 
 from vertex_lab.aot.library import load_runtime
 
 float32, int32, int8, uint8 = "float32", "int32", "int8", "uint8"
 uint16, uint32, int64, float16 = "uint16", "uint32", "int64", "float16"
-
-
-def checked(result):
-    if int(result[0]):
-        raise RuntimeError(f"CUDA operation failed: {result[0]}")
-    values = result[1:]
-    return values[0] if len(values) == 1 else values
 
 
 @lru_cache(maxsize=None)
@@ -168,27 +161,15 @@ class Tensor(tvm_ffi.Tensor):
                 ):
                     current_stream().synchronize()
             elif (
-                self.ndim == source.ndim == 2
-                and self.strides[1] == source.strides[1] == 1
-                and self.strides[0] >= self.shape[1]
-                and source.strides[0] >= source.shape[1]
+                self.ndim <= 2
                 and self.device.dlpack_device_type() != 1
                 and source.device.dlpack_device_type() != 1
                 and self.numel()
             ):
-                descriptor = driver.CUDA_MEMCPY2D()
-                descriptor.srcMemoryType = driver.CUmemorytype.CU_MEMORYTYPE_DEVICE
-                descriptor.dstMemoryType = driver.CUmemorytype.CU_MEMORYTYPE_DEVICE
-                descriptor.srcDevice, descriptor.dstDevice = (
-                    source.data_ptr(),
-                    self.data_ptr(),
-                )
-                descriptor.srcPitch = source.strides[0] * source.element_size()
-                descriptor.dstPitch = self.strides[0] * self.element_size()
-                descriptor.WidthInBytes = self.shape[1] * self.element_size()
-                descriptor.Height = self.shape[0]
-                checked(
-                    driver.cuMemcpy2DAsync(descriptor, current_stream().cuda_stream)
+                from vertex_lab.aot.dispatch import kernel
+
+                kernel("common.storage_kernels.copy_program", self.dtype)(
+                    source._storage_matrix(), self._storage_matrix()
                 )
             elif self.numel():
                 for i in range(self.shape[0]):
@@ -213,46 +194,28 @@ class Tensor(tvm_ffi.Tensor):
             return self
         if self.device.dlpack_device_type() == 1:
             return self.copy_(np.full(self.shape, value, self.dtype))
-        if not self.is_contiguous():
-            if (
-                self.ndim == 2
-                and self.strides[-1] == 1
-                and self.strides[0] >= self.shape[1]
-                and self.element_size() == 4
-            ):
-                bits = int(np.asarray(value, dtype=self.dtype).view(np.uint32))
-                checked(
-                    driver.cuMemsetD2D32Async(
-                        self.data_ptr(),
-                        self.strides[0] * 4,
-                        bits,
-                        self.shape[1],
-                        self.shape[0],
-                        current_stream().cuda_stream,
-                    )
-                )
-            else:
-                for i in range(self.shape[0]):
-                    self[i].fill_(value)
-        elif value == 0 or self.element_size() == 1:
-            checked(
-                cu.cudaMemsetAsync(
-                    self.data_ptr(),
-                    int(value) & 255,
-                    self.numel() * self.element_size(),
-                    current_stream().cuda_stream,
+        if self.is_contiguous() or self.ndim <= 2:
+            from vertex_lab.aot.dispatch import kernel
+
+            bits = int(
+                np.asarray(value, dtype=self.dtype).view(
+                    f"int{8 * self.element_size()}"
                 )
             )
-        elif self.element_size() == 4:
-            bits = int(np.asarray(value, dtype=self.dtype).view(np.uint32))
-            checked(
-                driver.cuMemsetD32Async(
-                    self.data_ptr(), bits, self.numel(), current_stream().cuda_stream
-                )
+            kernel("common.storage_kernels.fill_program", self.dtype)(
+                self._storage_matrix(), bits
             )
         else:
-            raise TypeError("Unsupported fill dtype")
+            for i in range(self.shape[0]):
+                self[i].fill_(value)
         return self
+
+    def _storage_matrix(self):
+        if self.ndim == 2:
+            return self
+        if self.is_contiguous():
+            return self.view(1, self.numel())
+        return self._view((1, self.numel()), (0, self.strides[0]))
 
     def zero_(self):
         return self.fill_(0)
@@ -380,19 +343,35 @@ def cat(values, dim=0):
     return result
 
 
+def _device_attribute(target, kind):
+    # DeviceAttrKind comes from TVM runtime/device_api.h, not a vendor enum.
+    return native("runtime.GetDeviceAttr")(
+        target.dlpack_device_type(), target.index, kind
+    )
+
+
 @lru_cache(maxsize=None)
 def device_properties(device=None):
-    index = 0 if device is None else globals()["device"](device).index
-    props = checked(cu.cudaGetDeviceProperties(index))
+    target = globals()["device"]("cuda" if device is None else device)
+    properties = {
+        name: _device_attribute(target, kind)
+        for name, kind in (
+            ("max_threads_per_block", 1),
+            ("shared_memory_per_block", 3),
+            ("multi_processor_count", 7),
+        )
+    }
+    major, minor = map(int, _device_attribute(target, 4).split("."))
+    fields = (
+        "max_threads_per_sm",
+        "shared_memory_per_sm",
+        "shared_memory_per_block_optin",
+    )
     return SimpleNamespace(
-        multi_processor_count=props.multiProcessorCount,
-        major=props.major,
-        minor=props.minor,
-        max_threads_per_block=props.maxThreadsPerBlock,
-        max_threads_per_sm=props.maxThreadsPerMultiProcessor,
-        shared_memory_per_block=props.sharedMemPerBlock,
-        shared_memory_per_sm=props.sharedMemPerMultiprocessor,
-        shared_memory_per_block_optin=props.sharedMemPerBlockOptin,
+        major=major,
+        minor=minor,
+        **properties,
+        **dict(zip(fields, native("vertex.device_residency")(target.index))),
     )
 
 
@@ -441,24 +420,29 @@ def stream(value):
 
 
 def synchronize():
-    checked(cu.cudaDeviceSynchronize())
+    native("vertex.device_synchronize")()
+
+
+def memory_info():
+    target = current_stream().device
+    # TVM: available global memory, total global memory. Do not cache free bytes.
+    return _device_attribute(target, 15), _device_attribute(target, 14)
+
+
+def profiler(start):
+    native("vertex.profiler")(start)
 
 
 def is_current_stream_capturing():
-    return (
-        checked(cu.cudaStreamIsCapturing(current_stream().cuda_stream))
-        != cu.cudaStreamCaptureStatus.cudaStreamCaptureStatusNone
-    )
+    return native("vertex.stream_capturing")(current_stream().cuda_stream)
 
 
 class Graph:
-    """Fixed-step graph, retaining its capture stream and native graph ownership."""
+    """TVM-owned executable, retaining its capture stream and resources."""
 
     def __init__(self):
-        self._destroy_exec = cu.cudaGraphExecDestroy
-        self._destroy_graph = cu.cudaGraphDestroy
         self.stream = Stream()
-        self.graph = self.executable = None
+        self._native = native("vertex.graph")()
 
     @contextmanager
     def capture(self):
@@ -468,83 +452,51 @@ class Graph:
         gc.disable()
         try:
             with stream(self.stream):
-                checked(
-                    cu.cudaStreamBeginCapture(
-                        self.stream.cuda_stream,
-                        cu.cudaStreamCaptureMode.cudaStreamCaptureModeGlobal,
-                    )
-                )
+                self._native("begin", self.stream.cuda_stream)
                 try:
                     yield
-                finally:
-                    self.graph = checked(
-                        cu.cudaStreamEndCapture(self.stream.cuda_stream)
-                    )
-            self.executable = checked(cu.cudaGraphInstantiateWithFlags(self.graph, 0))
+                except BaseException:
+                    self._native("abort", self.stream.cuda_stream)
+                    raise
+                else:
+                    self._native("end", self.stream.cuda_stream)
         finally:
             caller.wait_stream(self.stream)
             if collect:
                 gc.enable()
 
     def replay(self):
-        checked(cu.cudaGraphLaunch(self.executable, current_stream().cuda_stream))
-
-    def __del__(self):
-        if self.executable is not None:
-            self._destroy_exec(self.executable)
-        if self.graph is not None:
-            self._destroy_graph(self.graph)
+        self._native("launch", current_stream().cuda_stream)
 
 
 @contextmanager
 def conditional(kind, capture_stream, prepare=None):
-    """Append a device-controlled conditional body to the current capture."""
+    """Append a device-controlled conditional body through the TVM backend."""
     parent = current_stream().cuda_stream
-    graph = checked(cu.cudaStreamGetCaptureInfo(parent))[2]
-    handle = checked(cu.cudaGraphConditionalHandleCreate(graph, 1, 1))
+    handle = native("vertex.conditional_handle")(parent)
     if prepare is not None:
-        prepare(int(handle))
-    dependencies = checked(cu.cudaStreamGetCaptureInfo(parent))[3]
-    params = cu.cudaGraphNodeParams()
-    params.type = cu.cudaGraphNodeType.cudaGraphNodeTypeConditional
-    params.conditional.handle = handle
-    params.conditional.type = getattr(
-        cu.cudaGraphConditionalNodeType, "cudaGraphCondType" + kind
+        prepare(handle)
+    node = native("vertex.conditional_begin")(
+        kind, parent, capture_stream.cuda_stream, handle
     )
-    params.conditional.size = 1
-    node = checked(
-        cu.cudaGraphAddNode(graph, dependencies, None, len(dependencies), params)
-    )
-    checked(
-        cu.cudaStreamBeginCaptureToGraph(
-            capture_stream.cuda_stream,
-            params.conditional.phGraph_out[0],
-            None,
-            None,
-            0,
-            cu.cudaStreamCaptureMode.cudaStreamCaptureModeRelaxed,
-        )
-    )
+    success = False
     try:
         with stream(capture_stream):
-            yield int(handle)
+            yield handle
+        success = True
     finally:
-        checked(cu.cudaStreamEndCapture(capture_stream.cuda_stream))
-    checked(
-        cu.cudaStreamUpdateCaptureDependencies(
-            parent,
-            [node],
-            None,
-            1,
-            cu.cudaStreamUpdateCaptureDependenciesFlags.cudaStreamSetCaptureDependencies,
+        native("vertex.conditional_end")(
+            parent, capture_stream.cuda_stream, node, success
         )
-    )
 
 
 @contextmanager
 def trace(name):
     # NVTX is profiling only; loading its C runtime does not affect simulation.
     lib = _nvtx()
+    if lib is None:
+        yield
+        return
     lib.nvtxRangePushA(name.encode())
     try:
         yield
@@ -554,9 +506,10 @@ def trace(name):
 
 @lru_cache(maxsize=1)
 def _nvtx():
-    from importlib.metadata import distribution
-
-    package = distribution("nvidia-nvtx")
+    try:
+        package = distribution("nvidia-nvtx")
+    except PackageNotFoundError:
+        return None
     library = next(
         path
         for path in package.files

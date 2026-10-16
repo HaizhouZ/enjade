@@ -133,7 +133,7 @@ def main():
     initial_counts = counts(pcg, args.case == "mpm")
     saved = snapshot_storages(simulation.capture_tensors() + [run.state, *run.tensors])
     gpu.synchronize()
-    gpu.checked(gpu.cu.cudaProfilerStart())
+    gpu.profiler(True)
     statuses = []
     for repeat in range(args.repeats):
         for destination, source in saved:
@@ -161,7 +161,7 @@ def main():
         comparison="Equal free DOFs; different material/contact topology, not a physics equivalence test",
     )
     (args.output / "result.json").write_text(json.dumps(result, indent=2))
-    gpu.checked(gpu.cu.cudaProfilerStop())
+    gpu.profiler(False)
     print({k: v for k, v in result.items() if k != "statuses"}, flush=True)
 
 

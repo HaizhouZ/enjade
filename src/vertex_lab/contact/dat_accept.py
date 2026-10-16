@@ -116,48 +116,53 @@ def unknown(v, I, n, bodies, out):
 
 
 @T.macro
-def accept_pair(pair, gamma, acceptance, w, changed):
+def accept_pair(pair, gamma, acceptance, w, changed, I):
     kind, c, gaps, owners = pair.kind, pair.coefficients, pair.gaps, pair.owners
     previous, next_ = acceptance.previous, acceptance.next
-    bounds = T.alloc_local((4,), "float32")
-    for h in T.unroll(4):
-        bounds[h] = 1.0
-    for h in T.unroll(4):
-        if kind != 0 or h < 3:
-            a = T.if_then_else(kind == 0, 0, h // 2)
-            b = T.if_then_else(kind == 0, h + 1, 2 + h % 2)
-            closing = T.call_extern(
-                "float32", "__fadd_ru", T.max(-c[a], 0.0), T.max(-c[b], 0.0)
-            )
-            if closing > 0:
-                budget_base = T.call_extern("float32", "__fmul_rd", gamma, gaps[h])
-                budget_open_a = T.call_extern(
-                    "float32",
-                    "__fmaf_rd",
-                    T.max(c[a], 0.0),
-                    previous[w, owners[a]],
-                    budget_base,
-                )
-                budget = T.call_extern(
-                    "float32",
-                    "__fmaf_rd",
-                    T.max(c[b], 0.0),
-                    previous[w, owners[b]],
-                    budget_open_a,
-                )
-                if budget < closing:
-                    bound = T.max(
-                        0.0, T.call_extern("float32", "__fdiv_rd", budget, closing)
-                    )
-                    if c[a] < 0:
-                        bounds[a] = T.min(bounds[a], bound)
-                    if c[b] < 0:
-                        bounds[b] = T.min(bounds[b], bound)
+    enabled = T.alloc_var("bool", init=True)
+    if I[Field.rigid_dat_disabled] != 0:
+        for h in T.unroll(4):
+            if owners[h] >= I[Field.vertex_count]:
+                enabled = False
     changed[0] = False
-    for h in T.unroll(4):
-        if bounds[h] < 1.0:
-            changed[0] = True
-            T.atomic_min(next_[w, owners[h]], bounds[h])
+    if enabled:
+        bounds = T.alloc_local((4,), "float32")
+        for h in T.unroll(4):
+            bounds[h] = 1.0
+        for h in T.unroll(4):
+            if kind != 0 or h < 3:
+                a = T.if_then_else(kind == 0, 0, h // 2)
+                b = T.if_then_else(kind == 0, h + 1, 2 + h % 2)
+                closing = T.ieee_add(
+                    T.max(-c[a], 0.0), T.max(-c[b], 0.0), rounding_mode="ru"
+                )
+                if closing > 0:
+                    budget_base = T.ieee_mul(gamma, gaps[h], rounding_mode="rd")
+                    budget_open_a = T.ieee_fmaf(
+                        T.max(c[a], 0.0),
+                        previous[w, owners[a]],
+                        budget_base,
+                        rounding_mode="rd",
+                    )
+                    budget = T.ieee_fmaf(
+                        T.max(c[b], 0.0),
+                        previous[w, owners[b]],
+                        budget_open_a,
+                        rounding_mode="rd",
+                    )
+                    if budget < closing:
+                        bound = T.max(
+                            0.0, T.ieee_fdiv(budget, closing, rounding_mode="rd")
+                        )
+                        if c[a] < 0:
+                            bounds[a] = T.min(bounds[a], bound)
+                        if c[b] < 0:
+                            bounds[b] = T.min(bounds[b], bound)
+        changed[0] = False
+        for h in T.unroll(4):
+            if bounds[h] < 1.0:
+                changed[0] = True
+                T.atomic_min(next_[w, owners[h]], bounds[h])
 
 
 @T.macro
@@ -176,8 +181,8 @@ def direction_coefficients(pair, acceptance, w, n, bodies, precise=False):
             if precise:
                 value += T.float64(sign) * T.float64(normal[k]) * T.float64(velocity)
             else:
-                value = T.call_extern(
-                    "float32", "__fmaf_rd", sign * normal[k], velocity, value
+                value = T.ieee_fmaf(
+                    sign * normal[k], velocity, value, rounding_mode="rd"
                 )
         if precise:
             if bodies > 0:
@@ -190,29 +195,20 @@ def direction_coefficients(pair, acceptance, w, n, bodies, precise=False):
                     value -= 0.5 * norm * T.float64(Curve[w, ids[h], 3])
             c[h] = T.float32(value)
             if T.float64(c[h]) > value:
-                c[h] = T.call_extern(
-                    "float32", "nextafterf", c[h], -T.infinity("float32")
-                )
+                c[h] = T.nextafter(c[h], -T.infinity("float32"))
         else:
             if bodies > 0:
                 if owners[h] >= n and Curve[w, ids[h], 3] > 0:
                     squared = T.alloc_var("float32", init=0)
                     for k in T.unroll(3):
-                        squared = T.call_extern(
-                            "float32",
-                            "__fmaf_ru",
-                            normal[k],
-                            normal[k],
-                            squared,
+                        squared = T.ieee_fmaf(
+                            normal[k], normal[k], squared, rounding_mode="ru"
                         )
-                    norm = T.call_extern("float32", "__fsqrt_ru", squared)
-                    remainder = T.call_extern(
-                        "float32",
-                        "__fmul_ru",
-                        0.5 * norm,
-                        Curve[w, ids[h], 3],
+                    norm = T.ieee_fsqrt(squared, rounding_mode="ru")
+                    remainder = T.ieee_mul(
+                        0.5 * norm, Curve[w, ids[h], 3], rounding_mode="ru"
                     )
-                    value = T.call_extern("float32", "__fsub_rd", value, remainder)
+                    value = T.ieee_sub(value, remainder, rounding_mode="rd")
             c[h] = value
 
 
@@ -227,7 +223,7 @@ def prepare_pair(acceptance, pair, I, F, Geometry, w, e, n, bodies):
         >= 0.5,
     )
     for k in T.unroll(3):
-        unrestricted = unrestricted and T.call_extern("bool", "isfinite", normal[k])
+        unrestricted = unrestricted and T.isfinite(normal[k])
     for h in T.unroll(4):
         a = T.if_then_else(kind == 0, 0, h // 2)
         b = T.if_then_else(kind == 0, T.min(h + 1, 3), 2 + h % 2)
@@ -241,38 +237,32 @@ def prepare_pair(acceptance, pair, I, F, Geometry, w, e, n, bodies):
                     T.abs(F[I[Field.reference] + 3 * ids[b] + k]),
                 ),
             )
-            gaps[h] = T.call_extern(
-                "float32",
-                "__fmaf_rd",
+            gaps[h] = T.ieee_fmaf(
                 normal[k],
                 F[I[Field.reference] + 3 * ids[a] + k],
                 gaps[h],
+                rounding_mode="rd",
             )
-            gaps[h] = T.call_extern(
-                "float32",
-                "__fmaf_rd",
+            gaps[h] = T.ieee_fmaf(
                 -normal[k],
                 F[I[Field.reference] + 3 * ids[b] + k],
                 gaps[h],
+                rounding_mode="rd",
             )
         # Preserve a positive separation through FP32 anchor publication.
         if (
-            T.call_extern("float32", "__fmul_rd", gaps[h], 1.0 - F[I[Field.dat_gamma]])
+            T.ieee_mul(gaps[h], 1.0 - F[I[Field.dat_gamma]], rounding_mode="rd")
             < 8e-7 * publication_scale
         ):
-            gaps[h] = T.call_extern(
-                "float32", "__fsub_rd", gaps[h], 8e-7 * publication_scale
-            )
-        closing = T.call_extern(
-            "float32", "__fadd_ru", T.max(-c[a], 0.0), T.max(-c[b], 0.0)
-        )
-        budget = T.call_extern("float32", "__fmul_rd", F[I[Field.dat_gamma]], gaps[h])
+            gaps[h] = T.ieee_sub(gaps[h], 8e-7 * publication_scale, rounding_mode="rd")
+        closing = T.ieee_add(T.max(-c[a], 0.0), T.max(-c[b], 0.0), rounding_mode="ru")
+        budget = T.ieee_mul(F[I[Field.dat_gamma]], gaps[h], rounding_mode="rd")
         unrestricted = (
             unrestricted
             and gaps[h] >= 0
             and budget >= closing
-            and T.call_extern("bool", "isfinite", gaps[h])
-            and T.call_extern("bool", "isfinite", c[h])
+            and T.isfinite(gaps[h])
+            and T.isfinite(c[h])
         )
     if not unrestricted:
         gap64 = T.alloc_local((4,), "float64")
@@ -331,7 +321,7 @@ def prepare_pair(acceptance, pair, I, F, Geometry, w, e, n, bodies):
             if length < 1e-14 * F[I[Field.length_scale]]:
                 T.atomic_or(acceptance.status[w, 2], 32)
         for k in T.unroll(3):
-            if not T.call_extern("bool", "isfinite", normal[k]):
+            if not T.isfinite(normal[k]):
                 T.atomic_or(acceptance.status[w, 2], 32)
         direction_coefficients(pair, acceptance, w, n, bodies, precise=True)
         for h in T.unroll(4):
@@ -350,7 +340,7 @@ def prepare_pair(acceptance, pair, I, F, Geometry, w, e, n, bodies):
                 value = T.max(T.float64(0), value - 8e-7 * scales[h])
             gaps[h] = T.float32(value)
             if T.float64(gaps[h]) > value and value > 0:
-                gaps[h] = T.call_extern("float32", "nextafterf", gaps[h], 0.0)
+                gaps[h] = T.nextafter(gaps[h], 0.0)
     for h in T.unroll(4):
         acceptance.coefficients[w, e, h] = gaps[h]
         acceptance.coefficients[w, e, 4 + h] = c[h]
@@ -365,9 +355,17 @@ def plane_accept_point(p, w, v, n, bodies, analytic):
     integers = view(I, (I.shape[1],), offset=w * I.shape[1], dtype="int32")
     scalars = view(F, (F.shape[1],), offset=w * F.shape[1], dtype="float32")
 
-    if v < n and (
-        integers[Field.collision_vertex_mask] == 0
-        or integers[integers[Field.collision_vertex_mask] + v] != 0
+    if (
+        v < n
+        and (
+            integers[Field.rigid_dat_disabled] == 0
+            or bodies == 0
+            or v < integers[Field.soft_vertex_count]
+        )
+        and (
+            integers[Field.collision_vertex_mask] == 0
+            or integers[integers[Field.collision_vertex_mask] + v] != 0
+        )
     ):
         index = T.alloc_var("int32", init=v)
         if integers[Field.dat_group] != 0:
@@ -593,6 +591,7 @@ def pairs_program(prepare):
                             acceptance,
                             w,
                             changed,
+                            I,
                         )
                         if prepare:
                             if changed[0]:
@@ -649,6 +648,7 @@ def relax_world(p, w):
                         DatAcceptance(previous=prior, next=accepted),
                         0,
                         changed,
+                        I,
                     )
         T.sync_threads()
     for v in T.Parallel(extent):

@@ -11,10 +11,6 @@ import tilelang.language.common as T
 from vertex_lab.common.fields import Field
 
 
-def packed_offset(I, field, static_layout=None):
-    return I[field] if static_layout is None else static_layout[field]
-
-
 def dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
@@ -46,28 +42,21 @@ def outer(h, a, b, scale, symmetric=False):
 
 
 @T.macro
-def prior_membrane_metric(e, I, F, metric, static_layout=None):
+def prior_membrane_metric(e, I, F, metric):
     p0 = T.alloc_local((3,), "float32")
     p1 = T.alloc_local((3,), "float32")
-    a = I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e]
-    b = I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 1]
-    c = I[packed_offset(I, Field.tri_indices, static_layout) + 3 * e + 2]
+    a = I[I[Field.tri_indices] + 3 * e]
+    b = I[I[Field.tri_indices] + 3 * e + 1]
+    c = I[I[Field.tri_indices] + 3 * e + 2]
     for k in T.unroll(3):
-        e0 = (
-            F[packed_offset(I, Field.old_q, static_layout) + 3 * b + k]
-            - F[packed_offset(I, Field.old_q, static_layout) + 3 * a + k]
-        )
-        e1 = (
-            F[packed_offset(I, Field.old_q, static_layout) + 3 * c + k]
-            - F[packed_offset(I, Field.old_q, static_layout) + 3 * a + k]
-        )
+        e0 = F[I[Field.old_q] + 3 * b + k] - F[I[Field.old_q] + 3 * a + k]
+        e1 = F[I[Field.old_q] + 3 * c + k] - F[I[Field.old_q] + 3 * a + k]
         p0[k] = (
-            e0 * F[packed_offset(I, Field.tri_poses, static_layout) + 4 * e]
-            + e1 * F[packed_offset(I, Field.tri_poses, static_layout) + 4 * e + 2]
+            e0 * F[I[Field.tri_poses] + 4 * e] + e1 * F[I[Field.tri_poses] + 4 * e + 2]
         )
         p1[k] = (
-            e0 * F[packed_offset(I, Field.tri_poses, static_layout) + 4 * e + 1]
-            + e1 * F[packed_offset(I, Field.tri_poses, static_layout) + 4 * e + 3]
+            e0 * F[I[Field.tri_poses] + 4 * e + 1]
+            + e1 * F[I[Field.tri_poses] + 4 * e + 3]
         )
     metric[0] = dot(p0, p0)
     metric[1] = dot(p0, p1)
@@ -194,75 +183,6 @@ def membrane_prepared(element, material, dt, system, geometry, tangent=None):
 
 
 @T.macro
-def tet_prepared(element, material, dt, system, geometry):
-    """Tet force/tangent; six previous metric entries use upper-triangle order."""
-    order = element.corner
-    force, h = system.force, system.hessian
-    p = T.alloc_local((3, 3), "float32")
-    f = T.alloc_local((3, 3), "float32")
-    cof = T.alloc_local((3, 3), "float32")
-    m = T.alloc_local((3,), "float32")
-    cm = T.alloc_local((3,), "float32")
-    mu = T.alloc_var("float32", init=material.coefficients[0])
-    damp = T.alloc_var("float32", init=material.coefficients[2])
-    ln = T.alloc_var("float32", init=material.coefficients[3])
-    if material.flags & 1 != 0:
-        for i in T.unroll(3):
-            for j in T.unroll(3):
-                p[i, j] = material.rest_inverse[3 * i + j]
-        vol = T.alloc_var("float32", init=material.measure)
-        for k in T.unroll(3):
-            m[k] = T.if_then_else(
-                order == 0,
-                -(p[0, k] + p[1, k] + p[2, k]),
-                T.if_then_else(
-                    order == 1, p[0, k], T.if_then_else(order == 2, p[1, k], p[2, k])
-                ),
-            )
-        for i in T.unroll(3):
-            for j in T.unroll(3):
-                f[i, j] = geometry[i, j]
-                cof[i, j] = geometry[3 + i, j]
-        J = T.alloc_var("float32", init=geometry[7, 0])
-        alpha = T.alloc_var("float32", init=material.coefficients[4])
-        s = T.alloc_var("float32", init=ln * (J - alpha))
-        for k in T.unroll(3):
-            cm[k] = cof[0, k] * m[0] + cof[1, k] * m[1] + cof[2, k] * m[2]
-        for k in T.unroll(3):
-            force[k] += -vol * (
-                mu * (f[0, k] * m[0] + f[1, k] * m[1] + f[2, k] * m[2]) + s * cm[k]
-            )
-            h[k, k] += vol * mu * dot(m, m)
-        outer(h, cm, cm, vol * ln)
-        if material.flags & 2 != 0:
-            grad = T.alloc_local((3,), "float32")
-            for i in T.unroll(3):
-                for j in T.unroll(3):
-                    if j >= i:
-                        for k in T.unroll(3):
-                            grad[k] = f[j, k] * m[i] + f[i, k] * m[j]
-                        metric_index = i * 3 - i * (i - 1) // 2 + j - i
-                        rate = T.alloc_var(
-                            "float32",
-                            init=(
-                                (
-                                    f[i, 0] * f[j, 0]
-                                    + f[i, 1] * f[j, 1]
-                                    + f[i, 2] * f[j, 2]
-                                )
-                                - material.previous_metric[metric_index]
-                            )
-                            / dt,
-                        )
-                        weight = T.alloc_var(
-                            "float32", init=T.if_then_else(i == j, 1.0, 2.0)
-                        )
-                        for k in T.unroll(3):
-                            force[k] += (-vol * damp * weight * rate) * grad[k]
-                        outer(h, grad, grad, vol * damp * weight / dt)
-
-
-@T.macro
 def prior_bending_angle(e, I, F, theta, valid):
     """Physical previous-state dihedral angle; no current-state gradient required."""
     x = T.alloc_local((4, 3), "float32")
@@ -306,63 +226,6 @@ def prior_bending_angle(e, I, F, theta, valid):
         sn = dot(cr, eh)
         cs = dot(n1, n2)
         theta[0] = T.atan2(sn, cs)
-
-
-@T.macro
-def streamed_compact_bend_geometry(x, order, grad, theta, valid, length_scale=1.0):
-    """Same compact derivative; finish edge-vector uses before angle evaluation."""
-    edge = T.alloc_local((3,), "float32")
-    eh = T.alloc_local((3,), "float32")
-    a = T.alloc_local((3,), "float32")
-    b = T.alloc_local((3,), "float32")
-    c = T.alloc_local((3,), "float32")
-    d = T.alloc_local((3,), "float32")
-    n1 = T.alloc_local((3,), "float32")
-    n2 = T.alloc_local((3,), "float32")
-    cr = T.alloc_local((3,), "float32")
-    valid[0] = 0
-    theta[0] = 0.0
-    for k in T.unroll(3):
-        edge[k] = x[3, k] - x[2, k]
-    le = T.alloc_var("float32", init=T.sqrt(dot(edge, edge)))
-    if le >= 1e-6 * length_scale:
-        for k in T.unroll(3):
-            eh[k] = edge[k] * (1.0 / le)
-            a[k] = x[2, k] - x[0, k]
-            b[k] = x[3, k] - x[0, k]
-        cross(a, b, n1)
-        u = T.alloc_var(
-            "float32",
-            init=dot(eh, b) * T.float32(order == 2)
-            - dot(eh, a) * T.float32(order == 3)
-            - le * T.float32(order == 0),
-        )
-        for k in T.unroll(3):
-            c[k] = x[3, k] - x[1, k]
-            d[k] = x[2, k] - x[1, k]
-        cross(c, d, n2)
-        v = T.alloc_var(
-            "float32",
-            init=dot(eh, c) * T.float32(order == 2)
-            - dot(eh, d) * T.float32(order == 3)
-            - le * T.float32(order == 1),
-        )
-        l1 = T.alloc_var("float32", init=T.sqrt(dot(n1, n1)))
-        l2 = T.alloc_var("float32", init=T.sqrt(dot(n2, n2)))
-        if (
-            l1 >= 1e-6 * length_scale * length_scale
-            and l2 >= 1e-6 * length_scale * length_scale
-        ):
-            valid[0] = 1
-            for k in T.unroll(3):
-                n1[k] *= 1.0 / l1
-                n2[k] *= 1.0 / l2
-            cross(n1, n2, cr)
-            sn = T.alloc_var("float32", init=dot(cr, eh))
-            cs = T.alloc_var("float32", init=dot(n1, n2))
-            theta[0] = T.atan2(sn, cs)
-            for k in T.unroll(3):
-                grad[k] = n1[k] * (u / l1) + n2[k] * (v / l2)
 
 
 @T.macro
@@ -430,30 +293,17 @@ def elastic_geometry(kind, x, p, geometry):
             # asymmetrically under --fmad=true and invents area at collinearity.
             product = T.alloc_var(
                 "float32",
-                init=T.call_extern(
-                    "float32",
-                    "__fmul_rn",
-                    geometry[0, (k + 2) % 3],
-                    geometry[1, (k + 1) % 3],
-                ),
+                init=T.ieee_mul(geometry[0, (k + 2) % 3], geometry[1, (k + 1) % 3]),
             )
             error = T.alloc_var(
                 "float32",
-                init=T.call_extern(
-                    "float32",
-                    "__fmaf_rn",
-                    -geometry[0, (k + 2) % 3],
-                    geometry[1, (k + 1) % 3],
-                    product,
+                init=T.ieee_fmaf(
+                    -geometry[0, (k + 2) % 3], geometry[1, (k + 1) % 3], product
                 ),
             )
             normal[k] = (
-                T.call_extern(
-                    "float32",
-                    "__fmaf_rn",
-                    geometry[0, (k + 1) % 3],
-                    geometry[1, (k + 2) % 3],
-                    -product,
+                T.ieee_fmaf(
+                    geometry[0, (k + 1) % 3], geometry[1, (k + 2) % 3], -product
                 )
                 + error
             )
@@ -486,202 +336,6 @@ def elastic_geometry(kind, x, p, geometry):
         )
 
 
-@T.macro
-def membrane(element, material, dt, system):
-    geometry = T.alloc_local((8, 3), "float32")
-    if material.flags & 1 != 0:
-        elastic_geometry(0, element.positions, material.rest_inverse, geometry)
-        membrane_prepared(element, material, dt, system, geometry)
-
-
-@T.macro
-def tet(element, material, dt, system):
-    geometry = T.alloc_local((8, 3), "float32")
-    if material.flags & 1 != 0:
-        elastic_geometry(2, element.positions, material.rest_inverse, geometry)
-        tet_prepared(element, material, dt, system, geometry)
-
-
-@T.macro
-def bending(element, material, dt, system, length_scale=1.0):
-    grad = T.alloc_local((3,), "float32")
-    theta = T.alloc_local((1,), "float32")
-    valid = T.alloc_local((1,), "int32")
-    if (
-        material.flags & 1 != 0
-        and element.vertices[0, 0] >= 0
-        and element.vertices[1, 0] >= 0
-    ):
-        streamed_compact_bend_geometry(
-            element.positions, element.corner, grad, theta, valid, length_scale
-        )
-        bending_prepared(element, material, dt, system, grad, theta, valid)
-
-
 def sym_index(i, j, d):
     a, b = T.min(i, j), T.max(i, j)
     return a * d - a * (a - 1) // 2 + b - a
-
-
-@T.macro
-def elastic_action(
-    kind, element, material, dt, direction, world, acc, cache=None, prepare=False
-):
-    dim = 2 if kind == 0 else 3
-    if material.flags & 1 != 0:
-        geometry = T.alloc_local((8, 3), "float32")
-        if cache is None or prepare:
-            for a in T.unroll(8):
-                for i in T.unroll(3):
-                    geometry[a, i] = 0
-            elastic_geometry(kind, element.positions, material.rest_inverse, geometry)
-        else:
-            for a in T.unroll(8):
-                for i in T.unroll(3):
-                    geometry[a, i] = cache[element.index, a * 3 + i]
-        normal = T.alloc_local((3,), "float32")
-        correction = T.alloc_local((5,), "float32")
-        normal_action = T.alloc_var("float32", init=0)
-        if kind == 0:
-            if cache is None or prepare:
-                membrane_tangent_coefficients(
-                    geometry,
-                    material.coefficients[0],
-                    material.coefficients[3]
-                    * (geometry[7, 0] - material.coefficients[4]),
-                    normal,
-                    correction,
-                )
-        if prepare:
-            for a in T.unroll(8):
-                for i in T.unroll(3):
-                    cache[element.index, a * 3 + i] = geometry[a, i]
-            if kind == 0:
-                for i in T.unroll(3):
-                    cache[element.index, 24 + i] = normal[i]
-                for i in T.unroll(5):
-                    cache[element.index, 27 + i] = correction[i]
-        else:
-            m = T.alloc_local((dim,), "float32")
-            v = T.alloc_local((dim, 3), "float32")
-            ga = T.alloc_local((3,), "float32")
-            fa = T.alloc_local((3,), "float32")
-            p = T.alloc_local((dim + 1 if cache is None else 1, 3), "float32")
-            for c in T.unroll(dim + 1 if cache is None else 1):
-                for i in T.unroll(3):
-                    p[c, i] = direction[element.vertices[c, 0], i, world]
-            for a in T.unroll(dim):
-                m[a] = 0
-                for b in T.unroll(dim):
-                    m[a] += material.rest_inverse[b * dim + a] * (
-                        T.float32(element.corner == b + 1)
-                        - T.float32(element.corner == 0)
-                    )
-                for i in T.unroll(3):
-                    v[a, i] = 0
-                    if cache is None:
-                        for b in T.unroll(dim):
-                            v[a, i] += material.rest_inverse[b * dim + a] * (
-                                p[b + 1, i] - p[0, i]
-                            )
-            if cache is not None:
-                for b in T.unroll(dim):
-                    for i in T.unroll(3):
-                        neighbor = direction[element.vertices[b + 1, 0], i, world]
-                        for a in T.unroll(dim):
-                            v[a, i] += material.rest_inverse[b * dim + a] * (
-                                neighbor - p[0, i]
-                            )
-            trace = T.alloc_var("float32", init=0)
-            for i in T.unroll(3):
-                ga[i], fa[i] = 0, 0
-                for a in T.unroll(dim):
-                    ga[i] += m[a] * geometry[3 + a, i]
-                    fa[i] += m[a] * geometry[a, i]
-                    trace += geometry[3 + a, i] * v[a, i]
-            dv = T.alloc_local((3,), "float32")
-            damp = T.alloc_local((dim,), "float32")
-            for i in T.unroll(3):
-                dv[i] = 0
-                for a in T.unroll(dim):
-                    dv[i] += m[a] * v[a, i]
-            for a in T.unroll(dim):
-                damp[a] = 0
-                if material.flags & 2 != 0:
-                    for i in T.unroll(3):
-                        damp[a] += geometry[a, i] * dv[i] + fa[i] * v[a, i]
-            # Complete elastic/damping values before fetching cached PSD data.
-            # This removes ga/fa/damp from the normal/correction live interval
-            # while retaining each component's original accumulation order.
-            base_value = T.alloc_local((3,), "float32")
-            if cache is not None:
-                for i in T.unroll(3):
-                    base_value[i] = (
-                        material.coefficients[3] * ga[i] * trace
-                        + material.coefficients[0] * dv[i]
-                    )
-                    for a in T.unroll(dim):
-                        if material.flags & 2 != 0:
-                            base_value[i] += (
-                                (2 * material.coefficients[2] / dt)
-                                * geometry[a, i]
-                                * damp[a]
-                            )
-                if kind == 0:
-                    for i in T.unroll(3):
-                        normal[i] = cache[element.index, 24 + i]
-                    for i in T.unroll(3):
-                        correction[i] = cache[element.index, 27 + i]
-            if kind == 0:
-                for i in T.unroll(3):
-                    normal_action += normal[i] * (
-                        (m[0] * correction[0] + m[1] * correction[1]) * v[0, i]
-                        + (m[0] * correction[1] + m[1] * correction[2]) * v[1, i]
-                    )
-                if cache is not None:
-                    correction[3] = cache[element.index, 30]
-                    correction[4] = cache[element.index, 31]
-            for i in T.unroll(3):
-                value = T.alloc_var(
-                    "float32",
-                    init=base_value[i]
-                    if cache is not None
-                    else material.coefficients[3] * ga[i] * trace
-                    + material.coefficients[0] * dv[i],
-                )
-                if cache is None:
-                    for a in T.unroll(dim):
-                        if material.flags & 2 != 0:
-                            value += (
-                                (2 * material.coefficients[2] / dt)
-                                * geometry[a, i]
-                                * damp[a]
-                            )
-                if kind == 0:
-                    value += (correction[3] - material.coefficients[0]) * dv[i]
-                    value += correction[4] * (
-                        m[0]
-                        * (
-                            v[1, (i + 1) % 3] * normal[(i + 2) % 3]
-                            - v[1, (i + 2) % 3] * normal[(i + 1) % 3]
-                        )
-                        + m[1]
-                        * (
-                            normal[(i + 1) % 3] * v[0, (i + 2) % 3]
-                            - normal[(i + 2) % 3] * v[0, (i + 1) % 3]
-                        )
-                    )
-                    value -= normal[i] * normal_action
-                acc[i] += material.measure * value
-
-
-@T.macro
-def inverse3(h, inv):
-    det = T.alloc_var("float32", init=determinant(h))
-    for i in T.unroll(3):
-        for j in T.unroll(3):
-            a, b = (i + 1) % 3, (i + 2) % 3
-            c, d = (j + 1) % 3, (j + 2) % 3
-            inv[i, j] = T.if_then_else(
-                det > 0, (h[c, a] * h[d, b] - h[c, b] * h[d, a]) / det, 0.0
-            )

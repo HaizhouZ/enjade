@@ -2,6 +2,7 @@
 
 import tilelang.language as T
 
+from vertex_lab.aot.backend import set_conditional
 from vertex_lab.aot.declarations import variants
 from vertex_lab.common.arguments import arguments
 from vertex_lab.common.fields import Field
@@ -32,7 +33,7 @@ def run_control_program(mode):
                     if State[2] == 0:
                         State[1] += 1
                 active = T.Cast("uint32", State[0] > 0 and State[2] == 0)
-                T.call_extern("void", "cudaGraphSetConditional", handle, active)
+                set_conditional(handle, active)
 
     return main
 

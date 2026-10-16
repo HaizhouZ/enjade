@@ -4,6 +4,7 @@
 import tilelang.language.common as T
 
 from vertex_lab.aot.declarations import variants
+from vertex_lab.common.device import elementwise
 from vertex_lab.common.math import determinant
 
 
@@ -12,8 +13,9 @@ def embedding_program():
     """Bind sample displacement to one Cartesian face; retain its rest offset."""
     count = T.dynamic("count")
 
-    @T.prim_func
+    @elementwise(count)
     def main(
+        sample,
         X: T.Tensor((count, 3), "float32"),
         Ids: T.Tensor((count, 4), "int32"),
         Weights: T.Tensor((count, 4), "float32"),
@@ -21,42 +23,36 @@ def embedding_program():
         nn: T.int32,
         h: T.float32,
     ):
-        with T.Kernel(T.ceildiv(count, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                sample = block * 128 + lane
-                if sample < count:
-                    base = T.alloc_local((3,), "int32")
-                    frac = T.alloc_local((3,), "float32")
-                    axis = T.alloc_var("int32", init=0)
-                    distance = T.alloc_var("float32", init=1)
-                    valid = T.alloc_var("bool", init=True)
-                    for k in T.unroll(3):
-                        base[k] = T.int32(T.floor(X[sample, k] / h))
-                        frac[k] = X[sample, k] / h - base[k]
-                        gap = T.min(frac[k], 1 - frac[k])
-                        if gap < distance:
-                            axis = k
-                            distance = gap
-                        valid = valid & (base[k] >= 0) & (base[k] + 1 < nn)
-                    if not valid:
-                        T.atomic_or(Status[0], 32)
-                    for corner in T.unroll(4):
-                        node = T.alloc_var("int32", init=0)
-                        weight = T.alloc_var("float32", init=1)
-                        tangent = T.alloc_var("int32", init=0)
-                        for k in T.unroll(3):
-                            bit = T.alloc_var("int32", init=0)
-                            if k == axis:
-                                bit = T.int32(frac[k] > 0.5)
-                            else:
-                                bit = T.if_then_else(
-                                    tangent == 0, corner // 2, corner % 2
-                                )
-                                weight *= T.if_then_else(bit == 0, 1 - frac[k], frac[k])
-                                tangent += 1
-                            node = node * nn + base[k] + bit
-                        Ids[sample, corner] = T.if_then_else(valid, node, 0)
-                        Weights[sample, corner] = T.if_then_else(valid, weight, 0.0)
+        base = T.alloc_local((3,), "int32")
+        frac = T.alloc_local((3,), "float32")
+        axis = T.alloc_var("int32", init=0)
+        distance = T.alloc_var("float32", init=1)
+        valid = T.alloc_var("bool", init=True)
+        for k in T.unroll(3):
+            base[k] = T.int32(T.floor(X[sample, k] / h))
+            frac[k] = X[sample, k] / h - base[k]
+            gap = T.min(frac[k], 1 - frac[k])
+            if gap < distance:
+                axis = k
+                distance = gap
+            valid = valid & (base[k] >= 0) & (base[k] + 1 < nn)
+        if not valid:
+            T.atomic_or(Status[0], 32)
+        for corner in T.unroll(4):
+            node = T.alloc_var("int32", init=0)
+            weight = T.alloc_var("float32", init=1)
+            tangent = T.alloc_var("int32", init=0)
+            for k in T.unroll(3):
+                bit = T.alloc_var("int32", init=0)
+                if k == axis:
+                    bit = T.int32(frac[k] > 0.5)
+                else:
+                    bit = T.if_then_else(tangent == 0, corner // 2, corner % 2)
+                    weight *= T.if_then_else(bit == 0, 1 - frac[k], frac[k])
+                    tangent += 1
+                node = node * nn + base[k] + bit
+            Ids[sample, corner] = T.if_then_else(valid, node, 0)
+            Weights[sample, corner] = T.if_then_else(valid, weight, 0.0)
 
     return main
 
@@ -65,29 +61,26 @@ def embedding_apply_program(transpose=False):
     count = T.dynamic("count")
     nodes = T.dynamic("nodes")
 
-    @T.prim_func
+    @elementwise(count)
     def main(
+        s,
         Ids: T.Tensor((count, 4), "int32"),
         Weights: T.Tensor((count, 4), "float32"),
         Grid: T.Tensor((nodes, 3), "float32"),
         Surface: T.Tensor((count, 3), "float32"),
     ):
-        with T.Kernel(T.ceildiv(count, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                s = block * 128 + lane
-                if s < count:
-                    for k in T.unroll(3):
-                        value = T.alloc_var("float32", init=0.0)
-                        for slot in T.serial(4):
-                            if transpose:
-                                T.atomic_add(
-                                    Grid[Ids[s, slot], k],
-                                    Weights[s, slot] * Surface[s, k],
-                                )
-                            else:
-                                value += Weights[s, slot] * Grid[Ids[s, slot], k]
-                        if not transpose:
-                            Surface[s, k] = value
+        for k in T.unroll(3):
+            value = T.alloc_var("float32", init=0.0)
+            for slot in T.serial(4):
+                if transpose:
+                    T.atomic_add(
+                        Grid[Ids[s, slot], k],
+                        Weights[s, slot] * Surface[s, k],
+                    )
+                else:
+                    value += Weights[s, slot] * Grid[Ids[s, slot], k]
+            if not transpose:
+                Surface[s, k] = value
 
     return main
 

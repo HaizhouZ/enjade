@@ -91,11 +91,29 @@ for W in (1, 8):
         scalars=(config["planes"],),
     )(*args[:11], header, count, sizes, *args[11:])
     for x, y in zip(outputs, reference):
-        np.testing.assert_allclose(np.asarray(x), np.asarray(y), rtol=0, atol=0)
+        np.testing.assert_allclose(x.numpy(), y.numpy(), rtol=0, atol=0)
     assert (body_factor.numpy() > 0).all() and (body_factor.numpy() < 1).all()
     if W > 1:
-        assert np.unique(np.asarray(body_factor)).size == W
+        assert np.unique(body_factor.numpy()).size == W
     print(
         f"PASS W{W}: packed-stride compilation, exact plane caps/publication and independent worlds",
         flush=True,
     )
+
+    # Disabling rigid DAT releases rigid/plane motion, including shared prepare.
+    I[:, Field.rigid_dat_disabled] = 1
+    bind(
+        load_kernel("contact.dat_accept.prepare_program", 32, True, False),
+        scalars=(1,),
+    )(*args[:11], header, count, sizes, *args[11:])
+    np.testing.assert_array_equal(body_factor.numpy(), np.ones((W, bodies)))
+    # The same switch must not disable soft/plane truncation.
+    I[:, 64 : 64 + n] = -1
+    I[:, Field.soft_vertex_count] = n
+    D[:, :, 2] = -0.2
+    bind(
+        load_kernel("contact.dat_accept.prepare_program", 32, True, False),
+        scalars=(1,),
+    )(*args[:11], header, count, sizes, *args[11:])
+    assert (factors.numpy() > 0).all() and (factors.numpy() < 1).all()
+    print(f"PASS W{W}: rigid DAT off leaves soft/plane acceptance active")

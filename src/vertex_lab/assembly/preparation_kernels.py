@@ -13,7 +13,7 @@ def power_scale(value, clamp):
         exponent = T.call_extern("int32", "ilogb", T.float64(value)) + 1
         if clamp:
             exponent = T.min(127, T.max(-126, exponent))
-    return T.float32(T.call_extern("float64", "ldexp", T.float64(1), exponent))
+    return T.float32(T.ldexp(T.float64(1), exponent))
 
 
 @variants(())
@@ -90,7 +90,7 @@ def maxima_program():
                                 offset + (index % count) * stride + column,
                             ]
                         )
-                        if not T.call_extern("bool", "isfinite", value):
+                        if not T.isfinite(value):
                             T.atomic_or(Meta[9], 1)
                         values[lane] = T.max(values[lane], T.abs(value))
             T.reduce_max(values, total, dim=0)
@@ -288,26 +288,18 @@ def elements_program(kind):
                     )
                     Elements[e, 6] = Tail[m, 0, 1 if kind == 0 else 0]
                     for k in T.unroll(4 if kind == 0 else 2):
-                        value = T.call_extern(
-                            "float",
-                            "__fmul_rn",
-                            Geometry[g, 0, k],
-                            GS[0 if kind == 0 else 2 + k],
+                        value = T.ieee_mul(
+                            Geometry[g, 0, k], GS[0 if kind == 0 else 2 + k]
                         )
                         Elements[e, 7 + k] = T.reinterpret(value, "uint32")
-                        value = T.call_extern(
-                            "float", "__fmul_rn", Material[m, 0, k], MS[kind, k]
-                        )
+                        value = T.ieee_mul(Material[m, 0, k], MS[kind, k])
                         Elements[e, 11 + k] = T.reinterpret(value, "uint32")
                     measure = T.alloc_var("float32", init=1)
                     if kind == 0:
-                        value = T.call_extern(
-                            "float",
-                            "__fmul_rn",
-                            T.reinterpret(Tail[m, 0, 0], "float32"),
-                            MS[0, 4],
+                        value = T.ieee_mul(
+                            T.reinterpret(Tail[m, 0, 0], "float32"), MS[0, 4]
                         )
-                        value = T.call_extern("float", "__fadd_rn", T.float32(1), value)
+                        value = T.ieee_add(T.float32(1), value)
                         Elements[e, 15] = T.reinterpret(value, "uint32")
                         measure = Area[g, 0] * GS[1]
                     Elements[e, 16] = T.reinterpret(measure, "uint32")
@@ -498,21 +490,6 @@ def capacity_program():
     return main
 
 
-@variants(("uint16",), ("uint32",))
-def cast_ids_program(dtype):
-    n = T.dynamic("n")
-
-    @T.prim_func
-    def main(Input: T.Tensor((n,), "int32"), Output: T.Tensor((n,), dtype)):
-        with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                i = block * 128 + lane
-                if i < n:
-                    Output[i] = T.Cast(dtype, Input[i])
-
-    return main
-
-
 @variants(("bits",), ("degrees",))
 def support_program(mode):
     soft, nodes, words, cols = T.dynamic("soft nodes words cols")
@@ -548,9 +525,7 @@ def support_program(mode):
                     else:
                         count = T.alloc_var("int32", init=0)
                         for w in T.serial(words):
-                            count += T.call_extern(
-                                "int32", "__popc", T.Cast("uint32", Bits[row, w])
-                            )
+                            count += T.popcount(T.Cast("uint32", Bits[row, w]))
                         Degrees[row] = T.bitwise_not(count)
 
     return main
@@ -570,7 +545,7 @@ def arena_program():
                 if node < n:
                     value = T.alloc_var("int32", init=-1)
                     if node > 0:
-                        depth = 31 - T.call_extern("int32", "__clz", node)
+                        depth = 31 - T.clz(node)
                         span = pool >> depth
                         base = (node - (1 << depth)) * span
                         parent_base = (base // (span * 2)) * (span * 2)
@@ -579,7 +554,7 @@ def arena_program():
                         ):
                             free = T.min(span, T.max(0, base + span - occupied)) // unit
                             if free > 0:
-                                value = 31 - T.call_extern("int32", "__clz", free)
+                                value = 31 - T.clz(free)
                     Tree[node] = T.Cast("int8", value)
 
     return main

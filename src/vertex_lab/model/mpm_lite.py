@@ -287,7 +287,7 @@ class MPMLite:
 
         saved = snapshot_storages(state)
         self._step()
-        gpu.synchronize()
+        gpu.current_stream().synchronize()
         for t, s in saved:
             t.copy_(s)
         graph = gpu.Graph()
@@ -295,7 +295,7 @@ class MPMLite:
             self._step()
         for t, s in saved:
             t.copy_(s)
-        gpu.synchronize()
+        gpu.current_stream().synchronize()
         self.graph = graph
 
     def step(self, count=1, *, check=True):

@@ -13,7 +13,7 @@ def order(keys):
 class Order:
     """A reusable fixed-extent stable sort, including capture-owned scratch."""
 
-    def __init__(self, keys, *, initializer=None):
+    def __init__(self, keys):
         n = keys.shape[0]
         self.result = current = gpu.empty(n, dtype=gpu.int32)
         self.scratch = scratch = gpu.empty_like(current)
@@ -23,11 +23,7 @@ class Order:
             values = keys.view(n, 1) if packed else keys
             block = kernel("common.preparation_kernels.block_order_program", packed)
             merge = kernel("common.preparation_kernels.merge_program", packed)
-            self.calls.append(
-                (block, (values, current))
-                if initializer is None
-                else (initializer[0], (*initializer[1], keys, current))
-            )
+            self.calls.append((block, (values, current)))
             for bit in range(7, (n - 1).bit_length()):
                 self.calls.append((merge, (values, current, scratch, 1 << bit)))
                 current, scratch = scratch, current

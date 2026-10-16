@@ -364,9 +364,7 @@ def particles_program(report=False):
                         and T.isfinite(particles.velocity[index, k])
                     )
                     if not report:
-                        upper = T.call_extern(
-                            "float32",
-                            "nextafterf",
+                        upper = T.nextafter(
                             T.float32((inputs.nn - T.float64(1.5)) * inputs.h),
                             -T.infinity("float32"),
                         )

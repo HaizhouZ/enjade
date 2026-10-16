@@ -470,16 +470,12 @@ def publish_contact_inputs(Inputs, Ids, Weights, History, response, w, e, outer=
     for k in T.unroll(3):
         packed[8 + k] = response[k]
     for j in T.unroll(6):
-        packed[11 + j] = T.call_extern(
-            "float32",
-            "__fmaf_rn",
+        packed[11 + j] = T.ieee_fmaf(
             response[4],
-            (
-                outer[6 + j]
-                if outer is not None
-                else History[w, e, 4 + (0 if j < 3 else 1 if j < 5 else 2)]
-                * History[w, e, 4 + (j if j < 3 else j - 2 if j < 5 else 2)]
-            ),
+            outer[6 + j]
+            if outer is not None
+            else History[w, e, 4 + (0 if j < 3 else 1 if j < 5 else 2)]
+            * History[w, e, 4 + (j if j < 3 else j - 2 if j < 5 else 2)],
             response[3] if j == 0 or j == 3 or j == 5 else T.float32(0),
         )
     for j in T.unroll(17, 20):

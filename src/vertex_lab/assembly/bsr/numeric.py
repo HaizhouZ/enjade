@@ -3,7 +3,6 @@
 from types import SimpleNamespace
 import tilelang.language as T
 from vertex_lab.aot.declarations import variants
-from vertex_lab.aot.backend import shared_or
 from vertex_lab.common.arguments import arguments
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import cross, dot, determinant, sym_index
@@ -293,7 +292,7 @@ def contact_blocks(s, p, tile, row, thread, h, force, analytic):
                                     low < T.max(0, T.min(64, degree - base))
                                     and tile.columns[low] == target
                                 ):
-                                    shared_or(
+                                    T.atomic_or(
                                         tile.masks[low, thread // 32],
                                         T.uint32(1) << (thread % 32),
                                     )
@@ -317,7 +316,7 @@ def contact_blocks(s, p, tile, row, thread, h, force, analytic):
                         ),
                     )
                     while bits != 0:
-                        local = 32 * word + T.call_extern("int32", "__ffs", bits) - 1
+                        local = 32 * word + T.__ffs(bits) - 1
                         bits &= bits - T.uint32(1)
                         slot, wa = tile.slots[local], tile.wa[local]
                         if column < p.soft:
@@ -433,7 +432,9 @@ def contact_program(analytic=False):
 
 
 @T.macro
-def body_coefficient(s, p, body, a, peer, b, peers, result, analytic, contact_terms=True):
+def body_coefficient(
+    s, p, body, a, peer, b, peers, result, analytic, contact_terms=True
+):
     result[0] = 0
     if s.body_mode[body] == 0:
         if body == peer:
@@ -629,7 +630,7 @@ def body_program(analytic=False):
                             if u >= 0:
                                 peer = s.integers[s.integers[Field.vertex_body] + u]
                                 if peer > body:
-                                    shared_or(peers[peer], 1)
+                                    T.atomic_or(peers[peer], 1)
                 T.sync_threads()
                 for part in T.unroll(2):
                     node = p.soft + body * 2 + part

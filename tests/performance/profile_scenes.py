@@ -209,7 +209,7 @@ def main():
         else []
     )
     gpu.synchronize()
-    gpu.checked(gpu.cu.cudaProfilerStart())
+    gpu.profiler(True)
     statuses = []
     for repeat in range(args.repeats):
         for destination, source in initial:
@@ -224,7 +224,7 @@ def main():
         print(dict(repeat=repeat, status=status), flush=True)
         if status["error"] or status["completed"] != frames + args.prefix:
             break
-    gpu.checked(gpu.cu.cudaProfilerStop())
+    gpu.profiler(False)
     result = dict(
         statuses=statuses,
         complete=all(
