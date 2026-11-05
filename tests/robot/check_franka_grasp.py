@@ -3,14 +3,15 @@
 # ruff: noqa: E402
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "examples"]
-import numpy as np
 import franka_cloth as fixture
+import numpy as np
+
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def main():
@@ -23,12 +24,11 @@ def main():
         [model.clone() for _ in range(args.worlds)],
         dt=1 / 120,
         sweeps=20,
-        group_size=args.worlds,
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     sim.enable_graph()
-    patch = (abs(model.rest[: model.soft_vertex_count, 0] - 0.22) < 0.016) & (
-        abs(model.rest[: model.soft_vertex_count, 1] + 0.17525) < 0.02
+    patch = (abs(model.rest.numpy()[: model.soft_vertex_count, 0] - 0.22) < 0.016) & (
+        abs(model.rest.numpy()[: model.soft_vertex_count, 1] + 0.17525) < 0.02
     )
     assert np.asarray(patch).any()
     reference = np.array([fixture.targets(i / 120) for i in range(421)])
@@ -53,7 +53,7 @@ def main():
                 active = np.count_nonzero(contacts["weights"], axis=1) > 1
                 ids = contacts["ids"][active]
                 owners = np.where(
-                    ids >= 0, model.data["vertex_body"][np.maximum(ids, 0)], -2
+                    ids >= 0, model.data.vertex_body.numpy()[np.maximum(ids, 0)], -2
                 )
                 loads = np.maximum(
                     0,

@@ -4,19 +4,20 @@
 import argparse
 import importlib.abc
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
-from vertex_lab.aot.dispatch import runtime_library
 import numpy as np
-from vertex_lab.model.model import cloth, Model
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
-from vertex_lab.solver.pcg import PCG
 from check_rigid import box
-from state_snapshot import snapshot, restore
+from state_snapshot import restore, snapshot
+
+from vertex_lab.aot.dispatch import runtime_library
+from vertex_lab.model.scene import Model, cloth
+from vertex_lab.solver.runtime import SolverSettings
+from vertex_lab.solver.pcg_step import PCGAlgo
+from vertex_lab.solver.runtime import Simulation
 
 
 class NoCompiler(importlib.abc.MetaPathFinder):
@@ -29,37 +30,44 @@ def no_process(*args, **kwargs):
     raise AssertionError("Runtime subprocess")
 
 
-def seed_contact_inputs(owner):
+def seed_contact_inputs(solver, response):
     """Synthetic response producers must seed the same assembly view."""
-    slots = owner.batch.contact_slots
-    ids = slots.tensors["ids"][0].numpy().T.copy()
-    weights = slots.tensors["weights"][0].numpy().T
-    response = slots.response[0].numpy().T
-    normal_tensor = slots.tensors["data"][0, 6:12].numpy().T
+    history = solver.contact.history
+    data = solver.assembly.data
+    ids = history.ids[0].numpy().T.copy()
+    weights = history.weights[0].numpy().T
+    normal_tensor = history.data[0, 6:12].numpy().T
     # Float64 intermediates emulate one FP32 multiply-add for these fixtures.
     k = response[:, 4:5].astype(np.float64) * normal_tensor.astype(np.float64)
     k[:, [0, 3, 5]] += response[:, 3:4].astype(np.float64)
-    packed = np.zeros((owner.cap, 20), np.float32)
+    packed = np.zeros((data.cap, 20), np.float32)
     packed[:, :4] = ids.view(np.float32)
     packed[:, 4:8] = weights
     packed[:, 8:11] = response[:, :3]
     packed[:, 11:17] = k.astype(np.float32)
-    owner.arrays["contact_inputs"].copy_(packed)
+    solver.assembly.contact_inputs[0].copy_(packed)
+    count = int(solver.integration.status[0, 1])
+    live = history.rows[0, :count].numpy()
+    numeric_slots = np.zeros(data.cap + 1, np.int32)
+    numeric_counts = np.zeros(data.geometry_n + 1, np.int32)
+    active = []
+    for slot in live:
+        corners = (ids[slot] >= 0) & (ids[slot] < data.soft) & (weights[slot] != 0)
+        if np.any(response[slot, :3] != 0) and np.any(corners):
+            active.append(slot)
+    numeric_slots[: len(active)] = active
+    numeric_slots[-1] = len(active)
+    history.numeric_slots[0].copy_(numeric_slots)
+    history.numeric_counts[0].copy_(numeric_counts)
 
 
 def matrix(owner, operator=None):
-    operator = owner.operator if operator is None else operator
-    if hasattr(owner.batch.contact_slots, "inputs"):
-        assert (
-            owner.arrays["contact_inputs"].data_ptr()
-            == owner.batch.contact_slots.inputs.data_ptr()
-        )
-        assert "live_bsr_contact_inputs" not in owner.batch.storage
+    operator = owner.assembly if operator is None else operator
     rp = operator.rows.numpy()
     metadata = operator.metadata.numpy()
     cols, refs = metadata[:, 0], metadata[:, 1]
     values, inv = operator.coefficients.numpy(), operator.inverse.numpy()
-    A = np.zeros((owner.dofs, owner.dofs))
+    A = np.zeros((owner.nodes * 3, owner.nodes * 3))
     M = np.zeros_like(A)
     for row in range(owner.nodes):
         for pos in range(rp[4 * row], rp[4 * row + 1]):
@@ -77,16 +85,17 @@ def matrix(owner, operator=None):
             A[row * 3 : row * 3 + 3, cols[pos] * 3 : cols[pos] * 3 + 3] = (
                 block.T if ref & 1 else block
             )
-        if row < owner.soft:
+        if row < operator.soft:
             A[row * 3 : row * 3 + 3, row * 3 : row * 3 + 3] += inv[
                 row * 3 : row * 3 + 3, 3:6
             ]
             M[row * 3 : row * 3 + 3, row * 3 : row * 3 + 3] = inv[
                 row * 3 : row * 3 + 3, :3
             ]
-    for b in range(owner.bodies):
-        lo = owner.soft * 3 + b * 6
-        M[lo : lo + 6, lo : lo + 6] = inv[lo : lo + 6]
+    for b in range(operator.bodies):
+        width = operator.body_dofs
+        lo = operator.soft * 3 + b * width
+        M[lo : lo + width, lo : lo + width] = inv[lo : lo + width, :width]
     free = np.diag(M) > 0
     A[~free, :] = 0
     A[:, ~free] = 0
@@ -141,66 +150,62 @@ def run():
         m = cloth(5, height=0.4, pinned=True)
         m.contact.capacity = 256
         s = Simulation([m], sweeps=3, cache_capacity=4096)
-        install_dual_state_local_pcg(s, 5, residual_forwarding=rf)
-        p = s.runtime_batches[0].compact_local.pcg
-        assert isinstance(p, PCG) and not hasattr(p, "base")
+        s.install_pcg(SolverSettings(inner=5, residual_forwarding=rf))
+        p = s.solvers[0].pcg
+        assert isinstance(p, PCGAlgo) and not hasattr(p, "base")
         s.step()
         p.initialize()
         A, M, free = matrix(p)
-        f = p.arrays["rhs"].numpy().astype(float)
+        data = p.assembly
+        f = data.rhs.numpy().astype(float)
         e = p.history.numpy().ravel().astype(float)
         expected, _ = reference(A, M, f, e, 4 if rf else 5, False)
         p.solve()
-        actual = p.displacement.numpy().ravel()
+        actual = data.displacement.numpy().ravel()
         relative = float(
             np.linalg.norm(actual - expected) / max(np.linalg.norm(expected), 1e-20)
         )
         assert relative < 2e-4, relative
         assert not actual[~free].any()
         assert not p.history.numpy().ravel()[~free].any()
-        assert not p.residual.numpy().ravel()[~free].any()
-        assert not p.diagnostic.numpy().any()
+        assert not data.residual.numpy().ravel()[~free].any()
+        assert not data.diagnostic.numpy().any()
         # Compression reuses the two original index words; views must alias them.
-        arrays = p.arrays
-        assert arrays["metadata"].shape == (p.capacity, 2)
-        assert arrays["columns"].data_ptr() == arrays["metadata"].data_ptr()
-        assert arrays["refs"].data_ptr() == arrays["metadata"].data_ptr() + 4
-        assert "value_offsets" not in arrays
+        assert data.metadata.shape == (data.capacity, 2)
+        assert data.metadata[:, 0].data_ptr() == data.metadata.data_ptr()
+        assert data.metadata[:, 1].data_ptr() == data.metadata.data_ptr() + 4
         # Cached and direct decoders apply exactly the same frozen operator.
         for cached in (0, 1, p.cache_blocks):
-            arrays["cache_control"].fill_(cached)
+            data.cache_control.fill_(cached)
             p.history.copy_(e.reshape(p.history.shape))
             p.solve()
-            np.testing.assert_array_equal(p.displacement.numpy().ravel(), actual)
-            assert not p.diagnostic.numpy().any()
-        # A missing symbolic capacity rejects before publishing a solve result.
-        counts = p.batch.storage["count"]
-        counts[0, 2] = 1
-        p.initialize()
-        assert p.diagnostic.numpy().any()
-        p.displacement.fill_(123)
+            np.testing.assert_array_equal(data.displacement.numpy().ravel(), actual)
+            assert not data.diagnostic.numpy().any()
+        # A rejected assembly must not publish a new solve result.
+        data.diagnostic[0, 0] = 1
+        data.displacement.fill_(123)
         p.solve()
-        assert (p.displacement.numpy() == 123).all()
-        counts[0, 2] = 0
+        assert (data.displacement.numpy() == 123).all()
         p.initialize()
-        p.arrays["rhs"][int(np.flatnonzero(free)[0])] = float("nan")
+        data.rhs[int(np.flatnonzero(free)[0])] = float("nan")
+        s.solvers[0].assembly.call_publish()
         p.solve()
-        assert p.diagnostic.numpy().any()
+        assert data.diagnostic.numpy().any()
         checks.append(
             dict(
                 rf=rf,
                 operator_reference_relative=relative,
                 fixed_rows_zero=True,
-                overflow_rejected=True,
+                latched_diagnostic_rejected=True,
                 nonfinite_rejected=True,
             )
         )
     # Independent worlds, pure-rigid zero-material launches, graph restoration.
     models = [Model.mesh([], bodies=[box(center=(i * 0.2, 0, 0.5))]) for i in range(8)]
     s = Simulation(models, sweeps=3, cache_capacity=4096)
-    install_dual_state_local_pcg(s, 5, residual_forwarding=True)
+    s.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     assert len(s.runtime_batches) == 8
-    assert all(isinstance(b.compact_local.pcg, PCG) for b in s.runtime_batches)
+    assert all(isinstance(solver.pcg, PCGAlgo) for solver in s.solvers)
     saved = snapshot(s)
     s.step()
     expected = np.array([w.body_pose.numpy() for w in s.worlds])

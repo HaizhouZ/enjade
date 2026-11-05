@@ -2,20 +2,28 @@
 
 # ruff: noqa: E402
 import sys
+
 import numpy as np
+
 
 sys.path[:0] = ["src", "tests/body", "tests/performance"]
 from check_rigid import make_scene
+
 from vertex_lab.common.fields import Field
 
 
 def main():
     sim = make_scene()
-    b = sim.runtime_batches[0]
-    p = b.compact_local.pcg
-    s = b.contact_slots.tensors
-    owners = p.local.values["AllI"][0].numpy()
-    owners = owners[p.local.layout[Field.vertex_body] :][: p.geometry_n]
+    assert not sim.worlds[0].model.joints, "Fixture assumes unconnected bodies"
+    b = sim.solvers[0]
+    assembly = b.assembly
+    p = assembly.data
+    local = assembly.local
+    history = b.contact.history
+    s = vars(history)
+    owners = b.integration.integers[0].numpy()
+    owners = owners[owners[Field.vertex_body]:][:p.geometry_n]
+    nodes = p.bits.shape[0]
 
     def node(v, part):
         if v < 0:
@@ -78,9 +86,9 @@ def main():
             s["previous"][0, row] = slot
             if contacts.get(slot) == record:
                 s["seen"][0, slot] = epoch
-        p.retire_contacts()
+        assembly.call_retire()
         s["control"][0] = np.asarray([epoch, len(contacts), 0, int(dirty)])
-        b.storage["count"][0, 1] = len(contacts)
+        b.integration.status[0, 1] = len(contacts)
         for row, (slot, (key, ids)) in enumerate(reversed(list(contacts.items()))):
             s["rows"][0, row] = slot
             s["keys"][0, :, slot] = np.asarray(key)
@@ -92,10 +100,10 @@ def main():
             [v for _, ids in contacts.values() for v in ids if v >= 0],
             minlength=p.geometry_n,
         )
-        b.storage["degrees"][0].copy_(np.asarray(np.r_[0, counts].astype(np.int32)))
-        previous_starts = p.arrays["contact_offsets"].clone()
-        previous_capacity = p.arrays["reserve"][: p.geometry_n].clone()
-        previous_sources = p.current_contact_sources().clone()
+        assembly.vertex_degrees[0].copy_(np.asarray(np.r_[0, counts].astype(np.int32)))
+        previous_starts = local.contact_offsets[0].clone()
+        previous_capacity = p.reserve[: p.geometry_n].clone()
+        previous_sources = p.contact_sources[0].clone()
         previous_ranks = s["order_rank"].clone()
         # During a globally dirty refresh, clean soft rows must not reread
         # their material topology. Poison that input only across reset.
@@ -107,7 +115,7 @@ def main():
                         for vertex in records[slot][1]:
                             affected.update(node(vertex, part) for part in range(2))
         clean = [v for v in range(p.soft) if v not in affected]
-        mr_host = p.arrays["material_rows"].numpy()
+        mr_host = assembly.material.rows.numpy()
         poison = (
             [
                 (v, int(mr_host[v]), int(mr_host[v + 1]))
@@ -118,110 +126,99 @@ def main():
             else []
         )
         clean_rows_checked += len(poison)
-        saved_material = p.arrays["material_cols"].clone()
-        saved_bits = p.arrays["bits"].clone()
-        refresh_stage = p.assembly.stage
+        saved_material = assembly.material.columns.clone()
+        saved_bits = p.bits.clone()
 
-        def inspect_reset(name):
-            if name in ("reset", "order"):
+        for index, stage in enumerate(assembly.refresh):
+            inspect = index in (0, 3)
+            if inspect:
                 for v, begin, end in poison:
-                    p.arrays["material_cols"][begin:end].fill_(v)
-            refresh_stage(name)
-            if name in ("reset", "order"):
+                    assembly.material.columns[begin:end].fill_(v)
+            stage()
+            if inspect:
                 for v, _, _ in poison:
-                    assert np.array_equal(
-                        p.arrays["bits"][v].numpy(), saved_bits[v].numpy()
-                    ), (epoch, v)
-                    assert p.arrays["degrees"][v].item() >= 0
-                p.arrays["material_cols"].copy_(saved_material)
-
-        p.assembly.stage = inspect_reset
-        try:
-            p.refresh_contacts()
-        finally:
-            p.assembly.stage = refresh_stage
+                    assert np.array_equal(p.bits[v].numpy(), saved_bits[v].numpy()), (epoch, v)
+                    assert p.degrees[v].item() >= 0
+                assembly.material.columns.copy_(saved_material)
         for v in clean if epoch > 1 else []:
-            assert int(p.arrays["contact_offsets"][v]) == int(previous_starts[v])
+            assert int(local.contact_offsets[0][v]) == int(previous_starts[v])
             begin = int(previous_starts[v])
-            end = int(p.arrays["contact_ends"][v])
+            end = int(p.contact_ends[0][v])
             assert np.array_equal(
-                p.current_contact_sources()[begin:end].numpy(),
+                p.contact_sources[0][begin:end].numpy(),
                 previous_sources[begin:end].numpy(),
             )
-            for code in previous_sources[begin:end].cpu().tolist():
+            for code in previous_sources[begin:end].numpy().tolist():
                 assert int(s["order_rank"][0, code]) == int(previous_ranks[0, code])
         relocated_rows += int(
             (
-                p.arrays["contact_offsets"].numpy()[:-1] != previous_starts.numpy()[:-1]
+                local.contact_offsets[0].numpy()[:-1] != previous_starts.numpy()[:-1]
             ).sum()
         )
         for v in range(p.geometry_n):
             if counts[v] and counts[v] <= int(previous_capacity[v]):
-                assert int(p.arrays["contact_offsets"][v]) == int(previous_starts[v]), (
+                assert int(local.contact_offsets[0][v]) == int(previous_starts[v]), (
                     epoch,
                     v,
                     "unnecessary relocation",
                 )
-        from check_bsr_only import seed_contact_inputs
-
-        seed_contact_inputs(p)
-        symbolic_names = ("rowptr", "columns", "refs", "destinations")
+        # Seed the same packed input used by numeric assembly for the live rows.
+        slots = history.ids.numpy()[0].T.copy()
+        weights = history.weights.numpy()[0].T.copy()
+        packed = np.zeros((p.cap, 20), np.float32)
+        packed[:, :4] = slots.view(np.float32)
+        packed[:, 4:8] = weights
+        b.contact.inputs[0].copy_(packed)
+        history.numeric_slots.zero_()
+        history.numeric_counts.zero_()
         if not dirty:
-            symbolic = {k: p.arrays[k].clone() for k in symbolic_names}
-            degrees, bits = p.arrays["degrees"].clone(), p.arrays["bits"].clone()
-            # A clean iteration must not consume/rebuild these structure inputs.
-            p.arrays["degrees"].fill_(-999)
-            p.arrays["bits"].zero_()
-        p.arrays["rhs"].fill_(float("nan"))
-        p.local.contact_response_ready = True
-        p.initialize()
-        assert np.isfinite(p.arrays["rhs"].numpy()).all(), "numeric work was skipped"
+            symbolic = (p.rows.clone(), p.metadata.clone(), p.destinations.clone())
+            degrees, bits = p.degrees.clone(), p.bits.clone()
+            p.degrees.fill_(-999)
+            p.bits.zero_()
+        p.rhs.fill_(float("nan"))
+        b.pcg.initialize()
+        assembly()
+        assert np.isfinite(p.rhs.numpy()).all(), "numeric work was skipped"
         if not dirty:
-            for k in symbolic_names:
-                assert np.array_equal(p.arrays[k].numpy(), symbolic[k].numpy()), (
-                    epoch,
-                    k,
-                )
-            p.arrays["degrees"].copy_(degrees)
-            p.arrays["bits"].copy_(bits)
-            from check_bsr_only import matrix
-
-            reused_matrix, reused_inverse, _ = matrix(p)
-            reused_rhs = p.arrays["rhs"].clone()
-            # Rebuilding the same graph is an independent oracle for reuse.
+            for actual, expected in zip((p.rows, p.metadata, p.destinations), symbolic):
+                np.testing.assert_array_equal(actual.numpy(), expected.numpy())
+            p.degrees.copy_(degrees)
+            p.bits.copy_(bits)
+            reused_values = p.coefficients.clone()
+            reused_inverse = p.inverse.clone()
+            reused_rhs = p.rhs.clone()
             s["control"][0, 3] = 1
-            p.arrays["degrees"].copy_(~p.arrays["degrees"].numpy())
-            p.local.contact_response_ready = True
-            p.initialize()
-            rebuilt_matrix, rebuilt_inverse, _ = matrix(p)
-            np.testing.assert_array_equal(reused_matrix, rebuilt_matrix)
-            np.testing.assert_array_equal(reused_inverse, rebuilt_inverse)
-            assert np.array_equal(p.arrays["rhs"].numpy(), reused_rhs.numpy())
+            p.degrees.copy_(~p.degrees.numpy())
+            assembly()
+            np.testing.assert_array_equal(p.coefficients.numpy(), reused_values.numpy())
+            np.testing.assert_array_equal(p.inverse.numpy(), reused_inverse.numpy())
+            np.testing.assert_array_equal(p.rhs.numpy(), reused_rhs.numpy())
             s["control"][0, 3] = 0
         assert p.diagnostic[0, 0].item() == 0
         a = {
-            k: p.arrays[k].numpy()
-            for k in ["contact_offsets", "contact_sources", "rowptr", "columns"]
+            "contact_offsets": local.contact_offsets.numpy()[0],
+            "contact_sources": p.contact_sources.numpy()[0],
+            "rowptr": p.rows.numpy(),
+            "columns": p.metadata.numpy()[:, 0],
         }
-
-        a["contact_sources"] = p.current_contact_sources().numpy()
 
         def order(code):
             return (*contacts[code // 4][0], code % 4)
 
         expected = [[] for _ in range(p.geometry_n)]
-        mr = p.arrays["material_rows"].numpy()
-        mc = p.arrays["material_cols"].numpy()
+        mr = assembly.material.rows.numpy()
+        mc = assembly.material.columns.numpy()
         support = [
             set(mc[mr[v] : mr[v + 1]]) - {v}
             if v < p.soft
-            else set(range(p.soft, p.nodes))
-            for v in range(p.nodes)
+            else {p.soft + 2 * ((v - p.soft) // 2) + part for part in range(2)}
+            for v in range(nodes)
         ]
         for slot, (_, ids) in contacts.items():
-            nodes = {node(u, part) for u in ids for part in range(2)} - {-1}
-            for u in nodes:
-                support[u].update(nodes - ({u} if u < p.soft else set()))
+            targets = {node(u, part) for u in ids for part in range(2)} - {-1}
+            for u in targets:
+                support[u].update(targets - ({u} if u < p.soft else set()))
             for corner, v in enumerate(ids):
                 if v < 0:
                     continue
@@ -229,9 +226,9 @@ def main():
                 expected[v].append(code)
         for v, codes in enumerate(expected):
             assert a["contact_sources"][
-                a["contact_offsets"][v] : int(p.arrays["contact_ends"][v])
+                a["contact_offsets"][v] : int(p.contact_ends[0][v])
             ].tolist() == sorted(codes, key=order), (epoch, v)
-        for v in range(p.nodes):
+        for v in range(nodes):
             assert a["columns"][
                 a["rowptr"][4 * v] : a["rowptr"][4 * v + 1]
             ].tolist() == sorted(support[v]), (epoch, v)

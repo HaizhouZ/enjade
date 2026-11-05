@@ -3,11 +3,13 @@
 # ruff: noqa: E402
 import argparse
 import importlib.abc
+import importlib.machinery
+import importlib.util
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "examples"]
 import numpy as np
@@ -16,7 +18,6 @@ parser = argparse.ArgumentParser(__doc__)
 parser.add_argument("library", type=Path)
 parser.add_argument("--grids", type=int, nargs="+", default=[43, 45])
 parser.add_argument("--worlds", type=int, default=1)
-parser.add_argument("--group-size", type=int, default=1)
 args = parser.parse_args()
 os.environ["VERTEX_KERNEL_LIBRARY"] = str(args.library.resolve())
 # Resolve native TVM runtime dependencies before forbidding subprocesses.
@@ -35,15 +36,34 @@ def no_process(*args, **kwargs):
     raise AssertionError("Simulation started a compiler/subprocess")
 
 
+# Availability probes are not imports. Bypass the import guard only for this
+# top-level lookup; actual imports still pass through NoCompiler.
+_find_spec = importlib.util.find_spec
+
+
+def find_spec_without_import(name, package=None):
+    if name == "tilelang" and package is None:
+        return importlib.machinery.PathFinder.find_spec(name)
+    return _find_spec(name, package)
+
+
+importlib.util.find_spec = find_spec_without_import
 sys.meta_path.insert(0, NoCompiler())
+try:
+    __import__("tilelang")
+except AssertionError:
+    pass
+else:
+    raise AssertionError("Compiler import guard did not reject TileLang")
 from vertex_lab.common import runtime as gpu
 
 gpu.device_properties()
 subprocess.Popen = no_process
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from franka_cloth import build
+
 from vertex_lab.aot.dispatch import runtime_library
+from vertex_lab.solver.runtime import SolverSettings
+from vertex_lab.solver.runtime import Simulation
 
 checks = []
 for grid in args.grids:
@@ -52,10 +72,9 @@ for grid in args.grids:
         [model.clone() for _ in range(args.worlds)],
         dt=1 / 120,
         sweeps=20,
-        group_size=args.group_size,
         cache_capacity=262144,
+        solver_options=SolverSettings(inner=5, residual_forwarding=True),
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
     sim.step()
     sim.enable_graph()
     for _ in range(3):
@@ -71,7 +90,7 @@ print(
     json.dumps(
         dict(
             checks=checks,
-            artifacts=len(runtime_library().functions),
+            artifacts=len(runtime_library().kernels),
             compiler_imports=0,
             subprocesses=0,
         )

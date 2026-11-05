@@ -2,9 +2,10 @@
 
 import argparse
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
+
 from scenes import CASES
 
 
@@ -13,26 +14,21 @@ def main():
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     ap.add_argument("--render", action="store_true")
-    ap.add_argument("--outer", type=int, default=20)
-    ap.add_argument("--inner", type=int, default=5)
+    ap.add_argument("--outer", type=int, help="Override each scene's outer budget")
+    ap.add_argument("--inner", type=int, help="Override each scene's inner budget")
     a = ap.parse_args()
     a.output.mkdir(parents=True, exist_ok=False)
     rows = []
     for case in a.cases:
         out = a.output / case
         with (a.output / f"{case}.log").open("w") as log:
+            command = [sys.executable, "tests/motosim/run.py", case, "--output", str(out)]
+            if a.outer is not None:
+                command.extend(("--outer", str(a.outer)))
+            if a.inner is not None:
+                command.extend(("--inner", str(a.inner)))
             result = subprocess.run(
-                [
-                    sys.executable,
-                    "tests/motosim/run.py",
-                    case,
-                    "--output",
-                    str(out),
-                    "--outer",
-                    str(a.outer),
-                    "--inner",
-                    str(a.inner),
-                ],
+                command,
                 stdout=log,
                 stderr=subprocess.STDOUT,
             )

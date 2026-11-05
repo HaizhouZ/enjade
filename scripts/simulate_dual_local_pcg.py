@@ -8,8 +8,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.runtime import Simulation, SolverSettings
 from simulate_grasp import metrics, volumes
 from grasp_input import DEFAULT_PROFILE, load_input, save_run_config, sha256
 from assess_dual_state_grasp import assess
@@ -81,17 +80,14 @@ def main():
         [model.clone() for _ in range(args.worlds)],
         dt=args.dt,
         sweeps=args.outer,
-        group_size=args.worlds,
+
         cache_capacity=args.cache_capacity,
-    )
-    install_dual_state_local_pcg(
-        sim, args.inner, residual_forwarding=args.residual_forwarding
+        solver_options=SolverSettings(inner=args.inner, residual_forwarding=args.residual_forwarding),
     )
     if not args.no_graph:
         sim.enable_graph()
     w = sim.worlds[0]
-    p = sim.runtime_batches[0].nonlocal_step
-    public = w.public_order
+    p = sim.solvers[0]
     q, trial = [w.positions()], [w.positions()]
     rows, status = [], "complete"
     rest_volume = volumes(model.rest, motion["tet"])
@@ -117,10 +113,10 @@ def main():
                 world.set_targets(target)
             sim.step()
             q.append(w.positions())
-            trial.append(p.trial.numpy()[0, public].copy())
+            trial.append(p.integration.trial.numpy()[0].copy())
             row = metrics(w, motion, rest_volume, frame)
             row["gap_max_mm_per_world"] = (
-                np.linalg.norm(p.trial.numpy() - p.anchor.numpy(), axis=-1).max(axis=1)
+                np.linalg.norm(p.integration.trial.numpy() - p.integration.anchor.numpy(), axis=-1).max(axis=1)
                 * 1000
                 / model.units_per_meter
             ).tolist()
@@ -134,11 +130,11 @@ def main():
         status = repr(exc)
         np.savez_compressed(
             args.output / "failure.npz",
-            trial=p.trial.numpy(),
-            anchor=p.anchor.numpy(),
+            trial=p.integration.trial.numpy(),
+            anchor=p.integration.anchor.numpy(),
             status=p.batch.storage["count"].numpy(),
             pcg_diagnostic=p.batch.compact_local.pcg.diagnostic.numpy(),
-            radius_control=p.retained_dat.batch.search_cache.control.numpy(),
+            radius_control=p.retained_dat.search_cache.control.numpy(),
         )
     finally:
         np.savez_compressed(

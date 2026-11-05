@@ -1,10 +1,10 @@
 """Summarize measured CUDA graphs by the enclosing NVTX launch range."""
 
 import argparse
-from collections import defaultdict
 import json
-from pathlib import Path
 import sqlite3
+from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 

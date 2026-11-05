@@ -17,3 +17,4 @@ results/
 
 # Native build output stays under build/; wheels are local build products.
 dist/
+outputs/

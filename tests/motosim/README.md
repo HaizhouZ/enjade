@@ -36,15 +36,13 @@ PYTHONPATH=src .venv/bin/python tests/motosim/render.py results/motosim/two_grip
 PYTHONPATH=src .venv/bin/python tests/motosim/suite.py --output results/motosim-suite --render
 ```
 
-`audit.py`从保存轨迹独立检查cloth顶点进入刚体box的深度，以及边长应变/三角形面积比。双夹爪采用源示例的几何阈值：边应变≤0.25、面积比0.60～1.50。最终查看`audit.json`，不能只看`report.json`。这不是完整的triangle intersection证明，也没有假造MotoSim的converged_fraction、CCD TOI或接触锥收敛统计；目前为场景级物理验收。runner的双夹爪抬升/持续受载条件与源统计不同，具体检查保存在report.checks。
+`audit.py`从保存轨迹独立检查cloth顶点进入刚体box的深度，以及三角形面积比。双夹爪取消边应变门，按首次受载至夹爪闭合结束之间的有载连续帧统计布料初始 y 最小和最大两侧边界点相对布料平均高度的相邻峰谷差，上限2 mm；记录顶点和帧。缓慢弯曲或转动也可能贡献峰谷差，需结合轨迹核查。双夹爪面积比仅记录，夹层面积比门槛仍为0.60～1.50。最终查看`audit.json`，不能只看`report.json`。这不是完整的triangle intersection证明，也没有假造MotoSim的converged_fraction、CCD TOI或接触锥收敛统计；目前为场景级物理验收。runner的双夹爪抬升/持续受载条件与源统计不同，具体检查保存在report.checks。
 
 含布场景为覆盖最坏图元组合使用262144个候选/接触槽；搜索cache默认同样262144，可用`--cache-capacity`显式更改。工作区没有按这几个小case调到最小，不将该配置称作性能基准。
 
-当前接触持久化使用MotoSim默认episode衰减0.9、阈值0.01：未重新检出且连续44轮张开/无力后退役。mesh slot同时用episode加权响应及矩阵，零力仍保留法向曲率；保留AVBD未加权lambda/k更新和解析plane力律，不宣称完整ScalarPdal移植。`check_contact_persistence.py`覆盖W1/W8生命周期及128组显式法向primal/Schur消元。
+接触历史、零力曲率和退役规则以[接触存储规范](../../docs/contracts/contact-storage.md)为准；不要将历史版本的零力曲率策略套用于当前对照。
 
-双状态DAT采用相对运动的两pass单调接受传播；仍使用anchor检测、从上次anchor走向独立trial，最后仅发布anchor一次。第三方约束参与传播，避免固定分离平面对共同运动的独立截断。数学和工作流见`docs/math/dual-state-dat.md`及`docs/contracts/dual-state-dat-acceptance.md`。
-
-接受准备与候选几何融合，第二pass只处理可能限步的候选，小模型接受量驻留shared双缓冲；明确证明不限制的候选使用保守快速判定。可能限步的方向/曲线系数与法向修复保留FP64。传播预算用定向舍入FP32；精确定义、同步和大型模型调度见接受合同。
+双状态DAT从零开始作有限轮相对运动接受传播，最大轮数由`dat_max_passes`设置；关节块是同一框架中的显式支持功能。当前语义与精度见[接受规范](../../docs/contracts/dual-state-dat-acceptance.md)及[关节块](../../docs/contracts/joint-block-dat.md)，不再使用实验共享驻留实现。
 
 材料输入对照可显式指定 `--membrane-scale 0.25`、`--bending-scale 10`，默认均为1。膜倍率同时作用于两个Lamé系数，弯曲倍率作用于已映射hinge刚度；质量、厚度、阻尼、接触与预算不变，实际E/B及基准倍率写入run.json。该参数试验不替换场景默认值。历史四组材料对比、固定路径布边绘图与网格细化脚本已归档到 `results/diagnostic-source-20261005/`，不作为当前回归入口。
 

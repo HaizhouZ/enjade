@@ -13,7 +13,7 @@ from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
 from vertex_lab.common.math import dot
 from vertex_lab.common.views import local_arrays, view
-from vertex_lab.contact.response import projected_force, warmstart_force
+from vertex_lab.contact.response import warmstart_force
 from vertex_lab.contact.geometry import plane_sample, transform_point
 from vertex_lab.model.body import (
     RigidBodyNativeAlgo,
@@ -142,35 +142,23 @@ class VertexCompleteAlgo:
                                 world, plane, k
                             ]
                     if active[plane, vertex, world] != 0:
-                        dual_normal, lam, x, slip, force = local_arrays(5)
+                        dual_normal, lam = local_arrays(2)
                         for k in T.unroll(3):
                             dual_normal[k] = table[world, plane, k]
                             lam[k] = st[k]
-                            x[k] = point[k] if Pose is not None else position[k]
-                            slip[k] = x[k] - (
-                                previous[k]
-                                if Pose is not None
-                                else F[world, layout[Field.old_q] + 3 * vertex + k]
-                            )
-                        penetration = table[world, plane, 3] - dot(dual_normal, x)
-                        kn = st[3]
-                        projected_force(
-                            dual_normal,
-                            slip,
-                            lam,
-                            penetration,
-                            table[world, plane, 10]
-                            * depth_history[plane, vertex, world],
-                            kn,
-                            table[world, plane, 8],
-                            force,
+                        penetration = table[world, plane, 3] - dot(dual_normal, point)
+                        offset = (
+                            table[world, plane, 10] * depth_history[plane, vertex, world]
                         )
-                        if dot(force, dual_normal) > 0:
+                        effective_depth = T.if_then_else(
+                            penetration < 0, penetration, penetration - offset
+                        )
+                        # Penalty growth never supplies the force written to history.
+                        if dot(lam, dual_normal) + st[3] * effective_depth > 0:
                             st[3] += table[world, plane, 11] * T.max(penetration, 0.0)
                         for k in T.unroll(3):
-                            force[k] = plane_data.recovered[plane, vertex, k, world]
-                            st[k] = force[k]
-                            if not T.abs(force[k]) < T.infinity("float32"):
+                            st[k] = plane_data.recovered[plane, vertex, k, world]
+                            if not T.abs(st[k]) < T.infinity("float32"):
                                 T.atomic_or(state.status[world, 2], 2)
                         if not T.abs(st[3]) < T.infinity("float32"):
                             T.atomic_or(state.status[world, 2], 2)

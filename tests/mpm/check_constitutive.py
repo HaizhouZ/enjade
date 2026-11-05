@@ -3,8 +3,11 @@
 import numpy as np
 from scipy.spatial.transform import Rotation
 from vertex_lab.common import runtime as gpu
-from vertex_lab.common.launch import bind
-from vertex_lab.aot.dispatch import kernel
+
+from vertex_lab.aot.dispatch import programs
+from vertex_lab.model.mpm_step import MPMGridData
+from vertex_lab.model.particles import MPMAlgo, MPMSettings
+from vertex_lab.model.mpm_step import MPMAssemblyAlgo
 
 
 def main():
@@ -18,9 +21,14 @@ def main():
     cache = gpu.empty((cells, 90))
     status = gpu.zeros(1, dtype="int32")
     parameters = gpu.empty(4)
-    evaluate = bind(
-        kernel("model.mpm_fem.hex_tangent_program"), scalars=(nn, h, parameters)
-    )
+    owner = MPMAssemblyAlgo()
+    owner.grid = MPMGridData.__new__(MPMGridData)
+    owner.grid.full_positions = q
+    owner.mpm = MPMAlgo()
+    owner.mpm.settings = MPMSettings(nodes=nn, spacing=h)
+    owner.mpm.parameters, owner.mpm.stretch = parameters, stretch
+    owner.mpm.centers, owner.mpm.cache, owner.mpm.status = centers, cache, status
+    evaluate = programs().model.mpm_solver.bind_kernel_hex_tangent(owner)
     rng = np.random.default_rng(904)
     strains = [np.eye(3), np.diag([0.01, 0.9, 2]), np.diag([1, 1, 1.001])]
     for _ in range(25):
@@ -32,7 +40,7 @@ def main():
         parameters.copy_(np.array([mu, lam, 0, 0], np.float32))
         for F in strains:
             q.copy_((grid @ F.T).astype(np.float32))
-            evaluate(q, stretch, centers, cache, status)
+            evaluate()
             inverse = np.linalg.inv(F).T
             coefficient = mu - lam * np.log(np.linalg.det(F))
             piola = mu * F - coefficient * inverse

@@ -3,16 +3,17 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 import numpy as np
 from check_rotation_contact import cuboid
-from state_snapshot import snapshot, restore
-from vertex_lab.model.model import Model
+from state_snapshot import restore, snapshot
+
+from vertex_lab.model.scene import Model
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def main():
@@ -40,7 +41,7 @@ def main():
         sweeps=a.outer,
         cache_capacity=32768,
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     sim.enable_graph()
     saved = snapshot(sim) if a.replay else None
     poses, forces, hold_forces = [], [], []
@@ -60,21 +61,25 @@ def main():
         if f >= 160:
             totals = []
             for batch in sim.runtime_batches:
-                slots = batch.contact_slots.tensors
+                slots = batch.contact_history
                 # PCG overwrites ContactResponse[:3] with matrix actions. The
                 # completed AL multipliers retain the actual force estimate.
-                response = slots["state"].numpy()
+                response = slots.state.numpy()
                 for wi, world in enumerate(batch.worlds):
                     # After final DAT, public search counts are cleared. Stable
                     # slots retain the last force rows for diagnostic export.
-                    count = int(slots["control"][wi, 1])
-                    rows = slots["rows"][wi, :count].numpy()
-                    keys = slots["keys"][wi].numpy()[:, rows]
-                    rows = rows[np.lexsort((keys[2], keys[1], keys[0]))]
-                    ids = slots["ids"][wi].numpy()[:, rows].T
-                    weights = slots["weights"][wi].numpy()[:, rows].T
-                    owner = world.model.data["vertex_body"][ids]
-                    relative = response[wi, :3, :][:, rows].T
+                    count = int(slots.control[wi, 1])
+                    rows = slots.rows[wi, :count].numpy()
+                    keys = slots.keys[wi].numpy()[:, rows]
+                    rows = rows[np.lexsort((keys[1], keys[0]))]
+                    ids = slots.ids[wi].numpy()[:, rows].T
+                    weights = slots.weights[wi].numpy()[:, rows].T
+                    owner = np.where(
+                        ids >= 0,
+                        world.model.data.vertex_body.numpy()[np.maximum(ids, 0)],
+                        -2,
+                    )
+                    relative = response[wi, rows, :3]
                     totals.append(
                         [
                             np.sum(
@@ -107,7 +112,6 @@ def main():
             actual = np.stack([w.body_pose.numpy() for w in sim.worlds])
             replay_error = max(replay_error, float(np.max(np.abs(actual - poses[f]))))
     result = dict(
-        analytic=a.analytic,
         outer=a.outer,
         worlds=a.worlds,
         identical_worlds=identical,

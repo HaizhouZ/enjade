@@ -6,10 +6,12 @@ import sys
 sys.path[:0] = ["src"]
 import tempfile
 from pathlib import Path
+
 import numpy as np
+
+from vertex_lab.model.joints import JointModel
+from vertex_lab.model.scene import Model
 from vertex_lab.model.robot import load_urdf
-from vertex_lab.model.model import Model
-from vertex_lab.model.joint_model import joint_geometry
 
 
 def main():
@@ -23,7 +25,7 @@ def main():
     m = r.to_model()
     pose = np.array([np.r_[b.translation, b.quaternion] for b in m.bodies])
     for joint, target in zip(m.joints, [0.3, -0.4]):
-        C, _, q, _ = joint_geometry(joint, pose)
+        C, _, q, _ = JointModel.joint_geometry(joint, pose)
         assert abs(C).max() < 1e-7
         np.testing.assert_allclose(q, target, atol=1e-7)
     m.joints[0].kp = 2

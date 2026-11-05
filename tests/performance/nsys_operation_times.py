@@ -1,11 +1,11 @@
 """Attribute eager GPU kernels to operation/stage NVTX launch ranges."""
 
 import argparse
+import json
+import sqlite3
 from bisect import bisect_right
 from collections import defaultdict
-import json
 from pathlib import Path
-import sqlite3
 
 
 def summarize(path):

@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import trimesh
 from vertex_lab.model.materials import ShellMaterial
-from vertex_lab.model.model import ContactSettings
+from vertex_lab.model.scene import ContactSettings
 from vertex_lab.model.mpm_lite import MPMLite, MPMLiquid, MPMSettings
 
 

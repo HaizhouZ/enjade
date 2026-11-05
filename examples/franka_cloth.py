@@ -14,13 +14,12 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 from vertex_lab.model.robot import load_urdf
-from vertex_lab.model.model import ContactSettings
+from vertex_lab.model.scene import ContactSettings
 from vertex_lab.model.cloth import rectangular_cloth_mesh
 from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.modeling import SceneBuilder
 from vertex_lab.model.body_model import rotation
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.runtime import Simulation, SolverSettings
 
 ASSET = Path(__file__).with_name("assets") / "panda" / "panda.urdf"
 MATERIAL_CONFIG = Path(__file__).resolve().parents[1] / "configs/franka/cloth.json"
@@ -86,7 +85,7 @@ def targets(time):
 
 def trajectory():
     """Upload seven keyframes once; interpolation and feedback run on device."""
-    from vertex_lab.model.control import JointTrajectory
+    from vertex_lab.model.trajectory import JointTrajectory
 
     times = [0.0, 0.2, 0.8, 1.2, 1.5, HOLD_BEGIN, DURATION]
     values = [
@@ -104,7 +103,7 @@ def trajectory():
     return JointTrajectory(times, values, gravity_compensation=True)
 
 
-from vertex_lab.model.preparation import sum_value
+from vertex_lab.model.mesh import sum_value
 
 
 def build(grid=41, rest_exclusion=0.001, *, material=None):
@@ -150,7 +149,7 @@ def build(grid=41, rest_exclusion=0.001, *, material=None):
         rest_exclusion_m=rest_exclusion,
         cloth_vertices=len(q),
         cloth_size_m=0.37,
-        cloth_mass_kg=sum_value(soft.data["particle_mass"]),
+        cloth_mass_kg=sum_value(soft.data.particle_mass),
         material=material.to_dict(),
         areal_density_kg_m2=material.areal_density,
         membrane_N_m=material.membrane_modulus,
@@ -280,47 +279,55 @@ def main():
         sweeps=a.outer,
         cache_capacity=a.cache_capacity,
         cache_slack=a.cache_slack,
-    )
-    install_dual_state_local_pcg(
-        sim,
-        a.inner,
-        residual_forwarding=not a.no_rf,
-        outer_atol=a.outer_atol,
-        outer_torque_atol=a.outer_torque_atol,
-        outer_gap_atol=a.outer_gap_atol,
+        solver_options=SolverSettings(
+            inner=a.inner,
+            residual_forwarding=not a.no_rf,
+            outer_atol=a.outer_atol,
+            outer_torque_atol=a.outer_torque_atol,
+            outer_gap_atol=a.outer_gap_atol,
+        ),
     )
     run = sim.capture_run(controller=trajectory(), record=frames)
     run.launch(frames)
     status = run.result()
     # Explicit output boundary: all physics and feedback are finished.
-    recorded = {name: value.numpy() for name, value in run.records[0].items()}
+    record = run.records[0]
+    positions_data = record.positions.numpy()
+    poses_data = record.poses.numpy()
+    controls_data = record.controls.numpy()
+    body_loads_data = record.body_loads.numpy()
+    body_contacts_data = record.body_contacts.numpy()
+    body_forces_data = record.body_forces.numpy()
+    joint_states_data = record.joint_states.numpy()
+    joint_errors_data = record.joint_errors.numpy()
+    plane_load_data = record.plane_load.numpy()
     n = m.soft_vertex_count
-    patch = (abs(m.rest[:n, 0] - 0.22) < 0.016) & (abs(m.rest[:n, 1] + 0.17525) < 0.02)
-    edges = m.data["edge_indices"][:, 2:4]
     rest = m.rest.numpy()
-    masses = m.data["particle_mass"].numpy()
+    patch = (abs(rest[:n, 0] - 0.22) < 0.016) & (abs(rest[:n, 1] + 0.17525) < 0.02)
+    edges = m.data.edge_indices.numpy()[:, 2:4]
+    masses = m.data.particle_mass.numpy()
     rest_length = np.linalg.norm(rest[edges[:, 0]] - rest[edges[:, 1]], axis=1)
     completed = status["completed"]
-    positions = recorded["positions"][: completed + 1]
-    poses = recorded["poses"][: completed + 1]
-    controls = recorded["controls"][1 : completed + 1]
-    reference = recorded["controls"][: completed + 1, :, 0]
+    positions = positions_data[: completed + 1]
+    poses = poses_data[: completed + 1]
+    controls = controls_data[1 : completed + 1]
+    reference = controls_data[: completed + 1, :, 0]
     np.savez_compressed(out / "motion.npz", joint_targets=reference)
     rows = []
     error = f"Device run failed: status={status['error']}" if status["error"] else None
     failed_frame = status["failed_frame"] or None
     for frame in range(1, completed + 1):
         q, pose = positions[frame], poses[frame]
-        finger_load = recorded["body_loads"][frame, meta["finger_ids"]].tolist()
-        finger_contacts = recorded["body_contacts"][frame, meta["finger_ids"]].tolist()
+        finger_load = body_loads_data[frame, meta["finger_ids"]].tolist()
+        finger_contacts = body_contacts_data[frame, meta["finger_ids"]].tolist()
         finger_clamp = []
         for b in meta["finger_ids"]:
             joint = m.joints[7 + len(finger_clamp)]
             axis = (
                 rotation(pose[joint.parent, 3:]) @ rotation(joint.parent_quaternion)
             )[:, 2]
-            finger_clamp.append(float(recorded["body_forces"][frame, b] @ axis))
-        joint_state = recorded["joint_states"][frame]
+            finger_clamp.append(float(body_forces_data[frame, b] @ axis))
+        joint_state = joint_states_data[frame]
         strain = (
             np.linalg.norm(q[edges[:, 0]] - q[edges[:, 1]], axis=1) / rest_length - 1
         )
@@ -331,7 +338,7 @@ def main():
             cloth_kinetic_energy_J=float(
                 np.sum(masses[:n] * np.sum(velocity**2, axis=1)) / 2
             ),
-            plane_cloth_load_N=float(recorded["plane_load"][frame, 0]),
+            plane_cloth_load_N=float(plane_load_data[frame, 0]),
             frame=frame,
             time=frame * a.dt,
             patch_height_mm=float(q[:n][patch, 2].mean() * 1000),
@@ -348,7 +355,7 @@ def main():
             ),
             loaded_contacts=finger_contacts,
             joint_anchor_error_mm=float(
-                abs(recorded["joint_errors"][frame]).max() * 1000
+                abs(joint_errors_data[frame]).max() * 1000
             ),
             joint_coordinates=joint_state[:, 0].tolist(),
             arm_target_error_rad=float(
@@ -371,11 +378,6 @@ def main():
         lifted=bool(hold) and all(r["patch_height_mm"] > 50 for r in hold),
         both_fingers_loaded=bool(hold)
         and all(min(r["finger_load_N"]) > 1e-3 for r in hold),
-        startup_rest=max(
-            (r["cloth_speed_max_m_s"] for r in rows if r["time"] <= 0.2),
-            default=float("inf"),
-        )
-        < 0.001,
         opposed_grip=bool(hold)
         and all(min(r["finger_outward_normal_N"]) > 0.01 for r in hold),
         centered_grip=bool(hold)

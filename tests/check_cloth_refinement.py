@@ -12,9 +12,17 @@ from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.cloth import rectangular_cloth_mesh
 
 
+from vertex_lab.common.runtime import Tensor
+
+
+def _host(value):
+    """Explicit export for the independent host-side oracle."""
+    return value.numpy() if isinstance(value, Tensor) else value
+
+
 def bending_energy(model, x):
-    active = model.data["edge_indices"][:, 1] >= 0
-    e = model.data["edge_indices"][active]
+    active = _host(model.data.edge_indices)[:, 1] >= 0
+    e = _host(model.data.edge_indices)[active]
     a, b, c, d = (x[e[:, i]] for i in range(4))
     n0 = np.cross(c - a, d - a)
     n1 = np.cross(d - b, c - b)
@@ -23,10 +31,10 @@ def bending_energy(model, x):
     edge = d - c
     edge /= np.linalg.norm(edge, axis=1)[:, None]
     theta = np.arctan2(np.sum(np.cross(n0, n1) * edge, axis=1), np.sum(n0 * n1, axis=1))
-    # Same native energy coefficient used by bending_prepared.
+    # Same native energy coefficient used by bending_force.
     k = (
-        model.data["edge_bending_properties"][active, 0]
-        * model.data["edge_rest_length"][active]
+        _host(model.data.edge_bending_properties)[active, 0]
+        * _host(model.data.edge_rest_length)[active]
     )
     return float(0.5 * np.sum(k * theta**2))
 
@@ -34,43 +42,39 @@ def bending_energy(model, x):
 def measure(material, n, size=0.37):
     q, tri = rectangular_cloth_mesh((0, 0, 0), n=n, size=size)
     m = material.create_model(q, tri)
+    q, tri = _host(q), _host(tri)
     # Evaluate homogeneous stretch with each triangle's own reference frame.
     x = q @ np.diag([1.1, 0.97, 1.0])
-    F = (
-        np.stack((x[tri[:, 1]] - x[tri[:, 0]], x[tri[:, 2]] - x[tri[:, 0]]), -1)
-        @ m.data["tri_poses"]
-    )
+    F = np.stack(
+        (x[tri[:, 1]] - x[tri[:, 0]], x[tri[:, 2]] - x[tri[:, 0]]), -1
+    ) @ _host(m.data.tri_poses)
     metric = F.swapaxes(1, 2) @ F
     J = np.linalg.norm(np.cross(F[:, :, 0], F[:, :, 1]), axis=1)
-    mu, lam, eta = m.data["tri_materials"][:, :3].astype(float).T
+    mu, lam, eta = _host(m.data.tri_materials)[:, :3].astype(float).T
     # Material preparation uses ln=mu+lambda, alpha=1+mu/ln.
     density = (
         0.5 * mu * (np.trace(metric, axis1=1, axis2=2) - 2)
         - mu * (J - 1)
         + 0.5 * (mu + lam) * (J - 1) ** 2
     )
-    membrane = float(np.sum(m.data["tri_areas"] * density))
+    membrane = float(np.sum(_host(m.data.tri_areas) * density))
     # An affine symmetric velocity field gives this uniform rest metric rate,
     # transformed into each triangle's orthonormal rest basis through F.
-    dF = (
-        np.stack(
-            (
-                (q @ np.diag([0.03, -0.01, 0]))[tri[:, 1]]
-                - (q @ np.diag([0.03, -0.01, 0]))[tri[:, 0]],
-                (q @ np.diag([0.03, -0.01, 0]))[tri[:, 2]]
-                - (q @ np.diag([0.03, -0.01, 0]))[tri[:, 0]],
-            ),
-            -1,
-        )
-        @ m.data["tri_poses"]
-    )
-    F0 = (
-        np.stack((q[tri[:, 1]] - q[tri[:, 0]], q[tri[:, 2]] - q[tri[:, 0]]), -1)
-        @ m.data["tri_poses"]
-    )
+    dF = np.stack(
+        (
+            (q @ np.diag([0.03, -0.01, 0]))[tri[:, 1]]
+            - (q @ np.diag([0.03, -0.01, 0]))[tri[:, 0]],
+            (q @ np.diag([0.03, -0.01, 0]))[tri[:, 2]]
+            - (q @ np.diag([0.03, -0.01, 0]))[tri[:, 0]],
+        ),
+        -1,
+    ) @ _host(m.data.tri_poses)
+    F0 = np.stack(
+        (q[tri[:, 1]] - q[tri[:, 0]], q[tri[:, 2]] - q[tri[:, 0]]), -1
+    ) @ _host(m.data.tri_poses)
     rate = F0.swapaxes(1, 2) @ dF + dF.swapaxes(1, 2) @ F0
     dissipation = float(
-        np.sum(m.data["tri_areas"] * eta * np.sum(rate * rate, axis=(1, 2)))
+        np.sum(_host(m.data.tri_areas) * eta * np.sum(rate * rate, axis=(1, 2)))
     )
     energies = []
     curvature = 3.0
@@ -87,7 +91,7 @@ def measure(material, n, size=0.37):
     return dict(
         grid=n,
         vertices=n * n,
-        mass_kg=float(m.data["particle_mass"].astype(float).sum()),
+        mass_kg=float(_host(m.data.particle_mass).astype(float).sum()),
         membrane_energy_J=membrane,
         metric_dissipation_W=dissipation,
         cylinder_axis_energy_J=energies[0],

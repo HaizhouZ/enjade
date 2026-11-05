@@ -2,7 +2,7 @@
 
 import numpy as np
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.model.model import Model
+from vertex_lab.model.scene import Model
 
 
 def build(worlds=8, sweeps=50):
@@ -18,10 +18,9 @@ def build(worlds=8, sweeps=50):
         [model.clone() for _ in range(worlds)],
         dt=1 / 480,
         sweeps=sweeps,
-        group_size=worlds,
+
     )
     for w in sim.worlds:
         w.set_kinematics(q, v)
         w.set_targets(goal)
-        w.state("drive")
     return sim

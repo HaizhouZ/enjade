@@ -21,6 +21,9 @@ Use the existing rigid pose/motion buffers directly; do not migrate or mirror th
    Geometry is stored in each body's center-of-mass frame. Each collision
    instance has stable identity, dimensions and local transform. Rendering
    triangles do not also collide when their representation is replaced.
+   Analytic-only bodies require no rendering mesh. Empty input geometry must
+   allocate only the routing points required by their analytic shapes, without
+   changing body inertia or adding collision triangles.
 2. The existing search owns candidate discovery, incremental coverage, filtering,
    capacity and failure. Geometry supplies complete swept bounds, owner and
    identity decoding. Shape/triangle, shape/shape and standalone vertex coverage

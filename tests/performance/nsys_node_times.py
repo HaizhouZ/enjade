@@ -1,10 +1,10 @@
 """Map graph node kernels to captured owner calls; reject ambiguous attribution."""
 
 import argparse
-from collections import defaultdict
 import json
-from pathlib import Path
 import sqlite3
+from collections import defaultdict
+from pathlib import Path
 
 
 def summarize(path, calls_path):

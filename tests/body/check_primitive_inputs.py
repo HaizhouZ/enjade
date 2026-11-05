@@ -2,17 +2,18 @@
 
 # ruff: noqa: E402
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
-from check_rigid import box
 from check_primitive_geometry import hull
+from check_rigid import box
+
 from vertex_lab.model.body_model import BodyModel, rotation
-from vertex_lab.model.primitive import Primitive, geometry_routes
-from vertex_lab.model.model import Model
+from vertex_lab.model.scene import Model
+from vertex_lab.model.primitive import Primitive
 from vertex_lab.model.robot import load_urdf
 
 
@@ -29,15 +30,23 @@ def main():
     body = BodyModel(
         [], [], 0.1, np.eye(3) * 1e-4, primitives=shapes, convex_parts=[hull()]
     )
+    analytic_only = Model.mesh([], bodies=[body])
+    routes = sum(s.plane_samples() for s in (*body.primitives, *body.convex_parts))
+    assert len(analytic_only.rest) == routes
+    assert len(analytic_only.collision_surfaces()[0]) == 5
+    assert not len(analytic_only.collision_surfaces()[1])
+    assert analytic_only.bodies[0].mass == body.mass
+    np.testing.assert_array_equal(analytic_only.bodies[0].inertia, body.inertia)
     mixed = box(center=(0.4, 0, 0.2))
     mixed.primitives = [Primitive.sphere(0.01)]
     mixed.collision_faces = np.array([0, 1])
     m = Model.mesh([], bodies=[body, mixed])
     m.validate()
-    proxies, _ = geometry_routes(m)
+    proxies, _ = m.geometry_routes()
+    proxies = proxies.numpy()
     assert len(proxies) == 6 and len(set(proxies)) == 6
-    assert len(m.collision_triangles) == 8
-    assert not set(proxies) & set(m.collision_triangles[:2].ravel())
+    assert len(m.collision_surfaces()[0]) == 8
+    assert not set(proxies) & set(m.collision_surfaces()[0][:2].numpy().ravel())
     assert not len(m.bodies[0].triangles)
     scaled = m.to_length_unit("cm")
     scaled.validate()
@@ -58,9 +67,11 @@ def main():
             b.to_dict() for b in scaled.bodies
         ]
         np.testing.assert_array_equal(
-            loaded.collision_triangles, scaled.collision_triangles
+            loaded.collision_surfaces()[0].numpy(), scaled.collision_surfaces()[0].numpy()
         )
-        np.testing.assert_array_equal(loaded.collision_edges, scaled.collision_edges)
+        np.testing.assert_array_equal(
+            loaded.collision_surfaces()[1].numpy(), scaled.collision_surfaces()[1].numpy()
+        )
         mesh = Path(tmp) / "triangle.obj"
         mesh.write_text("v 0 0 0\nv .1 0 0\nv 0 .1 0\nf 1 2 3\n")
         urdf = Path(tmp) / "mixed.urdf"
@@ -71,8 +82,8 @@ def main():
         analytic = load_urdf(urdf, analytic=True).to_model()
         assert not native.analytic_collision and analytic.analytic_collision
         assert (
-            len(native.collision_triangles) == 13
-            and len(analytic.collision_triangles) == 2
+            len(native.collision_surfaces()[0]) == 13
+            and len(analytic.collision_surfaces()[0]) == 2
         )
         p = analytic.bodies[0].primitives[0]
         np.testing.assert_allclose(p.translation, [0.01, -0.01, 0.1], atol=1e-7)

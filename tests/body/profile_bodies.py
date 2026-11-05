@@ -7,17 +7,18 @@ No wall-clock/event timing is reported by this script.
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
-from vertex_lab.common import runtime as rt
 from check_rigid import box
+
+from vertex_lab.common import runtime as rt
 from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.model import Model, cloth
+from vertex_lab.model.scene import Model, cloth
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def build(worlds, bodies, boxes):
@@ -26,7 +27,7 @@ def build(worlds, bodies, boxes):
         if bodies
         else cloth(3, height=2, pinned=False, ground=True)
     )
-    m.data["particle_flags"][:] = 0
+    m.data.particle_flags[:] = 0
     m.contact.capacity = 1024
     m.contact.stiffness = 1600
     m.contact.beta = 1000
@@ -60,7 +61,7 @@ def build(worlds, bodies, boxes):
     sim = Simulation(
         [m.clone() for _ in range(worlds)], dt=1 / 120, sweeps=20, cache_capacity=16384
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     return sim
 
 
@@ -70,13 +71,10 @@ def measure(a):
     rt.synchronize()
     if not a.matrix:
         rt.profiler(True)
-    # One eager step gives direct NVTX stage-to-launch attribution.
-    with rt.trace("measure/eager"):
-        sim.step()
+    sim.step()
     sim.enable_graph()
-    with rt.trace("measure/graph"):
-        for _ in range(a.frames):
-            sim.step()
+    for _ in range(a.frames):
+        sim.step()
     rt.synchronize()
     if not a.matrix:
         rt.profiler(False)
@@ -92,14 +90,14 @@ def measure(a):
     )
     result["plane_active"] = int(
         sum(
-            (b.compact_local.values["PlaneActive"] != 0).sum().item()
+            np.count_nonzero(b.plane_data.active.numpy())
             for b in sim.runtime_batches
         )
     )
     result["contacts_total"] = sum(len(w.contact_snapshot()["ids"]) for w in sim.worlds)
     result["surface_contact_slots"] = result["contacts_total"] - result["plane_active"]
     result["finite"] = all(
-        bool(np.isfinite(np.asarray(w.args[2])).all()) for w in sim.worlds
+        bool(np.isfinite(w.position_data.numpy()).all()) for w in sim.worlds
     )
     assert result["finite"]
     a.output.parent.mkdir(parents=True, exist_ok=True)
@@ -132,8 +130,7 @@ def main():
             case.worlds, case.bodies, case.boxes = worlds, bodies, boxes
             case.output = root / (name + ".json")
             print("START", name, flush=True)
-            with rt.trace("measure/case-" + name):
-                row = measure(case)
+            row = measure(case)
             row["case"] = name
             rows.append(row)
             a.output.write_text(json.dumps(rows, indent=2))

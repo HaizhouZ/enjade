@@ -4,17 +4,19 @@
 import argparse
 import gc
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path[:0] = ["src", "examples"]
-import numpy as np
 import franka_cloth as fixture
+import numpy as np
+
+from vertex_lab.common.fields import Field
 from vertex_lab.model.body_model import rotation
 from vertex_lab.model.primitive import Primitive
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def model_with_capsules(placement):
@@ -45,10 +47,9 @@ def run(model, worlds, frames, baseline=None):
         [model.clone() for _ in range(worlds)],
         dt=1 / 120,
         sweeps=20,
-        group_size=worlds,
         cache_capacity=262144,
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     sim.enable_graph()
     trajectory = []
     max_joint_error = 0.0
@@ -76,14 +77,11 @@ def run(model, worlds, frames, baseline=None):
             if baseline is not None:
                 np.testing.assert_array_equal(q, baseline[frame - 1][index][0])
                 np.testing.assert_array_equal(pose, baseline[frame - 1][index][1])
-                count = int(world.contact_slot_control[1].item())
-                slots = world.contact_slot_rows[:count].numpy().astype(np.int64)
-                assert np.all(
-                    (
-                        np.asarray(world.contact_slot_keys.numpy()[0, slots])
-                        < np.asarray(2)
-                    )
-                )
+                count = int(world.contact_history.control[1].item())
+                slots = world.contact_history.rows[:count].numpy().astype(np.int64)
+                integers = world.integers.numpy()
+                shape_base = integers[integers[Field.contact_features] + 2]
+                assert np.all(world.contact_history.keys.numpy()[0, slots] < shape_base)
             states.append((q.copy(), pose))
         trajectory.append(states)
     del sim

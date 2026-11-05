@@ -5,15 +5,17 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
+from vertex_lab.aot.dispatch import programs
 import numpy as np
 from vertex_lab.common import runtime as gpu
-from vertex_lab.model.mpm_lite import MPMLite, MPMLiquid, MPMSettings
+from vertex_lab.model.mpm_step import MPMGridData
+from vertex_lab.model.particles import MPMAlgo, MPMEmbeddingAlgo, MPMLiquid, MPMSettings
+from vertex_lab.model.mpm_step import MPMAssemblyAlgo
+from vertex_lab.solver.data import IntegrationData
 
 
 def main():
-    sim = MPMLite(
+    sim = MPMAlgo(
         [[0.3, 0.3, 0.3]],
         [0.001],
         material=MPMLiquid(),
@@ -21,11 +23,13 @@ def main():
     )
     F = np.array([[1, 0.7, 0], [0, 1, 0], [0, 0, 1]], np.float32)
     sim.F.copy_(gpu.tensor(F.reshape(1, 9), device="cuda"))
-    sim.unload_grid()
+    for call in sim.unload:
+        call()
     np.testing.assert_allclose(sim.centers[:, 14:].cpu(), 0, atol=1e-8)
     J = 0.94
     sim.F.copy_(gpu.tensor((F * J ** (1 / 3)).reshape(1, 9), device="cuda"))
-    sim.unload_grid()
+    for call in sim.unload:
+        call()
     centers = sim.centers.numpy()
     live = centers[:, 1] > 0
     expected = sim.material.bulk_modulus * np.log(J) * np.eye(3)
@@ -38,7 +42,7 @@ def main():
         stretch, np.broadcast_to(J ** (1 / 3) * np.eye(3), stretch.shape), atol=2e-6
     )
     sim.loaded.zero_()
-    sim.load(sim.x, sim.v, sim.F, sim.G, sim.loaded, sim.status)
+    sim.load()
     sim.check()
     np.testing.assert_allclose(
         sim.F.numpy().reshape(3, 3), J ** (1 / 3) * np.eye(3), atol=2e-6
@@ -60,16 +64,23 @@ def check_step_bound():
     c = gpu.zeros((cells, 23), device="cuda")
     c[:, 1] = 0.001
     alpha = gpu.ones(1, device="cuda")
-    bind(load_kernel("model.mpm_fem.hex_step_bound_program"), scalars=(nn, h))(
-        q, d, c, alpha
-    )
+    owner = MPMAssemblyAlgo()
+    owner.grid = MPMGridData.__new__(MPMGridData)
+    owner.grid.full_positions, owner.grid.full_displacement = q, d
+    owner.mpm = MPMAlgo()
+    owner.mpm.settings = MPMSettings(nodes=nn, spacing=h)
+    owner.mpm.centers = c
+    owner.fraction = alpha
+    programs().model.mpm_solver.bind_kernel_hex_step_bound(owner)()
     expected = min(1.0, 0.9 / np.linalg.norm(np.linalg.solve(F, delta)))
     np.testing.assert_allclose(alpha.item(), expected, rtol=2e-5)
     for t in np.linspace(0, 1, 100):
         assert np.linalg.det(F + t * alpha.item() * delta) > 0
-    joint = gpu.ones((n, 3, 1), device="cuda")
+    joint = gpu.ones((1, n, 3), device="cuda")
     before = d.clone()
-    load_kernel("model.mpm_fem.scale_step_program")(d, joint, alpha)
+    owner.integration = IntegrationData(displacement=joint)
+    owner.data.displacement = d.view(n, 3, 1)
+    programs().model.mpm_solver.bind_kernel_scale_step(owner)()
     np.testing.assert_allclose(d.cpu(), before.numpy() * alpha.item(), atol=1e-7)
     np.testing.assert_allclose(joint.cpu(), alpha.item(), atol=1e-7)
     print(
@@ -91,17 +102,20 @@ def check_contact_loading():
     )
     centers = gpu.tensor(centers, dtype=gpu.float32)
     for volume_only in (False, True):
-        run = bind(
-            load_kernel("model.mpm_kernels.load_program", volume_only, True),
-            scalars=(nn - 1, h, dt),
-        )
         x = gpu.tensor(old)
         v = gpu.zeros_like(x)
         f = gpu.tensor(history.reshape(1, 9))
         g = gpu.empty_like(f)
         status = gpu.zeros(1, dtype=gpu.int32)
         target = gpu.tensor(accepted)
-        run(x, v, f, g, centers, status, target)
+        mpm = MPMAlgo()
+        mpm.settings = MPMSettings(nodes=nn, spacing=h, dt=dt)
+        mpm.x, mpm.v, mpm.F, mpm.G = x, v, f, g
+        mpm.loaded, mpm.status = centers, status
+        mpm.embedding_state = MPMEmbeddingAlgo.__new__(MPMEmbeddingAlgo)
+        mpm.embedding_state.positions = target
+        run = programs().model.mpm_lite.bind_kernel_load_particles(mpm, volume_only, True)
+        run()
         assert status.item() == 0
         np.testing.assert_array_equal(x.numpy(), accepted)
         np.testing.assert_allclose(v.numpy() * dt, accepted - old, rtol=1e-6, atol=1e-9)
@@ -113,7 +127,7 @@ def check_contact_loading():
         x.copy_(old)
         f.copy_(history.reshape(1, 9))
         target.copy_(np.array([[0.3, 0.3, 0.049]], np.float32))
-        run(x, v, f, g, centers, status, target)
+        run()
         assert status.item() & 2, "Accepted position must retain the domain gate"
     print(
         "PASS contact position/velocity consistency, unchanged history and accepted-domain checks"

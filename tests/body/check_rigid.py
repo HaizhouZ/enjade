@@ -2,15 +2,15 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path.insert(0, "src")
 import numpy as np
-from vertex_lab.model.model import cloth
+
 from vertex_lab.model.body_model import BodyModel, rotation
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.model.scene import cloth
+from vertex_lab.solver.runtime import Simulation, SolverSettings
 
 
 def box(mode="dynamic", center=(0, 0, 0.5), angular=(0, 0, 0)):
@@ -55,7 +55,7 @@ def make_scene(worlds=1, rf=False, planes=False):
     m = cloth(3, height=2.0, ground=planes)
     # A fixed soft sheet keeps the retained material path present while isolating
     # rigid free-flight in the same joint solver.
-    m.data["particle_flags"][:] = 0
+    m.data.particle_flags[:] = 0
     m.contact.capacity = 256
     m = m.with_bodies(
         [
@@ -67,8 +67,10 @@ def make_scene(worlds=1, rf=False, planes=False):
     models = [m.clone() for _ in range(worlds)]
     for wi, model in enumerate(models):
         model.bodies[0].velocity[0] = wi * 0.01
-    sim = Simulation(models, dt=1 / 120, sweeps=3, cache_capacity=4096)
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=rf)
+    sim = Simulation(
+        models, dt=1 / 120, sweeps=3, cache_capacity=4096,
+        solver_options=SolverSettings(inner=5, residual_forwarding=rf),
+    )
     return sim
 
 
@@ -88,7 +90,7 @@ def main():
     result = {"frames": args.frames, "worlds": args.worlds, "rf": args.rf}
     max_rigid = 0
     for wi, w in enumerate(sim.worlds):
-        q = w.args[2].numpy()
+        q = w.position_data.numpy()
         pose = w.body_pose.numpy()
         start = w.model.soft_vertex_count
         for bi, b in enumerate(w.model.bodies):

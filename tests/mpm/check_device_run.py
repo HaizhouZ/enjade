@@ -13,20 +13,40 @@ sys.path[:0] = [
     for name in ("src", "examples", "tests/performance")
 ]
 from check_device_run import forbidden, sealed_launch
-from mpm_lite_contact import make_scene
-from vertex_lab.model.mpm_lite import (
-    MPMLite,
+from vertex_lab.model.particles import (
+    MPMAlgo,
     MPMMaterial,
     MPMLiquid,
     MPMSand,
     MPMSettings,
 )
+from vertex_lab.model.scene import Model
+from vertex_lab.model.body_model import BodyModel
+from vertex_lab.solver.runtime import Simulation
+import trimesh
+
+
+def make_scene():
+    settings = MPMSettings(nodes=13, spacing=0.05, sweeps=2, boundary=1)
+    positions = (np.indices((4, 4, 4)).reshape(3, -1).T + 0.5) * 0.025 + [0.25, 0.25, 0.3]
+    mpm = MPMAlgo(positions, 0.025**3, settings=settings)
+    surface = trimesh.creation.box(extents=[0.1, 0.1, 0.1])
+    surface.apply_translation([0.3, 0.3, 0.35])
+    obstacle = trimesh.creation.box(extents=[0.5, 0.5, 0.05])
+    inertia = np.diag([(0.5**2 + 0.05**2) / 12] * 2 + [(0.5**2 + 0.5**2) / 12])
+    body = BodyModel(
+        obstacle.vertices, obstacle.faces, 1.0, inertia, mode="static",
+        translation=np.array([0.3, 0.3, 0.15]), name="rigid_slab",
+    )
+    model = Model.mesh([], bodies=[body])
+    model.add_mpm(mpm, surface.vertices, surface.faces)
+    return Simulation([model], dt=settings.dt, sweeps=2), mpm
 
 
 def check_initialization():
     settings = MPMSettings(nodes=8, spacing=0.1)
     for material in (MPMMaterial(), MPMLiquid(), MPMSand()):
-        sim = MPMLite(
+        sim = MPMAlgo(
             [[0.3, 0.3, 0.3], [0.4, 0.3, 0.3]],
             [0.001, 0.002],
             material=material,
@@ -51,7 +71,7 @@ def check_initialization():
         )
         np.testing.assert_array_equal(sim.F.numpy(), np.tile(np.eye(3).ravel(), (2, 1)))
         np.testing.assert_array_equal(sim.G.numpy(), 0)
-        if sim.plastic_volume is not None:
+        if sim.is_plastic:
             sim.F.copy_(np.tile(np.diag([0.9, 1.1, 1.2]).ravel(), (2, 1)))
             sim.plastic_volume.fill_(1.3)
             np.testing.assert_allclose(
@@ -63,7 +83,7 @@ def check_initialization():
         ([0.3] * 3, -1),
     ):
         try:
-            MPMLite([position], volume, settings=settings)
+            MPMAlgo([position], volume, settings=settings)
         except ValueError:
             pass
         else:
@@ -76,42 +96,41 @@ def check_initialization():
 
 def main():
     check_initialization()
-    reference, _, _, _ = make_scene(sweeps=2)
+    reference, reference_mpm = make_scene()
     reference.enable_graph()
-    reference.step(8)
+    for _ in range(8):
+        reference.step()
     expected = [
-        value.numpy() for value in (reference.x, reference.v, reference.F, reference.G)
+        value.numpy() for value in (reference_mpm.x, reference_mpm.v, reference_mpm.F, reference_mpm.G)
     ]
-    sim, bridge, _, _ = make_scene(sweeps=2)
-    initial = [value.numpy() for value in (sim.x, sim.v, sim.F, sim.G)]
+    sim, mpm = make_scene()
+    initial = [value.numpy() for value in (mpm.x, mpm.v, mpm.F, mpm.G)]
     run = sim.capture_run(record=8)
-    for value, old in zip((sim.x, sim.v, sim.F, sim.G), initial):
+    for value, old in zip((mpm.x, mpm.v, mpm.F, mpm.G), initial):
         np.testing.assert_array_equal(value.numpy(), old)
     with ExitStack() as stack:
         for owner, name in (
-            (MPMLite, "step"),
-            (MPMLite, "unload_grid"),
-            (type(bridge), "step"),
+            (Simulation, "step"),
         ):
             stack.enter_context(patch.object(owner, name, forbidden))
         sealed_launch(run, 3)
         sealed_launch(run, 5)
     assert run.result() == dict(completed=8, remaining=0, error=0, failed_frame=0)
-    assert sim.steps == 8
-    # Compare the physical effect over one step, as in check_coupled. Particle
+    assert mpm.steps == 8
+    # Compare the physical effect over one step. Particle
     # transfer and contact scatter use floating-point atomic reductions; raw G
     # has units 1/s, whereas dt*G is the dimensionless deformation increment.
-    for index, (value, old) in enumerate(zip((sim.x, sim.v, sim.F, sim.G), expected)):
-        scale = sim.settings.dt if index in (1, 3) else 1.0
+    for index, (value, old) in enumerate(zip((mpm.x, mpm.v, mpm.F, mpm.G), expected)):
+        scale = mpm.settings.dt if index in (1, 3) else 1.0
         tolerance = 2e-6 if index in (0, 1) else 2e-5
         np.testing.assert_allclose(
             value.numpy() * scale, old * scale, rtol=2e-4, atol=tolerance
         )
     sealed_launch(run, 1)
     assert run.result() == dict(completed=8, remaining=1, error=64, failed_frame=9)
-    failed, _, _, _ = make_scene(sweeps=2)
+    failed, failed_mpm = make_scene()
     failure_run = failed.capture_run()
-    failed.F.fill_(float("nan"))
+    failed_mpm.F.fill_(float("nan"))
     sealed_launch(failure_run, 3)
     status = failure_run.result()
     assert (

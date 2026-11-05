@@ -4,15 +4,54 @@
 import sys
 
 sys.path[:0] = ["src"]
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import arguments_for
-from vertex_lab.model.data import JointState
 import json
 from pathlib import Path
+
 import numpy as np
-from vertex_lab.common import runtime as rt
 from scipy.spatial.transform import Rotation
-from vertex_lab.model.joint_model import JointModel, joint_geometry
+
+from vertex_lab.aot.dispatch import programs
+from vertex_lab.common import runtime as rt
+from vertex_lab.model.data import JointPhase
+from vertex_lab.model.rigid_data import RigidBodyStateData
+from vertex_lab.solver.data import AssemblyData, IntegrationData
+from vertex_lab.model.joint_state import JointAlgo
+from vertex_lab.model.joints import JointModel
+
+
+def reference_residual(joint, pose):
+    """Independent FP64 residual: SciPy rotations, no production rotation helper."""
+    points, axes = [], []
+    for body, offset, frame in (
+        (joint.parent, joint.parent_position, joint.parent_quaternion),
+        (joint.child, joint.child_position, joint.child_quaternion),
+    ):
+        if body < 0:
+            position, orientation = np.zeros(3), np.eye(3)
+        else:
+            position = pose[body, :3]
+            orientation = Rotation.from_quat(pose[body, [4, 5, 6, 3]]).as_matrix()
+        local_frame = Rotation.from_quat(np.asarray(frame)[[1, 2, 3, 0]]).as_matrix()
+        points.append(position + orientation @ np.asarray(offset, dtype=float))
+        axes.append(orientation @ local_frame)
+    delta = points[1] - points[0]
+    residual = np.zeros(12)
+    if joint.kind == "prismatic":
+        residual[:2] = axes[0][:, :2].T @ delta
+    else:
+        residual[:3] = delta
+    columns = (2,) if joint.kind == "revolute" else (() if joint.kind == "ball" else range(3))
+    for column in columns:
+        residual[3 + 3 * column : 6 + 3 * column] = joint.length_scale * (
+            axes[1][:, column] - axes[0][:, column]
+        )
+    if joint.kind == "revolute":
+        coordinate = np.arctan2(axes[0][:, 1] @ axes[1][:, 0], axes[0][:, 0] @ axes[1][:, 0])
+    elif joint.kind == "prismatic":
+        coordinate = axes[0][:, 2] @ delta
+    else:
+        coordinate = 0.0
+    return residual, coordinate
 
 
 def perturb(pose, col, eps):
@@ -29,12 +68,18 @@ def perturb(pose, col, eps):
     return p
 
 
-def main(state_factory=None):
-    if state_factory is None:
+def reference_derivatives(joint, pose, step):
+    jacobian = np.zeros((12, 12))
+    gradient = np.zeros(12)
+    for column in range(12):
+        cp, qp = reference_residual(joint, perturb(pose, column, step))
+        cm, qm = reference_residual(joint, perturb(pose, column, -step))
+        jacobian[:, column] = (cp - cm) / (2 * step)
+        gradient[column] = (qp - qm) / (2 * step)
+    return jacobian, gradient
 
-        def state_factory(mode):
-            return load_kernel("model.joint.joint_state_program", mode)
 
+def main():
     rng = np.random.default_rng(73)
     pose = np.array(
         [[0.1, 0.2, 0.3, 1, 0, 0, 0], [-0.12, 0.15, 0.31, 1, 0, 0, 0]], float
@@ -56,17 +101,23 @@ def main(state_factory=None):
         for k in ("fixed", "revolute", "prismatic", "ball")
     ]
     errors = []
+    host_errors = []
     for j in joints:
-        C, J, q, g = joint_geometry(j, pose)
-        finite = np.zeros_like(J)
-        grad = np.zeros_like(g)
-        for a in range(12):
-            cp, _, qp, _ = joint_geometry(j, perturb(pose, a, 1e-6))
-            cm, _, qm, _ = joint_geometry(j, perturb(pose, a, -1e-6))
-            finite[:, a] = (cp - cm) / 2e-6
-            grad[a] = (qp - qm) / 2e-6
-        errors.append(float(max(abs(J - finite).max(), abs(g - grad).max())))
+        host_c, host_j, host_q, host_g = j.joint_geometry(pose)
+        ref_c, ref_q = reference_residual(j, pose)
+        ref_j, ref_g = reference_derivatives(j, pose, 1e-6)
+        wide_j, wide_g = reference_derivatives(j, pose, 1e-5)
+        # The high-precision reference is independently differenced at two scales;
+        # retain the original 1e-8 derivative-consistency requirement.
+        errors.append(float(max(abs(ref_j - wide_j).max(), abs(ref_g - wide_g).max())))
         assert errors[-1] < 1e-8, errors
+        host_error = max(abs(host_c - ref_c).max(), abs(host_j - ref_j).max(),
+                         abs(host_q - ref_q), abs(host_g - ref_g).max())
+        host_errors.append(float(host_error))
+        # Host rotation rounds inputs and intermediate products to FP32; compare
+        # it to the independent reference at four FP32 ulps of unit-scale data.
+        scale = max(1.0, np.max(abs(ref_c)), np.max(abs(ref_j)), abs(ref_q), np.max(abs(ref_g)))
+        assert host_error <= 4 * np.finfo(np.float32).eps * scale, host_errors
 
     def dev(x, dtype=rt.float32):
         return rt.tensor(np.asarray(x), dtype=dtype, device="cuda")
@@ -100,21 +151,25 @@ def main(state_factory=None):
     F = dev(np.full((W, 1), 1 / 120))
     diag = dev(np.zeros((W, 3)), rt.int32)
     status = diag.clone()
-    kernel = state_factory("prepare")
-    owner = JointState(
-        ids=ids,
-        frames=frames,
-        params=params,
-        control=controls,
-        values=state,
-        multiplier=lam,
-        cross=cross,
-        response=response,
-        error=error,
-        partial=partial,
+    owner = JointAlgo()
+    owner.data.ids = ids
+    owner.data.frames = frames
+    owner.data.params = params
+    owner.data.control = controls
+    owner.data.values = state
+    owner.data.multiplier = lam
+    owner.data.cross = cross
+    owner.data.response = response
+    owner.data.error = error
+    owner.data.partial = partial
+    owner.rigid = RigidBodyStateData()
+    owner.rigid.committed = owner.rigid.trial = owner.rigid.anchor = poses
+    owner.integration = IntegrationData(
+        integers=rt.zeros((W, 64), dtype=rt.int32), scalars=F, status=status
     )
-    operands = dict(Pose=poses, F=F, Diagnostic=diag, Status=status, dt_offset=0)
-    kernel(*arguments_for(kernel, owner, operands))
+    owner.assembly = AssemblyData(diagnostic=diag)
+    kernels = programs().model.joint
+    kernels.bind_kernel_joint_state(owner, JointPhase.PREPARE.value, 6)()
     assert not diag.numpy().any()
     p = rng.normal(size=(12, W)).astype(np.float32)
     gpu_response = response.numpy()
@@ -123,7 +178,8 @@ def main(state_factory=None):
     for wi in range(W):
         refs = []
         for ji, j in enumerate(joints):
-            C, J, q, g = joint_geometry(j, poses[wi].numpy())
+            C, q = reference_residual(j, poses[wi].numpy())
+            J, g = reference_derivatives(j, poses[wi].numpy().astype(float), 1e-6)
             G = np.vstack([J, g])
             k = np.r_[np.full(12, j.stiffness), j.kp + j.kd * 120]
             force = np.r_[
@@ -155,13 +211,12 @@ def main(state_factory=None):
             np.testing.assert_allclose(
                 reconstructed @ p[:, wi], H @ p[:, wi], rtol=1e-4, atol=0.03
             )
-    for mode in ("begin", "dual", "commit"):
-        kernel = state_factory(mode)
-        kernel(*arguments_for(kernel, owner, operands))
+    for phase in (JointPhase.BEGIN, JointPhase.DUAL, JointPhase.COMMIT):
+        kernels.bind_kernel_joint_state(owner, phase.value, 6)()
     assert not diag.numpy().any()
     for wi in range(W):
         for ji, j in enumerate(joints):
-            C = joint_geometry(j, poses[wi].numpy())[0]
+            C = reference_residual(j, poses[wi].numpy())[0]
             np.testing.assert_allclose(error.numpy()[wi, ji], C, rtol=3e-5, atol=2e-7)
             np.testing.assert_allclose(
                 lam.numpy()[wi, ji],
@@ -171,7 +226,8 @@ def main(state_factory=None):
             )
     result = dict(
         status="pass",
-        derivative_max=max(errors),
+        reference_step_consistency_max=max(errors),
+        host_fp32_reference_max=max(host_errors),
         kinds=[j.kind for j in joints],
         worlds=W,
         gpu_rhs_diagonal_cross_action=True,

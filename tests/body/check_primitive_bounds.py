@@ -2,19 +2,28 @@
 
 # ruff: noqa: E402, E741
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body"]
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
+from vertex_lab.aot.dispatch import programs
+
+sys.path.insert(0, ".")
 import numpy as np
-from vertex_lab.common import runtime as rt
 from check_rigid import box
-from vertex_lab.model.primitive import ConvexPolyhedron
+
+from vertex_lab.common import runtime as rt
 from vertex_lab.model.body_model import rotation
-from vertex_lab.model.model import Model
-from vertex_lab.model.primitive import Primitive, pack_geometry, geometry_routes
+from vertex_lab.model.scene import Model
+from vertex_lab.solver.runtime import World
+from vertex_lab.solver.data import IntegrationData
+from vertex_lab.model.rigid_data import RigidBodyStateData
+from vertex_lab.contact.data import SearchData
+from vertex_lab.contact.runtime_dat import SearchCoverageAlgo
+from vertex_lab.model.primitive import (
+    ConvexPolyhedron,
+    Primitive,
+)
 
 
 def hull():
@@ -69,13 +78,11 @@ def main():
             body.convex_parts = [shape]
     model = Model.mesh([], bodies=bodies)
     n = len(model.rest)
-    integers, floats = pack_geometry(
-        model, np.zeros(64, np.int32), np.zeros(1, np.float32)
-    )
-    proxies, _ = geometry_routes(model)
+    world = World(model)
+    integers, floats = world.integers.numpy(), world.scalars.numpy()
+    proxies, _ = model.geometry_routes()
+    proxies = proxies.numpy()
     device = dict(device="cuda")
-    I = rt.tensor(integers[None], **device)
-    F = rt.tensor(floats[None], **device)
     W, B = 2, len(bodies)
     I, F = rt.tensor(np.tile(integers, (W, 1))), rt.tensor(np.tile(floats, (W, 1)))
     q = rt.zeros((W, n, 3), **device)
@@ -92,30 +99,17 @@ def main():
     curve = rt.zeros((W, n, 5), **device)
     pose = rt.zeros((W, B, 7), **device)
     body_motion = rt.zeros((W, B, 6), **device)
-    kernel = bind(
-        load_kernel("contact.search_guard.dat_guard_tiles_program", 256, True, True),
-        views={0: (W, n, 3), 1: (W, n, 3), 6: (W, 14)},
-        scalars=(0, 1),
-    )
-    args = (
-        q,
-        d,
-        delta,
-        motion,
-        cached,
-        anchor,
-        settings,
-        saved,
-        dirty,
-        control,
-        partial,
-        1e-5,
-        curve,
-        I,
-        F,
-        pose,
-        body_motion,
-    )
+    data = SearchData()
+    data.saved_settings, data.control, data.guard_partial = saved, control, partial
+    data.vertex_dirty, data.search_motion, data.cache_motion = dirty, motion, cached
+    data.anchor, data.search_delta, data.slack = anchor, delta, 1e-5
+    data.coverage = rt.zeros((W, n, 5))
+    integration = IntegrationData(integers=I, scalars=F, positions=q,
+                                  displacement=d, settings=settings)
+    body_state = RigidBodyStateData.__new__(RigidBodyStateData)
+    body_state.anchor, body_state.motion, body_state.curve = pose, body_motion, curve
+    guard = SearchCoverageAlgo(data, integration=integration, body=body_state)
+    kernel = programs().contact.dat_search.bind_kernel_dat_guard_tiles(guard, 256, True, True)
     rng = np.random.default_rng(1342)
     cases, minimum_reserve = 0, np.inf
     for trial in range(16):
@@ -130,7 +124,7 @@ def main():
         body_motion.copy_(rt.tensor(m, **device))
         delta[:, :, 4:7] = float("inf")
         delta[:, :, 7:10] = -float("inf")
-        kernel(*args)
+        kernel()
         bounds = delta.numpy()[:, proxies, 4:].reshape(W, B, 2, 3)
         assert (dirty.numpy()[:, proxies] == 1).all(), (
             "Rotation must invalidate a stationary proxy"
@@ -161,16 +155,16 @@ def main():
                                 assert reserve < 4e-5, "Static bounds must be tight"
                 cases += 1
         # The exact same covered proposal must reuse the original cache.
-        kernel(*args)
+        kernel()
         assert (dirty.numpy()[:, proxies] == 0).all()
     # Change only orientation: Q, D and Curve stay zero throughout this test.
     body_motion.zero_()
     pose.zero_()
     pose[:, :, 3] = 1
-    kernel(*args)
+    kernel()
     pose[:, :, 3] = np.sqrt(0.5)
     pose[:, :, 5] = np.sqrt(0.5)
-    kernel(*args)
+    kernel()
     assert (dirty.numpy()[:, proxies[1]] == 1).all(), (
         "Stationary-origin box rotation was missed"
     )

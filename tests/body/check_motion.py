@@ -2,17 +2,18 @@
 """Finite-budget sliding and oblique rigid impact using the production solver."""
 
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
-from check_rigid import box
 from box_oracle import separating_gap
+from check_rigid import box
+
 from vertex_lab.model.body_model import rotation
-from vertex_lab.model.model import Model
+from vertex_lab.model.scene import Model
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def run(kind):
@@ -31,9 +32,9 @@ def run(kind):
     model.contact.beta = 1000
     model.contact.friction = 0.4
     sim = Simulation(
-        [model], dt=1 / 120, sweeps=20, gravity=gravity, cache_capacity=8192
+        [model], dt=1 / 120, sweeps=20, gravity=gravity, cache_capacity=8192,
+        solver_options=SolverSettings(inner=5, residual_forwarding=True),
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
     sim.enable_graph()
     path, velocities, peak_contacts = [], [], 0
     for _ in range(120):
@@ -49,7 +50,7 @@ def run(kind):
         result.update(
             final_speed_m_s=float(np.linalg.norm(velocities[-1, 0])),
             displacement_m=float(path[-1, 0, 0]),
-            min_vertex_height_m=float(world.args[2][:, 2].min()),
+            min_vertex_height_m=float(world.positions()[:, 2].min()),
         )
         assert result["min_vertex_height_m"] >= -2e-6
         assert 0 < result["displacement_m"] < 0.3

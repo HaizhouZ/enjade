@@ -1,14 +1,17 @@
 # ruff: noqa: E402, E741
 """Compare production body force/action/preconditioner to explicit J^T K J."""
 
-import json
 import argparse
-from pathlib import Path
+import json
 import sys
+from pathlib import Path
+
+from vertex_lab.model.data import BodyPhase
 
 sys.path[:0] = ["src", "tests/body", "tests/performance"]
 import numpy as np
 from check_rigid import make_scene
+
 from vertex_lab.model.body_model import rotation
 
 
@@ -27,36 +30,40 @@ def main():
     count = args.contacts
     if args.primitive:
         from check_rigid import box
-        from vertex_lab.model.model import cloth
+
+        from vertex_lab.model.scene import cloth
         from vertex_lab.model.primitive import Primitive
+        from vertex_lab.solver.runtime import SolverSettings
         from vertex_lab.solver.runtime import Simulation
-        from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
         model = cloth(3, height=2.0, ground=False)
-        model.data["particle_flags"][:] = 0
+        model.data.particle_flags[:] = 0
         model.contact.capacity = 256
         bodies = [box(center=(0.2 * b, 0, 0.5)) for b in range(3)]
         for body in bodies:
             body.primitives = [Primitive.sphere(0.02)]
         sim = Simulation(
-            [model.with_bodies(bodies)], dt=1 / 120, sweeps=3, cache_capacity=4096
+            [model.with_bodies(bodies)], dt=1 / 120, sweeps=3, cache_capacity=4096,
+            solver_options=SolverSettings(inner=5),
         )
-        install_dual_state_local_pcg(sim, 5)
     else:
         sim = make_scene()
     batch = sim.runtime_batches[0]
-    body = batch.rigid_bodies
-    local = batch.compact_local
-    pcg = local.pcg
-    body.mode.zero_()
-    pipeline = batch.nonlocal_step
-    pipeline.complete.predict()
-    body.state("begin")
+    pipeline = sim.solvers[0]
+    body = pipeline.body_transition
+    rigid = body.data
+    local = batch.local_data
+    pcg = pipeline.pcg
+    assembly = pipeline.assembly
+    rigid.mode.zero_()
+    for stage in pipeline.complete.prediction:
+        stage()
+    body.states[BodyPhase.BEGIN.value]()
     # Rotated anisotropic inertia and a matching target isolate contact while
     # checking the frame convention used by the actual body operator.
-    pose = body.committed.numpy()[0]
+    pose = rigid.committed.numpy()[0]
     rotations, inertias = [], []
-    params = body.params.numpy()
+    params = rigid.params.numpy()
     for b in range(3):
         axis = np.array([1 + b, 2 - b, 3.0])
         axis /= np.linalg.norm(axis)
@@ -66,34 +73,38 @@ def main():
         inertia_body = np.diag([2e-5, 3e-5, 4e-5]) * (1 + b * 0.2)
         params[0, b, 1:] = inertia_body.ravel()
         inertias.append(rotations[-1] @ inertia_body @ rotations[-1].T)
-    body.params.copy_(params)
-    body.trial.copy_(pose[None])
+    rigid.params.copy_(params)
+    rigid.trial.copy_(pose[None])
     inertia = np.zeros((1, 3, 12), np.float32)
     inertia[0, :, :3] = pose[:, :3]
     inertia[0, :, 3:] = np.array(rotations).reshape(3, 9)
-    body.inertia.copy_(inertia)
-    body.publish(body.trial, pipeline.trial)
+    rigid.inertia.copy_(inertia)
+    for stage in body.trial_calls:
+        stage()
     ids = np.array([[9, 10, 17, 18], [11, 19, 25, 26], [9, 12, 13, 27]], np.int32)
     weights = np.array(
         [[0.3, 0.7, -0.4, -0.6], [1, -0.2, -0.3, -0.5], [0.8, 0.1, 0.1, -1]], np.float32
     )
     ids = np.resize(ids, (count, 4))
     weights = np.resize(weights, (count, 4))
-    slots = batch.contact_slots.tensors
-    slots["rows"][0, :count] = np.arange(count)
-    batch.storage["count"][0, 1] = count
-    slots["ids"][0, :, :count] = ids.T.copy()
-    slots["weights"][0, :, :count] = weights.T.copy()
+    slots = batch.contact_history
+    slots.rows[0, :count] = np.arange(count)
+    batch.integration.status[0, 1] = count
+    slots.ids[0, :, :count] = ids.T.copy()
+    slots.weights[0, :, :count] = weights.T.copy()
     # Publish the production direct corner/support index for these synthetic rows.
-    slots["keys"][0, 0, :count] = 1
-    slots["keys"][0, 1, :count] = np.arange(count)
-    slots["control"][0] = np.array([1, count, count, 1])
-    slots["seen"][0, :count] = 1
-    batch.storage["degrees"][0].copy_(
+    slots.keys[0, 0, :count] = 1
+    slots.keys[0, 1, :count] = np.arange(count)
+    slots.control[0] = np.array([1, count, count, 1])
+    slots.seen[0, :count] = 1
+    slots.free_count[0] = pcg.assembly.cap - count
+    slots.free[0, : pcg.assembly.cap - count] = np.arange(count, pcg.assembly.cap)
+    batch.degrees[0].copy_(
         np.r_[0, np.bincount(ids.ravel(), minlength=body.geometry_n)].astype(np.int32)
     )
     # Preserve setup-owned row starts/capacities; publish births into empty rows.
-    pcg.refresh_contacts()
+    for stage in assembly.refresh:
+        stage()
 
     rng = np.random.default_rng(42)
     normals = rng.normal(size=(count, 3))
@@ -101,16 +112,14 @@ def main():
     K = []
     B = []
     forces = rng.normal(size=(count, 3)).astype(np.float32)
-    q = batch.args[2].view(1, body.geometry_n, 3)[0].numpy()
-    owners = sim.worlds[0].model.data["vertex_body"].numpy()
+    q = batch.integration.positions[0].numpy()
+    owners = sim.worlds[0].model.data.vertex_body.numpy()
     for s in range(count):
         normal = normals[s]
         outer = np.outer(normal, normal)
         packed = outer[np.triu_indices(3)].astype(np.float32)
-        local.values["ContactData"][0, 6:12, s] = packed
-        local.values["ContactResponse"][0, :, s] = np.array(
-            [*forces[s], 2.0 + s, 17.0 + s]
-        )
+        slots.data[0, 6:12, s] = packed
+
         K.append((2 + s) * np.eye(3) + (17 + s) * outer)
         J = np.zeros((3, 18))
         for corner, (v, w) in enumerate(zip(ids[s], weights[s])):
@@ -118,8 +127,8 @@ def main():
             position = q[v]
             if args.primitive:
                 point = rng.normal(size=3).astype(np.float32) * 0.02
-                local.values["ContactData"][0, 16 + corner, s] = int(b) + 1
-                local.values["ContactData"][0, 20 + 3 * corner : 23 + 3 * corner, s] = (
+                slots.data[0, 16 + corner, s] = int(b) + 1
+                slots.data[0, 20 + 3 * corner : 23 + 3 * corner, s] = (
                     point
                 )
                 position = pose[b, :3] + rotations[b] @ point
@@ -143,13 +152,18 @@ def main():
     for J, k, f in zip(B, K, forces):
         A += J.T @ k @ J
         rhs += J.T @ f
-    from check_bsr_only import matrix as assembled_matrix, seed_contact_inputs
+    from check_bsr_only import matrix as assembled_matrix
 
-    seed_contact_inputs(pcg)
+    packed = np.zeros((1, pcg.assembly.cap, 20), np.float32)
+    packed[0, :count, :4] = ids.view(np.float32)
+    packed[0, :count, 4:8] = weights
+    packed[0, :count, 8:11] = forces
+    packed[0, :count, 11:17] = np.asarray(K)[:, *np.triu_indices(3)]
+    batch.contact_inputs.copy_(packed)
     body.initialize()
-    gpu_rhs = pcg.residual[body.soft_n :, :, 0].numpy().ravel()
+    gpu_rhs = pcg.assembly.residual[body.soft_n :, :, 0].numpy().ravel()
     np.testing.assert_allclose(gpu_rhs, rhs, rtol=2e-5, atol=2e-6)
-    inv = body.inverse[:, :, :, 0].numpy()
+    inv = rigid.inverse[:, :, :, 0].numpy()
     for b in range(3):
         np.testing.assert_allclose(
             inv[b],
@@ -158,8 +172,8 @@ def main():
             atol=2e-6,
         )
     # Consume the actual dynamic BSR publication, including its body cross blocks.
-    local.contact_response_ready = True
     pcg.initialize()
+    assembly()
     published, _, _ = assembled_matrix(pcg)
     published = published[body.soft_n * 3 :, body.soft_n * 3 :]
     np.testing.assert_allclose(published, A, rtol=3e-5, atol=2e-4)
@@ -170,7 +184,7 @@ def main():
     np.testing.assert_allclose(rhs.reshape(3, 6)[:, :3].sum(0), 0, atol=1e-6)
     pcg.history.zero_()
     pcg.solve()
-    solved = pcg.displacement[body.soft_n :, :, 0].numpy().ravel()
+    solved = pcg.assembly.displacement[body.soft_n :, :, 0].numpy().ravel()
     if count == 3:
         expected_solution = np.linalg.solve(A, rhs)
     else:
@@ -194,16 +208,14 @@ def main():
     # Check the rotational inertia RHS against the scalar energy, independently
     # of the contact Jacobian oracle above. B is a matrix target, not a rotation.
     # Empty the active intervals without destroying their reserved addresses.
-    pcg.arrays["contact_ends"].copy_(pcg.arrays["contact_offsets"][: body.geometry_n])
+    pcg.assembly.contact_ends[0].copy_(local.contact_offsets[0][: body.geometry_n])
     target = inertia.copy()
     target[0, :, :3] += rng.normal(size=(3, 3)).astype(np.float32) * 0.01
     target[0, :, 3:] += rng.normal(size=(3, 9)).astype(np.float32) * 0.03
-    body.inertia.copy_(target)
-    from check_bsr_only import matrix as assembled_matrix, seed_contact_inputs
-
-    seed_contact_inputs(pcg)
+    rigid.inertia.copy_(target)
+    from check_bsr_only import matrix as assembled_matrix
     body.initialize()
-    inertial_force = pcg.residual[body.soft_n :, :, 0].numpy().ravel()
+    inertial_force = pcg.assembly.residual[body.soft_n :, :, 0].numpy().ravel()
     fd_force = []
     for b, model in enumerate(sim.worlds[0].model.bodies):
         inertia_body = params[0, b, 1:].reshape(3, 3).astype(float)
@@ -242,6 +254,25 @@ def main():
         action_max_abs=float(np.max(np.abs(actual - A @ direction))),
         offdiag_norm=float(np.linalg.norm(A[:6, 6:12])),
     )
+    # Retiring every contact must also remove rigid cross-body support.
+    slots.previous[0, :count] = np.arange(count)
+    slots.control[0] = np.array([2, count, 0, 1], np.int32)
+    batch.integration.status[0, 1] = 0
+    batch.degrees.zero_()
+    assembly.call_retire()
+    for stage in assembly.refresh:
+        stage()
+    assembly()
+    assert not pcg.assembly.diagnostic.numpy().any()
+    rows = pcg.assembly.rows.numpy()
+    columns = pcg.assembly.metadata.numpy()[:, 0]
+    for index in range(3):
+        own = body.soft_n + 2 * index
+        for row in (own, own + 1):
+            np.testing.assert_array_equal(
+                columns[rows[4 * row] : rows[4 * row + 1]], [own, own + 1]
+            )
+    result["retired_rigid_support"] = True
     out = Path(
         "results/primitive-geometry-attempt/operator.json"
         if args.primitive

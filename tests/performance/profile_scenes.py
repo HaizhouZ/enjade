@@ -6,24 +6,25 @@ recorded positions are never used to advance the physical simulation.
 
 # ruff: noqa: E402
 import argparse
-from contextlib import contextmanager
 import hashlib
 import json
-from pathlib import Path
 import sys
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples"), str(ROOT / "tests/motosim")]
 import numpy as np
+
 from vertex_lab.aot.dispatch import runtime_library
 from vertex_lab.aot.library import NativeKernel
 from vertex_lab.common import runtime as gpu
-from vertex_lab.model.control import JointTrajectory, RecordedJointTrajectory
-from vertex_lab.model.model import Model
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from vertex_lab.common.packing import snapshot_storages
+from vertex_lab.model.trajectory import JointTrajectory, RecordedJointTrajectory
+from vertex_lab.model.scene import Model
+from vertex_lab.solver.runtime import SolverSettings
+from vertex_lab.solver.runtime import Simulation
 
 
 def load_case(name, franka_input=None):
@@ -79,12 +80,13 @@ def load_case(name, franka_input=None):
 
 
 @contextmanager
-def capture_operations(calls):
+def capture_operations(calls, external=(), trace_calls=False):
     library = runtime_library()
     entries = {
         id(library.functions[name]): entry
         for name, entry in library.manifest["kernels"].items()
     }
+    entries.update({id(program): entry for program, entry in external})
     invoke, trace = NativeKernel.__call__, gpu.trace
     scopes = []
 
@@ -115,6 +117,9 @@ def capture_operations(calls):
                     ),
                 )
             )
+            if trace_calls:
+                with trace(f"capture_call/{len(calls) - 1}"):
+                    return invoke(program, *args)
         return invoke(program, *args)
 
     with (
@@ -160,6 +165,15 @@ def main():
         type=Path,
         help="Explicit saved Franka model and planned joint targets",
     )
+    parser.add_argument("--linesearch", action="store_true")
+    parser.add_argument("--joint-dat", action="store_true")
+    parser.add_argument("--affine-bodies", action="store_true")
+    parser.add_argument("--dat-max-passes", type=int, default=2)
+    parser.add_argument(
+        "--trace-capture",
+        action="store_true",
+        help="Separate profiler range for graph creation and call attribution",
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     model, metadata, controller = load_case(args.case, args.franka_input)
@@ -179,12 +193,18 @@ def main():
         gravity=metadata.get("gravity"),
         cache_capacity=metadata.get("cache_capacity", 0),
     )
-    install_dual_state_local_pcg(sim, metadata["inner"], residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=metadata["inner"], residual_forwarding=True, linesearch=args.linesearch, joint_dat=args.joint_dat, affine_bodies=args.affine_bodies, dat_max_passes=args.dat_max_passes))
     calls = []
-    with capture_operations(calls):
-        run = sim.capture_run(
-            controller=controller, record=frames + args.prefix if args.record else 0
-        )
+    if args.trace_capture:
+        gpu.profiler(True)
+    try:
+        with capture_operations(calls, trace_calls=args.trace_capture):
+            run = sim.capture_run(
+                controller=controller, record=frames + args.prefix if args.record else 0
+            )
+    finally:
+        if args.trace_capture:
+            gpu.profiler(False)
     metadata.update(
         frames=frames,
         complete_duration=frames == metadata["frames"] and args.prefix == 0,
@@ -192,6 +212,10 @@ def main():
         worlds=args.worlds,
         repeats=args.repeats,
         recording=args.record,
+        linesearch=args.linesearch,
+        joint_dat=args.joint_dat,
+        affine_bodies=args.affine_bodies,
+        dat_max_passes=args.dat_max_passes,
         native_manifest_sha256=hashlib.sha256(
             (runtime_library().directory / "manifest.json").read_bytes()
         ).hexdigest(),

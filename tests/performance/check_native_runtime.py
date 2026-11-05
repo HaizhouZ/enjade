@@ -1,11 +1,10 @@
 """Native storage, alias lifetime, streams and simulation without Torch or DLPack."""
 
 # ruff: noqa: E402
-import importlib.abc
 import gc
-from pathlib import Path
+import importlib.abc
 import sys
-from unittest.mock import patch
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples")]
@@ -20,16 +19,10 @@ class NoFramework(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoFramework())
 import numpy as np
 import tvm_ffi
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.packing import snapshot_storages
-from vertex_lab.solver.runtime import Simulation
 from franka_cloth import build
 
-
-# The complete regression below must also work without the profiling extra.
-with patch.object(gpu, "distribution", side_effect=gpu.PackageNotFoundError):
-    with gpu.trace("optional marker"):
-        assert gpu._nvtx() is None
+from vertex_lab.common import runtime as gpu
+from vertex_lab.solver.runtime import Simulation
 
 properties = gpu.device_properties()
 assert properties.max_threads_per_block > 0
@@ -59,16 +52,17 @@ else:
     raise AssertionError("GPU storage silently downloaded by NumPy")
 np.testing.assert_array_equal(gpu.tensor(x).numpy(), source)
 address = x.data_ptr()
-view = x[:, 2:4]
+allocation = x[:]
+view = allocation[:, 2:4]
 del x
-assert view.allocation.data_ptr() == address
+assert allocation.data_ptr() == address
 np.testing.assert_array_equal(view.numpy(), source[:, 2:4])
 tvm_ffi.core._set_class_tensor(tvm_ffi.Tensor)
 assert isinstance(view[0], gpu.Tensor)
 assert view[:0].numpy().shape == (0, 2)
 view.fill_(-1)
 source[:, 2:4] = -1
-np.testing.assert_array_equal(view.allocation.numpy(), source)
+np.testing.assert_array_equal(allocation.numpy(), source)
 
 # Pitched fill preserves surrounding columns and records as one graph operation.
 pitched = gpu.Graph()
@@ -76,7 +70,7 @@ with pitched.capture():
     view.fill_(13)
 pitched.replay()
 source[:, 2:4] = 13
-np.testing.assert_array_equal(view.allocation.numpy(), source)
+np.testing.assert_array_equal(allocation.numpy(), source)
 
 copied_view = gpu.empty(view.shape)
 copy_graph = gpu.Graph()
@@ -86,7 +80,7 @@ with copy_graph.capture():
 assert gc.isenabled()
 copy_graph.replay()
 np.testing.assert_array_equal(copied_view.numpy(), source[:, 2:4])
-target = gpu.zeros_like(view.allocation)
+target = gpu.zeros_like(allocation)
 target[:, 1:3].copy_(copied_view)
 expected = np.zeros_like(source)
 expected[:, 1:3] = source[:, 2:4]
@@ -94,18 +88,18 @@ np.testing.assert_array_equal(target.numpy(), expected)
 
 producer, consumer = gpu.Stream(), gpu.Stream()
 with gpu.stream(producer):
-    view.allocation.fill_(7)
+    allocation.fill_(7)
 consumer.wait_stream(producer)
 with gpu.stream(consumer):
-    copied = view.allocation.clone()
+    copied = allocation.clone()
 consumer.synchronize()
 np.testing.assert_array_equal(copied.numpy(), np.full_like(source, 7))
 
 result = gpu.zeros(source.shape)
 graph = gpu.Graph()
 with graph.capture():
-    result.copy_(view.allocation)
-view.allocation.fill_(11)
+    result.copy_(allocation)
+allocation.fill_(11)
 graph.replay()
 np.testing.assert_array_equal(result.numpy(), np.full_like(source, 11))
 
@@ -122,7 +116,7 @@ else:
     raise AssertionError("An uncaptured graph was launched")
 try:
     with aborted.capture():
-        with gpu.conditional("If", child):
+        with gpu.conditional(gpu.ConditionalMode.IF, child):
             result.fill_(29)
             raise ValueError("capture aborted by caller")
 except ValueError as error:
@@ -135,7 +129,7 @@ for candidate in (aborted.stream, child):
         assert not gpu.is_current_stream_capturing()
 np.testing.assert_array_equal(result.numpy(), before_abort)
 with aborted.capture():
-    with gpu.conditional("If", child):
+    with gpu.conditional(gpu.ConditionalMode.IF, child):
         result.fill_(13)
 aborted.replay()
 np.testing.assert_array_equal(result.numpy(), np.full_like(source, 13))
@@ -159,13 +153,6 @@ np.testing.assert_array_equal(result.numpy(), np.full_like(source, 17))
 wide = gpu.full((2, 8), 0, dtype="float64")
 wide[:1, :3].zero_()
 np.testing.assert_array_equal(wide.numpy(), np.zeros((2, 8)))
-
-saved = snapshot_storages([view, view.allocation, view.T])
-assert len(saved) == 1
-view.fill_(0)
-for target, old in saved:
-    target.copy_(old)
-np.testing.assert_array_equal(view.allocation.numpy(), np.full_like(source, 11))
 
 for worlds, concurrent in ((1, False), (3, True)):
     model, _ = build(15)

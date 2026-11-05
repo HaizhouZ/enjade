@@ -2,16 +2,18 @@
 
 # ruff: noqa: E402
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
-from vertex_lab.model.model import Model
+
+from vertex_lab.common.fields import Field
+from vertex_lab.model.scene import Model
 from vertex_lab.model.primitive import Primitive
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def main():
@@ -32,8 +34,8 @@ def main():
         sweeps=3,
         gravity=(0, 0, 0),
         cache_capacity=4096,
+        solver_options=SolverSettings(inner=5, residual_forwarding=True),
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
     sim.enable_graph()
     sim.step()
     # All bodies lie over the large triangle's interior, far from its vertices.
@@ -49,7 +51,20 @@ def main():
     for world in sim.worlds:
         contacts = world.contact_snapshot()
         keys = contacts["keys"]
-        got = {tuple(map(int, key[1:])) for key in keys if key[0] >= 2}
+        integer = world.integers.numpy()
+        meta = int(integer[Field.contact_features])
+        edge_base, face_base, shape_base = map(int, integer[meta : meta + 3])
+        got = set()
+        for left, right in keys:
+            if left >= shape_base:
+                other = (
+                    right - shape_base
+                    if right >= shape_base
+                    else -1 - (right - face_base)
+                    if right >= face_base
+                    else -2 - right
+                )
+                got.add((int(left - shape_base), int(other)))
         assert got == expected, (got, expected)
         counts.append(len(keys))
     # The existing slot must retire after separation and be born again on return.
@@ -59,9 +74,9 @@ def main():
     cycle_model = Model.mesh([], bodies=bs)
     cycle_model.contact.capacity = 256
     cycle = Simulation(
-        [cycle_model], dt=1 / 120, sweeps=10, gravity=(0, 0, 0), cache_capacity=4096
+        [cycle_model], dt=1 / 120, sweeps=10, gravity=(0, 0, 0), cache_capacity=4096,
+        solver_options=SolverSettings(inner=5, residual_forwarding=True),
     )
-    install_dual_state_local_pcg(cycle, 5, residual_forwarding=True)
     cycle.enable_graph()
     for _ in range(2):
         cycle.step()
@@ -75,25 +90,26 @@ def main():
         cycle.step()
     assert len(cycle.worlds[0].contact_snapshot()["keys"]) == 1
     failures = []
-    for capacity, separation, message in (
-        (1, 0.041, "capacity"),
-        (256, 0.01, "not separating"),
+    for capacity, separation, expected_status in (
+        (1, 0.041, 1),
+        (256, 0.01, 32),
     ):
         bs = [box(center=(0, 0, 0.4)), box("static", center=(0, 0, 0.4 + separation))]
         if capacity == 1:
             bs.append(box("static", center=(0, 0, 0.4 - separation)))
         for b in bs:
-            b.primitives = [Primitive.box([0.02] * 3)]
+            b.primitives = [Primitive.sphere(0.02)]
         invalid = Model.mesh([], bodies=bs)
         invalid.contact.capacity = capacity
         rejected = Simulation(
-            [invalid], dt=1 / 120, sweeps=1, gravity=(0, 0, 0), cache_capacity=4096
+            [invalid], dt=1 / 120, sweeps=1, gravity=(0, 0, 0), cache_capacity=4096,
+            solver_options=SolverSettings(inner=5, residual_forwarding=True),
         )
-        install_dual_state_local_pcg(rejected, 5, residual_forwarding=True)
         try:
             rejected.step()
         except RuntimeError as error:
-            assert message in str(error).lower(), str(error)
+            status = int(rejected.runtime_batches[0].integration.status.numpy()[0, 2])
+            assert status & expected_status, (status, error)
             failures.append(str(error))
         else:
             raise AssertionError("Invalid geometry/capacity was silently accepted")

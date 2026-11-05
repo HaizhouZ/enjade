@@ -6,15 +6,16 @@ from pathlib import Path
 
 sys.path[:0] = ["src", "tests/motosim", "tests/body"]
 import argparse
-import json
 import hashlib
+import json
+
 import numpy as np
-from scenes import CASES, ASSETS, build, control
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.contact.dat import IDENTITY as DAT_ACCEPTANCE_IDENTITY
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
-from vertex_lab.model.body_model import rotation
 from box_oracle import separating_gap
+from scenes import ASSETS, CASES, build, control
+
+DAT_ACCEPTANCE_IDENTITY = "relative-motion-monotone-2-pass"
+from vertex_lab.model.body_model import rotation
+from vertex_lab.solver.runtime import Simulation, SolverSettings
 
 
 def main():
@@ -41,8 +42,8 @@ def main():
             baseline_E_Pa=meta["E_Pa"],
             baseline_bending_Nm=meta["bending_Nm"],
         )
-        m.data["tri_materials"][:, :2] *= args.membrane_scale
-        m.data["edge_bending_properties"][:, 0] *= args.bending_scale
+        m.data.tri_materials[:, :2] *= args.membrane_scale
+        m.data.edge_bending_properties[:, 0] *= args.bending_scale
         meta["E_Pa"] *= args.membrane_scale
         meta["bending_Nm"] *= args.bending_scale
         meta["differences"]["material"] += (
@@ -70,7 +71,7 @@ def main():
                 Path(__file__),
                 Path(__file__).with_name("scenes.py"),
                 Path("src/vertex_lab/common/math.py"),
-                Path("src/vertex_lab/solver/local_pcg.py"),
+                Path("src/vertex_lab/solver/dual_state_local_pcg.py"),
             )
         },
         executed_steps=steps,
@@ -90,8 +91,8 @@ def main():
         sweeps=args.outer,
         gravity=meta["gravity"],
         cache_capacity=args.cache_capacity,
+        solver_options=SolverSettings(inner=args.inner, residual_forwarding=True),
     )
-    install_dual_state_local_pcg(sim, args.inner, residual_forwarding=True)
     sim.enable_graph()
     w = sim.worlds[0]
     q = [w.positions()]
@@ -128,7 +129,7 @@ def main():
         poses.append(p)
         q.append(xyz)
         snap = w.contact_snapshot()
-        ids = snap["ids"][snap["keys"][:, 0] < 2]
+        ids = snap["ids"]
         point = [b.points @ rotation(s[3:]).T + s[:3] for b, s in zip(m.bodies, p)]
         row = dict(
             frame=f,
@@ -136,9 +137,11 @@ def main():
             floor_min_m=float(xyz[:, 2].min()),
             joint_error_m=0.0,
         )
-        dedup = sim.runtime_batches[0].nonlocal_step.retained_dat.response_dedup
-        if dedup is not None:
-            row["raw_physical_contacts"] = int(dedup.heads[0, w.n].item())
+        history = sim.runtime_batches[0].contact_history
+        if history is not None:
+            row["raw_physical_contacts"] = int(
+                history.response_heads[0, 4 * w.cap].item()
+            )
             row["unique_physical_contacts"] = len(ids)
         if len(point) > 1 and not m.joints:
             row["min_box_gap_m"] = min(
@@ -156,9 +159,10 @@ def main():
             row["cloth_center_z_m"] = float(xyz[: m.soft_vertex_count, 2].mean())
             row["cloth_min_z_m"] = float(xyz[: m.soft_vertex_count, 2].min())
             # Candidate identities alone do not certify load; save force response too.
-            mask = snap["keys"][:, 0] < 2
-            owners = m.data["vertex_body"][ids]
-            loads = np.einsum("ij,ij->i", snap["lam"][mask], snap["normals"][mask])
+            owners = np.where(
+                ids >= 0, m.data.vertex_body.numpy()[np.maximum(ids, 0)], -2
+            )
+            loads = np.einsum("ij,ij->i", snap["lam"], snap["normals"])
             row["finger_contacts"] = [
                 int(np.sum(np.any(owners == b, axis=1) & np.any(owners < 0, axis=1)))
                 for b in (1, 2, 4, 5)
@@ -184,7 +188,9 @@ def main():
         if m.soft_vertex_count:
             row["cloth_center_z_m"] = float(xyz[: m.soft_vertex_count, 2].mean())
             row["cloth_min_z_m"] = float(xyz[: m.soft_vertex_count, 2].min())
-            owners = m.data["vertex_body"][ids]
+            owners = np.where(
+                ids >= 0, m.data.vertex_body.numpy()[np.maximum(ids, 0)], -2
+            )
             row["cloth_body_contacts"] = [
                 int(np.sum(np.any(owners == b, axis=1) & np.any(owners < 0, axis=1)))
                 for b in range(len(m.bodies))

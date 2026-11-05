@@ -1,12 +1,16 @@
+from vertex_lab.aot.dispatch import programs
 # ruff: noqa: E402
 """Check actual GPU rigid path bounds and plane acceptance against sampled SO(3)."""
 
 import json
 import sys
 
+from vertex_lab.model.data import BodyPhase
+
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import make_scene
+
 from vertex_lab.model.body_model import rotation
 
 
@@ -20,16 +24,20 @@ def quat(theta):
 def main():
     sim = make_scene(planes=True)
     b = sim.runtime_batches[0]
-    owner = b.rigid_bodies
-    p = b.nonlocal_step
-    p.complete.predict()
-    owner.state("begin")
-    owner.anchor.copy_(owner.committed)
-    owner.publish(owner.anchor, p.anchor)
+    p = sim.solvers[0]
+    owner = p.body_transition
+    rigid = owner.data
+    for stage in p.complete.prediction:
+        stage()
+    owner.states[BodyPhase.BEGIN.value]()
+    rigid.anchor.copy_(rigid.committed)
+    for stage in owner.anchor_calls:
+        stage()
     w = sim.worlds[0]
-    acceptance = p.retained_dat.relative_accept
-    kernel = acceptance.call("vectors_program", "planes", acceptance.analytic)
-    table = acceptance.values["Table"]
+    acceptance = p.dat
+    detection = acceptance
+    kernel = programs().contact.dat_refine.bind_kernel_planes(detection, w.model.analytic_collision)
+    table = p.plane_table
     rng = np.random.default_rng(87)
     points = w.model.bodies[0].points.astype(np.float64)
     origin = w.model.bodies[0].translation.astype(np.float64)
@@ -40,14 +48,15 @@ def main():
         theta = rng.normal(size=3)
         theta *= rng.uniform(0.01, np.pi) / np.linalg.norm(theta)
         delta = rng.normal(size=3) * 0.03
-        trial = owner.committed.numpy()
+        trial = rigid.committed.numpy()
         trial[0, 0, :3] = origin + delta
         trial[0, 0, 3:] = quat(theta)
-        owner.trial.copy_(np.asarray(trial))
-        owner.state("motion")
-        owner.publish(owner.anchor, p.anchor, curve=True)
+        rigid.trial.copy_(np.asarray(trial))
+        owner.states[BodyPhase.MOTION.value]()
+        for stage in owner.curve_calls:
+            stage()
         curve = (
-            owner.curve[0, w.model.soft_vertex_count : w.model.soft_vertex_count + 8]
+            rigid.curve[0, w.model.soft_vertex_count : w.model.soft_vertex_count + 8]
             .cpu()
             .numpy()
         )
@@ -56,10 +65,10 @@ def main():
         offset = np.min((points + origin) @ n) - rng.uniform(0.0, 0.01)
         table[0, 0, :3] = np.asarray(n.astype(np.float32))
         table[0, 0, 7] = offset
-        acceptance.caps.fill_(1)
-        acceptance.next.fill_(1)
+        acceptance.iteration.Caps.fill_(1)
+        acceptance.iteration.Next.fill_(1)
         kernel()
-        alpha = float(acceptance.caps[0, w.n])
+        alpha = float(acceptance.iteration.Caps[0, w.n])
         min_alpha = min(min_alpha, alpha)
         end = points @ rotation(quat(theta)).T + origin + delta
         for t in np.linspace(0, 1, 201):

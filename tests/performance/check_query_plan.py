@@ -1,10 +1,26 @@
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass
+class QueryModel:
+    rest: Any
+    collision_triangles: Any
+    collision_edges: Any
+    collision_vertex_mask: Any
+
+
+@dataclass
+class QueryWorld:
+    model: Any
+    storage_order: Any
+
+
 """Topology plan equals original disjoint subtree walks, including early leaves."""
 
-from types import SimpleNamespace
-from preparation_oracle import query_order
+
 import numpy as np
-from preparation_oracle import build_tree
-from preparation_oracle import build_query_plan
+from preparation_oracle import build_query_plan, build_tree, query_order
 
 for count in (0, 1, 2, 3, 5, 8, 17, 129):
     rng = np.random.default_rng(count)
@@ -45,14 +61,14 @@ rest = np.array(
 )
 triangles = np.array([[3, 4, 5], [0, 1, 2]], np.int32)
 edges = np.array([[0, 0, 3, 4], [0, 0, 0, 1]], np.int32)
-model = SimpleNamespace(
+model = QueryModel(
     rest=rest,
     collision_triangles=triangles,
     collision_edges=edges,
     collision_vertex_mask=np.ones(7, np.int32),
 )
 order = np.array([5, 0, 6, 1, 4, 2, 3], np.int32)
-world = SimpleNamespace(model=model, storage_order=order)
+world = QueryWorld(model=model, storage_order=order)
 tri_tree, _ = build_tree(rest, triangles)
 edge_tree, _ = build_tree(rest, edges[:, 2:])
 vt = query_order(world, 0, tri_tree)

@@ -1,3 +1,6 @@
+from dataclasses import dataclass
+from typing import Any
+
 """CPU/GPU quadrature oracles independent of contact search."""
 
 # ruff: noqa: E402, E741
@@ -5,16 +8,28 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-from vertex_lab.common.fields import Field
+from vertex_lab.aot.dispatch import programs
+
+sys.path.insert(0, ".")
 import numpy as np
+
 from vertex_lab.common import runtime as rt
-from vertex_lab.contact.contact_state import build_contact_areas
+from vertex_lab.common.fields import Field
+from vertex_lab.contact.runtime import ContactAlgo
+from vertex_lab.contact.data import ContactHistoryData
+from vertex_lab.solver.data import AssemblyData, IntegrationData
 from vertex_lab.model.cloth import rectangular_cloth_mesh
 from vertex_lab.model.materials import ShellMaterial
-from vertex_lab.model.model import ContactSettings
-from vertex_lab.model.preparation import incidence
+from vertex_lab.model.scene import ContactSettings
+from vertex_lab.model.mesh import incidence
+
+
+@dataclass
+class PcgFixture:
+    diagnostic: Any
+    residual_forwarding: Any
+    body_owner: Any
+    assembly: Any
 
 
 def fixture(duplicate):
@@ -107,24 +122,29 @@ def fixture(duplicate):
     response = rt.ones((1, 5, cap), device="cuda")
     actual = rt.zeros((1, cap), device="cuda")
     inputs = rt.full((1, cap, 20), float("nan"), device="cuda")
-    bind(
-        load_kernel("contact.contact_area.contact_area_program"),
-        scalars=(max(1, min((cap + 127) // 128, (n + 127) // 128)),),
-    )(
-        I,
-        F,
-        rt.tensor(q[None], device="cuda"),
-        rt.tensor(ids.T[None].copy(), device="cuda"),
-        rt.tensor(weights.T[None].copy(), device="cuda"),
-        rt.tensor(history, device="cuda"),
-        rt.tensor(rows, device="cuda"),
-        rt.tensor(counts, device="cuda"),
-        response,
-        actual,
-        inputs,
-        rt.empty((1, cap * 4), dtype=rt.int32, device="cuda"),
-        rt.zeros(1, dtype=rt.int32, device="cuda"),
+    sources = np.zeros((1, 8 * cap), np.int32)
+    sources[0, : len(ci)] = ci
+    contact = ContactAlgo.__new__(ContactAlgo)
+    contact.integration = IntegrationData(
+        integers=I, scalars=F, positions=rt.tensor(q[None], device="cuda"),
+        anchor=rt.tensor(q[None], device="cuda"),
+        status=rt.tensor(counts, device="cuda"),
     )
+    contact.history = ContactHistoryData.__new__(ContactHistoryData)
+    contact.history.ids = rt.tensor(ids.T[None].copy(), device="cuda")
+    contact.history.weights = rt.tensor(weights.T[None].copy(), device="cuda")
+    contact.history.state = rt.tensor(history, device="cuda")
+    contact.history.rows = rt.tensor(rows, device="cuda")
+    contact.history.numeric_slots = rt.zeros((1, cap + 1), dtype=rt.int32, device="cuda")
+    contact.assembly_data = AssemblyData(
+        contact_sources=rt.tensor(sources, dtype=rt.int32, device="cuda"),
+        contact_ends=rt.tensor(co[None, 1:], dtype=rt.int32, device="cuda"),
+    )
+    contact.response = response
+    contact.area_weight = actual
+    contact.inputs = inputs
+    contact.area_jobs = max(1, min((cap + 127) // 128, (n + 127) // 128))
+    programs().contact.contact_area.bind_kernel_contact_area(contact)()
     result = actual.numpy()[0, slots[:count]]
     np.testing.assert_allclose(result, expected, rtol=2e-6)
     np.testing.assert_allclose(
@@ -147,24 +167,34 @@ def fixture(duplicate):
 
 
 def check_response_order():
-    from types import SimpleNamespace
-    from vertex_lab.assembly.local import CompactLocal
+    from unittest.mock import MagicMock
+
+    from vertex_lab.solver.pcg_step import PCGAlgo
 
     calls = []
-    owner = SimpleNamespace(
-        contact_response_ready=False,
-        _run=lambda name, color: calls.append(name),
-        contact_area=SimpleNamespace(apply=lambda: calls.append("area")),
-        _dispatch_local=lambda color: calls.append("local"),
+
+    def work(name):
+        tensor = MagicMock()
+        tensor.__getitem__.return_value = tensor
+        tensor.zero_.side_effect = lambda: calls.append(name)
+        return tensor
+
+    assembly = PcgFixture(
+        diagnostic=work("diagnostic"),
+        residual_forwarding=True,
+        body_owner=None,
+        assembly=lambda: calls.append("assembly"),
     )
-    CompactLocal._assemble(owner, *([None] * 7), 0)
-    assert calls == ["contact_response", "area", "local"]
-    calls.clear()
-    # The resident refresh branch publishes an already weighted response.
-    owner.contact_response_ready = True
-    CompactLocal._assemble(owner, *([None] * 7), 0)
-    assert calls == ["local"] and not owner.contact_response_ready
-    print("PASS response is freshly assembled then weighted once before local use")
+    owner = PcgFixture(
+        diagnostic=None,
+        residual_forwarding=True,
+        body_owner=work("history"),
+        assembly=assembly,
+    )
+    PCGAlgo.initialize(owner)
+    assert calls == ["diagnostic"]
+    print("PASS PCG initialization leaves assembly and published response unchanged")
+
 
 
 def main():
@@ -174,10 +204,10 @@ def main():
         m = ShellMaterial().create_model(
             q, t, contact=ContactSettings(reference_area=25e-6)
         )
-        a, c = (v.numpy() for v in build_contact_areas(m))
+        a, c = (v.numpy() for v in m.contact_areas()[:2])
         masses.append(a.sum() * m.contact.reference_area)
         cm = m.to_length_unit("cm")
-        ac, cc = (v.numpy() for v in build_contact_areas(cm))
+        ac, cc = (v.numpy() for v in cm.contact_areas()[:2])
         np.testing.assert_allclose(a, ac, rtol=3e-6)
         np.testing.assert_array_equal(c, cc)
     np.testing.assert_allclose(masses, 0.01, rtol=2e-6)
@@ -193,50 +223,71 @@ def main():
 
 # The plane path does not use the mesh-contact response buffer. Verify its
 # actual force/Hessian macro independently, including a nonzero multiplier.
-from vertex_lab.aot.backend import jit
-from vertex_lab.assembly.plane_store import plane_force
-from vertex_lab.common.types import PlaneContacts, LocalSystem
 import tilelang.language.common as T
+
+from vertex_lab.aot.backend import jit
+from vertex_lab.common.math import sym_index
+
+
+
+from vertex_lab.assembly.data import PlaneStateData
+from vertex_lab.model.body import (
+    RigidBodySystemAlgo, RigidBodyStateData,
+    chunk_worlds, n as body_n, chunk_ni, chunk_nf, chunk_bodies,
+    plane_storage, plane_vertices, plane_channels,
+)
+
+
+def rigid_plane_context(I, F, Q, state, active, depth, table, pose, tangent):
+    body = RigidBodySystemAlgo.__new__(RigidBodySystemAlgo)
+    body.integration = IntegrationData(integers=I, scalars=F, positions=Q)
+    body.data = RigidBodyStateData.__new__(RigidBodyStateData)
+    body.data.trial = pose
+    body.data.points = None
+    body.data.plane_tangent = tangent
+    body.plane_data = PlaneStateData(state=state, active=active, depth=depth, table=table)
+    body.planes = 1
+    body.soft_n = 0
+    return body
 
 
 @jit
-def plane_probe(n, layout):
+def plane_program():
     @T.prim_func
     def main(
-        F: T.Tensor((4 * n,), "float32"),
-        Q: T.Tensor((n, 3), "float32"),
-        State: T.Tensor((1, n, 4, 1), "float32"),
-        Active: T.Tensor((1, n, 1), "int32"),
-        Depth: T.Tensor((1, n, 1), "float32"),
-        Table: T.Tensor((1, 1, 22), "float32"),
-        Out: T.Tensor((n, 12), "float32"),
+        I: T.Tensor((chunk_worlds, chunk_ni), "int32"),
+        F: T.Tensor((chunk_worlds, chunk_nf), "float32"),
+        Q: T.Tensor((chunk_worlds, body_n, 3), "float32"),
+        State: T.Tensor((plane_storage, body_n, 4, chunk_worlds), "float32"),
+        Active: T.Tensor((plane_storage, body_n, chunk_worlds), "int32"),
+        Depth: T.Tensor((plane_storage, body_n, chunk_worlds), "float32"),
+        Table: T.Tensor((chunk_worlds, plane_storage, 22), "float32"),
+        Pose: T.Tensor((chunk_worlds, chunk_bodies, 7), "float32"),
+        Tangent: T.Tensor((chunk_worlds, plane_vertices, plane_channels), "float32"),
+        Out: T.Tensor((body_n, 12), "float32"),
     ):
-        with T.Kernel(T.ceildiv(n, 32), threads=32) as block:
+        body = rigid_plane_context(I, F, Q, State, Active, Depth, Table, Pose, Tangent)
+        with T.Kernel(T.ceildiv(body_n, 32), threads=32) as block:
             for lane in T.Parallel(32):
                 v = block * 32 + lane
-                if v < n:
-                    force = T.alloc_local((3,), "float32")
-                    h = T.alloc_local((3, 3), "float32")
+                if v < body_n:
+                    accum = T.alloc_local((27,), "float32")
+                    for i in T.unroll(27):
+                        accum[i] = 0
+                    body.plane(v, 0, 0, accum, False)
                     for i in T.unroll(3):
-                        force[i] = 0.0
+                        Out[v, i] = accum[i]
                         for j in T.unroll(3):
-                            h[i, j] = 0.0
-                    plane_force(
-                        v,
-                        0,
-                        PlaneContacts(State, Active, Depth, Table, 1),
-                        F,
-                        Q,
-                        layout,
-                        LocalSystem(force, h),
-                    )
-                    for i in T.unroll(3):
-                        Out[v, i] = force[i]
-                        for j in T.unroll(3):
-                            Out[v, 3 + 3 * i + j] = h[i, j]
-
+                            Out[v, 3 + 3 * i + j] = Tangent[0, v, sym_index(i, j, 3)]
     return main
 
+
+def plane_probe(n, layout, f, q, state, active, depth, table, out):
+    integers = rt.tensor(np.array(layout, np.int32)[None])
+    pose = rt.zeros((1, 1, 7))
+    tangent = rt.zeros((1, n, 6))
+    plane_program()(integers, f.view(1, 4*n), q.view(1, n, 3), state, active,
+                    depth, table, pose, tangent, out)
 
 def check_plane():
     totals = []
@@ -245,11 +296,12 @@ def check_plane():
         m = ShellMaterial().create_model(
             q, t, contact=ContactSettings(reference_area=25e-6)
         )
-        area, _ = (v.numpy() for v in build_contact_areas(m))
+        area, _ = (v.numpy() for v in m.contact_areas()[:2])
         n = len(q)
         layout = [0] * 64
         layout[Field.contact_area] = 3 * n
         layout[Field.contact_area_enabled] = 1
+        q = q.numpy()
         f = np.r_[q.astype(np.float32).ravel(), area]
         x = q.astype(np.float32)
         x[:, 2] = -0.0001
@@ -260,7 +312,7 @@ def check_plane():
         table[0, 0, 2] = 1
         table[0, 0, 21] = 1
         out = rt.zeros((n, 12), device="cuda")
-        plane_probe(n, tuple(layout))(
+        plane_probe(n, tuple(layout),
             rt.tensor(f, device="cuda"),
             rt.tensor(x, device="cuda"),
             rt.tensor(st, device="cuda"),

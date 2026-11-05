@@ -7,12 +7,14 @@ sys.path[:0] = ["src", "tests/body"]
 import argparse
 import json
 from pathlib import Path
+
 import numpy as np
 from check_rigid import box
-from vertex_lab.model.model import Model
-from vertex_lab.model.joint_model import JointModel
+
+from vertex_lab.model.joints import JointModel
+from vertex_lab.model.scene import Model
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def make_box(center, size, mass):
@@ -86,7 +88,7 @@ def main():
         sweeps=20,
         cache_capacity=16384,
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     sim.enable_graph()
     poses = []
     errors = []

@@ -7,33 +7,33 @@ import sys
 sys.path[:0] = ["src", "tests/body"]
 
 import numpy as np
-
 from check_rigid import box
-from vertex_lab.model.model import Model
+
+from vertex_lab.model.scene import Model
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def check():
     model = Model.mesh([], bodies=[box()], planes=[(0, 0, 1, 0)])
-    sim = Simulation([model], dt=1 / 120, sweeps=3)
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim = Simulation([model], dt=1 / 120, sweeps=3,
+                     solver_options=SolverSettings(inner=5, residual_forwarding=True))
     batch = sim.runtime_batches[0]
-    pcg = batch.compact_local.pcg
-    arrays = pcg.arrays
-    starts = arrays["contact_offsets"].numpy()[:-1].copy()
+    offsets = batch.local_data.contact_offsets[0]
+    ends = sim.solvers[0].assembly.data.contact_ends[0]
+    starts = offsets.numpy()[:-1].copy()
     assert np.any(starts != 0)
 
     def empty():
-        np.testing.assert_array_equal(arrays["contact_offsets"].numpy()[:-1], starts)
-        np.testing.assert_array_equal(arrays["contact_ends"].numpy(), starts)
-        assert arrays["contact_offsets"].numpy()[-1] == 0
+        np.testing.assert_array_equal(offsets.numpy()[:-1], starts)
+        np.testing.assert_array_equal(ends.numpy(), starts)
+        assert offsets.numpy()[-1] == 0
 
     for captured in (False, True):
         sim.reset()
         # Unused response memory is deliberately invalid. Empty rows must never
         # consume it, regardless of their reserved addresses.
-        arrays["contact_inputs"].fill_(float("nan"))
+        batch.contact_inputs.fill_(float("nan"))
         if captured:
             run = sim.capture_run()
             run.launch(4)

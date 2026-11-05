@@ -20,7 +20,7 @@ from mpm_liquid_bag import revolved_surface
 from vertex_lab.model.robot import load_urdf
 from vertex_lab.model.body_model import BodyModel
 from vertex_lab.model.materials import ShellMaterial
-from vertex_lab.model.model import ContactSettings
+from vertex_lab.model.scene import ContactSettings
 from vertex_lab.model.mpm_lite import MPMLite, MPMSand, MPMSettings
 
 

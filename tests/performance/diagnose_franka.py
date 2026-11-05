@@ -3,16 +3,17 @@
 # ruff: noqa: E402
 import argparse
 import json
-from pathlib import Path
 import runpy
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "examples", "tests/grasp", "tests/performance"]
-from vertex_lab.common import runtime as rt
 import state_snapshot
 from capture import save
+
 from vertex_lab.aot.dispatch import runtime_library
 from vertex_lab.aot.library import NativeKernel
+from vertex_lab.common import runtime as rt
 
 parser = argparse.ArgumentParser(__doc__)
 parser.add_argument("--geometry", type=Path)
@@ -82,7 +83,7 @@ def traced(kernel, *values):
                 "ArgCount",
                 "Control",
             ) and isinstance(value, rt.Tensor):
-                row[key] = value.detach().cpu().tolist()
+                row[key] = value.tolist()
             elif key == "jobs":
                 row[key] = value
         census.append(row)

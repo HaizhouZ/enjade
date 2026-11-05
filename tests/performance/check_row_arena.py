@@ -6,8 +6,9 @@ import sys
 sys.path.insert(0, "src")
 import numpy as np
 import tilelang.language as T
+
 from vertex_lab.aot.backend import jit
-from vertex_lab.assembly.bsr.support import arena_release, arena_take
+from vertex_lab.assembly.bsr.runtime import arena_release, arena_take
 from vertex_lab.common import runtime as gpu
 
 

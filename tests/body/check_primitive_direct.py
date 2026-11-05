@@ -1,17 +1,19 @@
 """Independent float64 constrained-distance oracle for production direct geometry."""
 
 # ruff: noqa: E402, E741, E731
-import sys
 import json
+import sys
 from pathlib import Path
+
 import numpy as np
 from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
 
 sys.path[:0] = ["src", "tests/body"]
 from check_primitive_geometry import distance_program, evaluate
-from vertex_lab.model.primitive import Primitive
+
 from vertex_lab.model.body_model import rotation
+from vertex_lab.model.primitive import Primitive
 
 outpath = Path(sys.argv[1])
 outpath.parent.mkdir(parents=True, exist_ok=True)

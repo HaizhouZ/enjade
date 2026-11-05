@@ -22,6 +22,8 @@ User's fixed-budget correction2026-10-06: use the original cubic smoothstep refe
 4. Save accepted vertices/poses, actual joint controls, contact load components, strain, motion energy and joint errors. On failure preserve the prefix with the failed frame; never present it as a complete pass.
 5. Evaluate the full trajectory and hold interval, then render accepted states at physical playback speed with full-arm and grasp-detail views.
 
-Existing acceptance limits remain: full duration, finite state, no below-ground vertex beyond20μm tolerance, grasp patch height>50mm throughout hold, both finger normal-load sums>1mN, maximum length-scaled anchor joint error<1mm, and full-trajectory absolute edge strain<25%. Add startup maximum cloth speed<1mm/s before approach; during hold require opposing outward normal loads>10mN on both fingers and finger-center drift<1mm. A summed normal load alone does not establish an opposing grip.
+Existing acceptance limits remain: full duration, finite state, no below-ground vertex beyond20μm tolerance, grasp patch height>50mm throughout hold, both finger normal-load sums>1mN, maximum length-scaled anchor joint error<1mm, and full-trajectory absolute edge strain<25%. During hold require opposing outward normal loads>10mN on both fingers and finger-center drift<1mm. A summed normal load alone does not establish an opposing grip.
 
 Report pre-contact motion and equal-duration hold-window motion separately. Improvements from initialization, material dissipation and slower commands must not be attributed solely to a solver change. Contact multipliers are finite-budget diagnostics, not certified converged forces; passed scenario checks do not prove arbitrary-scene robustness.
+
+The startup maximum-speed acceptance check is removed by the2026-10-28 user decision accepting the measured micrometre-scale startup noise. All other acceptance limits above remain.

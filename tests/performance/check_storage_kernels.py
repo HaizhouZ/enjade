@@ -3,26 +3,28 @@
 # ruff: noqa: E402
 import argparse
 import json
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
 sys.path.insert(0, "src")
 import numpy as np
-from vertex_lab.aot.dispatch import kernel
+
 from vertex_lab.common import runtime as gpu
-from vertex_lab.model.preparation import arange, gather
+from vertex_lab.model.mesh import arange, gather, tensor
 
 
 def fill(target, value):
     bits = int(
         np.asarray(value, dtype=target.dtype).view(f"int{8 * target.element_size()}")
     )
-    kernel("common.storage_kernels.fill_program", target.dtype)(target, bits)
+    gpu._storage_kernels()[np.dtype(target.dtype)][1](target._storage_matrix(), bits)
 
 
 def copy(source, target):
-    kernel("common.storage_kernels.copy_program", target.dtype)(source, target)
+    gpu._storage_kernels()[np.dtype(target.dtype)][0](
+        source._storage_matrix(), target._storage_matrix()
+    )
 
 
 def check_index_operations():
@@ -49,10 +51,7 @@ def check_index_operations():
         ("int32", "uint32"),
     ):
         values = np.array([-1, 0, 1, 65535, 65536, 16777217], dtype=source)
-        result = gpu.empty(values.shape, dtype=target)
-        kernel("common.storage_kernels.cast_program", source, target)(
-            gpu.tensor(values), result
-        )
+        result = tensor(gpu.tensor(values), dtype=target)
         np.testing.assert_array_equal(result.numpy(), values.astype(target))
     print(
         "PASS shared cast, range and gather: empty, tails, repeats and integer boundaries"

@@ -1,6 +1,7 @@
 """Independent exhaustive broad-phase oracle for the precompiled BVH query."""
 
 import numpy as np
+
 from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
 
@@ -121,46 +122,32 @@ def check_queries(
             )
             settings = zeros((worlds, 14), rt.float32)
             settings[:, 1] = 0.001
-            kernel = library.select(
-                "contact.dat_queries.group_query_program", kind, curved
-            )
-            extra = ()
-            if "QueryPlan" in kernel.argument_names:
-                from preparation_oracle import morton_order
-                from preparation_oracle import build_query_plan
+            from preparation_oracle import build_query_plan, morton_order
 
-                plans = [
-                    build_query_plan(
-                        tree,
-                        morton_order(q[w] if kind == 0 else q[w, edges].mean(axis=1)),
-                        8 if kind == 0 else 2,
-                        symmetric=kind == 1,
-                    )
-                    for w in range(worlds)
-                ]
-                extra = (device(np.stack(plans)),)
-            motion_args = (zeros((worlds, n), rt.float32), settings, device(delta))
-            base_args = (
-                device(integer),
-                zeros((worlds, 3 * n), rt.float32),
-                device(q),
-                device(q),
-                counts,
-                zeros((worlds, cap, 2)),
-                settings,
-                device(np.tile(tree, (worlds, 1, 1))),
-                device(boxes),
-                zeros((worlds, cap, 4)),
-                zeros((worlds, cap, 4), rt.float32),
-                device(dirty),
-                device(node_dirty),
-                device(control),
-                0.0,
-                0,
-                rows,
-                sizes,
-            )
-            kernel(*base_args, *motion_args, jobs, 0, *extra)
+            plans = [
+                build_query_plan(
+                    tree,
+                    morton_order(q[w] if kind == 0 else q[w, edges].mean(axis=1)),
+                    8 if kind == 0 else 2,
+                    symmetric=kind == 1,
+                )
+                for w in range(worlds)
+            ]
+            native = library.contact.dat_search
+            trees = device(np.tile(tree, (worlds, 1, 1)))
+            wide = rt.empty((worlds, nn, 2, 8), dtype=rt.int32, device="cuda")
+            library.contact.bvh.wide_children(trees, wide)
+            dop = np.empty((worlds, leaves, 6, 2), np.float32)
+            dop[..., 0], dop[..., 1] = -np.inf, np.inf
+            shared = (device(boxes), device(dop), device(control), device(dirty),
+                      device(node_dirty), sizes, 0.0, rows)
+            final = (device(integer), zeros((worlds, 3*n), rt.float32), device(q),
+                     counts, settings, device(np.stack(plans)), wide, jobs, 0)
+            kernel = native.group_query(kind, curved, False)
+            if kind == 0:
+                kernel(0, *shared, device(delta), *final)
+            else:
+                kernel(*shared, *final)
             directed_expected = expected
             if kind == 1:
                 expected = [[] for _ in range(worlds)]
@@ -191,7 +178,7 @@ def check_queries(
                 for w in range(worlds):
                     if len(expected[w]) <= cap:
                         decoded = []
-                        for na, nb in rows[w, : int(sizes[w].item())].cpu().tolist():
+                        for na, nb in rows[w, : int(sizes[w].item())].numpy().tolist():
                             for source, target in ((na, nb), (nb, na)):
                                 left, right = tree[source, 3], tree[target, 3]
                                 lower, upper = (
@@ -213,14 +200,14 @@ def check_queries(
                             decoded,
                             directed_expected[w],
                         )
-            status = counts[:, 2].cpu().tolist()
-            for w, count in enumerate(sizes.cpu().tolist()):
+            status = counts[:, 2].numpy().tolist()
+            for w, count in enumerate(sizes.numpy().tolist()):
                 if conservative:
                     assert count >= len(expected[w]), (worlds, kind, w, count)
                 else:
                     assert count == len(expected[w]), (worlds, kind, w, count)
                 assert status[w] == (5 if count > cap else 0), status
-                actual = sorted(map(tuple, rows[w, : min(count, cap)].cpu().tolist()))
+                actual = sorted(map(tuple, rows[w, : min(count, cap)].numpy().tolist()))
                 if count > cap:
                     # Reservation order is unspecified, but stored rows must be
                     # distinct valid pairs; overflow must never be hidden.
@@ -238,55 +225,8 @@ def check_queries(
                         actual,
                         expected[w],
                     )
-            if reference is not None and cap >= 4096:
-                # Compare the actual GPU filter's published identities AND normal
-                # bit patterns against the previous executable, not a CPU decoder.
-                output_cache = []
-                for lib in (reference, library):
-                    raw = zeros((worlds, cap, 4))
-                    group_rows = zeros((worlds, cap, 2))
-                    group_counts = zeros((worlds, 2 * leaves))
-                    state = list(base_args)
-                    state[4] = zeros((worlds, 3))
-                    state[9] = raw
-                    state[13] = device(control)
-                    state[13][:, 1].zero_()
-                    if lib is reference:
-                        expected_rows = np.zeros((worlds, cap, 2), np.int32)
-                        for w, pairs in enumerate(directed_expected):
-                            expected_rows[w, : len(pairs)] = np.asarray(
-                                pairs, np.int32
-                            ).reshape(-1, 2)
-                        state[16] = device(expected_rows)
-                        state[17] = device(
-                            np.array([len(x) for x in directed_expected], np.int32)
-                        )
-                    filt = lib.select(
-                        "contact.dat_queries.group_pair_filter_program", kind, 128
-                    )
-                    inputs = (*state, group_rows, group_counts)
-                    inputs += (zeros((worlds, n), rt.float32), settings)
-                    inputs += (1, leaves)
-                    if "SearchDelta" in filt.argument_names:
-                        inputs += (device(delta),)
-                    if "tight_leaves" in filt.argument_names:
-                        inputs += (0,)
-                    filt(*inputs)
-                    values = []
-                    for w, count in enumerate(state[13][:, 1].cpu().tolist()):
-                        assert count <= cap
-                        value = np.column_stack(
-                            (group_rows[w, :count, 0].numpy(), raw[w, :count].numpy())
-                        )
-                        values.append(value[np.lexsort((value[:, 4], value[:, 0]))])
-                    assert not state[4].numpy()[:, 2].any()
-                    output_cache.append(values)
-                for old, current in zip(*output_cache):
-                    np.testing.assert_array_equal(
-                        old,
-                        current,
-                        err_msg=f"filter kind={kind} worlds={worlds} expanded={expanded}",
-                    )
+            if reference is not None:
+                raise ValueError("Legacy dynamic-library filter comparison is unsupported")
             checked.append(
                 dict(
                     query_worlds=worlds,

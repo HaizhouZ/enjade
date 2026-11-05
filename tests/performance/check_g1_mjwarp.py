@@ -2,20 +2,22 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
 import time
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 sys.path.insert(0, "src")
-import numpy as np
 import mujoco
 import mujoco_warp as mjw
+import numpy as np
 import warp as wp
+
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.common import runtime as gpu
-from vertex_lab.model.robot import load_urdf
 from vertex_lab.model.body_model import rotation
-from vertex_lab.model.joint_model import joint_geometry
+from vertex_lab.model.joints import JointModel
+from vertex_lab.model.robot import load_urdf
 from vertex_lab.solver.runtime import Simulation
 
 
@@ -88,7 +90,7 @@ def model_inputs(source, output, dt, speed):
         np.testing.assert_allclose(body.mass, mass, rtol=1e-6)
     pose = np.array([np.r_[b.translation, b.quaternion] for b in robot.bodies])
     for joint in robot.joints:
-        c, jacobian, _, drive = joint_geometry(joint, pose)
+        c, jacobian, _, drive = JointModel.joint_geometry(joint, pose)
         velocity = np.zeros(12)
         for side, body_id in enumerate((joint.parent, joint.child)):
             if body_id >= 0:
@@ -130,7 +132,8 @@ def main():
     if a.surface_probe:
         # Diagnostic inertial-equivalent model; contact is disabled.
         import trimesh
-        from vertex_lab.model.model import Model
+
+        from vertex_lab.model.scene import Model
 
         shape = trimesh.creation.box(extents=[0.001] * 3)
         for body in model.bodies:
@@ -162,7 +165,7 @@ def main():
         dt=a.dt,
         sweeps=a.outer,
         gravity=(0, 0, 0),
-        solver_options=dict(inner=a.inner, residual_forwarding=not a.no_rf),
+        solver_options=SolverSettings(inner=a.inner, residual_forwarding=not a.no_rf),
         batch_execution="concurrent" if a.concurrent else "serial",
     )
     run = sim.capture_run(record=a.frames if a.worlds == 1 else 0)
@@ -178,11 +181,22 @@ def main():
         values = world.joint_state.numpy()[:, 0]
         error.append(float(abs(values - reference_q[-1]).max()))
         for joint in model.joints:
-            c, _, _, _ = joint_geometry(joint, pose)
+            c, _, _, _ = JointModel.joint_geometry(joint, pose)
             displacement_error.append(float(abs(c[:3]).max()))
             angle_error.append(float(abs(c[3:]).max()) / joint.length_scale)
     if run.records:
-        recorded = {k: v.numpy() for k, v in run.records[0].items()}
+        recording = run.records[0]
+        recorded = {
+            "positions": recording.positions.numpy(),
+            "poses": recording.poses.numpy(),
+            "controls": recording.controls.numpy(),
+            "joint_states": recording.joint_states.numpy(),
+            "joint_errors": recording.joint_errors.numpy(),
+            "body_loads": recording.body_loads.numpy(),
+            "body_forces": recording.body_forces.numpy(),
+            "body_contacts": recording.body_contacts.numpy(),
+            "plane_load": recording.plane_load.numpy(),
+        }
         np.savez_compressed(a.output / "vertex.npz", **recorded)
     wp.init()
     mw = mjw.put_model(reference)

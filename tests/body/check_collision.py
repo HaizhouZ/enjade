@@ -3,18 +3,19 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 import numpy as np
-from check_rigid import box
 from box_oracle import separating_gap
-from vertex_lab.model.model import cloth
+from check_rigid import box
+from state_snapshot import restore, snapshot
+
 from vertex_lab.model.body_model import rotation
+from vertex_lab.model.scene import cloth
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
-from state_snapshot import snapshot, restore
 
 
 def main():
@@ -28,7 +29,7 @@ def main():
         3, size=0.025, height=0.12 if args.soft else 2.0, pinned=False, ground=True
     )
     if not args.soft:
-        m.data["particle_flags"][:] = 0
+        m.data.particle_flags[:] = 0
     m.contact.capacity = 1024
     m.contact.stiffness = 1600
     m.contact.beta = 1000
@@ -42,7 +43,7 @@ def main():
         sweeps=10,
         cache_capacity=16384,
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     sim.enable_graph()
     saved = snapshot(sim)
     paths = []
@@ -53,19 +54,24 @@ def main():
         paths.append(np.stack([w.body_pose.numpy() for w in sim.worlds]))
         for w in sim.worlds:
             contacts = w.contact_snapshot()
-            ids = contacts["ids"][contacts["keys"][:, 0] < 2]
+            ids = contacts["ids"][contacts["keys"][:, 0] >= 0]
             if len(ids):
-                owners = w.model.data["vertex_body"][ids]
+                owners = np.where(
+                    ids >= 0,
+                    w.model.data.vertex_body.numpy()[np.maximum(ids, 0)],
+                    -2,
+                )
                 peak_body_contacts = max(
-                    peak_body_contacts, int(np.sum(np.all(owners >= 0, axis=1)))
+                    peak_body_contacts,
+                    int(np.sum(np.all((owners >= 0) | (ids < 0), axis=1))),
                 )
                 peak_soft_contacts = max(
                     peak_soft_contacts,
                     int(
-                        np.sum(np.any(owners < 0, axis=1) & np.any(owners >= 0, axis=1))
+                        np.sum(np.any((owners == -1) & (ids >= 0), axis=1) & np.any(owners >= 0, axis=1))
                     ),
                 )
-    result_positions = [w.args[2].clone() for w in sim.worlds]
+    result_positions = [w.position_data.clone() for w in sim.worlds]
     result_poses = [w.body_pose.clone() for w in sim.worlds]
     restore(sim, saved)
     first_difference = None
@@ -82,8 +88,8 @@ def main():
         flush=True,
     )
     assert all(
-        np.array_equal(np.asarray(w.args[2]), np.asarray(q))
-        and np.array_equal(np.asarray(w.body_pose), np.asarray(p))
+        np.array_equal(w.position_data.numpy(), q.numpy())
+        and np.array_equal(w.body_pose.numpy(), p.numpy())
         for w, q, p in zip(sim.worlds, result_positions, result_poses)
     ), "graph replay nondeterministic"
     min_gap, min_floor = float("inf"), float("inf")
@@ -110,7 +116,7 @@ def main():
     if args.soft:
         assert peak_soft_contacts > 0, "No soft-rigid physical contact was formed"
     assert all(
-        np.array_equal(np.asarray(sim.worlds[0].body_pose), np.asarray(w.body_pose))
+        np.array_equal(sim.worlds[0].body_pose.numpy(), w.body_pose.numpy())
         for w in sim.worlds
     ), "identical worlds diverged"
     result = dict(
@@ -118,8 +124,8 @@ def main():
         frames=args.frames,
         worlds=args.worlds,
         soft=args.soft,
-        min_rigid_gap=min_gap,
-        min_floor_height=min_floor,
+        min_rigid_gap=float(min_gap),
+        min_floor_height=float(min_floor),
         peak_body_contacts=peak_body_contacts,
         peak_soft_contacts=peak_soft_contacts,
         final_pose=[p.cpu().tolist() for p in result_poses],

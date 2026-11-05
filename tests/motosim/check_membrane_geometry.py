@@ -1,3 +1,7 @@
+from vertex_lab.solver.data import AssemblyData, IntegrationData
+from vertex_lab.assembly.local_step import CompactLocalData
+from vertex_lab.assembly.plan import CompactMaterialData
+
 # ruff: noqa: E402
 """Production membrane force/action versus FP64 area and energy derivatives."""
 
@@ -6,20 +10,23 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, "src")
-from types import SimpleNamespace
 
 import numpy as np
 import tilelang.language.common as T
-from vertex_lab.common import runtime as rt
 
 from vertex_lab.aot.backend import jit
-from vertex_lab.common.math import (
-    elastic_geometry,
-    membrane_prepared,
-)
-from vertex_lab.common.types import LocalSystem
-from vertex_lab.assembly.bsr.material import membrane_factors, factor_add
-from vertex_lab.assembly.bsr.numeric import inverse_row
+from vertex_lab.assembly.bsr.runtime import factor_add, membrane_factors, inverse_row, membrane_geometry
+from vertex_lab.common import runtime as rt
+
+
+def material_context(elements, aligned, factors, forces, prior):
+    state = AssemblyData(factors=factors, forces=forces)
+    history = CompactLocalData.__new__(CompactLocalData)
+    history.plan = CompactMaterialData.__new__(CompactMaterialData)
+    history.plan.elements = elements
+    history.integration = IntegrationData(aligned=aligned)
+    history.prior0 = prior
+    return state, history
 
 
 @jit
@@ -38,52 +45,37 @@ def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), mu=2.0, lam=3.0):
                 sample = block * 32 + lane
                 if sample < count:
                     x = T.alloc_local((3, 3), "float32")
-                    ids = T.alloc_local((3, 1), "int32")
                     p = T.alloc_local((4,), "float32")
                     coefficients = T.alloc_local((5,), "float32")
-                    prior = T.alloc_local((3,), "float32")
                     geometry = T.alloc_local((8, 3), "float32")
                     for c in T.unroll(3):
-                        ids[c, 0], prior[c] = c, 0
                         for k in T.unroll(3):
                             x[c, k] = X[sample, c, k]
                     p[0], p[1] = rest_inverse[0], rest_inverse[1]
                     p[2], p[3] = rest_inverse[2], rest_inverse[3]
                     coefficients[0], coefficients[1], coefficients[2] = mu, lam, 0
                     coefficients[3], coefficients[4] = mu + lam, 1.0 + mu / (mu + lam)
-                    material = SimpleNamespace(
-                        coefficients=coefficients,
-                        rest_inverse=p,
-                        previous_metric=prior,
-                        measure=0.5,
-                        flags=1,
-                    )
-                    elastic_geometry(0, x, p, geometry)
+                    membrane_geometry(x, p, geometry)
                     elements = T.alloc_local((1, 17), "int32")
-                    aligned = T.alloc_local((3, 4), "float32")
+                    aligned = T.alloc_local((3, 1, 4), "float32")
                     factors = T.alloc_local((32, 1), "float32")
                     forces = T.alloc_local((9, 1), "float32")
-                    history = T.alloc_local((1, 4), "float32")
+                    prior = T.alloc_local((1, 1, 4), "float32")
                     for k in T.unroll(17):
                         elements[0, k] = 0
                     for c in T.unroll(3):
                         elements[0, c] = c
                         for k in T.unroll(4):
-                            aligned[c, k] = X[sample, c, k] if k < 3 else 0
+                            aligned[c, 0, k] = X[sample, c, k] if k < 3 else 0
                     elements[0, 6] = 1
                     for k in T.unroll(4):
                         elements[0, 7 + k] = T.reinterpret(p[k], "int32")
-                        history[0, k] = 0
+                        prior[0, 0, k] = 0
                     for k in T.unroll(5):
                         elements[0, 11 + k] = T.reinterpret(coefficients[k], "int32")
                     elements[0, 16] = T.reinterpret(T.float32(0.5), "int32")
-                    state = SimpleNamespace(
-                        elements=elements,
-                        aligned=aligned,
-                        factors=factors,
-                        forces=forces,
-                    )
-                    membrane_factors(state, SimpleNamespace(membrane=history), 0, 0.01)
+                    state, history = material_context(elements, aligned, factors, forces, prior)
+                    membrane_factors(state, history, 0, 0.01)
                     for i in T.unroll(8):
                         for j in T.unroll(3):
                             if (
@@ -95,24 +87,13 @@ def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), mu=2.0, lam=3.0):
                             ):
                                 Geo[sample, i, j] = geometry[i, j]
                     for corner in T.unroll(3):
-                        force = T.alloc_local((3,), "float32")
                         hessian = T.alloc_local((3, 3), "float32")
                         for i in T.unroll(3):
-                            force[i] = 0
                             for j in T.unroll(3):
                                 hessian[i, j] = 0
-                        element = SimpleNamespace(
-                            index=0, corner=corner, positions=x, vertices=ids
-                        )
-                        membrane_prepared(
-                            element,
-                            material,
-                            0.01,
-                            LocalSystem(force, hessian),
-                            geometry,
-                        )
+                        factor_add(factors, 0, corner, corner, hessian, 1)
                         for i in T.unroll(3):
-                            Force[sample, corner, i] = force[i]
+                            Force[sample, corner, i] = forces[3 * corner + i, 0]
                             for j in T.unroll(3):
                                 Diagonal[sample, corner, i, j] = hessian[i, j]
                         inverse = T.alloc_local((3, 3), "float32")
@@ -128,7 +109,7 @@ def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), mu=2.0, lam=3.0):
                             for i in T.unroll(3):
                                 for j in T.unroll(3):
                                     block[i, j] = 0
-                            factor_add(state, 0, corner, peer, block, 1)
+                            factor_add(factors, 0, corner, peer, block, 1)
                             for i in T.unroll(3):
                                 for j in T.unroll(3):
                                     Matrix[sample, 3 * corner + i, 3 * peer + j] = (
@@ -196,7 +177,32 @@ def main():
             force[s], expected, rtol=tolerance, atol=10 * tolerance
         )
         np.testing.assert_allclose(matrix[s], matrix[s].T, rtol=2e-5, atol=2e-5)
-        for c in range(3):
+        normal = cross / area
+        stress_area = 5 * (area - 1.4)
+        projected = 0.5 * (max(2 + stress_area, 0) + max(2 - stress_area, 0))
+        cofactor = np.array(
+            [
+                [np.dot(f[1], f[1]), -np.dot(f[0], f[1])],
+                [-np.dot(f[0], f[1]), np.dot(f[0], f[0])],
+            ]
+        )
+        normal_correction = (projected - 2) * np.eye(2) - max(
+            stress_area, 0
+        ) / area * cofactor
+        for c, shape_gradient in enumerate(([-1, -1], [1, 0], [0, 1])):
+            b = np.asarray(shape_gradient, dtype=float)
+            area_gradient = b @ grad
+            expected_diagonal = 0.5 * (
+                projected * np.dot(b, b) * np.eye(3)
+                + 5 * np.outer(area_gradient, area_gradient)
+                - (b @ normal_correction @ b) * np.outer(normal, normal)
+            )
+            np.testing.assert_allclose(
+                diagonal[s, c],
+                expected_diagonal,
+                rtol=max(2e-5, tolerance),
+                atol=max(2e-5, 10 * tolerance),
+            )
             np.testing.assert_allclose(
                 diagonal[s, c],
                 matrix[s, 3 * c : 3 * c + 3, 3 * c : 3 * c + 3],

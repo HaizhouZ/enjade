@@ -1,18 +1,13 @@
 """Granular material: yield cone, objectivity, dissipation and volume identity."""
 
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-
 import numpy as np
 from vertex_lab.common import runtime as gpu
 from scipy.spatial.transform import Rotation
-from vertex_lab.model.mpm_lite import MPMSand
+from vertex_lab.model.particles import MPMAlgo, MPMSand, MPMSettings
 
 
 def main():
     m = MPMSand()
-    _, parameters = m.device_values(1.0)
-    mu, lam, alpha = parameters.numpy()[:3]
     base = np.array(
         [
             np.eye(3),
@@ -26,11 +21,17 @@ def main():
     )
     r = Rotation.from_rotvec([0.4, -0.3, 0.2]).as_matrix().astype(np.float32)
     x = np.concatenate([base, r @ base])
-    f = gpu.tensor(x.reshape(-1, 9), device="cuda")
-    jp = gpu.ones(len(x), device="cuda")
-    status = gpu.zeros(1, device="cuda", dtype=gpu.int32)
-    run = bind(load_kernel("model.mpm_kernels.relax_program"), scalars=(parameters,))
-    run(f, jp, status)
+    sim = MPMAlgo(
+        np.tile([0.3, 0.3, 0.3], (len(x), 1)),
+        np.full(len(x), 0.001),
+        material=m,
+        settings=MPMSettings(nodes=8, spacing=0.1),
+    )
+    mu, lam, alpha = sim.parameters.numpy()[:3]
+    f, jp, status = sim.F, sim.plastic_volume, sim.status
+    f.copy_(x.reshape(-1, 9))
+    run = sim.relax[0]
+    run()
     out = f.numpy().reshape(-1, 3, 3)
     assert status.item() == 0
     j = np.linalg.det(out)
@@ -58,7 +59,7 @@ def main():
     jp.fill_(1)
     graph = gpu.Graph()
     with graph.capture():
-        run(f, jp, status)
+        run()
     f.copy_(original)
     jp.fill_(1)
     graph.replay()

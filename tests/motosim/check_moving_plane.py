@@ -3,12 +3,15 @@
 
 import json
 import sys
+
 import numpy as np
+
 from vertex_lab.common import runtime as rt
 
 sys.path.insert(0, "src")
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
+from dat_fixture import prepare_pairs_program, propagation
+
+from vertex_lab.aot.backend import jit
 from vertex_lab.common.fields import Field
 
 
@@ -60,14 +63,7 @@ def run(
     factors = rt.zeros((worlds, n), device="cuda")
     body_factor = rt.ones((worlds, 1), device="cuda")
     status = rt.zeros((worlds, 3), dtype=rt.int32, device="cuda")
-    config = dict(worlds=worlds, n=n, bodies=bodies, ni=ni, nf=nf)
-    kernels = {
-        p: bind(
-            load_kernel("contact.dat_accept.pairs_program", p),
-            scalars=(min((capacity + 127) // 128, max(8, 128 // config["worlds"])),),
-        )
-        for p in (True, False)
-    }
+    prepare = jit(prepare_pairs_program)()
     active = rt.empty((worlds, capacity), dtype=rt.int32, device="cuda")
     active_count = rt.zeros(worlds, dtype=rt.int32, device="cuda")
     pair_args = (
@@ -83,25 +79,28 @@ def run(
         active,
         active_count,
     )
-    shift = load_kernel("contact.dat_accept.relax_program")
+    count = rt.tensor(np.tile([len(pairs), 0, 0], (worlds, 1)).astype(np.int32))
+    values = dict(
+        I=integers,
+        F=F,
+        Coefficients=coefficients,
+        Previous=previous,
+        Next=next_,
+        Caps=caps,
+        Active=active,
+        ActiveCount=active_count,
+        Factors=factors,
+        BodyFactors=body_factor,
+        Count=count,
+        jobs=8,
+    )
+    shift, _ = propagation(values, 2)
     traces = []
     for iteration in range(2):
         if iteration == 0:
-            kernels[True](*pair_args)
+            prepare(*pair_args, 1)
         else:
-            shift(
-                integers,
-                F,
-                coefficients,
-                previous,
-                next_,
-                caps,
-                active,
-                active_count,
-                factors,
-                body_factor,
-                2,
-            )
+            shift()
         alpha = next_.numpy().astype(float)
         if traces:
             assert np.all(alpha >= traces[-1])
@@ -121,23 +120,11 @@ def run(
             next_.copy_(np.asarray(traces[0], dtype=rt.float32))
             graph = rt.Graph()
             with graph.capture():
-                shift(
-                    integers,
-                    F,
-                    coefficients,
-                    previous,
-                    next_,
-                    caps,
-                    active,
-                    active_count,
-                    factors,
-                    body_factor,
-                    2,
-                )
+                shift()
             for _ in range(3):
                 next_.copy_(np.asarray(traces[0], dtype=rt.float32))
                 graph.replay()
-                assert np.array_equal(np.asarray(next_), np.asarray(baseline))
+                assert np.array_equal(next_.numpy(), baseline.numpy())
         effective = alpha[:, owner_ids]
         for row, pair in enumerate(pairs):
             kind, *ids = pair
@@ -171,7 +158,7 @@ def run(
                 )
                 assert np.all(sep >= -1e-12), (iteration, row, sep)
         traces.append(alpha)
-    assert not bool(np.asarray(status).any())
+    assert not bool(status.numpy().any())
     return traces
 
 

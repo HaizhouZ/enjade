@@ -4,27 +4,15 @@
 import sys
 
 import numpy as np
+
 from vertex_lab.common import runtime as rt
 
 sys.path.insert(0, "src")
-from vertex_lab.aot.dispatch import kernel as load_kernel
+from vertex_lab.aot.dispatch import programs
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.dat_search import TreeLayout
-
-
-def make_query_grow(**kwargs):
-    return TreeLayout(
-        kind=kwargs["kind"],
-        leaves=kwargs["leaves"],
-        n=kwargs["n"],
-        ni=kwargs["ni"],
-        nn=kwargs["nn"],
-        node_offset=kwargs["node_offset"],
-        tile=kwargs["tile"],
-        worlds=kwargs["worlds"],
-        curved=kwargs.get("curved", False),
-        analytic=kwargs.get("analytic", False),
-    ).grow()
+from vertex_lab.contact.data import SearchData
+from vertex_lab.contact.runtime_dat import SearchTreeAlgo
+from vertex_lab.solver.data import IntegrationData
 
 
 def device(x):
@@ -79,23 +67,6 @@ def check_grow(leaves):
                 )
             integer[:, 256 : 256 + primitive.size] = primitive.reshape(-1)
             ids = primitive if kind == 0 else primitive[:, 2:]
-            config = dict(
-                kind=kind,
-                leaves=leaves,
-                n=n,
-                ni=ni,
-                nn=nn,
-                node_offset=2,
-                tile=128,
-                total_nodes=nn + 2,
-                worlds=worlds,
-                depth=10,
-                curved=curved,
-            )
-            kernel = make_query_grow(**config)
-            shared = TreeLayout(kind, n, ni, nn, leaves, worlds, 2, curved=curved).grow(
-                lengths
-            )
             q = rng.normal(size=(worlds, n, 3)).astype(np.float32)
             bounds = np.empty((worlds, nn, 2, 3), np.float32)
             bounds[:, :, 0] = np.inf
@@ -125,17 +96,6 @@ def check_grow(leaves):
             world_parents = np.asarray(world_parents)
             world_leaves = np.asarray(world_leaves)
             level_map = device(np.asarray(world_levels))
-            static = tuple(
-                map(
-                    device,
-                    (
-                        integer.reshape(-1),
-                        world_nodes.reshape(-1, 4),
-                        world_leaves.reshape(-1),
-                        world_parents,
-                    ),
-                )
-            )
             for step in range(5):
                 delta = (
                     rng.normal(size=(worlds, n, 4 if curved else 3)) * 0.05
@@ -178,27 +138,38 @@ def check_grow(leaves):
                                     expected_b[w, node, 1], hi
                                 )
                             node = world_parents[w, node]
-                for program, extra in ((kernel, ()), (shared, (level_map,))):
-                    b, f = device(bounds.reshape(-1, 2, 3)), device(flags)
-                    sizes = rt.ones(worlds, dtype=rt.int32, device="cuda")
-                    program(
-                        static[0],
-                        device(q.reshape(-1, 3)),
-                        *static[1:],
-                        b,
-                        device(dirty),
-                        f,
-                        device(ctrl),
-                        0.01,
-                        sizes,
-                        device(delta),
-                        *extra,
+                for small in (False, True):
+                    owner = SearchTreeAlgo.__new__(SearchTreeAlgo)
+                    owner.Tree = device(world_nodes)
+                    owner.Bounds = device(bounds)
+                    owner.Dop = rt.zeros((worlds, leaves, 6, 2))
+                    owner.Leaf = device(world_leaves)
+                    owner.Parents = device(world_parents)
+                    owner.node_offset = 2
+                    owner.data = SearchData()
+                    owner.data.control = device(ctrl)
+                    owner.data.vertex_dirty = device(dirty)
+                    owner.data.node_dirty = device(flags)
+                    owner.data.query_sizes = rt.ones(worlds, dtype=rt.int32)
+                    owner.data.search_delta = device(delta)
+                    owner.data.slack = 0.01
+                    owner.integration = IntegrationData(
+                        integers=device(integer), positions=device(q)
                     )
-                    np.testing.assert_array_equal(
-                        b.numpy().reshape(expected_b.shape), expected_b
-                    )
-                    np.testing.assert_array_equal(f.numpy(), expected_f)
-                    assert not sizes.numpy().any()
+                    kernels = programs().contact.dat_search
+                    if small:
+                        owner.Levels = level_map
+                        owner.LevelRanges = rt.tensor(
+                            [(count, sum(lengths[:i])) for i, count in enumerate(lengths)],
+                            dtype="int32",
+                        )
+                        call = kernels.bind_kernel_query_grow_small(owner, kind, curved, True, False)
+                    else:
+                        call = kernels.bind_kernel_query_grow_warp(owner, kind, 128, curved, False)
+                    call()
+                    np.testing.assert_array_equal(owner.Bounds.numpy(), expected_b)
+                    np.testing.assert_array_equal(owner.data.node_dirty.numpy(), expected_f)
+                    assert not owner.data.query_sizes.numpy().any()
                 bounds = expected_b
                 q += delta[:, :, :3]
 
@@ -256,28 +227,24 @@ def check_refit():
                         bounds = rt.empty(expected.shape)
                         sizes = rt.ones(worlds, dtype=rt.int32)
                         tree_data = device(np.broadcast_to(topology, (worlds, nn, 4)))
+                        owner = SearchTreeAlgo.__new__(SearchTreeAlgo)
+                        owner.Tree, owner.Bounds = tree_data, bounds
+                        owner.Dop = rt.empty((worlds, leaves, 6, 2))
+                        owner.data = SearchData()
+                        owner.data.search_delta = device(delta)
+                        owner.data.query_sizes = sizes
+                        owner.integration = IntegrationData(
+                            integers=device(integers),
+                            scalars=device(future.reshape(worlds, -1)),
+                            positions=device(q),
+                        )
+                        owner.predict = predict
+                        kernels = programs().contact.dat_search
                         for level, nodes in enumerate(levels):
-                            last = level == len(levels) - 1
-                            program = load_kernel(
-                                "contact.spatial.refit_program",
-                                kind,
-                                level == 0,
-                                128,
-                                curved,
-                                False,
-                                last,
-                            )
-                            program(
-                                device(integers),
-                                device(future.reshape(worlds, -1)),
-                                device(q),
-                                tree_data,
-                                device(np.broadcast_to(nodes, (worlds, len(nodes)))),
-                                bounds,
-                                predict,
-                                *((sizes,) if last else ()),
-                                device(delta),
-                            )
+                            owner.ArgAllLevel = device(np.broadcast_to(nodes, (worlds, len(nodes))))
+                            kernels.bind_kernel_refit(
+                                owner, kind, level == 0, 128, curved, False, True
+                            )()
                         np.testing.assert_array_equal(bounds.numpy(), expected)
                         assert not sizes.numpy().any()
     print(

@@ -9,7 +9,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from vertex_lab.model.model import Model  # noqa: E402
+from vertex_lab.model.scene import Model  # noqa: E402
 
 
 def configure(
@@ -41,13 +41,13 @@ def configure(
     original = m.clone()
     mo = dict(np.load(source / "motion.npz"))
     group = mo["group"]
-    tri = m.data["tri_indices"]
+    tri = m.data.tri_indices
     cloth = (group[tri] == 0).all(1)
     mu = membrane_modulus / (2 * (1 + poisson))
     lam = membrane_modulus * poisson / (1 - poisson**2)
     damp = membrane_damping_time * (lam + 2 * mu) / 4
-    m.data["tri_materials"][cloth, :3] = [mu, lam, damp]
-    edges = m.data["edge_indices"]
+    m.data.tri_materials[cloth, :3] = [mu, lam, damp]
+    edges = m.data.edge_indices
     cloth_edges = (group[np.maximum(edges, 0)] == 0).all(1)
     active = cloth_edges & (edges >= 0).all(1)
     e = edges[active]
@@ -64,22 +64,22 @@ def configure(
     if np.any(area <= 0):
         raise ValueError("Degenerate cloth rest hinge")
     stiffness = bending_rigidity * length / area * m.units_per_meter
-    m.data["edge_bending_properties"][cloth_edges] = 0
-    m.data["edge_bending_properties"][active] = np.column_stack(
+    m.data.edge_bending_properties[cloth_edges] = 0
+    m.data.edge_bending_properties[active] = np.column_stack(
         [stiffness, stiffness * bending_damping_time]
     )
     m.name = f"{m.name}-cloth-Y{membrane_modulus:g}"
     m.validate()
-    for name, value in original.data.items():
+    for name, value in vars(original.data).items():
         if name not in ["tri_materials", "edge_bending_properties"]:
-            np.testing.assert_array_equal(value, m.data[name])
+            np.testing.assert_array_equal(value, vars(m.data)[name])
     np.testing.assert_array_equal(m.rest, original.rest)
     np.testing.assert_array_equal(
-        m.data["tri_materials"][~cloth], original.data["tri_materials"][~cloth]
+        m.data.tri_materials[~cloth], original.data.tri_materials[~cloth]
     )
     np.testing.assert_array_equal(
-        m.data["edge_bending_properties"][~cloth_edges],
-        original.data["edge_bending_properties"][~cloth_edges],
+        m.data.edge_bending_properties[~cloth_edges],
+        original.data.edge_bending_properties[~cloth_edges],
     )
     assert m.contact == original.contact
     output.mkdir(parents=True, exist_ok=False)
@@ -104,9 +104,9 @@ def configure(
         bending_damping_time_s=bending_damping_time,
         source=str(source.resolve()),
         reference_geometry_mass_motion_contact_unchanged=True,
-        cloth_weight_N=float(m.data["particle_mass"][group == 0].sum()) * 9.81,
+        cloth_weight_N=float(m.data.particle_mass[group == 0].sum()) * 9.81,
         nominal_strain_under_weight_at_30mm_width=float(
-            m.data["particle_mass"][group == 0].sum()
+            m.data.particle_mass[group == 0].sum()
         )
         * 9.81
         / (membrane_modulus * 0.03),

@@ -2,16 +2,18 @@
 
 # ruff: noqa: E402
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
+
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
+
+from vertex_lab.model.scene import Model
 from vertex_lab.model.primitive import Primitive
-from vertex_lab.model.model import Model
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def main():
@@ -26,96 +28,109 @@ def main():
         sweeps=1,
         gravity=(0, 0, 0),
         cache_capacity=4096,
+        solver_options=SolverSettings(inner=5, residual_forwarding=True),
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
     sim.step()
 
     def check(source):
-        owner = source.nonlocal_step.retained_dat
-        batch, dedup = owner.batch, owner.response_dedup
-        slots = batch.contact_slots
+        batch = source
+        publication = slots = source.contact
+        cap = slots.history.ids.shape[2]
+        pose = slots.body.anchor
         # These isolated retain probes do not run their publisher. Restore the
         # scratch snapshot from a completed refresh before starting another.
-        empty_heads, empty_geometry = dedup.heads.clone(), dedup.geometry.clone()
+        empty_heads, empty_geometry = (
+            vars(publication.history)["response_heads"].clone(),
+            vars(publication.history)["response_geometry"].clone(),
+        )
 
         def prepare_probe():
-            dedup.heads.copy_(empty_heads)
-            dedup.geometry.copy_(empty_geometry)
-            slots.run("clear", False)
+            vars(publication.history)["response_heads"].copy_(empty_heads)
+            vars(publication.history)["response_geometry"].copy_(empty_geometry)
+            slots.refresh_calls[0][0]()
 
         expected = sim.worlds[0].contact_snapshot()["keys"]
         assert len(expected) == 1
-        slots.tensors["state"][:, :, 7].fill_(1)
-        batch.body_pose.zero_()
-        batch.body_pose[:, :, 3] = 1
-        batch.body_pose[:, 0, 2] = 0.081
+        vars(slots.history)["state"][:, :, 7].fill_(1)
+        pose.zero_()
+        pose[:, :, 3] = 1
+        pose[:, 0, 2] = 0.081
         prepare_probe()
-        slots.run("retain", False)
-        gap = batch.body_pose.numpy()[:, 0, 2] - batch.body_pose.numpy()[:, 1, 2] - 0.04
-        counts = dedup.heads[:, 4 * slots.cap].cpu().tolist()
+        slots.refresh_calls[0][1]()
+        gap = pose.numpy()[:, 0, 2] - pose.numpy()[:, 1, 2] - 0.04
+        counts = vars(publication.history)["response_heads"][:, 4 * cap].numpy().tolist()
         for world, count in enumerate(counts):
             assert count == 1, ("premature pair retirement", world, count)
             positions = (
-                dedup.heads[world, 3 * slots.cap : 3 * slots.cap + count]
+                vars(publication.history)["response_heads"][
+                    world, 3 * cap : 3 * cap + count
+                ]
                 .numpy()
                 .astype(np.int64)
             )
             got = (
-                dedup.heads[world, : 2 * slots.cap]
+                vars(publication.history)["response_heads"][world, : 2 * cap]
                 .numpy()
-                .reshape(slots.cap, 2)[positions]
+                .reshape(cap, 2)[positions]
             )
             got = got[np.lexsort(got.T[::-1])]
             np.testing.assert_array_equal(got, expected)
             np.testing.assert_allclose(
-                dedup.geometry.numpy()[world, positions, 7], gap[world], atol=1e-6
+                vars(publication.history)["response_geometry"].numpy()[world, positions, 7],
+                gap[world],
+                atol=1e-6,
             )
         # Move the analytic witness while retaining the same physical pair.
-        batch.body_pose[:, 0, 0] = batch.body_pose.numpy()[:, 0, 0] + np.float32(0.06)
+        pose[:, 0, 0] = pose.numpy()[:, 0, 0] + np.float32(0.06)
         prepare_probe()
-        slots.run("retain", False)
+        slots.refresh_calls[0][1]()
         edge_gap = np.sqrt((gap + 0.04) ** 2 + 0.06**2) - 0.04
-        for world in range(batch.size):
-            assert int(dedup.heads[world, 4 * slots.cap]) == 1
-            position = int(dedup.heads[world, 3 * slots.cap])
+        for world in range(batch.integration.positions.shape[0]):
+            assert int(vars(publication.history)["response_heads"][world, 4 * cap]) == 1
+            position = int(vars(publication.history)["response_heads"][world, 3 * cap])
             np.testing.assert_array_equal(
-                dedup.heads[world, : 2 * slots.cap]
-                .reshape(slots.cap, 2)[position : position + 1]
-                .cpu(),
+                vars(publication.history)["response_heads"][world, : 2 * cap]
+                .reshape(cap, 2)[position : position + 1]
+                .numpy(),
                 expected,
             )
             np.testing.assert_allclose(
-                dedup.geometry[world, position, 7].cpu(), edge_gap[world], atol=1e-6
+                vars(publication.history)["response_geometry"][world, position, 7].numpy(),
+                edge_gap[world],
+                atol=1e-6,
             )
         # Shared publication must preserve force history across the feature change.
-        for world in range(batch.size):
-            slot = int(slots.tensors["previous"][world, 0])
-            slots.tensors["state"][world, slot, :3] = (
-                2 * slots.tensors["state"].numpy()[world, slot, 4:7]
+        for world in range(batch.integration.positions.shape[0]):
+            slot = int(vars(slots.history)["previous"][world, 0])
+            vars(slots.history)["state"][world, slot, :3] = (
+                2 * vars(slots.history)["state"].numpy()[world, slot, 4:7]
             )
         prepare_probe()
-        dedup.refresh(False)
-        assert (dedup.heads.numpy()[:, 4 * slots.cap] == 1).all(), (
-            "candidate duplicated a retained pair"
-        )
-        assert (slots.tensors["control"].numpy()[:, 2] == 0).all(), (
+        for call in publication.refresh_calls[0][1:4]:
+            call()
+        assert (
+            vars(publication.history)["response_heads"].numpy()[:, 4 * cap] == 1
+        ).all(), "candidate duplicated a retained pair"
+        assert (vars(slots.history)["control"].numpy()[:, 2] == 0).all(), (
             "feature change rebirthed a pair"
         )
-        for world in range(batch.size):
-            slot = int(slots.tensors["previous"][world, 0])
-            normal = slots.tensors["state"][world, slot, 4:7]
-            force = slots.tensors["state"][world, slot, :3]
+        for world in range(batch.integration.positions.shape[0]):
+            slot = int(vars(slots.history)["previous"][world, 0])
+            normal = vars(slots.history)["state"][world, slot, 4:7]
+            force = vars(slots.history)["state"][world, slot, :3]
             assert float(np.dot(normal.numpy(), force.numpy())) > 1, (
                 "retained force history was reset"
             )
         # The existing episode rule still retires separated expired contacts.
-        slots.tensors["state"][:, :, 7].fill_(0.005)
+        vars(slots.history)["state"][:, :, 7].fill_(0.005)
         prepare_probe()
-        slots.run("retain", False)
-        assert (dedup.heads.numpy()[:, 4 * slots.cap] == 0).all()
+        slots.refresh_calls[0][1]()
+        assert (
+            vars(publication.history)["response_heads"].numpy()[:, 4 * cap] == 0
+        ).all()
         return counts
 
-    counts = [count for source in sim.runtime_batches for count in check(source)]
+    counts = [count for source in sim.solvers for count in check(source)]
     result = dict(
         status="pass",
         worlds=8,

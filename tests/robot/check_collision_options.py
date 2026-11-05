@@ -1,17 +1,18 @@
 """Inertial URDF links without surfaces, graph replay and collision exclusions."""
 
 import sys
-from pathlib import Path
 import tempfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 sys.path.insert(0, "src")
 import numpy as np
+
+from vertex_lab.common.fields import Field
 from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.model import Model
+from vertex_lab.model.scene import Model
 from vertex_lab.model.robot import load_urdf
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.common.fields import Field
 
 
 def main():
@@ -62,14 +63,14 @@ def main():
         model.save(directory / "model.npz")
         model = Model.load(directory / "model.npz")
         assert not model.contact.rigid_dat
-        np.testing.assert_array_equal(model.data["excluded_body_pairs"], [[0, 1]])
+        np.testing.assert_array_equal(model.data.excluded_body_pairs, [[0, 1]])
         simulation = Simulation([model], dt=dt, sweeps=20)
         run = simulation.capture_run()
         run.launch(frames)
         assert run.result()["error"] == 0
         world = simulation.worlds[0]
         assert world.header[Field.rigid_dat_disabled] == 1
-        integers = world.args[0].numpy()
+        integers = world.integers.numpy()
         offset = integers[Field.body_collision_filter]
         np.testing.assert_array_equal(integers[offset : offset + 4], [0, 1, 1, 0])
         assert np.isfinite(world.body_pose.numpy()).all()

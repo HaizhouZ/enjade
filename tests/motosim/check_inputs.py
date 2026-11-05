@@ -7,8 +7,16 @@ sys.path[:0] = ["src", "tests/motosim"]
 import hashlib
 import json
 from pathlib import Path
+
 import numpy as np
 from scenes import ASSETS, CASES, build, targets
+
+from vertex_lab.common.runtime import Tensor
+
+
+def _host(value):
+    """Explicit export for the independent host-side oracle."""
+    return value.numpy() if isinstance(value, Tensor) else value
 
 
 def main():
@@ -36,19 +44,19 @@ def main():
         if model.soft_vertex_count:
             assert model.soft_vertex_count == 121
             np.testing.assert_allclose(
-                model.data["particle_mass"][:121].sum(), 0.0004, rtol=1e-6
+                _host(model.data.particle_mass)[:121].sum(), 0.0004, rtol=1e-6
             )
             # Compare physical hinge angle energy to the source plate law.
-            triangles = model.data["tri_indices"]
+            triangles = _host(model.data.tri_indices)
             for edge, length, prop in zip(
-                model.data["edge_indices"],
-                model.data["edge_rest_length"],
-                model.data["edge_bending_properties"],
+                _host(model.data.edge_indices),
+                _host(model.data.edge_rest_length),
+                _host(model.data.edge_bending_properties),
             ):
                 if edge[1] < 0:
                     continue
                 adjacent = np.isin(triangles, edge[2:]).sum(1) == 2
-                area = model.data["tri_areas"][adjacent].sum()
+                area = _host(model.data.tri_areas)[adjacent].sum()
                 angle = 0.37
                 native_energy = 0.5 * prop[0] * length * angle**2
                 source_energy = 0.5 * meta["bending_Nm"] * length**2 / area * angle**2
@@ -61,7 +69,7 @@ def main():
         if name == "two_gripper_grasping":
             assert len(model.bodies) == len(model.joints) == 6
             assert model.contact.margin == model.contact.radius == 0.0005
-            np.testing.assert_allclose(model.rest[:121, 2], model.contact.radius)
+            np.testing.assert_allclose(_host(model.rest)[:121, 2], model.contact.radius)
             for first in (0, 3):
                 np.testing.assert_allclose(
                     model.joints[first].effort,

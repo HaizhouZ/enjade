@@ -6,8 +6,10 @@ import sys
 sys.path[:0] = ["src", "tests/motosim"]
 import numpy as np
 from scenes import build
+
+from vertex_lab.aot.dispatch import programs
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def check_concurrent_and_plane():
@@ -17,37 +19,35 @@ def check_concurrent_and_plane():
         [m.clone() for _ in range(4)],
         dt=1 / 120,
         sweeps=20,
-        group_size=1,
         batch_execution="concurrent",
     )
-    install_dual_state_local_pcg(s, 5, residual_forwarding=True, outer_atol=1e-3)
+    s.install_pcg(SolverSettings(inner=5, residual_forwarding=True, outer_atol=1e-3))
     s.enable_graph()
     for _ in range(3):
         s.step()
     assert all(
-        b.nonlocal_step.outer_gate.state[1].item() == 1 for b in s.runtime_batches
+        solver.outer_gate.state[1].item() == 1 for solver in s.solvers
     )
     print("PASS four independent captured outer loops")
     # Analytic planes must participate in the same absolute AL projection gate.
-    gate = s.runtime_batches[0].nonlocal_step.outer_gate
-    p = gate.pcg
-    p.residual.zero_()
-    gate.owner.trial.zero_()
-    gate.owner.anchor.zero_()
-    plane = gate.owner.complete.plane
-    plane.plane_active.zero_()
-    plane.plane_active[0, 0, 0] = 1
-    plane.plane_state.zero_()
-    plane.plane_state[0, 0, 3, 0] = 1000
-    plane.plane_depth.zero_()
+    gate = s.solvers[0].outer_gate
+    gate.assembly.residual.zero_()
+    gate.integration.trial.zero_()
+    gate.integration.anchor.zero_()
+    plane = gate.plane
+    plane.active.zero_()
+    plane.active[0, 0, 0] = 1
+    plane.state.zero_()
+    plane.state[0, 0, 3, 0] = 1000
+    plane.depth.zero_()
     plane.table.zero_()
     plane.table[0, 0, 2] = 1
     plane.table[0, 0, 3] = 0.002
     from vertex_lab.common.fields import Field
 
-    offset = int(gate.owner.batch.worlds[0].header[Field.old_q])
-    gate.owner.batch.args[1].view(1, -1)[:, offset : offset + 3] = 0
-    gate.measure_kernel(*gate.measure_args)
+    offset = gate.old_q_offset
+    gate.integration.scalars[:, offset : offset + 3] = 0
+    gate.call_outer_metrics()
     np.testing.assert_allclose(gate.metrics[:, 3].cpu(), 0.002, rtol=1e-6)
     print("PASS analytic plane AL projection residual")
 
@@ -59,13 +59,13 @@ if "--concurrent-worker" in sys.argv:
 
 for graph in (False, True):
     m, _ = build("free_flyer_drop")
-    s = Simulation([m], dt=1 / 120, sweeps=20, group_size=1)
-    install_dual_state_local_pcg(s, 5, residual_forwarding=True, outer_atol=1e-3)
+    s = Simulation([m], dt=1 / 120, sweeps=20)
+    s.install_pcg(SolverSettings(inner=5, residual_forwarding=True, outer_atol=1e-3))
     if graph:
         s.enable_graph()
     for i in range(3):
         s.step()
-    gate = s.runtime_batches[0].nonlocal_step.outer_gate
+    gate = s.solvers[0].outer_gate
     print("free fall", graph, gate.state.tolist(), gate.metrics.tolist(), flush=True)
     assert gate.state[1].item() < 20
 
@@ -73,17 +73,13 @@ for graph in (False, True):
 # Very strict tolerance must reproduce the fixed maximum, including RF history.
 def trajectory(gated):
     m, _ = build("two_gripper_grasping")
-    s = Simulation([m, m], dt=1 / 120, sweeps=4, group_size=2)
-    install_dual_state_local_pcg(
-        s,
-        5,
-        residual_forwarding=True,
-        **(
-            {"outer_atol": 0, "outer_torque_atol": 0, "outer_gap_atol": 0}
-            if gated
-            else {}
-        ),
-    )
+    s = Simulation([m, m], dt=1 / 120, sweeps=4)
+    s.install_pcg(SolverSettings(
+        inner=5, residual_forwarding=True,
+        outer_atol=0 if gated else None,
+        outer_torque_atol=0 if gated else 1e-5,
+        outer_gap_atol=0 if gated else 1e-5,
+    ))
     s.enable_graph()
     for _ in range(3):
         s.step()
@@ -93,37 +89,37 @@ def trajectory(gated):
 q0, _ = trajectory(False)
 q1, s = trajectory(True)
 np.testing.assert_array_equal(q0, q1)
-gate = s.runtime_batches[0].nonlocal_step.outer_gate
+gate = s.solvers[0].outer_gate
 assert gate.state[1].item() == 4
 # Check current force components, torque rows, and gap explicitly; never PCG rho.
-p = gate.pcg
-p.residual.zero_()
-gate.owner.trial.copy_(gate.owner.anchor)
-gate.owner.batch.storage["count"].zero_()
-plane = gate.owner.complete.plane
-plane.plane_active.zero_()
-p.body_owner.joints.response.zero_()
-p.body_owner.joints.multiplier.zero_()
-p.residual[0, 0, 0] = 2
-p.residual[p.n - 1, 1, 0] = 3
-gate.measure_kernel(*gate.measure_args)
+residual = gate.assembly.residual
+residual.zero_()
+gate.integration.trial.copy_(gate.integration.anchor)
+gate.integration.status.zero_()
+plane = gate.plane
+plane.active.zero_()
+gate.joint_data.response.zero_()
+gate.joint_data.multiplier.zero_()
+residual[0, 0, 0] = 2
+residual[residual.shape[0] - 1, 1, 0] = 3
+gate.call_outer_metrics()
 np.testing.assert_allclose(gate.metrics[:, 0].cpu(), [2])
 np.testing.assert_allclose(gate.metrics[:, 1].cpu(), [3])
-gate.control(1, 20)
+gate.call_outer_control(1, 20, 0)
 assert gate.state[0].item() == 1
-p.residual.fill_(float("nan"))
-gate.measure_kernel(*gate.measure_args)
-gate.control(1, 20)
+residual.fill_(float("nan"))
+gate.call_outer_metrics()
+gate.call_outer_control(1, 20, 0)
 assert gate.state[0].item() == 1
 print(
     "PASS outer absolute metrics, mixed world gate and graph fixed-budget equivalence",
     flush=True,
 )
 # A force-balanced iterate with unfinished unilateral AL must not early-stop.
-p.residual.zero_()
-gate.owner.trial.zero_()
-gate.owner.anchor.zero_()
-slots = gate.owner.batch.contact_slots.tensors
+residual.zero_()
+gate.integration.trial.zero_()
+gate.integration.anchor.zero_()
+slots = vars(gate.history)
 slots["rows"].fill_(-1)
 slots["rows"][:, 0] = 0
 slots["ids"][:, :, 0] = -1
@@ -136,18 +132,20 @@ slots["data"][:, :, 0] = 0
 slots["state"][:, 0, 6] = 1
 slots["data"][:, 15, 0] = 0.002
 slots["state"][:, 0, 7] = 1
-gate.owner.batch.storage["count"][:, 1] = 1
-gate.measure_kernel(*gate.measure_args)
-gate.control(1, 20)
+gate.integration.status[:, 1] = 1
+gate.call_outer_metrics()
+gate.call_outer_control(1, 20, 0)
 np.testing.assert_allclose(gate.metrics[:, 3].cpu(), 0.002, rtol=1e-6)
 assert gate.state[0].item() == 1
 # Force and torque unit conversion are distinct; a cm model must not gain 100x tolerance.
 slots["state"][:, :, 7].zero_()
-p.residual[0, 0, 0] = 200
-p.residual[p.n - 1, 1, 0] = 30000
-args = list(gate.measure_args)
-args[-1] = 100.0
-gate.measure_kernel(*args)
+residual[0, 0, 0] = 200
+residual[residual.shape[0] - 1, 1, 0] = 30000
+gate.units_per_meter = 100.0
+model = s.worlds[0].model
+programs().solver.outer_gate.bind_kernel_outer_metrics(
+    gate, model.analytic_collision, bool(model.bodies), bool(model.joints)
+)()
 np.testing.assert_allclose(gate.metrics[:, 0].cpu(), [2])
 np.testing.assert_allclose(gate.metrics[:, 1].cpu(), [3])
 print("PASS projected contact constraint and centimetre force/torque units", flush=True)

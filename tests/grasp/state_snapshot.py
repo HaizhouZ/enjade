@@ -6,30 +6,39 @@ from vertex_lab.common import runtime as gpu
 def snapshot(sim, *, host=False):
     tensors = []
     for w in sim.worlds:
-        tensors.extend(w.args)
         tensors.extend(v for v in vars(w).values() if isinstance(v, gpu.Tensor))
-    for b in sim.runtime_batches:
-        tensors.extend(b.args)
-        tensors.extend(b.storage.values())
-        tensors.extend(b.compact_local.values.values())
+        if w.plane_history is not None:
+            tensors.extend(v for v in vars(w.plane_history).values() if isinstance(v, gpu.Tensor))
+    for b, solver in zip(sim.runtime_batches, sim.solvers, strict=True):
+        if b.contact_history is not None:
+            tensors.extend(b.contact_history.buffers())
         for owner in (
-            b.nonlocal_step.retained_dat.batch.search_cache,
-            b.nonlocal_step.retained_dat.batch.search_cache.grouped,
-            b.contact_slots,
+            b.integration,
+            b.local_data,
+            b.plane_data,
+            b.rigid_data,
+            b.joint_data,
+            solver.assembly.data,
+            solver.pcg.workspace,
+            solver.dat,
+            solver.dat.search_data,
+            solver.dat.candidates,
+            solver.dat.iteration,
         ):
-            tensors.extend(v for v in vars(owner).values() if isinstance(v, gpu.Tensor))
-        for nodes, bounds, *_ in b.trees:
-            tensors.extend([nodes, bounds])
-    # Capture each allocation once: packed tensors and per-world views alias.
-    # Cloning every view made large profiling snapshots multiply GPU usage.
+            if owner is not None:
+                tensors.extend(v for v in vars(owner).values() if isinstance(v, gpu.Tensor))
+        for w in b.worlds:
+            for nodes, bounds, *_ in w.trees:
+                tensors.extend([nodes, bounds])
+    # Avoid cloning identical views more than once. Distinct overlapping views
+    # are restored from the same instant and therefore agree on shared elements.
     unique = {}
     for tensor in tensors:
         if not isinstance(tensor, gpu.Tensor):
             continue
-        storage = tensor.allocation
-        key = (storage.device, storage.data_ptr())
-        if storage.numel() and key not in unique:
-            unique[key] = storage
+        key = (tensor.device, tensor.data_ptr(), tuple(tensor.shape), str(tensor.dtype))
+        if tensor.numel() and key not in unique:
+            unique[key] = tensor
     required = sum(t.numel() * t.element_size() for t in unique.values())
     free, _ = gpu.memory_info()
     if not host and required > free * 0.6:

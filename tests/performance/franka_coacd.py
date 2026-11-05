@@ -4,15 +4,16 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import runpy
 import sys
 import time
 import traceback
+from pathlib import Path
 
 sys.path[:0] = ["src", "examples"]
-import numpy as np
 import franka_cloth as fixture
+import numpy as np
+
 from vertex_lab.model.primitive import ConvexPolyhedron
 
 
@@ -51,8 +52,9 @@ def polyhedron(vertices):
 
 
 def prepare(output, threshold):
-    import coacd
     import importlib.metadata
+
+    import coacd
     import trimesh
 
     coacd.set_log_level("warn")

@@ -2,16 +2,17 @@
 
 # ruff: noqa: E402
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path.insert(0, "src")
 import numpy as np
+
 from vertex_lab.model.body_model import BodyModel, rotation
+from vertex_lab.model.scene import Model
 from vertex_lab.model.primitive import Primitive
-from vertex_lab.model.model import Model
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def main():
@@ -37,8 +38,8 @@ def main():
     ]
     m = Model.mesh([], bodies=bodies, planes=[[0, 0, 1, 0]])
     m.contact.capacity = 256
-    sim = Simulation([m], dt=1 / 120, sweeps=10, gravity=(0, 0, 0), cache_capacity=4096)
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim = Simulation([m], dt=1 / 120, sweeps=10, gravity=(0, 0, 0), cache_capacity=4096,
+                     solver_options=SolverSettings(inner=5, residual_forwarding=True))
     sim.enable_graph()
     gaps = []
     for _ in range(10):

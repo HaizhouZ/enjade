@@ -3,13 +3,14 @@
 # ruff: noqa: E402
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path.insert(0, "src")
 import numpy as np
+
 from vertex_lab.model.body_model import rotation
-from vertex_lab.model.model import Model
+from vertex_lab.model.scene import Model
 
 
 def check(directory, reference=None):
@@ -17,7 +18,7 @@ def check(directory, reference=None):
     model = Model.load(directory / "model.npz")
     data = np.load(directory / "trajectory.npz")
     q, hand = data["q"], data["pose"][:, 7]
-    rest = model.rest[: model.soft_vertex_count]
+    rest = np.asarray(model.rest)[: model.soft_vertex_count]
     first = np.flatnonzero(
         (abs(rest[:, 0] - 0.22) < 0.016) & (abs(rest[:, 1] + 0.17525) < 0.02)
     )
@@ -31,11 +32,17 @@ def check(directory, reference=None):
         assert len(q) > end, "Incomplete transport interval"
         center = q[begin : end + 1, ids].mean(axis=1)
         poses = hand[begin : end + 1]
-        relative = np.einsum(
-            "fi,fij->fj",
-            center - poses[:, :3],
-            np.array([rotation(pose[3:]) for pose in poses]),
-        )
+        if poses.shape[1] == 12:
+            frame = poses[:, 3:].reshape(-1, 3, 3).transpose(0, 2, 1)
+            relative = np.linalg.solve(frame, (center - poses[:, :3])[..., None])[
+                ..., 0
+            ]
+        else:
+            relative = np.einsum(
+                "fi,fij->fj",
+                center - poses[:, :3],
+                np.array([rotation(pose[3:]) for pose in poses]),
+            )
         drift = np.linalg.norm(relative - relative[0], axis=1)
         patch = rest[ids]
         diameter = np.linalg.norm(patch[:, None] - patch[None, :], axis=2).max()

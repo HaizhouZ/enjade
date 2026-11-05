@@ -7,21 +7,21 @@ Restore the same selected frame between samples; grasp quality is tested separat
 # ruff: noqa: E402
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "examples", "tests/grasp"]
+from franka_cloth import build, gravity_efforts, targets
+from state_snapshot import restore, snapshot
+
 from vertex_lab.common import runtime as gpu
-from franka_cloth import build, targets, gravity_efforts
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
-from state_snapshot import snapshot, restore
 
 p = argparse.ArgumentParser(__doc__)
 p.add_argument("--worlds", type=int, default=1)
 p.add_argument("--frame", type=int, default=144)
 p.add_argument("--repeats", type=int, default=5)
-p.add_argument("--group-size", type=int)
 p.add_argument("--execution", choices=("serial", "concurrent"), default="serial")
 p.add_argument(
     "--nodes",
@@ -40,14 +40,13 @@ sim = Simulation(
     [m.clone() for _ in range(a.worlds)],
     dt=1 / 120,
     sweeps=20,
-    group_size=a.group_size or a.worlds,
     batch_execution=a.execution,
 )
-install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
 label = "mesh"
 if a.nodes:
-    from vertex_lab.aot.library import NativeKernel
     from vertex_lab.aot.dispatch import runtime_library
+    from vertex_lab.aot.library import NativeKernel
 
     entries = {
         e["input_sha256"]: e for e in runtime_library().manifest["kernels"].values()
@@ -94,7 +93,6 @@ gpu.profiler(False)
 report = dict(
     worlds=a.worlds,
     variant=label,
-    group_size=a.group_size or a.worlds,
     execution=a.execution,
     frame=a.frame,
     repeats=a.repeats,

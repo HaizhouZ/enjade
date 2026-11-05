@@ -4,10 +4,6 @@ The Schur operator is a solve approximation, not the force Jacobian. No
 alternative contact law or trajectory is installed by this diagnostic.
 """
 
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-from vertex_lab.common.fields import Field
-
 import argparse
 import json
 from pathlib import Path
@@ -19,7 +15,9 @@ def check_boundary(directory, frame):
     """Probe an observed crossing with the actual GPU response kernel."""
     import sys
 
-    sys.path.insert(0, "src")
+    sys.path[:0] = ["src", "tests/performance"]
+    from contact_response_reference import response_probe
+
     from vertex_lab.common import runtime as rt
 
     trace = np.load(directory / f"dual-impact-frame{frame}.npz")
@@ -41,52 +39,30 @@ def check_boundary(directory, frame):
         if chosen is None or jump[index] > chosen[0]:
             chosen = (jump[index], outer, index, q0, ids, weights, data, pre)
     jump, outer, index, q, ids, weights, data, pre = chosen
-    n, cap, ni = len(q), 1, 64
+    n, cap = len(q), 1
 
     def gpu(x, dtype=rt.float32):
         return rt.tensor(x, dtype=dtype, device="cuda").contiguous()
 
-    integers = gpu(np.zeros((1, ni)), rt.int32)
-    Q = gpu(q.reshape(1, -1))
+    Q = gpu(q)
     Data = gpu(data[index].reshape(1, 16, cap))
     State = gpu(np.concatenate((pre[index], data[index, 3:6], [1])).reshape(1, cap, 8))
-    Response = gpu(np.zeros((1, 5, cap)))
-    Mask = gpu(np.ones((1, cap, 1)), rt.uint32)
-    Rows = gpu(np.zeros((1, cap)), rt.int32)
     Ids = gpu(ids[index].reshape(1, 4, cap), rt.int32)
     Weights = gpu(weights[index].reshape(1, 4, cap))
-    Counts = gpu([[0, 1, 0]], rt.int32)
     episode = trace[f"o{outer}_preAL_episode"][index]
     State[:, :, 7] = float(episode)
-    integers[:, Field.contact_count] = 1
     pose = gpu(np.zeros((1, 1, 7)))
-    inputs = gpu(np.zeros((1, cap, 20)))
-    kernel = bind(
-        load_kernel("contact.contact_slots.slot_response_program", 128, False),
-        scalars=(max(max(1, (n + 127) // 128), min((cap + 127) // 128, 128)),),
-    )
+    output = rt.empty((cap, 14))
+    area = rt.ones((cap,))
+    kernel = response_probe(n, cap, 1, 16)
     relative = (q[ids[index]] * weights[index, :, None]).sum(0)
     normal = data[index, 3:6]
     separation = float(relative @ normal)
     samples = []
     for depth in (-1e-7, -1e-8, 1e-8, 1e-7):
         Data[0, 15, 0] = separation + depth
-        kernel(
-            integers,
-            Q,
-            Data,
-            Response,
-            Mask,
-            0,
-            Rows,
-            Ids,
-            State,
-            Weights,
-            Counts,
-            pose,
-            inputs,
-        )
-        actual = Response.numpy()[0, :, 0]
+        kernel(Q, pose, Ids, Weights, Data, State, area, output)
+        actual = output.numpy()[0, 9:]
         modified = data[index : index + 1].copy()
         modified[0, 15] = Data[0, 15, 0].item()
         expected = evaluate(

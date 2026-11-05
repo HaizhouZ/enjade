@@ -1,4 +1,4 @@
-"""Existing AL update evaluated at frozen points, with independent prior-slip oracle."""
+"""Contact history consumes recovered force; endpoint geometry only grows penalty."""
 
 # ruff: noqa: E402, E741
 import json
@@ -8,41 +8,55 @@ from pathlib import Path
 sys.path.insert(0, "src")
 import numpy as np
 import tilelang.language.common as T
-from vertex_lab.common import runtime as rt
 
 from vertex_lab.aot.backend import jit
+from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
-from vertex_lab.common.arguments import arguments
-from vertex_lab.contact.contact_slots import (
-    EPISODE_DECAY,
-    EPISODE_GAP_TOLERANCE,
-    finish_slot_point,
-)
+from vertex_lab.contact.contact_area import ContactAlgo, EPISODE_DECAY
+from vertex_lab.contact.data import ContactHistoryData
+from vertex_lab.solver.data import IntegrationData
 from vertex_lab.model.body_model import rotation
+
+
+def context(F, Q, counts, settings, ids, weights, data, state, rows, previous, I, pose, inputs):
+    contact = ContactAlgo.__new__(ContactAlgo)
+    contact.integration = IntegrationData(
+        scalars=F, trial=Q, status=counts, settings=settings, integers=I
+    )
+    contact.history = ContactHistoryData.__new__(ContactHistoryData)
+    contact.history.ids = ids
+    contact.history.weights = weights
+    contact.history.data = data
+    contact.history.state = state
+    contact.history.rows = rows
+    contact.history.previous = previous
+    contact.inputs = inputs
+    contact.trial_pose = pose
+    return contact
 
 
 @jit
 def program():
     @T.prim_func
-    def main():
-        p = arguments(
-            F=T.Tensor((8, 1), "float32"),
-            Q=T.Tensor((8, 4, 3), "float32"),
-            Counts=T.Tensor((8, 3), "int32"),
-            Settings=T.Tensor((8, 14), "float32"),
-            Ids=T.Tensor((8, 4, 1), "int32"),
-            Weights=T.Tensor((8, 4, 1), "float32"),
-            Data=T.Tensor((8, 32, 1), "float32"),
-            State=T.Tensor((8, 1, 8), "float32"),
-            Rows=T.Tensor((8, 1), "int32"),
-            Previous=T.Tensor((8, 1), "int32"),
-            I=T.Tensor((64,), "int32"),
-            Pose=T.Tensor((8, 2, 7), "float32"),
-        )
+    def main(
+        F: T.Tensor((8, 1), "float32"),
+        Q: T.Tensor((8, 4, 3), "float32"),
+        Counts: T.Tensor((8, 3), "int32"),
+        Settings: T.Tensor((8, 14), "float32"),
+        Ids: T.Tensor((8, 4, 1), "int32"),
+        Weights: T.Tensor((8, 4, 1), "float32"),
+        Data: T.Tensor((8, 32, 1), "float32"),
+        State: T.Tensor((8, 1, 8), "float32"),
+        Rows: T.Tensor((8, 1), "int32"),
+        Previous: T.Tensor((8, 1), "int32"),
+        I: T.Tensor((8, 64), "int32"),
+        Pose: T.Tensor((8, 2, 7), "float32"),
+        Inputs: T.Tensor((8, 1, 20), "float32"),
+    ):
+        contact = context(F, Q, Counts, Settings, Ids, Weights, Data, State, Rows, Previous, I, Pose, Inputs)
         with T.Kernel(8, threads=32) as w:
             if T.get_thread_binding() == 0:
-                finish_slot_point(p, p.I, w, 0, w, pose=p.Pose)
-
+                contact.finish_point(w, 0, w, analytic=True)
     return main
 
 
@@ -75,6 +89,7 @@ def main():
     settings[:, 5] = 1000
     expected = state.copy()
     episodes = np.ones((8, 1), np.float32)
+    inputs = np.zeros((8, 1, 20), np.float32)
     for w in range(8):
         points = q[w].astype(float).copy()
         old = oldq[w].copy()
@@ -100,20 +115,17 @@ def main():
         fn = max(
             0, normal @ lam + 1000 * (depth if depth < 0 else depth - data[w, 14, 0])
         )
-        tangent = (
-            lam - normal * (normal @ lam) - 1000 * (slip - normal * (normal @ slip))
-        )
-        length = np.linalg.norm(tangent)
-        if length > 0.5 * fn:
-            tangent *= 0.5 * fn / length
-        force = normal * fn + tangent
-        expected[w, 0, :3] = force
-        if normal @ force > 0:
+        # Deliberately disagree with the endpoint AL force, including a
+        # recovered zero despite a penetrating endpoint and the reverse.
+        recovered = normal * (0.0 if w % 2 == 0 else 0.125)
+        inputs[w, 0, 17:20] = recovered
+        expected[w, 0, :3] = recovered
+        if fn > 0:
             expected[w, 0, 3] += 1000 * max(depth, 0)
-        if depth < -EPISODE_GAP_TOLERANCE and fn <= 0:
+        if normal @ recovered <= 0:
             episodes[w, 0] = EPISODE_DECAY
-    I = np.zeros(64, np.int32)
-    I[Field.length_scale] = 0
+    I = np.zeros((8, 64), np.int32)
+    I[:, Field.length_scale] = 0
     arrays = [
         np.ones((8, 1), np.float32),
         q,
@@ -127,6 +139,7 @@ def main():
         np.full((8, 1), -1, np.int32),
         I,
         pose,
+        inputs,
     ]
     tensors = [rt.tensor(x.copy(), device="cuda") for x in arrays]
     program()(*tensors)
@@ -136,15 +149,16 @@ def main():
     )
     np.testing.assert_array_equal(actual[:, :, 7], episodes)
     assert (
-        np.count_nonzero(np.asarray(tensors[2])) == 0
-        and np.count_nonzero(np.asarray(tensors[9])) == 0
+        np.count_nonzero(tensors[2].numpy()) == 0
+        and np.count_nonzero(tensors[9].numpy()) == 0
     )
     result = dict(
         status="pass",
         worlds=8,
         max_abs=float(np.max(np.abs(actual[:, :, :4] - expected[:, :, :4]))),
-        prior_slip=True,
-        separating_episode=True,
+        recovered_force_only=True,
+        penalty_growth_preserved=True,
+        force_episode=True,
     )
     p = Path(sys.argv[1] if len(sys.argv) > 1 else "build/checks/primitive-al.json")
     p.parent.mkdir(parents=True, exist_ok=True)

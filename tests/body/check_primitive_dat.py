@@ -8,20 +8,34 @@ from pathlib import Path
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 import tilelang.language.common as T
-from vertex_lab.common import runtime as rt
 from check_primitive_geometry import hull
 from check_rigid import box
 
 from vertex_lab.aot.backend import jit
+from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
-from vertex_lab.common.types import DatAcceptance, GeometryState
-from vertex_lab.contact.arguments import DatPair
-from vertex_lab.contact.dat_accept import accept_pair
-from vertex_lab.contact.primitive_geometry import primitive_coefficients
+from vertex_lab.contact.data import ContactCandidatesData, DATIterationData
+from vertex_lab.contact.dat_refine import DATCandidateDetectionAlgo
+from vertex_lab.contact.views import DATPairData
+from vertex_lab.model.rigid_data import RigidBodyStateData
+from vertex_lab.solver.data import IntegrationData
+from vertex_lab.solver.runtime import World
 from vertex_lab.model.body_model import rotation
-from vertex_lab.model.model import Model
-from vertex_lab.model.primitive import Primitive, pack_geometry
+from vertex_lab.model.scene import Model
+from vertex_lab.model.primitive import Primitive
+
+
+def context(I, F, Q, pose, motion, D, curve, factors, previous, next_):
+    contact = DATCandidateDetectionAlgo.__new__(DATCandidateDetectionAlgo)
+    contact.integration = IntegrationData(scalars=F, positions=Q, displacement=D,
+                                          factors=factors)
+    contact.candidates = ContactCandidatesData(I, None, None, None, None)
+    contact.iteration = DATIterationData()
+    contact.iteration.Previous, contact.iteration.Next = previous, next_
+    contact.body = RigidBodyStateData.__new__(RigidBodyStateData)
+    contact.body.anchor, contact.body.motion, contact.body.curve = pose, motion, curve
+    return contact
 
 
 @jit
@@ -30,19 +44,14 @@ def program():
 
     @T.prim_func
     def main(
-        I: T.Tensor((ni,), "int32"),
-        F: T.Tensor((nf,), "float32"),
-        Q: T.Tensor((n, 3), "float32"),
-        Pose: T.Tensor((1, bodies, 7), "float32"),
-        Motion: T.Tensor((1, bodies, 6), "float32"),
-        D: T.Tensor((1, n, 3), "float32"),
-        Curve: T.Tensor((1, n, 4), "float32"),
-        Normal: T.Tensor((3,), "float32"),
-        Output: T.Tensor((9,), "float32"),
-        Previous: T.Tensor((1, n + bodies), "float32"),
-        Next: T.Tensor((1, n + bodies), "float32"),
-        right: T.int32,
+        I: T.Tensor((1, ni), "int32"), F: T.Tensor((1, nf), "float32"),
+        Q: T.Tensor((1, n, 3), "float32"), Pose: T.Tensor((1, bodies, 7), "float32"),
+        Motion: T.Tensor((1, bodies, 6), "float32"), D: T.Tensor((1, n, 3), "float32"),
+        Curve: T.Tensor((1, n, 5), "float32"), Normal: T.Tensor((3,), "float32"),
+        Output: T.Tensor((9,), "float32"), Factors: T.Tensor((1, n), "float32"), Previous: T.Tensor((1, n + bodies), "float32"),
+        Next: T.Tensor((1, n + bodies), "float32"), right: T.int32,
     ):
+        contact = context(I, F, Q, Pose, Motion, D, Curve, Factors, Previous, Next)
         with T.Kernel(1, threads=32):
             if T.get_thread_binding() == 0:
                 ids = T.alloc_local((4,), "int32")
@@ -52,33 +61,12 @@ def program():
                 valid = T.alloc_local((1,), "bool")
                 kind = T.alloc_local((1,), "int32")
                 valid[0] = True
-                primitive_coefficients(
-                    GeometryState(I, F, Q, None, None, None, None, Pose, Motion),
-                    DatAcceptance(proposal=D, curve=Curve),
-                    0,
-                    right,
-                    Normal,
-                    ids,
-                    owners,
-                    c,
-                    gaps,
-                    valid,
-                    kind,
-                    0,
-                )
+                contact.primitive_coefficients(0, 0, right, Normal, ids, owners, c, gaps, valid, kind)
                 for h in T.unroll(4):
                     Output[h], Output[4 + h] = gaps[h], c[h]
                 Output[8] = T.float32(valid[0])
                 changed = T.alloc_local((1,), "bool")
-                accept_pair(
-                    DatPair(kind[0], c, gaps, owners),
-                    0.8,
-                    DatAcceptance(previous=Previous, next=Next),
-                    0,
-                    changed,
-                    I,
-                )
-
+                contact.accept(0, DATPairData(kind[0], c, gaps, owners), changed)
     return main
 
 
@@ -129,23 +117,20 @@ def main():
                     for shape in (*b.primitives, *b.convex_parts):
                         shape.rescale(scale)
                 n = len(m.rest)
-                I = np.zeros(64 + n + 3, np.int32)
-                I[Field.vertex_body] = 64
-                I[64 : 64 + n] = m.data["vertex_body"]
-                I[Field.body_count] = 2
-                I[Field.surface_tri_indices] = 64 + n
-                I[64 + n :] = [0, 1, 2]
-                I[Field.length_scale] = 0
-                I, F = pack_geometry(m, I, np.array([scale], np.float32))
-                # This oracle has one explicit free triangle when requested.
+                world = World(m)
+                I, F = world.integers.numpy(), world.scalars.numpy()
+                F[I[Field.length_scale]] = scale
+                F[I[Field.dat_gamma]] = 0.8
+                tri_offset = I[Field.surface_tri_indices]
+                I[tri_offset:tri_offset + 3] = [0, 1, 2]
                 if triangle:
                     I[I[Field.shape_geometry] + S.triangles] = 1
-                    I[64:67] = -1
+                    I[I[Field.vertex_body]:I[Field.vertex_body] + 3] = -1
                 pose = np.array(
                     [[0, 0, 0, 1, 0, 0, 0], [0.25 * scale, 0, 0, 1, 0, 0, 0]],
                     np.float32,
                 )
-                q = m.rest.copy()
+                q = m.rest.numpy().copy()
                 q[:3] = (
                     np.array(
                         [[0.25, -0.15, -0.15], [0.25, 0.15, -0.15], [0.25, 0, 0.2]]
@@ -158,13 +143,13 @@ def main():
                     motion[:, :3] *= 0.4 * scale
                     motion[:, 3:] *= 2
                     d = rng.normal(size=(n, 3)).astype(np.float32) * 0.2 * scale
-                    curve = np.zeros((1, n, 4), np.float32)
+                    curve = np.zeros((1, n, 5), np.float32)
                     tensors = [
                         rt.tensor(x, device="cuda")
                         for x in (
-                            I,
-                            F,
-                            q,
+                            I[None],
+                            F[None],
+                            q[None],
                             pose[None],
                             motion[None],
                             d[None],
@@ -175,12 +160,12 @@ def main():
                     out = rt.zeros(9, device="cuda")
                     prev = rt.ones((1, n + 2), device="cuda")
                     next_ = prev.clone()
-                    kernel(*tensors, out, prev, next_, -1 if triangle else 1)
+                    kernel(*tensors, out, rt.ones((1, n)), prev, next_, -1 if triangle else 1)
                     coeff = out.numpy()
                     assert coeff[8] == 1, coeff
                     # Original two passes, with the same body-wide unknowns.
                     prev.copy_(next_)
-                    kernel(*tensors, out, prev, next_, -1 if triangle else 1)
+                    kernel(*tensors, out, rt.ones((1, n)), prev, next_, -1 if triangle else 1)
                     factors = next_.numpy()[0]
                     aa = float(factors[n])
                     bb = float(factors[n + 1])

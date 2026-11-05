@@ -3,16 +3,17 @@
 
 import argparse
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "scripts"]
 import numpy as np
-from PIL import Image, ImageDraw
-from vertex_lab.model.model import Model
-from grasp_input import sha256
 import render_grasp_iterations as renderer
+from grasp_input import sha256
+from PIL import Image, ImageDraw
+
+from vertex_lab.model.scene import Model
 
 
 def main():

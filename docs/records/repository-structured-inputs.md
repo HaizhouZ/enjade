@@ -799,3 +799,126 @@ ae0b26b为29010，HEAD0546071为29212。当前较最近提交净减少176行，
 - [x] 删除runtime_support对未使用CUDA driver库的构建依赖；保留实际使用的cudart依赖并重建通过。
 - [x] 最终库检查423变体、无几何刚体/URDF开关、软体/刚体DAT开关回归通过；上一轮完整Franka2fold证据继续有效，未改数值实现。
 - [x] 详细提交说明区分生产变更、独立实验和未解决问题；不把删除分配器测试称为修复，不把既有MPM oracle失败或G1精度问题称为通过。
+
+## 2026-10-27 全仓深度清理
+
+用户要求：“精简代码 全面彻底深度清理”。沿用本记录的结构化接口工作；不是新算法试验。
+
+- [x] 审查全仓生产源码、工具和当前文档，删除确认无消费者的内部接口及冗余转发。
+- [x] 合并重复参数声明和存储准备；不压行，不移动计算掩盖行数。
+- [x] 保持唯一生产路径、数学、调度、浮点顺序和公开接口；比较全部 AOT 声明／IR／ABI。
+- [x] 执行受影响初始化、接触、装配、DAT、线搜索、生命周期回归；更新验收表与清理证据。
+
+依据：contracts/precompiled-simulation-library.md、production-cost.md、vocabulary.md；具体修改前核对各组件合同。源码与旧产物清单冻结在 build/deep-cleanup/。RS-1 和已有发布待办不因清理关闭。
+
+
+### 实施范围与删除量
+
+仅统计本轮开始冻结快照到当前代码，不能把既有未提交改动算入本轮。生产 Python 净减117行，测试／独立实验净减825行，合计942行；未压行。逐文件数字见 `build/deep-cleanup/line-counts.json`。
+
+- 共用 `Tensor.extent`／`Struct.allocate`，DAT 与设备记录不再各自解析相同张量声明；派生维度仍归组件。
+- `RuntimeBatch.stack_worlds` 统一批次分配及 world 视图绑定，接触和 plane 不再重复实现同一过程。
+- `ContactSlots` 统一拥有历史、响应生产及发布；删除 `ResponseDedup` 镜像对象和初始化后立即被覆盖的 kernel 绑定。
+- 接触参数直接复用已有字段描述；保留原参数次序与符号维度。`BodyPrior` 的独立符号维度不能与 `BodyPose` 合并。
+- 删除 PCG 隐式 `__getattr__`、三层空转发、未用诊断接口及 `direct_contacts` 标记；装配操作直接由 `Assembly` 暴露。主循环不再把已绑定的整组张量传给不读取它们的材料／PCG方法，删除 `CompactLocal.__call__` 转发。
+- 删除未采用的独立 DOBB 执行实现和专属测试（880行）；生产 BVH8／18-DOP 覆盖测试自持计时函数。历史实验记录保留为证据，不是生产选项。
+- 审查其余源码引用：构建 postprocessor 通过注册回调使用；`shape_proxies`、`set_forces`、`update_contact` 属公开接口，不能仅因仓库内无消费者而删除。
+- 修正两个测试自身问题：GPU断言显式导出，独立响应 oracle 分配自己的 NumericSlots，避免污染生产工作队列；持久化 Schur oracle 补齐现有 NumericSlots 参数，按参数名绑定并清空自己的工作区。未放宽容差或删除失败断言。
+
+### 验证与边界
+
+- 全部534项生成 IR文本、参数顺序、签名、编译策略与清理前逐项相同；增量构建复用所有核，二进制哈希不变。`before-ir/index.json`、`final-ir/index.json`、`before-manifest.json`、`final-wheel.log`。
+- 24项回归20项通过；初始化、多world存储、设备循环、BSR、零力装配、outer gate、两类线搜索、关节块、两轮及多轮DAT、primitive episode、MPM设备推进、生产BVH覆盖、持久化、刚体／关节operator、法向／阻尼均执行。完整列表 `final-regressions.json`。
+- wheel重新构建、6项构建／包清单检查通过；独立venv安装，禁止Torch／编译器导入后，W1线搜索与W2无搜索各10帧、reset重放通过。`final-package.log`、`final-installed.log`。
+- 清理前后相同Franka输入／20×5＋RF＋8轮DAT＋线搜索，完整1260帧运行与捕获阶段数对照见 `trajectory-comparison.json` 和 `final-trajectory-comparison.json`。record运行不作timing；不以本轮删源码声称GPU提速。RS-1仍开放，单次成对一致不证明跨次确定性。 冻结旧版复跑也从第958帧出现同样49.868mm分叉；该旧版复跑与最终清理版的位置、姿态、控制、关节状态和误差逐位一致，诊断载荷最大差7.63e-6。见 `baseline-repeat-comparison.json`。
+- 全仓 Ruff 与维护文档链接检查通过；用户已批准的10条验收决定保留。
+
+### 仍未通过（DC-1，未关闭）
+
+清理前冻结代码分别复现以下失败，保留检查，不能把清理宣称为发布通过，也不能仅凭旧版失败判断属于测试还是生产缺陷。
+
+| id | severity | finding | evidence | suggested action | done-status | user-action |
+| --- | --- | --- | --- | --- | --- | --- |
+| DC-1a | high | contact_identity：隔离oracle后第12次刷新、顶点1有序支撑不一致 | `identity-before-isolated.log` 与最终回归同一断言 | 对照支撑合同核查当前槽位迁移和测试参考；保留失败 | open | |
+| DC-1b | high | contact_publication：area场景支撑位图2/27项不一致 | `publication-before.log` 与最终回归同样差异 | 核查area支撑图与独立参考 | open | |
+| DC-1c | high | contact_sources：epoch1、row11的BSR支撑不一致 | `before-sources.log` 与最终回归同一断言 | 核查动态行维护与参考支撑 | open | |
+| DC-1d | high | MPM矩阵oracle120/8100项超差，最大13 | `before-mpm.log` 与最终回归同样差异 | 对照当前MPM材料／耦合合同定位误差 | open | |
+
+接触身份测试最初的PCG诊断失败会被测试自身复用 NumericSlots 污染；隔离后暴露上表支撑失败。持久化测试原先遗漏参数导致ABI错误，本轮已修复且完整寿命／Schur／摩擦oracle通过。两者不能混写成修复了生产物理。
+
+
+## 2026-10-27 万行精简目标（继续）
+
+用户要求：“完全不够 想办法删1w行”。沿用本清理任务；上一轮942行不能重复计入本轮。不得通过压行、隐藏源码或删除必需功能／测试掩盖问题凑数。正在确认1万行是否仅计生产src；先审查生产路径重复结构，并分列生产、测试、工具数字。
+
+- [ ] 盘点可整块删除的旧实现和重复数据／算法结构，按实际可删除范围落实净减10000行目标。
+- [ ] 复用结构与计算定义，避免新的运行时分派／打包／同步；保持公开模型接口、数学与生产预算。
+- [ ] 逐项检查编译IR／ABI变化，执行相应数值、场景与安装回归；将任何无法等价的项撤回或列为未完成。
+- [ ] 更新验收与精确行数；DC-1与RS-1保持开放。
+
+冻结点：`build/ten-k-cleanup/baseline.json` 与 `before-source.tar.gz`；相关合同仍为precompiled-simulation-library、contact-storage、production-cost及各组件定义。不改数学以满足行数。
+
+### 万行目标的第一次可删除性审查
+
+冻结生产源码32035行（Python31832行），净减10000意味着保留22035行，即减少31.2%。本轮尚未实施生产代码删除，不能沿用前一轮942行作为进度。
+
+| 模块 | 冻结行数 | 审查发现 |
+| --- | ---: | --- |
+| model | 10294 | GPU初始化、材料、刚体、关节、MPM均有生产消费者；四面体求解被PCG拒绝，但准备层仍保留tet材料表／prior分支，需区分可删除求解准备与仍公开的tet网格构造 |
+| contact | 9193 | 接触缓存、身份、发布、多轮DAT与关节block都仍被运行时绑定；两个query grow工厂是现有调度使用的不同实现，不能当无引用函数删掉 |
+| solver | 5840 | PCG、两类线搜索、dual-state与设备运行都有生产消费者；公共update_contact／replace_world不能以仓库内调用数为零删除 |
+| assembly | 3639 | 刚体coefficient中contact_terms=False走普通BSR，True仍由MPM使用；不能把该分支当死代码删除 |
+| common | 2375 | 参数结构、GPU数组接口、准备与运行支持为共享设施 |
+| aot | 693 | 声明、构建、装载与包安装为当前发布路径 |
+| 包入口 | 1 | — |
+
+全库Python函数签名约2065行；即使将全部签名移除，也远小于10000且不构成有效实现。静态名称引用统计会漏掉AOT字符串绑定／工厂注册，只可提供检查候选，不能据此删除内核。未发现一整块可安全删除的万行旧生产实现；这不是证明后续结构化重构无法实现目标。
+
+下一步需要把每个结构性合并的实际净减、IR／ABI及数值验证分别记账；没有经过这些验证，不能把模块总行数当成“可删行数”。不通过删除测试、文档、公开功能或压行凑齐目标。本轮目标仍未完成；已有发布问题保持open。
+
+### 2026-10-27 实施授权
+
+用户回复“处理”。开始执行上述结构性精简。第一批移除PCG已拒绝的tet材料准备链（表、prior、ID、缩放及存储），保留公开tet模型几何；保持膜／弯曲公式和生产求解预算。参考local-only-pcg、precompiled-simulation-library；同步更新准备ABI及独立oracle比较，不删除失败测试。
+
+第二批：BSR材料已经从共享因子生成所有切线块，但旧局部材料接口仍计算无人读取的3×3 Hessian。删除该重复切线实现及调用端临时量，保留力的原浮点顺序；膜测试使用独立FP64对角参考，生产矩阵与法向／能量参考检查保持。
+
+第三批：确认旧packed contact payload和独立AllLam／AllKs没有生产写入者，只被诊断先读后覆盖、health扫描。删除空镜像及相关传参；接触历史与有限性检查仍由slot拥有。删除无人消费的tet／edge旧邻接和tet prior打包，保留现有Field有效编号及公开snapshot字段。
+
+第四批：统一编译期world切片与预测器；删除无操作drive核变体。移除无消费者的CompactLocal二次哈希／独立setup计时及仅服务于该二次哈希的get_kernel_source转发；AOT清单及NativeKernel.source_hash继续负责诊断身份。
+
+### 本批结果与剩余目标
+
+- 生产源码32035→31631，实际净减404；测试净增12；不计首轮清理或其它既有改动。逐文件账本 `build/ten-k-cleanup/line-counts.json`。10000目标仍未完成，剩余9596行；尚未找到可等价删除的完整范围，不能通过删除公开模型／运行功能或测试补齐。
+- 新内部ABI为3；534个变体删除4个tet准备分支与1个空drive变体，现529。507项IR／ABI／编译策略相同，22项改变均在准备、材料力、world预测／状态视图和health范围；接触发布、普通及关节DAT、BSR数字装配、PCG与线搜索IR不变。见 `ir-comparison.json`。
+- 16项定向回归全部通过：`regressions.json`。独立膜oracle214组通过：`membrane.log`。旧ABI拒绝、清单完整性、wheel字节、安装和sdist内容共7项检查通过；独立venv无Torch／TileLang／TVM编译器，W1线搜索与W2运行、reset重放通过。见 `package-checks.log`、`installed-check.log`。
+- Franka清理前后1260帧均error=0。首次比较第958帧分叉，冻结旧版重跑复现同一分叉并与清理版位置、姿态、控制、关节状态和误差逐位一致，诊断载荷最大差7.63e-6。RS-1保持开放；不宣称全程确定性。记录运行不用于timing。
+- 单独计时，相同20×5、RF、统一线搜索、8轮DAT、每版预热1次／实测3次：全程8.416→8.458ms，首次7.005→7.078ms，第二次9.668→9.728ms，密集释放11.972→11.928ms。阶段计数相同；本轮没有增加GPU阶段／同步，也没有足够证据声称提速。顺序运行的对照不是交替统计。
+- 验收表保留此前用户批准的决定；未commit、未发布。轮次、数学和公开模型接口未改变。当前包检查不关闭已有DC-1或RS-1。
+
+补测8项：outer gate、相对DAT、法向、阻尼通过；DC-1a/b/c/d四个既有失败在当前版本仍复现同一断言／差异（第12次刷新顶点1、area 2/27项、epoch1 row11、MPM 120/8100项最大13）。合计本轮24项回归20通过、4失败，见 `remaining-regressions.json`；未删除或放宽失败检查。
+
+## 2026-10-27 对照HEAD删除旧链路与兼容代码
+
+用户要求：“跟上个commit对比你增加的东西 删除旧链路 删除兼容代码”。基准HEAD为1bbf9a2；本轮修改前单独冻结在build/head-chain-cleanup。审阅包含未跟踪的新生产文件，不只统计git diff。
+
+- [x] 对照HEAD逐项区分已采用新机制与旧实现／兼容调度。
+- [x] 删除World.state旧手动阶段、groups/stages双登记与临时nonlocal占位；使用真实batch/PCG/dual owner。
+- [x] 删除生产DAT中仅服务旧诊断的初始化／单独几何重算分支；测试直接验证当前生产数学与初始化。
+- [x] 关节块接管接受时不再准备不用的普通传播工作区／调用。
+- [x] 编译、数值与场景回归；保留既有失败和性能边界，更新验收表。
+
+保留普通软体DAT、单体DAT、关节块DAT、两种几何的线搜索、MPM装配集成及资源容量特化；它们有现行生产消费者，并非兼容旧后端。数学、广相算法、预算及用户功能开关不变。
+
+追加用户要求：彻底删除旧链路，仅保留生产链路；替换不能叠加造成源码增长。旧实验设计不再作为维护文档保存；删除archive及未采用的独立DAT研究说明，历史测量和开放问题记录保留。生产、测试、文档行数分别记账。
+
+
+### 本轮替换结果
+
+- HEAD `1bbf9a2` 生产源码28363行；本轮开始31631行，结束31510行：本轮净减121，相对HEAD仍净增3147。不能把本轮净减说成相对commit减少；新增主要为已采用关节块DAT、多轮细化、线搜索和BVH生产实现。测试净增4、工具净减3，文档删除另计。账本见 `build/head-chain-cleanup/line-counts.json`；冻结压缩包遗漏未改变的8行atomics.cuh，双方计数已补齐。
+- 删除World.state及其3个内核变体，groups/stages重复登记、临时nonlocal占位、仅诊断使用的DAT初始化/几何重算和无Count的relax变体、无效的run_relative_dat旧包装。当前唯一生命周期由batch拥有complete、PCG和dual-state调度。没有兼容旧入口。
+- 关节块DAT只执行公共几何准备和自己的接受调度，不再绑定或分配普通refinement。Franka W1/capacity262144/extent1989省22051924字节（21.03MiB），没有增加GPU阶段或同步；见workspace.json。
+- ABI4，529→522变体；520项生成IR、ABI和编译配置相同，2个DAT传播签名替换原变体。关节块、BSR、PCG、线搜索和几何公式不变。旧ABI2/3显式拒绝，不提供fallback。
+- 10项定向回归最终通过；moving-plane第一次发现测试调用漏Count及旧隐式GPU导出，修正调用后原数学/图重放断言通过。另device-run、relative-DAT、refine三项通过；多轮覆盖2/3/8/32、W1/W8。7项包检查、wheel/sdist构建、独立安装W1线搜索/W2运行及reset重放通过。Ruff、diff和57份维护文档链接检查通过。未重跑sdist冷构建，已有DC-1四项失败不关闭。
+- Franka1260帧完成error0，图调用1566不变。与ten-k-cleanup/after-record首次对比于958帧分叉；与该目录before-record的位置、姿态、控制、关节状态和误差逐位一致（不是只看误差码）。已有RS-1分叉继续开放，未声称跨次确定性。
+- 同输入20×5/RF/线搜索/8轮DAT，预热1次测3次，全程8.458→8.469ms；首次7.078→7.071；第二次9.728→9.738；密集释放11.928→11.870。对照是上轮已保存实测，非交替统计；没有足够证据声称速度改变。
+- 已删除旧实验设计归档和3份未采用DAT研究说明；生产数学/回归oracle及未解决问题记录保留，不恢复任何实验执行链。用户先前批准的验收决定不改变。未commit、未发布。

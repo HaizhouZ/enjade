@@ -11,7 +11,7 @@ import json
 import subprocess
 import numpy as np
 from PIL import ImageDraw
-from vertex_lab.model.model import Model
+from vertex_lab.model.scene import Model
 import render_grasp_iterations as renderer
 from render_depth import render as render_depth
 

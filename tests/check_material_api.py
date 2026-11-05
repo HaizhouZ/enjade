@@ -11,14 +11,23 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vertex_lab.model.cloth import rectangular_cloth_mesh  # noqa: E402
 from vertex_lab.model.materials import ShellMaterial  # noqa: E402
-from vertex_lab.model.model import ContactSettings, Model  # noqa: E402
+from vertex_lab.model.scene import ContactSettings, Model  # noqa: E402
 from vertex_lab.model.modeling import SceneBuilder  # noqa: E402
+
+
+from vertex_lab.common.runtime import Tensor
+
+
+def _host(value):
+    """Explicit export for the independent host-side oracle."""
+    return value.numpy() if isinstance(value, Tensor) else value
 
 
 class ShellApiChecks(unittest.TestCase):
     def setUp(self):
         # A 2m square, split by a diagonal: each area is 2m².
         self.q, self.faces = rectangular_cloth_mesh((0, 0, 0), n=2, size=2)
+        self.q, self.faces = _host(self.q), _host(self.faces)
         self.material = ShellMaterial(
             young=1200,
             poisson=0.25,
@@ -32,20 +41,20 @@ class ShellApiChecks(unittest.TestCase):
         m = self.material.create_model(self.q, self.faces, pinned_vertices=[0])
         # Surface density is 1kg/m²; two triangles put 2/3kg at each corner.
         np.testing.assert_allclose(
-            m.data["particle_mass"], [4 / 3, 2 / 3, 2 / 3, 4 / 3]
+            _host(m.data.particle_mass), [4 / 3, 2 / 3, 2 / 3, 4 / 3]
         )
         np.testing.assert_allclose(
-            m.data["tri_materials"][:, :3], [[4.8, 3.2, 0.0096]] * 2
+            _host(m.data.tri_materials)[:, :3], [[4.8, 3.2, 0.0096]] * 2
         )
-        self.assertEqual(m.data["particle_flags"].tolist(), [0, 1, 1, 1])
-        interior = m.data["edge_indices"][:, 1] >= 0
+        self.assertEqual(_host(m.data.particle_flags).tolist(), [0, 1, 1, 1])
+        interior = _host(m.data.edge_indices)[:, 1] >= 0
         b = 1200 * 0.01**3 / (12 * (1 - 0.25**2))
         np.testing.assert_allclose(
-            m.data["edge_bending_properties"][interior, 0], b * np.sqrt(8) / 4
+            _host(m.data.edge_bending_properties)[interior, 0], b * np.sqrt(8) / 4
         )
         np.testing.assert_allclose(
-            m.data["edge_bending_properties"][:, 1],
-            m.data["edge_bending_properties"][:, 0] * 0.03,
+            _host(m.data.edge_bending_properties)[:, 1],
+            _host(m.data.edge_bending_properties)[:, 0] * 0.03,
         )
 
     def test_thickness_scaling_and_independent_bending(self):
@@ -57,12 +66,12 @@ class ShellApiChecks(unittest.TestCase):
         fabric = ShellMaterial(**{**p, "bending_modulus": 0.0004})
         self.assertEqual(fabric.bending_rigidity, 0.0004)
         np.testing.assert_array_equal(
-            fabric.create_model(self.q, self.faces).data["tri_materials"],
-            self.material.create_model(self.q, self.faces).data["tri_materials"],
+            _host(fabric.create_model(self.q, self.faces).data.tri_materials),
+            _host(self.material.create_model(self.q, self.faces).data.tri_materials),
         )
         zero = ShellMaterial(bending_modulus=0).create_model(self.q, self.faces)
-        self.assertFalse(zero.data["edge_bending_properties"].any())
-        self.assertFalse(zero.data["tri_materials"][:, 2].any())
+        self.assertFalse(_host(zero.data.edge_bending_properties).any())
+        self.assertFalse(_host(zero.data.tri_materials)[:, 2].any())
 
     def test_multiple_instances_and_materials(self):
         builder = (
@@ -75,16 +84,16 @@ class ShellApiChecks(unittest.TestCase):
             .add_plane("ground", normal=(0, 0, 2), offset=-2)
         )
         m = builder.build()
-        self.assertEqual(len(m.rest), 8)
-        np.testing.assert_array_equal(m.data["tri_indices"][2:], self.faces + 4)
+        self.assertEqual(len(_host(m.rest)), 8)
+        np.testing.assert_array_equal(_host(m.data.tri_indices)[2:], self.faces + 4)
         np.testing.assert_allclose(
-            m.data["tri_materials"][2:], m.data["tri_materials"][:2] * 2
+            _host(m.data.tri_materials)[2:], _host(m.data.tri_materials)[:2] * 2
         )
         np.testing.assert_array_equal(
-            m.data["particle_flags"], [0, 1, 1, 1, 1, 1, 1, 1]
+            _host(m.data.particle_flags), [0, 1, 1, 1, 1, 1, 1, 1]
         )
-        np.testing.assert_array_equal(m.planes, [[0, 0, 1, -1]])
-        self.assertEqual(np.count_nonzero(m.data["edge_indices"][:, 1] == -1), 8)
+        np.testing.assert_array_equal(_host(m.planes), [[0, 0, 1, -1]])
+        self.assertEqual(np.count_nonzero(_host(m.data.edge_indices)[:, 1] == -1), 8)
         m.validate()
 
     def test_ownership_and_contact_separation(self):
@@ -99,11 +108,11 @@ class ShellApiChecks(unittest.TestCase):
         self.q[:] = 5
         self.faces[:] = 0
         a.rest[:] = 9
-        a.data["tri_materials"][:] = 0
+        a.data.tri_materials[:] = 0
         a.contact.radius = 0.009
         b = builder.build(contact=contact)
-        self.assertEqual(b.rest[0, 0], 0)
-        self.assertGreater(b.data["tri_materials"][0, 0], 0)
+        self.assertEqual(_host(b.rest)[0, 0], 0)
+        self.assertGreater(_host(b.data.tri_materials)[0, 0], 0)
         self.assertEqual(b.contact.radius, 0.0005)
         self.assertEqual(b.contact.damping, 0)
         self.assertEqual(contact.radius, 0.0005)
@@ -113,18 +122,26 @@ class ShellApiChecks(unittest.TestCase):
         self.assertEqual(ShellMaterial(**params), self.material)
         m = self.material.create_model(self.q, self.faces)
         cm = m.to_length_unit("cm")
-        np.testing.assert_array_equal(cm.data["particle_mass"], m.data["particle_mass"])
-        np.testing.assert_array_equal(cm.data["tri_materials"], m.data["tri_materials"])
+        np.testing.assert_array_equal(
+            _host(cm.data.particle_mass), _host(m.data.particle_mass)
+        )
+        np.testing.assert_array_equal(
+            _host(cm.data.tri_materials), _host(m.data.tri_materials)
+        )
         np.testing.assert_allclose(
-            cm.data["edge_bending_properties"], m.data["edge_bending_properties"] * 100
+            _host(cm.data.edge_bending_properties),
+            _host(m.data.edge_bending_properties) * 100,
         )
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "model.npz"
             cm.save(path)
             loaded = Model.load(path)
             self.assertEqual(loaded.length_unit, "cm")
-            for key in cm.data:
-                np.testing.assert_array_equal(loaded.data[key], cm.data[key])
+            expected = vars(cm.data)
+            actual = vars(loaded.data)
+            self.assertEqual(actual.keys(), expected.keys())
+            for key, value in expected.items():
+                np.testing.assert_array_equal(_host(actual[key]), _host(value))
 
     def test_material_validation(self):
         for p in (

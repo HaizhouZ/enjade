@@ -4,15 +4,22 @@
 import argparse
 import copy
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "scripts"]
 import numpy as np
 from grasp_input import load_input, save_run_config, sha256
+
+from vertex_lab.common.runtime import Tensor
 from vertex_lab.model.body_model import BodyModel
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
+
+
+def _host(value):
+    """Explicit export for the independent host-side oracle."""
+    return value.numpy() if isinstance(value, Tensor) else value
 
 
 def build(gap_mm=0.85):
@@ -21,35 +28,39 @@ def build(gap_mm=0.85):
     cloth = np.flatnonzero(group == 0)
     np.testing.assert_array_equal(cloth, np.arange(len(cloth)))
     model = source.clone()
-    model.rest = source.rest[cloth].copy()
+    source_data = vars(source.data)
+    model_data = vars(model.data)
+    model.rest = _host(source.rest)[cloth].copy()
     for key in ("particle_mass", "particle_flags"):
-        model.data[key] = source.data[key][cloth].copy()
+        model_data[key] = source_data[key][cloth].copy()
     for prefix in ("tri", "tet", "edge"):
-        topology = source.data[prefix + "_indices"]
+        topology = _host(source_data[prefix + "_indices"])
         mask = (group[np.maximum(topology, 0)] == 0).all(1)
-        for key, value in source.data.items():
+        for key, value in source_data.items():
             if key.startswith(prefix + "_"):
-                model.data[key] = value[mask].copy()
-                np.testing.assert_array_equal(model.data[key], source.data[key][mask])
+                model_data[key] = value[mask].copy()
+                np.testing.assert_array_equal(
+                    _host(model_data[key]), _host(source_data[key])[mask]
+                )
     model.validate()
     bodies, groups = [], [np.zeros(len(cloth), np.int32)]
     for side in (1, 2):
         vertices = np.flatnonzero(group == side)
-        masses = source.data["particle_mass"][vertices].astype(float)
-        points = source.rest[vertices].astype(float)
+        masses = _host(source.data.particle_mass)[vertices].astype(float)
+        points = _host(source.rest)[vertices].astype(float)
         mass = masses.sum()
         center = (points * masses[:, None]).sum(0) / mass
         r = points - center
         inertia = np.eye(3) * np.sum(masses * np.sum(r * r, axis=1))
         inertia -= (r * masses[:, None]).T @ r
-        faces = source.data["tri_indices"]
+        faces = _host(source.data.tri_indices)
         faces = faces[(group[faces] == side).all(1)]
         surface = np.unique(faces)
         remap = np.full(len(group), -1, np.int32)
         remap[surface] = np.arange(len(surface))
         bodies.append(
             BodyModel(
-                source.rest[surface].astype(float) - center,
+                _host(source.rest)[surface].astype(float) - center,
                 remap[faces],
                 mass,
                 inertia,
@@ -110,8 +121,11 @@ def metrics(world, group, patch, frame):
     q, scale = world.positions(), world.model.units_per_meter
     contacts = world.contact_snapshot()
     ids = contacts["ids"]
-    groups = group[np.maximum(ids, 0)]
-    mask = (contacts["keys"][:, 0] < 2) & (groups.min(1) == 0) & (groups.max(1) > 0)
+    groups = np.where(ids >= 0, group[np.maximum(ids, 0)], -1)
+    participating = contacts["weights"] != 0
+    mask = ((groups == 0) & participating).any(1) & ((groups > 0) & participating).any(
+        1
+    )
     groups = groups[mask]
     weights, normals = contacts["weights"][mask], contacts["normals"][mask]
     lam = contacts["lam"][mask] / scale
@@ -127,7 +141,9 @@ def metrics(world, group, patch, frame):
         normal_force_sum_N=[float(fn[groups.max(1) == side].sum()) for side in (1, 2)],
         cloth_contact_force_N=(cloth_weight[:, None] * lam).sum(0).tolist(),
         body_target_error_mm=float(
-            abs(world.body_pose[:, :3] - world.body_target[:, :3]).max().item()
+            np.abs(
+                world.body_pose.numpy()[:, :3] - world.body_target.numpy()[:, :3]
+            ).max()
             * 1000
             / scale
         ),
@@ -136,7 +152,7 @@ def metrics(world, group, patch, frame):
 
 
 def stretch_metrics(model, q):
-    tri = model.data["tri_indices"]
+    tri = _host(model.data.tri_indices)
     edges = np.unique(
         np.sort(
             np.concatenate([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]]), axis=1
@@ -144,7 +160,9 @@ def stretch_metrics(model, q):
         axis=0,
     )
     q = np.asarray(q)
-    rest = np.linalg.norm(model.rest[edges[:, 0]] - model.rest[edges[:, 1]], axis=1)
+    rest = np.linalg.norm(
+        _host(model.rest)[edges[:, 0]] - _host(model.rest)[edges[:, 1]], axis=1
+    )
     stretch = np.linalg.norm(q[:, edges[:, 0]] - q[:, edges[:, 1]], axis=2) / rest
     return dict(
         max_cloth_edge_stretch=float(stretch.max()),
@@ -171,16 +189,16 @@ def main():
     save_run_config(args.output, model, motion, identity, args)
     print(identity["input_changes"], flush=True)
     sim = Simulation(
-        [model], dt=args.dt, sweeps=args.outer, cache_capacity=args.cache_capacity
+        [model], dt=args.dt, sweeps=args.outer, cache_capacity=args.cache_capacity,
+        solver_options=SolverSettings(inner=args.inner, residual_forwarding=True),
     )
-    install_dual_state_local_pcg(sim, args.inner, residual_forwarding=True)
     sim.enable_graph()
     world = sim.worlds[0]
     group = motion["group"]
     patch = (
         (group == 0)
-        & (abs(model.rest[:, 0] / model.units_per_meter - 0.22) <= 0.01)
-        & (abs(model.rest[:, 1] / model.units_per_meter + 0.175) <= 0.01)
+        & (abs(_host(model.rest)[:, 0] / model.units_per_meter - 0.22) <= 0.01)
+        & (abs(_host(model.rest)[:, 1] / model.units_per_meter + 0.175) <= 0.01)
     )
     assert np.asarray(patch).any()
     q, poses = [world.positions()], [world.body_pose.numpy().copy()]
@@ -230,7 +248,7 @@ def main():
         frames=len(rows),
         requested_frames=args.frames,
         cloth_vertices=model.soft_vertex_count,
-        body_vertices=len(model.rest) - model.soft_vertex_count,
+        body_vertices=len(_host(model.rest)) - model.soft_vertex_count,
         outer=args.outer,
         inner=args.inner,
         rf=True,

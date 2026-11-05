@@ -8,7 +8,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model.model import Model
+from vertex_lab.model.scene import Model
 from vertex_lab.solver.runtime import Simulation
 
 
@@ -31,7 +31,6 @@ def metrics(w, motion, rest_volume, frame):
     contacts = w.contact_snapshot()
     count = len(contacts["keys"])
     ids = contacts["ids"]
-    ids = np.where(ids >= 0, w.storage_order[np.maximum(ids, 0)], -1)
     weight, normal = contacts["weights"], contacts["normals"]
     groups = group[np.maximum(ids, 0)]
     cross = (ids.min(1) >= 0) & (groups.min(1) == 0) & (groups.max(1) > 0)
@@ -71,7 +70,7 @@ def metrics(w, motion, rest_volume, frame):
         max_root_error_m=float(
             abs(
                 q[motion["roots"]]
-                - w.target.cpu().numpy()[w.public_order][motion["roots"]]
+                - w.target.numpy()[motion["roots"]]
             ).max()
             / scale
         ),

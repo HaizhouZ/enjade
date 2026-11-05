@@ -3,13 +3,16 @@
 
 import json
 import sys
+
 import numpy as np
+
 from vertex_lab.common import runtime as rt
 
 sys.path.insert(0, "src")
-from vertex_lab.common.fields import Field
+from dat_fixture import prepare_pairs_program, propagation
+
 from vertex_lab.aot.backend import jit
-from vertex_lab.contact.dat_accept import pairs_program, vectors_program, relax_program
+from vertex_lab.common.fields import Field
 
 
 def run(worlds, positions, displacement, pairs, cap_at=None):
@@ -44,10 +47,8 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
     next_.copy_(caps)
     factors = rt.zeros_like(previous)
     body_factor = rt.ones((worlds, 1), device="cuda")
-    table = rt.zeros((worlds, 1, 22), device="cuda")
     status = rt.zeros((worlds, 3), dtype=rt.int32, device="cuda")
-    kernels = {p: jit(pairs_program)(p) for p in (True, False)}
-    reset = jit(vectors_program)("reset")
+    prepare = jit(prepare_pairs_program)()
     active = rt.empty((worlds, capacity), dtype=rt.int32, device="cuda")
     active_count = rt.zeros(worlds, dtype=rt.int32, device="cuda")
     pair_args = (
@@ -63,51 +64,27 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
         active,
         active_count,
     )
-    vector_args = (
-        integers,
-        F,
-        D,
-        curve,
-        table,
-        previous,
-        next_,
-        caps,
-        factors,
-        body_factor,
-        active_count,
-        rt.zeros((worlds, 1, 7), device="cuda"),
-        rt.zeros((worlds, 1, 6), device="cuda"),
-        0,
+    prepare(*pair_args, 1)
+    first = next_.clone()
+    values = dict(
+        I=integers,
+        F=F,
+        Coefficients=coefficients,
+        Previous=previous,
+        Next=next_,
+        Caps=caps,
+        Active=active,
+        ActiveCount=active_count,
+        Factors=factors,
+        BodyFactors=body_factor,
+        Count=rt.tensor(np.tile([len(pairs), 0, 0], (worlds, 1)).astype(np.int32)),
+        jobs=8,
     )
-    fused = jit(relax_program)()
-    fused_previous = rt.empty_like(previous)
-    fused_next = rt.empty_like(next_)
-    first_alpha = None
     traces = []
     for iteration in range(8):
-        if iteration:
-            reset(*vector_args)
-        kernels[iteration == 0](*pair_args, 1)
-        if iteration == 0:
-            first_alpha = next_.clone()
-        fused_next.copy_(first_alpha)
-        fused_previous.zero_()
-        fused(
-            integers,
-            F,
-            coefficients,
-            fused_previous,
-            fused_next,
-            caps,
-            active,
-            active_count,
-            factors,
-            body_factor,
-            iteration + 1,
-        )
-        assert np.array_equal(np.asarray(fused_next), np.asarray(next_)), (
-            "Fused pass changed the acceptance"
-        )
+        next_.copy_(first)
+        propagate, _ = propagation(values, iteration + 1)
+        propagate()
         alpha = next_.numpy().astype(float)
         if traces:
             assert np.all(alpha >= traces[-1])
@@ -139,7 +116,7 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
                 )
                 assert np.all(sep >= -1e-12), (iteration, row, sep)
         traces.append(alpha)
-    assert not bool(np.asarray(status).any())
+    assert not bool(status.numpy().any())
     return traces
 
 
@@ -167,14 +144,28 @@ def check_rounding():
     nxt = rt.ones_like(old)
     active = rt.tensor(np.tile(np.arange(capacity, dtype=np.int32), (worlds, 1)))
     count = rt.full((worlds,), capacity, dtype=rt.int32, device="cuda")
-    zero = rt.zeros((worlds, n, 3), device="cuda")
-    curve = rt.zeros((worlds, 1, 5), device="cuda")
-    geom = rt.zeros((worlds, capacity, 10), device="cuda")
-    status = rt.zeros((worlds, 3), dtype=rt.int32, device="cuda")
-    kernel = jit(pairs_program)(False)
+    factors = rt.zeros((worlds, n), device="cuda")
+    values = dict(
+        I=i,
+        F=ff,
+        Coefficients=cc,
+        Previous=old,
+        Next=nxt,
+        Caps=rt.ones_like(old),
+        Active=active,
+        ActiveCount=count,
+        Factors=factors,
+        BodyFactors=rt.ones((worlds, 1)),
+        Count=rt.tensor(np.tile([capacity, 0, 0], (worlds, 1)).astype(np.int32)),
+        jobs=8,
+    )
+    step, _ = propagation(values, 2)
+    nxt.zero_()
     max_error = 0.0
-    for _ in range(6):
-        before = old.numpy().astype(float)
+    from tests.motosim.check_dat_refine import oracle as directed_oracle
+
+    for iteration in range(6):
+        before = nxt.numpy().astype(float)
         oracle = np.ones_like(before)
         for h in range(4):
             a, b = h // 2, 2 + h % 2
@@ -192,14 +183,15 @@ def check_rounding():
             for w in range(worlds):
                 np.minimum.at(oracle[w], ids[ca[w] < 0, a], bound[w, ca[w] < 0])
                 np.minimum.at(oracle[w], ids[cb[w] < 0, b], bound[w, cb[w] < 0])
-        kernel(i, ff, zero, curve, geom, cc, old, nxt, status, active, count, 1)
+        if iteration == 0:
+            nxt.copy_(directed_oracle(values, 1))
+        else:
+            step()
         actual = nxt.numpy().astype(float)
         assert np.all(actual <= oracle + 1e-15)
         assert np.all(actual >= before)
         max_error = max(max_error, float(np.max(oracle - actual)))
         np.testing.assert_allclose(actual, oracle, rtol=5e-7, atol=1e-15)
-        old.copy_(nxt)
-        nxt.fill_(1)
     return dict(
         worlds=worlds,
         constraints=worlds * capacity * 4,

@@ -9,7 +9,7 @@ import sys
 sys.path[:0] = ["src", "scripts"]
 import numpy as np
 from PIL import Image, ImageDraw
-from vertex_lab.model.model import Model
+from vertex_lab.model.scene import Model
 from vertex_lab.model.body_model import rotation
 from render_grasp_iterations import font
 

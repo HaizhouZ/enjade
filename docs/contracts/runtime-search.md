@@ -2,7 +2,7 @@
 
 ## DAT 候选
 
-PCG 的实际 trial-anchor 运动由 [动态半径 DAT](dynamic-radius-dual-local-pcg-experiment.md) 覆盖。候选几何生成和相对运动接受共用当前 anchor 与提议。
+PCG 的实际 trial-anchor 运动由 [动态半径 DAT](dynamic-radius-dat.md) 覆盖。候选几何生成和相对运动接受共用当前 anchor 与提议。
 
 ## 力接触搜索
 
@@ -12,9 +12,13 @@ VT/EE最近点及分离向量在共同局部原点下以FP32计算，避免重�
 
 物理预测进行初次 BVH refit/query。每轮设备 coverage 检查标记逃出缓存覆盖的顶点，仅重查受影响的 primitive，并保留未受影响 pair；不会每 sweep 无条件重做全量 broadphase。
 
-搜索最终缓存按 primary 分组，由现有 GroupedCache 拥有固定容量页池。每页16行，每行16B（分离轴三分量的原始位和 secondary ID），primary 存在页元数据；身份不再借用行内位。缓存总有效行数仍受原容量 P 限制，页池最多 ceil(P/16)+G 页，容纳 G 个组的尾页碎片。所有存储在 capture 前分配并进入 snapshot/reset。
+搜索最终缓存按 primary 分组，由SearchCache直接拥有固定容量页池。每页16行，每行16B（分离轴三分量的原始位和 secondary ID），primary 存在页元数据；身份不再借用行内位。缓存总有效行数仍受原容量 P 限制，页池最多 ceil(P/16)+G 页，容纳 G 个组的尾页碎片。所有存储在 capture 前分配并进入 snapshot/reset。
 
 每组记录覆盖两侧全部端点的1024桶依赖位。当前脏顶点映射到相同桶；交集为空才允许跳过旧行读取，桶冲突仅增加工作。交集非空时逐 pair 使用原四端点 dirty 判定，原轴位不变。新查询命中此前 clean 组时保留该组全部旧行，再重新发布该组。未变组的页和行原位不动。强制重建清空全部组和页池；释放与分配之间保留原 prefix 两阶段的设备发布边界。容量耗尽显式失败，不截断、不保留过期 pair、不扩大半径。
+
+当前脏顶点的1024桶位图在已有coverage发布阶段每world生成一次，后续所有
+缓存工作块复用同一32字位图，不分别重读全部顶点构造相同结果。不新增launch，
+保留逐pair脏判定及组依赖位的原映射；位图是每次发布覆写的scratch。
 
 当前候选每轮遍历全部有效缓存页，按实时坐标执行原分离轴筛选，再进行精确 AL 几何、历史与 DAT reference 准备。位掩码仅加速缓存失效判断，不能跳过当前几何筛选。
 
@@ -22,20 +26,10 @@ VT/EE最近点及分离向量在共同局部原点下以FP32计算，避免重�
 
 队列与 scratch 在 graph capture 前分配；没有动态设备分配、无限自旋或截断接触兜底。[完整阶段](dual-state-local-pcg.md)
 
-2026-10-09 scheduling: stackless traversal may load the adjacent escape/leaf
-metadata together before AABB arithmetic, overlapping the next-node dependency
-with the existing comparisons. Node traversal, pruning arithmetic, candidate
-identities and overflow behavior must remain unchanged. No extra BVH build,
-expanded query region, materialized candidate set or scene specialization.
-
 EE query scheduling uses actual BVH preorder leaf order. VT scheduling and
-unordered EE ownership follow the query-order contract below. Bounds, dirty
-eligibility and persistent directed identities retain their original semantics.
-
-Adjacent lanes query adjacent primitives within one subtree, preserving VT8/EE2
-logical subdivision. Bounds remain the existing24B layout, loaded as three aligned
-64-bit pairs before original scalar comparisons; no packed-node conversion or
-extra global copy. This scheduling does not change candidate predicates.
+unordered EE ownership follow the query-order contract below. Runtime traversal
+uses the GPU-prepared eight-child view and subgroup-local stack described below.
+Cartesian bounds retain their existing 24-byte layout; no bound repacking pass.
 
 Query inputs (geometry, packed topology/material views and BVH bounds) are
 read-only during each query launch; only candidate outputs and overflow counters
@@ -63,24 +57,14 @@ No additional buffer or conversion pass is permitted. The historical AOT symbol
 `query_grow_warp_program` remains an ABI name; its current default implementation
 has independent ancestor walks, not same-node warp aggregation.
 
-2026-10-10 query execution: resolve initial query ordering and disjoint subtree
-entry/escape ranges during topology preparation. The resulting per-tree integer
-QueryPlan contains each original VT surface vertex / EE preorder leaf exactly
-once and VT8/EE2 subtree ranges. EE query rows additionally store one plus their
-preorder leaf-node index in the second integer column. Tree topology, query
-identities and subtree ranges remain immutable during simulation and may share
-preparation across matching worlds.
-Runtime traversal still evaluates the current bounds, dirty flags, motion,
-ownership and overflow conditions. Persistent directed candidate eligibility is unchanged.
-
-VT queries place eight independent worlds in adjacent lanes, retaining separate
-world pointers/counters and guarding inactive tail worlds before any reads.
-EE retains adjacent primitive lanes within a world. VT uses64 threads, EE128;
-each primitive has one fixed layout with runtime grid extents. A single-world VT retains primitive-lane
-ownership. This is one fixed program per primitive/curved operation, not an
-executable per scene/world count. No software work queue or extra GPU launch.
-Canonical contact ordering retains deterministic downstream state. Require
-masked-tail and nonidentical-world pair oracles plus full trajectory comparisons.
+QueryPlan supplies immutable primitive ordering and the EE preorder leaf-node
+index. Its prepared subtree-range suffix is not consumed by wide traversal.
+Each subgroup owns one query in one world; the grid has a separate world axis.
+All lanes in an eight-thread subgroup participate in its masked synchronizations.
+Inactive tail groups do not read geometry. One program per primitive/curved/analytic
+specialization handles runtime scene and world extents. No software work queue or
+additional runtime query launch. Require heterogeneous-world, tail and trajectory
+checks in addition to candidate coverage.
 
 ## Query order and symmetric EE traversal
 
@@ -93,9 +77,8 @@ Prepare the VT execution permutation once with topology, without per-outer
 sorting or a new executable per scene/world count. Leaf ownership and the
 matching EE permutation remain fixed with the prepared topology.
 
-For EE, each query owns only leaves after its own leaf in preorder. Clip each
-disjoint subtree interval's start to the node immediately following that leaf;
-the entire earlier prefix is excluded without extra per-node rank loads. Traverse
+For EE, each query owns only leaves after its own leaf in preorder. Reject a child whose escape index is no later than the query leaf plus one;
+the entire earlier prefix is excluded using the existing node metadata. Traverse
 using the query leaf's cached conservative bound. Grow/refit must finish first,
 so this bound contains the current swept edge. Publish unordered leaf-node pairs into the existing 8-byte-per-pair scratch.
 In the existing pair-filter kernel, two independent lanes evaluate
@@ -110,7 +93,8 @@ endpoint constraints remain unchanged. This eliminates reversed tree walks, not
 one side of a physical constraint. Persistent capacity checks count original directed rows. Scratch capacity checks
 count unordered cached-bound pairs; these are conservative and may include pairs
 rejected in both directions. Scratch overflow still fails explicitly, never
-truncates. No additional buffer or launch is introduced.
+truncates. Symmetry adds no additional pair buffer or launch. The wide topology and DOP
+storage are owned by the bound representation below.
 VT has no same-set symmetry and retains its directed traversal. Empty and single
 leaf trees, arbitrary leaf identities, asymmetric cached bounds and dirty updates
 on either side must pass an exhaustive directed candidate oracle.
@@ -131,7 +115,7 @@ GPU topology preparation may fuse bounded subtree sorting and refit-map output i
 
 At each forced frame-start refresh, refit swept leaf bounds in the existing
 preorder tree and union internal bounds through the prepared bottom-up levels.
-The final level also clears the query count. Subsequent outer iterations grow
+Refit clears the query count before the subsequent query. Subsequent outer iterations grow
 only dirty coverage using the existing small-tree shared schedule or large-tree
 ancestor schedule. Queries run after bound updates complete. Physical candidate
 identities, directed predicates, history, capacity checks and failure behavior
@@ -142,3 +126,52 @@ or topology snapshot buffers are allocated or launched. The initialization-only
 Morton ordering for isolated VT queries remains part of GPU preparation. Verify
 refit and both grow schedules against independent bounds/dirty oracles, directed
 query coverage on heterogeneous worlds, and the complete Franka 2fold trajectory.
+
+## Production BVH8 and leaf 18-DOP (authorized 2026-10-26)
+
+Retain the GPU median/preorder topology, physical leaf identities, query order,
+coverage guards, directed cache, forced-refit and monotone dirty-grow semantics.
+Prepare an immutable eight-child view on GPU by collapsing three binary levels.
+Each eight-thread subgroup queries one primitive; siblings share its projections
+and a bounded shared traversal stack. Start from the root; reject clean-clean
+subtrees before geometry. No traversal-front cache or new candidate identity.
+
+Internal bounds remain Cartesian AABBs. Leaf bounds additionally cache min/max
+supports on six face diagonals. Forced refit resets them; dirty leaf updates union
+new swept support into stored support in the existing update launch. Unchanged
+leaves retain support. These arrays participate in snapshots/reset. Internal
+AABB updates continue to reuse existing dirty ancestor processing; no diagonal
+internal propagation. All geometry uses FP32 with outward error margins.
+
+Projection includes both motion endpoints and the curvature envelope. Analytic
+shape proxies project their already conservative swept Cartesian bounds. Query
+projections are computed once and shared by siblings. EE unordered traversal uses
+both cached leaf envelopes; the unchanged pair filter separately restores the
+two directed predicates. DOP rejects only certified separated swept envelopes
+with physical radius and cache slack projected conservatively. It may remove
+false-positive cache admissions but must retain all physical near/swept pairs.
+
+Keep ownership, rest exclusions, capacity failures, force/refresh gates and the
+existing narrowphase unchanged. Append surviving pairs directly to existing
+scratch; no additional screening list or runtime launch. GPU-only preparation
+and multiworld-specific data remain correctly indexed. Changes to numerical
+acceptance or the block DAT solver are outside this search optimization.
+
+The median tree has at most 31 binary levels for signed32-bit node indices; its
+collapsed depth is at most11, so an80-entry subgroup stack covers 7*11+1 pending
+nodes. Explicit overflow still reports failure. Empty and singleton trees retain
+all defined coverage and query semantics.
+
+Immutable wide topology stores sibling node IDs and signed tags in two contiguous
+eight-element lanes. A nonnegative tag is the primitive ID of a leaf, whose escape
+index is node+1; a negative tag is -escape-1 for an internal node. GPU preparation
+fills them together;
+runtime query does not chase binary metadata for each child. Node IDs, visit
+order and eligibility are unchanged. Leaf diagonal comparisons load each axis's
+adjacent lower/upper bounds as a
+vector pair; all surviving pairs still pass all six axes.
+No new update/copy launch or candidate list is introduced.
+
+分组依赖位图由主几何与对侧几何的顶点桶并集组成。已有旧页回收阶段清零位图，分配阶段对非空分组一次写入主三角片三个顶点或主边两个顶点；随后scatter仅合并对侧顶点。分配与scatter沿用原kernel顺序，分组主几何位仅由独占分组线程写入，无新阶段、无额外全局同步；空分组位图仍为零。最终位图与逐候选四顶点OR逐位一致。
+
+依赖位图的清零融合到已有旧页回收阶段：每warp独占一个变动分组，每lane清一个32-bit字。原分配阶段的单线程32次跨步清零删除；强制commit中的重复清零也删除。原kernel顺序保证新主几何位写入前已清零，未变化分组不改写。

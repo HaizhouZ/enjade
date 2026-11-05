@@ -2,20 +2,22 @@
 
 # ruff: noqa: E402
 import argparse
-from contextlib import ExitStack
 import json
-from pathlib import Path
 import sys
+from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path[:0] = ["src", "examples"]
-import numpy as np
 import franka_cloth as fixture
+import numpy as np
+
 from vertex_lab.common import runtime as gpu
-from vertex_lab.model.model import cloth
-from vertex_lab.model.control import JointTrajectory, RecordedJointTrajectory
+from vertex_lab.model.trajectory import JointTrajectory, RecordedJointTrajectory
+from vertex_lab.model.scene import cloth
+from vertex_lab.solver.dual_state_step import DualStateSolve
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def forbidden(*args, **kwargs):
@@ -32,11 +34,9 @@ def sealed_launch(run, steps):
             (gpu, "synchronize"),
             (Simulation, "step"),
             (Simulation, "_advance"),
-            (type(run), "_frame"),
         ):
             stack.enter_context(patch.object(owner, name, forbidden))
-        if run.controller is not None:
-            stack.enter_context(patch.object(type(run.controller), "apply", forbidden))
+        stack.enter_context(patch.object(DualStateSolve, "advance", forbidden))
         stack.enter_context(patch.object(gpu.Tensor, "copy_", forbidden))
         run.launch(steps)
 
@@ -49,7 +49,7 @@ def check_lifecycle():
     sealed_launch(run, 3)
     sealed_launch(run, 5)
     assert run.result() == dict(completed=8, remaining=0, error=0, failed_frame=0)
-    assert np.isfinite(run.records[0]["positions"].numpy()).all()
+    assert np.isfinite(run.records[0].positions.numpy()).all()
     sealed_launch(run, 1)
     assert run.result() == dict(completed=8, remaining=1, error=64, failed_frame=9)
     sealed_launch(run, 1)
@@ -69,9 +69,8 @@ def check_lifecycle():
         raise AssertionError("Reset must invalidate old device run")
     run = sim.capture_run(record=3)
     # Invalid state must stop on device, without running subsequent frames.
-    sim.runtime_batches[0].nonlocal_step.trial.fill_(float("nan"))
-    # Prediction overwrites trial, so inject the committed physical state.
-    sim.worlds[0].args[2].fill_(float("nan"))
+    # Inject the committed physical state; prediction overwrites trial state.
+    sim.worlds[0].position_data.fill_(float("nan"))
     sealed_launch(run, 3)
     status = run.result()
     assert status["error"] and status["completed"] == 0 and status["failed_frame"] == 1
@@ -83,9 +82,7 @@ def check_nested_worlds():
     reference = Simulation(
         [model.clone(), model.clone()], sweeps=3, substeps=2, cache_capacity=4096
     )
-    install_dual_state_local_pcg(
-        reference, 5, residual_forwarding=True, outer_atol=1e-3
-    )
+    reference.install_pcg(SolverSettings(inner=5, residual_forwarding=True, outer_atol=1e-3))
     reference.enable_graph()
     for _ in range(5):
         reference.step()
@@ -98,7 +95,7 @@ def check_nested_worlds():
             batch_execution=execution,
             cache_capacity=4096,
         )
-        install_dual_state_local_pcg(sim, 5, residual_forwarding=True, outer_atol=1e-3)
+        sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True, outer_atol=1e-3))
         run = sim.capture_run()
         producer, consumer = gpu.Stream(), gpu.Stream()
         with gpu.stream(producer):
@@ -126,7 +123,8 @@ def check_controller(sim, model):
         pose[:, 3:] /= np.linalg.norm(pose[:, 3:], axis=1, keepdims=True)
         sim.worlds[0].body_pose.copy_(pose)
         clock[1] = frame - 1
-        controller.apply()
+        for call in controller:
+            call()
         actual = sim.worlds[0].joint_control.numpy()[:, :3]
         reference = np.column_stack(
             (
@@ -139,7 +137,14 @@ def check_controller(sim, model):
                 fixture.gravity_efforts(model, pose),
             )
         ).astype(np.float32)
-        np.testing.assert_allclose(actual, reference, rtol=2e-6, atol=2e-6)
+        np.testing.assert_allclose(actual[:, 0], reference[:, 0], rtol=2e-6, atol=2e-6)
+        # Velocity differences subtract two float32 interpolated positions before
+        # dividing by dt, so their absolute roundoff grows as eps / dt.
+        velocity_roundoff = 4 * np.finfo(np.float32).eps / sim.dt
+        np.testing.assert_allclose(
+            actual[:, 1], reference[:, 1], rtol=2e-6, atol=velocity_roundoff
+        )
+        np.testing.assert_allclose(actual[:, 2], reference[:, 2], rtol=2e-6, atol=2e-6)
     targets = rng.normal(0, 0.2, (8, len(model.joints)))
     for gravity in (False, True):
         for velocity in (False, True):
@@ -152,7 +157,8 @@ def check_controller(sim, model):
                 before[:, 2] = np.float32(0.29)
                 sim.worlds[0].joint_control.copy_(before)
                 clock[1] = frame - 1
-                recorded.apply()
+                for call in recorded:
+                    call()
                 expected = before.copy()
                 expected[:, 0] = targets[frame]
                 if velocity:
@@ -167,9 +173,10 @@ def check_controller(sim, model):
                 )
             before = sim.worlds[0].joint_control.numpy()
             clock[1] = len(targets) - 1
-            recorded.apply()
+            for call in recorded:
+                call()
             np.testing.assert_array_equal(sim.worlds[0].joint_control.numpy(), before)
-            status = sim.runtime_batches[0].storage["count"]
+            status = sim.runtime_batches[0].integration.status
             assert status.numpy()[0, 2] & 2
             status[:, 2:].zero_()
     invalid_targets = targets.copy()
@@ -189,9 +196,10 @@ def check_controller(sim, model):
     invalid = JointTrajectory(
         [0.0, 0.0], [fixture.targets(0), fixture.targets(0)], gravity_compensation=True
     )
-    invalid.bind(sim, clock).apply()
-    assert sim.runtime_batches[0].storage["count"].numpy()[0, 2] & 2
-    sim.runtime_batches[0].storage["count"][:, 2:].zero_()
+    for call in invalid.bind(sim, clock):
+        call()
+    assert sim.runtime_batches[0].integration.status.numpy()[0, 2] & 2
+    sim.runtime_batches[0].integration.status[:, 2:].zero_()
     print(
         "PASS GPU keyframes/recorded targets, velocity preservation, bounds, "
         "finite inputs and tree gravity oracle",
@@ -202,13 +210,24 @@ def check_controller(sim, model):
 def check_franka(output):
     model, metadata = fixture.build(45)
     sim = Simulation([model], dt=1 / 120, sweeps=20)
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     check_controller(sim, model)
     run = sim.capture_run(controller=fixture.trajectory(), record=420)
     sealed_launch(run, 420)
     status = run.result()
     assert status == dict(completed=420, remaining=0, error=0, failed_frame=0), status
-    record = {name: value.numpy() for name, value in run.records[0].items()}
+    recording = run.records[0]
+    record = {
+        "positions": recording.positions.numpy(),
+        "poses": recording.poses.numpy(),
+        "controls": recording.controls.numpy(),
+        "joint_states": recording.joint_states.numpy(),
+        "joint_errors": recording.joint_errors.numpy(),
+        "body_loads": recording.body_loads.numpy(),
+        "body_forces": recording.body_forces.numpy(),
+        "body_contacts": recording.body_contacts.numpy(),
+        "plane_load": recording.plane_load.numpy(),
+    }
     assert all(np.isfinite(value).all() for value in record.values())
     q = record["positions"][:, : model.soft_vertex_count]
     assert q[:, :, 2].min() >= -2e-5
@@ -221,7 +240,7 @@ def check_franka(output):
     active = np.count_nonzero(contacts["weights"], axis=1) > 1
     ids = contacts["ids"][active]
     owners = np.where(
-        ids >= 0, model.data["vertex_body"].numpy()[np.maximum(ids, 0)], -2
+        ids >= 0, model.data.vertex_body.numpy()[np.maximum(ids, 0)], -2
     )
     loads = np.maximum(
         0, np.einsum("ij,ij->i", contacts["lam"][active], contacts["normals"][active])

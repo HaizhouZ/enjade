@@ -6,17 +6,18 @@ captures inputs at the requested query. No recorded physical state is replayed.
 
 # ruff: noqa: E402
 import argparse
-from pathlib import Path
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path[:0] = ["src", "tests/performance"]
 from profile_scenes import load_case
+
 from vertex_lab.aot.dispatch import runtime_library
 from vertex_lab.aot.library import NativeKernel
 from vertex_lab.common import runtime as gpu
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def main():
@@ -31,7 +32,7 @@ def main():
     args = parser.parse_args()
     model, metadata, controller = load_case("franka_2fold")
     sim = Simulation([model], dt=metadata["dt"], sweeps=metadata["outer"])
-    install_dual_state_local_pcg(sim, metadata["inner"], residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=metadata["inner"], residual_forwarding=True))
     run = sim.capture_run(controller=controller)
     if args.frame > 1:
         run.launch(args.frame - 1)

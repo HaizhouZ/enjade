@@ -3,17 +3,17 @@
 # ruff: noqa: E402
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 import numpy as np
 from check_rigid import box
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.model.primitive import ConvexPolyhedron
-from vertex_lab.model.model import Model
+
+from vertex_lab.model.scene import Model
+from vertex_lab.model.primitive import ConvexPolyhedron, Primitive
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def main():
@@ -84,7 +84,7 @@ def main():
         sweeps=10,
         cache_capacity=4096,
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     sim.enable_graph()
     path = []
     for _ in range(args.frames):
@@ -100,7 +100,7 @@ def main():
     for w in sim.worlds[1:]:
         assert np.array_equal(w.body_pose.numpy(), sim.worlds[0].body_pose.numpy())
     if args.replay:
-        from state_snapshot import snapshot, restore
+        from state_snapshot import restore, snapshot
 
         saved = snapshot(sim)
         for _ in range(5):
@@ -114,7 +114,7 @@ def main():
                 "graph replay changed body state"
             )
         sim.reset()
-        install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+        sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
         sim.enable_graph()
         for frame in range(args.frames):
             sim.step()

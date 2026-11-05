@@ -2,17 +2,27 @@
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import tilelang.language as T
-from vertex_lab.common import runtime as rt
 
 from vertex_lab.aot.backend import jit
-from vertex_lab.contact.arguments import ShapeState
-from vertex_lab.contact.shape import pair_distance
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.primitive import ConvexPolyhedron, Primitive, pack_shapes
+from vertex_lab.common import runtime as rt
+from vertex_lab.contact.views import ShapeStateData
+from vertex_lab.contact.geometry import pair_distance
+from vertex_lab.model.body_model import BodyModel, rotation
+from vertex_lab.model.primitive import ConvexPolyhedron, Primitive
+from vertex_lab.model.scene import Model
+
+
+def shape_state(shapes, data, triangles, positions, pose):
+    state = ShapeStateData()
+    state.shapes = shapes
+    state.data = data
+    state.triangles = triangles
+    state.positions = positions
+    state.pose = pose
+    return state
 
 
 @jit
@@ -35,19 +45,15 @@ def distance_program():
     ):
         with T.Kernel(1, threads=32):
             if T.get_thread_binding() == 0:
+                state = shape_state(Shapes, Data, Triangles, Q, Pose)
                 pair_distance(
-                    ShapeState(
-                        SimpleNamespace(shapes=Shapes, data=Data, triangles=Triangles),
-                        Pose,
-                        Q,
-                    ),
+                    state,
                     Result,
                     Status,
                     0,
                     0,
                     0,
                     right,
-                    tolerance,
                     Normals,
                 )
 
@@ -75,13 +81,14 @@ def hull():
 
 def table(shapes):
     bodies = [
-        SimpleNamespace(
+        BodyModel(
+            [], [], 1.0, np.eye(3),
             primitives=() if isinstance(s, ConvexPolyhedron) else (s,),
             convex_parts=(s,) if isinstance(s, ConvexPolyhedron) else (),
         )
         for s in shapes
     ]
-    return pack_shapes(bodies)
+    return Model.mesh([], bodies=bodies).pack_shapes()
 
 
 def evaluate(kernel, shapes, pose, right=1, q=None, tolerance=1e-7):
@@ -182,6 +189,28 @@ def main():
                 distance=float(out[0]),
                 status=int(status[0]),
             )
+        )
+    # Capsule witnesses cover endpoint/face, parallel/edge and face crossing.
+    capsule = Primitive.capsule(0.02, 0.05)
+    horizontal = [2**-0.5, 0, 2**-0.5, 0]
+    edge_triangle = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+    for center, quaternion, triangle, distance, state in (
+        ([0, 0, 0.1], [1, 0, 0, 0], q, 0.03, 1),
+        ([0, 0, 0.1], horizontal, q, 0.08, 1),
+        ([0.4, -0.1, 0.1], horizontal, edge_triangle, np.sqrt(0.02) - 0.02, 1),
+        ([0, 0, 0.01], [1, 0, 0, 0], q, 0.0, 2),
+    ):
+        out, status, normal = evaluate(
+            kernel, [capsule], [center + quaternion], right=-1, q=triangle
+        )
+        assert status[0] == state, (out, status)
+        np.testing.assert_allclose(out[0], distance, atol=2e-7, rtol=0)
+        if state == 1:
+            np.testing.assert_allclose(
+                out[1:4] - out[4:7], distance * normal, atol=2e-7, rtol=0
+            )
+        results.append(
+            dict(shape="capsule-triangle", distance=float(out[0]), status=state)
         )
     # Overlap must be reported, not silently presented as a separated witness.
     out, status, normal = evaluate(

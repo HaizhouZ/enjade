@@ -24,17 +24,18 @@ Changing scene sizes or adding new scene instances must not increase the shipped
 
 ## Independent batch execution
 
-Independent runtime batches may advance their complete timestep on separate CUDA streams. The caller stream publishes all controls/state before a single fork, and joins all batches before status checks or state publication. Each batch retains its existing internal dependencies and storage ownership. Worlds within a batch keep their reduction separation. A single batch executes directly; do not add stream/event machinery to it. The API exposes serial/concurrent batch scheduling so Nsight can compare identical work and outputs. Batch width is an execution-data/layout choice, not a scene-dependent executable inventory. Graph capture must retain the same fork/join dependencies as eager execution.
+Independent runtime batches may advance their complete timestep on separate CUDA streams. The caller stream publishes all controls/state before a single fork, and joins all batches before status checks or state publication. Each batch retains its existing internal dependencies and storage ownership. Production creates one runtime batch per world; independent batches share immutable preparation data when their inputs match. A single batch executes directly; do not add stream/event machinery to it. The API exposes serial/concurrent batch scheduling so Nsight can compare identical work and outputs. Batch width is an execution-data/layout choice, not a scene-dependent executable inventory. Graph capture must retain the same fork/join dependencies as eager execution.
 
-## Search execution
+## Search and contact lifecycle interfaces
 
-Partition each VT query's binary BVH into eight disjoint subtrees and each EE query into two, by the corresponding leading branches. If a leaf occurs earlier, only the all-zero remaining branch suffix owns it. Each owner uses the existing bounds/dirty tests and stackless escape traversal within its subtree. This changes traversal work distribution only: candidate eligibility, queue capacity, geometry, DAT acceptance and canonical contact ordering remain unchanged. Validate candidate multisets and the complete trajectory before replacing the sequential traversal.
+Search topology, bounds, query ownership and candidate publication follow
+[runtime search](runtime-search.md). The AOT layer supplies its declared operations;
+it does not maintain a second search algorithm or choose reference implementations.
 
-## Contact lifecycle interface
-
-Slot clear, retire, birth and finish use runtime tensor extents and packed header offsets. The operation and fixed worker tile are build choices; vertex count, capacity, table extent and launch work count are runtime data. Grouped worlds must share header offsets. The clear operation has separate response-dedup storage initialization when required; the other operations share the same executable regardless of this setting.
-
-Vertex completion assigns one world to each128-vertex block. Its integer plane/search reductions have fixed block extents independent of world count. World count increases the grid only, not a block's register or shared-memory footprint. The same128-vertex partition defines the cache guard partials. Prediction, continuation, dual update and final publication retain their original state transitions and formulas.
+Contact clear, retirement, birth and publication follow
+[contact storage](contact-storage.md). Tensor extents, packed offsets, capacities
+and work counts are runtime inputs. Worlds share immutable layouts where valid,
+not writable history. Missing fields or artifacts fail during preparation.
 
 ## Material table inputs
 
@@ -42,15 +43,17 @@ Material table and prior preparation receive geometry/material/element counts, p
 
 ## Native dispatch
 
+`Struct` 的字段形状与 dtype 同时用于编译期声明和准备期分配；派生维度由组件计算一次。`RuntimeBatch.stack_worlds` 统一完成批次存储与各 world 视图绑定。PCG／材料阶段使用准备好的输入，不再沿主循环传递未被读取的整组张量。上述操作不在 graph replay 中重新执行。
+
 用户授权的仓库结构化接口：组件拥有自己的数据结构及其张量布局声明。相同字段组由同一个定义提供主机成员和编译期参数声明；设备程序和数值宏通过该结构访问字段，避免逐层重复平铺传参。结构只在 Python 准备或编译展开时存在，设备仍使用现有平坦 ABI；不引入设备指针表、数据重打包、运行时 TileLang 导入、额外同步或 kernel。运行时绑定在准备阶段按产物参数名解析一次；场景变化只更新数据。结构化改写保留仍被消费字段的参数顺序、维度和 dtype，保持数值顺序和既有状态所有权。允许删除无消费者的参数及不可达的旧求解分支；只用于推导尺寸的旧张量改为显式尺寸标量，并同步更新编译声明和调用者，不保留兼容参数。
 
-材料准备共用膜/四面体的系数归一化及四面体 prior 计算；机械重复的分量存储用循环表达。按普通排版维护源码。编译器展开只影响生成形式，不改变浮点计算顺序或内核阶段；源码和展开后语义需分别验证。
+材料准备只为当前PCG支持的膜和弯曲生成系数、历史及索引；四面体材料在准备前明确拒绝，不分配其旧求解表或历史。公开四面体网格几何构造独立保留。机械重复的分量存储用循环表达。按普通排版维护源码。编译器展开只影响生成形式，不改变浮点计算顺序或内核阶段；源码和展开后语义需分别验证。
 
 Runtime component owners request named prebuilt operations through a compiler-free factory interface. That interface binds scalar counts, tensor views and packed offsets only; it must not import device program definitions. The artifact manifest supplies argument names and executable identities for local dispatch. The explicit library build imports TileLang device programs and owns all lowering. Kernel layout choices are bounded hardware tiles; arbitrary scene sizes enter loop bounds and launch descriptors, never executable keys.
 
 ## Runtime world extent in local operators
 
-The number of worlds is never an executable selection key. Local material and vector operators use a fixed world extent per block and a runtime world grid. Material action uses two explicitly shipped storage/layout families: a contiguous one-world buffer (one-lane tile), or a strided buffer with runtime batch extent (eight-lane tile). Independent batches may each use the same contiguous executable; arbitrary counts within a wider batch use the strided executable, including two/three-world tails. This bounded ABI choice must not generate executables for each world count. Other local stages retain their runtime-extent bindings. The8-lane tile handles arbitrary batch extents through runtime grid size and tail predicates; it is not an exact-world-count specialization. Every global access and publication masks inactive tail worlds, while shared-memory/barrier participation stays uniform. A block sees strided views of its owned tensor tile; these views neither copy nor repack storage. Vector blocks have128 threads and use the same bounded1/8 world-lane layouts. Each world owns128/world_tile units per partial; host allocation and reduction live counts use that fixed hardware partition. Actual batch extent only changes the grid and tail mask. Independent stream grouping changes descriptors and data ownership only, and reuses the same native operations. Preserve per-world residuals, RF histories and reduction ownership under all grouping choices.
+The number of worlds is never an executable selection key. Local material and vector operators use a fixed world extent per block and a runtime world grid. Material action uses two explicitly shipped storage/layout families: a contiguous one-world buffer (one-lane tile), or a strided buffer with runtime batch extent (eight-lane tile). Production independent batches use the same contiguous executable. The strided executable remains part of the low-level multiworld operator ABI and is covered by packed-world tests, including two/three-world tails; it is not an alternative Simulation grouping policy. This bounded ABI choice must not generate executables for each world count. Other local stages retain their runtime-extent bindings. The8-lane tile handles arbitrary batch extents through runtime grid size and tail predicates; it is not an exact-world-count specialization. Every global access and publication masks inactive tail worlds, while shared-memory/barrier participation stays uniform. A block sees strided views of its owned tensor tile; these views neither copy nor repack storage. Vector blocks have128 threads and use the same bounded1/8 world-lane layouts. Each world owns128/world_tile units per partial; host allocation and reduction live counts use that fixed hardware partition. Actual batch extent only changes the grid and tail mask. Independent stream grouping changes descriptors and data ownership only, and reuses the same native operations. Preserve per-world residuals, RF histories and reduction ownership under all grouping choices.
 
 ## BVH growth ownership
 
@@ -67,7 +70,7 @@ with and without FEM; it neither changes the contact law nor adds a matrix cache
 
 ## Surface-query ABI and conditional outer solve
 
-Artifact ABI 2 includes packed exterior query IDs/count and collision masks in
+Artifact ABI 3 retains packed exterior query IDs/count and collision masks in
 coverage checks. Older libraries are rejected explicitly to prevent silent use
 of dense vertex indexing with compact query extents. The optional absolute outer residual
 gate uses prebuilt nonlinear residual/condition kernels and CUDA conditional
@@ -75,16 +78,13 @@ WHILE/IF graph nodes. Runtime construction uses the precompiled TVM FFI device b
 compiler. Thresholds, world counts, and graph conditional handles are runtime
 inputs; no scene-dependent executable is generated.
 
-## Planned query input
+## Query input ABI
 
-Topology preparation supplies immutable query identities and subtree intervals
-to the prebuilt traversal; changing world count or topology changes data only.
-The new traversal exports a QueryPlan input. Existing native artifacts without
-that input remain usable as explicit numerical/performance references; dispatch
-binds their declared inputs only. Missing artifacts still raise an installation
-error and never trigger runtime compilation. VT world-lane packing and EE
-primitive-lane packing are fixed per-operation schedules described by the search
-component contract. The artifact inventory remains four query executables.
+Topology preparation supplies query identities and subtree intervals as device
+data. World count and topology do not create new executable keys. The selected
+operation's manifest declares all required inputs; missing inputs or mismatched
+artifact ABI are errors. Historical libraries may be used by explicit offline
+comparison tools, never as a runtime fallback.
 
 ## Native storage and streams
 
@@ -131,3 +131,46 @@ shared位图合并允许使用验证正确的TileLang原子接口，保持更新
 保持每个原操作的参数顺序、计算顺序、线程布局、边界和零长度处理；不得增加
 设备动态分派、指针表、中间数据搬运、运行阶段或主机数值计算。模型与物理
 接口保留；不以移动源码或压缩排版达成删减。
+
+## Distribution validation
+
+The source distribution contains maintained source, build inputs, public docs,
+examples and regression fixtures. Local build/results/data directories are excluded; historical documents remain
+separate from current contracts and never enter the runtime wheel. Tests must not require untracked local fixtures.
+The wheel includes only the complete manifest-owned kernel and runtime libraries;
+installation validates all inputs before changing the destination and removes
+unreferenced files from the owned artifact directories. Runtime dependencies are
+part of the manifest, not optional stale artifacts. No compiler fallback is added.
+Release verification runs the installed wheel outside the checkout with explicit
+artifact overrides removed, checks the imported package path, blocks compiler and
+Torch imports, and exercises device capture/replay plus reset.
+
+### Single contact state storage
+
+Stable slots own mesh contact geometry and AL history. Do not allocate the old packed contact payload or parallel lambda/stiffness arrays; diagnostics read the slot owner directly. Packed header indices of surviving fields stay fixed; removed entries are unassigned reserved slots, not compatibility buffers. Only triangle incidence (area) and contact interval workspace remain in packed storage. Final health checks inspect accepted positions and velocity; contact force/stiffness finiteness remains checked at the existing slot update, not by scanning unused mirrors.
+
+Artifact ABI 4 removes unsupported tetrahedral material tables and unused contact
+mirrors and the retired DAT preparation/relaxation variants. All surviving packed header numbers remain fixed. Libraries from older
+ABIs must be rejected before loading; source and packaged kernels ship together.
+Contiguous leading-axis views come from the component buffer schema, without
+intermediate flatten/reshape aliases. Shared prediction arithmetic is expanded
+in its existing kernels; no extra launch or synchronization is introduced.
+
+Runtime batches own their preparation and vertex-completion objects directly.
+The dual-state owner invokes material preparation and the sole PCG without a
+second groups/stages registry or a temporary solver-shaped placeholder. Legacy
+World.state stage dispatch is removed; prescribed targets remain inputs to the
+normal prediction/DAT pipeline. Diagnostic-only DAT variants do not ship as
+production artifacts; tests bind the maintained geometry/preparation interfaces.
+
+2026-10-28: A partial offline build must preserve the operation signatures of every unbuilt executable. Regenerating all schemas while retaining old binaries is invalid. A full build replaces the manifest inventory with exactly the current declarations; retired variants are not compatibility backends.
+
+安装器和运行加载器共用产物文件完整性检查；文件必须是清单目录下的本地basename，内容必须符合清单SHA256。它只验证既有构建产物，不参与场景准备、kernel选择、设备计算或运行时编译。
+
+kernel的参数类型由预声明dataclass提供，字段只定义一次。设备计算直接使用该记录，不在每个kernel内部先调用arguments构造匿名容器再展开；平铺原生ABI由编译边界一次生成。运行流程只调用已绑定的具名程序/字段，不传operation字符串或阶段字符串执行分派。该接口替换保持原参数声明次序、GPU布局与算术。
+
+原生库从同一构建清单生成具名、类型化的dataclass导出和类型声明。外部符号标签只出现在加载边界；各组件直接使用具名导出，不接受操作名/阶段名字符串。导出不绑定场景参数，不改变kernel ABI，不引入JIT或新增GPU工作。生成物缺失应显式要求重建，不回退到字符串路由。
+
+A shared kernel input record declares each argument's type once. The compilation
+boundary expands dataclass field annotations into the native flat ABI. Kernel
+factories must not repeat those fields in a second binding/assignment list.

@@ -1,10 +1,10 @@
 """Attribute graph-node GPU durations to the NVTX range at node creation."""
 
 import argparse
-from collections import defaultdict
 import json
-from pathlib import Path
 import sqlite3
+from collections import defaultdict
+from pathlib import Path
 
 
 def main():

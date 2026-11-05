@@ -23,7 +23,7 @@ state = world.joint_snapshot()    # 主机诊断接口；不要放进性能测�
 
 程序构造可用 `JointModel` 的 `fixed/revolute/prismatic/ball`，在 `model.with_bodies([...]).with_joints([...])` 接入。parent=-1表示世界，关节自由轴为两端局部框架z轴。球关节没有标量驱动。允许多条链、多个机器人和独立物体；body和joint ID均为一个model内的编号。相邻body默认不互碰，可设 `collide_connected=True`；非邻接连杆仍参与碰撞。
 
-URDF处理质量、质心、惯量坐标变换以及collision几何；fixed连接的link进行刚性合并并用平行轴定理合并惯量，名称可通过 `body_ids` 映射；合并的fixed joint不占运行时joint ID。支持box/sphere/cylinder/mesh，mesh通过可选依赖 `pip install -e '.[robot]'` 加载。没有collision的固定world根节点可省略；每个动态合并组需有有效惯量及collision几何，不凭空生成替代碰撞体。`package://` 路径通过 `packages={"包名": "/实际路径"}` 提供。
+URDF处理质量、质心、惯量坐标变换以及collision几何；fixed连接的link进行刚性合并并用平行轴定理合并惯量，名称可通过 `body_ids` 映射；合并的fixed joint不占运行时joint ID。支持box/sphere/cylinder/mesh，mesh通过可选依赖 `pip install -e '.[robot]'` 加载。没有collision的固定world根节点可省略；每个动态合并组需有有效惯量；允许没有collision的连杆，它仍参与动力学与关节求解，不凭空生成替代碰撞体。`package://` 路径通过 `packages={"包名": "/实际路径"}` 提供。
 
 URDF初始关节值通过 `joint_positions={...}` 给出；fixed_base=False释放根刚体。mimic、transmission、非零干摩擦、planar/floating内部joint等尚不支持，遇到会报错。根浮动基座通过参数支持。URDF limit/safety_controller不执行，符合本任务不加限位的要求。框架约定核对了[官方urdfdom joint解析](https://github.com/ros/urdfdom/blob/master/urdf_parser/src/joint.cpp)和[link解析](https://github.com/ros/urdfdom/blob/master/urdf_parser/src/link.cpp)。
 
@@ -35,7 +35,27 @@ PYTHONPATH=src .venv/bin/python scripts/simulate_robot.py tests/robot/fixtures/a
   --output results/robot-demo
 ```
 
-关节采用有限迭代AL最大坐标约束。必须检查anchor误差；DAT接受不保证关节误差为零，也不在碰撞截断后做可能导致穿透的关节投影。当前实现不是IK、运动规划、ROS控制器或所有URDF扩展的实现。
+关节物理求解采用有限迭代AL最大坐标约束。必须检查anchor误差；DAT接受不保证关节误差为零，也不在碰撞截断后做可能导致穿透的关节投影。受支持的单棵关节树可显式设置 `solver_options=dict(affine_bodies=True, joint_dat=True, dat_max_passes=8)`，在DAT中启用关节块求解；限制见[关节块DAT](contracts/joint-block-dat.md)。`linesearch=True` 的适用范围见[统一线搜索](contracts/trial-linesearch.md)。URDF加载可用 `self_collision=False` 关闭自碰撞，`model.contact.rigid_dat=False` 可关闭普通刚体DAT；关节块DAT要求刚体DAT开启。当前实现不是IK、运动规划、ROS控制器或所有URDF扩展的实现。
+
+## 多world线搜索
+
+```python
+sim = Simulation(
+    [model.clone() for _ in range(4)],
+    batch_execution="concurrent",
+    solver_options=dict(
+        affine_bodies=True,
+        joint_dat=True,
+        dat_max_passes=8,
+        linesearch=True,
+    ),
+)
+run = sim.capture_run()
+run.launch(120)
+status = run.result()
+```
+
+每个world独立执行PCG和线搜索、独立接受步长；多流调度在GPU图内运行，帧边界汇合。不是把多个world合并求一个步长。关节块超出2–30个body等支持范围时直接抛`ValueError`。
 
 ## Franka Panda 抓布
 
@@ -43,7 +63,7 @@ PYTHONPATH=src .venv/bin/python scripts/simulate_robot.py tests/robot/fixtures/a
 
 `examples/franka_cloth.py` 使用七轴动态机械臂和两个独立驱动的动态手指；只写关节驱动目标和重力前馈，不设置动态body位姿。资产位于 `examples/assets/panda/`，包含来源、网格简化说明和许可证。原URDF的手指mimic在派生场景资产中明确改为两个独立驱动，通用加载器仍拒绝mimic。
 
-示例依赖 `.[robot,test,render]`；渲染另需 ffmpeg。运行保存模型、控制输入、配置、报告及 accepted 轨迹；完整验收以本次报告为准。默认使用20×5+RF，材料来自上述配置文件。折布用例的已验证范围和当前未解决项见[项目说明](../README.md#当前-franka-折布示例)。
+示例依赖 `.[robot,test,render]`；渲染另需 ffmpeg。运行保存模型、控制输入、配置、报告及 accepted 轨迹；完整验收以本次报告为准。默认使用20×5+RF，材料来自上述配置文件。折布用例的已验证范围和当前未解决项见[项目说明](release.md)。
 
 ```sh
 PYTHONPATH=src .venv/bin/python examples/franka_cloth.py --output results/franka-cloth

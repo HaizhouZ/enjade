@@ -1,13 +1,15 @@
 """Scenario-level ports of MotoSim examples; uses only VertexLab at runtime."""
 
-from pathlib import Path
 import json
+from pathlib import Path
+
 import numpy as np
-from vertex_lab.model.model import Model, ContactSettings
+
 from vertex_lab.model.body_model import BodyModel
+from vertex_lab.model.cloth import rectangular_cloth_mesh
+from vertex_lab.model.scene import ContactSettings, Model
+from vertex_lab.model.mesh import shell_mass, sum_value
 from vertex_lab.model.robot import load_urdf
-from vertex_lab.model.cloth import rectangular_cloth as cloth_mesh, map_plate_bending
-from vertex_lab.model.preparation import sum_value
 
 ASSETS = Path(__file__).with_name("assets")
 CASES = (
@@ -119,11 +121,12 @@ def build(case):
     elif case in ("two_gripper_grasping", "cloth_sandwich", "cloth_ground_box"):
         grasp = case == "two_gripper_grasping"
         sandwich = case == "cloth_sandwich"
-        q, faces, mass = cloth_mesh(
+        q, faces = rectangular_cloth_mesh(
             (0.28, -0.025, 0.0005)
             if grasp
             else (-0.025, -0.025, 0.0195 if sandwich else 0.001)
         )
+        mass = shell_mass(q, faces, 0.16)
         E = 8e3 if sandwich else 1e5
         nu = 0.25
         h = 0.001
@@ -172,7 +175,7 @@ def build(case):
                 "radius=source contact_offset; AL stiffness=100, beta=1000; "
                 "source penalty is not equivalent"
             )
-        map_plate_bending(m, B)
+        m.plate_bending(B)
         if sandwich:
             # Physical near-contact retention, independent of DAT motion coverage.
             m.contact.margin = 0.0005

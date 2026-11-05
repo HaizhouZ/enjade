@@ -9,18 +9,20 @@ measured ranges. Use separate Nsight graph and node captures.
 # ruff: noqa: E402
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples")]
 import numpy as np
 import trimesh
 from profile_scenes import capture_operations
+
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.common import runtime as gpu
 from vertex_lab.common.packing import snapshot_storages
 from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.model import ContactSettings, Model
+from vertex_lab.model.scene import ContactSettings, Model
 from vertex_lab.solver.runtime import Simulation
 
 
@@ -66,9 +68,9 @@ def fem_scene(nodes, pinned):
         dt=1 / 240,
         sweeps=20,
         cache_capacity=131072,
-        solver_options=dict(inner=5, residual_forwarding=False),
+        solver_options=SolverSettings(inner=5, residual_forwarding=False),
     )
-    pcg = simulation.runtime_batches[0].compact_local.pcg
+    pcg = simulation.solvers[0].pcg
     return simulation, pcg
 
 
@@ -94,7 +96,7 @@ def counts(pcg, mpm):
         solver_node_blocks=nodes,
         free_dofs=free,
         matrix_blocks=int((rows[:, 1] - rows[:, 0]).sum()),
-        contacts=int(pcg.batch.contact_slots.tensors["control"].numpy()[0, 1]),
+        contacts=int(pcg.batch.contact_slots.history._asdict()["control"].numpy()[0, 1]),
         pcg_ctas=pcg.blocks,
         pcg_cache_blocks=pcg.cache_blocks,
         max_cta_matrix_blocks=int(block_counts.max()),

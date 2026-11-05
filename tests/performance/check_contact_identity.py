@@ -2,33 +2,27 @@
 """Unique current records, history transitions and frozen-response oracle.
 
 Duplicate producer geometry is checked before deduplication by
-check_contact_identity_geometry.py. Old ABI conversion is test-only.
+check_contact_identity_geometry.py.
 """
 
-import sys
-import os
 import json
-from pathlib import Path
-import argparse
+import os
+import sys
 
-parser = argparse.ArgumentParser(__doc__)
-parser.add_argument("--baseline-artifacts", type=Path)
-args = parser.parse_args()
 sys.path.insert(0, "src")
 import numpy as np
+
 from vertex_lab.common import runtime as rt
 
 sys.path.append("tests/body")
-from vertex_lab.model.model import cloth
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
-from vertex_lab.aot.library import Library
-from vertex_lab.common.launch import bind
-from vertex_lab.aot.dispatch import argument_names
-from vertex_lab.model.primitive import Primitive
 from check_rigid import box
+from contact_response_reference import response_inputs
 
-library = Library(args.baseline_artifacts or Path("build/native/artifacts"))
+from vertex_lab.model.scene import cloth
+from vertex_lab.model.primitive import Primitive
+from vertex_lab.solver.runtime import SolverSettings
+from vertex_lab.solver.runtime import Simulation
+
 analytic = bool(os.getenv("ANALYTIC"))
 area = bool(os.getenv("AREA"))
 m = cloth(5, size=0.06, height=0.5203, pinned=False, ground=False)
@@ -42,61 +36,51 @@ if analytic:
     ]
 m = m.with_bodies([body])
 m.contact.reference_area = 1e-4 if area else 0
-s = Simulation([m], sweeps=3, cache_capacity=4096)
-install_dual_state_local_pcg(s, 5, residual_forwarding=True)
-b = s.runtime_batches[0]
-dual = b.nonlocal_step
-slots = b.contact_slots
-local = b.compact_local
+s = Simulation([m], sweeps=3, cache_capacity=4096,
+               solver_options=SolverSettings(inner=5, residual_forwarding=True))
+b = s.solvers[0]
+dual = b
+slots = b.contact
+local = b.assembly
 rekeys = 0
-original = dual.refresh
+original = dual.refresh_calls
 checked = 0
 unique_total = 0
 prior = {}
 kept = 0
 retained_only = []
 produced = {}
-dedup = dual.retained_dat.response_dedup
-publish = dedup.publish
-
-
-def inspect_publish(call):
-    def invoke(*arguments):
-        # Publication consumes the live index entries.
-        produced["heads"] = dedup.heads.numpy()[0].copy()
-        return call(*arguments)
-
-    return invoke
-
-
-dedup.publish = tuple(inspect_publish(call) for call in publish)
-jobs = max((s.worlds[0].n + 127) // 128, min((1024 + 127) // 128, 128))
-oracle = bind(
-    library.resolve("contact.contact_slots.slot_response_program", (128, analytic)),
-    scalars=(jobs,),
-)
+publication = slots
 
 
 def refresh(first):
     global checked, unique_total, prior, kept, retained_only, rekeys
-    old_history = slots.tensors["state"][0].numpy().copy()
-    old_keys = slots.tensors["keys"][0].numpy().copy()
-    old_ids = slots.tensors["ids"][0].numpy().copy()
-    old_weights = slots.tensors["weights"][0].numpy().copy()
-    original(first)
-    dedup = dual.retained_dat.response_dedup
-    heads = produced["heads"]
-    cap = slots.cap
-    assert np.all((np.asarray(dedup.heads[0, : 3 * cap]) == np.asarray(-1)))
+    old_history = vars(slots.history)["state"][0].numpy().copy()
+    old_keys = vars(slots.history)["keys"][0].numpy().copy()
+    old_ids = vars(slots.history)["ids"][0].numpy().copy()
+    old_weights = vars(slots.history)["weights"][0].numpy().copy()
+    stages = original[first]
+    for stage in stages[:3]:
+        stage()
+    heads = publication.history.response_heads.numpy()[0].copy()
+    for stage in stages[3:]:
+        stage()
+    cap = slots.history.ids.shape[2]
     assert np.all(
-        (np.asarray(dedup.geometry.view(rt.int32)[0, :, 8:10]) == np.asarray(-1))
+        (vars(publication.history)["response_heads"][0, : 3 * cap].numpy() == np.asarray(-1))
     )
-    free_count = int(slots.tensors["free_count"][0])
-    free_slots = slots.tensors["free"][0, :free_count].numpy().astype(np.int64)
+    assert np.all(
+        (
+            vars(publication.history)["response_geometry"].view(rt.int32)[0, :, 8:10].numpy()
+            == np.asarray(-1)
+        )
+    )
+    free_count = int(vars(slots.history)["free_count"][0])
+    free_slots = vars(slots.history)["free"][0, :free_count].numpy().astype(np.int64)
     assert np.all(
         (
             np.asarray(
-                slots.tensors["order_rank"].numpy()[0].reshape(cap, 4)[free_slots]
+                vars(slots.history)["order_rank"].numpy()[0].reshape(cap, 4)[free_slots]
             )
             == np.asarray(-1)
         )
@@ -114,33 +98,33 @@ def refresh(first):
             if tuple(old_keys[:, owner]) == tuple(records[j, :2])
             else -2 - int(owner)
         )
-    g = dedup.geometry
+    g = vars(publication.history)["response_geometry"]
     geom = g.numpy()[0, positions]
 
     groups = {}
     for i, key in enumerate(records[:extent, :2]):
         groups.setdefault(tuple(key), []).append(i)
     unique_total += extent
-    count = int(b.storage["count"][0, 1])
-    live = slots.tensors["rows"][0, :count].numpy().astype(np.int64)
-    keys = slots.tensors["keys"].numpy()[0][:, live].T
+    count = int(b.integration.status[0, 1])
+    live = vars(slots.history)["rows"][0, :count].numpy().astype(np.int64)
+    keys = vars(slots.history)["keys"].numpy()[0][:, live].T
     assert len(set(map(tuple, keys))) == count
     assert count == extent, (count, extent)
     current = {tuple(key): int(slot) for key, slot in zip(keys, live)}
-    new_history = slots.tensors["state"][0].numpy()
-    new_ids = slots.tensors["ids"][0].numpy()
-    new_weights = slots.tensors["weights"][0].numpy()
-    settings = b.storage["settings"][0].numpy()
-    offsets = local.pcg.arrays["contact_offsets"].numpy()
-    ends = local.pcg.arrays["contact_ends"].numpy()
-    entries = local.pcg.current_contact_sources().numpy()
-    sources = [[] for _ in range(b.worlds[0].n)]
+    new_history = vars(slots.history)["state"][0].numpy()
+    new_ids = vars(slots.history)["ids"][0].numpy()
+    new_weights = vars(slots.history)["weights"][0].numpy()
+    settings = b.integration.settings[0].numpy()
+    offsets = local.local.contact_offsets.numpy()[0]
+    ends = local.data.contact_ends.numpy()[0]
+    entries = local.data.contact_sources.numpy()[0]
+    sources = [[] for _ in range(slots.world_group[0].n)]
     for slot in current.values():
         for h in range(4):
             v = int(new_ids[h, slot])
             if v >= 0:
                 sources[v].append(slot * 4 + h)
-    current_keys = slots.tensors["keys"][0].numpy()
+    current_keys = vars(slots.history)["keys"][0].numpy()
     for v, codes in enumerate(sources):
         expected = sorted(
             codes, key=lambda code: (*current_keys[:, code // 4], code % 4)
@@ -187,8 +171,8 @@ def refresh(first):
                 new_history[slot, :3], expected, rtol=2e-5, atol=2e-7
             )
             np.testing.assert_allclose(new_history[slot, 3], stiff, rtol=2e-6)
-            assert int(slots.tensors["seen"][0, slot]) == int(
-                slots.tensors["control"][0, 0]
+            assert int(vars(slots.history)["seen"][0, slot]) == int(
+                vars(slots.history)["control"][0, 0]
             )
 
     for key, slot in current.items():
@@ -208,7 +192,7 @@ def refresh(first):
     distances = {key: float(geom[rows[0], 7]) for key, rows in groups.items()}
     for key, slot in current.items():
         if key not in discovered and distances[key] < float(
-            b.storage["settings"][0, 0]
+            b.integration.settings[0, 0]
         ):
             force = slots.inputs[0, slot, 8:11].numpy()
             if np.linalg.norm(force) > 1e-8:
@@ -220,44 +204,16 @@ def refresh(first):
                         force=force.tolist(),
                     )
                 )
-    # Compare publication to a separately compiled frozen-response kernel.
-    values = dict(
-        local.values,
-        color=0,
-        AllQ=dual.trial.flatten(1),
-        ContactResponse=rt.empty_like(slots.response),
-        ContactInputs=rt.empty_like(slots.inputs),
+    reference_rows, expected = response_inputs(b)
+    np.testing.assert_array_equal(reference_rows, live)
+    np.testing.assert_allclose(
+        slots.inputs.numpy()[0, live, 8:17], expected, rtol=2e-5, atol=2e-7
     )
-    values["BodyPose"] = dual.bodies.trial
-    # Old oracle requires a mask even for its single-color fixture.
-    values["ColorMask"] = rt.ones(
-        (1, slots.cap, b.size), dtype=rt.uint32, device="cuda"
-    )
-    names = argument_names(oracle)
-    if "SlotEpisode" in names:
-        hist = slots.tensors["state"]
-        data = slots.tensors["data"].clone()
-        data[:, 3:6] = hist.numpy()[:, :, 4:7].transpose(0, 2, 1)
-        for j, (a, bb) in enumerate(((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))):
-            data[:, 6 + j] = data.numpy()[:, 3 + a] * data.numpy()[:, 3 + bb]
-        values.update(
-            ContactData=data,
-            SlotState=rt.tensor(hist.numpy()[:, :, :4].transpose(0, 2, 1)),
-            SlotEpisode=hist[:, :, 7].contiguous(),
-        )
-    oracle(*(values[name] for name in names))
-    if not area:
-        np.testing.assert_allclose(
-            slots.inputs.numpy()[0, live, 4:17],
-            values["ContactInputs"].numpy()[0, live, 4:17],
-            rtol=2e-5,
-            atol=2e-7,
-        )
     assert np.isfinite(np.asarray(slots.inputs.numpy()[0, live, 4:17])).all()
     checked += 1
 
 
-dual.refresh = refresh
+dual.refresh_calls = ((lambda: refresh(0),), (lambda: refresh(1),))
 for frame in range(5):
     if frame == 3:
         s.worlds[0].set_body_target(0, [0.005, 0, 0.5], [1, 0, 0, 0])

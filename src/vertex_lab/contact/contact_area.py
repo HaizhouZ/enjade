@@ -677,7 +677,6 @@ class ContactAlgo(PrimitiveGeometryAlgo):
             (self.integration.integers.shape[1],),
             dtype="int32",
         )
-        F = self.integration.scalars
         Q = self.integration.trial if positions is None else positions
         Counts = self.integration.status
         Settings = self.integration.settings
@@ -691,7 +690,7 @@ class ContactAlgo(PrimitiveGeometryAlgo):
             history_packet = T.alloc_local((8,), "float32")
             for packet in T.unroll(2):
                 packet4(history_packet[4 * packet], State[world, slot, 4 * packet])
-            x, slip, normal, lam, force = local_arrays(5, (3,), "float32")
+            x, normal, lam, force = local_arrays(4, (3,), "float32")
             if pose is not None:
                 positions = view(
                     Q, (Q.shape[1], 3), offset=q_world * Q.shape[1] * 3, dtype="float32"
@@ -708,21 +707,14 @@ class ContactAlgo(PrimitiveGeometryAlgo):
             for k in T.unroll(3):
                 normal[k] = history_packet[4 + k]
                 lam[k] = history_packet[k]
-                slip[k] = x[k] - Data[world, k, slot]
             depth = Data[world, 15, slot] - dot(normal, x)
             kn = history_packet[3]
-            fn, _ = projected_force(
-                normal,
-                slip,
-                lam,
-                depth,
-                Data[world, 14, slot],
-                kn,
-                Data[world, 12, slot],
-                force,
+            # This scalar controls penalty growth only. History force comes
+            # exclusively from the completed linear recovery below.
+            effective_depth = T.if_then_else(
+                depth < 0, depth, depth - Data[world, 14, slot]
             )
-            # Keep penalty growth based on the original endpoint criterion.
-            if fn > 0:
+            if dot(lam, normal) + kn * effective_depth > 0:
                 history_packet[3] += Settings[world, 5] * T.max(depth, 0.0)
             for k in T.unroll(3):
                 force[k] = self.inputs[world, slot, 17 + k]

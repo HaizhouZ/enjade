@@ -1,0 +1,5 @@
+{
+  "source": "results/native-force-recovery/controlled-validation/code-audit-native-final/model.npz",
+  "sha256": "4b751c0272747d0eb06a79592977b49c713f7716c63dab087c6441a609046b31",
+  "description": "Original native curved-split sandwich; no area adapter. Frozen input, not a passing stability fixture."
+}

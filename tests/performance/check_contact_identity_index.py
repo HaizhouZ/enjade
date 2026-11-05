@@ -5,11 +5,23 @@ import sys
 
 sys.path.insert(0, "src")
 import numpy as np
-from vertex_lab.common import runtime as rt
 import tilelang.language as T
+
 from vertex_lab.aot.backend import jit
-from vertex_lab.contact.contact_identity import stage_response
-from vertex_lab.common.types import ContactPair
+from vertex_lab.common import runtime as rt
+from vertex_lab.contact.views import ContactPairData
+from vertex_lab.contact.contact_area import ContactAlgo
+from vertex_lab.contact.data import ContactHistoryData
+from vertex_lab.solver.data import IntegrationData
+
+
+def context(heads, geometry, count):
+    contact = ContactAlgo.__new__(ContactAlgo)
+    contact.integration = IntegrationData(status=count)
+    contact.history = ContactHistoryData.__new__(ContactHistoryData)
+    contact.history.response_heads = heads
+    contact.history.response_geometry = geometry
+    return contact
 
 
 @jit
@@ -21,8 +33,9 @@ def program():
         Records: T.Tensor((n, 4), "int32"),
         Heads: T.Tensor((1, 4 * cap + 2), "int32"),
         Geometry: T.Tensor((1, cap, 12), "float32"),
-        Count: T.Tensor((3,), "int32"),
+        Count: T.Tensor((1, 3), "int32"),
     ):
+        contact = context(Heads, Geometry, Count)
         with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
             row = block * 128 + T.get_thread_binding()
             if row < n:
@@ -38,18 +51,10 @@ def program():
                 weights[0], weights[1] = 1, -1
                 for k in T.unroll(3):
                     normal[k] = T.if_then_else(k == 2, 1, 0)
-                pair = ContactPair(0, 0, 0, ids, weights, normal)
-                stage_response(
-                    Count,
-                    pair,
-                    key,
-                    T.float32(key[0] + 1),
-                    0,
-                    Heads,
-                    Geometry,
-                    Count,
-                    support_given=support,
-                )
+                pair = ContactPairData(ids, weights, normal, kind=0, left=0, right=0)
+                contact.stage_response(pair, key, T.float32(key[0] + 1), 0,
+                                       support_given=support)
+
 
     return main
 
@@ -70,7 +75,7 @@ keys = [(a, 10000 + a) for a in range(1, 1000) if hash_(a, 10000 + a, cap) == 0]
 assert len(keys) == cap + 1
 heads = rt.empty((1, 4 * cap + 2), device="cuda", dtype=rt.int32)
 geometry = rt.zeros((1, cap, 12), device="cuda")
-count = rt.zeros(3, device="cuda", dtype=rt.int32)
+count = rt.zeros((1, 3), device="cuda", dtype=rt.int32)
 rng = np.random.default_rng(17)
 for unique in (1, cap, cap + 1):
     records = np.array(
@@ -93,7 +98,7 @@ for unique in (1, cap, cap + 1):
         occupied = h[3 * cap : 3 * cap + h[4 * cap]]
         actual = [tuple(h[2 * i : 2 * i + 2]) for i in occupied]
         assert len(actual) == len(set(actual)) == min(unique, cap)
-        assert int(count[2]) == int(unique > cap)
+        assert int(count[0, 2]) == int(unique > cap)
         if unique <= cap:
             assert set(actual) == set(keys[:unique])
         for i, key in zip(occupied, actual):

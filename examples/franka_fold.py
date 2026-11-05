@@ -95,7 +95,7 @@ def grasp_offset(model, hand_rotation, patch):
     radius = model.contact.plane_radius
     if radius < 0:
         radius = model.contact.radius
-    for plane in model.planes:
+    for plane in model.planes.numpy():
         closing = -float(plane[:3] @ approach)
         if closing > 0:
             clearance = np.min(points @ plane[:3]) - plane[3] - radius
@@ -107,7 +107,7 @@ def grasp_offset(model, hand_rotation, patch):
 
 def second_fold(model, q, reference, hand_targets, r0):
     """Plan from accepted cloth patches; return joint targets, never edited poses."""
-    rest = model.rest[: model.soft_vertex_count]
+    rest = model.rest.numpy()[: model.soft_vertex_count]
     moving = (abs(rest[:, 0] - 0.55) < 0.016) & (abs(rest[:, 1] + 0.17525) < 0.02)
     receiving = (abs(rest[:, 0] - 0.22) < 0.016) & (abs(rest[:, 1] - 0.17525) < 0.02)
     if not all(mask.any() for mask in (moving, receiving)):
@@ -208,7 +208,7 @@ def main():
             ref = np.r_[angles, opening, opening]
         references.append(ref)
         hand_targets.append(target)
-    assert max(errors) < 1e-6, max(errors)
+    assert max(errors, default=0) < 1e-6, max(errors, default=0)
     reference = np.array(references)
     meta.update(
         case="franka_cloth_fold",
@@ -225,11 +225,15 @@ def main():
         material_config=config,
         stiffness_scale=0.5,
         material=material.to_dict(),
-        ik_max_error=max(errors),
+        ik_max_error=max(errors, default=0),
         fold_release_s=3.5,
         source_hashes={
             s: hashlib.sha256((a.source / "vertex_lab" / s).read_bytes()).hexdigest()
-            for s in ("common/math.py", "solver/pcg.py", "solver/dual_state_local_pcg.py")
+            for s in (
+                "common/math.py",
+                "solver/pcg.py",
+                "solver/dual_state_local_pcg.py",
+            )
         },
     )
     m.save(out / "model.npz")
@@ -249,9 +253,10 @@ def main():
     n = m.soft_vertex_count
     positions, poses = [w.positions()], [w.body_pose.cpu().numpy().copy()]
     controls, rows = [], []
-    tri = m.data["tri_indices"]
-    inv = m.data["tri_poses"]
-    patch = (abs(m.rest[:n, 0] - 0.22) < 0.016) & (abs(m.rest[:n, 1] + 0.17525) < 0.02)
+    tri = m.data["tri_indices"].numpy()
+    inv = m.data["tri_poses"].numpy()
+    rest = m.rest.numpy()
+    patch = (abs(rest[:n, 0] - 0.22) < 0.016) & (abs(rest[:n, 1] + 0.17525) < 0.02)
     error = None
     start = time.monotonic()
     for frame in range(1, a.frames + 1):

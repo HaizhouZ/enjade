@@ -1,22 +1,39 @@
+from dataclasses import dataclass
+from typing import Any
+
 # ruff: noqa: E402
 """Original high-stiffness cloth with dynamic slider fingers on a moving base."""
 
 import sys
 
 sys.path[:0] = ["src", "scripts", "tests/body"]
-import copy
 import argparse
+import copy
 import importlib.util
 import json
 from pathlib import Path
+
 import numpy as np
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.joint_model import JointModel
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 from check_rigid import box
 from grasp_input import save_run_config, sha256
-from types import SimpleNamespace
+
+from vertex_lab.model.body_model import BodyModel
+from vertex_lab.model.joints import JointModel
+from vertex_lab.solver.runtime import SolverSettings
+from vertex_lab.solver.runtime import Simulation
+
+
+@dataclass
+class GraspSettings:
+    worlds: Any
+    outer: Any
+    inner: Any
+    residual_forwarding: Any
+    dt: Any
+    frames: Any
+    cache_capacity: Any
+    no_graph: Any
+    audit_frame: Any
 
 
 def main():
@@ -37,11 +54,11 @@ def main():
     soft = original.clone()
     n = original.soft_vertex_count
     soft.bodies = []
-    soft.rest = soft.rest[:n].copy()
+    soft.rest = soft.rest.numpy()[:n].copy()
     for k in ["particle_mass", "particle_flags"]:
-        soft.data[k] = soft.data[k][:n].copy()
+        vars(soft.data)[k] = vars(soft.data)[k].numpy()[:n].copy()
     for k in ["surface_tri_indices", "surface_edge_indices", "vertex_body"]:
-        del soft.data[k]
+        vars(soft.data).pop(k, None)
     template = box()
     points = template.points * 100 * np.array([1, 3.5, 0.25])
     mass = 1.0
@@ -99,7 +116,7 @@ def main():
         group=group, base_targets=base.translation + base_delta, joint_targets=targets
     )
     np.savez_compressed(out / "motion.npz", **actual_motion)
-    args = SimpleNamespace(
+    args = GraspSettings(
         worlds=1,
         outer=20,
         inner=5,
@@ -125,14 +142,14 @@ def main():
         robot_change="dynamic finger prismatic drives with kinematic base lift",
     )
     save_run_config(out, model, actual_motion, identity, args)
-    sim = Simulation([model], dt=args.dt, sweeps=20, cache_capacity=args.cache_capacity)
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim = Simulation([model], dt=args.dt, sweeps=20, cache_capacity=args.cache_capacity,
+                     solver_options=SolverSettings(inner=5, residual_forwarding=True))
     sim.enable_graph()
     w = sim.worlds[0]
     patch = (
         (group == 0)
-        & (abs(model.rest[:, 0] - 22) <= 1)
-        & (abs(model.rest[:, 1] + 17.5) <= 1)
+        & (abs(model.rest.numpy()[:, 0] - 22) <= 1)
+        & (abs(model.rest.numpy()[:, 1] + 17.5) <= 1)
     )
     q = [w.positions()]
     rows = []

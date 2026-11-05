@@ -1,30 +1,40 @@
 # ruff: noqa: E402, E741
 """Direct producer and retained-feature geometry agreement, before deduplication."""
 
-import sys
 import json
+import sys
 
 sys.path.insert(0, "src")
 import numpy as np
-from vertex_lab.common import runtime as rt
 import tilelang.language as T
 
+from vertex_lab.common import runtime as rt
+
 sys.path.append("tests/body")
-from vertex_lab.contact.arguments import ContactGeometry
-from vertex_lab.common.types import GeometryState
-from vertex_lab.model.model import cloth
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.common.fields import Field
-from vertex_lab.aot.backend import jit
-from vertex_lab.contact.primitive_geometry import primitive_ids, primitive_distance
-from vertex_lab.contact.contact_identity import (
-    feature_ids,
-    mesh_geometry,
-    physical_mesh_geometry,
-)
 from check_rigid import box
+
+from vertex_lab.aot.backend import jit
+from vertex_lab.common.fields import Field
+from vertex_lab.common.views import leading_slice
+from vertex_lab.contact.views import ContactGeometryData
+from vertex_lab.contact.contact_area import ContactAlgo
+from vertex_lab.contact.geometry import primitive_ids
+from vertex_lab.model.rigid_data import RigidBodyStateData
+from vertex_lab.solver.data import IntegrationData
+from vertex_lab.model.scene import cloth
+from vertex_lab.model.primitive import Primitive
+from vertex_lab.solver.runtime import SolverSettings
+from vertex_lab.solver.runtime import Simulation
+
+
+def geometry_owner(integers, scalars, positions, pose):
+    owner = ContactAlgo.__new__(ContactAlgo)
+    owner.integration = IntegrationData(
+        integers=integers, scalars=scalars, positions=positions
+    )
+    owner.body = RigidBodyStateData()
+    owner.body.anchor = pose
+    return owner
 
 
 @jit
@@ -33,14 +43,17 @@ def program(analytic):
 
     @T.prim_func
     def main(
-        I: T.Tensor((ni,), "int32"),
-        F: T.Tensor((nf,), "float32"),
-        Q: T.Tensor((n, 3), "float32"),
+        I: T.Tensor((1, ni), "int32"),
+        F: T.Tensor((1, nf), "float32"),
+        Q: T.Tensor((1, n, 3), "float32"),
         Pose: T.Tensor((1, nb, 7), "float32"),
         Pairs: T.Tensor((npairs, 3), "int32"),
         Keys: T.Tensor((npairs, 2), "int32"),
         Output: T.Tensor((npairs, 2, 22), "float32"),
     ):
+        owner = geometry_owner(I, F, Q, Pose)
+        i = leading_slice(I, 0)
+        q = leading_slice(Q, 0)
         with T.Kernel(T.ceildiv(npairs, 128), threads=128) as block:
             row = block * 128 + T.get_thread_binding()
             if row < npairs:
@@ -53,13 +66,12 @@ def program(analytic):
                 key = T.alloc_local((2,), "int32")
                 a, b = Pairs[row, 1], Pairs[row, 2]
                 if analytic:
-                    primitive_ids(I, a, b, ids)
-                    primitive_distance(
-                        GeometryState(I, F, Q, None, None, None, None, Pose),
+                    primitive_ids(i, a, b, ids)
+                    owner.primitive_distance(
                         0,
                         a,
                         b,
-                        ContactGeometry(
+                        ContactGeometryData(
                             ids, weights, normal, points, dist, status, key
                         ),
                     )
@@ -69,22 +81,21 @@ def program(analytic):
                     if Pairs[row, 0] == 0:
                         source[0] = a
                         for h in T.unroll(3):
-                            source[h + 1] = I[I[Field.surface_tri_indices] + 3 * b + h]
+                            source[h + 1] = i[i[Field.surface_tri_indices] + 3 * b + h]
                     else:
                         for side in T.unroll(2):
                             edge = a if side == 0 else b
-                            u = I[I[Field.surface_edge_indices] + 4 * edge + 2]
-                            v = I[I[Field.surface_edge_indices] + 4 * edge + 3]
+                            u = i[i[Field.surface_edge_indices] + 4 * edge + 2]
+                            v = i[i[Field.surface_edge_indices] + 4 * edge + 3]
                             source[2 * side], source[2 * side + 1] = (
                                 T.min(u, v),
                                 T.max(u, v),
                             )
                     for h in T.unroll(4):
                         for k in T.unroll(3):
-                            x[h, k] = Q[source[h], k]
-                    physical_mesh_geometry(
-                        I,
-                        Q,
+                            x[h, k] = q[source[h], k]
+                    owner.physical_mesh_geometry(
+                        0,
                         Pairs[row, 0],
                         a,
                         b,
@@ -101,20 +112,19 @@ def program(analytic):
                 for mode in T.unroll(2):
                     if mode == 1:
                         if analytic:
-                            feature_ids(I, key[0], key[1], ids, analytic=True)
-                            shape = I[I[Field.contact_features] + 2]
-                            primitive_distance(
-                                GeometryState(I, F, Q, None, None, None, None, Pose),
+                            owner.feature_ids(0, key[0], key[1], ids, analytic=True)
+                            shape = i[i[Field.contact_features] + 2]
+                            owner.primitive_distance(
                                 0,
                                 key[0] - shape,
                                 T.if_then_else(key[1] >= shape, key[1] - shape, -1),
-                                ContactGeometry(
+                                ContactGeometryData(
                                     None, weights, normal, points, dist, status, None
                                 ),
                                 feature=ids,
                             )
                         else:
-                            mesh_geometry(I, Q, key, ids, weights, normal, dist)
+                            owner.mesh_geometry(0, key, ids, weights, normal, dist)
                     for h in T.unroll(4):
                         Output[row, mode, h] = weights[h]
                     for k in T.unroll(3):
@@ -143,14 +153,14 @@ for shape_name in ("mesh", "sphere", "capsule"):
                 else Primitive.capsule(0.012, 0.018)
             ]
     m = m.with_bodies(bodies)
-    s = Simulation([m], sweeps=1, cache_capacity=4096)
-    install_dual_state_local_pcg(s, 5, residual_forwarding=True)
+    s = Simulation([m], sweeps=1, cache_capacity=4096,
+                   solver_options=SolverSettings(inner=5, residual_forwarding=True))
     w = s.worlds[0]
     batch = s.runtime_batches[0]
-    I = w.args[0].flatten()
-    F = w.args[1].flatten()
-    Q = w.args[2].reshape(-1, 3)
-    iv = I.numpy()
+    I = w.integers.view(1, -1)
+    F = w.scalars.view(1, -1)
+    Q = w.position_data.view(1, -1, 3)
+    iv = I.numpy()[0]
     meta = iv[Field.contact_features]
     edge, face, shape = iv[meta : meta + 3]
     nt = shape - face

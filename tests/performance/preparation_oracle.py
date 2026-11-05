@@ -251,7 +251,7 @@ def element_records(plan, soft_n):
 
 def material_plan(local, soft):
     # Only topology/material input is read on the host. No contact snapshot.
-    local._run("tables")
+    local.tables()
     state = {
         k: v.numpy()
         for k, v in local.values.items()

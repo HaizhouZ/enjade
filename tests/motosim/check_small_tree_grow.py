@@ -4,11 +4,14 @@
 import sys
 
 sys.path.insert(0, "src")
-from vertex_lab.common import runtime as rt
 import numpy as np
 
+from vertex_lab.aot.dispatch import programs
+from vertex_lab.contact.data import SearchData
+from vertex_lab.contact.runtime_dat import SearchTreeAlgo
+from vertex_lab.solver.data import IntegrationData
+from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.dat_search import TreeLayout
 
 
 def main():
@@ -43,42 +46,6 @@ def main():
         levels = np.tile([2, 1, 0, 0, 1, 0, 0], (worlds, 1))
         for kind in (0, 1):
             for curved in (False, True):
-                config = dict(
-                    kind=kind,
-                    leaves=4,
-                    n=n,
-                    ni=ni,
-                    nn=nn,
-                    node_offset=2,
-                    tile=128,
-                    total_nodes=nn + 2,
-                    worlds=worlds,
-                    depth=3,
-                    curved=curved,
-                )
-                old = TreeLayout(
-                    kind=config["kind"],
-                    leaves=config["leaves"],
-                    n=config["n"],
-                    ni=config["ni"],
-                    nn=config["nn"],
-                    node_offset=config["node_offset"],
-                    tile=config["tile"],
-                    worlds=config["worlds"],
-                    curved=config.get("curved", False),
-                    analytic=config.get("analytic", False),
-                ).grow()
-                new = TreeLayout(
-                    kind=config["kind"],
-                    leaves=config["leaves"],
-                    n=config["n"],
-                    ni=config["ni"],
-                    nn=config["nn"],
-                    node_offset=config["node_offset"],
-                    worlds=config["worlds"],
-                    curved=config.get("curved", False),
-                    analytic=config.get("analytic", False),
-                ).grow((4, 2, 1))
                 order = rt.tensor(
                     np.argsort(levels, axis=1, kind="stable").astype(np.int32)
                 )
@@ -105,24 +72,52 @@ def main():
                     flags[:, :2] = 31
                     sizes = rt.ones(worlds, dtype=rt.int32, device="cuda")
                     b2, f2, s2 = bounds.clone(), flags.clone(), sizes.clone()
-                    args = (integer.flatten(), q, nodes, leaf, parent)
-                    old(*args, bounds, dirty, flags, control, 0.01, sizes, delta)
-                    new(*args, b2, dirty, f2, control, 0.01, s2, delta, order)
-                    assert np.array_equal(np.asarray(bounds), np.asarray(b2)), (
+                    dop = rt.zeros((worlds, 4, 6, 2))
+                    dop2 = dop.clone()
+                    kernels = programs().contact.dat_search
+                    for small, target_bounds, target_flags, target_sizes, target_dop in (
+                        (False, bounds, flags, sizes, dop),
+                        (True, b2, f2, s2, dop2),
+                    ):
+                        owner = SearchTreeAlgo.__new__(SearchTreeAlgo)
+                        owner.Tree = nodes.view(worlds, nn, 4)
+                        owner.Bounds = target_bounds.view(worlds, nn, 2, 3)
+                        owner.Dop = target_dop
+                        owner.Leaf = leaf.view(worlds, 4)
+                        owner.Parents = parent
+                        owner.node_offset = 2
+                        owner.data = SearchData()
+                        owner.data.control = control
+                        owner.data.vertex_dirty = dirty
+                        owner.data.node_dirty = target_flags
+                        owner.data.query_sizes = target_sizes
+                        owner.data.search_delta = delta
+                        owner.data.slack = 0.01
+                        owner.integration = IntegrationData(
+                            integers=integer, positions=q.view(worlds, n, 3)
+                        )
+                        if small:
+                            owner.Levels = order
+                            owner.LevelRanges = rt.tensor([[4, 0], [2, 4], [1, 6]], dtype="int32")
+                            call = kernels.bind_kernel_query_grow_small(owner, kind, curved, True, False)
+                        else:
+                            call = kernels.bind_kernel_query_grow_warp(owner, kind, 128, curved, False)
+                        call()
+                    assert np.array_equal(bounds.numpy(), b2.numpy()), (
                         worlds,
                         kind,
                         curved,
                         step,
                         "bounds",
                     )
-                    assert np.array_equal(np.asarray(flags), np.asarray(f2)), (
+                    assert np.array_equal(flags.numpy(), f2.numpy()), (
                         worlds,
                         kind,
                         curved,
                         step,
                         "dirty",
                     )
-                    assert np.array_equal(np.asarray(sizes), np.asarray(s2))
+                    assert np.array_equal(sizes.numpy(), s2.numpy())
                     q.copy_(q.numpy() + delta.numpy()[:, :, :3].reshape(-1, 3))
     print(
         "PASS: bounds/dirty exact across W1/W8, VT/EE, curved/linear, inactive and incremental updates"

@@ -3,16 +3,17 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
-from vertex_lab.model.model import Model
-from vertex_lab.model.joint_model import JointModel
+
+from vertex_lab.model.joints import JointModel
+from vertex_lab.model.scene import Model
+from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def model():
@@ -66,7 +67,7 @@ def main():
     a = ap.parse_args()
     models = [model() for _ in range(a.worlds)]
     sim = Simulation(models, dt=1 / 120, sweeps=20, cache_capacity=4096)
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     for wi, w in enumerate(sim.worlds):
         w.set_joint_control(0, target=0.3 + 0.05 * wi)
         w.set_joint_control(1, target=-0.4)
@@ -88,7 +89,7 @@ def main():
         np.testing.assert_allclose(angles[-1][wi], [0.3 + 0.05 * wi, -0.4], atol=0.035)
     saved = np.array(poses)
     sim.reset()
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=True)
+    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
     for wi, w in enumerate(sim.worlds):
         w.set_joint_control(0, target=0.3 + 0.05 * wi)
         w.set_joint_control(1, target=-0.4)

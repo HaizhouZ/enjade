@@ -1,0 +1,67 @@
+"""Frozen rigid/plane work across inactive and active contact transitions."""
+
+import sys
+
+sys.path[:0] = ["src", "tests/performance", "tests/body"]
+
+import numpy as np
+
+from check_mixed_linesearch import simulation
+
+
+def main():
+    sim = simulation(False)
+    batch = sim.runtime_batches[0]
+    solver = sim.solvers[0]
+    assembly = solver.pcg.assembly
+    plane = batch.plane_data
+    vertex = assembly.soft
+    z = solver.integration.trial.numpy()[0, vertex, 2]
+
+    plane.active.zero_()
+    plane.state.zero_()
+    plane.depth.zero_()
+    assembly.rhs.zero_()
+    assembly.residual.zero_()
+    batch.integration.status[0, 1] = 0
+    active = np.zeros(plane.active.shape, np.int32)
+    active[0, vertex, 0] = 1
+    plane.active.copy_(active)
+    state = np.zeros(plane.state.shape, np.float32)
+    state[0, vertex, 3, 0] = 1000.0
+    plane.state.copy_(state)
+    steps = 2.0 ** (-np.arange(9))
+    reports = []
+    for depth, direction, transition in (
+        (-0.0005, -0.001, "activation"),
+        (-0.002, -0.001, "inactive"),
+        (0.0005, -0.001, "loaded"),
+        (0.00025, 0.001, "release"),
+    ):
+        displacement = np.zeros(assembly.displacement.shape, np.float32)
+        displacement[assembly.soft, 2, 0] = direction
+        assembly.displacement.copy_(displacement)
+        table = np.zeros(plane.table.shape, np.float32)
+        table[0, 0, 2] = 1
+        table[0, 0, 3] = z + depth
+        plane.table.copy_(table)
+        solver.linesearch.call_terms()
+        actual = solver.linesearch.work.numpy().sum(0)[:9]
+        if transition == "activation":
+            expected = 0.0005 * np.maximum(steps - 0.5, 0) ** 2
+        elif transition == "release":
+            expected = np.where(
+                steps > 0.25,
+                -0.00003125 + 0.00025 * steps - 0.0005 * steps**2,
+                0.0,
+            )
+        else:
+            expected = np.zeros(9)
+        error = float(np.max(np.abs(actual - expected)))
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-8)
+        reports.append((transition, error))
+    print("rigid plane frozen-work transitions:", reports)
+
+
+if __name__ == "__main__":
+    main()

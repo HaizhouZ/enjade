@@ -13,7 +13,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
-from vertex_lab.model.model import Model
+from vertex_lab.model.scene import Model
 from configure_grasp_cloth import configure
 from grasp_input import (
     DEFAULT_PROFILE,
@@ -38,15 +38,15 @@ class GraspInputTest(unittest.TestCase):
             )
             old = Model.load(path / "model.npz")
         group = motion["group"]
-        cloth_tri = (group[old.data["tri_indices"]] == 0).all(1)
-        cloth_edge = (group[np.maximum(old.data["edge_indices"], 0)] == 0).all(1)
-        old.data["tri_materials"][cloth_tri, :2] *= 2
-        old.data["edge_bending_properties"][cloth_edge, 0] *= 100
+        cloth_tri = (group[old.data.tri_indices] == 0).all(1)
+        cloth_edge = (group[np.maximum(old.data.edge_indices, 0)] == 0).all(1)
+        old.data.tri_materials[cloth_tri, :2] *= 2
+        old.data.edge_bending_properties[cloth_edge, 0] *= 100
         old.contact.beta = 100
-        old.contact.plane_friction = 0.2
+        old.contact.plane_friction = 0.7
         old.contact.plane_damping = 0
-        for key, value in old.data.items():
-            np.testing.assert_array_equal(value, model.data[key], err_msg=key)
+        for key, value in vars(old.data).items():
+            np.testing.assert_array_equal(value, vars(model.data)[key], err_msg=key)
         np.testing.assert_array_equal(old.rest, model.rest)
         np.testing.assert_array_equal(old.planes, model.planes)
         self.assertEqual(old.contact, model.contact)

@@ -1,17 +1,17 @@
 # ruff: noqa: E402, E741
 """Isolated lifetime transitions plus independent Schur/friction oracles."""
 
-import sys
 import json
+import sys
 from pathlib import Path
 
-sys.path.insert(0, "src")
-from vertex_lab.aot.dispatch import kernel as load_kernel
-from vertex_lab.common.launch import bind
-from vertex_lab.common.fields import Field
+sys.path[:0] = ["src", "tests/performance"]
 import numpy as np
+from contact_response_reference import response_probe
+
 from vertex_lab.common import runtime as rt
-from vertex_lab.model.model import Model
+from vertex_lab.common.fields import Field
+from vertex_lab.model.scene import Model
 from vertex_lab.solver.runtime import Simulation
 
 
@@ -20,22 +20,27 @@ def check(worlds):
     m = Model.mesh(q, np.array([[1, 2, 3]], np.int32))
     m.contact.capacity = 16
     sim = Simulation(
-        [m.clone() for _ in range(worlds)],
+        [m] * worlds,
         sweeps=1,
         gravity=(0, 0, 0),
         cache_capacity=1024,
     )
-    return [check_batch(batch) for batch in sim.runtime_batches]
+    return [check_batch(batch) for batch in sim.solvers]
 
 
 def check_batch(b):
-    worlds = b.size
-    slots = b.contact_slots
-    t = slots.tensors
-    w = b.worlds[0]
-    Q = b.args[2].view(worlds, 4, 3)
-    I = b.args[0].view(worlds, w.ni)
-    # Models reorder vertices. Locate the isolated point and its triangle.
+    worlds = b.integration.positions.shape[0]
+    slots = b.contact
+    t = vars(slots.history)
+    w = slots.world_group[0]
+    Q = b.integration.positions
+    I = b.integration.integers
+
+    def set_height(value):
+        Q[:, point, 2] = value
+        b.integration.trial[:, point, 2] = value
+
+    # Locate the isolated point and its triangle in model input order.
     tri = I[0, w.header[Field.surface_tri_indices] :][:3].numpy().astype(np.int64)
     point = next(v for v in range(4) if v not in tri.tolist())
     ids = np.r_[point, tri].astype(np.int32)[None]
@@ -55,7 +60,7 @@ def check_batch(b):
     t["rows"][:, 0] = 0
     t["free_count"].fill_(15)
     t["response_heads"][:, 3 * w.cap] = 0
-    settings = b.storage["settings"]
+    settings = b.integration.settings
     settings[:, :2] = 0.0005
     settings[:, 2] = 0.5
     settings[:, 3] = 0
@@ -63,36 +68,33 @@ def check_batch(b):
     settings[:, 4] = 0.95
     settings[:, 6] = 0.99
     settings[:, 7] = 100
-    g = b.search_cache.grouped
-    g.sizes.zero_()
+    g = slots.search_pages
+    g.Sizes.zero_()
 
     def refresh(first=0):
-        b.storage["count"].zero_()
-        slots.run("clear", first)
-        b.nonlocal_step.retained_dat.response_dedup.refresh(first)
-        slots.run("retire")
-        slots.run("birth")
+        b.integration.status.zero_()
+        for stage in slots.refresh_calls[int(first)]:
+            stage()
 
-    def finish():
-        slots.run("finish")
+    finish = slots.finish
 
     refresh(1)
-    np.testing.assert_array_equal(b.storage["count"][:, 1].cpu(), 1)
-    np.testing.assert_allclose(state[:, 0, 3].cpu(), 198)
+    np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), 1)
+    np.testing.assert_allclose(state[:, 0, 3].numpy(), 198)
     finish()
     refresh()
-    np.testing.assert_allclose(state[:, 0, 3].cpu(), 198)
-    # Endpoint force and closed-gap renewal.
+    np.testing.assert_allclose(state[:, 0, 3].numpy(), 198)
+    # Only endpoint force renews an existing contact's episode.
     episode.fill_(0.02)
     state[:, 0, 2] = 1
     finish()
-    np.testing.assert_array_equal(episode.cpu(), 1)
+    np.testing.assert_array_equal(episode.numpy(), 1)
     episode.fill_(0.02)
     state[:, 0, :3] = 0
-    Q[:, point, 2] = 0.0004
+    set_height(0.000501)
     finish()
-    np.testing.assert_array_equal(episode.cpu(), 1)
-    Q[:, point, 2] = 0.003
+    np.testing.assert_allclose(episode.numpy(), 0.018, rtol=1e-6)
+    set_height(0.003)
     state[:, 0, :3] = 0
     episode.fill_(1)
     if worlds > 1:
@@ -101,10 +103,10 @@ def check_batch(b):
     refresh()
     expected = np.zeros(worlds, np.int32)
     expected[0] = 1
-    np.testing.assert_array_equal(b.storage["count"][:, 1].cpu(), expected)
+    np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), expected)
     # Reset one known valid live record, then replay exactly 44 endpoint decays.
     t["control"][:, 1] = 1
-    b.storage["count"][:, 1] = 1
+    b.integration.status[:, 1] = 1
     t["rows"][:, 0] = 0
     t["previous"][:, 0] = 0
     t["free_count"].fill_(15)
@@ -116,48 +118,44 @@ def check_batch(b):
     for _ in range(43):
         graph.replay()
     refresh()
-    np.testing.assert_array_equal(b.storage["count"][:, 1].cpu(), 1)
+    np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), 1)
     graph.replay()
-    np.testing.assert_allclose(episode.cpu(), 0.9**44, rtol=3e-6)
-    Q[:, point, 2] = 0.0004
+    np.testing.assert_allclose(episode.numpy(), 0.9**44, rtol=3e-6)
+    set_height(0.0004)
     refresh()
-    np.testing.assert_array_equal(episode.cpu(), 1)
-    np.testing.assert_allclose(state[:, 0, 3].cpu(), 198)
-    Q[:, point, 2] = 0.003
+    np.testing.assert_allclose(episode.numpy(), 0.9**44, rtol=3e-6)
+    np.testing.assert_allclose(state[:, 0, 3].numpy(), 198)
+    set_height(0.003)
     state[:, 0, :3] = 0
     episode.fill_(1)
     for _ in range(44):
         graph.replay()
     refresh()
-    np.testing.assert_array_equal(b.storage["count"][:, 1].cpu(), 0)
-    np.testing.assert_array_equal(t["free_count"].cpu(), 16)
-    np.testing.assert_array_equal(b.storage["count"][:, 2].cpu(), 0)
+    np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), 0)
+    np.testing.assert_array_equal(t["free_count"].numpy(), 16)
+    np.testing.assert_array_equal(b.integration.status[:, 2].numpy(), 0)
     return dict(
         worlds=worlds,
         retirement_decays=44,
         warmstart=True,
-        force_and_gap_renewal=True,
+        force_only_renewal=True,
         graph=True,
     )
 
 
 def check_schur():
     """Independent scalar PDAL elimination and AVBD Coulomb-cone oracles."""
-    W, n, cap, ni = 8, 4, 16, 64
+    W, n, cap = 8, 4, 16
     rng = np.random.default_rng(934)
 
     def gpu(a, dtype=rt.float32):
         return rt.tensor(a, device="cuda", dtype=dtype).contiguous()
 
-    I = gpu(np.zeros((W, ni)), rt.int32)
-    q = gpu(np.zeros((W, 3 * n)))
-    data = gpu(np.zeros((W, 16, cap)))
-    response = rt.zeros((W, 5, cap), device="cuda")
-    rows = gpu(np.tile(np.arange(cap), (W, 1)), rt.int32)
+    q = rt.zeros((W, n, 3))
+    data = rt.zeros((W, 16, cap))
     ids = gpu(np.tile(np.arange(4)[None, :, None], (W, 1, cap)), rt.int32)
     weights = gpu(np.tile(np.array([1.0, -1.0, 0.0, 0.0])[None, :, None], (W, 1, cap)))
-    state = rt.zeros((W, cap, 8), device="cuda")
-    count = gpu(np.tile([0, cap, 0], (W, 1)), rt.int32)
+    state = rt.zeros((W, cap, 8))
     normal = rng.normal(size=(W, 3, cap))
     normal /= np.linalg.norm(normal, axis=1, keepdims=True)
     kn = rng.uniform(500, 2000, (W, cap))
@@ -177,33 +175,23 @@ def check_schur():
     state[:, :, :3] = (normal * lam[:, None]).transpose(0, 2, 1).astype(np.float32)
     state[:, :, 4:7] = normal.transpose(0, 2, 1).astype(np.float32)
     state[:, :, 3] = np.asarray(kn, dtype=np.float32)
-    I[:, Field.contact_count] = cap
-    pose = rt.zeros((W, 1, 7), device="cuda")
-    inputs = rt.empty((W, cap, 20), device="cuda")
-    kernel = bind(
-        load_kernel("contact.contact_slots.slot_response_program", 128, False),
-        scalars=(max(max(1, (n + 127) // 128), min((cap + 127) // 128, 128)),),
-    )
+    pose = rt.zeros((1, 1, 7))
+    output = rt.empty((cap, 14))
+    area = rt.ones((cap,))
+    kernel = response_probe(n, cap, 1, 16)
 
     def run():
-        kernel(I, q, data, response, rows, ids, state, weights, count, pose, inputs)
-        out = response.numpy()
-        published = inputs.numpy()
-        np.testing.assert_array_equal(
-            published[:, :, :4].view(np.int32), ids.numpy().transpose(0, 2, 1)
-        )
-        np.testing.assert_array_equal(
-            published[:, :, 4:8], weights.numpy().transpose(0, 2, 1)
-        )
-        np.testing.assert_array_equal(
-            published[:, :, 8:11], out[:, :3].transpose(0, 2, 1)
-        )
-        k = out[:, 4:5].astype(np.float64) * data[:, 6:12].numpy().astype(np.float64)
-        k[:, [0, 3, 5]] += out[:, 3:4].astype(np.float64)
-        np.testing.assert_array_equal(
-            published[:, :, 11:17], k.astype(np.float32).transpose(0, 2, 1)
-        )
-        return out
+        results = []
+        for world in range(W):
+            kernel(
+                q[world],
+                pose,
+                *(value[world : world + 1] for value in (ids, weights, data, state)),
+                area,
+                output,
+            )
+            results.append(output.numpy()[:, 9:].T)
+        return np.stack(results)
 
     out = run()
     # Explicit block elimination with the source's projection derivative d.
@@ -217,8 +205,8 @@ def check_schur():
             d = float(P > 0)
             D = g / k
             cross = -g * d * N
-            H_primal = g * k * (1 - d) * np.outer(N, N)
-            H = H_primal + np.outer(cross, cross) / D
+            # The approved zero-force gate removes the inactive primal curvature.
+            H = np.outer(cross, cross) / D
             dual_rhs = -g * (P - L) / k
             force = g * d * L * N + cross * (dual_rhs / D)
             actual = out[w, 3, c] * np.eye(3) + out[w, 4, c] * np.outer(N, N)
@@ -229,7 +217,7 @@ def check_schur():
     before = state.clone()
     half = run()
     np.testing.assert_array_equal(half, out * 0.5)
-    assert np.array_equal(np.asarray(before), np.asarray(state))
+    assert np.array_equal(before.numpy(), state.numpy())
     # Retained but unloaded rows exert no tensile or friction force.
     assert np.count_nonzero(out[:, :3, ::2]) == 0
     # Positive friction keeps the existing isotropic loaded approximation,

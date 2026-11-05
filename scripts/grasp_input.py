@@ -11,8 +11,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from vertex_lab.model.model import ContactSettings, Model  # noqa: E402
-from vertex_lab.contact import dat as relative_accept  # noqa: E402
+from vertex_lab.model.scene import ContactSettings, Model  # noqa: E402
+from vertex_lab.common import runtime as gpu  # noqa: E402
+
 
 DEFAULT_PROFILE = ROOT / "configs/grasp/high-stiffness-v1.json"
 
@@ -22,7 +23,9 @@ def sha256(path):
 
 
 def array_hash(value):
-    value = np.ascontiguousarray(value)
+    value = np.ascontiguousarray(
+        value.numpy() if isinstance(value, gpu.Tensor) else value
+    )
     h = hashlib.sha256(str((value.dtype.str, value.shape)).encode())
     h.update(value.tobytes())
     return h.hexdigest()
@@ -50,20 +53,20 @@ def load_input(profile=None, scene=None):
             raise ValueError("Profile/source length unit mismatch")
         cloth = spec["cloth"]
         group = motion["group"]
-        tris = (group[model.data["tri_indices"]] == 0).all(1)
-        edges = (group[np.maximum(model.data["edge_indices"], 0)] == 0).all(1)
+        tris = (group[model.data.tri_indices] == 0).all(1)
+        edges = (group[np.maximum(model.data.edge_indices, 0)] == 0).all(1)
         young, nu = cloth["membrane_modulus_N_per_m"], cloth["poisson"]
-        model.data["tri_materials"][tris, :3] = [
+        model.data.tri_materials[tris, :3] = [
             young / (2 * (1 + nu)),
             young * nu / (1 - nu**2),
             cloth["membrane_damping_coefficient"],
         ]
         # Preserve the historical FP32 coefficient multiplication and absolute
         # damping. The source arrays are locked by SHA256 above.
-        model.data["edge_bending_properties"][edges, 0] *= (
+        model.data.edge_bending_properties[edges, 0] *= (
             cloth["bending_rigidity_Nm"] / cloth["source_bending_rigidity_Nm"]
         )
-        model.data["edge_bending_properties"][edges, 1] *= cloth[
+        model.data.edge_bending_properties[edges, 1] *= cloth[
             "bending_damping_scale"
         ]
         model.contact = ContactSettings(**spec["contact_model_units"])
@@ -80,8 +83,9 @@ def load_input(profile=None, scene=None):
     return model, motion, identity
 
 
+
 def effective_parameters(model, motion):
-    arrays = dict(model.data, rest=model.rest, planes=model.planes)
+    arrays = dict(vars(model.data), rest=model.rest, planes=model.planes)
     hashes = {k: array_hash(v) for k, v in sorted(arrays.items())}
     contact = asdict(model.contact)
     physics = dict(length_unit=model.length_unit, contact=contact, arrays=hashes)
@@ -90,7 +94,12 @@ def effective_parameters(model, motion):
         contact_model_units=contact,
         contact_SI=asdict(model.to_length_unit("m").contact),
         material_values={
-            k: np.unique(model.data[k], axis=0).tolist()
+            k: np.unique(
+                vars(model.data)[k].numpy()
+                if isinstance(vars(model.data)[k], gpu.Tensor)
+                else vars(model.data)[k],
+                axis=0,
+            ).tolist()
             for k in ("tri_materials", "tet_materials", "edge_bending_properties")
         },
         array_sha256=hashes,
@@ -149,7 +158,7 @@ def save_run_config(path, model, motion, identity, args):
         implementation=dict(
             local="native-compact-local-pcg",
             dat="retained-dynamic-radius",
-            dat_acceptance=relative_accept.IDENTITY,
+            dat_acceptance="zero-start-finite-pass-jacobi",
             tetrahedral_inversion_guard=False,
             physical_substeps=1,
             coarse=False,
