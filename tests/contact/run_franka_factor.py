@@ -1,7 +1,5 @@
-"""Controlled Franka transfer of factorial76/77, with sparse/dense oracle preflight."""
+"""Experimental normal-stiffness transfer; fixed sandwich and Franka controls."""
 import argparse
-import ast
-from dataclasses import dataclass
 import gzip
 import hashlib
 import json
@@ -19,21 +17,13 @@ os.environ['VERTEX_KERNEL_LIBRARY']=str(ROOT/'build/native/artifacts')
 sys.path[:0]=[str(ROOT/'src'),str(ROOT/'examples'),str(ROOT/'tests/motosim')]
 import numpy as np
 from vertex_lab.solver.runtime import Simulation,SolverSettings
-from vertex_lab.solver.coupled_contact import CoupledContactSolve,primal_contact_coefficients
+from vertex_lab.solver.coupled_contact import CoupledContactSolve
 from vertex_lab.common.fields import Field
 from vertex_lab.common import runtime as gpu
 from vertex_lab.model.scene import Model
 from vertex_lab.model.trajectory import RecordedJointTrajectory
 from evidence import ExperimentRecord,digest
 from franka_contact_factor import ContactFactor
-
-GOLD=ROOT/'results/contact-checks/full-factorial-target-20261104-002/case-077-repeat-1/reference/factorial.py'
-
-
-@dataclass
-class OracleMode:
-    mode:str="normal"
-
 
 SOURCE=ROOT/'build/production-acceptance/franka-combined'
 FIXTURE_HASHES={
@@ -129,14 +119,26 @@ def main():
     p=argparse.ArgumentParser(__doc__)
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--case',choices=('preflight','sandwich','disabled','native','zero','history'),required=True)
-    p.add_argument('--audit-wiring',action='store_true',help='Read-only frozen-row and recovery audit on the native trajectory')
     args=p.parse_args();out=args.output.resolve()
-    if args.audit_wiring and args.case!='disabled':p.error('Wiring audit requires disabled/native-neutral case')
     if out.exists() or not out.is_relative_to(ROOT/'results/contact-checks'):p.error('Fresh contact-checks output required')
+    if args.case in ('zero', 'history'):
+        try:
+            for name in ('preflight', 'native', 'disabled'):
+                provenance=json.loads((out.parent/name/'provenance.json').read_text())
+                assert provenance['status']=='complete' and not provenance['changed_files']
+                for filename, sha in provenance['files'].items():
+                    path=Path(filename)
+                    roots=(ROOT/'src', ROOT/'tests/contact', ROOT/'build/native', ROOT/'tests/motosim')
+                    if any(path.is_relative_to(folder) for folder in roots):
+                        assert path.is_file() and digest(path)==sha, filename
+            assert json.loads((out.parent/'preflight/validation.json').read_text())['disabled_bitwise_equal']
+            assert json.loads((out.parent/'disabled/neutrality.json').read_text())['bitwise_equal']
+        except (OSError, KeyError, AssertionError, ValueError) as error:
+            p.error(f'Run matching preflight/native/disabled controls in this suite first: {error}')
     out.mkdir(parents=True)
-    inputs=[Path(__file__),ROOT/'tests/contact/franka_contact_factor.py',GOLD,*[SOURCE/name for name in FIXTURE_HASHES]]
-    pinned=json.loads((GOLD.parents[2]/'pinned-inputs.json').read_text())
-    assert all(digest(name)==sha for name,sha in pinned.items()),'Production source/AOT changed from factorial'
+    inputs=[Path(__file__),ROOT/'tests/contact/franka_contact_factor.py']
+    if args.case not in ('preflight','sandwich'):
+        inputs += [SOURCE/name for name in FIXTURE_HASHES]
     with ExperimentRecord(out,inputs) as record:
         if args.case in ('preflight','sandwich'):
             from scenes import build,control
@@ -179,12 +181,9 @@ def main():
         solver=sim.solvers[0];world=sim.worlds[0]
         assert solver.assembly.data.body_dofs==12 and sim.substeps==1
         algo=ContactFactor(solver,model,sim.dt,args.case=='zero',enabled=args.case!='disabled') if args.case!='native' else None
-        if args.audit_wiring:
-            from franka_wiring_audit import WiringAudit
-            wiring=WiringAudit(algo,out)
         initial,outer=observe(sim,algo)
         meta.update(experiment_revision='coherent-normal-K-v2',outer=5,inner=10,rf=True,linesearch=True,joint_dat=True,dat_passes=8,body_dofs=12,
-                    force_seed=args.case,case_factor=None,
+                    force_seed=args.case,
                     source=str(ROOT/'src'),position_initial='inertial target',graph=False,
                     control='Immutable recorded joint targets; GPU live gravity compensation',
                     input_motion_sha256=digest(scene/'motion.npz'))
@@ -230,11 +229,10 @@ def main():
             record.write()
         assert len(initial)==1260 and len(outer)==6300
         if args.case=='disabled':
-            native_path=ROOT/'results/contact-checks/franka-factor-target-20261104-006/native/scene/trajectory.npz' if args.audit_wiring else out.parent/'native'/'scene/trajectory.npz'
+            native_path=out.parent/'native'/'scene/trajectory.npz'
             native=np.load(native_path)
             assert np.array_equal(native['q'],np.asarray(q)) and np.array_equal(native['pose'],np.asarray(poses)), 'Disabled differs from native'
             (out/'neutrality.json').write_text(json.dumps(dict(bitwise_equal=True,frames=1260)))
-            if args.audit_wiring:wiring.save()
         sys.path.insert(0,str(ROOT/'tests/robot'))
         from check_fold_transport import check
         try:result=check(scene)

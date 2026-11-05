@@ -3,13 +3,9 @@
 用户要求：进一步清理代码、过时 results/AOT，特别限制可调用的测试脚本。
 此清理不改变生产数值算法，不声称解决夹层振动。
 
-## 当前可调用入口
+## 可调用入口
 
-`tests/contact/run_native.py` 是当前接触调查唯一启用入口。固定原生模型和配置，没有实验选择、任意模型路径或迭代预算参数。输出只能是 `results/contact-checks/` 下的新目录。
-
-旧 `tests/robot/check_franka_double_fold.py` 已明确拒绝执行：旧代码固定覆盖同一输出目录。原始代码已归档。Franka 验收仍应在夹层通过后进行。
-
-其他单元测试源代码保留，不代表均已验证可用，也不应自动全套执行。新实验需先明确唯一变化项并验证中性对照，再加入 `tests/contact/README.md`。
+以 [现行 allowlist](../../tests/contact/README.md) 为准。本文件仅记录2026-11-03的磁盘清理，不规定当前实验入口。
 
 ## 清理内容
 

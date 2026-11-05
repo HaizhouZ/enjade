@@ -34,9 +34,11 @@ def main():
     args=parser.parse_args();out=args.output.resolve()
     if out.exists() or not out.is_relative_to(ROOT/'results/contact-checks'):parser.error('Fresh contact-checks output required')
     out.mkdir(parents=True);stage=out/'reference';stage.mkdir()
-    with zipfile.ZipFile('/home/harper/Documents/vertex_lab_archive/20261103-contact-cleanup/historical-results.zip') as z:
+    fixtures=Path(__file__).parent/'fixtures'
+    with zipfile.ZipFile(fixtures/'no-bulk-reference.zip') as z:
         for member,name in [('results/primal-no-bulk/run.py','run.py'),('results/vertex-primal-pcg/native_pcg.py','native_pcg.py')]:
             (stage/name).write_bytes(z.read(member))
+    with zipfile.ZipFile(fixtures/'al-fb-reference.zip') as z:
         if args.minmap:(stage/'minmap.py').write_bytes(z.read('results/fb-native-lifecycle/minmap.py'))
         if args.native_layout or args.finish_buffers:(stage/'lifecycle.py').write_bytes(z.read('results/fb-native-lifecycle/run.py'))
     sys.path.insert(0,str(stage))
@@ -44,7 +46,7 @@ def main():
     original_native_call=NativePCG.__call__
     original_simulation=runtime.Simulation;original_inverse=np.linalg.inv;original_argv=sys.argv.copy()
     expected=None;summaries=[];live_previous=None;original_contact=contact.primal_contact;original_fb=contact.fb_at_state
-    inputs=[stage/'run.py',stage/'native_pcg.py']
+    inputs=[stage/'run.py',stage/'native_pcg.py',fixtures/'no-bulk-reference.zip',fixtures/'al-fb-reference.zip']
     if args.minmap:
         inputs.append(stage/'minmap.py');helper=runpy.run_path(str(stage/'minmap.py'))
         helper['check'](original_fb)

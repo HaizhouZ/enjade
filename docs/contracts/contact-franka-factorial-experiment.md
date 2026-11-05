@@ -41,8 +41,14 @@ Native,disabled,zero,history with identical GPU recorded controls. Fresh output,
 source/input/actual AOT hashes, full trajectories, force/work consistency checks.
 Completion is not physical acceptance. Franka failures must be reported as such.
 
-## Prior read-only audit
-The --audit-wiring flag was used with the then-current adapter at
-franka-wiring-audit-20261105-001. Its source snapshot pins the incorrect formula;
-its native1260frame trajectory matches006/native bitwise. Current adapter is now
-corrected, so later audits must not be represented as reproducing that old formula.
+## Control requirements
+Franka zero/history cases require completed sibling preflight/native/disabled
+controls from the same source and current AOT. The runner checks fingerprints
+and bitwise control results before creating an enabled output directory.
+No old result-folder code or original grid source is an executable dependency.
+The retired audit adapter remains only in historical source snapshots.
+
+## Status
+The completed experiment failed Franka grasp acceptance. Retention of this
+entry is for diagnosis, not production adoption or permission to skip sandwich
+acceptance on future runs. See the handoff for the measured results.

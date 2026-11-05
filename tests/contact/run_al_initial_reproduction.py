@@ -40,12 +40,8 @@ def main():
     variants.add_argument('--native-minmap', action='store_true')
     variants.add_argument('--normal-zero', action='store_true')
     variants.add_argument('--normal-stiffness', action='store_true')
-    variants.add_argument('--factorial-case', type=int, choices=range(160))
     variants.add_argument('--controls-only', action='store_true')
     args = parser.parse_args()
-    if args.factorial_case is not None:
-        args.native_minmap = True
-        args.normal_stiffness = True
     if args.fb_reproduce:
         args.fb_full_state = True
     out = args.output.resolve()
@@ -252,11 +248,6 @@ contact.fb_at_state = minmap_at_state
         for name, expected_hash in (('fb_zero.py','6a0cdefed41140608a2a86593b0ef15878bbfb73181b8ee72485fb6ebb4d609f'),('run.py','073ea2954d23d7e6fb945ba491486ab323c1fa4a18b0088a485f448059437908')):
             if hashlib.sha256((stage/name).read_bytes()).hexdigest() != expected_hash:
                 raise RuntimeError('Standalone reproduction core differs from verified source: '+name)
-    factor = None
-    if args.factorial_case is not None:
-        from contact_factorial import CASES, build
-        factor = CASES[args.factorial_case]
-        inputs += [build(stage, args.factorial_case), stage/'factors.json']
     sys.path.insert(0, str(stage))
     original_simulation = runtime.Simulation
     original_inv = np.linalg.inv
@@ -268,11 +259,7 @@ contact.fb_at_state = minmap_at_state
                            arithmetic_adapter='single-precision sgetrf/sgetri block inverses')
         record.write()
         jobs=[('baseline','al','original'),('shadow','al','original')]
-        if args.factorial_case is not None:
-            from dataclasses import asdict
-            record.data['factorial'] = dict(index=args.factorial_case, **asdict(factor));record.write()
-            jobs = [('baseline','al','original')] if factor.disabled else [('normal','al','factorial')]
-        elif args.controls_only:
+        if args.controls_only:
             pass
         elif args.fb_reproduce:
             record.data['experiment']='Single fresh-process native Vertex FB trajectory, pinned core, TARGET initial; no prior simulations';record.write()
@@ -414,10 +401,6 @@ contact.fb_at_state = minmap_at_state
                 item['repeated_bitwise_equal'] = all(np.array_equal(trajectory[k],repeats[key][k]) for k in trajectory)
                 item['repeat_q_max_abs_difference_m'] = float(np.max(np.abs(trajectory['q']-repeats[key]['q'])))
             else: repeats[key]=trajectory
-            if factor:
-                item['tangent'] = factor.tangent
-                item['factors'] = asdict(factor)
-                item['factor_index'] = args.factorial_case
             mapped = [line.split()[-1] for line in Path('/proc/self/maps').read_text().splitlines() if '/build/native/' in line and '.so' in line]
             assert mapped and all(Path(name).resolve().is_relative_to(ROOT/'build/native') for name in mapped)
             record.data['mapped_native_libraries'] = {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in sorted(set(mapped))}
