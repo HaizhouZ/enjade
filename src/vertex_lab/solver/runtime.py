@@ -4,102 +4,561 @@
 Native TVM owns storage and transfers; the execution owner manages CUDA graphs.
 """
 
-import copy
+from __future__ import annotations
+
+import math
 import time
-from collections import defaultdict
+from dataclasses import dataclass, replace
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+from vertex_lab.solver.data import IntegrationData
+
+from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
-
-from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.fields import Field
-from vertex_lab.common.launch import bind
-from vertex_lab.common.packing import FLOAT, pack
-from vertex_lab.contact.preparation import build_tree
-from vertex_lab.model.model import Model
-from vertex_lab.model.preparation import (
-    tensor,
-    gather,
+from vertex_lab.model.mesh import (
     equal,
+    tensor,
     validate_array,
-    operation,
-    concatenate,
 )
-from vertex_lab.solver.runtime_batch import RuntimeBatch, layout
 
 
-def device(x, dtype=None):
-    return tensor(x, dtype)
+class RuntimeBatch:
+    worlds: list[World]
+    size: int
+    local_data: CompactLocalData
+    plane_data: PlaneStateData
+    contact_history: ContactHistoryData
+    contact_inputs: gpu.Tensor
+    rigid_data: RigidBodyStateData | None
+    joint_data: JointData | None
+    integration: IntegrationData
+    planes: gpu.Tensor
+    degrees: gpu.Tensor
+    cursor: gpu.Tensor
+    rigid_geometry_cache: dict
 
-
-def prepare_inputs(model, q, dt, capacity):
-    a = dict(model.data)
-    a["surface_tri_indices"] = tensor(model.collision_triangles, gpu.int32)
-    a["surface_edge_indices"] = tensor(model.collision_edges, gpu.int32)
-    a["collision_vertex_mask"] = model.data.get(
-        "collision_vertex_mask", gpu.ones(len(model.rest), dtype=gpu.int32)
-    )
-    a["_bodies"], a["_soft"] = len(model.bodies), model.soft_vertex_count
-    if model.contact.reference_area > 0:
-        from vertex_lab.contact.contact_state import build_contact_areas
-
-        area, component = build_contact_areas(model)
-        a.update(
-            contact_area=area,
-            contact_component=component,
-            contact_area_enabled=True,
+    def __init__(self, worlds):
+        self.worlds = worlds
+        self.rigid_data = None
+        self.joint_data = None
+        self.size = len(worlds)
+        w = worlds[0]
+        n = w.n
+        self.planes = w.planes.view(1, *w.planes.shape)
+        self.degrees = w.degrees.view(1, n + 1)
+        self.cursor = w.cursor.view(1, n)
+        self.integration = IntegrationData(
+            integers=w.integers.view(self.size, w.ni),
+            scalars=w.scalars.view(self.size, w.nf),
+            positions=w.position_data.view(self.size, n, 3),
+            displacement=w.displacement.view(self.size, n, 3),
+            factors=w.factors.view(self.size, n),
+            velocity=w.velocity.view(1, n, 3),
+            force=w.force.view(1, n, 3),
+            target=w.target.view(1, n, 3),
+            gravity=w.gravity.view(1, 3),
+            status=w.count.view(1, 3),
+            keys=w.keys.view(1, w.cap, 2),
+            settings=w.settings.view(1, *w.settings.shape),
         )
-    a.update(
-        reference=q.clone(),
-        old_q=q.clone(),
-        inertia=q.clone(),
-        dt=np.float32(dt),
-        length_scale=np.float32(model.units_per_meter),
-        dat_eps=np.float32(model.contact.dat_epsilon),
-        dat_gamma=np.float32(model.contact.dat_gamma),
-        dat_candidates=gpu.zeros((capacity, 5), dtype=gpu.int32),
-        contact_ids=gpu.zeros((capacity, 4), dtype=gpu.int32),
-        contact_weights=gpu.zeros((capacity, 4), dtype=gpu.float32),
-        contact_normals=gpu.zeros((capacity, 3), dtype=gpu.float32),
-        contact_params=gpu.zeros((capacity, 7), dtype=gpu.float32),
-        contact_slip_offset=gpu.zeros((capacity, 3), dtype=gpu.float32),
-    )
-    exclusions = model.data.get("excluded_body_pairs", ())
-    if model.joints or len(exclusions):
-        mask = gpu.zeros((len(model.bodies), len(model.bodies)), dtype=gpu.int32)
-        ids = tensor(
-            [[j.parent, j.child, int(j.collide_connected)] for j in model.joints],
-            gpu.int32,
-        )
-        if model.joints:
-            operation("collision_filter")(ids, mask)
-        if len(exclusions):
-            pairs = tensor(exclusions, gpu.int32)
-            disabled = gpu.zeros((len(pairs), 3), dtype=gpu.int32)
-            disabled[:, :2].copy_(pairs)
-            operation("collision_filter")(disabled, mask)
-        a["body_collision_filter"] = mask
-    ints, floats = pack(a)
-    if model.analytic_collision:
-        from vertex_lab.model.primitive import pack_geometry
 
-        ints, floats = pack_geometry(model, ints, floats)
-        feature_base = (
-            len(model.rest)
-            + len(model.collision_edges)
-            + len(model.collision_triangles)
+
+
+
+if TYPE_CHECKING:
+    from vertex_lab.assembly.data import PlaneHistoryData, PlaneStateData
+    from vertex_lab.assembly.local_step import CompactLocalData
+    from vertex_lab.common.prepare import InitializationAlgo
+    from vertex_lab.contact.data import ContactHistoryData
+    from vertex_lab.model.rigid_data import RigidBodyStateData
+    from vertex_lab.model.joint_state import JointData
+    from vertex_lab.model.scene import Model
+    from vertex_lab.solver.dual_state_step import DualStateSolve
+
+
+class DeviceRunAlgo:
+    simulation: Simulation
+    advance: Callable[[], object]
+    batches: tuple[RuntimeBatch, ...]
+    revisions: tuple[int, ...]
+    settings: tuple[float, int, int, str]
+    state: gpu.Tensor
+    request: gpu.Tensor
+    controller: tuple[Callable[[], object], ...]
+    capacity: int
+    call_begin: Callable[[int], object]
+    call_finish: Callable[[int], object]
+    call_latch: Callable[[gpu.Tensor], object]
+    records: list[RunRecordingAlgo]
+    stream: gpu.Stream
+    graph: gpu.Graph
+    previous_stream: gpu.Stream
+
+    def __init__(self, simulation, *, controller=None, record=0, advance=None):
+        if simulation.failed or simulation.time != 0:
+            raise ValueError("Prepare device execution before advancing the simulation")
+        if simulation.device_run is not None:
+            raise ValueError("A device run already owns this simulation; reset first")
+        if not isinstance(record, int) or not 0 <= record < 2**31 - 1:
+            raise ValueError("Record capacity must be a nonnegative int32")
+        self.simulation = simulation
+        self.advance = simulation._advance if advance is None else advance
+        self.batches = tuple(simulation.runtime_batches)
+        self.revisions = tuple(w.material_revision for w in simulation.worlds)
+        self.settings = self._settings()
+        self.state = gpu.zeros(4, dtype=gpu.int32)
+        self.request = gpu.ones(1, dtype=gpu.int32)
+        self.controller = (
+            controller.bind(simulation, self.state) if controller is not None else ()
         )
-        shape_count = sum(len(b.primitives) + len(b.convex_parts) for b in model.bodies)
-        if feature_base + shape_count >= 2**31:
-            raise ValueError("Contact feature IDs exceed int32")
-    ints[Field.rigid_dat_disabled] = int(not model.contact.rigid_dat)
-    ints.header[Field.rigid_dat_disabled] = int(not model.contact.rigid_dat)
-    ints[2:4] = 0
-    ints.header[2:4] = 0
-    return ints, floats
+        self.capacity = record
+        programs().solver.run.bind_devicerunalgo(self)
+        self.records = []
+        if record:
+            for world in simulation.worlds:
+                batch = next(b for b in self.batches if world in b.worlds)
+                if batch.size != 1:
+                    raise ValueError(
+                        "Device recording requires independent PCGAlgo worlds"
+                    )
+                recording = RunRecordingAlgo(batch, self)
+                self.records.append(recording)
+                programs().solver.run.bind_runrecordingalgo(
+                    recording,
+                    bool(recording.poses.shape[1]),
+                    bool(recording.controls.shape[1]),
+                )
+        self.stream = gpu.Stream()
+        self.graph = gpu.Graph()
+        with self.graph.capture():
+            self._record(1)
+            with gpu.conditional(
+                gpu.ConditionalMode.WHILE, self.stream, self.call_begin
+            ) as handle:
+                self._frame()
+                self.call_finish(handle)
+        self.previous_stream = gpu.current_stream()
+        simulation.device_run = self
+
+    def _frame(self):
+        for batch in self.batches:
+            batch.integration.status[:, 2:].zero_()
+        for control in self.controller:
+            control()
+        self.advance()
+        for batch in self.batches:
+            self.call_latch(batch.integration.status)
+        self._record(0)
+
+    def _record(self, initial):
+        for record in self.records:
+            record.call_record(initial)
+            record.call_summary(initial)
+
+    def _settings(self):
+        sim = self.simulation
+        return sim.dt, sim.substeps, sim.sweeps, sim.batch_execution
+
+    def _check_current(self):
+        if (
+            self.simulation.device_run is not self
+            or tuple(self.simulation.runtime_batches) != self.batches
+            or tuple(w.material_revision for w in self.simulation.worlds)
+            != self.revisions
+            or self._settings() != self.settings
+        ):
+            raise RuntimeError("Device graph invalidated; reset and capture again")
+
+    def launch(self, steps):
+        """Enqueue a run and return immediately; no status or state is read."""
+        self._check_current()
+        if not isinstance(steps, int) or not 0 < steps < 2**31:
+            raise ValueError("Steps must be a positive int32")
+        current = gpu.current_stream()
+        if current is not self.previous_stream:
+            current.wait_stream(self.previous_stream)
+        self.request.fill_(steps)
+        self.graph.replay()
+        self.previous_stream = current
+        return self
+
+    def result(self):
+        """Explicit synchronization/export boundary after a device run."""
+        self._check_current()
+        self.previous_stream.synchronize()
+        remaining, completed, error, failed_frame = self.state.numpy().tolist()
+        self.simulation.time = completed * self.simulation.dt * self.simulation.substeps
+        for world in self.simulation.worlds:
+            mpm = world.model.mpm
+            if mpm is not None:
+                mpm.steps = completed
+        self.simulation.failed = bool(error)
+        return dict(
+            completed=completed,
+            remaining=remaining,
+            error=error,
+            failed_frame=failed_frame,
+        )
+
+class RunRecordingAlgo:
+    integration: IntegrationData
+    history: ContactHistoryData
+    plane: PlaneStateData
+    pose: gpu.Tensor | None
+    joint: JointData | None
+    run_state: gpu.Tensor
+    call_record: Callable[[int], object]
+    call_summary: Callable[[int], object]
+    positions: gpu.Tensor
+    poses: gpu.Tensor
+    controls: gpu.Tensor
+    joint_states: gpu.Tensor
+    joint_errors: gpu.Tensor
+    body_loads: gpu.Tensor
+    body_forces: gpu.Tensor
+    body_contacts: gpu.Tensor
+    plane_load: gpu.Tensor
+
+    def __init__(self, batch, run):
+        self.integration = batch.integration
+        self.history = batch.contact_history
+        self.plane = batch.plane_data
+        self.run_state = run.state
+        self.pose = batch.rigid_data.committed if batch.rigid_data is not None else None
+        self.joint = batch.joint_data
+        world = batch.worlds[0]
+        bodies = len(world.model.bodies)
+        joints = len(world.model.joints)
+        frames = run.capacity + 1
+        self.positions = gpu.empty((frames, world.n, 3))
+        self.poses = gpu.empty(
+            (frames, bodies, world.body_pose.shape[-1] if bodies else 7)
+        )
+        self.controls = gpu.empty((frames, joints, 5))
+        self.joint_states = gpu.empty((frames, joints, 3))
+        self.joint_errors = gpu.empty((frames, joints, 12))
+        self.body_loads = gpu.empty((frames, bodies))
+        self.body_forces = gpu.empty((frames, bodies, 3))
+        self.body_contacts = gpu.empty((frames, bodies), dtype=gpu.int32)
+        self.plane_load = gpu.empty((frames, 1))
+
+
+@dataclass(frozen=True, slots=True)
+class SolverSettings:
+    inner: int = 5
+    residual_forwarding: bool = True
+    outer_atol: float | None = None
+    outer_torque_atol: float = 1e-5
+    outer_gap_atol: float = 1e-5
+    joint_dat: bool = False
+    linesearch: bool = False
+    dat_max_passes: int = 2
+    affine_bodies: bool = False
+    coupled_contact: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.coupled_contact, bool):
+            raise ValueError("coupled_contact must be boolean")
+        if self.coupled_contact and self.linesearch:
+            raise ValueError("The coupled FB step cannot use the AL merit line search")
+        if self.inner < 1:
+            raise ValueError("inner must be positive")
+        if (
+            isinstance(self.dat_max_passes, bool)
+            or not isinstance(self.dat_max_passes, (int, np.integer))
+            or not 1 <= self.dat_max_passes <= np.iinfo(np.int32).max
+        ):
+            raise ValueError("dat_max_passes must be a positive int32 integer")
+        if not isinstance(self.joint_dat, bool):
+            raise ValueError("joint_dat must be a boolean enabling the joint block")
+        if not isinstance(self.affine_bodies, bool):
+            raise ValueError("affine_bodies must be a boolean")
+        if self.joint_dat and not self.affine_bodies:
+            raise ValueError(
+                "joint_dat requires affine_bodies=True; the 6D rigid LP was removed"
+            )
+        if self.outer_atol is not None and not all(
+            math.isfinite(value) and 0 <= value <= np.finfo(np.float32).max
+            for value in (self.outer_atol, self.outer_torque_atol, self.outer_gap_atol)
+        ):
+            raise ValueError(
+                "Outer absolute tolerances must be finite, nonnegative FP32 values"
+            )
 
 
 class World:
+    model: Model
+    cap: int
+    n: int
+    ni: int
+    nf: int
+    initial_dt: float
+    material_revision: int
+    preparation: InitializationAlgo
+    input_key: int
+    header: np.ndarray
+    integers: gpu.Tensor
+    scalars: gpu.Tensor
+    position_data: gpu.Tensor
+    displacement: gpu.Tensor
+    factors: gpu.Tensor
+    initial: tuple[gpu.Tensor, gpu.Tensor]
+    target: gpu.Tensor
+    velocity: gpu.Tensor
+    force: gpu.Tensor
+    gravity: gpu.Tensor
+    rest: gpu.Tensor
+    planes: gpu.Tensor
+    settings: gpu.Tensor
+    count: gpu.Tensor
+    keys: gpu.Tensor
+    degrees: gpu.Tensor
+    cursor: gpu.Tensor
+    trees: list[tuple]
+    tree_specs: list[tuple]
+    contact_history: ContactHistoryData | None
+    plane_history: PlaneHistoryData | None
+    plane_table: gpu.Tensor
+    contact_slot_area_weight: gpu.Tensor
+    body_dofs: int
+    body_attached: bool
+    joints_attached: bool
+    body_pose: gpu.Tensor
+    body_target: gpu.Tensor
+    body_trial: gpu.Tensor
+    body_anchor: gpu.Tensor
+    body_force: gpu.Tensor
+    body_velocity: gpu.Tensor
+    body_rotation_rate: gpu.Tensor
+    joint_control: gpu.Tensor
+    joint_state: gpu.Tensor
+    joint_multiplier: gpu.Tensor
+    joint_error: gpu.Tensor
+    contact_dofs: int | None
+
+    def contact_topology(self, triangles, edges):
+        n = self.n
+        from vertex_lab.common import prepare as device
+
+        if n + len(edges) + len(triangles) >= 2**31:
+            raise ValueError("ContactAlgo feature IDs exceed int32")
+        if not len(edges) and not len(triangles):
+            return gpu.full(3, n, dtype=gpu.int32)
+        keys = gpu.empty((len(edges), 2), dtype=gpu.uint32)
+        features = gpu.empty(3 + 3 * len(triangles), dtype=gpu.int32)
+        error = gpu.zeros(1, dtype=gpu.int32)
+        if len(edges):
+            programs().model.preparation.topology_keys(edges, keys)
+        programs().model.preparation.topology_features(
+            triangles, keys, device.order(keys), features, error, n
+        )
+        status = int(error.numpy()[0])
+        if status & 1:
+            raise ValueError("Collision edge features must be unique")
+        if status & 2:
+            raise ValueError("Triangle edge is missing from collision topology")
+        return features
+
+    def prepare_inputs(self):
+        from vertex_lab.common import prepare as device
+        from vertex_lab.common.fields import ShapeField as S
+        from vertex_lab.model.mesh import concatenate
+
+        model = self.model
+        data = model.data
+        n = self.n
+        triangles, edges = model.collision_surfaces()
+        tri = tensor(triangles, gpu.int32)
+        edge = tensor(edges, gpu.int32)
+        mask = model.collision_vertex_mask
+        vertices = gpu.zeros(n, dtype=gpu.int32)
+        if n:
+            metadata = gpu.empty(4, dtype=gpu.int32)
+            kernels = programs().model.preparation
+            kernels.pack_vertices(mask, device.scan(mask), vertices, metadata, 0)
+        if model.contact.reference_area > 0:
+            area, component, tri_offsets, tri_inc = model.contact_areas()
+        else:
+            area, component = gpu.ones(1), gpu.empty(0, dtype=gpu.int32)
+            tri_offsets = tri_inc = component
+        header = np.zeros(65, dtype=np.int32)
+        header[Field.contact_area_enabled] = int(model.contact.reference_area > 0)
+        header[:4] = [n, int(not model.contact.rigid_dat), 0, 0]
+        integers, floats = [], []
+        ni, nf = len(header), 0
+        for field, values in (
+            (Field.particle_flags, data.particle_flags),
+            (Field.tri_indices, data.tri_indices),
+            (Field.tet_indices, data.tet_indices),
+            (Field.edge_indices, data.edge_indices),
+            (Field.tri_offsets, tri_offsets),
+            (Field.tri_inc, tri_inc),
+            (Field.contact_offsets, gpu.zeros(n + 1, dtype=gpu.int32)),
+            (Field.contact_inc, gpu.zeros(4 * self.cap, dtype=gpu.int32)),
+            (Field.contact_component, component),
+            (Field.surface_tri_indices, tri),
+            (Field.surface_edge_indices, edge),
+        ):
+            values = tensor(values, gpu.int32).view(-1)
+            header[field] = ni
+            integers.append(values)
+            ni += len(values)
+        if data.vertex_body is not None:
+            header[Field.vertex_body] = ni
+            header[Field.body_count] = len(model.bodies)
+            header[Field.soft_vertex_count] = model.soft_vertex_count
+            values = tensor(data.vertex_body, gpu.int32).view(-1)
+            integers.append(values)
+            ni += len(values)
+        exclusions = data.excluded_body_pairs
+        if model.joints or (exclusions is not None and len(exclusions)):
+            body_filter = gpu.zeros(
+                (len(model.bodies), len(model.bodies)), dtype=gpu.int32
+            )
+            if model.joints:
+                ids = tensor(
+                    [
+                        [j.parent, j.child, int(j.collide_connected)]
+                        for j in model.joints
+                    ],
+                    gpu.int32,
+                )
+                programs().model.preparation.collision_filter(ids, body_filter)
+            if exclusions is not None and len(exclusions):
+                pairs = tensor(exclusions, gpu.int32)
+                disabled = gpu.zeros((len(pairs), 3), dtype=gpu.int32)
+                disabled[:, :2].copy_(pairs)
+                programs().model.preparation.collision_filter(disabled, body_filter)
+            header[Field.body_collision_filter] = ni
+            integers.append(body_filter.view(-1))
+            ni += body_filter.numel()
+        for field, values in (
+            (Field.collision_vertex_mask, mask),
+            (Field.dat_group, data.dat_group),
+        ):
+            if values is not None:
+                values = tensor(values, gpu.int32).view(-1)
+                header[field] = ni
+                integers.append(values)
+                ni += len(values)
+        header[Field.collision_vertices] = ni
+        integers.append(vertices)
+        ni += n
+        header[Field.contact_features] = ni
+        features = self.contact_topology(tri, edge)
+        integers.append(features)
+        ni += len(features)
+        for field, values in (
+            (Field.particle_mass, data.particle_mass),
+            (Field.old_q, self.target),
+            (Field.inertia, self.target),
+            (Field.reference, self.target),
+            (Field.tri_poses, data.tri_poses),
+            (Field.tri_materials, data.tri_materials),
+            (Field.tri_areas, data.tri_areas),
+            (Field.tet_poses, data.tet_poses),
+            (Field.tet_materials, data.tet_materials),
+            (Field.edge_bending_properties, data.edge_bending_properties),
+            (Field.edge_rest_angle, data.edge_rest_angle),
+            (Field.edge_rest_length, data.edge_rest_length),
+            (Field.dt, np.float32(self.initial_dt)),
+            (Field.dat_eps, np.float32(model.contact.dat_epsilon)),
+            (Field.dat_gamma, np.float32(model.contact.dat_gamma)),
+            (
+                Field.dat_bound_push,
+                np.float32(model.contact.dat_bound_push * model.units_per_meter),
+            ),
+            (Field.prior_tri_metric, gpu.zeros((len(data.tri_indices), 3))),
+            (Field.prior_edge_angle, gpu.zeros((len(data.edge_indices), 2))),
+            (Field.length_scale, np.float32(model.units_per_meter)),
+            (Field.contact_area, area),
+        ):
+            values = tensor(values, gpu.float32).view(-1)
+            header[field] = nf
+            floats.append(values)
+            nf += len(values)
+        if model.analytic_collision:
+            geometry_offset = ni
+            ni += S.size
+            meta = np.zeros(S.size, np.int32)
+            shapes, shape_data, vertices = model.pack_shapes()
+            shapes = tensor(shapes, gpu.int32)
+            shape_data = tensor(shape_data, gpu.float32)
+            vertices = tensor(vertices, gpu.float32)
+            ranges, faces, corners, points, normals = model.pack_polygon_faces(
+                shape_data
+            )
+            proxies, plane = model.geometry_routes()
+            meta[S.count], meta[S.vertices] = len(shapes), len(vertices)
+            collision_triangles = model.collision_surfaces()[0]
+            meta[S.triangles] = len(collision_triangles) - len(shapes)
+            meta[S.face_count], meta[S.corner_count], meta[S.polygon_count] = (
+                len(faces),
+                len(corners),
+                len(points),
+            )
+            metadata_index = len(integers)
+            integers.append(None)
+            for field, value in (
+                (S.shapes, shapes),
+                (S.proxies, proxies),
+                (S.ranges, ranges),
+                (S.faces, faces),
+                (S.corners, corners),
+                (S.plane_map, plane),
+            ):
+                value = tensor(value, gpu.int32).view(-1)
+                meta[field] = ni
+                integers.append(value)
+                ni += len(value)
+            radii = gpu.empty(len(shapes))
+            programs().model.preparation.shape_radii(
+                shapes, shape_data, vertices, radii
+            )
+            for field, value in (
+                (S.data, shape_data),
+                (S.points, vertices),
+                (S.polygon_points, points),
+                (S.normals, normals),
+                (S.radii, radii),
+                (S.contacts, gpu.zeros((self.cap, 12))),
+            ):
+                value = tensor(value, gpu.float32).view(-1)
+                meta[field] = nf
+                floats.append(value)
+                nf += len(value)
+            tags = gpu.zeros((len(model.rest), 2), dtype=gpu.int32)
+            surface_triangles = tensor(
+                collision_triangles[: meta[S.triangles]], gpu.int32
+            )
+            origins = tensor([body.translation for body in model.bodies], gpu.float32)
+            if len(surface_triangles):
+                programs().model.preparation.shape_tags_native(surface_triangles, tags)
+            programs().model.preparation.shape_tags_proxy(
+                shapes, proxies, radii, origins, tensor(model.rest, gpu.float32), tags
+            )
+            header[Field.shape_geometry] = geometry_offset
+            header[Field.vertex_shape] = ni
+            integers[metadata_index] = tensor(meta)
+            integers.append(tags.view(-1))
+            feature_base = len(model.rest) + len(edges) + len(triangles)
+            shape_count = sum(
+                len(body.primitives) + len(body.convex_parts) for body in model.bodies
+            )
+            if feature_base + shape_count >= 2**31:
+                raise ValueError("ContactAlgo feature IDs exceed int32")
+        ints = concatenate([tensor(header, gpu.int32), *integers])
+        if n:
+            ints[Field.collision_vertex_count : Field.collision_vertex_count + 1].copy_(
+                metadata[:1]
+            )
+        floats = concatenate(floats)
+        return ints, floats, header
+
     def __init__(
         self,
         model: Model,
@@ -107,24 +566,33 @@ class World:
         velocities=None,
         dt=1 / 240,
         gravity=None,
-        vertex_order="original",
         preparation=None,
     ):
-        from vertex_lab.common.preparation import Initialization
+        self.body_dofs = 6
+        self.body_attached = False
+        self.joints_attached = False
+        self.contact_history = None
+        self.plane_history = None
+        from vertex_lab.common.prepare import InitializationAlgo
 
-        self.preparation = preparation if preparation is not None else Initialization()
+        self.preparation = (
+            preparation if preparation is not None else InitializationAlgo()
+        )
         self.initial_dt = dt
         self.material_revision = 0
         self.model = model.clone()
         self.model.validate()
-        from vertex_lab.common.packing import reorder_model
-
-        self.vertex_order = vertex_order
-        model, self.storage_order, self.public_order = reorder_model(
-            model, vertex_order
-        )
+        model = self.model
         self.n = len(model.rest)
-        self.cap = model.contact_capacity
+        model.collision_geometry = model.collision_surfaces()
+        self.contact_dofs = None
+        if model.contact.capacity:
+            self.cap = model.contact.capacity
+        else:
+            from vertex_lab.model.scene import contact_capacity
+
+            self.contact_dofs = model.contact_dofs
+            self.cap = contact_capacity(self.contact_dofs, 1024, 8)
         q_public = tensor(
             self.model.rest if positions is None else positions, gpu.float32
         )
@@ -138,94 +606,61 @@ class World:
         validate_array(q_public)
         validate_array(v_public)
         if model.bodies and (
-            not equal(q_public, tensor(self.model.rest, gpu.float32))
-            or not equal(v_public, gpu.zeros_like(v_public))
+            (
+                positions is not None
+                and not equal(q_public, tensor(model.rest, gpu.float32))
+            )
+            or (
+                velocities is not None and not equal(v_public, gpu.zeros_like(v_public))
+            )
         ):
             raise ValueError(
                 "Set rigid initial poses/velocities in BodyModel, not proxy arrays"
             )
-        q, vel = (
-            gather(q_public, self.storage_order),
-            gather(v_public, self.storage_order),
-        )
-        self.input_key = self.preparation.identify(model, q, dt, self.cap)
-        template_i, template_f = self.preparation.get(
-            "inputs", self.input_key, lambda: prepare_inputs(model, q, dt, self.cap)
-        )
+        self.target = q_public.clone()
+        self.input_key = self.preparation.identify(model, q_public, dt, self.cap)
+        templates = self.preparation.input_templates
+        if self.input_key not in templates:
+            templates[self.input_key] = self.prepare_inputs()
+            self.preparation.statistics["inputs"] += 1
+        template_i, template_f, header = templates[self.input_key]
         ints, floats = template_i.clone(), template_f.clone()
-        ints.header = template_i.header.copy()
-        self.header = ints.header.copy()
+        self.header = header.copy()
         self.ni, self.nf = (len(ints), len(floats))
-        self.args = [
-            device(ints),
-            device(floats),
-            device(q),
-            gpu.zeros((self.n, 3), device="cuda"),
-            gpu.ones(self.n, device="cuda"),
-            gpu.zeros((self.cap, 3), device="cuda"),
-            gpu.zeros(self.cap, device="cuda"),
-        ]
-        self.velocity = device(vel)
+        self.integers = ints
+        self.scalars = floats
+        self.position_data = q_public.clone()
+        self.displacement = gpu.zeros((self.n, 3), device="cuda")
+        self.factors = gpu.ones(self.n, device="cuda")
+        self.velocity = v_public.clone()
         self.force = gpu.zeros_like(self.velocity)
-        self.target = device(q)
-        self.gravity = device(
+        self.gravity = tensor(
             (0, 0, -9.81 * model.units_per_meter) if gravity is None else gravity,
             dtype=gpu.float32,
         )
-        self.rest = device(model.rest)
-        self.planes = device(
+        if self.gravity is gravity:
+            self.gravity = self.gravity.clone()
+        self.rest = gpu.tensor(model.rest)
+        self.planes = gpu.tensor(
             model.planes if len(model.planes) else np.zeros((1, 4), np.float32)
         )
         c = model.contact
-        self.settings = device(
-            [
-                c.radius,
-                c.margin,
-                c.friction,
-                c.damping,
-                c.alpha,
-                c.beta,
-                c.gamma,
-                c.stiffness,
-                c.rest_exclusion,
-                c.radius if c.plane_radius < 0 else c.plane_radius,
-                c.margin if c.plane_margin < 0 else c.plane_margin,
-                c.friction if c.plane_friction < 0 else c.plane_friction,
-                c.damping if c.plane_damping < 0 else c.plane_damping,
-                float(c.plane_frozen),
-            ],
-            dtype=gpu.float32,
-        )
+        self.settings = tensor(c.packed(), dtype=gpu.float32)
         self.count = gpu.zeros(3, dtype=gpu.int32, device="cuda")
         self.keys = gpu.full((self.cap, 2), -1, dtype=gpu.int32, device="cuda")
         self.degrees = gpu.zeros(self.n + 1, dtype=gpu.int32, device="cuda")
         self.cursor = gpu.zeros(self.n, dtype=gpu.int32, device="cuda")
-        self.state_kernels = {
-            s: bind(
-                load_kernel("solver.integration.state_program", s, 256),
-                views=dict(
-                    enumerate(
-                        ((1, self.ni), (1, self.nf))
-                        + ((1, self.n, 3),) * 5
-                        + ((1, self.n), (1, 3))
-                    )
-                ),
-            )
-            for s in ("predict", "reference", "velocity", "drive")
-        }
         self.trees = []
         self.tree_specs = []
         if c.self_contact:
-            for kind, primitives in enumerate(
-                (model.collision_triangles, model.collision_edges[:, 2:])
-            ):
+            triangles, edges = model.collision_surfaces()
+            for kind, primitives in enumerate((triangles, edges[:, 2:])):
                 if not len(primitives):
                     continue
                 tree, levels = self.preparation.tree(
                     self.rest,
                     primitives,
                     kind,
-                    lambda: build_tree(self.rest, primitives),
                 )
                 nn = len(tree)
                 nodes = tree
@@ -234,15 +669,9 @@ class World:
                 query = None
                 self.trees.append((nodes, bounds, refits, query))
                 self.tree_specs.append((kind, nn, tuple((len(ids) for ids in levels))))
-        self.initial = (q_public.clone(), v_public.clone())
-
-    def state(self, mode):
-        if mode == "drive":
-            # Targets are consumed inside DAT, never published ahead of it.
-            return
-        I, F, Q, D, Factors, _, _ = self.args
-        self.state_kernels[mode](
-            I, F, Q, D, self.velocity, self.force, self.target, Factors, self.gravity
+        self.initial = (
+            q_public.clone(),
+            v_public if velocities is None else v_public.clone(),
         )
 
     def set_body_target(self, body, translation, quaternion):
@@ -252,7 +681,7 @@ class World:
             or self.model.bodies[body].mode != "kinematic"
         ):
             raise ValueError("Body target requires a kinematic body ID")
-        if not hasattr(self, "body_target"):
+        if not self.body_attached:
             raise RuntimeError(
                 "Install dual-state local PCG before setting body targets"
             )
@@ -265,7 +694,11 @@ class World:
             raise ValueError(
                 "Body target requires a finite position and unit quaternion (w,x,y,z)"
             )
-        self.body_target[body].copy_(device(pose))
+        if self.body_dofs == 12:
+            from vertex_lab.model.body_model import rotation
+
+            pose = np.r_[pose[:3], rotation(pose[3:]).T.ravel()].astype(np.float32)
+        self.body_target[body].copy_(tensor(pose))
 
     def set_joint_control(
         self, joint, *, target=None, velocity=None, effort=None, kp=None, kd=None
@@ -275,7 +708,7 @@ class World:
             joint
         ].kind not in ("revolute", "prismatic"):
             raise ValueError("Control requires a revolute/prismatic joint ID")
-        if not hasattr(self, "joint_control"):
+        if not self.joints_attached:
             raise RuntimeError(
                 "Install dual-state local PCG before setting joint controls"
             )
@@ -294,18 +727,24 @@ class World:
         """Accepted coordinates plus separate trial/anchor constraint diagnostics."""
         if not self.model.joints:
             return {}
-        if not hasattr(self, "joint_state"):
+        if not self.joints_attached:
             raise RuntimeError("Install dual-state local PCG before exporting joints")
-        from vertex_lab.model.joint_model import joint_geometry
-
         poses = self.body_snapshot()
-        result = {
-            name: getattr(self, "joint_" + name).numpy().copy()
-            for name in ("state", "control", "multiplier", "error")
-        }
+        affine = self.body_dofs == 12
+        result = dict(
+            state=self.joint_state.numpy(),
+            control=self.joint_control.numpy(),
+            multiplier=self.joint_multiplier.numpy(),
+            error=self.joint_error.numpy(),
+        )
         for state in ("trial", "anchor"):
             result[state + "_residual"] = np.array(
-                [joint_geometry(j, poses[state])[0] for j in self.model.joints]
+                [
+                    j.affine_joint_residual(poses[state])
+                    if affine
+                    else j.joint_geometry(poses[state])[0]
+                    for j in self.model.joints
+                ]
             )
         return result
 
@@ -313,256 +752,337 @@ class World:
         """Explicit host export; no synchronization in the solver path."""
         if not self.model.bodies:
             return {}
-        if not hasattr(self, "body_pose"):
+        if not self.body_attached:
             raise RuntimeError(
                 "Install dual-state local PCG before exporting body state"
             )
-        return {
-            name: getattr(self, "body_" + name).numpy().copy()
-            for name in ("pose", "trial", "anchor", "velocity", "rotation_rate")
-        }
+        affine = self.body_dofs == 12
+        result = dict(
+            pose=self.body_pose.numpy(),
+            trial=self.body_trial.numpy(),
+            anchor=self.body_anchor.numpy(),
+            velocity=self.body_velocity.numpy(),
+        )
+        if affine:
+            result["rotation_rate"] = (
+                result["velocity"][:, 3:].reshape(-1, 3, 3).transpose(0, 2, 1).copy()
+            )
+        else:
+            result["rotation_rate"] = self.body_rotation_rate.numpy()
+        return result
 
     def contact_snapshot(self):
         """Explicit diagnostic export; no compatibility rows in the GPU sweep."""
-        from vertex_lab.common.packing import INT
-
-        integers = self.args[0].numpy()
-        floats = self.args[1].numpy()
-        count = int(integers[3])
-        if hasattr(self, "contact_slot_control"):
-            # DAT reuses/clears the public search counts after the last contact
-            # update. Stable slots own the retained force rows independently.
-            count = int(self.contact_slot_control[1].item())
-
-        def field(name, width, integer=False):
-            start = self.header[(INT if integer else FLOAT)[name]]
-            values = integers if integer else floats
-            return values[start : start + count * width].reshape(count, width).copy()
-
-        out = dict(
-            keys=self.keys[:count].numpy().copy(),
-            ids=field("contact_ids", 4, True),
-            weights=field("contact_weights", 4),
-            normals=field("contact_normals", 3),
-            params=field("contact_params", 7),
-            slip=field("contact_slip_offset", 3),
-            lam=self.args[5][:count].numpy().copy(),
-            stiffness=self.args[6][:count].numpy().copy(),
-        )
-        if hasattr(self, "contact_slot_rows"):
-            slots = self.contact_slot_rows[:count].numpy().astype(np.int64)
-
-            def selected(name):
-                return getattr(self, "contact_slot_" + name).numpy()[:, slots].T.copy()
-
-            data = selected("data")
-            state = self.contact_slot_state.numpy()[slots].copy()
-            out.update(
-                keys=selected("keys"),
-                ids=selected("ids"),
-                weights=selected("weights"),
-                normals=state[:, 4:7],
-                lam=state[:, :3],
-                stiffness=state[:, 3],
+        out = {
+            name: np.empty((0, width), dtype=dtype)
+            for name, width, dtype in (
+                ("keys", 2, np.int32),
+                ("ids", 4, np.int32),
+                ("weights", 4, np.float32),
+                ("normals", 3, np.float32),
+                ("params", 7, np.float32),
+                ("slip", 3, np.float32),
+                ("lam", 3, np.float32),
             )
-            settings = self.settings.numpy()
-            params = out["params"]
-            params[:, 0] = settings[7]
-            params[:, 1] = settings[2]
-            params[:, 2] = settings[3]
-            params[:, 4] = settings[4]
-            params[:, 5] = data[:, 15]
-            params[:, 6] = settings[5]
-            start = self.header[FLOAT["old_q"]]
-            prior = floats[start : start + self.n * 3].reshape(self.n, 3)
-            depth = data[:, 15].copy()
-            for corner in range(4):
-                ids = out["ids"][:, corner]
-                valid = ids >= 0
-                for k in range(3):
-                    depth[valid] -= (
-                        out["normals"][valid, k]
-                        * out["weights"][valid, corner]
-                        * prior[ids[valid], k]
-                    )
-            analytic = (
-                out["keys"][:, 0] >= integers[integers[Field.contact_features] + 2]
-            )
-            depth[analytic] = data[analytic, 15] - np.einsum(
-                "ij,ij->i", out["normals"][analytic], data[analytic, :3]
-            )
-            params[:, 3] = np.maximum(depth, 0)
-            out["slip"].fill(0)
-            if self.model.contact.reference_area > 0:
-                area = self.contact_slot_area_weight.numpy()[slots]
-                out["lam"] *= area[:, None]
-                out["stiffness"] *= area
-                params[:, [0, 2, 6]] *= area[:, None]
-        if hasattr(self, "plane_state"):
-            active = self.plane_active.numpy()
+        }
+        out["stiffness"] = np.empty(0, np.float32)
+        if self.contact_history is not None:
+            history = self.contact_history
+            count = int(history.control[1].item())
+            if count:
+                integers = self.integers.numpy()
+                floats = self.scalars.numpy()
+                slots = history.rows[:count].numpy().astype(np.int64)
+                data = history.data.numpy()[:, slots].T.copy()
+                state = history.state.numpy()[slots].copy()
+                out.update(
+                    keys=history.keys.numpy()[:, slots].T.copy(),
+                    ids=history.ids.numpy()[:, slots].T.copy(),
+                    weights=history.weights.numpy()[:, slots].T.copy(),
+                    normals=state[:, 4:7],
+                    lam=state[:, :3],
+                    stiffness=state[:, 3],
+                    params=np.empty((count, 7), np.float32),
+                    slip=np.zeros((count, 3), np.float32),
+                )
+                settings = self.settings.numpy()
+                params = out["params"]
+                params[:, 0] = settings[7]
+                params[:, 1] = settings[2]
+                params[:, 2] = settings[3]
+                params[:, 4] = settings[4]
+                params[:, 5] = data[:, 15]
+                params[:, 6] = settings[5]
+                start = self.header[Field.old_q]
+                prior = floats[start : start + self.n * 3].reshape(self.n, 3)
+                depth = data[:, 15].copy()
+                for corner in range(4):
+                    ids = out["ids"][:, corner]
+                    valid = ids >= 0
+                    for k in range(3):
+                        depth[valid] -= (
+                            out["normals"][valid, k]
+                            * out["weights"][valid, corner]
+                            * prior[ids[valid], k]
+                        )
+                analytic = (
+                    out["keys"][:, 0] >= integers[integers[Field.contact_features] + 2]
+                )
+                depth[analytic] = data[analytic, 15] - np.einsum(
+                    "ij,ij->i", out["normals"][analytic], data[analytic, :3]
+                )
+                params[:, 3] = np.maximum(depth, 0)
+                if self.model.contact.reference_area > 0:
+                    area = self.contact_slot_area_weight.numpy()[slots]
+                    out["lam"] *= area[:, None]
+                    out["stiffness"] *= area
+                    params[:, [0, 2, 6]] *= area[:, None]
+        if self.plane_history is not None:
+            active = self.plane_history.active.numpy()
             planes, vertices = np.nonzero(active)
             total = len(vertices)
-            table = self.plane_table.numpy()
-            state = self.plane_state.numpy()
-            depth = self.plane_depth.numpy()
-            ids = np.full((total, 4), -1, np.int32)
-            ids[:, 0] = vertices
-            weights = np.zeros((total, 4), np.float32)
-            weights[:, 0] = 1.0
-            params = np.zeros((total, 7), np.float32)
-            params[:, 0] = table[planes, 13]
-            params[:, 1] = table[planes, 8]
-            params[:, 2] = table[planes, 9] * float(
-                self.args[1][self.header[FLOAT["dt"]]]
-            )
-            params[:, 3] = depth[planes, vertices]
-            params[:, 4] = table[planes, 10]
-            params[:, 5] = table[planes, 3]
-            params[:, 6] = table[planes, 11]
-            added = dict(
-                keys=np.column_stack((-1 - planes, vertices)).astype(np.int32),
-                ids=ids,
-                weights=weights,
-                normals=table[planes, :3],
-                params=params,
-                slip=np.zeros((total, 3), np.float32),
-                lam=state[planes, vertices, :3],
-                stiffness=state[planes, vertices, 3],
-            )
-            if self.model.contact.reference_area > 0:
-                start = self.header[FLOAT["contact_area"]]
-                area = floats[start + vertices]
-                added["lam"] *= area[:, None]
-                added["stiffness"] *= area
-                added["params"][:, [0, 2, 6]] *= area[:, None]
-            out = {
-                key: np.concatenate((value, added[key]), axis=0)
-                for key, value in out.items()
-            }
-        # Export logical identities, not the scheduling-dependent slot order.
-        # This also fixes the accumulation order of diagnostic force totals.
+            if total:
+                table = self.plane_table.numpy()
+                state = self.plane_history.state.numpy()
+                depth = self.plane_history.depth.numpy()
+                ids = np.full((total, 4), -1, np.int32)
+                ids[:, 0] = vertices
+                weights = np.zeros((total, 4), np.float32)
+                weights[:, 0] = 1.0
+                params = np.zeros((total, 7), np.float32)
+                params[:, 0] = table[planes, 13]
+                params[:, 1] = table[planes, 8]
+                params[:, 2] = table[planes, 9] * float(
+                    self.scalars[self.header[Field.dt]]
+                )
+                params[:, 3] = depth[planes, vertices]
+                params[:, 4] = table[planes, 10]
+                params[:, 5] = table[planes, 3]
+                params[:, 6] = table[planes, 11]
+                added = dict(
+                    keys=np.column_stack((-1 - planes, vertices)).astype(np.int32),
+                    ids=ids,
+                    weights=weights,
+                    normals=table[planes, :3],
+                    params=params,
+                    slip=np.zeros((total, 3), np.float32),
+                    lam=state[planes, vertices, :3],
+                    stiffness=state[planes, vertices, 3],
+                )
+                if self.model.contact.reference_area > 0:
+                    if self.contact_history is None or not count:
+                        floats = self.scalars.numpy()
+                    start = self.header[Field.contact_area]
+                    area = floats[start + vertices]
+                    added["lam"] *= area[:, None]
+                    added["stiffness"] *= area
+                    added["params"][:, [0, 2, 6]] *= area[:, None]
+                out = {
+                    key: np.concatenate((value, added[key]), axis=0)
+                    for key, value in out.items()
+                }
+                # Export logical identities, not the scheduling-dependent slot order.
+                # This also fixes the accumulation order of diagnostic force totals.
         order = np.lexsort(out["keys"].T[::-1])
         return {key: value[order] for key, value in out.items()}
 
     def positions(self):
-        return self.args[2].numpy()[self.public_order.numpy()].copy()
+        return self.position_data.numpy()
 
     def velocities(self):
-        return self.velocity.numpy()[self.public_order.numpy()].copy()
+        return self.velocity.numpy()
+
+    def _vertex_array(self, values, error):
+        values = tensor(values, gpu.float32)
+        if values.shape != (self.n, 3):
+            raise ValueError(error)
+        validate_array(values)
+        return values
 
     def set_kinematics(self, positions, velocities):
         """Set public-ID state before stepping; internal device arrays use storage IDs."""
-        q, v = tensor(positions, gpu.float32), tensor(velocities, gpu.float32)
-        if q.shape != (self.n, 3) or v.shape != q.shape:
-            raise ValueError("Invalid kinematics")
-        validate_array(q)
-        validate_array(v)
-        self.args[2].copy_(gather(q, self.storage_order))
-        self.velocity.copy_(gather(v, self.storage_order))
+        q = self._vertex_array(positions, "Invalid kinematics")
+        v = self._vertex_array(velocities, "Invalid kinematics")
+        self.position_data.copy_(q)
+        self.velocity.copy_(v)
 
     def set_forces(self, forces):
-        x = tensor(forces, gpu.float32)
-        if x.shape != (self.n, 3):
-            raise ValueError("Invalid external force")
-        validate_array(x)
-        self.force.copy_(gather(x, self.storage_order))
+        self.force.copy_(self._vertex_array(forces, "Invalid external force"))
 
     def set_targets(self, positions):
-        x = tensor(positions, gpu.float32)
-        if x.shape != (self.n, 3):
-            raise ValueError("Invalid targets")
-        validate_array(x)
-        self.target.copy_(gather(x, self.storage_order))
+        self.target.copy_(self._vertex_array(positions, "Invalid targets"))
 
-    def update_contact(self, **values):
+    def update_contact(
+        self,
+        *,
+        radius=None,
+        margin=None,
+        friction=None,
+        damping=None,
+        alpha=None,
+        beta=None,
+        gamma=None,
+        stiffness=None,
+        rest_exclusion=None,
+    ):
         """Update coefficients in place; capacity/topology changes require replacement."""
-        allowed = {
-            "radius",
-            "margin",
-            "friction",
-            "damping",
-            "alpha",
-            "beta",
-            "gamma",
-            "stiffness",
-            "rest_exclusion",
-        }
-        if not set(values) <= allowed:
-            raise ValueError("Capacity/self-contact changes require replace_world")
-        contact = copy.deepcopy(self.model.contact)
-        for key, value in values.items():
-            setattr(contact, key, float(value))
+        contact = replace(self.model.contact)
+        if radius is not None:
+            contact.radius = float(radius)
+        if margin is not None:
+            contact.margin = float(margin)
+        if friction is not None:
+            contact.friction = float(friction)
+        if damping is not None:
+            contact.damping = float(damping)
+        if alpha is not None:
+            contact.alpha = float(alpha)
+        if beta is not None:
+            contact.beta = float(beta)
+        if gamma is not None:
+            contact.gamma = float(gamma)
+        if stiffness is not None:
+            contact.stiffness = float(stiffness)
+        if rest_exclusion is not None:
+            contact.rest_exclusion = float(rest_exclusion)
         contact.validate()
-        self.settings.copy_(
-            device(
-                [
-                    contact.radius,
-                    contact.margin,
-                    contact.friction,
-                    contact.damping,
-                    contact.alpha,
-                    contact.beta,
-                    contact.gamma,
-                    contact.stiffness,
-                    contact.rest_exclusion,
-                    contact.radius
-                    if contact.plane_radius < 0
-                    else contact.plane_radius,
-                    contact.margin
-                    if contact.plane_margin < 0
-                    else contact.plane_margin,
-                    contact.friction
-                    if contact.plane_friction < 0
-                    else contact.plane_friction,
-                    contact.damping
-                    if contact.plane_damping < 0
-                    else contact.plane_damping,
-                    float(contact.plane_frozen),
-                ],
-                dtype=gpu.float32,
-            )
-        )
+        self.settings.copy_(tensor(contact.packed(), dtype=gpu.float32))
         self.model.contact = contact
 
-    def update_material(self, key, values):
-        allowed = {
-            "tri_materials",
-            "tet_materials",
-            "edge_bending_properties",
-            "tri_poses",
-            "tet_poses",
-            "edge_rest_angle",
-            "edge_rest_length",
-            "tri_areas",
-        }
-        if key not in allowed:
-            raise ValueError(
-                "Topology changes require replace_world; unsupported material field"
-            )
-        x = tensor(values, gpu.float32)
-        if x.shape != self.model.data[key].shape:
-            raise ValueError("Invalid material field shape/value")
-        lower = (
-            float("-inf")
-            if key in ("tri_poses", "tet_poses", "edge_rest_angle")
-            else 0.0
+    def update_material(
+        self,
+        *,
+        tri_materials=None,
+        tet_materials=None,
+        edge_bending_properties=None,
+        tri_poses=None,
+        tet_poses=None,
+        edge_rest_angle=None,
+        edge_rest_length=None,
+        tri_areas=None,
+        stiffness_scale=1.0,
+    ):
+        data = self.model.data
+        updates = (
+            (data.tri_materials, tri_materials, Field.tri_materials, False, False),
+            (data.tet_materials, tet_materials, Field.tet_materials, False, False),
+            (
+                data.edge_bending_properties,
+                edge_bending_properties,
+                Field.edge_bending_properties,
+                False,
+                False,
+            ),
+            (data.tri_poses, tri_poses, Field.tri_poses, True, True),
+            (data.tet_poses, tet_poses, Field.tet_poses, True, True),
+            (
+                data.edge_rest_angle,
+                edge_rest_angle,
+                Field.edge_rest_angle,
+                True,
+                False,
+            ),
+            (
+                data.edge_rest_length,
+                edge_rest_length,
+                Field.edge_rest_length,
+                False,
+                False,
+            ),
+            (data.tri_areas, tri_areas, Field.tri_areas, False, False),
         )
-        validate_array(x, lower=lower)
-        if key in ("tri_poses", "tet_poses") and len(x):
-            error = gpu.zeros(1, dtype=gpu.int32)
-            operation("validate_matrices")(x, error)
-            if int(error.numpy()[0]):
-                raise ValueError("Reference matrices must have positive determinant")
-        start = int(self.header[FLOAT[key]])
-        self.args[1][start : start + x.numel()].copy_(x.view(-1))
-        self.model.data[key] = x.clone()
+        if not any(values is not None for _, values, _, _, _ in updates):
+            return
+        result = []
+        for current, values, field, signed, matrix in updates:
+            if values is None:
+                result.append(current)
+                continue
+            x = tensor(values, gpu.float32)
+            if x.shape != current.shape:
+                raise ValueError("Invalid material field shape/value")
+            x = x.clone()
+            if stiffness_scale != 1.0 and len(x):
+                if field in (Field.tri_materials, Field.tet_materials):
+                    programs().model.preparation.scale_columns(x, 2, stiffness_scale)
+                elif field == Field.edge_bending_properties:
+                    programs().model.preparation.scale_columns(x, 1, stiffness_scale)
+            validate_array(x, lower=float("-inf") if signed else 0.0)
+            if matrix and len(x):
+                error = gpu.zeros(1, dtype=gpu.int32)
+                programs().model.preparation.validate_matrices(x, error)
+                if int(error.numpy()[0]):
+                    raise ValueError(
+                        "Reference matrices must have positive determinant"
+                    )
+            result.append(x)
+        for (_, values, field, _, _), x in zip(updates, result, strict=True):
+            if values is not None:
+                start = int(self.header[field])
+                self.scalars[start : start + x.numel()].copy_(x.view(-1))
+        (
+            data.tri_materials,
+            data.tet_materials,
+            data.edge_bending_properties,
+            data.tri_poses,
+            data.tet_poses,
+            data.edge_rest_angle,
+            data.edge_rest_length,
+            data.tri_areas,
+        ) = result
         self.material_revision += 1
         self.input_key = self.preparation.identify(
-            self.model, self.args[2], self.initial_dt, self.cap
+            self.model, self.position_data, self.initial_dt, self.cap
+        )
+
+    def has_mesh_contact_pairs(self):
+        """Conservative proof: soft vertices or any unfiltered body pair need search."""
+        model = self.model
+        if not model.contact.self_contact or not any(
+            len(rows) for rows in model.collision_surfaces()
+        ):
+            return False
+        if model.soft_vertex_count:
+            return True
+        excluded = {
+            tuple(sorted((joint.parent, joint.child)))
+            for joint in model.joints
+            if joint.parent >= 0 and not joint.collide_connected
+        }
+        pairs = model.data.excluded_body_pairs
+        if pairs is None:
+            pairs = ()
+        if len(pairs):
+            # Input topology metadata, never read during graph execution.
+            pairs = pairs.numpy() if isinstance(pairs, gpu.Tensor) else pairs
+            excluded.update(tuple(sorted(map(int, pair))) for pair in pairs)
+        return any(
+            (a, b) not in excluded
+            for a in range(len(model.bodies))
+            for b in range(a + 1, len(model.bodies))
         )
 
 
 class Simulation:
+    batch_execution: str
+    length_unit: str
+    cache_slack: float
+    cache_capacity: int
+    dt: float
+    sweeps: int
+    substeps: int
+    gravity: tuple | np.ndarray
+    preparation: InitializationAlgo
+    rigid_geometry_cache: dict
+    worlds: list[World]
+    time: float
+    failed: bool
+    graph: gpu.Graph | None
+    device_run: DeviceRunAlgo | None
+    pcg_options: SolverSettings | None
+    runtime_batches: list[RuntimeBatch]
+    _batch_streams: list[gpu.Stream]
+
     def __init__(
         self,
         models,
@@ -570,11 +1090,10 @@ class Simulation:
         sweeps=10,
         substeps=1,
         gravity=None,
-        group_size=8,
         cache_slack=None,
         cache_capacity=0,
         batch_execution="serial",
-        solver_options=None,
+        solver_options: SolverSettings | None = None,
     ):
         models = list(models)
         if not models:
@@ -587,176 +1106,251 @@ class Simulation:
         self.length_unit = models[0].length_unit
         scale = models[0].units_per_meter
         gravity = (0, 0, -9.81 * scale) if gravity is None else gravity
+        mpms = [model.mpm for model in models if model.mpm is not None]
+        if len({id(mpm) for mpm in mpms}) != len(mpms):
+            raise ValueError("Each world must own an independent MPM state")
+        if mpms and substeps != 1:
+            raise ValueError("MPM requires substeps=1")
+        for mpm in mpms:
+            if dt != mpm.settings.dt or not np.allclose(
+                gravity, mpm.settings.gravity, rtol=0, atol=1e-9
+            ):
+                raise ValueError("Simulation and MPM must use the same dt and gravity")
         cache_slack = 0.001 * scale if cache_slack is None else cache_slack
-        if not np.isfinite(dt) or dt <= 0 or min(sweeps, substeps, group_size) < 1:
+        if not np.isfinite(dt) or dt <= 0 or min(sweeps, substeps) < 1:
             raise ValueError("Invalid step budget")
         if not np.isfinite(cache_slack) or cache_slack < 0 or cache_capacity < 0:
             raise ValueError("Invalid search cache settings")
-        self.pipeline = "bsr-pcg"
-        self.vertex_order = "original"
         self.cache_slack, self.cache_capacity = (
             float(cache_slack),
             int(cache_capacity),
         )
         self.dt, self.sweeps, self.substeps = (float(dt), int(sweeps), int(substeps))
-        self.gravity, self.group_size = (gravity, int(group_size))
-        from vertex_lab.common.preparation import Initialization
+        self.gravity = gravity
+        from vertex_lab.common.prepare import InitializationAlgo
 
-        self.preparation = Initialization()
+        self.preparation = InitializationAlgo()
+        self.rigid_geometry_cache = {}
         self.worlds = [
             World(m, dt=self.dt, gravity=gravity, preparation=self.preparation)
             for m in models
         ]
-        if not self.worlds:
-            raise ValueError("Need at least one world")
         self.time, self.failed = (0.0, False)
         self.graph = None
-        from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+        self.device_run = None
+        self.pcg_options = None
+        self.runtime_batches = []
+        self.install_pcg(
+            solver_options if solver_options is not None else SolverSettings()
+        )
 
-        install_dual_state_local_pcg(self, **(solver_options or {}))
-        self.preparation.finish()
+    def install_pcg(self, options: SolverSettings):
+        """Absolute outer tolerances: force N, torque Nm, AL/anchor gap metres."""
+        if self.graph is not None or self.time != 0:
+            raise ValueError("Install PCGAlgo before the first step and graph capture")
+        if self.pcg_options == options and all(
+            batch.local_data.material_revisions
+            == tuple(w.material_revision for w in batch.worlds)
+            for batch in self.runtime_batches
+        ):
+            return self
+        self.pcg_options = options
+        self._rebuild_solver()
+        return self
 
     def _rebuild_solver(self):
-        self.device_run = None
-        from vertex_lab.solver.dual_state_local_pcg import rebuild_solver
+        from vertex_lab.solver.dual_state_step import DualStateSolve, OuterGateAlgo, TrialLineSearchAlgo
+        from vertex_lab.solver.pcg_step import PCGAlgo
+        from vertex_lab.assembly.bsr.step import AssemblyAlgo
 
-        rebuild_solver(self)
+        self.device_run = None
+        options = self.pcg_options
+        solve_type = DualStateSolve
+        if options.coupled_contact:
+            from vertex_lab.solver.coupled_contact import CoupledContactSolve
+
+            solve_type = CoupledContactSolve
+        local_algorithms, plane_algorithms, contact_algorithms = self._group()
+        self.solvers: list[DualStateSolve] = []
+        from vertex_lab.model.rigid import AffineBodiesAlgo
+        from vertex_lab.model.rigid import RigidBody6DAlgo
+
+        body_type = AffineBodiesAlgo if options.affine_bodies else RigidBody6DAlgo
+        if options.affine_bodies and any(
+            world.model.mpm is not None for world in self.worlds
+        ):
+            raise ValueError("MPM currently requires 6D rigid bodies")
+        for batch, local, plane, contact in zip(
+            self.runtime_batches, local_algorithms, plane_algorithms, contact_algorithms
+        ):
+            mpm = batch.worlds[0].model.mpm
+            joint = None
+            body = None
+            if batch.worlds[0].model.bodies:
+                body = body_type(batch)
+                batch.rigid_data = body.data
+                if batch.worlds[0].model.joints:
+                    from vertex_lab.model.joint_state import JointAlgo
+
+                    joint = JointAlgo(
+                        batch.worlds,
+                        integration=batch.integration,
+                        body_count=body.count,
+                        body_dofs=body.body_dofs,
+                        rigid=body.data,
+                    )
+                    body.joint_data = batch.joint_data = joint.data
+            if mpm is not None:
+                from vertex_lab.model.mpm_step import MPMAssemblyAlgo
+
+                assembly = MPMAssemblyAlgo.__new__(MPMAssemblyAlgo)
+            else:
+                assembly = AssemblyAlgo.__new__(AssemblyAlgo)
+            AssemblyAlgo.__init__(
+                assembly,
+                batch.integration,
+                contact_history=batch.contact_history,
+                contact_inputs=batch.contact_inputs,
+                local=local.data,
+                plane=batch.plane_data,
+                cursor=batch.cursor,
+                degrees=batch.degrees,
+                world=batch.worlds[0],
+                body=batch.rigid_data,
+                joints=batch.joint_data,
+                body_dofs=body.body_dofs if body is not None else 6,
+            )
+            if mpm is not None:
+                assembly.world = batch.worlds[0]
+                assembly.__init__(mpm)
+            pcg = PCGAlgo(
+                assembly.data,
+                options.inner,
+                residual_forwarding=options.residual_forwarding
+                if mpm is None
+                else False,
+            )
+            if mpm is None:
+                programs().assembly.bsr.runtime.bind_kernel_work_plan(
+                    assembly, assembly.data.body_dofs
+                )()
+            if joint is not None:
+                joint.bind_assembly(assembly.data)
+            if body is not None:
+                body.bind_assembly(assembly.data)
+            if mpm is None:
+                assembly.bind()
+            w = batch.worlds[0]
+            contact.search_pages.query_plans = [
+                w.preparation.query_plan(batch, i, contact.search_pages)
+                for i in range(len(w.tree_specs))
+            ]
+            contact.search_pages.wide_trees = [
+                w.preparation.wide_tree(
+                    batch, i, w.trees[i][0].view(batch.size, nodes, 4)
+                )
+                for i, (_, nodes, _) in enumerate(w.tree_specs)
+            ]
+            owner = solve_type(
+                batch.integration, pcg, assembly, joint, local, plane, contact, body,
+                dat_max_passes=options.dat_max_passes,
+                joint_dat=options.joint_dat,
+            )
+            if options.linesearch:
+                owner.linesearch = TrialLineSearchAlgo(
+                    w.model, assembly.data, pcg.soft_result, contact.mesh_contacts,
+                    batch.integration, batch.contact_history, batch.contact_inputs,
+                    batch.plane_data, batch.rigid_data, batch.joint_data, local.data, w.initial_dt,
+                )
+            self.solvers.append(owner)
+            if options.outer_atol is not None:
+                owner.outer_gate = OuterGateAlgo(
+                    w.model,
+                    assembly.data,
+                    options.outer_atol,
+                    options.outer_torque_atol,
+                    options.outer_gap_atol,
+                    integration=batch.integration,
+                    history=batch.contact_history,
+                    plane=batch.plane_data,
+                    body=assembly.body,
+                    joints=batch.joint_data,
+                    local=local.data,
+                )
         self.preparation.finish()
+        return self
 
     def _group(self):
-        from types import SimpleNamespace
 
-        from vertex_lab.assembly.local import CompactLocal, PlaneStore
-        from vertex_lab.contact.contact_state import ContactSlots
-        from vertex_lab.solver.vertex_complete import VertexComplete
+        from vertex_lab.assembly.local_step import CompactLocalAlgo, PlaneStoreAlgo
+        from vertex_lab.contact.runtime import ContactAlgo
 
-        buckets = defaultdict(list)
-        for w in self.worlds:
-            names = ["tri_indices", "edge_indices", "tet_indices"]
-            if w.model.bodies:
-                names += ["surface_tri_indices", "surface_edge_indices", "vertex_body"]
-            if "excluded_body_pairs" in w.model.data:
-                names.append("excluded_body_pairs")
-            topology = concatenate(
-                [tensor(w.model.data[name], gpu.int32).view(-1) for name in names]
-            )
-            signature = (
-                tuple(b.mode for b in w.model.bodies),
-                tuple(
-                    (j.parent, j.child, j.kind, j.collide_connected)
-                    for j in w.model.joints
-                ),
-            )
-            key = layout(w) + signature
-            candidates = buckets[key]
-            for representative, group in candidates:
-                if equal(topology, representative):
-                    group.append(w)
-                    break
-            else:
-                candidates.append((topology, [w]))
         self.graph = None
-        self.groups, self.runtime_batches = ([], [])
-        for worlds in (
-            group for candidates in buckets.values() for _, group in candidates
-        ):
-            start = 0
-            while start < len(worlds):
-                size = (
-                    1 << min(self.group_size, len(worlds) - start, 8).bit_length() - 1
-                )
-                group = worlds[start : start + size]
-                start += size
-                args = [gpu.stack([w.args[i] for w in group]) for i in range(7)]
-                for i, w in enumerate(group):
-                    w.args = [a[i] for a in args]
-                batch = RuntimeBatch(
-                    group,
-                    args,
-                    self.cache_slack,
-                    self.cache_capacity,
-                )
-                if len(group[0].model.planes):
-                    batch.plane_store = PlaneStore(batch)
-                batch.contact_slots = ContactSlots(batch)
-                local = CompactLocal(
-                    group,
-                    args,
-                    batch.storage["count"],
-                    plane_store=batch.plane_store,
-                    contact_slots=batch.contact_slots,
-                )
-                batch.contact_slots.attach(local)
-                batch.compact_local = local
-                stages = dict(
-                    local=local,
-                    material_prepare=local.prepare,
-                )
-                batch.nonlocal_step = SimpleNamespace(
-                    stages=stages, complete=VertexComplete(batch, local)
-                )
-                self.groups.append((group, args, stages))
-                self.runtime_batches.append(batch)
+        self.runtime_batches = []
+        local_algorithms = []
+        plane_algorithms = []
+        contact_algorithms = []
+        for world in self.worlds:
+            group = [world]
+            batch = RuntimeBatch(group)
+            batch.rigid_geometry_cache = self.rigid_geometry_cache
+            plane = PlaneStoreAlgo(batch)
+            batch.plane_data = plane.data
+            plane_algorithms.append(plane)
+            contact = ContactAlgo(
+                group,
+                batch.integration,
+                plane.data,
+                cache_slack=self.cache_slack,
+                cache_capacity=self.cache_capacity,
+            )
+            batch.contact_history = contact.history
+            batch.contact_inputs = contact.inputs
+            contact_algorithms.append(contact)
+            local = CompactLocalAlgo(batch)
+            batch.local_data = local.data
+            local_algorithms.append(local)
+            self.runtime_batches.append(batch)
         self._batch_streams = (
             [gpu.Stream() for _ in self.runtime_batches]
             if len(self.runtime_batches) > 1
             else []
         )
+        return local_algorithms, plane_algorithms, contact_algorithms
 
     def _advance(self):
-        if any(w.model.contact.reference_area > 0 for w in self.worlds) and any(
-            not hasattr(b.nonlocal_step, "trial") for b in self.runtime_batches
-        ):
-            raise RuntimeError("Area-weighted contact requires dual-state local PCG")
-        if any(w.model.bodies for w in self.worlds) and any(
-            not hasattr(b.nonlocal_step, "bodies") for b in self.runtime_batches
-        ):
-            raise RuntimeError(
-                "Rigid models require install_dual_state_local_pcg before stepping"
-            )
         if self.batch_execution == "serial" or len(self.runtime_batches) == 1:
-            for _ in range(self.substeps):
-                for (_, args, stages), batch in zip(self.groups, self.runtime_batches):
-                    batch.nonlocal_step.advance(args, self.sweeps)
+            for substep in range(self.substeps):
+                for solver in self.solvers:
+                    solver.advance(self.sweeps, initial_dat=substep == 0)
         else:
             caller = gpu.current_stream()
             # Join only after every independent chain has been enqueued. Each
             # chain owns its state, reductions and internal material streams.
-            for (_, args, stages), batch, stream in zip(
-                self.groups, self.runtime_batches, self._batch_streams
-            ):
+            for solver, stream in zip(self.solvers, self._batch_streams):
                 stream.wait_stream(caller)
                 with gpu.stream(stream):
-                    for _ in range(self.substeps):
-                        batch.nonlocal_step.advance(args, self.sweeps)
+                    for substep in range(self.substeps):
+                        solver.advance(self.sweeps, initial_dat=substep == 0)
             for stream in self._batch_streams:
                 caller.wait_stream(stream)
 
     def step(self):
-        if getattr(self, "device_run", None) is not None:
+        if self.device_run is not None:
             raise RuntimeError("Device graph owns this simulation; reset before step")
         if self.failed:
             raise RuntimeError("Simulation invalid after failed step; reset required")
         if any(
             (
-                batch.compact_local.material_revisions
+                batch.local_data.material_revisions
                 != tuple((w.material_revision for w in batch.worlds))
                 for batch in self.runtime_batches
             )
         ):
-            if any(
-                "dual_state_trial" in batch.storage for batch in self.runtime_batches
-            ):
-                raise RuntimeError(
-                    "Reinstall dual-state local PCG after material changes"
-                )
-            recapture = self.graph is not None
-            self._rebuild_solver()
-            if recapture:
-                self.enable_graph()
+            raise RuntimeError("Reinstall dual-state local PCG after material changes")
         begin = time.perf_counter()
         for batch in self.runtime_batches:
-            batch.storage["count"][:, 2:].zero_()
+            batch.integration.status[:, 2:].zero_()
         if self.graph is None:
             self._advance()
         else:
@@ -764,33 +1358,42 @@ class Simulation:
         gpu.current_stream().synchronize()
         elapsed = time.perf_counter() - begin
         statuses = np.concatenate(
-            [batch.storage["count"].numpy()[:, 2] for batch in self.runtime_batches]
+            [batch.integration.status.numpy()[:, 2] for batch in self.runtime_batches]
         )
         for status in statuses:
-            if status & 32:
-                self.failed = True
-                raise RuntimeError(
-                    "DAT reference geometry is not separating; anchor step rejected"
-                )
-            if status & 16:
-                self.failed = True
-                raise RuntimeError(
-                    "Local PCG diagnostic failure; dual-state step rejected"
-                )
-            if status & 4:
-                self.failed = True
-                raise RuntimeError(
-                    "Search cache capacity overflow; result invalid. Increase cache_capacity and reset."
-                )
-            if status & 1:
-                self.failed = True
-                raise RuntimeError(
-                    "Contact/candidate capacity overflow; result invalid. Increase capacity and reset."
-                )
-            if status & 2:
-                self.failed = True
-                raise FloatingPointError("Nonfinite dynamic state; result invalid")
+            if status:
+                for mask, error, message in (
+                    (64, RuntimeError, "MPM state or domain failure; step rejected"),
+                    (
+                        32,
+                        RuntimeError,
+                        "DAT acceptance failed (invalid geometry or joint solve); anchor step rejected",
+                    ),
+                    (
+                        16,
+                        RuntimeError,
+                        "Local PCG diagnostic failure; dual-state step rejected",
+                    ),
+                    (
+                        4,
+                        RuntimeError,
+                        "Search cache capacity overflow; result invalid. Increase cache_capacity and reset.",
+                    ),
+                    (
+                        1,
+                        RuntimeError,
+                        "Contact/candidate capacity overflow; result invalid. Increase capacity and reset.",
+                    ),
+                    (2, FloatingPointError, "Nonfinite dynamic state; result invalid"),
+                ):
+                    if status & mask:
+                        self.failed = True
+                        raise error(message)
         self.time += self.dt * self.substeps
+        for world in self.worlds:
+            mpm = world.model.mpm
+            if mpm is not None:
+                mpm.steps += 1
         return {
             "advance_seconds": elapsed,
             "complete_seconds": time.perf_counter() - begin,
@@ -800,120 +1403,65 @@ class Simulation:
 
     def capture_run(self, *, controller=None, record=0):
         """Prepare an asynchronous device-owned multi-step graph."""
-        from vertex_lab.solver.run import DeviceRun
 
-        return DeviceRun(self, controller=controller, record=record)
-
-    def capture_tensors(self):
-        """Mutable state restored after graph preparation."""
-        tensors = []
-        for w in self.worlds:
-            tensors.extend(
-                w.args
-                + [
-                    w.velocity,
-                    w.count,
-                    w.keys,
-                    w.degrees,
-                    w.cursor,
-                ]
-            )
-        for batch in self.runtime_batches:
-            tensors.extend(
-                (
-                    value
-                    for name, value in batch.storage.items()
-                    if name.startswith(
-                        ("plane_", "contact_slot_", "dual_state_", "outer_gate_")
-                    )
-                    or name
-                    in {
-                        "live_bsr_" + field
-                        for field in (
-                            "bits",
-                            "degrees",
-                            "rowptr",
-                            "metadata",
-                            "destinations",
-                            "contact_sources",
-                            "contact_ends",
-                            "reserve",
-                            "arena",
-                            "bsr_arena",
-                        )
-                    }
-                )
-            )
-            tensors.extend(
-                (
-                    value
-                    for name, value in batch.storage.items()
-                    if name.startswith(("grouped_", "search_"))
-                )
-            )
-            cache = batch.nonlocal_step.retained_dat.batch.search_cache
-            tensors.extend(
-                [
-                    cache.anchor,
-                    cache.saved_settings,
-                    cache.control,
-                    cache.vertex_dirty,
-                    cache.node_dirty,
-                    cache.guard_partial,
-                ]
-            )
-        return tensors
+        if self.pcg_options.coupled_contact:
+            raise ValueError("Coupled contact reference requires eager execution")
+        return DeviceRunAlgo(self, controller=controller, record=record)
 
     def enable_graph(self):
         """Capture complete fixed steps without changing persistent state."""
-        if getattr(self, "device_run", None) is not None:
+        if self.pcg_options.coupled_contact:
+            raise ValueError("Coupled contact reference requires eager execution")
+        if self.device_run is not None:
             raise RuntimeError("Device graph already owns this simulation")
-        tensors = self.capture_tensors()
-        from vertex_lab.common.packing import snapshot_storages
-
-        saved = snapshot_storages(tensors)
-        stream = gpu.Stream()
-        stream.wait_stream(gpu.current_stream())
-        with gpu.stream(stream):
-            self._advance()
-        gpu.current_stream().wait_stream(stream)
-        for t, x in saved:
-            t.copy_(x)
-        gpu.current_stream().synchronize()
         graph = gpu.Graph()
         with graph.capture():
             self._advance()
-        for t, x in saved:
-            t.copy_(x)
         self.graph = graph
 
     def replace_world(self, index, model, positions, velocities):
         """Explicit topology/material replacement; history cold-starts in that world."""
         if model.length_unit != self.length_unit:
             raise ValueError("Replacement model must preserve Simulation length unit")
+        mpm = model.mpm
+        if mpm is not None:
+            if self.pcg_options.affine_bodies:
+                raise ValueError("MPM currently requires 6D rigid bodies")
+            if self.substeps != 1:
+                raise ValueError("MPM requires substeps=1")
+            if any(
+                i != index and w.model.mpm is mpm for i, w in enumerate(self.worlds)
+            ):
+                raise ValueError("Each world must own an independent MPM state")
+            if self.dt != mpm.settings.dt or not np.allclose(
+                self.gravity, mpm.settings.gravity, rtol=0, atol=1e-9
+            ):
+                raise ValueError("Simulation and MPM must use the same dt and gravity")
         self.worlds[index] = World(
             model,
             positions,
             velocities,
             self.dt,
             self.gravity,
-            vertex_order=self.vertex_order,
             preparation=self.preparation,
         )
         self._rebuild_solver()
 
     def reset(self):
-        from vertex_lab.common.preparation import Initialization
+        from vertex_lab.common.prepare import InitializationAlgo
 
         old = self.worlds
-        self.preparation = Initialization()
+        for world in old:
+            if world.model.mpm is not None:
+                world.model.mpm.reset()
+        self.preparation = InitializationAlgo()
+        self.rigid_geometry_cache = {}
         self.worlds = [
             World(
                 w.model,
                 *w.initial,
                 self.dt,
                 self.gravity,
-                vertex_order=self.vertex_order,
                 preparation=self.preparation,
             )
             for w in old

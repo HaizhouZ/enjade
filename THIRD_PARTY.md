@@ -8,3 +8,12 @@
 Licenses are in `licenses/`. Numerical expressions have been translated to TileLang expressions; schedules, work layout and tests are new. No Warp runtime participates in the TileLang core.
 
 Spatial median partitioning and complete-identity hashing follow the infrastructure patterns inspected in MotoSim `src/collision/aabb_tree.cpp`, `src/contact/device_active_set.cu` and local Newton `tri_mesh_collision.py`/`soft_avbd.py`. Tree construction, TileLang refit/traversal and portable atomic-min hash insertion here are new implementations.
+
+
+The wheel also bundles native runtime libraries from the installed TileLang 0.1.14
+package. Its exact distributed license is retained in `licenses/TileLang-MIT.txt`.
+The Apache TVM runtime headers identify Apache-2.0 licensing; a complete upstream
+TVM NOTICE and CUDA runtime redistribution audit remains a public-release item.
+`apache-tvm-ffi` is installed as a separate dependency with its own license files.
+Project source is licensed under Apache-2.0 (see `LICENSE`). Third-party
+components retain their respective licenses and attribution requirements.

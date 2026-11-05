@@ -1,0 +1,130 @@
+"""Runtime solver state and scheduling."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from vertex_lab.aot.dispatch import programs
+from vertex_lab.common import runtime as gpu
+from vertex_lab.solver.data import PcgWorkspaceData
+
+
+if TYPE_CHECKING:
+    from vertex_lab.solver.data import AssemblyData
+
+
+class PCGAlgo:
+    assembly: AssemblyData
+    solve: Callable[[], None]
+    history: gpu.Tensor
+    soft_result: gpu.Tensor
+    workspace: PcgWorkspaceData
+    geometry_n: int
+    nodes: int
+    cache_blocks: int
+    inner: int
+    residual_forwarding: bool
+    blocks: int
+
+    def __init__(self, assembly, inner=0, *, residual_forwarding=True):
+        self.assembly = assembly
+        data = self.assembly
+        self.inner = int(inner)
+        self.residual_forwarding = bool(residual_forwarding)
+        body_parts = self.assembly.body_dofs // 3
+        soft = self.assembly.soft
+        self.nodes = nodes = soft + body_parts * self.assembly.bodies
+        n = nodes * 3
+        self.geometry_n = self.assembly.geometry_n
+        if nodes == 0:
+            raise ValueError("PCGAlgo requires at least one solver node")
+        if self.assembly.is_mpm:
+            nodes = data.solution.shape[0]
+            self.blocks = self.assembly.blocks
+            self.cache_blocks = self.assembly.cache_blocks
+            self.workspace = PcgWorkspaceData(
+                exchange=gpu.empty(3 * nodes),
+                work=gpu.empty((2, 5, self.blocks)),
+                residual=gpu.empty((nodes, 3, 1)),
+            )
+            self.history = gpu.zeros((nodes, 3, 1))
+            self.soft_result = gpu.empty((nodes, 3))
+            self.solve = programs().solver.pcg.bind_kernel_pcg(self, 6)
+            return
+        self.history = gpu.zeros_like(data.residual)
+        self.soft_result = self.assembly.soft_result
+        exchange = gpu.empty((n,), device="cuda")
+        device = gpu.device_properties(data.residual.device)
+        support_bound = self.assembly.support_bound
+        static_work = self.assembly.static_work
+        resident_limit = min(3, device.max_threads_per_sm // 288)
+        shared_budget = min(
+            device.shared_memory_per_block_optin,
+            device.shared_memory_per_sm // resident_limit,
+        )
+        cache_budget = 2048
+        while 2048 + 40 * cache_budget > shared_budget and cache_budget:
+            cache_budget //= 2
+        block_limit = device.multi_processor_count * resident_limit
+        self.blocks = max(
+            (n + 287) // 288,
+            min(
+                device.multi_processor_count,
+                soft + self.assembly.bodies,
+                (static_work + max(1, cache_budget) - 1) // max(1, cache_budget),
+            ),
+        )
+        while self.blocks <= block_limit:
+            units = [
+                i * (soft + self.assembly.bodies) // self.blocks
+                for i in range(self.blocks + 1)
+            ]
+            proposal = [
+                max(
+                    min(unit, soft) * 3 + max(unit - soft, 0) * self.assembly.body_dofs,
+                    n - 288 * (self.blocks - part),
+                )
+                for part, unit in enumerate(units)
+            ]
+            maximum = max(last - first for first, last in zip(proposal, proposal[1:]))
+            if maximum <= 288:
+                break
+            self.blocks += 1
+        else:
+            raise ValueError(
+                "PCGAlgo partition exceeds the compiled cooperative residency"
+            )
+        data.bounds = gpu.empty((self.blocks + 1,), dtype=gpu.int32, device="cuda")
+        data.partition_prefix = gpu.empty(
+            (soft + self.assembly.bodies + 1,), dtype=gpu.int32, device="cuda"
+        )
+        resident = (
+            self.blocks + device.multi_processor_count - 1
+        ) // device.multi_processor_count
+        shared_limit = min(
+            device.shared_memory_per_block_optin,
+            device.shared_memory_per_sm // resident,
+        )
+        self.cache_blocks = min(2048, min(96, nodes) * nodes, support_bound)
+        while 2048 + 40 * self.cache_blocks > shared_limit:
+            if self.cache_blocks == 0:
+                raise ValueError("Insufficient shared memory for cooperative PCGAlgo")
+            self.cache_blocks //= 2
+        work = gpu.empty((2, 5, self.blocks), device="cuda")
+        data.unit_start = gpu.empty((n,), dtype=gpu.int32, device="cuda")
+        data.unit_size = gpu.empty((n,), dtype=gpu.int32, device="cuda")
+        data.cache_control = gpu.empty((1,), dtype=gpu.int32, device="cuda")
+        data.cache_control.fill_(self.cache_blocks)
+        self.workspace = PcgWorkspaceData(
+            exchange=exchange,
+            work=work,
+            residual=data.residual,
+        )
+        self.solve = programs().solver.pcg.bind_kernel_pcg(
+            self, self.assembly.body_dofs
+        )
+
+    def initialize(self):
+        self.assembly.diagnostic.zero_()
+        if not self.residual_forwarding:
+            self.history.zero_()

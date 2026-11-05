@@ -1,76 +1,143 @@
 """Solver-owned vector and state layouts; no runtime compiler dependency."""
 
-from vertex_lab.common.arguments import Struct, Tensor, WorldBuffers
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from typing import TYPE_CHECKING, Generic, TypeVar
+
+from vertex_lab.common.runtime import Tensor
+
+if TYPE_CHECKING:
+    from tvm.tirx import Buffer
+
+    IntegrationValue = Tensor | Buffer
+else:
+    IntegrationValue = Tensor
+@dataclass
+class AssemblyData:
+    solver_soft: int = 0
+    row_pool: int = 0
+    contact_pool: int = 0
+    rhs: Tensor | Buffer | None = None
+    diagnostic: Tensor | Buffer | None = None
+    residual: Tensor | Buffer | None = None
+    solution: Tensor | Buffer | None = None
+    displacement: Tensor | Buffer | None = None
+    body_basis: Tensor | Buffer | None = None
+    body_direction: Tensor | Buffer | None = None
+    rows: Tensor | Buffer | None = None
+    metadata: Tensor | Buffer | None = None
+    coefficients: Tensor | Buffer | None = None
+    bounds: Tensor | Buffer | None = None
+    inverse: Tensor | Buffer | None = None
+    unit_start: Tensor | Buffer | None = None
+    unit_size: Tensor | Buffer | None = None
+    cache_control: Tensor | Buffer | None = None
+
+    @classmethod
+    def native(
+        cls,
+        *,
+        nodes=None,
+        capacity=None,
+        coefficients=None,
+        dofs=None,
+        blocks=None,
+        work=False,
+        inverse_width=None,
+        cache=False,
+    ):
+        import tilelang.language as T
+
+        return cls(
+            rows=T.Tensor((4 * nodes + 1,), "int32") if nodes is not None else None,
+            metadata=T.Tensor((capacity, 2), "int32") if capacity is not None else None,
+            coefficients=T.Tensor((coefficients,), "float32")
+            if coefficients is not None
+            else None,
+            bounds=T.Tensor((blocks + 1,), "int32") if blocks is not None else None,
+            inverse=T.Tensor((dofs, inverse_width or 6), "float32")
+            if dofs is not None and (not work or inverse_width is not None)
+            else None,
+            unit_start=T.Tensor((dofs,), "int32") if work else None,
+            unit_size=T.Tensor((dofs,), "int32") if work else None,
+            cache_control=T.Tensor((1,), "int32") if cache else None,
+        )
+
+    factors: Tensor | Buffer | None = None
+    forces: Tensor | Buffer | None = None
+    active: Tensor | Buffer | None = None
+    destinations: Tensor | Buffer | None = None
+    contact_ends: Tensor | Buffer | None = None
+    contact_sources: Tensor | Buffer | None = None
+    reserve: Tensor | Buffer | None = None
+    arena: Tensor | Buffer | None = None
+    row_arena: Tensor | Buffer | None = None
+    bits: Tensor | Buffer | None = None
+    degrees: Tensor | Buffer | None = None
+    partition_prefix: Tensor | Buffer | None = None
+    soft: int = 0
+    nt: int = 0
+    tasks: int = 0
+    bodies: int = 0
+    body_dofs: int = 6
+    capacity: int = 0
+    static_work: int = 0
+    support_bound: int = 0
+    geometry_n: int = 0
+    cap: int = 0
+    is_mpm: bool = False
+    blocks: int = 0
+    cache_blocks: int = 0
+    soft_result: Tensor | Buffer | None = None
 
 
-class SolverVectors(Struct):
-    residual = Tensor("PcgResidual", "size 3 worlds")
-    direction = Tensor("PcgDirection", "size 3 worlds")
-    action = Tensor("PcgAction", "size 3 worlds")
-    displacement = Tensor("PcgDisplacement", "size 3 worlds")
-    products = Tensor("PcgProducts", "1 products worlds")
-    diagnostic = Tensor("PcgDiagnostic", "worlds 3", "int32")
-    history = Tensor(
-        "RFHistory", lambda d: (d.size, 3, d.worlds) if d.rf else (1, 1, 1)
-    )
-    image = Tensor("RFImage", lambda d: (d.size, 3, d.worlds) if d.rf else (1, 1, 1))
-    seed = Tensor("RFSeed", lambda d: (3, d.products, d.worlds) if d.rf else (1, 1, 1))
+@dataclass
+class PcgWorkspaceData:
+    exchange: Tensor | Buffer
+    work: Tensor | Buffer
+    residual: Tensor | Buffer
 
 
-class BsrOperator(Struct):
-    rows = Tensor("Rows", lambda d: (4 * d.nodes + 1,), "int32")
-    metadata = Tensor("Metadata", "capacity 2", "int32")
-    coefficients = Tensor("Coefficients", "coefficient_count")
-    bounds = Tensor("Bounds", lambda d: (d.blocks + 1,), "int32")
-    inverse = Tensor("Inverse", "dofs 6")
-    unit_start = Tensor("UnitStart", "dofs", "int32")
-    unit_size = Tensor("UnitSize", "dofs", "int32")
-    cache_control = Tensor("CacheControl", "1", "int32")
+StateTensor = TypeVar("StateTensor")
 
 
-class PcgWorkspace(Struct):
-    rhs = Tensor("Rhs", "dofs")
-    history = Tensor("History", "dofs")
-    exchange = Tensor("Exchange", "dofs")
-    work = Tensor("Work", lambda d: (2, 5, d.blocks))
-    solution = Tensor("Solution", "dofs")
-    residual = Tensor("Residual", "dofs")
-    soft_solution = Tensor("SoftSolution", "geometry_n 3")
-    error = Tensor("Error", "1", "int32")
+@dataclass(eq=False)
+class DualStateData(Generic[StateTensor]):
+    trial: StateTensor | None = None
+    anchor: StateTensor | None = None
+    target: StateTensor | None = None
+    velocity: StateTensor | None = None
 
 
-class SoftState(WorldBuffers):
-    displacement = Tensor("D", "worlds n 3")
-    factors = Tensor("Factors", "worlds n")
-    aligned = Tensor("Q32", "n worlds 4")
-    trial = Tensor("Trial", "worlds n 3")
-    anchor = Tensor("Anchor", "worlds n 3")
-    target = Tensor("Target", "worlds n 3")
-    velocity = Tensor("Velocity", "worlds n 3")
-    status = Tensor("Status", "worlds 3", "int32")
-    diagnostic = Tensor("Diagnostic", "worlds 3", "int32")
-    plane_table = Tensor("PlaneTable", "worlds plane_storage 22")
+@dataclass(kw_only=True)
+class IntegrationData(DualStateData[IntegrationValue]):
+    integers: Tensor | Buffer | None = None
+    scalars: Tensor | Buffer | None = None
+    positions: Tensor | Buffer | None = None
+    displacement: Tensor | Buffer | None = None
+    factors: Tensor | Buffer | None = None
+    aligned: Tensor | Buffer | None = None
+    status: Tensor | Buffer | None = None
+    force: Tensor | Buffer | None = None
+    gravity: Tensor | Buffer | None = None
+    keys: Tensor | Buffer | None = None
+    settings: Tensor | Buffer | None = None
 
+    @classmethod
+    def native(
+        cls, worlds, vertices, nf, *, ni=None, status=False, scalars=False,
+        positions=False, displacement=False, factors=False, anchor=False,
+    ):
+        import tilelang.language as T
 
-class IntegrationState(Struct):
-    integers = SoftState.integers.renamed("ArgAllI")
-    scalars = SoftState.scalars.renamed("ArgAllF")
-    positions = SoftState.positions.renamed("ArgAllQ")
-    displacement = SoftState.displacement.renamed("ArgAllD")
-    velocity = SoftState.velocity.renamed("ArgAllV")
-    force = Tensor("ArgAllForce", "worlds n 3")
-    target = SoftState.target.renamed("ArgAllTarget")
-    factors = SoftState.factors.renamed("ArgAllFactors")
-    gravity = Tensor("ArgAllgravity", "worlds 3")
-
-
-class RunRecording(Struct):
-    positions = Tensor("Positions", "frames n 3")
-    poses = Tensor("Poses", "frames bodies 7")
-    controls = Tensor("Controls", "frames joints 5")
-    joint_states = Tensor("JointStates", "frames joints 3")
-    joint_errors = Tensor("JointErrors", "frames joints 12")
-    body_loads = Tensor("BodyLoads", "frames bodies")
-    body_forces = Tensor("BodyForces", "frames bodies 3")
-    body_contacts = Tensor("BodyContacts", "frames bodies", "int32")
-    plane_load = Tensor("PlaneLoad", "frames 1")
+        return cls(
+            integers=T.Tensor((worlds, ni), "int32") if ni is not None else None,
+            scalars=T.Tensor((worlds, nf), "float32") if scalars else None,
+            status=T.Tensor((worlds, 3), "int32") if status else None,
+            positions=T.Tensor((worlds, vertices, 3), "float32") if positions else None,
+            displacement=T.Tensor((worlds, vertices, 3), "float32") if displacement else None,
+            factors=T.Tensor((worlds, vertices), "float32") if factors else None,
+            anchor=T.Tensor((worlds, vertices, 3), "float32") if anchor else None,
+        )

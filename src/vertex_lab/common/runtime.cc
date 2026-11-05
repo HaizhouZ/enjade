@@ -40,33 +40,32 @@ struct Graph {
       cudaGraphDestroy(graph);
   }
 
-  void call(const ffi::String &operation, int64_t handle) {
-    if (operation == "begin") {
-      TVM_FFI_CHECK(!capturing && !graph && !executable, RuntimeError)
-          << "A graph can only be captured once";
-      capture_stream = stream(handle);
-      check(
-          cudaStreamBeginCapture(capture_stream, cudaStreamCaptureModeGlobal));
-      capturing = true;
-    } else if (operation == "end" || operation == "abort") {
-      TVM_FFI_CHECK(capturing, RuntimeError) << "Graph is not capturing";
-      auto error = cudaStreamEndCapture(capture_stream, &graph);
-      capturing = false;
-      if (operation == "abort") {
-        if (graph)
-          cudaGraphDestroy(graph);
-        graph = nullptr;
-        return;
-      }
-      check(error);
-      check(cudaGraphInstantiateWithFlags(&executable, graph, 0));
-    } else if (operation == "launch") {
-      TVM_FFI_CHECK(executable != nullptr, RuntimeError)
-          << "Graph has no executable";
-      check(cudaGraphLaunch(executable, stream(handle)));
-    } else {
-      TVM_FFI_THROW(ValueError) << "Unknown graph operation: " << operation;
+  void begin(int64_t handle) {
+    TVM_FFI_CHECK(!capturing && !graph && !executable, RuntimeError)
+        << "A graph can only be captured once";
+    capture_stream = stream(handle);
+    check(cudaStreamBeginCapture(capture_stream, cudaStreamCaptureModeGlobal));
+    capturing = true;
+  }
+
+  void finish(bool success) {
+    TVM_FFI_CHECK(capturing, RuntimeError) << "Graph is not capturing";
+    auto error = cudaStreamEndCapture(capture_stream, &graph);
+    capturing = false;
+    if (!success) {
+      if (graph)
+        cudaGraphDestroy(graph);
+      graph = nullptr;
+      return;
     }
+    check(error);
+    check(cudaGraphInstantiateWithFlags(&executable, graph, 0));
+  }
+
+  void launch(int64_t handle) {
+    TVM_FFI_CHECK(executable != nullptr, RuntimeError)
+        << "Graph has no executable";
+    check(cudaGraphLaunch(executable, stream(handle)));
   }
 };
 
@@ -149,10 +148,12 @@ TVM_FFI_STATIC_INIT_BLOCK() {
              auto graph = std::make_shared<Graph>();
              // The TVM function owns the native graph, including exception
              // cleanup.
-             return ffi::Function::FromTyped(
-                 [graph](ffi::String operation, int64_t handle) {
-                   graph->call(operation, handle);
-                 });
+             return ffi::Array<ffi::Function>{
+                 ffi::Function::FromTyped([graph](int64_t handle) { graph->begin(handle); }),
+                 ffi::Function::FromTyped([graph]() { graph->finish(true); }),
+                 ffi::Function::FromTyped([graph]() { graph->finish(false); }),
+                 ffi::Function::FromTyped([graph](int64_t handle) { graph->launch(handle); }),
+             };
            })
       .def("vertex.conditional_handle",
            [](int64_t parent) {
@@ -163,14 +164,14 @@ TVM_FFI_STATIC_INIT_BLOCK() {
              return int64_t(handle);
            })
       .def("vertex.conditional_begin",
-           [](ffi::String kind, int64_t parent, int64_t child, int64_t handle) {
-             TVM_FFI_CHECK(kind == "While" || kind == "If", ValueError);
+           [](int64_t kind, int64_t parent, int64_t child, int64_t handle) {
+             TVM_FFI_CHECK(kind == 0 || kind == 1, ValueError);
              Capture capture(parent);
              cudaGraphNodeParams params{};
              params.type = cudaGraphNodeTypeConditional;
              params.conditional.handle = handle;
              params.conditional.type =
-                 kind == "While" ? cudaGraphCondTypeWhile : cudaGraphCondTypeIf;
+                 kind == 1 ? cudaGraphCondTypeWhile : cudaGraphCondTypeIf;
              params.conditional.size = 1;
              cudaGraphNode_t node;
              check(cudaGraphAddNode(&node, capture.graph, capture.dependencies,

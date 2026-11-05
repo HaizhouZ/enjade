@@ -1,0 +1,1120 @@
+"""Scene construction and per-world material ownership; no Newton/Warp dependency."""
+from __future__ import annotations
+
+
+import copy
+import json
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+
+from vertex_lab.aot.dispatch import programs
+from vertex_lab.common.runtime import Tensor
+from vertex_lab.model.body_model import BodyModel
+from vertex_lab.model.joints import JointModel
+from vertex_lab.model.mesh import MeshGeometryAlgo, MeshGeometryData
+
+
+if TYPE_CHECKING:
+    from vertex_lab.model.particles import MPMAlgo
+
+
+def array(x, width, dtype=np.float32):
+    from vertex_lab.common import runtime as gpu
+    from vertex_lab.model.mesh import tensor
+
+    if isinstance(x, gpu.Tensor):
+        return tensor(x, np.dtype(dtype).name).view(-1, width).clone()
+    return np.asarray(x, dtype=dtype).reshape(-1, width).copy()
+
+
+def contact_capacity(dofs: int, minimum: int, multiplier: int) -> int:
+    return 1 << (max(minimum, multiplier * dofs) - 1).bit_length()
+
+
+@dataclass
+class ContactSettings:
+    radius: float = 0.002
+    margin: float = 0.01
+    friction: float = 0.5
+    damping: float = 0.0
+    alpha: float = 0.95
+    beta: float = 1e5
+    gamma: float = 0.99
+    stiffness: float = 1e3
+    rest_exclusion: float = 0.0
+    capacity: int = 0
+    self_contact: bool = True
+    rigid_dat: bool = True
+    # Negative values inherit the self-contact setting; native scene exports supply all four.
+    plane_radius: float = -1.0
+    plane_margin: float = -1.0
+    plane_friction: float = -1.0
+    plane_damping: float = -1.0
+    plane_frozen: bool = False
+    dat_epsilon: float = 1e-6
+    dat_gamma: float = 0.9
+    # Inward joint-DAT row offset in metres, scaled to the scene length unit.
+    dat_bound_push: float = 8e-7
+    swept_prediction: bool = True
+    reference_area: float = 0.0
+
+    def packed(self):
+        """Device contact settings, including inherited plane coefficients."""
+        return [
+            self.radius,
+            self.margin,
+            self.friction,
+            self.damping,
+            self.alpha,
+            self.beta,
+            self.gamma,
+            self.stiffness,
+            self.rest_exclusion,
+            self.radius if self.plane_radius < 0 else self.plane_radius,
+            self.margin if self.plane_margin < 0 else self.plane_margin,
+            self.friction if self.plane_friction < 0 else self.plane_friction,
+            self.damping if self.plane_damping < 0 else self.plane_damping,
+            float(self.plane_frozen),
+        ]
+
+    def validate(self):
+        if not isinstance(self.capacity, (int, np.integer)):
+            raise ValueError(
+                "Contact capacity must be an integer; zero selects automatic sizing"
+            )
+        for coefficient in (
+            self.plane_radius,
+            self.plane_margin,
+            self.plane_friction,
+            self.plane_damping,
+        ):
+            if coefficient < 0 and coefficient != -1:
+                raise ValueError(
+                    "Plane coefficients must be nonnegative or -1 to inherit"
+                )
+        if not all(
+            np.isfinite(value)
+            for value in (
+                *self.packed(),
+                self.plane_radius,
+                self.plane_margin,
+                self.plane_friction,
+                self.plane_damping,
+                self.capacity,
+                self.self_contact,
+                self.rigid_dat,
+                self.dat_epsilon,
+                self.dat_gamma,
+                self.dat_bound_push,
+                self.swept_prediction,
+                self.reference_area,
+            )
+        ):
+            raise ValueError("ContactAlgo settings must be finite")
+        if (
+            self.dat_epsilon <= 0
+            or not 0 < self.dat_gamma <= 1
+            or self.dat_bound_push < 0
+        ):
+            raise ValueError("Invalid DAT parameters")
+        if not (
+            0 <= self.radius <= self.margin
+            and 0 <= self.alpha <= 1
+            and 0 <= self.gamma <= 1
+        ):
+            raise ValueError("Require 0 <= radius <= margin and alpha/gamma in [0,1]")
+        if (
+            min(
+                self.friction,
+                self.damping,
+                self.beta,
+                self.rest_exclusion,
+                self.reference_area,
+            )
+            < 0
+            or self.stiffness <= 0
+            or self.capacity < 0
+        ):
+            raise ValueError("Invalid contact coefficients/capacity")
+
+
+
+
+class ModelData(MeshGeometryData):
+    particle_mass: np.ndarray | Tensor
+    particle_flags: np.ndarray | Tensor
+    tri_materials: np.ndarray | Tensor
+    tet_materials: np.ndarray | Tensor
+    edge_bending_properties: np.ndarray | Tensor
+    surface_tri_indices: np.ndarray | Tensor | None = None
+    surface_edge_indices: np.ndarray | Tensor | None = None
+    vertex_body: np.ndarray | Tensor | None = None
+    collision_vertex_mask: np.ndarray | Tensor | None = None
+    dat_group: np.ndarray | Tensor | None = None
+    excluded_body_pairs: np.ndarray | Tensor | None = None
+
+    def __init__(
+        self,
+        *,
+        tri_indices=None,
+        tet_indices=None,
+        particle_mass=None,
+        particle_flags=None,
+        tri_materials=None,
+        tet_materials=None,
+        edge_bending_properties=None,
+    ):
+        super().__init__(tri_indices=tri_indices, tet_indices=tet_indices)
+        self.particle_mass = particle_mass
+        self.particle_flags = particle_flags
+        self.tri_materials = tri_materials
+        self.tet_materials = tet_materials
+        self.edge_bending_properties = edge_bending_properties
+
+
+class Model:
+    rest: np.ndarray | Tensor
+    data: ModelData
+    planes: np.ndarray | Tensor
+    contact: ContactSettings
+    name: str
+    length_unit: str
+    bodies: list[BodyModel]
+    joints: list[JointModel]
+    collision_geometry: tuple[np.ndarray | Tensor, np.ndarray | Tensor] | None
+    valid_edge_count: int
+    mpm: MPMAlgo | None
+
+    @staticmethod
+    def concatenate_data(parts: list[ModelData], offsets: list[int] | None = None):
+        from vertex_lab.model.mesh import concatenate, offset_indices
+
+        offsets = [0] * len(parts) if offsets is None else offsets
+
+        def indices(rows):
+            return concatenate(
+                [
+                    offset_indices(row, offset) if offset else row
+                    for row, offset in zip(rows, offsets, strict=True)
+                ]
+            )
+
+        result = ModelData(
+            particle_mass=concatenate([p.particle_mass for p in parts]),
+            particle_flags=concatenate([p.particle_flags for p in parts]),
+            tri_indices=indices([p.tri_indices for p in parts]),
+            tri_materials=concatenate([p.tri_materials for p in parts]),
+            tet_indices=indices([p.tet_indices for p in parts]),
+            tet_materials=concatenate([p.tet_materials for p in parts]),
+            edge_bending_properties=concatenate(
+                [p.edge_bending_properties for p in parts]
+            ),
+        )
+        result.tri_poses = concatenate([p.tri_poses for p in parts])
+        result.tri_areas = concatenate([p.tri_areas for p in parts])
+        result.tet_poses = concatenate([p.tet_poses for p in parts])
+        result.edge_indices = indices([p.edge_indices for p in parts])
+        result.edge_rest_angle = concatenate([p.edge_rest_angle for p in parts])
+        result.edge_rest_length = concatenate([p.edge_rest_length for p in parts])
+        return result
+
+
+
+
+
+    def __init__(
+        self,
+        rest,
+        data,
+        planes=None,
+        contact=None,
+        name="world",
+        length_unit="m",
+        bodies=None,
+        joints=None,
+    ):
+        self.rest = rest
+        self.data = data
+        self.planes = np.empty((0, 4), np.float32) if planes is None else planes
+        self.contact = ContactSettings() if contact is None else contact
+        self.name = name
+        self.length_unit = length_unit
+        self.bodies = [] if bodies is None else bodies
+        self.joints = [] if joints is None else joints
+        self.collision_geometry = None
+        self.valid_edge_count = 0
+        self.mpm = None
+
+    def plate_bending(self, modulus, damping=0.0):
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import incidence, tensor
+
+        self.data.tri_indices = tensor(self.data.tri_indices, gpu.int32)
+        self.data.edge_indices = tensor(self.data.edge_indices, gpu.int32)
+        self.data.tri_areas = tensor(self.data.tri_areas, gpu.float32)
+        self.data.edge_rest_length = tensor(self.data.edge_rest_length, gpu.float32)
+        self.data.edge_bending_properties = tensor(
+            self.data.edge_bending_properties, gpu.float32
+        )
+        offsets, entries = incidence(self.data.tri_indices, len(self.rest))
+        programs().model.preparation.bind_kernel_plate_bending_kernel(self)(
+            offsets, entries, float(modulus), float(damping)
+        )
+
+    def contact_areas(self):
+        from vertex_lab.common import prepare as device
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import arange, incidence, tensor
+
+        if len(self.data.tet_indices):
+            raise ValueError(
+                "Area-weighted contact currently supports shells and rigid bodies"
+            )
+        if self.contact.reference_area <= 0:
+            raise ValueError("A positive fixed contact reference area is required")
+        n, soft = len(self.rest), self.soft_vertex_count
+        self.data.tri_indices = tensor(self.data.tri_indices, gpu.int32)
+        offsets, entries = incidence(self.data.tri_indices, n)
+        parent = arange(soft)
+        metadata = gpu.zeros(1, dtype=gpu.int32)
+        labels = gpu.empty(n, dtype=gpu.int32)
+        if soft:
+            programs().model.preparation.bind_kernel_components(self)(parent)
+            keys = gpu.empty((soft, 1), dtype=gpu.uint32)
+            programs().model.preparation.component_keys(parent, keys)
+            _, inverse = device.unique(keys, metadata, 0)
+            labels[:soft].copy_(inverse)
+        area = gpu.empty(n)
+        error = gpu.zeros(1, dtype=gpu.int32)
+        owners = tensor(
+            self.data.vertex_body
+            if self.data.vertex_body is not None
+            else gpu.full((n,), -1, dtype=gpu.int32),
+            gpu.int32,
+        )
+        self.data.tri_areas = tensor(self.data.tri_areas, gpu.float32)
+        programs().model.preparation.bind_kernel_contact_area_initial(self)(
+            offsets,
+            entries,
+            owners,
+            metadata,
+            area,
+            labels,
+            error,
+            soft,
+            self.contact.reference_area,
+        )
+        if int(error.numpy()[0]):
+            raise ValueError(
+                "Area-weighted soft vertices must belong to a shell surface"
+            )
+        return area, labels, offsets, entries
+
+    @property
+    def soft_vertex_count(self):
+        return len(self.rest) - sum(len(b.points) for b in self.bodies)
+
+    @property
+    def surface_triangles(self):
+        surface = self.data.surface_tri_indices
+        return self.data.tri_indices if surface is None else surface
+
+    @property
+    def surface_edges(self):
+        surface = self.data.surface_edge_indices
+        return self.data.edge_indices if surface is None else surface
+
+    @property
+    def analytic_collision(self):
+        return any(b.primitives or b.convex_parts for b in self.bodies)
+
+    @property
+    def collision_vertex_mask(self):
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import tensor
+
+        n = len(self.rest)
+        mask = gpu.empty(n, dtype=gpu.int32)
+        triangles, edges = self.collision_surfaces()
+        tetrahedra = tensor(self.data.tet_indices, gpu.int32)
+        triangles = tensor(triangles, gpu.int32)
+        edges = tensor(edges, gpu.int32)
+        if not n:
+            return mask
+        kernels = programs().model.preparation
+        kernels.membership_initialize_geometry(mask, self.soft_vertex_count)
+        if len(tetrahedra):
+            kernels.membership_tetrahedra(tetrahedra, mask)
+        if len(triangles) or len(edges):
+            kernels.membership_geometry_surface(triangles, edges, mask)
+        if self.data.collision_vertex_mask is not None:
+            kernels.membership_explicit(
+                tensor(self.data.collision_vertex_mask, gpu.int32), mask
+            )
+        return mask
+
+    @property
+    def contact_dofs(self):
+        from vertex_lab.common import prepare as device, runtime as gpu
+
+        if not len(self.rest):
+            return max(1, 6 * len(self.bodies))
+        mask = self.collision_vertex_mask
+        prefix = device.scan(mask)
+        counts = gpu.empty(4, dtype=gpu.int32)
+        programs().model.preparation.contact_counts(
+            prefix, counts, self.soft_vertex_count
+        )
+        values = counts.numpy().tolist()
+        return max(1, 3 * values[0] + max(6 * len(self.bodies), values[1]))
+
+    @property
+    def contact_capacity(self):
+        return self.contact.capacity or contact_capacity(self.contact_dofs, 1024, 8)
+
+    @property
+    def search_capacity(self):
+        return contact_capacity(self.contact_dofs, 32768, 32)
+
+    def pack_shapes(self):
+        from vertex_lab.model.primitive import SHAPE_KINDS
+
+        """Pack immutable geometry for support and distance evaluation.
+
+        Integers: kind, body, vertex offset, vertex count. Floats: local translation,
+        row-major rotation, padded dimensions. Kind 4 denotes a convex polyhedron.
+        """
+        integers, values, vertices = [], [], []
+        offset = 0
+        for body_id, body in enumerate(self.bodies):
+            for shape in body.primitives:
+                shape.validate()
+                integers.append([SHAPE_KINDS[shape.kind], body_id, 0, 0])
+                values.append(
+                    np.concatenate(
+                        [
+                            shape.translation,
+                            shape.rotation.ravel(),
+                            np.pad(shape.size, (0, 3 - len(shape.size))),
+                        ]
+                    )
+                )
+            for part in body.convex_parts:
+                part.validate()
+                integers.append([4, body_id, offset, len(part.vertices)])
+                values.append(
+                    np.concatenate([np.zeros(3), np.eye(3).ravel(), np.zeros(3)])
+                )
+                vertices.extend(part.vertices)
+                offset += len(part.vertices)
+        return (
+            np.asarray(integers, np.int32).reshape(-1, 4),
+            np.asarray(values, np.float32).reshape(-1, 15),
+            np.asarray(vertices or [np.zeros(3)], np.float32).reshape(-1, 3),
+        )
+
+    def pack_polygon_faces(self, data):
+        from vertex_lab.model.primitive import Primitive, PrimitiveKind
+
+        """Box/hull faces used only by the existing plane-contact geometry."""
+
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import tensor
+
+        ranges, faces, corners, points, owners = [], [], [], [], []
+        box_faces = (
+            [0, 1, 3, 2],
+            [4, 6, 7, 5],
+            [0, 4, 5, 1],
+            [2, 3, 7, 6],
+            [0, 2, 6, 4],
+            [1, 5, 7, 3],
+        )
+        shape_id = 0
+        for body in self.bodies:
+            for shape in (*body.primitives, *body.convex_parts):
+                if isinstance(shape, Primitive):
+                    if shape.kind != PrimitiveKind.BOX:
+                        ranges.append([len(faces), 0])
+                        shape_id += 1
+                        continue
+                    vertices = [
+                        (x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)
+                    ]
+                    polygons = box_faces
+                    owner = shape_id
+                else:
+                    vertices, polygons, owner = shape.vertices, shape.faces, -1
+                start = len(points)
+                points.extend(vertices)
+                owners.extend([owner] * len(vertices))
+                ranges.append([len(faces), len(polygons)])
+                for face in polygons:
+                    faces.append([len(corners), len(face)])
+                    corners.extend(start + int(a) for a in face)
+                shape_id += 1
+        raw = tensor(np.asarray(points or [[0, 0, 0]], np.float32))
+        result = gpu.empty_like(raw)
+        face_table = tensor(np.asarray(faces or [[0, 0]], np.int32))
+        corner_table = tensor(np.asarray(corners or [0], np.int32))
+        normals = gpu.empty((len(face_table), 3))
+        programs().model.preparation.polygon_points(
+            raw, tensor(owners or [-1], gpu.int32), data, result
+        )
+        programs().model.preparation.polygon_normals(
+            result, face_table, corner_table, normals
+        )
+        return (
+            tensor(np.asarray(ranges, np.int32).reshape(-1, 2)),
+            face_table,
+            corner_table,
+            result,
+            normals,
+        )
+
+    def geometry_routes(self):
+        from vertex_lab.common import prepare as device
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import concatenate, gather, tensor
+
+        plane = gpu.full((len(self.rest), 2), -1, dtype=gpu.int32)
+        proxies = []
+        start, shape_id = self.soft_vertex_count, 0
+        for body in self.bodies:
+            shapes = (*body.primitives, *body.convex_parts)
+            if shapes:
+                samples, first = [], []
+                for shape in shapes:
+                    first.append(len(samples))
+                    samples.extend(
+                        (shape_id, sample) for sample in range(shape.plane_samples())
+                    )
+                    shape_id += 1
+                n = len(body.points)
+                mask = gpu.ones(n, dtype=gpu.int32)
+                tri = tensor(body.collision_surface, gpu.int32)
+                routes = gpu.empty(len(samples), dtype=gpu.int32)
+                if len(tri):
+                    programs().model.preparation.shape_routes_mark(tri, mask)
+                prefix = device.scan(mask)
+                programs().model.preparation.shape_routes_publish(
+                    mask,
+                    prefix,
+                    tensor(samples, gpu.int32),
+                    plane[start : start + n],
+                    routes,
+                    start,
+                )
+                proxies.append(gather(routes, tensor(first, gpu.int32)))
+            start += len(body.points)
+        return (
+            concatenate(proxies) if proxies else gpu.empty(0, dtype=gpu.int32)
+        ), plane
+
+    def collision_surfaces(self):
+        if self.collision_geometry is not None:
+            return self.collision_geometry
+        from vertex_lab.common import prepare as device, runtime as gpu
+        from vertex_lab.model.mesh import (
+            concatenate,
+            mesh_edge_keys,
+            offset_indices,
+            select_rows,
+            tensor,
+        )
+
+        if not self.analytic_collision:
+            return self.surface_triangles, self.surface_edges
+        soft = self.soft_vertex_count
+        triangles = tensor(self.surface_triangles, gpu.int32)
+        flags = gpu.empty(len(triangles), dtype=gpu.int32)
+        if len(triangles):
+            programs().model.preparation.soft_faces(triangles, flags, soft)
+        pieces = [select_rows(triangles, flags)]
+        start = soft
+        for body in self.bodies:
+            pieces.append(offset_indices(body.collision_surface, start))
+            start += len(body.points)
+        proxies, _ = self.geometry_routes()
+        proxy_faces = gpu.empty((len(proxies), 3), dtype=gpu.int32)
+        programs().model.preparation.proxy_faces(proxies, proxy_faces)
+        native = concatenate(pieces)
+        keys = mesh_edge_keys(native)
+        edges = tensor(self.surface_edges, gpu.int32)
+        flags = gpu.empty(len(edges), dtype=gpu.int32)
+        if len(edges):
+            programs().model.preparation.collision_edges(
+                edges, keys, device.order(keys), flags, soft
+            )
+        return concatenate([native, proxy_faces]), select_rows(edges, flags)
+
+    def add_mpm(self, mpm, surface_vertices=None, surface_triangles=None):
+        """Add MPM grid and contact surface to this model's own geometry."""
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.particles import (
+            MPMEmbeddingAlgo,
+            MPMLiquid,
+            MPMSand,
+            refine_surface,
+        )
+        from vertex_lab.model.mesh import (
+            arange,
+            broadcast,
+            concatenate,
+            MeshGeometryAlgo,
+            offset_indices,
+            tensor,
+        )
+
+        if self.mpm is not None or mpm.attached:
+            raise ValueError("MPM must be added once before simulation starts")
+        if self.length_unit != "m":
+            raise ValueError("MPM requires metre-unit model coordinates")
+        if len(self.data.tet_indices):
+            raise ValueError("MPM coupling with tetrahedral FEM is not supported")
+        particle_contacts = surface_vertices is None and surface_triangles is None
+        if particle_contacts:
+            if not isinstance(mpm.material, (MPMLiquid, MPMSand)):
+                raise ValueError(
+                    "Elastic MPM requires a closed material collision surface"
+                )
+            if not self.soft_vertex_count and not self.bodies:
+                raise ValueError(
+                    "Particle contact requires FEM or rigid collision geometry"
+                )
+            vertices = mpm.x.clone()
+            triangles = gpu.empty((0, 3), dtype=gpu.int32)
+        else:
+            if surface_vertices is None or surface_triangles is None:
+                raise ValueError("Provide both surface positions and triangles")
+            vertices = tensor(surface_vertices, gpu.float32).view(-1, 3)
+            triangles = tensor(surface_triangles, gpu.int32).view(-1, 3)
+            if not len(vertices) or not len(triangles):
+                raise ValueError("A material collision surface is required")
+            vertices, triangles = refine_surface(
+                vertices, triangles, mpm.settings.spacing, mpm.settings.nodes
+            )
+        fem_count = self.soft_vertex_count
+        properties = gpu.device_properties(mpm.x.device)
+        blocks = properties.multi_processor_count * min(
+            3, properties.max_threads_per_sm // 288
+        )
+        available = 94 * blocks - fem_count - 2 * len(self.bodies) - 2
+        if available < 1:
+            raise ValueError(
+                "Independent FEM and rigid DOFs exceed cooperative PCGAlgo capacity"
+            )
+        nodes = min(mpm.settings.nodes**3, 64 * len(mpm.x), available)
+        surface = len(vertices)
+        offset = nodes + surface
+        edges = (
+            MeshGeometryAlgo(MeshGeometryData(
+                tri_indices=triangles, tet_indices=gpu.empty((0, 4), dtype=gpu.int32)
+            ))
+            .prepare(vertices)
+            .edge_indices
+        )
+        old_surface_triangles = self.surface_triangles
+        old_surface_edges = self.surface_edges
+        original_count = len(self.rest)
+        original_owners = self.data.vertex_body
+        original_mask = self.data.collision_vertex_mask
+        original_group = self.data.dat_group
+        if original_owners is None:
+            original_owners = gpu.full(original_count, -1, dtype=gpu.int32)
+        if original_mask is None:
+            original_mask = gpu.ones(original_count, dtype=gpu.int32)
+        if original_group is None:
+            original_group = arange(original_count)
+        self.rest = concatenate(
+            [gpu.zeros((nodes, 3)), vertices, tensor(self.rest, gpu.float32)]
+        )
+        self.data.particle_mass = concatenate(
+            [
+                broadcast(mpm.parameters[3:4], offset).view(offset),
+                self.data.particle_mass,
+            ]
+        )
+        self.data.particle_flags = concatenate(
+            [
+                gpu.zeros(offset, dtype=gpu.int32),
+                self.data.particle_flags,
+            ]
+        )
+        self.data.tri_indices = offset_indices(self.data.tri_indices, offset)
+        self.data.tet_indices = offset_indices(self.data.tet_indices, offset)
+        self.data.edge_indices = offset_indices(self.data.edge_indices, offset)
+        self.data.surface_tri_indices = concatenate(
+            [
+                offset_indices(triangles, nodes),
+                offset_indices(old_surface_triangles, offset),
+            ]
+        )
+        self.data.surface_edge_indices = concatenate(
+            [
+                offset_indices(edges, nodes),
+                offset_indices(old_surface_edges, offset),
+            ]
+        )
+        self.data.vertex_body = concatenate(
+            [
+                gpu.full(offset, -1, dtype=gpu.int32),
+                original_owners,
+            ]
+        )
+        self.data.collision_vertex_mask = concatenate(
+            [
+                gpu.zeros(nodes, dtype=gpu.int32),
+                gpu.ones(surface, dtype=gpu.int32),
+                original_mask,
+            ]
+        )
+        self.data.dat_group = concatenate(
+            [
+                gpu.zeros(offset, dtype=gpu.int32),
+                offset_indices(original_group.view(-1, 1), offset).view(-1),
+            ]
+        )
+        self.collision_geometry = None
+        mpm.particle_contacts = particle_contacts
+        mpm.surface = surface
+        mpm.nodes = nodes
+        mpm.fem_offset = offset
+        mpm.fem_count = fem_count
+        mpm.embedding_state = MPMEmbeddingAlgo(surface, mpm.settings, mpm.status)
+        mpm.cache = gpu.empty(((mpm.settings.nodes - 1) ** 3, 90))
+        mpm.surface_initial = gpu.empty((surface, 3))
+        self.mpm = mpm
+        self.validate()
+        mpm.attached = True
+        return self
+
+    def with_bodies(self, bodies, *, joints=None):
+        """Append independent rigid surfaces and optionally their joints."""
+        if self.bodies:
+            raise ValueError("Build the body list once from a model without bodies")
+        result = self.clone()
+        result.bodies = copy.deepcopy(list(bodies))
+        if joints is not None:
+            result.joints = copy.deepcopy(list(joints))
+        if not result.bodies:
+            if joints is not None:
+                result.validate()
+            return result
+        offset = len(self.rest)
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import (
+            concatenate,
+            offset_indices,
+            rigid_edges,
+            tensor,
+        )
+
+        points = [tensor(self.rest, gpu.float32)]
+        triangles = [self.data.tri_indices]
+        edges = [self.data.edge_indices]
+        owners = [gpu.full(offset, -1, dtype=gpu.int32)]
+        for body_id, body in enumerate(result.bodies):
+            if body.primitives or body.convex_parts:
+                body.prepare_geometry()
+            body.validate()
+            points.append(body.device_points())
+            triangles.append(offset_indices(body.triangles, offset))
+            edges.append(rigid_edges(body.triangles, offset))
+            owners.append(gpu.full(len(body.points), body_id, dtype=gpu.int32))
+            offset += len(body.points)
+        result.rest = concatenate(points)
+        result.data.surface_tri_indices = concatenate(triangles)
+        result.data.surface_edge_indices = concatenate(edges)
+        result.data.vertex_body = concatenate(owners)
+        count = offset - len(self.rest)
+        result.data.particle_mass = concatenate(
+            [tensor(result.data.particle_mass), gpu.zeros(count, dtype=gpu.float32)]
+        )
+        result.data.particle_flags = concatenate(
+            [tensor(result.data.particle_flags), gpu.zeros(count, dtype=gpu.int32)]
+        )
+        result.validate()
+        return result
+
+    def with_joints(self, joints):
+        """Attach joints to the existing body list without changing geometry."""
+        result = self.clone()
+        result.joints = copy.deepcopy(list(joints))
+        result.validate()
+        return result
+
+    @property
+    def units_per_meter(self):
+        if self.length_unit not in ("m", "cm"):
+            raise ValueError("length_unit must be m or cm")
+        return 100.0 if self.length_unit == "cm" else 1.0
+
+    def to_length_unit(self, unit):
+        """Return a physically equivalent model in kg, chosen length unit, seconds."""
+        result = self.clone()
+        result.length_unit = unit
+        scale = result.units_per_meter / self.units_per_meter
+        from vertex_lab.model.mesh import scale as scale_array
+        from vertex_lab.model.mesh import scale_planes
+
+        result.rest = scale_array(result.rest, scale)
+        result.planes = scale_planes(result.planes, scale)
+        for body in result.bodies:
+            body.rescale(scale)
+        for joint in result.joints:
+            joint.rescale(scale)
+        result.data.tri_poses = scale_array(result.data.tri_poses, 1 / scale)
+        result.data.tet_poses = scale_array(result.data.tet_poses, 1 / scale)
+        result.data.tri_areas = scale_array(result.data.tri_areas, scale**2)
+        result.data.tet_materials = scale_array(result.data.tet_materials, 1 / scale)
+        result.data.edge_rest_length = scale_array(result.data.edge_rest_length, scale)
+        result.data.edge_bending_properties = scale_array(
+            result.data.edge_bending_properties, scale
+        )
+        result.contact.radius *= scale
+        result.contact.margin *= scale
+        result.contact.rest_exclusion *= scale
+        result.contact.dat_epsilon *= scale
+        if result.contact.plane_radius >= 0:
+            result.contact.plane_radius *= scale
+        if result.contact.plane_margin >= 0:
+            result.contact.plane_margin *= scale
+        result.contact.beta /= scale
+        result.contact.reference_area *= scale**2
+        result.validate()
+        return result
+
+    def clone(self):
+        memo = {}
+        if self.collision_geometry is not None:
+            memo[id(self.collision_geometry)] = None
+        if self.mpm is not None:
+            memo[id(self.mpm)] = self.mpm
+        return copy.deepcopy(self, memo)
+
+    def validate(self):
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import (
+            arange,
+            concatenate,
+            tensor,
+            validate_array,
+            validate_into,
+        )
+
+        n = len(self.rest)
+        if not n and not self.bodies:
+            raise ValueError("Expected at least one vertex or body")
+        self.contact.validate()
+        _ = self.units_per_meter
+        for body in self.bodies:
+            body.validate()
+        for joint in self.joints:
+            joint.validate(self.bodies)
+        membership = self.data.collision_vertex_mask
+        if membership is not None and membership.shape != (n,):
+            raise ValueError("Invalid collision_vertex_mask shape")
+        groups = self.data.dat_group
+        if groups is not None:
+            if groups.shape != (n,):
+                raise ValueError("Invalid dat_group shape")
+            if not np.issubdtype(np.dtype(str(groups.dtype)), np.integer):
+                raise ValueError("DAT group ownership must use integers")
+        validation = gpu.zeros(2, dtype=gpu.int32)
+        error = validation[:1]
+        if n:
+            programs().model.preparation.validate.float32(
+                tensor(self.rest, gpu.float32).view(-1),
+                error,
+                float("-inf"),
+                float("inf"),
+                0,
+            )
+        if len(self.planes):
+            programs().model.preparation.validate_planes(
+                tensor(self.planes, gpu.float32), error
+            )
+        data = self.data
+        excluded = data.excluded_body_pairs
+        if excluded is not None and len(excluded):
+            if excluded.shape[1:] != (2,) or str(excluded.dtype) != "int32":
+                raise ValueError("Expected int32 excluded body pairs")
+        ordinary = (
+            data.particle_flags,
+            data.tri_indices,
+            data.tri_poses,
+            data.tri_areas,
+            data.tri_materials,
+            data.tet_indices,
+            data.tet_poses,
+            data.tet_materials,
+            data.edge_indices,
+            data.edge_rest_angle,
+            data.edge_rest_length,
+            data.edge_bending_properties,
+            data.surface_tri_indices,
+            data.surface_edge_indices,
+            data.vertex_body,
+        )
+        entries = (
+            *((value, float("-inf"), float("inf"), 0) for value in ordinary),
+            (data.particle_mass, 0.0, float("inf"), 0),
+            (membership, 0.0, 1.0, 1),
+            (excluded, 0.0, float(len(self.bodies) - 1), 0),
+            (groups, 0.0, float(n - 1), 0),
+        )
+        for value, lower, upper, binary in entries:
+            if value is None:
+                continue
+            dtype = np.dtype(str(value.dtype))
+            if dtype not in (np.int32, np.int64, np.float32, np.float64):
+                checked = tensor(value, gpu.float32)
+            else:
+                checked = tensor(value)
+            if not checked.numel():
+                continue
+            validate_into(checked, error, lower, upper, binary)
+        for value, width, minimum, label in (
+            (self.data.tri_indices, 3, 0, "tri_indices"),
+            (self.data.tet_indices, 4, 0, "tet_indices"),
+            (self.data.edge_indices, 4, -1, "edge_indices"),
+        ):
+            rows = tensor(value, gpu.int32)
+            if rows.shape[1:] != (width,):
+                raise ValueError(f"Invalid {label} shape")
+            if len(rows):
+                programs().model.preparation.validate_indices(
+                    rows,
+                    validation,
+                    self.soft_vertex_count,
+                    minimum,
+                )
+        if self.data.particle_mass.shape != (n,):
+            raise ValueError("Invalid particle_mass shape")
+        if self.data.particle_flags.shape != (n,):
+            raise ValueError("Invalid particle_flags shape")
+        ranges = [self.soft_vertex_count]
+        for body in self.bodies:
+            ranges.append(ranges[-1] + len(body.points))
+        expected = tensor(self.rest, gpu.float32)
+        if self.bodies:
+            expected = concatenate(
+                [
+                    expected[: self.soft_vertex_count],
+                    *(body.device_points() for body in self.bodies),
+                ]
+            )
+        if n:
+            vertex_body = self.data.vertex_body
+            if vertex_body is None:
+                vertex_body = gpu.full(n, -1, dtype=gpu.int32)
+            if groups is None:
+                groups = arange(n)
+            programs().model.preparation.validate_ownership(
+                tensor(vertex_body, gpu.int32),
+                tensor(ranges, gpu.int32),
+                tensor(self.data.particle_mass, gpu.float32),
+                tensor(self.data.particle_flags, gpu.int32),
+                tensor(self.rest, gpu.float32),
+                expected,
+                tensor(groups, gpu.int32),
+                error,
+                self.soft_vertex_count,
+                int(self.data.dat_group is not None),
+                float(1e-7 * self.units_per_meter),
+            )
+
+        if self.bodies:
+            for rows in (self.surface_triangles, self.surface_edges[:, 2:]):
+                validate_array(tensor(rows, gpu.int32), lower=0, upper=n - 1)
+        status, missing_edges = validation.numpy().tolist()
+        if status:
+            raise ValueError("Invalid model geometry, material, ownership or indices")
+        self.valid_edge_count = len(data.edge_indices) - missing_edges
+
+    def save(self, path):
+        np.savez_compressed(
+            path,
+            rest=self.rest.numpy() if isinstance(self.rest, Tensor) else self.rest,
+            planes=self.planes.numpy()
+            if isinstance(self.planes, Tensor)
+            else self.planes,
+            metadata=np.array(
+                json.dumps(
+                    dict(
+                        name=self.name,
+                        contact=asdict(self.contact),
+                        length_unit=self.length_unit,
+                        bodies=[body.to_dict() for body in self.bodies],
+                        joints=[joint.to_dict() for joint in self.joints],
+                    )
+                )
+            ),
+            **{
+                k: v.numpy() if isinstance(v, Tensor) else v
+                for k, v in vars(self.data).items()
+                if v is not None
+            },
+        )
+
+    @classmethod
+    def load(cls, path):
+        with np.load(path, allow_pickle=False) as data:
+            meta = json.loads(str(data["metadata"]))
+            mesh_data = ModelData(
+                tri_indices=data["tri_indices"].copy(),
+                tet_indices=data["tet_indices"].copy(),
+                particle_mass=data["particle_mass"].copy(),
+                particle_flags=data["particle_flags"].copy(),
+                tri_materials=data["tri_materials"].copy(),
+                tet_materials=data["tet_materials"].copy(),
+                edge_bending_properties=data["edge_bending_properties"].copy(),
+            )
+            if "surface_tri_indices" in data:
+                mesh_data.surface_tri_indices = data["surface_tri_indices"].copy()
+            if "surface_edge_indices" in data:
+                mesh_data.surface_edge_indices = data["surface_edge_indices"].copy()
+            if "vertex_body" in data:
+                mesh_data.vertex_body = data["vertex_body"].copy()
+            if "collision_vertex_mask" in data:
+                mesh_data.collision_vertex_mask = data["collision_vertex_mask"].copy()
+            if "dat_group" in data:
+                mesh_data.dat_group = data["dat_group"].copy()
+            if "excluded_body_pairs" in data:
+                mesh_data.excluded_body_pairs = data["excluded_body_pairs"].copy()
+            mesh_data.tri_poses = data["tri_poses"].copy()
+            mesh_data.tri_areas = data["tri_areas"].copy()
+            mesh_data.tet_poses = data["tet_poses"].copy()
+            mesh_data.edge_indices = data["edge_indices"].copy()
+            mesh_data.edge_rest_angle = data["edge_rest_angle"].copy()
+            mesh_data.edge_rest_length = data["edge_rest_length"].copy()
+            model = cls(
+                data["rest"].copy(),
+                mesh_data,
+                data["planes"].copy(),
+                ContactSettings(**meta["contact"]),
+                meta["name"],
+                meta["length_unit"],
+                [BodyModel(**body) for body in meta["bodies"]]
+                if "bodies" in meta
+                else [],
+                [JointModel(**joint) for joint in meta["joints"]]
+                if "joints" in meta
+                else [],
+            )
+        model.validate()
+        return model
+
+    @classmethod
+    def mesh(
+        cls,
+        positions,
+        triangles=(),
+        tets=(),
+        mass=0.001,
+        membrane=None,
+        solid=(1e5, 0.3, 0.0),
+        bending=None,
+        pinned=(),
+        planes=(),
+        contact=None,
+        name="world",
+        bodies=(),
+        mpm=None,
+        mpm_surface_vertices=None,
+        mpm_surface_triangles=None,
+        joints=None,
+    ):
+        q = array(positions, 3)
+        tri, tet = array(triangles, 3, np.int32), array(tets, 4, np.int32)
+        if len(tet) and not len(tri):
+            from vertex_lab.model.mesh import tet_boundary
+
+            tri = tet_boundary(tet)
+        if membrane is None:
+            membrane = (0.0, 0.0, 0.0) if len(tet) else (20.0, 20.0, 0.0)
+        if bending is None:
+            bending = (0.0, 0.0) if len(tet) else (1e-4, 0.0)
+        n = len(q)
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import broadcast, pins, tensor
+
+        q, tri, tet = (
+            tensor(q, gpu.float32),
+            tensor(tri, gpu.int32),
+            tensor(tet, gpu.int32),
+        )
+        error = gpu.zeros(1, dtype=gpu.int32)
+        for rows in (tri, tet):
+            if len(rows):
+                programs().model.preparation.validate_indices(rows, error, n, 0)
+        if int(error.numpy()[0]):
+            raise ValueError("Mesh index out of range or repeated vertex")
+        E, nu, kd = solid
+        if E < 0 or not -1 < nu < 0.5 or kd < 0:
+            raise ValueError("Invalid isotropic solid coefficients")
+        mu, lam = E / (2 * (1 + nu)), E * nu / ((1 + nu) * (1 - 2 * nu))
+        flags = pins(n, pinned)
+        data = ModelData(
+            particle_mass=mass
+            if isinstance(mass, Tensor)
+            else gpu.full(n, float(mass))
+            if np.ndim(mass) == 0
+            else tensor(mass, gpu.float32),
+            particle_flags=flags,
+            tri_indices=tri,
+            tri_materials=broadcast([*membrane, 0, 0], len(tri)),
+            tet_indices=tet,
+            tet_materials=broadcast([mu, lam, kd], len(tet)),
+        )
+        MeshGeometryAlgo(data).prepare(q)
+        data.edge_bending_properties = broadcast(bending, len(data.edge_indices))
+        model = cls(q, data, array(planes, 4), contact or ContactSettings(), name)
+        if bodies:
+            model = model.with_bodies(bodies, joints=joints)
+        elif joints is not None:
+            model = model.with_joints(joints)
+        if mpm is not None:
+            model.add_mpm(mpm, mpm_surface_vertices, mpm_surface_triangles)
+        elif mpm_surface_vertices is not None or mpm_surface_triangles is not None:
+            raise ValueError("An MPM material is required for an MPM surface")
+        elif not bodies and joints is None:
+            model.validate()
+        return model
+
+
+def cloth(resolution=9, size=0.24, height=0.2, pinned=True, ground=True):
+    from vertex_lab.model.mesh import grid
+
+    if resolution < 2 or size <= 0:
+        raise ValueError("Expected positive size and at least two nodes")
+    q, faces = grid((-size / 2, -size / 2, height), resolution, size, alternating=False)
+    return Model.mesh(
+        q,
+        faces,
+        mass=0.02 / len(q),
+        pinned=[0, resolution - 1] if pinned else [],
+        planes=[(0, 0, 1, 0)] if ground else [],
+        name="cloth",
+    )
+
+
+def tetrahedron(height=0.15):
+    q = np.array(
+        [[0, 0, height], [0.06, 0, height], [0, 0.06, height], [0, 0, height + 0.06]],
+        np.float32,
+    )
+    return Model.mesh(
+        q,
+        [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)],
+        [(0, 1, 2, 3)],
+        mass=0.005,
+        membrane=(0, 0, 0),
+        bending=(0, 0),
+        planes=[(0, 0, 1, 0)],
+        name="tet",
+    )

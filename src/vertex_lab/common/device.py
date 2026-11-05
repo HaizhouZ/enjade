@@ -1,38 +1,7 @@
 # ruff: noqa: E741
 """Compile-time launch patterns and warp-aggregated integer reservations."""
 
-from inspect import get_annotations
-
 import tilelang.language as T
-from vertex_lab.common.arguments import arguments
-
-
-def elementwise(count, *, minimum_blocks=0):
-    """Expand a typed per-item function into the existing 128-thread kernel.
-
-    The first untyped argument is the item index. Remaining annotations define
-    the flat ABI in declaration order. This decorator runs only during AOT.
-    """
-
-    def decorate(body):
-        types = get_annotations(body)
-        calculate = T.macro(body)
-        blocks = T.ceildiv(count, 128)
-        if minimum_blocks:
-            blocks = T.max(blocks, minimum_blocks)
-
-        @T.prim_func
-        def main():
-            values = tuple(vars(arguments(**types)).values())
-            with T.Kernel(blocks, threads=128) as block:
-                for lane in T.Parallel(128):
-                    index = block * 128 + lane
-                    if index < count:
-                        calculate(index, *values)
-
-        return main
-
-    return decorate
 
 
 @T.macro
@@ -49,3 +18,18 @@ def warp_increment(counter, index, result):
     start = T.shfl_sync(base, leader, mask=group)
     before = group & ((T.uint32(1) << T.uint32(lane)) - T.uint32(1))
     result[0] = start + T.int32(T.popcount(before))
+
+
+@T.macro
+def key_lower_bound(keys, order, low, high):
+    begin = T.alloc_var("int32", init=0)
+    end = T.alloc_var("int32", init=order.shape[0])
+    while begin < end:
+        middle = (begin + end) // 2
+        row = order[middle]
+        before = keys[row, 0] < low or (keys[row, 0] == low and keys[row, 1] < high)
+        if before:
+            begin = middle + 1
+        else:
+            end = middle
+    return begin

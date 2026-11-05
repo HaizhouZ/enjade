@@ -11,6 +11,12 @@ from tilelang.contrib import cc, nvcc
 from tvm_ffi import libinfo
 
 
+def write_manifest(path, manifest):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(manifest, indent=2) + "\n")
+    os.replace(temporary, path)
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("output", type=Path)
@@ -55,10 +61,7 @@ def main():
             }
         },
     }
-    path = args.output / "manifest.json"
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(manifest, indent=2) + "\n")
-    os.replace(temporary, path)
+    write_manifest(args.output / "manifest.json", manifest)
 
 
 if __name__ == "__main__":

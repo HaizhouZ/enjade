@@ -15,13 +15,14 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -c
 set(SOURCE_ROOT "${CMAKE_SOURCE_DIR}/src/vertex_lab")
 file(GLOB_RECURSE KERNEL_SOURCES CONFIGURE_DEPENDS "${SOURCE_ROOT}/*.py" "${SOURCE_ROOT}/*.cuh")
 file(GLOB_RECURSE COMPILER_HEADERS CONFIGURE_DEPENDS "${TILELANG_DIR}/*.h" "${TILELANG_DIR}/*.hpp" "${TILELANG_DIR}/*.cuh")
-add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/manifest.json"
+set(VERTEX_TYPE_STUB "${VERTEX_NATIVE_DIR}/types/vertex_lab/aot/_program_types.pyi")
+add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/manifest.json" "${VERTEX_TYPE_STUB}"
   COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src" "NVCC=${NVCC}"
     "${Python_EXECUTABLE}" -m vertex_lab.aot.build
     --output "${VERTEX_NATIVE_DIR}/artifacts" --architecture "${VERTEX_CUDA_ARCH}"
   DEPENDS ${KERNEL_SOURCES} ${COMPILER_HEADERS} "${NVCC}" "${HOST_CXX}" "${CMAKE_CURRENT_LIST_FILE}"
   VERBATIM USES_TERMINAL)
-add_custom_target(tilelang_kernels ALL DEPENDS "${VERTEX_NATIVE_DIR}/artifacts/manifest.json")
+add_custom_target(tilelang_kernels ALL DEPENDS "${VERTEX_NATIVE_DIR}/artifacts/manifest.json" "${VERTEX_TYPE_STUB}")
 execute_process(COMMAND "${Python_EXECUTABLE}" -m tvm_ffi.config --includedir
   OUTPUT_VARIABLE FFI_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${Python_EXECUTABLE}" -m tvm_ffi.config --libfiles

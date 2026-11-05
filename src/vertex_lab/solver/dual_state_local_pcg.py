@@ -1,384 +1,412 @@
+from __future__ import annotations
+
+from functools import partialmethod
+
+import tilelang.language.common as T
+from tvm.tirx import Var
+
+from vertex_lab.aot.declarations import export_methods, variants
+from vertex_lab.model.body_math import curve_fraction
+from vertex_lab.model.body import (
+    RigidBodyNativeAlgo,
+    worlds as transition_worlds,
+    bodies as transition_bodies,
+    proxies as transition_proxies,
+    surface_n as transition_n,
+    surface_ni as transition_ni,
+    surface_nf as transition_nf,
+)
+from vertex_lab.model.data import SurfacePhase
+
 """Dual trial/anchor lifecycle around the PCG local solver."""
 
-import numpy as np
-
-from vertex_lab.common import runtime as gpu
-
-from vertex_lab.aot.dispatch import kernel as load_kernel
 from vertex_lab.common.fields import Field
-from vertex_lab.common.launch import arguments_for, bind
-from vertex_lab.contact.dat import RetainedDAT
-from vertex_lab.model.data import BODY_TRANSITION_NAMES
-from vertex_lab.solver.data import SoftState
-from vertex_lab.solver.pcg import prepare_local_pcg
+from vertex_lab.model.data import TransitionPhase
+from vertex_lab.solver.data import AssemblyData, IntegrationData
 
 
-class DualStateLocalPCG:
-    def __init__(self, batch):
-        self.batch = batch
+transition_planes = T.dynamic("plane_storage")
 
-        self.mesh_contacts = any(has_mesh_contact_pairs(w.model) for w in batch.worlds)
-        batch.mesh_contacts = self.mesh_contacts
-        self.bodies = getattr(batch, "rigid_bodies", None)
-        self.stages = batch.nonlocal_step.stages
-        self.complete = batch.nonlocal_step.complete
-        local = batch.compact_local
-        self.complete.values.update(
-            BodyPose=local.values["BodyPose"], BodyPrior=local.values["BodyPrior"]
+
+
+
+
+
+class DualStateSolve:
+
+
+
+
+
+
+
+
+    @partialmethod
+    @T.macro
+    def update_point(self, mode, v, w):
+        state = self.integration
+        planes = self.plane_count
+        plane_table = self.plane_table
+        layout = T.make_tensor(
+            state.integers.access_ptr("rw"), (state.integers.shape[1],), "int32"
         )
-        w, W = batch.worlds[0], batch.size
-        self.q = batch.args[2].view(W, w.n, 3)
-        self.trial = self.q.clone()
-        self.anchor = self.q.clone()
-        batch.storage.update(dual_state_trial=self.trial, dual_state_anchor=self.anchor)
-        config = dict(worlds=W, layout=local.layout)
-        self.states = {
-            mode: bind(
-                load_kernel(
-                    "solver.dual_state.dual_state_program",
-                    mode,
-                    config.get("tile", 128),
-                ),
-                scalars=(self.complete.plane.planes,),
-            )
-            for mode in (
-                "trial_step",
-                "trial_bind",
-                "anchor_bind",
-                "anchor_accept",
-                "commit",
-            )
-        }
-        self.soft_state = SoftState(
-            integers=batch.args[0].view(W, w.ni),
-            scalars=batch.args[1].view(W, w.nf),
-            positions=self.q,
-            displacement=batch.args[3].view(W, w.n, 3),
-            factors=batch.args[4].view(W, w.n),
-            aligned=local.values["Q32"],
-            trial=self.trial,
-            anchor=self.anchor,
-            target=batch.target.view(W, w.n, 3),
-            velocity=batch.velocity.view(W, w.n, 3),
-            status=batch.storage["count"],
-            diagnostic=local.pcg.diagnostic,
-            plane_table=local.values["PlaneTable"],
-        )
-        self.state_args = arguments_for(self.states["trial_step"], self.soft_state)
-        self.transitions = {}
-        self.inline_surface = False
-        if self.bodies is not None:
-            bodies = self.bodies
-            self.complete.configure_bodies(bodies)
-            threads = 1 << (
-                (max(32, (w.n + 31) // 32 * 32 + bodies.count) - 1).bit_length()
-            )
-            self.inline_surface = (
-                threads <= gpu.device_properties(self.q.device).max_threads_per_block
-            )
-            if self.inline_surface:
-                update_values = bodies.lifecycle.named_values(BODY_TRANSITION_NAMES)
-                update_values.update(
-                    Displacement=local.pcg.displacement,
-                    Local=bodies.points,
-                    Curve=bodies.curve,
+        valid = T.alloc_var("bool", init=state.status[w, 2] == 0)
+        if mode == TransitionPhase.ANCHOR_ACCEPT.value:
+            if (
+                valid
+                and (
+                    layout[Field.collision_vertex_mask] == 0
+                    or state.integers[w, layout[Field.collision_vertex_mask] + v] != 0
                 )
-            else:
-                update_values = bodies.update_values()
-            for mode in ("trial_step", "anchor_bind", "anchor_accept", "commit"):
-                program = bind(
-                    load_kernel(
-                        "solver.dual_state.dual_transition_program", mode, threads
+                and (
+                    layout[Field.body_count] == 0 or v < layout[Field.soft_vertex_count]
+                )
+            ):
+                # Intersect analytic half-spaces with the mesh DAT
+                # fraction before the same endpoint publication.
+                for plane in T.serial(planes):
+                    budget = T.alloc_var("float32", init=-plane_table[w, plane, 7])
+                    closing = T.alloc_var("float32", init=0)
+                    for k in T.unroll(3):
+                        normal = plane_table[w, plane, k]
+                        budget = T.ieee_fmaf(
+                            normal,
+                            state.scalars[w, layout[Field.reference] + 3 * v + k],
+                            budget,
+                            rounding_mode="rd",
+                        )
+                        closing = T.ieee_fmaf(
+                            -normal,
+                            state.displacement[w, v, k],
+                            closing,
+                            rounding_mode="ru",
+                        )
+                    fraction = T.alloc_local((1,), "float32")
+                    curve_fraction(
+                        T.float32(closing),
+                        0.0,
+                        T.float32(budget),
+                        state.scalars[w, layout[Field.dat_gamma]],
+                        fraction,
                     )
-                    if self.inline_surface
-                    else load_kernel(
-                        "solver.dual_state.parallel_transition_program",
-                        mode,
-                    ),
-                    scalars=(self.complete.plane.planes,),
-                )
-                self.transitions[mode] = (
-                    program,
-                    arguments_for(program, self.soft_state, update_values),
-                )
-        self.completion = {
-            mode: bind(
-                load_kernel(
-                    "solver.vertex_kernels.vertex_complete_program",
-                    mode,
-                    128,
-                    bool(config["layout"][Field.shape_geometry]),
-                    *(
-                        (1,)
-                        if mode == "dual_anchor" and self.bodies is not None
-                        else ()
-                    ),
-                ),
+                    state.factors[w, v] = T.min(state.factors[w, v], fraction[0])
+        if mode == TransitionPhase.TRIAL.value:
+            diagnostic = self.diagnostic
+            # Every block sees the same completed PCG diagnostics.
+            # Do not rely on one block's status write to gate others.
+            valid = (
+                valid
+                and diagnostic[w, 0] == 0
+                and diagnostic[w, 1] == 0
+                and diagnostic[w, 2] == 0
             )
-            for mode in ("prediction", "dual_anchor")
-        }
+            if v == 0 and (
+                diagnostic[w, 0] != 0 or diagnostic[w, 1] != 0 or diagnostic[w, 2] != 0
+            ):
+                T.atomic_or(state.status[w, 2], 16)
+        packed = T.alloc_local((4,), "float32")
+        for k in T.unroll(3):
+            value = T.alloc_var("float32", init=state.positions[w, v, k])
+            if mode == TransitionPhase.TRIAL.value:
+                if valid:
+                    value = state.trial[w, v, k] + state.displacement[w, v, k]
+                    if (
+                        state.integers[w, layout[Field.particle_flags] + v] & 1 == 0
+                        or state.scalars[w, layout[Field.particle_mass] + v] == 0
+                    ):
+                        value = state.target[w, v, k]
+                    state.trial[w, v, k] = value
+            elif mode == TransitionPhase.TRIAL_BIND.value:
+                value = state.trial[w, v, k]
+            elif (
+                mode == TransitionPhase.ANCHOR_BIND.value
+                or mode == TransitionPhase.COMMIT.value
+            ):
+                value = state.anchor[w, v, k]
+            elif mode == TransitionPhase.ANCHOR_ACCEPT.value:
+                value = state.anchor[w, v, k]
+                if valid and (
+                    layout[Field.body_count] == 0 or v < layout[Field.soft_vertex_count]
+                ):
+                    value = T.ieee_fmaf(
+                        state.displacement[w, v, k],
+                        state.factors[w, v],
+                        state.scalars[w, layout[Field.reference] + 3 * v + k],
+                    )
+                    state.anchor[w, v, k] = value
+            state.positions[w, v, k] = value
+            if mode in (TransitionPhase.TRIAL_BIND.value, TransitionPhase.COMMIT.value):
+                packed[k] = value
+            state.scalars[w, layout[Field.reference] + 3 * v + k] = value
+            state.displacement[w, v, k] = 0.0
+            if mode == TransitionPhase.ANCHOR_BIND.value:
+                state.displacement[w, v, k] = state.trial[w, v, k] - value
+            if mode == TransitionPhase.COMMIT.value:
+                state.velocity[w, v, k] = (
+                    value - state.scalars[w, layout[Field.old_q] + 3 * v + k]
+                ) / state.scalars[w, layout[Field.dt]]
+            if T.reinterpret(value, "uint32") & T.uint32(0x7F800000) == T.uint32(
+                0x7F800000
+            ):
+                T.atomic_or(state.status[w, 2], 2)
+        state.factors[w, v] = 1.0
+        if mode in (TransitionPhase.TRIAL_BIND.value, TransitionPhase.COMMIT.value):
+            packed[3] = 0.0
+            for k in T.vectorized(4):
+                state.aligned[v, w, k] = packed[k]
 
-        self.complete.args = arguments_for(
-            self.completion["prediction"], self.complete.values
+    def _transition_native(self, inline=False, body_dofs=0):
+        self.diagnostic = T.Tensor((transition_worlds, 3), "int32")
+        state = self.integration = IntegrationData.native(
+            transition_worlds,
+            transition_n,
+            transition_nf,
+            ni=transition_ni,
+            status=True,
+            scalars=True,
+            positions=True,
+            displacement=True,
+            factors=True,
+            anchor=True,
         )
+        state.aligned = T.Tensor((transition_n, transition_worlds, 4), "float32")
+        state.trial = T.Tensor((transition_worlds, transition_n, 3), "float32")
+        state.target = T.Tensor((transition_worlds, transition_n, 3), "float32")
+        state.velocity = T.Tensor((transition_worlds, transition_n, 3), "float32")
+        self.plane_table = T.Tensor((transition_worlds, transition_planes, 22), "float32")
+        self.plane_count = Var("planes", "int32")
+        if inline or body_dofs:
+            self.body_transition = (
+                RigidBodyNativeAlgo(points=transition_proxies, curve=transition_n)
+                if inline else RigidBodyNativeAlgo(body_dofs)
+            )
+            self.body_transition.integration = self.integration
+            self.body_transition.assembly = AssemblyData(
+                diagnostic=self.diagnostic,
+                displacement=self.body_transition.assembly.displacement,
+            )
 
-        self.outer_finish = None
-        threads = 1 << (max(32, w.n) - 1).bit_length()
-        device = gpu.device_properties(self.q.device)
-        if (
-            threads <= device.max_threads_per_block
-            and 12 * w.n <= device.shared_memory_per_block
+    @variants(
+        *(
+            (mode, 128)
+            for mode in (
+                TransitionPhase.TRIAL.value,
+                TransitionPhase.TRIAL_BIND.value,
+                TransitionPhase.ANCHOR_BIND.value,
+                TransitionPhase.ANCHOR_ACCEPT.value,
+                TransitionPhase.COMMIT.value,
+            )
+        ),
+        state=lambda owner, mode, tile: owner._transition_native(),
+        bind=True,
+        selected=True,
+    )
+    def dual_state(self, mode, tile=128):
+        with T.Kernel(T.ceildiv(transition_n, tile), transition_worlds) as (
+            block,
+            world,
         ):
-            self.outer_finish = load_kernel(
-                "solver.convergence.outer_finish_program",
-                threads,
-                bool(config["layout"][Field.shape_geometry]),
+            for lane in T.Parallel(tile):
+                vertex = block * tile + lane
+                if vertex < transition_n:
+                    self.update_point(mode, vertex, world)
+
+    @variants(
+        *(
+            (mode, threads)
+            for mode in (
+                TransitionPhase.TRIAL.value,
+                TransitionPhase.ANCHOR_BIND.value,
+                TransitionPhase.ANCHOR_ACCEPT.value,
+                TransitionPhase.COMMIT.value,
             )
-            slots = batch.contact_slots
-            values = self.complete.values | slots.values
-            values.update(
-                PlaneState=self.complete.values["State"],
-                Status=batch.storage["count"],
-                BodyPose=local.values["BodyPose"],
-                BodyPrior=local.values["BodyPrior"],
+            for threads in (32, 64, 128, 256, 512, 1024)
+        ),
+        state=lambda owner, mode, threads: owner._transition_native(inline=True),
+        bind=True,
+        selected=True,
+    )
+    def dual_transition(self, mode, threads):
+        body_state = self.body_transition
+        with T.Kernel(transition_worlds, threads=threads) as world:
+            soft_threads = T.ceildiv(transition_n, 32) * 32
+            for lane in T.Parallel(threads):
+                if lane < soft_threads:
+                    if lane < transition_n:
+                        self.update_point(mode, lane, world)
+                else:
+                    body = lane - soft_threads
+                    if body < transition_bodies:
+                        body_state.update_point(
+                            mode,
+                            body,
+                            world,
+                        )
+            T.sync_threads()
+            if mode != TransitionPhase.COMMIT.value:
+                for point in T.Parallel(threads):
+                    if point < transition_proxies:
+                        body_state.surface_point(
+                            SurfacePhase.TRIAL
+                            if mode == TransitionPhase.TRIAL.value
+                            else (
+                                SurfacePhase.CURVE
+                                if mode == TransitionPhase.ANCHOR_BIND.value
+                                else SurfacePhase.ANCHOR
+                            ),
+                            point,
+                            world,
+                        )
+
+    @variants(
+        *(
+            (mode, dofs)
+            for mode in (
+                TransitionPhase.TRIAL.value,
+                TransitionPhase.ANCHOR_BIND.value,
+                TransitionPhase.ANCHOR_ACCEPT.value,
+                TransitionPhase.COMMIT.value,
             )
-            self.finish_args = arguments_for(self.outer_finish, values)
-
-        self.anchor_complete_args = list(
-            arguments_for(
-                self.completion["dual_anchor"],
-                self.bodies.update_values() if self.bodies is not None else {},
-                self.complete.values,
-            )
-        )
-        self.anchor_complete_args[
-            self.completion["dual_anchor"].argument_names.index("Anchor")
-        ] = self.anchor
-        self.retained_dat = RetainedDAT(batch)
-        from vertex_lab.contact.contact_state import ContactArea
-
-        self.contact_area = ContactArea(self)
-        if self.contact_area.enabled:
-            batch.compact_local.contact_area = self.contact_area
-        self.retained_dat.response_dedup.bind_trial(
-            self.trial,
-            self.bodies.trial
-            if self.bodies is not None
-            else self.retained_dat.batch.body_pose,
-        )
-        # Keep every mutable retained-search buffer in native capture snapshots.
-        owner = self.retained_dat
-        cache = owner.batch.search_cache
-        tensors = dict(owner.batch.storage)
-        for prefix, obj in (("owner", owner), ("batch", owner.batch), ("cache", cache)):
-            tensors.update(
-                (prefix + "_" + name, value)
-                for name, value in vars(obj).items()
-                if isinstance(value, gpu.Tensor)
-            )
-        for index, (_, bounds, _, _) in enumerate(owner.batch.trees):
-            tensors[f"bounds_{index}"] = bounds
-        batch.storage.update(
-            ("dual_state_radius_" + name, value) for name, value in tensors.items()
-        )
-
-    def state(self, mode):
-        with gpu.trace("stage/dual_state/" + mode):
-            if self.q.numel():
-                self.states[mode](*self.state_args)
-
-    def transition(self, mode):
-        bodies = self.bodies
-        if bodies is None:
-            self.state(mode)
-            return
-        if not self.q.numel():
-            bodies.state(
-                dict(
-                    trial_step="trial",
-                    anchor_bind="motion",
-                    anchor_accept="anchor",
-                    commit="commit",
-                )[mode]
-            )
-            return
-        program, args = self.transitions[mode]
-        with gpu.trace("stage/dual_state/transition_" + mode):
-            program(*args)
-        if self.inline_surface:
-            return
-        if mode == "trial_step":
-            bodies.publish(bodies.trial, self.trial)
-        elif mode == "anchor_bind":
-            bodies.publish(bodies.anchor, self.anchor, curve=True)
-        elif mode == "anchor_accept":
-            bodies.publish(bodies.anchor, self.anchor)
-
-    def advance_anchor(self, first=False, bound=False):
-        if not bound:
-            self.transition("anchor_bind")
-        elif self.bodies is not None:
-            self.bodies.publish(self.bodies.anchor, self.anchor, curve=True)
-        self.retained_dat.advance(reset=first)
-        self.transition("anchor_accept")
-
-    def refresh(self, first):
-        self.batch.compact_local.contact_response_ready = False
-        self.retained_dat.refresh(first)
-        # Publish direct BSR support and ordered destination sources.
-        if self.mesh_contacts:
-            self.batch.compact_local.pcg.refresh_contacts()
-        self.batch.compact_local.contact_response_ready = True
-        self.contact_area.apply()
-        self.state("trial_bind")
-
-    def advance(self, args, sweeps):
-        b = self.batch
-        b.in_nonlocal_step = True
-        try:
-            begin_frame = getattr(b.compact_local.pcg, "begin_frame", None)
-            if begin_frame is not None:
-                begin_frame()
-            self.anchor.copy_(self.q)
-            if self.bodies is not None:
-                self.bodies.pcg.diagnostic.zero_()
-            if self.bodies is not None and self.bodies.joints is not None:
-                self.bodies.joints.state("begin")
-            self.complete.predict()
-            self.stages["material_prepare"](*args)
-            if self.bodies is not None:
-                self.bodies.publish(self.bodies.trial, self.trial)
-            self.complete.plane.counts.zero_()
-            if self.q.numel():
-                self.completion["prediction"](*self.complete.args)
-            self.trial.copy_(self.q)
-            self.advance_anchor(first=True)
-            if hasattr(self, "outer_gate"):
-                self.refresh(first=True)
-                self.stages["local"](*args)
-                self.finish_outer()
-
-                def prepare():
-                    self.refresh(first=False)
-                    b.compact_local.pcg.initialize(*args)
-
-                def solve_finish():
-                    b.compact_local.pcg.solve()
-                    self.finish_outer()
-
-                self.outer_gate.remaining(prepare, solve_finish, sweeps)
+            for dofs in (6, 12)
+        ),
+        state=lambda owner, mode, body_dofs: owner._transition_native(
+            body_dofs=body_dofs
+        ),
+        bind=True,
+        selected=True,
+    )
+    def parallel_transition(self, mode, body_dofs=6):
+        jobs = T.ceildiv(transition_bodies, 128)
+        with T.Kernel(
+            jobs + T.ceildiv(transition_n, 128), transition_worlds, threads=128
+        ) as (block, world):
+            if block < jobs:
+                self.body_transition.update_block(mode, world, block)
             else:
-                for outer in range(sweeps):
-                    self.refresh(first=outer == 0)
-                    self.stages["local"](*args)
-                    self.finish_outer()
-            self.transition("commit")
-            if self.bodies is not None and self.bodies.joints is not None:
-                self.bodies.joints.state("commit")
-            b.health()
-            b.publish_contact_count()
-        finally:
-            b.in_nonlocal_step = False
+                for lane in T.Parallel(128):
+                    vertex = (block - jobs) * 128 + lane
+                    if vertex < transition_n:
+                        self.update_point(mode, vertex, world)
 
-    def finish_outer(self):
-        self.transition("trial_step")
-        if self.bodies is not None and self.bodies.joints is not None:
-            self.bodies.joints.state("dual")
-        with gpu.trace("stage/dual_state/outer_finish"):
-            if self.outer_finish is not None:
-                self.outer_finish(*self.finish_args)
+    def _outer_finish_native(self, threads, analytic, has_bodies):
+        self._aot_prune_unused = True
+        from vertex_lab.assembly.data import PlaneStateData
+        from vertex_lab.assembly.local_step import CompactLocalData
+        from vertex_lab.solver.vertex_kernels import VertexCompleteAlgo
+        from vertex_lab.contact.data import ContactHistoryData
+        from vertex_lab.contact.contact_area import ContactAlgo
+        from vertex_lab.model.body import RigidBodyStateData
+
+        W, n, ni, nf, cap, planes = T.dynamic("worlds n ni nf cap planes")
+        fields = T.dynamic("contact_fields")
+        pw, pb, pf = T.dynamic("pose_worlds pose_bodies pose_fields")
+        self.integration = IntegrationData.native(
+            W,
+            n,
+            nf,
+            ni=ni,
+            status=True,
+            scalars=True,
+            positions=True,
+            displacement=True,
+            factors=True,
+        )
+        self.integration.settings = T.Tensor((W, 14), "float32")
+        self.complete = VertexCompleteAlgo()
+        self.complete.degrees = T.Tensor((W, n + 1), "int32")
+        self.complete.cursor = T.Tensor((W, n), "int32")
+        self.complete.local = CompactLocalData()
+        self.complete.local.error = T.Tensor((1,), "int32")
+        self.complete.plane = PlaneStateData.native(W, n, planes, analytic)
+        self.complete.plane.counts = T.Tensor((W,), "int32")
+        self.complete.integration = self.integration
+        self.contact = ContactAlgo()
+        self.contact.integration = self.integration
+        self.contact.history = ContactHistoryData.allocate(W, cap, fields, finish=True)
+        if analytic:
+            self.contact_trial_pose = T.Tensor((pw, pb, pf), "float32")
+            if has_bodies:
+                self.rigid_data = RigidBodyStateData.native_pose(
+                    pw, pb, pf, prior=True
+                )
             else:
-                self.complete.plane.counts.zero_()
-                self.completion["dual_anchor"](*self.anchor_complete_args)
-                self.batch.contact_slots.finish(positions=self.trial)
-        self.advance_anchor(bound=self.outer_finish is None)
+                self.assembly_body = RigidBodyStateData.native_pose(
+                    W, 0, 7, trial=True
+                )
 
-
-def install_dual_state_local_pcg(
-    simulation,
-    inner=5,
-    *,
-    residual_forwarding=True,
-    outer_atol=None,
-    outer_torque_atol=1e-5,
-    outer_gap_atol=1e-5,
-    assembly_factory=None,
-):
-    """Absolute outer tolerances: force N, torque Nm, AL/anchor gap metres."""
-    if simulation.graph is not None or simulation.time != 0:
-        raise ValueError("Install PCG before the first step and graph capture")
-    if outer_atol is not None:
-        import math
-
-        if not all(
-            math.isfinite(x) and 0 <= x <= np.finfo(gpu.float32).max
-            for x in (outer_atol, outer_torque_atol, outer_gap_atol)
-        ):
-            raise ValueError(
-                "Outer absolute tolerances must be finite, nonnegative FP32 values"
+    @variants(
+        *(
+            (threads, analytic, bodies)
+            for threads in (32, 64, 128, 256, 512, 1024)
+            for analytic, bodies in ((False, False), (True, False), (True, True))
+        ),
+        state=_outer_finish_native,
+        bind=True,
+        selected=True,
+    )
+    def outer_finish(self, threads, analytic, has_bodies):
+        state, plane, history = self.integration, self.complete.plane, self.contact.history
+        slots = self.contact
+        I, F, Q = state.integers, state.scalars, state.positions
+        D, Factors, Status = state.displacement, state.factors, state.status
+        Error, Degrees, Cursor = self.complete.local.error, self.complete.degrees, self.complete.cursor
+        Control, PlaneCounts = history.control, plane.counts
+        W, n, ni = I.shape[0], Q.shape[1], I.shape[1]
+        cap = history.rows.shape[1]
+        BodyPose = self.contact_trial_pose if analytic else None
+        BodyPrior = (
+            (
+                self.rigid_data.prior
+                if has_bodies
+                else self.assembly_body.trial
             )
-    options = dict(
-        inner=inner,
-        residual_forwarding=residual_forwarding,
-        outer_atol=outer_atol,
-        outer_torque_atol=outer_torque_atol,
-        outer_gap_atol=outer_gap_atol,
-        assembly_factory=assembly_factory,
-    )
-    if getattr(simulation, "pcg_options", None) == options and all(
-        batch.compact_local.material_revisions
-        == tuple(w.material_revision for w in batch.worlds)
-        for batch in simulation.runtime_batches
-    ):
-        return simulation
-    simulation.pcg_options = options
-    return rebuild_solver(simulation)
+            if analytic
+            else None
+        )
+        layout = T.make_tensor((I).access_ptr("rw"), (ni,), "int32")
+        with T.Kernel(W, threads=threads) as w:
+            Positions = T.alloc_shared((1, n, 3), "float32")
+            Live = T.alloc_fragment((threads,), "int32")
+            Total = T.alloc_fragment((1,), "int32")
+            for v in T.Parallel(threads):
+                Live[v] = 0
+                if v < n:
+                    if v == 0:
+                        if (Error)[0] != 0:
+                            T.atomic_or((Status)[w, 2], 2)
+                        (Degrees)[w, n] = 0
+                    position = T.alloc_local((3,), "float32")
+                    for k in T.unroll(3):
+                        position[k] = (Q)[w, v, k]
+                        Positions[0, v, k] = position[k]
+                    (Factors)[w, v] = 1.0
+                    live = T.alloc_local((1,), "int32")
+                    self.complete.complete_plane(
+                        layout,
+                        False,
+                        position,
+                        v,
+                        w,
+                        live,
+                        BodyPose if analytic else None,
+                        BodyPrior if analytic else None,
+                    )
+                    Live[v] = live[0]
+                    for k in T.unroll(3):
+                        (F)[w, layout[Field.reference] + 3 * v + k] = position[k]
+                        (D)[w, v, k] = 0.0
+                    (Degrees)[w, v] = 0
+                    (Cursor)[w, v] = 0
+            T.reduce_sum(Live, Total, dim=0)
+            for once in T.Parallel(1):
+                (PlaneCounts)[w] = Total[0]
+                (Control)[w, 1] = T.min((Status)[w, 1], cap)
+            T.sync_threads()
+            for step in T.serial(T.ceildiv(T.min((Status)[w, 1], cap), threads)):
+                for lane in T.Parallel(threads):
+                    row = step * threads + lane
+                    if row < T.min((Status)[w, 1], cap):
+                        slots.finish_point(w, row, 0, Positions, analytic)
 
 
-def rebuild_solver(simulation):
-    options = simulation.pcg_options
-    prepare_local_pcg(
-        simulation,
-        options["inner"],
-        residual_forwarding=options["residual_forwarding"],
-        assembly_factory=options["assembly_factory"],
-    )
-    for batch in simulation.runtime_batches:
-        batch.nonlocal_step = DualStateLocalPCG(batch)
-    if options["outer_atol"] is not None:
-        from vertex_lab.solver.outer_gate import OuterGate
-
-        for batch in simulation.runtime_batches:
-            owner = batch.nonlocal_step
-            owner.outer_gate = OuterGate(
-                owner,
-                options["outer_atol"],
-                options["outer_torque_atol"],
-                options["outer_gap_atol"],
-            )
-    return simulation
-
-
-def has_mesh_contact_pairs(model):
-    """Conservative proof: soft vertices or any unfiltered body pair need search."""
-    if not model.contact.self_contact or (
-        not len(model.collision_triangles) and not len(model.collision_edges)
-    ):
-        return False
-    if model.soft_vertex_count:
-        return True
-    excluded = {
-        tuple(sorted((joint.parent, joint.child)))
-        for joint in model.joints
-        if joint.parent >= 0 and not joint.collide_connected
-    }
-    pairs = model.data.get("excluded_body_pairs", ())
-    if len(pairs):
-        # Input topology metadata, never read during graph execution.
-        pairs = pairs.numpy() if hasattr(pairs, "numpy") else pairs
-        excluded.update(tuple(sorted(map(int, pair))) for pair in pairs)
-    return any(
-        (a, b) not in excluded
-        for a in range(len(model.bodies))
-        for b in range(a + 1, len(model.bodies))
-    )
+globals().update(export_methods(DualStateSolve))

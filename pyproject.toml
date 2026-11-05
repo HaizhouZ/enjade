@@ -6,6 +6,8 @@ build-backend = "scikit_build_core.build"
 name = "vertex-lab"
 version = "0.1.0"
 description = "Precompiled GPU BSR+PCG simulator with dual-state DAT"
+readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.23.5", "apache-tvm-ffi==0.1.12"]
 
@@ -14,7 +16,8 @@ build-kernels = ["tilelang==0.1.14"]
 profiling = ["nvidia-nvtx>=12"]
 viewer = ["viser>=1.0,<2"]
 test = ["scipy>=1.10"]
-robot = ["trimesh>=4"]
+dev = ["build>=1", "ruff>=0.9"]
+robot = ["trimesh>=4", "yourdfpy>=0.0.60,<0.1"]
 render = ["Pillow>=10"]
 
 [tool.scikit-build]
@@ -24,4 +27,12 @@ build-dir = "build/cmake"
 wheel.packages = ["src/vertex_lab"]
 wheel.py-api = "py3"
 wheel.exclude = ["**/__pycache__/**"]
-sdist.exclude = ["results", "build", "dist", "**/artifacts/**", "**/pcg_artifacts/**"]
+wheel.license-files = ["LICENSE", "THIRD_PARTY.md", "licenses/*.txt"]
+sdist.exclude = ["results", "build", "dist", "outputs", "data", ".venv", "**/__pycache__/**", "**/artifacts/**", "**/pcg_artifacts/**"]
+
+[tool.mypy]
+mypy_path = ["build/native/types", "src"]
+
+[tool.pyright]
+stubPath = "build/native/types"
+extraPaths = ["src"]

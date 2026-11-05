@@ -2,12 +2,15 @@
 """Load native TileLang artifacts without importing the TileLang compiler."""
 
 import ctypes
-import hashlib
+from importlib.metadata import PackageNotFoundError, distribution
 import json
+from functools import lru_cache
 from pathlib import Path
+from typing import Protocol
 
 import tvm_ffi
-from functools import lru_cache
+
+from vertex_lab.aot.install import ARTIFACT_ABI, artifact_path
 
 
 @lru_cache(maxsize=None)
@@ -20,45 +23,58 @@ def load_runtime(directory=None):
         "runtime.TVMTensorAllocWithScope", allow_missing=True
     )
     libraries = []
-    for entry in manifest["runtime_libraries"]:
-        path = directory / entry["file"]
-        if hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
-            raise RuntimeError(f"Invalid runtime artifact: {path.name}")
-        if loaded is None:
-            libraries.append(ctypes.CDLL(str(path.resolve()), mode=ctypes.RTLD_GLOBAL))
+    entries = manifest["runtime_libraries"]
+    # Installed packages contain their own verified runtime. Build trees may only
+    # contain the manifest and use the TileLang installation that built them.
+    if any((directory / entry["file"]).exists() for entry in entries):
+        runtime_directory = directory
+    else:
+        try:
+            runtime_directory = Path(distribution("tilelang").locate_file("tilelang/lib"))
+        except PackageNotFoundError:
+            runtime_directory = directory
+    try:
+        paths = [
+            artifact_path(runtime_directory, entry)
+            for entry in entries
+        ]
+    except (OSError, RuntimeError) as error:
+        if runtime_directory != directory:
+            raise RuntimeError(
+                "Installed TileLang runtime does not match the precompiled kernels"
+            ) from error
+        raise
+    if loaded is None:
+        libraries.extend(
+            ctypes.CDLL(str(path.resolve()), mode=ctypes.RTLD_GLOBAL) for path in paths
+        )
     if tvm_ffi.get_global_func("vertex.tensor_view", allow_missing=True) is None:
         support = artifact_directory("pcg_artifacts")
         info = json.loads((support / "manifest.json").read_text())["kernels"]["runtime"]
-        path = support / info["file"]
-        if hashlib.sha256(path.read_bytes()).hexdigest() != info["sha256"]:
-            raise RuntimeError("Invalid native Tensor support library")
+        path = artifact_path(support, info)
         libraries.append(ctypes.CDLL(str(path.resolve()), mode=ctypes.RTLD_GLOBAL))
     return libraries
 
 
-class NativeKernel:
-    def __init__(self, module, entry):
-        self.function = module[entry.get("entry", "main")]
-        self.argument_names = tuple(entry.get("arguments", ()))
-        self.source_hash = entry["input_sha256"]
-
-    def __call__(self, *args):
-        return self.function(*args)
-
-    def get_kernel_source(self):
-        # Runtime consumers use this identity for diagnostics, not compilation.
-        return self.source_hash
+class NativeKernel(Protocol):
+    def __call__(self, *args): ...
 
 
 class Library:
     """An explicit artifact inventory; missing/incompatible builds are errors."""
 
+    directory: Path
+    manifest: dict
+    runtime_libraries: list[ctypes.CDLL]
+    modules: list[tvm_ffi.Module]
+    kernels: list[NativeKernel]
+
     def __init__(self, directory):
         self.directory = Path(directory)
         self.manifest = json.loads((self.directory / "manifest.json").read_text())
-        if self.manifest["abi_version"] != 2:
+        if self.manifest["abi_version"] != ARTIFACT_ABI:
             raise RuntimeError(
-                "Vertex Lab requires artifact ABI 2 (surface query lists and coverage masks); rebuild the kernel library"
+                f"Vertex Lab requires artifact ABI {ARTIFACT_ABI}; rebuild the kernel library"
             )
         from vertex_lab.common.runtime import device_properties
 
@@ -69,48 +85,10 @@ class Library:
                 f"Library target {self.manifest['architecture']} does not match {arch}"
             )
         self.runtime_libraries = load_runtime(self.directory)
-        self.modules = {}
-        self.functions = {}
-        self.dispatch = {}
-        for name, entry in self.manifest["kernels"].items():
-            path = self.directory / entry["file"]
-            if hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
-                raise RuntimeError(f"Invalid native artifact: {name}")
+        self.modules = []
+        self.kernels = []
+        for entry in self.manifest["kernels"].values():
+            path = artifact_path(self.directory, entry)
             module = tvm_ffi.load_module(path)
-            self.modules[name] = module
-            self.functions[name] = NativeKernel(module, entry)
-            if "operation" in entry:
-                from vertex_lab.aot.dispatch import dispatch_key
-
-                key = dispatch_key(entry["operation"], entry["choices"])
-                if key in self.dispatch:
-                    raise RuntimeError(f"Duplicate native operation: {key}")
-                self.dispatch[key] = name
-
-    def __getitem__(self, name):
-        return self.functions[name]
-
-    def select(self, operation, *args, **kwargs):
-        signature = self.manifest["operations"][operation]
-        parameters = signature["parameters"]
-        if len(args) > len(parameters):
-            raise TypeError(f"Too many choices for {operation}")
-        values = signature["defaults"] | dict(zip(parameters, args))
-        for key, value in kwargs.items():
-            if key not in parameters or key in parameters[: len(args)]:
-                raise TypeError(f"Invalid or repeated choice {key} for {operation}")
-            values[key] = value
-        if len(values) != len(parameters):
-            raise TypeError(f"Missing choices for {operation}")
-        return self.resolve(operation, tuple(values[key] for key in parameters))
-
-    def resolve(self, operation, choices):
-        from vertex_lab.aot.dispatch import dispatch_key
-
-        key = dispatch_key(operation, choices)
-        if key not in self.dispatch:
-            raise RuntimeError(
-                f"The installed native library does not contain {key}. "
-                "Install a matching library build; runtime JIT is disabled."
-            )
-        return self[self.dispatch[key]]
+            self.modules.append(module)
+            self.kernels.append(module[entry["entry"]])

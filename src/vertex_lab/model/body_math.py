@@ -4,47 +4,8 @@
 import tilelang.language.common as T
 
 from vertex_lab.common.fields import Field
-from vertex_lab.common.math import dot
-from vertex_lab.contact.dat_contact import closest_triangle, edge_st
-
-
-@T.macro
-def body_reference_geometry(e, I, F, geometry):
-    points = T.alloc_local((4, 3), "float64")
-    a = T.alloc_local((3,), "float64")
-    b = T.alloc_local((3,), "float64")
-    c = T.alloc_local((3,), "float64")
-    d = T.alloc_local((3,), "float64")
-    first = T.alloc_local((3,), "float64")
-    second = T.alloc_local((3,), "float64")
-    sep = T.alloc_local((3,), "float64")
-    st = T.alloc_local((2,), "float64")
-    for h in T.unroll(4):
-        vertex = I[I[Field.dat_candidates] + 5 * e + h + 1]
-        for k in T.unroll(3):
-            points[h, k] = T.float64(F[I[Field.reference] + 3 * vertex + k])
-    for k in T.unroll(3):
-        a[k], b[k], c[k], d[k] = points[0, k], points[1, k], points[2, k], points[3, k]
-    if I[I[Field.dat_candidates] + 5 * e] == 0:
-        closest_triangle(b, c, d, a, second, dtype="float64")
-        for k in T.unroll(3):
-            first[k] = a[k]
-    else:
-        edge_st(a, b, c, d, st, epsilon=0.0, dtype="float64")
-        for k in T.unroll(3):
-            first[k] = a[k] + st[0] * (b[k] - a[k])
-            second[k] = c[k] + st[1] * (d[k] - c[k])
-    for k in T.unroll(3):
-        sep[k] = first[k] - second[k]
-    length = T.sqrt(dot(sep, sep))
-    inverse_length = T.alloc_var(
-        "float64", init=T.float64(1.0) / T.max(length, T.float64(1e-30))
-    )
-    for k in T.unroll(3):
-        geometry[k] = T.float32(sep[k] * inverse_length)
-        geometry[k + 3] = T.float32(second[k])
-        geometry[k + 6] = T.float32(sep[k])
-    geometry[9] = T.float32(length < 1e-12)
+from vertex_lab.common.math import cofactor
+from vertex_lab.common.views import local_arrays
 
 
 @T.macro
@@ -107,8 +68,7 @@ def point_jacobian(lever, J):
 
 @T.macro
 def inverse6(H, inv, valid):
-    L = T.alloc_local((6, 6), "float32")
-    V = T.alloc_local((6, 6), "float32")
+    L, V = local_arrays(2, (6, 6))
     valid[0] = 1
     for i in T.unroll(6):
         for j in T.unroll(6):
@@ -190,12 +150,45 @@ def corner_position(Data, Pose, Q, world, slot, corner, vertex, out):
 
 @T.macro
 def relative_position(Data, Pose, Q, Ids, Weights, world, slot, out):
+    p = T.alloc_local((3,), "float32")
     for i in T.unroll(3):
         out[i] = 0
     for corner in T.unroll(4):
         vertex = Ids[world, corner, slot]
         if vertex >= 0:
-            p = T.alloc_local((3,), "float32")
             corner_position(Data, Pose, Q, world, slot, corner, vertex, p)
             for i in T.unroll(3):
                 out[i] += Weights[world, corner, slot] * p[i]
+
+
+@T.macro
+def curve_fraction(c, kappa, budget, gamma, result):
+    # Solve .5*kappa*a*a + c*a <= budget. The stable branch avoids
+    # cancellation at small budgets; a negative initial budget is not feasible.
+    result[0] = 1.0
+    if budget < 0:
+        result[0] = 0.0
+    elif c + 0.5 * kappa > budget:
+        root = T.alloc_var("float32", init=1.0)
+        if kappa > 0:
+            d = T.sqrt(c * c + 2 * kappa * budget)
+            if c >= 0:
+                root = 2 * budget / T.max(d + c, 1e-30)
+            else:
+                root = (d - c) / kappa
+        elif c > 0:
+            root = budget / c
+        result[0] = T.max(0.0, T.min(1.0, T.min(gamma * root, root - 1e-3)))
+
+
+@T.macro
+def inverse_frame(A, inverse, valid):
+    det = T.alloc_var("float32", init=0.0)
+    for i in T.unroll(3):
+        j, k = (i + 1) % 3, (i + 2) % 3
+        det += A[0, i] * (A[1, j] * A[2, k] - A[1, k] * A[2, j])
+    valid[0] = T.int32(det > 1e-12)
+    denominator = T.if_then_else(valid[0] != 0, det, 1.0)
+    for i in T.unroll(3):
+        for j in T.unroll(3):
+            inverse[i, j] = cofactor(A, j, i) / denominator

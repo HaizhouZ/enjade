@@ -1,14 +1,70 @@
-"""Physical shell inputs compiled once into the native material representation."""
+"""Physical material inputs compiled once into native model parameters."""
 
 import copy
 from dataclasses import asdict, dataclass
+from numbers import Real
 
 import numpy as np
-from vertex_lab.common import runtime as gpu
 
-from vertex_lab.model.cloth import area_lumped_mass
-from vertex_lab.model.preparation import plate_bending, validate_array, tensor
-from vertex_lab.model.model import Model
+from vertex_lab.common import runtime as gpu
+from vertex_lab.model.scene import Model
+from vertex_lab.model.mesh import (
+    shell_mass,
+    tensor,
+    validate_array,
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AffineMaterial:
+    """ABD orthogonality potential c * ||A.T @ A - I||², with c in joules.
+
+    This coefficient is not Young's modulus. Mass and centre-of-mass inertia
+    belong to each body. No independent material damping is currently modeled.
+    """
+
+    orthogonality_energy: float = 1e5
+
+    def __post_init__(self):
+        if not isinstance(self.orthogonality_energy, Real):
+            raise ValueError("Orthogonality energy must be a real number")
+        value = float(self.orthogonality_energy)
+        limits = np.finfo(np.float32)
+        if not np.isfinite(value) or not float(limits.tiny) <= value <= float(
+            limits.max
+        ):
+            raise ValueError(
+                "Orthogonality energy must be positive and representable in float32"
+            )
+
+    @classmethod
+    def from_stiffness(cls, *, stiffness, volume):
+        """Convert orthogonality stiffness (Pa) times reference volume (m³)."""
+        stiffness, volume = float(stiffness), float(volume)
+        if not all(np.isfinite(v) and v > 0 for v in (stiffness, volume)):
+            raise ValueError("stiffness and volume must be finite and positive")
+        return cls(orthogonality_energy=stiffness * volume)
+
+    def to_dict(self):
+        """Serializable SI material inputs."""
+        return asdict(self)
+
+    def create_body(self, points, triangles, *, mass, inertia, **body_options):
+        """Create a BodyModel using SI geometry centred on its centre of mass.
+
+        BodyModel owns pose, velocity, mode and collision options. Attach the
+        result with Model.with_bodies and enable affine_bodies in Simulation.
+        """
+        from vertex_lab.model.body_model import BodyModel
+
+        return BodyModel(
+            points=points,
+            triangles=triangles,
+            mass=mass,
+            inertia=inertia,
+            orthogonality_energy=self.orthogonality_energy,
+            **body_options,
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -29,12 +85,33 @@ class ShellMaterial:
     bending_damping_time: float = 0.0
     bending_modulus: float | None = None
 
+    @staticmethod
+    def triangle_indices(faces):
+        index_dtype = (
+            np.dtype(faces.dtype)
+            if isinstance(faces, gpu.Tensor)
+            else np.asarray(faces).dtype
+        )
+        if index_dtype.kind not in "iu":
+            raise ValueError("Triangle indices must be integers")
+        return tensor(faces, "int32")
+
     def __post_init__(self):
         if self.model != "stable_neo_hookean":
             raise ValueError("Only the native stable_neo_hookean shell is supported")
-        values = asdict(self)
-        values.pop("model")
-        if not all(np.isfinite(v) for v in values.values() if v is not None):
+        if not all(
+            np.isfinite(value)
+            for value in (
+                self.young,
+                self.poisson,
+                self.thickness,
+                self.density,
+                self.membrane_damping_time,
+                self.bending_damping_time,
+                self.bending_modulus,
+            )
+            if value is not None
+        ):
             raise ValueError("Shell material parameters must be finite")
         if min(self.young, self.thickness, self.density) <= 0:
             raise ValueError("young, thickness and density must be positive")
@@ -77,15 +154,8 @@ class ShellMaterial:
         name="cloth",
     ):
         """Build a native metre-unit Model from stress-free 3D geometry."""
-        q = tensor(vertices, "float64")
-        index_dtype = (
-            np.dtype(faces.dtype)
-            if isinstance(faces, gpu.Tensor)
-            else np.asarray(faces).dtype
-        )
-        if index_dtype.kind not in "iu":
-            raise ValueError("Triangle indices must be integers")
-        tri = tensor(faces, "int32")
+        q = tensor(vertices, "float32")
+        tri = self.triangle_indices(faces)
         if q.ndim != 2 or q.shape[1:] != (3,):
             raise ValueError("Expected finite (N,3) rest vertices")
         if tri.ndim != 2 or tri.shape[1:] != (3,) or not len(tri):
@@ -101,7 +171,7 @@ class ShellMaterial:
             )
         ):
             raise ValueError("Pinned vertex indices must be integers within the mesh")
-        mass = area_lumped_mass(q, tri, self.areal_density)
+        mass = shell_mass(q, tri, self.areal_density)
         mu = self.membrane_modulus / (2 * (1 + self.poisson))
         lam = self.membrane_modulus * self.poisson / (1 - self.poisson**2)
         bending = self.bending_rigidity
@@ -116,7 +186,6 @@ class ShellMaterial:
             contact=copy.deepcopy(contact),
             name=name,
         )
-        plate_bending(result, bending, self.bending_damping_time)
+        result.plate_bending(bending, self.bending_damping_time)
         result.validate()
-        validate_array(result.data["particle_mass"], lower=1e-45)
         return result

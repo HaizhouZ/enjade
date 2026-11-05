@@ -1,379 +1,497 @@
 """Sole local solver: current-contact BSR assembly and RF/PCG."""
 
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import partialmethod
+
+import tilelang.language as T
+from tvm.tirx import Buffer, PrimExpr, Var
+
+from vertex_lab.aot.declarations import export_methods, variants
+from vertex_lab.common.views import local_arrays
+from vertex_lab.common.math import packed_read
+
+
 # ruff: noqa: E741
-import numpy as np
-from vertex_lab.common import runtime as gpu
-
-from vertex_lab.aot.dispatch import kernel
-from vertex_lab.common.launch import arguments_for
-from vertex_lab.assembly.preparation import material_plan
-from vertex_lab.assembly.bsr.runtime import Assembly
-from vertex_lab.common.fields import Field
-from vertex_lab.solver.data import BsrOperator, PcgWorkspace, SolverVectors
+from vertex_lab.solver.data import AssemblyData, PcgWorkspaceData
 
 
-class PCG:
-    def __getattr__(self, name):
-        return getattr(self.local, name)
+@dataclass(frozen=True)
+class ReductionData:
+    scratch: Buffer
+    work: Buffer
+    output: Buffer
+    generation: Buffer
+    block: PrimExpr
+    blocks: PrimExpr
+    thread: PrimExpr
 
-    def __init__(
-        self, batch, inner, *, residual_forwarding=True, assembly_factory=None
-    ):
-        self.batch = batch
-        self.local = local = batch.compact_local
-        self.integration = None
-        self.inner = int(inner)
-        self.residual_forwarding = bool(residual_forwarding)
-        self.pcg_group = batch.worlds
-        self.body_owner = getattr(local, "body_owner", None)
-        self.bodies = len(batch.worlds[0].model.bodies)
-        if batch.size != 1:
-            raise ValueError("PCG requires contiguous one-world batches")
-        self.soft = soft = batch.worlds[0].model.soft_vertex_count
-        self.nodes = self.n = nodes = soft + 2 * self.bodies
-        self.dofs = n = nodes * 3
-        self.geometry_n = local.n
-        if local.plan["spec"].nz:
-            raise ValueError("PCG does not yet assemble tetrahedral materials")
-        if nodes == 0:
-            raise ValueError("PCG requires at least one solver node")
-        # These published vectors are also the existing rigid/state-transition ABI.
-        self.residual = gpu.zeros((nodes, 3, 1), device="cuda")
-        self.displacement = gpu.zeros_like(self.residual)
-        self.history = gpu.zeros_like(self.residual)
-        self.direction = gpu.zeros_like(self.residual)
-        self.action = gpu.zeros_like(self.residual)
-        self.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32, device="cuda")
-        self.body_product_offset = 0
-        self.products_count = max(1, self.bodies)
-        self.products = gpu.zeros((1, self.products_count, 1), device="cuda")
-        self.soft_result = local.values["AllD"].view(1, local.n, 3)
-        self.vectors = SolverVectors.from_owner(
-            self,
-            (
-                "residual",
-                "displacement",
-                "direction",
-                "action",
-                "diagnostic",
-                "products",
-            ),
+
+
+@dataclass(frozen=True)
+class MatrixRowData:
+    metadata: Buffer
+    coefficients: Buffer
+    cached: Buffer
+    columns: Buffer
+    cache_size: PrimExpr
+    begin: PrimExpr
+    end: PrimExpr
+    base: PrimExpr
+    row: PrimExpr
+    active: PrimExpr
+    first: PrimExpr
+    origin: PrimExpr
+    count: PrimExpr
+    inverse: Buffer
+
+
+
+
+
+class PCGAlgo:
+
+    @partialmethod
+    @T.macro
+    def sums(self, state, count, values):
+        lane, warp = state.thread % 32, state.thread // 32
+        bank = state.generation[0] % 2
+        state.generation[0] += 1
+        for k in T.unroll(count):
+            value = T.alloc_var("float32", init=values[k])
+            for level in T.unroll(5):
+                value += T.shfl_down(value, 16 >> level)
+            if lane == 0:
+                state.scratch[k, warp] = value
+        T.sync_threads()
+        if warp < count:
+            value = T.alloc_var(
+                "float32", init=T.if_then_else(lane < 9, state.scratch[warp, lane], 0.0)
+            )
+            for level in T.unroll(5):
+                value += T.shfl_down(value, 16 >> level)
+            if lane == 0:
+                if state.blocks == 1:
+                    state.output[warp] = value
+                else:
+                    state.work[bank, warp, state.block] = value
+        if state.blocks > 1:
+            T.sync_grid()
+            if warp < count:
+                value = T.alloc_var("float32", init=0)
+                for j in T.serial(T.ceildiv(state.blocks, 32)):
+                    at = j * 32 + lane
+                    if at < state.blocks:
+                        value += state.work[bank, warp, at]
+                for level in T.unroll(5):
+                    value += T.shfl_down(value, 16 >> level)
+                if lane == 0:
+                    state.output[warp] = value
+        T.sync_threads()
+
+
+    @partialmethod
+    @T.macro
+    def row_action(self, state, vector, output):
+        first, count = state.first, state.count
+        output[0] = 0
+        if state.active:
+            j = T.alloc_var("int32", init=state.begin)
+            while j < state.end:
+                if j < state.cache_size:
+                    for axis in T.unroll(3):
+                        output[0] += (
+                            state.cached[j, (state.row % 3) * 3 + axis]
+                            * vector[3 * state.columns[j] + axis]
+                        )
+                else:
+                    address = state.base + j - state.begin
+                    column, reference = (
+                        state.metadata[address, 0],
+                        state.metadata[address, 1],
+                    )
+                    for axis in T.unroll(3):
+                        output[0] += (
+                            packed_read(
+                                state.coefficients, reference, state.row % 3, axis
+                            )
+                            * vector[3 * column + axis]
+                        )
+                j += 1
+            if count == 3:
+                for axis in T.unroll(3):
+                    output[0] += (
+                        state.inverse[axis + 3] * vector[state.origin + first + axis]
+                    )
+
+    @partialmethod
+    @T.macro
+    def row_precondition(self, state, residuals, result):
+        result[0] = 0.0
+        if state.count == 3:
+            for j in T.unroll(3):
+                result[0] += state.inverse[j] * residuals[state.first + j]
+        elif state.count > 0:
+            for j in T.unroll(state.inverse.shape[0]):
+                result[0] += state.inverse[j] * residuals[state.first + j]
+
+
+
+
+    def _pcg_native(self, precondition_width=6):
+        nodes, dofs, capacity, coefficient_count, blocks, geometry_n, bodies = (
+            T.dynamic("nodes dofs capacity coefficient_count blocks geometry_n bodies")
         )
-        local.values.update(self.vectors.named_values())
-        if self.body_owner is not None:
-            self.body_owner.bind_pcg(self)
-        for name in (
-            "residual",
-            "displacement",
-            "history",
-            "direction",
-            "action",
-            "diagnostic",
-            "products",
-        ):
-            batch.storage["bsr_" + name] = getattr(self, name)
-        world = batch.worlds[0]
-        plan = world.preparation.get(
-            "material-plan",
-            (world.input_key, world.material_revision, soft),
-            lambda: material_plan(local, soft),
-            reuse=lambda: local._run("tables"),
+        self.assembly = AssemblyData.native(
+            nodes=nodes,
+            capacity=capacity,
+            coefficients=coefficient_count,
+            dofs=dofs,
+            blocks=blocks,
+            work=True,
+            inverse_width=precondition_width,
+            cache=True,
         )
-        self.arrays = {}
+        self.assembly.rhs = T.Tensor((dofs,), "float32")
+        self.workspace = PcgWorkspaceData(
+            exchange=T.Tensor((dofs,), "float32"),
+            work=T.Tensor((2, 5, blocks), "float32"),
+            residual=T.Tensor((nodes, 3, 1), "float32"),
+        )
+        self.assembly.solution = T.Tensor((nodes, 3, 1), "float32")
+        self.assembly.solver_soft = Var("soft", "int32")
+        self.assembly.diagnostic = T.Tensor((1, 3), "int32")
+        self.history = T.Tensor((nodes, 3, 1), "float32")
+        self.soft_result = T.Tensor((geometry_n, 3), "float32")
+        self.cache_blocks = Var("cache_size", "int32")
+        self.inner = Var("inner", "int32")
+        self.residual_forwarding = Var("residual_forwarding", "int32")
+        if precondition_width == 12:
+            from vertex_lab.model.body import RigidBodyStateData
 
-        def array(name, value=None, *, shape=None, dtype=gpu.float32):
-            tensor = (
-                (
-                    value
-                    if isinstance(value, gpu.Tensor)
-                    else gpu.tensor(value, device="cuda")
+            body = RigidBodyStateData.native_pcg(1, bodies)
+            self.assembly.body_basis = body.basis
+            self.assembly.body_direction = body.direction
+
+    @variants((6,), (12,), policy="pcg", state=_pcg_native, bind=True, selected=True)
+    def pcg(self, precondition_width=6):
+        blocks = self.assembly.bounds.shape[0] - 1
+        dofs = self.assembly.rhs.shape[0]
+        iterations = self.inner - self.residual_forwarding
+        history_buffer = T.make_tensor(
+            self.history.access_ptr("rw"), (dofs,), "float32"
+        )
+        solution_buffer = T.make_tensor(
+            self.assembly.solution.access_ptr("rw"), (dofs,), "float32"
+        )
+        residual_buffer = T.make_tensor(
+            self.workspace.residual.access_ptr("rw"), (dofs,), "float32"
+        )
+        with T.Kernel(blocks, threads=288) as block:
+            T.annotate_min_blocks_per_sm(3)
+            thread = T.get_thread_binding()
+            offsets = T.alloc_shared((97,), "int32")
+            residuals = T.alloc_shared((288,), "float32")
+            terms = T.alloc_local((5,), "float32")
+            image, action, conditioned = local_arrays(3, (1,))
+            reduction = ReductionData(
+                scratch=T.alloc_shared((5, 9), "float32"),
+                work=self.workspace.work,
+                output=T.alloc_shared((5,), "float32"),
+                generation=T.alloc_local((1,), "int32"),
+                block=block,
+                blocks=blocks,
+                thread=thread,
+            )
+            if self.assembly.diagnostic[0, 0] == 0:
+                lo, hi = self.assembly.bounds[block], self.assembly.bounds[block + 1]
+                row, extent = lo + thread, hi - lo
+                active = row < hi
+                cached_entries = self.assembly.cache_control[0]
+                if thread < 32:
+                    carry = T.alloc_var("int32", init=0)
+                    for chunk in T.serial(T.ceildiv(extent // 3, 32)):
+                        at = chunk * 32 + thread
+                        vertex = lo // 3 + at
+                        count = T.alloc_var("int32", init=0)
+                        if at < extent // 3:
+                            count = (
+                                self.assembly.rows[4 * vertex + 1]
+                                - self.assembly.rows[4 * vertex]
+                            )
+                        total = T.alloc_var("int32", init=count)
+                        for level in T.unroll(5):
+                            other = T.shfl_up(total, 1 << level)
+                            if thread >= (1 << level):
+                                total += other
+                        if at < extent // 3:
+                            offsets[at] = carry + total - count
+                        carry += T.shfl_sync(total, 31)
+                    if thread == 0:
+                        offsets[extent // 3] = carry
+                T.sync_threads()
+                begin = T.if_then_else(active, offsets[thread // 3], 0)
+                end = T.if_then_else(active, offsets[thread // 3 + 1], 0)
+                base = T.if_then_else(active, self.assembly.rows[4 * (row // 3)], 0)
+                residual = T.alloc_var("float32", init=0)
+                history = T.alloc_var("float32", init=0)
+                first = T.alloc_var("int32", init=0)
+                count = T.alloc_var("int32", init=0)
+                if active:
+                    residual, history = self.assembly.rhs[row], history_buffer[row]
+                    first = self.assembly.unit_start[row] - lo
+                    count = self.assembly.unit_size[row]
+                row_state = MatrixRowData(
+                    metadata=self.assembly.metadata,
+                    coefficients=self.assembly.coefficients,
+                    cached=T.alloc_shared((self.cache_blocks, 9), "float32"),
+                    columns=T.alloc_shared((self.cache_blocks,), "int32"),
+                    cache_size=cached_entries,
+                    begin=begin,
+                    end=end,
+                    base=base,
+                    row=row,
+                    active=active,
+                    first=first,
+                    origin=lo,
+                    count=count,
+                    inverse=T.alloc_local((precondition_width,), "float32"),
                 )
-                if value is not None
-                else gpu.empty(shape, dtype=dtype, device="cuda")
-            )
-            self.arrays[name] = tensor
-            return tensor
-
-        for name, value in plan.items():
-            if name not in ("records", "static_capacity"):
-                array(name, value)
-        records = plan["records"]
-        self.nt = nt = sum(len(r) for r in records)
-        self.tasks = len(plan["pairs"])
-        if assembly_factory is not None:
-            self.assembly = assembly_factory(self)
-            self.integration = self.assembly
-            batch.contact_slots.kernels["retire"] = self.retire_contacts
-            return
-        # An all-to-all bound is finite and covers every legal current contact.
-        # The tighter contact bound counts up to eight generalized corner nodes.
-        capacity = min(
-            nodes * nodes,
-            len(plan["material_cols"]) + 64 * self.cap + (2 * self.bodies) ** 2,
-        )
-        if capacity < nodes * nodes:
-            static = plan["static_capacity"]
-            required = (
-                static
-                + 128 * self.cap
-                + 2 * self.bodies * (1 << (max(8, 2 * self.bodies) - 1).bit_length())
-            )
-            capacity = min(nodes * nodes, 1 << (required - 1).bit_length())
-        self.capacity = capacity
-        words = (nodes + 31) // 32
-        for name, shape in {
-            "bits": (nodes, words),
-            "degrees": (nodes,),
-            "rowptr": (4 * nodes + 1,),
-            "metadata": (capacity, 2),
-            "destinations": (self.tasks, 6),
-            "active": (soft + 1,),
-            "contact_sources": (8 * self.cap,),
-            "reserve": (4 * self.geometry_n,),
-            "contact_ends": (self.geometry_n,),
-        }.items():
-            array(name, shape=shape, dtype=gpu.int32)
-        self.arrays["columns"] = self.arrays["metadata"][:, 0]
-        self.arrays["refs"] = self.arrays["metadata"][:, 1]
-        integers = local.values["AllI"][0]
-        slots = batch.contact_slots.tensors
-        for name, tensor in {
-            "contact_offsets": integers[local.layout[Field.contact_offsets] :][
-                : self.geometry_n + 1
-            ],
-            "corner_births": integers[local.layout[Field.contact_inc] :][
-                : 4 * self.cap
-            ],
-            "cursor": batch.storage["cursor"].view(-1),
-            "corner_work": slots["order_work"].view(-1),
-            "old_offsets": slots["order_offsets"].view(-1)[: 2 * self.geometry_n],
-        }.items():
-            self.arrays[name] = tensor
-        from vertex_lab.assembly.preparation import operation
-
-        for mode in ("bits", "degrees"):
-            operation("support", mode)(
-                self.arrays["material_rows"],
-                self.arrays["material_cols"],
-                self.arrays["bits"],
-                self.arrays["degrees"],
-            )
-        self.contact_pool = 1 << ((8 * self.cap).bit_length() - 1)
-        self.row_pool = (
-            capacity if capacity == nodes * nodes else 1 << (capacity.bit_length() - 1)
-        )
-        reserve = self.contact_pool // (2 * self.geometry_n) if self.geometry_n else 0
-        reserve = 1 << (reserve.bit_length() - 1) if reserve >= 8 else 0
-        for name, pool, unit, occupied in (
-            ("arena", self.contact_pool, 8, self.geometry_n * reserve),
-            ("bsr_arena", self.row_pool, min(8, self.row_pool), 0),
-        ):
-            tree = array(
-                name,
-                shape=(
-                    2
-                    if name == "bsr_arena" and capacity == nodes * nodes
-                    else 2 * pool // unit,
-                ),
-                dtype=gpu.int8,
-            )
-            operation("arena")(tree, pool, unit, occupied)
-        local.values.update(
-            ContactSources=self.arrays["contact_sources"].view(1, -1),
-            ContactEnds=self.arrays["contact_ends"].view(1, -1),
-        )
-        operation("intervals")(
-            self.arrays["contact_offsets"],
-            self.arrays["contact_ends"],
-            self.arrays["reserve"],
-            self.arrays["rowptr"],
-            reserve,
-            int(capacity == nodes * nodes),
-        )
-        coefficient_count = 6 * capacity + (
-            (9 * (self.tasks + nodes * (nodes - soft)) + 1) & ~1
-        )
-        if coefficient_count > (1 << 29):
-            raise ValueError(
-                "BSR coefficient addresses exceed the encoded reference range"
-            )
-        for name, shape in {
-            "coefficients": (coefficient_count,),
-            "inverse": (n, 6),
-            "rhs": (n,),
-            "factors": (32, nt),
-            "forces": (12, nt),
-            "exchange": (n,),
-        }.items():
-            array(name, shape=shape)
-        self.arrays["contact_inputs"] = batch.contact_slots.inputs[0]
-        self.arrays["error"] = self.diagnostic.reshape(-1)[:1]
-        device = gpu.device_properties(self.residual.device)
-        full = soft // 96
-        remaining = n - full * 288
-        first_mixed = min(remaining, 288 - 3 * (soft % 2))
-        self.blocks = full + (
-            1 + (remaining - first_mixed + 287) // 288 if remaining else 0
-        )
-        maximum = max(
-            288 if full else 0, first_mixed, min(288, remaining - first_mixed)
-        )
-        partition_step = 0.0
-        if self.blocks < device.multi_processor_count <= soft + self.bodies:
-            step = (soft + self.bodies) / device.multi_processor_count
-            units = [int(k * step) for k in range(device.multi_processor_count)] + [
-                soft + self.bodies
-            ]
-            proposal = [min(unit, soft) * 3 + max(unit - soft, 0) * 6 for unit in units]
-            extent = max(last - first for first, last in zip(proposal, proposal[1:]))
-            if extent <= 288:
-                self.blocks = device.multi_processor_count
-                maximum = extent
-                partition_step = step
-        array("bounds", shape=(self.blocks + 1,), dtype=gpu.int32)
-        resident = (
-            self.blocks + device.multi_processor_count - 1
-        ) // device.multi_processor_count
-        if resident > min(3, device.max_threads_per_sm // 288):
-            raise ValueError("PCG partition exceeds the compiled cooperative residency")
-        shared_limit = min(
-            device.shared_memory_per_block_optin,
-            device.shared_memory_per_sm // resident,
-        )
-        self.cache_blocks = min(2048, (maximum // 3) * nodes)
-        while 2048 + 40 * self.cache_blocks > shared_limit:
-            if self.cache_blocks == 0:
-                raise ValueError("Insufficient shared memory for cooperative PCG")
-            self.cache_blocks //= 2
-        array("work", shape=(2 * self.blocks * 5,))
-        array("unit_start", shape=(n,), dtype=gpu.int32)
-        array("unit_size", shape=(n,), dtype=gpu.int32)
-        operation("work_plan")(
-            self.arrays["bounds"],
-            self.arrays["unit_start"],
-            self.arrays["unit_size"],
-            soft,
-            first_mixed,
-            partition_step,
-        )
-        array("cache_control", shape=(1,), dtype=gpu.int32).fill_(self.cache_blocks)
-        a = self.arrays
-        self.operator = BsrOperator(
-            rows=a["rowptr"],
-            metadata=a["metadata"],
-            coefficients=a["coefficients"],
-            bounds=a["bounds"],
-            inverse=a["inverse"],
-            unit_start=a["unit_start"],
-            unit_size=a["unit_size"],
-            cache_control=a["cache_control"],
-        )
-        self.workspace = PcgWorkspace(
-            rhs=a["rhs"],
-            history=self.history.view(-1),
-            exchange=a["exchange"],
-            work=a["work"].view(2, 5, self.blocks),
-            solution=self.displacement.view(-1),
-            residual=self.residual.view(-1),
-            soft_solution=self.soft_result.view(self.geometry_n, 3),
-            error=a["error"],
-        )
-        self.program = kernel("solver.pcg_kernels.pcg_program")
-        self.bind_operator()
-        self.assembly = Assembly(self)
-        batch.contact_slots.kernels["retire"] = self.retire_contacts
-        batch.storage.update(
-            {"live_bsr_" + k: v for k, v in a.items() if k != "contact_inputs"}
-        )
-
-    def bind_operator(self, operator=None, *, rhs=None):
-        """Bind one assembled BSR operator before stepping or graph capture."""
-        if operator is not None:
-            self.operator = operator
-        if rhs is not None:
-            self.workspace = self.workspace.replace(rhs=rhs)
-        self.solve_args = arguments_for(
-            self.program,
-            self.operator,
-            self.workspace,
-            dict(
-                cache_size=self.cache_blocks,
-                iterations=self.inner - int(self.residual_forwarding),
-                soft=self.soft,
-            ),
-        )
-
-    def current_contact_sources(self):
-        """Diagnostic host view; never called during GPU execution/capture."""
-        return self.arrays["contact_sources"]
-
-    def retire_contacts(self):
-        self.assembly.retire()
-
-    def refresh_contacts(self):
-        self.assembly.refresh()
-
-    def initialize(self, *args):
-        self.diagnostic.zero_()
-        if not self.residual_forwarding:
-            self.workspace.history.zero_()
-        local = self.local
-        if not local.contact_response_ready:
-            local._run("contact_response")
-            if hasattr(local, "contact_area"):
-                local.contact_area.apply()
-        local.contact_response_ready = False
-        if self.body_owner is not None:
-            self.body_owner.initialize()
-        self.assembly()
-
-    def solve(self):
-        self.program(*self.solve_args)
-        if self.integration is not None:
-            self.integration.finish_solve()
-
-    def begin_frame(self):
-        self.history.zero_()
-
-    def normalized_history(self):
-        history = self.history.numpy()
-        norm = np.linalg.norm(history, axis=(0, 1))
-        return history / np.where(norm > 0, norm, 1)
-
-    def __call__(self, *args):
-        if self.material_revisions != tuple(
-            w.material_revision for w in self.pcg_group
-        ):
-            raise RuntimeError("Reinstall PCG after material changes")
-        with gpu.trace("stage/bsr/assembly"):
-            self.initialize(*args)
-        with gpu.trace("stage/pcg/solve"):
-            self.solve()
+                for j in T.unroll(precondition_width):
+                    row_state.inverse[j] = T.if_then_else(
+                        active, self.assembly.inverse[row, j], 0.0
+                    )
+                r = T.alloc_var("int32", init=thread // 32)
+                while r < extent // 3:
+                    cache_first = offsets[r]
+                    stop = T.min(offsets[r + 1], cached_entries)
+                    address = self.assembly.rows[4 * (lo // 3 + r)]
+                    start = T.alloc_var("int32", init=cache_first)
+                    while start < stop:
+                        j, lane = start + (thread % 32) // 4, thread % 4
+                        reference = T.alloc_var("int32", init=0)
+                        if lane == 0 and j < stop:
+                            reference = self.assembly.metadata[
+                                address + j - cache_first, 1
+                            ]
+                            row_state.columns[j] = self.assembly.metadata[
+                                address + j - cache_first, 0
+                            ]
+                        reference = T.shfl_sync(reference, 0, width=4)
+                        if j < stop:
+                            if (reference & 2) != 0:
+                                if lane < 3:
+                                    pair = T.alloc_local((2,), "float32")
+                                    for component in T.vectorized(2):
+                                        pair[component] = self.assembly.coefficients[
+                                            (reference >> 2) + lane * 2 + component
+                                        ]
+                                    if lane == 0:
+                                        (
+                                            row_state.cached[j, 0],
+                                            row_state.cached[j, 1],
+                                            row_state.cached[j, 3],
+                                        ) = (
+                                            pair[0],
+                                            pair[1],
+                                            pair[1],
+                                        )
+                                    elif lane == 1:
+                                        (
+                                            row_state.cached[j, 2],
+                                            row_state.cached[j, 6],
+                                            row_state.cached[j, 4],
+                                        ) = (
+                                            pair[0],
+                                            pair[0],
+                                            pair[1],
+                                        )
+                                    else:
+                                        (
+                                            row_state.cached[j, 5],
+                                            row_state.cached[j, 7],
+                                            row_state.cached[j, 8],
+                                        ) = (
+                                            pair[0],
+                                            pair[0],
+                                            pair[1],
+                                        )
+                            else:
+                                for part in T.unroll(3):
+                                    k = lane + 4 * part
+                                    if k < 9:
+                                        at = T.if_then_else(
+                                            (reference & 1) != 0,
+                                            (k % 3) * 3 + k // 3,
+                                            k,
+                                        )
+                                        row_state.cached[j, at] = (
+                                            self.assembly.coefficients[
+                                                (reference >> 2) + k
+                                            ]
+                                        )
+                        start += 8
+                    r += 9
+                if active:
+                    residuals[thread] = residual
+                T.sync_threads()
+                free_dof = active and row_state.inverse[thread - first] > 0
+                self.row_precondition(row_state, residuals, conditioned)
+                origz = conditioned[0]
+                self.row_action(row_state, history_buffer, image)
+                if not free_dof:
+                    image[0] = 0
+                terms[0], terms[1], terms[2], terms[3] = (
+                    history * history,
+                    history * image[0],
+                    history * residual,
+                    residual * origz,
+                )
+                reduction.generation[0] = 0
+                self.sums(reduction, 4, terms)
+                h = reduction.output[1]
+                valid = T.alloc_var(
+                    "bool",
+                    init=T.isfinite(reduction.output[0])
+                    and T.isfinite(h)
+                    and T.isfinite(reduction.output[2])
+                    and (reduction.output[0] == 0 or h > 0),
+                )
+                if (
+                    (
+                        not valid
+                        or not T.isfinite(reduction.output[3])
+                        or reduction.output[3] < 0
+                    )
+                    and block == 0
+                    and thread == 0
+                ):
+                    T.atomic_add(self.assembly.diagnostic[0, 0], 1)
+                seed = T.if_then_else(
+                    valid and reduction.output[0] > 0, reduction.output[2] / h, 0.0
+                )
+                threshold = T.if_then_else(
+                    dofs > 3 * self.assembly.solver_soft,
+                    reduction.output[3] * 2**-40,
+                    0.0,
+                )
+                solution = T.alloc_var("float32", init=seed * history)
+                residual -= seed * image[0]
+                if active:
+                    residuals[thread] = residual
+                T.sync_threads()
+                self.row_precondition(row_state, residuals, conditioned)
+                z = T.alloc_var("float32", init=conditioned[0])
+                if active:
+                    self.workspace.exchange[row] = z
+                terms[0], terms[1] = residual * z, image[0] * z
+                self.sums(reduction, 2, terms)
+                rho = T.alloc_var(
+                    "float32",
+                    init=T.if_then_else(
+                        reduction.output[0] <= threshold, 0.0, reduction.output[0]
+                    ),
+                )
+                if (
+                    not T.isfinite(reduction.output[0])
+                    or reduction.output[0] < 0
+                    or not T.isfinite(reduction.output[1])
+                    or not valid
+                ):
+                    rho = 0
+                gamma = T.alloc_var(
+                    "float32",
+                    init=T.if_then_else(
+                        valid and h > 0 and rho > 0, reduction.output[1] / h, 0.0
+                    ),
+                )
+                direction = T.alloc_var("float32", init=z - gamma * history)
+                previous_action = T.alloc_var("float32", init=0)
+                beta_image = T.alloc_var("float32", init=0)
+                zero_direction = T.alloc_var("bool", init=False)
+                for iteration in T.serial(iterations):
+                    self.row_action(row_state, self.workspace.exchange, action)
+                    action[0] = T.if_then_else(
+                        zero_direction or not free_dof,
+                        0.0,
+                        action[0] + beta_image * previous_action - gamma * image[0],
+                    )
+                    previous_action = action[0]
+                    terms[0] = direction * action[0]
+                    self.sums(reduction, 1, terms)
+                    curvature = reduction.output[0]
+                    if (
+                        not T.isfinite(curvature)
+                        and block == 0
+                        and thread == 0
+                    ):
+                        T.atomic_add(self.assembly.diagnostic[0, 0], 1)
+                    alpha = T.if_then_else(
+                        rho > 0 and curvature > 0, rho / curvature, 0.0
+                    )
+                    residual -= alpha * action[0]
+                    solution += alpha * direction
+                    if active:
+                        residuals[thread] = residual
+                    T.sync_threads()
+                    self.row_precondition(row_state, residuals, conditioned)
+                    z = conditioned[0]
+                    if active:
+                        self.workspace.exchange[row] = z
+                    terms[0], terms[1], terms[2] = (
+                        residual * z,
+                        image[0] * z,
+                        image[0] * direction,
+                    )
+                    self.sums(reduction, 3, terms)
+                    newrho = T.if_then_else(
+                        reduction.output[0] <= threshold, 0.0, reduction.output[0]
+                    )
+                    beta = T.if_then_else(rho > 0 and curvature > 0, newrho / rho, 0.0)
+                    numerator = T.if_then_else(
+                        curvature > 0 and valid,
+                        reduction.output[1] + beta * reduction.output[2],
+                        0.0,
+                    )
+                    if (
+                        not T.isfinite(numerator)
+                        or not T.isfinite(reduction.output[0])
+                        or reduction.output[0] < 0
+                    ):
+                        valid = False
+                    if not valid and block == 0 and thread == 0:
+                        T.atomic_add(self.assembly.diagnostic[0, 0], 1)
+                    gamma = T.if_then_else(
+                        valid and h > 0 and newrho > 0, numerator / h, 0.0
+                    )
+                    direction = z + beta * direction - gamma * history
+                    if newrho <= 0:
+                        direction = 0
+                    rho, beta_image, zero_direction = newrho, beta, newrho <= 0
+                if active:
+                    solution_buffer[row] = solution
+                    history_buffer[row] = T.if_then_else(
+                        rho > 0, direction * T.rsqrt(rho), direction
+                    )
+                    residual_buffer[row] = residual
+                    if row < 3 * self.assembly.solver_soft:
+                        self.soft_result[row // 3, row % 3] = solution
+                if precondition_width == 12:
+                    # Body units never straddle a work block. Reuse resident
+                    # row storage before publishing the physical affine step.
+                    residuals[thread] = solution
+                    T.sync_threads()
+                    if active and row >= 3 * self.assembly.solver_soft:
+                        body = (row - 3 * self.assembly.solver_soft) // 12
+                        component = (row - 3 * self.assembly.solver_soft) % 12
+                        value = T.alloc_var("float32", init=0.0)
+                        for j in T.unroll(12):
+                            value += (
+                                self.assembly.body_basis[0, body, component, j]
+                                * residuals[first + j]
+                            )
+                        self.assembly.body_direction[0, body, component] = value
 
 
-def prepare_local_pcg(
-    simulation, inner=5, *, residual_forwarding=False, assembly_factory=None
-):
-    """Build the sole BSR solver; validation belongs to its public installer."""
-    if inner < 1:
-        raise ValueError("inner must be positive")
-    if any(len(w.model.data["tet_indices"]) for w in simulation.worlds):
-        raise ValueError("PCG does not yet assemble tetrahedral materials")
-    # BSR consumes contiguous world-owned arrays through the existing batching API.
-    simulation.group_size = 1
-    simulation._group()
-    for (group, _, stages), batch in zip(simulation.groups, simulation.runtime_batches):
-        local = batch.compact_local
-        if group[0].model.bodies:
-            from vertex_lab.model.body_runtime import RigidBodies
-
-            batch.rigid_bodies = local.body_owner = RigidBodies(batch)
-        # Existing nonlocal owners keep the same local object and buffers.
-        local.pcg = PCG(
-            batch,
-            inner,
-            residual_forwarding=residual_forwarding,
-            assembly_factory=assembly_factory,
-        )
-        assert stages["local"] is local
-    return simulation
+globals().update(export_methods(PCGAlgo))

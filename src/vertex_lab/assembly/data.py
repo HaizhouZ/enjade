@@ -1,16 +1,45 @@
-"""Assembly input layouts shared with the contact and model components."""
+"AssemblyAlgo input layouts shared with the contact and model components."
 
-from vertex_lab.common.arguments import Struct, Tensor
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from vertex_lab.common.runtime import Tensor
+
+if TYPE_CHECKING:
+    from tvm.tirx import Buffer
 
 
-class PlaneState(Struct):
-    state = Tensor(
-        "PlaneState", lambda d: (d.plane_storage, d.n, 8 if d.analytic else 4, d.worlds)
-    )
-    active = Tensor("PlaneActive", "plane_storage n worlds", "int32")
-    depth = Tensor("PlaneDepth", "plane_storage n worlds")
-    table = Tensor("PlaneTable", "worlds plane_storage 22")
-    previous_normals = Tensor("PreviousNormals", "worlds plane_storage 3")
-    counts = Tensor("Counts", "worlds", "int32")
-    planes = Tensor("Planes", "worlds plane_storage 4")
-    settings = Tensor("Settings", "worlds 14")
+@dataclass
+class PlaneHistoryData:
+    state: Tensor | Buffer | None = None
+    active: Tensor | Buffer | None = None
+    depth: Tensor | Buffer | None = None
+    previous_normals: Tensor | Buffer | None = None
+
+
+
+@dataclass
+class PlaneStateData(PlaneHistoryData):
+    recovered: Tensor | Buffer | None = None
+    table: Tensor | Buffer | None = None
+    counts: Tensor | Buffer | None = None
+
+    @classmethod
+    def native(
+        cls, worlds, vertices, planes, analytic=False, *, previous=True, fields=None
+    ):
+        import tilelang.language as T
+
+        width = fields if fields is not None else 8 if analytic else 4
+        return cls(
+            recovered=T.Tensor((planes, vertices, 3, worlds), "float32"),
+            state=T.Tensor((planes, vertices, width, worlds), "float32"),
+            active=T.Tensor((planes, vertices, worlds), "int32"),
+            depth=T.Tensor((planes, vertices, worlds), "float32"),
+            previous_normals=T.Tensor((worlds, planes, 3), "float32")
+            if previous
+            else None,
+            table=T.Tensor((worlds, planes, 22), "float32"),
+        )

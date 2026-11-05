@@ -1,188 +1,332 @@
 """GPU preparation primitives; host loops depend only on input extents."""
 
-from vertex_lab.aot.dispatch import kernel
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+from functools import partialmethod
+
+import tilelang.language as T
+from tvm.tirx import Var
+
+from vertex_lab.aot.declarations import export_methods, variants
+
 from vertex_lab.common import runtime as gpu
 
-
-def order(keys):
-    operation = Order(keys)
-    operation()
-    return operation.result
+if TYPE_CHECKING:
+    from tvm.tirx import Buffer
 
 
-class Order:
+@T.macro
+def before(Keys, a, b):
+    less = T.alloc_var("bool", init=False)
+    equal = T.alloc_var("bool", init=True)
+    for field in T.serial(Keys.shape[1]):
+        less = less or (equal and Keys[a, field] < Keys[b, field])
+        equal = equal and Keys[a, field] == Keys[b, field]
+    return less or (equal and a < b)
+
+
+@T.macro
+def block_sort(Keys, Indices):
+    for stage in T.serial(7):
+        for step in T.serial(stage + 1):
+            for lane in T.Parallel(128):
+                other = lane ^ (1 << (stage - step))
+                if lane < other:
+                    a, b = Indices[lane], Indices[other]
+                    less = T.alloc_var("bool", init=False)
+                    if a < Keys.shape[0]:
+                        if b < Keys.shape[0]:
+                            less = before(Keys, a, b)
+                        else:
+                            less = True
+                    ascending = (lane & (1 << (stage + 1))) == 0
+                    if (ascending and not less) or (not ascending and less):
+                        Indices[lane], Indices[other] = b, a
+            T.sync_threads()
+
+
+sort_n, sort_width = T.dynamic("sort_n sort_width")
+scan_n, scan_blocks = T.dynamic("scan_n scan_blocks")
+
+
+@T.macro
+def scan_tile(Input, Output, Totals, width, row, block):
+    values = T.alloc_shared((128,), "int32")
+    for lane in T.Parallel(128):
+        column = block * 128 + lane
+        values[lane] = 0
+        if column < width:
+            values[lane] = Input[row * width + column]
+    T.cumsum(values, values)
+    for lane in T.Parallel(128):
+        column = block * 128 + lane
+        if column < width:
+            Output[row * width + column] = values[lane]
+    if width > 128:
+        for once in T.Parallel(1):
+            Totals[row * T.ceildiv(width, 128) + block] = values[127]
+
+
+@T.macro
+def add_tile(Output, Totals, width, row, block):
+    for lane in T.Parallel(128):
+        column = block * 128 + lane
+        if column < width and block > 0:
+            Output[row * width + column] += Totals[
+                row * T.ceildiv(width, 128) + block - 1
+            ]
+
+
+
+
+class PreparationData:
+    result: gpu.Tensor | Buffer
+
+    @classmethod
+    def native(cls, size):
+        result = cls.__new__(cls)
+        result.result = T.Tensor((size,), "int32")
+        return result
+
+
+class OrderAlgo(PreparationData):
     """A reusable fixed-extent stable sort, including capture-owned scratch."""
 
-    def __init__(self, keys):
-        n = keys.shape[0]
-        self.result = current = gpu.empty(n, dtype=gpu.int32)
-        self.scratch = scratch = gpu.empty_like(current)
-        self.calls = []
-        if n:
-            packed = keys.ndim == 1
-            values = keys.view(n, 1) if packed else keys
-            block = kernel("common.preparation_kernels.block_order_program", packed)
-            merge = kernel("common.preparation_kernels.merge_program", packed)
-            self.calls.append((block, (values, current)))
-            for bit in range(7, (n - 1).bit_length()):
-                self.calls.append((merge, (values, current, scratch, 1 << bit)))
-                current, scratch = scratch, current
-            self.result = current
+    values: gpu.Tensor | Buffer
+    scratch: gpu.Tensor | Buffer | None
+    packed: bool
+    call_block: object
+    call_merge_result: object
+    call_merge_scratch: object
+    _aot_prune_unused = True
+    _aot_variant_state = True
 
-    def __call__(self):
-        for program, args in self.calls:
-            program(*args)
+    def __init__(self, keys=None, *, packed=False, scratch=False):
+        if keys is None:
+            self.values = T.Tensor(
+                (sort_n, 1 if packed else sort_width), "int64" if packed else "uint32"
+            )
+            self.result = T.Tensor((sort_n,), "int32")
+            self.scratch = T.Tensor((sort_n,), "int32")
+            return
 
 
-class Scan:
+    @partialmethod
+    @T.macro
+    def block_work(self, packed, scratch):
+        Keys = self.values
+        Order = self.scratch if scratch else self.result
+        n, width = Keys.shape
+        with T.Kernel(T.ceildiv(n, 128), threads=128) as block:
+            indices = T.alloc_shared((128,), "int32")
+            local_keys = T.alloc_shared((128, width), Keys.dtype)
+            for field in T.serial(width):
+                for lane in T.Parallel(128):
+                    i = block * 128 + lane
+                    local_keys[lane, field] = T.if_then_else(
+                        i < n,
+                        Keys[i, field],
+                        T.int64(0x7FFFFFFFFFFFFFFF) if packed else T.uint32(0xFFFFFFFF),
+                    )
+            for lane in T.Parallel(128):
+                indices[lane] = lane
+            T.sync_threads()
+            block_sort(local_keys, indices)
+            for lane in T.Parallel(128):
+                i = block * 128 + lane
+                if i < n:
+                    Order[i] = block * 128 + indices[lane]
+
+    @partialmethod
+    @T.macro
+    def merge_work(self, packed, scratch, half):
+        Keys = self.values
+        Input = self.scratch if scratch else self.result
+        Output = self.result if scratch else self.scratch
+        n = Keys.shape[0]
+        with T.Kernel(T.ceildiv(n, 128), threads=128) as _block:
+            for _lane in T.Parallel(128):
+                i = _block * 128 + _lane
+                if i < n:
+                    start = i // (2 * half) * (2 * half)
+                    middle = T.min(start + half, n)
+                    end = T.min(start + 2 * half, n)
+                    left = T.alloc_var(
+                        "int32", init=T.if_then_else(i < middle, middle, start)
+                    )
+                    right = T.alloc_var(
+                        "int32", init=T.if_then_else(i < middle, end, middle)
+                    )
+                    base = T.alloc_var("int32", init=left)
+                    own = T.if_then_else(i < middle, start, middle)
+                    identity = Input[i]
+                    if packed:
+                        key = Keys[identity, 0]
+                    while left < right:
+                        mid = (left + right) // 2
+                        if packed:
+                            candidate = Input[mid]
+                            other = Keys[candidate, 0]
+                            precedes = other < key or (
+                                other == key and candidate < identity
+                            )
+                        else:
+                            precedes = before(Keys, Input[mid], identity)
+                        if precedes:
+                            left = mid + 1
+                        else:
+                            right = mid
+                    Output[start + i - own + left - base] = identity
+
+    @variants(
+        (False, False),
+        (False, True),
+        (True, False),
+        (True, True),
+        bind=True,
+        selected=True,
+    )
+    def order_block(self, packed, scratch):
+        self.block_work(packed, scratch)
+
+    @variants(
+        (False, False),
+        (False, True),
+        (True, False),
+        (True, True),
+        bind=True,
+        selected=True,
+    )
+    def order_merge(self, packed, scratch, half: T.int32 = None):
+        self.merge_work(packed, scratch, half)
+
+
+class ScanAlgo(PreparationData):
     """Reusable inclusive scan; allocation and recursion occur only at setup."""
 
-    def __init__(self, values):
-        n = len(values)
-        self.result = gpu.empty_like(values)
-        self.calls = []
-        if n:
-            totals = gpu.empty((n + 127) // 128, dtype=gpu.int32)
-            self.calls.append(
-                (
-                    kernel("common.preparation_kernels.scan_program", "local"),
-                    (values, self.result, totals),
+    values: gpu.Tensor | Buffer
+    flat_result: gpu.Tensor | Buffer
+    totals: gpu.Tensor | Buffer
+    prefix: ScanAlgo | None
+    width: int | Var
+    multirow: bool
+    call_local: object
+    call_add: object
+    _aot_prune_unused = True
+    _aot_variant_state = True
+
+    def __init__(self, values=None, *, inplace=False, multirow=False):
+        if values is None:
+            self.values = T.Tensor((scan_n,), "int32")
+            self.flat_result = T.Tensor((scan_n,), "int32")
+            self.totals = T.Tensor((scan_blocks,), "int32")
+            self.width = Var("width", "int32")
+            return
+
+
+    @variants((False,), (True,), bind=True, selected=True)
+    def scan_local(self, multirow):
+        if multirow:
+            with T.Kernel(
+                T.ceildiv(self.width, 128),
+                self.values.shape[0] // self.width,
+                threads=128,
+            ) as (block, row):
+                scan_tile(
+                    self.values, self.flat_result, self.totals, self.width, row, block
                 )
-            )
-            if len(totals) > 1:
-                prefix = Scan(totals)
-                self.calls.extend(prefix.calls)
-                self.calls.append(
-                    (
-                        kernel("common.preparation_kernels.scan_program", "add"),
-                        (values, self.result, prefix.result),
-                    )
+        else:
+            with T.Kernel(T.ceildiv(self.values.shape[0], 128), threads=128) as block:
+                scan_tile(
+                    self.values,
+                    self.flat_result,
+                    self.totals,
+                    self.values.shape[0],
+                    0,
+                    block,
                 )
 
-    def __call__(self):
-        for program, args in self.calls:
-            program(*args)
+    @variants((False,), (True,), bind=True, selected=True)
+    def scan_add(self, multirow):
+        if multirow:
+            with T.Kernel(
+                T.ceildiv(self.width, 128),
+                self.values.shape[0] // self.width,
+                threads=128,
+            ) as (block, row):
+                add_tile(self.flat_result, self.totals, self.width, row, block)
+        else:
+            with T.Kernel(T.ceildiv(self.values.shape[0], 128), threads=128) as block:
+                add_tile(self.flat_result, self.totals, self.values.shape[0], 0, block)
 
 
-def scan(values):
-    operation = Scan(values)
-    operation()
-    return operation.result
 
 
-def unique(keys, metadata, offset, *, exclude_sentinel=False):
-    n = keys.shape[0]
-    representatives = gpu.empty(n, dtype=gpu.int32)
-    inverse = gpu.empty_like(representatives)
-    if n:
-        permutation = order(keys)
-        flags = gpu.empty_like(inverse)
-        args = (
-            keys,
-            permutation,
-            flags,
-            representatives,
-            inverse,
-            metadata,
-            offset,
-            int(exclude_sentinel),
-        )
-        kernel("common.preparation_kernels.unique_program", "flags")(*args)
-        prefix = scan(flags)
-        kernel("common.preparation_kernels.unique_program", "publish")(
-            keys,
-            permutation,
-            prefix,
-            representatives,
-            inverse,
-            metadata,
-            offset,
-            int(exclude_sentinel),
-        )
-    return representatives, inverse
 
 
-class Initialization:
-    """One preparation transaction; immutable results shared, live state never shared."""
 
-    def __init__(self):
-        self.inputs = {}
-        self.results = {}
-        self.serial = 0
-        self.statistics = {}
 
-    def identify(self, model, q, dt, capacity):
-        from dataclasses import asdict
-        import numpy as np
-        from vertex_lab.model.preparation import concatenate, equal, tensor
+unique_n, unique_width, unique_meta = T.dynamic("unique_n unique_width unique_meta")
 
-        values = [q, model.rest, *model.data.values()]
-        shapes = []
-        for body in model.bodies:
-            values.extend(
-                (body.points, body.triangles, body.collision_surface, body.translation)
-            )
-            for shape in (*body.primitives, *body.convex_parts):
-                if hasattr(shape, "kind"):
-                    shapes.append(shape.kind)
-                    values.extend((shape.size, shape.translation, shape.rotation))
-                else:
-                    shapes.append(tuple(len(face) for face in shape.faces))
-                    values.extend((shape.vertices, *shape.faces))
-        typed = []
-        for value in values:
-            dtype = (
-                np.dtype(value.dtype)
-                if hasattr(value, "dtype")
-                else np.asarray(value).dtype
-            )
-            value = tensor(value, "int32" if dtype.kind in "iu" else "float32")
-            typed.append(value.contiguous().view("int32").view(-1))
-        schema = tuple((tuple(value.shape), str(value.dtype)) for value in values)
-        key = (
-            schema,
-            tuple(model.data),
-            tuple(shapes),
-            dt,
-            capacity,
-            model.length_unit,
-            tuple(asdict(model.contact).values()),
-            tuple((j.parent, j.child, j.collide_connected) for j in model.joints),
-        )
-        words = concatenate(typed)
-        for previous, token in self.inputs.get(key, ()):
-            if equal(words, previous):
-                return token
-        token = self.serial
-        self.serial += 1
-        self.inputs.setdefault(key, []).append((words, token))
-        return token
 
-    def get(self, kind, key, build, *, reuse=None):
-        key = (kind, key)
-        if key not in self.results:
-            self.results[key] = build()
-            self.statistics[kind] = self.statistics.get(kind, 0) + 1
-        elif reuse is not None:
-            reuse()
-        return self.results[key]
+@T.macro
+def unique_start(keys, order, i, current):
+    first = T.alloc_var("bool", init=i == 0)
+    if i > 0:
+        previous = order[i - 1]
+        for field in T.serial(keys.shape[1]):
+            first = first or keys[current, field] != keys[previous, field]
+    return first
 
-    def tree(self, rest, primitives, kind, build):
-        from vertex_lab.model.preparation import concatenate, equal, tensor
 
-        rest, primitives = tensor(rest, "float32"), tensor(primitives, "int32")
-        words = concatenate(
-            [rest.contiguous().view("int32").view(-1), primitives.contiguous().view(-1)]
-        )
-        key = ("geometry", kind, rest.shape, primitives.shape)
-        for previous, token in self.inputs.get(key, ()):
-            if equal(words, previous):
-                return self.get("bvh", token, build)
-        token = self.serial
-        self.serial += 1
-        self.inputs.setdefault(key, []).append((words, token))
-        return self.get("bvh", token, build)
+@variants(())
+@T.prim_func(eager_jit=True)
+def unique_flags(
+    keys: T.Tensor((unique_n, unique_width), "uint32"),
+    order: T.Tensor((unique_n,), "int32"),
+    flags: T.Tensor((unique_n,), "int32"),
+):
+    with T.Kernel(T.ceildiv(unique_n, 128), threads=128) as block:
+        for lane in T.Parallel(128):
+            i = block * 128 + lane
+            if i < unique_n:
+                flags[i] = T.Cast("int32", unique_start(keys, order, i, order[i]))
 
-    def finish(self):
-        self.inputs.clear()
-        self.results.clear()
+
+@variants(())
+@T.prim_func(eager_jit=True)
+def unique_publish(
+    keys: T.Tensor((unique_n, unique_width), "uint32"),
+    order: T.Tensor((unique_n,), "int32"),
+    prefix: T.Tensor((unique_n,), "int32"),
+    representatives: T.Tensor((unique_n,), "int32"),
+    inverse: T.Tensor((unique_n,), "int32"),
+    metadata: T.Tensor((unique_meta,), "int32"),
+    offset: T.int32,
+    require_pairs: T.int32,
+):
+    with T.Kernel(T.ceildiv(unique_n, 128), threads=128) as block:
+        for lane in T.Parallel(128):
+            i = block * 128 + lane
+            if i < unique_n:
+                group = prefix[i] - 1
+                inverse[order[i]] = group
+                first = i == 0 or prefix[i] != prefix[T.max(0, i - 1)]
+                if first:
+                    representatives[group] = order[i]
+                if require_pairs != 0:
+                    next_same = T.alloc_var("bool", init=i + 1 < unique_n)
+                    if i + 1 < unique_n:
+                        for field in T.serial(unique_width):
+                            next_same = (
+                                next_same
+                                and keys[order[i], field] == keys[order[i + 1], field]
+                            )
+                    if (not first) == next_same:
+                        T.atomic_or(metadata[offset + 2], 1)
+                if i == unique_n - 1:
+                    metadata[offset] = prefix[i]
+
+
+globals().update(export_methods(OrderAlgo, ScanAlgo))

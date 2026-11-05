@@ -4,13 +4,30 @@ Quaternions are scalar-first. Points and translation use the owning Model's
 length unit, inertia uses kg * length_unit**2, angular velocity uses rad/s.
 """
 
-from dataclasses import dataclass, field
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from enum import IntEnum, StrEnum
+from typing import TYPE_CHECKING
 
 import numpy as np
 
+if TYPE_CHECKING:
+    from vertex_lab.model.primitive import ConvexPolyhedron, Primitive
+
+
+class BodyMode(StrEnum):
+    DYNAMIC = "dynamic"
+    KINEMATIC = "kinematic"
+    STATIC = "static"
+
+
+class CollisionFaces(IntEnum):
+    AUTO = -1
+
 
 def rotation(quaternion):
-    w, x, y, z = np.asarray(quaternion, dtype=np.float64)
+    w, x, y, z = np.asarray(quaternion, dtype=np.float32)
     return np.array(
         [
             [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
@@ -26,33 +43,30 @@ class BodyModel:
     triangles: np.ndarray
     mass: float
     inertia: np.ndarray
-    mode: str = "dynamic"
-    translation: np.ndarray = field(default_factory=lambda: np.zeros(3))
-    quaternion: np.ndarray = field(
-        default_factory=lambda: np.array([1.0, 0.0, 0.0, 0.0])
-    )
-    velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
-    angular_velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    mode: BodyMode | str = BodyMode.DYNAMIC
+    translation: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0)
+    quaternion: np.ndarray | tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
+    velocity: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0)
+    angular_velocity: np.ndarray | tuple[float, float, float] = (0.0, 0.0, 0.0)
     name: str = "body"
-    convex_parts: tuple = ()
-    primitives: tuple = ()
-    collision_faces: np.ndarray | None = None
+    convex_parts: tuple[ConvexPolyhedron, ...] = ()
+    primitives: tuple[Primitive, ...] = ()
+    collision_faces: np.ndarray | tuple[int, ...] | CollisionFaces = CollisionFaces.AUTO
+    orthogonality_energy: float = 1e5
 
     def __post_init__(self):
-        for key, shape in (
-            ("points", (-1, 3)),
-            ("inertia", (3, 3)),
-            ("translation", (3,)),
-            ("quaternion", (4,)),
-            ("velocity", (3,)),
-            ("angular_velocity", (3,)),
-        ):
-            setattr(
-                self,
-                key,
-                np.asarray(getattr(self, key), np.float32).reshape(shape).copy(),
-            )
+        try:
+            self.mode = BodyMode(self.mode)
+        except ValueError as exc:
+            raise ValueError("Body mode must be dynamic, kinematic or static") from exc
+        self.points = np.asarray(self.points, np.float32).reshape(-1, 3).copy()
+        self.inertia = np.asarray(self.inertia, np.float32).reshape(3, 3).copy()
+        self.translation = np.array(self.translation, np.float32).reshape(3)
+        self.quaternion = np.array(self.quaternion, np.float32).reshape(4)
+        self.velocity = np.array(self.velocity, np.float32).reshape(3)
+        self.angular_velocity = np.array(self.angular_velocity, np.float32).reshape(3)
         self.mass = float(self.mass)
+        self.orthogonality_energy = float(self.orthogonality_energy)
         self.triangles = np.asarray(self.triangles, np.int32).reshape(-1, 3).copy()
         from vertex_lab.model.primitive import ConvexPolyhedron
 
@@ -65,10 +79,14 @@ class BodyModel:
         from vertex_lab.model.primitive import Primitive
 
         self.primitives = tuple(
-            Primitive(**part) if isinstance(part, dict) else Primitive(**part.to_dict())
+            Primitive(**part)
+            if isinstance(part, dict)
+            else Primitive(part.kind, part.size, part.translation, part.rotation)
             for part in self.primitives
         )
-        if self.collision_faces is not None:
+        if isinstance(self.collision_faces, int):
+            self.collision_faces = CollisionFaces(self.collision_faces)
+        else:
             self.collision_faces = (
                 np.asarray(self.collision_faces, np.int32).reshape(-1).copy()
             )
@@ -79,12 +97,12 @@ class BodyModel:
             part.validate()
         for part in self.convex_parts:
             part.validate()
-        if self.collision_faces is not None and (
+        if isinstance(self.collision_faces, np.ndarray) and (
             np.any(self.collision_faces < 0)
             or np.any(self.collision_faces >= len(self.triangles))
         ):
             raise ValueError("Collision face index out of bounds")
-        if self.mode not in ("dynamic", "kinematic", "static"):
+        if self.mode not in (BodyMode.DYNAMIC, BodyMode.KINEMATIC, BodyMode.STATIC):
             raise ValueError("Body mode must be dynamic, kinematic or static")
         if not (self.primitives or self.convex_parts) and (
             bool(len(self.points)) != bool(len(self.triangles))
@@ -94,15 +112,17 @@ class BodyModel:
             )
         if not np.isfinite(self.mass) or self.mass <= 0:
             raise ValueError("Body mass must be finite and positive")
-        for key in (
-            "points",
-            "inertia",
-            "translation",
-            "quaternion",
-            "velocity",
-            "angular_velocity",
+        if not np.isfinite(self.orthogonality_energy) or self.orthogonality_energy <= 0:
+            raise ValueError("Body orthogonality energy must be finite and positive")
+        for key, value in (
+            ("points", self.points),
+            ("inertia", self.inertia),
+            ("translation", self.translation),
+            ("quaternion", self.quaternion),
+            ("velocity", self.velocity),
+            ("angular_velocity", self.angular_velocity),
         ):
-            if not np.isfinite(getattr(self, key)).all():
+            if not np.isfinite(value).all():
                 raise ValueError(f"Nonfinite body {key}")
         if not np.isclose(np.linalg.norm(self.quaternion), 1.0, rtol=0, atol=1e-6):
             raise ValueError("Body quaternion must have unit length")
@@ -110,13 +130,13 @@ class BodyModel:
             raise ValueError("Body surface index out of bounds")
         if any(len(set(row)) != 3 for row in self.triangles):
             raise ValueError("Repeated vertex in body triangle")
-        corners = self.points[self.triangles].astype(np.float64)
+        corners = self.points[self.triangles].astype(np.float32)
         area_vectors = np.cross(
             corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]
         )
         if np.any(np.linalg.norm(area_vectors, axis=1) == 0):
             raise ValueError("Degenerate body surface triangle")
-        inertia = self.inertia.astype(np.float64)
+        inertia = self.inertia.astype(np.float32)
         if not np.allclose(inertia, inertia.T, rtol=1e-6, atol=0):
             raise ValueError("Body inertia must be symmetric")
         moments = np.linalg.eigvalsh(inertia)
@@ -127,7 +147,7 @@ class BodyModel:
 
     @property
     def collision_surface(self):
-        if self.collision_faces is not None:
+        if isinstance(self.collision_faces, np.ndarray):
             return self.triangles[self.collision_faces]
         return (
             self.triangles[:0]
@@ -140,22 +160,55 @@ class BodyModel:
             np.float32
         )
 
+    def prepare_geometry(self):
+        from vertex_lab.aot.dispatch import programs
+        from vertex_lab.common import prepare as device
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import tensor
+
+        count = sum(
+            shape.plane_samples() for shape in (*self.primitives, *self.convex_parts)
+        )
+        mask = gpu.ones(len(self.points), dtype=gpu.int32)
+        triangles = tensor(self.collision_surface, gpu.int32)
+        if len(triangles):
+            programs().model.preparation.shape_routes_mark(triangles, mask)
+        available = int(device.scan(mask)[-1:].numpy()[0]) if len(mask) else 0
+        if count > available:
+            self.points = np.pad(self.points, ((0, count - available), (0, 0)))
+
+    def device_points(self):
+        from vertex_lab.aot.dispatch import programs
+        from vertex_lab.common import runtime as gpu
+        from vertex_lab.model.mesh import tensor
+
+        points = tensor(self.points, gpu.float32)
+        result = gpu.empty_like(points)
+        if not len(points):
+            return result
+        pose = tensor([*self.translation, *self.quaternion], gpu.float32)
+        programs().model.preparation.body_points(points, pose, result)
+        return result
+
     def rescale(self, scale):
         self.points *= scale
         self.translation *= scale
         self.velocity *= scale
         self.inertia *= scale * scale
+        self.orthogonality_energy *= scale * scale
         for part in self.convex_parts:
             part.rescale(scale)
         for part in self.primitives:
             part.rescale(scale)
 
     def to_dict(self):
-        return {
-            k: [part.to_dict() for part in v]
-            if k in ("convex_parts", "primitives")
-            else v.tolist()
-            if isinstance(v, np.ndarray)
-            else v
-            for k, v in vars(self).items()
-        }
+        def encode(value):
+            if isinstance(value, np.ndarray):
+                return value.tolist()
+            if isinstance(value, dict):
+                return {key: encode(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [encode(item) for item in value]
+            return value
+
+        return encode(asdict(self))

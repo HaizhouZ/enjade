@@ -1,57 +1,68 @@
 # ruff: noqa: E741
 """Stable median BVH topology and immutable query scheduling, on device."""
 
+from __future__ import annotations
+
 import tilelang.language as T
-from vertex_lab.aot.declarations import variants
+from tvm.tirx import Var
+
+from vertex_lab.aot.declarations import export_methods, variants
 from vertex_lab.common.fields import Field
-from vertex_lab.common.preparation_kernels import block_sort
+from vertex_lab.common.preparation import block_sort
+from vertex_lab.contact.data import QueryPlanData, TreeBuildData
 
+class TreeBuildAlgo(TreeBuildData):
+    """Own scratch and outputs for one stable median BVH build."""
 
-@variants(())
-def centers_program():
-    vertices, leaves, arity = T.dynamic("vertices leaves arity")
+    _vertices: Var
+    _leaves: Var
+    _arity: Var
+    _nodes: Var
+    _heap: Var
+    _jobs: Var
+    _aot_prune_unused: bool = True
 
-    @T.prim_func
-    def main(
-        Rest: T.Tensor((vertices, 3), "float32"),
-        Primitives: T.Tensor((leaves, arity), "int32"),
-        Centers: T.Tensor((leaves, 3), "float32"),
-    ):
-        with T.Kernel(T.ceildiv(leaves, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                i = block * 128 + lane
-                if i < leaves:
+    def __init__(self):
+        self._vertices, self._leaves, self._arity = T.dynamic(
+            "vertices leaves arity"
+        )
+        self._nodes, self._heap, self._jobs = T.dynamic("nodes heap jobs")
+        self.Rest = T.Tensor((self._vertices, 3), "float32")
+        self.Primitives = T.Tensor((self._leaves, self._arity), "int32")
+        self.Centers = T.Tensor((self._leaves, 3), "float32")
+        self.Current = T.Tensor((self._leaves,), "int32")
+        self.Queue = T.Tensor((self._heap, 3), "int32")
+        self.Tree = T.Tensor((self._nodes, 4), "int32")
+        self.LevelMap = T.Tensor((self._nodes,), "int32")
+        self.Keys = T.Tensor((self._leaves, 2), "uint32")
+        self.level = Var("level", "int32")
+        self.jobs = Var("jobs", "int32")
+        self.local_sort = Var("local_sort", "int32")
+        self.internal_offset = Var("internal_offset", "int32")
+        self.last_internal = Var("last_internal", "int32")
+
+    @variants((), bind=True, selected=True)
+    def centers(self):
+        with T.Kernel(T.ceildiv(self._leaves, 128), threads=128) as _block:
+            for _lane in T.Parallel(128):
+                i = _block * 128 + _lane
+                if i < self._leaves:
                     for k in T.unroll(3):
                         value = T.alloc_var("float32", init=0)
-                        for c in T.serial(arity):
-                            value += Rest[Primitives[i, c], k]
-                        Centers[i, k] = T.ieee_fdiv(value, T.float32(arity))
+                        for c in T.serial(self._arity):
+                            value += self.Rest[self.Primitives[i, c], k]
+                        self.Centers[i, k] = T.ieee_fdiv(value, T.float32(self._arity))
 
-    return main
-
-
-@variants(())
-def bvh_level_program():
-    leaves, nodes, heap, jobs = T.dynamic("leaves nodes heap jobs")
-
-    @T.prim_func
-    def main(
-        Centers: T.Tensor((leaves, 3), "float32"),
-        Current: T.Tensor((leaves,), "int32"),
-        Queue: T.Tensor((heap, 3), "int32"),
-        Tree: T.Tensor((nodes, 4), "int32"),
-        LevelMap: T.Tensor((nodes,), "int32"),
-        Keys: T.Tensor((leaves, 2), "uint32"),
-        level: T.int32,
-        jobs: T.int32,
-        local_sort: T.int32,
-        internal_offset: T.int32,
-        last_internal: T.int32,
-    ):
-        with T.Kernel(jobs, threads=128) as job:
-            q = (1 << level) - 1 + job
-            if Queue[q, 0] >= 0:
-                first, last, node = Queue[q, 0], Queue[q, 1], Queue[q, 2]
+    @variants((), bind=True, selected=True)
+    def bvh_level(self):
+        with T.Kernel(self.jobs, threads=128) as job:
+            q = (1 << self.level) - 1 + job
+            if self.Queue[q, 0] >= 0:
+                first, last, node = (
+                    self.Queue[q, 0],
+                    self.Queue[q, 1],
+                    self.Queue[q, 2],
+                )
                 size = last - first
                 minimum = T.alloc_fragment((3, 128), "float32")
                 maximum = T.alloc_fragment((3, 128), "float32")
@@ -66,7 +77,7 @@ def bvh_level_program():
                     for k, lane in T.Parallel(3, 128):
                         row = first + block * 128 + lane
                         if row < last:
-                            value = Centers[Current[row], k]
+                            value = self.Centers[self.Current[row], k]
                             minimum[k, lane] = T.min(minimum[k, lane], value)
                             maximum[k, lane] = T.max(maximum[k, lane], value)
                 T.reduce_min(minimum, low_fragment, dim=1)
@@ -81,32 +92,41 @@ def bvh_level_program():
                         if high[k] - low[k] > extent:
                             extent = high[k] - low[k]
                             axis[0] = k
-                    Tree[node, 0], Tree[node, 1], Tree[node, 3] = -1, -1, -1
-                    Tree[node, 2] = node + 2 * size - 1
+                    self.Tree[node, 0], self.Tree[node, 1], self.Tree[node, 3] = (
+                        -1,
+                        -1,
+                        -1,
+                    )
+                    self.Tree[node, 2] = node + 2 * size - 1
                     if size == 1:
-                        Tree[node, 3] = Current[first]
-                        LevelMap[first] = node
+                        self.Tree[node, 3] = self.Current[first]
+                        self.LevelMap[first] = node
                     else:
-                        rank = T.if_then_else(level == last_internal, first - job, job)
-                        LevelMap[internal_offset + rank] = node
+                        rank = T.if_then_else(
+                            self.level == self.last_internal, first - job, job
+                        )
+                        self.LevelMap[self.internal_offset + rank] = node
                         middle = first + size // 2
-                        Tree[node, 0], Tree[node, 1] = node + 1, node + 2 * (size // 2)
+                        self.Tree[node, 0], self.Tree[node, 1] = (
+                            node + 1,
+                            node + 2 * (size // 2),
+                        )
                         (
-                            Queue[2 * q + 1, 0],
-                            Queue[2 * q + 1, 1],
-                            Queue[2 * q + 1, 2],
-                        ) = first, middle, node + 1
+                            self.Queue[2 * q + 1, 0],
+                            self.Queue[2 * q + 1, 1],
+                            self.Queue[2 * q + 1, 2],
+                        ) = (first, middle, node + 1)
                         (
-                            Queue[2 * q + 2, 0],
-                            Queue[2 * q + 2, 1],
-                            Queue[2 * q + 2, 2],
-                        ) = middle, last, node + 2 * (size // 2)
+                            self.Queue[2 * q + 2, 0],
+                            self.Queue[2 * q + 2, 1],
+                            self.Queue[2 * q + 2, 2],
+                        ) = (middle, last, node + 2 * (size // 2))
                 T.sync_threads()
                 for block in T.serial(T.ceildiv(size, 128)):
                     for lane in T.Parallel(128):
                         row = first + block * 128 + lane
                         if row < last:
-                            value = Centers[Current[row], axis[0]]
+                            value = self.Centers[self.Current[row], axis[0]]
                             bits = T.reinterpret(
                                 T.if_then_else(value == 0, T.float32(0), value),
                                 "uint32",
@@ -114,102 +134,90 @@ def bvh_level_program():
                             ordered = T.if_then_else(
                                 bits >> T.uint32(31) != 0,
                                 T.bitwise_not(bits),
-                                bits ^ T.uint32(0x80000000),
+                                bits ^ T.uint32(2147483648),
                             )
-                            Keys[row, 0] = T.Cast("uint32", first)
-                            Keys[row, 1] = T.if_then_else(
+                            self.Keys[row, 0] = T.Cast("uint32", first)
+                            self.Keys[row, 1] = T.if_then_else(
                                 size > 1, ordered, T.uint32(0)
                             )
                 T.sync_threads()
-                if local_sort != 0:
+                if self.local_sort != 0:
                     indices = T.alloc_shared((128,), "int32")
                     identities = T.alloc_shared((128,), "int32")
                     for lane in T.Parallel(128):
                         indices[lane] = T.if_then_else(
-                            first + lane < last, first + lane, leaves
+                            first + lane < last, first + lane, self._leaves
                         )
                     T.sync_threads()
-                    block_sort(Keys, indices)
+                    block_sort(self.Keys, indices)
                     for lane in T.Parallel(128):
                         if first + lane < last:
-                            identities[lane] = Current[indices[lane]]
+                            identities[lane] = self.Current[indices[lane]]
                     T.sync_threads()
                     for lane in T.Parallel(128):
                         if first + lane < last:
-                            Current[first + lane] = identities[lane]
-
-    return main
+                            self.Current[first + lane] = identities[lane]
 
 
-@variants(())
-def parents_program():
-    worlds, nodes = T.dynamic("worlds nodes")
+class QueryPlanAlgo(QueryPlanData):
+    """Own the per-world scratch and final result of one query-plan build."""
 
-    @T.prim_func
-    def main(
-        Tree: T.Tensor((worlds, nodes, 4), "int32"),
-        Parent: T.Tensor((worlds, nodes), "int32"),
-    ):
-        with T.Kernel(T.ceildiv(nodes, 128), worlds, threads=128) as (block, w):
-            for lane in T.Parallel(128):
-                node = block * 128 + lane
-                if node < nodes and Tree[w, node, 3] < 0:
-                    for side in T.unroll(2):
-                        child = Tree[w, node, side]
-                        if child >= 0:
-                            Parent[w, child] = node
+    _ni: Var
+    _nodes: Var
+    _leaves: Var
+    _vertices: Var
+    _queries: Var
+    _lanes: int
+    _aot_prune_unused: bool = True
 
-    return main
+    _aot_variant_state = True
 
+    def __init__(self, data=None, *, kind=0):
+        self._ni, self._nodes, self._leaves, self._vertices, self._queries = (
+            T.dynamic("ni nodes leaves n queries")
+        )
+        self._lanes = 8 if kind == 0 else 2
+        self.I = T.Tensor((self._ni,), "int32")
+        self.Tree = T.Tensor((self._nodes, 4), "int32")
+        self.Leaves = T.Tensor((self._leaves,), "int32")
+        self.Rest = T.Tensor((self._vertices, 3), "float32")
+        self.Rank = T.Tensor((self._vertices,), "int32")
+        self.Extent = T.Tensor((4,), "float32")
+        self.Keys = T.Tensor((self._queries, 4), "uint32")
+        self.Order = T.Tensor((self._queries,), "int32")
+        self.Plan = T.Tensor((self._queries + self._lanes, 2), "int32")
+        self.leaves = Var("leaves", "int32")
 
-@variants(())
-def leaf_ranks_program():
-    ni, nodes, leaves, vertices = T.dynamic("ni nodes leaves vertices")
-
-    @T.prim_func
-    def main(
-        I: T.Tensor((ni,), "int32"),
-        Tree: T.Tensor((nodes, 4), "int32"),
-        Leaves: T.Tensor((leaves,), "int32"),
-        Rank: T.Tensor((vertices,), "int32"),
-    ):
-        with T.Kernel(T.ceildiv(leaves, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                row = block * 128 + lane
-                if row < leaves:
-                    triangle = Tree[Leaves[row], 3]
+    @variants((), bind=True, selected=True)
+    def leaf_ranks(self):
+        with T.Kernel(T.ceildiv(self._leaves, 128), threads=128) as _block:
+            for _lane in T.Parallel(128):
+                row = _block * 128 + _lane
+                if row < self._leaves:
+                    triangle = self.Tree[self.Leaves[row], 3]
                     for k in T.unroll(3):
-                        vertex = I[I[Field.surface_tri_indices] + 3 * triangle + k]
-                        T.atomic_min(Rank[vertex], row)
+                        vertex = self.I[
+                            self.I[Field.surface_tri_indices] + 3 * triangle + k
+                        ]
+                        T.atomic_min(self.Rank[vertex], row)
 
-    return main
-
-
-@variants(())
-def query_extent_program():
-    ni, n = T.dynamic("ni n")
-
-    @T.prim_func
-    def main(
-        I: T.Tensor((ni,), "int32"),
-        Rest: T.Tensor((n, 3), "float32"),
-        Extent: T.Tensor((4,), "float64"),
-    ):
+    @variants((), bind=True, selected=True)
+    def query_extent(self):
         with T.Kernel(1, threads=128):
-            lo = T.alloc_fragment((3, 128), "float64")
-            hi = T.alloc_fragment((3, 128), "float64")
-            low_fragment = T.alloc_fragment((3,), "float64")
-            low = T.alloc_shared((3,), "float64")
-            high_fragment = T.alloc_fragment((3,), "float64")
-            high = T.alloc_shared((3,), "float64")
-            T.fill(lo, T.infinity("float64"))
-            T.fill(hi, -T.infinity("float64"))
-            for block in T.serial(T.ceildiv(I[Field.collision_vertex_count], 128)):
+            lo = T.alloc_fragment((3, 128), "float32")
+            hi = T.alloc_fragment((3, 128), "float32")
+            low_fragment = T.alloc_fragment((3,), "float32")
+            low = T.alloc_shared((3,), "float32")
+            high_fragment = T.alloc_fragment((3,), "float32")
+            high = T.alloc_shared((3,), "float32")
+            T.fill(lo, T.infinity("float32"))
+            T.fill(hi, -T.infinity("float32"))
+            for block in T.serial(T.ceildiv(self.I[Field.collision_vertex_count], 128)):
                 for k, lane in T.Parallel(3, 128):
                     row = block * 128 + lane
-                    if row < I[Field.collision_vertex_count]:
-                        vertex = I[I[Field.collision_vertices] + row]
-                        value = T.float64(Rest[vertex, k])
+                    if row < self.I[Field.collision_vertex_count]:
+                        vertex = self.I[self.I[Field.collision_vertices] + row]
+                        value = T.float32(self.Rest[vertex, k])
                         lo[k, lane], hi[k, lane] = (
                             T.min(lo[k, lane], value),
                             T.max(hi[k, lane], value),
@@ -220,108 +228,92 @@ def query_extent_program():
             T.copy(high_fragment, high)
             T.sync_threads()
             for once in T.Parallel(1):
-                Extent[3] = 0
+                self.Extent[3] = 0
                 for k in T.unroll(3):
-                    Extent[k] = low[k]
-                    Extent[3] = T.max(Extent[3], high[k] - low[k])
+                    self.Extent[k] = low[k]
+                    self.Extent[3] = T.max(self.Extent[3], high[k] - low[k])
 
-    return main
-
-
-@variants(())
-def query_keys_program():
-    ni, n, queries = T.dynamic("ni n queries")
-
-    @T.prim_func
-    def main(
-        I: T.Tensor((ni,), "int32"),
-        Rest: T.Tensor((n, 3), "float32"),
-        Rank: T.Tensor((n,), "int32"),
-        Extent: T.Tensor((4,), "float64"),
-        Keys: T.Tensor((queries, 4), "uint32"),
-        leaves: T.int32,
-    ):
-        with T.Kernel(T.ceildiv(queries, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                row = block * 128 + lane
-                if row < queries:
-                    vertex = I[I[Field.collision_vertices] + row]
+    @variants((), bind=True, selected=True)
+    def query_keys(self):
+        with T.Kernel(T.ceildiv(self._queries, 128), threads=128) as _block:
+            for _lane in T.Parallel(128):
+                row = _block * 128 + _lane
+                if row < self._queries and row < self.I[Field.collision_vertex_count]:
+                    vertex = self.I[self.I[Field.collision_vertices] + row]
                     code = T.alloc_var("uint64", init=T.uint64(0))
-                    if Rank[vertex] >= leaves and Extent[3] > 0:
+                    if self.Rank[vertex] >= self.leaves and self.Extent[3] > 0:
                         for k in T.unroll(3):
                             relative = (
-                                T.float64(Rest[vertex, k]) - Extent[k]
-                            ) / Extent[3]
+                                T.float32(self.Rest[vertex, k]) - self.Extent[k]
+                            ) / self.Extent[3]
                             bits = T.alloc_var(
                                 "uint64",
                                 init=T.Cast(
                                     "uint64",
-                                    T.floor(relative * T.float64((1 << 21) - 1)),
+                                    T.floor(relative * T.float32((1 << 21) - 1)),
                                 ),
                             )
-                            bits = (bits | (bits << T.uint64(32))) & T.uint64(
-                                0x1F00000000FFFF
+                            bits = (bits | bits << T.uint64(32)) & T.uint64(
+                                8725724278095871
                             )
-                            bits = (bits | (bits << T.uint64(16))) & T.uint64(
-                                0x1F0000FF0000FF
+                            bits = (bits | bits << T.uint64(16)) & T.uint64(
+                                8725728556220671
                             )
-                            bits = (bits | (bits << T.uint64(8))) & T.uint64(
-                                0x100F00F00F00F00F
+                            bits = (bits | bits << T.uint64(8)) & T.uint64(
+                                1157144660301377551
                             )
-                            bits = (bits | (bits << T.uint64(4))) & T.uint64(
-                                0x10C30C30C30C30C3
+                            bits = (bits | bits << T.uint64(4)) & T.uint64(
+                                1207822528635744451
                             )
-                            bits = (bits | (bits << T.uint64(2))) & T.uint64(
-                                0x1249249249249249
+                            bits = (bits | bits << T.uint64(2)) & T.uint64(
+                                1317624576693539401
                             )
-                            code = code | (bits << T.Cast("uint64", k))
-                    Keys[row, 0] = T.Cast("uint32", Rank[vertex])
-                    Keys[row, 1], Keys[row, 2] = (
+                            code = code | bits << T.Cast("uint64", k)
+                    self.Keys[row, 0] = T.Cast("uint32", self.Rank[vertex])
+                    self.Keys[row, 1], self.Keys[row, 2] = (
                         T.Cast("uint32", code >> T.uint64(32)),
-                        T.Cast("uint32", code & T.uint64(0xFFFFFFFF)),
+                        T.Cast("uint32", code & T.uint64(4294967295)),
                     )
-                    Keys[row, 3] = T.Cast("uint32", vertex)
+                    self.Keys[row, 3] = T.Cast("uint32", vertex)
+                elif row < self._queries:
+                    for k in T.unroll(4):
+                        self.Keys[row, k] = T.uint32(4294967295)
 
-    return main
-
-
-@variants((0,), (1,))
-def query_plan_program(kind):
-    ni, nodes, leaves, queries = T.dynamic("ni nodes leaves queries")
-    lanes = 8 if kind == 0 else 2
-
-    @T.prim_func
-    def main(
-        I: T.Tensor((ni,), "int32"),
-        Tree: T.Tensor((nodes, 4), "int32"),
-        Leaves: T.Tensor((leaves,), "int32"),
-        Order: T.Tensor((queries,), "int32"),
-        Plan: T.Tensor((queries + lanes, 2), "int32"),
-    ):
-        with T.Kernel(T.ceildiv(queries + lanes, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                row = block * 128 + lane
-                if row < queries:
+    @variants((0,), (1,), bind=True, selected=True)
+    def query_plan(self, kind):
+        with T.Kernel(
+            T.ceildiv(self._queries + self._lanes, 128), threads=128
+        ) as _block:
+            for _lane in T.Parallel(128):
+                row = _block * 128 + _lane
+                if row < self._queries:
                     if kind == 0:
-                        Plan[row, 0] = I[I[Field.collision_vertices] + Order[row]]
-                        Plan[row, 1] = 0
+                        self.Plan[row, 0] = T.if_then_else(
+                            row < self.I[Field.collision_vertex_count],
+                            self.I[self.I[Field.collision_vertices] + self.Order[row]],
+                            0,
+                        )
+                        self.Plan[row, 1] = 0
                     else:
-                        Plan[row, 0] = Tree[Leaves[row], 3]
-                        Plan[row, 1] = Leaves[row] + 1
-                elif row < queries + lanes:
-                    part = row - queries
+                        self.Plan[row, 0] = self.Tree[self.Leaves[row], 3]
+                        self.Plan[row, 1] = self.Leaves[row] + 1
+                elif row < self._queries + self._lanes:
+                    part = row - self._queries
                     node = T.alloc_var("int32", init=0)
                     for depth in T.unroll(3 if kind == 0 else 1):
-                        branch = (part >> ((2 if kind == 0 else 0) - depth)) & 1
-                        if node < nodes:
-                            if Tree[node, 3] < 0:
-                                child = Tree[node, branch]
-                                node = T.if_then_else(child >= 0, child, nodes)
+                        branch = part >> (2 if kind == 0 else 0) - depth & 1
+                        if node < self._nodes:
+                            if self.Tree[node, 3] < 0:
+                                child = self.Tree[node, branch]
+                                node = T.if_then_else(child >= 0, child, self._nodes)
                             elif branch != 0:
-                                node = nodes
-                    Plan[row, 0] = node
-                    Plan[row, 1] = T.if_then_else(
-                        node < nodes, Tree[T.min(node, nodes - 1), 2], nodes
+                                node = self._nodes
+                    self.Plan[row, 0] = node
+                    self.Plan[row, 1] = T.if_then_else(
+                        node < self._nodes,
+                        self.Tree[T.min(node, self._nodes - 1), 2],
+                        self._nodes,
                     )
 
-    return main
+
+globals().update(export_methods(TreeBuildAlgo, QueryPlanAlgo))

@@ -1,171 +1,335 @@
 """Joint keyframe inputs and bindings for device-owned control."""
 
-from vertex_lab.aot.dispatch import kernel
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.launch import arguments_for
-from vertex_lab.model.data import JointDrive, JointState
+from __future__ import annotations
+
+from functools import partialmethod
+from itertools import product
+
+import tilelang.language as T
+from tvm.tirx import Var
+
+from vertex_lab.aot.declarations import export_methods, variants
+from vertex_lab.common.views import local_arrays
+from vertex_lab.model.body_math import (
+    inverse_frame,
+    quaternion_matrix,
+    quaternion_multiply,
+)
 
 
-class JointTrajectory:
-    sampled = False
+worlds, joints, bodies, keys, movable = T.dynamic("worlds joints bodies keys movable")
 
-    def __init__(
-        self, times, targets, *, gravity_compensation=False, update_velocity=True
+
+
+
+
+
+
+
+
+
+class JointControlAlgo:
+
+
+    _aot_prune_unused = True
+
+    def configure_descendants(self):
+        self.joint_ids = T.Tensor((joints, 3), "int32")
+        self.scratch = T.Tensor((joints, bodies), "int32")
+        self.descendants = T.Tensor((joints, bodies + 1), "int32")
+
+    @variants((), state=lambda owner: owner.configure_descendants(), bind=True)
+    def build_descendants(self):
+        with T.Kernel(joints, threads=32) as joint:
+            for lane in T.Parallel(1):
+                self.scratch[joint, 0] = self.joint_ids[joint, 1]
+                pending = T.alloc_var("int32", init=1)
+                visited = T.alloc_var("int32", init=0)
+                valid = T.alloc_var("bool", init=True)
+                while pending > 0 and visited < bodies and valid:
+                    pending -= 1
+                    body = T.alloc_var("int32", init=self.scratch[joint, pending])
+                    self.descendants[joint, visited] = body
+                    visited += 1
+                    for child in T.serial(joints):
+                        if self.joint_ids[child, 0] == body:
+                            if pending < bodies:
+                                self.scratch[joint, pending] = self.joint_ids[child, 1]
+                                pending += 1
+                            else:
+                                valid = False
+                self.descendants[joint, bodies] = T.if_then_else(
+                    valid and pending == 0, visited, -1
+                )
+
+    def _configure(
+        self, gravity_compensation, sampled=False, update_velocity=True, body_dofs=6
     ):
-        self.keys = self._upload(times)
-        self.targets = self._upload(targets)
-        if self.keys.ndim != 1 or self.keys.shape[0] < 2:
-            raise ValueError("At least two keyframe times are required")
-        if self.targets.ndim != 2 or self.targets.shape[0] != self.keys.shape[0]:
-            raise ValueError("Targets must have shape (keys, joints)")
-        self.gravity_compensation = bool(gravity_compensation)
-        self.update_velocity = bool(update_velocity)
-
-    @staticmethod
-    def _upload(value):
-        if isinstance(value, gpu.Tensor):
-            if value.dtype != "float64":
-                raise ValueError("Keyframe tensors require float64 storage")
-            return value
-        return gpu.tensor(value, dtype="float64")
-
-    def bind(self, simulation, clock):
-        return BoundTrajectory(self, simulation, clock)
-
-
-class RecordedJointTrajectory(JointTrajectory):
-    """A stored target for each physical frame, including initial frame zero."""
-
-    sampled = True
-
-    def __init__(self, targets, *, gravity_compensation=False, update_velocity=True):
-        from vertex_lab.model.preparation import validate_array
-
-        self.targets = self._upload(targets)
-        if self.targets.ndim != 2 or self.targets.shape[0] < 2:
-            raise ValueError("Recorded targets require (frames + 1, joints)")
-        validate_array(self.targets)
-        self.gravity_compensation = bool(gravity_compensation)
-        self.update_velocity = bool(update_velocity)
-
-
-class BoundTrajectory:
-    def __init__(self, trajectory, simulation, clock):
-        prepare = kernel("model.control_kernels.joint_descendants_program")
-        self.kernel = kernel(
-            "model.control_kernels.joint_drive_program",
-            trajectory.gravity_compensation,
-            trajectory.sampled,
-            trajectory.update_velocity,
+        dtype = "float32"
+        self.committed = T.Tensor(
+            (worlds, bodies, 12 if body_dofs == 12 else 7), "float32"
         )
-        self.inputs = []
-        for batch in simulation.runtime_batches:
-            body = batch.rigid_bodies
-            if body is None:
-                raise ValueError("Joint trajectories require articulated bodies")
-            joints = body.joints
-            if joints is None or trajectory.targets.shape[1] != joints.count:
-                raise ValueError("Joint keyframes must match every controlled world")
-            if any(
-                joint.kind not in ("revolute", "prismatic")
-                for world in batch.worlds
-                for joint in world.model.joints
-            ):
-                raise ValueError("Joint trajectories require scalar movable joints")
-            descendants = gpu.empty((joints.count, body.count + 1), dtype=gpu.int32)
-            scratch = gpu.empty((joints.count, body.count), dtype=gpu.int32)
-            prepare(joints.ids, scratch, descendants)
-            values = dict(
-                clock=clock,
-                targets=trajectory.targets,
-                descendants=descendants,
-                masses=gpu.tensor(
-                    [[b.mass for b in w.model.bodies] for w in batch.worlds],
-                    dtype="float64",
-                ),
-                gravity=gpu.tensor([simulation.gravity] * batch.size, dtype="float64"),
-                pose=body.committed,
-            )
-            if not trajectory.sampled:
-                values["keys"] = trajectory.keys
-            drive = JointDrive(**values)
-            state = JointState.from_owner(joints, ("ids", "frames", "control"))
-            self.inputs.append(
-                arguments_for(
-                    self.kernel,
-                    drive,
-                    state,
-                    dict(
-                        Status=batch.storage["count"],
-                        dt=simulation.dt * simulation.substeps,
+        self.joint_ids = T.Tensor((joints, 3), "int32")
+        self.joint_frames = T.Tensor((worlds, joints, 2, 7), "float32")
+        self.joint_control = T.Tensor((worlds, joints, 5), "float32")
+        self.status = T.Tensor((worlds, 3), "int32")
+        self.clock = T.Tensor((4,), "int32")
+        if not sampled:
+            self.keys = T.Tensor((keys,), dtype)
+        self.targets = T.Tensor((keys, joints), dtype)
+        if gravity_compensation:
+            self.descendants = T.Tensor((joints, bodies + 1), "int32")
+            self.masses = T.Tensor((worlds, bodies), dtype)
+            self.gravity = T.Tensor((worlds, 3), dtype)
+        self.dt = Var("dt", dtype)
+
+    @partialmethod
+    @T.macro
+    def position(self, joint, time, result):
+        dtype = result.dtype
+        scalar = T.float32
+        result[0] = self.targets[self.keys.shape[0] - 1, joint]
+        found = T.alloc_var("bool", init=False)
+        for key in T.serial(self.keys.shape[0] - 1):
+            if not found and time <= self.keys[key + 1]:
+                duration = self.keys[key + 1] - self.keys[key]
+                a = T.alloc_var(
+                    dtype,
+                    init=T.min(
+                        scalar(1),
+                        T.max(scalar(0), (time - self.keys[key]) / duration),
                     ),
                 )
-            )
+                a = a * a * (3 - 2 * a)
+                result[0] = (1 - a) * self.targets[key, joint] + a * self.targets[
+                    key + 1, joint
+                ]
+                found = True
 
-    def apply(self):
-        for args in self.inputs:
-            self.kernel(*args)
-
-
-class KinematicJointTrajectory:
-    """Linearly sampled scalar joint targets and GPU tree forward kinematics."""
-
-    def __init__(self, targets, *, steps_per_key=1):
-        from vertex_lab.model.preparation import validate_array
-
-        if not isinstance(steps_per_key, int) or steps_per_key < 1:
-            raise ValueError("steps_per_key must be a positive integer")
-        self.targets = JointTrajectory._upload(targets)
-        if self.targets.ndim != 2 or self.targets.shape[0] < 2:
-            raise ValueError("Require at least two joint reference rows")
-        validate_array(self.targets)
-        self.steps_per_key = steps_per_key
-
-    def bind(self, simulation, clock):
-        return BoundKinematicTrajectory(self, simulation, clock)
-
-
-class BoundKinematicTrajectory:
-    def __init__(self, trajectory, simulation, clock):
-        self.program = kernel("model.control_kernels.kinematic_drive_program")
-        self.inputs = []
-        for batch in simulation.runtime_batches:
-            body = batch.rigid_bodies
-            if body is None or body.joints is None:
-                raise ValueError("Kinematic trajectory requires articulated bodies")
-            for world in batch.worlds:
-                children = {joint.child for joint in world.model.joints}
-                available = set(range(len(world.model.bodies))) - children
-                movable = 0
-                for joint in world.model.joints:
-                    if joint.parent not in available or joint.child in available:
-                        raise ValueError("Require a parent-first joint tree")
-                    if joint.kind not in ("fixed", "revolute", "prismatic"):
-                        raise ValueError(
-                            "Kinematic trajectory requires scalar or fixed joints"
+    @variants(
+        *product((False, True), repeat=3),
+        *((*choices, 12) for choices in product((False, True), repeat=3)),
+        bind=True,
+    )
+    def joint_drive(
+        self, gravity_compensation, sampled=False, update_velocity=True, body_dofs=6
+    ):
+        affine = body_dofs == 12
+        dtype = "float32"
+        scalar = T.float32
+        with T.Kernel(joints, worlds, threads=32) as (joint, w):
+            for lane in T.Parallel(1):
+                valid = T.alloc_var("bool", init=True)
+                if sampled:
+                    valid = self.clock[1] + 1 < keys
+                else:
+                    for key in T.serial(keys):
+                        if not T.isfinite(self.keys[key]) or not T.isfinite(
+                            self.targets[key, joint]
+                        ):
+                            valid = False
+                        if key > 0:
+                            if self.keys[key] <= self.keys[key - 1]:
+                                valid = False
+                if gravity_compensation:
+                    if self.descendants[joint, bodies] < 0:
+                        valid = False
+                if not valid:
+                    T.atomic_or(self.status[w, 2], 2)
+                else:
+                    time = scalar(self.clock[1] + 1) * self.dt
+                    previous = scalar(self.clock[1]) * self.dt
+                    target, old_target = local_arrays(2, (1,), "float32")
+                    if sampled:
+                        target[0] = self.targets[self.clock[1] + 1, joint]
+                        old_target[0] = self.targets[self.clock[1], joint]
+                    else:
+                        self.position(joint, time, target)
+                        self.position(joint, previous, old_target)
+                    (self.joint_control)[w, joint, 0] = T.float32(target[0])
+                    if update_velocity:
+                        (self.joint_control)[w, joint, 1] = T.float32(
+                            (target[0] - old_target[0]) / self.dt
                         )
-                    if world.model.bodies[joint.child].mode != "kinematic":
-                        raise ValueError("Controlled child bodies must be kinematic")
-                    movable += joint.kind != "fixed"
-                    available.add(joint.child)
-                if movable != trajectory.targets.shape[1]:
-                    raise ValueError("Reference columns must match movable joints")
-            state = JointState.from_owner(body.joints, ("ids", "frames", "control"))
-            self.inputs.append(
-                arguments_for(
-                    self.program,
-                    state,
-                    dict(
-                        Clock=clock,
-                        References=trajectory.targets,
-                        Target=body.target,
-                        Status=batch.storage["count"],
-                        steps_per_key=trajectory.steps_per_key,
-                        dt=simulation.dt * simulation.substeps,
-                    ),
-                )
-            )
+                    if gravity_compensation:
+                        q = T.alloc_local((4,), "float32")
+                        R, U = local_arrays(2, (3, 3), "float32")
+                        parent = (self.joint_ids)[joint, 0]
+                        if affine:
+                            for i in T.unroll(3):
+                                for j in T.unroll(3):
+                                    R[i, j] = T.if_then_else(
+                                        parent >= 0,
+                                        self.committed[
+                                            w, T.max(parent, 0), 3 + 3 * j + i
+                                        ],
+                                        T.float32(i == j),
+                                    )
+                        else:
+                            for k in T.unroll(4):
+                                q[k] = T.if_then_else(
+                                    parent >= 0,
+                                    scalar(self.committed[w, T.max(parent, 0), 3 + k]),
+                                    scalar(k == 0),
+                                )
+                            quaternion_matrix(q, R)
+                        for k in T.unroll(4):
+                            q[k] = scalar((self.joint_frames)[w, joint, 0, 3 + k])
+                        quaternion_matrix(q, U)
+                        axis, origin, force, torque = local_arrays(4, (3,), "float32")
+                        for k in T.unroll(3):
+                            axis[k] = 0
+                            origin[k] = T.if_then_else(
+                                parent >= 0,
+                                scalar(self.committed[w, T.max(parent, 0), k]),
+                                scalar(0),
+                            )
+                            force[k], torque[k] = 0, 0
+                            for a in T.unroll(3):
+                                axis[k] += R[k, a] * U[a, 2]
+                                origin[k] += R[k, a] * scalar(
+                                    (self.joint_frames)[w, joint, 0, a]
+                                )
+                        if affine:
+                            affine_work = T.alloc_var("float32", init=0.0)
+                            frame, inverse = local_arrays(2, (3, 3))
+                            frame_valid = T.alloc_local((1,), "int32")
+                            for i in T.unroll(3):
+                                for j in T.unroll(3):
+                                    frame[i, j] = 0.0
+                                    for k in T.unroll(3):
+                                        frame[i, j] += R[i, k] * U[k, j]
+                            inverse_frame(frame, inverse, frame_valid)
+                            if frame_valid[0] == 0:
+                                T.atomic_or(self.status[w, 2], 32)
+                        for row in T.serial(self.descendants[joint, bodies]):
+                            body = self.descendants[joint, row]
+                            f, r = local_arrays(2, (3,), "float32")
+                            for k in T.unroll(3):
+                                f[k] = self.masses[w, body] * self.gravity[w, k]
+                                r[k] = scalar(self.committed[w, body, k]) - origin[k]
+                                force[k] += f[k]
+                            for k in T.unroll(3):
+                                torque[k] += (
+                                    r[(k + 1) % 3] * f[(k + 2) % 3]
+                                    - r[(k + 2) % 3] * f[(k + 1) % 3]
+                                )
+                            if affine:
+                                material = T.alloc_local((3,), "float32")
+                                for i in T.unroll(3):
+                                    material[i] = 0.0
+                                    for k in T.unroll(3):
+                                        material[i] += inverse[i, k] * r[k]
+                                for i in T.unroll(3):
+                                    speed = T.if_then_else(
+                                        (self.joint_ids)[joint, 2] == 2,
+                                        frame[i, 2],
+                                        frame[i, 1] * material[0]
+                                        - frame[i, 0] * material[1],
+                                    )
+                                    affine_work -= f[i] * speed
+                        effort = T.alloc_var(dtype, init=0)
+                        for k in T.unroll(3):
+                            effort -= axis[k] * (
+                                force[k]
+                                if (self.joint_ids)[joint, 2] == 2
+                                else torque[k]
+                            )
+                        (self.joint_control)[w, joint, 2] = (
+                            affine_work if affine else T.float32(effort)
+                        )
 
-    def apply(self):
-        for args in self.inputs:
-            self.program(*args)
+
+class KinematicControlAlgo:
+    _aot_prune_unused = True
+
+    def _configure(self):
+        self.target = T.Tensor((worlds, bodies, 7), "float32")
+        self.joint_ids = T.Tensor((joints, 3), "int32")
+        self.joint_frames = T.Tensor((worlds, joints, 2, 7), "float32")
+        self.joint_control = T.Tensor((worlds, joints, 5), "float32")
+        self.status = T.Tensor((worlds, 3), "int32")
+        self.targets = T.Tensor((keys, movable), "float32")
+        self.steps_per_key = Var("steps_per_key", "int32")
+        self.clock = T.Tensor((4,), "int32")
+        self.dt = Var("dt", "float32")
+
+    @variants((), bind=True)
+    def kinematic_drive(self):
+        with T.Kernel(worlds, threads=32) as w:
+            if T.get_thread_binding() == 0:
+                key = self.clock[1] // self.steps_per_key
+                alpha = (
+                    T.float32(self.clock[1] % self.steps_per_key + 1)
+                    / self.steps_per_key
+                )
+                if key + 1 >= keys:
+                    T.atomic_or(self.status[w, 2], 2)
+                else:
+                    column = T.alloc_var("int32", init=0)
+                    parent_q, frame_q, turn, inverse, child_q, temporary = local_arrays(
+                        6, (4,), "float32"
+                    )
+                    parent_r, frame_r, child_r = local_arrays(3, (3, 3), "float32")
+                    for joint in T.serial(joints):
+                        parent, child, kind = (
+                            (self.joint_ids)[joint, 0],
+                            (self.joint_ids)[joint, 1],
+                            (self.joint_ids)[joint, 2],
+                        )
+                        angle = T.alloc_var("float32", init=0)
+                        if kind != 0:
+                            old, following = (
+                                self.targets[key, column],
+                                self.targets[key + 1, column],
+                            )
+                            angle = old + alpha * (following - old)
+                            (self.joint_control)[w, joint, 0] = T.float32(angle)
+                            (self.joint_control)[w, joint, 1] = T.float32(
+                                (following - old)
+                                / (self.steps_per_key * self.dt)
+                            )
+                            column += 1
+                        for k in T.unroll(4):
+                            parent_q[k] = T.float32(self.target[w, parent, 3 + k])
+                            temporary[k] = T.float32(
+                                (self.joint_frames)[w, joint, 0, 3 + k]
+                            )
+                            inverse[k] = T.float32(
+                                (self.joint_frames)[w, joint, 1, 3 + k]
+                            ) * T.if_then_else(k == 0, 1, -1)
+                            turn[k] = T.float32(k == 0)
+                        quaternion_matrix(parent_q, parent_r)
+                        quaternion_multiply(parent_q, temporary, frame_q)
+                        quaternion_matrix(frame_q, frame_r)
+                        if kind == 1:
+                            turn[0], turn[3] = T.cos(angle / 2), T.sin(angle / 2)
+                        quaternion_multiply(frame_q, turn, temporary)
+                        quaternion_multiply(temporary, inverse, child_q)
+                        norm = T.sqrt(
+                            child_q[0] * child_q[0]
+                            + child_q[1] * child_q[1]
+                            + child_q[2] * child_q[2]
+                            + child_q[3] * child_q[3]
+                        )
+                        for k in T.unroll(4):
+                            child_q[k] /= norm
+                            self.target[w, child, 3 + k] = T.float32(child_q[k])
+                        quaternion_matrix(child_q, child_r)
+                        for k in T.unroll(3):
+                            value = T.alloc_var(
+                                "float32",
+                                init=T.float32(self.target[w, parent, k]),
+                            )
+                            for axis in T.unroll(3):
+                                value += parent_r[k, axis] * T.float32(
+                                    (self.joint_frames)[w, joint, 0, axis]
+                                ) - child_r[k, axis] * T.float32(
+                                    (self.joint_frames)[w, joint, 1, axis]
+                                )
+                            if kind == 2:
+                                value += frame_r[k, 2] * angle
+                            self.target[w, child, k] = T.float32(value)
+
+
+globals().update(export_methods(JointControlAlgo, KinematicControlAlgo))

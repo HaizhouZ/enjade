@@ -12,17 +12,10 @@ class Field:
     edge_indices = 10
     tri_offsets = 11
     tri_inc = 12
-    tet_offsets = 13
-    tet_inc = 14
-    edge_offsets = 15
-    edge_inc = 16
-    contact_ids = 17
     contact_offsets = 18
     contact_inc = 19
     dat_candidates = 20
-    dat_vertices = 23
     dat_vertex_count = 24
-    dat_mask = 25
     surface_tri_indices = 26
     surface_edge_indices = 27
     vertex_body = 28
@@ -41,16 +34,12 @@ class Field:
     edge_bending_properties = 41
     edge_rest_angle = 42
     edge_rest_length = 43
-    contact_weights = 44
-    contact_normals = 45
-    contact_params = 46
-    contact_slip_offset = 47
     dt = 48
     dat_eps = 49
     dat_gamma = 50
     prior_tri_metric = 51
     prior_edge_angle = 52
-    prior_tet_state = 53
+    dat_bound_push = 53
     length_scale = 54
     contact_area = 55
     contact_component = 56
@@ -67,6 +56,8 @@ class Field:
 
 
 class ShapeField:
+    shape_stride: int = 4
+    data_stride: int = 15
     count = 0
     vertices = 1
     triangles = 2

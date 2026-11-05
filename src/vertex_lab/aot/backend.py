@@ -10,11 +10,6 @@ import tilelang
 import tilelang.language as T
 
 
-@T.macro
-def pcg_residency():
-    T.annotate_min_blocks_per_sm(3)
-
-
 @tilelang.register_cuda_postproc
 def shared_atomic_template(source, target):
     """Fix 0.1.14's global-only AtomicOr without modifying the installed package."""

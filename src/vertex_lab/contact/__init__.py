@@ -1,1 +1,1 @@
-"""Contact geometry, detection, identity, history and DAT."""
+"""ContactAlgo geometry, detection, identity, history and DAT."""
