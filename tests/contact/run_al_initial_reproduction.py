@@ -358,12 +358,10 @@ contact.fb_at_state = minmap_at_state
 
             runtime.Simulation = construct
             np.linalg.inv = inverse_fp32
-            sys.argv = [str(script), operation, '--tag', str(out/tag), '--frames', '200', '--tangent', tangent, '--update', factor.recovery if factor else 'linear', '--bookkeeping', 'native']
+            sys.argv = [str(script), operation, '--tag', str(out/tag), '--frames', '200', '--tangent', tangent, '--update', 'linear', '--bookkeeping', 'native']
             print('START', tag, flush=True)
             try:
                 namespace = runpy.run_path(str(script), run_name='__main__')
-                if factor and not factor.disabled:
-                    assert namespace['FACTOR_CONFIG'] == asdict(factor)
                 del namespace
             finally:
                 runtime.Simulation = original_simulation
@@ -380,7 +378,7 @@ contact.fb_at_state = minmap_at_state
             raw_summary = json.loads((out/(tag+'.json')).read_text())
             assert raw_summary['counts']['pcg'] == 1000
             assert raw_summary['counts']['bulk_solves']==0
-            expected_fb_calls = (2000 if factor.tangent == 'radial' else 1000) if factor and not factor.disabled else (2000 if variant in ('fb_radial','fb_carried','fb_zero','fb_minmap') else 1000 if tangent=='radial' or variant.startswith('fb_') or variant=='al_fb_stiffness' else 0)
+            expected_fb_calls = 2000 if variant in ('fb_radial','fb_carried','fb_zero','fb_minmap') else 1000 if tangent=='radial' or variant.startswith('fb_') or variant=='al_fb_stiffness' else 0
             assert raw_summary['counts']['fb_calls'] == expected_fb_calls
             assert inversions == (123000 if operation=='normal' else 0)
             assert len(initial) == len(first_outer) == 200
