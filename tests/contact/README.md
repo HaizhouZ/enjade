@@ -6,7 +6,7 @@ investigation. Every simulation uses a fresh directory under
 and current `build/native/artifacts` / `build/native/pcg_artifacts`.
 A completed run is not physical acceptance. No full regression is implied.
 
-Current evidence and unresolved work: [handoff](../../docs/records/contact-vibration-handoff.md).
+FBA and Vertex run instructions: [handoff](../../docs/records/contact-vibration-handoff.md).
 Production updates require separate authorization; these adapters remain experiments.
 Franka acceptance follows successful sandwich cases unless the user explicitly
 requests a different test. Native/disabled equality must precede an intervention.
