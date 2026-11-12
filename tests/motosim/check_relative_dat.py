@@ -15,10 +15,11 @@ from vertex_lab.aot.backend import jit
 from vertex_lab.common.fields import Field
 
 
-def run(worlds, positions, displacement, pairs, cap_at=None):
+def run(worlds, positions, displacement, pairs, cap_at=None, thickness=None):
     n, ni, capacity = len(positions), 512, 16
-    nf = 3 * n + 2
+    nf = 4 * n + 2
     ii = np.zeros((worlds, ni), np.int32)
+    ii[:, Field.collision_thickness] = 3 * n + 2
     ii[:, Field.reference] = 0
     ii[:, Field.dat_gamma] = 3 * n
     ii[:, Field.length_scale] = 3 * n + 1
@@ -29,6 +30,8 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
     ff[:, : 3 * n] = np.asarray(positions).reshape(-1)
     ff[:, 3 * n] = 0.85
     ff[:, 3 * n + 1] = 1
+    radii = np.zeros(n, np.float32) if thickness is None else np.asarray(thickness, np.float32)
+    ff[:, 3*n+2:] = radii
     integers = rt.tensor(ii, device="cuda")
     F = rt.tensor(ff, device="cuda")
     D = rt.tensor(
@@ -99,7 +102,7 @@ def run(worlds, positions, displacement, pairs, cap_at=None):
             for h in range(3 if kind == 0 else 4):
                 a, b = (0, h + 1) if kind == 0 else (h // 2, 2 + h % 2)
                 na = normals[:, row]
-                true_gap = np.sum(na * (x64[ids[a]] - x64[ids[b]]), axis=1)
+                true_gap = np.sum(na * (x64[ids[a]] - x64[ids[b]]), axis=1) - float(radii[ids[a]]) - float(radii[ids[b]])
                 true_ca = np.sum(na * d64[ids[a]], axis=1)
                 true_cb = -np.sum(na * d64[ids[b]], axis=1)
                 assert np.all(coeff[:, row, h] <= true_gap + 1e-15)
@@ -218,6 +221,14 @@ def main():
         trace = run(worlds, x, d, pairs)
         np.testing.assert_allclose(trace[0], 0.85 / 2, atol=2e-8)
         opposing = trace[0][0].tolist()
+        # Both VT and EE preserve the sum of endpoint radii at every pass.
+        thick = np.full(4, .1, np.float32)
+        thick_trace = run(worlds, x, d, pairs, thickness=thick)
+        np.testing.assert_allclose(thick_trace[0], .85 * .8 / 2, atol=3e-8)
+        xe = np.array([[-1,0,1],[1,0,1],[0,-1,0],[0,1,0]],np.float32)
+        de = np.array([[0,0,-1],[0,0,-1],[0,0,1],[0,0,1]],np.float32)
+        run(worlds, xe, de, [[1,0,1,2,3]], thickness=thick)
+
         chain = np.zeros((8, 3), np.float32)
         chain[:, 2] = np.arange(8) * 0.05
         dc = np.zeros_like(chain)

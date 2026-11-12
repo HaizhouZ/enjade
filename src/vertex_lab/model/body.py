@@ -309,12 +309,16 @@ class RigidBodySystemAlgo(RigidBodySystemRuntime):
                                 else previous[k]
                             )
                             lam[k] = planes_view.state[plane, vertex, k, w]
-                        depth = planes_view.table[w, plane, 3] - dot(normal, x)
+                        depth = (planes_view.table[w, plane, 3] + self.integration.scalars[w, self.integration.integers[w, Field.collision_thickness] + vertex]) - dot(normal, x)
                         kn = planes_view.state[plane, vertex, 3, w]
                         mu = planes_view.table[w, plane, 8]
                         eta = planes_view.table[w, plane, 9]
                         fc = T.alloc_local((3,), "float32")
-                        _, ns = projected_force(
+                        st = T.alloc_local((2,), "float32")
+                        hessian = T.alloc_local((3,3), "float32")
+                        for j in T.unroll(2):
+                            st[j] = area*planes_view.tangent_compliance[plane,vertex,j,w] if planes_view.tangent_compliance is not None else 0.0
+                        _, ns, tangent, normal_k = projected_force(
                             normal,
                             slip,
                             lam,
@@ -324,26 +328,21 @@ class RigidBodySystemAlgo(RigidBodySystemRuntime):
                             kn,
                             mu,
                             fc,
+                            layout[Field.contact_normal_form],
+                            area * planes_view.compliance[plane, vertex, w] if planes_view.compliance is not None else 0.0,
+                            st, hessian,
                         )
                         active = dot(fc, normal) > 0
-                        alpha = T.if_then_else(active and mu > 0, kn, 0.0)
+                        alpha = tangent
                         beta = T.if_then_else(
-                            active and mu <= 0, kn, 0.0
-                        ) + T.if_then_else(active and ns < 0, eta, 0.0)
+                            layout[Field.contact_normal_form] != 0 or active, normal_k, 0.0
+                        ) - tangent + T.if_then_else(active and ns < 0, eta, 0.0)
                         for a in T.unroll(3):
                             if active and ns < 0:
                                 fc[a] += -eta * ns * normal[a]
                             cf[a] += area * fc[a]
                             for b in T.unroll(3):
-                                if a == b:
-                                    ch[a, b] += area * alpha
-                                ch[a, b] += (
-                                    area
-                                    * beta
-                                    * planes_view.table[
-                                        w, plane, 16 + sym_index(a, b, 3)
-                                    ]
-                                )
+                                ch[a,b] += area*(hessian[a,b]+T.if_then_else(active and ns<0,eta*normal[a]*normal[b],0.0))
                 for i in T.unroll(3):
                     for j in T.unroll(i, 3):
                         publish_tangent[
@@ -468,6 +467,31 @@ class RigidBody6DAlgo(RigidBody6DRuntime, RigidBodySystemAlgo):
         self.data.partial = T.Tensor((worlds, chunks, 27), "float32")
         self.data.inertia = T.Tensor((worlds, bodies, 12), "float32")
         self.data.inverse = T.Tensor((bodies, 6, 6, worlds), "float32")
+
+    def _bulk_native(self, has_joints):
+        self._reduce_native(has_joints)
+        self.assembly.bulk_diagonal = T.Tensor((worlds, 3 * size), "float32")
+
+    @variants((False,), (True,), state=_bulk_native, bind=True, selected=True)
+    def body_bulk(self, has_joints):
+        with T.Kernel(T.ceildiv(bodies, 32), worlds, threads=32) as (block, w):
+            body = block * 32 + T.get_thread_binding()
+            if body < bodies:
+                h = T.alloc_local((6, 6), "float32")
+                f = T.alloc_local((6,), "float32")
+                self.assemble_inertia(body, w, h, f)
+                for a in T.unroll(6):
+                    value = T.alloc_var("float32", init=0.0)
+                    if self.data.mode[body] == 0:
+                        value = h[a, a]
+                        if has_joints:
+                            for at in T.serial(self.joint_data.offsets[body], self.joint_data.offsets[body + 1]):
+                                value += self.joint_data.partial[
+                                    w, self.joint_data.entries[at], 6 + sym_index(a, a, 6)
+                                ]
+                        if value <= 0 or not T.isfinite(value):
+                            T.atomic_or(self.assembly.diagnostic[w, 0], 1)
+                    self.assembly.bulk_diagonal[w, 3 * (size - 2 * bodies) + 6 * body + a] = value
 
     @partialmethod
     @T.macro

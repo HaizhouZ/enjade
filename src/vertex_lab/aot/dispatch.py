@@ -15,7 +15,7 @@ def artifact_directory(kind="artifacts"):
     override = os.getenv("VERTEX_NATIVE_DIR")
     if override:
         return Path(override) / kind
-        # A source checkout uses the same CMake output as the wheel build.
+    # A source checkout uses the same CMake output as the wheel build.
     root = Path(__file__).resolve().parents[3]
     if (root / "pyproject.toml").is_file():
         return root / "build/native" / kind

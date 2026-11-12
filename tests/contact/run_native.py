@@ -48,7 +48,6 @@ def main():
                 solver_options=SolverSettings(
                     inner=10, residual_forwarding=True, linesearch=False,
                     dat_max_passes=2, affine_bodies=False, joint_dat=False,
-                    coupled_contact=False,
                 ),
             )
             simulation.graph = None

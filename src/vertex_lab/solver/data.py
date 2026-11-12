@@ -16,6 +16,7 @@ else:
     IntegrationValue = Tensor
 @dataclass
 class AssemblyData:
+    normal_form: int = 0
     solver_soft: int = 0
     row_pool: int = 0
     contact_pool: int = 0
@@ -31,6 +32,7 @@ class AssemblyData:
     coefficients: Tensor | Buffer | None = None
     bounds: Tensor | Buffer | None = None
     inverse: Tensor | Buffer | None = None
+    bulk_diagonal: Tensor | Buffer | None = None
     unit_start: Tensor | Buffer | None = None
     unit_size: Tensor | Buffer | None = None
     cache_control: Tensor | Buffer | None = None

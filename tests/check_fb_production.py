@@ -1,0 +1,129 @@
+"""Production defaults and shared FB response against the frozen178 candidate."""
+from pathlib import Path
+import sys, json, argparse
+from dataclasses import asdict
+import numpy as np
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path[:0]=[str(ROOT/'src'),str(ROOT/'tests'),str(ROOT/'tests/body')]
+
+
+def main(out, runtime):
+    from vertex_lab.common import runtime as gpu
+    from vertex_lab.model.scene import Model, ContactSettings
+    from check_normal_complementarity import force_probe
+    from check_shared_contact_response import check_responses, check_history, check_plane_entry, check_plane_recovery, check_preparation_identity
+    out.mkdir(parents=True,exist_ok=False)
+    default=ContactSettings()
+    assert default.normal_form=='fb' and default.force_decay is False
+    assert asdict(ContactSettings(**asdict(default)))==asdict(default)
+    legacy=ContactSettings(normal_form='al',force_decay=True)
+    legacy.validate()
+    fixture=ROOT/'results/contact-checks/production-update-001/current-fb-radius-178/formula-check.npz'
+    saved=np.load(fixture);x=saved['inputs'];expected=saved['actual'][:,:12]
+    inputs=np.zeros((len(x),12),'float32')
+    inputs[:,:2]=x[:,:2];inputs[:,2]=x[:,7];inputs[:,3:5]=x[:,2:4];inputs[:,5]=x[:,6]
+    inputs[:,6]=.01;inputs[:,7:9]=x[:,4:6];inputs[:,9]=.5;inputs[:,10]=1600
+    output=gpu.zeros((len(x),12));force_probe(len(x))(gpu.tensor(inputs),output)
+    actual=output.numpy()
+    np.testing.assert_array_equal(actual,expected)
+    # AL/minmap retain their projected force and saturation law; frame history
+    # and actual area-aware plane recovery use the production implementation.
+    check_responses();check_history();check_plane_entry();check_plane_recovery();check_preparation_identity()
+    result=dict(defaults=asdict(default),candidate178_states=len(x),candidate178_bitwise_equal=True,
+                AL_minmap_history_plane_checks=True,runtime=[])
+    if runtime:
+        sys.path.insert(0,str(ROOT/'tests/contact'))
+        from evidence import ExperimentRecord
+        with ExperimentRecord(out,inputs=[__file__]) as record:
+            runtime_checks(out,result,record)
+    (out/'audit.json').write_text(json.dumps(result,indent=2))
+    print('PASS production defaults,178 exact response,explicit AL/minmap and plane/history checks',flush=True)
+
+
+def runtime_checks(out,result,record):
+    from vertex_lab.model.scene import Model
+    from check_rigid import box
+    from vertex_lab.model.primitive import Primitive
+    from vertex_lab.solver.runtime import Simulation,SolverSettings
+    from vertex_lab.common.fields import Field
+    for kind in ('soft','rigid6','abd'):
+        for analytic in ((False,) if kind=='soft' else (False,True)):
+            for form in ('fb','al'):
+                kwargs={}
+                if kind=='soft':
+                    points=[[0,0,.0001],[.01,0,.0001],[0,.01,.0001]];tri=[[0,1,2]]
+                    kwargs['collision_thickness']=.00005  # Explicit 0.1mm shell.
+                else:
+                    points=[];tri=[];body=box(center=(0,0,.0201))
+                    if analytic:body.primitives=[Primitive.sphere(.02)]
+                    kwargs['bodies']=[body]
+                model=Model.mesh(points,tri,planes=[(0,0,1,0)],**kwargs)
+                if form=='al':model.contact.normal_form='al'
+                model.contact.capacity=256
+                # Roundtrip verifies stored defaults, not just dataclass construction.
+                path=out/f'{kind}-{analytic}-{form}.npz';model.save(path);model=Model.load(path)
+                assert model.contact.normal_form==form and not model.contact.force_decay
+                sim=Simulation([model.clone() for _ in range(2)],dt=.01,sweeps=5,cache_capacity=4096,
+                    solver_options=SolverSettings(inner=10,linesearch=kind!='rigid6',affine_bodies=kind=='abd'))
+                sim.graph=None
+                record.case(f'{kind}-{analytic}-{form}',sim,path)
+                for solver in sim.solvers:
+                    header=solver.integration.integers.numpy()
+                    assert (header[:,Field.contact_normal_form]==(2 if form=='fb' else 0)).all()
+                    assert (header[:,Field.preserve_contact_force]==1).all()
+                for _ in range(3):sim.step()
+                force=0.
+                for world in sim.worlds:assert np.isfinite(world.positions()).all()
+                for solver in sim.solvers:
+                    state=solver.plane.data.state.numpy()
+                    assert np.isfinite(state).all()
+                    force+=float(np.abs(state[:,:,2,:]).sum())
+                assert force>0,(kind,analytic,form)
+                result['runtime'].append(dict(kind=kind,analytic=analytic,form=form,worlds=2,frames=3,normal_force_sum=force))
+                print('PASS production plane',result['runtime'][-1],flush=True)
+    for kind in ('rigid6','abd'):
+        for analytic in (False,True):
+            bodies=[box(center=(0,0,.0201)),box('static',center=(0,0,-.02))]
+            if analytic:
+                for body in bodies:body.primitives=[Primitive.sphere(.02)]
+            model=Model.mesh([],bodies=bodies);model.contact.capacity=256
+            sim=Simulation([model],dt=.01,sweeps=5,cache_capacity=4096,
+                solver_options=SolverSettings(inner=10,linesearch=kind=='abd',affine_bodies=kind=='abd'))
+            sim.graph=None
+            path=out/f'{kind}-pair-{analytic}.npz';model.save(path)
+            record.case(f'{kind}-pair-{analytic}',sim,path)
+            loaded=[];pair_states=[]
+            for _ in range(3):
+                sim.step()
+                snapshot=sim.worlds[0].contact_snapshot()
+                assert np.isfinite(snapshot['lam']).all()
+                loaded.append(float(np.abs(snapshot['lam']).sum()))
+                pair_states.append(dict(snapshot={k:v.tolist() for k,v in snapshot.items()},positions=sim.worlds[0].positions().tolist()))
+            assert np.isfinite(sim.worlds[0].positions()).all()
+            (out/f'{kind}-pair-{analytic}.json').write_text(json.dumps(pair_states))
+            if max(loaded) <= 0:
+                result['failure'] = dict(kind=kind+'-pair', analytic=analytic, live_force_l1=loaded)
+                (out/'audit.json').write_text(json.dumps(result, indent=2))
+            assert max(loaded)>0,(kind,analytic,loaded)
+            result['runtime'].append(dict(kind=kind+'-pair',analytic=analytic,form='fb',frames=3,live_force_l1=loaded))
+            print('PASS production pair',result['runtime'][-1],flush=True)
+    # The specialized6D search supports articulated analytic trees rather
+    # than a free single mesh body. Exercise its actual supported route.
+    sys.path.insert(0,str(ROOT/'tests/robot'))
+    from check_rigid_linesearch import simulation
+    articulated=simulation();articulated.graph=None
+    path=out/'articulated.npz';articulated.worlds[0].model.save(path)
+    record.case('articulated-plane',articulated,path)
+    assert articulated.worlds[0].model.contact.normal_form=='fb'
+    for _ in range(3):articulated.step()
+    solver=articulated.solvers[0]
+    assert np.isfinite(articulated.worlds[0].positions()).all()
+    assert np.isfinite(solver.linesearch.stats.numpy()).all()
+    result['runtime'].append(dict(kind='rigid6-articulated-plane-search',form='fb',frames=3))
+    print('PASS articulated6D analytic plane FB search',flush=True)
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('--output',type=Path,required=True);p.add_argument('--runtime',action='store_true')
+    a=p.parse_args();main(a.output,a.runtime)

@@ -7,6 +7,8 @@ class Field:
     candidate_count = 2
     contact_count = 3
     particle_flags = 4
+    contact_normal_form = 5
+    preserve_contact_force = 6
     tri_indices = 8
     tet_indices = 9
     edge_indices = 10
@@ -34,6 +36,7 @@ class Field:
     edge_bending_properties = 41
     edge_rest_angle = 42
     edge_rest_length = 43
+    collision_thickness = 44
     dt = 48
     dat_eps = 49
     dat_gamma = 50

@@ -23,6 +23,8 @@ class PlaneHistoryData:
 @dataclass
 class PlaneStateData(PlaneHistoryData):
     recovered: Tensor | Buffer | None = None
+    compliance: Tensor | Buffer | None = None
+    tangent_compliance: Tensor | Buffer | None = None
     table: Tensor | Buffer | None = None
     counts: Tensor | Buffer | None = None
 
@@ -35,6 +37,8 @@ class PlaneStateData(PlaneHistoryData):
         width = fields if fields is not None else 8 if analytic else 4
         return cls(
             recovered=T.Tensor((planes, vertices, 3, worlds), "float32"),
+            compliance=T.Tensor((planes, vertices, worlds), "float32"),
+            tangent_compliance=T.Tensor((planes, vertices, 2, worlds), "float32"),
             state=T.Tensor((planes, vertices, width, worlds), "float32"),
             active=T.Tensor((planes, vertices, worlds), "int32"),
             depth=T.Tensor((planes, vertices, worlds), "float32"),

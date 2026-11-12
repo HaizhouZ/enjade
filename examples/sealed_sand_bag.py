@@ -65,6 +65,7 @@ def make_contents():
     mesh = trimesh.Trimesh(bag, faces, process=False)
     assert mesh.is_watertight and mesh.is_winding_consistent and mesh.volume > 0
     contact = ContactSettings(
+        normal_form="al",
         radius=0.0005,
         margin=0.004,
         friction=0.65,

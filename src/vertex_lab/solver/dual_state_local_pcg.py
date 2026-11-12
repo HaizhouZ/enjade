@@ -65,7 +65,7 @@ class DualStateSolve:
                 # Intersect analytic half-spaces with the mesh DAT
                 # fraction before the same endpoint publication.
                 for plane in T.serial(planes):
-                    budget = T.alloc_var("float32", init=-plane_table[w, plane, 7])
+                    budget = T.alloc_var("float32", init=-plane_table[w, plane, 7] - state.scalars[w, layout[Field.collision_thickness] + v])
                     closing = T.alloc_var("float32", init=0)
                     for k in T.unroll(3):
                         normal = plane_table[w, plane, k]

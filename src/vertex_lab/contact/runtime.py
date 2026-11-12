@@ -25,6 +25,8 @@ class ContactRecoveryAlgo:
     plane: PlaneStateData
     body: RigidBodyStateData
     area_weight: gpu.Tensor
+    compliance: gpu.Tensor
+    tangent_compliance: gpu.Tensor
     calls: tuple[Callable[[], object], ...]
 
     def __init__(self, contact, assembly, body):
@@ -35,6 +37,8 @@ class ContactRecoveryAlgo:
         self.plane = contact.plane_data
         self.body = body
         self.area_weight = contact.area_weight
+        self.compliance = contact.compliance
+        self.tangent_compliance = contact.tangent_compliance
         dofs = assembly.body_dofs if assembly.bodies else 0
         analytic = bool(dofs and contact.search_pages.world.model.analytic_collision)
         native = programs().contact.recovery
@@ -57,6 +61,9 @@ class ContactAlgo:
     finish: Callable[..., object]
     refresh_calls: list[tuple[Callable[..., object], ...]]
     area_call: Callable[..., object]
+    compliance: gpu.Tensor
+    tangent_compliance: gpu.Tensor
+    response_calls: list[tuple[Callable[..., object], ...]]
 
     def __init__(
         self, worlds, integration, plane_data, *, cache_slack=0.001, cache_capacity=0
@@ -103,6 +110,8 @@ class ContactAlgo:
             world.contact_history = self.history.world(index)
         self.response = gpu.zeros((self.search_pages.worlds, 5, w.cap), device="cuda")
         self.inputs = gpu.empty((self.search_pages.worlds, w.cap, 20), device="cuda")
+        self.compliance = gpu.zeros((self.search_pages.worlds, w.cap), device="cuda")
+        self.tangent_compliance = gpu.zeros((self.search_pages.worlds, w.cap, 2), device="cuda")
 
     def bind(self, retire):
         w, worlds = self.search_pages.world, self.search_pages.worlds
@@ -117,6 +126,7 @@ class ContactAlgo:
                 self
             )
         analytic = w.model.analytic_collision
+        self.response_calls = []
         self.trial_pose = self.body.trial if w.model.bodies else self.body.anchor
         self.birth_jobs = max(
             (w.n + 127) // 128, min((w.cap + 127) // 128, max(1, 128 // worlds))
@@ -129,12 +139,21 @@ class ContactAlgo:
         clear = kernels.contact_area.bind_kernel_clear_reset(self)
         self.finish = kernels.contact_area.bind_kernel_finish(self, analytic)
         produce = kernels.contact_area.bind_kernel_response_geometry(self, analytic)
-        persistent = kernels.contact_area.bind_kernel_persistent_geometry(
-            self, analytic
-        )
         birth = kernels.contact_area.bind_kernel_response_birth(self, analytic)
         self.refresh_calls = []
         for self.first in (0, 1):
+            persistent = kernels.contact_area.bind_kernel_persistent_geometry(
+                self, analytic
+            )
+            responses = ()
+            if self.assembly_data.normal_form:
+                dofs = self.assembly_data.body_dofs if w.model.bodies else 0
+                native = programs().contact.contact_area
+                responses = (
+                    *((native.bind_kernel_evaluate_planes(self, dofs, analytic),) if self.plane_count else ()),
+                    *((native.bind_kernel_evaluate_mesh(self, dofs, analytic),) if self.mesh_contacts else ()),
+                )
+            self.response_calls.append(responses)
             publish = kernels.contact_area.bind_kernel_response_publish_fused(
                 self, analytic
             )

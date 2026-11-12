@@ -11,6 +11,7 @@ from vertex_lab.aot.declarations import export_methods, variants
 from vertex_lab.assembly.data import PlaneStateData
 from vertex_lab.contact.data import ContactHistoryData
 from vertex_lab.solver.data import AssemblyData, IntegrationData
+from vertex_lab.common.fields import Field
 from vertex_lab.common.math import dot
 from vertex_lab.common.views import local_arrays
 from vertex_lab.contact.response import projected_force
@@ -233,7 +234,7 @@ class OuterGateAlgo:
                                     normal,
                                     lam,
                                     PlaneValues[p, v, 3, w],
-                                    PlaneTable[w, p, 3] - dot(normal, x),
+                                    PlaneTable[w, p, 3] + F[w, I[w, Field.collision_thickness] + v] - dot(normal, x),
                                     PlaneTable[w, p, 10] * PlaneDepth[p, v, w],
                                     PlaneTable[w, p, 8],
                                     err,

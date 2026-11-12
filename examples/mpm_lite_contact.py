@@ -13,6 +13,7 @@ import numpy as np
 import trimesh
 from vertex_lab.model.mpm_lite import MPMLite, MPMSettings
 from vertex_lab.model.body_model import BodyModel
+from vertex_lab.model.scene import ContactSettings
 
 
 def make_scene(*, dynamic=False, sweeps=20, inner=5):
@@ -45,7 +46,11 @@ def make_scene(*, dynamic=False, sweeps=20, inner=5):
         name="rigid_slab",
     )
     bridge = sim.attach_fem_contact(
-        surface.vertices, surface.faces, [body], inner=inner
+        surface.vertices,
+        surface.faces,
+        [body],
+        contact=ContactSettings(normal_form="al"),
+        inner=inner,
     )
     return sim, bridge, bridge.surface_triangles, body
 

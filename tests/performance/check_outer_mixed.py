@@ -12,7 +12,7 @@ from vertex_lab.solver.runtime import Simulation
 
 outputs = []
 for gated in (False, True):
-    model, _ = build(9)
+    model, _ = build(9, normal_form="al")
     s = Simulation(
         [model], dt=1 / 120, sweeps=3, gravity=(0, 0, -9.81 * model.units_per_meter)
     )

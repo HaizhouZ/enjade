@@ -20,6 +20,7 @@ from vertex_lab.assembly.plan import (
     MaterialTopologyData,
 )
 from vertex_lab.contact.data import ContactHistoryData
+from vertex_lab.contact.response import projected_force
 from vertex_lab.model.joint import JointData
 from vertex_lab.solver.data import AssemblyData, IntegrationData
 from vertex_lab.common.fields import Field
@@ -2090,6 +2091,57 @@ class AssemblyAlgo:
                 else:
                     tetrahedron_factors(self.data, self.local, element, dt)
 
+    def _soft_bulk_native(self, tetrahedral=False):
+        self.data.bulk_diagonal = T.Tensor((1, 3 * numeric_dim_nodes), "float32")
+        self.data.factors = T.Tensor((32, numeric_dim_elements), "float32")
+        self.data.diagnostic = T.Tensor((1, 3), "int32")
+        self.integration = IntegrationData.native(
+            1, numeric_dim_geometry_n, numeric_dim_nf,
+            ni=numeric_dim_ni, scalars=True,
+        )
+        self.material = MaterialConnectivityData(
+            offsets=T.Tensor((numeric_dim_soft + 1,), "int32"),
+            incidence=T.Tensor((numeric_dim_incidence,), "int32"),
+        )
+        self.local = CompactLocalData()
+        self.local.plan = CompactMaterialData.__new__(CompactMaterialData)
+        self.local.plan.tri_count = Var("membranes", "int32")
+
+    @partialmethod
+    @T.macro
+    def soft_bulk_diagonal(self, vertex, tetrahedral=False):
+        state = self.integration
+        mass = state.scalars[0, state.integers[0, Field.particle_mass] + vertex]
+        movable = (
+            state.integers[0, state.integers[0, Field.particle_flags] + vertex] & 1
+        ) != 0 and mass > 0
+        h = T.alloc_local((3, 3), "float32")
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                h[i, j] = 0.0
+        if movable:
+            for at in T.serial(self.material.offsets[vertex], self.material.offsets[vertex + 1]):
+                code = self.material.incidence[at]
+                factor_add(
+                    self.data.factors, code // 4, code % 4, code % 4, h,
+                    self.local.plan.tri_count, tetrahedral,
+                )
+        dt = state.scalars[0, state.integers[0, Field.dt]]
+        for axis in T.unroll(3):
+            value = T.alloc_var("float32", init=0.0)
+            if movable:
+                value = h[axis, axis] + mass / (dt * dt)
+                if value <= 0 or not T.isfinite(value):
+                    T.atomic_or(self.data.diagnostic[0, 0], 1)
+            self.data.bulk_diagonal[0, 3 * vertex + axis] = value
+
+    @variants((False,), (True,), state=_soft_bulk_native, bind=True, selected=True)
+    def soft_bulk(self, tetrahedral=False):
+        with T.Kernel(T.ceildiv(numeric_dim_soft, 128), threads=128) as block:
+            vertex = block * 128 + T.get_thread_binding()
+            if vertex < numeric_dim_soft and self.data.diagnostic[0, 0] == 0:
+                self.soft_bulk_diagonal(vertex, tetrahedral)
+
     def _numeric_inputs(self):
         self.data.diagnostic = T.Tensor((1, 3), "int32")
         self.data.rhs = T.Tensor((3 * numeric_dim_nodes,), "float32")
@@ -2498,7 +2550,7 @@ class AssemblyAlgo:
     def plane_diagonal(self, vertex, axis, diagonal, force):
         state = self.integration
         planes = self.plane
-        normal, x, slip, lam, tangent, fc = local_arrays(6)
+        normal, x, slip, lam, fc = local_arrays(5)
         force[0] = 0
         area = T.if_then_else(
             state.integers[0, Field.contact_area_enabled] != 0,
@@ -2517,35 +2569,22 @@ class AssemblyAlgo:
                         ]
                     )
                     lam[k] = planes.state[plane, vertex, k, 0]
-                depth = planes.table[0, plane, 3] - dot(normal, x)
+                depth = (planes.table[0, plane, 3] + self.integration.scalars[0, self.integration.integers[0, Field.collision_thickness] + vertex]) - dot(normal, x)
                 kn = planes.state[plane, vertex, 3, 0]
-                eff = T.if_then_else(
-                    depth < 0,
-                    depth,
-                    depth - planes.table[0, plane, 10] * planes.depth[plane, vertex, 0],
+                st = T.alloc_local((2,), "float32")
+                hessian = T.alloc_local((3,3), "float32")
+                for j in T.unroll(2):
+                    st[j] = area*planes.tangent_compliance[plane,vertex,j,0] if planes.tangent_compliance is not None else 0.0
+                fn, ns, alpha, normal_k = projected_force(
+                    normal, slip, lam, depth,
+                    planes.table[0, plane, 10] * planes.depth[plane, vertex, 0],
+                    kn, planes.table[0, plane, 8], fc,
+                    state.integers[0, Field.contact_normal_form],
+                    area * planes.compliance[plane, vertex, 0] if planes.compliance is not None else 0.0,
+                    st, hessian,
                 )
-                oldn = dot(lam, normal)
-                fn = T.max(0.0, oldn + kn * eff)
-                ns = dot(normal, slip)
-                for k in T.unroll(3):
-                    tangent[k] = (lam[k] - normal[k] * oldn) - (
-                        slip[k] - normal[k] * ns
-                    ) * kn
-                length = T.sqrt(dot(tangent, tangent))
-                limit = planes.table[0, plane, 8] * fn
-                if length > limit and length > 0:
-                    for k in T.unroll(3):
-                        tangent[k] *= limit / length
-                for k in T.unroll(3):
-                    fc[k] = normal[k] * fn + tangent[k]
-                active = dot(fc, normal) > 0
-                alpha = T.if_then_else(
-                    active and planes.table[0, plane, 8] > 0, kn, 0.0
-                )
-                # Soft rows do not retain zero-force active-set damping.
-                beta = T.if_then_else(
-                    active and planes.table[0, plane, 8] <= 0, kn, 0.0
-                )
+                active = fn > 0
+                beta = T.if_then_else(state.integers[0, Field.contact_normal_form] != 0 or active, normal_k, 0.0) - alpha
                 beta += T.if_then_else(
                     active and ns < 0, planes.table[0, plane, 9], 0.0
                 )
@@ -2559,8 +2598,8 @@ class AssemblyAlgo:
                 )
                 for k in T.unroll(3):
                     increment = area * (
-                        alpha * T.float32(axis == k)
-                        + beta * planes.table[0, plane, 16 + sym_index(axis, k, 3)]
+                        hessian[axis,k]
+                        + T.if_then_else(active and ns < 0, planes.table[0,plane,9]*normal[axis]*normal[k],0.0)
                     )
                     if len(diagonal.shape) == 2:
                         diagonal[axis, k] += increment

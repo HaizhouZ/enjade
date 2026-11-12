@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
+from collections.abc import Callable
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
 from vertex_lab.model.data import BodyPhase, SurfacePhase
@@ -10,6 +11,7 @@ from vertex_lab.model.mesh import tensor
 from vertex_lab.model.rigid_data import RigidBodyStateData
 
 class RigidBodySystemAlgo:
+    call_bulk: Callable[[], None]
     def initialize_batch(self, batch):
         self.integration = batch.integration
         self.history = batch.contact_history
@@ -187,6 +189,8 @@ class RigidBody6DAlgo(RigidBodySystemAlgo):
         self.reduce = programs().model.body.bind_kernel_body_reduce(
             self, self.joint_data is not None
         )
+        if assembly.normal_form:
+            self.call_bulk = programs().model.body.bind_kernel_body_bulk(self, self.joint_data is not None)
 
 
 class AffineBodiesAlgo(RigidBodySystemAlgo):
@@ -260,6 +264,9 @@ class AffineBodiesAlgo(RigidBodySystemAlgo):
 
     def bind_assembly(self, assembly):
         super().bind_assembly(assembly)
-        self.reduce = programs().assembly.bsr.affine.bind_kernel_assemble(
-            self, self.joint_data is not None
-        )
+        native = programs().assembly.bsr.affine
+        if assembly.normal_form:
+            self.call_bulk = native.bind_kernel_bulk(self, self.joint_data is not None)
+            self.reduce = native.bind_kernel_complete(self)
+        else:
+            self.reduce = native.bind_kernel_assemble(self, self.joint_data is not None)

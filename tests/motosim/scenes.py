@@ -161,6 +161,7 @@ def build(case):
             mass=mass,
             membrane=(mu, lam, 0),
             bending=(B, 0),
+            collision_thickness=h / 2,
             planes=[(0, 0, 1, 0)],
             contact=contact(0.0005, 3.0 if grasp else (1.5 if sandwich else 0.4)),
             name=case,

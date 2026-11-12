@@ -1,4 +1,4 @@
-"""Primitive pair identity uses the original distance/episode lifetime rule."""
+"""Primitive pair persists within a timestep and reassesses at step entry."""
 
 # ruff: noqa: E402
 import json
@@ -17,11 +17,12 @@ from vertex_lab.solver.runtime import Simulation
 
 
 def main():
-    bodies = [box(center=(0, 0, 0.041)), box("static", center=(0, 0, 0))]
+    bodies = [box(center=(0, 0, 0.0404)), box("static", center=(0, 0, 0))]
     for body in bodies:
         body.primitives = [Primitive.sphere(0.02)]
     model = Model.mesh([], bodies=bodies)
     model.contact.capacity = 256
+    model.contact.radius = model.contact.margin = 0.0005
     sim = Simulation(
         [model.clone() for _ in range(8)],
         dt=1 / 120,
@@ -30,7 +31,10 @@ def main():
         cache_capacity=4096,
         solver_options=SolverSettings(inner=5, residual_forwarding=True),
     )
-    sim.step()
+    for b in sim.solvers:
+        b.advance(0)
+        b.prepare_outer(1)
+        b.contact.finish()
 
     def check(source):
         batch = source
@@ -54,7 +58,7 @@ def main():
         vars(slots.history)["state"][:, :, 7].fill_(1)
         pose.zero_()
         pose[:, :, 3] = 1
-        pose[:, 0, 2] = 0.081
+        pose[:, 0, 2] = 0.0404
         prepare_probe()
         slots.refresh_calls[0][1]()
         gap = pose.numpy()[:, 0, 2] - pose.numpy()[:, 1, 2] - 0.04
@@ -81,10 +85,10 @@ def main():
                 atol=1e-6,
             )
         # Move the analytic witness while retaining the same physical pair.
-        pose[:, 0, 0] = pose.numpy()[:, 0, 0] + np.float32(0.06)
+        pose[:, 0, 0] = pose.numpy()[:, 0, 0] + np.float32(0.001)
         prepare_probe()
         slots.refresh_calls[0][1]()
-        edge_gap = np.sqrt((gap + 0.04) ** 2 + 0.06**2) - 0.04
+        edge_gap = np.sqrt((gap + 0.04) ** 2 + 0.001**2) - 0.04
         for world in range(batch.integration.positions.shape[0]):
             assert int(vars(publication.history)["response_heads"][world, 4 * cap]) == 1
             position = int(vars(publication.history)["response_heads"][world, 3 * cap])
@@ -121,10 +125,24 @@ def main():
             assert float(np.dot(normal.numpy(), force.numpy())) > 1, (
                 "retained force history was reset"
             )
-        # The existing episode rule still retires separated expired contacts.
-        vars(slots.history)["state"][:, :, 7].fill_(0.005)
+        # Trial separation alone must preserve candidate and physical history.
+        saved_trial = slots.trial_pose.numpy().copy()
+        slots.trial_pose[:,0,2] = .081
         prepare_probe()
         slots.refresh_calls[0][1]()
+        assert (slots.history.response_heads.numpy()[:,4*cap] == 1).all()
+        for world in range(batch.integration.positions.shape[0]):
+            slot=int(slots.history.previous[world,0])
+            assert np.linalg.norm(slots.history.state[world,slot,:3].numpy()) > 1
+        slots.trial_pose.copy_(saved_trial)
+        # Step-local retention extends beyond the search margin; next step reassesses.
+        pose[:, 0, 2] = 0.081
+        vars(slots.history)["state"][:, :, 7].fill_(1)
+        prepare_probe()
+        slots.refresh_calls[0][1]()
+        assert (slots.history.response_heads.numpy()[:, 4 * cap] == 1).all()
+        prepare_probe()
+        slots.refresh_calls[1][1]()
         assert (
             vars(publication.history)["response_heads"].numpy()[:, 4 * cap] == 0
         ).all()
@@ -135,11 +153,12 @@ def main():
         status="pass",
         worlds=8,
         retained_per_world=counts,
-        separation_m=0.041,
+        inside_separation_m=0.0004,
+        retired_separation_m=0.041,
         moving_witness_preserves_identity=True,
         force_history_preserved=True,
         duplicate_births=0,
-        expired_contacts_retired=True,
+        loaded_out_of_range_contacts_retired=True,
     )
     p = Path(
         sys.argv[1] if len(sys.argv) > 1 else "build/checks/primitive-episode.json"

@@ -179,6 +179,7 @@ class ShellMaterial:
             q,
             tri,
             mass=mass,
+            collision_thickness=0.5 * self.thickness,
             membrane=(mu, lam, mu * self.membrane_damping_time),
             bending=(bending, bending * self.bending_damping_time),
             pinned=pins.astype(np.int32),

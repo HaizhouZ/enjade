@@ -13,7 +13,7 @@ from vertex_lab.aot.declarations import export_methods, variants
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import sym_index
 from vertex_lab.common.views import local_arrays, view
-from vertex_lab.contact.response import projected_force
+from vertex_lab.contact.response import projected_force, normal_complementarity, project_recovered_force
 from vertex_lab.contact.geometry import transform_point
 from vertex_lab.model.affine import joint_work_correction, orthogonality_correction
 
@@ -148,6 +148,9 @@ class TrialLineSearchAlgo:
         hessian,
         episode,
         output,
+        form=0,
+        compliance=0.0,
+        tangent_compliance=None,
     ):
         c = output
         linear = T.alloc_var("float32", init=0)
@@ -172,6 +175,8 @@ class TrialLineSearchAlgo:
         needed = T.int32(
             c[2] + c[3] * (T.max(c[0], c[0] - c[1]) + T.max(T.float32(0), -c[4])) > 0
         )
+        if form != 0:
+            needed = T.int32(compliance > 0)
         if needed != 0:
             for k in T.unroll(3):
                 a = (
@@ -185,69 +190,78 @@ class TrialLineSearchAlgo:
                 c[10] += b * b
                 c[11] += a * d[k]
                 c[12] += b * d[k]
-            normal0 = c[2] + c[3] * (
-                c[0] - T.if_then_else(c[0] >= 0, c[4], T.float32(0))
-            )
-            normal1 = c[2] + c[3] * (
-                c[0] - c[1] - T.if_then_else(c[0] - c[1] >= 0, c[4], T.float32(0))
-            )
-            same_depth = (c[0] >= 0 and c[0] - c[1] >= 0) or (
-                c[0] < 0 and c[0] - c[1] < 0
-            )
-            same_damping = (
-                c[6] == 0
-                or (c[5] >= 0 and c[5] + c[1] >= 0)
-                or (c[5] < 0 and c[5] + c[1] < 0)
-            )
-            qa = c[10] - c[7] * c[7] * (normal1 - normal0) * (normal1 - normal0)
-            qb = 2 * (c[9] - c[7] * c[7] * normal0 * (normal1 - normal0))
-            qc = c[8] - c[7] * c[7] * normal0 * normal0
-            maximum = T.alloc_var("float32", init=T.max(qc, qc + qb + qa))
-            if qa < 0:
-                top = self.unit_interval(-qb / (2 * qa))
-                maximum = T.max(maximum, qc + top * (qb + top * qa))
-            if (
-                normal0 > 0
-                and normal1 > 0
-                and same_depth
-                and same_damping
-                and (c[7] == 0 or maximum < -1e-6 * T.max(c[8], T.float32(1e-30)))
-            ):
-                # The force is affine and its published Gram is exact on the whole segment.
-                needed, linear, quadratic = 0, 0, 0
-            if needed != 0:
-                if T.abs(c[1]) > 1e-30:
-                    shift = T.float32(c[2]) / T.max(T.float32(c[3]), T.float32(1e-30))
-                    output[14] = self.unit_interval(T.float32(c[0]) / c[1])
-                    output[15] = self.unit_interval((T.float32(c[0]) + shift) / c[1])
-                    output[16] = self.unit_interval(
-                        (T.float32(c[0]) - c[4] + shift) / c[1]
-                    )
-                    output[17] = self.unit_interval(-T.float32(c[5]) / c[1])
-                    # Split both normal affine branches at the Coulomb cone intersections.
-                slope = -c[3] * c[1]
-                cone_a = c[10] - c[7] * c[7] * slope * slope
-                for branch in T.unroll(2):
-                    origin = c[2] + c[3] * (c[0] - T.float32(branch) * c[4])
-                    cone_b = 2 * (c[9] - c[7] * c[7] * origin * slope)
-                    cone_c = c[8] - c[7] * c[7] * origin * origin
-                    discriminant = cone_b * cone_b - 4 * cone_a * cone_c
-                    if cone_a != 0 and discriminant >= 0:
-                        root = -0.5 * (
-                            cone_b
-                            + T.if_then_else(cone_b >= 0, T.float32(1), T.float32(-1))
-                            * T.sqrt(discriminant)
+            if form == 0:
+                normal0 = c[2] + c[3] * (
+                    c[0] - T.if_then_else(c[0] >= 0, c[4], T.float32(0))
+                )
+                normal1 = c[2] + c[3] * (
+                    c[0] - c[1] - T.if_then_else(c[0] - c[1] >= 0, c[4], T.float32(0))
+                )
+                same_depth = (c[0] >= 0 and c[0] - c[1] >= 0) or (
+                    c[0] < 0 and c[0] - c[1] < 0
+                )
+                same_damping = (
+                    c[6] == 0
+                    or (c[5] >= 0 and c[5] + c[1] >= 0)
+                    or (c[5] < 0 and c[5] + c[1] < 0)
+                )
+                qa = c[10] - c[7] * c[7] * (normal1 - normal0) * (normal1 - normal0)
+                qb = 2 * (c[9] - c[7] * c[7] * normal0 * (normal1 - normal0))
+                qc = c[8] - c[7] * c[7] * normal0 * normal0
+                maximum = T.alloc_var("float32", init=T.max(qc, qc + qb + qa))
+                if qa < 0:
+                    top = self.unit_interval(-qb / (2 * qa))
+                    maximum = T.max(maximum, qc + top * (qb + top * qa))
+                if (
+                    normal0 > 0
+                    and normal1 > 0
+                    and same_depth
+                    and same_damping
+                    and (c[7] == 0 or maximum < -1e-6 * T.max(c[8], T.float32(1e-30)))
+                ):
+                    # The force is affine and its published Gram is exact on the whole segment.
+                    needed, linear, quadratic = 0, 0, 0
+                if needed != 0:
+                    if T.abs(c[1]) > 1e-30:
+                        shift = T.float32(c[2]) / T.max(T.float32(c[3]), T.float32(1e-30))
+                        output[14] = self.unit_interval(T.float32(c[0]) / c[1])
+                        output[15] = self.unit_interval((T.float32(c[0]) + shift) / c[1])
+                        output[16] = self.unit_interval(
+                            (T.float32(c[0]) - c[4] + shift) / c[1]
                         )
-                        output[18 + 2 * branch] = self.unit_interval(root / cone_a)
-                        if root != 0:
-                            output[19 + 2 * branch] = self.unit_interval(cone_c / root)
-                    elif cone_a == 0 and cone_b != 0:
-                        output[18 + 2 * branch] = self.unit_interval(-cone_c / cone_b)
-                for sweep in T.unroll(8):
-                    for j in T.unroll(1, 8):
-                        low = T.min(output[13 + j], output[14 + j])
-                        high = T.max(output[13 + j], output[14 + j])
-                        output[13 + j], output[14 + j] = low, high
+                        output[17] = self.unit_interval(-T.float32(c[5]) / c[1])
+                        # Split both normal affine branches at the Coulomb cone intersections.
+                    slope = -c[3] * c[1]
+                    cone_a = c[10] - c[7] * c[7] * slope * slope
+                    for branch in T.unroll(2):
+                        origin = c[2] + c[3] * (c[0] - T.float32(branch) * c[4])
+                        cone_b = 2 * (c[9] - c[7] * c[7] * origin * slope)
+                        cone_c = c[8] - c[7] * c[7] * origin * origin
+                        discriminant = cone_b * cone_b - 4 * cone_a * cone_c
+                        if cone_a != 0 and discriminant >= 0:
+                            root = -0.5 * (
+                                cone_b
+                                + T.if_then_else(cone_b >= 0, T.float32(1), T.float32(-1))
+                                * T.sqrt(discriminant)
+                            )
+                            output[18 + 2 * branch] = self.unit_interval(root / cone_a)
+                            if root != 0:
+                                output[19 + 2 * branch] = self.unit_interval(cone_c / root)
+                        elif cone_a == 0 and cone_b != 0:
+                            output[18 + 2 * branch] = self.unit_interval(-cone_c / cone_b)
+                    for sweep in T.unroll(8):
+                        for j in T.unroll(1, 8):
+                            low = T.min(output[13 + j], output[14 + j])
+                            high = T.max(output[13 + j], output[14 + j])
+                            output[13 + j], output[14 + j] = low, high
+        if output.shape[0] > 26:
+            output[26], output[27] = T.float32(form), compliance
+        if output.shape[0] >= 42:
+            for k in T.unroll(3):
+                output[28+k],output[31+k] = normal[k],state[k]
+                output[34+k],output[37+k] = x[k]-prior[k],d[k]
+            for j in T.unroll(2):
+                output[40+j] = tangent_compliance[j] if tangent_compliance is not None else 0.0
         output[23], output[24], output[25] = linear, quadratic, episode
         return needed != 0 or linear != 0 or quadratic != 0
 
@@ -269,6 +283,64 @@ class TrialLineSearchAlgo:
 
     @partialmethod
     @T.macro
+    def complementarity_work(self, c, amount, result):
+        # Keep the current force-work merit; only its selected normal law changes.
+        # Split the depth-offset and damping kinks before existing Gauss 4/8.
+        cuts = T.alloc_local((4,), "float32")
+        cuts[0], cuts[3] = 0.0, amount
+        cuts[1], cuts[2] = amount, amount
+        if T.abs(c[1]) > 1e-30:
+            cuts[1] = T.max(T.float32(0), T.min(amount, c[0] / c[1]))
+            cuts[2] = T.max(T.float32(0), T.min(amount, -c[5] / c[1]))
+        lo, hi = T.min(cuts[1], cuts[2]), T.max(cuts[1], cuts[2])
+        cuts[1], cuts[2] = lo, hi
+        coarse = T.alloc_var("float32", init=0)
+        fine = T.alloc_var("float32", init=0)
+        row = T.alloc_local((6,), "float32")
+        for interval in T.serial(3):
+            width = cuts[interval + 1] - cuts[interval]
+            if width > 0 and c[27] > 0:
+                for sample in T.serial(12):
+                    t = cuts[interval] + width * self.quadrature[sample, 0]
+                    depth = c[0] - c[1] * t
+                    gap = -T.if_then_else(depth < 0, depth, depth - c[4])
+                    normal_complementarity(gap, T.max(c[2], T.float32(0)), c[27], c[26] == 2, row)
+                    normal = T.max(row[0], T.float32(0))
+                    slip = c[5] + c[1] * t
+                    value = T.alloc_var("float32", init=-normal * c[1])
+                    if normal > 0:
+                        if slip < 0:
+                            value += c[6] * slip * c[1]
+                        norm = T.sqrt(T.max(T.float32(0), c[8] + t * (2 * c[9] + t * c[10])))
+                        scale = T.min(T.float32(1), c[7] * normal / T.max(norm, T.float32(1e-30)))
+                        value -= scale * (c[11] + t * c[12])
+                    if c[26] == 2:
+                        normal_vector = T.alloc_local((3,), "float32")
+                        physical_history = T.alloc_local((3,), "float32")
+                        sample_slip = T.alloc_local((3,), "float32")
+                        sample_force = T.alloc_local((3,), "float32")
+                        st = T.alloc_local((2,), "float32")
+                        for k in T.unroll(3):
+                            normal_vector[k],physical_history[k] = c[28+k],c[31+k]
+                            sample_slip[k] = c[34+k]+t*c[37+k]
+                        st[0],st[1] = c[40],c[41]
+                        projected_force(normal_vector,sample_slip,physical_history,depth,c[4],c[3],c[7],sample_force,2,c[27],st)
+                        physical_normal = project_recovered_force(normal_vector,c[7],sample_force)
+                        value = 0.0
+                        for k in T.unroll(3):
+                            value -= sample_force[k]*c[37+k]
+                        if physical_normal > 0 and slip < 0:
+                            value += c[6]*slip*c[1]
+                    weighted = width * self.quadrature[sample, 1] * value
+                    if sample < 4:
+                        coarse += weighted
+                    else:
+                        fine += weighted
+        result[0] = c[25] * fine + amount * c[23] - 0.5 * amount * amount * c[24]
+        result[1] = c[25] * T.abs(fine - coarse)
+
+    @partialmethod
+    @T.macro
     def score_chunk(self, payload, needed, parameters, count, accumulator):
         tid = T.get_thread_binding()
         if tid == 0:
@@ -281,21 +353,23 @@ class TrialLineSearchAlgo:
         base = T.shfl_sync(base, 0)
         rank = T.popcount(mask & ((T.uint32(1) << (tid % 32)) - T.uint32(1)))
         if needed:
-            for k in T.unroll(26):
+            for k in T.unroll(42):
                 parameters[k, base + rank] = payload[k]
         T.sync_threads()
         for chunk in T.serial(T.ceildiv(count[0], 8)):
             row = 8 * chunk + tid // 16
             if row < count[0] and tid % 16 < 9:
-                coefficients = T.alloc_local((26,), "float32")
-                for k in T.unroll(26):
+                coefficients = T.alloc_local((42,), "float32")
+                for k in T.unroll(42):
                     coefficients[k] = parameters[k, row]
-                accumulator[0] += T.cast(
-                    self.score_contact(
-                        coefficients, T.float32(1) / T.float32(1 << (tid % 16))
-                    ),
-                    accumulator.dtype,
-                )
+                amount = T.float32(1) / T.float32(1 << (tid % 16))
+                if coefficients[26] == 0:
+                    accumulator[0] += T.cast(self.score_contact(coefficients, amount), accumulator.dtype)
+                else:
+                    integral = T.alloc_local((2,), "float32")
+                    self.complementarity_work(coefficients, amount, integral)
+                    accumulator[0] += T.cast(integral[0], accumulator.dtype)
+                    accumulator[1] += T.cast(integral[1], accumulator.dtype)
         T.sync_threads()
 
     def _terms_native(self, mixed, body_dofs, has_joints, pure_rigid):
@@ -321,6 +395,7 @@ class TrialLineSearchAlgo:
             )
         else:
             self.integration = IntegrationData(
+                integers=T.Tensor((1, ni), "int32"),
                 scalars=T.Tensor((1, nf), "float32"),
                 trial=T.Tensor((1, n, 3), "float32"),
                 status=T.Tensor((1, 3), "int32"),
@@ -334,9 +409,13 @@ class TrialLineSearchAlgo:
         self.history.state = T.Tensor((1, cap, 8), "float32")
         self.history.rows = T.Tensor((1, cap), "int32")
         self.inputs = T.Tensor((1, cap, 20), "float32")
+        self.contact_compliance = T.Tensor((1, cap), "float32")
+        self.contact_tangent_compliance = T.Tensor((1,cap,2), "float32")
+        self.contact_area_weight = T.Tensor((T.dynamic("area_worlds"), T.dynamic("area_capacity")), "float32")
+        self.quadrature = T.Tensor((12, 2), "float32")
         self.old_q_offset = Var("old_q_offset", "int32")
         self.work = T.Tensor(
-            (blocks, 10), "float32" if body_dofs == 12 or pure_rigid else "float64"
+            (blocks, 19), "float32" if body_dofs == 12 or pure_rigid else "float64"
         )
         if mixed:
             body = RigidBodyStateData.native_motion(1, bodies, body_dofs)
@@ -461,12 +540,12 @@ class TrialLineSearchAlgo:
             values = T.alloc_local((10,), dtype)
             for k in T.unroll(10):
                 values[k] = 0
-            payload = T.alloc_local((26,), "float32")
-            parameters = T.alloc_shared((26, 128), "float32")
+            payload = T.alloc_local((42,), "float32")
+            parameters = T.alloc_shared((42, 128), "float32")
             count = T.alloc_shared((1,), "int32")
             scratch = T.alloc_shared((128,), dtype)
-            accumulator = T.alloc_local((1,), dtype)
-            accumulator[0] = 0
+            accumulator = T.alloc_local((2,), dtype)
+            accumulator[0], accumulator[1] = 0, 0
             needed = T.alloc_var("bool", init=False)
             if block < vector_blocks:
                 vertex = block * 128 + tid
@@ -552,7 +631,7 @@ class TrialLineSearchAlgo:
                     if tid < 32 and at < planes * n:
                         p, v = at // n, at % n
                         if (Active)[p, v] != 0:
-                            depth = T.alloc_var("float32", init=(Table)[p, 3])
+                            depth = T.alloc_var("float32", init=((Table)[p, 3] + integration.scalars[0, integration.integers[0, Field.collision_thickness] + v]))
                             for k in T.unroll(3):
                                 x[k], d[k], prior[k] = (
                                     (Q)[v, k],
@@ -587,7 +666,13 @@ class TrialLineSearchAlgo:
                                 depth -= normal[k] * x[k]
                                 slip[k] = x[k] - prior[k]
                             kn = (PlaneValues)[p, v, 3]
-                            fn, slipn = projected_force(
+                            area = T.alloc_var("float32", init=1.0)
+                            if integration.integers[0,Field.contact_area_enabled] != 0:
+                                area = integration.scalars[0,integration.integers[0,Field.contact_area]+v]
+                            st = T.alloc_local((2,), "float32")
+                            for j in T.unroll(2):
+                                st[j] = area*self.plane.tangent_compliance[p,v,j,0]
+                            fn, slipn, tangent, normal_k = projected_force(
                                 normal,
                                 slip,
                                 state,
@@ -596,6 +681,9 @@ class TrialLineSearchAlgo:
                                 kn,
                                 (Table)[p, 8],
                                 initial,
+                                integration.integers[0, Field.contact_normal_form],
+                                area*self.plane.compliance[p, v, 0],
+                                st, hessian,
                             )
                             for k in T.unroll(3):
                                 initial[k] -= normal[k] * T.if_then_else(
@@ -604,20 +692,8 @@ class TrialLineSearchAlgo:
                                     T.float32(0),
                                 )
                                 for j in T.unroll(3):
-                                    hessian[k, j] = T.if_then_else(
-                                        fn > 0,
-                                        T.if_then_else(
-                                            (Table)[p, 8] > 0,
-                                            kn * T.float32(k == j),
-                                            kn * normal[k] * normal[j],
-                                        )
-                                        + T.if_then_else(
-                                            slipn < 0,
-                                            (Table)[p, 9] * normal[k] * normal[j],
-                                            T.float32(0),
-                                        ),
-                                        T.float32(0),
-                                    )
+                                    hessian[k,j] = area*(hessian[k,j]+T.if_then_else(fn>0 and slipn<0,(Table)[p,9]*normal[k]*normal[j],T.float32(0)))
+                                initial[k] *= area
                             if mixed:
                                 if body >= 0:
                                     soft = nodes - (body_dofs // 3) * bodies
@@ -636,12 +712,15 @@ class TrialLineSearchAlgo:
                                 kn,
                                 (Table)[p, 8],
                                 (Table)[p, 9],
-                                (Table)[p, 3],
+                                ((Table)[p, 3] + integration.scalars[0, integration.integers[0, Field.collision_thickness] + v]),
                                 (Table)[p, 10] * (Depth)[p, v],
                                 initial,
                                 hessian,
-                                T.float32(1),
+                                area,
                                 payload,
+                                integration.integers[0, Field.contact_normal_form],
+                                area*self.plane.compliance[p, v, 0],
+                                st,
                             )
                     self.score_chunk(payload, needed, parameters, count, accumulator)
                 else:
@@ -709,7 +788,8 @@ class TrialLineSearchAlgo:
                                         x[k] += weight * point[k]
                                         d[k] += weight * velocity[k]
                             inactive = (
-                                initial[0] == 0 and initial[1] == 0 and initial[2] == 0
+                                integration.integers[0, Field.contact_normal_form] == 0
+                                and initial[0] == 0 and initial[1] == 0 and initial[2] == 0
                             )
                             for k in T.unroll(3):
                                 for j in T.unroll(3):
@@ -718,6 +798,12 @@ class TrialLineSearchAlgo:
                                         0,
                                         Inputs[slot, 11 + sym_index(k, j, 3)],
                                     )
+                            st = T.alloc_local((2,), "float32")
+                            area = T.alloc_var("float32", init=1.0)
+                            if integration.integers[0,Field.contact_area_enabled] != 0:
+                                area = self.contact_area_weight[0,slot]
+                            for j in T.unroll(2):
+                                st[j] = self.contact_tangent_compliance[0,slot,j]
                             needed = self.prepare_contact(
                                 x,
                                 d,
@@ -731,8 +817,11 @@ class TrialLineSearchAlgo:
                                 (Data)[14, slot],
                                 initial,
                                 hessian,
-                                (State)[slot, 7],
+                                area*(State)[slot, 7],
                                 payload,
+                                integration.integers[0, Field.contact_normal_form],
+                                self.contact_compliance[0, slot],
+                                st,
                             )
                             if mixed:
                                 if inactive:
@@ -780,6 +869,14 @@ class TrialLineSearchAlgo:
                         for group in T.unroll(8):
                             value += scratch[16 * group + tid]
                     self.work[block, tid] = value
+            T.sync_threads()
+            scratch[tid] = accumulator[1]
+            T.sync_threads()
+            if tid < 9:
+                error = T.alloc_var(dtype, init=0)
+                for group in T.unroll(8):
+                    error += scratch[16 * group + tid]
+                self.work[block, 10 + tid] = error
 
     def _finish_native(self, mixed, body_dofs, pure_rigid):
         from tvm.tirx import Var
@@ -791,7 +888,7 @@ class TrialLineSearchAlgo:
         self.direction = T.Tensor((geometry, 3), "float32")
         if mixed:
             self.assembly.displacement = T.Tensor((nodes, 3, 1), "float32")
-        self.work = T.Tensor((blocks, 10), dtype)
+        self.work = T.Tensor((blocks, 19), dtype)
         self.stats = T.Tensor((1, 8), dtype)
 
     @variants(
@@ -819,32 +916,39 @@ class TrialLineSearchAlgo:
             tid = T.get_thread_binding()
             choice, lane = tid // 32, tid % 32
             totals = T.alloc_shared((10,), dtype)
+            errors = T.alloc_shared((10,), dtype)
             amount = T.alloc_shared((1,), "float32")
             value = T.alloc_var(dtype, init=0)
+            error = T.alloc_var(dtype, init=0)
             for index in T.serial(T.ceildiv(blocks, 32)):
                 block = 32 * index + lane
                 if block < blocks:
                     value += self.work[block, choice]
+                    if choice < 9:
+                        error += self.work[block, 10 + choice]
             for level in T.unroll(5):
                 value += T.shfl_down(value, 16 >> level)
+                error += T.shfl_down(error, 16 >> level)
             if lane == 0:
-                totals[choice] = value
+                totals[choice], errors[choice] = value, error
             T.sync_threads()
             if tid == 0:
                 best = T.alloc_var(dtype, init=0)
+                selected_error = T.alloc_var(dtype, init=0)
                 amount[0] = 0
                 for c in T.unroll(9):
                     alpha = scalar(1.0 / (1 << c))
-                    accepted = self.accepts_work(totals[c], totals[9], alpha)
+                    accepted = self.accepts_work(totals[c], totals[9], alpha, errors[c])
                     if totals[c] < best and accepted:
                         best, amount[0] = totals[c], T.float32(alpha)
+                        selected_error = errors[c]
                 (
                     self.stats[0, 0],
                     self.stats[0, 1],
                     self.stats[0, 2],
                     self.stats[0, 3],
                     self.stats[0, 4],
-                ) = amount[0], totals[9], best, 0, 9
+                ) = amount[0], totals[9], best, selected_error, 9
                 self.stats[0, 5] += 1
                 self.stats[0, 6] += scalar(amount[0] < 1)
                 self.stats[0, 7] += scalar(amount[0] == 0 and totals[9] != 0)
@@ -1267,7 +1371,7 @@ class TrialLineSearchAlgo:
                             depth = T.alloc_var(
                                 "float32",
                                 init=T.cast(
-                                    (self.plane.table)[w, 0, 3],
+                                    (self.plane.table)[w, 0, 3] + self.integration.scalars[w, self.integration.integers[w, Field.collision_thickness] + vertex],
                                     "float32",
                                 ),
                             )
@@ -1303,7 +1407,15 @@ class TrialLineSearchAlgo:
                                     "float32",
                                 ),
                             )
-                            fn = T.max(T.float32(0), oldn + kn * eff)
+                            fn = T.alloc_var("float32", init=T.max(T.float32(0), oldn + kn * eff))
+                            form = self.integration.integers[w, Field.contact_normal_form]
+                            if form != 0:
+                                row = T.alloc_local((6,), "float32")
+                                compliance = self.plane.compliance[0, vertex, w]
+                                fn = 0.0
+                                if compliance > 0:
+                                    normal_complementarity(-eff, T.max(oldn, T.float32(0)), compliance, form == 2, row)
+                                    fn = T.max(row[0], T.float32(0))
                             length = T.alloc_var("float32", init=0)
                             for k in T.unroll(3):
                                 tangent[k] = (
@@ -1335,6 +1447,19 @@ class TrialLineSearchAlgo:
                                 work -= (
                                     normal[k] * (fn + damping) + tangent[k] * scale
                                 ) * tangent_velocity[k]
+                            if form == 2:
+                                history_force = T.alloc_local((3,), "float32")
+                                fb_force = T.alloc_local((3,), "float32")
+                                st = T.alloc_local((2,), "float32")
+                                for k in T.unroll(3):
+                                    history_force[k] = self.plane.state[0,vertex,k,w]
+                                for j in T.unroll(2):
+                                    st[j] = self.plane.tangent_compliance[0,vertex,j,w]
+                                projected_force(normal,slip,history_force,depth,self.plane.table[w,0,10]*self.plane.depth[0,vertex,w],kn,mu,fb_force,2,self.plane.compliance[0,vertex,w],st)
+                                recovered = project_recovered_force(normal,mu,fb_force)
+                                work = 0.0
+                                for k in T.unroll(3):
+                                    work -= (fb_force[k]+T.if_then_else(recovered>0 and ns<0,-self.plane.table[w,0,9]*ns*normal[k],T.float32(0)))*tangent_velocity[k]
                             if sample < 4:
                                 coarse_work += (
                                     amount * self.quadrature[sample, 1] * work

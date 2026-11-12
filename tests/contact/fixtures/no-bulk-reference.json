@@ -1,8 +1,0 @@
-{
-  "note": "Byte-identical source fixture only; no AOT, trajectories or model state.",
-  "original_archive": "/home/harper/Documents/vertex_lab_archive/20261103-contact-cleanup/historical-results.zip",
-  "members": {
-    "results/primal-no-bulk/run.py": "10870d9f5e1b2bb491fb111a69dcd8da93a0159e403cb38acde19b9b70dbc440",
-    "results/vertex-primal-pcg/native_pcg.py": "6411c938f0ca8276ea7def1a0c7a601f56917fd43695f35349e4564f92bbe3fa"
-  }
-}

@@ -258,13 +258,8 @@ class SolverSettings:
     linesearch: bool = False
     dat_max_passes: int = 2
     affine_bodies: bool = False
-    coupled_contact: bool = False
 
     def __post_init__(self):
-        if not isinstance(self.coupled_contact, bool):
-            raise ValueError("coupled_contact must be boolean")
-        if self.coupled_contact and self.linesearch:
-            raise ValueError("The coupled FB step cannot use the AL merit line search")
         if self.inner < 1:
             raise ValueError("inner must be positive")
         if (
@@ -313,6 +308,7 @@ class World:
     gravity: gpu.Tensor
     rest: gpu.Tensor
     planes: gpu.Tensor
+    collision_padding: float
     settings: gpu.Tensor
     count: gpu.Tensor
     keys: gpu.Tensor
@@ -387,6 +383,8 @@ class World:
             tri_offsets = tri_inc = component
         header = np.zeros(65, dtype=np.int32)
         header[Field.contact_area_enabled] = int(model.contact.reference_area > 0)
+        header[Field.preserve_contact_force] = int(not model.contact.force_decay)
+        header[Field.contact_normal_form] = ("al", "minmap", "fb").index(model.contact.normal_form)
         header[:4] = [n, int(not model.contact.rigid_dat), 0, 0]
         integers, floats = [], []
         ni, nf = len(header), 0
@@ -454,6 +452,7 @@ class World:
         ni += len(features)
         for field, values in (
             (Field.particle_mass, data.particle_mass),
+            (Field.collision_thickness, data.collision_thickness),
             (Field.old_q, self.target),
             (Field.inertia, self.target),
             (Field.reference, self.target),
@@ -645,7 +644,11 @@ class World:
             model.planes if len(model.planes) else np.zeros((1, 4), np.float32)
         )
         c = model.contact
-        self.settings = tensor(c.packed(), dtype=gpu.float32)
+        self.collision_padding = 2 * float(np.max(tensor(model.data.collision_thickness).numpy(), initial=0))
+        settings = c.packed()
+        settings[1] += self.collision_padding
+        settings[10] += self.collision_padding
+        self.settings = tensor(settings, dtype=gpu.float32)
         self.count = gpu.zeros(3, dtype=gpu.int32, device="cuda")
         self.keys = gpu.full((self.cap, 2), -1, dtype=gpu.int32, device="cuda")
         self.degrees = gpu.zeros(self.n + 1, dtype=gpu.int32, device="cuda")
@@ -857,7 +860,7 @@ class World:
                 )
                 params[:, 3] = depth[planes, vertices]
                 params[:, 4] = table[planes, 10]
-                params[:, 5] = table[planes, 3]
+                params[:, 5] = table[planes, 3] + self.scalars.numpy()[self.header[Field.collision_thickness] + vertices]
                 params[:, 6] = table[planes, 11]
                 added = dict(
                     keys=np.column_stack((-1 - planes, vertices)).astype(np.int32),
@@ -946,7 +949,10 @@ class World:
         if rest_exclusion is not None:
             contact.rest_exclusion = float(rest_exclusion)
         contact.validate()
-        self.settings.copy_(tensor(contact.packed(), dtype=gpu.float32))
+        settings = contact.packed()
+        settings[1] += self.collision_padding
+        settings[10] += self.collision_padding
+        self.settings.copy_(tensor(settings, dtype=gpu.float32))
         self.model.contact = contact
 
     def update_material(
@@ -1148,6 +1154,7 @@ class Simulation:
         """Absolute outer tolerances: force N, torque Nm, AL/anchor gap metres."""
         if self.graph is not None or self.time != 0:
             raise ValueError("Install PCGAlgo before the first step and graph capture")
+        self._validate_solver_configuration((w.model for w in self.worlds), options)
         if self.pcg_options == options and all(
             batch.local_data.material_revisions
             == tuple(w.material_revision for w in batch.worlds)
@@ -1158,28 +1165,31 @@ class Simulation:
         self._rebuild_solver()
         return self
 
+    @staticmethod
+    def _validate_solver_configuration(models, options):
+        models = tuple(models)
+        if any(model.contact.normal_form != "al" for model in models):
+            if options.outer_atol is not None:
+                raise ValueError("Native minmap/FB currently requires the fixed-budget primal solver")
+            if any(model.mpm is not None for model in models):
+                raise ValueError("Native minmap/FB MPM contact is outside the current update")
+        if options.affine_bodies and any(model.mpm is not None for model in models):
+            raise ValueError("MPM currently requires 6D rigid bodies")
+
     def _rebuild_solver(self):
         from vertex_lab.solver.dual_state_step import DualStateSolve, OuterGateAlgo, TrialLineSearchAlgo
         from vertex_lab.solver.pcg_step import PCGAlgo
         from vertex_lab.assembly.bsr.step import AssemblyAlgo
 
-        self.device_run = None
         options = self.pcg_options
-        solve_type = DualStateSolve
-        if options.coupled_contact:
-            from vertex_lab.solver.coupled_contact import CoupledContactSolve
-
-            solve_type = CoupledContactSolve
+        self._validate_solver_configuration((w.model for w in self.worlds), options)
+        self.device_run = None
         local_algorithms, plane_algorithms, contact_algorithms = self._group()
         self.solvers: list[DualStateSolve] = []
         from vertex_lab.model.rigid import AffineBodiesAlgo
         from vertex_lab.model.rigid import RigidBody6DAlgo
 
         body_type = AffineBodiesAlgo if options.affine_bodies else RigidBody6DAlgo
-        if options.affine_bodies and any(
-            world.model.mpm is not None for world in self.worlds
-        ):
-            raise ValueError("MPM currently requires 6D rigid bodies")
         for batch, local, plane, contact in zip(
             self.runtime_batches, local_algorithms, plane_algorithms, contact_algorithms
         ):
@@ -1251,7 +1261,7 @@ class Simulation:
                 )
                 for i, (_, nodes, _) in enumerate(w.tree_specs)
             ]
-            owner = solve_type(
+            owner = DualStateSolve(
                 batch.integration, pcg, assembly, joint, local, plane, contact, body,
                 dat_max_passes=options.dat_max_passes,
                 joint_dat=options.joint_dat,
@@ -1261,6 +1271,9 @@ class Simulation:
                     w.model, assembly.data, pcg.soft_result, contact.mesh_contacts,
                     batch.integration, batch.contact_history, batch.contact_inputs,
                     batch.plane_data, batch.rigid_data, batch.joint_data, local.data, w.initial_dt,
+                    contact_compliance=contact.compliance,
+                    contact_tangent_compliance=contact.tangent_compliance,
+                    contact_area_weight=contact.area_weight,
                 )
             self.solvers.append(owner)
             if options.outer_atol is not None:
@@ -1404,14 +1417,10 @@ class Simulation:
     def capture_run(self, *, controller=None, record=0):
         """Prepare an asynchronous device-owned multi-step graph."""
 
-        if self.pcg_options.coupled_contact:
-            raise ValueError("Coupled contact reference requires eager execution")
         return DeviceRunAlgo(self, controller=controller, record=record)
 
     def enable_graph(self):
         """Capture complete fixed steps without changing persistent state."""
-        if self.pcg_options.coupled_contact:
-            raise ValueError("Coupled contact reference requires eager execution")
         if self.device_run is not None:
             raise RuntimeError("Device graph already owns this simulation")
         graph = gpu.Graph()
@@ -1423,10 +1432,11 @@ class Simulation:
         """Explicit topology/material replacement; history cold-starts in that world."""
         if model.length_unit != self.length_unit:
             raise ValueError("Replacement model must preserve Simulation length unit")
+        models = [world.model for world in self.worlds]
+        models[index] = model
+        self._validate_solver_configuration(models, self.pcg_options)
         mpm = model.mpm
         if mpm is not None:
-            if self.pcg_options.affine_bodies:
-                raise ValueError("MPM currently requires 6D rigid bodies")
             if self.substeps != 1:
                 raise ValueError("MPM requires substeps=1")
             if any(

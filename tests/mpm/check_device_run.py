@@ -20,7 +20,7 @@ from vertex_lab.model.particles import (
     MPMSand,
     MPMSettings,
 )
-from vertex_lab.model.scene import Model
+from vertex_lab.model.scene import Model, ContactSettings
 from vertex_lab.model.body_model import BodyModel
 from vertex_lab.solver.runtime import Simulation
 import trimesh
@@ -38,7 +38,7 @@ def make_scene():
         obstacle.vertices, obstacle.faces, 1.0, inertia, mode="static",
         translation=np.array([0.3, 0.3, 0.15]), name="rigid_slab",
     )
-    model = Model.mesh([], bodies=[body])
+    model = Model.mesh([], bodies=[body], contact=ContactSettings(normal_form="al"))
     model.add_mpm(mpm, surface.vertices, surface.faces)
     return Simulation([model], dt=settings.dt, sweeps=2), mpm
 

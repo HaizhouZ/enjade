@@ -18,6 +18,19 @@ def quaternion_matrix(q, R):
 
 
 @T.macro
+def pose_matrix(Pose, world, body, matrix):
+    if Pose.shape[2] == 12:
+        for i in T.unroll(3):
+            for j in T.unroll(3):
+                matrix[i, j] = Pose[world, body, 3 + 3 * j + i]
+    else:
+        q = T.alloc_local((4,), "float32")
+        for i in T.unroll(4):
+            q[i] = Pose[world, body, 3 + i]
+        quaternion_matrix(q, matrix)
+
+
+@T.macro
 def quaternion_multiply(a, b, q):
     q[0] = a[0] * b[0]
     for i in T.unroll(3):
@@ -134,11 +147,8 @@ def corner_position(Data, Pose, Q, world, slot, corner, vertex, out):
     if Data.shape[1] > 16:
         body = T.int32(Data[world, 16 + corner, slot]) - 1
     if body >= 0:
-        q = T.alloc_local((4,), "float32")
         R = T.alloc_local((3, 3), "float32")
-        for i in T.unroll(4):
-            q[i] = Pose[world, body, 3 + i]
-        quaternion_matrix(q, R)
+        pose_matrix(Pose, world, body, R)
         for i in T.unroll(3):
             out[i] = Pose[world, body, i]
             for j in T.unroll(3):

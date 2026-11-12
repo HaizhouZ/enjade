@@ -15,6 +15,7 @@ from vertex_lab.solver.runtime import Simulation
 def check_concurrent_and_plane():
     # Independent batch WHILE handles coexist in a multi-stream captured graph.
     m, _ = build("free_flyer_drop")
+    m.contact.normal_form = "al"  # This test exercises the AL outer gate.
     s = Simulation(
         [m.clone() for _ in range(4)],
         dt=1 / 120,
@@ -59,6 +60,7 @@ if "--concurrent-worker" in sys.argv:
 
 for graph in (False, True):
     m, _ = build("free_flyer_drop")
+    m.contact.normal_form = "al"  # This test exercises the AL outer gate.
     s = Simulation([m], dt=1 / 120, sweeps=20)
     s.install_pcg(SolverSettings(inner=5, residual_forwarding=True, outer_atol=1e-3))
     if graph:
@@ -73,6 +75,7 @@ for graph in (False, True):
 # Very strict tolerance must reproduce the fixed maximum, including RF history.
 def trajectory(gated):
     m, _ = build("two_gripper_grasping")
+    m.contact.normal_form = "al"
     s = Simulation([m, m], dt=1 / 120, sweeps=4)
     s.install_pcg(SolverSettings(
         inner=5, residual_forwarding=True,

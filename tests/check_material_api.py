@@ -39,6 +39,7 @@ class ShellApiChecks(unittest.TestCase):
 
     def test_physical_compilation(self):
         m = self.material.create_model(self.q, self.faces, pinned_vertices=[0])
+        np.testing.assert_allclose(_host(m.data.collision_thickness), 0.005)
         # Surface density is 1kg/m²; two triangles put 2/3kg at each corner.
         np.testing.assert_allclose(
             _host(m.data.particle_mass), [4 / 3, 2 / 3, 2 / 3, 4 / 3]
@@ -122,6 +123,7 @@ class ShellApiChecks(unittest.TestCase):
         self.assertEqual(ShellMaterial(**params), self.material)
         m = self.material.create_model(self.q, self.faces)
         cm = m.to_length_unit("cm")
+        np.testing.assert_allclose(_host(cm.data.collision_thickness), 0.5)
         np.testing.assert_array_equal(
             _host(cm.data.particle_mass), _host(m.data.particle_mass)
         )
@@ -142,6 +144,26 @@ class ShellApiChecks(unittest.TestCase):
             self.assertEqual(actual.keys(), expected.keys())
             for key, value in expected.items():
                 np.testing.assert_array_equal(_host(actual[key]), _host(value))
+
+    def test_shell_collision_thickness_cannot_be_disabled(self):
+        with self.assertRaisesRegex(ValueError, "require collision_thickness"):
+            Model.mesh(self.q, self.faces)
+        with self.assertRaisesRegex(ValueError, "half-thickness must be positive"):
+            Model.mesh(self.q, self.faces, collision_thickness=0)
+        m = self.material.create_model(self.q, self.faces)
+        m.data.collision_thickness[:] = 0
+        with self.assertRaisesRegex(ValueError, "half-thickness must be positive"):
+            m.validate()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "zero-shell.npz"
+            m.save(path)
+            with self.assertRaisesRegex(ValueError, "half-thickness must be positive"):
+                Model.load(path)
+            with np.load(path) as archive:
+                arrays = {k: archive[k] for k in archive.files if k != "collision_thickness"}
+            np.savez_compressed(path, **arrays)
+            with self.assertRaisesRegex(ValueError, "half-thickness must be positive"):
+                Model.load(path)
 
     def test_material_validation(self):
         for p in (

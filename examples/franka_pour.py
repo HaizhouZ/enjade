@@ -186,6 +186,7 @@ def make_scene(frames=260, steps_per_frame=4, motion="kinematic"):
         joints=joints,
         inner=5,
         contact=ContactSettings(
+            normal_form="al",
             radius=0.0005,
             margin=0.003,
             stiffness=1e4,

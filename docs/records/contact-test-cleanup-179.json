@@ -1,0 +1,467 @@
+{
+  "deleted": [
+    {
+      "path": "tests/contact/slip_followup.py",
+      "sha256": "05b751d20f3df7d3301ff738f6aeb620cb2501db34a64fd739975c824a8131e8"
+    },
+    {
+      "path": "tests/contact/normal_weak_regularization.py",
+      "sha256": "f5377a7e0f0a3d9d3e122eaa566b62278058e6196cb83f9a78b6236b9b6b582e"
+    },
+    {
+      "path": "tests/contact/separation_convergence.py",
+      "sha256": "71156afea1cf9c5ec0854695d8d38bd8b5554ca14f91644a6b8ba24f6c08a2ce"
+    },
+    {
+      "path": "tests/contact/clamp_stage_trace.py",
+      "sha256": "9343363d28bacc8f600f61c535ff578bfe48f987b3f371fec609349f751a145c"
+    },
+    {
+      "path": "tests/contact/clamp_reason.py",
+      "sha256": "33ab13a5bace1b000c01e083520f436d16aa3ecc36b6af64664ed18f6db81509"
+    },
+    {
+      "path": "tests/contact/clamp_pressure_trial.py",
+      "sha256": "5596462743ce7d019e5bce5c8de30520279163f12f6db6f250b46623f074899c"
+    },
+    {
+      "path": "tests/contact/edge_step.py",
+      "sha256": "e0bf32c66031aff877474fc49bea66f2b4f53a0525847f3496fe5ba40fc511ac"
+    },
+    {
+      "path": "tests/contact/impact_normal_audit.py",
+      "sha256": "c33d729e53cdf33c7c430adb3443109dea1697b97e57282a0422733cd4eb92d7"
+    },
+    {
+      "path": "tests/contact/warp_contact_law.py",
+      "sha256": "9140b08e3fc5114f0a2e61698668614e869f209fae377b51a8076c122643ee24"
+    },
+    {
+      "path": "tests/contact/run_offset_continuity.py",
+      "sha256": "dbb2fd717f3934be55051ca1005991d03875671d2c8c8f8f17fffdafc84b280c"
+    },
+    {
+      "path": "tests/contact/clamp_fb_radius.py",
+      "sha256": "df2c0a6781e5b4720edb49a4cd3799cd989552c00d809ce980b94ce8712acf10"
+    },
+    {
+      "path": "tests/contact/contact_continuity.py",
+      "sha256": "8eff1fefc5e596e597b259cd9598d3c0f6565205877e67ac952edc0854297589"
+    },
+    {
+      "path": "tests/contact/warp_geometry_response.py",
+      "sha256": "841b81d4520de89d95c7e0d793e689da3fb12f02245a34c364bf76e32ce80116"
+    },
+    {
+      "path": "tests/contact/heavy_support.py",
+      "sha256": "4207dc06f066e1d04622574ab3e7b8037f82b2173f14d7d21ea6e4f94c5e2049"
+    },
+    {
+      "path": "tests/contact/impact_separation.py",
+      "sha256": "bb723729fccda6a7b329d51444935914cbacd9ba0af075072f76f70760661ec5"
+    },
+    {
+      "path": "tests/contact/check_contact_work.py",
+      "sha256": "31a5c05a63812315c38dd48bb913ac6ff064d177c290b4d86eea06bcbbae8eda"
+    },
+    {
+      "path": "tests/contact/normal_work_clipping.py",
+      "sha256": "03dd525c5694fc79fbf3b3655f4b6b8e7d3958e353b2695b049eafa0365ab62b"
+    },
+    {
+      "path": "tests/contact/recovery_linesearch.py",
+      "sha256": "5890a37b567981e7b62904545af81f15bd53f137053cd9763158f346f7c81d87"
+    },
+    {
+      "path": "tests/contact/cap_validation.py",
+      "sha256": "ba2fe19a67eedb9b205442ab2b963222529b31845b1fc2b3243fb5e1d2607421"
+    },
+    {
+      "path": "tests/contact/controller_grasp.py",
+      "sha256": "7d60e170f16adf27e89a932a0a714d30e267b167a5e02f7a95ca93baed2b63d0"
+    },
+    {
+      "path": "tests/contact/run_flag_batch.py",
+      "sha256": "ee583a85f3bbc3e71d7bcd57ccfa3c6583e9f50e3904807e18b9f2e1571ab356"
+    },
+    {
+      "path": "tests/contact/warp_primal.py",
+      "sha256": "c01b3033dd89db66456310953c2bf38df352e94bd2b682dcc35c45b817f82f15"
+    },
+    {
+      "path": "tests/contact/run_diagonal_reproduction.py",
+      "sha256": "c2d493a04c6116924a486f08d4b05e2844807cb63605eea0b6d5331d78f18597"
+    },
+    {
+      "path": "tests/contact/velocity_source.py",
+      "sha256": "d2dd5356eae7905bb1ad556849bf47081d4fc3944875e9d020bb08f77d74a144"
+    },
+    {
+      "path": "tests/contact/response_cap_sweep.py",
+      "sha256": "e4d7761cee7575060aa5d93913d3d762dee0f4d2edf6ddab7ede48bc7d3ec698"
+    },
+    {
+      "path": "tests/contact/quiet_fb_history.py",
+      "sha256": "817ae5902efa9e03a16afdfcfeb9c6153f74f3c8c0167ab2a8aa5c681419ce2b"
+    },
+    {
+      "path": "tests/contact/normal_work_observation.py",
+      "sha256": "52552a64d96f7a8691f84faee947880bb3136115c1e19321a467a5a908d5433a"
+    },
+    {
+      "path": "tests/contact/impact_minmap_gain.py",
+      "sha256": "2530aee4f3aeaa89798ecddb0766d30674e3380ed9dc21024313645fd607880f"
+    },
+    {
+      "path": "tests/contact/clamp_unloading.py",
+      "sha256": "bd895d3480b6893fc9fc7a3e619c7486ed7f08a954778c31e66bcbef909fd169"
+    },
+    {
+      "path": "tests/contact/normal_transfer_audit.py",
+      "sha256": "7f6c70df3c0f53062be99b313b219b147247ed99da6c17fc9ec77c5ca66a0102"
+    },
+    {
+      "path": "tests/contact/run_franka_factor.py",
+      "sha256": "34ebf87fab07f9c18510f8d9a66c6c91700289e9701885a9511682715a6188cf"
+    },
+    {
+      "path": "tests/contact/clamp_tangent_metric.py",
+      "sha256": "4f1fba7f548a59586df40ada68affd6df0584f5b95fb045598d9004ad3d5df88"
+    },
+    {
+      "path": "tests/contact/anchor_activation.py",
+      "sha256": "88258c63e908900a941dca65da493a8d38f80b70becab82926af8e1c4b411e63"
+    },
+    {
+      "path": "tests/contact/response_cap_audit.py",
+      "sha256": "567d500ea751f2f5476a03045a00c7e2b66d308c1cb0dd50d62f50f8b663ad91"
+    },
+    {
+      "path": "tests/contact/velocity_convergence.py",
+      "sha256": "6cb4fdb4e342c9e5d122bb7a41742a08fda3860549c3ae311ee88f1d8d54aed5"
+    },
+    {
+      "path": "tests/contact/warp_retained_contact.py",
+      "sha256": "bf17b58997966f51994ac4fa992cca149f9470c9c9a4d471efb268aa112b1903"
+    },
+    {
+      "path": "tests/contact/run_diagonal_planes.py",
+      "sha256": "f5e9cb97598b1c949b9e28c02f1351587868bfe717198e01abc96874921953b0"
+    },
+    {
+      "path": "tests/contact/impact_retirement.py",
+      "sha256": "5378293654352efcdf6f68925a296d4243f072066382c54a87034ebc97c5484d"
+    },
+    {
+      "path": "tests/contact/contact_work_observation.py",
+      "sha256": "8511307c2c432cd4a3ce72e9374d6e2704d7303b09a45f31f61a40f68bad0a51"
+    },
+    {
+      "path": "tests/contact/normal_work_factors.py",
+      "sha256": "5eb6f3214ff04bc9a9cd38e5b5f72a4d5a1625582bf8ca0cbfb9f26e6a667264"
+    },
+    {
+      "path": "tests/contact/state_continuation.py",
+      "sha256": "aa21ab1b26abf642738d7a8917811dd3db3e3d2762808ec863aefd83700710ab"
+    },
+    {
+      "path": "tests/contact/run_fba_reproduction.py",
+      "sha256": "b7cc05d1e44313f9052404fb56713ffcae18c38f5d40b5b9ce6f976cf2dbc069"
+    },
+    {
+      "path": "tests/contact/native_response_audit.py",
+      "sha256": "fe059ba2c28c645d9a5400cf820a28fc29a4db865be294f5c072939903cac6f8"
+    },
+    {
+      "path": "tests/contact/plane_merit.py",
+      "sha256": "2d69de30e0a9a0a1140460b548441273ea2d7f0dd9c54022eb55cba41cebee08"
+    },
+    {
+      "path": "tests/contact/franka_contact_factor.py",
+      "sha256": "40136b15b16476dada771144957830251d8318d4827c5a715ca69ee5bead5b7e"
+    },
+    {
+      "path": "tests/contact/franka_grasp_observation.py",
+      "sha256": "d71d87d345c74b03f35e775237e66863c4a328102e33753e643ab6125230373d"
+    },
+    {
+      "path": "tests/contact/clamp_force_balance.py",
+      "sha256": "6a75b30cc96ae525ad0abceab276b3747a5671d7d904958982ceb69f96606f81"
+    },
+    {
+      "path": "tests/contact/velocity_ablation.py",
+      "sha256": "f35f5ff3d510864bb3c8560a00adec5ee71aac382eb2a74c6beeedb5416afd37"
+    },
+    {
+      "path": "tests/contact/native_system_audit.py",
+      "sha256": "9913360b8ea88283459b2b6bdc0887f1e3878887dcb6866bf21c8bfb58cbc996"
+    },
+    {
+      "path": "tests/contact/normal_work_local.py",
+      "sha256": "faaafef3cad41957fe4c6d2132d666ac3b0ef2056206b9095aa5442ed206cce0"
+    },
+    {
+      "path": "tests/contact/franka_frozen_response.py",
+      "sha256": "1fa0bd7350521f7057ee0b02c0683e23ae1bcecfd278a9ba2627c157bf544521"
+    },
+    {
+      "path": "tests/contact/clamp_convergence.py",
+      "sha256": "41ce4a7a269c3cc5376c5bc5e9af549a612ac2831064bf4f031c90f4963663da"
+    },
+    {
+      "path": "tests/contact/edge_onset.py",
+      "sha256": "8534ea469766b8dec64de4d582364d0c7d0ea6eacc23eafae8f5cf182d48d5e9"
+    },
+    {
+      "path": "tests/contact/minmap_proximity.py",
+      "sha256": "2d8675018ae2334516c17ba9476470ac11ca7d89550ce8fafbbeea1cd6aa76ad"
+    },
+    {
+      "path": "tests/contact/fb_frozen_audit.py",
+      "sha256": "1c22f7b4388425c3f215d3cd41cdab4b895d9272dd999d5a8bc547b7805b4853"
+    },
+    {
+      "path": "tests/contact/lift_convergence_audit.py",
+      "sha256": "e10eb5f99c83813177e35f4b40d7a76653a3a6df6325d50b5183b9d28eb52825"
+    },
+    {
+      "path": "tests/contact/clamp_low_scale.py",
+      "sha256": "6e4a397bf641d16a96ca17cba0337385f4ced28fc57a6aa4ca70b6b45044cdc9"
+    },
+    {
+      "path": "tests/contact/clamp_rollout_convergence.py",
+      "sha256": "0485c9d1588d95afd6cb9243546a342314b308f8d54fc4249792c03eb150c260"
+    },
+    {
+      "path": "tests/contact/retained_contact_motion.py",
+      "sha256": "aaaf1f25aed613b56e9846bd171f850701cf8018825bd4eb047d2ce42bbd0ba2"
+    },
+    {
+      "path": "tests/contact/run_no_bulk_row_refresh.py",
+      "sha256": "e3c25d6bc1f4b6875ab633f30d62d603d3708033cff2f2c3f0baa9e908d943a3"
+    },
+    {
+      "path": "tests/contact/quiet_fb_native.py",
+      "sha256": "c0b5339855dd9b6fdb129e3588d6d2ccab2fedd070a0e67057c7ec817dce161f"
+    },
+    {
+      "path": "tests/contact/run_franka_gpu.py",
+      "sha256": "f22904ceda5810591e639d47767b17d32d754231889c22c12be09311dee8b748"
+    },
+    {
+      "path": "tests/contact/pulse_softening.py",
+      "sha256": "c07dc8e6d571dbce36c3943dd783121e87aed40044f0780fd09ff76bac13965d"
+    },
+    {
+      "path": "tests/contact/outer_response_audit.py",
+      "sha256": "82253d67a3315beb11a4adf9809fc688b79675a1b2ca99f0d35d73c6cfd662d6"
+    },
+    {
+      "path": "tests/contact/production_report.py",
+      "sha256": "cf5d5287d190c1bcd220a8a4a4f11d56c7ad8689aec5479506d7cac2397ccc19"
+    },
+    {
+      "path": "tests/contact/edge_tracking.py",
+      "sha256": "4366cbb977615cf17daf80bec782e5846762573fd999e2db8980b7e446068b56"
+    },
+    {
+      "path": "tests/contact/contact_work.py",
+      "sha256": "73d2ba5410aba3cc307cf313fe518619c1fe27569069a63875f7c62661b996a9"
+    },
+    {
+      "path": "tests/contact/impact_normal_gain.py",
+      "sha256": "a03919e2818c8feb9d5fcf039b8ad7045068cd58ffa8ef75788f795aa9651d52"
+    },
+    {
+      "path": "tests/contact/run_interpolated_prior.py",
+      "sha256": "4f8d7e54a1c721307148f7fcb8faeda39f7b10ec508a44fd36a3ede8db6c5216"
+    },
+    {
+      "path": "tests/contact/audit_coupled_metric.py",
+      "sha256": "b55894c3c918d5af84af844d6c353ff3633a13ba9937dda459077bb47a45ef85"
+    },
+    {
+      "path": "tests/contact/audit_discretization.py",
+      "sha256": "d4a3399c1be161135c8003c9836dcaa106045a55bb1fccd057da0204315bab62"
+    },
+    {
+      "path": "tests/contact/physical_fb_matching.py",
+      "sha256": "52e9ff07a864dc68e97f6c4d58ee229042397e0848e8dee914dc86382649d228"
+    },
+    {
+      "path": "tests/contact/quiet_fb_reproduction.py",
+      "sha256": "c7cd366e8e68d8463719994adac09ae3b532f4f2269b55f62d789581dde82ce8"
+    },
+    {
+      "path": "tests/contact/cone_proximity.py",
+      "sha256": "282c7c693adb1a0427732e8d12a8e505bf8278327319ce3afaeda0437ef46d7e"
+    },
+    {
+      "path": "tests/contact/normal_unregularized.py",
+      "sha256": "c6ac5029f4672ece55774cabc6ebd593d2d42c9ae49bce00dfd82e7ec5827bd6"
+    },
+    {
+      "path": "tests/contact/timestep_activation.py",
+      "sha256": "5b97908e2f87bf797349122263688f6ec337bb01c3409b3feba53fc75d889a96"
+    },
+    {
+      "path": "tests/contact/run_al_initial_reproduction.py",
+      "sha256": "f2be2d7faf018707e7f1b8337f663ee95a73370003cee94acf3159d8ddb67e5b"
+    },
+    {
+      "path": "tests/contact/impact_outer_convergence.py",
+      "sha256": "a170daad2740477f9ef8da614d90f381dd0233f097e4b55f935f60b9fc6bca7b"
+    },
+    {
+      "path": "tests/contact/clamp_pressure.py",
+      "sha256": "71f795989879d38e9f5dc61064ced26bfb2e85e3785e562cc8eceb1089ee8124"
+    },
+    {
+      "path": "tests/contact/dat_contact_consistency.py",
+      "sha256": "19f651299cde141f9efab4f6cb04689acfb3d63c221a4a003e472843862275e9"
+    },
+    {
+      "path": "tests/contact/gpu_native_runner.py",
+      "sha256": "ca8c1ac3fa49c18de57a40fede1703c2dae197b32e5868eb36fa663e7359c8ec"
+    },
+    {
+      "path": "tests/contact/plane_capture_oracle.py",
+      "sha256": "b06e8adcf3f8031e5b04992f8d18cde9eb431751a4bf5028d8463aad03c21e2c"
+    },
+    {
+      "path": "tests/contact/activation_onset.py",
+      "sha256": "11fa72f1abc294f428bf4fd79c7c8b920a6f924969a7c5e975c65b926201833d"
+    },
+    {
+      "path": "tests/contact/force_buildup_observation.py",
+      "sha256": "f179d39deb6a7d74ee098500230ee24b2716860b341457bba99d6b57e997060f"
+    },
+    {
+      "path": "tests/contact/run_native_modes.py",
+      "sha256": "7fd48fea069360224634e0a8f0742499c9d47847994ca5ded8058dc495fbed9e"
+    },
+    {
+      "path": "tests/contact/outer_system_observation.py",
+      "sha256": "7f1c77f818a1b461a92e8d8be847c12dfc259d362cfd5d3c37e798d1ae7801bb"
+    },
+    {
+      "path": "tests/contact/velocity_equilibrium.py",
+      "sha256": "72d0e6cd5af1abd32f75b59c9c8303104290b7418547d54d3622b473f2adc265"
+    },
+    {
+      "path": "tests/contact/velocity_components.py",
+      "sha256": "1c9c21349770b8442006a90816300849ee044e29ff4c5d389ef6695e9185f979"
+    },
+    {
+      "path": "tests/contact/warp_native_contact.py",
+      "sha256": "b4feef57259a96efa8957a3f42dbd45c8c33883d69b3f9560e0a03c79ba1fcbc"
+    },
+    {
+      "path": "tests/contact/warp_native_assembly.py",
+      "sha256": "67fa61d431f197b8756116c38563417165d3d06aaafc795c2ca2d369d455b202"
+    },
+    {
+      "path": "tests/check_warp_native_assembly.py",
+      "sha256": "b97e3d23c1689a9da6c42744c08bfe80466d83c20632990b768c93049529f02c"
+    },
+    {
+      "path": "tests/check_warp_primal.py",
+      "sha256": "20be8543db4676097abda21d76cadf483c47e1df1e30096d8bde720ad34f5759"
+    },
+    {
+      "path": "tests/check_warp_contact_rows.py",
+      "sha256": "d7559742ff1cee9899f1716877d829d754e5b8023e27ff245719cc9fa3b775cc"
+    },
+    {
+      "path": "tests/check_normal_work_local.py",
+      "sha256": "64517827001641fd4c1d6a8e65ea78acd6cf447b08d67dd4fd639cf17c077359"
+    },
+    {
+      "path": "tests/check_physical_force_seed.py",
+      "sha256": "246ce2b86129fbf3bc8841eef7930280ba6e38c6579242cfe9c692c066863525"
+    },
+    {
+      "path": "tests/check_normal_stiffness.py",
+      "sha256": "fedceb1949a8a9e7a86f540116a58b0fc613495bfbe198e3a8f03703d86c15c5"
+    },
+    {
+      "path": "tests/check_fb_force_buildup.py",
+      "sha256": "aaa8dacd4e73736a41cfea28ae5e944da6b52ead9f2f2fcd2cd8427546443acf"
+    },
+    {
+      "path": "tests/check_warp_contact_law.py",
+      "sha256": "7315adec48d4e7545098e34e4204fd01134043f6ac72c6846bb69a6160d6c05b"
+    },
+    {
+      "path": "tests/check_normal_work_factors.py",
+      "sha256": "1e68a37d97e5b78eaf2f534226d2df852fe6d9b4875317906aae00e110914577"
+    },
+    {
+      "path": "tests/check_normal_work.py",
+      "sha256": "2e37828b31ab17e323ab0e932d0f461708bc0197bd965545f0b489019cd59c92"
+    },
+    {
+      "path": "tests/check_warp_retained_rows.py",
+      "sha256": "9815a11ea2e44409e73db174ce01370129d6e0a568a4ac9b5f64500a54f46bd3"
+    },
+    {
+      "path": "tests/check_force_buildup.py",
+      "sha256": "df4f78fdab7a474e170ddcd3dbc3dfb3d8c4e7425c2d23a03430cd425045e60a"
+    },
+    {
+      "path": "tests/check_recovery_linesearch.py",
+      "sha256": "846262334e7f783564612053c4271f3c557322b858b260c5c32684964f574fc9"
+    },
+    {
+      "path": "tests/check_normal_work_geometry.py",
+      "sha256": "00952e8cdac87605e245d182972908b8200025c90ee249f82f943ce3562ace06"
+    },
+    {
+      "path": "tests/check_fb_friction_integration.py",
+      "sha256": "51da4e936928325c58ea323fb21e107a447193aee964a97c3ea2ca3eaaa7caa1"
+    },
+    {
+      "path": "tests/contact/fixtures/al-fb-reference.json",
+      "sha256": "750b170015d442569c2a5fbfcdaf27e594dd4cae98511c5f93190c10b8ee2b9d"
+    },
+    {
+      "path": "tests/contact/fixtures/al-fb-reference.zip",
+      "sha256": "591e088a0db9b03789b30421e13d7a818ad73da3c405ace812ed49ef467dc626"
+    },
+    {
+      "path": "tests/contact/fixtures/no-bulk-reference.json",
+      "sha256": "b7a679cbdc11f09cc9afef5cc9191d6ce3861e73133f71554fa6f17f6ac9277e"
+    },
+    {
+      "path": "tests/contact/fixtures/no-bulk-reference.zip",
+      "sha256": "6844a5c399fb0910fbd4146ff51601aa009be1f2f55a9b2ba20ab23ac2e32c68"
+    }
+  ],
+  "status": "complete",
+  "deleted_python_files": 105,
+  "deleted_fixture_files": 4,
+  "retained_contact_python_files": 10,
+  "retained_contact_python_lines": 782,
+  "verification": {
+    "all_src_tests_parse": true,
+    "no_deleted_candidate_imports": true,
+    "normal_formula": true,
+    "production_formula": true,
+    "contact_work": true,
+    "replay": "results/contact-checks/production-update-001/contact-test-cleanup-180",
+    "trajectories": 8,
+    "exact_frozen178_candidates": 5,
+    "exact_repeat_controls": 3,
+    "production_source_and_AOT_unchanged": true,
+    "render_issue": "First batch finished all runs and reports, then exited127 on Qt SVG destructor. Use Agg in native movie helper; offline report rerun exit0."
+  },
+  "restored_production_entries": [
+    {
+      "path": "tests/contact/run_franka_gpu.py",
+      "date": "2026-11-12",
+      "source": "results/contact-checks/production-update-001/current-fb-radius-178/cloth-fb-load80/source-snapshot.zip",
+      "scope": "Native production branch only; frozen inputs and controller; no retired candidate adapters",
+      "reason": "Production replay was incorrectly deleted with unadopted candidates"
+    }
+  ]
+}

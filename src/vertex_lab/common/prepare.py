@@ -158,6 +158,7 @@ class InitializationAlgo:
             data.edge_rest_length,
             data.tet_poses,
             data.particle_mass,
+            data.collision_thickness,
             data.particle_flags,
             data.tri_materials,
             data.tet_materials,
@@ -216,6 +217,8 @@ class InitializationAlgo:
             contact.dat_bound_push,
             contact.swept_prediction,
             contact.reference_area,
+            contact.force_decay,
+            contact.normal_form,
             tuple((j.parent, j.child, j.collide_connected) for j in model.joints),
         )
         words = concatenate(typed)

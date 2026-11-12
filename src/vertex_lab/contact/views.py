@@ -21,6 +21,12 @@ class ShapeStateData:
     radii: Buffer
     triangles: Buffer
 
+    def with_pose(self, pose):
+        state = type(self)()
+        state.__dict__.update(self.__dict__)
+        state.pose = pose
+        return state
+
     @classmethod
     def from_packed(
         cls,
@@ -269,7 +275,7 @@ class PrimitiveGeometryAlgo:
         from vertex_lab.common.views import leading_slice, local_arrays
         from vertex_lab.contact.geometry import closest_triangle
         from vertex_lab.contact.geometry import pair_distance
-        from vertex_lab.model.body_math import quaternion_matrix
+        from vertex_lab.model.body_math import pose_matrix, inverse_frame
 
         ids, weights, normal = (
             result_geometry.ids,
@@ -290,8 +296,8 @@ class PrimitiveGeometryAlgo:
         meta = I[Field.shape_geometry]
         Pose = view(
             BodyPose,
-            (1, BodyPose.shape[1], 7),
-            offset=w * BodyPose.shape[1] * 7,
+            (1, BodyPose.shape[1], BodyPose.shape[2]),
+            offset=w * BodyPose.shape[1] * BodyPose.shape[2],
             dtype="float32",
         )
         Positions = view(Q, (1, Q.shape[0], 3), dtype="float32")
@@ -331,15 +337,21 @@ class PrimitiveGeometryAlgo:
             shape = a if side == 0 else b
             if shape >= 0:
                 body = Shapes[shape, 1]
-                quat = T.alloc_local((4,), "float32")
-                R = T.alloc_local((3, 3), "float32")
-                for k in T.unroll(4):
-                    quat[k] = Pose[0, body, 3 + k]
-                quaternion_matrix(quat, R)
+                R, inverse = local_arrays(2, (3, 3))
+                pose_matrix(Pose, 0, body, R)
+                if Pose.shape[2] == 12:
+                    valid = T.alloc_local((1,), "int32")
+                    inverse_frame(R, inverse, valid)
+                    if valid[0] == 0:
+                        status[0] = 3
+                else:
+                    for i in T.unroll(3):
+                        for j in T.unroll(3):
+                            inverse[i, j] = R[j, i]
                 for k in T.unroll(3):
                     points[side, k] = 0
                     for j in T.unroll(3):
-                        points[side, k] += R[j, k] * (
+                        points[side, k] += inverse[k, j] * (
                             result[0, 0, 1 + 3 * side + j] - Pose[0, body, j]
                         )
         if key is None:

@@ -1,9 +1,0 @@
-{
-  "note": "Byte-identical historical source inputs for the explicitly allowlisted reproduction entry. No binaries, model state or trajectories. Not a production implementation.",
-  "original_archive": "/home/harper/Documents/vertex_lab_archive/20261103-contact-cleanup/historical-results.zip",
-  "members": {
-    "results/fb-native-lifecycle/native_stiffness.py": "238aa000236aa32ff484e4e9a094a46d38c539445224a32b6a7afdcd9b37963d",
-    "results/fb-native-lifecycle/run.py": "073ea2954d23d7e6fb945ba491486ab323c1fa4a18b0088a485f448059437908",
-    "results/fb-native-lifecycle/minmap.py": "cbf1910c2b831777ef1d2460a23b03cabfc68eb64003db73ca01da2898a3822a"
-  }
-}

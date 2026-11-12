@@ -477,7 +477,7 @@ class JointBlockStep:
                                 normal[k] = self.candidates.Geometry[w, pair, k]
                         else:
                             plane = (entry - 4 * count) // n
-                            gap = -self.plane_table[w, plane, 7]
+                            gap = -self.plane_table[w, plane, 7] - self.integration.scalars[w, integers[Field.collision_thickness] + selected_a]
                             for k in T.unroll(3):
                                 normal[k] = self.plane_table[w, plane, k]
                                 gap += (
@@ -594,7 +594,9 @@ class JointBlockStep:
                                 * scalars[shape_data + 5 + 3 * j]
                             )
                         u[j], v[j] = 0.0, 0.0
-                    gap = T.alloc_var("float32", init=-self.plane_table[w, plane, 7])
+                    gap = T.alloc_var("float32", init=-self.plane_table[w, plane, 7]
+                        - scalars[integers[Field.collision_thickness]
+                            + integers[integers[geometry + ShapeField.proxies] + shape]])
                     for i in T.unroll(3):
                         point = T.alloc_var("float32", init=state[i])
                         for j in T.unroll(3):

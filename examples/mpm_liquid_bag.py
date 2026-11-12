@@ -69,6 +69,7 @@ def make_scene(*, sweeps=20, inner=5):
     ]
     bag, faces, rim = revolved_surface(profile)
     contact = ContactSettings(
+        normal_form="al",
         radius=0.0005,
         margin=0.005,
         friction=0.0,

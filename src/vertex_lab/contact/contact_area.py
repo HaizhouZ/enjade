@@ -14,7 +14,7 @@ from vertex_lab.common import runtime as gpu
 from vertex_lab.contact.data import ContactHistoryData
 from functools import partialmethod
 from vertex_lab.common.views import leading_slice, local_arrays, view
-from vertex_lab.contact.geometry import pair_geometry
+from vertex_lab.contact.geometry import pair_geometry, transform_point
 from vertex_lab.contact.views import (
     PrimitiveGeometryAlgo,
     ContactGeometryData,
@@ -22,7 +22,7 @@ from vertex_lab.contact.views import (
     packet4,
 )
 from vertex_lab.common.math import dot, sym_index
-from vertex_lab.contact.response import projected_force, warmstart_force
+from vertex_lab.contact.response import projected_force, warmstart_force, contact_frame
 from vertex_lab.model.body_math import quaternion_matrix, relative_position
 
 if TYPE_CHECKING:
@@ -53,6 +53,8 @@ class ContactAlgo(PrimitiveGeometryAlgo):
     plane_count: int
     local_n: int
     local_capacity: int
+    compliance: gpu.Tensor | Buffer
+    tangent_compliance: gpu.Tensor | Buffer
     inputs: gpu.Tensor | Buffer
     response: gpu.Tensor | Buffer
     trial_pose: gpu.Tensor | Buffer
@@ -67,7 +69,7 @@ class ContactAlgo(PrimitiveGeometryAlgo):
 
     _aot_variant_state = True
 
-    def __init__(self, worlds=None, *, analytic=None):
+    def __init__(self, worlds=None, *, analytic=None, dofs=0):
         from vertex_lab.contact.data import SearchData
         from vertex_lab.model.body import RigidBodyStateData
         from vertex_lab.solver.data import IntegrationData, AssemblyData
@@ -122,6 +124,8 @@ class ContactAlgo(PrimitiveGeometryAlgo):
         )
         self.response = T.Tensor((self._worlds, 5, self._cap), "float32")
         self.inputs = T.Tensor((self._worlds, self._cap, 20), "float32")
+        self.compliance = T.Tensor((self._worlds, self._cap), "float32")
+        self.tangent_compliance = T.Tensor((self._worlds, self._cap, 2), "float32")
         self.trial_pose = T.Tensor(
             (pose_worlds, pose_bodies, pose_fields), "float32"
         )
@@ -129,6 +133,220 @@ class ContactAlgo(PrimitiveGeometryAlgo):
         if analytic is not None:
             self.jobs = Var("jobs", "int32")
 
+
+    @partialmethod
+    @T.macro
+    def normal_compliance(self, world, ids, weights, normal, points, material, dofs):
+        """Merge equal solve-DOF columns before reducing J diag(B)^-1 J^T."""
+        soft = (
+            self.integration.integers[world, Field.soft_vertex_count]
+            if dofs else self.integration.trial.shape[1]
+        )
+        bases = T.alloc_local((4,), "int32")
+        jac = T.alloc_local((4, max(3, dofs)), "float32")
+        widths = T.alloc_local((4,), "int32")
+        for c in T.unroll(4):
+            bases[c] = -1
+            widths[c] = 3
+            for j in T.unroll(max(3, dofs)):
+                jac[c, j] = 0.0
+            if ids[c] >= 0:
+                if ids[c] < soft:
+                    bases[c] = 3 * ids[c]
+                    for j in T.unroll(3):
+                        jac[c, j] = weights[c] * normal[j]
+                elif dofs:
+                    body = self.integration.integers[
+                        world, self.integration.integers[world, Field.vertex_body] + ids[c]
+                    ]
+                    bases[c] = 3 * soft + dofs * body
+                    widths[c] = dofs
+                    if dofs == 6:
+                        for j in T.unroll(3):
+                            a, b = (j + 1) % 3, (j + 2) % 3
+                            jac[c, j] = weights[c] * normal[j]
+                            jac[c, 3 + j] = weights[c] * (
+                                (points[c, a] - self.body.trial[world, body, a]) * normal[b]
+                                - (points[c, b] - self.body.trial[world, body, b]) * normal[a]
+                            )
+                    else:
+                        for j in T.unroll(12):
+                            coefficient = T.alloc_var("float32", init=0.0)
+                            for k in T.unroll(3):
+                                value = T.alloc_var("float32", init=self.body.basis[world, body, k, j])
+                                for axis in T.unroll(3):
+                                    value += material[c, axis] * self.body.basis[world, body, 3 + 3 * axis + k, j]
+                                coefficient += normal[k] * value
+                            jac[c, j] = weights[c] * coefficient
+        compliance = T.alloc_var("float32", init=0.0)
+        for c in T.unroll(4):
+            unique = T.alloc_var("bool", init=bases[c] >= 0)
+            for prior in T.unroll(c):
+                if bases[prior] == bases[c]:
+                    unique = False
+            if unique:
+                for j in T.unroll(max(3, dofs)):
+                    if j < widths[c]:
+                        coefficient = T.alloc_var("float32", init=0.0)
+                        for other in T.unroll(4):
+                            if bases[other] == bases[c]:
+                                coefficient += jac[other, j]
+                        diagonal = self.assembly_data.bulk_diagonal[world, bases[c] + j]
+                        if diagonal > 0:
+                            compliance += coefficient * coefficient / diagonal
+        return compliance
+
+    def _response_native(self, dofs, analytic):
+        self.__init__(analytic=analytic)
+        bodies, nodes, proxies = T.dynamic("bodies solve_nodes proxies")
+        self.assembly_data.bulk_diagonal = T.Tensor((self._worlds, 3 * nodes), "float32")
+        self.assembly_data.diagnostic = T.Tensor((self._worlds, 3), "int32")
+        self.area_weight = T.Tensor((T.dynamic("area_worlds"), T.dynamic("area_capacity")), "float32")
+        self.body.trial = T.Tensor((self._worlds, bodies, 12 if dofs == 12 else 7), "float32")
+        self.body.points = T.Tensor((proxies, 3, self._worlds), "float32")
+        self.body.basis = T.Tensor((self._worlds, bodies, 12, 12), "float32")
+
+    def _plane_response_native(self, dofs, analytic):
+        from vertex_lab.assembly.data import PlaneStateData
+        self._response_native(dofs, analytic)
+        self.plane_data = PlaneStateData.native(self._worlds, self._n, T.dynamic("planes"), analytic)
+
+    @variants((0, False), (6, False), (6, True), (12, False), (12, True),
+              state=_plane_response_native, bind=True, selected=True)
+    def evaluate_planes(self, dofs, analytic):
+        with T.Kernel(T.ceildiv(self._n, 128), self._worlds, threads=128) as (block, world):
+            v = block * 128 + T.get_thread_binding()
+            if v < self._n:
+                soft = self.integration.integers[world, Field.soft_vertex_count] if dofs else self._n
+                for p in T.serial(self.plane_data.table.shape[1]):
+                    self.plane_data.compliance[p, v, world] = 0.0
+                    for j in T.unroll(2):
+                        self.plane_data.tangent_compliance[p,v,j,world] = 0.0
+                    if self.plane_data.active[p, v, world] != 0:
+                        ids = T.alloc_local((4,), "int32")
+                        weights = T.alloc_local((4,), "float32")
+                        normal = T.alloc_local((3,), "float32")
+                        points = T.alloc_local((4, 3), "float32")
+                        material = T.alloc_local((4, 3), "float32")
+                        point, local = local_arrays(2)
+                        for c in T.unroll(4):
+                            ids[c] = v if c == 0 else -1
+                            weights[c] = T.float32(c == 0)
+                            for k in T.unroll(3):
+                                points[c, k], material[c, k] = 0.0, 0.0
+                        for k in T.unroll(3):
+                            normal[k] = self.plane_data.table[world, p, k]
+                            point[k] = self.integration.trial[world, v, k]
+                            local[k] = 0.0
+                        if dofs:
+                            if v >= soft:
+                                if dofs == 12:
+                                    for k in T.unroll(3):
+                                        local[k] = self.body.points[v - soft, k, world]
+                                if analytic:
+                                    if self.plane_data.state[p, v, 7, world] > 0:
+                                        body = self.integration.integers[world, self.integration.integers[world, Field.vertex_body] + v]
+                                        for k in T.unroll(3):
+                                            local[k] = self.plane_data.state[p, v, 4 + k, world]
+                                        transform_point(self.body.trial, world, body, local, point, dofs == 12)
+                        for k in T.unroll(3):
+                            points[0, k], material[0, k] = point[k], local[k]
+                        compliance = self.normal_compliance(world, ids, weights, normal, points, material, dofs)
+                        if T.isfinite(compliance) and compliance >= 0:
+                            self.plane_data.compliance[p, v, world] = compliance
+                            basis = T.alloc_local((3,3), "float32")
+                            axis = T.alloc_local((3,), "float32")
+                            contact_frame(normal, basis)
+                            for j in T.unroll(2):
+                                for k in T.unroll(3):
+                                    axis[k] = basis[j+1,k]
+                                st = self.normal_compliance(world, ids, weights, axis, points, material, dofs)
+                                self.plane_data.tangent_compliance[p,v,j,world] = st
+                                if not T.isfinite(st) or st < 0:
+                                    T.atomic_or(self.assembly_data.diagnostic[world,0],2)
+                        else:
+                            T.atomic_or(self.assembly_data.diagnostic[world, 0], 2)
+
+    @variants((0, False), (6, False), (6, True), (12, False), (12, True),
+              state=_response_native, bind=True, selected=True)
+    def evaluate_mesh(self, dofs, analytic):
+        jobs = T.min(T.ceildiv(self._cap, 128), T.max(1, 128 // self._worlds))
+        with T.Kernel(jobs, self._worlds, threads=128) as (block, world):
+            soft = self.integration.integers[world, Field.soft_vertex_count] if dofs else self._n
+            for chunk in T.serial(T.ceildiv(T.min(self.integration.status[world, 1], self._cap), jobs * 128)):
+                for lane in T.Parallel(128):
+                    row = (chunk * jobs + block) * 128 + lane
+                    if row < T.min(self.integration.status[world, 1], self._cap):
+                        slot = self.history.rows[world, row]
+                        if slot >= 0:
+                            ids = T.alloc_local((4,), "int32")
+                            weights = T.alloc_local((4,), "float32")
+                            points = T.alloc_local((4, 3), "float32")
+                            material = T.alloc_local((4, 3), "float32")
+                            data = T.alloc_local((16,), "float32")
+                            state = T.alloc_local((4,), "float32")
+                            x, normal = local_arrays(2)
+                            response = T.alloc_local((9,), "float32")
+                            for k in T.unroll(3):
+                                x[k] = 0.0
+                                normal[k] = self.history.state[world, slot, 4 + k]
+                            for c in T.unroll(4):
+                                ids[c] = self.history.ids[world, c, slot]
+                                weights[c] = self.history.weights[world, c, slot]
+                                point, local = local_arrays(2)
+                                for k in T.unroll(3):
+                                    point[k], local[k] = 0.0, 0.0
+                                if ids[c] >= 0:
+                                    for k in T.unroll(3):
+                                        point[k] = self.integration.trial[world, ids[c], k]
+                                    if dofs == 12:
+                                        if ids[c] >= soft:
+                                            for k in T.unroll(3):
+                                                local[k] = self.body.points[ids[c] - soft, k, world]
+                                    if analytic:
+                                        owner = T.int32(self.history.data[world, 16 + c, slot]) - 1
+                                        if owner >= 0:
+                                            for k in T.unroll(3):
+                                                local[k] = self.history.data[world, 20 + 3 * c + k, slot]
+                                            transform_point(self.body.trial, world, owner, local, point, dofs == 12)
+                                    for k in T.unroll(3):
+                                        x[k] += weights[c] * point[k]
+                                for k in T.unroll(3):
+                                    points[c, k], material[c, k] = point[k], local[k]
+                            for k in T.unroll(16):
+                                data[k] = self.history.data[world, k, slot]
+                            for k in T.unroll(3):
+                                data[3 + k] = normal[k]
+                            for k in T.unroll(4):
+                                state[k] = self.history.state[world, slot, k]
+                            area = T.alloc_var("float32", init=1.0)
+                            if self.integration.integers[world, Field.contact_area_enabled] != 0:
+                                area = self.area_weight[world, slot]
+                            compliance = self.normal_compliance(world, ids, weights, normal, points, material, dofs)
+                            self.compliance[world, slot] = area * compliance
+                            for k in T.unroll(9):
+                                response[k] = 0.0
+                            if compliance > 0 and area > 0 and T.isfinite(compliance):
+                                basis = T.alloc_local((3,3), "float32")
+                                axis = T.alloc_local((3,), "float32")
+                                st = T.alloc_local((2,), "float32")
+                                contact_frame(normal, basis)
+                                for j in T.unroll(2):
+                                    for k in T.unroll(3):
+                                        axis[k] = basis[j+1,k]
+                                    st[j] = area*self.normal_compliance(world, ids, weights, axis, points, material, dofs)
+                                    self.tangent_compliance[world,slot,j] = st[j]
+                                    if not T.isfinite(st[j]) or st[j] < 0:
+                                        T.atomic_or(self.assembly_data.diagnostic[world,0],2)
+                                self.evaluate_response_values(
+                                    x, data, state, self.history.state[world, slot, 7], response,
+                                    self.integration.integers[world, Field.contact_normal_form], area * compliance, st,
+                                )
+                                for k in T.unroll(9):
+                                    response[k] *= area
+                            elif not T.isfinite(compliance) or compliance < 0:
+                                T.atomic_or(self.assembly_data.diagnostic[world, 0], 2)
+                            self.publish_contact_inputs(response, world, slot, soft)
 
     @partialmethod
     @T.macro
@@ -145,7 +363,23 @@ class ContactAlgo(PrimitiveGeometryAlgo):
 
     @partialmethod
     @T.macro
-    def stage_response(
+    def stage_response(self, pair, key, distance, w, known_slot=None, support_given=None):
+        # Birth/step entry require physical-radius admission. Once admitted,
+        # retain the row for this timestep; complementarity owns unloading.
+        radius = T.alloc_var("float32", init=self.integration.settings[w, 0])
+        for corner in T.unroll(4):
+            if pair.ids[corner] >= 0:
+                radius += T.abs(pair.weights[corner]) * self.integration.scalars[
+                    w, self.integration.integers[w, Field.collision_thickness] + pair.ids[corner]]
+        admitted = distance <= radius
+        if known_slot is not None:
+            admitted = admitted or self.first == 0
+        if admitted:
+            self.stage_active_response(pair, key, distance, w, known_slot, support_given)
+
+    @partialmethod
+    @T.macro
+    def stage_active_response(
         self, pair, key, distance, w, known_slot=None, support_given=None
     ):
         from vertex_lab.aot.backend import atomic_cas
@@ -372,11 +606,12 @@ class ContactAlgo(PrimitiveGeometryAlgo):
                                         )
                                     )
                         self.area_weight[w, slot] = total
-                        response = T.alloc_local((5,), "float32")
-                        for k in T.unroll(5):
-                            response[k] = self.response[w, k, slot] * total
-                            self.response[w, k, slot] = response[k]
-                        self.publish_contact_inputs(response, w, slot, soft)
+                        if self.integration.integers[w, Field.contact_normal_form] == 0:
+                            response = T.alloc_local((5,), "float32")
+                            for k in T.unroll(5):
+                                response[k] = self.response[w, k, slot] * total
+                                self.response[w, k, slot] = response[k]
+                            self.publish_contact_inputs(response, w, slot, soft)
 
     @partialmethod
     @T.macro
@@ -818,8 +1053,7 @@ class ContactAlgo(PrimitiveGeometryAlgo):
         else:
             slots.mesh_geometry(w, key, ids, weights, normal, distance)
         if status[0] != 3 and (
-            distance[0] < slots.integration.settings[w, 1]
-            or slots.history.state[w, slot, 7] >= EPISODE_THRESHOLD
+            slots.first == 0 or distance[0] < slots.integration.settings[w, 1]
         ):
             if (
                 (status[0] == 2)
@@ -887,7 +1121,11 @@ class ContactAlgo(PrimitiveGeometryAlgo):
     @partialmethod
     @T.macro
     def publish_geometry(self, world, pair, slot, born):
-        rho = self.integration.settings[world, 0]
+        rho = T.alloc_var("float32", init=self.integration.settings[world, 0])
+        for corner in T.unroll(4):
+            if pair.ids[corner] >= 0:
+                rho += T.abs(pair.weights[corner]) * self.integration.scalars[
+                    world, self.integration.integers[world, Field.collision_thickness] + pair.ids[corner]]
         first = self.first
         prior, markers = None, None
         if pair.points is not None:
@@ -965,6 +1203,7 @@ class ContactAlgo(PrimitiveGeometryAlgo):
             first,
             (mu, Settings[world, 4], Settings[world, 6], Settings[world, 7]),
             history,
+            self.integration.integers[world, Field.preserve_contact_force] != 0,
         )
         for k in T.unroll(3):
             history_packet[k] = history[k]
@@ -1006,73 +1245,74 @@ class ContactAlgo(PrimitiveGeometryAlgo):
         Data[world, 14, slot] = Settings[world, 4] * T.max(depth, 0.0)
         Data[world, 15, slot] = rho
 
-        Trial, Response, Pose = self.integration.trial, self.response, self.trial_pose
-        q = view(
-            Trial,
-            (Trial.shape[1], 3),
-            offset=world * Trial.shape[1] * 3,
-            dtype="float32",
-        )
-        x = T.alloc_local((3,), "float32")
-        for k in T.unroll(3):
-            x[k] = 0.0
-        for h in T.unroll(4):
-            if ids[h] >= 0:
-                p = T.alloc_local((3,), "float32")
-                body = T.alloc_var("int32", init=-1)
-                if markers is not None:
-                    body = markers[h] - 1
-                if body >= 0:
-                    quat = T.alloc_local((4,), "float32")
-                    rotation = T.alloc_local((3, 3), "float32")
-                    for k in T.unroll(4):
-                        quat[k] = Pose[world, body, 3 + k]
-                    quaternion_matrix(quat, rotation)
-                    for k in T.unroll(3):
-                        p[k] = Pose[world, body, k]
-                        if local_points is not None:
-                            for j in T.unroll(3):
-                                p[k] += rotation[k, j] * local_points[h, j]
-                else:
-                    for k in T.unroll(3):
-                        p[k] = q[ids[h], k]
-                for k in T.unroll(3):
-                    x[k] += weights[h] * p[k]
-        data = T.alloc_local((16,), "float32")
-        state = T.alloc_local((4,), "float32")
-        for k in T.unroll(3):
-            data[k] = weighted_old[k]
-            data[3 + k] = normal[k]
-            state[k] = history[k]
-        state[3] = stiff
-        for a in T.unroll(3):
-            for j in T.unroll(3):
-                if j >= a:
-                    data[6 + sym_index(a, j, 3)] = normal[a] * normal[j]
-        data[12] = mu
-        data[13] = eta / F[world, layout[Field.dt]]
-        data[14] = Settings[world, 4] * T.max(depth, 0.0)
-        data[15] = rho
-        response = T.alloc_local((5,), "float32")
-        self.evaluate_response_values(x, data, state, history_packet[7], response)
-        if I[world, Field.contact_area_enabled] != 0:
-            for k in T.unroll(5):
-                Response[world, k, slot] = response[k]
-        else:
-            self.publish_contact_inputs(
-                response,
-                world,
-                slot,
-                T.if_then_else(
-                    layout[Field.body_count] > 0,
-                    layout[Field.soft_vertex_count],
-                    Degrees.shape[1] - 1,
-                ),
-                ids,
-                weights,
-                history_packet,
-                outer=data,
+        if I[world, Field.contact_normal_form] == 0:
+            Trial, Response, Pose = self.integration.trial, self.response, self.trial_pose
+            q = view(
+                Trial,
+                (Trial.shape[1], 3),
+                offset=world * Trial.shape[1] * 3,
+                dtype="float32",
             )
+            x = T.alloc_local((3,), "float32")
+            for k in T.unroll(3):
+                x[k] = 0.0
+            for h in T.unroll(4):
+                if ids[h] >= 0:
+                    p = T.alloc_local((3,), "float32")
+                    body = T.alloc_var("int32", init=-1)
+                    if markers is not None:
+                        body = markers[h] - 1
+                    if body >= 0:
+                        quat = T.alloc_local((4,), "float32")
+                        rotation = T.alloc_local((3, 3), "float32")
+                        for k in T.unroll(4):
+                            quat[k] = Pose[world, body, 3 + k]
+                        quaternion_matrix(quat, rotation)
+                        for k in T.unroll(3):
+                            p[k] = Pose[world, body, k]
+                            if local_points is not None:
+                                for j in T.unroll(3):
+                                    p[k] += rotation[k, j] * local_points[h, j]
+                    else:
+                        for k in T.unroll(3):
+                            p[k] = q[ids[h], k]
+                    for k in T.unroll(3):
+                        x[k] += weights[h] * p[k]
+            data = T.alloc_local((16,), "float32")
+            state = T.alloc_local((4,), "float32")
+            for k in T.unroll(3):
+                data[k] = weighted_old[k]
+                data[3 + k] = normal[k]
+                state[k] = history[k]
+            state[3] = stiff
+            for a in T.unroll(3):
+                for j in T.unroll(3):
+                    if j >= a:
+                        data[6 + sym_index(a, j, 3)] = normal[a] * normal[j]
+            data[12] = mu
+            data[13] = eta / F[world, layout[Field.dt]]
+            data[14] = Settings[world, 4] * T.max(depth, 0.0)
+            data[15] = rho
+            response = T.alloc_local((5,), "float32")
+            self.evaluate_response_values(x, data, state, history_packet[7], response)
+            if I[world, Field.contact_area_enabled] != 0:
+                for k in T.unroll(5):
+                    Response[world, k, slot] = response[k]
+            else:
+                self.publish_contact_inputs(
+                    response,
+                    world,
+                    slot,
+                    T.if_then_else(
+                        layout[Field.body_count] > 0,
+                        layout[Field.soft_vertex_count],
+                        Degrees.shape[1] - 1,
+                    ),
+                    ids,
+                    weights,
+                    history_packet,
+                    outer=data,
+                )
 
         for packet in T.unroll(2):
             packet4(
@@ -1235,21 +1475,32 @@ class ContactAlgo(PrimitiveGeometryAlgo):
             packed[4 + h] = Weights[h] if len(Weights.shape) == 1 else Weights[w, h, e]
         for k in T.unroll(3):
             packed[8 + k] = response[k]
-        for j in T.unroll(6):
-            packed[11 + j] = T.ieee_fmaf(
-                response[4],
-                outer[6 + j]
-                if outer is not None
-                else History[w, e, 4 + (0 if j < 3 else 1 if j < 5 else 2)]
-                * History[w, e, 4 + (j if j < 3 else j - 2 if j < 5 else 2)],
-                response[3] if j == 0 or j == 3 or j == 5 else T.float32(0),
-            )
+        if response.shape[0] == 9:
+            for j in T.unroll(6):
+                packed[11+j] = response[3+j]
+        else:
+            for j in T.unroll(6):
+                packed[11 + j] = T.ieee_fmaf(
+                    response[4],
+                    outer[6 + j]
+                    if outer is not None
+                    else History[w, e, 4 + (0 if j < 3 else 1 if j < 5 else 2)]
+                    * History[w, e, 4 + (j if j < 3 else j - 2 if j < 5 else 2)],
+                    response[3] if j == 0 or j == 3 or j == 5 else T.float32(0),
+                )
         for j in T.unroll(17, 20):
             packed[j] = 0.0
         for packet in T.unroll(5):
             for lane in T.vectorized(4):
                 Inputs[w, e, packet * 4 + lane] = packed[packet * 4 + lane]
-        if response[0] != 0 or response[1] != 0 or response[2] != 0:
+        nonzero_curvature = T.alloc_var("bool", init=False)
+        for j in T.unroll(6):
+            nonzero_curvature = nonzero_curvature or packed[11+j] != 0
+        if (
+            response[0] != 0 or response[1] != 0 or response[2] != 0
+            or (self.integration.integers[w, Field.contact_normal_form] != 0
+                and nonzero_curvature)
+        ):
             contributes = T.alloc_var("bool", init=False)
             for corner in T.unroll(4):
                 vertex = T.reinterpret(packed[corner], "int32")
@@ -1332,7 +1583,7 @@ class ContactAlgo(PrimitiveGeometryAlgo):
 
     @partialmethod
     @T.macro
-    def evaluate_response_values(self, x, data, state, episode, result):
+    def evaluate_response_values(self, x, data, state, episode, result, form=0, compliance=0.0, tangent_compliance=None):
         slip, normal, lam, fc = local_arrays(4, (3,), "float32")
         for k in T.unroll(3):
             slip[k] = x[k] - data[k] - 0.0
@@ -1342,18 +1593,26 @@ class ContactAlgo(PrimitiveGeometryAlgo):
         kn = state[3]
         mu = data[12]
         eta = data[13]
-        _, ns = projected_force(normal, slip, lam, depth, data[14], kn, mu, fc)
+        hessian = T.alloc_local((3,3), "float32")
+        _, ns, tangent, normal_k = projected_force(
+            normal, slip, lam, depth, data[14], kn, mu, fc, form, compliance, tangent_compliance, hessian
+        )
         active = dot(fc, normal) > 0
-        # Zero projected force contributes no contact curvature.
+        # New complementarity rows retain their affine normal response until recovery.
         alpha = T.alloc_var("float32")
         beta = T.alloc_var("float32")
-        alpha = T.if_then_else(active and mu > 0, episode * kn, 0.0)
+        alpha = episode * tangent
         beta = episode * (
-            T.if_then_else(active and mu <= 0, kn, 0.0)
+            T.if_then_else(form != 0 or active, normal_k, 0.0) - tangent
             + T.if_then_else(active and ns < 0, eta, 0.0)
         )
-        result[3] = alpha
-        result[4] = beta
+        if result.shape[0] == 5:
+            result[3] = alpha
+            result[4] = beta
+        else:
+            for k in T.unroll(3):
+                for j in T.unroll(k,3):
+                    result[3+sym_index(k,j,3)] = episode*(hessian[k,j]+T.if_then_else(active and ns<0,eta*normal[k]*normal[j],0.0))
         for k in T.unroll(3):
             if active and ns < 0:
                 fc[k] += -eta * ns * normal[k]
@@ -1368,7 +1627,6 @@ class ContactAlgo(PrimitiveGeometryAlgo):
 
 # MotoSim Outer defaults; separate from AVBD's warmstart gamma in Settings[6].
 EPISODE_DECAY = 0.9
-EPISODE_THRESHOLD = 0.01
 
 
 worlds, n, ni, nf = (

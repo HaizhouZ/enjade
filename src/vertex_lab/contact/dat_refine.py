@@ -607,7 +607,7 @@ class DATCandidateDetectionAlgo(DATAcceptanceAlgo, PrimitiveGeometryAlgo):
                         origin[k] = 0
                     rigid_support(shape_state, w, shape, negative, origin, point)
                     shape_direction(shape_state, w, shape, normal, coefficient)
-                    gap = T.alloc_var("float32", init=-T.float32(Table[w, plane, 7]))
+                    gap = T.alloc_var("float32", init=-T.float32(Table[w, plane, 7]) - scalars[integers[Field.collision_thickness] + v])
                     scale = T.alloc_var(
                         "float32", init=scalars[integers[Field.length_scale]]
                     )
@@ -626,7 +626,7 @@ class DATCandidateDetectionAlgo(DATAcceptanceAlgo, PrimitiveGeometryAlgo):
                         t,
                     )
                 else:
-                    budget = T.alloc_var("float32", init=-T.float32(Table[w, plane, 7]))
+                    budget = T.alloc_var("float32", init=-T.float32(Table[w, plane, 7]) - scalars[integers[Field.collision_thickness] + v])
                     closing = T.alloc_var("float32", init=0)
                     curvature = T.alloc_var("float32", init=0)
                     if bodies > 0:
@@ -786,7 +786,7 @@ class DATCandidateDetectionAlgo(DATAcceptanceAlgo, PrimitiveGeometryAlgo):
         for h in T.unroll(4):
             a = T.if_then_else(kind == 0, 0, h // 2)
             b = T.if_then_else(kind == 0, T.min(h + 1, 3), 2 + h % 2)
-            gaps[h] = 0
+            gaps[h] = -F[I[Field.collision_thickness] + ids[a]] - F[I[Field.collision_thickness] + ids[b]]
             publication_scale = T.alloc_var("float32", init=F[I[Field.length_scale]])
             for k in T.unroll(3):
                 publication_scale = T.max(
@@ -841,7 +841,7 @@ class DATCandidateDetectionAlgo(DATAcceptanceAlgo, PrimitiveGeometryAlgo):
             for h in T.unroll(4):
                 a = T.if_then_else(kind == 0, 0, h // 2)
                 b = T.if_then_else(kind == 0, T.min(h + 1, 3), 2 + h % 2)
-                projected[h] = 0
+                projected[h] = -F[I[Field.collision_thickness] + ids[a]] - F[I[Field.collision_thickness] + ids[b]]
                 scales[h] = T.float32(F[I[Field.length_scale]])
                 for k in T.unroll(3):
                     ra = T.float32(F[I[Field.reference] + 3 * ids[a] + k])
@@ -999,7 +999,7 @@ class DATCandidateDetectionAlgo(DATAcceptanceAlgo, PrimitiveGeometryAlgo):
                 b = T.if_then_else(kind == 0, T.min(h + 1, 3), 2 + h % 2)
                 value = T.alloc_var("float32", init=projected[h])
                 if repair:
-                    value = 0
+                    value = -F[I[Field.collision_thickness] + ids[a]] - F[I[Field.collision_thickness] + ids[b]]
                     for k in T.unroll(3):
                         ra = T.float32(F[I[Field.reference] + 3 * ids[a] + k])
                         rb = T.float32(F[I[Field.reference] + 3 * ids[b] + k])
@@ -1223,14 +1223,14 @@ class DATCandidateDetectionAlgo(DATAcceptanceAlgo, PrimitiveGeometryAlgo):
         meta = I[Field.shape_geometry]
         Pose = view(
             BodyPose,
-            (1, BodyPose.shape[1], 7),
-            offset=w * BodyPose.shape[1] * 7,
+            (1, BodyPose.shape[1], BodyPose.shape[2]),
+            offset=w * BodyPose.shape[1] * BodyPose.shape[2],
             dtype="float32",
         )
         Motion = view(
             BodyMotion,
-            (1, BodyMotion.shape[1], 6),
-            offset=w * BodyMotion.shape[1] * 6,
+            (1, BodyMotion.shape[1], BodyMotion.shape[2]),
+            offset=w * BodyMotion.shape[1] * BodyMotion.shape[2],
             dtype="float32",
         )
         shape_state = ShapeStateData.from_packed(
@@ -1294,7 +1294,11 @@ class DATCandidateDetectionAlgo(DATAcceptanceAlgo, PrimitiveGeometryAlgo):
             if b < 0:
                 for k in T.unroll(3):
                     pb[k] = Q[ids[1 + T.min(h, 2)], k] - origin[k]
-            gap = T.alloc_var("float32", init=0)
+            gap = T.alloc_var("float32", init=-F[I[Field.collision_thickness] + ids[0]])
+            if b < 0:
+                gap -= F[I[Field.collision_thickness] + ids[1 + T.min(h, 2)]]
+            else:
+                gap -= F[I[Field.collision_thickness] + ids[2]]
             scale = T.alloc_var("float32", init=F[I[Field.length_scale]])
             for k in T.unroll(3):
                 gap = T.ieee_fmaf(normal[k], pa[k], gap, rounding_mode="rd")

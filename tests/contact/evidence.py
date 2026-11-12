@@ -2,6 +2,8 @@
 from dataclasses import asdict
 import hashlib
 import json
+import os
+import fcntl
 from pathlib import Path
 import sys
 import zipfile
@@ -11,6 +13,56 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def library_signature(path):
+    s = Path(path).stat()
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+
+
+def library_hashes(paths):
+    cache = os.environ.get('VERTEX_EVIDENCE_LIBRARY_CACHE')
+    if not cache:
+        return {str(p): digest(p) for p in sorted(paths)}
+    # One fresh, batch-owned cache; source and AOT never enter this cache.
+    with Path(cache).open('r+') as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        entries = json.load(file)
+        for path in sorted(paths):
+            name = str(path)
+            signature = library_signature(path)
+            if name in entries:
+                if entries[name]['signature'] != signature:
+                    raise RuntimeError(f'Loaded library changed during batch: {name}')
+            else:
+                checksum = digest(path)
+                if library_signature(path) != signature:
+                    raise RuntimeError(f'Loaded library changed while hashing: {name}')
+                entries[name] = dict(signature=signature, sha256=checksum)
+        file.seek(0); json.dump(entries, file); file.truncate()
+        return {str(p): entries[str(p)]['sha256'] for p in paths}
+
+
+def start_library_cache(output):
+    if os.environ.get('VERTEX_EVIDENCE_LIBRARY_CACHE'):
+        return False
+    path = Path(output).resolve() / 'loaded-libraries.json'
+    with path.open('x') as file:
+        file.write('{}')
+    os.environ['VERTEX_EVIDENCE_LIBRARY_CACHE'] = str(path)
+    return True
+
+
+def finish_library_cache():
+    path = Path(os.environ['VERTEX_EVIDENCE_LIBRARY_CACHE'])
+    entries = json.loads(path.read_text())
+    for name, entry in entries.items():
+        if (library_signature(name) != entry['signature'] or digest(name) != entry['sha256']
+                or library_signature(name) != entry['signature']):
+            raise RuntimeError(f'Loaded library changed during batch: {name}')
+    path.with_suffix('.verified.json').write_text(json.dumps(dict(
+        full_content_rechecked=True, libraries=len(entries), cache_sha256=digest(path))))
+    del os.environ['VERTEX_EVIDENCE_LIBRARY_CACHE']
 
 
 class ExperimentRecord:
@@ -35,14 +87,20 @@ class ExperimentRecord:
                     raise RuntimeError(f'Native artifact hash mismatch: {path}')
                 files.add(path)
         # Record the libraries actually mapped into this process as well.
+        mapped = set()
         for line in Path('/proc/self/maps').read_text().splitlines():
             name = line.split()[-1]
             if name.startswith('/') and (name.endswith('.so') or '.so.' in name):
-                files.add(Path(name))
-        self.hashes = {str(p.resolve()): digest(p) for p in sorted(files)}
+                mapped.add(Path(name).resolve())
+        files = {p.resolve() for p in files}
+        self.external_libraries = mapped - files
+        self.hashes = {str(p): digest(p) for p in sorted(files)}
+        self.hashes.update(library_hashes(self.external_libraries))
+        files.update(mapped)
         self.data = dict(schema=2, status='running', argv=sys.argv, executable=sys.executable,
                          artifact_directory=str(library.directory.resolve()),
-                         files=self.hashes, cases=[])
+                         files=self.hashes, cases=[],
+                         library_cache=os.environ.get('VERTEX_EVIDENCE_LIBRARY_CACHE'))
         with zipfile.ZipFile(self.output / 'source-snapshot.zip', 'x', zipfile.ZIP_DEFLATED) as z:
             for path in sorted(files):
                 if path.suffix == '.py' and path.is_relative_to(ROOT):
@@ -98,7 +156,23 @@ class ExperimentRecord:
         return self
 
     def __exit__(self, kind, error, traceback):
-        changed = [p for p, h in self.hashes.items() if not Path(p).exists() or digest(p) != h]
+        external = library_hashes(self.external_libraries)
+        changed = [p for p, h in self.hashes.items() if not Path(p).exists()
+                   or (external[p] if p in external else digest(p)) != h]
+        # The snapshot is the source evidence; completed outputs are not launchers.
+        archived = {}
+        if error is None and not changed:
+            with zipfile.ZipFile(self.output / 'source-snapshot.zip') as snapshot:
+                for source in (Path(p) for p in self.hashes):
+                    if source.suffix != '.py' or not source.is_relative_to(self.output):
+                        continue
+                    member = str(source.relative_to(ROOT))
+                    if snapshot.read(member) != source.read_bytes():
+                        raise RuntimeError(f'Source snapshot mismatch: {source}')
+                    archived[str(source.relative_to(self.output))] = member
+                for source in archived:
+                    (self.output / source).unlink()
+        self.data['archived_output_sources'] = archived
         self.data.update(status='failed' if error or changed else 'complete',
                          error=repr(error) if error else None, changed_files=changed,
                          outputs={str(p.relative_to(self.output)): digest(p)

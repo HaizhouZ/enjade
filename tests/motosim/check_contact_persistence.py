@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-sys.path[:0] = ["src", "tests/performance"]
+sys.path[:0] = ["src", "tests/performance", "tests"]
 import numpy as np
 from contact_response_reference import response_probe
 
@@ -29,118 +29,9 @@ def check(worlds):
 
 
 def check_batch(b):
-    worlds = b.integration.positions.shape[0]
-    slots = b.contact
-    t = vars(slots.history)
-    w = slots.world_group[0]
-    Q = b.integration.positions
-    I = b.integration.integers
-
-    def set_height(value):
-        Q[:, point, 2] = value
-        b.integration.trial[:, point, 2] = value
-
-    # Locate the isolated point and its triangle in model input order.
-    tri = I[0, w.header[Field.surface_tri_indices] :][:3].numpy().astype(np.int64)
-    point = next(v for v in range(4) if v not in tri.tolist())
-    ids = np.r_[point, tri].astype(np.int32)[None]
-    meta = int(I[0, Field.contact_features])
-    face = int(I[0, meta + 1])
-    t["keys"][:, :, 0] = np.array([[point, face]], np.int32)
-    t["ids"][:, :, 0] = ids
-    t["weights"][:, :, 0] = np.array([[1, -0.5, -0.25, -0.25]], np.float32)
-    t["data"][:, 3:5, 0] = np.array([[point, face]], np.int32).view(np.float32)
-    state = t["state"]
-    state[:, 0, 3] = 200
-    state[:, 0, 6] = 1
-    state[:, 0, 7] = 1
-    episode = state[:, 0, 7]
-    t["control"][:, 1] = 1
-    t["previous"][:, 0] = 0
-    t["rows"][:, 0] = 0
-    t["free_count"].fill_(15)
-    t["response_heads"][:, 3 * w.cap] = 0
-    settings = b.integration.settings
-    settings[:, :2] = 0.0005
-    settings[:, 2] = 0.5
-    settings[:, 3] = 0
-    settings[:, 5] = 0
-    settings[:, 4] = 0.95
-    settings[:, 6] = 0.99
-    settings[:, 7] = 100
-    g = slots.search_pages
-    g.Sizes.zero_()
-
-    def refresh(first=0):
-        b.integration.status.zero_()
-        for stage in slots.refresh_calls[int(first)]:
-            stage()
-
-    finish = slots.finish
-
-    refresh(1)
-    np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), 1)
-    np.testing.assert_allclose(state[:, 0, 3].numpy(), 198)
-    finish()
-    refresh()
-    np.testing.assert_allclose(state[:, 0, 3].numpy(), 198)
-    # Only endpoint force renews an existing contact's episode.
-    episode.fill_(0.02)
-    state[:, 0, 2] = 1
-    finish()
-    np.testing.assert_array_equal(episode.numpy(), 1)
-    episode.fill_(0.02)
-    state[:, 0, :3] = 0
-    set_height(0.000501)
-    finish()
-    np.testing.assert_allclose(episode.numpy(), 0.018, rtol=1e-6)
-    set_height(0.003)
-    state[:, 0, :3] = 0
-    episode.fill_(1)
-    if worlds > 1:
-        episode[1:] = 0.0101
-    finish()
-    refresh()
-    expected = np.zeros(worlds, np.int32)
-    expected[0] = 1
-    np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), expected)
-    # Reset one known valid live record, then replay exactly 44 endpoint decays.
-    t["control"][:, 1] = 1
-    b.integration.status[:, 1] = 1
-    t["rows"][:, 0] = 0
-    t["previous"][:, 0] = 0
-    t["free_count"].fill_(15)
-    episode.fill_(1)
-    graph = rt.Graph()
-    with graph.capture():
-        finish()
-    episode.fill_(1)
-    for _ in range(43):
-        graph.replay()
-    refresh()
-    np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), 1)
-    graph.replay()
-    np.testing.assert_allclose(episode.numpy(), 0.9**44, rtol=3e-6)
-    set_height(0.0004)
-    refresh()
-    np.testing.assert_allclose(episode.numpy(), 0.9**44, rtol=3e-6)
-    np.testing.assert_allclose(state[:, 0, 3].numpy(), 198)
-    set_height(0.003)
-    state[:, 0, :3] = 0
-    episode.fill_(1)
-    for _ in range(44):
-        graph.replay()
-    refresh()
-    np.testing.assert_array_equal(b.integration.status[:, 1].numpy(), 0)
-    np.testing.assert_array_equal(t["free_count"].numpy(), 16)
-    np.testing.assert_array_equal(b.integration.status[:, 2].numpy(), 0)
-    return dict(
-        worlds=worlds,
-        retirement_decays=44,
-        warmstart=True,
-        force_only_renewal=True,
-        graph=True,
-    )
+    # Current lifetime is distance-based; reuse the native retirement transition test.
+    from check_contact_retirement import check_batch as check_retirement
+    return check_retirement(b)
 
 
 def check_schur():

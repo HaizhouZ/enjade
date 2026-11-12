@@ -12,7 +12,7 @@ The coupled operator, DAT embedding invariant, dynamic reaction/friction and ful
 
 Current interface: one elastic MPM component with supplied closed material surface, or MPMLiquid with dependent particle contact samples; optional independent FEM and existing BodyModel objects. Native articulated joints may be supplied alongside the body list, using body-local IDs. Their constraints, drives and state remain owned by the existing joint component and participate in the same joint solve. Analytic planes and RF are not exposed by this bridge yet. The demonstrated rigid floor is a closed box mesh. All quantities are SI.
 
-An optional independent metre-unit FEM Model contributes its existing mass, materials and pins to the same solve. Its vertices retain independent DAT ownership; only dependent surface rows are eliminated. See [liquid/bag contract](mpm-liquid-bag.md) for the fluid material and demonstration scope.
+An optional independent metre-unit FEM Model contributes its existing mass, materials and pins to the same solve. Its vertices retain independent DAT ownership; only dependent surface rows are eliminated.
 
 A local PCG proposal must also remain in the positive-determinant domain of the hexahedral energy. Before advancing trial state, uniformly scale the joint correction using the sufficient cell bound in the liquid mathematical reference. Scale independent FEM/rigid corrections consistently. This is a constitutive-domain restriction, separate from collision DAT; do not evaluate log(J) at an inverted trial cell or suppress its failure flag.
 

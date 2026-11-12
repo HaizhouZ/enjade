@@ -6,7 +6,7 @@ from vertex_lab.aot.declarations import variants, export_methods
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import dot, sym_index
 from vertex_lab.common.views import local_arrays
-from vertex_lab.contact.response import projected_force, project_recovered_force
+from vertex_lab.contact.response import projected_force, project_recovered_force, normal_complementarity
 from vertex_lab.contact.geometry import transform_point
 from vertex_lab.contact.data import ContactHistoryData
 from vertex_lab.assembly.data import PlaneStateData
@@ -29,6 +29,7 @@ class ContactRecoveryAlgo:
             W, C, 32 if analytic else 16, finish=True
         )
         self.inputs = T.Tensor((W, C, 20), "float32")
+        self.compliance = T.Tensor((W, C), "float32")
         self.plane = PlaneStateData.native(W, N, P, analytic)
         self.body = RigidBodyStateData.native_pose(
             W, B, 12 if dofs == 12 else 7, trial=True, prior=True
@@ -102,6 +103,7 @@ class ContactRecoveryAlgo:
                             for k in T.unroll(3):
                                 delta[k] = 0.0
                                 normal[k] = self.history.state[w, slot, 4 + k]
+                            depth = T.alloc_var("float32", init=self.history.data[w, 15, slot])
                             for corner in T.unroll(4):
                                 v = T.reinterpret(self.inputs[w, slot, corner], "int32")
                                 if v >= 0:
@@ -136,6 +138,7 @@ class ContactRecoveryAlgo:
                                                     point,
                                                     dofs == 12,
                                                 )
+                                    depth -= self.inputs[w, slot, 4 + corner] * dot(normal, point)
                                     self.point_step(w, v, point, material, dofs, step)
                                     for k in T.unroll(3):
                                         delta[k] += (
@@ -237,8 +240,15 @@ class ContactRecoveryAlgo:
                                 slip[k] = point[k] - previous[k]
                             kn = self.plane.state[p, v, 3, w]
                             mu = self.plane.table[w, p, 8]
-                            depth = self.plane.table[w, p, 3] - dot(normal, point)
-                            fn, ns = projected_force(
+                            depth = (self.plane.table[w, p, 3] + self.integration.scalars[w, self.integration.integers[w, Field.collision_thickness] + v]) - dot(normal, point)
+                            area = T.alloc_var("float32", init=1.0)
+                            if self.integration.integers[w, Field.contact_area_enabled] != 0:
+                                area = self.integration.scalars[w, self.integration.integers[w, Field.contact_area] + v]
+                            st = T.alloc_local((2,), "float32")
+                            hessian = T.alloc_local((3,3), "float32")
+                            for j in T.unroll(2):
+                                st[j] = area*self.plane.tangent_compliance[p,v,j,w]
+                            fn, ns, tangent, response_k = projected_force(
                                 normal,
                                 slip,
                                 lam,
@@ -247,21 +257,25 @@ class ContactRecoveryAlgo:
                                 kn,
                                 mu,
                                 force,
+                                self.integration.integers[w, Field.contact_normal_form],
+                                area * self.plane.compliance[p, v, w],
+                                st, hessian,
                             )
                             active = fn > 0
                             eta = T.if_then_else(
                                 active and ns < 0, self.plane.table[w, p, 9], 0.0
                             )
-                            tangent = T.if_then_else(active and mu > 0, kn, 0.0)
-                            normal_k = T.if_then_else(active, kn, 0.0) + eta
+                            normal_k = T.if_then_else(self.integration.integers[w, Field.contact_normal_form] != 0 or active, response_k, 0.0) + eta
                             nd = dot(normal, step)
                             for k in T.unroll(3):
                                 force[k] -= (
                                     eta * ns * normal[k]
-                                    + tangent * step[k]
-                                    + (normal_k - tangent) * nd * normal[k]
+                                    + eta * nd * normal[k]
                                 )
-                            project_recovered_force(normal, mu, force)
+                            for k in T.unroll(3):
+                                for j in T.unroll(3):
+                                    force[k] -= hessian[k,j]*step[j]
+                            recovered_normal = project_recovered_force(normal, mu, force)
                             for k in T.unroll(3):
                                 self.plane.recovered[p, v, k, w] = force[k]
 

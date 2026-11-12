@@ -106,7 +106,7 @@ def trajectory():
 from vertex_lab.model.mesh import sum_value
 
 
-def build(grid=41, rest_exclusion=0.001, *, material=None):
+def build(grid=41, rest_exclusion=0.001, *, material=None, normal_form=None):
     """All inputs SI; arm and finger masses/inertias come from the derived URDF."""
     robot = load_urdf(
         ASSET,
@@ -124,6 +124,7 @@ def build(grid=41, rest_exclusion=0.001, *, material=None):
         .add_plane("ground")
         .build(
             contact=ContactSettings(
+                normal_form=normal_form if normal_form is not None else ContactSettings().normal_form,
                 radius=0.0005,
                 margin=0.001,
                 friction=1.6,
@@ -213,6 +214,12 @@ def main():
     )
     p.add_argument("--outer", type=int, default=20)
     p.add_argument("--inner", type=int, default=5)
+    p.add_argument(
+        "--normal-form",
+        choices=("fb", "al", "minmap"),
+        default=ContactSettings().normal_form,
+        help="Contact normal formulation (default: %(default)s)",
+    )
     p.add_argument("--no-rf", action="store_true")
     p.add_argument(
         "--outer-atol",
@@ -238,6 +245,8 @@ def main():
     p.add_argument("--dt", type=float, default=1 / 120)
     p.add_argument("--frames", type=int)
     a = p.parse_args()
+    if a.outer_atol is not None and a.normal_form != "al":
+        p.error("--outer-atol requires explicit --normal-form al")
     if (
         a.grid < 2
         or min(a.outer, a.inner) < 1
@@ -255,7 +264,7 @@ def main():
     if material_config.get("schema_version") != 1:
         p.error("Expected shell material config schema_version=1")
     material = ShellMaterial(**material_config["material"])
-    m, meta = build(a.grid, a.rest_exclusion, material=material)
+    m, meta = build(a.grid, a.rest_exclusion, material=material, normal_form=a.normal_form)
     frames = a.frames or int(round(DURATION / a.dt))
     out = a.output
     out.mkdir(parents=True, exist_ok=False)

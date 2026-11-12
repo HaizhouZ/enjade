@@ -112,6 +112,8 @@ class PlaneStoreAlgo:
                     previous_normals=self.data.previous_normals.select(0, index),
                 )
         self.data.table = gpu.empty((batch.size, self.planes, 22), device="cuda")
+        self.data.tangent_compliance = gpu.zeros((self.planes, w.n, 2, batch.size), device="cuda")
+        self.data.compliance = gpu.zeros((self.planes, w.n, batch.size), device="cuda")
         self.data.counts = gpu.zeros((batch.size,), dtype=gpu.int32, device="cuda")
         for index, world in enumerate(batch.worlds):
             world.plane_table = self.data.table[index]

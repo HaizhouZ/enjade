@@ -51,6 +51,9 @@ class TrialLineSearchAlgo:
     integration: IntegrationData
     assembly: AssemblyData
     history: ContactHistoryData
+    contact_compliance: gpu.Tensor
+    contact_tangent_compliance: gpu.Tensor
+    contact_area_weight: gpu.Tensor
     inputs: gpu.Tensor
     plane: PlaneStateData
     body: RigidBodyStateData | None
@@ -68,11 +71,15 @@ class TrialLineSearchAlgo:
 
     def __init__(self, model, assembly, direction, mesh_contacts=False,
                  integration=None, history=None, inputs=None, plane=None, body=None,
-                 joints=None, local=None, dt=None):
+                 joints=None, local=None, dt=None, contact_compliance=None, contact_tangent_compliance=None, contact_area_weight=None):
         self.assembly = assembly
         self.integration = integration
         self.history = history
         self.inputs = inputs
+        self.contact_compliance = contact_compliance
+        self.contact_tangent_compliance = contact_tangent_compliance
+        self.contact_area_weight = contact_area_weight
+        self.quadrature = gpu.tensor(GAUSS, dtype="float32")
         self.plane = plane
         self.body = body if model.bodies else None
         self.joint_data = joints if model.joints else None
@@ -121,7 +128,7 @@ class TrialLineSearchAlgo:
             else nodes
         )
         blocks = (vector_tasks + 127) // 128 + (planes * n + 31) // 32 + 128
-        self.work = gpu.empty((blocks, 10), dtype=self.dtype)
+        self.work = gpu.empty((blocks, 19), dtype=self.dtype)
         self.old_q_offset = int(local.layout[Field.old_q])
         has_joints = bool(self.affine and model.joints)
         if has_joints:
@@ -170,7 +177,6 @@ class TrialLineSearchAlgo:
 
     def _rigid(self):
         # Compile-time quadrature constants, mapped to [0,1]. No online host work.
-        self.quadrature = gpu.tensor(GAUSS, dtype="float32")
         self.call_terms = None
         self.call_finish = (
             programs().solver.soft_linesearch.bind_kernel_rigid_linesearch(self)
@@ -471,6 +477,12 @@ class DualStateSolve:
         self.pcg.initialize()
         if self.joint is not None:
             self.joint.prepare()
+        if self.assembly.data.normal_form:
+            self.assembly.prepare_bulk()
+            if self.body_transition is not None:
+                self.body_transition.call_bulk()
+            for response in self.contact.response_calls[first]:
+                response()
         if self.body_transition is not None:
             self.body_transition.initialize()
         self.assembly()

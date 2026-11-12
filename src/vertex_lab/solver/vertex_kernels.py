@@ -146,7 +146,7 @@ class VertexCompleteAlgo:
                         for k in T.unroll(3):
                             dual_normal[k] = table[world, plane, k]
                             lam[k] = st[k]
-                        penetration = table[world, plane, 3] - dot(dual_normal, point)
+                        penetration = (table[world, plane, 3] + F[world, layout[Field.collision_thickness] + vertex]) - dot(dual_normal, point)
                         offset = (
                             table[world, plane, 10] * depth_history[plane, vertex, world]
                         )
@@ -191,8 +191,8 @@ class VertexCompleteAlgo:
                     plane_data.active,
                     plane_data.depth,
                 )
-                dist = T.alloc_var("float32", init=-table[world, plane, 7])
-                c0 = T.alloc_var("float32", init=table[world, plane, 3])
+                dist = T.alloc_var("float32", init=-table[world, plane, 3] - F[world, layout[Field.collision_thickness] + vertex])
+                c0 = T.alloc_var("float32", init=(table[world, plane, 3] + F[world, layout[Field.collision_thickness] + vertex]))
                 for k in T.unroll(3):
                     old_position = (
                         previous[k]
@@ -200,10 +200,7 @@ class VertexCompleteAlgo:
                         else F[world, layout[Field.old_q] + 3 * vertex + k]
                     )
                     current_position = point[k] if Pose is not None else position[k]
-                    coord = T.if_then_else(
-                        table[world, plane, 15] != 0, old_position, current_position
-                    )
-                    dist += table[world, plane, k] * coord
+                    dist += table[world, plane, k] * current_position
                     c0 -= table[world, plane, k] * old_position
                 contact_eligible = (
                     layout[Field.collision_vertex_mask] == 0
@@ -220,7 +217,7 @@ class VertexCompleteAlgo:
                             and vertex >= layout[Field.soft_vertex_count]
                         )
                     )
-                    and dist < table[world, plane, 14]
+                    and (dist <= 0.0 or (not prediction and was_active != 0))
                 )
                 if live:
                     live_planes[0] += 1
@@ -245,6 +242,7 @@ class VertexCompleteAlgo:
                             table[world, plane, 13],
                         ),
                         st,
+                        layout[Field.preserve_contact_force] != 0,
                     )
                     st[3] = stiff
                     depth_history[plane, vertex, world] = T.max(c0, 0.0)
@@ -499,7 +497,7 @@ class VertexCompleteAlgo:
                                 future = T.alloc_var(
                                     "float32", init=-Table[world, plane, 7]
                                 )
-                                c0 = T.alloc_var("float32", init=Table[world, plane, 3])
+                                c0 = T.alloc_var("float32", init=(Table[world, plane, 3] + F[world, layout[Field.collision_thickness] + v]))
                                 for k in T.unroll(3):
                                     coord = T.if_then_else(
                                         Table[world, plane, 15] != 0,

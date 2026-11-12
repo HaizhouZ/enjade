@@ -79,6 +79,7 @@ def check_lifecycle():
 
 def check_nested_worlds():
     model = cloth(5, height=2, ground=False)
+    model.contact.normal_form = "al"  # Nested adaptive loops use the AL gate.
     reference = Simulation(
         [model.clone(), model.clone()], sweeps=3, substeps=2, cache_capacity=4096
     )

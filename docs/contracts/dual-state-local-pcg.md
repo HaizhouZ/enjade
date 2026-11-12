@@ -1,5 +1,11 @@
 # Dual state with PCG
 
+Production runtime installs `DualStateSolve` directly. The unadopted CPU dense
+`coupled_contact` candidate and its public option are removed. Solver installation
+and world replacement validate supported contact/MPM/outer-gate combinations
+before changing installed settings or worlds; rejection preserves existing state.
+This preflight does not promise rollback after unrelated allocation/build failures.
+
 Models with explicit rigid bodies additionally use the rigid-body lifecycle defined below and the [joint constraints](robot-articulation.md). Prediction, trial update, DAT acceptance and commit invoke that component for poses alongside soft positions. Geometry proxies are not fixed particle targets or independently accepted vertices. The clauses below describe the unchanged soft-only specialization; the rigid extension does not introduce another outer loop.
 
 The existing installer uses the sole [PCG local solve](local-only-pcg.md), authorized2026-10-13. BSR+PCG is the default; independent FEM VBD was removed on 2026-10-14. This document owns the unchanged dual-state lifecycle. RF resets at physical-step entry; an explicit RF-off request changes only history use inside the same PCG.
@@ -7,7 +13,7 @@ The existing installer uses the sole [PCG local solve](local-only-pcg.md), autho
 1. At frame entry initialize anchor and material prior from the previously accepted state. Initialize soft and dynamic ABD trial from the inertial target. This is the sole initialization policy, with no selectable anchor or DAT-clipped initial guess. The existing 6D rigid pose initialization is unchanged. Fixed soft vertices and kinematic rigid bodies retain their prescribed target behavior. No plane-specific initial trial correction is applied.
 2. Bind anchor as current position/reference with displacement trial-anchor. Run the retained dynamic-radius search and the [dual-state DAT acceptance](dual-state-dat-acceptance.md) once, then publish its FP32 fused-multiply-add endpoint to anchor. The first acceptance resets motion coverage; subsequent outer acceptances use retained incremental coverage. DAT's prescribed endpoint is trial, not a separate prescribed target. Every collision-eligible surface soft vertex must also satisfy each analytic plane's geometric half-space throughout this accepted segment. Intersect its mesh DAT fraction with the plane fractions before publishing anchor; this applies to prediction and every outer, including soft-only worlds. Use the existing DAT safety factor, without inflating the geometric plane by the AL contact radius or changing trial/AL. The plane limit may be fused into endpoint publication, with no additional search or launch. An initially infeasible anchor is not repaired by this truncation. Preserve existing surface nonintersection scope; this path does not add the old standalone tetrahedral inversion guard.
 3. At each outer, refresh slot geometry at anchor from the retained DAT candidate queue, then publish native contact incidence; warmstart only on first outer. Search cache preparation is owned by anchor refresh and never by trial/dual publication. Bind trial to current position, Q32 and reference.
-4. Call the local solve with the configured inner budget. When explicitly enabled, [area-weighted contact](contact-area.md) supplies consistently integrated contact forces and curvature at the current outer; its pressure-equivalent history remains owned by contact response. After any line search scales the direction, recover mesh/plane force from the SAME frozen response and relative-point Jacobian: `f-H*J*dx`. Project the recovered force to nonnegative normal and its Coulomb disk. Cache it before trial publication consumes the direction. Accept the displacement into trial, with fixed/massless vertices taking prescribed targets. Publish the recovered force into existing history; preserve native penalty-growth bookkeeping and lifetime rules. A zero force/curvature row stays zero during this writeback but is reevaluated at the next assembly. Do not change physical old position/inertia/material prior. This force-update change is user-authorized2026-11-02; scenario acceptance remains tracked in the coupled-contact record.
+4. Call the local solve with the configured inner budget. When explicitly enabled, [area-weighted contact](contact-area.md) supplies consistently integrated contact forces and curvature at the current outer; its pressure-equivalent history remains owned by contact response. After any line search scales the direction, recover mesh/plane force from the SAME frozen response and relative-point Jacobian: `f-H*J*dx`. Project the recovered force to nonnegative normal and its Coulomb disk. Cache it before trial publication consumes the direction. Accept the displacement into trial, with fixed/massless vertices taking prescribed targets. Publish the recovered force into existing history; preserve native penalty-growth bookkeeping and lifetime rules. A zero force/curvature row stays zero during this writeback but is reevaluated at the next assembly. Do not change physical old position/inertia/material prior.
 5. Advance anchor toward trial through one DAT acceptance. Trial is immutable during DAT. No spring between states and no DAT overwrite of trial.
 6. After the outer budget or explicitly enabled absolute outer convergence, commit anchor and velocity (anchor-old_q)/dt without another dual update. Preserve trial contact histories for original next-step warmstart. At the next frame initialize trial according to step 1. Acceptance is a budgeted result, not a convergence claim.
 
@@ -65,11 +71,11 @@ small fused-world transitions retain their original path. No AL law is changed.
 
 用户要求同一输出帧仅首个小步执行双状态与PCG历史的帧初初始化；后续小步保留trial和PCG历史，anchor从上个小步已提交状态继续，同时重新计算本小步惯性target并更新本步必要的prior、速度和接触几何。关节和接触历史仅在首小步执行帧初衰减，后续小步仍执行必需的关节prior、接触几何及乘子更新；运动学目标仍须按原控制语义更新。每个小步执行其outer和DAT，单小步行为不变。
 
-## Fixed native AL force update (2026-11-05)
-The user fixes the native force update to frozen linear recovery followed by
+## Native AL force update
+Native force update uses frozen linear recovery followed by
 normal/Coulomb projection. It is unconditional for mesh and analytic-plane rows;
 there is no selectable endpoint-force update. History publication reads only the
 recovery output. The normal AL activation at the completed trial remains solely
 a penalty-growth predicate; it must not recompute tangential force or replace
 the recovered history. Warmstart, episode lifetime, DAT and initial state stay
-unchanged. This supersedes experimental labels, not the native step sequence.
+unchanged.

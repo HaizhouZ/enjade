@@ -85,3 +85,15 @@ Candidate filtering may immediately consume its loaded coordinates in the existi
 `joint_dat=True`仅为ABD启用关节块。此开关不关闭动力学中的关节约束。
 `ContactSettings.rigid_dat=False`独立关闭涉及刚体的DAT限制，软体仍处理。
 不保留旧两轮核、旧多block重扫核或兼容选择器；传播上限统一由`dat_max_passes`控制。
+
+### Collision thickness (2026-11-07 user repair)
+Mesh vertices carry nonnegative collision half-thickness in model length units,
+zero by default. It is fixed rest geometry, separate from contact activation
+radius and material coefficients. Each VT/EE cross-side separating constraint
+subtracts both endpoint radii. Plane constraints subtract the vertex radius.
+The existing motion propagation and rigid curvature bounds use this remaining
+clearance. Infeasible starting thickness clearance is not silently repaired.
+Search conservatively includes thickness in addition to its activation/motion
+extent. Physical force rows use distance minus interpolated collision thickness;
+activation radius remains additional clearance. Analytic rigid shape dimensions
+already describe their surface, so added mesh radii default to zero there.

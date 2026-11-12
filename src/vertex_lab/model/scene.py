@@ -60,6 +60,8 @@ class ContactSettings:
     dat_bound_push: float = 8e-7
     swept_prediction: bool = True
     reference_area: float = 0.0
+    force_decay: bool = False
+    normal_form: str = "fb"
 
     def packed(self):
         """Device contact settings, including inherited plane coefficients."""
@@ -81,6 +83,10 @@ class ContactSettings:
         ]
 
     def validate(self):
+        if self.normal_form not in ("al", "minmap", "fb"):
+            raise ValueError("Contact normal_form must be al, minmap or fb")
+        if not isinstance(self.force_decay, (bool, np.bool_)):
+            raise ValueError("Contact force_decay must be boolean")
         if not isinstance(self.capacity, (int, np.integer)):
             raise ValueError(
                 "Contact capacity must be an integer; zero selects automatic sizing"
@@ -144,6 +150,7 @@ class ContactSettings:
 
 
 class ModelData(MeshGeometryData):
+    collision_thickness: np.ndarray | Tensor
     particle_mass: np.ndarray | Tensor
     particle_flags: np.ndarray | Tensor
     tri_materials: np.ndarray | Tensor
@@ -162,12 +169,16 @@ class ModelData(MeshGeometryData):
         tri_indices=None,
         tet_indices=None,
         particle_mass=None,
+        collision_thickness=None,
         particle_flags=None,
         tri_materials=None,
         tet_materials=None,
         edge_bending_properties=None,
     ):
         super().__init__(tri_indices=tri_indices, tet_indices=tet_indices)
+        self.collision_thickness = (np.zeros(len(particle_mass), dtype=np.float32)
+                                    if collision_thickness is None and particle_mass is not None
+                                    else collision_thickness)
         self.particle_mass = particle_mass
         self.particle_flags = particle_flags
         self.tri_materials = tri_materials
@@ -204,6 +215,7 @@ class Model:
 
         result = ModelData(
             particle_mass=concatenate([p.particle_mass for p in parts]),
+            collision_thickness=concatenate([p.collision_thickness for p in parts]),
             particle_flags=concatenate([p.particle_flags for p in parts]),
             tri_indices=indices([p.tri_indices for p in parts]),
             tri_materials=concatenate([p.tri_materials for p in parts]),
@@ -632,6 +644,7 @@ class Model:
         self.rest = concatenate(
             [gpu.zeros((nodes, 3)), vertices, tensor(self.rest, gpu.float32)]
         )
+        self.data.collision_thickness = concatenate([gpu.zeros(offset), self.data.collision_thickness])
         self.data.particle_mass = concatenate(
             [
                 broadcast(mpm.parameters[3:4], offset).view(offset),
@@ -731,6 +744,7 @@ class Model:
         result.data.surface_edge_indices = concatenate(edges)
         result.data.vertex_body = concatenate(owners)
         count = offset - len(self.rest)
+        result.data.collision_thickness = concatenate([tensor(result.data.collision_thickness), gpu.zeros(count)])
         result.data.particle_mass = concatenate(
             [tensor(result.data.particle_mass), gpu.zeros(count, dtype=gpu.float32)]
         )
@@ -762,6 +776,7 @@ class Model:
         from vertex_lab.model.mesh import scale_planes
 
         result.rest = scale_array(result.rest, scale)
+        result.data.collision_thickness = scale_array(result.data.collision_thickness, scale)
         result.planes = scale_planes(result.planes, scale)
         for body in result.bodies:
             body.rescale(scale)
@@ -863,6 +878,7 @@ class Model:
         entries = (
             *((value, float("-inf"), float("inf"), 0) for value in ordinary),
             (data.particle_mass, 0.0, float("inf"), 0),
+            (data.collision_thickness, 0.0, float("inf"), 0),
             (membership, 0.0, 1.0, 1),
             (excluded, 0.0, float(len(self.bodies) - 1), 0),
             (groups, 0.0, float(n - 1), 0),
@@ -893,6 +909,8 @@ class Model:
                     self.soft_vertex_count,
                     minimum,
                 )
+        if self.data.collision_thickness.shape != (n,):
+            raise ValueError("Invalid collision_thickness shape")
         if self.data.particle_mass.shape != (n,):
             raise ValueError("Invalid particle_mass shape")
         if self.data.particle_flags.shape != (n,):
@@ -934,6 +952,23 @@ class Model:
         status, missing_edges = validation.numpy().tolist()
         if status:
             raise ValueError("Invalid model geometry, material, ownership or indices")
+        # Shell surfaces have physical thickness even when loaded from legacy
+        # files. Never silently substitute an infinitely thin collision model.
+        # Tet boundary vertices and rigid proxies already bound solid geometry.
+        def host(value):
+            return value.numpy() if isinstance(value, Tensor) else np.asarray(value)
+
+        shell_vertices = np.setdiff1d(
+            host(data.tri_indices).reshape(-1), host(data.tet_indices).reshape(-1)
+        )
+        if shell_vertices.size and np.any(
+            host(data.collision_thickness)[shell_vertices] <= 0
+        ):
+            raise ValueError(
+                "Shell collision half-thickness must be positive; use "
+                "ShellMaterial.create_model or supply collision_thickness=thickness/2. "
+                "Legacy shell models require explicit physical-thickness migration."
+            )
         self.valid_edge_count = len(data.edge_indices) - missing_edges
 
     def save(self, path):
@@ -969,6 +1004,7 @@ class Model:
                 tri_indices=data["tri_indices"].copy(),
                 tet_indices=data["tet_indices"].copy(),
                 particle_mass=data["particle_mass"].copy(),
+                collision_thickness=data["collision_thickness"].copy() if "collision_thickness" in data else None,
                 particle_flags=data["particle_flags"].copy(),
                 tri_materials=data["tri_materials"].copy(),
                 tet_materials=data["tet_materials"].copy(),
@@ -1028,6 +1064,7 @@ class Model:
         mpm_surface_vertices=None,
         mpm_surface_triangles=None,
         joints=None,
+        collision_thickness=None,
     ):
         q = array(positions, 3)
         tri, tet = array(triangles, 3, np.int32), array(tets, 4, np.int32)
@@ -1040,6 +1077,15 @@ class Model:
         if bending is None:
             bending = (0.0, 0.0) if len(tet) else (1e-4, 0.0)
         n = len(q)
+        if collision_thickness is None:
+            host_tri = tri.numpy() if isinstance(tri, Tensor) else tri
+            host_tet = tet.numpy() if isinstance(tet, Tensor) else tet
+            if np.setdiff1d(host_tri.reshape(-1), host_tet.reshape(-1)).size:
+                raise ValueError(
+                    "Shell meshes require collision_thickness=thickness/2; "
+                    "use ShellMaterial.create_model for physical shell inputs."
+                )
+            collision_thickness = 0.0
         from vertex_lab.common import runtime as gpu
         from vertex_lab.model.mesh import broadcast, pins, tensor
 
@@ -1065,6 +1111,9 @@ class Model:
             else gpu.full(n, float(mass))
             if np.ndim(mass) == 0
             else tensor(mass, gpu.float32),
+            collision_thickness=(gpu.full(n, float(collision_thickness))
+                if np.ndim(collision_thickness) == 0 and not isinstance(collision_thickness, Tensor)
+                else tensor(collision_thickness, gpu.float32)),
             particle_flags=flags,
             tri_indices=tri,
             tri_materials=broadcast([*membrane, 0, 0], len(tri)),
@@ -1087,7 +1136,7 @@ class Model:
         return model
 
 
-def cloth(resolution=9, size=0.24, height=0.2, pinned=True, ground=True):
+def cloth(resolution=9, size=0.24, height=0.2, pinned=True, ground=True, thickness=1e-3):
     from vertex_lab.model.mesh import grid
 
     if resolution < 2 or size <= 0:
@@ -1097,6 +1146,7 @@ def cloth(resolution=9, size=0.24, height=0.2, pinned=True, ground=True):
         q,
         faces,
         mass=0.02 / len(q),
+        collision_thickness=0.5 * thickness,
         pinned=[0, resolution - 1] if pinned else [],
         planes=[(0, 0, 1, 0)] if ground else [],
         name="cloth",

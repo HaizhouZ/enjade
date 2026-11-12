@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
+from vertex_lab.common.fields import Field
 from vertex_lab.solver.data import AssemblyData
 
 
@@ -45,6 +46,7 @@ class AssemblyAlgo:
     call_destinations: Callable[..., None]
     call_references: Callable[..., None]
     call_factors: Callable[..., None]
+    call_bulk: Callable[..., None]
     call_material: Callable[..., None]
     call_contact: Callable[..., None]
     call_body: Callable[..., None]
@@ -73,6 +75,7 @@ class AssemblyAlgo:
         body_dofs=6,
     ):
         self.data = AssemblyData()
+        self.data.normal_form = int(world.header[Field.contact_normal_form])
         self.integration = integration
         self.contact_history = contact_history
         self.contact_inputs = contact_inputs
@@ -190,6 +193,7 @@ class AssemblyAlgo:
             )
         self.data.coefficients = gpu.empty((coefficient_count,), device="cuda")
         self.data.inverse = gpu.empty((n, self.data.body_dofs), device="cuda")
+        self.data.bulk_diagonal = gpu.empty((1, n), device="cuda")
         self.data.rhs = gpu.empty((n,), device="cuda")
         self.data.factors = gpu.empty((32, nt), device="cuda")
         self.data.forces = gpu.empty((12, nt), device="cuda")
@@ -227,6 +231,14 @@ class AssemblyAlgo:
             self.call_emit,
             self.call_order,
         )
+        if self.data.normal_form and self.data.soft:
+            self.call_bulk = programs().assembly.bsr.runtime.bind_kernel_soft_bulk(self, self.tetrahedral)
+
+    def prepare_bulk(self):
+        if self.data.nt:
+            self.call_factors()
+        if self.data.soft:
+            self.call_bulk()
 
     def __call__(self):
         if self.indices_only:
@@ -236,7 +248,7 @@ class AssemblyAlgo:
         if self.data.tasks:
             self.call_destinations()
         self.call_references()
-        if self.data.nt:
+        if self.data.nt and not self.data.normal_form:
             self.call_factors()
         if self.data.tasks:
             self.call_material()

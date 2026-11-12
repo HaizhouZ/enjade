@@ -48,6 +48,7 @@ def make_scene(frames):
     cap = np.array([(rim[0], rim[k], rim[k + 1]) for k in range(1, len(rim) - 1)])
     cavity = trimesh.Trimesh(bag, np.concatenate([faces, cap]), process=False).volume
     contact = ContactSettings(
+        normal_form="al",
         radius=0.0005,
         margin=0.004,
         friction=1.0,

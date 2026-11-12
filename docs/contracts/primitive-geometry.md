@@ -78,3 +78,29 @@ and complete Franka 45x45, 20x5 RF, dt=1/120 trajectories at W1/W8. Compare full
 and stage Nsight measurements on identical builds/inputs; no speed claim follows
 from launch count alone. PCG contact Jacobians must agree when used, without
 folding its separate general per-frame integration into this task.
+
+## Full affine bodies (2026-11-12)
+
+For twelve-coordinate bodies, geometry consumes the actual affine frame and
+increment, with their native strides. Support points use the affine image;
+material witnesses use the inverse frame. Whole-shape DAT bounds the linear
+motion of every material point, without a rigid angular-curvature term.
+
+Sphere/capsule affine images against sphere/capsule images or mesh points,
+edges and whole triangles use a constrained convex closest-point calculation
+inside the same geometry call. It minimizes squared Euclidean distance over
+local balls and bounded axial coordinates (and the mesh simplex). Projected
+accelerated gradient uses a safe operator norm bound and at most 256 iterations.
+Triangle-face normals and capsule-axis/edge cross products provide feasible
+witness seeds and candidate supporting planes. They are accepted only through
+the same distance certificate; no feature is assumed active. The best valid
+support lower bound is retained during the local geometry solve.
+The witness distance and support-plane lower bound certify termination to
+64 FP32 eps times the pair's geometric scale; exhaustion is invalid geometry,
+not a rigid fallback. Overlap/roundoff-zero distance uses the existing
+zero-distance status and retained-normal convention. No GJK, second contact
+lifecycle, CPU solve or geometry-dependent dynamics budget is introduced.
+The existing finite direct-distance calculation remains unchanged for 6D bodies.
+Unsupported affine pair kinds fail explicitly. The affine extension covers
+spheres and capsules; affine cylinder pair distances are not silently evaluated
+with rigid formulas.
