@@ -1,345 +1,203 @@
-"""Offline TileLang compilation, driven by CMake and device-local declarations."""
+"""CuTe native AOT export entry point, invoked only by CMake."""
 from __future__ import annotations
-
 
 import argparse
 import hashlib
+import inspect
 import json
-import multiprocessing
-import os
-import shutil
-import subprocess
 import sys
-import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import get_args
 
-from vertex_lab.aot.declarations import dispatch_key
-from vertex_lab.aot.install import ARTIFACT_ABI, RUNTIME_LIBRARIES
-from vertex_lab.aot.build_runtime import write_manifest
 
-if TYPE_CHECKING:
+def write_changed(path, text):
+    """Keep unchanged inputs' timestamps so CMake can reuse compiled outputs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file() or path.read_text() != text:
+        path.write_text(text)
+
+
+def native_exports(module_name):
+    """Read the owning module's explicit native symbol inventory."""
+    module = import_module("vertex_lab." + module_name)
+    exports = tuple(module.aot_exports())
+    symbols = set()
+    specializations = set()
+    for function, choices, symbol in exports:
+        if not symbol.isidentifier() or symbol in symbols:
+            raise ValueError(f"Invalid or duplicate native symbol: {symbol}")
+        key = (function.__name__, choices)
+        if key in specializations or choices not in function.aot_choices:
+            raise ValueError(f"Duplicate or undeclared specialization: {key}")
+        symbols.add(symbol)
+        specializations.add(key)
+    declared = {
+        (factory.__name__, choices)
+        for factory in vars(module).values()
+        if hasattr(factory, "aot_choices") and factory.__module__ == module.__name__
+        for choices in factory.aot_choices
+    }
+    if specializations != declared:
+        raise ValueError(f"Native exports do not cover declared variants in {module_name}")
+    return exports
+
+
+def runtime_parameters(function):
+    """Describe the native Python loader call using the launch function's types."""
+    import cutlass
+    from cutlass import cute
+    import cuda.bindings.driver as cuda
+    from vertex_lab.aot.declarations import compile_signature
+
+    types = {cute.Pointer: "cute.Pointer", cute.Tensor: "cute.Tensor",
+             cuda.CUstream: "cuda.CUstream", cutlass.Boolean: "bool | cutlass.Boolean"}
+    for scalar in (cutlass.Int32, cutlass.Uint32, cutlass.Int64, cutlass.Uint64):
+        types[scalar] = "int | cutlass." + scalar.__name__
+    for scalar in (cutlass.Float32, cutlass.Float64):
+        types[scalar] = "float | cutlass." + scalar.__name__
+    static = compile_signature(function).parameters
+    signature = inspect.signature(function, eval_str=True)
+    parameters = []
+    for name, parameter in signature.parameters.items():
+        if name in static or name in ("self", "this"):
+            continue
+        annotation = parameter.annotation
+        members = get_args(annotation)
+        if type(None) in members:
+            # The native Python loader retains the original Optional parameter
+            # even when a specialization omits that operand from its C ABI.
+            annotation, = (member for member in members if member is not type(None))
+        if annotation not in types:
+            raise TypeError(f"Missing native ABI type: {function.__name__}.{name}")
+        parameters.append(dict(name=name, type=types[annotation] +
+                               (" | None" if type(None) in members else "")))
+    return parameters
+
+
+def write_manifest(directory, architecture, modules):
+    """Describe linked native modules; this step never invokes the compiler."""
+    from vertex_lab.aot.bindings import write
     from vertex_lab.aot.declarations import Entry
+    from vertex_lab.aot.install import ARTIFACT_ABI
 
-worker_entries: dict[str, Entry]
+    operations, kernels = {}, {}
+    for module_name in sorted(set(modules)):
+        library = directory / (module_name.replace(".", "_") + ".so")
+        contents = library.read_bytes()
+        metadata = dict(file=library.name, bytes=len(contents),
+                        sha256=hashlib.sha256(contents).hexdigest())
+        for function, choices, symbol in native_exports(module_name):
+            operation = module_name + "." + function.__name__
+            entry = Entry(choices, function.aot_policy, operation, function)
+            if operation not in operations:
+                operations[operation] = dict(entry.signature, variants=[])
+            operations[operation]["variants"].append(choices)
+            parameters = runtime_parameters(function)
+            arguments = [parameter["name"] for parameter in parameters]
+            if symbol in kernels:
+                raise ValueError(f"Native symbol exported by multiple modules: {symbol}")
+            kernels[symbol] = dict(metadata, entry=symbol, operation=operation,
+                                   choices=choices, arguments=arguments,
+                                   runtime_arguments=len(arguments), runtime_parameters=parameters)
+    # A partition build remains useful, but cannot masquerade as a full wheel.
+    root = Path(__file__).resolve().parents[1]
+    required_modules = sorted(
+        ".".join(path.relative_to(root).with_suffix("").parts)
+        for path in root.rglob("*.py")
+        if any(line.lstrip().startswith("@variants(") for line in path.read_text().splitlines())
+    )
+    manifest = dict(abi_version=ARTIFACT_ABI, architecture=architecture,
+                    modules=sorted(set(modules)), required_modules=required_modules,
+                    operations=operations, kernels=kernels, runtime_libraries=[])
+    write(manifest, directory)
+    write_changed(directory / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
 
-def dependency_stamp():
-    import tilelang
-    from tilelang.contrib.cc import get_cplus_compiler
-    from tilelang.contrib.nvcc import get_nvcc_compiler
-
-    digest = hashlib.sha256(sys.version.encode())
-    digest.update(tilelang.__version__.encode())
-    for compiler in (get_nvcc_compiler(), get_cplus_compiler()):
-        digest.update(str(Path(compiler).resolve()).encode())
-        digest.update(subprocess.check_output([compiler, "--version"]))
-    roots = (Path(__file__).resolve().parents[1], Path(tilelang.__file__).parent)
-    for root in roots:
-        for path in sorted(
-            p for p in root.rglob("*") if p.suffix in (".h", ".hpp", ".cuh")
-        ):
-            digest.update(str(path.relative_to(root)).encode())
-            digest.update(path.read_bytes())
-    return digest.hexdigest()
-
-
-def initialize_worker(cold):
+def write_declarations(directory, modules=None):
+    """Refresh editor types from declarations without compiling or loading AOT."""
+    from vertex_lab.aot.bindings import stub
     from vertex_lab.aot.declarations import entries
 
-    global worker_entries
-    if cold:
-        import tilelang
-
-        tilelang.disable_cache()
-    worker_entries = {entry.name: entry for entry in entries()}
-
-
-def compile_entry(name, output, architecture, old, reuse, fingerprint_only=False):
-    import tilelang
-
-    from vertex_lab.aot.backend import _compile_flags, _pass_configs
-
-    entry = worker_entries[name]
-    started = time.perf_counter()
-    function, operands = entry.lower()
-    policies = dict(_pass_configs)
-    flags = list(_compile_flags)
-    if entry.policy in ("grouped_jit", "pcg"):
-        policies["tl.disable_thread_storage_sync"] = True
-    if entry.policy == "pcg":
-        flags.append("--maxrregcount=72")
-    metadata = dict(
-        operation=entry.operation,
-        choices=entry.choices,
-        arguments=(
-            list(operands)
-            + [
-                function.buffer_map[p].name if p in function.buffer_map else p.name
-                for p in function.params[len(operands) :]
-            ]
-        )
-        if operands is not None
-        else [
-            function.buffer_map[p].name if p in function.buffer_map else p.name
-            for p in function.params
-        ],
-        runtime_arguments=(len(function.params) - len(operands))
-        if operands is not None
-        else 0,
-        entry=str(function.attrs["global_symbol"]),
-    )
-    fingerprint = hashlib.sha256(
-        (
-            function.script()
-            + str(flags)
-            + str(policies)
-            + architecture
-            + tilelang.__version__
-        ).encode()
-    ).hexdigest()
-    if fingerprint_only:
-        return fingerprint
-    old_path = output / old["file"] if old is not None else None
-    if (
-        reuse
-        and old is not None
-        and old["input_sha256"] == fingerprint
-        and old_path.is_file()
-        and hashlib.sha256(old_path.read_bytes()).hexdigest() == old["sha256"]
-    ):
-        return (
-            old
-            | metadata
-            | {"reused": True, "current_build_seconds": time.perf_counter() - started}
-        )
-    kernel = tilelang.compile(
-        function,
-        target={"kind": "cuda", "arch": architecture},
-        execution_backend="tvm_ffi",
-        compile_flags=flags,
-        pass_configs=policies,
-    )
-    path = output / (entry.name + "-" + fingerprint[:16] + ".so")
-    temporary = path.with_suffix(".building.so")
-    kernel.export_library(str(temporary))
-    os.replace(temporary, path)
-    return metadata | dict(
-        input_sha256=fingerprint,
-        reused=False,
-        file=path.name,
-        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-        bytes=path.stat().st_size,
-        current_build_seconds=time.perf_counter() - started,
-    )
+    operations, kernels = {}, {}
+    for entry in entries(modules):
+        operation = entry.operation
+        if operation not in operations:
+            operations[operation] = dict(entry.signature, variants=[])
+        operations[operation]["variants"].append(entry.choices)
+        metadata = dict(operation=operation, choices=entry.choices,
+                        entry=entry.name, arguments=[], runtime_arguments=0)
+        if hasattr(import_module(entry.factory.__module__), "aot_exports"):
+            parameters = runtime_parameters(entry.factory)
+            metadata.update(runtime_parameters=parameters,
+                            arguments=[parameter["name"] for parameter in parameters],
+                            runtime_arguments=len(parameters))
+        kernels[entry.name] = metadata
+    declaration = stub(dict(operations=operations, kernels=kernels))
+    write_changed(directory / "vertex_lab" / "aot" / "_program_types.pyi",
+                  "# Source declarations only; not proof of a compiled AOT build.\n" + declaration)
 
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--module")
+    parser.add_argument("--modules", nargs="+")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--inventory", action="store_true")
+    mode.add_argument("--manifest", action="store_true")
+    mode.add_argument("--declarations", action="store_true")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--depfile", type=Path)
     parser.add_argument("--architecture", default="sm_89")
-    parser.add_argument("--cold", action="store_true")
-    parser.add_argument("--only", nargs="+")
-    parser.add_argument(
-        "--verify", action="store_true",
-        help="Check current lowered programs against the manifest without writing artifacts",
-    )
-    parser.add_argument(
-        "--jobs",
-        type=int,
-        default=int(os.getenv("CMAKE_BUILD_PARALLEL_LEVEL") or 4),
-    )
     args = parser.parse_args()
-    if args.jobs < 1:
-        parser.error("--jobs must be positive")
-    import tilelang
-
-    from vertex_lab.aot.declarations import entries
-
-    started = time.perf_counter()
-    declared = entries()
-    selected = [
-        e
-        for e in declared
-        if not args.only or e.name in args.only or e.operation in args.only
-    ]
-    if not selected:
-        parser.error("No matching kernel declarations")
-    if args.verify:
-        path = args.output / "manifest.json"
-        if not path.is_file():
-            parser.error(f"Missing manifest: {path}")
-        manifest = json.loads(path.read_text())
-        failures = []
-        if manifest.get("architecture") != args.architecture:
-            failures.append("architecture differs from manifest")
-        if manifest.get("dependencies_sha256") != dependency_stamp():
-            failures.append("compiler or header dependencies differ from manifest")
-        kernels = manifest["kernels"]
-        if not args.only:
-            declared_names = {entry.name for entry in declared}
-            failures.extend(f"obsolete {name}" for name in sorted(kernels.keys() - declared_names))
-        mismatches = []
-        with ProcessPoolExecutor(
-            max_workers=args.jobs,
-            mp_context=multiprocessing.get_context("spawn"),
-            initializer=initialize_worker,
-            initargs=(False,),
-        ) as pool:
-            pending = {}
-            for entry in selected:
-                if entry.name not in kernels:
-                    failures.append(f"missing {entry.name}")
-                else:
-                    future = pool.submit(
-                        compile_entry, entry.name, args.output, args.architecture,
-                        None, False, True,
-                    )
-                    pending[future] = entry
-            for future in as_completed(pending):
-                entry = pending[future]
-                if future.result() != kernels[entry.name]["input_sha256"]:
-                    mismatches.append(entry.name)
-        # Some TileLang symbolic variables retain a name assigned by an earlier
-        # lowering in the worker. Retry each mismatch in a fresh worker before
-        # reporting it: alpha-renaming must not turn an unchanged kernel stale.
-        if mismatches:
-            with ProcessPoolExecutor(
-                max_workers=args.jobs,
-                mp_context=multiprocessing.get_context("spawn"),
-                initializer=initialize_worker,
-                initargs=(False,),
-                max_tasks_per_child=1,
-            ) as pool:
-                pending = {
-                    pool.submit(
-                        compile_entry, name, args.output, args.architecture,
-                        None, False, True,
-                    ): name
-                    for name in mismatches
-                }
-                for future in as_completed(pending):
-                    name = pending[future]
-                    if future.result() != kernels[name]["input_sha256"]:
-                        failures.append(f"stale {name}")
-        for failure in sorted(failures):
-            print(failure, flush=True)
-        print(f"Checked {len(selected)} variants: {len(failures)} discrepancies", flush=True)
-        if failures:
-            raise SystemExit(1)
+    if args.inventory:
+        if bool(args.module) == bool(args.modules):
+            parser.error("--inventory requires either --module or --modules")
+        if args.modules:
+            print(json.dumps({
+                name: [symbol for _, _, symbol in native_exports(name)]
+                for name in dict.fromkeys(args.modules)
+            }))
+        else:
+            for _, _, symbol in native_exports(args.module):
+                print(symbol)
         return
+    if args.output is None:
+        parser.error("--output is required for compilation or manifest generation")
     args.output.mkdir(parents=True, exist_ok=True)
-    path = args.output / "manifest.json"
-    progress_path = args.output / "build-progress.json"
-    previous = (
-        json.loads(path.read_text())
-        if path.exists()
-        else {"kernels": {}, "operations": {}, "dependencies_sha256": None}
-    )
-    progress = json.loads(progress_path.read_text()) if progress_path.exists() else None
-    stamp = dependency_stamp()
-    cold = args.cold or (progress or previous)["dependencies_sha256"] != stamp
-    # Both our reuse and TileLang's cache must honor transitive headers/toolchains.
-    old_entries = previous["kernels"] | (progress["kernels"] if progress else {})
-    old_entries = {
-        dispatch_key(e["operation"], e["choices"]): e for e in old_entries.values()
-    }
-    manifest = dict(
-        abi_version=ARTIFACT_ABI,
-        architecture=args.architecture,
-        dependencies_sha256=stamp,
-        kernels=dict(previous["kernels"]) if args.only else {},
-        operations=dict(previous["operations"]) if args.only else {},
-        runtime_libraries=[],
-    )
-    selected_operations = {entry.operation for entry in selected}
-    declared_names = {entry.name for entry in declared}
-    manifest["kernels"] = {
-        name: entry
-        for name, entry in manifest["kernels"].items()
-        if name in declared_names
-    }
-    declared_operations = {entry.operation for entry in declared}
-    manifest["operations"] = {
-        name: signature
-        for name, signature in manifest["operations"].items()
-        if name in declared_operations and name not in selected_operations
-    }
-    for entry in declared:
-        if entry.operation not in selected_operations:
-            continue
-        manifest["operations"].setdefault(
-            entry.operation, entry.signature | {"variants": []}
-        )["variants"].append(entry.choices)
-    for name in RUNTIME_LIBRARIES:
-        source = Path(tilelang.__file__).parent / "lib" / name
-        target = args.output / name
-        digest = hashlib.sha256(source.read_bytes()).hexdigest()
-        if (
-            not target.exists()
-            or hashlib.sha256(target.read_bytes()).hexdigest() != digest
-        ):
-            temporary = target.with_suffix(".tmp")
-            shutil.copyfile(source, temporary)
-            os.replace(temporary, target)
-        manifest["runtime_libraries"].append(
-            dict(file=name, bytes=target.stat().st_size, sha256=digest)
-        )
-    with ProcessPoolExecutor(
-        max_workers=args.jobs,
-        mp_context=multiprocessing.get_context("spawn"),
-        initializer=initialize_worker,
-        initargs=(cold,),
-    ) as pool:
-        pending = {}
-        for e in selected:
-            key = dispatch_key(e.operation, e.choices)
-            try:
-                old = old_entries[key]
-            except KeyError:
-                old = None
-            future = pool.submit(
-                compile_entry,
-                e.name,
-                args.output,
-                args.architecture,
-                old,
-                not cold,
-            )
-            pending[future] = e
-        for future in as_completed(pending):
-            entry = pending[future]
-            result = future.result()
-            manifest["kernels"][entry.name] = result
-            print(entry.name, "unchanged" if result["reused"] else "built", flush=True)
-            write_manifest(progress_path, manifest)
-    manifest["kernels"] = dict(sorted(manifest["kernels"].items()))
-    available = {
-        dispatch_key(kernel["operation"], kernel["choices"])
-        for kernel in manifest["kernels"].values()
-    }
-    for operation, signature in tuple(manifest["operations"].items()):
-        signature["variants"] = [
-            choices
-            for choices in signature["variants"]
-            if dispatch_key(operation, choices) in available
-        ]
-        if not signature["variants"]:
-            del manifest["operations"][operation]
-    manifest["build_seconds"] = time.perf_counter() - started
-    from vertex_lab.aot.bindings import write
+    if args.declarations:
+        write_declarations(args.output, args.modules)
+        return
+    if args.manifest:
+        if not args.modules:
+            parser.error("--manifest requires --modules")
+        write_manifest(args.output, args.architecture, args.modules)
+        return
+    if not args.module:
+        parser.error("compilation requires --module")
+    # Reject duplicate or stale inventories before any expensive compilation.
+    # Compile the module's declared tuples, never a product of per-axis values.
+    from cutlass import cute
 
-    # A partial build may refresh the global stub only when every declared
-    # variant is actually present, not merely when a previous manifest exists.
-    complete = declared_names == set(manifest["kernels"])
-    write(manifest, args.output, update_stub=complete)
-    write_manifest(path, manifest)
-    progress_path.unlink(missing_ok=True)
-    print(
-        f"Build complete: {len(selected)} variants, {manifest['build_seconds']:.2f}s",
-        flush=True,
-    )
+    exports = native_exports(args.module)
+    module = import_module("vertex_lab." + args.module)
+    for function, choices, symbol in exports:
+        cute.compile(function, *module.aot_arguments(function, choices),
+                     options=f"--gpu-arch {args.architecture} --opt-level 2").export_to_c(str(args.output), symbol)
+    if args.depfile is not None:
+        root = Path(__file__).resolve().parents[1]
+        dependencies = sorted({
+            str(Path(filename).resolve())
+            for module in tuple(sys.modules.values())
+            if (filename := getattr(module, "__file__", None))
+            and Path(filename).resolve().is_relative_to(root)
+        })
+        def escape(path):
+            return str(path).replace("$", "$$").replace("#", "\\#").replace(" ", "\\ ")
+        # The owning module remains stable when specializations are added/removed.
+        # Listing the old per-variant outputs makes Ninja reject the next inventory.
+        args.depfile.write_text(escape(args.output / "codegen.stamp") + ": " +
+                                " ".join(map(escape, dependencies)) + "\n")
 
 
 if __name__ == "__main__":

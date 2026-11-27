@@ -19,7 +19,8 @@ from franka_pour import fk, smooth, body_targets, quat
 from sealed_sand_bag import make_contents
 from vertex_lab.model.robot import load_urdf
 from vertex_lab.model.body_model import BodyModel, rotation
-from vertex_lab.model.mpm_lite import MPMLite, MPMSand, MPMSettings
+from vertex_lab.model.particles import MPMAlgo, MPMSand, MPMSettings
+from mpm_scene import make_mpm_scene
 
 
 def trajectory(t, side):
@@ -192,13 +193,13 @@ def main():
             box("shelf", [0.48, 0.30, 0.025], [0.3, 0.58, 0.2575]),
         ]
     )
-    sim = MPMLite(
+    sim = MPMAlgo(
         q,
         volumes,
         material=MPMSand(),
         settings=MPMSettings(nodes=25, spacing=0.04, dt=1 / 240, sweeps=20, boundary=1),
     )
-    bridge = sim.attach_fem_contact(
+    bridge = make_mpm_scene(sim,
         fem=fem, bodies=bodies, joints=joints, contact=contact, inner=5
     )
     meta = dict(
@@ -208,7 +209,7 @@ def main():
         shell=asdict(shell),
         particles=len(q),
         fem_vertices=len(bag),
-        sand_mass_kg=float(sim.mass.sum().item()),
+        sand_mass_kg=float(sim.mass.numpy().sum()),
         initial_volume_ml=float(volumes.sum() * 1e6),
         inner=5,
         floor_top=0.071,
@@ -229,7 +230,7 @@ def main():
         **{f"faces_{i}": b.triangles for i, b in enumerate(bodies)},
     )
     print("Built", meta, flush=True)
-    sim.enable_graph()
+    bridge.simulation.enable_graph()
     print("Graph captured", flush=True)
     start = time.monotonic()
     qs = []
@@ -272,7 +273,7 @@ def main():
                                 )
                             ),
                         )
-                    sim.step()
+                    bridge.simulation.step()
             s = sim.snapshot()
             x = bridge.fem_positions.cpu().numpy().copy()
             pose = bridge.world.body_pose.cpu().numpy().copy()

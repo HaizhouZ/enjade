@@ -9,6 +9,7 @@ from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING
 
 import numpy as np
+import cuda.bindings.driver as cuda
 import viser
 
 from vertex_lab.aot.dispatch import programs
@@ -193,12 +194,10 @@ class Viewer:
         for i, w in enumerate(self.sim.worlds):
             if self.drag and i == self.selected_world:
                 programs().model.preparation.drag_force(
-                    w.position_data,
-                    w.integers,
-                    w.force,
-                    self.selected_vertex,
+                    w.position_data.as_cute(1), w.integers.as_cute(0), w.force.as_cute(1), self.selected_vertex,
                     self.force_gain,
-                    *self.drag_target,
+                    self.drag_target[0], self.drag_target[1], self.drag_target[2],
+                    cuda.CUstream(gpu.current_stream().cuda_stream),
                 )
             else:
                 w.force.zero_()
@@ -213,7 +212,7 @@ class Viewer:
                 self.status.content = f"Paused after error: {error}. Reset required."
         if publish:
             for mesh, w in zip(self.meshes, self.sim.worlds):
-                mesh.vertices = w.positions() / self.units_per_meter
+                mesh.vertices = np.asarray(w.positions() / self.units_per_meter, dtype=np.float32)
 
 
 def serve(simulation, port=8080, graph=True):

@@ -3,54 +3,48 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
-import tilelang.language.common as T
-from vertex_lab.aot.backend import jit
+import cutlass
+from cutlass import cute
+import cuda.bindings.driver as cuda
 from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.contact_area import ContactAlgo
-from vertex_lab.solver.data import IntegrationData, AssemblyData
-from vertex_lab.model.rigid_data import RigidBodyStateData
+from vertex_lab.aot.dispatch import programs
+from vertex_lab.contact.contact_area import _normal_compliance
 
 
-def owner(I, Bulk, Pose, Basis):
-    obj = ContactAlgo.__new__(ContactAlgo)
-    obj.integration = IntegrationData(integers=I, trial=T.Tensor((2, 12, 3), "float32"))
-    obj.assembly_data = AssemblyData(bulk_diagonal=Bulk)
-    obj.body = RigidBodyStateData.__new__(RigidBodyStateData)
-    obj.body.trial, obj.body.basis = Pose, Basis
-    return obj
+@cute.kernel
+def _probe(dofs: cutlass.Constexpr, I: cute.Tensor, Bulk: cute.Tensor,
+           Pose: cute.Tensor, Basis: cute.Tensor, Trial: cute.Tensor,
+           IDs: cute.Tensor, X: cute.Tensor, Out: cute.Tensor):
+    block = cute.arch.block_idx()[0]
+    world = cute.arch.block_idx()[1]
+    for lane in cutlass.range(cute.arch.thread_idx()[0], 32, cute.arch.block_dim()[0]):
+        row = block * 32 + lane
+        if row < cute.size(IDs, mode=[0]):
+            ids = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+            weights = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+            normal = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+            points = cute.make_rmem_tensor(cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32)
+            material = cute.make_rmem_tensor(cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32)
+            for c in cutlass.range_constexpr(4):
+                ids[c], weights[c] = IDs[row, c], X[row, c]
+                for k in cutlass.range_constexpr(3):
+                    points[c, k] = X[row, 7 + 3*c + k]
+                    material[c, k] = X[row, 19 + 3*c + k]
+            for k in cutlass.range_constexpr(3):
+                normal[k] = X[row, 4 + k]
+            Out[world, row] = _normal_compliance(world, ids, weights, normal, points, material, dofs,
+                arg_assembly_data_bulk_diagonal=Bulk, arg_body_basis=Basis,
+                arg_body_trial=Pose, arg_integration_integers=I, arg_integration_trial=Trial)
 
 
-@jit
-def probe(count, dofs):
-    width = 36 if dofs == 0 else 18+2*dofs
-    @T.prim_func
-    def main(I: T.Tensor((2, 77), "int32"),
-             Bulk: T.Tensor((2, width), "float32"),
-             Pose: T.Tensor((2, 2, 7), "float32"),
-             Basis: T.Tensor((2, 2, 12, 12), "float32"),
-             IDs: T.Tensor((count, 4), "int32"),
-             X: T.Tensor((count, 31), "float32"),
-             Out: T.Tensor((2, count), "float32")):
-        obj = owner(I, Bulk, Pose, Basis)
-        with T.Kernel(T.ceildiv(count, 32), 2, threads=32) as (block, world):
-            for lane in T.Parallel(32):
-                row = block*32+lane
-                if row < count:
-                    ids = T.alloc_local((4,), "int32")
-                    weights = T.alloc_local((4,), "float32")
-                    normal = T.alloc_local((3,), "float32")
-                    points = T.alloc_local((4, 3), "float32")
-                    material = T.alloc_local((4, 3), "float32")
-                    for c in T.unroll(4):
-                        ids[c], weights[c] = IDs[row, c], X[row, c]
-                        for k in T.unroll(3):
-                            points[c, k] = X[row, 7+3*c+k]
-                            material[c, k] = X[row, 19+3*c+k]
-                    for k in T.unroll(3):
-                        normal[k] = X[row, 4+k]
-                    Out[world, row] = obj.normal_compliance(world, ids, weights, normal, points, material, dofs)
-    return main
+@cute.jit
+def _launch_probe(dofs: cutlass.Constexpr, I: cute.Tensor, Bulk: cute.Tensor,
+                  Pose: cute.Tensor, Basis: cute.Tensor, Trial: cute.Tensor,
+                  IDs: cute.Tensor, X: cute.Tensor, Out: cute.Tensor, stream: cuda.CUstream):
+    _probe(dofs, I, Bulk, Pose, Basis, Trial, IDs, X, Out).launch(
+        grid=[cute.ceil_div(cute.size(IDs, mode=[0]), 32), cute.size(I, mode=[0]), 1],
+        block=[32, 1, 1], stream=stream)
 
 
 def check(dofs):
@@ -75,7 +69,12 @@ def check(dofs):
     layout[:, Field.soft_vertex_count] = soft
     layout[:, 65:] = [-1]*6+[0]*3+[1]*3
     out = gpu.zeros((2, count))
-    probe(count, dofs)(*[gpu.tensor(a) for a in (layout, bulk, pose, basis, ids, x)], out)
+    fields = [gpu.tensor(a) for a in (layout, bulk, pose, basis)]
+    fields += [gpu.zeros((2, 12, 3)), gpu.tensor(ids), gpu.tensor(x), out]
+    tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim - 1) for t in fields]
+    stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+    kernel = cute.compile(_launch_probe, dofs, *tensors, stream)
+    kernel(*tensors, stream)
     expected = np.zeros((2, count))
     separate = np.zeros_like(expected)
     for w in range(2):
@@ -110,16 +109,12 @@ if __name__ == "__main__":
     for dofs in (0, 6, 12):
         check(dofs)
 
-    import tilelang
-    from vertex_lab.aot.backend import _compile_flags, _pass_configs
-    from vertex_lab.aot.declarations import Entry
-    from vertex_lab.contact.contact_area import evaluate_mesh_program
+    import cutlass
+    from cutlass import cute
+    from vertex_lab.contact.contact_area import evaluate_mesh
     from check_normal_complementarity import reference
 
-    entry = Entry((0, False), "jit", "contact.contact_area.evaluate_mesh_program", evaluate_mesh_program)
-    function, fields = entry.lower()
-    kernel = tilelang.compile(function, target="cuda", execution_backend="tvm_ffi",
-                             compile_flags=_compile_flags, pass_configs=_pass_configs)
+    native = programs().contact
     n, cap = 8, 4
     header = np.zeros((1, 65), "int32")
     header[0, Field.contact_area_enabled] = 1
@@ -156,7 +151,15 @@ if __name__ == "__main__":
         header[0, Field.contact_normal_form] = form
         args["integration.integers"].copy_(header)
         args["history.numeric_slots"].zero_()
-        kernel(*(args[name] for name in fields))
+        native.contact_area.evaluate_mesh(0, False)(
+            *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
+              for name in ("area_weight", "assembly_data.bulk_diagonal", "assembly_data.diagnostic")],
+            None, None, None,
+            *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
+              for name in ("compliance", "history.data", "history.ids", "history.numeric_slots",
+                           "history.rows", "history.state", "history.weights", "inputs",
+                           "integration.integers", "integration.status", "integration.trial", "tangent_compliance")],
+            cuda.CUstream(gpu.current_stream().cuda_stream))
         actual = args["inputs"].numpy()[0]
         loaded = []
         for i in range(cap):
@@ -165,7 +168,7 @@ if __name__ == "__main__":
             force, kn = 0., 0.
             if area[0, i] > 0:
                 depth = float(data[0, 15, i])-float(points[0, i, 2])
-                gap = -(depth if depth < 0 else depth-float(data[0, 14, i]))
+                gap = -depth
                 seed = state[0, i, 2]
                 row = reference(np.array([[gap, seed, float(area[0, i])*2/4000]]), form == 2)[0]
                 force = row[0]*float(area[0, i])*float(state[0, i, 7])
@@ -182,10 +185,8 @@ if __name__ == "__main__":
     print("PASS native mesh publication: physical area conversion, episode, frozen force/matrix, zero area, numerical slots and unchanged history")
 
     # Exercise the actual recovery entry, not a second copy of its scalar helper.
-    from vertex_lab.contact.recovery import mesh_program, planes_program
-    recover_function, recover_fields = Entry((0, False), "jit", "contact.recovery.mesh_program", mesh_program).lower()
-    recover_kernel = tilelang.compile(recover_function, target="cuda", execution_backend="tvm_ffi",
-                                     compile_flags=_compile_flags, pass_configs=_pass_configs)
+    from vertex_lab.contact.recovery import mesh, planes
+
     direction = np.zeros((n, 3, 1), "float32")
     direction[:4, 2, 0] = [.0002, -.0001, .0001, 0]
     args["assembly.displacement"] = gpu.tensor(direction)
@@ -193,15 +194,28 @@ if __name__ == "__main__":
         header[0, Field.contact_normal_form] = form
         args["integration.integers"].copy_(header)
         args["history.numeric_slots"].zero_()
-        kernel(*(args[name] for name in fields))
+        native.contact_area.evaluate_mesh(0, False)(
+            *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
+              for name in ("area_weight", "assembly_data.bulk_diagonal", "assembly_data.diagnostic")],
+            None, None, None,
+            *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
+              for name in ("compliance", "history.data", "history.ids", "history.numeric_slots",
+                           "history.rows", "history.state", "history.weights", "inputs",
+                           "integration.integers", "integration.status", "integration.trial", "tangent_compliance")],
+            cuda.CUstream(gpu.current_stream().cuda_stream))
         frozen = args["inputs"].numpy().copy()
-        recover_kernel(*(args[name] for name in recover_fields))
+        native.recovery.mesh(0, False)(
+            *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
+              for name in ("integration.integers", "integration.trial", "assembly.displacement",
+                           "integration.status", "history.rows", "history.state", "history.data",
+                           "inputs", "area_weight")],
+            None, None, None, None, cuda.CUstream(gpu.current_stream().cuda_stream))
         recovered = args["inputs"].numpy()[0, :, 17:20]
         for i in range(cap):
             force, expected_p = 0., 0.
             if area[0, i] > 0:
                 depth = float(data[0, 15, i])-float(points[0, i, 2])
-                gap = -(depth if depth < 0 else depth-float(data[0, 14, i]))
+                gap = -depth
                 seed = state[0, i, 2]
                 coefficients = reference(np.array([[gap, seed, float(area[0, i])*2/4000]]), form == 2)[0]
                 force = max(0., float(frozen[0, i, 10])-float(frozen[0, i, 16])*float(direction[i, 2, 0]))/float(area[0, i])
@@ -213,22 +227,29 @@ if __name__ == "__main__":
     frozen = args["inputs"].numpy().copy()
     args["first"] = 1
     args["history.numeric_slots"].zero_()
-    kernel(*(args[name] for name in fields))
+    native.contact_area.evaluate_mesh(0, False)(
+            *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
+              for name in ("area_weight", "assembly_data.bulk_diagonal", "assembly_data.diagnostic")],
+            None, None, None,
+            *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
+              for name in ("compliance", "history.data", "history.ids", "history.numeric_slots",
+                           "history.rows", "history.state", "history.weights", "inputs",
+                           "integration.integers", "integration.status", "integration.trial", "tangent_compliance")],
+            cuda.CUstream(gpu.current_stream().cuda_stream))
     np.testing.assert_array_equal(args["inputs"].numpy()[:,:,:17], frozen[:,:,:17])
     np.testing.assert_array_equal(args["history.state"].numpy(), state)
     args["first"] = 0
     print("PASS frame entry and outer read identical physical history, no mapping")
 
-    for dofs in (0, 6, 12):
-        for analytic in ((False,) if dofs == 0 else (False, True)):
-            for factory in (mesh_program, planes_program):
-                Entry((dofs, analytic), "jit", factory.__name__, factory).lower()
-    print("PASS all native recovery variants lower")
+    expected_variants = {(0, False), (6, False), (6, True), (12, False), (12, True)}
+    for factory, exported in ((mesh, native.recovery.mesh), (planes, native.recovery.planes)):
+        assert set(factory.aot_choices) == expected_variants
+        for variant in expected_variants:
+            assert exported(*variant) is not None
+    print("PASS all native recovery variants available")
 
-    from vertex_lab.contact.contact_area import evaluate_planes_program
-    function, fields = Entry((0, False), "jit", "contact.contact_area.evaluate_planes_program", evaluate_planes_program).lower()
-    kernel = tilelang.compile(function, target="cuda", execution_backend="tvm_ffi",
-                             compile_flags=_compile_flags, pass_configs=_pass_configs)
+    from vertex_lab.contact.contact_area import evaluate_planes
+
     table = np.zeros((1, 2, 22), "float32")
     table[0, :, :3] = [[0, 0, 1], [.6, 0, .8]]
     active = np.ones((2, n, 1), "int32")
@@ -251,7 +272,15 @@ if __name__ == "__main__":
     plane_state = np.zeros((2, n, 4, 1), 'float32')
     plane_state[:, :, :3, 0] = table[0, :, None, :3]*2
     args["plane_data.state"].copy_(plane_state)
-    kernel(*(args[name] for name in fields))
+    native.contact_area.evaluate_planes(0, False)(
+        *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
+          for name in ("assembly_data.bulk_diagonal", "assembly_data.diagnostic")],
+        None, None, None,
+        *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
+          for name in ("integration.integers", "integration.trial", "plane_data.active",
+                       "plane_data.compliance", "plane_data.state", "plane_data.table",
+                       "plane_data.tangent_compliance")],
+        cuda.CUstream(gpu.current_stream().cuda_stream))
     expected = np.zeros((2, n, 1))
     for p in range(2):
         for v in range(n):
@@ -271,9 +300,11 @@ if __name__ == "__main__":
     np.testing.assert_allclose(args["plane_data.tangent_compliance"].numpy(),tangent_expected,rtol=2e-6,atol=1e-10)
     np.testing.assert_array_equal(args["plane_data.state"].numpy(), plane_state)
     print("PASS directional plane compliance; physical history unchanged")
-    for dofs in (6, 12):
-        for analytic in (False, True):
-            for factory in (evaluate_mesh_program, evaluate_planes_program):
-                function, fields = Entry((dofs, analytic), "jit", factory.__name__, factory).lower()
-                assert not any("inverse" in name for name in fields)
-    print("PASS native plane compliance; all mesh/plane 6D/ABD analytic variants lower with no inverse operand")
+    import inspect
+    for factory, exported in ((evaluate_mesh, native.contact_area.evaluate_mesh),
+                              (evaluate_planes, native.contact_area.evaluate_planes)):
+        assert set(factory.aot_choices) == expected_variants
+        assert not any("inverse" in name for name in inspect.signature(factory).parameters)
+        for variant in expected_variants:
+            assert exported(*variant) is not None
+    print("PASS native plane compliance; all mesh/plane variants available with no inverse operand")

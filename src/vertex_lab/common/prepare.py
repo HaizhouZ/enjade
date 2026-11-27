@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from weakref import WeakKeyDictionary
 from collections import Counter
 from typing import TYPE_CHECKING
+
+import cuda.bindings.driver as cuda
 
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
@@ -21,25 +24,28 @@ class OrderAlgo:
         passes = max(0, (n - 1).bit_length() - 7)
         self.scratch = gpu.empty_like(self.result) if passes else None
         kernels = programs().common.preparation
-        self.call_block = kernels.bind_kernel_order_block(
-            self, self.packed, bool(passes % 2)
-        )
+        self.call_block = kernels.order_block(self.packed)
         if passes:
-            self.call_merge_result = kernels.bind_kernel_order_merge(
-                self, self.packed, False
-            )
-            self.call_merge_scratch = kernels.bind_kernel_order_merge(
-                self, self.packed, True
-            )
+            self.call_merge = kernels.order_merge(self.packed)
 
     def __call__(self):
         n = len(self.result)
         if n:
-            self.call_block()
             scratch = bool(max(0, (n - 1).bit_length() - 7) % 2)
+            block_output = self.scratch if scratch else self.result
+            assert block_output is not None
+            self.call_block(self.values.cute_pointer,
+                block_output.cute_pointer, n, self.values.shape[1],
+                self.values.strides[0], self.values.strides[1], block_output.strides[0],
+                cuda.CUstream(gpu.current_stream().cuda_stream))
             for bit in range(7, (n - 1).bit_length()):
-                merge = self.call_merge_scratch if scratch else self.call_merge_result
-                merge(1 << bit)
+                assert self.scratch is not None
+                source = self.scratch if scratch else self.result
+                target = self.result if scratch else self.scratch
+                self.call_merge(self.values.cute_pointer,
+                    source.cute_pointer, target.cute_pointer,
+                    n, self.values.shape[1], self.values.strides[0], self.values.strides[1], source.strides[0],
+                    target.strides[0], 1 << bit, cuda.CUstream(gpu.current_stream().cuda_stream))
                 scratch = not scratch
 
 
@@ -50,6 +56,7 @@ class ScanAlgo:
         n = values.shape[-1]
         rows = 1 if values.ndim == 1 else values.shape[0]
         self.width = n
+        self.rows = rows
         self.multirow = values.ndim == 2
         self.values = values.view(-1) if self.multirow else values
         self.result = values if inplace else gpu.empty_like(values)
@@ -67,16 +74,23 @@ class ScanAlgo:
             self.prefix.values if self.prefix is not None else self.flat_result
         )
         kernels = programs().common.preparation
-        self.call_local = kernels.bind_kernel_scan_local(self, self.multirow)
+        self.call_local = kernels.scan_local
         if self.prefix is not None:
-            self.call_add = kernels.bind_kernel_scan_add(self, self.multirow)
+            self.call_add = kernels.scan_add
 
     def __call__(self) -> None:
         if self.width and self.values.numel():
-            self.call_local()
+            self.call_local(self.values.cute_pointer,
+                self.flat_result.cute_pointer,
+                self.totals.cute_pointer, self.rows, self.width,
+                self.values.strides[0], self.flat_result.strides[0], self.totals.strides[0],
+                cuda.CUstream(gpu.current_stream().cuda_stream))
             if self.prefix is not None:
                 self.prefix()
-                self.call_add()
+                self.call_add(self.flat_result.cute_pointer,
+                    self.totals.cute_pointer, self.rows, self.width,
+                    self.flat_result.strides[0], self.totals.strides[0],
+                    cuda.CUstream(gpu.current_stream().cuda_stream))
 
 
 def order(keys):
@@ -102,18 +116,16 @@ def unique(keys, metadata, offset, *, permutation=None, require_pairs=False):
         permutation = order(keys)
     flags = gpu.empty_like(inverse)
     kernels = programs().common.preparation
-    kernels.unique_flags(keys, permutation, flags)
+    packed = keys.ndim == 1
+    matrix = keys.view(n, 1) if packed else keys
+    stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+    kernels.unique_flags(packed)(matrix.cute_pointer, permutation.cute_pointer, flags.cute_pointer, n,
+        matrix.shape[1], matrix.strides[0], matrix.strides[1], permutation.strides[0], flags.strides[0], stream)
     prefix = scan(flags)
-    kernels.unique_publish(
-        keys,
-        permutation,
-        prefix,
-        representatives,
-        inverse,
-        metadata,
-        offset,
-        int(require_pairs),
-    )
+    kernels.unique_publish(packed)(matrix.cute_pointer, permutation.cute_pointer, prefix.cute_pointer,
+        representatives.cute_pointer, inverse.cute_pointer, metadata.cute_pointer, n, matrix.shape[1],
+        matrix.strides[0], matrix.strides[1], permutation.strides[0], prefix.strides[0], representatives.strides[0],
+        inverse.strides[0], metadata.strides[0], offset, int(require_pairs), stream)
     return representatives, inverse
 
 
@@ -138,6 +150,7 @@ class InitializationAlgo:
         self.wide_trees = {}
         self.material_plans = {}
         self.compact_plans = {}
+        self.cloth_bases = WeakKeyDictionary()
         self.serial = 0
         self.statistics = Counter()
 
@@ -236,10 +249,17 @@ class InitializationAlgo:
         return self.query_plans[key]
 
     def wide_tree(self, batch, index, tree):
+        import cuda.bindings.driver as cuda
+
         key = (tuple(world.input_key for world in batch.worlds), index)
         if key not in self.wide_trees:
             result = gpu.empty((*tree.shape[:2], 2, 8), dtype=gpu.int32)
-            programs().contact.bvh.wide_children(tree, result)
+            programs().contact.bvh.wide_children(
+                tree.cute_pointer,
+                result.cute_pointer,
+                tree.shape[0], tree.shape[1], tree.strides[0], tree.strides[1], tree.strides[2], result.strides[0], result.strides[1], result.strides[2], result.strides[3],
+                cuda.CUstream(gpu.current_stream().cuda_stream),
+            )
             self.wide_trees[key] = result
             self.statistics["wide-children"] += 1
         return self.wide_trees[key]

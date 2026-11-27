@@ -112,10 +112,10 @@ def main():
     block.Path = values["Path"]
     block.ColumnOffset = values["ColumnOffset"]
     kernels = programs().model.joint_block
-    path = kernels.bind_kernel_path(block)
-    coverage = kernels.bind_kernel_coverage(block)
-    rows_call = kernels.bind_kernel_rows(block)
-    publish = kernels.bind_kernel_publish(block)
+    path = block._call_path
+    coverage = block._call_coverage
+    rows_call = block._call_rows
+    publish = block._call_publish
     graph = gpu.Graph()
     with graph.capture():
         path()
@@ -245,8 +245,8 @@ def main():
     owners[owners > 0] -= 1
     block.integration.integers = gpu.tensor(world_integers)
     block.candidates.I = block.integration.integers
-    kernels.bind_kernel_path(block)()
-    kernels.bind_kernel_rows(block)()
+    block._call_path()
+    block._call_rows()
     assert int(block.Rows.numpy()[0]) == expected_count
     actual_rows = np.concatenate(
         (block.Raw.numpy()[0, :, :expected_count].T,
@@ -261,7 +261,7 @@ def main():
     block.solve()
     np.testing.assert_allclose(block.JointPrevious.numpy(), expected_x, atol=2e-6, rtol=1e-5)
     np.testing.assert_allclose(block.FinalSoft.numpy(), expected_soft, atol=2e-6, rtol=1e-5)
-    kernels.bind_kernel_publish(block)()
+    block._call_publish()
     np.testing.assert_allclose(block.rigid.anchor.numpy(), expected_anchor, atol=2e-6, rtol=1e-5)
     print("world-fixed and explicit-root DAT contact rows and publication agree")
 

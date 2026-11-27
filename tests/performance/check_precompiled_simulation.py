@@ -20,15 +20,15 @@ parser.add_argument("--grids", type=int, nargs="+", default=[43, 45])
 parser.add_argument("--worlds", type=int, default=1)
 args = parser.parse_args()
 os.environ["VERTEX_KERNEL_LIBRARY"] = str(args.library.resolve())
-# Resolve native TVM runtime dependencies before forbidding subprocesses.
+# Resolve native CUDA dependencies before forbidding subprocesses.
 
 
 class NoCompiler(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] == "torch":
-            # TVM FFI probes for an optional framework; model its absence.
+            # Keep optional framework imports unavailable.
             raise ImportError("Torch is unavailable")
-        if fullname.split(".")[0] in ("tilelang", "tvm"):
+        if fullname.split(".")[0] in ("tilelang", "tvm", "tvm_ffi"):
             raise AssertionError("Simulation imported compiler: " + fullname)
 
 
@@ -84,7 +84,7 @@ for grid in args.grids:
     checks.append(dict(grid=grid, worlds=args.worlds, vertices=sim.worlds[0].n))
     del sim
 assert not any(
-    name.split(".")[0] in ("torch", "tilelang", "tvm") for name in sys.modules
+    name.split(".")[0] in ("torch", "tilelang", "tvm", "tvm_ffi") for name in sys.modules
 )
 print(
     json.dumps(

@@ -1,0 +1,499 @@
+--- a/franka_shared_simplex.cu
++++ b/franka_shared_simplex.cu
+@@ -704,59 +704,7 @@
+ #endif
+ }
+ 
+-struct Candidate {
+-    double value;
+-    int id, owner;
+-};
+-template <bool Min> __device__ Candidate choose(Candidate a, Candidate b) {
+-    bool prefer = Min ? b.value < a.value : b.value > a.value;
+-    return prefer || (b.value == a.value && b.id < a.id) ? b : a;
+-}
+-#if defined(VERTEX_VELOCITY_DAT) || defined(VERTEX_RESIDENT_TABLEAU) || defined(VERTEX_SPATIAL_ROWS)
+-// Rank nonnegative FP64 candidates lexicographically by the two IEEE words,
+-// then by original constraint id. Inactive lanes use the reduction identity.
+-template <bool Min, bool FloatScore = false> __device__ Candidate ranked_warp(Candidate c) {
+-    unsigned tied = __ballot_sync(~0u, c.id != INT_MAX);
+-    if (!tied)
+-        return {Min ? 1.e300 : -1., INT_MAX, -1};
+-    if (tied & (tied - 1)) {
+-        unsigned bit = 1u << (threadIdx.x % 32);
+-        constexpr unsigned identity = Min ? UINT_MAX : 0;
+-        unsigned high = FloatScore ? __float_as_uint(float(c.value)) : __double2hiint(c.value);
+-        unsigned key = c.id != INT_MAX ? high & 0x7fffffffu : identity;
+-        unsigned best = Min ? __reduce_min_sync(~0u, key) : __reduce_max_sync(~0u, key);
+-        tied = __ballot_sync(~0u, (tied & bit) && key == best);
+-        if constexpr (!FloatScore) {
+-            if (tied & (tied - 1)) {
+-                key = tied & bit ? __double2loint(c.value) : identity;
+-                best = Min ? __reduce_min_sync(~0u, key) : __reduce_max_sync(~0u, key);
+-                tied = __ballot_sync(~0u, (tied & bit) && key == best);
+-            }
+-        }
+-        if (tied & (tied - 1)) {
+-            int best_id = __reduce_min_sync(~0u, tied & bit ? c.id : INT_MAX);
+-            tied = __ballot_sync(~0u, (tied & bit) && c.id == best_id);
+-        }
+-    }
+-    int lane = __ffs(tied) - 1;
+-    return {__shfl_sync(~0u, c.value, lane), __shfl_sync(~0u, c.id, lane), __shfl_sync(~0u, c.owner, lane)};
+-}
+-
+-#endif
+-#if defined(VERTEX_VELOCITY_DAT) || defined(VERTEX_SPATIAL_ROWS)
+-template <bool Min> __device__ Candidate warp_best(Candidate c) {
+-    return ranked_warp<Min>(c);
+-}
+-#else
+-template <bool Min> __device__ Candidate warp_best(Candidate c) {
+-    for (int off = 16; off; off /= 2) {
+-        Candidate other = {__shfl_down_sync(~0u, c.value, off), __shfl_down_sync(~0u, c.id, off),
+-                           __shfl_down_sync(~0u, c.owner, off)};
+-        c = choose<Min>(c, other);
+-    }
+-    return {__shfl_sync(~0u, c.value, 0), __shfl_sync(~0u, c.id, 0), __shfl_sync(~0u, c.owner, 0)};
+-}
+-#endif
++#include "maximal_scalar/simplex_core.cuh"
+ // FP64 spatial rows occupy twice the coefficient storage. Keep the first two
+ // warps resident and decode other rows directly from the original input.
+ #ifdef VERTEX_VELOCITY_DAT
+@@ -1565,21 +1513,28 @@
+     return cudaLaunchCooperativeKernel((const void*)subset_front,Groups,Width,args,0,stream);
+ }
+ 
++extern "C" int dat_solve_prepared(Input q,Work *w,int *map,float *x,int *offset,int *kept,unsigned *masks,
++        double *backing,float *joint,float *soft,int *status,int *stats,double tolerance,cudaStream_t stream) {
++    Compact c={offset,kept};
++    run_components<<<128,Width,0,stream>>>(q,w,map,x,c,backing);
++    finish_components<<<1,1,0,stream>>>(w,c,backing);
++    void *args[]={&q,&w,&c,&x,&map,&masks,&backing};
++    auto err=cudaLaunchCooperativeKernel((const void*)simplex,Groups,Width,args,simplex_dynamic_bytes,stream);
++    if(err!=cudaSuccess)return err;
++    certify<<<32,128,0,stream>>>(q,w,x,status,tolerance);
++    publish<<<(q.points+136)/128,128,0,stream>>>(q,w,x,joint,soft,status,stats);
++    return cudaGetLastError();
++}
+ extern "C" int spatial_subset_finish(Input q,Work *w,int *map,float *x,int *offset,int *kept,unsigned *masks,
+         double *backing,float *joint,float *soft,int *status,int *stats,double tolerance,cudaStream_t stream) {
+     Compact c={offset,kept};
+     void *groups[]={&q,&w,&map,&x,&c,&masks,&backing};
+     auto err=cudaLaunchCooperativeKernel((const void*)full_prepare,Groups,Width,groups,24576,stream);
+     if(err!=cudaSuccess)return err;
+-    run_components<<<128,Width,0,stream>>>(q,w,map,x,c,backing);
+-    finish_components<<<1,1,0,stream>>>(w,c,backing);
+-    void *args[]={&q,&w,&c,&x,&map,&masks,&backing};
+-    err=cudaLaunchCooperativeKernel((const void*)simplex,Groups,Width,args,simplex_dynamic_bytes,stream);
+-    if(err!=cudaSuccess)return err;
+-    certify<<<32,128,0,stream>>>(q,w,x,status,tolerance);
+-    publish<<<(q.points+136)/128,128,0,stream>>>(q,w,x,joint,soft,status,stats);
+-    return cudaGetLastError();
+-}
++    return dat_solve_prepared(q,w,map,x,offset,kept,masks,backing,joint,soft,status,stats,tolerance,stream);
++}
++#include "maximal_scalar/bounded_admission.cuh"
++
+ #endif
+ #ifdef VERTEX_RESIDENT_TABLEAU
+ SIMPLEX_STAGE void certify(Input q, Work *w, const float *x, int *status, double tolerance) {
+--- a/maximal_scalar/spatial_components.cuh
++++ b/maximal_scalar/spatial_components.cuh
+@@ -53,13 +53,6 @@
+     SpatialRows &r; int i;
+     __device__ void put(int k,int j,double a) {r.cols[k*r.pitch+i]=j;r.values[k*r.pitch+i]=a;}
+ };
+-__device__ int group_root(int *parent,int i) {
+-    int next;
+-    // Parent updates only link to smaller indices. Traversal needs an atomic read.
+-    while ((next=cuda::atomic_ref<int,cuda::thread_scope_device>(parent[i]).load(cuda::memory_order_relaxed))!=i)
+-        i=next;
+-    return i;
+-}
+ template<bool Shared=false> __device__ void partition_spatial(Input q,Work *w,const int *map,Compact c,const unsigned *masks,double *backing,double *external){
+     q.resolve();
+     int t=blockIdx.x*Width+threadIdx.x,stride=Width*gridDim.x,n=w->n,m=*c.kept;
+@@ -77,12 +70,7 @@
+         int a=r.cols[i];
+         for(int k=1;k<r.count[i];++k){
+             int b=r.cols[k*r.pitch+i];
+-            for(;;){
+-                a=group_root(r.parent,a);b=group_root(r.parent,b);
+-                if(a==b)break;
+-                int hi=max(a,b),lo=min(a,b);
+-                if(atomicCAS(r.parent+hi,hi,lo)==hi){a=lo;break;}
+-            }
++            a=join_component(r.parent,a,b);
+         }
+     }
+     grid.sync();
+@@ -94,46 +82,10 @@
+         auto groups=ids;auto index=ids+4096;auto widths=ids+8192;
+         __shared__ int ng;
+         int tid=threadIdx.x;
+-        for(int j=tid;j<n;j+=Width){groups[j]=r.group[j];widths[j]=0;}
+-        __syncthreads();
+-        if(tid<32){
+-            int total=0;
+-            for(int first=0;first<n;first+=32){
+-                int j=first+tid;bool root=j<n && groups[j]==j;
+-                unsigned mask=__ballot_sync(~0u,root);
+-                if(root)index[j]=total+__popc(mask&((1u<<tid)-1));
+-                total+=__popc(mask);
+-            }
+-            if(!tid)ng=total;
+-        }
+-        __syncthreads();
+-        for(int j=tid;j<n;j+=Width)groups[j]=index[groups[j]];
+-        __syncthreads();
++        component_ids(r,n,groups,index,widths,ng);
+         if(ng<=1024){
+-            for(int k=tid;k<4*ng;k+=Width)widths[k]=0;
+-            __syncthreads();
+-            int warp=tid/32,lane=tid%32;
+-            int tiles=(n+31)/32;
+-            int start=(tiles*warp/4)*32,end=(tiles*(warp+1)/4)*32;
+-            for(int base=start;base<end;base+=32){
+-                int j=base+lane,g=j<n?groups[j]:ng;
+-                unsigned peers=__match_any_sync(~0u,g);
+-                int leader=__ffs(peers)-1,prior=0;
+-                if(g<ng && lane==leader){prior=widths[4*g+warp];widths[4*g+warp]=prior+__popc(peers);}
+-                prior=__shfl_sync(~0u,prior,leader);
+-                if(j<n)index[j]=prior+__popc(peers&((1u<<lane)-1));
+-                __syncwarp();
+-            }
+-            __syncthreads();
+-            for(int g=tid;g<ng;g+=Width){
+-                int total=0;
+-                for(int k=0;k<4;k++){int at=4*g+k,x=widths[at];widths[at]=total;total+=x;}
+-                r.widths[g]=total;
+-            }
+-            __syncthreads();
+-            for(int j=start+lane;j<min(n,end);j+=32){
+-                int g=groups[j];r.group[j]=g;r.index[j]=index[j]+widths[4*g+warp];
+-            }
++            component_ranks(r,n,groups,index,widths,ng);
++            int lane=tid%32;
+             if(tid<32){
+                 unsigned cols=0,inv=0;
+                 for(int base=0;base<ng;base+=32){
+@@ -193,77 +145,14 @@
+     }
+     grid.sync();
+     if(!s->enabled)return;
+-    for(int j=t;j<n;j+=stride)r.columns[r.col_begin[r.group[j]]+r.index[j]]=j;
+-    const int segments=Groups*(Width/32), segment=t/32, lane=t%32, ng=s->groups;
+-    for(int i=t;i<segments*ng;i+=stride)r.offsets[i]=0;
+-    grid.sync();
+-    const int start=m*segment/segments, end=m*(segment+1)/segments;
+-    for(int i=start+lane;i-lane<end;i+=32){
+-        int g=i<end?r.group[r.cols[i]]:ng;
+-        unsigned match=__match_any_sync(~0u,g);
+-        if(g<ng && lane==__ffs(match)-1)r.offsets[g*segments+segment]+=__popc(match);
+-    }
+-    grid.sync();
+-    for(int g=segment;g<ng;g+=segments){
+-        int total=0;
+-        for(int z=0;z<segments;z+=32){
+-            int &out=r.offsets[g*segments+z+lane];int cnt=out,sum=cnt;
+-            for(int delta=1;delta<32;delta*=2){int v=__shfl_up_sync(~0u,sum,delta);if(lane>=delta)sum+=v;}
+-            out=total+sum-cnt;total+=__shfl_sync(~0u,sum,31);
+-        }
+-        if(!lane)r.counts[g]=total;
+-    }
+-    grid.sync();
+-    if(segment==0){
+-        int total=0;
+-        for(int base=0;base<ng;base+=32){
+-            int g=base+lane,cnt=g<ng?r.counts[g]:0,sum=cnt;
+-            for(int delta=1;delta<32;delta*=2){int v=__shfl_up_sync(~0u,sum,delta);if(lane>=delta)sum+=v;}
+-            if(g<ng)r.row_begin[g]=total+sum-cnt;
+-            total+=__shfl_sync(~0u,sum,31);
+-        }
+-    }
+-    grid.sync();
+-    for(int i=start+lane;i-lane<end;i+=32){
+-        int g=i<end?r.group[r.cols[i]]:ng;
+-        unsigned match=__match_any_sync(~0u,g);
+-        int leader=__ffs(match)-1, base=0;
+-        if(g<ng && lane==leader){
+-            int &offset=r.offsets[g*segments+segment];base=r.row_begin[g]+offset;offset+=__popc(match);
+-        }
+-        base=__shfl_sync(~0u,base,leader);
+-        if(i<end){
+-            int position=base+__popc(match&((1u<<lane)-1));r.order[position]=i;
++    scatter_component_rows<Groups>(r,n,m,s->groups,[&](int i,int position){
+             if(q.cache)q.cache->position[q.cache->original_rows[r.raw[i]]]=position;
+             for(int k=0;k<r.count[i];++k){auto &col=r.cols[k*r.pitch+i];col=r.index[col];}
+-        }
+-    }
++    });
+ }
+ // The caller finishes reading the winner before the next block barrier reuses choices.
+-template<bool Min> __device__ Candidate group_best(Candidate c,Candidate *choices){
+-    int t=threadIdx.x;
+-    c=warp_best<Min>(c);
+-    if(!(t%32))choices[t/32]=c;
+-    __syncthreads();
+-    c=choices[0];
+-    for(int h=1;h<Width/32;++h)c=choose<Min>(c,choices[h]);
+-    return c;
+-}
+ // A pivot at basis position l modifies only columns supported by inverse row l.
+ // Starting from identity, these are previous leaving positions and l itself.
+-struct SubsetInverse {
+-    int dimension, shared_columns;
+-    int *slot, *original;
+-    int *offset;
+-    double *resident, *overflow;
+-    __device__ double &stored(int row,int k) const {
+-        return k<shared_columns ? resident[k*dimension+row] : overflow[(offset ? offset[k] : (k-shared_columns)*dimension)+row];
+-    }
+-    __device__ double read(int row,int column) const {
+-        int k=slot[column];
+-        return k<0 ? double(row==column) : stored(row,k);
+-    }
+-};
+ __device__ int spatial_local_column(const int *columns,int size,int compact){
+     int lo=0,hi=size;
+     while(lo<hi){int mid=(lo+hi)/2;if(columns[mid]<compact)lo=mid+1;else hi=mid;}
+@@ -633,14 +522,14 @@
+                 columns[h]=rows.cols[k];values[h]=rows.values[k];}
+         };
+         if(one_row && t<m){cached=t;cached_id=rows.raw[t];load_row(t);}
+-        int paired=0;
++        int paired=0,triples=0;
+         int next_slot=-1;
+         double *second=storage+entries-256;
+         const int pivot_limit=max(1024,2*d);
+         for(;iter<pivot_limit;){
+             Candidate pick={1.e-10,INT_MAX,-1};
+             next_slot=-1;
+-            Candidate alt={1.e-10,INT_MAX,-1};
++            Candidate alt={1.e-10,INT_MAX,-1},third=alt;
+             if(refill && !one_row){
+                 for(int i=t;i<m;i+=Width){
+                     int row=order[i];double v=rows.rhs[row];
+@@ -672,12 +561,22 @@
+                 Candidate two=warp_best<false>(remaining);
+                 if(t%32==0){ranks[2*(t/32)]=one;ranks[2*(t/32)+1]=two;}
+                 __syncthreads();
+-                pick={-1.,INT_MAX,-1};alt=pick;
+-                for(int k=0;k<2*(Width/32);++k){
+-                    Candidate v=ranks[k];if(v.id==INT_MAX)continue;
+-                    Candidate best=choose<false>(pick,v);
+-                    if(best.id==v.id){alt=pick;pick=v;}else alt=choose<false>(alt,v);
+-                }
++                // The eight distinct nominees have a small common ordering.
++                // Each of the first eight lanes ranks one nominee concurrently.
++                int lane=t%32;
++                Candidate v=ranks[lane%8];
++                int place=0;
++                #pragma unroll
++                for(int i=0;i<8;++i){
++                    Candidate w=ranks[i];
++                    place+=w.id!=INT_MAX && (w.value>v.value || (w.value==v.value && w.id<v.id));
++                }
++                auto candidate_at=[&](int rank){
++                    int src=__ffs(__ballot_sync(~0u,lane<8 && v.id!=INT_MAX && place==rank))-1;
++                    Candidate out={__shfl_sync(~0u,v.value,src&31),__shfl_sync(~0u,v.id,src&31),__shfl_sync(~0u,v.owner,src&31)};
++                    return src<0?Candidate{-1.,INT_MAX,-1}:out;
++                };
++                pick=candidate_at(0);alt=candidate_at(1);third=candidate_at(2);
+             }else pick=group_best<false>(pick,nominees);
+             if constexpr(SaveLoss) {
+                 if(cached>=0 && cached==pick.owner) {
+@@ -693,38 +592,9 @@
+             Candidate leave={1e300,INT_MAX,-1};
+             int peak_word=0;
+             Candidate other={1e300,INT_MAX,-1};
++            bool retained=false;
+             if(wide && alt.id!=INT_MAX){
+-                // Each half CTA operates on one direction. Resolve the column
+-                // addresses once, then read adjacent inverse entries by lane.
+-                auto vals=storage+7*d+32;auto addr=reinterpret_cast<int*>(vals+2*TERMS);
+-                int side=t/(Width/2),local_thread=t%(Width/2);
+-                Candidate candidate=side?alt:pick;
+-                int row=candidate.owner,nterms=row<0?1:rows.count[row];
+-                double scaling=row<0?1.:rows.scale[row];
+-                if(local_thread<nterms){
+-                    int k=local_thread*rows.pitch+row;
+-                    int colid=row<0?-1-row:rows.cols[k],slot=sub.slot[colid];
+-                    addr[side*TERMS+local_thread]=slot<0?-1-colid:slot<sub.shared_columns?-257-slot*d:(sub.offset?sub.offset[slot]:(slot-sub.shared_columns)*d);
+-                    vals[side*TERMS+local_thread]=row<0?(candidate.id>=q.rows()+n?-1.:1.):rows.values[k];
+-                }
+-                __syncthreads();
+-                Candidate ratio={1e300,INT_MAX,-1};
+-                for(int a=local_thread;a<d;a+=Width/2){
+-                    double v=0.;
+-                    for(int h=0;h<nterms;h++){
+-                        int j=addr[side*TERMS+h];double e=j<=-257?sub.resident[-257-j+a]:j<0?double(a==-1-j):sub.overflow[j+a];
+-                        v=fma(e,vals[side*TERMS+h],v);
+-                    }
+-                    v*=scaling;
+-                    (side?second:dir)[a]=v;
+-                    if(v>1.e-10)ratio=choose<true>(ratio,{fmax(0.,basic[a])/v,basis[a],a});
+-                }
+-                ratio=warp_best<true>(ratio);
+-                if(t%32==0)nominees[t/32]=ratio;
+-                __syncthreads();
+-                leave=choose<true>(nominees[0],nominees[1]);
+-                other=choose<true>(nominees[2],nominees[3]);
+-                __syncthreads();
++#include "maximal_scalar/parallel_dual_exchange.cuh"
+             }else{
+             for(int a=t;a<d;a+=Width){
+                 int i=pick.owner;
+@@ -747,60 +617,14 @@
+             }
+             leave=group_best<true>(leave,nominees);
+             }
+-            if(wide && alt.id!=INT_MAX && leave.id!=INT_MAX){
++            if(!retained && wide && alt.id!=INT_MAX && leave.id!=INT_MAX){
+                 if(other.id!=INT_MAX){
+                     // For fixed y, maximize x. The upper envelope of feasible
+                     // x values is concave; walk its edges until gain stops.
+-                    Candidate vertex={-1.,INT_MAX,-1};
+-                    double x=leave.value,y=0.;
+-                    int face=leave.owner;
+-                    // Try the two axis blockers first. Feasibility plus nonnegative
+-                    // objective multipliers certify the optimum without an edge walk.
+-                    int f0=leave.owner,f1=other.owner;
+-                    double aa=dir[f0],ab=second[f0],ba=dir[f1],bb=second[f1];
+-                    double det=aa*bb-ab*ba;
+-                    double cx=0.,cy=0.;bool cert=false;
+-                    if(f0!=f1 && det>1.e-10 && bb*pick.value>=ba*alt.value && aa*alt.value>=ab*pick.value){
+-                        cx=(basic[f0]*bb-ab*basic[f1])/det;
+-                        cy=(aa*basic[f1]-ba*basic[f0])/det;
+-                        bool bad=cx<=1.e-12 || cy<=1.e-12;
+-                        for(int a=t;a<d;a+=Width)
+-                            bad|=(dir[a]*cx+second[a]*cy-basic[a]>2.e-13);
+-                        cert=!__syncthreads_or(bad);
+-                        if(cert){
+-                            if(fabs(ba)>fabs(aa)){int tmp=f0;f0=f1;f1=tmp;}
+-                            vertex={cx*pick.value+cy*alt.value,f0*d+f1,f0};
+-                        }
+-                    }
+-                    for(int hop=0;!cert && hop<=d;hop++){
+-                        double dx=-second[face]/dir[face];
+-                        if(pick.value*dx+alt.value<=0.)break;
+-                        Candidate hit={1e300,INT_MAX,-1};
+-                        for(int a=t;a<d+1;a+=Width){
+-                            if(a==face)continue;
+-                            double u=a<d?dir[a]:-1.,v=a<d?second[a]:0.;
+-                            double den=u*dx+v;
+-                            if(den<=1.e-12)continue;
+-                            double rem=(a<d?basic[a]:0.)-u*x-v*y;
+-                            hit=choose<true>(hit,{fmax(0.,rem)/den,a,a});
+-                        }
+-                        hit=group_best<true>(hit,nominees);
+-                        __syncthreads();
+-                        if(hit.id==INT_MAX || hit.owner==d)break;
+-                        x+=dx*hit.value;y+=hit.value;
+-                        int h=hit.owner,first=face,last=h;
+-                        if(fabs(dir[last])>fabs(dir[first])){int tmp=last;last=first;first=tmp;}
+-                        if(x>1.e-12 && y>1.e-12 && fabs(dir[first])>1.e-10 &&
+-                           fabs(second[last]-dir[last]*second[first]/dir[first])>1.e-10)
+-                            vertex=choose<false>(vertex,{x*pick.value+y*alt.value,first*d+last,first});
+-                        if(dir[h]<=1.e-10)break;
+-                        face=h;
+-                    }
+-                    double gain1=leave.value*pick.value,gain2=other.value*alt.value;
+-                    if(vertex.id!=INT_MAX && vertex.value>fmax(gain1,gain2)+1.e-12){
+-                        int f=vertex.owner;
+-                        next_slot=vertex.id%d;leave={0.,basis[f],f};++paired;
+-                    }else if(gain2>gain1){
++                    PivotStep step=select_exchange(d,dir,second,basic,pick,alt,leave,other,nominees);
++                    if(step.first>=0){
++                        next_slot=step.second;leave={0.,basis[step.first],step.first};++paired;
++                    }else if(step.prefer_alternate){
+                         pick=alt;leave=other;
+                         for(int a=t;a<d;a+=Width)dir[a]=second[a];
+                     }
+@@ -910,17 +734,17 @@
+                 }
+                 __syncthreads();
+                 int nc=mapped[1],nr=mapped[0];
+-                for(int ix=t/32;ix<nc+nadd;ix+=Width/32){
+-                    bool added=ix>=nc;
+-                    int k=added?used+ix-nc:valid[ix];
+-                    int j=added?(add1 && ix==nc?l:r):sub.original[k];
+-                    double u=pivot[j],v=p2[j];
+-                    for(int z=t%32;z<(added?d:nr);z+=32){
+-                        int a=added?z:roots[z];
+-                        double old=added?double(a==j):sub.stored(a,k);
+-                        sub.stored(a,k)=a==l?u:a==r?v:fma(-dir[a],u,fma(-second[a],v,old));
+-                    }
+-                }
++                exchange_columns(sub,d,nc+nadd,nr,
++                    [&](int ix){
++                        bool added=ix>=nc;int k=added?used+ix-nc:valid[ix];
++                        int j=added?(add1 && ix==nc?l:r):sub.original[k];
++                        return InverseColumn{k,j,added,pivot[j],p2[j]};
++                    },
++                    [&](int z){return roots[z];},
++                    [&](int a,InverseColumn col,double old){
++                        double u=col.first,v=col.second;
++                        return a==l?u:a==r?v:inverse_rank_two(old,dir[a],second[a],u,v);
++                    });
+                 if(!t){
+                     if(add1){sub.slot[l]=used;sub.original[used]=l;}
+                     if(add2){sub.slot[r]=used+int(add1);sub.original[used+int(add1)]=r;}
+@@ -960,31 +784,22 @@
+                 for(int j=t;j<d;j+=Width)
+                     pivot[j]=sub.slot[j]>=0 || j==l ? sub.read(l,j)/denom : 0.;
+                 __syncthreads();
+-                for(int k=t/32;k<used+int(fresh);k+=Width/32) {
+-                    bool added=k==used;
+-                    int j=added?l:sub.original[k];
+-                    double v=pivot[j];
+-                    if(!added && v==0.) {
+-                        // A zero pivot-row entry leaves the entire materialized
+-                        // column unchanged except for its assigned pivot position.
+-                        if(t%32==0)sub.stored(l,k)=v;
+-                        continue;
+-                    }
+-                    if(list_support && !added && support_count<=support_capacity && support_count*4<d){
+-                        for(int z=t%32;z<support_count;z+=32){
+-                            int a=support[z];
+-                            double prior=sub.stored(a,k);
+-                            sub.stored(a,k)=a==l?v:prior-dir[a]*v;
++                bool sparse_rows=list_support && support_count<=support_capacity && support_count*4<d;
++                exchange_columns(sub,d,used+int(fresh),sparse_rows?support_count:d,
++                    [&](int k){
++                        bool added=k==used;int j=added?l:sub.original[k];
++                        if(!added && pivot[j]==0.){
++                            if(t%32==0)sub.stored(l,k)=pivot[j];
++                            return InverseColumn{-1,j,false,0.,0.};
+                         }
+-                        continue;
+-                    }
+-                    for(int a=t%32;a<d;a+=32) {
+-                        if(added || dir[a]!=0. || a==l) {
+-                            double prior=added ? double(a==j) : sub.stored(a,k);
+-                            sub.stored(a,k)=a==l?v:prior-dir[a]*v;
+-                        }
+-                    }
+-                }
++                        return InverseColumn{k,j,added,pivot[j],0.};
++                    },
++                    [&](int z){return sparse_rows?support[z]:z;},
++                    [&](int a,InverseColumn col,double prior){
++                        double v=col.first;
++                        if(a==l)return v;
++                        return prior-dir[a]*v;
++                    }, [&](int a,bool added){return added || a==l || dir[a]!=0.;});
+                 if(fresh) {
+                     if(!t){sub.slot[l]=used;sub.original[used]=l;}
+                     ++used;
+@@ -1076,7 +891,7 @@
+         if(!t && q.ticks && *q.pass<24 && g<4096){
+             auto o=q.ticks+10*(4096*(*q.pass)+g);
+             unsigned long long end;asm volatile("mov.u64 %0, %%globaltimer;":"=l"(end));
+-            o[9]=paired;o[0]=d;o[1]=iter;o[2]=t0;o[3]=end;
++            o[9]=(static_cast<unsigned long long>(triples)<<32)|paired;o[0]=d;o[1]=iter;o[2]=t0;o[3]=end;
+         }
+     }
+ }

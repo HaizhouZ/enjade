@@ -77,7 +77,7 @@ def run(path, repeats):
 
     values["Next"].copy_(oracle(values, 1))
     first = values["Next"].clone()
-    publish = bind("contact.dat_accept.vectors_program", values, "publish", False)
+    publish = bind("contact.dat_accept.vectors", values, "publish", False)
     records = []
     for passes in (1, 2, 8, 32):
         refine = refinement(values, passes)

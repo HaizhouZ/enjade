@@ -4,11 +4,13 @@ from pathlib import Path
 import sys
 import json
 import numpy as np
-import tilelang.language as T
+import cutlass
+from cutlass import cute
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/'src'), str(ROOT/'tests/body')]
-from vertex_lab.aot.backend import jit
+from cutlass.cute import jit
+import cuda.bindings.driver as cuda
 from vertex_lab.common import runtime as gpu
 from vertex_lab.contact.geometry import pair_distance, rigid_support, shape_direction
 from vertex_lab.contact.views import ShapeStateData
@@ -16,20 +18,24 @@ from vertex_lab.model.primitive import Primitive
 from check_primitive_geometry import table, evaluate, shape_state
 
 
-@jit
 def distance_program():
-    ns, nv, nt, nq, nb = T.dynamic('ns nv nt nq nb')
-    @T.prim_func
-    def main(Shapes:T.Tensor((ns,4),'int32'), Data:T.Tensor((ns,15),'float32'),
-             Vertices:T.Tensor((nv,3),'float32'), Triangles:T.Tensor((nt,3),'int32'),
-             Q:T.Tensor((1,nq,3),'float32'), Pose:T.Tensor((1,nb,12),'float32'),
-             Result:T.Tensor((1,1,7),'float32'), Status:T.Tensor((1,1,2),'int32'),
-             Normals:T.Tensor((1,1,3),'float32'), right:T.int32, tolerance:T.float32):
-        with T.Kernel(1,threads=32):
-            if T.get_thread_binding()==0:
-                state=shape_state(Shapes,Data,Triangles,Q,Pose)
-                pair_distance(state,Result,Status,0,0,0,right,Normals)
-    return main
+    @cute.kernel
+    def main(Shapes:cute.Tensor, Data:cute.Tensor,
+             Vertices:cute.Tensor, Triangles:cute.Tensor,
+             Q:cute.Tensor, Pose:cute.Tensor,
+             Result:cute.Tensor, Status:cute.Tensor,
+             Normals:cute.Tensor, right:cutlass.Int32, tolerance:cutlass.Float32):
+        if cute.arch.thread_idx()[0]==0:
+            state=shape_state(Shapes,Data,Triangles,Q,Pose)
+            pair_distance(state,Result,Status,0,0,0,right,Normals)
+    @cute.jit
+    def launch(Shapes: cute.Tensor, Data: cute.Tensor, Vertices: cute.Tensor,
+               Triangles: cute.Tensor, Q: cute.Tensor, Pose: cute.Tensor,
+               Result: cute.Tensor, Status: cute.Tensor, Normals: cute.Tensor,
+               right: cutlass.Int32, tolerance: cutlass.Float32, stream: cuda.CUstream):
+        main(Shapes, Data, Vertices, Triangles, Q, Pose, Result, Status, Normals,
+             right, tolerance).launch(grid=[1, 1, 1], block=[1, 1, 1], stream=stream)
+    return launch
 
 
 def moving_state(shapes,data,vertices,pose,motion,radii):
@@ -43,30 +49,34 @@ def moving_state(shapes,data,vertices,pose,motion,radii):
     return state
 
 
-@jit
-def support_program():
-    ns,nv,nb,nw=T.dynamic('ns nv nb nw')
-    @T.prim_func
-    def main(Shapes:T.Tensor((ns,4),'int32'),Data:T.Tensor((ns,15),'float32'),
-             Vertices:T.Tensor((nv,3),'float32'),Pose:T.Tensor((nw,nb,12),'float32'),
-             Motion:T.Tensor((nw,nb,12),'float32'),Radii:T.Tensor((ns,),'float32'),
-             Directions:T.Tensor((nw,ns,3),'float32'),Result:T.Tensor((nw,ns,4),'float32')):
-        with T.Kernel(nw,threads=32) as w:
-            if T.get_thread_binding()==0:
-                state=moving_state(Shapes,Data,Vertices,Pose,Motion,Radii)
-                for shape in T.serial(ns):
-                    n=T.alloc_local((3,),'float32')
-                    zero=T.alloc_local((3,),'float32')
-                    point=T.alloc_local((3,),'float32')
-                    value=T.alloc_local((1,),'float32')
-                    for k in T.unroll(3):
-                        n[k],zero[k]=Directions[w,shape,k],0
-                    rigid_support(state,w,shape,n,zero,point)
-                    shape_direction(state,w,shape,n,value)
-                    for k in T.unroll(3):
-                        Result[w,shape,k]=point[k]
-                    Result[w,shape,3]=value[0]
-    return main
+def support():
+    @cute.kernel
+    def main(Shapes:cute.Tensor,Data:cute.Tensor,
+             Vertices:cute.Tensor,Pose:cute.Tensor,
+             Motion:cute.Tensor,Radii:cute.Tensor,
+             Directions:cute.Tensor,Result:cute.Tensor):
+        w = cute.arch.block_idx()[0]
+        if cute.arch.thread_idx()[0]==0:
+            state=moving_state(Shapes,Data,Vertices,Pose,Motion,Radii)
+            for shape in cutlass.range(cute.size(Shapes, mode=[0])):
+                n=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+                zero=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+                point=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+                value=cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32)
+                for k in cutlass.range_constexpr(3):
+                    n[k],zero[k]=Directions[w,shape,k],0.0
+                rigid_support(state,w,shape,n,zero,point)
+                shape_direction(state,w,shape,n,value)
+                for k in cutlass.range_constexpr(3):
+                    Result[w,shape,k]=point[k]
+                Result[w,shape,3]=value[0]
+    @cute.jit
+    def launch(Shapes: cute.Tensor, Data: cute.Tensor, Vertices: cute.Tensor,
+               Pose: cute.Tensor, Motion: cute.Tensor, Radii: cute.Tensor,
+               Directions: cute.Tensor, Result: cute.Tensor, stream: cuda.CUstream):
+        main(Shapes, Data, Vertices, Pose, Motion, Radii, Directions, Result).launch(
+            grid=[cute.size(Pose, mode=[0]), 1, 1], block=[1, 1, 1], stream=stream)
+    return launch
 
 
 def pose(center, frame):
@@ -162,7 +172,11 @@ def main(out):
     directions=rng.normal(size=(2,2,3)).astype(np.float32)
     radii=np.array([shape.radius_from_body_origin() for shape in shapes],np.float32)
     output=gpu.empty((2,2,4))
-    support_program()(*[gpu.tensor(x) for x in (integers,data,vertices,poses,motions,radii,directions)],output)
+    tensors = [gpu.tensor(x) for x in (integers,data,vertices,poses,motions,radii,directions)] + [output]
+    descriptors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in tensors]
+    stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+    launch = cute.compile(support(), *descriptors, stream)
+    launch(*descriptors, stream)
     actual=output.numpy()
     for w in range(2):
         for b,shape in enumerate(shapes):

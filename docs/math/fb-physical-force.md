@@ -2,6 +2,7 @@
 
 Both normal and tangent unknowns are physical forces in N. Gap/displacement g
 is in m, compliance s in m/N. No weighted solve multiplier or force/dt² state.
+The normal gap $g_n$ is the current signed separation along the contact normal, measured from the collision surface including its thickness. At a trial displacement the normal residual uses the geometric gap at that trial.
 The physical history is f=(fn,ft). The normal scale and tangent mean compliance
 come from the existing bulk diagonal, not a new tuned coefficient.
 
@@ -9,6 +10,8 @@ Normal residual: phi=sqrt(gn²+(sn*fn)²)-gn-sn*fn.
 At nonzero root radius r, w=1-gn/r and c=sn*(1-sn*fn/r).
 The differential is dphi=-w*dgn-c*dfn. The origin uses w=0,c=sn,
 retaining the prior inactive generalized-derivative choice.
+
+For minmap use $\phi=-\min(g_n,s_nf_n)$, with $(w,c)=(1,0)$ when $g_n\le s_nf_n$ and $(0,s_n)$ otherwise. Both forms use the same regularizer and physical variables.
 
 Keep the existing numerical regularizer evaluated in these physical variables:
 dn=1.01*c+.01*w²*sn. The frozen equation is
@@ -32,6 +35,7 @@ Force-work search recomputes Fn and R at each sampled position with the same
 frozen history and compliance. Let a=|gt|, ell=|ft|,
 sbar=(s1+s2)/2, b=sbar*(R-ell), h=sqrt(a²+b²)-b.
 e=sbar*h/(a+sbar*R-sqrt(a²+b²)).
+For minmap the same radial construction uses $P=\min(a,b)$, $h=a-P$, and $e=\bar{s}h/(\bar{s}\ell+P)$. For FB, $P=a+b-\sqrt{a^2+b^2}$. Both laws use the same frozen tangent equation and disk.
 In the admissible cone b>=0 use h=a²/(sqrt(a²+b²)+b) and denominator
 sbar*ell+a-h to avoid cancellation. For a=ell=0, R>0 the continuous limit is
 e=0, not the old unit-dependent 1/dt fallback. Zero friction or Fn<=0 has

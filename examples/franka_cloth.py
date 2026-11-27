@@ -216,37 +216,17 @@ def main():
     p.add_argument("--inner", type=int, default=5)
     p.add_argument(
         "--normal-form",
-        choices=("fb", "al", "minmap"),
+        choices=("fb", "minmap"),
         default=ContactSettings().normal_form,
         help="Contact normal formulation (default: %(default)s)",
     )
     p.add_argument("--no-rf", action="store_true")
-    p.add_argument(
-        "--outer-atol",
-        type=float,
-        default=None,
-        help="Optional absolute outer force tolerance in N; maximum budget stays fixed",
-    )
-    p.add_argument(
-        "--outer-torque-atol",
-        type=float,
-        default=1e-5,
-        help="Absolute body torque residual tolerance in Nm",
-    )
-    p.add_argument(
-        "--outer-gap-atol",
-        type=float,
-        default=1e-5,
-        help="Absolute AL/anchor tolerance in metres",
-    )
     p.add_argument("--cache-capacity", type=int, default=0)
     p.add_argument("--cache-slack", type=float, default=0.001)
     p.add_argument("--rest-exclusion", type=float, default=0.001)
     p.add_argument("--dt", type=float, default=1 / 120)
     p.add_argument("--frames", type=int)
     a = p.parse_args()
-    if a.outer_atol is not None and a.normal_form != "al":
-        p.error("--outer-atol requires explicit --normal-form al")
     if (
         a.grid < 2
         or min(a.outer, a.inner) < 1
@@ -291,9 +271,6 @@ def main():
         solver_options=SolverSettings(
             inner=a.inner,
             residual_forwarding=not a.no_rf,
-            outer_atol=a.outer_atol,
-            outer_torque_atol=a.outer_torque_atol,
-            outer_gap_atol=a.outer_gap_atol,
         ),
     )
     run = sim.capture_run(controller=trajectory(), record=frames)

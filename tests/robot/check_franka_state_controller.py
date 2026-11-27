@@ -114,6 +114,33 @@ class StateControllerChecks(unittest.TestCase):
         c.step(16,np.zeros((3,3)),None)
         self.assertGreater(c.command[2],0.)
 
+    def test_release_and_retreat_correct_persistent_tracking_bias(self):
+        c=controller('release');c.opening=c.settings.open_target
+        c.bias=np.array([-.0066467,-.0048165,-.0054903])
+        hand=c.command+c.bias
+        o=self.observation(0,hand.copy());o['aperture']=.05
+        c.observe=lambda q,p:o
+        initial=np.linalg.norm(c.bias)
+        for frame in range(480):
+            # Ideal tracking of the previous biased IK target leaves the
+            # physical hand short until feedback cancels the stale bias.
+            o['hand']=hand.copy()
+            c.step(frame,np.zeros((3,3)),None)
+            hand=c.command+c.bias
+            if c.state=='done':break
+        self.assertEqual(c.state,'done')
+        self.assertIsNone(c.failure)
+        self.assertLess(np.linalg.norm(hand-c.retreat),c.settings.hand_tolerance)
+        self.assertLess(np.linalg.norm(c.bias),initial)
+        self.assertTrue(any(row['state']=='retreat' for row in c.observations))
+
+    def test_release_bias_updates_toward_physical_target(self):
+        c=controller('release');c.bias=np.array([-.008,0,0])
+        o=self.observation(0,c.command+c.bias);c.observe=lambda q,p:o
+        c.step(0,np.zeros((3,3)),None)
+        self.assertGreater(c.bias[0],-.008)
+        self.assertLessEqual(np.max(np.abs(c.bias)),c.settings.hand_integral_limit)
+
     def test_center_lift_then_hold_does_not_follow_cloth_or_open(self):
         c=CenterHoldController.__new__(CenterHoldController)
         c.__dict__.update(controller('close').__dict__)

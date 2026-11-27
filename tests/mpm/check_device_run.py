@@ -2,6 +2,7 @@
 
 # ruff: noqa: E402
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 import sys
 from unittest.mock import patch
@@ -13,6 +14,7 @@ sys.path[:0] = [
     for name in ("src", "examples", "tests/performance")
 ]
 from check_device_run import forbidden, sealed_launch
+from vertex_lab.common import runtime as gpu
 from vertex_lab.model.particles import (
     MPMAlgo,
     MPMMaterial,
@@ -21,6 +23,7 @@ from vertex_lab.model.particles import (
     MPMSettings,
 )
 from vertex_lab.model.scene import Model, ContactSettings
+from vertex_lab.common.fields import Field
 from vertex_lab.model.body_model import BodyModel
 from vertex_lab.solver.runtime import Simulation
 import trimesh
@@ -38,7 +41,7 @@ def make_scene():
         obstacle.vertices, obstacle.faces, 1.0, inertia, mode="static",
         translation=np.array([0.3, 0.3, 0.15]), name="rigid_slab",
     )
-    model = Model.mesh([], bodies=[body], contact=ContactSettings(normal_form="al"))
+    model = Model.mesh([], bodies=[body], contact=ContactSettings())
     model.add_mpm(mpm, surface.vertices, surface.faces)
     return Simulation([model], dt=settings.dt, sweeps=2), mpm
 
@@ -94,8 +97,37 @@ def check_initialization():
     )
 
 
+def check_surface_boundary_flags():
+    """Embedding vertices are free exactly when a weighted node is free."""
+    for boundary in (1, 5):
+        sim, mpm = make_scene()
+        solver = sim.solvers[0]
+        assembly = solver.assembly
+        arguments = list(assembly.call_grid_state_false.args)
+        arguments[4] = boundary
+        assembly.call_grid_state_false = partial(assembly.call_grid_state, *arguments)
+        for stage in (*assembly.transfer_in[:-1], assembly.begin):
+            stage()
+
+        ids = mpm.embedding_state.ids.numpy()
+        weights = mpm.embedding_state.weights.numpy()
+        mass = mpm.grid_mass.numpy()
+        nodes = mpm.settings.nodes
+        coords = np.stack((ids // nodes**2, ids // nodes % nodes, ids % nodes), axis=-1)
+        free = ((coords >= boundary) & (coords < nodes - boundary)).all(axis=-1)
+        expected = ((weights != 0) & free & (mass[ids] > 0)).any(axis=1)
+        integers = solver.integration.integers.numpy()[0]
+        start = int(integers[Field.particle_flags]) + len(assembly.grid.grid_ids)
+        actual = integers[start : start + len(ids)] != 0
+        np.testing.assert_array_equal(actual, expected)
+        if boundary == 5:
+            assert actual.any() and (~actual).any()
+    print("PASS MPM embedded surface flags for free and fixed boundary nodes", flush=True)
+
+
 def main():
     check_initialization()
+    check_surface_boundary_flags()
     reference, reference_mpm = make_scene()
     reference.enable_graph()
     for _ in range(8):
@@ -128,6 +160,19 @@ def main():
         )
     sealed_launch(run, 1)
     assert run.result() == dict(completed=8, remaining=1, error=64, failed_frame=9)
+    producer, consumer = gpu.Stream(), gpu.Stream()
+    sim.reset()
+    run = sim.capture_run()
+    with gpu.stream(producer):
+        sealed_launch(run, 12)
+    with gpu.stream(consumer):
+        sim.reset()
+        for value, old in zip((mpm.x, mpm.v, mpm.F, mpm.G), initial):
+            np.testing.assert_array_equal(value.numpy(), old)
+        restarted = sim.capture_run()
+        sealed_launch(restarted, 8)
+        assert restarted.result()["completed"] == 8
+        np.testing.assert_allclose(mpm.x.numpy(), expected[0], rtol=2e-4, atol=2e-6)
     failed, failed_mpm = make_scene()
     failure_run = failed.capture_run()
     failed_mpm.F.fill_(float("nan"))

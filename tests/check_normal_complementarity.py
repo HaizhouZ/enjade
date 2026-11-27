@@ -3,10 +3,11 @@ from pathlib import Path
 import sys
 sys.path[:0]=[str(Path(__file__).resolve().parents[1]/'src'),str(Path(__file__).parent/'contact')]
 import numpy as np
-import tilelang.language.common as T
-from vertex_lab.aot.backend import jit
+import cutlass
+from cutlass import cute
+import cuda.bindings.driver as cuda
 from vertex_lab.common import runtime as gpu
-from vertex_lab.contact.response import normal_complementarity, projected_force, fb_tangent_response
+from vertex_lab.contact.response import normal_complementarity, projected_force, radial_tangent_response
 
 
 def reference(x,fb):
@@ -20,57 +21,96 @@ def reference(x,fb):
     return np.c_[f+phi/d,a/d,phi,a,b,d]
 
 
-@jit
-def probe(count,fb):
-    @T.prim_func
-    def main(X:T.Tensor((count,3),'float32'),Y:T.Tensor((count,6),'float32')):
-        with T.Kernel(T.ceildiv(count,32),threads=32) as block:
-            for lane in T.Parallel(32):
-                i=block*32+lane
-                if i<count:
-                    r=T.alloc_local((6,),'float32')
-                    normal_complementarity(X[i,0],X[i,1],X[i,2],fb,r)
-                    for k in T.unroll(6):Y[i,k]=r[k]
-    return main
+@cute.kernel
+def probe_kernel(fb: cutlass.Constexpr, X: cute.Tensor, Y: cute.Tensor):
+    block = cute.arch.block_idx()[0]
+    for lane in cutlass.range(cute.arch.thread_idx()[0], 32, cute.arch.block_dim()[0]):
+        i=block*32+lane
+        if i<cute.size(X, mode=[0]):
+            r=cute.make_rmem_tensor(cute.make_ordered_layout((6,), order=(0,)), cutlass.Float32)
+            normal_complementarity(X[i,0],X[i,1],X[i,2],fb,r)
+            for k in cutlass.range_constexpr(6):Y[i,k]=r[k]
 
 
-@jit
-def force_probe(count):
-    @T.prim_func
-    def main(X:T.Tensor((count,12),'float32'),Y:T.Tensor((count,12),'float32')):
-        with T.Kernel(T.ceildiv(count,32),threads=32) as block:
-            for lane in T.Parallel(32):
-                i=block*32+lane
-                if i<count:
-                    n=T.alloc_local((3,),'float32');g=T.alloc_local((3,),'float32');f=T.alloc_local((3,),'float32')
-                    out=T.alloc_local((3,),'float32');h=T.alloc_local((3,3),'float32');st=T.alloc_local((2,),'float32')
-                    for k in T.unroll(3):
-                        n[k]=T.float32(k==2);g[k]=X[i,k];f[k]=X[i,3+k]
-                    st[0],st[1]=X[i,7],X[i,8]
-                    projected_force(n,g,f,-X[i,2],0.0,X[i,10],X[i,9],out,2,X[i,6],st,h)
-                    for k in T.unroll(3):
-                        Y[i,k]=out[k]
-                        for j in T.unroll(3):Y[i,3+3*k+j]=h[k,j]
-    return main
+@cute.jit
+def _probe_launch(fb: cutlass.Constexpr, X: cute.Tensor, Y: cute.Tensor, stream: cuda.CUstream):
+    probe_kernel(fb, X, Y).launch(grid=[cute.ceil_div(cute.size(X, mode=[0]),32),1,1],
+                             block=[32,1,1], stream=stream)
 
 
-@jit
+def probe(count, fb):
+    def run(x, y):
+        assert len(x) == count
+        args = [cute.runtime.from_dlpack(t) for t in (x, y)]
+        stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+        kernel = cute.compile(_probe_launch, fb, *args, stream)
+        kernel(*args, stream)
+    return run
+
+
+@cute.kernel
+def force_probe_kernel(form: cutlass.Constexpr, X: cute.Tensor, Y: cute.Tensor):
+    block = cute.arch.block_idx()[0]
+    for lane in cutlass.range(cute.arch.thread_idx()[0], 32, cute.arch.block_dim()[0]):
+        i=block*32+lane
+        if i<cute.size(X, mode=[0]):
+            n=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32);g=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32);f=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+            out=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32);h=cute.make_rmem_tensor(cute.make_ordered_layout((3,3), order=(1, 0)), cutlass.Float32);st=cute.make_rmem_tensor(cute.make_ordered_layout((2,), order=(0,)), cutlass.Float32)
+            for k in cutlass.range_constexpr(3):
+                n[k]=cutlass.Float32(k==2);g[k]=X[i,k];f[k]=X[i,3+k]
+            st[0],st[1]=X[i,7],X[i,8]
+            projected_force(n,g,f,-X[i,2],X[i,9],out,form,X[i,6],st,h)
+            for k in cutlass.range_constexpr(3):
+                Y[i,k]=out[k]
+                for j in cutlass.range_constexpr(3):Y[i,3+3*k+j]=h[k,j]
+
+
+@cute.jit
+def _force_probe_launch(form: cutlass.Constexpr, X: cute.Tensor, Y: cute.Tensor, stream: cuda.CUstream):
+    force_probe_kernel(form, X, Y).launch(grid=[cute.ceil_div(cute.size(X, mode=[0]),32),1,1],
+                             block=[32,1,1], stream=stream)
+
+
+def force_probe(count, form=2):
+    def run(x, y):
+        assert len(x) == count
+        args = [cute.runtime.from_dlpack(t) for t in (x, y)]
+        stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+        kernel = cute.compile(_force_probe_launch, form, *args, stream)
+        kernel(*args, stream)
+    return run
+
+
+@cute.kernel
+def tangent_probe_kernel(X: cute.Tensor, Y: cute.Tensor):
+    block = cute.arch.block_idx()[0]
+    for lane in cutlass.range(cute.arch.thread_idx()[0], 32, cute.arch.block_dim()[0]):
+        i=block*32+lane
+        if i<cute.size(X, mode=[0]):
+            n=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32);g=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32);f=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+            out=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32);h=cute.make_rmem_tensor(cute.make_ordered_layout((3,3), order=(1, 0)), cutlass.Float32);st=cute.make_rmem_tensor(cute.make_ordered_layout((2,), order=(0,)), cutlass.Float32)
+            for k in cutlass.range_constexpr(3):n[k],g[k],f[k]=X[i,k],X[i,3+k],X[i,6+k]
+            st[0],st[1]=X[i,9],X[i,10]
+            radial_tangent_response(n,g,f,st,X[i,11],out,h,X[i,12],True)
+            for k in cutlass.range_constexpr(3):
+                Y[i,k]=out[k]
+                for j in cutlass.range_constexpr(3):Y[i,3+3*k+j]=h[k,j]
+
+
+@cute.jit
+def _tangent_probe_launch(X: cute.Tensor, Y: cute.Tensor, stream: cuda.CUstream):
+    tangent_probe_kernel(X, Y).launch(grid=[cute.ceil_div(cute.size(X, mode=[0]),32),1,1],
+                             block=[32,1,1], stream=stream)
+
+
 def tangent_probe(count):
-    @T.prim_func
-    def main(X:T.Tensor((count,13),'float32'),Y:T.Tensor((count,12),'float32')):
-        with T.Kernel(T.ceildiv(count,32),threads=32) as block:
-            for lane in T.Parallel(32):
-                i=block*32+lane
-                if i<count:
-                    n=T.alloc_local((3,),'float32');g=T.alloc_local((3,),'float32');f=T.alloc_local((3,),'float32')
-                    out=T.alloc_local((3,),'float32');h=T.alloc_local((3,3),'float32');st=T.alloc_local((2,),'float32')
-                    for k in T.unroll(3):n[k],g[k],f[k]=X[i,k],X[i,3+k],X[i,6+k]
-                    st[0],st[1]=X[i,9],X[i,10]
-                    fb_tangent_response(n,g,f,st,X[i,11],out,h,X[i,12])
-                    for k in T.unroll(3):
-                        Y[i,k]=out[k]
-                        for j in T.unroll(3):Y[i,3+3*k+j]=h[k,j]
-    return main
+    def run(x, y):
+        assert len(x) == count
+        args = [cute.runtime.from_dlpack(t) for t in (x, y)]
+        stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+        kernel = cute.compile(_tangent_probe_launch, *args, stream)
+        kernel(*args, stream)
+    return run
 
 
 def check_shrinking_disk():
@@ -174,9 +214,13 @@ def check():
     for fb in (False,True):
         y=gpu.zeros((len(x),6));probe(len(x),fb)(gpu.tensor(x),y)
         np.testing.assert_allclose(y.numpy(),reference(x.astype(float),fb),rtol=4e-4,atol=2e-5)
-    from fb_reference import reference as physical
     check_shrinking_disk()
     check_tiny_tangent()
+    check_force_rows()
+
+
+def check_force_rows():
+    from fb_reference import reference as physical
     rows=[]
     for gn in (-.001,0.,.001):
       for fn in (0.,.2,2.):
@@ -184,12 +228,14 @@ def check():
         for fraction in (0.,.3,.99):
          for mu in (0.,.5):
           rows.append([slip,-.5*slip,gn,fraction*mu*fn,0,fn,.01,.02,.005,mu,1700,0])
-    x=np.array(rows,'float32');y=gpu.zeros((len(x),12));force_probe(len(x))(gpu.tensor(x),y);actual=y.numpy()
-    R=np.array([[0,0,1],[0,1,0],[-1,0,0.]])
-    for i,row in enumerate(x):
-        F,K,*_=physical(R@row[:3],row[6:9].astype(float),R@row[3:6],float(row[9]))
-        np.testing.assert_allclose(actual[i,:3],R.T@F,rtol=5e-5,atol=2e-5)
-        np.testing.assert_allclose(actual[i,3:].reshape(3,3),R.T@np.diag(K)@R,rtol=5e-5,atol=.003)
-    print(f'PASS: {len(rows)} native physical FB force/full-curvature states; 520 normal rows, no inverse')
+    x=np.array(rows,'float32')
+    for form in (1,2):
+        y=gpu.zeros((len(x),12));force_probe(len(x),form)(gpu.tensor(x),y);actual=y.numpy()
+        R=np.array([[0,0,1],[0,1,0],[-1,0,0.]])
+        for i,row in enumerate(x):
+            F,K,*_=physical(R@row[:3],row[6:9].astype(float),R@row[3:6],float(row[9]),fb=form==2)
+            np.testing.assert_allclose(actual[i,:3],R.T@F,rtol=5e-5,atol=2e-5)
+            np.testing.assert_allclose(actual[i,3:].reshape(3,3),R.T@np.diag(K)@R,rtol=5e-5,atol=.003)
+    print(f'PASS: {len(rows)} physical force/full-curvature states per form')
 
 if __name__=='__main__':check()

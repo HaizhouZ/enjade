@@ -1,8 +1,8 @@
 """Primary/secondary mask publication equals the full candidate vertex union."""
 
+from functools import partial
 import numpy as np
 
-from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.runtime_dat import SearchPagesAlgo
@@ -73,7 +73,9 @@ def main():
     )
     owner = SearchPagesAlgo.__new__(SearchPagesAlgo)
     owner.pages = SearchData()
-    owner.integration = IntegrationData(integers=values["I"], status=values["Failure"])
+    owner.integration = IntegrationData()
+    owner.integration.integers, owner.integration.status = values["I"], values["Failure"]
+    owner.integration.positions = gpu.zeros((worlds, vertices, 3))
     owner.jobs = values["jobs"]
     owner.pages.control, owner.pages.vertex_dirty = values["Control"], values["Dirty"]
     owner.pages.triangles, owner.pages.capacity = values["triangles"], values["capacity"]
@@ -85,11 +87,10 @@ def main():
     owner.pages.Free, owner.pages.State = values["Free"], values["State"]
     owner.pages.DependencyMask = gpu.zeros((worlds, 32), dtype="int32")
     owner.pages.node_dirty = gpu.zeros((worlds, vertices), dtype="int32")
-    kernels = programs().contact.dat_search
     calls = (
-        kernels.bind_kernel_group_prefix_tiles(owner, 256),
-        kernels.bind_kernel_group_prefix_offsets(owner, 256),
-        kernels.bind_kernel_group_scatter(owner, 128),
+        partial(owner._native_group_prefix_tiles, 256),
+        partial(owner._native_group_prefix_offsets, 256, owner.pages.capacity, owner.pages.triangles),
+        partial(owner._native_group_scatter, 128, owner.jobs, owner.pages.triangles),
     )
     graph = gpu.Graph()
     with graph.capture():

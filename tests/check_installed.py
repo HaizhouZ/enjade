@@ -5,6 +5,7 @@ import importlib.abc
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 for name in ("PYTHONPATH", "VERTEX_NATIVE_DIR", "VERTEX_KERNEL_LIBRARY"):
@@ -14,13 +15,22 @@ for name in ("PYTHONPATH", "VERTEX_NATIVE_DIR", "VERTEX_KERNEL_LIBRARY"):
 
 class RuntimeOnly(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split(".")[0] in ("torch", "tilelang", "tvm", "cuda"):
-            raise ImportError("Build dependency unavailable: " + fullname)
+        if fullname.split(".")[0] in ("torch", "tilelang", "tvm", "tvm_ffi"):
+            raise ModuleNotFoundError("Build dependency unavailable: " + fullname, name=fullname)
 
 
 sys.meta_path.insert(0, RuntimeOnly())
 import numpy as np
 import vertex_lab
+from cutlass import cute
+
+
+def no_compilation(*args, **kwargs):
+    raise AssertionError("Installed runtime attempted compilation or a subprocess")
+
+
+cute.compile = no_compilation
+subprocess.Popen = no_compilation
 from vertex_lab.aot.dispatch import runtime_library
 from vertex_lab.model.scene import cloth
 from vertex_lab.solver.runtime import Simulation, SolverSettings
@@ -60,7 +70,7 @@ def run_case(worlds, linesearch):
 
 
 checks = [run_case(1, True), run_case(2, False)]
-assert not {"torch", "tilelang", "tvm", "cuda"}.intersection(sys.modules)
+assert not {"torch", "tilelang", "tvm", "tvm_ffi"}.intersection(sys.modules)
 print(
     json.dumps(
         dict(

@@ -43,7 +43,7 @@ def build(mu):
     return model,mass.numpy()
 
 
-def run(root,name):
+def run(root,name, *, point_dat=False):
     from run_production_update import verify,write
     from observation import DeviceSeries,InitialObservation
     from support_observation import SupportObservation
@@ -56,7 +56,7 @@ def run(root,name):
     specimen=name.split('-',1)[0] if comparison else 'cloth'
     law,load=job_settings(name.split('-',1)[1] if comparison else name)
     out=root/name;out.mkdir()
-    assert law in ('fb','disabled','al','minmap','frictionless'), law
+    assert law in ('fb','disabled','minmap','frictionless'), law
     outer=5
     if comparison:
         from rigid_clamp import build_specimen
@@ -64,12 +64,12 @@ def run(root,name):
     else:
         model,mass=build(0 if law=='frictionless' else MU)
         specimen_ids=np.arange(len(mass))
-    model.contact.normal_form = law if law in ('al','minmap') else 'fb'
+    model.contact.normal_form = 'minmap' if law == 'minmap' else 'fb'
     model.save(out/'model.npz');target=targets()
     with ExperimentRecord(out,[root/'batch.json']) as record:
         sim=Simulation([model],dt=DT,sweeps=outer,gravity=(0,0,-9.81),cache_capacity=16384,
             solver_options=SolverSettings(inner=10,residual_forwarding=True,linesearch=True,
-                joint_dat=not comparison,dat_max_passes=8,affine_bodies=True))
+                joint_dat=not comparison,dat_max_passes=8,affine_bodies=True,point_dat=point_dat))
         sim.graph=None;world=sim.worlds[0];solver=sim.solvers[0]
         record.case(name,sim,out/'model.npz')
         record.data.update(diagnostic=None,contact=asdict(model.contact),actual_law=model.contact.normal_form,load_fraction=load)

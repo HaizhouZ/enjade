@@ -4,13 +4,13 @@
 
 1. Particle unload supplies grid nodal mass/momentum and one-point hexahedral cell volume/stretch. Preserve the eight-node incremental potential; do not replace cells with tetrahedra.
 2. Elastic materials use a supplied closed material surface as their collision representation, with no added particle mass or membrane stiffness. Each surface sample uses bilinear displacement interpolation on the nearest Cartesian cell face, with exactly four grid corners. Preserve its initial geometric offset from that face; do not snap the material surface to a voxel boundary. Hold this binding fixed during the physical step. The constructor subdivides the supplied surface until its longest edge is no larger than the grid spacing. The material surface has fixed topology; fracture, liquid breakup and topology change are out of scope.
-3. Existing LocalPCG owns the joint solve, contact AL, rigid DOFs and friction. The MPM operator contributes bulk gradient/tangent and eliminates the dependent collision vertices using the interpolation and its transpose. Contact work and cross-body terms must satisfy the same adjoint map. No independent velocity/position projection is added.
+3. Existing LocalPCG owns the joint solve, native complementarity contact, rigid DOFs and friction. The MPM operator contributes bulk gradient/tangent and eliminates the dependent collision vertices using the interpolation and its transpose. Contact work and cross-body terms must satisfy the same adjoint map. No independent velocity/position projection is added.
 4. Existing DAT owns feasible geometry. All nodes and dependent surface vertices of this MPM component share a feasible step fraction, preserving their embedding. This initial conservative common fraction is explicit; independent surface truncation is forbidden. Dynamic body factors remain in the existing joint feasible-acceptance constraints.
 5. Load the accepted grid gradient into particle material history; retain accepted contact samples, independent FEM and rigid state. In particle-contact mode, publish the accepted sample as particle position and its displacement over the physical step divided by dt as particle velocity. Check the published position against the transfer domain. Explicit elastic surfaces retain center-based particle velocity and advection. The grid itself resets at the next unload. Failed determinant/contact checks terminate the step; no silent fallback.
 
 The coupled operator, DAT embedding invariant, dynamic reaction/friction and full drop trajectory are required acceptance checks. Existing cloth/FEM scenes without this component must retain their current path and results.
 
-Current interface: one elastic MPM component with supplied closed material surface, or MPMLiquid with dependent particle contact samples; optional independent FEM and existing BodyModel objects. Native articulated joints may be supplied alongside the body list, using body-local IDs. Their constraints, drives and state remain owned by the existing joint component and participate in the same joint solve. Analytic planes and RF are not exposed by this bridge yet. The demonstrated rigid floor is a closed box mesh. All quantities are SI.
+Current interface: one elastic MPM component with supplied closed material surface, or MPMLiquid with dependent particle contact samples; optional independent FEM and existing BodyModel objects. Native articulated joints may be supplied alongside the body list, using body-local IDs. Their constraints, drives and state remain owned by the existing joint component and participate in the same joint solve. Analytic planes and mesh contacts use the shared complementarity path. RF is not exposed by this bridge. All quantities are SI.
 
 An optional independent metre-unit FEM Model contributes its existing mass, materials and pins to the same solve. Its vertices retain independent DAT ownership; only dependent surface rows are eliminated.
 
@@ -48,3 +48,7 @@ bulk/FEM/刚体先初始化最终值，接触累加后完成软体预条件逆�
 工作与缓存负担，同时限制每 CTA 的标量行上限，不拆开刚体六自由度。不引入第二份
 算子、CPU 回读、额外阶段或额外支撑表；该分工只属于 MPM 装配所有者，普通 FEM
 分工与求解器不变。必须验证连续覆盖、容量边界、刚体对齐及原有数值容差。
+
+## Native contact complementarity (2026-11-20)
+
+MPM contact uses the shared physical-force FB or minmap law. Before response publication, assembly prepares the contact-free diagonal in the compact grid, independent FEM and rigid solve coordinates. Contact composes each geometric Jacobian with the four-corner embedding and sums coefficients for every repeated solve coordinate before computing normal and tangent compliance. Prescribed coordinates have zero compliance. Plane and mesh contacts use the same mapping, response, assembly and recovery, including rigid reactions and joints. The packed geometric ABI remains unchanged.

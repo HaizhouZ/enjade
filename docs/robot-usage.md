@@ -63,7 +63,7 @@ status = run.result()
 
 `examples/franka_cloth.py` 使用七轴动态机械臂和两个独立驱动的动态手指；只写关节驱动目标和重力前馈，不设置动态body位姿。资产位于 `examples/assets/panda/`，包含来源、网格简化说明和许可证。原URDF的手指mimic在派生场景资产中明确改为两个独立驱动，通用加载器仍拒绝mimic。
 
-该示例的 `--normal-form` 可选 `fb`、`al` 或 `minmap`，默认使用接触设置的默认值 `fb`。启用 `--outer-atol` 时须显式指定 `--normal-form al`。
+该示例的 `--normal-form` 可选 `fb` 或 `minmap`，默认使用 `fb`。`--outer` 指定每步的外层迭代轮数。
 
 示例依赖 `.[robot,test,render]`；渲染另需 ffmpeg。运行保存模型、控制输入、配置、报告及 accepted 轨迹；完整验收以本次报告为准。默认使用20×5+RF，材料来自上述配置文件。折布用例的已验证范围和当前未解决项见[项目说明](release.md)。
 

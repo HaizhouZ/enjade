@@ -6,12 +6,24 @@ Contact settings remain model-wide; this is not MotoSim API compatibility.
 
 import copy
 from dataclasses import dataclass
+from typing import TypedDict, Unpack
 
 import numpy as np
 
 from vertex_lab.common import runtime as gpu
 from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.scene import ContactSettings, Model
+
+
+class ShellMaterialParameters(TypedDict, total=False):
+    model: str
+    young: float
+    poisson: float
+    thickness: float
+    density: float
+    membrane_damping_time: float
+    bending_damping_time: float
+    bending_modulus: float | None
 
 
 @dataclass(frozen=True)
@@ -44,7 +56,7 @@ class SceneBuilder:
         if name in namespace:
             raise ValueError(f"Duplicate name: {name}")
 
-    def add_shell_material(self, name: str, **parameters: str | float | None):
+    def add_shell_material(self, name: str, **parameters: Unpack[ShellMaterialParameters]):
         """Register physical shell parameters by name."""
         self._check_name(name, self._materials)
         self._materials[name] = ShellMaterial(**parameters)

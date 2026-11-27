@@ -6,14 +6,9 @@ import shutil
 import sys
 from pathlib import Path
 
-ARTIFACT_ABI = 4
+ARTIFACT_ABI = 5
 
-RUNTIME_LIBRARIES = (
-    "libstub_cuda.so",
-    "libstub_cudart.so",
-    "libstub_hip.so",
-    "libtvm_runtime.so",
-)
+RUNTIME_LIBRARIES = ()
 
 
 def artifact_path(directory, entry):
@@ -33,17 +28,19 @@ def install(source, target):
         for kind in ("artifacts", "pcg_artifacts")
     }
     if len({m["architecture"] for m in manifests.values()}) != 1:
-        raise RuntimeError("TileLang and CUDA targets differ")
+        raise RuntimeError("CuTe and CUDA targets differ")
     if (
         not manifests["artifacts"]["operations"]
         or not manifests["artifacts"]["kernels"]
     ):
-        raise RuntimeError("Missing TileLang kernel declarations")
+        raise RuntimeError("Missing CuTe kernel declarations")
     if set(manifests["pcg_artifacts"]["kernels"]) != {
-        "runtime",
+        "runtime", "galerkin",
     }:
         raise RuntimeError("Incomplete native runtime library")
     compiled = manifests["artifacts"]
+    if set(compiled.get("modules", ())) != set(compiled.get("required_modules", ())) or not compiled.get("modules"):
+        raise RuntimeError("Incomplete native module build; compile all modules before installation")
     if compiled["abi_version"] != ARTIFACT_ABI:
         raise RuntimeError(f"Artifact ABI {ARTIFACT_ABI} required; rebuild the library")
     expected = {
@@ -57,13 +54,13 @@ def install(source, target):
     }
     if actual != expected or len(actual) != len(compiled["kernels"]):
         raise RuntimeError(
-            "Incomplete or duplicate TileLang variants; run the full build"
+            "Incomplete or duplicate CuTe variants; run the full build"
         )
     runtime = compiled["runtime_libraries"]
     if {e["file"] for e in runtime} != set(RUNTIME_LIBRARIES) or len(runtime) != len(
         RUNTIME_LIBRARIES
     ):
-        raise RuntimeError("Incomplete TileLang runtime libraries")
+        raise RuntimeError("Incomplete CuTe runtime libraries")
     try:
         bindings = compiled["bindings"]
     except KeyError:
@@ -77,13 +74,19 @@ def install(source, target):
             raise RuntimeError("Native type declarations are stale; run the full build")
     artifact_entries = [*compiled["kernels"].values(), *runtime, bindings]
     native_entries = manifests["pcg_artifacts"]["kernels"].values()
-    files = {
-        kind: {artifact_path(source / kind, entry).name for entry in entries}
-        for kind, entries in (
-            ("artifacts", artifact_entries),
-            ("pcg_artifacts", native_entries),
-        )
-    }
+    files = {}
+    for kind, entries in (("artifacts", artifact_entries), ("pcg_artifacts", native_entries)):
+        verified = {}
+        for entry in entries:
+            filename = entry["file"]
+            signature = (entry["sha256"], entry.get("bytes"))
+            if filename in verified:
+                if verified[filename] != signature:
+                    raise RuntimeError(f"Conflicting native artifact metadata: {filename}")
+            else:
+                artifact_path(source / kind, entry)
+                verified[filename] = signature
+        files[kind] = set(verified)
     # Validate everything before altering an existing installation.
     for kind, names in files.items():
         destination = target / kind

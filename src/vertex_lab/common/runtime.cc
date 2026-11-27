@@ -1,196 +1,87 @@
-// TVM runtime ownership of storage views and host device/graph operations.
-#include <cuda_profiler_api.h>
+// CUDA graph support, exported directly through the C ABI.
 #include <cuda_runtime_api.h>
-#include <memory>
-#include <tvm/ffi/container/array.h>
-#include <tvm/ffi/container/tensor.h>
-#include <tvm/ffi/function.h>
-#include <tvm/ffi/reflection/registry.h>
-#include <tvm/runtime/tensor.h>
+#include <cstdint>
+#include <new>
 
 namespace {
-namespace ffi = tvm::ffi;
-
-void check(cudaError_t error) {
-  TVM_FFI_CHECK(error == cudaSuccess, RuntimeError)
-      << cudaGetErrorString(error);
-}
-
-cudaStream_t stream(int64_t handle) {
-  return reinterpret_cast<cudaStream_t>(handle);
-}
-
-void *pointer(const ffi::Tensor &tensor) {
-  return static_cast<char *>(tensor.data_ptr()) + tensor.byte_offset();
-}
-
 struct Graph {
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t executable = nullptr;
   cudaStream_t capture_stream = nullptr;
   bool capturing = false;
-
-  ~Graph() {
-    // Destruction cannot throw, including after an invalidated capture.
-    if (capturing)
-      cudaStreamEndCapture(capture_stream, &graph);
-    if (executable)
-      cudaGraphExecDestroy(executable);
-    if (graph)
-      cudaGraphDestroy(graph);
-  }
-
-  void begin(int64_t handle) {
-    TVM_FFI_CHECK(!capturing && !graph && !executable, RuntimeError)
-        << "A graph can only be captured once";
-    capture_stream = stream(handle);
-    check(cudaStreamBeginCapture(capture_stream, cudaStreamCaptureModeGlobal));
-    capturing = true;
-  }
-
-  void finish(bool success) {
-    TVM_FFI_CHECK(capturing, RuntimeError) << "Graph is not capturing";
-    auto error = cudaStreamEndCapture(capture_stream, &graph);
-    capturing = false;
-    if (!success) {
-      if (graph)
-        cudaGraphDestroy(graph);
-      graph = nullptr;
-      return;
-    }
-    check(error);
-    check(cudaGraphInstantiateWithFlags(&executable, graph, 0));
-  }
-
-  void launch(int64_t handle) {
-    TVM_FFI_CHECK(executable != nullptr, RuntimeError)
-        << "Graph has no executable";
-    check(cudaGraphLaunch(executable, stream(handle)));
-  }
 };
+cudaStream_t stream(int64_t value) { return reinterpret_cast<cudaStream_t>(value); }
+}
 
-struct Capture {
-  cudaStreamCaptureStatus status;
-  cudaGraph_t graph;
-  const cudaGraphNode_t *dependencies;
-  size_t count;
-
-  explicit Capture(int64_t handle) {
-    check(cudaStreamGetCaptureInfo(stream(handle), &status, nullptr, &graph,
-                                   &dependencies, nullptr, &count));
-    TVM_FFI_CHECK(status == cudaStreamCaptureStatusActive, RuntimeError)
-        << "Conditional nodes require an active capture";
+extern "C" {
+void *vertex_graph_create() { return new (std::nothrow) Graph; }
+void vertex_graph_destroy(void *opaque) {
+  auto *g = static_cast<Graph *>(opaque);
+  if (!g) return;
+  if (g->capturing) cudaStreamEndCapture(g->capture_stream, &g->graph);
+  if (g->executable) cudaGraphExecDestroy(g->executable);
+  if (g->graph) cudaGraphDestroy(g->graph);
+  delete g;
+}
+int vertex_graph_begin(void *opaque, int64_t handle) {
+  auto *g = static_cast<Graph *>(opaque);
+  if (!g || g->capturing || g->graph || g->executable) return int(cudaErrorInvalidValue);
+  g->capture_stream = stream(handle);
+  auto error = cudaStreamBeginCapture(g->capture_stream, cudaStreamCaptureModeThreadLocal);
+  if (error == cudaSuccess) g->capturing = true;
+  return int(error);
+}
+int vertex_graph_end(void *opaque, int success) {
+  auto *g = static_cast<Graph *>(opaque);
+  if (!g || !g->capturing) return int(cudaErrorInvalidValue);
+  auto error = cudaStreamEndCapture(g->capture_stream, &g->graph);
+  g->capturing = false;
+  if (!success) {
+    if (g->graph) cudaGraphDestroy(g->graph);
+    g->graph = nullptr;
+    return int(cudaSuccess);
   }
-};
-} // namespace
-
-TVM_FFI_STATIC_INIT_BLOCK() {
-  namespace ffi = tvm::ffi;
-  ffi::reflection::GlobalDef()
-      .def("vertex.tensor_view",
-           [](ffi::Tensor tensor, ffi::Shape shape, ffi::Shape strides,
-              int64_t offset) {
-             TVM_FFI_CHECK(shape.size() == strides.size(), ValueError);
-             int64_t last = offset;
-             for (size_t i = 0; i < shape.size(); ++i) {
-               TVM_FFI_CHECK(shape[i] >= 0 && strides[i] >= 0, ValueError);
-               if (shape[i])
-                 last += (shape[i] - 1) * strides[i];
-             }
-             int64_t extent = 0;
-             if (tensor.numel()) {
-               extent = 1;
-               for (int i = 0; i < tensor.ndim(); ++i)
-                 extent += (tensor.shape()[i] - 1) * tensor.strides()[i];
-             }
-             bool empty = false;
-             for (int64_t dim : shape)
-               empty |= dim == 0;
-             TVM_FFI_CHECK(offset >= 0 && (empty || last < extent), ValueError);
-             return tensor.as_strided(shape, strides, offset);
-           })
-      .def("vertex.tensor_copy",
-           [](ffi::Tensor source, ffi::Tensor destination, int64_t stream) {
-             tvm::runtime::Tensor::CopyFromTo(
-                 source.GetDLTensorPtr(),
-                 const_cast<DLTensor *>(destination.GetDLTensorPtr()),
-                 reinterpret_cast<void *>(stream));
-           })
-      .def("vertex.tensor_pointer",
-           [](ffi::Tensor tensor) {
-             return reinterpret_cast<int64_t>(pointer(tensor));
-           })
-      .def("vertex.device_residency",
-           [](int index) {
-             // TVM DeviceAttrKind does not expose these residency limits.
-             int threads, shared, optin;
-             check(cudaDeviceGetAttribute(
-                 &threads, cudaDevAttrMaxThreadsPerMultiProcessor, index));
-             check(cudaDeviceGetAttribute(
-                 &shared, cudaDevAttrMaxSharedMemoryPerMultiprocessor, index));
-             check(cudaDeviceGetAttribute(
-                 &optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, index));
-             return ffi::Shape({threads, shared, optin});
-           })
-      .def("vertex.device_synchronize", [] { check(cudaDeviceSynchronize()); })
-      .def("vertex.profiler",
-           [](bool start) {
-             check(start ? cudaProfilerStart() : cudaProfilerStop());
-           })
-      .def("vertex.stream_capturing",
-           [](int64_t handle) {
-             cudaStreamCaptureStatus status;
-             check(cudaStreamIsCapturing(stream(handle), &status));
-             return status != cudaStreamCaptureStatusNone;
-           })
-      .def("vertex.graph",
-           [] {
-             auto graph = std::make_shared<Graph>();
-             // The TVM function owns the native graph, including exception
-             // cleanup.
-             return ffi::Array<ffi::Function>{
-                 ffi::Function::FromTyped([graph](int64_t handle) { graph->begin(handle); }),
-                 ffi::Function::FromTyped([graph]() { graph->finish(true); }),
-                 ffi::Function::FromTyped([graph]() { graph->finish(false); }),
-                 ffi::Function::FromTyped([graph](int64_t handle) { graph->launch(handle); }),
-             };
-           })
-      .def("vertex.conditional_handle",
-           [](int64_t parent) {
-             Capture capture(parent);
-             cudaGraphConditionalHandle handle;
-             check(cudaGraphConditionalHandleCreate(
-                 &handle, capture.graph, 1, cudaGraphCondAssignDefault));
-             return int64_t(handle);
-           })
-      .def("vertex.conditional_begin",
-           [](int64_t kind, int64_t parent, int64_t child, int64_t handle) {
-             TVM_FFI_CHECK(kind == 0 || kind == 1, ValueError);
-             Capture capture(parent);
-             cudaGraphNodeParams params{};
-             params.type = cudaGraphNodeTypeConditional;
-             params.conditional.handle = handle;
-             params.conditional.type =
-                 kind == 1 ? cudaGraphCondTypeWhile : cudaGraphCondTypeIf;
-             params.conditional.size = 1;
-             cudaGraphNode_t node;
-             check(cudaGraphAddNode(&node, capture.graph, capture.dependencies,
-                                    nullptr, capture.count, &params));
-             check(cudaStreamBeginCaptureToGraph(
-                 stream(child), params.conditional.phGraph_out[0], nullptr,
-                 nullptr, 0, cudaStreamCaptureModeRelaxed));
-             return reinterpret_cast<int64_t>(node);
-           })
-      .def("vertex.conditional_end", [](int64_t parent, int64_t child,
-                                        int64_t node, bool success) {
-        cudaGraph_t borrowed;
-        auto error = cudaStreamEndCapture(stream(child), &borrowed);
-        if (!success)
-          return; // Parent capture handles rollback; preserve the exception.
-        check(error);
-        auto dependency = reinterpret_cast<cudaGraphNode_t>(node);
-        check(cudaStreamUpdateCaptureDependencies(
-            stream(parent), &dependency, nullptr, 1,
-            cudaStreamSetCaptureDependencies));
-      });
+  if (error != cudaSuccess) return int(error);
+  return int(cudaGraphInstantiateWithFlags(&g->executable, g->graph, 0));
+}
+int vertex_graph_launch(void *opaque, int64_t handle) {
+  auto *g = static_cast<Graph *>(opaque);
+  return int(g && g->executable ? cudaGraphLaunch(g->executable, stream(handle)) : cudaErrorInvalidValue);
+}
+int vertex_conditional_handle(int64_t parent, uint64_t *out) {
+  cudaStreamCaptureStatus status; cudaGraph_t graph;
+  auto error = cudaStreamGetCaptureInfo(stream(parent), &status, nullptr, &graph, nullptr, nullptr, nullptr);
+  if (error != cudaSuccess) return int(error);
+  if (status != cudaStreamCaptureStatusActive) return int(cudaErrorInvalidValue);
+  cudaGraphConditionalHandle handle;
+  error = cudaGraphConditionalHandleCreate(&handle, graph, 1, cudaGraphCondAssignDefault);
+  if (error == cudaSuccess) *out = uint64_t(handle);
+  return int(error);
+}
+int vertex_conditional_begin(int kind, int64_t parent, int64_t child, uint64_t handle, int64_t *out) {
+  if (kind != 0 && kind != 1) return int(cudaErrorInvalidValue);
+  cudaStreamCaptureStatus status; cudaGraph_t graph; const cudaGraphNode_t *dependencies; size_t count;
+  auto error = cudaStreamGetCaptureInfo(stream(parent), &status, nullptr, &graph, &dependencies, nullptr, &count);
+  if (error != cudaSuccess) return int(error);
+  if (status != cudaStreamCaptureStatusActive) return int(cudaErrorInvalidValue);
+  cudaGraphNodeParams params{};
+  params.type = cudaGraphNodeTypeConditional;
+  params.conditional.handle = cudaGraphConditionalHandle(handle);
+  params.conditional.type = kind == 1 ? cudaGraphCondTypeWhile : cudaGraphCondTypeIf;
+  params.conditional.size = 1;
+  cudaGraphNode_t node;
+  error = cudaGraphAddNode(&node, graph, dependencies, nullptr, count, &params);
+  if (error != cudaSuccess) return int(error);
+  error = cudaStreamBeginCaptureToGraph(stream(child), params.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed);
+  if (error == cudaSuccess) *out = reinterpret_cast<int64_t>(node);
+  return int(error);
+}
+int vertex_conditional_end(int64_t parent, int64_t child, int64_t node, int success) {
+  cudaGraph_t borrowed;
+  auto error = cudaStreamEndCapture(stream(child), &borrowed);
+  if (!success) return int(cudaSuccess);
+  if (error != cudaSuccess) return int(error);
+  auto dependency = reinterpret_cast<cudaGraphNode_t>(node);
+  return int(cudaStreamUpdateCaptureDependencies(stream(parent), &dependency, nullptr, 1, cudaStreamSetCaptureDependencies));
+}
 }

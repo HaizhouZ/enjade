@@ -5,9 +5,11 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
+from numpy.typing import DTypeLike
 
 import numpy as np
+import cuda.bindings.driver as cuda
 
 
 from vertex_lab.aot.dispatch import programs
@@ -21,13 +23,34 @@ if TYPE_CHECKING:
     from vertex_lab.model.particles import MPMAlgo
 
 
-def array(x, width, dtype=np.float32):
+def array(x, width, dtype: DTypeLike = np.float32):
     from vertex_lab.common import runtime as gpu
     from vertex_lab.model.mesh import tensor
 
     if isinstance(x, gpu.Tensor):
         return tensor(x, np.dtype(dtype).name).view(-1, width).clone()
     return np.asarray(x, dtype=dtype).reshape(-1, width).copy()
+
+
+def _validate_shell_thickness(triangles, tets, thickness, vertices, error, require_positive, compute_max=False):
+    from vertex_lab.common import runtime as gpu
+    from vertex_lab.model.mesh import tensor
+
+    if not len(triangles) and not compute_max:
+        return
+    triangles = tensor(triangles, gpu.int32)
+    tets = tensor(tets, gpu.int32)
+    if not isinstance(thickness, Tensor):
+        source = np.asarray(thickness)
+        if source.dtype.name not in {"float32", "float64", "int32", "int64"}:
+            source = source.astype(np.float64)
+        thickness = tensor(source)
+    membership = gpu.zeros(vertices if len(tets) and len(triangles) else 0, dtype=gpu.int32)
+    getattr(programs().model.preparation.validate_shell, str(thickness.dtype))(
+        triangles.as_cute(1), tets.as_cute(1), membership.as_cute(0),
+        thickness.as_cute(0), error.as_cute(0), int(require_positive), int(compute_max),
+        cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
 
 
 def contact_capacity(dofs: int, minimum: int, multiplier: int) -> int:
@@ -83,8 +106,8 @@ class ContactSettings:
         ]
 
     def validate(self):
-        if self.normal_form not in ("al", "minmap", "fb"):
-            raise ValueError("Contact normal_form must be al, minmap or fb")
+        if self.normal_form not in ("minmap", "fb"):
+            raise ValueError("Contact normal_form must be minmap or fb")
         if not isinstance(self.force_decay, (bool, np.bool_)):
             raise ValueError("Contact force_decay must be boolean")
         if not isinstance(self.capacity, (int, np.integer)):
@@ -149,13 +172,16 @@ class ContactSettings:
 
 
 
-class ModelData(MeshGeometryData):
+ModelTensor = TypeVar("ModelTensor")
+
+
+class ModelData(MeshGeometryData[ModelTensor], Generic[ModelTensor]):
     collision_thickness: np.ndarray | Tensor
     particle_mass: np.ndarray | Tensor
     particle_flags: np.ndarray | Tensor
     tri_materials: np.ndarray | Tensor
     tet_materials: np.ndarray | Tensor
-    edge_bending_properties: np.ndarray | Tensor
+    edge_bending_properties: ModelTensor
     surface_tri_indices: np.ndarray | Tensor | None = None
     surface_edge_indices: np.ndarray | Tensor | None = None
     vertex_body: np.ndarray | Tensor | None = None
@@ -176,19 +202,25 @@ class ModelData(MeshGeometryData):
         edge_bending_properties=None,
     ):
         super().__init__(tri_indices=tri_indices, tet_indices=tet_indices)
-        self.collision_thickness = (np.zeros(len(particle_mass), dtype=np.float32)
-                                    if collision_thickness is None and particle_mass is not None
-                                    else collision_thickness)
-        self.particle_mass = particle_mass
-        self.particle_flags = particle_flags
-        self.tri_materials = tri_materials
-        self.tet_materials = tet_materials
-        self.edge_bending_properties = edge_bending_properties
+        if collision_thickness is not None:
+            self.collision_thickness = collision_thickness
+        elif particle_mass is not None:
+            self.collision_thickness = np.zeros(len(particle_mass), dtype=np.float32)
+        if particle_mass is not None:
+            self.particle_mass = particle_mass
+        if particle_flags is not None:
+            self.particle_flags = particle_flags
+        if tri_materials is not None:
+            self.tri_materials = tri_materials
+        if tet_materials is not None:
+            self.tet_materials = tet_materials
+        if edge_bending_properties is not None:
+            self.edge_bending_properties = edge_bending_properties
 
 
 class Model:
     rest: np.ndarray | Tensor
-    data: ModelData
+    data: ModelData[np.ndarray | Tensor]
     planes: np.ndarray | Tensor
     contact: ContactSettings
     name: str
@@ -197,6 +229,7 @@ class Model:
     joints: list[JointModel]
     collision_geometry: tuple[np.ndarray | Tensor, np.ndarray | Tensor] | None
     valid_edge_count: int
+    max_collision_thickness: float
     mpm: MPMAlgo | None
 
     @staticmethod
@@ -258,6 +291,7 @@ class Model:
         self.joints = [] if joints is None else joints
         self.collision_geometry = None
         self.valid_edge_count = 0
+        self.max_collision_thickness = 0.0
         self.mpm = None
 
     def plate_bending(self, modulus, damping=0.0):
@@ -272,8 +306,10 @@ class Model:
             self.data.edge_bending_properties, gpu.float32
         )
         offsets, entries = incidence(self.data.tri_indices, len(self.rest))
-        programs().model.preparation.bind_kernel_plate_bending_kernel(self)(
-            offsets, entries, float(modulus), float(damping)
+        programs().model.preparation.plate_bending_kernel(
+            self.data.tri_indices.as_cute(1), self.data.tri_areas.as_cute(0), self.data.edge_indices.as_cute(1), self.data.edge_rest_length.as_cute(0), self.data.edge_bending_properties.as_cute(1), offsets.as_cute(0), entries.as_cute(0), float(modulus),
+            float(damping),
+            cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
     def contact_areas(self):
@@ -294,9 +330,11 @@ class Model:
         metadata = gpu.zeros(1, dtype=gpu.int32)
         labels = gpu.empty(n, dtype=gpu.int32)
         if soft:
-            programs().model.preparation.bind_kernel_components(self)(parent)
+            programs().model.preparation.components(
+                self.data.tri_indices.as_cute(1), parent.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+            )
             keys = gpu.empty((soft, 1), dtype=gpu.uint32)
-            programs().model.preparation.component_keys(parent, keys)
+            programs().model.preparation.component_keys(parent.as_cute(0), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
             _, inverse = device.unique(keys, metadata, 0)
             labels[:soft].copy_(inverse)
         area = gpu.empty(n)
@@ -308,16 +346,10 @@ class Model:
             gpu.int32,
         )
         self.data.tri_areas = tensor(self.data.tri_areas, gpu.float32)
-        programs().model.preparation.bind_kernel_contact_area_initial(self)(
-            offsets,
-            entries,
-            owners,
-            metadata,
-            area,
-            labels,
-            error,
-            soft,
+        programs().model.preparation.contact_area_initial(
+            self.data.tri_areas.as_cute(0), offsets.as_cute(0), entries.as_cute(0), owners.as_cute(0), metadata.as_cute(0), area.as_cute(0), labels.as_cute(0), error.as_cute(0), soft,
             self.contact.reference_area,
+            cuda.CUstream(gpu.current_stream().cuda_stream),
         )
         if int(error.numpy()[0]):
             raise ValueError(
@@ -357,15 +389,14 @@ class Model:
         if not n:
             return mask
         kernels = programs().model.preparation
-        kernels.membership_initialize_geometry(mask, self.soft_vertex_count)
+        kernels.membership_initialize_geometry(mask.as_cute(0), self.soft_vertex_count, cuda.CUstream(gpu.current_stream().cuda_stream))
         if len(tetrahedra):
-            kernels.membership_tetrahedra(tetrahedra, mask)
+            kernels.membership_tetrahedra(tetrahedra.as_cute(1), mask.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
         if len(triangles) or len(edges):
-            kernels.membership_geometry_surface(triangles, edges, mask)
+            kernels.membership_geometry_surface(triangles.as_cute(1), edges.as_cute(1), mask.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
         if self.data.collision_vertex_mask is not None:
-            kernels.membership_explicit(
-                tensor(self.data.collision_vertex_mask, gpu.int32), mask
-            )
+            explicit = tensor(self.data.collision_vertex_mask, gpu.int32)
+            kernels.membership_explicit(explicit.as_cute(0), mask.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
         return mask
 
     @property
@@ -377,9 +408,7 @@ class Model:
         mask = self.collision_vertex_mask
         prefix = device.scan(mask)
         counts = gpu.empty(4, dtype=gpu.int32)
-        programs().model.preparation.contact_counts(
-            prefix, counts, self.soft_vertex_count
-        )
+        programs().model.preparation.contact_counts(prefix.as_cute(0), counts.as_cute(0), self.soft_vertex_count, cuda.CUstream(gpu.current_stream().cuda_stream))
         values = counts.numpy().tolist()
         return max(1, 3 * values[0] + max(6 * len(self.bodies), values[1]))
 
@@ -473,11 +502,12 @@ class Model:
         face_table = tensor(np.asarray(faces or [[0, 0]], np.int32))
         corner_table = tensor(np.asarray(corners or [0], np.int32))
         normals = gpu.empty((len(face_table), 3))
+        owner_tensor = tensor(owners or [-1], gpu.int32)
         programs().model.preparation.polygon_points(
-            raw, tensor(owners or [-1], gpu.int32), data, result
+            raw.as_cute(1), owner_tensor.as_cute(0), data.as_cute(1), result.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
         )
         programs().model.preparation.polygon_normals(
-            result, face_table, corner_table, normals
+            result.as_cute(1), face_table.as_cute(1), corner_table.as_cute(0), normals.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
         )
         return (
             tensor(np.asarray(ranges, np.int32).reshape(-1, 2)),
@@ -510,15 +540,15 @@ class Model:
                 tri = tensor(body.collision_surface, gpu.int32)
                 routes = gpu.empty(len(samples), dtype=gpu.int32)
                 if len(tri):
-                    programs().model.preparation.shape_routes_mark(tri, mask)
+                    programs().model.preparation.shape_routes_mark(
+                        tri.as_cute(1), mask.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+                    )
                 prefix = device.scan(mask)
+                sample_tensor = tensor(samples, gpu.int32)
+                plane_slice = plane[start : start + n]
                 programs().model.preparation.shape_routes_publish(
-                    mask,
-                    prefix,
-                    tensor(samples, gpu.int32),
-                    plane[start : start + n],
-                    routes,
-                    start,
+                    mask.as_cute(0), prefix.as_cute(0), sample_tensor.as_cute(1), plane_slice.as_cute(1), routes.as_cute(0), start,
+                    cuda.CUstream(gpu.current_stream().cuda_stream),
                 )
                 proxies.append(gather(routes, tensor(first, gpu.int32)))
             start += len(body.points)
@@ -544,7 +574,7 @@ class Model:
         triangles = tensor(self.surface_triangles, gpu.int32)
         flags = gpu.empty(len(triangles), dtype=gpu.int32)
         if len(triangles):
-            programs().model.preparation.soft_faces(triangles, flags, soft)
+            programs().model.preparation.soft_faces(triangles.as_cute(1), flags.as_cute(0), soft, cuda.CUstream(gpu.current_stream().cuda_stream))
         pieces = [select_rows(triangles, flags)]
         start = soft
         for body in self.bodies:
@@ -552,14 +582,16 @@ class Model:
             start += len(body.points)
         proxies, _ = self.geometry_routes()
         proxy_faces = gpu.empty((len(proxies), 3), dtype=gpu.int32)
-        programs().model.preparation.proxy_faces(proxies, proxy_faces)
+        programs().model.preparation.proxy_faces(proxies.as_cute(0), proxy_faces.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
         native = concatenate(pieces)
         keys = mesh_edge_keys(native)
         edges = tensor(self.surface_edges, gpu.int32)
         flags = gpu.empty(len(edges), dtype=gpu.int32)
         if len(edges):
+            edge_order = device.order(keys)
             programs().model.preparation.collision_edges(
-                edges, keys, device.order(keys), flags, soft
+                edges.as_cute(1), keys.as_cute(1), edge_order.as_cute(0), flags.as_cute(0), soft,
+                cuda.CUstream(gpu.current_stream().cuda_stream),
             )
         return concatenate([native, proxy_faces]), select_rows(edges, flags)
 
@@ -592,10 +624,6 @@ class Model:
             if not isinstance(mpm.material, (MPMLiquid, MPMSand)):
                 raise ValueError(
                     "Elastic MPM requires a closed material collision surface"
-                )
-            if not self.soft_vertex_count and not self.bodies:
-                raise ValueError(
-                    "Particle contact requires FEM or rigid collision geometry"
                 )
             vertices = mpm.x.clone()
             triangles = gpu.empty((0, 3), dtype=gpu.int32)
@@ -688,7 +716,7 @@ class Model:
         self.data.dat_group = concatenate(
             [
                 gpu.zeros(offset, dtype=gpu.int32),
-                offset_indices(original_group.view(-1, 1), offset).view(-1),
+                offset_indices(tensor(original_group, gpu.int32).view(-1, 1), offset).view(-1),
             ]
         )
         self.collision_geometry = None
@@ -839,19 +867,18 @@ class Model:
                 raise ValueError("Invalid dat_group shape")
             if not np.issubdtype(np.dtype(str(groups.dtype)), np.integer):
                 raise ValueError("DAT group ownership must use integers")
-        validation = gpu.zeros(2, dtype=gpu.int32)
+        validation = gpu.zeros(6, dtype=gpu.int32)
         error = validation[:1]
         if n:
+            rest = tensor(self.rest, gpu.float32).view(-1)
             programs().model.preparation.validate.float32(
-                tensor(self.rest, gpu.float32).view(-1),
-                error,
-                float("-inf"),
-                float("inf"),
-                0,
+                rest.as_cute(0), error.as_cute(0), float("-inf"), float("inf"), 0,
+                cuda.CUstream(gpu.current_stream().cuda_stream),
             )
         if len(self.planes):
+            plane_tensor = tensor(self.planes, gpu.float32)
             programs().model.preparation.validate_planes(
-                tensor(self.planes, gpu.float32), error
+                plane_tensor.as_cute(1), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
             )
         data = self.data
         excluded = data.excluded_body_pairs
@@ -904,10 +931,8 @@ class Model:
                 raise ValueError(f"Invalid {label} shape")
             if len(rows):
                 programs().model.preparation.validate_indices(
-                    rows,
-                    validation,
-                    self.soft_vertex_count,
-                    minimum,
+                    rows.as_cute(1), validation.as_cute(0), self.soft_vertex_count, minimum,
+                    cuda.CUstream(gpu.current_stream().cuda_stream),
                 )
         if self.data.collision_thickness.shape != (n,):
             raise ValueError("Invalid collision_thickness shape")
@@ -932,48 +957,42 @@ class Model:
                 vertex_body = gpu.full(n, -1, dtype=gpu.int32)
             if groups is None:
                 groups = arange(n)
+            vertex_owners = tensor(vertex_body, gpu.int32)
+            body_ranges = tensor(ranges, gpu.int32)
+            particle_mass = tensor(self.data.particle_mass, gpu.float32)
+            particle_flags = tensor(self.data.particle_flags, gpu.int32)
+            rest_tensor = tensor(self.rest, gpu.float32)
+            body_groups = tensor(groups, gpu.int32)
             programs().model.preparation.validate_ownership(
-                tensor(vertex_body, gpu.int32),
-                tensor(ranges, gpu.int32),
-                tensor(self.data.particle_mass, gpu.float32),
-                tensor(self.data.particle_flags, gpu.int32),
-                tensor(self.rest, gpu.float32),
-                expected,
-                tensor(groups, gpu.int32),
-                error,
-                self.soft_vertex_count,
+                vertex_owners.as_cute(0), body_ranges.as_cute(0), particle_mass.as_cute(0), particle_flags.as_cute(0), rest_tensor.as_cute(1), expected.as_cute(1), body_groups.as_cute(0), error.as_cute(0), self.soft_vertex_count,
                 int(self.data.dat_group is not None),
                 float(1e-7 * self.units_per_meter),
+                cuda.CUstream(gpu.current_stream().cuda_stream),
             )
 
         if self.bodies:
             for rows in (self.surface_triangles, self.surface_edges[:, 2:]):
                 validate_array(tensor(rows, gpu.int32), lower=0, upper=n - 1)
-        status, missing_edges = validation.numpy().tolist()
+        _validate_shell_thickness(data.tri_indices, data.tet_indices, data.collision_thickness,
+                                  n, validation, True, compute_max=True)
+        metadata = validation.numpy()
+        status, missing_edges, invalid_shell = map(int, metadata[:3])
+        maximum_thickness = float(metadata[4:6].view(np.float64)[0])
         if status:
             raise ValueError("Invalid model geometry, material, ownership or indices")
-        # Shell surfaces have physical thickness even when loaded from legacy
-        # files. Never silently substitute an infinitely thin collision model.
-        # Tet boundary vertices and rigid proxies already bound solid geometry.
-        def host(value):
-            return value.numpy() if isinstance(value, Tensor) else np.asarray(value)
-
-        shell_vertices = np.setdiff1d(
-            host(data.tri_indices).reshape(-1), host(data.tet_indices).reshape(-1)
-        )
-        if shell_vertices.size and np.any(
-            host(data.collision_thickness)[shell_vertices] <= 0
-        ):
+        if invalid_shell:
             raise ValueError(
                 "Shell collision half-thickness must be positive; use "
                 "ShellMaterial.create_model or supply collision_thickness=thickness/2. "
                 "Legacy shell models require explicit physical-thickness migration."
             )
         self.valid_edge_count = len(data.edge_indices) - missing_edges
+        self.max_collision_thickness = maximum_thickness
 
     def save(self, path):
         np.savez_compressed(
             path,
+            allow_pickle=True,
             rest=self.rest.numpy() if isinstance(self.rest, Tensor) else self.rest,
             planes=self.planes.numpy()
             if isinstance(self.planes, Tensor)
@@ -1051,7 +1070,7 @@ class Model:
         positions,
         triangles=(),
         tets=(),
-        mass=0.001,
+        mass: float | np.ndarray | Tensor = 0.001,
         membrane=None,
         solid=(1e5, 0.3, 0.0),
         bending=None,
@@ -1078,13 +1097,21 @@ class Model:
             bending = (0.0, 0.0) if len(tet) else (1e-4, 0.0)
         n = len(q)
         if collision_thickness is None:
-            host_tri = tri.numpy() if isinstance(tri, Tensor) else tri
-            host_tet = tet.numpy() if isinstance(tet, Tensor) else tet
-            if np.setdiff1d(host_tri.reshape(-1), host_tet.reshape(-1)).size:
+            if len(tri) and not len(tet):
                 raise ValueError(
                     "Shell meshes require collision_thickness=thickness/2; "
                     "use ShellMaterial.create_model for physical shell inputs."
                 )
+            if len(tri):
+                from vertex_lab.common import runtime as gpu
+
+                shell_error = gpu.zeros(6, dtype=gpu.int32)
+                _validate_shell_thickness(tri, tet, gpu.zeros(n), n, shell_error, False)
+                if int(shell_error.numpy()[2]):
+                    raise ValueError(
+                        "Shell meshes require collision_thickness=thickness/2; "
+                        "use ShellMaterial.create_model for physical shell inputs."
+                    )
             collision_thickness = 0.0
         from vertex_lab.common import runtime as gpu
         from vertex_lab.model.mesh import broadcast, pins, tensor
@@ -1097,7 +1124,10 @@ class Model:
         error = gpu.zeros(1, dtype=gpu.int32)
         for rows in (tri, tet):
             if len(rows):
-                programs().model.preparation.validate_indices(rows, error, n, 0)
+                programs().model.preparation.validate_indices(
+                    rows.as_cute(1), error.as_cute(0), n, 0,
+                    cuda.CUstream(gpu.current_stream().cuda_stream),
+                )
         if int(error.numpy()[0]):
             raise ValueError("Mesh index out of range or repeated vertex")
         E, nu, kd = solid

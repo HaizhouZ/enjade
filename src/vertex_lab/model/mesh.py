@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 import numpy as np
+import cuda.bindings.driver as cuda
 
 
 from vertex_lab.aot.dispatch import programs
@@ -14,25 +15,27 @@ from vertex_lab.common import runtime as gpu
 
 
 if TYPE_CHECKING:
-    from tvm.tirx import Buffer
+    pass
 
 
 
 class SurfaceTopologyAlgo:
-    positions: gpu.Tensor | Buffer
-    triangles: gpu.Tensor | Buffer
-    keys: gpu.Tensor | Buffer
-    representatives: gpu.Tensor | Buffer
-    inverse: gpu.Tensor | Buffer
-    metadata: gpu.Tensor | Buffer
-    output_positions: gpu.Tensor | Buffer
-    output_triangles: gpu.Tensor | Buffer
+    positions: gpu.Tensor
+    triangles: gpu.Tensor
+    keys: gpu.Tensor
+    representatives: gpu.Tensor
+    inverse: gpu.Tensor
+    metadata: gpu.Tensor
+    output_positions: gpu.Tensor
+    output_triangles: gpu.Tensor
     spacing: float
 
     def __init__(
         self, *, positions=None, triangles=None, keys=None, metadata=None, spacing=0.0
     ):
         if positions is not None:
+            if triangles is None or keys is None or metadata is None:
+                raise ValueError("Surface topology requires triangles, keys and metadata")
             self.positions, self.triangles = positions, triangles
             self.keys, self.metadata, self.spacing = keys, metadata, spacing
 
@@ -41,15 +44,18 @@ class SurfaceTopologyAlgo:
 
 
 
-class MeshGeometryData:
-    tri_indices: np.ndarray | gpu.Tensor | Buffer
-    tet_indices: np.ndarray | gpu.Tensor | Buffer
-    tri_poses: np.ndarray | gpu.Tensor | Buffer
-    tri_areas: np.ndarray | gpu.Tensor | Buffer
-    edge_indices: np.ndarray | gpu.Tensor | Buffer
-    edge_rest_angle: np.ndarray | gpu.Tensor | Buffer
-    edge_rest_length: np.ndarray | gpu.Tensor | Buffer
-    tet_poses: np.ndarray | gpu.Tensor | Buffer
+MeshTensor = TypeVar("MeshTensor")
+
+
+class MeshGeometryData(Generic[MeshTensor]):
+    tri_indices: MeshTensor
+    tet_indices: MeshTensor
+    tri_poses: MeshTensor
+    tri_areas: MeshTensor
+    edge_indices: MeshTensor
+    edge_rest_angle: MeshTensor
+    edge_rest_length: MeshTensor
+    tet_poses: MeshTensor
 
     def __init__(self, *, tri_indices=None, tet_indices=None):
         if tri_indices is not None:
@@ -57,15 +63,15 @@ class MeshGeometryData:
         if tet_indices is not None:
             self.tet_indices = tet_indices
 
-class MeshGeometryAlgo:
-    data: MeshGeometryData
+class MeshGeometryAlgo(Generic[MeshTensor]):
+    data: MeshGeometryData[MeshTensor]
 
     def __init__(self, data=None):
         self.data = MeshGeometryData() if data is None else data
 
 
 
-    def prepare(self, q):
+    def prepare(self: MeshGeometryAlgo[np.ndarray | gpu.Tensor], q):
         q = tensor(q, gpu.float32)
         triangles = tensor(self.data.tri_indices, gpu.int32)
         tets = tensor(self.data.tet_indices, gpu.int32)
@@ -78,14 +84,16 @@ class MeshGeometryAlgo:
             edges = int(metadata.numpy()[0])
             reps = reps[:edges]
             first_keys = gpu.empty((edges, 1), dtype=gpu.uint32)
-            programs().model.preparation.incidence_keys(reps, first_keys)
+            programs().model.preparation.incidence_keys(reps.as_cute(0), first_keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
             permutation = device.order(first_keys)
             second = gpu.zeros((edges, 2), dtype=gpu.int32)
             result = gpu.empty((edges, 4), dtype=gpu.int32)
             kernels = programs().model.preparation
-            kernels.mesh_edge_second(reps, inverse, second)
+            kernels.mesh_edge_second(
+                reps.as_cute(0), inverse.as_cute(0), second.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+            )
             kernels.mesh_edge_publish(
-                triangles, reps, permutation, second, result, error
+                triangles.as_cute(1), reps.as_cute(0), permutation.as_cute(0), second.as_cute(1), result.as_cute(1), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
             )
         else:
             edges = 0
@@ -99,7 +107,9 @@ class MeshGeometryAlgo:
         self.data.edge_rest_angle = gpu.empty(edges)
         self.data.tet_poses = gpu.empty((len(tets), 3, 3))
         if max(count, edges, len(tets)):
-            programs().model.preparation.bind_kernel_mesh_reference(self)(q, error)
+            programs().model.preparation.mesh_reference(
+                q.as_cute(1), error.as_cute(0), self.data.tri_indices.as_cute(1), self.data.tri_poses.as_cute(2), self.data.tri_areas.as_cute(0), self.data.edge_indices.as_cute(1), self.data.edge_rest_length.as_cute(0), self.data.edge_rest_angle.as_cute(0), self.data.tet_indices.as_cute(1), self.data.tet_poses.as_cute(2), cuda.CUstream(gpu.current_stream().cuda_stream),
+            )
         status = int(error.numpy()[0])
         for bit, message in (
             (1, "Nonmanifold surface edge"),
@@ -134,7 +144,11 @@ def tensor(value, dtype=None):
                 cast = casts.int32.uint32
             else:
                 raise TypeError(f"Unsupported storage conversion: {source} to {target}")
-            cast(value.view(-1), result.view(-1))
+            source_view, target_view = value.view(-1), result.view(-1)
+            cast(source_view.cute_pointer,
+                 target_view.cute_pointer,
+                 source_view.numel(), source_view.strides[0], target_view.strides[0],
+                 cuda.CUstream(gpu.current_stream().cuda_stream))
         return result
     return gpu.tensor(value, dtype=dtype)
 
@@ -148,14 +162,18 @@ def concatenate(values, axis=0):
 def scale(value, factor):
     result = tensor(value, gpu.float32).clone()
     if result.numel():
-        programs().model.preparation.scale.float32(result.view(-1), float(factor))
+        flat = result.view(-1)
+        programs().model.preparation.scale.float32(flat.as_cute(0), float(factor), cuda.CUstream(gpu.current_stream().cuda_stream))
     return result
 
 
 def arange(n, *, reverse=False):
     result = gpu.empty(n, dtype=gpu.int32)
     if n:
-        programs().common.storage.range(result, int(reverse))
+        programs().common.storage.range(
+            result.cute_pointer, n, result.strides[0],
+            int(reverse), cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
     return result
 
 
@@ -164,10 +182,11 @@ def incidence(rows, n):
     if not rows.numel():
         return gpu.zeros(n + 1, dtype=gpu.int32), gpu.empty(0, dtype=gpu.int32)
     keys = gpu.empty((rows.numel(), 1), dtype=gpu.uint32)
-    programs().model.preparation.incidence_keys(rows.view(-1), keys)
+    flat = rows.view(-1)
+    programs().model.preparation.incidence_keys(flat.as_cute(0), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
     permutation = device.order(keys)
     offsets = gpu.zeros(n + 1, dtype=gpu.int32)
-    programs().model.preparation.incidence_offsets(rows.view(-1), offsets)
+    programs().model.preparation.incidence_offsets(flat.as_cute(0), offsets.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
     offsets = device.scan(offsets)
     # Negative indices sort to the end and are unreachable through offsets.
     return offsets, permutation
@@ -177,7 +196,9 @@ def mesh_edge_keys(triangles):
     """Encode directed triangle edges for the shared GPU topology builders."""
     keys = gpu.empty((3 * len(triangles), 2), dtype=gpu.uint32)
     if len(triangles):
-        programs().model.preparation.surface_keys(triangles, keys)
+        programs().model.preparation.surface_keys(
+            triangles.as_cute(1), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
     return keys
 
 
@@ -200,7 +221,11 @@ def validate_into(value, error, lower, upper, binary=0):
             selected = kernels.validate_integer.int64
         else:
             raise TypeError("Unsupported integer validation dtype")
-        selected(value.contiguous().view(-1), error, low, high, binary)
+        value = value.contiguous().view(-1)
+        selected(
+            value.as_cute(0), error.as_cute(0), low, high, binary,
+            cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
     else:
         value = tensor(value, gpu.float32)
         with np.errstate(over="ignore", invalid="ignore"):
@@ -209,8 +234,10 @@ def validate_into(value, error, lower, upper, binary=0):
             low = np.nextafter(low, np.float32("inf"))
         if float(high) > upper:
             high = np.nextafter(high, np.float32("-inf"))
+        value = value.contiguous().view(-1)
         kernels.validate.float32(
-            value.contiguous().view(-1), error, float(low), float(high), binary
+            value.as_cute(0), error.as_cute(0), float(low), float(high), binary,
+            cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
 
@@ -229,7 +256,7 @@ def offset_indices(rows, offset):
     result = gpu.empty_like(rows)
     if not len(rows):
         return result
-    programs().model.preparation.offset_indices(rows, result, offset)
+    programs().model.preparation.offset_indices(rows.as_cute(1), result.as_cute(1), offset, cuda.CUstream(gpu.current_stream().cuda_stream))
     return result
 
 
@@ -242,7 +269,11 @@ def rigid_edges(triangles, offset):
     reps, _ = device.unique(keys, metadata, 0)
     count = int(metadata.numpy()[0])
     result = gpu.empty((count, 4), dtype=gpu.int32)
-    programs().model.preparation.rigid_edges(keys, reps[:count], result, offset)
+    reps = reps[:count]
+    programs().model.preparation.rigid_edges(
+        keys.as_cute(1), reps.as_cute(0), result.as_cute(1), offset,
+        cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
     return result
 
 
@@ -251,7 +282,8 @@ def shell_mass(q, faces, density):
     offsets, entries = incidence(faces, len(q))
     mass = gpu.empty(len(q))
     programs().model.preparation.shell_mass(
-        q, faces, offsets, entries, mass, float(density)
+        q.as_cute(1), faces.as_cute(1), offsets.as_cute(0), entries.as_cute(0), mass.as_cute(0), float(density),
+        cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     validate_array(mass, lower=1e-45)
     return mass
@@ -269,7 +301,17 @@ def gather(value, order):
         gather_kernel = programs().common.storage.gather.int32
     else:
         raise TypeError(f"Unsupported gather dtype: {value.dtype}")
-    gather_kernel(value.view(len(value), -1), order, result.view(len(order), -1))
+    source_view = value.view(len(value), -1)
+    target_view = result.view(len(order), -1)
+    gather_kernel(
+        source_view.cute_pointer,
+        order.cute_pointer,
+        target_view.cute_pointer,
+        source_view.shape[0], source_view.shape[1], order.shape[0],
+        source_view.strides[0], source_view.strides[1], order.strides[0],
+        target_view.strides[0], target_view.strides[1],
+        cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
     return result
 
 
@@ -286,7 +328,10 @@ def equal(first, second):
         selected_program = programs().model.preparation.equal.int32
     else:
         raise TypeError("Unsupported storage dtype")
-    selected_program(first.contiguous().view(-1), second.contiguous().view(-1), error)
+    first, second = first.contiguous().view(-1), second.contiguous().view(-1)
+    selected_program(
+        first.as_cute(0), second.as_cute(0), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
     return not int(error.numpy()[0])
 
 
@@ -297,7 +342,7 @@ def select_rows(rows, mask):
     prefix = device.scan(mask)
     metadata = gpu.zeros(4, dtype=gpu.int32)
     order = gpu.empty(len(mask), dtype=gpu.int32)
-    programs().model.preparation.pack_vertices(mask, prefix, order, metadata, 0)
+    programs().model.preparation.pack_vertices(mask.as_cute(0), prefix.as_cute(0), order.as_cute(0), metadata.as_cute(0), 0, cuda.CUstream(gpu.current_stream().cuda_stream))
     count = int(metadata.numpy()[0])
     return gather(rows, order[:count])
 
@@ -308,7 +353,9 @@ def sum_value(value):
         return 0.0
     while len(value) > 1:
         result = gpu.empty((len(value) + 127) // 128, dtype="float32")
-        programs().model.preparation.sum.float32(value, result)
+        programs().model.preparation.sum.float32(
+            value.as_cute(0), result.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
         value = result
     return float(value.numpy()[0])
 
@@ -316,7 +363,10 @@ def sum_value(value):
 def translate(q, position):
     q = tensor(q, "float32")
     result = gpu.empty_like(q)
-    programs().model.preparation.translate(q, tensor(position, "float32"), result)
+    translation = tensor(position, "float32")
+    programs().model.preparation.translate(
+        q.as_cute(1), translation.as_cute(0), result.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
     return result
 
 
@@ -327,13 +377,20 @@ def tet_boundary(tets):
     metadata = gpu.zeros(1, dtype=gpu.int32)
     flags = gpu.empty(len(faces), dtype=gpu.int32)
     error = gpu.zeros(1, dtype=gpu.int32)
-    programs().model.preparation.tet_boundary_faces(tets, faces, keys)
+    programs().model.preparation.tet_boundary_faces(
+        tets.as_cute(1), faces.as_cute(1), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
     reps, inverse = device.unique(keys, metadata, 0)
     count = int(metadata.numpy()[0])
     counts = gpu.zeros(count, dtype=gpu.int32)
     kernels = programs().model.preparation
-    kernels.tet_boundary_count(inverse, counts)
-    kernels.tet_boundary_keep(reps[:count], inverse, counts, flags, error)
+    kernels.tet_boundary_count(
+        inverse.as_cute(0), counts.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
+    representatives = reps[:count]
+    kernels.tet_boundary_keep(
+        representatives.as_cute(0), inverse.as_cute(0), counts.as_cute(0), flags.as_cute(0), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
     if int(error.numpy()[0]):
         raise ValueError("Nonmanifold tetrahedral boundary")
     return select_rows(faces, flags)
@@ -349,7 +406,9 @@ def broadcast(values, rows, dtype=gpu.float32):
             selected_program = programs().model.preparation.broadcast.int32
         else:
             raise TypeError("Unsupported storage dtype")
-        selected_program(values, result)
+        selected_program(
+            values.as_cute(0), result.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
     return result
 
 
@@ -358,7 +417,9 @@ def pins(n, values):
     values = tensor(values, gpu.int32)
     if len(values):
         validate_array(values, lower=0, upper=n - 1)
-        programs().model.preparation.pins(values, flags)
+        programs().model.preparation.pins(
+            values.as_cute(0), flags.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
     return flags
 
 
@@ -366,23 +427,30 @@ def planes(values):
     raw = tensor(values, "float32").view(-1, 4)
     result = gpu.empty(raw.shape)
     if len(raw):
-        programs().model.preparation.normalize_planes(raw, result)
+        programs().model.preparation.normalize_planes(
+            raw.as_cute(1), result.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
     return result
 
 
 def scale_planes(value, factor):
     result = tensor(value, gpu.float32).clone()
     if len(result):
-        programs().model.preparation.scale_planes(result, float(factor))
+        programs().model.preparation.scale_planes(
+            result.as_cute(1), float(factor),
+            cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
     return result
 
 
 def grid(origin, n, size, *, alternating=True):
     q = gpu.empty((n * n, 3), dtype="float32")
     triangles = gpu.empty((2 * (n - 1) ** 2, 3), dtype=gpu.int32)
-    programs().model.preparation.grid(alternating=alternating)(
-        q, triangles, n, float(size), *map(float, origin)
+    programs().model.preparation.grid(
+        q.as_cute(1), triangles.as_cute(1), n,
+        float(size),
+        float(origin[0]), float(origin[1]), float(origin[2]),
+        alternating,
+        cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     return q, triangles
-
-

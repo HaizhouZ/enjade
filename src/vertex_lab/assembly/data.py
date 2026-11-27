@@ -2,48 +2,29 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import Generic, TypeVar
 
 from vertex_lab.common.runtime import Tensor
 
-if TYPE_CHECKING:
-    from tvm.tirx import Buffer
+from cutlass import cute
+
+TensorT = TypeVar("TensorT", Tensor, cute.Tensor)
 
 
 @dataclass
-class PlaneHistoryData:
-    state: Tensor | Buffer | None = None
-    active: Tensor | Buffer | None = None
-    depth: Tensor | Buffer | None = None
-    previous_normals: Tensor | Buffer | None = None
+class PlaneHistoryData(Generic[TensorT]):
+    state: TensorT = field(init=False)
+    active: TensorT = field(init=False)
+    depth: TensorT = field(init=False)
+    previous_normals: TensorT = field(init=False)
 
 
 
 @dataclass
-class PlaneStateData(PlaneHistoryData):
-    recovered: Tensor | Buffer | None = None
-    compliance: Tensor | Buffer | None = None
-    tangent_compliance: Tensor | Buffer | None = None
-    table: Tensor | Buffer | None = None
-    counts: Tensor | Buffer | None = None
-
-    @classmethod
-    def native(
-        cls, worlds, vertices, planes, analytic=False, *, previous=True, fields=None
-    ):
-        import tilelang.language as T
-
-        width = fields if fields is not None else 8 if analytic else 4
-        return cls(
-            recovered=T.Tensor((planes, vertices, 3, worlds), "float32"),
-            compliance=T.Tensor((planes, vertices, worlds), "float32"),
-            tangent_compliance=T.Tensor((planes, vertices, 2, worlds), "float32"),
-            state=T.Tensor((planes, vertices, width, worlds), "float32"),
-            active=T.Tensor((planes, vertices, worlds), "int32"),
-            depth=T.Tensor((planes, vertices, worlds), "float32"),
-            previous_normals=T.Tensor((worlds, planes, 3), "float32")
-            if previous
-            else None,
-            table=T.Tensor((worlds, planes, 22), "float32"),
-        )
+class PlaneStateData(PlaneHistoryData[TensorT]):
+    recovered: TensorT = field(init=False)
+    compliance: TensorT | None = None
+    tangent_compliance: TensorT | None = None
+    table: TensorT = field(init=False)
+    counts: TensorT = field(init=False)

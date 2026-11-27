@@ -7,24 +7,17 @@ from pathlib import Path
 
 sys.path.insert(0, "src")
 import numpy as np
-import tilelang
-import tilelang.language as T
+import cutlass
+from cutlass import cute
 from scipy.integrate import quad
 
-from vertex_lab.aot.backend import _compile_flags, _pass_configs
 from vertex_lab.solver.soft_linesearch import TrialLineSearchAlgo
 
 search = TrialLineSearchAlgo()
 
 
 def compile_program(program):
-    return tilelang.compile(
-        program,
-        target={"kind": "cuda", "arch": "sm_89"},
-        execution_backend="tvm_ffi",
-        compile_flags=_compile_flags,
-        pass_configs={**_pass_configs, "tl.disable_thread_storage_sync": True},
-    )
+    return cute.compile(program, options="--gpu-arch sm_89")
 
 
 from vertex_lab.common import runtime as gpu
@@ -57,60 +50,60 @@ def force(x, data, state):
 cases = 512
 
 
-@T.prim_func
+@cute.kernel
 def probe(
-    X: T.Tensor((cases, 3), "float32"),
-    D: T.Tensor((cases, 3), "float32"),
-    Data: T.Tensor((cases, 16), "float32"),
-    State: T.Tensor((cases, 4), "float32"),
-    Initial: T.Tensor((cases, 3), "float32"),
-    H: T.Tensor((cases, 3, 3), "float32"),
-    Out: T.Tensor((cases, 9), "float32"),
+    X: cute.Tensor,
+    D: cute.Tensor,
+    Data: cute.Tensor,
+    State: cute.Tensor,
+    Initial: cute.Tensor,
+    H: cute.Tensor,
+    Out: cute.Tensor,
 ):
-    with T.Kernel(cases, threads=32) as c:
-        lane = T.get_thread_binding()
-        if lane < 16:
-            x = T.alloc_local((3,), "float32")
-            d = T.alloc_local((3,), "float32")
-            prior = T.alloc_local((3,), "float32")
-            normal = T.alloc_local((3,), "float32")
-            state = T.alloc_local((3,), "float32")
-            initial = T.alloc_local((3,), "float32")
-            h = T.alloc_local((3, 3), "float32")
-            for k in T.unroll(3):
-                x[k], d[k], prior[k], normal[k], state[k], initial[k] = (
-                    X[c, k],
-                    D[c, k],
-                    Data[c, k],
-                    Data[c, 3 + k],
-                    State[c, k],
-                    Initial[c, k],
-                )
-                for j in T.unroll(3):
-                    h[k, j] = H[c, k, j]
-            coefficients = T.alloc_local((26,), "float32")
-            needed = search.prepare_contact(
-                x,
-                d,
-                prior,
-                normal,
-                state,
-                State[c, 3],
-                Data[c, 12],
-                Data[c, 13],
-                Data[c, 15],
-                Data[c, 14],
-                initial,
-                h,
-                T.float32(1),
-                coefficients,
+    c = cute.arch.block_idx()[0]
+    lane = cute.arch.thread_idx()[0]
+    if lane < 16:
+        x = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+        d = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+        prior = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+        normal = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+        state = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+        initial = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+        h = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
+        for k in cutlass.range_constexpr(3):
+            x[k], d[k], prior[k], normal[k], state[k], initial[k] = (
+                X[c, k],
+                D[c, k],
+                Data[c, k],
+                Data[c, 3 + k],
+                State[c, k],
+                Initial[c, k],
             )
-            if lane < 9:
-                Out[c, lane] = 0
-                if needed:
-                    Out[c, lane] = search.score_contact(
-                        coefficients, T.float32(1) / T.float32(1 << lane)
-                    )
+            for j in cutlass.range_constexpr(3):
+                h[k, j] = H[c, k, j]
+        coefficients = cute.make_rmem_tensor(cute.make_ordered_layout((26,), order=(0,)), cutlass.Float32)
+        needed = search.prepare_contact(
+            x,
+            d,
+            prior,
+            normal,
+            state,
+            State[c, 3],
+            Data[c, 12],
+            Data[c, 13],
+            Data[c, 15],
+            Data[c, 14],
+            initial,
+            h,
+            cutlass.Float32(1),
+            coefficients,
+        )
+        if lane < 9:
+            Out[c, lane] = 0
+            if needed:
+                Out[c, lane] = search.score_contact(
+                    coefficients, cutlass.Float32(1) / cutlass.Float32(1 << lane)
+                )
 
 
 rng = np.random.default_rng(916)

@@ -11,9 +11,9 @@ from state_snapshot import restore, snapshot
 
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
-from vertex_lab.assembly.bsr.step import AssemblyAlgo
+from cuda.bindings import driver as cuda
+from cutlass import cute
 from vertex_lab.model.scene import cloth
-from vertex_lab.solver.data import AssemblyData
 from vertex_lab.solver.runtime import SolverSettings
 from vertex_lab.solver.runtime import Simulation
 
@@ -33,9 +33,9 @@ def check_arena_initialization():
                     free = min(span, max(0, base + span - occupied)) // unit
                     expected[node] = free.bit_length() - 1
             tree = gpu.empty(len(expected), dtype=gpu.int8)
-            owner = AssemblyAlgo.__new__(AssemblyAlgo)
-            owner.data = AssemblyData(contact_pool=pool, arena=tree)
-            programs().assembly.bsr.runtime.bind_kernel_arena(owner, False)(occupied)
+            programs().assembly.bsr.runtime.arena(
+                cute.runtime.from_dlpack(tree).mark_layout_dynamic(leading_dim=0),
+                False, occupied, pool, cuda.CUstream(gpu.current_stream().cuda_stream))
             np.testing.assert_array_equal(tree.numpy(), expected)
     print("PASS buddy arena empty/partial/full initialization", flush=True)
 

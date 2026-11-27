@@ -3,8 +3,6 @@
 # ruff: noqa: E402
 import argparse
 import importlib.abc
-import importlib.machinery
-import importlib.util
 import json
 import os
 import subprocess
@@ -22,44 +20,35 @@ os.environ["VERTEX_KERNEL_LIBRARY"] = str(a.library.resolve())
 class NoCompiler(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] == "torch":
-            # TVM FFI probes for an optional framework; model its absence.
-            raise ImportError("Torch is unavailable")
-        if fullname.split(".")[0] in ("tilelang", "tvm"):
-            raise AssertionError("Runtime imported compiler: " + fullname)
+            # Keep optional framework imports unavailable.
+            raise ModuleNotFoundError("Torch is unavailable", name=fullname)
+        if fullname.split(".")[0] in ("tilelang", "tvm", "tvm_ffi"):
+            raise ModuleNotFoundError("Runtime compiler unavailable: " + fullname, name=fullname)
 
 
 def no_process(*args, **kwargs):
     raise AssertionError("Runtime started a subprocess")
 
 
-# Availability probes are not imports. Bypass the import guard only for this
-# top-level lookup; actual imports still pass through NoCompiler.
-_find_spec = importlib.util.find_spec
-
-
-def find_spec_without_import(name, package=None):
-    if name == "tilelang" and package is None:
-        return importlib.machinery.PathFinder.find_spec(name)
-    return _find_spec(name, package)
-
-
-importlib.util.find_spec = find_spec_without_import
 sys.meta_path.insert(0, NoCompiler())
 try:
     __import__("tilelang")
-except AssertionError:
+except ModuleNotFoundError:
     pass
 else:
     raise AssertionError("Compiler import guard did not reject TileLang")
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 from vertex_lab.aot import Library
 from vertex_lab.aot.dispatch import programs, runtime_library
 from vertex_lab.common import runtime as rt
 
 rt.device_properties()
-assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm") for n in sys.modules)
+assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm", "tvm_ffi") for n in sys.modules)
 subprocess.Popen = no_process
+cute.compile = no_process
 library = runtime_library()
 kernels = programs()
 # A second simulator may load and bind the same library in one Python process.
@@ -78,7 +67,8 @@ for worlds, planes, nf, offset in ((1, 1, 17, 3), (8, 3, 137, 91)):
     table = rt.empty((worlds, planes, 22), device="cuda")
     counts = rt.full((worlds,), 7, device="cuda", dtype=rt.int32)
     kernels.assembly.local.plane_table(
-        plane, f, settings, previous, table, counts, offset
+        *(cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1) for value in (plane, settings, f, previous, table, counts)),
+        offset, cuda.CUstream(rt.current_stream().cuda_stream),
     )
     np.testing.assert_allclose(
         table[:, :, :3].numpy(), plane[:, :, :3].numpy(), rtol=1.3e-6, atol=1e-5
@@ -95,7 +85,9 @@ for worlds, planes, nf, offset in ((1, 1, 17, 3), (8, 3, 137, 91)):
     assert (counts.numpy() == 0).all()
     status = rt.zeros((worlds, 3), device="cuda", dtype=rt.int32)
     counts.fill_(planes)
-    second_kernels.assembly.local.plane_count(status, counts)
+    second_kernels.assembly.local.plane_count(
+        cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=1), cute.runtime.from_dlpack(counts).mark_layout_dynamic(leading_dim=0),
+        cuda.CUstream(rt.current_stream().cuda_stream))
     assert (status.numpy()[:, 1] == planes).all()
     checks.append(dict(plane_worlds=worlds, planes=planes, nf=nf))
 from query_oracle import check_queries
@@ -126,4 +118,4 @@ print(
     )
 )
 
-assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm") for n in sys.modules)
+assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm", "tvm_ffi") for n in sys.modules)

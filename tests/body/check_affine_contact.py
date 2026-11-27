@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 from vertex_lab.aot.dispatch import artifact_directory, programs
 from vertex_lab.common import runtime as gpu
@@ -89,15 +91,21 @@ def run(analytic):
     body.assembly.contact_sources = gpu.tensor(source_array)
     body.assembly.contact_ends = gpu.tensor(np.array([ends], np.int32))
     body.plane_data.state = gpu.zeros((0, vertices, 8 if analytic else 4, 1))
-    kernel = programs().model.body.bind_kernel_body_chunks(body, analytic, 12)
+    plane = body.plane_data
+    fields = (body.history.ids, body.history.weights, body.history.data, body.contact_inputs,
+              body.assembly.contact_sources, batch.integration.integers, batch.integration.positions,
+              state.trial, state.points, batch.integration.scalars, state.plane_tangent, state.prior,
+              plane.table, plane.active, plane.state, plane.depth, plane.compliance,
+              plane.tangent_compliance, state.chunks, body.assembly.contact_ends, state.partial)
+    tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim - 1) for t in fields]
     directory = artifact_directory()
     manifest = json.loads((directory / "manifest.json").read_text())
     artifacts = [entry for entry in manifest["kernels"].values()
-                 if entry["operation"] == "model.body.body_chunks_program"
+                 if entry["operation"] == "model.body.body_chunks"
                  and entry["choices"] == [analytic, 12]]
     assert len(artifacts) == 1
     assert b".f64" not in (directory / artifacts[0]["file"]).read_bytes()
-    kernel()
+    programs().model.body.body_chunks(analytic, 12)(*tensors, cuda.CUstream(gpu.current_stream().cuda_stream))
     values = dict(
         AllI=batch.integration.integers, BodyPose=state.trial,
         BodyPoints=state.points, BodyPartial=partial,

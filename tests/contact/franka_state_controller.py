@@ -212,7 +212,7 @@ class SecondFoldController:
             self.move(self.retreat,.2)
             if self.gate(np.linalg.norm(o['hand']-self.retreat)<s.hand_tolerance):
                 self.transition('done',frame,o)
-        if self.state in ('transfer','place'):
+        if self.state in ('transfer','place','release','retreat'):
             self.bias = np.clip(self.bias+s.hand_integral_gain*self.dt*(self.command-o['hand']),
                                 -s.hand_integral_limit, s.hand_integral_limit)
         self.observations.append(dict(frame=frame,state=self.state,covered=o['covered'],

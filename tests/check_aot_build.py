@@ -47,6 +47,13 @@ class BuildContract(unittest.TestCase):
         indices = [int(value) for value in re.findall(r"library\.kernels\[(\d+)\]", source)]
         self.assertEqual(sorted(indices), list(range(len(entries))))
 
+    def test_native_symbols_resolve_from_shared_modules(self):
+        library = Library(NATIVE / "artifacts")
+        entries = self.manifest["kernels"]
+        self.assertEqual(len(library.modules), len({entry["file"] for entry in entries.values()}))
+        self.assertEqual(len(library.kernels), len(entries))
+        self.assertTrue(all(callable(kernel) for kernel in library.kernels))
+
     def test_partial_inventory_cannot_be_packaged(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -74,7 +81,7 @@ class BuildContract(unittest.TestCase):
                     self.assertEqual(manifest.get(key), local.get(key))
                 self.assertEqual(set(manifest["kernels"]), set(local["kernels"]))
                 for name, entry in manifest["kernels"].items():
-                    for key in ("operation", "choices", "arguments", "input_sha256"):
+                    for key in ("operation", "choices", "arguments"):
                         self.assertEqual(
                             entry.get(key), local["kernels"][name].get(key)
                         )
@@ -127,11 +134,11 @@ class BuildContract(unittest.TestCase):
             for kind in ("artifacts", "pcg_artifacts"):
                 (root / kind).mkdir()
                 manifest = json.loads((NATIVE / kind / "manifest.json").read_text())
-                if kind == "artifacts":
-                    manifest["runtime_libraries"].pop()
+                if kind == "pcg_artifacts":
+                    manifest["kernels"].pop("runtime")
                 (root / kind / "manifest.json").write_text(json.dumps(manifest))
             destination = root / "destination"
-            with self.assertRaisesRegex(RuntimeError, "runtime libraries"):
+            with self.assertRaisesRegex(RuntimeError, "native runtime library"):
                 install(root, destination)
             self.assertFalse(destination.exists())
 

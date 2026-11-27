@@ -7,67 +7,58 @@ from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
-import tilelang.language.common as T
+import cutlass
+from cutlass import cute
 from check_primitive_geometry import hull
 from check_rigid import box
 
-from vertex_lab.aot.backend import jit
+import cuda.bindings.driver as cuda
 from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
-from vertex_lab.contact.data import ContactCandidatesData, DATIterationData
-from vertex_lab.contact.dat_refine import DATCandidateDetectionAlgo
+from vertex_lab.contact.dat_refine import _accept, _primitive_coefficients
 from vertex_lab.contact.views import DATPairData
-from vertex_lab.model.rigid_data import RigidBodyStateData
-from vertex_lab.solver.data import IntegrationData
 from vertex_lab.solver.runtime import World
 from vertex_lab.model.body_model import rotation
 from vertex_lab.model.scene import Model
 from vertex_lab.model.primitive import Primitive
 
 
-def context(I, F, Q, pose, motion, D, curve, factors, previous, next_):
-    contact = DATCandidateDetectionAlgo.__new__(DATCandidateDetectionAlgo)
-    contact.integration = IntegrationData(scalars=F, positions=Q, displacement=D,
-                                          factors=factors)
-    contact.candidates = ContactCandidatesData(I, None, None, None, None)
-    contact.iteration = DATIterationData()
-    contact.iteration.Previous, contact.iteration.Next = previous, next_
-    contact.body = RigidBodyStateData.__new__(RigidBodyStateData)
-    contact.body.anchor, contact.body.motion, contact.body.curve = pose, motion, curve
-    return contact
+@cute.kernel
+def _probe(I: cute.Tensor, F: cute.Tensor, Q: cute.Tensor, Pose: cute.Tensor,
+           Motion: cute.Tensor, D: cute.Tensor, Curve: cute.Tensor,
+           Normal: cute.Tensor, Output: cute.Tensor, Factors: cute.Tensor,
+           Previous: cute.Tensor, Next: cute.Tensor, right: cutlass.Int32):
+    if cute.arch.thread_idx()[0] == 0:
+        ids = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+        owners = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+        c = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+        gaps = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+        valid = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
+        kind = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
+        valid[0] = True
+        _primitive_coefficients(0, 0, right, Normal, ids, owners, c, gaps, valid, kind,
+            arg_body_anchor=Pose, arg_body_curve=Curve, arg_body_motion=Motion,
+            arg_candidates_I=I, arg_integration_displacement=D,
+            arg_integration_factors=Factors, arg_integration_positions=Q,
+            arg_integration_scalars=F, arg_iteration_Next=Next)
+        for h in cutlass.range_constexpr(4):
+            Output[h], Output[4 + h] = gaps[h], c[h]
+        Output[8] = cutlass.Float32(valid[0])
+        changed = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
+        _accept(0, DATPairData(kind[0], c, gaps, owners), changed,
+            arg_candidates_I=I, arg_integration_scalars=F,
+            arg_iteration_Next=Next, arg_iteration_Previous=Previous)
 
 
-@jit
-def program():
-    ni, nf, n, bodies = T.dynamic("ni nf n bodies")
-
-    @T.prim_func
-    def main(
-        I: T.Tensor((1, ni), "int32"), F: T.Tensor((1, nf), "float32"),
-        Q: T.Tensor((1, n, 3), "float32"), Pose: T.Tensor((1, bodies, 7), "float32"),
-        Motion: T.Tensor((1, bodies, 6), "float32"), D: T.Tensor((1, n, 3), "float32"),
-        Curve: T.Tensor((1, n, 5), "float32"), Normal: T.Tensor((3,), "float32"),
-        Output: T.Tensor((9,), "float32"), Factors: T.Tensor((1, n), "float32"), Previous: T.Tensor((1, n + bodies), "float32"),
-        Next: T.Tensor((1, n + bodies), "float32"), right: T.int32,
-    ):
-        contact = context(I, F, Q, Pose, Motion, D, Curve, Factors, Previous, Next)
-        with T.Kernel(1, threads=32):
-            if T.get_thread_binding() == 0:
-                ids = T.alloc_local((4,), "int32")
-                owners = T.alloc_local((4,), "int32")
-                c = T.alloc_local((4,), "float32")
-                gaps = T.alloc_local((4,), "float32")
-                valid = T.alloc_local((1,), "bool")
-                kind = T.alloc_local((1,), "int32")
-                valid[0] = True
-                contact.primitive_coefficients(0, 0, right, Normal, ids, owners, c, gaps, valid, kind)
-                for h in T.unroll(4):
-                    Output[h], Output[4 + h] = gaps[h], c[h]
-                Output[8] = T.float32(valid[0])
-                changed = T.alloc_local((1,), "bool")
-                contact.accept(0, DATPairData(kind[0], c, gaps, owners), changed)
-    return main
+@cute.jit
+def _launch(I: cute.Tensor, F: cute.Tensor, Q: cute.Tensor, Pose: cute.Tensor,
+            Motion: cute.Tensor, D: cute.Tensor, Curve: cute.Tensor,
+            Normal: cute.Tensor, Output: cute.Tensor, Factors: cute.Tensor,
+            Previous: cute.Tensor, Next: cute.Tensor, right: cutlass.Int32,
+            stream: cuda.CUstream):
+    _probe(I, F, Q, Pose, Motion, D, Curve, Normal, Output, Factors, Previous,
+           Next, right).launch(grid=[1, 1, 1], block=[1, 1, 1], stream=stream)
 
 
 def exp(v):
@@ -84,7 +75,7 @@ def support(s, d):
 
 def main():
     rng = np.random.default_rng(2941)
-    kernel = program()
+    kernels = {}
     cases = 0
     minimum = np.inf
     shapes = [
@@ -111,7 +102,7 @@ def main():
                         [0.25 * scale, 0, 0.2 * scale],
                     ],
                     [[0, 1, 2]],
-                    bodies=bs,
+                    bodies=bs, collision_thickness=1e-8 * scale,
                 )
                 for b in m.bodies:
                     for shape in (*b.primitives, *b.convex_parts):
@@ -160,12 +151,20 @@ def main():
                     out = rt.zeros(9, device="cuda")
                     prev = rt.ones((1, n + 2), device="cuda")
                     next_ = prev.clone()
-                    kernel(*tensors, out, rt.ones((1, n)), prev, next_, -1 if triangle else 1)
+                    factors_input = rt.ones((1, n))
+                    fields = [*tensors, out, factors_input, prev, next_]
+                    descriptors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in fields]
+                    stream = cuda.CUstream(rt.current_stream().cuda_stream)
+                    signature = tuple(tuple(t.shape) for t in fields)
+                    right = -1 if triangle else 1
+                    if signature not in kernels:
+                        kernels[signature] = cute.compile(_launch, *descriptors, cutlass.Int32(right), stream)
+                    kernels[signature](*descriptors, right, stream)
                     coeff = out.numpy()
                     assert coeff[8] == 1, coeff
                     # Original two passes, with the same body-wide unknowns.
                     prev.copy_(next_)
-                    kernel(*tensors, out, rt.ones((1, n)), prev, next_, -1 if triangle else 1)
+                    kernels[signature](*descriptors, right, stream)
                     factors = next_.numpy()[0]
                     aa = float(factors[n])
                     bb = float(factors[n + 1])

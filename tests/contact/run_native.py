@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--fixture", type=Path, help="Saved model with a SHA-256 JSON sidecar")
     args = parser.parse_args()
     output = args.output.resolve()
     if not output.is_relative_to(ROOT / "results/contact-checks"):
@@ -30,7 +31,7 @@ def main():
     from vertex_lab.model.scene import Model
     from vertex_lab.solver.runtime import Simulation, SolverSettings
 
-    fixture = Path(__file__).with_name("fixtures") / "curved-split.npz"
+    fixture = args.fixture or Path(__file__).with_name("fixtures") / "curved-split.npz"
     metadata = json.loads(fixture.with_suffix(".json").read_text())
     if hashlib.sha256(fixture.read_bytes()).hexdigest() != metadata["sha256"]:
         raise RuntimeError("Baseline fixture changed")

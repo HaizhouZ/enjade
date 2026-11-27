@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import InitVar, dataclass
+from functools import partial
 from math import isfinite
 from typing import TYPE_CHECKING, Callable
+import cuda.bindings.driver as cuda
+from cutlass import cute
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
 
 if TYPE_CHECKING:
-    from tvm.tirx import Buffer
+    pass
 
 @dataclass(frozen=True)
 class MPMMaterial:
@@ -93,11 +96,16 @@ def refine_surface(vertices, triangles, spacing, nodes):
             metadata=metadata,
             spacing=spacing,
         )
-        programs().model.preparation.bind_kernel_surface_keys(fields)()
+        programs().model.preparation.surface_keys(
+            fields.triangles.as_cute(1), fields.keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
         fields.representatives, fields.inverse = device.unique(
             fields.keys, metadata, 0, require_pairs=True
         )
-        programs().model.preparation.bind_kernel_surface_inspect(fields)()
+        programs().model.preparation.surface_inspect(
+            fields.positions.as_cute(1), fields.metadata.as_cute(0), fields.representatives.as_cute(0), fields.keys.as_cute(1), spacing,
+            cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
         split, invalid = metadata[1:3].numpy()
         if invalid & 4:
             raise ValueError("Invalid model array: nonfinite or out of range")
@@ -111,7 +119,9 @@ def refine_surface(vertices, triangles, spacing, nodes):
         edges = 3 * len(triangles) // 2
         fields.output_positions = gpu.empty((len(vertices) + edges, 3))
         fields.output_triangles = gpu.empty((4 * len(triangles), 3), dtype=gpu.int32)
-        programs().model.preparation.bind_kernel_surface_split(fields)()
+        programs().model.preparation.surface_split(
+            fields.output_positions.as_cute(1), fields.positions.as_cute(1), fields.representatives.as_cute(0), fields.keys.as_cute(1), fields.output_triangles.as_cute(1), fields.triangles.as_cute(1), fields.inverse.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
         vertices, triangles = fields.output_positions, fields.output_triangles
 
 
@@ -119,30 +129,20 @@ class MPMEmbeddingAlgo:
     """Persistent surface-to-grid interpolation data."""
 
     settings: MPMSettings
-    status: gpu.Tensor | Buffer
+    status: gpu.Tensor
     positions: gpu.Tensor
     ids: gpu.Tensor
     weights: gpu.Tensor
 
-    def __init__(self, surface=None, settings=None, status=None, *, native=False):
+    def __init__(self, surface=None, settings=None, status=None):
         if surface is None:
             return
-        if native:
-            import tilelang.language.common as T
-            from tvm.tirx import Var
-
-        allocate = T.Tensor if native else gpu.empty
-        self.ids = allocate((surface, 4), dtype="int32")
-        self.weights = allocate((surface, 4), dtype="float32")
-        if native:
-            self.positions = T.Tensor((surface, 3), "float32")
-            self.status = T.Tensor((1,), "int32")
-            self.settings = MPMSettings(
-                nodes=Var("nn", "int32"), spacing=Var("h", "float32"), _validate=False
-            )
-        else:
-            self.settings = settings
-            self.status = status
+        if settings is None or status is None:
+            raise ValueError("Surface embedding requires settings and status")
+        self.ids = gpu.empty((surface, 4), dtype="int32")
+        self.weights = gpu.empty((surface, 4), dtype="float32")
+        self.settings = settings
+        self.status = status
 
 
 class MPMAlgo:
@@ -181,7 +181,7 @@ class MPMAlgo:
     particle_contacts: bool
     nodes: int
     surface: int
-    fem_count: int
+    fem_count: int | cute.SymInt
     fem_offset: int
     cache: gpu.Tensor
     surface_initial: gpu.Tensor
@@ -229,41 +229,58 @@ class MPMAlgo:
         kind = 1 if liquid else 2 if sand else 0
         self.raw_material = gpu.tensor(
             [
-                self.material.bulk_modulus if liquid else self.material.young,
-                0.0 if liquid else self.material.poisson,
+                self.material.bulk_modulus if isinstance(self.material, MPMLiquid) else self.material.young,
+                0.0 if isinstance(self.material, MPMLiquid) else self.material.poisson,
                 self.material.density,
-                self.material.friction_angle if sand else 0.0,
+                self.material.friction_angle if isinstance(self.material, MPMSand) else 0.0,
             ],
             dtype="float64",
         )
         self.allocate_particles(n, nc**3, nn**3, plastic=sand)
-        programs().model.mpm_lite.bind_kernel_initialize_material(self, kind)()
+        programs().model.mpm_lite.initialize_material(
+            self.raw_material.as_cute(0), self.parameters.as_cute(0), kind, cfg.spacing, cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
         self.x = x.clone() if x is positions else x
         self.v = v.clone() if v is velocities else v
         self.volume = vol.clone() if vol is rest_volumes else vol
         self.determinant = gpu.empty(n)
         kernels = programs().model.mpm_lite
-        self.unload = (
-            self.centers.zero_,
-            kernels.bind_kernel_unload_particles(self),
-            kernels.bind_kernel_update_centers(self),
-            kernels.bind_kernel_update_nodes(self),
-        )
-        self.load_centers = kernels.bind_kernel_load_grid_centers(self)
-        self.load = kernels.bind_kernel_load_particles(
-            self, isinstance(self.material, MPMLiquid), False
-        )
-        self.relax = (
-            (programs().model.mpm_lite.bind_kernel_relax_material(self),)
-            if self.is_plastic
-            else ()
-        )
-        particles = kernels.bind_kernel_update_particles
-        plastic = self.is_plastic
-        particles(self, False, False)()
+        def unload_particles():
+            return kernels.unload_particles(
+                self.x.as_cute(1), self.v.as_cute(1), self.F.as_cute(1), self.G.as_cute(1), self.mass.as_cute(0), self.volume.as_cute(0), self.parameters.as_cute(0), self.centers.as_cute(1), self.status.as_cute(0), cfg.nodes, cfg.spacing,
+                cuda.CUstream(gpu.current_stream().cuda_stream))
+        def update_centers():
+            return kernels.update_centers(
+                self.centers.as_cute(1), self.stretch.as_cute(1), self.parameters.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
+        def update_nodes():
+            return kernels.update_nodes(
+                self.centers.as_cute(1), self.grid_mass.as_cute(0), self.target.as_cute(1), self.grid_v.as_cute(1), cfg.nodes, cfg.spacing, cfg.dt, cfg.boundary, cfg.gravity[0], cfg.gravity[1], cfg.gravity[2],
+                cuda.CUstream(gpu.current_stream().cuda_stream))
+        def load_grid_centers():
+            return kernels.load_grid_centers(
+                self.grid_v.as_cute(1), self.loaded.as_cute(1), cfg.nodes, cfg.spacing,
+                cuda.CUstream(gpu.current_stream().cuda_stream))
+        def load_particles(particle_contacts=False):
+            return kernels.load_particles(particle_contacts)(
+                self.x.as_cute(1), self.v.as_cute(1), self.F.as_cute(1), self.G.as_cute(1), self.loaded.as_cute(1), self.status.as_cute(0), self.embedding_state.positions.as_cute(1) if particle_contacts else None,
+                isinstance(self.material, MPMLiquid), cfg.nodes, cfg.spacing, cfg.dt,
+                cuda.CUstream(gpu.current_stream().cuda_stream))
+        def relax_material():
+            return kernels.relax_material(
+                self.F.as_cute(1), self.parameters.as_cute(0), self.plastic_volume.as_cute(0), self.status.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
+        def update_particles(report, plastic):
+            return kernels.update_particles(plastic)(
+                self.x.as_cute(1), self.v.as_cute(1), self.F.as_cute(1), self.G.as_cute(1), self.volume.as_cute(0), self.mass.as_cute(0), self.raw_material.as_cute(0), self.status.as_cute(0), self.plastic_volume.as_cute(0) if plastic else None,
+                self.determinant.as_cute(0), report, cfg.nodes, cfg.spacing,
+                cuda.CUstream(gpu.current_stream().cuda_stream))
+        self.unload = (self.centers.zero_, unload_particles, update_centers, update_nodes)
+        self.load_centers = load_grid_centers
+        self.load = load_particles
+        self.relax = (relax_material,) if self.is_plastic else ()
+        update_particles(False, False)
         if int(self.status.numpy()[0]):
             raise ValueError("Invalid MPM particle position, velocity or rest volume")
-        self.report = particles(self, True, plastic)
+        self.report = partial(update_particles, True, self.is_plastic)
         self.initial_x = self.x.clone()
         self.initial_v = self.v.clone()
         self.initial_F = self.F.clone()
@@ -273,26 +290,20 @@ class MPMAlgo:
         self.attached = False
         self.steps = 0
 
-    def allocate_particles(self, n, cells, nodes, *, native=False, plastic=False):
-        if native:
-            import tilelang.language.common as T
-
-        allocate = T.Tensor if native else gpu.empty
-        zeros = T.Tensor if native else gpu.zeros
-        ones = T.Tensor if native else gpu.ones
-        self.parameters = allocate((4,), dtype="float32")
-        self.F = allocate((n, 9), dtype="float32")
-        self.G = allocate((n, 9), dtype="float32")
-        self.mass = allocate((n,), dtype="float32")
-        if native or plastic:
-            self.plastic_volume = ones((n,), dtype="float32")
-        self.centers = zeros((cells, 23), dtype="float32")
-        self.stretch = allocate((cells, 9), dtype="float32")
-        self.loaded = allocate((cells, 12), dtype="float32")
-        self.grid_mass = allocate((nodes,), dtype="float32")
-        self.target = allocate((nodes, 3), dtype="float32")
-        self.grid_v = allocate((nodes, 3), dtype="float32")
-        self.status = zeros((1,), dtype="int32")
+    def allocate_particles(self, n, cells, nodes, *, plastic=False):
+        self.parameters = gpu.empty((4,), dtype="float32")
+        self.F = gpu.empty((n, 9), dtype="float32")
+        self.G = gpu.empty((n, 9), dtype="float32")
+        self.mass = gpu.empty((n,), dtype="float32")
+        if plastic:
+            self.plastic_volume = gpu.ones((n,), dtype="float32")
+        self.centers = gpu.zeros((cells, 23), dtype="float32")
+        self.stretch = gpu.empty((cells, 9), dtype="float32")
+        self.loaded = gpu.empty((cells, 12), dtype="float32")
+        self.grid_mass = gpu.empty((nodes,), dtype="float32")
+        self.target = gpu.empty((nodes, 3), dtype="float32")
+        self.grid_v = gpu.empty((nodes, 3), dtype="float32")
+        self.status = gpu.zeros((1,), dtype="int32")
 
     def reset(self):
         """Restore the particle state without moving simulation data to the CPU."""
@@ -325,4 +336,3 @@ class MPMAlgo:
             result["Jp"] = self.plastic_volume.numpy()
             result["J"] = self.determinant.numpy()
         return result
-

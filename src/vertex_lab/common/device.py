@@ -1,29 +1,30 @@
 # ruff: noqa: E741
 """Compile-time launch patterns and warp-aggregated integer reservations."""
+import cutlass
+from cutlass import cute
 
-import tilelang.language as T
 
-
-@T.macro
+@cute.jit
 def warp_increment(counter, index, result):
-    mask = T.uint32(T.activemask())
-    group = T.match_any_sync(index, mask=mask)
-    leader = T.__ffs(group) - 1
-    lane = T.get_thread_binding() % 32
-    base = T.alloc_var("int32", init=0)
+    mask = cute.arch.activemask()
+    group = cute.arch.match_sync(mask, cutlass.Int32(index), kind="any")
+    leader = 31 - cute.arch.clz(group & (cutlass.Uint32(0) - group))
+    lane = cute.arch.thread_idx()[0] % 32
+    base = cutlass.Int32(0)
     if lane == leader:
-        base = T.atomic_add(
-            counter[index], T.int32(T.popcount(group)), return_prev=True
+        base = cute.arch.atomic_add(
+            counter.iterator + cute.crd2idx(index, counter.layout),
+            cutlass.Int32(cute.arch.popc(group)),
         )
-    start = T.shfl_sync(base, leader, mask=group)
-    before = group & ((T.uint32(1) << T.uint32(lane)) - T.uint32(1))
-    result[0] = start + T.int32(T.popcount(before))
+    start = cute.arch.shuffle_sync(base, leader, mask=group)
+    before = group & ((cutlass.Uint32(1) << cutlass.Uint32(lane)) - cutlass.Uint32(1))
+    result[0] = start + cutlass.Int32(cute.arch.popc(before))
 
 
-@T.macro
+@cute.jit
 def key_lower_bound(keys, order, low, high):
-    begin = T.alloc_var("int32", init=0)
-    end = T.alloc_var("int32", init=order.shape[0])
+    begin = cutlass.Int32(0)
+    end = cutlass.Int32(order.shape[0])
     while begin < end:
         middle = (begin + end) // 2
         row = order[middle]

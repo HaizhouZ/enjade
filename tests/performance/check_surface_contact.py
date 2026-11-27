@@ -8,13 +8,14 @@ from vertex_lab.aot.dispatch import programs
 
 sys.path.insert(0, ".")
 import numpy as np
+from cuda.bindings import driver as cuda
+from cutlass import cute
 
 from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
 from vertex_lab.model.scene import Model
 from vertex_lab.solver.runtime import World
 from vertex_lab.solver.data import IntegrationData
-from vertex_lab.solver.dual_state_step import DualStateSolve
 from vertex_lab.model.data import TransitionPhase
 from vertex_lab.contact.data import SearchData
 from vertex_lab.contact.runtime_dat import SearchCoverageAlgo
@@ -60,13 +61,37 @@ data = SearchData()
 data.saved_settings, data.control, data.guard_partial = saved, control, partial
 data.vertex_dirty, data.search_motion, data.cache_motion = dirty, motion, cached
 data.anchor, data.search_delta, data.slack = anchor, delta, 0.001
-integration = IntegrationData(integers=I, positions=Q, displacement=D, settings=settings)
+integration = IntegrationData()
+integration.integers, integration.positions = I, Q
+integration.displacement, integration.settings = D, settings
+integration.scalars = w.scalars.view(1, -1)
+data.coverage = rt.zeros((1, 5, 2))
+body_anchor = rt.zeros((1, 0, 7))
+body_motion = rt.zeros((1, 0, 6))
 guard = SearchCoverageAlgo(data, integration=integration)
-k = programs().contact.dat_search.bind_kernel_dat_guard_tiles(guard, 256, False, False)
-k()
+def k(slack, force, dynamic_radius):
+    programs().contact.dat_search.dat_guard_tiles(256, False, False)(
+        cute.runtime.from_dlpack(body_anchor).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(body_motion).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(data.anchor).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(data.cache_motion).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(data.control).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(data.coverage).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(data.guard_partial).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(data.saved_settings).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(data.search_delta).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(data.search_motion).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(data.vertex_dirty).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(D).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(I).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(Q).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(integration.scalars).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(settings).mark_layout_dynamic(leading_dim=1),
+        slack, force, dynamic_radius, cuda.CUstream(rt.current_stream().cuda_stream))
+k(data.slack, guard.force, guard.dynamic_radius)
 assert partial[0, 0, 0].item() == 0 and dirty[0, 4].item() == 0
 Q[0, 0, 2] = float(Q[0, 0, 2]) - 0.1
-k()
+k(data.slack, guard.force, guard.dynamic_radius)
 assert partial[0, 0, 0].item() == 1 and dirty[0, 0].item() == 1
 Q[0, 4, 2] = float(Q[0, 4, 2]) - 10
 print("PASS surface query IDs; coverage ignores interior motion", flush=True)
@@ -89,17 +114,21 @@ status = rt.zeros((1, 3), dtype=rt.int32, device="cuda")
 diag = rt.zeros_like(status)
 table = rt.zeros((1, 1, 22), device="cuda")
 table[0, 0, 2] = 1
-owner = DualStateSolve.__new__(DualStateSolve)
-owner.integration = IntegrationData(
-    integers=I, scalars=F, positions=Q, displacement=D, factors=factors,
-    trial=trial, anchor=accepted, target=Q.clone(), velocity=velocity,
-    status=status, aligned=q32,
-)
-owner.diagnostic = diag
-owner.plane_table, owner.plane_count = table, 1
-programs().solver.dual_state_local_pcg.bind_kernel_dual_state(
-    owner, TransitionPhase.ANCHOR_ACCEPT.value, 128
-)()
+programs().solver.dual_state_local_pcg.dual_state(TransitionPhase.ANCHOR_ACCEPT.value, 128)(
+    cute.runtime.from_dlpack(diag).mark_layout_dynamic(leading_dim=1),
+    cute.runtime.from_dlpack(q32).mark_layout_dynamic(leading_dim=2),
+    cute.runtime.from_dlpack(anchor).mark_layout_dynamic(leading_dim=2),
+    cute.runtime.from_dlpack(D).mark_layout_dynamic(leading_dim=2),
+    cute.runtime.from_dlpack(factors).mark_layout_dynamic(leading_dim=1),
+    cute.runtime.from_dlpack(I).mark_layout_dynamic(leading_dim=1),
+    cute.runtime.from_dlpack(Q).mark_layout_dynamic(leading_dim=2),
+    cute.runtime.from_dlpack(F).mark_layout_dynamic(leading_dim=1),
+    cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=1),
+    cute.runtime.from_dlpack(Q.clone()).mark_layout_dynamic(leading_dim=2),
+    cute.runtime.from_dlpack(trial).mark_layout_dynamic(leading_dim=2),
+    cute.runtime.from_dlpack(velocity).mark_layout_dynamic(leading_dim=2),
+    cute.runtime.from_dlpack(table).mark_layout_dynamic(leading_dim=2),
+    cuda.CUstream(rt.current_stream().cuda_stream))
 assert Q[0, 4, 2].item() < 0, Q
 assert np.all(Q.numpy()[0, :4, 2] >= 0), Q
 print(

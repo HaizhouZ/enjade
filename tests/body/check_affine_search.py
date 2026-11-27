@@ -4,48 +4,51 @@ import json
 from pathlib import Path
 
 import numpy as np
-import tilelang
-import tilelang.language as T
+import cutlass
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 from tests.body.check_affine_system import joint_reference
-from vertex_lab.aot.backend import _compile_flags, _pass_configs
 from vertex_lab.common import runtime as gpu
 from vertex_lab.model.affine import joint_work_correction
 
 
 def program():
-    n = T.dynamic("n")
-
-    @T.prim_func
+    @cute.kernel
     def main(
-        State: T.Tensor((n, 2, 12), "float32"),
-        Direction: T.Tensor((n, 2, 12), "float32"),
-        Frames: T.Tensor((n, 2, 7), "float32"),
-        Response: T.Tensor((n, 13), "float32"),
-        Result: T.Tensor((n, 9), "float32"),
+        State: cute.Tensor,
+        Direction: cute.Tensor,
+        Frames: cute.Tensor,
+        Response: cute.Tensor,
+        Result: cute.Tensor,
     ):
-        with T.Kernel(n, threads=32) as task:
-            if T.get_thread_binding() == 0:
-                state = T.alloc_local((2, 12), "float32")
-                direction = T.alloc_local((2, 12), "float32")
-                frames = T.alloc_local((2, 7), "float32")
-                response = T.alloc_local((13,), "float32")
-                work = T.alloc_local((9,), "float32")
-                for side in T.unroll(2):
-                    for a in T.unroll(12):
-                        state[side, a] = State[task, side, a]
-                        direction[side, a] = Direction[task, side, a]
-                    for a in T.unroll(7):
-                        frames[side, a] = Frames[task, side, a]
-                for r in T.unroll(13):
-                    response[r] = Response[task, r]
-                joint_work_correction(
-                    state, direction, frames, task % 4, 1e3, 30.0, response, work
-                )
-                for choice in T.unroll(9):
-                    Result[task, choice] = work[choice]
+        task = cute.arch.block_idx()[0]
+        if cute.arch.thread_idx()[0] == 0:
+            state = cute.make_rmem_tensor(cute.make_ordered_layout((2, 12), order=(1, 0)), cutlass.Float32)
+            direction = cute.make_rmem_tensor(cute.make_ordered_layout((2, 12), order=(1, 0)), cutlass.Float32)
+            frames = cute.make_rmem_tensor(cute.make_ordered_layout((2, 7), order=(1, 0)), cutlass.Float32)
+            response = cute.make_rmem_tensor(cute.make_ordered_layout((13,), order=(0,)), cutlass.Float32)
+            work = cute.make_rmem_tensor(cute.make_ordered_layout((9,), order=(0,)), cutlass.Float32)
+            for side in cutlass.range_constexpr(2):
+                for a in cutlass.range_constexpr(12):
+                    state[side, a] = State[task, side, a]
+                    direction[side, a] = Direction[task, side, a]
+                for a in cutlass.range_constexpr(7):
+                    frames[side, a] = Frames[task, side, a]
+            for r in cutlass.range_constexpr(13):
+                response[r] = Response[task, r]
+            joint_work_correction(
+                state, direction, frames, task % 4, 1e3, 30.0, response, work
+            )
+            for choice in cutlass.range_constexpr(9):
+                Result[task, choice] = work[choice]
 
-    return main
+    @cute.jit
+    def launch(State: cute.Tensor, Direction: cute.Tensor, Frames: cute.Tensor,
+               Response: cute.Tensor, Result: cute.Tensor, stream: cuda.CUstream):
+        main(State, Direction, Frames, Response, Result).launch(
+            grid=[cute.size(State, mode=[0]), 1, 1], block=[1, 1, 1], stream=stream)
+    return launch
 
 
 def main():
@@ -57,18 +60,15 @@ def main():
     frames = (0.1 * rng.normal(size=(n, 2, 7))).astype(np.float32)
     frames[:, :, 3:] = (1, 0, 0, 0)
     response = rng.normal(size=(n, 13)).astype(np.float32)
-    kernel = tilelang.compile(
-        program(),
-        target={"kind": "cuda", "arch": "sm_89"},
-        execution_backend="tvm_ffi",
-        compile_flags=_compile_flags,
-        pass_configs=_pass_configs | {"tl.disable_thread_storage_sync": True},
-    )
-    destination = Path("build/abd-complete")
-    kernel.export_library(str(destination / "joint-work.so"))
-    assert b".f64" not in (destination / "joint-work.so").read_bytes()
     result = gpu.empty((n, 9))
-    kernel(*[gpu.tensor(x) for x in (state, direction, frames, response)], result)
+    fields = [*[gpu.tensor(x) for x in (state, direction, frames, response)], result]
+    tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in fields]
+    stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+    kernel = cute.compile(program(), *tensors, stream, options="--gpu-arch sm_89")
+    destination = Path("build/abd-complete")
+    kernel.export_to_c(str(destination), "joint-work")
+    assert b".f64" not in (destination / "joint-work.o").read_bytes()
+    kernel(*tensors, stream)
     actual = result.numpy()
     expected = np.zeros((n, 9))
     weight = np.r_[np.full(12, 1e3), 30.0]

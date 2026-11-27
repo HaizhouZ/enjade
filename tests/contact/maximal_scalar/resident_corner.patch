@@ -1,0 +1,89 @@
+--- a/seed.cu
++++ b/seed.cu
+@@ -92,10 +92,21 @@
+         }
+     }
+ }
++#include "box_corner.cuh"
+ __global__ void input_gate(RunRows r,cudaGraphConditionalHandle h){
+-    int m=*r.live; bool enabled=m>=4096 && m<=r.s.m;
+-    *r.status=!enabled; *r.round=0;
+-    cudaGraphSetConditional(h,enabled);
++    const int m=*r.live;
++    int passes=0;
++    const bool corner=certified_corner(r,passes);
++    if(!threadIdx.x){
++        #ifndef DAT_MIN_ROWS
++#define DAT_MIN_ROWS 4096
++#endif
++        bool enabled=!corner && m>=DAT_MIN_ROWS && m<=r.s.m;
++        *r.status=!enabled && !corner;
++        *r.round=0;
++        *r.s.missing=corner?-(passes+1):0;
++        cudaGraphSetConditional(h,enabled);
++    }
+ }
+ __global__ void next_subset(RunRows r,cudaGraphConditionalHandle h){
+     int k=*r.s.missing;
+@@ -112,7 +123,7 @@
+     cudaGraphSetConditional(h,*r.status!=0);
+ }
+ extern "C" int live_gate(RunRows r,unsigned long long h,int op,cudaStream_t stream){
+-    if(op==0)input_gate<<<1,1,0,stream>>>(r,h);
++    if(op==0)input_gate<<<1,256,0,stream>>>(r,h);
+     if(op==1)next_subset<<<1,1,0,stream>>>(r,h);
+     if(op==2)fallback_gate<<<1,1,0,stream>>>(r,h);
+     return cudaPeekAtLastError();
+--- /dev/null
++++ b/box_corner.cuh
+@@ -0,0 +1,50 @@
++// A positive-cost box corner is publishable only after checking every original row.
++// Single-CTA implementation, one lane per packed row, two resident upper bounds.
++__device__ bool certified_corner(RunRows r,int& passes) {
++    constexpr int max_columns=1024;
++    if(*r.live>r.s.m || *r.live<0 || *r.live>blockDim.x || r.s.n>max_columns || r.s.n<1)return false;
++    const int t=threadIdx.x,m=*r.live,n=r.s.n;
++    const float* limit=r.pred.cost-n-9;
++    __shared__ double box[2][max_columns];
++    bool invalid=false;
++    for(int j=t;j<n;j+=blockDim.x){
++        invalid |= !(limit[j]>=0.f && isfinite(limit[j]) && r.pred.cost[j]>=0.f && isfinite(r.pred.cost[j]));
++        box[0][j]=limit[j];
++    }
++    int cols[14],nnz=0;double val[14],rhs=t<m?r.s.rhs[t]:0.;
++    if(!isfinite(rhs))invalid=true;
++    if(t<m)for(int k=0;k<14;k++){
++        double a=r.s.matrix[k*m+t];if(a==0.)continue;
++        int j=column(r.s,t,k);invalid |= j<0 || j>=n || !isfinite(a);
++        cols[nnz]=j;val[nnz++]=a;
++    }
++    if(__syncthreads_or(invalid))return false;
++    int src=0;passes=0;
++    for(int it=0;it<=n;it++){
++        double excess=-rhs;
++        for(int h=0;h<nnz;h++)excess=__dadd_ru(excess,__dmul_ru(val[h],double(__double2float_ru(box[src][cols[h]]))));
++        // Validate the published FP32 corner against every original row.
++        bool need=excess>r.tolerance;
++        if(!__syncthreads_or(need)){
++            for(int j=t;j<n;j+=blockDim.x)const_cast<float*>(r.s.x)[j]=__double2float_ru(box[src][j]);
++            return true;
++        }
++        int dst=1-src;
++        for(int j=t;j<n;j+=blockDim.x)box[dst][j]=box[src][j];
++        __syncthreads();
++        double budget=rhs;
++        for(int h=0;h<nnz;h++)if(val[h]<0.)budget=__dadd_ru(budget,__dmul_ru(-val[h],box[src][cols[h]]));
++        // A negative budget certifies inconsistency of this box with the row.
++        if(__syncthreads_or(budget<0.))return false;
++        bool changed=false;
++        for(int h=0;h<nnz;h++)if(val[h]>0.){
++            int j=cols[h];double u=__ddiv_ru(budget,val[h]);
++            if(u<box[src][j]){
++                atomicMin(reinterpret_cast<unsigned long long*>(&box[dst][j]),__double_as_longlong(fmax(0.,u)));changed=true;
++            }
++        }
++        if(!__syncthreads_or(changed))return false;
++        src=dst;++passes;
++    }
++    return false;
++}

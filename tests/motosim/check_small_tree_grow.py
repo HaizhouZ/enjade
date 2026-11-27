@@ -1,5 +1,6 @@
 """Exact bounds/dirty equivalence for shared tree levels and atomic ancestors."""
 
+from functools import partial
 # ruff: noqa: E402
 import sys
 
@@ -93,15 +94,15 @@ def main():
                         owner.data.query_sizes = target_sizes
                         owner.data.search_delta = delta
                         owner.data.slack = 0.01
-                        owner.integration = IntegrationData(
-                            integers=integer, positions=q.view(worlds, n, 3)
-                        )
+                        owner.integration = IntegrationData()
+                        owner.integration.integers = integer
+                        owner.integration.positions = q.view(worlds, n, 3)
                         if small:
                             owner.Levels = order
                             owner.LevelRanges = rt.tensor([[4, 0], [2, 4], [1, 6]], dtype="int32")
-                            call = kernels.bind_kernel_query_grow_small(owner, kind, curved, True, False)
+                            call = partial(owner._native_query_grow_small, kind, curved, False, owner.node_offset, owner.data.slack)
                         else:
-                            call = kernels.bind_kernel_query_grow_warp(owner, kind, 128, curved, False)
+                            call = partial(owner._native_query_grow_warp, kind, 128, curved, False, owner.node_offset, owner.data.slack)
                         call()
                     assert np.array_equal(bounds.numpy(), b2.numpy()), (
                         worlds,

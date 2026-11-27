@@ -1,6 +1,8 @@
 """Independent geometry, material and prior oracles for precompiled kernels."""
 
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
@@ -46,13 +48,16 @@ def check_materials(programs):
         edge_flags = rt.zeros(count, dtype=rt.int32)
         angles = rt.zeros((count, worlds))
         prep = programs.assembly.preparation
-        prep.scales(scales, count, I, F, count)
-        prep.triangle_elements(scales, elements, count, error, I, F)
-        prep.edge_inputs(scales, error, angles, I, F, edge_flags)
+        stream = cuda.CUstream(rt.current_stream().cuda_stream)
+        ii, ff, ss, ee, aa, mm, flags = (cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
+            for value in (I, F, scales, elements, angles, error, edge_flags))
+        prep.scales(ii, ff, ss, count, count, stream)
+        prep.triangle_elements(ii, ff, ss, aa, mm, ee, count, stream)
+        prep.edge_inputs(ii, ff, ss, aa, mm, flags, stream)
         np.testing.assert_array_equal(edge_flags.numpy(), 1)
         edge_flags.copy_(np.cumsum(edge_flags.numpy(), dtype=np.int32))
-        prep.edge_elements(scales, elements, count, I, F, edge_flags)
-        prep.tetrahedron_elements(elements, count, I, F, count, count)
+        prep.edge_elements(ii, ff, ss, ee, flags, count, stream)
+        prep.tetrahedron_elements(ii, ee, count, count, count, stream)
         records = elements.numpy()
         np.testing.assert_array_equal(records[:count, :3], np.tile([0, 1, 2], (count, 1)))
         np.testing.assert_array_equal(records[count:2*count, :4], np.tile([2, 3, 0, 1], (count, 1)))
@@ -63,7 +68,8 @@ def check_materials(programs):
                                    np.tile([0.4, 0.05], (count, 1)), rtol=2e-6)
         prior0 = rt.zeros((count, worlds, 4))
         prior1 = rt.zeros((count, worlds, 2))
-        programs.assembly.local.prior(I, F, error, scales, angles, prior0, prior1)
+        programs.assembly.local.prior(ii, ff, mm, cute.runtime.from_dlpack(prior0).mark_layout_dynamic(leading_dim=2),
+                                      cute.runtime.from_dlpack(prior1).mark_layout_dynamic(leading_dim=2), aa, ss, stream)
         membrane = np.array([1.2**2 - 1, 0, 0.8**2 - 1, 0], np.float32)
         for world in range(worlds):
             np.testing.assert_allclose(prior0[:, world].numpy(), np.tile(membrane, (count, 1)), atol=3e-7)

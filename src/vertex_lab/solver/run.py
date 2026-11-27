@@ -2,253 +2,329 @@
 
 from __future__ import annotations
 
-from functools import partialmethod
 
-import tilelang.language as T
+import cutlass
+from cutlass import cute
+from cutlass.runtime import make_fake_stream
+import cuda.bindings.driver as cuda
+from cutlass.utils import SmemAllocator
 
 from vertex_lab.aot.backend import set_conditional
-from vertex_lab.aot.declarations import export_methods, variants
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.fields import Field
-from vertex_lab.solver.data import IntegrationData
 
 
 
 
-class DeviceRunAlgo:
-
-    def native(self, control=False):
-        self.state = T.Tensor((4,), "int32")
-        if control:
-            from tvm.tirx import Var
-
-            self.request = T.Tensor((1,), "int32")
-            self.capacity = Var("capacity", "int32")
-
-
-
-
-
+@cute.kernel
+def _begin(state: cute.Tensor, request: cute.Tensor, handle: cutlass.Int64, capacity: cutlass.Int32):
+    if cute.arch.thread_idx()[0] == 0:
+        state[0] = cutlass.Int32(request[0])
+        if cutlass.Int32(state[0]) <= 0 or (
+            capacity > 0 and cutlass.Int32(state[0]) > capacity - cutlass.Int32(state[1])
+        ):
+            state[2] = cutlass.Int32(state[2]) | 64
+            if cutlass.Int32(state[3]) == 0:
+                state[3] = cutlass.Int32(state[1]) + 1
+        active = cutlass.Uint32(cutlass.Int32(state[0]) > 0 and cutlass.Int32(state[2]) == 0)
+        set_conditional(cutlass.Uint64(handle), active)
 
 
-
-    @variants((), state=lambda owner: owner.native(control=True), bind=True)
-    def begin(self, handle: T.int64 = 0):
-        with T.Kernel(1, threads=32):
-            for lane in T.Parallel(1):
-                self.state[0] = self.request[0]
-                if self.state[0] <= 0 or (
-                    self.capacity > 0 and self.state[0] > self.capacity - self.state[1]
-                ):
-                    self.state[2] = self.state[2] | 64
-                    if self.state[3] == 0:
-                        self.state[3] = self.state[1] + 1
-                active = T.Cast("uint32", self.state[0] > 0 and self.state[2] == 0)
-                set_conditional(handle, active)
-
-    @variants((), state=lambda owner: owner.native(control=True), bind=True)
-    def finish(self, handle: T.int64 = 0):
-        with T.Kernel(1, threads=32):
-            for lane in T.Parallel(1):
-                self.state[0] -= 1
-                if self.state[2] == 0:
-                    self.state[1] += 1
-                active = T.Cast("uint32", self.state[0] > 0 and self.state[2] == 0)
-                set_conditional(handle, active)
-
-    @variants((), state=native, bind=True)
-    def latch(self, counts: T.Tensor((T.dynamic("worlds"), 3), "int32") = None):
-        worlds = counts.shape[0]
-        with T.Kernel(1, threads=32):
-            for w in T.Parallel(worlds):
-                if counts[w, 2] != 0:
-                    T.atomic_or(self.state[2], counts[w, 2])
-                    T.atomic_max(self.state[3], self.state[1] + 1)
+@cute.kernel
+def _finish(state: cute.Tensor, handle: cutlass.Int64):
+    if cute.arch.thread_idx()[0] == 0:
+        state[0] = cutlass.Int32(state[0]) - 1
+        if cutlass.Int32(state[2]) == 0:
+            state[1] = cutlass.Int32(state[1]) + 1
+        active = cutlass.Uint32(cutlass.Int32(state[0]) > 0 and cutlass.Int32(state[2]) == 0)
+        set_conditional(cutlass.Uint64(handle), active)
 
 
-class RunRecordingAlgo:
+@cute.kernel
+def _fixed_sweeps(counter: cute.Tensor, count: cutlass.Int32, handle: cutlass.Int64, next_prepare: cutlass.Int64):
+    remaining = count
+    if count == 0:
+        remaining = cutlass.Int32(counter[0]) - 1
+    counter[0] = remaining
+    active = cutlass.Uint32(remaining > 0)
+    set_conditional(cutlass.Uint64(handle), active)
+    if next_prepare != 0:
+        set_conditional(cutlass.Uint64(next_prepare), active)
 
 
-    def native(self, has_bodies=False, has_joints=False, *, summary=False):
-        n, ni, bodies, joints, frames, pose_fields, cap, planes, fields = T.dynamic(
-            "n ni bodies joints frames pose_fields cap planes fields"
-        )
-        self.run_state = T.Tensor((4,), "int32")
-        if summary:
-            from vertex_lab.contact.data import ContactHistoryData
-            from vertex_lab.assembly.data import PlaneStateData
+@variants(())
+@cute.jit
+def fixed_sweeps(counter: cute.Pointer, count: cutlass.Int32, handle: cutlass.Int64, next_prepare: cutlass.Int64,
+                 stream: cuda.CUstream):
+    state = cute.make_tensor(counter, cute.make_layout((1,)))
+    _fixed_sweeps(state, count, handle, next_prepare).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
 
-            self._aot_prune_unused = True
-            self.integration = IntegrationData(
-                integers=T.Tensor((1, ni), "int32")
-            )
-            self.history = ContactHistoryData.__new__(ContactHistoryData)
-            self.history.ids = T.Tensor((1, 4, cap), "int32")
-            self.history.weights = T.Tensor((1, 4, cap), "float32")
-            self.history.state = T.Tensor((1, cap, 8), "float32")
-            self.history.rows = T.Tensor((1, cap), "int32")
-            self.history.control = T.Tensor((1, 4), "int32")
-            self.plane = PlaneStateData(
-                state=T.Tensor((planes, n, fields, 1), "float32"),
-                active=T.Tensor((planes, n, 1), "int32"),
-                table=T.Tensor((1, planes, 22), "float32"),
-            )
-            self.body_loads = T.Tensor((frames, bodies), "float32")
-            self.body_forces = T.Tensor((frames, bodies, 3), "float32")
-            self.body_contacts = T.Tensor((frames, bodies), "int32")
-            self.plane_load = T.Tensor((frames, 1), "float32")
-        else:
-            self.integration = IntegrationData(
-                positions=T.Tensor((1, n, 3), "float32")
-            )
-            self.positions = T.Tensor((frames, n, 3), "float32")
+
+@cute.kernel
+def _latch(state: cute.Tensor, counts: cute.Tensor):
+    for w in range(cute.arch.thread_idx()[0], cute.size(counts, mode=[0]), cute.arch.block_dim()[0]):
+        if cutlass.Int32(counts[w, 2]) != 0:
+            cute.arch.atomic_or(state.iterator + 2 * cutlass.Int64(cute.get(state.stride, mode=[0])), cutlass.Int32(counts[w, 2]))
+            cute.arch.atomic_max(state.iterator + 3 * cutlass.Int64(cute.get(state.stride, mode=[0])), cutlass.Int32(state[1]) + 1)
+
+
+@variants(())
+@cute.jit
+def begin(state: cute.Pointer, request: cute.Pointer, state_stride: cutlass.Int64,
+          request_stride: cutlass.Int64, handle: cutlass.Int64, capacity: cutlass.Int32,
+          stream: cuda.CUstream):
+    S = cute.make_tensor(state, cute.make_layout((4,), stride=(state_stride,)))
+    R = cute.make_tensor(request, cute.make_layout((1,), stride=(request_stride,)))
+    _begin(S, R, handle, capacity).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+
+@variants(())
+@cute.jit
+def finish(state: cute.Pointer, state_stride: cutlass.Int64, handle: cutlass.Int64,
+           stream: cuda.CUstream):
+    S = cute.make_tensor(state, cute.make_layout((4,), stride=(state_stride,)))
+    _finish(S, handle).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+
+@variants(())
+@cute.jit
+def latch(state: cute.Pointer, counts: cute.Pointer, worlds: cutlass.Int32,
+          columns: cutlass.Int32, state_stride: cutlass.Int64, count_row: cutlass.Int64,
+          count_col: cutlass.Int64, stream: cuda.CUstream):
+    S = cute.make_tensor(state, cute.make_layout((4,), stride=(state_stride,)))
+    C = cute.make_tensor(counts, cute.make_layout((worlds, columns), stride=(count_row, count_col)))
+    if worlds > 0:
+        _latch(S, C).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream)
+
+
+@cute.jit
+def record_row(source, target, frame, index):
+    width = cute.size(source, mode=[2])
+    if index < cute.size(source, mode=[1]) * width:
+        target[frame, index // width, index % width] = source[0, index // width, index % width]
+
+
+@cute.kernel
+def _record(has_bodies: cutlass.Constexpr, has_joints: cutlass.Constexpr, positions: cute.Tensor, out_positions: cute.Tensor, pose: cute.Tensor, out_poses: cute.Tensor, joint_control: cute.Tensor, out_controls: cute.Tensor, joint_values: cute.Tensor, out_joint_states: cute.Tensor, joint_error: cute.Tensor, out_joint_errors: cute.Tensor, run_state: cute.Tensor, initial: cutlass.Int32):
+    frames = cute.size(out_positions, mode=[0])
+    block = cute.arch.block_idx()[0]
+    for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+        index = block * 128 + lane
+        frame = cutlass.Int32(run_state[1]) + 1 - initial
+        if frame < frames and cutlass.Int32(run_state[2]) == 0:
+            record_row(positions, out_positions, frame, index)
             if has_bodies:
-                self.pose = T.Tensor((1, bodies, pose_fields), "float32")
-                self.poses = T.Tensor((frames, bodies, pose_fields), "float32")
+                record_row(pose, out_poses, frame, index)
             if has_joints:
-                from vertex_lab.model.joint import JointData
-
-                self.joint = JointData.native_monitor(
-                    1, joints, recording=True
-                )
-                self.controls = T.Tensor((frames, joints, 5), "float32")
-                self.joint_states = T.Tensor((frames, joints, 3), "float32")
-                self.joint_errors = T.Tensor((frames, joints, 12), "float32")
-
-    @partialmethod
-    @T.macro
-    def record_row(self, source, target, frame, index):
-        width = source.shape[2]
-        if index < source.shape[1] * width:
-            target[frame, index // width, index % width] = source[
-                0, index // width, index % width
-            ]
-
-    @variants(
-        (False, False),
-        (True, False),
-        (True, True),
-        state=native,
-        bind=True,
-        selected=True,
-    )
-    def record(self, has_bodies, has_joints, initial: T.int32 = 0):
-        positions = self.integration.positions
-        n = positions.shape[1]
-        frames = self.positions.shape[0]
-        total = n * 3
-        if has_bodies:
-            pose = self.pose
-            total = T.max(total, pose.shape[1] * pose.shape[2])
-        if has_joints:
-            joint = self.joint
-            total = T.max(total, joint.error.shape[1] * 12)
-        with T.Kernel(T.ceildiv(total, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                index = block * 128 + lane
-                frame = self.run_state[1] + 1 - initial
-                if frame < frames and self.run_state[2] == 0:
-                    self.record_row(positions, self.positions, frame, index)
-                    if has_bodies:
-                        self.record_row(pose, self.poses, frame, index)
-                    if has_joints:
-                        self.record_row(joint.control, self.controls, frame, index)
-                        self.record_row(joint.values, self.joint_states, frame, index)
-                        self.record_row(joint.error, self.joint_errors, frame, index)
-
-    @variants((), state=lambda owner: owner.native(summary=True), bind=True)
-    def summary(self, initial: T.int32 = 0):
-        I = self.integration.integers
-        Ids = self.history.ids
-        Weights = self.history.weights
-        History = self.history.state
-        Rows = self.history.rows
-        Control = self.history.control
-        PlaneValues = self.plane.state
-        PlaneActive = self.plane.active
-        PlaneTable = self.plane.table
-        State = self.run_state
-        BodyLoads = self.body_loads
-        BodyForces = self.body_forces
-        BodyContacts = self.body_contacts
-        PlaneLoad = self.plane_load
-        cap = History.shape[1]
-        bodies, frames = BodyLoads.shape[1], BodyLoads.shape[0]
-        plane_count = PlaneValues.shape[0]
-        with T.Kernel(bodies + 1, threads=128) as body:
-            load = T.alloc_fragment((128,), "float32")
-            force = T.alloc_fragment((3, 128), "float32")
-            contacts = T.alloc_fragment((128,), "int32")
-            total = T.alloc_fragment((1,), "float32")
-            count = T.alloc_fragment((1,), "int32")
-            total_force = T.alloc_fragment((3,), "float32")
-            T.clear(load)
-            T.clear(force)
-            T.clear(contacts)
-            if body < bodies and State[2] == 0:
-                for block in T.serial(T.ceildiv(T.min(Control[0, 1], cap), 128)):
-                    for lane in T.Parallel(128):
-                        row = block * 128 + lane
-                        if row < T.min(Control[0, 1], cap):
-                            slot = Rows[0, row]
-                            soft = T.alloc_var("bool", init=False)
-                            owned = T.alloc_var("bool", init=False)
-                            nonzero = T.alloc_var("int32", init=0)
-                            weight = T.alloc_var("float32", init=0)
-                            for h in T.unroll(4):
-                                vertex = Ids[0, h, slot]
-                                if Weights[0, h, slot] != 0:
-                                    nonzero += 1
-                                if vertex >= 0:
-                                    owner = I[0, I[0, Field.vertex_body] + vertex]
-                                    soft = soft or owner < 0
-                                    owned = owned or owner == body
-                                    if owner == body:
-                                        weight += Weights[0, h, slot]
-                            if soft and owned and nonzero > 1:
-                                value = T.alloc_var("float32", init=0)
-                                for k in T.unroll(3):
-                                    value += (
-                                        History[0, slot, k] * History[0, slot, 4 + k]
-                                    )
-                                value = T.max(T.float32(0), value)
-                                load[lane] += value
-                                contacts[lane] += T.Cast("int32", value > 1e-6)
-                                for k in T.unroll(3):
-                                    force[k, lane] += (
-                                        weight * value * History[0, slot, 4 + k]
-                                    )
-            elif body == bodies and State[2] == 0:
-                for p in T.serial(plane_count):
-                    for block in T.serial(
-                        T.ceildiv(I[0, Field.soft_vertex_count], 128)
-                    ):
-                        for lane in T.Parallel(128):
-                            vertex = block * 128 + lane
-                            if vertex < I[0, Field.soft_vertex_count]:
-                                if PlaneActive[p, vertex, 0] != 0:
-                                    value = T.alloc_var("float32", init=0)
-                                    for k in T.unroll(3):
-                                        value += (
-                                            PlaneValues[p, vertex, k, 0]
-                                            * PlaneTable[0, p, k]
-                                        )
-                                    load[lane] += T.max(T.float32(0), value)
-            frame = State[1] + 1 - initial
-            T.reduce_sum(load, total, dim=0)
-            T.reduce_sum(contacts, count, dim=0)
-            if State[2] == 0 and frame < frames:
-                for once in T.Parallel(1):
-                    if body < bodies:
-                        BodyLoads[frame, body] = total[0]
-                        BodyContacts[frame, body] = count[0]
-                    else:
-                        PlaneLoad[frame, 0] = total[0]
-            T.reduce_sum(force, total_force, dim=1)
-            for k in T.unroll(3):
-                if State[2] == 0 and frame < frames:
-                    for once in T.Parallel(1):
-                        if body < bodies:
-                            BodyForces[frame, body, k] = total_force[k]
+                record_row(joint_control, out_controls, frame, index)
+                record_row(joint_values, out_joint_states, frame, index)
+                record_row(joint_error, out_joint_errors, frame, index)
 
 
-globals().update(export_methods(DeviceRunAlgo, RunRecordingAlgo))
+@cute.kernel
+def _summary(I: cute.Tensor, Ids: cute.Tensor, Weights: cute.Tensor, History: cute.Tensor, Rows: cute.Tensor, Control: cute.Tensor, PlaneValues: cute.Tensor, PlaneActive: cute.Tensor, PlaneTable: cute.Tensor, State: cute.Tensor, BodyLoads: cute.Tensor, BodyForces: cute.Tensor, BodyContacts: cute.Tensor, PlaneLoad: cute.Tensor, initial: cutlass.Int32):
+    cap = cute.size(History, mode=[1])
+    bodies, frames = cute.size(BodyLoads, mode=[1]), cute.size(BodyLoads, mode=[0])
+    plane_count = cute.size(PlaneValues, mode=[0])
+    body = cute.arch.block_idx()[0]
+    load = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((128,), order=(0,)))
+    force = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((3, 128), order=(1, 0)))
+    contacts = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((128,), order=(0,)))
+    total = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((1,), order=(0,)))
+    count = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((1,), order=(0,)))
+    total_force = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((3,), order=(0,)))
+    for _fill_index in range(cute.arch.thread_idx()[0], (128), cute.arch.block_dim()[0]):
+        load[_fill_index] = cutlass.Float32(0)
+    cute.arch.sync_threads()
+    for _fill_index in range(cute.arch.thread_idx()[0], (3) * (128), cute.arch.block_dim()[0]):
+        force[_fill_index // (128), _fill_index % (128)] = cutlass.Float32(0)
+    cute.arch.sync_threads()
+    for _fill_index in range(cute.arch.thread_idx()[0], (128), cute.arch.block_dim()[0]):
+        contacts[_fill_index] = 0
+    cute.arch.sync_threads()
+    if body < bodies and State[2] == 0:
+        for block in range(cute.ceil_div(min(Control[0, 1], cap), 128)):
+            for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+                row = block * 128 + lane
+                if row < min(Control[0, 1], cap):
+                    slot = cutlass.Int32(Rows[0, row])
+                    soft = cutlass.Boolean(False)
+                    owned = cutlass.Boolean(False)
+                    nonzero = cutlass.Int32(0)
+                    weight = cutlass.Float32(0)
+                    for h in cutlass.range_constexpr(4):
+                        vertex = cutlass.Int32(Ids[0, h, slot])
+                        if Weights[0, h, slot] != 0:
+                            nonzero += 1
+                        if vertex >= 0:
+                            owner = cutlass.Int32(I[0, cutlass.Int32(I[0, Field.vertex_body]) + vertex])
+                            soft = soft or owner < 0
+                            owned = owned or owner == body
+                            if owner == body:
+                                weight += Weights[0, h, slot]
+                    if soft and owned and nonzero > 1:
+                        value = cutlass.Float32(0)
+                        for k in cutlass.range_constexpr(3):
+                            value += (
+                                cutlass.Float32(History[0, slot, k]) * cutlass.Float32(History[0, slot, 4 + k])
+                            )
+                        value = max(cutlass.Float32(0), value)
+                        load[lane] += value
+                        contacts[lane] += cutlass.Int32(value > 1e-6)
+                        for k in cutlass.range_constexpr(3):
+                            force[k, lane] += (
+                                weight * value * History[0, slot, 4 + k]
+                            )
+    elif body == bodies and State[2] == 0:
+        for p in range(plane_count):
+            for block in range(
+                cute.ceil_div(I[0, Field.soft_vertex_count], 128)
+            ):
+                for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+                    vertex = block * 128 + lane
+                    if vertex < cutlass.Int32(I[0, Field.soft_vertex_count]):
+                        if PlaneActive[p, vertex, 0] != 0:
+                            value = cutlass.Float32(0)
+                            for k in cutlass.range_constexpr(3):
+                                value += (
+                                    cutlass.Float32(PlaneValues[p, vertex, k, 0])
+                                    * cutlass.Float32(PlaneTable[0, p, k])
+                                )
+                            load[lane] += max(cutlass.Float32(0), value)
+    frame = cutlass.Int32(State[1]) + 1 - initial
+    cute.arch.sync_threads()
+    _reduce_stride = (128) // 2
+    while _reduce_stride > 0:
+        _reduce_lane = cute.arch.thread_idx()[0]
+        if _reduce_lane < _reduce_stride:
+            load[_reduce_lane] = load[_reduce_lane] + load[_reduce_lane + _reduce_stride]
+        cute.arch.sync_threads()
+        _reduce_stride //= 2
+    if cute.arch.thread_idx()[0] == 0:
+        total[0] = load[0]
+    cute.arch.sync_threads()
+    cute.arch.sync_threads()
+    _reduce_stride = (128) // 2
+    while _reduce_stride > 0:
+        _reduce_lane = cute.arch.thread_idx()[0]
+        if _reduce_lane < _reduce_stride:
+            contacts[_reduce_lane] = contacts[_reduce_lane] + contacts[_reduce_lane + _reduce_stride]
+        cute.arch.sync_threads()
+        _reduce_stride //= 2
+    if cute.arch.thread_idx()[0] == 0:
+        count[0] = contacts[0]
+    cute.arch.sync_threads()
+    if State[2] == 0 and frame < frames:
+        for once in range(cute.arch.thread_idx()[0], 1, cute.arch.block_dim()[0]):
+            if body < bodies:
+                BodyLoads[frame, body] = total[0]
+                BodyContacts[frame, body] = count[0]
+            else:
+                PlaneLoad[frame, 0] = total[0]
+    cute.arch.sync_threads()
+    _reduce_stride = (128) // 2
+    while _reduce_stride > 0:
+        _reduce_lane = cute.arch.thread_idx()[0]
+        if _reduce_lane < _reduce_stride:
+            for _reduce_row in cutlass.range_constexpr(3):
+                force[_reduce_row, _reduce_lane] = force[_reduce_row, _reduce_lane] + force[_reduce_row, _reduce_lane + _reduce_stride]
+        cute.arch.sync_threads()
+        _reduce_stride //= 2
+    if cute.arch.thread_idx()[0] == 0:
+        for _reduce_row in cutlass.range_constexpr(3):
+            total_force[_reduce_row] = force[_reduce_row, 0]
+    cute.arch.sync_threads()
+    for k in cutlass.range_constexpr(3):
+        if State[2] == 0 and frame < frames:
+            for once in range(cute.arch.thread_idx()[0], 1, cute.arch.block_dim()[0]):
+                if body < bodies:
+                    BodyForces[frame, body, k] = total_force[k]
+
+
+@variants((False, False), (True, False), (True, True))
+@cute.jit
+def record(
+    has_bodies: cutlass.Constexpr,
+    has_joints: cutlass.Constexpr,
+    positions: cute.Tensor,
+    out_positions: cute.Tensor,
+    pose: cute.Tensor,
+    out_poses: cute.Tensor,
+    joint_control: cute.Tensor,
+    out_controls: cute.Tensor,
+    joint_values: cute.Tensor,
+    out_joint_states: cute.Tensor,
+    joint_error: cute.Tensor,
+    out_joint_errors: cute.Tensor,
+    run_state: cute.Tensor,
+    initial: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    total = cute.size(positions, mode=[1]) * cute.size(positions, mode=[2])
+    if has_bodies:
+        total = max(total, cute.size(pose, mode=[1]) * cute.size(pose, mode=[2]))
+    if has_joints:
+        total = max(total, cute.size(joint_error, mode=[1]) * cute.size(joint_error, mode=[2]))
+    if total > 0:
+        _record(has_bodies, has_joints, positions, out_positions, pose, out_poses, joint_control, out_controls, joint_values, out_joint_states, joint_error, out_joint_errors, run_state, initial).launch(
+            grid=(cute.ceil_div(total, 128), 1, 1), block=(128, 1, 1), stream=stream)
+
+
+@variants(())
+@cute.jit
+def summary(
+    I: cute.Tensor,
+    Ids: cute.Tensor,
+    Weights: cute.Tensor,
+    History: cute.Tensor,
+    Rows: cute.Tensor,
+    Control: cute.Tensor,
+    PlaneValues: cute.Tensor,
+    PlaneActive: cute.Tensor,
+    PlaneTable: cute.Tensor,
+    State: cute.Tensor,
+    BodyLoads: cute.Tensor,
+    BodyForces: cute.Tensor,
+    BodyContacts: cute.Tensor,
+    PlaneLoad: cute.Tensor,
+    initial: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    _summary(I, Ids, Weights, History, Rows, Control, PlaneValues, PlaneActive, PlaneTable, State, BodyLoads, BodyForces, BodyContacts, PlaneLoad, initial).launch(
+        grid=(cute.size(BodyLoads, mode=[1]) + 1, 1, 1), block=(128, 1, 1), stream=stream)
+
+
+def aot_exports():
+    for function in (begin, finish, fixed_sweeps, latch, record, summary):
+        for choices in function.aot_choices:
+            suffix = "_" + "_".join(str(choice).lower() for choice in choices) if choices else ""
+            yield function, choices, "run_" + function.__name__ + suffix
+
+
+def aot_arguments(function, choices):
+    pointer = lambda dtype: cute.runtime.make_ptr(dtype, 0, cute.AddressSpace.gmem)
+    i32, i64, stream = cutlass.Int32(0), cutlass.Int64(0), make_fake_stream()
+    if function is begin:
+        args = (pointer(cutlass.Int32), pointer(cutlass.Int32), i64, i64, i64, i32, stream)
+    elif function is finish:
+        args = (pointer(cutlass.Int32), i64, i64, stream)
+    elif function is fixed_sweeps:
+        args = (pointer(cutlass.Int32), i32, i64, i64, stream)
+    elif function is latch:
+        args = (pointer(cutlass.Int32), pointer(cutlass.Int32), i32, i32, i64, i64, i64, stream)
+    else:
+        layouts = ([(cutlass.Float32, 3)] * 10 + [(cutlass.Int32, 1)]
+                   if function is record else [
+                       (cutlass.Int32, 2), (cutlass.Int32, 3),
+                       (cutlass.Float32, 3), (cutlass.Float32, 3),
+                       (cutlass.Int32, 2), (cutlass.Int32, 2),
+                       (cutlass.Float32, 4), (cutlass.Int32, 3),
+                       (cutlass.Float32, 3), (cutlass.Int32, 1),
+                       (cutlass.Float32, 2), (cutlass.Float32, 3),
+                       (cutlass.Int32, 2), (cutlass.Float32, 2)])
+        tensors = tuple(cute.runtime.make_fake_tensor(
+            dtype, tuple(cute.sym_int32() for _ in range(rank)),
+            (*[cute.sym_int64() for _ in range(rank - 1)], 1),
+        ) for dtype, rank in layouts)
+        args = (*choices, *tensors, i32, stream)
+    return args

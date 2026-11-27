@@ -42,51 +42,55 @@ def check_joint_geometry():
     from pathlib import Path
 
     import numpy as np
-    import tilelang
-    import tilelang.language as T
+    import cutlass
+    import cuda.bindings.driver as cuda
+    from cutlass import cute
 
-    from vertex_lab.aot.backend import _compile_flags, _pass_configs
     from vertex_lab.common import runtime as gpu
     from vertex_lab.model.joint import affine_joint_geometry
 
     def program():
-        n = T.dynamic("n")
-
-        @T.prim_func
+        @cute.kernel
         def main(
-            S: T.Tensor((n, 2, 12), "float32"),
-            F: T.Tensor((n, 2, 7), "float32"),
-            Kind: T.Tensor((n,), "int32"),
-            C: T.Tensor((n, 12), "float32"),
-            J: T.Tensor((n, 12, 24), "float32"),
-            Q: T.Tensor((n,), "float32"),
-            G: T.Tensor((n, 24), "float32"),
-            V: T.Tensor((n,), "int32"),
+            S: cute.Tensor,
+            F: cute.Tensor,
+            Kind: cute.Tensor,
+            C: cute.Tensor,
+            J: cute.Tensor,
+            Q: cute.Tensor,
+            G: cute.Tensor,
+            V: cute.Tensor,
         ):
-            with T.Kernel(n, threads=32) as b:
-                if T.get_thread_binding() == 0:
-                    s = T.alloc_local((2, 12), "float32")
-                    f = T.alloc_local((2, 7), "float32")
-                    c = T.alloc_local((12,), "float32")
-                    j = T.alloc_local((12, 24), "float32")
-                    q = T.alloc_local((1,), "float32")
-                    g = T.alloc_local((24,), "float32")
-                    v = T.alloc_local((1,), "int32")
-                    for side in T.unroll(2):
-                        for a in T.serial(12):
-                            s[side, a] = S[b, side, a]
-                        for a in T.unroll(7):
-                            f[side, a] = F[b, side, a]
-                    affine_joint_geometry(s, f, Kind[b], 0.2, c, j, q, g, v)
-                    for r in T.unroll(12):
-                        C[b, r] = c[r]
-                        for a in T.serial(24):
-                            J[b, r, a] = j[r, a]
-                    for a in T.serial(24):
-                        G[b, a] = g[a]
-                    Q[b], V[b] = q[0], v[0]
+            b = cute.arch.block_idx()[0]
+            if cute.arch.thread_idx()[0] == 0:
+                s = cute.make_rmem_tensor(cute.make_ordered_layout((2, 12), order=(1, 0)), cutlass.Float32)
+                f = cute.make_rmem_tensor(cute.make_ordered_layout((2, 7), order=(1, 0)), cutlass.Float32)
+                c = cute.make_rmem_tensor(cute.make_ordered_layout((12,), order=(0,)), cutlass.Float32)
+                j = cute.make_rmem_tensor(cute.make_ordered_layout((12, 24), order=(1, 0)), cutlass.Float32)
+                q = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32)
+                g = cute.make_rmem_tensor(cute.make_ordered_layout((24,), order=(0,)), cutlass.Float32)
+                v = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32)
+                for side in cutlass.range_constexpr(2):
+                    for a in range(12):
+                        s[side, a] = S[b, side, a]
+                    for a in cutlass.range_constexpr(7):
+                        f[side, a] = F[b, side, a]
+                affine_joint_geometry(s, f, Kind[b], 0.2, c, j, q, g, v)
+                for r in cutlass.range_constexpr(12):
+                    C[b, r] = c[r]
+                    for a in range(24):
+                        J[b, r, a] = j[r, a]
+                for a in range(24):
+                    G[b, a] = g[a]
+                Q[b], V[b] = q[0], v[0]
 
-        return main
+        @cute.jit
+        def launch(S: cute.Tensor, F: cute.Tensor, Kind: cute.Tensor, C: cute.Tensor,
+                   J: cute.Tensor, Q: cute.Tensor, G: cute.Tensor, V: cute.Tensor,
+                   stream: cuda.CUstream):
+            main(S, F, Kind, C, J, Q, G, V).launch(
+                grid=[cute.size(S, mode=[0]), 1, 1], block=[1, 1, 1], stream=stream)
+        return launch
 
     rng = np.random.default_rng(11)
     n = 18
@@ -103,16 +107,13 @@ def check_joint_geometry():
         gpu.empty((n, 24)),
         gpu.empty((n,), dtype="int32"),
     ]
-    run = tilelang.compile(
-        program(),
-        target={"kind": "cuda", "arch": "sm_89"},
-        execution_backend="tvm_ffi",
-        compile_flags=_compile_flags,
-        pass_configs=_pass_configs | {"tl.disable_thread_storage_sync": True},
-    )
-    run.export_library("build/abd-complete/joint.so")
-    assert b".f64" not in Path("build/abd-complete/joint.so").read_bytes()
-    run(gpu.tensor(s), gpu.tensor(f), gpu.tensor(k), *out)
+    inputs = [gpu.tensor(s), gpu.tensor(f), gpu.tensor(k), *out]
+    tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in inputs]
+    stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+    run = cute.compile(program(), *tensors, stream, options="--gpu-arch sm_89")
+    run.export_to_c("build/abd-complete", "joint")
+    assert b".f64" not in Path("build/abd-complete/joint.o").read_bytes()
+    run(*tensors, stream)
     c, j, q, g, v = [a.numpy() for a in out]
     assert np.all(v == 1)
     err = 0
@@ -150,14 +151,12 @@ def check_state():
     import numpy as np
     from vertex_lab.aot.dispatch import artifact_directory, programs
     from vertex_lab.common import runtime as gpu
-    from vertex_lab.model.affine import AffineBodiesAlgo
+    from vertex_lab.model.rigid_data import RigidBodyStateData
     from vertex_lab.model.body_model import rotation
     from vertex_lab.model.data import BodyPhase
-    from vertex_lab.solver.data import AssemblyData, IntegrationData
 
     W, B = 2, 3
-    body = AffineBodiesAlgo()
-    s = body.data
+    s = RigidBodyStateData()
     rng = np.random.default_rng(8)
     p = np.zeros((W, B, 7), np.float32)
     p[:, :, :3] = rng.uniform(-1, 1, (W, B, 3))
@@ -181,36 +180,40 @@ def check_state():
     s.initial_twist = gpu.tensor(t)
     s.ranges = gpu.zeros((B + 1,), dtype="int32")
     s.chunks = gpu.zeros((0, 3), dtype="int32")
-    body.soft_n = 0
     displacement = gpu.zeros((4 * B, 3, W))
-    body.integration = IntegrationData(
-        integers=gpu.zeros((W, 64), dtype="int32"),
-        scalars=gpu.tensor(np.full((W, 1), 0.02, np.float32)),
-        status=gpu.zeros((W, 3), dtype="int32"),
-        gravity=gpu.tensor(np.tile([0, 0, -9.81], (W, 1)).astype(np.float32)),
-    )
-    body.assembly = AssemblyData(
-        displacement=displacement, diagnostic=gpu.zeros((W, 3), dtype="int32")
-    )
+    integers = gpu.zeros((W, 64), dtype="int32")
+    scalars = gpu.tensor(np.full((W, 1), 0.02, np.float32))
+    status = gpu.zeros((W, 3), dtype="int32")
+    gravity = gpu.tensor(np.tile([0, 0, -9.81], (W, 1)).astype(np.float32))
+    diagnostic = gpu.zeros((W, 3), dtype="int32")
     native = programs().model.affine
-    call = {
-        "initialize": native.bind_kernel_initialize_affine(body),
-        "begin": native.bind_kernel_state(body, BodyPhase.BEGIN.value),
-        "trial": native.bind_kernel_state(body, BodyPhase.TRIAL.value),
-        "motion": native.bind_kernel_state(body, BodyPhase.MOTION.value),
-        "anchor": native.bind_kernel_state(body, BodyPhase.ANCHOR.value),
-        "commit": native.bind_kernel_state(body, BodyPhase.COMMIT.value),
-    }
     directory = artifact_directory()
     manifest = json.loads((directory / "manifest.json").read_text())
-    operations = {"model.affine.initialize_affine_program", "model.affine.state_program"}
+    operations = {"model.affine.initialize_affine", "model.affine.state"}
     entries = [entry for entry in manifest["kernels"].values() if entry["operation"] in operations]
     assert {entry["operation"] for entry in entries} == operations
     for entry in entries:
         assert b".f64" not in (directory / entry["file"]).read_bytes()
 
     def run(mode):
-        call[mode]()
+        import cuda.bindings.driver as cuda
+        from cutlass import cute
+
+        if mode == "initialize":
+            fields = (s.initial_pose, s.initial_twist, s.committed, s.prior, s.trial,
+                      s.anchor, s.target, s.inertia, s.motion, s.velocity, s.basis,
+                      s.factor, s.ranges, s.chunks, integers)
+            tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in fields]
+            native.initialize_affine(*tensors, cuda.CUstream(gpu.current_stream().cuda_stream))
+        else:
+            phases = {"begin": BodyPhase.BEGIN.value, "trial": BodyPhase.TRIAL.value,
+                      "motion": BodyPhase.MOTION.value, "anchor": BodyPhase.ANCHOR.value,
+                      "commit": BodyPhase.COMMIT.value}
+            fields = (s.committed, s.prior, s.anchor, s.trial, s.target, s.velocity,
+                      s.inertia, s.force, s.parameters, s.mode, s.basis, s.factor,
+                      s.motion, integers, scalars, status, gravity, displacement, diagnostic)
+            tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in fields]
+            native.state(phases[mode])(*tensors, cuda.CUstream(gpu.current_stream().cuda_stream))
 
     run("initialize")
     initial = s.committed.numpy()
@@ -272,8 +275,6 @@ def check_diagonal():
     from tests.body.check_affine import reference
     from vertex_lab.aot.dispatch import artifact_directory, programs
     from vertex_lab.model.rigid_data import RigidBodyStateData
-    from vertex_lab.model.rigid import RigidBodySystemAlgo
-    from vertex_lab.solver.data import AssemblyData, IntegrationData
     from vertex_lab.common import runtime as gpu
 
     rng = np.random.default_rng(71)
@@ -290,8 +291,7 @@ def check_diagonal():
     force = rng.normal(size=q.shape).astype(np.float32)
     K = rng.normal(size=(N, 12, 12)).astype(np.float32)
     K = K.transpose(0, 2, 1) @ K
-    body = RigidBodySystemAlgo.__new__(RigidBodySystemAlgo)
-    body.data = state = RigidBodyStateData()
+    state = RigidBodyStateData()
     state.trial = gpu.tensor(q[None])
     state.inertia = gpu.tensor(target[None])
     state.parameters = gpu.tensor(parameters[None])
@@ -305,22 +305,27 @@ def check_diagonal():
     partial[0, :, :12] = force
     partial[0, :, 12:] = K[:, *np.triu_indices(12)]
     state.partial = gpu.tensor(partial)
-    body.integration = IntegrationData(
-        integers=gpu.zeros((1, 64), dtype="int32"),
-        scalars=gpu.tensor(np.array([[0.02]], np.float32)),
-    )
-    body.assembly = AssemblyData(diagnostic=gpu.zeros((1, 3), dtype="int32"))
+    integers = gpu.zeros((1, 64), dtype="int32")
+    scalars = gpu.tensor(np.array([[0.02]], np.float32))
+    diagnostic = gpu.zeros((1, 3), dtype="int32")
+    displacement = gpu.zeros((4 * N, 3, 1))
     directory = artifact_directory()
     manifest = json.loads((directory / "manifest.json").read_text())
     artifacts = [entry for entry in manifest["kernels"].values()
-                 if entry["operation"] == "assembly.bsr.affine.assemble_program"
+                 if entry["operation"] == "assembly.bsr.affine.assemble"
                  and entry["choices"] == [False]]
     assert len(artifacts) == 1
     assert b".f64" not in (directory / artifacts[0]["file"]).read_bytes()
-    programs().assembly.bsr.affine.bind_kernel_assemble(body, False)()
+    import cuda.bindings.driver as cuda
+    from cutlass import cute
+    fields = (state.trial, state.parameters, state.inertia, state.mode, state.basis,
+              state.rhs, state.diagonal, state.inverse, state.ranges, state.partial,
+              integers, scalars, diagnostic, displacement)
+    tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in fields]
+    programs().assembly.bsr.affine.assemble(False)(*tensors, None, None, None, cuda.CUstream(gpu.current_stream().cuda_stream))
     c, r = state.diagonal.numpy()[0], state.rhs.numpy()[0]
     inv, basis = state.inverse.numpy()[:, :, :, 0], state.basis.numpy()[0]
-    error = body.assembly.diagnostic.numpy()[0]
+    error = diagnostic.numpy()[0]
     H = c.transpose(0, 1, 3, 2, 4).reshape(N, 12, 12)
     result = []
     for b in range(N):
@@ -361,7 +366,7 @@ def check_pcg():
 
     import numpy as np
 
-    from vertex_lab.aot.dispatch import artifact_directory, programs
+    from vertex_lab.aot.dispatch import artifact_directory
     from vertex_lab.common import runtime as gpu
     from vertex_lab.solver.pcg_step import PCGAlgo
     from vertex_lab.solver.data import AssemblyData, PcgWorkspaceData
@@ -430,16 +435,13 @@ def check_pcg():
         BodyDirection=gpu.empty((bodies, 12)),
     )
     owner = PCGAlgo.__new__(PCGAlgo)
-    owner.assembly = data = AssemblyData(
-        solver_soft=soft, rows=values["Rows"], metadata=values["Metadata"],
-        coefficients=values["Coefficients"], bounds=values["Bounds"],
-        inverse=values["Inverse"], unit_start=values["UnitStart"],
-        unit_size=values["UnitSize"], cache_control=values["CacheControl"],
-        rhs=values["Rhs"], solution=values["Solution"].view(nodes, 3, 1),
-        diagnostic=gpu.zeros((1, 3), dtype="int32"),
-        body_basis=values["BodyBasis"].view(1, bodies, 12, 12),
-        body_direction=values["BodyDirection"].view(1, bodies, 12),
-    )
+    owner.assembly = data = AssemblyData(solver_soft=soft, body_dofs=12)
+    data.rows, data.metadata, data.coefficients = values["Rows"], values["Metadata"], values["Coefficients"]
+    data.bounds, data.inverse = values["Bounds"], values["Inverse"]
+    data.unit_start, data.unit_size, data.cache_control = values["UnitStart"], values["UnitSize"], values["CacheControl"]
+    data.rhs, data.solution = values["Rhs"], values["Solution"].view(nodes, 3, 1)
+    data.diagnostic = gpu.zeros((1, 3), dtype="int32")
+    data.body_basis, data.body_direction = values["BodyBasis"].view(1, bodies, 12, 12), values["BodyDirection"].view(1, bodies, 12)
     owner.workspace = PcgWorkspaceData(
         exchange=values["Exchange"], work=values["Work"],
         residual=values["Residual"].view(nodes, 3, 1),
@@ -452,11 +454,11 @@ def check_pcg():
     directory = artifact_directory()
     manifest = json.loads((directory / "manifest.json").read_text())
     artifacts = [entry for entry in manifest["kernels"].values()
-                 if entry["operation"] == "solver.pcg.pcg_program"
+                 if entry["operation"] == "solver.pcg.pcg"
                  and entry["choices"] == [12]]
     assert len(artifacts) == 1
     assert b".f64" not in (directory / artifacts[0]["file"]).read_bytes()
-    programs().solver.pcg.bind_kernel_pcg(owner, 12)()
+    owner._solve()
     x = values["Solution"].numpy()
     reference = np.linalg.solve(H, rhs)
     print("error", data.diagnostic.numpy(), "residual", np.linalg.norm(H @ x - rhs))
@@ -482,7 +484,7 @@ def check_joint_assembly():
 
     import numpy as np
 
-    from vertex_lab.aot.dispatch import artifact_directory, programs
+    from vertex_lab.aot.dispatch import artifact_directory
     from vertex_lab.common import runtime as gpu
     from vertex_lab.model.data import JointPhase
     from vertex_lab.model.rigid_data import RigidBodyStateData
@@ -517,20 +519,22 @@ def check_joint_assembly():
     p += rng.normal(size=p.shape).astype(np.float32) * 0.02
     owner.rigid = RigidBodyStateData()
     owner.rigid.trial = gpu.tensor(p)
-    owner.integration = IntegrationData(
-        integers=gpu.zeros((1, 64), dtype="int32"),
-        scalars=gpu.tensor(np.array([[0.01]], np.float32)),
-        status=gpu.zeros((1, 3), dtype="int32"),
-    )
-    owner.assembly = AssemblyData(diagnostic=gpu.zeros((1, 3), dtype="int32"))
+    owner.integration = IntegrationData()
+    owner.integration.integers = gpu.zeros((1, 64), dtype="int32")
+    owner.integration.scalars = gpu.tensor(np.array([[0.01]], np.float32))
+    owner.integration.status = gpu.zeros((1, 3), dtype="int32")
+    owner.assembly = AssemblyData()
+    owner.assembly.diagnostic = gpu.zeros((1, 3), dtype="int32")
+    owner.body_dofs = 12
+    state.error = gpu.zeros((1, J, 12))
     directory = artifact_directory()
     manifest = json.loads((directory / "manifest.json").read_text())
     artifacts = [entry for entry in manifest["kernels"].values()
-                 if entry["operation"] == "model.joint.joint_state_program"
+                 if entry["operation"] == "model.joint.joint_state"
                  and entry["choices"] == [JointPhase.PREPARE.value, 12]]
     assert len(artifacts) == 1
     assert b".f64" not in (directory / artifacts[0]["file"]).read_bytes()
-    programs().model.joint.bind_kernel_joint_state(owner, JointPhase.PREPARE.value, 12)()
+    owner._call_state(JointPhase.PREPARE, owner.assembly.diagnostic)
 
     # Independent residual definition and numerical derivative, including ball joints.
     def residual(q, j):
@@ -597,7 +601,7 @@ def check_dat():
     from scipy.optimize import linprog
 
     from tests.robot.check_joint_block_solver import frozen_propagation, packed
-    from vertex_lab.aot.dispatch import artifact_directory, programs
+    from vertex_lab.aot.dispatch import artifact_directory
     from vertex_lab.common import runtime as gpu
     from vertex_lab.model.rigid_data import RigidBodyStateData
     from vertex_lab.model.joint_dat import JointBlockStep
@@ -625,7 +629,8 @@ def check_dat():
     block.Tree = gpu.tensor(tree)
     block.Kinds = gpu.tensor(kinds)
     block.ColumnOffset = 2
-    block.integration = IntegrationData(status=status)
+    block.integration = IntegrationData()
+    block.integration.status = status
     block.rigid = RigidBodyStateData()
     block.rigid.anchor = gpu.tensor(state)
     block.rigid.trial = gpu.tensor(trial)
@@ -633,10 +638,10 @@ def check_dat():
     directory = artifact_directory()
     manifest = json.loads((directory / "manifest.json").read_text())
     artifacts = [entry for entry in manifest["kernels"].values()
-                 if entry["operation"] == "model.joint_block.path_program"]
+                 if entry["operation"] == "model.joint_block.path"]
     assert len(artifacts) == 1
     assert b".f64" not in (directory / artifacts[0]["file"]).read_bytes()
-    programs().model.joint_block.bind_kernel_path(block)()
+    block._call_path()
     assert status.numpy()[0, 2] == 0
     D = path.numpy()[0].astype(float)
     worst = 0.0
@@ -720,8 +725,8 @@ def check_dynamics():
     directory = artifact_directory()
     manifest = json.loads((directory / "manifest.json").read_text())
     required = {
-        ("assembly.bsr.affine.assemble_program", (False,)),
-        ("solver.pcg.pcg_program", (12,)),
+        ("assembly.bsr.affine.assemble", (False,)),
+        ("solver.pcg.pcg", (12,)),
     }
     checked = set()
     for entry in manifest["kernels"].values():

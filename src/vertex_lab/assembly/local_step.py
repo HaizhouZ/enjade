@@ -1,9 +1,12 @@
 """Runtime assembly data and scheduling."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from collections.abc import Callable
+
+from cutlass import cute
+import cuda.bindings.driver as cuda
 
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.assembly.data import PlaneHistoryData, PlaneStateData
@@ -11,51 +14,34 @@ from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
 
 if TYPE_CHECKING:
-    from tvm.tirx import Buffer
-    from vertex_lab.assembly.plan import CompactMaterialData
+    from vertex_lab.assembly.plan import CompactMaterialData, MaterialReferenceData, MaterialTopologyData
     from vertex_lab.solver.data import IntegrationData
 
 
-class CompactLocalData:
-    prior0: gpu.Tensor | Buffer | None
-    prior1: gpu.Tensor | Buffer | None
-    integration: IntegrationData
-    error: gpu.Tensor | Buffer | None
-    plan: CompactMaterialData
-    n: int
-    cap: int
+TensorT = TypeVar("TensorT", gpu.Tensor, cute.Tensor)
+SizeT = TypeVar("SizeT", int, cute.SymInt)
+PlanT = TypeVar("PlanT", "MaterialReferenceData", "MaterialTopologyData", "CompactMaterialData")
+
+
+class CompactLocalData(Generic[TensorT, SizeT, PlanT]):
+    prior0: TensorT
+    prior1: TensorT
+    integration: IntegrationData[TensorT]
+    error: TensorT
+    plan: PlanT
+    n: SizeT
+    cap: SizeT
     layout: tuple[int, ...]
     material_revisions: tuple[int, ...]
-    contact_offsets: gpu.Tensor | Buffer | None
-    births: gpu.Tensor | Buffer | None
-
-
-    @classmethod
-    def native_contact(
-        cls, worlds, vertices, capacity=None, *, offsets=True, sizes=False
-    ):
-        import tilelang.language as T
-
-        local = cls()
-        if sizes:
-            from tvm.tirx import Var
-
-            local.n, local.cap = Var("n", "int32"), Var("cap", "int32")
-        local.contact_offsets = (
-            T.Tensor((worlds, vertices + 1), "int32") if offsets else None
-        )
-        local.births = (
-            T.Tensor((worlds, 4 * capacity), "int32") if capacity is not None else None
-        )
-        return local
-
+    contact_offsets: TensorT
+    births: TensorT
 
 
 class PlaneStoreAlgo:
-    data: PlaneStateData
+    data: PlaneStateData[gpu.Tensor]
     planes: int
-    integration: IntegrationData
-    plane_input: gpu.Tensor | Buffer
+    integration: IntegrationData[gpu.Tensor]
+    plane_input: gpu.Tensor
     dt_offset: int
     call_plane_table: Callable[[], None]
     call_plane_count: Callable[[], None]
@@ -67,50 +53,46 @@ class PlaneStoreAlgo:
         self.plane_input = batch.planes
         for world in batch.worlds:
             if world.plane_history is None:
-                world.plane_history = PlaneHistoryData(
-                    state=gpu.zeros(
+                world.plane_history = PlaneHistoryData()
+                world.plane_history.state = gpu.zeros(
                         (self.planes, w.n, 8 if w.model.analytic_collision else 4),
                         dtype="float32",
-                    ),
-                    active=gpu.zeros((self.planes, w.n), dtype="int32"),
-                    depth=gpu.zeros((self.planes, w.n), dtype="float32"),
-                    previous_normals=gpu.zeros((self.planes, 3), dtype="float32"),
-                )
+                    )
+                world.plane_history.active = gpu.zeros((self.planes, w.n), dtype="int32")
+                world.plane_history.depth = gpu.zeros((self.planes, w.n), dtype="float32")
+                world.plane_history.previous_normals = gpu.zeros((self.planes, 3), dtype="float32")
         if batch.size == 1:
             history = w.plane_history
-            self.data = PlaneStateData(
-                recovered=gpu.empty((self.planes, w.n, 3, batch.size)),
-                state=history.state.view((*history.state.shape, 1)),
-                active=history.active.view((*history.active.shape, 1)),
-                depth=history.depth.view((*history.depth.shape, 1)),
-                previous_normals=history.previous_normals.view(
+            self.data = PlaneStateData()
+            self.data.recovered = gpu.empty((self.planes, w.n, 3, batch.size))
+            self.data.state = history.state.view((*history.state.shape, 1))
+            self.data.active = history.active.view((*history.active.shape, 1))
+            self.data.depth = history.depth.view((*history.depth.shape, 1))
+            self.data.previous_normals = history.previous_normals.view(
                     (1, *history.previous_normals.shape)
-                ),
-            )
+                )
         else:
-            self.data = PlaneStateData(
-                recovered=gpu.empty((self.planes, w.n, 3, batch.size)),
-                state=gpu.stack(
+            self.data = PlaneStateData()
+            self.data.recovered = gpu.empty((self.planes, w.n, 3, batch.size))
+            self.data.state = gpu.stack(
                     [world.plane_history.state for world in batch.worlds], dim=-1
-                ),
-                active=gpu.stack(
+                )
+            self.data.active = gpu.stack(
                     [world.plane_history.active for world in batch.worlds], dim=-1
-                ),
-                depth=gpu.stack(
+                )
+            self.data.depth = gpu.stack(
                     [world.plane_history.depth for world in batch.worlds], dim=-1
-                ),
-                previous_normals=gpu.stack(
+                )
+            self.data.previous_normals = gpu.stack(
                     [world.plane_history.previous_normals for world in batch.worlds],
                     dim=0,
-                ),
-            )
-            for index, world in enumerate(batch.worlds):
-                world.plane_history = PlaneHistoryData(
-                    state=self.data.state.select(-1, index),
-                    active=self.data.active.select(-1, index),
-                    depth=self.data.depth.select(-1, index),
-                    previous_normals=self.data.previous_normals.select(0, index),
                 )
+            for index, world in enumerate(batch.worlds):
+                world.plane_history = PlaneHistoryData()
+                world.plane_history.state = self.data.state.select(-1, index)
+                world.plane_history.active = self.data.active.select(-1, index)
+                world.plane_history.depth = self.data.depth.select(-1, index)
+                world.plane_history.previous_normals = self.data.previous_normals.select(0, index)
         self.data.table = gpu.empty((batch.size, self.planes, 22), device="cuda")
         self.data.tangent_compliance = gpu.zeros((self.planes, w.n, 2, batch.size), device="cuda")
         self.data.compliance = gpu.zeros((self.planes, w.n, batch.size), device="cuda")
@@ -118,10 +100,27 @@ class PlaneStoreAlgo:
         for index, world in enumerate(batch.worlds):
             world.plane_table = self.data.table[index]
         self.dt_offset = int(w.header[Field.dt])
-        programs().assembly.local.bind_planestorealgo(self)
+        native = programs().assembly.local
+        plane_input = self.plane_input
+        integration = self.integration
+        data = self.data
+        dt_offset = self.dt_offset
+        def plane_table():
+            native.plane_table(
+                plane_input.as_cute(2),
+                integration.settings.as_cute(1),
+                integration.scalars.as_cute(1),
+                data.previous_normals.as_cute(2),
+                data.table.as_cute(2),
+                data.counts.as_cute(0), dt_offset,
+                cuda.CUstream(gpu.current_stream().cuda_stream))
+        def plane_count():
+            native.plane_count(integration.status.as_cute(1),
+                data.counts.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
+        self.call_plane_table, self.call_plane_count = plane_table, plane_count
 
 class CompactLocalAlgo:
-    data: CompactLocalData
+    data: CompactLocalData[gpu.Tensor, int, CompactMaterialData[gpu.Tensor, int]]
     call_prior: Callable[[], None] | None
 
     def __init__(self, batch):
@@ -140,15 +139,28 @@ class CompactLocalAlgo:
         self.data.material_revisions = tuple((x.material_revision for x in group))
         W, N = len(group), self.data.n
         batch.integration.aligned = gpu.zeros((N, W, 4))
-        self.data.error = (
-            self.data.plan.material_error.clone()
-            if self.data.plan.material_error is not None
-            else gpu.zeros(1, dtype=gpu.int32)
-        )
         ne0 = len(w.model.data.tri_indices)
         ne1 = len(w.model.data.edge_indices)
+        self.data.error = (
+            self.data.plan.material_error.clone()
+            if ne0 or ne1
+            else gpu.zeros(1, dtype=gpu.int32)
+        )
         self.data.prior0 = gpu.empty((ne0, W, 4))
         self.data.prior1 = gpu.empty((ne1, W, 2))
         self.call_prior = None
         if ne0 or ne1:
-            programs().assembly.local.bind_compactlocalalgo(self)
+            native = programs().assembly.local
+            def prior():
+                integers, scalars = self.data.integration.integers, self.data.integration.scalars
+                error, prior0, prior1 = self.data.error, self.data.prior0, self.data.prior1
+                edge_angles, scales = self.data.plan.edge_angles, self.data.plan.scales
+                native.prior(
+                    integers.as_cute(1),
+                scalars.as_cute(1),
+                error.as_cute(0),
+                prior0.as_cute(2),
+                prior1.as_cute(2),
+                edge_angles.as_cute(1),
+                scales.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
+            self.call_prior = prior

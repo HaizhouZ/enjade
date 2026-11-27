@@ -6,13 +6,14 @@ User-authorized physical-force integration, 2026-11-10.
    There is no solve-multiplier field, inverse, frame-entry mapping or zero/re-add.
 2. Freeze geometry and contact-free bulk diagonal. Reduce compliance separately
    along the normal and the two deterministic tangent axes.
-3. For FB use the physical normal and radial tangent equations in
+3. Evaluate both minmap and FB at the current signed geometric gap including collision thickness. Use this gap for assembly, penalty growth and every force-work sample. Each law publishes zero previous-depth offset for both mesh and plane contact.
+   For both laws use the physical normal and radial tangent equations in
    [mathematics](../math/fb-physical-force.md). Normal and tangent coefficients
    are derived independently; neither copies the other's derivative.
    Compute the normal affine intercept first. Its nonnegative part supplies the
    tangent Coulomb radius at the same evaluation point. If the tangent history
    lies outside this new disk, project a local evaluation copy onto the disk
-   before the radial FB calculation. Persistent physical history remains unchanged.
+   before the radial complementarity calculation. Persistent physical history remains unchanged.
    Inputs already inside the disk follow the original calculation unchanged.
    Use this single rule for mesh, analytic and plane contacts, including work search.
    This domain repair prevents a negative radial denominator from silently
@@ -30,13 +31,7 @@ User-authorized physical-force integration, 2026-11-10.
 5. Force-work search evaluates this same physical-force law with frozen history
    and compliance along the candidate displacement, retaining Gauss4/8 and the
    existing search budget. It does not invert at candidate positions.
-6. Default to native FB for both components and force_decay=False. AL remains
-   an explicit optional normal_form="al" selection; minmap remains optional.
-   Explicitly requested legacy force_decay=True remains supported. No response
-   cap, internal multiplier, implicit AL tangent fallback or inverse mapping.
-   Minmap retains physical normal history and its existing projected tangent law.
-   Existing unsupported combinations (MPM and adaptive outer gate) still require
-   explicit AL selection; never silently fall back from requested FB to AL.
+6. The selectable contact forms are FB (default) and minmap. They share the physical-force formulation, normal and tangent compliance, Coulomb disk, recovery and work. Only the scalar complementarity function changes. Explicit historical AL models must select a supported law before running. The same contract applies to embedded MPM contact.
 
 Physical force transport retains identity/normal validity, Coulomb transport,
 new-contact zero initialization and existing episode/area ownership. Disabling
@@ -78,7 +73,7 @@ current geometry only. Existing support refresh then supplies the incidence for
 the current area partition. Area preparation publishes its factor without
 evaluating force. Bulk preparation precedes a single response publication, which
 registers numerical rows with force or curvature before numeric assembly reads them.
-The legacy control retains its fused publication and original ordering.
+Both contact forms use the same publication order.
 
 Contact owns the current normal Jacobian reduction. All contributions to an
 identical soft vertex or rigid generalized coordinate are summed before squaring

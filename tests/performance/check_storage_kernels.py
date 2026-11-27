@@ -1,14 +1,11 @@
-"""Bit-exact storage oracle and paired captured timings against native storage."""
+"""Bit-exact storage oracle for native storage."""
 
 # ruff: noqa: E402
-import argparse
-import json
 import sys
-import time
-from pathlib import Path
 
 sys.path.insert(0, "src")
 import numpy as np
+import cuda.bindings.driver as cuda
 
 from vertex_lab.common import runtime as gpu
 from vertex_lab.model.mesh import arange, gather, tensor
@@ -18,12 +15,23 @@ def fill(target, value):
     bits = int(
         np.asarray(value, dtype=target.dtype).view(f"int{8 * target.element_size()}")
     )
-    gpu._storage_kernels()[np.dtype(target.dtype)][1](target._storage_matrix(), bits)
+    matrix = target._storage_matrix()
+    gpu._storage_kernels()[np.dtype(target.dtype)][1](
+        matrix.cute_pointer,
+        matrix.shape[0], matrix.shape[1], matrix.strides[0], matrix.strides[1], bits,
+        cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
 
 
 def copy(source, target):
+    source_matrix, target_matrix = source._storage_matrix(), target._storage_matrix()
     gpu._storage_kernels()[np.dtype(target.dtype)][0](
-        source._storage_matrix(), target._storage_matrix()
+        source_matrix.cute_pointer,
+        target_matrix.cute_pointer,
+        source_matrix.shape[0], source_matrix.shape[1],
+        source_matrix.strides[0], source_matrix.strides[1],
+        target_matrix.strides[0], target_matrix.strides[1],
+        cuda.CUstream(gpu.current_stream().cuda_stream),
     )
 
 
@@ -58,34 +66,8 @@ def check_index_operations():
     )
 
 
-def paired(a, b, count=500):
-    graphs = []
-    for call in (a, b):
-        call()
-        graph = gpu.Graph()
-        with graph.capture():
-            for _ in range(count):
-                call()
-        graphs.append(graph)
-    values = [[], []]
-    for r in range(12):
-        for i in (0, 1) if r % 2 else (1, 0):
-            gpu.current_stream().synchronize()
-            start = time.perf_counter()
-            graphs[i].replay()
-            gpu.current_stream().synchronize()
-            if r >= 3:
-                values[i].append((time.perf_counter() - start) * 1e6 / count)
-    return [float(np.median(times)) for times in values]
-
-
 def main():
-    p = argparse.ArgumentParser(__doc__)
-    p.add_argument("--output", type=Path)
-    p.add_argument("--native-reference", action="store_true")
-    args = p.parse_args()
     check_index_operations()
-    report = {}
     for dtype in (
         "int8",
         "uint8",
@@ -147,40 +129,6 @@ def main():
         flush=True,
     )
 
-    if not args.native_reference:
-        return
-    # Optional comparison against the saved pre-change runtime. Select its
-    # support library with VERTEX_NATIVE_DIR and the current numerical kernels
-    # with VERTEX_KERNEL_LIBRARY; production no longer exports these operations.
-    native_fill = gpu.native("vertex.tensor_fill")
-    native_copy = gpu.native("vertex.tensor_copy_pitched")
-    for rows, columns, pitch in (
-        (1, 4, 8),
-        (3, 4, 100),
-        (2025, 3, 3),
-        (1, 65536, 65536),
-        (32768, 26, 32),
-        (1, 4194304, 4194304),
-    ):
-        base = gpu.zeros((rows, pitch))
-        target = base[:, :columns]
-        source = gpu.full((rows, columns), 3)
-        name = f"{rows}x{columns}/pitch{pitch}"
-        report[name] = {
-            "fill_native_tilelang_us": paired(
-                lambda: native_fill(
-                    target, 1073741824, gpu.current_stream().cuda_stream
-                ),
-                lambda: fill(target, 2),
-            ),
-            "copy_native_tilelang_us": paired(
-                lambda: native_copy(source, target, gpu.current_stream().cuda_stream),
-                lambda: copy(source, target),
-            ),
-        }
-        print(name, report[name], flush=True)
-    if args.output:
-        args.output.write_text(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":

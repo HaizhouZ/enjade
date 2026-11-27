@@ -1,6 +1,8 @@
 """FP64 support oracle for forced/dirty leaf bounds and wide topology."""
 
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 from preparation_oracle import build_tree
 
 from vertex_lab.aot.dispatch import programs
@@ -21,7 +23,12 @@ def device(x):
 
 def wide_children(tree):
     result = gpu.empty((*tree.shape[:2], 2, 8), dtype="int32")
-    programs().contact.bvh.wide_children(tree, result)
+    programs().contact.bvh.wide_children(
+        cute.runtime.from_dlpack(tree).iterator,
+        cute.runtime.from_dlpack(result).iterator,
+        *tree.shape[:2], *tree.strides, *result.strides,
+        cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
     return result
 
 
@@ -90,20 +97,29 @@ def run():
                     data_d = device(delta)
                     owner = SearchTreeAlgo.__new__(SearchTreeAlgo)
                     owner.Tree, owner.Bounds, owner.Dop = trees, boxes, dop
-                    owner.integration = IntegrationData(
-                        integers=data_i, scalars=gpu.zeros((worlds, n * 3)),
-                        positions=data_q,
-                    )
+                    owner.integration = IntegrationData()
+                    owner.integration.integers = data_i
+                    owner.integration.scalars = gpu.zeros((worlds, n * 3))
+                    owner.integration.positions = data_q
                     owner.data = SearchData()
                     owner.data.search_delta = data_d
                     owner.data.query_sizes = sizes
                     owner.predict = 0
                     kernels = programs().contact.dat_search
-                    for level, rows in enumerate(levels):
-                        owner.ArgAllLevel = device(np.tile(rows, (worlds, 1)))
-                        kernels.bind_kernel_refit(
-                            owner, kind, level == 0, 128, curved, analytic, True
-                        )()
+                    refit = owner._bind_refits([
+                        (kernels.refit(kind, level == 0, 128, curved, analytic),
+                         device(np.tile(rows, (worlds, 1))).as_cute(1))
+                        for level, rows in enumerate(levels)
+                    ], owner.predict)
+                    refit()
+                    if worlds == 1 and count == 5 and not curved:
+                        expected = dop.numpy()
+                        owner.Dop = gpu.zeros_like(dop)
+                        dop.fill_(-100)
+                        refit()
+                        np.testing.assert_array_equal(owner.Dop.numpy(), expected)
+                        np.testing.assert_array_equal(dop.numpy(), -100)
+                        dop = owner.Dop
 
                     def oracle():
                         start = q.astype(float) @ AXES.T
@@ -141,16 +157,15 @@ def run():
                     if worlds > 1:
                         control[-1, 0] = 0
                     owner.Parents = gpu.full((worlds, nn), -1, dtype="int32")
-                    kernels.bind_kernel_parents(owner)()
+                    owner._native_parents()
                     owner.Leaf = device(np.tile(levels[0], (worlds, 1)))
                     owner.node_offset = 0
                     owner.data.vertex_dirty = device(dirty)
                     owner.data.node_dirty = flags
                     owner.data.control = device(control)
                     owner.data.slack = 0.001
-                    kernels.bind_kernel_query_grow_warp(
-                        owner, kind, 128, curved, analytic
-                    )()
+                    owner._native_query_grow_warp(kind, 128, curved, analytic,
+                                                  owner.node_offset, owner.data.slack)
                     lo, hi = oracle()
                     actual = dop.numpy()
                     for w in range(worlds):

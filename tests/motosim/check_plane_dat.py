@@ -1,85 +1,13 @@
 """Analytic-plane DAT caps against an independent geometric oracle."""
 
 import numpy as np
-import tilelang.language as T
-
-from vertex_lab.aot.backend import jit
-from vertex_lab.assembly.data import PlaneStateData
+from cuda.bindings import driver as cuda
+from cutlass import cute
+from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.data import ContactCandidatesData, DATIterationData
-from vertex_lab.contact.dat_refine import DATCandidateDetectionAlgo
-from vertex_lab.model.rigid_data import RigidBodyStateData
-from vertex_lab.solver.data import IntegrationData
-from vertex_lab.solver.dual_state_local_pcg import DualStateSolve, TransitionPhase
+from vertex_lab.model.data import TransitionPhase
 
-
-def context(I, F, D, curve, table, caps, next_):
-    obj = DATCandidateDetectionAlgo.__new__(DATCandidateDetectionAlgo)
-    obj._n = D.shape[1]
-    obj._extent = caps.shape[1]
-    obj.plane_count = table.shape[1]
-    obj.integration = IntegrationData(scalars=F, displacement=D)
-    obj.candidates = ContactCandidatesData(I, None, None, None, None)
-    obj.iteration = DATIterationData()
-    obj.iteration.Caps = caps
-    obj.iteration.Next = next_
-    obj.body = RigidBodyStateData.__new__(RigidBodyStateData)
-    obj.body.curve = curve
-    obj.plane_data = PlaneStateData(table=table)
-    return obj
-
-
-def program(worlds, n, bodies, planes):
-    @T.prim_func
-    def main(
-        I: T.Tensor((worlds, 256), "int32"),
-        F: T.Tensor((worlds, 4 * n + 1), "float32"),
-        D: T.Tensor((worlds, n, 3), "float32"),
-        Curve: T.Tensor((worlds, n, 5), "float32"),
-        Table: T.Tensor((worlds, planes, 22), "float32"),
-        Caps: T.Tensor((worlds, n + bodies), "float32"),
-        Next: T.Tensor((worlds, n + bodies), "float32"),
-    ):
-        obj = context(I, F, D, Curve, Table, Caps, Next)
-        with T.Kernel(T.ceildiv(n, 32), worlds, threads=32) as (block, w):
-            v = block * 32 + T.get_thread_binding()
-            if v < n:
-                obj.plane_accept_point(w, v, False)
-
-    return main
-
-
-
-def transition_context(I, F, D, table, positions, anchor, factors, status):
-    obj = DualStateSolve.__new__(DualStateSolve)
-    obj.integration = IntegrationData(
-        integers=I, scalars=F, displacement=D, positions=positions,
-        anchor=anchor, factors=factors, status=status,
-    )
-    obj.plane_count = table.shape[1]
-    obj.plane_table = table
-    return obj
-
-
-def transition_program(worlds, n, planes):
-    @T.prim_func
-    def main(
-        I: T.Tensor((worlds, 256), "int32"),
-        F: T.Tensor((worlds, 4 * n + 1), "float32"),
-        D: T.Tensor((worlds, n, 3), "float32"),
-        Table: T.Tensor((worlds, planes, 22), "float32"),
-        Q: T.Tensor((worlds, n, 3), "float32"),
-        Anchor: T.Tensor((worlds, n, 3), "float32"),
-        Factors: T.Tensor((worlds, n), "float32"),
-        Status: T.Tensor((worlds, 3), "int32"),
-    ):
-        obj = transition_context(I, F, D, Table, Q, Anchor, Factors, Status)
-        with T.Kernel(T.ceildiv(n, 32), worlds, threads=32) as (block, w):
-            v = block * 32 + T.get_thread_binding()
-            if v < n:
-                obj.update_point(TransitionPhase.ANCHOR_ACCEPT.value, v, w)
-    return main
 
 def check(worlds, bodies, planes, rigid_disabled=False, thickness=0.0):
     n, soft_n = 8, 6 if bodies else 8
@@ -130,10 +58,23 @@ def check(worlds, bodies, planes, rigid_disabled=False, thickness=0.0):
                 expected[w, owner] = min(expected[w, owner], fraction)
     caps = gpu.ones((worlds, n + bodies))
     next_ = gpu.ones((worlds, n + bodies))
-    jit(program)(worlds, n, bodies, planes)(
-        gpu.tensor(I), gpu.tensor(F), gpu.tensor(d), gpu.tensor(curve),
-        gpu.tensor(table), caps, next_,
-    )
+    integers, scalars, displacement = gpu.tensor(I), gpu.tensor(F), gpu.tensor(d)
+    curve_data, plane_data = gpu.tensor(curve), gpu.tensor(table)
+    body_anchor = gpu.zeros((worlds, bodies, 7))
+    body_motion = gpu.zeros((worlds, bodies, 6))
+    factors_data = gpu.ones((worlds, n))
+    programs().contact.dat_refine.planes(False)(
+        cute.runtime.from_dlpack(body_anchor).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(curve_data).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(body_motion).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(integers).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(displacement).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(factors_data).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(scalars).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(caps).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(next_).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(plane_data).mark_layout_dynamic(leading_dim=2),
+        planes, bodies, cuda.CUstream(gpu.current_stream().cuda_stream))
     actual = caps.numpy()
     np.testing.assert_allclose(actual, expected, atol=2e-7, rtol=3e-6)
     np.testing.assert_array_equal(actual, next_.numpy())
@@ -152,10 +93,26 @@ def check(worlds, bodies, planes, rigid_disabled=False, thickness=0.0):
     anchor = gpu.tensor(q.copy())
     trial_factors = gpu.tensor(mesh_factors)
     status = gpu.zeros((worlds, 3), dtype=gpu.int32)
-    jit(transition_program)(worlds, n, planes)(
-        gpu.tensor(I), gpu.tensor(F), gpu.tensor(d), gpu.tensor(table),
-        positions, anchor, trial_factors, status,
-    )
+    aligned = gpu.zeros((n, worlds, 4))
+    trial = gpu.tensor(q)
+    target = gpu.tensor(q)
+    velocity = gpu.zeros((worlds, n, 3))
+    diagnostic = gpu.zeros((worlds, 3), dtype=gpu.int32)
+    programs().solver.dual_state_local_pcg.dual_state(TransitionPhase.ANCHOR_ACCEPT.value, 128)(
+        cute.runtime.from_dlpack(diagnostic).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(aligned).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(anchor).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(displacement).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(trial_factors).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(integers).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(positions).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(scalars).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(target).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(trial).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(velocity).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(plane_data).mark_layout_dynamic(leading_dim=2),
+        cuda.CUstream(gpu.current_stream().cuda_stream))
     np.testing.assert_allclose(anchor.numpy(), expected_anchor, atol=8e-7, rtol=3e-6)
     np.testing.assert_array_equal(positions.numpy(), anchor.numpy())
     np.testing.assert_array_equal(status.numpy(), 0)

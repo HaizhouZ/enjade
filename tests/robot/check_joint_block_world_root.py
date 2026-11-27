@@ -4,18 +4,17 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
+from cutlass import cute
+import cuda.bindings.driver as cuda
 
-from vertex_lab.aot.dispatch import runtime_library
+from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
 from vertex_lab.model.robot import load_urdf
 from vertex_lab.solver.runtime import Simulation, SolverSettings
 
 
 def check_frozen_paths():
-    library = runtime_library()
-    index = next(i for i, entry in enumerate(library.manifest['kernels'].values())
-                 if entry['operation'] == 'model.joint_block.path_program')
-    kernel = library.kernels[index]
+    kernel = programs().model.joint_block.path
     rng = np.random.default_rng(123)
     for kind in (1, 2):
         for _ in range(10):
@@ -35,11 +34,22 @@ def check_frozen_paths():
                 kinds = [kind, kind] if world else [-1, kind, kind]
                 output = gpu.zeros((1, len(tree), 2, 12))
                 status = gpu.zeros((1, 3), dtype='int32')
-                kernel(gpu.zeros((1,), dtype='int32'), output,
-                       gpu.tensor(np.asarray(tree, np.int32)),
-                       gpu.tensor(np.asarray(kinds, np.int32)),
-                       1 if world else 2, status, gpu.tensor(target),
-                       gpu.tensor(state), gpu.tensor(frames))
+                rows = gpu.zeros((1,), dtype='int32')
+                tree_tensor = gpu.tensor(np.asarray(tree, np.int32))
+                kind_tensor = gpu.tensor(np.asarray(kinds, np.int32))
+                target_tensor, state_tensor = gpu.tensor(target), gpu.tensor(state)
+                frame_tensor = gpu.tensor(frames)
+                kernel(
+                    cute.runtime.from_dlpack(kind_tensor).mark_layout_dynamic(leading_dim=0),
+                    cute.runtime.from_dlpack(output).mark_layout_dynamic(leading_dim=3),
+                    cute.runtime.from_dlpack(rows).mark_layout_dynamic(leading_dim=0),
+                    cute.runtime.from_dlpack(tree_tensor).mark_layout_dynamic(leading_dim=1),
+                    cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=1),
+                    cute.runtime.from_dlpack(frame_tensor).mark_layout_dynamic(leading_dim=3),
+                    cute.runtime.from_dlpack(state_tensor).mark_layout_dynamic(leading_dim=2),
+                    cute.runtime.from_dlpack(target_tensor).mark_layout_dynamic(leading_dim=2),
+                    cuda.CUstream(gpu.current_stream().cuda_stream),
+                )
                 assert status.numpy()[0, 2] == 0
                 return output.numpy()
 
@@ -50,7 +60,9 @@ def check_urdf_contact():
     source = Path('tests/robot/fixtures/arm.urdf')
     with tempfile.TemporaryDirectory() as directory:
         root = ET.parse(source).getroot()
-        collision = ET.SubElement(root.find('link'), 'collision')
+        link = root.find('link')
+        assert link is not None
+        collision = ET.SubElement(link, 'collision')
         ET.SubElement(collision, 'origin', xyz='0 0 1.5')
         ET.SubElement(ET.SubElement(collision, 'geometry'), 'box', size='.01 .01 .01')
         explicit = Path(directory) / 'explicit.urdf'

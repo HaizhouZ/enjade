@@ -7,57 +7,14 @@ from pathlib import Path
 
 sys.path.insert(0, "src")
 import numpy as np
-import tilelang.language.common as T
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
-from vertex_lab.aot.backend import jit
+from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.contact_area import ContactAlgo, EPISODE_DECAY
-from vertex_lab.contact.data import ContactHistoryData
-from vertex_lab.solver.data import IntegrationData
+from vertex_lab.contact.contact_area import EPISODE_DECAY
 from vertex_lab.model.body_model import rotation
-
-
-def context(F, Q, counts, settings, ids, weights, data, state, rows, previous, I, pose, inputs):
-    contact = ContactAlgo.__new__(ContactAlgo)
-    contact.integration = IntegrationData(
-        scalars=F, trial=Q, status=counts, settings=settings, integers=I
-    )
-    contact.history = ContactHistoryData.__new__(ContactHistoryData)
-    contact.history.ids = ids
-    contact.history.weights = weights
-    contact.history.data = data
-    contact.history.state = state
-    contact.history.rows = rows
-    contact.history.previous = previous
-    contact.inputs = inputs
-    contact.trial_pose = pose
-    return contact
-
-
-@jit
-def program():
-    @T.prim_func
-    def main(
-        F: T.Tensor((8, 1), "float32"),
-        Q: T.Tensor((8, 4, 3), "float32"),
-        Counts: T.Tensor((8, 3), "int32"),
-        Settings: T.Tensor((8, 14), "float32"),
-        Ids: T.Tensor((8, 4, 1), "int32"),
-        Weights: T.Tensor((8, 4, 1), "float32"),
-        Data: T.Tensor((8, 32, 1), "float32"),
-        State: T.Tensor((8, 1, 8), "float32"),
-        Rows: T.Tensor((8, 1), "int32"),
-        Previous: T.Tensor((8, 1), "int32"),
-        I: T.Tensor((8, 64), "int32"),
-        Pose: T.Tensor((8, 2, 7), "float32"),
-        Inputs: T.Tensor((8, 1, 20), "float32"),
-    ):
-        contact = context(F, Q, Counts, Settings, Ids, Weights, Data, State, Rows, Previous, I, Pose, Inputs)
-        with T.Kernel(8, threads=32) as w:
-            if T.get_thread_binding() == 0:
-                contact.finish_point(w, 0, w, analytic=True)
-    return main
 
 
 def main():
@@ -142,14 +99,19 @@ def main():
         inputs,
     ]
     tensors = [rt.tensor(x.copy(), device="cuda") for x in arrays]
-    program()(*tensors)
+    tensors[2][:, 1] = 1
+    control = rt.zeros((8, 6), dtype=rt.int32)
+    fields = (control, tensors[6], tensors[4], tensors[9], tensors[8], tensors[7],
+              tensors[5], tensors[12], tensors[10], tensors[3], tensors[2], tensors[1], tensors[11])
+    descriptors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in fields]
+    programs().contact.contact_area.finish(True)(*descriptors, 1, cuda.CUstream(rt.current_stream().cuda_stream))
     actual = tensors[7].numpy()
     np.testing.assert_allclose(
         actual[:, :, :4], expected[:, :, :4], rtol=3e-5, atol=2e-5
     )
     np.testing.assert_array_equal(actual[:, :, 7], episodes)
     assert (
-        np.count_nonzero(tensors[2].numpy()) == 0
+        np.count_nonzero(tensors[2].numpy()[:, (0, 2)]) == 0
         and np.count_nonzero(tensors[9].numpy()) == 0
     )
     result = dict(

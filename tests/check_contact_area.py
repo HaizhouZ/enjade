@@ -9,6 +9,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from vertex_lab.aot.dispatch import programs
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 sys.path.insert(0, ".")
 import numpy as np
@@ -119,50 +121,25 @@ def fixture(duplicate):
     history[0, :, 4:7] = normal
     rows = slots[None]
     counts = np.array([[0, count, 0]], np.int32)
-    response = rt.ones((1, 5, cap), device="cuda")
     actual = rt.zeros((1, cap), device="cuda")
     inputs = rt.full((1, cap, 20), float("nan"), device="cuda")
     sources = np.zeros((1, 8 * cap), np.int32)
     sources[0, : len(ci)] = ci
-    contact = ContactAlgo.__new__(ContactAlgo)
-    contact.integration = IntegrationData(
-        integers=I, scalars=F, positions=rt.tensor(q[None], device="cuda"),
-        anchor=rt.tensor(q[None], device="cuda"),
-        status=rt.tensor(counts, device="cuda"),
-    )
-    contact.history = ContactHistoryData.__new__(ContactHistoryData)
-    contact.history.ids = rt.tensor(ids.T[None].copy(), device="cuda")
-    contact.history.weights = rt.tensor(weights.T[None].copy(), device="cuda")
-    contact.history.state = rt.tensor(history, device="cuda")
-    contact.history.rows = rt.tensor(rows, device="cuda")
-    contact.history.numeric_slots = rt.zeros((1, cap + 1), dtype=rt.int32, device="cuda")
-    contact.assembly_data = AssemblyData(
-        contact_sources=rt.tensor(sources, dtype=rt.int32, device="cuda"),
-        contact_ends=rt.tensor(co[None, 1:], dtype=rt.int32, device="cuda"),
-    )
-    contact.response = response
-    contact.area_weight = actual
-    contact.inputs = inputs
-    contact.area_jobs = max(1, min((cap + 127) // 128, (n + 127) // 128))
-    programs().contact.contact_area.bind_kernel_contact_area(contact)()
+    positions = rt.tensor(q[None], device="cuda")
+    fields = (actual, rt.tensor(co[None, 1:], dtype=rt.int32, device="cuda"),
+              rt.tensor(sources, dtype=rt.int32, device="cuda"),
+              rt.tensor(ids.T[None].copy(), device="cuda"),
+              rt.zeros((1, cap + 1), dtype=rt.int32, device="cuda"),
+              rt.tensor(rows, device="cuda"), rt.tensor(history, device="cuda"),
+              rt.tensor(weights.T[None].copy(), device="cuda"), inputs, positions,
+              I, F, rt.tensor(counts, device="cuda"), positions)
+    tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in fields]
+    area_jobs = max(1, min((cap + 127) // 128, (n + 127) // 128))
+    programs().contact.contact_area.contact_area(
+        *tensors, area_jobs, cuda.CUstream(rt.current_stream().cuda_stream))
     result = actual.numpy()[0, slots[:count]]
     np.testing.assert_allclose(result, expected, rtol=2e-6)
-    np.testing.assert_allclose(
-        response.numpy()[0][:, slots[:count]],
-        np.broadcast_to(expected, (5, count)),
-        rtol=2e-6,
-    )
-    np.testing.assert_array_equal(response.numpy()[0][:, slots[count:]], 1)
-    packed = inputs.numpy()[0]
-    active = slots[:count]
-    np.testing.assert_array_equal(packed[active, :4].view(np.int32), ids[active])
-    np.testing.assert_array_equal(packed[active, 4:8], weights[active])
-    np.testing.assert_array_equal(packed[active, 8:11], response.numpy()[0, :3, active])
-    k = np.zeros((count, 6), np.float32)
-    k[:, [0, 3, 5]] = result[:, None]
-    k[:, 5] += result
-    np.testing.assert_array_equal(packed[active, 11:17], k)
-    assert np.isnan(packed[slots[count:], :17]).all()
+    assert np.isnan(inputs.numpy()).all(), "area partition precedes response publication"
     return result
 
 
@@ -223,71 +200,67 @@ def main():
 
 # The plane path does not use the mesh-contact response buffer. Verify its
 # actual force/Hessian macro independently, including a nonzero multiplier.
-import tilelang.language.common as T
+import cutlass
+from cutlass import cute
 
-from vertex_lab.aot.backend import jit
+from cutlass.cute import jit
 from vertex_lab.common.math import sym_index
 
 
 
-from vertex_lab.assembly.data import PlaneStateData
-from vertex_lab.model.body import (
-    RigidBodySystemAlgo, RigidBodyStateData,
-    chunk_worlds, n as body_n, chunk_ni, chunk_nf, chunk_bodies,
-    plane_storage, plane_vertices, plane_channels,
-)
+from vertex_lab.model.body import _chunk_plane
 
 
-def rigid_plane_context(I, F, Q, state, active, depth, table, pose, tangent):
-    body = RigidBodySystemAlgo.__new__(RigidBodySystemAlgo)
-    body.integration = IntegrationData(integers=I, scalars=F, positions=Q)
-    body.data = RigidBodyStateData.__new__(RigidBodyStateData)
-    body.data.trial = pose
-    body.data.points = None
-    body.data.plane_tangent = tangent
-    body.plane_data = PlaneStateData(state=state, active=active, depth=depth, table=table)
-    body.planes = 1
-    body.soft_n = 0
-    return body
-
-
-@jit
 def plane_program():
-    @T.prim_func
+    @cute.kernel
     def main(
-        I: T.Tensor((chunk_worlds, chunk_ni), "int32"),
-        F: T.Tensor((chunk_worlds, chunk_nf), "float32"),
-        Q: T.Tensor((chunk_worlds, body_n, 3), "float32"),
-        State: T.Tensor((plane_storage, body_n, 4, chunk_worlds), "float32"),
-        Active: T.Tensor((plane_storage, body_n, chunk_worlds), "int32"),
-        Depth: T.Tensor((plane_storage, body_n, chunk_worlds), "float32"),
-        Table: T.Tensor((chunk_worlds, plane_storage, 22), "float32"),
-        Pose: T.Tensor((chunk_worlds, chunk_bodies, 7), "float32"),
-        Tangent: T.Tensor((chunk_worlds, plane_vertices, plane_channels), "float32"),
-        Out: T.Tensor((body_n, 12), "float32"),
+        I: cute.Tensor,
+        F: cute.Tensor,
+        Q: cute.Tensor,
+        State: cute.Tensor,
+        Active: cute.Tensor,
+        Depth: cute.Tensor,
+        Table: cute.Tensor,
+        Pose: cute.Tensor,
+        Tangent: cute.Tensor,
+        Out: cute.Tensor,
+        Compliance: cute.Tensor,
+        TangentCompliance: cute.Tensor,
     ):
-        body = rigid_plane_context(I, F, Q, State, Active, Depth, Table, Pose, Tangent)
-        with T.Kernel(T.ceildiv(body_n, 32), threads=32) as block:
-            for lane in T.Parallel(32):
-                v = block * 32 + lane
-                if v < body_n:
-                    accum = T.alloc_local((27,), "float32")
-                    for i in T.unroll(27):
-                        accum[i] = 0
-                    body.plane(v, 0, 0, accum, False)
-                    for i in T.unroll(3):
-                        Out[v, i] = accum[i]
-                        for j in T.unroll(3):
-                            Out[v, 3 + 3 * i + j] = Tangent[0, v, sym_index(i, j, 3)]
-    return main
+        block = cute.arch.block_idx()[0]
+        for lane in cutlass.range(cute.arch.thread_idx()[0], 32, cute.arch.block_dim()[0]):
+            v = block * 32 + lane
+            if v < cute.size(Q, mode=[1]):
+                accum = cute.make_rmem_tensor(cute.make_ordered_layout((27,), order=(0,)), cutlass.Float32)
+                for i in cutlass.range_constexpr(27):
+                    accum[i] = 0.0
+                _chunk_plane(v, 0, 0, accum, False, 6, I, Q, Pose, Q, F, Tangent, Pose, Table, Active, State, Depth, Compliance, TangentCompliance)
+                for i in cutlass.range_constexpr(3):
+                    Out[v, i] = accum[i]
+                    for j in cutlass.range_constexpr(3):
+                        Out[v, 3 + 3 * i + j] = Tangent[0, v, sym_index(i, j, 3)]
+    @cute.jit
+    def launch(I: cute.Tensor, F: cute.Tensor, Q: cute.Tensor, State: cute.Tensor,
+               Active: cute.Tensor, Depth: cute.Tensor, Table: cute.Tensor, Pose: cute.Tensor,
+               Tangent: cute.Tensor, Out: cute.Tensor, Compliance: cute.Tensor,
+               TangentCompliance: cute.Tensor, stream: cuda.CUstream):
+        main(I, F, Q, State, Active, Depth, Table, Pose, Tangent, Out, Compliance,
+             TangentCompliance).launch(grid=[cute.ceil_div(cute.size(Q, mode=[1]), 32), 1, 1],
+                                       block=[32, 1, 1], stream=stream)
+    return launch
 
 
-def plane_probe(n, layout, f, q, state, active, depth, table, out):
+def plane_probe(n, layout, f, q, state, active, depth, table, out, compliance):
     integers = rt.tensor(np.array(layout, np.int32)[None])
     pose = rt.zeros((1, 1, 7))
     tangent = rt.zeros((1, n, 6))
-    plane_program()(integers, f.view(1, 4*n), q.view(1, n, 3), state, active,
-                    depth, table, pose, tangent, out)
+    fields = (integers, f.view(1, 5*n), q.view(1, n, 3), state, active,
+              depth, table, pose, tangent, out, rt.tensor(compliance.reshape(1,n,1)),
+              rt.zeros((1, n, 2, 1)))
+    tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in fields]
+    stream = cuda.CUstream(rt.current_stream().cuda_stream)
+    launch = cute.compile(plane_program(), *tensors, stream)
+    launch(*tensors, stream)
 
 def check_plane():
     totals = []
@@ -300,9 +273,11 @@ def check_plane():
         n = len(q)
         layout = [0] * 64
         layout[Field.contact_area] = 3 * n
+        layout[Field.collision_thickness] = 4 * n
         layout[Field.contact_area_enabled] = 1
+        layout[Field.contact_normal_form] = 2
         q = q.numpy()
-        f = np.r_[q.astype(np.float32).ravel(), area]
+        f = np.r_[q.astype(np.float32).ravel(), area, np.zeros(n, np.float32)]
         x = q.astype(np.float32)
         x[:, 2] = -0.0001
         st = np.zeros((1, n, 4, 1), np.float32)
@@ -319,13 +294,16 @@ def check_plane():
             rt.ones((1, n, 1), device="cuda", dtype=rt.int32),
             rt.zeros((1, n, 1), device="cuda"),
             rt.tensor(table, device="cuda"),
-            out,
+            out, (.001/area).astype(np.float32),
         )
         result = out.numpy()
-        np.testing.assert_allclose(result[:, 2], area * 0.17, rtol=2e-6)
-        np.testing.assert_allclose(result[:, 11], area * 1600, rtol=2e-6)
+        from fb_reference import reference
+        force,k,*_ = reference(np.array([-.0001,0.,0.]),np.array([.001,.001,.001]),
+                               np.array([.01,0.,0.]),0.)
+        np.testing.assert_allclose(result[:, 2], area * force[0], rtol=2e-6)
+        np.testing.assert_allclose(result[:, 11], area * k[0], rtol=2e-6)
         totals.append(result[:, 2].sum())
-    np.testing.assert_allclose(totals, [68, 68], rtol=2e-6)
+    np.testing.assert_allclose(totals[0], totals[1], rtol=2e-6)
     print(
         "PASS actual plane macro: area-weighted multiplier, force and Hessian; total force invariant on 2x2/5x5 grids"
     )

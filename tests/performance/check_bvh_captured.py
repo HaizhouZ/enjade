@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
@@ -16,7 +18,12 @@ from vertex_lab.solver.data import IntegrationData
 
 def wide_children(tree):
     result = gpu.empty((*tree.shape[:2], 2, 8), dtype="int32")
-    programs().contact.bvh.wide_children(tree, result)
+    programs().contact.bvh.wide_children(
+        cute.runtime.from_dlpack(tree).iterator,
+        cute.runtime.from_dlpack(result).iterator,
+        *tree.shape[:2], *tree.strides, *result.strides,
+        cuda.CUstream(gpu.current_stream().cuda_stream),
+    )
     return result
 
 AXES = np.array(
@@ -42,7 +49,6 @@ def main():
             tree = x["AllTree"]
             nn = tree.shape[1]
             q = x["AllQ"]
-            n = q.shape[1]
             i = x["AllI"]
             f = x["AllF"]
             count = (nn + 1) // 2
@@ -63,7 +69,6 @@ def main():
             dop = gpu.empty((1, count, 6, 2))
             boxes = gpu.empty((1, nn, 2, 3))
             sizes = gpu.zeros(1, dtype=gpu.int32)
-            kernels = programs().contact.dat_search
             old_dop = None
             for step in range(21):
                 if step:
@@ -80,10 +85,11 @@ def main():
                 owner.data = SearchData()
                 owner.data.search_delta = device(d)
                 owner.data.query_sizes = sizes
-                owner.integration = IntegrationData(
-                    integers=device(i), scalars=device(f), positions=device(q)
-                )
-                kernels.bind_kernel_refit(owner, kind, True, 128, True, False, True)()
+                owner.integration = IntegrationData()
+                owner.integration.integers = device(i)
+                owner.integration.scalars = device(f)
+                owner.integration.positions = device(q)
+                owner._native_refit(kind, True, 128, True, False, owner.ArgAllLevel, owner.predict)
                 raw = dop.numpy()
                 if old_dop is not None:
                     changed = dirty[0, ids].max(1).astype(bool)
@@ -116,7 +122,19 @@ def main():
                 owner.node_offset = int(x["node_offset"])
                 owner.integration.status = failure
                 owner.integration.settings = device(x["Physical"])
-                kernels.bind_kernel_group_query(owner, kind, True, False)()
+                query = owner._bind_group_query(
+                    kind, True, False, owner.jobs, owner.node_offset, owner.data.slack, owner.predict
+                )
+                if frame == 1200 and kind == 0 and step == 0:
+                    original = rows
+                    original.fill_(-1)
+                    rows = gpu.empty_like(original)
+                    owner.data.query_rows = rows
+                    query()
+                    assert sizes.item() > 0
+                    np.testing.assert_array_equal(original.numpy(), -1)
+                else:
+                    query()
                 num = int(sizes.numpy()[0])
                 assert num <= cap and not failure.numpy().any()
                 new = set(map(tuple, rows.numpy()[0, :num]))

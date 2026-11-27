@@ -4,9 +4,11 @@ import json
 from pathlib import Path
 
 import numpy as np
-import tilelang.language as T
+import cutlass
+from cutlass import cute
 
-from vertex_lab.aot.backend import jit
+from cutlass.cute import jit
+import cuda.bindings.driver as cuda
 from vertex_lab.common import runtime as rt
 from vertex_lab.contact.views import ShapeStateData
 from vertex_lab.contact.geometry import pair_distance
@@ -25,39 +27,43 @@ def shape_state(shapes, data, triangles, positions, pose):
     return state
 
 
-@jit
 def distance_program():
-    ns, nv, nt, nq, nb = T.dynamic("ns nv nt nq nb")
 
-    @T.prim_func
+    @cute.kernel
     def main(
-        Shapes: T.Tensor((ns, 4), "int32"),
-        Data: T.Tensor((ns, 15), "float32"),
-        Vertices: T.Tensor((nv, 3), "float32"),
-        Triangles: T.Tensor((nt, 3), "int32"),
-        Q: T.Tensor((1, nq, 3), "float32"),
-        Pose: T.Tensor((1, nb, 7), "float32"),
-        Result: T.Tensor((1, 1, 7), "float32"),
-        Status: T.Tensor((1, 1, 2), "int32"),
-        Normals: T.Tensor((1, 1, 3), "float32"),
-        right: T.int32,
-        tolerance: T.float32,
+        Shapes: cute.Tensor,
+        Data: cute.Tensor,
+        Vertices: cute.Tensor,
+        Triangles: cute.Tensor,
+        Q: cute.Tensor,
+        Pose: cute.Tensor,
+        Result: cute.Tensor,
+        Status: cute.Tensor,
+        Normals: cute.Tensor,
+        right: cutlass.Int32,
+        tolerance: cutlass.Float32,
     ):
-        with T.Kernel(1, threads=32):
-            if T.get_thread_binding() == 0:
-                state = shape_state(Shapes, Data, Triangles, Q, Pose)
-                pair_distance(
-                    state,
-                    Result,
-                    Status,
-                    0,
-                    0,
-                    0,
-                    right,
-                    Normals,
-                )
+        if cute.arch.thread_idx()[0] == 0:
+            state = shape_state(Shapes, Data, Triangles, Q, Pose)
+            pair_distance(
+                state,
+                Result,
+                Status,
+                0,
+                0,
+                0,
+                right,
+                Normals,
+            )
 
-    return main
+    @cute.jit
+    def launch(Shapes: cute.Tensor, Data: cute.Tensor, Vertices: cute.Tensor,
+               Triangles: cute.Tensor, Q: cute.Tensor, Pose: cute.Tensor,
+               Result: cute.Tensor, Status: cute.Tensor, Normals: cute.Tensor,
+               right: cutlass.Int32, tolerance: cutlass.Float32, stream: cuda.CUstream):
+        main(Shapes, Data, Vertices, Triangles, Q, Pose, Result, Status, Normals,
+             right, tolerance).launch(grid=[1, 1, 1], block=[1, 1, 1], stream=stream)
+    return launch
 
 
 def hull():
@@ -91,6 +97,9 @@ def table(shapes):
     return Model.mesh([], bodies=bodies).pack_shapes()
 
 
+_compiled = {}
+
+
 def evaluate(kernel, shapes, pose, right=1, q=None, tolerance=1e-7):
     integers, values, vertices = table(shapes)
     tri = np.array([[0, 1, 2]], np.int32)
@@ -110,7 +119,14 @@ def evaluate(kernel, shapes, pose, right=1, q=None, tolerance=1e-7):
     out = rt.empty((1, 1, 7), device="cuda")
     status = rt.empty((1, 1, 2), dtype=rt.int32, device="cuda")
     normal = rt.empty((1, 1, 3), device="cuda")
-    kernel(*tensors, out, status, normal, right, tolerance)
+    descriptors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim - 1)
+                   for t in [*tensors, out, status, normal]]
+    stream = cuda.CUstream(rt.current_stream().cuda_stream)
+    signature = (kernel, *(tuple(t.shape) for t in [*tensors, out, status, normal]))
+    if signature not in _compiled:
+        _compiled[signature] = cute.compile(kernel, *descriptors, cutlass.Int32(right),
+                                            cutlass.Float32(tolerance), stream)
+    _compiled[signature](*descriptors, right, tolerance, stream)
     return (out.numpy().ravel(), status.numpy().ravel(), normal.numpy().ravel())
 
 

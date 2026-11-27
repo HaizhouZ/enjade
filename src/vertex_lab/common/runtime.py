@@ -1,24 +1,34 @@
-"""TVM runtime tensors, streams and device-owned graph execution.
+"""CUDA tensors, streams and device-owned graph execution.
 
-Tensor views retain native storage ownership. No DLPack conversion, compiler
-imports, runtime compilation, or tensor arithmetic implementation lives here.
+Tensor views retain native storage ownership and expose the DLPack protocol.
+Compilation and tensor arithmetic do not occur here.
 """
 
 import ctypes
 import gc
 import math
-from collections.abc import Callable
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from numbers import Integral
+from threading import Lock, local
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from cutlass.base_dsl.jit_executor import JitCompiledFunction
 
 import numpy as np
-import tvm_ffi
+import cuda.bindings.runtime as cudart
+import cuda.bindings.driver as cuda
+import cutlass
+from cutlass import cute
 
-from vertex_lab.aot.library import load_runtime
+
+_device_memset = {1: cuda.cuMemsetD8Async, 2: cuda.cuMemsetD16Async, 4: cuda.cuMemsetD32Async}
+
 
 float32, int32, int8, uint8 = "float32", "int32", "int8", "uint8"
 uint16, uint32, int64, float16 = "uint16", "uint32", "int64", "float16"
@@ -44,41 +54,126 @@ def _storage_kernels():
     }
 
 
-@lru_cache(maxsize=None)
-def native(name):
-    load_runtime()
-    return tvm_ffi.get_global_func(name)
+def _cuda(function, *args):
+    result = function(*args)
+    if int(result[0]) != 0:
+        raise RuntimeError(f"CUDA call failed: {result[0]}")
+    return result[1] if len(result) == 2 else result[1:]
 
 
-def _device(value="cuda"):
-    return value if isinstance(value, tvm_ffi.Device) else tvm_ffi.device(str(value))
+@dataclass(frozen=True, slots=True)
+class Device:
+    index: int = 0
+    kind: str = "cuda"
+
+    def dlpack_device_type(self):
+        return 1 if self.kind == "cpu" else 2
+
+    def __str__(self):
+        return self.kind if self.kind == "cpu" else f"cuda:{self.index}"
+
+
+def _device(value: str | Device = "cuda") -> Device:
+    if isinstance(value, Device):
+        return value
+    value = str(value)
+    if value == "cpu":
+        return Device(0, "cpu")
+    if value == "cuda":
+        return Device(0, "cuda")
+    if value.startswith("cuda:"):
+        return Device(int(value.split(":", 1)[1]), "cuda")
+    raise ValueError(f"Unsupported device: {value}")
+
+
+class _Allocation:
+    def __init__(self, nbytes, device):
+        self.device = device
+        self.nbytes = nbytes
+        self.host = None
+        if device.kind == "cpu":
+            self.host = np.empty(max(nbytes, 1), dtype=np.uint8)
+            self.address = self.host.ctypes.data
+        else:
+            _cuda(cudart.cudaSetDevice, device.index)
+            self.address = int(_cuda(cudart.cudaMalloc, max(nbytes, 1)))
+
+    def __del__(self, _set_device=cudart.cudaSetDevice, _free=cudart.cudaFree):
+        if self.device.kind == "cuda" and getattr(self, "address", 0):
+            _set_device(self.device.index)
+            _free(self.address)
+            self.address = 0
 
 
 def strides(shape):
+    return _contiguous_strides(tuple(shape))
+
+
+@lru_cache(maxsize=512)
+def _contiguous_strides(shape):
+    shape = tuple(map(int, shape))
     return tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
 
 
-class Tensor(tvm_ffi.Tensor):
+@lru_cache(maxsize=64)
+def _dtype_name(dtype: np.dtype) -> str:
+    return dtype.name
+
+
+class Tensor:
     """The native Tensor, with the simulator's storage views and transfer methods."""
+
+    def __init__(self, allocation, shape, dtype, steps=None, byte_offset=0):
+        self._allocation = allocation
+        self.shape = tuple(shape)
+        self.strides = tuple(strides(self.shape) if steps is None else steps)
+        self.dtype = _dtype_name(np.dtype(dtype))
+        self.device = allocation.device
+        self.ndim = len(self.shape)
+        self._offset = int(byte_offset)
+        self._cute_views: dict[int, cute.Tensor] = {}
 
     def __len__(self):
         return self.shape[0]
 
+    def numel(self):
+        return math.prod(self.shape)
+
+    def is_contiguous(self):
+        return self.numel() == 0 or all(size <= 1 or step == expected for size, step, expected in zip(self.shape, self.strides, strides(self.shape)))
+
     def data_ptr(self):
-        return native("vertex.tensor_pointer")(self)
+        return self._allocation.address + self._offset
+
+    def as_cute(self, leading_dim: int) -> cute.Tensor:
+        """Reuse the native descriptor for this immutable storage view."""
+        if leading_dim not in self._cute_views:
+            self._cute_views[leading_dim] = cute.runtime.from_dlpack(self).mark_layout_dynamic(
+                leading_dim=leading_dim
+            )
+        return self._cute_views[leading_dim]
+
+    @cached_property
+    def cute_pointer(self) -> cute.Pointer:
+        """Expose the address of this view and keep its allocation alive."""
+        dtype = cutlass.Boolean if self.dtype == "bool" else cutlass.dtype(self.dtype.capitalize())
+        space = cute.AddressSpace.gmem if self.device.kind == "cuda" else cute.AddressSpace.generic
+        pointer = cute.runtime.make_ptr(dtype, self.data_ptr(), space, assumed_align=self.element_size())
+        # CuTe stores the address only. A bound launch may outlive the source view.
+        setattr(pointer, "_vertex_allocation", self._allocation)
+        return pointer
 
     def element_size(self):
         return np.dtype(self.dtype).itemsize
 
     def _view(self, shape, steps, offset=0):
-        # Compilation may have registered another Tensor class with TVM FFI.
-        tvm_ffi.core._set_class_tensor(Tensor)
-        return native("vertex.tensor_view")(
-            self,
-            tvm_ffi.Shape(shape),
-            tvm_ffi.Shape(steps),
-            offset,
-        )
+        if len(shape) != len(steps) or any(x < 0 for x in (*shape, *steps)) or offset < 0:
+            raise ValueError("Invalid tensor view")
+        byte_offset = self._offset + offset * self.element_size()
+        last = byte_offset + (sum((n - 1) * step for n, step in zip(shape, steps)) + 1) * self.element_size()
+        if math.prod(shape) and last > self._allocation.nbytes:
+            raise ValueError("Tensor view exceeds storage")
+        return Tensor(self._allocation, shape, self.dtype, steps, byte_offset)
 
     def view(self, *shape):
         if len(shape) == 1 and isinstance(shape[0], str):
@@ -88,19 +183,21 @@ class Tensor(tvm_ffi.Tensor):
             if np.dtype(self.dtype) == np.dtype(dtype):
                 return self
             dims = list(self.shape)
-            dims[-1] = dims[-1] * self.element_size() // np.dtype(dtype).itemsize
-            tvm_ffi.core._set_class_tensor(Tensor)
-            return native("runtime.TVMTensorCreateView")(
-                self,
-                tvm_ffi.Shape(dims),
-                tvm_ffi.dtype(dtype),
-                0,
-            )
+            if not dims:
+                raise ValueError("Reinterpreting a scalar Tensor is unsupported")
+            size = dims[-1] * self.element_size()
+            itemsize = np.dtype(dtype).itemsize
+            if size % itemsize or self._offset % itemsize:
+                raise ValueError("Tensor view dtype has incompatible size or alignment")
+            dims[-1] = size // itemsize
+            return Tensor(self._allocation, dims, dtype, strides(dims), self._offset)
         shape = (
             tuple(shape[0])
             if len(shape) == 1 and isinstance(shape[0], (tuple, list))
             else shape
         )
+        if shape.count(-1) > 1 or any(n < -1 for n in shape):
+            raise ValueError("Tensor reshape has incompatible size")
         if -1 in shape:
             total = -math.prod(shape)
             if total == 0 or self.numel() % total:
@@ -168,7 +265,10 @@ class Tensor(tvm_ffi.Tensor):
             if not self.numel():
                 return self
             if self.is_contiguous() and source.is_contiguous():
-                native("vertex.tensor_copy")(source, self, current_stream().cuda_stream)
+                if self.device.kind == "cpu" and source.device.kind == "cpu":
+                    ctypes.memmove(self.data_ptr(), source.data_ptr(), self.numel() * self.element_size())
+                else:
+                    _cuda(cudart.cudaMemcpyAsync, self.data_ptr(), source.data_ptr(), self.numel() * self.element_size(), cudart.cudaMemcpyKind.cudaMemcpyDefault, current_stream().cuda_stream)
                 if (
                     source.device.dlpack_device_type() == 1
                     or self.device.dlpack_device_type() == 1
@@ -180,8 +280,15 @@ class Tensor(tvm_ffi.Tensor):
                 and source.device.dlpack_device_type() != 1
                 and self.numel()
             ):
+                source_matrix = source._storage_matrix()
+                target_matrix = self._storage_matrix()
                 _storage_kernels()[np.dtype(self.dtype)][0](
-                    source._storage_matrix(), self._storage_matrix()
+                    source_matrix.cute_pointer,
+                    target_matrix.cute_pointer,
+                    target_matrix.shape[0], target_matrix.shape[1],
+                    source_matrix.strides[0], source_matrix.strides[1],
+                    target_matrix.strides[0], target_matrix.strides[1],
+                    cuda.CUstream(current_stream().cuda_stream),
                 )
             elif self.numel():
                 for i in range(self.shape[0]):
@@ -195,9 +302,10 @@ class Tensor(tvm_ffi.Tensor):
             if self.is_contiguous():
                 values = np.ascontiguousarray(values)
                 current_stream().synchronize()
-                native("runtime.TVMTensorCopyFromBytes")(
-                    self, ctypes.c_void_p(values.ctypes.data), values.nbytes
-                )
+                if self.device.kind == "cpu":
+                    ctypes.memmove(self.data_ptr(), values.ctypes.data, values.nbytes)
+                else:
+                    _cuda(cudart.cudaMemcpy, self.data_ptr(), values.ctypes.data, values.nbytes, cudart.cudaMemcpyKind.cudaMemcpyHostToDevice)
             elif self.numel():
                 for i in range(self.shape[0]):
                     self[i].copy_(values[i])
@@ -208,13 +316,21 @@ class Tensor(tvm_ffi.Tensor):
             return self
         if self.device.dlpack_device_type() == 1:
             return self.copy_(np.full(self.shape, value, self.dtype))
-        if self.is_contiguous() or self.ndim <= 2:
-            bits = int(
-                np.asarray(value, dtype=self.dtype).view(
-                    f"int{8 * self.element_size()}"
-                )
+        contiguous = self.is_contiguous()
+        if contiguous or self.ndim <= 2:
+            itemsize = self.element_size()
+            value_bits = np.asarray(value, dtype=self.dtype)
+            if contiguous and itemsize in _device_memset:
+                bits = int(value_bits.view(f"u{itemsize}"))
+                _cuda(_device_memset[itemsize], self.data_ptr(), bits, self.numel(), current_stream().native_handle)
+                return self
+            bits = int(value_bits.view(f"i{itemsize}"))
+            matrix = self._storage_matrix()
+            _storage_kernels()[np.dtype(self.dtype)][1](
+                self.cute_pointer,
+                matrix.shape[0], matrix.shape[1], matrix.strides[0], matrix.strides[1], bits,
+                cuda.CUstream(current_stream().cuda_stream),
             )
-            _storage_kernels()[np.dtype(self.dtype)][1](self._storage_matrix(), bits)
         else:
             for i in range(self.shape[0]):
                 self[i].fill_(value)
@@ -228,6 +344,11 @@ class Tensor(tvm_ffi.Tensor):
         return self._view((1, self.numel()), (0, self.strides[0]))
 
     def zero_(self):
+        if self.device.kind == "cuda" and self.is_contiguous():
+            size = self.numel() * self.element_size()
+            if size:
+                _cuda(cudart.cudaMemsetAsync, self.data_ptr(), 0, size, current_stream().cuda_stream)
+            return self
         return self.fill_(0)
 
     def clone(self):
@@ -252,11 +373,33 @@ class Tensor(tvm_ffi.Tensor):
         values = np.empty(self.shape, dtype=self.dtype)
         if not self.numel():
             return values
-        current_stream().synchronize()
-        native("runtime.TVMTensorCopyToBytes")(
-            self.contiguous(), ctypes.c_void_p(values.ctypes.data), values.nbytes
-        )
+        source = self.contiguous()
+        if source.device.kind == "cpu":
+            ctypes.memmove(values.ctypes.data, source.data_ptr(), values.nbytes)
+        else:
+            current_stream().synchronize()
+            _cuda(cudart.cudaMemcpy, values.ctypes.data, source.data_ptr(), values.nbytes, cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost)
         return values
+
+    def __dlpack_device__(self):
+        return self.device.dlpack_device_type(), self.device.index
+
+    def __dlpack__(self, stream=None, *, max_version=None, dl_device=None, copy=None):
+        if dl_device is not None and tuple(dl_device) != self.__dlpack_device__():
+            raise BufferError("DLPack device transfer is not supported")
+        if copy:
+            return self.clone().__dlpack__(stream=stream)
+        if stream is not None and self.device.kind == "cuda":
+            source = current_stream().cuda_stream
+            destination = int(stream)
+            if destination != -1 and destination != source and not (destination == 1 and source == 0):
+                event = _cuda(cudart.cudaEventCreateWithFlags, cudart.cudaEventDisableTiming)
+                try:
+                    _cuda(cudart.cudaEventRecord, event, source)
+                    _cuda(cudart.cudaStreamWaitEvent, destination, event, 0)
+                finally:
+                    _cuda(cudart.cudaEventDestroy, event)
+        return _dlpack_capsule(self)
 
     def __array__(self, dtype=None, copy=None):
         if self.device.dlpack_device_type() != 1:
@@ -279,15 +422,91 @@ class Tensor(tvm_ffi.Tensor):
         return bool(self.item())
 
 
+class _DLDevice(ctypes.Structure):
+    _fields_ = [("device_type", ctypes.c_int), ("device_id", ctypes.c_int)]
+
+
+class _DLDataType(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
+
+
+class _DLTensor(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("device", _DLDevice), ("ndim", ctypes.c_int),
+                ("dtype", _DLDataType), ("shape", ctypes.POINTER(ctypes.c_int64)),
+                ("strides", ctypes.POINTER(ctypes.c_int64)), ("byte_offset", ctypes.c_uint64)]
+
+
+class _DLManagedTensor(ctypes.Structure):
+    pass
+
+
+_DLDeleter = ctypes.CFUNCTYPE(None, ctypes.POINTER(_DLManagedTensor))
+_DLManagedTensor._fields_ = [("dl_tensor", _DLTensor), ("manager_ctx", ctypes.c_void_p), ("deleter", _DLDeleter)]
+
+
+@_DLDeleter
+def _dlpack_release(managed, _is_finalizing=sys.is_finalizing):
+    if _is_finalizing():
+        return
+    holder = ctypes.cast(managed.contents.manager_ctx, ctypes.py_object).value
+    ctypes.pythonapi.Py_DecRef(ctypes.py_object(holder))
+
+
+_capsule_new = ctypes.pythonapi.PyCapsule_New
+_capsule_new.restype = ctypes.py_object
+_capsule_new.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p)
+_capsule_valid = ctypes.pythonapi.PyCapsule_IsValid
+_capsule_valid.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
+_capsule_get = ctypes.pythonapi.PyCapsule_GetPointer
+_capsule_get.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
+_capsule_get.restype = ctypes.c_void_p
+
+
+@ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+def _dlpack_capsule_destructor(capsule, _is_finalizing=sys.is_finalizing):
+    # Shutdown clears module globals before CuTe releases its cached capsules.
+    if _is_finalizing():
+        return
+    if _capsule_valid(capsule, b"dltensor"):
+        pointer = _capsule_get(capsule, b"dltensor")
+        if pointer:
+            _dlpack_release(ctypes.cast(pointer, ctypes.POINTER(_DLManagedTensor)))
+
+
+class _DLPackOwner:
+    def __init__(self, value):
+        # The capsule owns storage, not Tensor: cached descriptors must not form
+        # a cycle through the manually retained DLPack owner.
+        self.value = value._allocation
+        self.capsule_destructor = _dlpack_capsule_destructor
+        self.shape = (ctypes.c_int64 * value.ndim)(*value.shape)
+        self.strides = (ctypes.c_int64 * value.ndim)(*value.strides)
+        dtype = np.dtype(value.dtype)
+        code = {"i": 0, "u": 1, "f": 2, "b": 6}.get(dtype.kind)
+        if code is None:
+            raise TypeError(f"Unsupported DLPack dtype: {dtype}")
+        tensor = _DLTensor(value.data_ptr(), _DLDevice(*value.__dlpack_device__()), value.ndim,
+                           _DLDataType(code, dtype.itemsize * 8, 1), self.shape, self.strides, 0)
+        self.managed = _DLManagedTensor(tensor, id(self), _dlpack_release)
+
+
+def _dlpack_capsule(value):
+    owner = _DLPackOwner(value)
+    ctypes.pythonapi.Py_IncRef(ctypes.py_object(owner))
+    try:
+        return _capsule_new(ctypes.addressof(owner.managed), b"dltensor", ctypes.cast(_dlpack_capsule_destructor, ctypes.c_void_p))
+    except BaseException:
+        ctypes.pythonapi.Py_DecRef(ctypes.py_object(owner))
+        raise
+
+
 def empty(shape, *, dtype=float32, device="cuda"):
-    shape = (shape,) if isinstance(shape, int) else tuple(shape)
-    tvm_ffi.core._set_class_tensor(Tensor)
-    return native("runtime.TVMTensorAllocWithScope")(
-        tvm_ffi.Shape(shape),
-        tvm_ffi.dtype(dtype),
-        _device(device),
-        None,
-    )
+    shape = (shape,) if isinstance(shape, (int, np.integer)) else tuple(shape)
+    if any((type(n) is not int and not isinstance(n, Integral)) or n < 0 for n in shape):
+        raise ValueError("Tensor dimensions must be nonnegative integers")
+    target = _device(device)
+    shape = tuple(map(int, shape))
+    return Tensor(_Allocation(math.prod(shape) * np.dtype(dtype).itemsize, target), shape, dtype)
 
 
 def tensor(values, *, dtype=None, device="cuda"):
@@ -296,7 +515,7 @@ def tensor(values, *, dtype=None, device="cuda"):
             raise TypeError("Tensor dtype conversion requires a device kernel")
         return empty(values.shape, dtype=values.dtype, device=device).copy_(values)
     values = np.asarray(values, dtype=dtype)
-    return empty(values.shape, dtype=values.dtype, device=device).copy_(values)
+    return empty(values.shape, dtype=values.dtype.name, device=device).copy_(values)
 
 
 def full(shape, value, *, dtype=float32, device="cuda"):
@@ -351,10 +570,7 @@ def cat(values, dim=0):
 
 
 def _device_attribute(target, kind):
-    # DeviceAttrKind comes from TVM runtime/device_api.h, not a vendor enum.
-    return native("runtime.GetDeviceAttr")(
-        target.dlpack_device_type(), target.index, kind
-    )
+    return int(_cuda(cudart.cudaDeviceGetAttribute, kind, target.index))
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,19 +588,16 @@ class DevicePropertiesData:
 @lru_cache(maxsize=None)
 def device_properties(device=None):
     target = _device("cuda" if device is None else device)
-    major, minor = map(int, _device_attribute(target, 4).split("."))
-    max_threads, shared_per_sm, shared_optin = native("vertex.device_residency")(
-        target.index
-    )
+    attr = cudart.cudaDeviceAttr
     return DevicePropertiesData(
-        major=major,
-        minor=minor,
-        max_threads_per_block=_device_attribute(target, 1),
-        shared_memory_per_block=_device_attribute(target, 3),
-        multi_processor_count=_device_attribute(target, 7),
-        max_threads_per_sm=max_threads,
-        shared_memory_per_sm=shared_per_sm,
-        shared_memory_per_block_optin=shared_optin,
+        major=_device_attribute(target, attr.cudaDevAttrComputeCapabilityMajor),
+        minor=_device_attribute(target, attr.cudaDevAttrComputeCapabilityMinor),
+        max_threads_per_block=_device_attribute(target, attr.cudaDevAttrMaxThreadsPerBlock),
+        shared_memory_per_block=_device_attribute(target, attr.cudaDevAttrMaxSharedMemoryPerBlock),
+        multi_processor_count=_device_attribute(target, attr.cudaDevAttrMultiProcessorCount),
+        max_threads_per_sm=_device_attribute(target, attr.cudaDevAttrMaxThreadsPerMultiProcessor),
+        shared_memory_per_sm=_device_attribute(target, attr.cudaDevAttrMaxSharedMemoryPerMultiprocessor),
+        shared_memory_per_block_optin=_device_attribute(target, attr.cudaDevAttrMaxSharedMemoryPerBlockOptin),
     )
 
 
@@ -392,31 +605,32 @@ _active = ContextVar("vertex_cuda_stream", default=None)
 
 
 class Stream:
-    device: tvm_ffi.Device
-    cuda_stream: int
-    _free: Callable[[tvm_ffi.Device, int], None]
-    owned: bool = False
-
-    def __init__(self, target="cuda", handle=None):
+    def __init__(self, target: str | Device = "cuda", handle=None):
         self.device = _device(target)
-        self._free = native("runtime.Device_StreamFree")
-        if handle is None:
-            self.cuda_stream = native("runtime.Device_StreamCreate")(self.device)
-            self.owned = True
-        else:
-            self.cuda_stream = handle
+        if self.device.kind != "cuda":
+            raise ValueError("CUDA streams require a CUDA device")
+        _cuda(cudart.cudaSetDevice, self.device.index)
+        self.owned = handle is None
+        self.cuda_stream = int(_cuda(cudart.cudaStreamCreate)) if handle is None else int(handle)
+        self.native_handle = cuda.CUstream(self.cuda_stream)
 
     def wait_stream(self, other):
-        native("runtime.Device_StreamSyncFromTo")(
-            self.device, other.cuda_stream, self.cuda_stream
-        )
+        if self is other:
+            return
+        event = _cuda(cudart.cudaEventCreateWithFlags, cudart.cudaEventDisableTiming)
+        try:
+            _cuda(cudart.cudaEventRecord, event, other.cuda_stream)
+            _cuda(cudart.cudaStreamWaitEvent, self.cuda_stream, event, 0)
+        finally:
+            _cuda(cudart.cudaEventDestroy, event)
 
     def synchronize(self):
-        native("runtime.Device_StreamSync")(self.device, self.cuda_stream)
+        _cuda(cudart.cudaStreamSynchronize, self.cuda_stream)
 
-    def __del__(self):
-        if self.owned:
-            self._free(self.device, self.cuda_stream)
+    def __del__(self, _destroy=cudart.cudaStreamDestroy):
+        if getattr(self, "owned", False):
+            _destroy(self.cuda_stream)
+
 
 
 @lru_cache(maxsize=1)
@@ -428,70 +642,174 @@ def current_stream():
     return _active.get() or default_stream()
 
 
+class BoundLaunch:
+    """Prepare immutable AOT arguments once and launch on the caller's CUDA stream."""
+
+    def __init__(self, kernel, *arguments):
+        function = cast("JitCompiledFunction", kernel)
+        self._arguments = arguments  # Own the tensor and pointer descriptors.
+        packed, self._adapters = function.generate_execution_args(*arguments, cuda.CUstream(0))
+        self._fixed = tuple(packed[:-1])
+        self._function = function
+        self._thread = local()
+
+    def _launch_args(self):
+        try:
+            return self._thread.launch
+        except AttributeError:
+            executor = self._function.to()
+            # CuTe export_to_c emits void** arguments ending in &stream and &cuda_status.
+            # A submitter may run concurrently with the same binding on another stream.
+            status = ctypes.c_int32()
+            argv = (ctypes.c_void_p * (len(self._fixed) + 2))(
+                *self._fixed, None, ctypes.addressof(status)
+            )
+            self._thread.launch = (executor.capi_func, argv, status)
+            return self._thread.launch
+
+    @classmethod
+    def from_arguments(cls, kernel, arguments):
+        """Bind now and refresh when a caller replaces a runtime argument."""
+        bound = cls(kernel, *arguments())
+
+        def submit():
+            nonlocal bound
+            values = arguments()
+            if values != bound._arguments:
+                bound = cls(kernel, *values)
+            bound()
+
+        return submit
+
+    def __call__(self) -> None:
+        invoke, argv, status = self._launch_args()
+        argv[-2] = current_stream().native_handle.getPtr()
+        invoke(argv)
+        if status.value:
+            from cutlass.base_dsl.runtime.cuda import create_cuda_runtime_error
+
+            raise create_cuda_runtime_error(status.value)
+
+    def with_handle(self, handle: int) -> None:
+        """Set the final int64 conditional handle for this launch."""
+        if not handle:
+            return self()
+        _, argv, _ = self._launch_args()
+        condition = ctypes.c_int64(handle)
+        original = argv[-3]
+        argv[-3] = ctypes.addressof(condition)
+        try:
+            self()
+        finally:
+            argv[-3] = original
+
+
 @contextmanager
 def stream(value):
     token = _active.set(value)
     try:
-        with tvm_ffi.use_raw_stream(value.device, value.cuda_stream):
-            yield
+        yield
     finally:
         _active.reset(token)
 
 
 def synchronize():
-    native("vertex.device_synchronize")()
+    _cuda(cudart.cudaDeviceSynchronize)
 
 
 def memory_info():
-    target = current_stream().device
-    # TVM: available global memory, total global memory. Do not cache free bytes.
-    return _device_attribute(target, 15), _device_attribute(target, 14)
+    return _cuda(cudart.cudaMemGetInfo)
 
 
 def profiler(start):
-    native("vertex.profiler")(start)
+    _cuda(cudart.cudaProfilerStart if start else cudart.cudaProfilerStop)
 
 
 def is_current_stream_capturing():
-    return native("vertex.stream_capturing")(current_stream().cuda_stream)
+    status = _cuda(cudart.cudaStreamIsCapturing, current_stream().cuda_stream)
+    return int(status) != int(cudart.cudaStreamCaptureStatus.cudaStreamCaptureStatusNone)
+
+
+@lru_cache(maxsize=1)
+def _graph_library():
+    from vertex_lab.aot.library import load_runtime
+
+    lib = load_runtime()[0]
+    lib.vertex_graph_create.restype = ctypes.c_void_p
+    lib.vertex_graph_destroy.argtypes = [ctypes.c_void_p]
+    lib.vertex_graph_begin.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+    lib.vertex_graph_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.vertex_graph_launch.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+    lib.vertex_conditional_handle.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_uint64)]
+    lib.vertex_conditional_begin.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+                                             ctypes.c_uint64, ctypes.POINTER(ctypes.c_int64)]
+    lib.vertex_conditional_end.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int]
+    return lib
+
+
+def _graph_check(error):
+    if error:
+        raise RuntimeError(f"CUDA graph operation failed: {error}")
+
+
+_capture_gc_lock = Lock()
+_capture_gc_users = 0
+_restore_gc = False
+
+
+@contextmanager
+def _suspend_capture_gc():
+    # A finalizer on a capturing thread may call cudaFree. GC is process-wide.
+    global _capture_gc_users, _restore_gc
+    with _capture_gc_lock:
+        if _capture_gc_users == 0:
+            _restore_gc = gc.isenabled()
+            gc.disable()
+        _capture_gc_users += 1
+    try:
+        yield
+    finally:
+        with _capture_gc_lock:
+            _capture_gc_users -= 1
+            if _capture_gc_users == 0 and _restore_gc:
+                gc.enable()
 
 
 class Graph:
-    """TVM-owned executable, retaining its capture stream and resources."""
-
-    stream: Stream
-    _begin: Callable[[int], None]
-    _end: Callable[[], None]
-    _abort: Callable[[], None]
-    _launch: Callable[[int], None]
+    """CUDA graph retaining its capture stream and resources."""
 
     def __init__(self):
         self.stream = Stream()
-        self._begin, self._end, self._abort, self._launch = native("vertex.graph")()
+        self._library = _graph_library()
+        self._graph = self._library.vertex_graph_create()
+        if not self._graph:
+            raise MemoryError("CUDA graph allocation failed")
+
+    def __del__(self):
+        graph = getattr(self, "_graph", None)
+        if graph:
+            self._library.vertex_graph_destroy(graph)
+            self._graph = None
 
     @contextmanager
     def capture(self):
         caller = current_stream()
         self.stream.wait_stream(caller)
-        collect = gc.isenabled()
-        gc.disable()
         try:
-            with stream(self.stream):
-                self._begin(self.stream.cuda_stream)
+            with _suspend_capture_gc(), stream(self.stream):
+                _graph_check(self._library.vertex_graph_begin(self._graph, self.stream.cuda_stream))
                 try:
                     yield
                 except BaseException:
-                    self._abort()
+                    self._library.vertex_graph_end(self._graph, 0)
                     raise
                 else:
-                    self._end()
+                    _graph_check(self._library.vertex_graph_end(self._graph, 1))
         finally:
             caller.wait_stream(self.stream)
-            if collect:
-                gc.enable()
 
     def replay(self):
-        self._launch(current_stream().cuda_stream)
+        _graph_check(self._library.vertex_graph_launch(self._graph, current_stream().cuda_stream))
 
 
 class ConditionalMode(Enum):
@@ -501,20 +819,22 @@ class ConditionalMode(Enum):
 
 @contextmanager
 def conditional(kind: ConditionalMode, capture_stream, prepare=None):
-    """Append a device-controlled conditional body through the TVM backend."""
+    """Append a device-controlled CUDA conditional body."""
+    library = _graph_library()
     parent = current_stream().cuda_stream
-    handle = native("vertex.conditional_handle")(parent)
+    handle = ctypes.c_uint64()
+    _graph_check(library.vertex_conditional_handle(parent, ctypes.byref(handle)))
     if prepare is not None:
-        prepare(handle)
-    node = native("vertex.conditional_begin")(
-        kind.value, parent, capture_stream.cuda_stream, handle
-    )
+        prepare(handle.value)
+    node = ctypes.c_int64()
+    _graph_check(library.vertex_conditional_begin(kind.value, parent, capture_stream.cuda_stream,
+                                                  handle.value, ctypes.byref(node)))
     success = False
     try:
         with stream(capture_stream):
-            yield handle
+            yield handle.value
         success = True
     finally:
-        native("vertex.conditional_end")(
-            parent, capture_stream.cuda_stream, node, success
-        )
+        error = library.vertex_conditional_end(parent, capture_stream.cuda_stream, node.value, int(success))
+        if success:
+            _graph_check(error)

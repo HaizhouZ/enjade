@@ -3,1501 +3,1021 @@
 from __future__ import annotations
 
 
-from functools import partialmethod
-
 from vertex_lab.model.body_math import quaternion_matrix
 
-import tilelang.language as T
+import cutlass
+from cutlass import cute
+from cutlass.utils import SmemAllocator
 
-from vertex_lab.aot.declarations import export_methods, variants
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import sym_index
 from vertex_lab.common.views import local_arrays, view
-from vertex_lab.contact.response import projected_force, normal_complementarity, project_recovered_force
+from vertex_lab.contact.response import projected_force, project_recovered_force
 from vertex_lab.contact.geometry import transform_point
 from vertex_lab.model.affine import joint_work_correction, orthogonality_correction
 
 
-
-# Gauss 4 + Gauss 8, mapped to [0, 1]; initialization constants only.
-
-
+import cuda.bindings.driver as cuda
+from cutlass.cute.runtime import make_fake_stream
 
 
-class TrialLineSearchAlgo:
-    """One world-owned search; Simulation schedules independent worlds on GPU streams."""
-
-
-
-
-
-
-
-    @partialmethod
-    @T.macro
-    def accepts_work(self, work, slope, amount, error=0.0):
-        """Armijo with the available quadrature error estimate, not an exact certificate."""
-        return (
-            slope < 0
-            and T.isfinite(slope)
-            and T.isfinite(work)
-            and error >= 0
-            and T.isfinite(T.cast(error, work.dtype))
-            and work + error <= 1e-4 * amount * slope
-            and error <= 0.01 * T.max(-work, T.cast(1e-14, work.dtype))
-        )
-
-    @partialmethod
-    @T.macro
-    def unit_interval(self, value):
-        return T.max(T.float32(0), T.min(T.float32(1), value))
-
-    @partialmethod
-    @T.macro
-    def interval_work(self, c, start, width):
-        # Normal projection and normal damping are affine on each split interval.
-        middle = T.float32(start + 0.5 * width)
-        depth = c[0] - c[1] * middle
-        normal = T.max(
-            T.float32(0),
-            c[2] + c[3] * (depth - T.if_then_else(depth >= 0, c[4], T.float32(0))),
-        )
-        slip = c[5] + c[1] * middle
-        value = T.alloc_var("float32", init=-T.float32(normal * c[1]))
-        if normal > 0:
-            if slip < 0:
-                value += T.float32(c[6] * slip * c[1])
-            if c[7] > 0:
-                maximum = (
-                    c[8]
-                    + middle * (2 * c[9] + middle * c[10])
-                    - c[7] * c[7] * normal * normal
-                )
-                if maximum <= 0:
-                    value -= c[11] + c[12] * middle
-                else:
-                    first, last = T.float32(start), T.float32(start + width)
-                    r0 = T.sqrt(
-                        T.max(T.float32(0), c[8] + first * (2 * c[9] + first * c[10]))
-                    )
-                    r1 = T.sqrt(
-                        T.max(T.float32(0), c[8] + last * (2 * c[9] + last * c[10]))
-                    )
-                    if c[10] > 0 and c[3] > 0 and r0 + r1 > 0:
-                        speed = T.sqrt(c[10])
-                        u0, u1 = (
-                            (c[9] + c[10] * first) / speed,
-                            (c[9] + c[10] * last) / speed,
-                        )
-                        perpendicular = T.max(T.float32(0), c[8] - c[9] * c[9] / c[10])
-                        norm_integral = T.alloc_var("float32", init=0)
-                        sign = T.alloc_var("float32", init=1)
-                        ratio = T.alloc_var("float32", init=0)
-                        if u0 * u1 >= 0:
-                            sign = T.if_then_else(
-                                u0 + u1 >= 0, T.float32(1), T.float32(-1)
-                            )
-                            ratio = (T.abs(u1) + r1) / T.max(
-                                T.abs(u0) + r0, T.float32(1e-30)
-                            )
-                        else:
-                            ratio = (
-                                (T.abs(u0) + r0)
-                                * (T.abs(u1) + r1)
-                                / T.max(perpendicular, T.float32(1e-30))
-                            )
-                        logarithm = sign * T.log(T.max(ratio, T.float32(1e-30)))
-                        norm_integral = (
-                            (u1 * r1 - u0 * r0) + perpendicular * logarithm
-                        ) / (2 * speed)
-                        difference = (
-                            T.float32(width)
-                            * (2 * c[9] + c[10] * (first + last))
-                            / (r0 + r1)
-                        )
-                        friction_work = (
-                            c[7]
-                            / c[3]
-                            * (
-                                normal * difference
-                                - c[3]
-                                * c[1]
-                                * (T.float32(width) * (r0 + r1) * 0.5 - norm_integral)
-                            )
-                        )
-                        value += friction_work / T.float32(width)
-                    elif c[8] > 0:
-                        value -= c[7] * normal * (c[11] + c[12] * middle) / T.sqrt(c[8])
-        return width * value
-
-    @partialmethod
-    @T.macro
-    def prepare_contact(
-        self,
-        x,
-        d,
-        prior,
-        normal,
-        state,
-        stiffness,
-        friction,
-        damping,
-        depth_bias,
-        prior_depth,
-        initial,
-        hessian,
-        episode,
-        output,
-        form=0,
-        compliance=0.0,
-        tangent_compliance=None,
-    ):
-        c = output
-        linear = T.alloc_var("float32", init=0)
-        quadratic = T.alloc_var("float32", init=0)
-        needed = T.alloc_var("int32", init=0)
-        output[13], output[22] = 0, 1
-        for k in T.unroll(1, 9):
-            output[13 + k] = 1
-        for i in T.unroll(13):
-            c[i] = 0
-        c[0], c[3], c[4] = depth_bias, stiffness, prior_depth
-        c[6], c[7] = damping, friction
-        for k in T.unroll(3):
-            c[0] -= normal[k] * x[k]
-            c[1] += normal[k] * d[k]
-            c[2] += normal[k] * state[k]
-            c[5] += normal[k] * (x[k] - prior[k])
-            linear += T.float32(initial[k]) * d[k]
-            for j in T.unroll(3):
-                quadratic += T.float32(d[k]) * hessian[k, j] * d[j]
-                # Test the whole segment: zero force now must not suppress later activation.
-        needed = T.int32(
-            c[2] + c[3] * (T.max(c[0], c[0] - c[1]) + T.max(T.float32(0), -c[4])) > 0
-        )
-        if form != 0:
-            needed = T.int32(compliance > 0)
-        if needed != 0:
-            for k in T.unroll(3):
-                a = (
-                    state[k]
-                    - normal[k] * c[2]
-                    - stiffness * (x[k] - prior[k] - normal[k] * c[5])
-                )
-                b = -stiffness * (d[k] - normal[k] * c[1])
-                c[8] += a * a
-                c[9] += a * b
-                c[10] += b * b
-                c[11] += a * d[k]
-                c[12] += b * d[k]
-            if form == 0:
-                normal0 = c[2] + c[3] * (
-                    c[0] - T.if_then_else(c[0] >= 0, c[4], T.float32(0))
-                )
-                normal1 = c[2] + c[3] * (
-                    c[0] - c[1] - T.if_then_else(c[0] - c[1] >= 0, c[4], T.float32(0))
-                )
-                same_depth = (c[0] >= 0 and c[0] - c[1] >= 0) or (
-                    c[0] < 0 and c[0] - c[1] < 0
-                )
-                same_damping = (
-                    c[6] == 0
-                    or (c[5] >= 0 and c[5] + c[1] >= 0)
-                    or (c[5] < 0 and c[5] + c[1] < 0)
-                )
-                qa = c[10] - c[7] * c[7] * (normal1 - normal0) * (normal1 - normal0)
-                qb = 2 * (c[9] - c[7] * c[7] * normal0 * (normal1 - normal0))
-                qc = c[8] - c[7] * c[7] * normal0 * normal0
-                maximum = T.alloc_var("float32", init=T.max(qc, qc + qb + qa))
-                if qa < 0:
-                    top = self.unit_interval(-qb / (2 * qa))
-                    maximum = T.max(maximum, qc + top * (qb + top * qa))
-                if (
-                    normal0 > 0
-                    and normal1 > 0
-                    and same_depth
-                    and same_damping
-                    and (c[7] == 0 or maximum < -1e-6 * T.max(c[8], T.float32(1e-30)))
-                ):
-                    # The force is affine and its published Gram is exact on the whole segment.
-                    needed, linear, quadratic = 0, 0, 0
-                if needed != 0:
-                    if T.abs(c[1]) > 1e-30:
-                        shift = T.float32(c[2]) / T.max(T.float32(c[3]), T.float32(1e-30))
-                        output[14] = self.unit_interval(T.float32(c[0]) / c[1])
-                        output[15] = self.unit_interval((T.float32(c[0]) + shift) / c[1])
-                        output[16] = self.unit_interval(
-                            (T.float32(c[0]) - c[4] + shift) / c[1]
-                        )
-                        output[17] = self.unit_interval(-T.float32(c[5]) / c[1])
-                        # Split both normal affine branches at the Coulomb cone intersections.
-                    slope = -c[3] * c[1]
-                    cone_a = c[10] - c[7] * c[7] * slope * slope
-                    for branch in T.unroll(2):
-                        origin = c[2] + c[3] * (c[0] - T.float32(branch) * c[4])
-                        cone_b = 2 * (c[9] - c[7] * c[7] * origin * slope)
-                        cone_c = c[8] - c[7] * c[7] * origin * origin
-                        discriminant = cone_b * cone_b - 4 * cone_a * cone_c
-                        if cone_a != 0 and discriminant >= 0:
-                            root = -0.5 * (
-                                cone_b
-                                + T.if_then_else(cone_b >= 0, T.float32(1), T.float32(-1))
-                                * T.sqrt(discriminant)
-                            )
-                            output[18 + 2 * branch] = self.unit_interval(root / cone_a)
-                            if root != 0:
-                                output[19 + 2 * branch] = self.unit_interval(cone_c / root)
-                        elif cone_a == 0 and cone_b != 0:
-                            output[18 + 2 * branch] = self.unit_interval(-cone_c / cone_b)
-                    for sweep in T.unroll(8):
-                        for j in T.unroll(1, 8):
-                            low = T.min(output[13 + j], output[14 + j])
-                            high = T.max(output[13 + j], output[14 + j])
-                            output[13 + j], output[14 + j] = low, high
-        if output.shape[0] > 26:
-            output[26], output[27] = T.float32(form), compliance
-        if output.shape[0] >= 42:
-            for k in T.unroll(3):
-                output[28+k],output[31+k] = normal[k],state[k]
-                output[34+k],output[37+k] = x[k]-prior[k],d[k]
-            for j in T.unroll(2):
-                output[40+j] = tangent_compliance[j] if tangent_compliance is not None else 0.0
-        output[23], output[24], output[25] = linear, quadratic, episode
-        return needed != 0 or linear != 0 or quadratic != 0
-
-    @partialmethod
-    @T.macro
-    def score_contact(self, coefficients, amount):
-        c = coefficients
-        value = T.alloc_var("float32", init=0)
-        for interval in T.serial(9):
-            first, last = coefficients[13 + interval], coefficients[14 + interval]
-            width = T.min(amount, last) - T.min(amount, first)
-            if width > 0:
-                value += self.interval_work(c, first, width)
-        return (
-            coefficients[25] * value
-            + amount * coefficients[23]
-            - 0.5 * amount * amount * coefficients[24]
-        )
-
-    @partialmethod
-    @T.macro
-    def complementarity_work(self, c, amount, result):
-        # Keep the current force-work merit; only its selected normal law changes.
-        # Split the depth-offset and damping kinks before existing Gauss 4/8.
-        cuts = T.alloc_local((4,), "float32")
-        cuts[0], cuts[3] = 0.0, amount
-        cuts[1], cuts[2] = amount, amount
-        if T.abs(c[1]) > 1e-30:
-            cuts[1] = T.max(T.float32(0), T.min(amount, c[0] / c[1]))
-            cuts[2] = T.max(T.float32(0), T.min(amount, -c[5] / c[1]))
-        lo, hi = T.min(cuts[1], cuts[2]), T.max(cuts[1], cuts[2])
-        cuts[1], cuts[2] = lo, hi
-        coarse = T.alloc_var("float32", init=0)
-        fine = T.alloc_var("float32", init=0)
-        row = T.alloc_local((6,), "float32")
-        for interval in T.serial(3):
-            width = cuts[interval + 1] - cuts[interval]
-            if width > 0 and c[27] > 0:
-                for sample in T.serial(12):
-                    t = cuts[interval] + width * self.quadrature[sample, 0]
-                    depth = c[0] - c[1] * t
-                    gap = -T.if_then_else(depth < 0, depth, depth - c[4])
-                    normal_complementarity(gap, T.max(c[2], T.float32(0)), c[27], c[26] == 2, row)
-                    normal = T.max(row[0], T.float32(0))
-                    slip = c[5] + c[1] * t
-                    value = T.alloc_var("float32", init=-normal * c[1])
-                    if normal > 0:
-                        if slip < 0:
-                            value += c[6] * slip * c[1]
-                        norm = T.sqrt(T.max(T.float32(0), c[8] + t * (2 * c[9] + t * c[10])))
-                        scale = T.min(T.float32(1), c[7] * normal / T.max(norm, T.float32(1e-30)))
-                        value -= scale * (c[11] + t * c[12])
-                    if c[26] == 2:
-                        normal_vector = T.alloc_local((3,), "float32")
-                        physical_history = T.alloc_local((3,), "float32")
-                        sample_slip = T.alloc_local((3,), "float32")
-                        sample_force = T.alloc_local((3,), "float32")
-                        st = T.alloc_local((2,), "float32")
-                        for k in T.unroll(3):
-                            normal_vector[k],physical_history[k] = c[28+k],c[31+k]
-                            sample_slip[k] = c[34+k]+t*c[37+k]
-                        st[0],st[1] = c[40],c[41]
-                        projected_force(normal_vector,sample_slip,physical_history,depth,c[4],c[3],c[7],sample_force,2,c[27],st)
-                        physical_normal = project_recovered_force(normal_vector,c[7],sample_force)
-                        value = 0.0
-                        for k in T.unroll(3):
-                            value -= sample_force[k]*c[37+k]
-                        if physical_normal > 0 and slip < 0:
-                            value += c[6]*slip*c[1]
-                    weighted = width * self.quadrature[sample, 1] * value
-                    if sample < 4:
-                        coarse += weighted
-                    else:
-                        fine += weighted
-        result[0] = c[25] * fine + amount * c[23] - 0.5 * amount * amount * c[24]
-        result[1] = c[25] * T.abs(fine - coarse)
-
-    @partialmethod
-    @T.macro
-    def score_chunk(self, payload, needed, parameters, count, accumulator):
-        tid = T.get_thread_binding()
-        if tid == 0:
-            count[0] = 0
-        T.sync_threads()
-        mask = T.ballot_sync(needed)
-        base = T.alloc_var("int32", init=0)
-        if tid % 32 == 0:
-            base = T.atomic_add(count[0], T.popcount(mask), return_prev=True)
-        base = T.shfl_sync(base, 0)
-        rank = T.popcount(mask & ((T.uint32(1) << (tid % 32)) - T.uint32(1)))
-        if needed:
-            for k in T.unroll(42):
-                parameters[k, base + rank] = payload[k]
-        T.sync_threads()
-        for chunk in T.serial(T.ceildiv(count[0], 8)):
-            row = 8 * chunk + tid // 16
-            if row < count[0] and tid % 16 < 9:
-                coefficients = T.alloc_local((42,), "float32")
-                for k in T.unroll(42):
-                    coefficients[k] = parameters[k, row]
-                amount = T.float32(1) / T.float32(1 << (tid % 16))
-                if coefficients[26] == 0:
-                    accumulator[0] += T.cast(self.score_contact(coefficients, amount), accumulator.dtype)
-                else:
-                    integral = T.alloc_local((2,), "float32")
-                    self.complementarity_work(coefficients, amount, integral)
-                    accumulator[0] += T.cast(integral[0], accumulator.dtype)
-                    accumulator[1] += T.cast(integral[1], accumulator.dtype)
-        T.sync_threads()
-
-    def _terms_native(self, mixed, body_dofs, has_joints, pure_rigid):
-        self._aot_prune_unused = True
-        from tvm.tirx import Var
-        from vertex_lab.assembly.data import PlaneStateData
-        from vertex_lab.contact.data import ContactHistoryData
-        from vertex_lab.model.body import RigidBodyStateData
-        from vertex_lab.model.joint import JointData
-        from vertex_lab.solver.data import AssemblyData, IntegrationData
-
-        n, cap, fields, planes, pf = T.dynamic("n cap fields planes pf")
-        nodes, bodies, ni, channels = T.dynamic("nodes bodies ni channels")
-        joints, plane_vertices, proxies = T.dynamic("joints plane_vertices proxies")
-        nf = T.dynamic("nf")
-        blocks = T.dynamic("blocks")
-        if mixed:
-            self.integration = IntegrationData(
-                integers=T.Tensor((1, ni), "int32"),
-                scalars=T.Tensor((1, nf), "float32"),
-                trial=T.Tensor((1, n, 3), "float32"),
-                status=T.Tensor((1, 3), "int32"),
-            )
-        else:
-            self.integration = IntegrationData(
-                integers=T.Tensor((1, ni), "int32"),
-                scalars=T.Tensor((1, nf), "float32"),
-                trial=T.Tensor((1, n, 3), "float32"),
-                status=T.Tensor((1, 3), "int32"),
-            )
-        self.assembly = AssemblyData(rhs=T.Tensor((3 * nodes if mixed else 3 * n,), "float32"))
-        self.direction = T.Tensor((n, 3), "float32")
-        self.assembly.residual = T.Tensor((nodes if mixed else n, 3, 1), "float32")
-        self.plane = PlaneStateData.native(1, n, planes, fields=pf, previous=False)
-        self.history = ContactHistoryData.__new__(ContactHistoryData)
-        self.history.data = T.Tensor((1, fields, cap), "float32")
-        self.history.state = T.Tensor((1, cap, 8), "float32")
-        self.history.rows = T.Tensor((1, cap), "int32")
-        self.inputs = T.Tensor((1, cap, 20), "float32")
-        self.contact_compliance = T.Tensor((1, cap), "float32")
-        self.contact_tangent_compliance = T.Tensor((1,cap,2), "float32")
-        self.contact_area_weight = T.Tensor((T.dynamic("area_worlds"), T.dynamic("area_capacity")), "float32")
-        self.quadrature = T.Tensor((12, 2), "float32")
-        self.old_q_offset = Var("old_q_offset", "int32")
-        self.work = T.Tensor(
-            (blocks, 19), "float32" if body_dofs == 12 or pure_rigid else "float64"
-        )
-        if mixed:
-            body = RigidBodyStateData.native_motion(1, bodies, body_dofs)
-            self.body = body
-            body.plane_tangent = T.Tensor((1, plane_vertices, channels), "float32")
-            self.assembly.displacement = T.Tensor((nodes, 3, 1), "float32")
-        if body_dofs == 12:
-            body.direction = T.Tensor((1, bodies, 12), "float32")
-            body.points = T.Tensor((proxies, 3, 1), "float32")
-            body.parameters = T.Tensor((1, bodies, 11), "float32")
-        if has_joints:
-            self.joint_data = JointData.__new__(JointData)
-            self.joint_data.ids = T.Tensor((joints, 3), "int32")
-            self.joint_data.frames = T.Tensor((1, joints, 2, 7), "float32")
-            self.joint_data.params = T.Tensor((1, joints, 3), "float32")
-            self.joint_data.control = T.Tensor((1, joints, 5), "float32")
-            self.joint_data.response = T.Tensor((1, joints, 13), "float32")
-            self.dt = Var("dt", "float32")
-
-    @partialmethod
-    @T.macro
-    def load_material_point(self, vertex, result):
-        body = self.body
-        nodes = self.assembly.displacement.shape[0]
-        for k in T.unroll(3):
-            result[k] = body.points[vertex - (nodes - 4 * body.trial.shape[1]), k, 0]
-
-    @partialmethod
-    @T.macro
-    def point_direction(self, owner, vertex, point, result, material):
-        body = self.body
-        direction, displacement = self.direction, self.assembly.displacement
-        for k in T.unroll(3):
-            result[k] = 0
-            if owner < 0:
-                result[k] = direction[vertex, k]
-            elif body.trial.shape[2] == 12:
-                result[k] = body.direction[0, owner, k]
-                for j in T.unroll(3):
-                    result[k] += body.direction[0, owner, 3 + 3 * j + k] * material[j]
-            else:
-                a, b = (k + 1) % 3, (k + 2) % 3
-                node = displacement.shape[0] - 2 * body.trial.shape[1] + 2 * owner
-                result[k] = (
-                    displacement[node, k, 0]
-                    + displacement[node + 1, a, 0]
-                    * (point[b] - body.trial[0, owner, b])
-                    - displacement[node + 1, b, 0]
-                    * (point[a] - body.trial[0, owner, a])
-                )
-
-    @variants(
-        (False, 6, False, False),
-        (True, 6, False, False),
-        (True, 6, False, True),
-        (True, 12, False, False),
-        (True, 12, True, False),
-        policy="grouped_jit",
-        state=_terms_native,
-        bind=True,
-        selected=True,
+@cute.jit
+def accepts_work(work, slope, amount, error=0.0):
+    """Armijo with the available quadrature error estimate, not an exact certificate."""
+    return (
+        slope < 0
+        and cute.math.isfinite(slope)
+        and cute.math.isfinite(work)
+        and error >= 0
+        and cute.math.isfinite(work.dtype(error))
+        and work + error <= 1e-4 * amount * slope
+        and error <= 0.01 * max(-work, work.dtype(1e-14))
     )
-    def terms(self, mixed, body_dofs, has_joints, pure_rigid):
-        affine = body_dofs == 12
-        dtype = "float32" if affine or pure_rigid else "float64"
-        scalar = T.float32 if affine or pure_rigid else T.float64
-        n = self.integration.trial.shape[1]
-        history = self.history
-        cap = history.rows.shape[1]
-        plane = self.plane
-        planes = plane.state.shape[0]
-        pf = plane.state.shape[2]
-        fields = history.data.shape[1]
-        contact_blocks = 128
-        rigid_body = self.body if mixed else None
-        nodes = self.assembly.displacement.shape[0] if mixed else n
-        bodies = rigid_body.trial.shape[1] if mixed else 0
-        joints = self.joint_data.ids.shape[0] if has_joints else 0
-        vector_blocks = (
-            (T.max(nodes, bodies + joints) + 127) // 128
-            if affine
-            else (nodes + 127) // 128
-        )
-        plane_blocks = (planes * n + 31) // 32
-        blocks = self.work.shape[0]
-        integration = self.integration
-        Q = view(integration.trial, (n, 3))
-        D = self.direction
-        Rhs = self.assembly.rhs
-        Residual = view(self.assembly.residual, (3 * nodes,))
-        PlaneValues = view(plane.state, (planes, n, pf))
-        Active = view(plane.active, (planes, n))
-        Depth = view(plane.depth, (planes, n))
-        Table = view(plane.table, (planes, 22))
-        Rows = view(history.rows, (cap,))
-        Data = view(history.data, (fields, cap))
-        State = view(history.state, (cap, 8))
-        Inputs = view(self.inputs, (cap, 20))
-        Count = view(integration.status, (3,))
-        Prior = view(integration.scalars, (n, 3), offset=self.old_q_offset)
-        if mixed:
-            I = view(integration.integers, integration.integers.shape[1:])
-            Pose = view(rigid_body.trial, rigid_body.trial.shape[1:])
-            SolverD = view(self.assembly.displacement, (nodes, 3))
-            PlaneTangent = view(
-                rigid_body.plane_tangent, rigid_body.plane_tangent.shape[1:]
+
+
+@cute.jit
+def prepare_contact(
+    x,
+    d,
+    prior,
+    normal,
+    state,
+    friction,
+    damping,
+    depth_bias,
+    initial,
+    hessian,
+    episode,
+    output,
+    form,
+    compliance,
+    tangent_compliance,
+):
+    c = output
+    linear = cutlass.Float32(0)
+    quadratic = cutlass.Float32(0)
+    for i in cutlass.range_constexpr(42):
+        c[i] = 0.0
+    c[0] = depth_bias
+    c[6], c[7] = damping, friction
+    for k in cutlass.range_constexpr(3):
+        c[0] -= normal[k] * x[k]
+        c[1] += normal[k] * d[k]
+        c[5] += normal[k] * (x[k] - prior[k])
+        linear += cutlass.Float32(initial[k]) * d[k]
+        for j in cutlass.range_constexpr(3):
+            quadratic += cutlass.Float32(d[k]) * hessian[k, j] * d[j]
+    output[26], output[27] = cutlass.Float32(form), compliance
+    for k in cutlass.range_constexpr(3):
+        output[28+k], output[31+k] = normal[k], state[k]
+        output[34+k], output[37+k] = x[k]-prior[k], d[k]
+    for j in cutlass.range_constexpr(2):
+        output[40+j] = tangent_compliance[j]
+    output[23], output[24], output[25] = linear, quadratic, episode
+    return compliance > 0 or linear != 0 or quadratic != 0
+
+
+@cute.jit
+def complementarity_work(arg_quadrature: cute.Tensor, c, amount, result):
+    # Keep the current force-work merit; only its selected normal law changes.
+    # Split at zero geometric gap and zero normal slip before existing Gauss 4/8.
+    cuts = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+    cuts[0], cuts[3] = 0.0, amount
+    cuts[1], cuts[2] = amount, amount
+    if abs(c[1]) > 1e-30:
+        cuts[1] = max(cutlass.Float32(0), min(amount, c[0] / c[1]))
+        cuts[2] = max(cutlass.Float32(0), min(amount, -c[5] / c[1]))
+    lo, hi = min(cuts[1], cuts[2]), max(cuts[1], cuts[2])
+    cuts[1], cuts[2] = lo, hi
+    coarse = cutlass.Float32(0)
+    fine = cutlass.Float32(0)
+    for interval in range(3):
+        width = cuts[interval + 1] - cuts[interval]
+        if width > 0 and c[27] > 0:
+            for sample in range(12):
+                t = cuts[interval] + width * arg_quadrature[sample, 0]
+                depth = c[0] - c[1] * t
+                slip = c[5] + c[1] * t
+                normal_vector = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                physical_history = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                sample_slip = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                sample_force = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+                for k in cutlass.range_constexpr(3):
+                    normal_vector[k],physical_history[k] = c[28+k],c[31+k]
+                    sample_slip[k] = c[34+k]+t*c[37+k]
+                st[0],st[1] = c[40],c[41]
+                projected_force(normal_vector,sample_slip,physical_history,depth,c[7],sample_force,c[26],c[27],st)
+                physical_normal = project_recovered_force(normal_vector,c[7],sample_force)
+                value = 0.0
+                for k in cutlass.range_constexpr(3):
+                    value -= sample_force[k]*c[37+k]
+                if physical_normal > 0 and slip < 0:
+                    value += c[6]*slip*c[1]
+                weighted = width * arg_quadrature[sample, 1] * value
+                if sample < 4:
+                    coarse += weighted
+                else:
+                    fine += weighted
+    result[0] = c[25] * fine + amount * c[23] - 0.5 * amount * amount * c[24]
+    result[1] = c[25] * abs(fine - coarse)
+
+
+@cute.jit
+def score_chunk(arg_quadrature: cute.Tensor, payload, needed, parameters, count, accumulator):
+    tid = cute.arch.thread_idx()[0]
+    if tid == 0:
+        count[0] = count.element_type(0)
+    cute.arch.sync_threads()
+    mask = cute.arch.vote_ballot_sync(needed)
+    base = cutlass.Int32(0)
+    if tid % 32 == 0:
+        base = cute.arch.atomic_add(count.iterator + (0) * cute.get(count.stride, mode=[0]), cute.arch.popc(mask))
+    base = cute.arch.shuffle_sync(base, 0)
+    rank = cute.arch.popc(mask & ((cutlass.Uint32(1) << (tid % 32)) - cutlass.Uint32(1)))
+    if needed:
+        for k in cutlass.range_constexpr(42):
+            parameters[k, base + rank] = payload[k]
+    cute.arch.sync_threads()
+    for chunk in range(cute.ceil_div(count[0], 8)):
+        row = 8 * chunk + tid // 16
+        if row < count[0] and tid % 16 < 9:
+            coefficients = cute.make_rmem_tensor(cute.make_layout((42,)), cutlass.Float32)
+            for k in cutlass.range_constexpr(42):
+                coefficients[k] = parameters[k, row]
+            amount = cutlass.Float32(1) / cutlass.Float32(1 << (tid % 16))
+            integral = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+            complementarity_work(arg_quadrature, coefficients, amount, integral)
+            accumulator[0] += accumulator.dtype(integral[0])
+            accumulator[1] += accumulator.dtype(integral[1])
+    cute.arch.sync_threads()
+
+
+@cute.jit
+def load_material_point(arg_assembly_displacement: cute.Tensor, arg_body_points: cute.Tensor, arg_body_trial: cute.Tensor, vertex, result):
+    assert arg_body_points is not None
+    nodes = cute.size(arg_assembly_displacement, mode=[0])
+    for k in cutlass.range_constexpr(3):
+        result[k] = arg_body_points[vertex - (nodes - 4 * cute.size(arg_body_trial, mode=[1])), k, 0]
+
+
+@cute.jit
+def point_direction(body_dofs: cutlass.Constexpr, arg_assembly_displacement: cute.Tensor, arg_body_direction: cute.Tensor | None, arg_body_trial: cute.Tensor, arg_direction: cute.Tensor, owner, vertex, point, result, material):
+    direction, displacement = arg_direction, arg_assembly_displacement
+    for k in cutlass.range_constexpr(3):
+        result[k] = result.element_type(0)
+        if owner < 0:
+            result[k] = direction[vertex, k]
+        elif cutlass.const_expr(body_dofs == 12):
+            assert arg_body_direction is not None
+            result[k] = arg_body_direction[0, owner, k]
+            for j in cutlass.range_constexpr(3):
+                result[k] += arg_body_direction[0, owner, 3 + 3 * j + k] * material[j]
+        else:
+            a, b = (k + 1) % 3, (k + 2) % 3
+            node = cute.size(displacement, mode=[0]) - 2 * cute.size(arg_body_trial, mode=[1]) + 2 * owner
+            result[k] = (
+                displacement[node, k, 0]
+                + displacement[node + 1, a, 0]
+                * (point[b] - arg_body_trial[0, owner, b])
+                - displacement[node + 1, b, 0]
+                * (point[a] - arg_body_trial[0, owner, a])
             )
 
-        if affine:
-            BodyDirection = view(rigid_body.direction, (bodies, 12))
-            BodyParameters = view(rigid_body.parameters, (bodies, 11))
-            if has_joints:
-                joint_data = self.joint_data
-                Ids = joint_data.ids
-                Frames = view(joint_data.frames, (joints, 2, 7))
-                JointParameters = view(joint_data.params, (joints, 3))
-                Control = view(joint_data.control, (joints, 5))
-                Response = view(joint_data.response, (joints, 13))
 
-        with T.Kernel(blocks, threads=128) as block:
-            tid = T.get_thread_binding()
-            values = T.alloc_local((10,), dtype)
-            for k in T.unroll(10):
-                values[k] = 0
-            payload = T.alloc_local((42,), "float32")
-            parameters = T.alloc_shared((42, 128), "float32")
-            count = T.alloc_shared((1,), "int32")
-            scratch = T.alloc_shared((128,), dtype)
-            accumulator = T.alloc_local((2,), dtype)
-            accumulator[0], accumulator[1] = 0, 0
-            needed = T.alloc_var("bool", init=False)
-            if block < vector_blocks:
-                vertex = block * 128 + tid
-                if vertex < nodes:
-                    linear = T.alloc_var(dtype, init=0)
-                    quadratic = T.alloc_var(dtype, init=0)
-                    for k in T.unroll(3):
-                        row = 3 * vertex + k
-                        direction = SolverD[vertex, k] if mixed else (D)[vertex, k]
-                        linear -= scalar(Rhs[row]) * direction
-                        quadratic += (
-                            0.5 * scalar(direction) * (scalar(Rhs[row]) - Residual[row])
+@cute.kernel
+def _terms(mixed: cutlass.Constexpr, body_dofs: cutlass.Constexpr, has_joints: cutlass.Constexpr, pure_rigid: cutlass.Constexpr, arg_assembly_displacement: cute.Tensor | None, arg_assembly_residual: cute.Tensor, arg_assembly_rhs: cute.Tensor, arg_body_direction: cute.Tensor | None, arg_body_parameters: cute.Tensor | None, arg_body_plane_tangent: cute.Tensor | None, arg_body_points: cute.Tensor | None, arg_body_prior: cute.Tensor | None, arg_body_trial: cute.Tensor | None, arg_contact_area_weight: cute.Tensor, arg_contact_compliance: cute.Tensor, arg_contact_tangent_compliance: cute.Tensor, arg_direction: cute.Tensor, arg_history_data: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_state: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_joint_data_control: cute.Tensor | None, arg_joint_data_frames: cute.Tensor | None, arg_joint_data_ids: cute.Tensor | None, arg_joint_data_params: cute.Tensor | None, arg_joint_data_response: cute.Tensor | None, arg_plane_active: cute.Tensor, arg_plane_compliance: cute.Tensor, arg_plane_depth: cute.Tensor, arg_plane_state: cute.Tensor, arg_plane_table: cute.Tensor, arg_plane_tangent_compliance: cute.Tensor, arg_quadrature: cute.Tensor, arg_work: cute.Tensor, dt: cutlass.Float32):
+    if cutlass.const_expr(mixed):
+        assert arg_assembly_displacement is not None
+        assert arg_body_trial is not None
+        assert arg_body_prior is not None
+        assert arg_body_plane_tangent is not None
+    if cutlass.const_expr(body_dofs == 12):
+        assert arg_body_direction is not None
+        assert arg_body_parameters is not None
+        assert arg_body_points is not None
+    if cutlass.const_expr(has_joints):
+        assert arg_joint_data_control is not None
+        assert arg_joint_data_frames is not None
+        assert arg_joint_data_ids is not None
+        assert arg_joint_data_params is not None
+        assert arg_joint_data_response is not None
+    assert arg_plane_compliance is not None
+    assert arg_plane_tangent_compliance is not None
+    affine = cutlass.const_expr(body_dofs == 12)
+    dtype = cutlass.Float32 if affine or pure_rigid else cutlass.Float64
+    scalar = cutlass.Float32 if affine or pure_rigid else cutlass.Float64
+    n = cute.size(arg_integration_trial, mode=[1])
+    cap = cute.size(arg_history_rows, mode=[1])
+    planes = cute.size(arg_plane_state, mode=[0])
+    pf = cute.size(arg_plane_state, mode=[2])
+    fields = cute.size(arg_history_data, mode=[1])
+    contact_blocks = 128
+    nodes = cute.size(arg_assembly_displacement, mode=[0]) if mixed else n
+    bodies = cute.size(arg_body_trial, mode=[1]) if mixed else 0
+    joints = cute.size(arg_joint_data_ids, mode=[0]) if has_joints else 0
+    vector_blocks = (
+        (max(nodes, bodies + joints) + 127) // 128
+        if affine
+        else (nodes + 127) // 128
+    )
+    plane_blocks = (planes * n + 31) // 32
+    Q = view(arg_integration_trial, (n, 3))
+    D = arg_direction
+    Rhs = arg_assembly_rhs
+    Residual = view(arg_assembly_residual, (3 * nodes,))
+    PlaneValues = view(arg_plane_state, (planes, n, pf))
+    Active = view(arg_plane_active, (planes, n))
+    Table = view(arg_plane_table, (planes, 22))
+    Rows = view(arg_history_rows, (cap,))
+    Data = view(arg_history_data, (fields, cap))
+    State = view(arg_history_state, (cap, 8))
+    Inputs = view(arg_inputs, (cap, 20))
+    Count = view(arg_integration_status, (3,))
+    Prior = view(arg_integration_scalars, (n, 3), offset=cutlass.Int32(arg_integration_integers[0, Field.old_q]))
+    block = cute.arch.block_idx()[0]
+    tid = cute.arch.thread_idx()[0]
+    values = cute.make_rmem_tensor(cute.make_layout((10,)), dtype)
+    for k in cutlass.range_constexpr(10):
+        values[k] = values.element_type(0)
+    payload = cute.make_rmem_tensor(cute.make_layout((42,)), cutlass.Float32)
+    parameters = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((42, 128), order=(1, 0)))
+    count = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((1,), order=(0,)))
+    scratch = SmemAllocator().allocate_tensor(dtype, cute.make_ordered_layout((128,), order=(0,)))
+    accumulator = cute.make_rmem_tensor(cute.make_layout((2,)), dtype)
+    accumulator[0], accumulator[1] = accumulator.element_type(0), accumulator.element_type(0)
+    needed = cutlass.Boolean(False)
+    if block < vector_blocks:
+        vertex = block * 128 + tid
+        if vertex < nodes:
+            linear = dtype(0)
+            quadratic = dtype(0)
+            for k in cutlass.range_constexpr(3):
+                row = 3 * vertex + k
+                direction = view(arg_assembly_displacement, (nodes, 3))[vertex, k] if mixed else (D)[vertex, k]
+                linear -= scalar(Rhs[row]) * direction
+                quadratic += (
+                    0.5 * scalar(direction) * (scalar(Rhs[row]) - Residual[row])
+                )
+            for choice in cutlass.range_constexpr(9):
+                amount = scalar(1.0 / (1 << choice))
+                values[choice] = amount * linear + amount * amount * quadratic
+            values[9] = linear
+        if cutlass.const_expr(affine):
+            task = vertex
+            if task < bodies:
+                polynomial = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                pose, direction = local_arrays(2, (12,))
+                for a in cutlass.range_constexpr(12):
+                    pose[a] = view(arg_body_trial, (cute.size(arg_body_trial, mode=[1]), cute.size(arg_body_trial, mode=[2])))[task, a]
+                    direction[a] = view(arg_body_direction, (bodies, 12))[task, a]
+                orthogonality_correction(
+                    pose,
+                    direction,
+                    view(arg_body_parameters, (bodies, 11))[task, 10],
+                    polynomial,
+                )
+                for choice in cutlass.range_constexpr(9):
+                    alpha = cutlass.Float32(1.0 / (1 << choice))
+                    values[choice] += (
+                        alpha
+                        * alpha
+                        * (
+                            polynomial[0]
+                            + alpha * (polynomial[1] + alpha * polynomial[2])
                         )
-                    for choice in T.unroll(9):
-                        amount = scalar(1.0 / (1 << choice))
-                        values[choice] = amount * linear + amount * amount * quadratic
-                    values[9] = linear
-                if affine:
-                    task = vertex
-                    if task < bodies:
-                        polynomial = T.alloc_local((3,), "float32")
-                        pose, direction = local_arrays(2, (12,))
-                        for a in T.unroll(12):
-                            pose[a] = Pose[task, a]
-                            direction[a] = BodyDirection[task, a]
-                        orthogonality_correction(
-                            pose,
-                            direction,
-                            BodyParameters[task, 10],
-                            polynomial,
+                    )
+            if cutlass.const_expr(has_joints):
+                assert arg_joint_data_ids is not None
+                if task >= bodies and task < bodies + joints:
+                    joint = task - bodies
+                    states, directions = local_arrays(2, (2, 12))
+                    frames = cute.make_rmem_tensor(cute.make_layout((2, 7)), cutlass.Float32)
+                    for side in cutlass.range_constexpr(2):
+                        owner = cutlass.Int32(arg_joint_data_ids[joint, side])
+                        for a in cutlass.range_constexpr(12):
+                            states[side, a] = (view(arg_body_trial, (cute.size(arg_body_trial, mode=[1]), cute.size(arg_body_trial, mode=[2])))[max(owner, 0), a] if owner >= 0 else cutlass.Float32(a >= 3 and (a - 3) // 3 == a % 3))
+                            directions[side, a] = (view(arg_body_direction, (bodies, 12))[max(owner, 0), a] if owner >= 0 else 0.0)
+                        for a in cutlass.range_constexpr(7):
+                            frames[side, a] = view(arg_joint_data_frames, (joints, 2, 7))[joint, side, a]
+                    correction = cute.make_rmem_tensor(cute.make_layout((9,)), cutlass.Float32)
+                    response = cute.make_rmem_tensor(cute.make_layout((13,)), cutlass.Float32)
+                    for r in cutlass.range_constexpr(13):
+                        response[r] = view(arg_joint_data_response, (joints, 13))[joint, r]
+                    joint_work_correction(
+                        states,
+                        directions,
+                        frames,
+                        arg_joint_data_ids[joint, 2],
+                        view(arg_joint_data_params, (joints, 3))[joint, 1],
+                        view(arg_joint_data_control, (joints, 5))[joint, 3] + view(arg_joint_data_control, (joints, 5))[joint, 4] / dt,
+                        response,
+                        correction,
+                    )
+                    for choice in cutlass.range_constexpr(9):
+                        values[choice] += correction[choice]
+    else:
+        x, d, prior, normal, state, initial = local_arrays(6)
+        hessian = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
+        if block < vector_blocks + plane_blocks:
+            at = (block - vector_blocks) * 32 + tid
+            if tid < 32 and at < planes * n:
+                p, v = at // n, at % n
+                if (Active)[p, v] != 0:
+                    depth = cutlass.Float32(((Table)[p, 3] + arg_integration_scalars[0, cutlass.Int32(arg_integration_integers[0, Field.collision_thickness]) + v]))
+                    for k in cutlass.range_constexpr(3):
+                        x[k], d[k], prior[k] = (
+                            (Q)[v, k],
+                            (D)[v, k],
+                            (Prior)[v, k],
                         )
-                        for choice in T.unroll(9):
-                            alpha = T.float32(1.0 / (1 << choice))
-                            values[choice] += (
-                                alpha
-                                * alpha
-                                * (
-                                    polynomial[0]
-                                    + alpha * (polynomial[1] + alpha * polynomial[2])
-                                )
+                        normal[k], state[k] = (
+                            (Table)[p, k],
+                            (PlaneValues)[p, v, k],
+                        )
+                    if cutlass.const_expr(mixed):
+                        body = view(arg_integration_integers, (cute.size(arg_integration_integers, mode=[1]),), dtype=cutlass.Int32)[view(arg_integration_integers, (cute.size(arg_integration_integers, mode=[1]),), dtype=cutlass.Int32)[Field.vertex_body] + v]
+                        local = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                        if cutlass.const_expr(affine):
+                            if body >= 0:
+                                load_material_point(arg_assembly_displacement, arg_body_points, arg_body_trial, v, local)
+                        if body >= 0 and pf == 8:
+                            for k in cutlass.range_constexpr(3):
+                                local[k] = (PlaneValues)[p, v, 4 + k]
+                            transform_point(arg_body_trial, 0, body, local, x)
+                            assert arg_body_prior is not None
+                            transform_point(
+                                arg_body_prior, 0, body, local, prior
                             )
-                    if has_joints:
-                        if task >= bodies and task < bodies + joints:
-                            joint = task - bodies
-                            states, directions = local_arrays(2, (2, 12))
-                            frames = T.alloc_local((2, 7), "float32")
-                            for side in T.unroll(2):
-                                owner = Ids[joint, side]
-                                for a in T.unroll(12):
-                                    states[side, a] = T.if_then_else(
-                                        owner >= 0,
-                                        Pose[T.max(owner, 0), a],
-                                        T.float32(a >= 3 and (a - 3) // 3 == a % 3),
+                        point_direction(body_dofs, arg_assembly_displacement, arg_body_direction, arg_body_trial, arg_direction,
+                            body,
+                            v,
+                            x,
+                            d,
+                            local if affine else None,
+                        )
+                    slip = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                    for k in cutlass.range_constexpr(3):
+                        depth -= normal[k] * x[k]
+                        slip[k] = x[k] - prior[k]
+                    area = cutlass.Float32(1.0)
+                    if cutlass.Int32(arg_integration_integers[0,Field.contact_area_enabled]) != 0:
+                        area = arg_integration_scalars[0,cutlass.Int32(arg_integration_integers[0,Field.contact_area])+v]
+                    st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+                    for j in cutlass.range_constexpr(2):
+                        st[j] = area*cutlass.Float32(arg_plane_tangent_compliance[p,v,j,0])
+                    fn, slipn = projected_force(
+                        normal,
+                        slip,
+                        state,
+                        depth,
+                        (Table)[p, 8],
+                        initial,
+                        cutlass.Int32(arg_integration_integers[0, Field.contact_normal_form]),
+                        area*cutlass.Float32(arg_plane_compliance[p, v, 0]),
+                        st, hessian,
+                    )
+                    for k in cutlass.range_constexpr(3):
+                        initial[k] -= normal[k] * ((Table)[p, 9] * slipn if fn > 0 and slipn < 0 else cutlass.Float32(0))
+                        for j in cutlass.range_constexpr(3):
+                            hessian[k,j] = area*(hessian[k,j]+((Table)[p,9]*normal[k]*normal[j] if fn>0 and slipn<0 else cutlass.Float32(0)))
+                        initial[k] *= area
+                    if cutlass.const_expr(mixed):
+                        body = cutlass.Int32(arg_integration_integers[0, cutlass.Int32(arg_integration_integers[0, Field.vertex_body]) + v])
+                        if body >= 0:
+                            soft = nodes - (body_dofs // 3) * bodies
+                            for k in cutlass.range_constexpr(3):
+                                for j in cutlass.range_constexpr(3):
+                                    if pf == 8:
+                                        hessian[k, j] = view(arg_body_plane_tangent, (cute.size(arg_body_plane_tangent, mode=[1]), cute.size(arg_body_plane_tangent, mode=[2])))[
+                                            v - soft, 6 * p + sym_index(k, j, 3)
+                                        ]
+                    needed = prepare_contact(
+                        x,
+                        d,
+                        prior,
+                        normal,
+                        state,
+                        (Table)[p, 8],
+                        (Table)[p, 9],
+                        ((Table)[p, 3] + arg_integration_scalars[0, cutlass.Int32(arg_integration_integers[0, Field.collision_thickness]) + v]),
+                        initial,
+                        hessian,
+                        area,
+                        payload,
+                        cutlass.Int32(arg_integration_integers[0, Field.contact_normal_form]),
+                        area*cutlass.Float32(arg_plane_compliance[p, v, 0]),
+                        st,
+                    )
+            score_chunk(arg_quadrature, payload, needed, parameters, count, accumulator)
+        else:
+            # Spread short contact lists over more blocks. Grow the tile in
+            # groups of 16 so dense lists amortize coefficient preparation.
+            groups = cute.ceil_div(Count[1], 16 * contact_blocks)
+            batch = 16 * max(1, groups) if groups <= 4 else 128
+            for step in range(cute.ceil_div((Count)[1], contact_blocks * batch)):
+                at = (
+                    step * contact_blocks + block - vector_blocks - plane_blocks
+                ) * batch + tid
+                needed = False
+                if tid < batch and at < (Count)[1]:
+                    slot = (Rows)[at]
+                    for k in cutlass.range_constexpr(3):
+                        x[k], d[k] = x.element_type(0), d.element_type(0)
+                        prior[k], normal[k], state[k] = (
+                            (Data)[k, slot],
+                            (State)[slot, k + 4],
+                            (State)[slot, k],
+                        )
+                        initial[k] = (Inputs)[slot, 8 + k]
+                    for corner in cutlass.range_constexpr(4):
+                        vertex = ((Inputs)[slot, corner]).bitcast(cutlass.Int32)
+                        weight = (Inputs)[slot, 4 + corner]
+                        if vertex >= 0 and weight != 0:
+                            point, velocity = local_arrays(2)
+                            for k in cutlass.range_constexpr(3):
+                                point[k] = (Q)[vertex, k]
+                                velocity[k] = (D)[vertex, k]
+                            if cutlass.const_expr(mixed):
+                                body = view(arg_integration_integers, (cute.size(arg_integration_integers, mode=[1]),), dtype=cutlass.Int32)[view(arg_integration_integers, (cute.size(arg_integration_integers, mode=[1]),), dtype=cutlass.Int32)[Field.vertex_body] + vertex]
+                                local = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                                if cutlass.const_expr(affine):
+                                    if body >= 0:
+                                        load_material_point(arg_assembly_displacement, arg_body_points, arg_body_trial, vertex, local)
+                                if fields > 16:
+                                    shape_body = (
+                                        cutlass.Int32((Data)[16 + corner, slot]) - 1
                                     )
-                                    directions[side, a] = T.if_then_else(
-                                        owner >= 0,
-                                        BodyDirection[T.max(owner, 0), a],
-                                        0.0,
-                                    )
-                                for a in T.unroll(7):
-                                    frames[side, a] = Frames[joint, side, a]
-                            correction = T.alloc_local((9,), "float32")
-                            response = T.alloc_local((13,), "float32")
-                            for r in T.unroll(13):
-                                response[r] = Response[joint, r]
-                            joint_work_correction(
-                                states,
-                                directions,
-                                frames,
-                                Ids[joint, 2],
-                                JointParameters[joint, 1],
-                                Control[joint, 3] + Control[joint, 4] / self.dt,
-                                response,
-                                correction,
-                            )
-                            for choice in T.unroll(9):
-                                values[choice] += correction[choice]
-            else:
-                x, d, prior, normal, state, initial = local_arrays(6)
-                hessian = T.alloc_local((3, 3), "float32")
-                if block < vector_blocks + plane_blocks:
-                    at = (block - vector_blocks) * 32 + tid
-                    if tid < 32 and at < planes * n:
-                        p, v = at // n, at % n
-                        if (Active)[p, v] != 0:
-                            depth = T.alloc_var("float32", init=((Table)[p, 3] + integration.scalars[0, integration.integers[0, Field.collision_thickness] + v]))
-                            for k in T.unroll(3):
-                                x[k], d[k], prior[k] = (
-                                    (Q)[v, k],
-                                    (D)[v, k],
-                                    (Prior)[v, k],
-                                )
-                                normal[k], state[k] = (
-                                    (Table)[p, k],
-                                    (PlaneValues)[p, v, k],
-                                )
-                            if mixed:
-                                body = I[I[Field.vertex_body] + v]
-                                local = T.alloc_local((3,), "float32")
-                                if affine and body >= 0:
-                                    self.load_material_point(v, local)
-                                if body >= 0 and pf == 8:
-                                    for k in T.unroll(3):
-                                        local[k] = (PlaneValues)[p, v, 4 + k]
-                                    transform_point(rigid_body.trial, 0, body, local, x)
-                                    transform_point(
-                                        rigid_body.prior, 0, body, local, prior
-                                    )
-                                self.point_direction(
+                                    if shape_body >= 0:
+                                        for k in cutlass.range_constexpr(3):
+                                            local[k] = (Data)[
+                                                20 + 3 * corner + k, slot
+                                            ]
+                                        transform_point(
+                                            arg_body_trial,
+                                            0,
+                                            shape_body,
+                                            local,
+                                            point,
+                                        )
+                                point_direction(body_dofs, arg_assembly_displacement, arg_body_direction, arg_body_trial, arg_direction,
                                     body,
-                                    v,
-                                    x,
-                                    d,
+                                    vertex,
+                                    point,
+                                    velocity,
                                     local if affine else None,
                                 )
-                            slip = T.alloc_local((3,), "float32")
-                            for k in T.unroll(3):
-                                depth -= normal[k] * x[k]
-                                slip[k] = x[k] - prior[k]
-                            kn = (PlaneValues)[p, v, 3]
-                            area = T.alloc_var("float32", init=1.0)
-                            if integration.integers[0,Field.contact_area_enabled] != 0:
-                                area = integration.scalars[0,integration.integers[0,Field.contact_area]+v]
-                            st = T.alloc_local((2,), "float32")
-                            for j in T.unroll(2):
-                                st[j] = area*self.plane.tangent_compliance[p,v,j,0]
-                            fn, slipn, tangent, normal_k = projected_force(
-                                normal,
-                                slip,
-                                state,
-                                depth,
-                                (Table)[p, 10] * (Depth)[p, v],
-                                kn,
-                                (Table)[p, 8],
-                                initial,
-                                integration.integers[0, Field.contact_normal_form],
-                                area*self.plane.compliance[p, v, 0],
-                                st, hessian,
-                            )
-                            for k in T.unroll(3):
-                                initial[k] -= normal[k] * T.if_then_else(
-                                    fn > 0 and slipn < 0,
-                                    (Table)[p, 9] * slipn,
-                                    T.float32(0),
-                                )
-                                for j in T.unroll(3):
-                                    hessian[k,j] = area*(hessian[k,j]+T.if_then_else(fn>0 and slipn<0,(Table)[p,9]*normal[k]*normal[j],T.float32(0)))
-                                initial[k] *= area
-                            if mixed:
-                                if body >= 0:
-                                    soft = nodes - (body_dofs // 3) * bodies
-                                    for k in T.unroll(3):
-                                        for j in T.unroll(3):
-                                            if pf == 8:
-                                                hessian[k, j] = PlaneTangent[
-                                                    v - soft, 6 * p + sym_index(k, j, 3)
-                                                ]
-                            needed = self.prepare_contact(
-                                x,
-                                d,
-                                prior,
-                                normal,
-                                state,
-                                kn,
-                                (Table)[p, 8],
-                                (Table)[p, 9],
-                                ((Table)[p, 3] + integration.scalars[0, integration.integers[0, Field.collision_thickness] + v]),
-                                (Table)[p, 10] * (Depth)[p, v],
-                                initial,
-                                hessian,
-                                area,
-                                payload,
-                                integration.integers[0, Field.contact_normal_form],
-                                area*self.plane.compliance[p, v, 0],
-                                st,
-                            )
-                    self.score_chunk(payload, needed, parameters, count, accumulator)
-                else:
-                    batch = 128
-                    for step in T.serial(T.ceildiv((Count)[1], contact_blocks * batch)):
-                        at = (
-                            step * contact_blocks + block - vector_blocks - plane_blocks
-                        ) * batch + tid
-                        needed = False
-                        if tid < batch and at < (Count)[1]:
-                            slot = (Rows)[at]
-                            for k in T.unroll(3):
-                                x[k], d[k] = 0, 0
-                                prior[k], normal[k], state[k] = (
-                                    (Data)[k, slot],
-                                    (State)[slot, k + 4],
-                                    (State)[slot, k],
-                                )
-                                initial[k] = (Inputs)[slot, 8 + k]
-                            rigid_direction = T.alloc_local((3,), "float32")
-                            for k in T.unroll(3):
-                                rigid_direction[k] = 0
-                            for corner in T.unroll(4):
-                                vertex = T.reinterpret((Inputs)[slot, corner], "int32")
-                                weight = (Inputs)[slot, 4 + corner]
-                                if vertex >= 0 and weight != 0:
-                                    point, velocity = local_arrays(2)
-                                    for k in T.unroll(3):
-                                        point[k] = (Q)[vertex, k]
-                                        velocity[k] = (D)[vertex, k]
-                                    if mixed:
-                                        body = I[I[Field.vertex_body] + vertex]
-                                        local = T.alloc_local((3,), "float32")
-                                        if affine and body >= 0:
-                                            self.load_material_point(vertex, local)
-                                        if fields > 16:
-                                            shape_body = (
-                                                T.int32((Data)[16 + corner, slot]) - 1
-                                            )
-                                            if shape_body >= 0:
-                                                for k in T.unroll(3):
-                                                    local[k] = (Data)[
-                                                        20 + 3 * corner + k, slot
-                                                    ]
-                                                transform_point(
-                                                    rigid_body.trial,
-                                                    0,
-                                                    shape_body,
-                                                    local,
-                                                    point,
-                                                )
-                                        self.point_direction(
-                                            body,
-                                            vertex,
-                                            point,
-                                            velocity,
-                                            local if affine else None,
-                                        )
-                                        if body >= 0:
-                                            for k in T.unroll(3):
-                                                rigid_direction[k] += (
-                                                    weight * velocity[k]
-                                                )
-                                    for k in T.unroll(3):
-                                        x[k] += weight * point[k]
-                                        d[k] += weight * velocity[k]
-                            inactive = (
-                                integration.integers[0, Field.contact_normal_form] == 0
-                                and initial[0] == 0 and initial[1] == 0 and initial[2] == 0
-                            )
-                            for k in T.unroll(3):
-                                for j in T.unroll(3):
-                                    hessian[k, j] = T.if_then_else(
-                                        inactive,
-                                        0,
-                                        Inputs[slot, 11 + sym_index(k, j, 3)],
-                                    )
-                            st = T.alloc_local((2,), "float32")
-                            area = T.alloc_var("float32", init=1.0)
-                            if integration.integers[0,Field.contact_area_enabled] != 0:
-                                area = self.contact_area_weight[0,slot]
-                            for j in T.unroll(2):
-                                st[j] = self.contact_tangent_compliance[0,slot,j]
-                            needed = self.prepare_contact(
-                                x,
-                                d,
-                                prior,
-                                normal,
-                                state,
-                                (State)[slot, 3],
-                                (Data)[12, slot],
-                                (Data)[13, slot],
-                                (Data)[15, slot],
-                                (Data)[14, slot],
-                                initial,
-                                hessian,
-                                area*(State)[slot, 7],
-                                payload,
-                                integration.integers[0, Field.contact_normal_form],
-                                self.contact_compliance[0, slot],
-                                st,
-                            )
-                            if mixed:
-                                if inactive:
-                                    quadratic = T.alloc_var("float32", init=0)
-                                    for k in T.unroll(3):
-                                        for j in T.unroll(3):
-                                            quadratic += (
-                                                rigid_direction[k]
-                                                * (Inputs)[
-                                                    slot, 11 + sym_index(k, j, 3)
-                                                ]
-                                                * rigid_direction[j]
-                                            )
-                                    payload[24] = quadratic
-                                    needed = needed or quadratic != 0
-                        self.score_chunk(
-                            payload,
-                            needed,
-                            parameters,
-                            count,
-                            accumulator,
-                        )
-            if block < vector_blocks:
-                shared = T.alloc_shared((10, 4), dtype)
-                for choice in T.unroll(10):
-                    value = T.alloc_var(dtype, init=values[choice])
-                    for level in T.unroll(5):
-                        value += T.shfl_down(value, 16 >> level)
-                    if tid % 32 == 0:
-                        shared[choice, tid // 32] = value
-                T.sync_threads()
-                if tid < 10:
-                    self.work[block, tid] = (
-                        shared[tid, 0]
-                        + shared[tid, 1]
-                        + shared[tid, 2]
-                        + shared[tid, 3]
+                            for k in cutlass.range_constexpr(3):
+                                x[k] += weight * point[k]
+                                d[k] += weight * velocity[k]
+                    for k in cutlass.range_constexpr(3):
+                        for j in cutlass.range_constexpr(3):
+                            hessian[k, j] = Inputs[slot, 11 + sym_index(k, j, 3)]
+                    st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+                    area = cutlass.Float32(1.0)
+                    if cutlass.Int32(arg_integration_integers[0,Field.contact_area_enabled]) != 0:
+                        area = arg_contact_area_weight[0,slot]
+                    for j in cutlass.range_constexpr(2):
+                        st[j] = arg_contact_tangent_compliance[0,slot,j]
+                    needed = prepare_contact(
+                        x,
+                        d,
+                        prior,
+                        normal,
+                        state,
+                        (Data)[12, slot],
+                        (Data)[13, slot],
+                        (Data)[15, slot],
+                        initial,
+                        hessian,
+                        area*(State)[slot, 7],
+                        payload,
+                        cutlass.Int32(arg_integration_integers[0, Field.contact_normal_form]),
+                        arg_contact_compliance[0, slot],
+                        st,
                     )
-            else:
-                scratch[tid] = accumulator[0]
-                T.sync_threads()
-                if tid < 10:
-                    value = T.alloc_var(dtype, init=0)
-                    if tid < 9:
-                        for group in T.unroll(8):
-                            value += scratch[16 * group + tid]
-                    self.work[block, tid] = value
-            T.sync_threads()
-            scratch[tid] = accumulator[1]
-            T.sync_threads()
+                score_chunk(arg_quadrature,
+                    payload,
+                    needed,
+                    parameters,
+                    count,
+                    accumulator,
+                )
+    if block < vector_blocks:
+        shared = SmemAllocator().allocate_tensor(dtype, cute.make_ordered_layout((10, 4), order=(1, 0)))
+        for choice in cutlass.range_constexpr(10):
+            value = dtype(values[choice])
+            for level in cutlass.range_constexpr(5):
+                value += cute.arch.shuffle_sync_down(value, 16 >> level)
+            if tid % 32 == 0:
+                shared[choice, tid // 32] = value
+        cute.arch.sync_threads()
+        if tid < 10:
+            arg_work[block, tid] = (
+                shared[tid, 0]
+                + shared[tid, 1]
+                + shared[tid, 2]
+                + shared[tid, 3]
+            )
+    else:
+        scratch[tid] = accumulator[0]
+        cute.arch.sync_threads()
+        if tid < 10:
+            value = dtype(0)
             if tid < 9:
-                error = T.alloc_var(dtype, init=0)
-                for group in T.unroll(8):
-                    error += scratch[16 * group + tid]
-                self.work[block, 10 + tid] = error
+                for group in cutlass.range_constexpr(8):
+                    value += scratch[16 * group + tid]
+            arg_work[block, tid] = value
+    cute.arch.sync_threads()
+    scratch[tid] = accumulator[1]
+    cute.arch.sync_threads()
+    if tid < 9:
+        error = dtype(0)
+        for group in cutlass.range_constexpr(8):
+            error += scratch[16 * group + tid]
+        arg_work[block, 10 + tid] = error
 
-    def _finish_native(self, mixed, body_dofs, pure_rigid):
-        from tvm.tirx import Var
-        from vertex_lab.solver.data import AssemblyData
 
-        geometry, nodes, blocks = T.dynamic("geometry nodes blocks")
-        dtype = "float32" if body_dofs == 12 or pure_rigid else "float64"
-        self.assembly = AssemblyData(solver_soft=Var("soft", "int32") if mixed else 0)
-        self.direction = T.Tensor((geometry, 3), "float32")
-        if mixed:
-            self.assembly.displacement = T.Tensor((nodes, 3, 1), "float32")
-        self.work = T.Tensor((blocks, 19), dtype)
-        self.stats = T.Tensor((1, 8), dtype)
+@cute.kernel
+def _finish(mixed: cutlass.Constexpr, body_dofs: cutlass.Constexpr, pure_rigid: cutlass.Constexpr, arg_assembly_displacement: cute.Tensor | None, arg_direction: cute.Tensor, arg_stats: cute.Tensor, arg_work: cute.Tensor, solver_soft: cutlass.Int32):
+    dtype = cutlass.Float32 if body_dofs == 12 or pure_rigid else cutlass.Float64
+    scalar = cutlass.Float32 if body_dofs == 12 or pure_rigid else cutlass.Float64
+    soft_direction = arg_direction
+    if cutlass.const_expr(mixed):
+        assert arg_assembly_displacement is not None
+        nodes = cute.size(arg_assembly_displacement, mode=[0])
+        direction = view(arg_assembly_displacement, (nodes, 3))
+    else:
+        nodes = cute.size(soft_direction, mode=[0])
+        direction = soft_direction
+    blocks = cute.size(arg_work, mode=[0])
+    tid = cute.arch.thread_idx()[0]
+    choice, lane = tid // 32, tid % 32
+    totals = SmemAllocator().allocate_tensor(dtype, cute.make_ordered_layout((10,), order=(0,)))
+    errors = SmemAllocator().allocate_tensor(dtype, cute.make_ordered_layout((10,), order=(0,)))
+    amount = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((1,), order=(0,)))
+    value = dtype(0)
+    error = dtype(0)
+    for index in range(cute.ceil_div(blocks, 32)):
+        block = 32 * index + lane
+        if block < blocks:
+            value += arg_work[block, choice]
+            if choice < 9:
+                error += arg_work[block, 10 + choice]
+    for level in cutlass.range_constexpr(5):
+        value += cute.arch.shuffle_sync_down(value, 16 >> level)
+        error += cute.arch.shuffle_sync_down(error, 16 >> level)
+    if lane == 0:
+        totals[choice], errors[choice] = value, error
+    cute.arch.sync_threads()
+    if tid == 0:
+        best = dtype(0)
+        selected_error = dtype(0)
+        amount[0] = amount.element_type(0)
+        for c in cutlass.range_constexpr(9):
+            alpha = scalar(1.0 / (1 << c))
+            accepted = accepts_work(totals[c], totals[9], alpha, errors[c])
+            if totals[c] < best and accepted:
+                best, amount[0] = totals[c], cutlass.Float32(alpha)
+                selected_error = errors[c]
+        (
+            arg_stats[0, 0],
+            arg_stats[0, 1],
+            arg_stats[0, 2],
+            arg_stats[0, 3],
+            arg_stats[0, 4],
+        ) = scalar(amount[0]), totals[9], best, selected_error, scalar(9)
+        arg_stats[0, 5] = scalar(arg_stats[0, 5]) + 1
+        arg_stats[0, 6] += scalar(amount[0] < 1)
+        arg_stats[0, 7] += scalar(amount[0] == 0 and totals[9] != 0)
+    cute.arch.sync_threads()
+    for chunk in range(cute.ceil_div(nodes, 320)):
+        vertex = chunk * 320 + tid
+        if vertex < nodes:
+            for k in cutlass.range_constexpr(3):
+                direction[vertex, k] *= amount[0]
+                if cutlass.const_expr(mixed):
+                    if vertex < solver_soft:
+                        soft_direction[vertex, k] = direction[vertex, k]
 
-    @variants(
-        (False, 6, False),
-        (True, 6, False),
-        (True, 6, True),
-        (True, 12, False),
-        policy="grouped_jit",
-        state=_finish_native,
-        bind=True,
-        selected=True,
-    )
-    def finish(self, mixed, body_dofs, pure_rigid):
-        dtype = "float32" if body_dofs == 12 or pure_rigid else "float64"
-        scalar = T.float32 if body_dofs == 12 or pure_rigid else T.float64
-        soft_direction = self.direction
-        if mixed:
-            nodes = self.assembly.displacement.shape[0]
-            direction = view(self.assembly.displacement, (nodes, 3))
-        else:
-            nodes = soft_direction.shape[0]
-            direction = soft_direction
-        blocks = self.work.shape[0]
-        with T.Kernel(1, threads=320):
-            tid = T.get_thread_binding()
-            choice, lane = tid // 32, tid % 32
-            totals = T.alloc_shared((10,), dtype)
-            errors = T.alloc_shared((10,), dtype)
-            amount = T.alloc_shared((1,), "float32")
-            value = T.alloc_var(dtype, init=0)
-            error = T.alloc_var(dtype, init=0)
-            for index in T.serial(T.ceildiv(blocks, 32)):
-                block = 32 * index + lane
-                if block < blocks:
-                    value += self.work[block, choice]
-                    if choice < 9:
-                        error += self.work[block, 10 + choice]
-            for level in T.unroll(5):
-                value += T.shfl_down(value, 16 >> level)
-                error += T.shfl_down(error, 16 >> level)
-            if lane == 0:
-                totals[choice], errors[choice] = value, error
-            T.sync_threads()
-            if tid == 0:
-                best = T.alloc_var(dtype, init=0)
-                selected_error = T.alloc_var(dtype, init=0)
-                amount[0] = 0
-                for c in T.unroll(9):
-                    alpha = scalar(1.0 / (1 << c))
-                    accepted = self.accepts_work(totals[c], totals[9], alpha, errors[c])
-                    if totals[c] < best and accepted:
-                        best, amount[0] = totals[c], T.float32(alpha)
-                        selected_error = errors[c]
-                (
-                    self.stats[0, 0],
-                    self.stats[0, 1],
-                    self.stats[0, 2],
-                    self.stats[0, 3],
-                    self.stats[0, 4],
-                ) = amount[0], totals[9], best, selected_error, 9
-                self.stats[0, 5] += 1
-                self.stats[0, 6] += scalar(amount[0] < 1)
-                self.stats[0, 7] += scalar(amount[0] == 0 and totals[9] != 0)
-            T.sync_threads()
-            for chunk in T.serial(T.ceildiv(nodes, 320)):
-                vertex = chunk * 320 + tid
-                if vertex < nodes:
-                    for k in T.unroll(3):
-                        direction[vertex, k] *= amount[0]
-                        if mixed:
-                            if vertex < self.assembly.solver_soft:
-                                soft_direction[vertex, k] = direction[vertex, k]
 
-    @partialmethod
-    @T.macro
-    def rotate_increment(
-        self, v, omega, amount, result, velocity, dtype="float64", difference=False
+@cute.jit
+def rotate_increment(
+    v, omega, amount, result, velocity, dtype=cutlass.Float64, difference=False
+):
+    square = dtype(0)
+    cross, twice = local_arrays(2, (3,), dtype)
+    for k in cutlass.range_constexpr(3):
+        square += omega[k] * omega[k]
+        cross[k] = (
+            omega[(k + 1) % 3] * v[(k + 2) % 3]
+            - omega[(k + 2) % 3] * v[(k + 1) % 3]
+        )
+    for k in cutlass.range_constexpr(3):
+        twice[k] = (
+            omega[(k + 1) % 3] * cross[(k + 2) % 3]
+            - omega[(k + 2) % 3] * cross[(k + 1) % 3]
+        )
+    angle = cute.math.sqrt(square)
+    s = (amount if square < 1e-12 else cute.math.sin(angle * amount) / max(angle, 1e-30))
+    c = (0.5 * amount * amount if square < 1e-12 else 2
+        * cute.math.sin(0.5 * angle * amount)
+        * cute.math.sin(0.5 * angle * amount)
+        / max(square, 1e-30))
+    for k in cutlass.range_constexpr(3):
+        result[k] = (dtype(0) if difference else v[k]) + s * cross[k] + c * twice[k]
+        velocity[k] = cute.math.cos(angle * amount) * cross[k] + s * twice[k]
+
+
+@cute.jit
+def sum_terms(terms, tid):
+    for level in cutlass.range_constexpr(8):
+        if tid < (128 >> level):
+            terms[tid, 0] += terms[tid + (128 >> level), 0]
+            terms[tid, 1] += terms[tid + (128 >> level), 1]
+        cute.arch.sync_threads()
+
+
+@cute.kernel
+def _rigid_linesearch(arg_assembly_displacement: cute.Tensor, arg_assembly_rhs: cute.Tensor, arg_body_inertia: cute.Tensor, arg_body_params: cute.Tensor, arg_body_prior: cute.Tensor, arg_body_trial: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_joint_data_control: cute.Tensor, arg_joint_data_frames: cute.Tensor, arg_joint_data_ids: cute.Tensor, arg_joint_data_params: cute.Tensor, arg_joint_data_response: cute.Tensor, arg_plane_active: cute.Tensor, arg_plane_compliance: cute.Tensor, arg_plane_depth: cute.Tensor, arg_plane_state: cute.Tensor, arg_plane_table: cute.Tensor, arg_plane_tangent_compliance: cute.Tensor, arg_quadrature: cute.Tensor, arg_stats: cute.Tensor):
+    assert arg_body_prior is not None
+    assert arg_plane_compliance is not None
+    assert arg_plane_tangent_compliance is not None
+    worlds, bodies = cute.size(arg_body_trial, mode=[0]), cute.size(arg_body_trial, mode=[1])
+    joints = cute.size(arg_joint_data_ids, mode=[0])
+    n = cute.size(arg_plane_state, mode=[1])
+    w = cute.arch.block_idx()[0]
+    tid = cute.arch.thread_idx()[0]
+    R0 = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((32, 3, 3), order=(2, 1, 0)))
+    R = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((32, 3, 3), order=(2, 1, 0)))
+    terms = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((256, 3), order=(1, 0)))
+    control = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((4,), order=(0,)))
+    contact_work = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((64, 3), order=(1, 0)))
+    omega, v, out, vel = local_arrays(4)
+    value = cutlass.Float32(0)
+    error = cutlass.Float32(0)
+    amount = cutlass.Float32(0)
+    attempts = cutlass.Int32(0)
+    q = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+    rotation = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
+    if tid < bodies:
+        for k in cutlass.range_constexpr(4):
+            q[k] = (arg_body_trial)[w, tid, k + 3]
+        quaternion_matrix(q, rotation)
+        for i in cutlass.range_constexpr(3):
+            for j in cutlass.range_constexpr(3):
+                R0[tid, i, j] = rotation[i, j]
+    value = cutlass.Float32(0)
+    if tid < bodies:
+        for k in cutlass.range_constexpr(6):
+            value -= cutlass.Float32(arg_assembly_rhs[
+                    (tid * 6 + k) * worlds + w
+                ]) * cutlass.Float32(arg_assembly_displacement[
+                    2 * tid + k // 3, k % 3, w
+                ])
+    terms[tid, 0] = value
+    terms[tid, 1] = terms.element_type(0)
+    cute.arch.sync_threads()
+    sum_terms(terms, tid)
+    if tid == 0:
+        control[0] = control.element_type(1)
+        control[1] = control.element_type(0)
+        control[2] = terms[0, 0]
+    cute.arch.sync_threads()
+    while (
+        attempts < 16 and cutlass.Float32(control[1]) == 0 and cutlass.Float32(control[2]) < 0
     ):
-        square = T.alloc_var(dtype, init=0)
-        cross, twice = local_arrays(2, (3,), dtype)
-        for k in T.unroll(3):
-            square += omega[k] * omega[k]
-            cross[k] = (
-                omega[(k + 1) % 3] * v[(k + 2) % 3]
-                - omega[(k + 2) % 3] * v[(k + 1) % 3]
-            )
-        for k in T.unroll(3):
-            twice[k] = (
-                omega[(k + 1) % 3] * cross[(k + 2) % 3]
-                - omega[(k + 2) % 3] * cross[(k + 1) % 3]
-            )
-        angle = T.sqrt(square)
-        s = T.if_then_else(
-            square < 1e-12, amount, T.sin(angle * amount) / T.max(angle, 1e-30)
-        )
-        c = T.if_then_else(
-            square < 1e-12,
-            0.5 * amount * amount,
-            2
-            * T.sin(0.5 * angle * amount)
-            * T.sin(0.5 * angle * amount)
-            / T.max(square, 1e-30),
-        )
-        for k in T.unroll(3):
-            result[k] = (0 if difference else v[k]) + s * cross[k] + c * twice[k]
-            velocity[k] = T.cos(angle * amount) * cross[k] + s * twice[k]
-
-    @partialmethod
-    @T.macro
-    def sum_terms(self, terms, tid):
-        for level in T.unroll(8):
-            if tid < T.shift_right(128, level):
-                terms[tid, 0] += terms[tid + T.shift_right(128, level), 0]
-                terms[tid, 1] += terms[tid + T.shift_right(128, level), 1]
-            T.sync_threads()
-
-    def _rigid_native(self):
-        from vertex_lab.assembly.data import PlaneStateData
-        from vertex_lab.model.body import RigidBodyStateData
-        from vertex_lab.model.joint import JointData
-        from vertex_lab.solver.data import AssemblyData, IntegrationData
-
-        worlds, bodies, joints, n, ni, nf = T.dynamic("worlds bodies joints n ni nf")
-        self.body = RigidBodyStateData.native_motion(worlds, bodies, 6)
-        body = self.body
-        body.params = T.Tensor((worlds, bodies, 10), "float32")
-        body.inertia = T.Tensor((worlds, bodies, 12), "float32")
-        self.joint_data = JointData.__new__(JointData)
-        self.joint_data.ids = T.Tensor((joints, 3), "int32")
-        self.joint_data.frames = T.Tensor((worlds, joints, 2, 7), "float32")
-        self.joint_data.params = T.Tensor((worlds, joints, 3), "float32")
-        self.joint_data.control = T.Tensor((worlds, joints, 5), "float32")
-        self.joint_data.response = T.Tensor((worlds, joints, 13), "float32")
-        self.assembly = AssemblyData(
-            diagnostic=T.Tensor((worlds, 3), "int32"),
-            rhs=T.Tensor((6 * bodies * worlds,), "float32"),
-        )
-        self.assembly.displacement = T.Tensor((2 * bodies, 3, worlds), "float32")
-        self.integration = IntegrationData.native(worlds, n, nf, ni=ni, scalars=True)
-        self.plane = PlaneStateData.native(worlds, n, 1, analytic=True, previous=False)
-        self.quadrature = T.Tensor((12, 2), "float32")
-        self.stats = T.Tensor((worlds, 8), "float32")
-
-    @variants((), policy="grouped_jit", state=_rigid_native, bind=True, selected=True)
-    def rigid_linesearch(self):
-        worlds, bodies = self.body.trial.shape[:2]
-        joints = self.joint_data.ids.shape[0]
-        n = self.plane.state.shape[1]
-        with T.Kernel(worlds, threads=256) as w:
-            tid = T.get_thread_binding()
-            R0 = T.alloc_shared((32, 3, 3), "float32")
-            R = T.alloc_shared((32, 3, 3), "float32")
-            terms = T.alloc_shared((256, 3), "float32")
-            control = T.alloc_shared((4,), "float32")
-            contact_work = T.alloc_shared((64, 3), "float32")
-            omega, v, out, vel = local_arrays(4)
-            value = T.alloc_var("float32")
-            error = T.alloc_var("float32")
-            amount = T.alloc_var("float32")
-            attempts = T.alloc_var("int32", init=0)
-            q = T.alloc_local((4,), "float32")
-            rotation = T.alloc_local((3, 3), "float32")
-            if tid < bodies:
-                for k in T.unroll(4):
-                    q[k] = (self.body.trial)[w, tid, k + 3]
-                quaternion_matrix(q, rotation)
-                for i in T.unroll(3):
-                    for j in T.unroll(3):
-                        R0[tid, i, j] = rotation[i, j]
-            value = 0
-            if tid < bodies:
-                for k in T.unroll(6):
-                    value -= T.cast(
-                        self.assembly.rhs[
-                            (tid * 6 + k) * worlds + w
-                        ],
-                        "float32",
-                    ) * T.cast(
-                        self.assembly.displacement[
-                            2 * tid + k // 3, k % 3, w
-                        ],
-                        "float32",
+        amount = cutlass.Float32(control[0])
+        # Each body computes its candidate rotation once for all joint lanes.
+        if tid < bodies:
+            for k in cutlass.range_constexpr(3):
+                omega[k] = (
+                    cutlass.Float32(arg_assembly_displacement[
+                        2 * tid + 1, k, w
+                    ])
+                )
+            for j in cutlass.range_constexpr(3):
+                for k in cutlass.range_constexpr(3):
+                    v[k] = R0[tid, k, j]
+                rotate_increment(
+                    v,
+                    omega,
+                    cutlass.Float32(amount),
+                    out,
+                    vel,
+                    dtype=cutlass.Float32,
+                    difference=True,
+                )
+                for k in cutlass.range_constexpr(3):
+                    R[tid, k, j] = out[k]
+        cute.arch.sync_threads()
+        value = cutlass.Float32(0)
+        error = cutlass.Float32(0)
+        if tid < bodies:
+            # Stable difference, not subtraction of two large energies.
+            for k in cutlass.range_constexpr(3):
+                delta = cutlass.Float32(amount) * cutlass.Float32(arg_assembly_displacement[
+                        2 * tid, k, w
+                    ])
+                value += (
+                    cutlass.Float32((arg_body_params)[w, tid, 0])
+                    * delta
+                    * (
+                        cutlass.Float32((arg_body_trial)[w, tid, k])
+                        - cutlass.Float32((arg_body_inertia)[w, tid, k])
+                        + 0.5 * delta
                     )
-            terms[tid, 0] = value
-            terms[tid, 1] = 0
-            T.sync_threads()
-            self.sum_terms(terms, tid)
-            if tid == 0:
-                control[0] = 1
-                control[1] = 0
-                control[2] = terms[0, 0]
-            T.sync_threads()
-            while (
-                attempts < 16 and control[1] == 0 and control[2] < 0
-            ):
-                amount = control[0]
-                # Each body computes its candidate rotation once for all joint lanes.
-                if tid < bodies:
-                    for k in T.unroll(3):
-                        omega[k] = (
-                            self.assembly.displacement[
-                                2 * tid + 1, k, w
-                            ]
-                        )
-                    for j in T.unroll(3):
-                        for k in T.unroll(3):
-                            v[k] = R0[tid, k, j]
-                        self.rotate_increment(
-                            v,
-                            omega,
-                            T.cast(amount, "float32"),
-                            out,
-                            vel,
-                            dtype="float32",
-                            difference=True,
-                        )
-                        for k in T.unroll(3):
-                            R[tid, k, j] = out[k]
-                T.sync_threads()
-                value = 0
-                error = 0
-                if tid < bodies:
-                    # Stable difference, not subtraction of two large energies.
-                    for k in T.unroll(3):
-                        delta = T.cast(amount, "float32") * T.cast(
-                            self.assembly.displacement[
-                                2 * tid, k, w
-                            ],
-                            "float32",
-                        )
+                )
+            trace = cutlass.Float32((arg_body_params)[w, tid, 1]
+                + cutlass.Float32((arg_body_params)[w, tid, 5])
+                + cutlass.Float32((arg_body_params)[w, tid, 9]))
+            for i in cutlass.range_constexpr(3):
+                for j in cutlass.range_constexpr(3):
+                    for k in cutlass.range_constexpr(3):
+                        shape = (0.5 * trace if j == k else 0.0) - cutlass.Float32((arg_body_params)[
+                                w, tid, 1 + 3 * j + k
+                            ])
                         value += (
-                            T.cast(
-                                (self.body.params)[w, tid, 0],
-                                "float32",
-                            )
-                            * delta
+                            R[tid, i, j]
+                            * shape
                             * (
-                                T.cast(
-                                    (self.body.trial)[w, tid, k],
-                                    "float32",
-                                )
-                                - T.cast(
-                                    (self.body.inertia)[w, tid, k],
-                                    "float32",
-                                )
-                                + 0.5 * delta
+                                R0[tid, i, k]
+                                - cutlass.Float32((arg_body_inertia)[
+                                        w, tid, 3 + 3 * i + k
+                                    ])
+                                + 0.5 * R[tid, i, k]
                             )
                         )
-                    trace = T.cast(
-                        (self.body.params)[w, tid, 1]
-                        + (self.body.params)[w, tid, 5]
-                        + (self.body.params)[w, tid, 9],
-                        "float32",
-                    )
-                    for i in T.unroll(3):
-                        for j in T.unroll(3):
-                            for k in T.unroll(3):
-                                shape = T.if_then_else(
-                                    j == k, 0.5 * trace, 0.0
-                                ) - T.cast(
-                                    (self.body.params)[
-                                        w, tid, 1 + 3 * j + k
-                                    ],
-                                    "float32",
-                                )
-                                value += (
-                                    R[tid, i, j]
-                                    * shape
-                                    * (
-                                        R0[tid, i, k]
-                                        - T.cast(
-                                            (self.body.inertia)[
-                                                w, tid, 3 + 3 * i + k
-                                            ],
-                                            "float32",
-                                        )
-                                        + 0.5 * R[tid, i, k]
-                                    )
-                                )
-                    value /= (
-                        self.integration.scalars[
-                            w, self.integration.integers[w, Field.dt]
-                        ]
-                        * self.integration.scalars[
-                            w, self.integration.integers[w, Field.dt]
-                        ]
-                    )
-                elif tid < bodies + joints:
-                    j = tid - bodies
-                    a, b = (
-                        (self.joint_data.ids)[j, 0],
-                        (self.joint_data.ids)[j, 1],
-                    )
-                    ell = T.cast(
-                        (self.joint_data.params)[w, j, 0],
-                        "float32",
-                    )
-                    stiffness = T.cast(
-                        (self.joint_data.params)[w, j, 1],
-                        "float32",
-                    )
-                    change = T.alloc_local((6,), "float32")
-                    for k in T.unroll(3):
-                        change[k] = T.cast(amount, "float32") * (
-                            T.cast(
-                                self.assembly.displacement[
-                                    2 * b, k, w
-                                ],
-                                "float32",
-                            )
-                            - T.cast(
-                                self.assembly.displacement[
-                                    2 * a, k, w
-                                ],
-                                "float32",
-                            )
+            value /= (
+                cutlass.Float32(arg_integration_scalars[
+                    w, cutlass.Int32(arg_integration_integers[w, Field.dt])
+                ])
+                * cutlass.Float32(arg_integration_scalars[
+                    w, cutlass.Int32(arg_integration_integers[w, Field.dt])
+                ])
+            )
+        elif tid < bodies + joints:
+            j = tid - bodies
+            a, b = (
+                cutlass.Int32(arg_joint_data_ids[j, 0]),
+                cutlass.Int32(arg_joint_data_ids[j, 1]),
+            )
+            ell = cutlass.Float32((arg_joint_data_params)[w, j, 0])
+            stiffness = cutlass.Float32((arg_joint_data_params)[w, j, 1])
+            change = cute.make_rmem_tensor(cute.make_layout((6,)), cutlass.Float32)
+            for k in cutlass.range_constexpr(3):
+                change[k] = cutlass.Float32(amount) * (
+                    cutlass.Float32(arg_assembly_displacement[
+                            2 * b, k, w
+                        ])
+                    - cutlass.Float32(arg_assembly_displacement[
+                            2 * a, k, w
+                        ])
+                )
+                change[k + 3] = change.element_type(0)
+            for side in cutlass.range_constexpr(2):
+                owner = (a if side == 0 else b)
+                sign = (-1.0 if side == 0 else 1.0)
+                for k in cutlass.range_constexpr(4):
+                    q[k] = cutlass.Float32((arg_joint_data_frames)[
+                            w, j, side, 3 + k
+                        ])
+                quaternion_matrix(q, rotation)
+                for i in cutlass.range_constexpr(3):
+                    for k in cutlass.range_constexpr(3):
+                        change[i] += (
+                            sign
+                            * R[owner, i, k]
+                            * cutlass.Float32((arg_joint_data_frames)[
+                                    w, j, side, k
+                                ])
                         )
-                        change[k + 3] = 0
-                    for side in T.unroll(2):
-                        owner = T.if_then_else(side == 0, a, b)
-                        sign = T.if_then_else(side == 0, -1.0, 1.0)
-                        for k in T.unroll(4):
-                            q[k] = T.cast(
-                                (self.joint_data.frames)[
-                                    w, j, side, 3 + k
-                                ],
-                                "float32",
-                            )
-                        quaternion_matrix(q, rotation)
-                        for i in T.unroll(3):
-                            for k in T.unroll(3):
-                                change[i] += (
-                                    sign
-                                    * R[owner, i, k]
-                                    * T.cast(
-                                        (self.joint_data.frames)[
-                                            w, j, side, k
-                                        ],
-                                        "float32",
-                                    )
-                                )
-                                change[i + 3] += (
-                                    sign * ell * R[owner, i, k] * rotation[k, 2]
-                                )
-                    for k in T.unroll(6):
-                        index = T.if_then_else(k < 3, k, k + 6)
-                        value += change[k] * (
-                            -(self.joint_data.response)[
-                                w, j, index
-                            ]
-                            + 0.5 * stiffness * change[k]
+                        change[i + 3] += (
+                            sign * ell * R[owner, i, k] * rotation[k, 2]
                         )
-                    axes = T.alloc_local((2, 3, 2), "float32")
-                    axes0 = T.alloc_local((2, 3, 2), "float32")
-                    for side in T.unroll(2):
-                        owner = T.if_then_else(side == 0, a, b)
-                        for k in T.unroll(4):
-                            q[k] = (self.joint_data.frames)[w, j, side, 3 + k]
-                        quaternion_matrix(q, rotation)
-                        for i in T.unroll(3):
-                            for axis in T.unroll(2):
-                                initial = T.alloc_var("float32", init=0)
-                                delta = T.alloc_var("float32", init=0)
-                                for k in T.unroll(3):
-                                    initial += R0[owner, i, k] * rotation[k, axis]
-                                    delta += R[owner, i, k] * rotation[k, axis]
-                                axes0[side, i, axis] = initial
-                                axes[side, i, axis] = delta
-                    x0 = T.alloc_var("float32", init=0)
-                    y0 = T.alloc_var("float32", init=0)
-                    x1 = T.alloc_var("float32", init=0)
-                    y1 = T.alloc_var("float32", init=0)
-                    for i in T.unroll(3):
-                        x0 += axes0[0, i, 0] * axes0[1, i, 0]
-                        y0 += axes0[0, i, 1] * axes0[1, i, 0]
-                        x1 += (
-                            axes[0, i, 0] * axes0[1, i, 0]
-                            + axes0[0, i, 0] * axes[1, i, 0]
-                            + axes[0, i, 0] * axes[1, i, 0]
-                        )
-                        y1 += (
-                            axes[0, i, 1] * axes0[1, i, 0]
-                            + axes0[0, i, 1] * axes[1, i, 0]
-                            + axes[0, i, 1] * axes[1, i, 0]
-                        )
-                    angle_change = T.atan2(
-                        y1 * x0 - x1 * y0,
-                        x0 * x0 + y0 * y0 + x1 * x0 + y1 * y0,
+            for k in cutlass.range_constexpr(6):
+                index = (k if k < 3 else k + 6)
+                value += change[k] * (
+                    -cutlass.Float32(arg_joint_data_response[w, j, index])
+                    + 0.5 * stiffness * change[k]
+                )
+            axes = cute.make_rmem_tensor(cute.make_layout((2, 3, 2)), cutlass.Float32)
+            axes0 = cute.make_rmem_tensor(cute.make_layout((2, 3, 2)), cutlass.Float32)
+            for side in cutlass.range_constexpr(2):
+                owner = (a if side == 0 else b)
+                for k in cutlass.range_constexpr(4):
+                    q[k] = (arg_joint_data_frames)[w, j, side, 3 + k]
+                quaternion_matrix(q, rotation)
+                for i in cutlass.range_constexpr(3):
+                    for axis in cutlass.range_constexpr(2):
+                        initial = cutlass.Float32(0)
+                        delta = cutlass.Float32(0)
+                        for k in cutlass.range_constexpr(3):
+                            initial += R0[owner, i, k] * rotation[k, axis]
+                            delta += R[owner, i, k] * rotation[k, axis]
+                        axes0[side, i, axis] = initial
+                        axes[side, i, axis] = delta
+            x0 = cutlass.Float32(0)
+            y0 = cutlass.Float32(0)
+            x1 = cutlass.Float32(0)
+            y1 = cutlass.Float32(0)
+            for i in cutlass.range_constexpr(3):
+                x0 += axes0[0, i, 0] * axes0[1, i, 0]
+                y0 += axes0[0, i, 1] * axes0[1, i, 0]
+                x1 += (
+                    axes[0, i, 0] * axes0[1, i, 0]
+                    + axes0[0, i, 0] * axes[1, i, 0]
+                    + axes[0, i, 0] * axes[1, i, 0]
+                )
+                y1 += (
+                    axes[0, i, 1] * axes0[1, i, 0]
+                    + axes0[0, i, 1] * axes[1, i, 0]
+                    + axes[0, i, 1] * axes[1, i, 0]
+                )
+            angle_change = cute.math.atan2(
+                y1 * x0 - x1 * y0,
+                x0 * x0 + y0 * y0 + x1 * x0 + y1 * y0,
+            )
+            x1 += x0
+            y1 += y0
+            dt = cutlass.Float32(arg_integration_scalars[
+                w, cutlass.Int32(arg_integration_integers[w, Field.dt])
+            ])
+            drive_stiffness = (
+                (arg_joint_data_control)[w, j, 3]
+                + (arg_joint_data_control)[w, j, 4] / dt
+            )
+            value += angle_change * (
+                -cutlass.Float32(arg_joint_data_response[w, j, 12])
+                + 0.5 * drive_stiffness * angle_change
+            )
+            if x0 * x0 + y0 * y0 < 1e-10 or x1 * x1 + y1 * y1 < 1e-10:
+                value = cutlass.Float32(float("inf"))
+        elif tid < bodies + joints + 3 * n:
+            vertex = (tid - bodies - joints) % n
+            cohort = (tid - bodies - joints) // n
+            contact_work[vertex, cohort] = contact_work.element_type(0)
+            if (arg_plane_active)[0, vertex, w] != 0:
+                owner = cutlass.Int32(arg_integration_integers[
+                    w,
+                    cutlass.Int32(arg_integration_integers[w, Field.vertex_body])
+                    + vertex,
+                ])
+                normal, local, previous, lever, slip = local_arrays(5)
+                contact_omega = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                contact_q = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+                contact_rotation = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
+                point, tangent_velocity = local_arrays(2)
+                for k in cutlass.range_constexpr(3):
+                    normal[k] = cutlass.Float32((arg_plane_table)[w, 0, k])
+                    local[k] = cutlass.Float32((arg_plane_state)[
+                            0, vertex, 4 + k, w
+                        ])
+                    contact_omega[k] = cutlass.Float32(arg_assembly_displacement[
+                            2 * owner + 1, k, w
+                        ])
+                for k in cutlass.range_constexpr(4):
+                    contact_q[k] = cutlass.Float32((arg_body_prior)[w, owner, 3 + k])
+                quaternion_matrix(contact_q, contact_rotation)
+                for i in cutlass.range_constexpr(3):
+                    lever[i] = lever.element_type(0)
+                    previous[i] = cutlass.Float32((arg_body_prior)[w, owner, i])
+                    for k in cutlass.range_constexpr(3):
+                        lever[i] += R0[owner, i, k] * local[k]
+                        previous[i] += contact_rotation[i, k] * local[k]
+                mu = cutlass.Float32((arg_plane_table)[w, 0, 8])
+                coarse_work = cutlass.Float32(0)
+                fine_work = cutlass.Float32(0)
+                for offset in range(4):
+                    sample = cohort * 4 + offset
+                    t = cutlass.Float32(amount * arg_quadrature[sample, 0])
+                    rotate_increment(
+                        lever,
+                        contact_omega,
+                        t,
+                        point,
+                        tangent_velocity,
+                        dtype=cutlass.Float32,
                     )
-                    x1 += x0
-                    y1 += y0
-                    dt = self.integration.scalars[
-                        w, self.integration.integers[w, Field.dt]
-                    ]
-                    drive_stiffness = (
-                        (self.joint_data.control)[w, j, 3]
-                        + (self.joint_data.control)[w, j, 4] / dt
-                    )
-                    value += angle_change * (
-                        -(self.joint_data.response)[w, j, 12]
-                        + 0.5 * drive_stiffness * angle_change
-                    )
-                    if x0 * x0 + y0 * y0 < 1e-10 or x1 * x1 + y1 * y1 < 1e-10:
-                        value = T.infinity("float32")
-                elif tid < bodies + joints + 3 * n:
-                    vertex = (tid - bodies - joints) % n
-                    cohort = (tid - bodies - joints) // n
-                    contact_work[vertex, cohort] = 0
-                    if (self.plane.active)[0, vertex, w] != 0:
-                        owner = self.integration.integers[
-                            w,
-                            self.integration.integers[w, Field.vertex_body]
-                            + vertex,
-                        ]
-                        normal, local, previous, lever, slip, tangent = local_arrays(6)
-                        oldn = T.alloc_var("float32", init=0)
-                        contact_omega = T.alloc_local((3,), "float32")
-                        contact_q = T.alloc_local((4,), "float32")
-                        contact_rotation = T.alloc_local((3, 3), "float32")
-                        point, tangent_velocity = local_arrays(2)
-                        for k in T.unroll(3):
-                            normal[k] = T.cast(
-                                (self.plane.table)[w, 0, k],
-                                "float32",
-                            )
-                            local[k] = T.cast(
-                                (self.plane.state)[
-                                    0, vertex, 4 + k, w
-                                ],
-                                "float32",
-                            )
-                            contact_omega[k] = T.cast(
-                                self.assembly.displacement[
-                                    2 * owner + 1, k, w
-                                ],
-                                "float32",
-                            )
-                            oldn += normal[k] * T.cast(
-                                (self.plane.state)[
-                                    0, vertex, k, w
-                                ],
-                                "float32",
-                            )
-                        for k in T.unroll(4):
-                            contact_q[k] = T.cast(
-                                (self.body.prior)[w, owner, 3 + k],
-                                "float32",
-                            )
-                        quaternion_matrix(contact_q, contact_rotation)
-                        for i in T.unroll(3):
-                            lever[i] = 0
-                            previous[i] = T.cast(
-                                (self.body.prior)[w, owner, i],
-                                "float32",
-                            )
-                            for k in T.unroll(3):
-                                lever[i] += R0[owner, i, k] * local[k]
-                                previous[i] += contact_rotation[i, k] * local[k]
-                        kn = T.cast(
-                            (self.plane.state)[0, vertex, 3, w],
-                            "float32",
+                    depth = cutlass.Float32(cutlass.Float32((arg_plane_table)[w, 0, 3] + cutlass.Float32(arg_integration_scalars[w, cutlass.Int32(arg_integration_integers[w, Field.collision_thickness]) + vertex])))
+                    ns = cutlass.Float32(0)
+                    for k in cutlass.range_constexpr(3):
+                        point[k] += cutlass.Float32((arg_body_trial)[w, owner, k]) + t * cutlass.Float32(arg_assembly_displacement[
+                                2 * owner, k, w
+                            ])
+                        tangent_velocity[k] += cutlass.Float32(arg_assembly_displacement[
+                                2 * owner, k, w
+                            ])
+                        depth -= normal[k] * point[k]
+                        slip[k] = point[k] - previous[k]
+                        ns += normal[k] * slip[k]
+                    form = cutlass.Int32(arg_integration_integers[w, Field.contact_normal_form])
+                    history_force = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                    fb_force = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                    st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+                    for k in cutlass.range_constexpr(3):
+                        history_force[k] = cutlass.Float32(arg_plane_state[0,vertex,k,w])
+                    for j in cutlass.range_constexpr(2):
+                        st[j] = cutlass.Float32(arg_plane_tangent_compliance[0,vertex,j,w])
+                    projected_force(normal,slip,history_force,depth,mu,fb_force,form,cutlass.Float32(arg_plane_compliance[0,vertex,w]),st)
+                    recovered = project_recovered_force(normal,mu,fb_force)
+                    work = 0.0
+                    for k in cutlass.range_constexpr(3):
+                        work -= (fb_force[k]+(-cutlass.Float32(arg_plane_table[w,0,9])*ns*normal[k] if recovered>0 and ns<0 else cutlass.Float32(0)))*tangent_velocity[k]
+                    if sample < 4:
+                        coarse_work += (
+                            amount * arg_quadrature[sample, 1] * work
                         )
-                        mu = T.cast(
-                            (self.plane.table)[w, 0, 8],
-                            "float32",
-                        )
-                        coarse_work = T.alloc_var("float32", init=0)
-                        fine_work = T.alloc_var("float32", init=0)
-                        for offset in T.serial(4):
-                            sample = cohort * 4 + offset
-                            t = T.cast(amount * self.quadrature[sample, 0], "float32")
-                            self.rotate_increment(
-                                lever,
-                                contact_omega,
-                                t,
-                                point,
-                                tangent_velocity,
-                                dtype="float32",
-                            )
-                            depth = T.alloc_var(
-                                "float32",
-                                init=T.cast(
-                                    (self.plane.table)[w, 0, 3] + self.integration.scalars[w, self.integration.integers[w, Field.collision_thickness] + vertex],
-                                    "float32",
-                                ),
-                            )
-                            ns = T.alloc_var("float32", init=0)
-                            for k in T.unroll(3):
-                                point[k] += T.cast(
-                                    (self.body.trial)[w, owner, k],
-                                    "float32",
-                                ) + t * T.cast(
-                                    self.assembly.displacement[
-                                        2 * owner, k, w
-                                    ],
-                                    "float32",
-                                )
-                                tangent_velocity[k] += T.cast(
-                                    self.assembly.displacement[
-                                        2 * owner, k, w
-                                    ],
-                                    "float32",
-                                )
-                                depth -= normal[k] * point[k]
-                                slip[k] = point[k] - previous[k]
-                                ns += normal[k] * slip[k]
-                            eff = T.if_then_else(
-                                depth < 0,
-                                depth,
-                                depth
-                                - T.cast(
-                                    (self.plane.table)[w, 0, 10]
-                                    * (self.plane.depth)[
-                                        0, vertex, w
-                                    ],
-                                    "float32",
-                                ),
-                            )
-                            fn = T.alloc_var("float32", init=T.max(T.float32(0), oldn + kn * eff))
-                            form = self.integration.integers[w, Field.contact_normal_form]
-                            if form != 0:
-                                row = T.alloc_local((6,), "float32")
-                                compliance = self.plane.compliance[0, vertex, w]
-                                fn = 0.0
-                                if compliance > 0:
-                                    normal_complementarity(-eff, T.max(oldn, T.float32(0)), compliance, form == 2, row)
-                                    fn = T.max(row[0], T.float32(0))
-                            length = T.alloc_var("float32", init=0)
-                            for k in T.unroll(3):
-                                tangent[k] = (
-                                    T.cast(
-                                        (self.plane.state)[
-                                            0, vertex, k, w
-                                        ],
-                                        "float32",
-                                    )
-                                    - normal[k] * oldn
-                                    - kn * (slip[k] - normal[k] * ns)
-                                )
-                                length += tangent[k] * tangent[k]
-                            scale = T.min(
-                                T.float32(1),
-                                mu * fn / T.max(T.sqrt(length), T.float32(1e-30)),
-                            )
-                            damping = T.if_then_else(
-                                fn > 0 and ns < 0,
-                                -T.cast(
-                                    (self.plane.table)[w, 0, 9],
-                                    "float32",
-                                )
-                                * ns,
-                                T.float32(0),
-                            )
-                            work = T.alloc_var("float32", init=0)
-                            for k in T.unroll(3):
-                                work -= (
-                                    normal[k] * (fn + damping) + tangent[k] * scale
-                                ) * tangent_velocity[k]
-                            if form == 2:
-                                history_force = T.alloc_local((3,), "float32")
-                                fb_force = T.alloc_local((3,), "float32")
-                                st = T.alloc_local((2,), "float32")
-                                for k in T.unroll(3):
-                                    history_force[k] = self.plane.state[0,vertex,k,w]
-                                for j in T.unroll(2):
-                                    st[j] = self.plane.tangent_compliance[0,vertex,j,w]
-                                projected_force(normal,slip,history_force,depth,self.plane.table[w,0,10]*self.plane.depth[0,vertex,w],kn,mu,fb_force,2,self.plane.compliance[0,vertex,w],st)
-                                recovered = project_recovered_force(normal,mu,fb_force)
-                                work = 0.0
-                                for k in T.unroll(3):
-                                    work -= (fb_force[k]+T.if_then_else(recovered>0 and ns<0,-self.plane.table[w,0,9]*ns*normal[k],T.float32(0)))*tangent_velocity[k]
-                            if sample < 4:
-                                coarse_work += (
-                                    amount * self.quadrature[sample, 1] * work
-                                )
-                            else:
-                                fine_work += amount * self.quadrature[sample, 1] * work
-                        contact_work[vertex, cohort] = coarse_work + fine_work
-                T.sync_threads()
-                if tid >= bodies + joints and tid < bodies + joints + n:
-                    vertex = tid - bodies - joints
-                    value = contact_work[vertex, 1] + contact_work[vertex, 2]
-                    error = T.abs(value - contact_work[vertex, 0])
-                terms[tid, 0] = value
-                terms[tid, 1] = error
-                T.sync_threads()
-                self.sum_terms(terms, tid)
-                if tid == 0:
-                    if self.accepts_work(terms[0, 0], control[2], amount, terms[0, 1]):
-                        control[1] = 1
                     else:
-                        control[0] *= 0.5
-                T.sync_threads()
-                attempts += 1
-            amount = T.if_then_else(control[1] > 0, control[0], T.float32(0))
-            if tid < bodies:
-                for k in T.unroll(6):
-                    self.assembly.displacement[
-                        2 * tid + k // 3, k % 3, w
-                    ] *= T.cast(amount, "float32")
-            if tid == 0:
-                self.stats[w, 0] = amount
-                self.stats[w, 1] = control[2]
-                self.stats[w, 2] = terms[0, 0]
-                self.stats[w, 3] = terms[0, 1]
-                self.stats[w, 4] = attempts
-                self.stats[w, 5] += 1
-                self.stats[w, 6] += T.cast(amount < 1, "float32")
-                self.stats[w, 7] += T.cast(amount == 0 and control[2] != 0, "float32")
+                        fine_work += amount * arg_quadrature[sample, 1] * work
+                contact_work[vertex, cohort] = coarse_work + fine_work
+        cute.arch.sync_threads()
+        if tid >= bodies + joints and tid < bodies + joints + n:
+            vertex = tid - bodies - joints
+            value = contact_work[vertex, 1] + contact_work[vertex, 2]
+            error = abs(value - contact_work[vertex, 0])
+        terms[tid, 0] = value
+        terms[tid, 1] = error
+        cute.arch.sync_threads()
+        sum_terms(terms, tid)
+        if tid == 0:
+            if accepts_work(terms[0, 0], cutlass.Float32(control[2]), amount, terms[0, 1]):
+                control[1] = control.element_type(1)
+            else:
+                control[0] *= 0.5
+        cute.arch.sync_threads()
+        attempts += 1
+    amount = (cutlass.Float32(control[0]) if cutlass.Float32(control[1]) > 0 else cutlass.Float32(0))
+    if tid < bodies:
+        for k in cutlass.range_constexpr(6):
+            arg_assembly_displacement[
+                2 * tid + k // 3, k % 3, w
+            ] *= cutlass.Float32(amount)
+    if tid == 0:
+        arg_stats[w, 0] = amount
+        arg_stats[w, 1] = cutlass.Float32(control[2])
+        arg_stats[w, 2] = terms[0, 0]
+        arg_stats[w, 3] = terms[0, 1]
+        arg_stats[w, 4] = cutlass.Float32(attempts)
+        arg_stats[w, 5] = cutlass.Float32(arg_stats[w, 5]) + 1
+        arg_stats[w, 6] += cutlass.Float32(amount < 1)
+        arg_stats[w, 7] += cutlass.Float32(amount == 0 and cutlass.Float32(control[2]) != 0)
 
 
-globals().update(export_methods(TrialLineSearchAlgo))
+@variants(*[(False,6,False,False),(True,6,False,False),(True,6,False,True),(True,12,False,False),(True,12,True,False)])
+@cute.jit
+def terms(mixed: cutlass.Constexpr, body_dofs: cutlass.Constexpr, has_joints: cutlass.Constexpr, pure_rigid: cutlass.Constexpr, arg_assembly_displacement: cute.Tensor | None, arg_assembly_residual: cute.Tensor, arg_assembly_rhs: cute.Tensor, arg_body_direction: cute.Tensor | None, arg_body_parameters: cute.Tensor | None, arg_body_plane_tangent: cute.Tensor | None, arg_body_points: cute.Tensor | None, arg_body_prior: cute.Tensor | None, arg_body_trial: cute.Tensor | None, arg_contact_area_weight: cute.Tensor, arg_contact_compliance: cute.Tensor, arg_contact_tangent_compliance: cute.Tensor, arg_direction: cute.Tensor, arg_history_data: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_state: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_joint_data_control: cute.Tensor | None, arg_joint_data_frames: cute.Tensor | None, arg_joint_data_ids: cute.Tensor | None, arg_joint_data_params: cute.Tensor | None, arg_joint_data_response: cute.Tensor | None, arg_plane_active: cute.Tensor, arg_plane_compliance: cute.Tensor, arg_plane_depth: cute.Tensor, arg_plane_state: cute.Tensor, arg_plane_table: cute.Tensor, arg_plane_tangent_compliance: cute.Tensor, arg_quadrature: cute.Tensor, arg_work: cute.Tensor, dt: cutlass.Float32, stream: cuda.CUstream):
+    _terms(mixed, body_dofs, has_joints, pure_rigid, arg_assembly_displacement, arg_assembly_residual, arg_assembly_rhs, arg_body_direction, arg_body_parameters, arg_body_plane_tangent, arg_body_points, arg_body_prior, arg_body_trial, arg_contact_area_weight, arg_contact_compliance, arg_contact_tangent_compliance, arg_direction, arg_history_data, arg_history_rows, arg_history_state, arg_inputs, arg_integration_integers, arg_integration_scalars, arg_integration_status, arg_integration_trial, arg_joint_data_control, arg_joint_data_frames, arg_joint_data_ids, arg_joint_data_params, arg_joint_data_response, arg_plane_active, arg_plane_compliance, arg_plane_depth, arg_plane_state, arg_plane_table, arg_plane_tangent_compliance, arg_quadrature, arg_work, dt).launch(grid=[cute.size(arg_work, mode=[0]), 1, 1], block=[128, 1, 1], stream=stream)
+
+@variants(*[(False,6,False),(True,6,False),(True,6,True),(True,12,False)])
+@cute.jit
+def finish(mixed: cutlass.Constexpr, body_dofs: cutlass.Constexpr, pure_rigid: cutlass.Constexpr, arg_assembly_displacement: cute.Tensor | None, arg_direction: cute.Tensor, arg_stats: cute.Tensor, arg_work: cute.Tensor, solver_soft: cutlass.Int32, stream: cuda.CUstream):
+    _finish(mixed, body_dofs, pure_rigid, arg_assembly_displacement, arg_direction, arg_stats, arg_work, solver_soft).launch(grid=[1, 1, 1], block=[320, 1, 1], stream=stream)
+
+@variants(*[()])
+@cute.jit
+def rigid_linesearch(arg_assembly_displacement: cute.Tensor, arg_assembly_rhs: cute.Tensor, arg_body_inertia: cute.Tensor, arg_body_params: cute.Tensor, arg_body_prior: cute.Tensor, arg_body_trial: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_joint_data_control: cute.Tensor, arg_joint_data_frames: cute.Tensor, arg_joint_data_ids: cute.Tensor, arg_joint_data_params: cute.Tensor, arg_joint_data_response: cute.Tensor, arg_plane_active: cute.Tensor, arg_plane_compliance: cute.Tensor, arg_plane_depth: cute.Tensor, arg_plane_state: cute.Tensor, arg_plane_table: cute.Tensor, arg_plane_tangent_compliance: cute.Tensor, arg_quadrature: cute.Tensor, arg_stats: cute.Tensor, stream: cuda.CUstream):
+    _rigid_linesearch(arg_assembly_displacement, arg_assembly_rhs, arg_body_inertia, arg_body_params, arg_body_prior, arg_body_trial, arg_integration_integers, arg_integration_scalars, arg_joint_data_control, arg_joint_data_frames, arg_joint_data_ids, arg_joint_data_params, arg_joint_data_response, arg_plane_active, arg_plane_compliance, arg_plane_depth, arg_plane_state, arg_plane_table, arg_plane_tangent_compliance, arg_quadrature, arg_stats).launch(grid=[cute.size(arg_body_trial, mode=[0]), 1, 1], block=[256, 1, 1], stream=stream)
+
+
+def aot_exports():
+    for function in (terms, finish, rigid_linesearch):
+        for choices in function.aot_choices:
+            suffix = "_".join(str(value).lower() for value in choices)
+            yield function, choices, "solver_soft_linesearch_" + function.__name__ + ("_" + suffix if suffix else "")
+
+
+def aot_arguments(function, choices):
+    import inspect
+
+    ranks = {'terms': (3, 3, 1, 3, 3, 3, 3, 3, 3, 2, 2, 3, 2, 3, 2, 3, 3, 2, 2, 2, 3, 3, 4, 2, 3, 3, 3, 3, 3, 4, 3, 4, 2, 2), 'finish': (3, 2, 2, 2), 'rigid_linesearch': (3, 1, 3, 3, 3, 3, 2, 2, 3, 4, 2, 3, 3, 3, 3, 3, 4, 3, 4, 2, 2)}
+    integers = {'arg_integration_status', 'arg_integration_integers', 'arg_history_rows', 'arg_plane_active', 'arg_joint_data_ids'}
+    values = list(choices)
+    names = list(inspect.signature(function).parameters)[len(choices):]
+    mixed, dofs, joints, pure = (True, 6, True, True)
+    if function is terms:
+        mixed, dofs, joints, pure = choices
+    elif function is finish:
+        mixed, dofs, pure = choices
+    for name, rank in zip(names, ranks[function.__name__]):
+        absent = (function is not rigid_linesearch and (
+            (name.startswith("arg_body_") or name == "arg_assembly_displacement") and not mixed
+            or name.startswith("arg_joint_data_") and not joints
+            or name in ("arg_body_direction", "arg_body_points", "arg_body_parameters") and dofs != 12
+        ))
+        if absent:
+            values.append(None)
+            continue
+        dtype = cutlass.Int32 if name in integers else cutlass.Float32
+        if name in ("arg_work", "arg_stats") and function is not rigid_linesearch:
+            dtype = cutlass.Float32 if dofs == 12 or pure else cutlass.Float64
+        values.append(cute.runtime.make_fake_tensor(
+            dtype, tuple(cute.sym_int32() for _ in range(rank)),
+            (*[cute.sym_int64() for _ in range(rank - 1)], 1),
+        ))
+    if function is terms:
+        values.append(cutlass.Float32(0))
+    elif function is finish:
+        values.append(cutlass.Int32(0))
+    return (*values, make_fake_stream())

@@ -112,7 +112,7 @@ def check(form='fb', separated_trial=False, thickness=0.):
 
 
 if __name__ == '__main__':
-    for form in ('al', 'minmap', 'fb'):
+    for form in ('minmap', 'fb'):
         check(form)
         check(form, True)
         check(form, True, .0005)

@@ -7,7 +7,7 @@
 ## 支持范围
 
 - Linux、Python 3.11+、NVIDIA CUDA后端；本机验证架构sm_89。其他sm需要独立构建和验证。
-- 原生TVM Tensor和FFI运行时；安装wheel不需要Torch、TileLang或编译器。
+- 原生 CuTe AOT、CUDA 存储和 DLPack 参数；安装 wheel 不需要 Torch、TileLang、TVM 或编译器。构建使用 Python 3.13+，运行支持 Python 3.11+。
 - 壳材料、网格刚体、解析primitive、最大坐标关节和MPM Lite直接网格BSR耦合。
 - 普通DAT从零开始多轮传播；受支持单棵ABD关节树可启用FP32关节块DAT；6D关节LP已删除。
 - 统一线搜索是显式功能，软体／混合与G1有限旋转模型有各自支持边界，见[规范](contracts/trial-linesearch.md)。
@@ -44,7 +44,7 @@ MPM Lite当前表面接触采用四角面插值，依赖固定背景网格范围
 
 ## 尚未关闭的发布事项
 
-1. 项目采用[Apache-2.0](../LICENSE)，许可证及现有第三方声明随wheel分发。仍须补齐随包TVM运行时NOTICE及CUDA运行时分发核对。
+1. 项目采用[Apache-2.0](../LICENSE)，许可证及现有第三方声明随wheel分发。仍须完成 CUDA 运行时分发核对；当前包已移除 TileLang/TVM 运行时。
 2. wheel的Linux标签不区分CUDA/sm；正式多架构分发需要确定命名、索引或构建矩阵。
 3. conda配方、自动发布CI和多平台验证未提供；本次没有上传任何包。
 4. 旧958帧/26CTA跨次分叉仅保留历史记录，不要求恢复废弃版本。当前Franka完成两次全程，严格跨次逐位确定性仍待最终验收；DAT边界覆盖仍按场景验收。

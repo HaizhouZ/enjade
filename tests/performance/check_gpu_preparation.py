@@ -17,6 +17,8 @@ from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.runtime_dat import SearchTreeAlgo
 from vertex_lab.contact.runtime_preparation import TreeBuildAlgo, QueryPlanAlgo
+from cuda.bindings import driver as cuda
+from cutlass import cute
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.solver.runtime import Simulation
 from vertex_lab.contact.data import SearchData
@@ -56,6 +58,11 @@ def metadata_only(tensor):
 
 def check_primitives():
     rng = np.random.default_rng(13)
+    for n in (6, 129):
+        keys = rng.integers(0, 2**32, size=(n, 2), dtype=np.uint32)
+        keys[:3] = [[0xFFFFFFFF, 0], [0, 0], [0x80000000, 0]]
+        expected = np.lexsort((np.arange(n), keys[:, 1], keys[:, 0]))
+        np.testing.assert_array_equal(device.order(gpu.tensor(keys)).numpy(), expected)
     for n in (0, 1, 17, 128, 129, 3137):
         keys = rng.integers(0, 10, size=(n, 3), dtype=np.uint32)
         expected = np.lexsort((np.arange(n), keys[:, 2], keys[:, 1], keys[:, 0]))
@@ -105,7 +112,10 @@ def check_trees():
                 search = SearchTreeAlgo.__new__(SearchTreeAlgo)
                 search.Tree = tree.view(1, len(tree), 4)
                 search.Parents = gpu.full((1, len(tree)), -1, dtype="int32")
-                programs().contact.dat_search.bind_kernel_parents(search)()
+                programs().contact.dat_search.parents(
+                    cute.runtime.from_dlpack(search.Parents).mark_layout_dynamic(leading_dim=1),
+                    cute.runtime.from_dlpack(search.Tree).mark_layout_dynamic(leading_dim=2),
+                    cuda.CUstream(gpu.current_stream().cuda_stream))
                 parents = search.Parents
             np.testing.assert_array_equal(tree.numpy(), expected)
             assert len(levels) == len(expected_levels)
@@ -153,7 +163,8 @@ def check_isolated_queries():
         data = SearchData()
         data.world, data.worlds, data.rest = world, 1, gpu.tensor(rest)
         data.trees = [(tree, None, [(None, x) for x in levels], None)]
-        integration = IntegrationData(integers=integers.view(1, -1))
+        integration = IntegrationData[gpu.Tensor]()
+        integration.integers = integers.view(1, -1)
         with patch.object(gpu.Tensor, "numpy", metadata_only):
             plan = QueryPlanAlgo(data, 0, integration=integration).result
         reference_tree, _ = oracle.build_tree(rest, primitives)
@@ -168,8 +179,66 @@ def check_isolated_queries():
     )
 
 
+def check_shell_validation():
+    from vertex_lab.model.scene import Model, _validate_shell_thickness
+
+    # Tetrahedron owns vertices 0–3; vertex 4 belongs only to a shell.
+    tet = gpu.tensor(np.array([[0, 1, 2, 3]], np.int32))
+    shell = gpu.tensor(np.array([[0, 1, 4]], np.int32))
+    interior = gpu.tensor(np.array([[0, 1, 2]], np.int32))
+    empty = gpu.tensor(np.empty((0, 4), np.int32))
+    for triangles, tets, thickness, expected in (
+        (shell, tet, np.array([0, 0, 0, 0, 1e-100], np.float64), 0),
+        (shell, tet, np.zeros(5, np.float64), 1),
+        (interior, tet, np.zeros(5, np.float32), 0),
+        (interior, empty, np.zeros(5, np.float32), 1),
+        (gpu.tensor(np.array([[0, 1, 99]], np.int32)), tet, np.ones(5, np.float32), 0),
+    ):
+        flag = gpu.zeros(6, dtype=gpu.int32)
+        with patch.object(gpu.Tensor, "numpy", metadata_only):
+            _validate_shell_thickness(triangles, tets, gpu.tensor(thickness), 5, flag, True)
+            assert int(flag.numpy()[2]) == expected
+    flag = gpu.zeros(6, dtype=gpu.int32)
+    with patch.object(gpu.Tensor, "numpy", metadata_only):
+        _validate_shell_thickness(shell, tet, gpu.zeros(5), 5, flag, False)
+        assert int(flag.numpy()[2]) == 1
+    points = gpu.tensor(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32))
+    triangles = gpu.tensor(np.array([[0, 1, 2]], np.int32))
+    try:
+        with patch.object(gpu.Tensor, "numpy", metadata_only):
+            Model.mesh(points, triangles)
+    except ValueError as error:
+        assert str(error).startswith("Shell meshes require collision_thickness=thickness/2")
+    else:
+        raise AssertionError("Missing shell thickness accepted")
+    points5 = gpu.tensor(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0],
+                                   [0, 0, 1], [0, 1, 1]], np.float32))
+    with patch.object(gpu.Tensor, "numpy", metadata_only):
+        solid = Model.mesh(points5, interior, tet)
+        solid.validate()
+        try:
+            Model.mesh(points5, shell, tet)
+        except ValueError as error:
+            assert str(error).startswith("Shell meshes require collision_thickness=thickness/2")
+        else:
+            raise AssertionError("Mixed shell thickness accepted when absent")
+        model = Model.mesh(points, triangles, collision_thickness=0.01)
+        model.data.collision_thickness = gpu.tensor(np.full(3, 1e-100, np.float64))
+        assert model.validate() is None
+        assert model.max_collision_thickness == 1e-100
+        tiny_sim = Simulation([model], sweeps=1)
+        assert tiny_sim.worlds[0].collision_padding == 2e-100
+        model.data.collision_thickness = gpu.tensor(np.zeros(3, np.float64))
+        try:
+            model.validate()
+        except ValueError as error:
+            assert str(error).startswith("Shell collision half-thickness must be positive")
+        else:
+            raise AssertionError("Zero shell thickness accepted")
+    print("PASS device shell membership and positive half-thickness", flush=True)
+
+
 def check_work_partitions():
-    from vertex_lab.aot.dispatch import programs
 
     for soft, bodies in ((0, 1), (1, 0), (95, 1), (97, 48), (2025, 10)):
         dofs = soft * 3 + bodies * 6
@@ -188,7 +257,10 @@ def check_work_partitions():
             bounds = gpu.empty(blocks + 1, dtype=gpu.int32)
             start = gpu.empty(dofs, dtype=gpu.int32)
             size = gpu.empty(dofs, dtype=gpu.int32)
-            programs().assembly.bsr.runtime.work_plan()(soft, bounds, start, size)
+            programs().assembly.bsr.runtime.work_plan(
+                bounds.as_cute(0), start.as_cute(0), size.as_cute(0), 6, soft,
+                cuda.CUstream(gpu.current_stream().cuda_stream),
+            )
             np.testing.assert_array_equal(bounds.numpy(), reference)
             expected_start, expected_size = (
                 np.empty(dofs, np.int32),
@@ -303,5 +375,6 @@ if __name__ == "__main__":
     check_trees()
     check_isolated_queries()
     check_materials()
+    check_shell_validation()
     check_work_partitions()
     print("PASS GPU initialization; no table readback", flush=True)

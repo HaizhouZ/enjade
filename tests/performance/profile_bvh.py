@@ -52,7 +52,7 @@ def main():
         nonlocal occurrence
         entry = entries[id(program)]
         if (
-            entry["operation"] == "contact.dat_queries.group_query_program"
+            entry["operation"] == "contact.dat_queries.group_query"
             and entry["choices"][0] == args.kind
         ):
             if occurrence == args.outer:

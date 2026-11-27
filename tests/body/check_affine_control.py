@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
@@ -11,7 +13,7 @@ from vertex_lab.model.trajectory import JointControlAlgo
 from vertex_lab.model.body_model import rotation
 
 
-def main():
+def main(report_path=Path("build/abd-complete/control.json")):
     rng = np.random.default_rng(65)
     count = 32
     state = rng.normal(size=(count, 2, 12)).astype(np.float32) * 0.06
@@ -50,7 +52,17 @@ def main():
         control.joint_control = values["Control"]
         control.status = values["Status"]
         control.dt = values["dt"]
-        programs().model.control.bind_kernel_joint_drive(control, True, False, True, 12)()
+        arguments = tuple(
+            item
+            for tensor in (control.committed, control.joint_ids, control.joint_frames,
+                           control.joint_control, control.status, control.clock,
+                           control.keys, control.targets, control.descendants,
+                           control.masses, control.gravity)
+            for item in (cute.runtime.from_dlpack(tensor).iterator, *tensor.shape, *tensor.strides)
+        )
+        programs().model.control.joint_drive(True, False, 12)(
+            *arguments, True, control.dt, cuda.CUstream(gpu.current_stream().cuda_stream)
+        )
         output = values["Control"].numpy()[:, 0]
         assert not values["Status"].numpy().any()
 
@@ -89,7 +101,8 @@ def main():
     report = dict(
         cases=2 * count, max_effort_error=float(max(errors)), precision="float32"
     )
-    Path("build/abd-complete/control.json").write_text(
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
         json.dumps(report, indent=2) + "\n"
     )
     print(report)

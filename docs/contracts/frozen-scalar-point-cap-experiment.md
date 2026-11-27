@@ -1,0 +1,2 @@
+# Frozen scalar point caps (experiment)
+Only the frame 1156 tied-cloth replay is in scope. Before the shared simplex, reset caps to one, then reduce each positive cloth coefficient's cap using the smallest possible contribution of the other endpoint on its original unit interval. Round each upper bound outward. Preserve all rows and costs. Compare accepted factors, feasibility, objective, pivots and GPU event times with a unit-box solve. Production adoption requires separate approval.

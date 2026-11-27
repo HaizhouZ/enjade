@@ -5,37 +5,37 @@ import sys
 
 sys.path.insert(0, "src")
 import numpy as np
-import tilelang.language as T
+import cutlass
+from cutlass import cute
 
-from vertex_lab.aot.backend import jit
+from cutlass.cute import jit
 from vertex_lab.assembly.bsr.runtime import arena_release, arena_take
 from vertex_lab.common import runtime as gpu
 
 
 @jit
 def allocator_program():
-    count, extent = T.dynamic("count"), T.dynamic("extent")
+    count, extent = cute.sym_int32(), cute.sym_int32()
 
-    @T.prim_func
+    @cute.kernel
     def main(
-        Tree: T.Tensor((extent,), "int8"),
-        Requests: T.Tensor((count, 3), "int32"),
-        Results: T.Tensor((count,), "int32"),
-        pool: T.int32,
-        unit: T.int32,
+        Tree: cute.Tensor,
+        Requests: cute.Tensor,
+        Results: cute.Tensor,
+        pool: cutlass.Int32,
+        unit: cutlass.Int32,
     ):
-        with T.Kernel(1, threads=32):
-            if T.get_thread_binding() == 0:
-                result = T.alloc_local((1,), "int32")
-                for at in T.serial(count):
-                    if Requests[at, 0] == 0:
-                        arena_take(Tree, pool, unit, Requests[at, 1], result)
-                        Results[at] = result[0]
-                    else:
-                        arena_release(
-                            Tree, pool, unit, Requests[at, 1], Requests[at, 2]
-                        )
-                        Results[at] = -2
+        if cute.arch.thread_idx()[0] == 0:
+            result = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32)
+            for at in range(count):
+                if Requests[at, 0] == 0:
+                    arena_take(Tree, pool, unit, Requests[at, 1], result)
+                    Results[at] = result[0]
+                else:
+                    arena_release(
+                        Tree, pool, unit, Requests[at, 1], Requests[at, 2]
+                    )
+                    Results[at] = -2
 
     return main
 

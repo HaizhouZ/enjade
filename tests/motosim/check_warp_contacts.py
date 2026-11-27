@@ -5,29 +5,30 @@ import sys
 
 sys.path.insert(0, "src")
 import numpy as np
-import tilelang.language.common as T
+import cutlass
+from cutlass import cute
 
-from vertex_lab.aot.backend import jit
+from cutlass.cute import jit
 from vertex_lab.common import runtime as rt
 from vertex_lab.common.device import warp_increment
 
 
 @jit
 def make_check():
-    @T.prim_func
+    @cute.kernel
     def check(
-        Keys: T.Tensor((259,), "int32"),
-        Counts: T.Tensor((11,), "int32"),
-        Ordinals: T.Tensor((259,), "int32"),
+        Keys: cute.Tensor,
+        Counts: cute.Tensor,
+        Ordinals: cute.Tensor,
     ):
-        with T.Kernel(3, threads=128) as block:
-            for lane in T.Parallel(128):
-                item = block * 128 + lane
-                if item < 259:
-                    if Keys[item] >= 0:
-                        output = T.alloc_local((1,), "int32")
-                        warp_increment(Counts, Keys[item], output)
-                        Ordinals[item] = output[0]
+        block = cute.arch.block_idx()[0]
+        for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            item = block * 128 + lane
+            if item < 259:
+                if Keys[item] >= 0:
+                    output = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32)
+                    warp_increment(Counts, Keys[item], output)
+                    Ordinals[item] = output[0]
 
     return check
 

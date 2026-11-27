@@ -22,7 +22,10 @@ def check(soft, bodies, affine=False):
         positions[1, 0] = 1
         positions[2, 1] = 1
     triangles = [[0, 1, 2]] if soft >= 3 else []
-    model = Model.mesh(positions, triangles, bodies=[box() for _ in range(bodies)])
+    model = Model.mesh(
+        positions, triangles, bodies=[box() for _ in range(bodies)],
+        collision_thickness=0.00005,
+    )
     if bodies > 1:
         model = model.with_joints([JointModel(i - 1, i) for i in range(1, bodies)])
     sim = Simulation(

@@ -1,6 +1,8 @@
 """Runtime solver state and scheduling."""
 from __future__ import annotations
 
+import cuda.bindings.driver as cuda
+
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -15,8 +17,9 @@ from vertex_lab.model.primitive import PrimitiveKind
 
 
 if TYPE_CHECKING:
-    from tvm.tirx import Buffer, Var
+    from vertex_lab.assembly.plan import CompactMaterialData
     from vertex_lab.assembly.bsr.step import AssemblyAlgo
+    from vertex_lab.model.mpm_step import MPMAssemblyAlgo
     from vertex_lab.assembly.local_step import CompactLocalAlgo, CompactLocalData, PlaneStoreAlgo
     from vertex_lab.assembly.data import PlaneStateData
     from vertex_lab.contact.runtime import ContactAlgo
@@ -48,14 +51,14 @@ GAUSS = [
 
 
 class TrialLineSearchAlgo:
-    integration: IntegrationData
-    assembly: AssemblyData
-    history: ContactHistoryData
-    contact_compliance: gpu.Tensor
-    contact_tangent_compliance: gpu.Tensor
-    contact_area_weight: gpu.Tensor
-    inputs: gpu.Tensor
-    plane: PlaneStateData
+    integration: IntegrationData[gpu.Tensor]
+    assembly: AssemblyData[gpu.Tensor]
+    history: ContactHistoryData[gpu.Tensor] | None
+    contact_compliance: gpu.Tensor | None
+    contact_tangent_compliance: gpu.Tensor | None
+    contact_area_weight: gpu.Tensor | None
+    inputs: gpu.Tensor | None
+    plane: PlaneStateData[gpu.Tensor]
     body: RigidBodyStateData | None
     joint_data: JointData | None
     direction: gpu.Tensor
@@ -67,11 +70,15 @@ class TrialLineSearchAlgo:
     work: gpu.Tensor
     quadrature: gpu.Tensor
     call_terms: Callable[[], None] | None
-    call_finish: Callable[[], None]
+    call_finish: Callable[..., None]
 
     def __init__(self, model, assembly, direction, mesh_contacts=False,
                  integration=None, history=None, inputs=None, plane=None, body=None,
                  joints=None, local=None, dt=None, contact_compliance=None, contact_tangent_compliance=None, contact_area_weight=None):
+        if integration is None:
+            raise ValueError("TrialLineSearchAlgo requires integration positions")
+        if plane is None:
+            raise ValueError("TrialLineSearchAlgo requires plane state")
         self.assembly = assembly
         self.integration = integration
         self.history = history
@@ -118,6 +125,10 @@ class TrialLineSearchAlgo:
             self._rigid()
 
     def _local(self, model, local, dt, pure_rigid_mesh=False):
+        if (self.history is None or self.inputs is None
+                or self.contact_compliance is None or self.contact_tangent_compliance is None
+                or self.contact_area_weight is None or local is None):
+            raise ValueError("Local line search requires contact and local state")
         n = self.assembly.geometry_n
         nodes = self.assembly.soft + (self.assembly.body_dofs // 3) * self.assembly.bodies
         mixed = bool(model.bodies)
@@ -131,14 +142,61 @@ class TrialLineSearchAlgo:
         self.work = gpu.empty((blocks, 19), dtype=self.dtype)
         self.old_q_offset = int(local.layout[Field.old_q])
         has_joints = bool(self.affine and model.joints)
-        if has_joints:
-            self.dt = dt
+        if dt is None:
+            raise ValueError("Local line search requires the initial time step")
+        self.dt = float(dt)
         native = programs().solver.soft_linesearch
         dofs = self.assembly.body_dofs if mixed else 6
-        self.call_terms = native.bind_kernel_terms(
-            self, mixed, dofs, has_joints, pure_rigid_mesh
+        assert self.history is not None and self.inputs is not None
+        assert self.contact_area_weight is not None and self.contact_compliance is not None
+        assert self.contact_tangent_compliance is not None
+        assert self.plane.compliance is not None and self.plane.tangent_compliance is not None
+        self.call_terms = gpu.BoundLaunch(
+            native.terms(mixed, dofs, has_joints, pure_rigid_mesh),
+            self.assembly.displacement.as_cute(2) if mixed else None,
+            self.assembly.residual.as_cute(2),
+            self.assembly.rhs.as_cute(0),
+            self.body.direction.as_cute(2) if self.body is not None and dofs == 12 else None,
+            self.body.parameters.as_cute(2) if self.body is not None and dofs == 12 else None,
+            self.body.plane_tangent.as_cute(2) if self.body is not None else None,
+            self.body.points.as_cute(2) if self.body is not None and dofs == 12 and self.body.points is not None else None,
+            self.body.prior.as_cute(2) if self.body is not None and self.body.prior is not None else None,
+            self.body.trial.as_cute(2) if self.body is not None else None,
+            self.contact_area_weight.as_cute(1),
+            self.contact_compliance.as_cute(1),
+            self.contact_tangent_compliance.as_cute(2),
+            self.direction.as_cute(1),
+            self.history.data.as_cute(2),
+            self.history.rows.as_cute(1),
+            self.history.state.as_cute(2),
+            self.inputs.as_cute(2),
+            self.integration.integers.as_cute(1),
+            self.integration.scalars.as_cute(1),
+            self.integration.status.as_cute(1),
+            self.integration.trial.as_cute(2),
+            self.joint_data.control.as_cute(2) if has_joints and self.joint_data is not None else None,
+            self.joint_data.frames.as_cute(3) if has_joints and self.joint_data is not None else None,
+            self.joint_data.ids.as_cute(1) if has_joints and self.joint_data is not None else None,
+            self.joint_data.params.as_cute(2) if has_joints and self.joint_data is not None else None,
+            self.joint_data.response.as_cute(2) if has_joints and self.joint_data is not None else None,
+            self.plane.active.as_cute(2),
+            self.plane.compliance.as_cute(2),
+            self.plane.depth.as_cute(2),
+            self.plane.state.as_cute(3),
+            self.plane.table.as_cute(2),
+            self.plane.tangent_compliance.as_cute(3),
+            self.quadrature.as_cute(1),
+            self.work.as_cute(1),
+            self.dt,
         )
-        self.call_finish = native.bind_kernel_finish(self, mixed, dofs, pure_rigid_mesh)
+        self.call_finish = gpu.BoundLaunch(
+            native.finish(mixed, dofs, pure_rigid_mesh),
+            self.assembly.displacement.as_cute(2) if mixed else None,
+            self.direction.as_cute(1),
+            self.stats.as_cute(1),
+            self.work.as_cute(1),
+            self.assembly.solver_soft,
+        )
 
     def _validate_rigid(self, model, mesh_contacts):
         count = len(model.bodies)
@@ -178,9 +236,40 @@ class TrialLineSearchAlgo:
     def _rigid(self):
         # Compile-time quadrature constants, mapped to [0,1]. No online host work.
         self.call_terms = None
-        self.call_finish = (
-            programs().solver.soft_linesearch.bind_kernel_rigid_linesearch(self)
-        )
+        if self.body is None or self.joint_data is None:
+            raise ValueError("Rigid line search requires body and joint state")
+        native = programs().solver.soft_linesearch
+
+        def finish():
+            assert self.body is not None and self.joint_data is not None
+            assert self.body.prior is not None
+            assert self.plane.compliance is not None and self.plane.tangent_compliance is not None
+            native.rigid_linesearch(
+                self.assembly.displacement.as_cute(2),
+                self.assembly.rhs.as_cute(0),
+                self.body.inertia.as_cute(2),
+                self.body.params.as_cute(2),
+                self.body.prior.as_cute(2),
+                self.body.trial.as_cute(2),
+                self.integration.integers.as_cute(1),
+                self.integration.scalars.as_cute(1),
+                self.joint_data.control.as_cute(2),
+                self.joint_data.frames.as_cute(3),
+                self.joint_data.ids.as_cute(1),
+                self.joint_data.params.as_cute(2),
+                self.joint_data.response.as_cute(2),
+                self.plane.active.as_cute(2),
+                self.plane.compliance.as_cute(2),
+                self.plane.depth.as_cute(2),
+                self.plane.state.as_cute(3),
+                self.plane.table.as_cute(2),
+                self.plane.tangent_compliance.as_cute(3),
+                self.quadrature.as_cute(1),
+                self.stats.as_cute(1),
+                cuda.CUstream(gpu.current_stream().cuda_stream),
+            )
+
+        self.call_finish = finish
 
     def __call__(self):
         if self.call_terms is not None:
@@ -188,54 +277,10 @@ class TrialLineSearchAlgo:
         self.call_finish()
 
 
-class OuterGateAlgo:
-    integration: IntegrationData
-    assembly: AssemblyData
-    history: ContactHistoryData
-    plane: PlaneStateData
-    body: RigidBodyStateData | None
-    joint_data: JointData | None
-    tolerances: tuple[float, float, float]
-    state: gpu.Tensor
-    metrics: gpu.Tensor
-    streams: list[gpu.Stream]
-    old_q_offset: int
-    units_per_meter: float
-    call_outer_control: Callable[..., object]
-    call_outer_metrics: Callable[[], object]
-
-    def __init__(self, model: Model, assembly: AssemblyData, force_atol=None, torque_atol=None, gap_atol=None, *, integration=None, history=None, plane=None, body=None, joints=None, local=None):
-        self.integration = integration
-        self.assembly = assembly
-        self.history = history
-        self.plane = plane
-        self.body = body
-        self.joint_data = joints if model.joints else None
-        self.tolerances = (force_atol, torque_atol, gap_atol)
-        self.state = gpu.zeros(
-            4, dtype=gpu.int32, device=self.integration.positions.device
-        )
-        self.metrics = gpu.zeros(
-            (self.integration.positions.shape[0], 4), device=self.integration.positions.device
-        )
-        self.streams = [
-            gpu.Stream(target=self.integration.positions.device)
-            for _ in range(2)
-        ]
-        self.old_q_offset = int(local.layout[Field.old_q])
-        self.units_per_meter = model.units_per_meter
-        programs().solver.outer_gate.bind_outergatealgo(
-            self,
-            model.analytic_collision,
-            bool(model.bodies),
-            self.joint_data is not None,
-        )
-
-
 class VertexCompleteAlgo:
-    integration: IntegrationData
-    plane: PlaneStateData
-    local: CompactLocalData
+    integration: IntegrationData[gpu.Tensor]
+    plane: PlaneStateData[gpu.Tensor]
+    local: CompactLocalData[gpu.Tensor, int, CompactMaterialData[gpu.Tensor, int]]
     degrees: gpu.Tensor
     cursor: gpu.Tensor
     body: RigidBodySystemAlgo | None
@@ -255,51 +300,101 @@ class VertexCompleteAlgo:
         self.body = body
         stages = programs().solver.vertex
         if self.integration.positions.numel():
-            self.call_health = stages.bind_kernel_health(self, 256)
+            self.call_health = gpu.BoundLaunch(stages.health(256),
+                self.integration.positions.as_cute(2), self.integration.status.as_cute(1),
+                self.integration.velocity.as_cute(2))
         mode = 0 if self.body is None else (12 if self.body.body_dofs == 12 else 1)
         analytic = bool(self.local.layout[Field.shape_geometry])
-        predict = stages.bind_kernel_predict_planes(
-            self, int(swept_prediction), 256, mode
+        body_args = (
+            self.body.assembly.diagnostic.as_cute(1) if self.body is not None else None,
+            self.body.assembly.displacement.as_cute(2) if self.body is not None else None,
+            self.body.data.anchor.as_cute(2) if self.body is not None else None,
+            self.body.data.basis.as_cute(3) if self.body is not None and mode == 12 else None,
+            self.body.data.committed.as_cute(2) if self.body is not None else None,
+            self.body.data.factor.as_cute(1) if self.body is not None else None,
+            self.body.data.force.as_cute(2) if self.body is not None else None,
+            self.body.data.inertia.as_cute(2) if self.body is not None else None,
+            self.body.data.mode.as_cute(0) if self.body is not None else None,
+            self.body.data.motion.as_cute(2) if self.body is not None else None,
+            self.body.data.parameters.as_cute(2) if self.body is not None and mode == 12 else None,
+            self.body.data.params.as_cute(2) if self.body is not None and mode == 1 else None,
+            self.body.data.prior.as_cute(2) if self.body is not None else None,
+            self.body.data.rdot.as_cute(3) if self.body is not None and mode == 1 else None,
+            self.body.data.target.as_cute(2) if self.body is not None else None,
+            self.body.data.trial.as_cute(2) if self.body is not None else None,
+            self.body.data.velocity.as_cute(2) if self.body is not None else None,
         )
+
+        def predict_planes(retain_trial):
+            return gpu.BoundLaunch(stages.predict_planes(256, mode),
+                *body_args,
+                self.integration.displacement.as_cute(2),
+                self.integration.factors.as_cute(1),
+                self.integration.force.as_cute(2),
+                self.integration.gravity.as_cute(1),
+                self.integration.integers.as_cute(1),
+                self.integration.positions.as_cute(2),
+                self.integration.scalars.as_cute(1),
+                self.integration.status.as_cute(1),
+                self.integration.target.as_cute(2),
+                self.integration.velocity.as_cute(2),
+                self.plane.counts.as_cute(0),
+                self.plane.table.as_cute(2),
+                bool(swept_prediction), retain_trial)
         self.prediction = (
             *((plane.call_plane_table,) if plane.planes else ()),
-            predict,
+            predict_planes(False),
         )
         self.prediction_continue = (
             *((plane.call_plane_table,) if plane.planes else ()),
-            stages.bind_kernel_predict_planes(self, int(swept_prediction), 256, mode, True),
+            predict_planes(True),
         )
-        self.prediction_complete = stages.bind_kernel_vertex_complete(
-            self, True, 128, analytic, mode
+        vertex_args = (
+            *body_args,
+            self.cursor.as_cute(1),
+            self.degrees.as_cute(1),
+            self.integration.aligned.as_cute(2),
+            self.integration.anchor.as_cute(2),
+            self.integration.displacement.as_cute(2),
+            self.integration.factors.as_cute(1),
+            self.integration.gravity.as_cute(1),
+            self.integration.integers.as_cute(1),
+            self.integration.positions.as_cute(2),
+            self.integration.scalars.as_cute(1),
+            self.integration.status.as_cute(1),
+            self.local.error.as_cute(0),
+            self.plane.active.as_cute(2),
+            self.plane.counts.as_cute(0),
+            self.plane.depth.as_cute(2),
+            self.plane.previous_normals.as_cute(2),
+            self.plane.recovered.as_cute(3),
+            self.plane.state.as_cute(3),
+            self.plane.table.as_cute(2),
         )
-        self.prediction_complete_continue = stages.bind_kernel_vertex_complete(
-            self, 2, 128, analytic, mode
-        )
-        self.anchor_complete = stages.bind_kernel_vertex_complete(
-            self, False, 128, analytic, mode
-        )
+        self.prediction_complete = gpu.BoundLaunch(stages.vertex_complete(True, 128, analytic, mode), *vertex_args)
+        self.prediction_complete_continue = gpu.BoundLaunch(stages.vertex_complete(2, 128, analytic, mode), *vertex_args)
+        self.anchor_complete = gpu.BoundLaunch(stages.vertex_complete(False, 128, analytic, mode), *vertex_args)
 
 
 class DualStateSolve:
-    integration: IntegrationData
-    plane_table: gpu.Tensor | Buffer
-    plane_count: int | Var
+    integration: IntegrationData[gpu.Tensor]
+    plane_table: gpu.Tensor
+    plane_count: int
     body_transition: RigidBodySystemAlgo | None
     pcg: PCGAlgo
-    assembly: AssemblyAlgo
+    assembly: AssemblyAlgo | MPMAssemblyAlgo
     local: CompactLocalAlgo
     plane: PlaneStoreAlgo
     contact: ContactAlgo
-    contact_trial_pose: gpu.Tensor | Buffer
+    contact_trial_pose: gpu.Tensor
     joint: JointAlgo | None
     complete: VertexCompleteAlgo
     rigid_data: RigidBodyStateData | None
     assembly_body: RigidBodyStateData
-    diagnostic: gpu.Tensor | Buffer
+    diagnostic: gpu.Tensor
     dat: DATRefinementAlgo
     joint_acceptance: JointBlockStep | None
     linesearch: TrialLineSearchAlgo | None
-    outer_gate: OuterGateAlgo | None
     outer_finish_call: Callable[[], object] | None
     states: dict[TransitionPhase, tuple[Callable[[], object], ...]]
     transitions: dict[TransitionPhase, tuple[Callable[[], object], ...]]
@@ -320,7 +415,11 @@ class DualStateSolve:
         body=None,
         joint_dat=False,
         dat_max_passes=2,
+        point_dat=False,
     ):
+        if assembly is None or local is None or plane is None or contact is None:
+            raise ValueError("DualStateSolve requires assembly, local, plane and contact state")
+        diagnostic = assembly.data.diagnostic
         self.integration = integration
         self.plane_table = plane.data.table
         self.plane_count = plane.planes
@@ -332,21 +431,48 @@ class DualStateSolve:
         self.plane = plane
         self.contact = contact
         self.assembly_body = self.assembly.body
-        self.diagnostic = self.assembly.data.diagnostic
+        self.diagnostic = diagnostic
         self.rigid_data = body.data if body is not None else None
-        self.outer_gate = None
+        self._sweep_counter = gpu.empty(1, dtype=gpu.int32)
+        self._sweep_stream = gpu.Stream()
+        self._prepare_stream = gpu.Stream()
 
         local = self.local
         w = contact.search_pages.world
         self.integration.trial = self.integration.positions.clone()
         self.integration.anchor = self.integration.positions.clone()
         native = programs().solver.dual_state_local_pcg
+        state_args = (
+            self.diagnostic.as_cute(1),
+            self.integration.aligned.as_cute(2),
+            self.integration.anchor.as_cute(2),
+            self.integration.displacement.as_cute(2),
+            self.integration.factors.as_cute(1),
+            self.integration.integers.as_cute(1),
+            self.integration.positions.as_cute(2),
+            self.integration.scalars.as_cute(1),
+            self.integration.status.as_cute(1),
+            self.integration.target.as_cute(2),
+            self.integration.trial.as_cute(2),
+            self.integration.velocity.as_cute(2),
+            self.plane_table.as_cute(2),
+        )
         self.states = {
-            phase: (native.bind_kernel_dual_state(self, phase.value, 128),)
+            phase: (gpu.BoundLaunch(native.dual_state(phase.value, 128), *state_args),)
             if self.integration.positions.numel()
             else ()
             for phase in TransitionPhase
         }
+        self.point_publish = ()
+        if point_dat:
+            if not w.model.soft_vertex_count or w.model.mpm is not None or (body is not None and not joint_dat):
+                raise ValueError("Point DAT requires mesh points with independent motion or an ABD joint tree")
+            if w.model.analytic_collision or w.model.data.dat_group is not None:
+                raise ValueError("Point DAT requires ungrouped mesh points")
+            # The point step already includes the scalar plane cap.
+            self.point_publish = (gpu.BoundLaunch(
+                native.dual_state(TransitionPhase.ANCHOR_ACCEPT.value, 128),
+                *state_args[:-1], self.plane_table[:, :0].as_cute(2)),)
         self.transitions = dict(self.states)
         if self.body_transition is not None:
             bodies = self.body_transition
@@ -361,6 +487,68 @@ class DualStateSolve:
                     self.integration.positions.device
                 ).max_threads_per_block
             )
+            plane_table = self.plane_table
+
+            def transition_args(inline, threads=threads):
+                assert bodies.data.prior is not None
+                state = (
+                    diagnostic.as_cute(1),
+                    integration.aligned.as_cute(2),
+                    integration.anchor.as_cute(2),
+                    integration.displacement.as_cute(2),
+                    integration.factors.as_cute(1),
+                    integration.gravity.as_cute(1),
+                    integration.integers.as_cute(1),
+                    integration.positions.as_cute(2),
+                    integration.scalars.as_cute(1),
+                    integration.status.as_cute(1),
+                    integration.target.as_cute(2),
+                    integration.trial.as_cute(2),
+                    integration.velocity.as_cute(2),
+                    plane_table.as_cute(2),
+                )
+                if inline:
+                    assert bodies.data.points is not None
+                    return (
+                        bodies.assembly.displacement.as_cute(2),
+                        bodies.data.anchor.as_cute(2),
+                        bodies.data.committed.as_cute(2),
+                        bodies.data.curve.as_cute(2),
+                        bodies.data.factor.as_cute(1),
+                        bodies.data.force.as_cute(2),
+                        bodies.data.inertia.as_cute(2),
+                        bodies.data.mode.as_cute(0),
+                        bodies.data.motion.as_cute(2),
+                        bodies.data.params.as_cute(2),
+                        bodies.data.points.as_cute(2),
+                        bodies.data.prior.as_cute(2),
+                        bodies.data.rdot.as_cute(3),
+                        bodies.data.target.as_cute(2),
+                        bodies.data.trial.as_cute(2),
+                        bodies.data.velocity.as_cute(2),
+                        *state, threads,
+                    )
+                else:
+                    return (
+                        bodies.assembly.displacement.as_cute(2),
+                        bodies.data.anchor.as_cute(2),
+                        bodies.data.basis.as_cute(3) if bodies.body_dofs == 12 else None,
+                        bodies.data.committed.as_cute(2),
+                        bodies.data.factor.as_cute(1),
+                        bodies.data.force.as_cute(2),
+                        bodies.data.inertia.as_cute(2),
+                        bodies.data.mode.as_cute(0),
+                        bodies.data.motion.as_cute(2),
+                        bodies.data.parameters.as_cute(2) if bodies.body_dofs == 12 else None,
+                        bodies.data.params.as_cute(2) if bodies.body_dofs == 6 else None,
+                        bodies.data.prior.as_cute(2),
+                        bodies.data.rdot.as_cute(3) if bodies.body_dofs == 6 else None,
+                        bodies.data.target.as_cute(2),
+                        bodies.data.trial.as_cute(2),
+                        bodies.data.velocity.as_cute(2),
+                        *state,
+                    )
+
             for mode, surface_calls in (
                 (TransitionPhase.TRIAL, bodies.trial_calls),
                 (TransitionPhase.ANCHOR_BIND, bodies.curve_calls),
@@ -370,13 +558,10 @@ class DualStateSolve:
                 if not self.integration.positions.numel():
                     self.transitions[mode] = (bodies.states[mode.value],)
                     continue
-                calls = (
-                    native.bind_kernel_dual_transition(self, mode.value, threads)
-                    if inline_surface
-                    else native.bind_kernel_parallel_transition(
-                        self, mode.value, bodies.body_dofs
-                    ),
-                )
+                # The 6D commit kernel exceeds the register limit above 512 threads.
+                inline = inline_surface and (mode != TransitionPhase.COMMIT or threads <= 512)
+                kernel = native.dual_transition(mode.value) if inline else native.parallel_transition(mode.value, bodies.body_dofs)
+                calls = (gpu.BoundLaunch.from_arguments(kernel, lambda inline=inline: transition_args(inline)),)
                 if not inline_surface and mode != TransitionPhase.COMMIT:
                     calls += surface_calls
                 self.transitions[mode] = calls
@@ -390,7 +575,8 @@ class DualStateSolve:
         contact.assembly_data = self.assembly.data
         if body is not None:
             contact.body = body.data
-        self.dat = DATRefinementAlgo(contact, passes=dat_max_passes, joint=joint_dat)
+        self.dat = DATRefinementAlgo(contact, passes=dat_max_passes,
+                                     joint=joint_dat, point_dat=point_dat)
         contact.bind(self.assembly.call_retire)
         from vertex_lab.contact.runtime import ContactRecoveryAlgo
         self.contact_recovery = ContactRecoveryAlgo(contact, self.assembly.data, contact.body)
@@ -401,17 +587,45 @@ class DualStateSolve:
         device = gpu.device_properties(self.integration.positions.device)
         if (
             threads <= device.max_threads_per_block
-            and 12 * w.n <= device.shared_memory_per_block
+            and 4 * (threads + 1) + 12 * w.n <= device.shared_memory_per_block
         ):
             analytic = bool(local.data.layout[Field.shape_geometry])
-            self.outer_finish_call = (
-                programs().solver.dual_state_local_pcg.bind_kernel_outer_finish(
-                    self,
-                    threads,
-                    analytic,
-                    analytic and self.body_transition is not None,
+            complete = self.complete
+            kernel = native.outer_finish(analytic, analytic and body is not None)
+            trial_pose = self.contact_trial_pose
+
+            def outer_finish_args():
+                return (
+                    complete.cursor.as_cute(1),
+                    complete.degrees.as_cute(1),
+                    complete.local.error.as_cute(0),
+                    complete.plane.active.as_cute(2),
+                    complete.plane.counts.as_cute(0),
+                    complete.plane.depth.as_cute(2),
+                    complete.plane.previous_normals.as_cute(2),
+                    complete.plane.recovered.as_cute(3),
+                    complete.plane.state.as_cute(3),
+                    complete.plane.table.as_cute(2),
+                    contact.history.control.as_cute(1),
+                    contact.history.data.as_cute(2),
+                    contact.history.ids.as_cute(2),
+                    contact.history.previous.as_cute(1),
+                    contact.history.rows.as_cute(1),
+                    contact.history.state.as_cute(2),
+                    contact.history.weights.as_cute(2),
+                    contact.inputs.as_cute(2),
+                    integration.displacement.as_cute(2),
+                    integration.factors.as_cute(1),
+                    integration.integers.as_cute(1),
+                    integration.positions.as_cute(2),
+                    integration.scalars.as_cute(1),
+                    integration.settings.as_cute(1),
+                    integration.status.as_cute(1),
+                    trial_pose.as_cute(2) if analytic else None,
+                    (body.data.prior.as_cute(2) if body is not None else assembly.body.trial.as_cute(2)) if analytic else None, threads,
                 )
-            )
+
+            self.outer_finish_call = gpu.BoundLaunch.from_arguments(kernel, outer_finish_args)
 
         self.joint_acceptance = None
         if joint_dat:
@@ -431,6 +645,9 @@ class DualStateSolve:
                 contact.mesh_contacts,
                 dat_max_passes,
             )
+        self.point_calls = ()
+        if point_dat:
+            self.point_calls = self.dat.bind_point_motion(w.model)
         self.linesearch = None
 
         self.refresh_calls = tuple(
@@ -447,6 +664,10 @@ class DualStateSolve:
             )
             + self.states[TransitionPhase.TRIAL_BIND]
             for first in (0, 1)
+        )
+        self.final_accept = None
+        self._first_outer_differs = self.refresh_calls[0] != self.refresh_calls[1] or (
+            self.contact.response_calls[0] != self.contact.response_calls[1]
         )
         self.before_outer = (
             self.transitions[TransitionPhase.ANCHOR_BIND]
@@ -472,62 +693,47 @@ class DualStateSolve:
         )
 
     def prepare_outer(self, first):
+        self.refresh_outer(first)
+        self.assemble_outer(first)
+
+    def refresh_outer(self, first):
         for stage in self.refresh_calls[first]:
             stage()
+
+    def assemble_outer(self, first):
         self.pcg.initialize()
         if self.joint is not None:
             self.joint.prepare()
-        if self.assembly.data.normal_form:
-            self.assembly.prepare_bulk()
-            if self.body_transition is not None:
-                self.body_transition.call_bulk()
-            for response in self.contact.response_calls[first]:
-                response()
+        self.assembly.prepare_bulk()
+        if self.body_transition is not None:
+            self.body_transition.call_bulk()
+            if self.assembly.data.is_mpm:
+                from vertex_lab.model.mpm_step import MPMAssemblyAlgo
+                assert isinstance(self.assembly, MPMAssemblyAlgo)
+                self.assembly.compact_body_bulk()
+        for response in self.contact.response_calls[first]:
+            response()
         if self.body_transition is not None:
             self.body_transition.initialize()
         self.assembly()
 
-    def solve_outer(self):
+    def solve_outer(self, accept=None):
         self.pcg.solve()
         if self.assembly.data.is_mpm:
+            from vertex_lab.model.mpm_step import MPMAssemblyAlgo
+            if not isinstance(self.assembly, MPMAssemblyAlgo):
+                raise RuntimeError("MPM solve requires MPM assembly")
             self.assembly.finish_solve()
-        self.finish_outer()
-
-    def remaining_outer(self, maximum):
-        gate = self.outer_gate
-        if maximum <= 1:
-            gate.call_outer_control(0, maximum, 0)
-            return
-        if not gpu.is_current_stream_capturing():
-            gate.call_outer_control(0, maximum, 0)
-            for _ in range(1, maximum):
-                self.prepare_outer(0)
-                gate.call_outer_metrics()
-                gate.call_outer_control(1, maximum, 0)
-                active = bool(gate.state[0].item())
-                if active:
-                    self.solve_outer()
-                gate.call_outer_control(2, maximum, 0)
-                if not active:
-                    break
-            return
-        with gpu.conditional(
-            gpu.ConditionalMode.WHILE,
-            gate.streams[0],
-            lambda h: gate.call_outer_control(0, maximum, h),
-        ) as loop:
-            self.prepare_outer(0)
-            gate.call_outer_metrics()
-            with gpu.conditional(
-                gpu.ConditionalMode.IF,
-                gate.streams[1],
-                lambda h: gate.call_outer_control(1, maximum, h),
-            ):
-                self.solve_outer()
-            gate.call_outer_control(2, maximum, loop)
+        if accept is None:
+            self.finish_outer()
+        else:
+            self.finish_outer(accept)
 
     def advance(self, sweeps, initial_dat=True):
         if self.assembly.data.is_mpm:
+            from vertex_lab.model.mpm_step import MPMAssemblyAlgo
+            if not isinstance(self.assembly, MPMAssemblyAlgo):
+                raise RuntimeError("MPM transfer requires MPM assembly")
             for stage in self.assembly.transfer_in:
                 stage()
         if initial_dat:
@@ -554,14 +760,41 @@ class DualStateSolve:
         else:
             for stage in self.transitions[TransitionPhase.ANCHOR_BIND]:
                 stage()
-        if self.outer_gate is not None:
-            self.prepare_outer(int(initial_dat))
-            self.solve_outer()
-            self.remaining_outer(sweeps)
+        repeated = sweeps if self.final_accept is None else sweeps - 1
+        if repeated > 2 and gpu.is_current_stream_capturing():
+            separate_first = initial_dat and self._first_outer_differs
+            # Refresh before the first solve and only between subsequent solves.
+            if separate_first:
+                self.refresh_outer(1)
+            counter = self._sweep_counter.cute_pointer
+            fixed_sweeps = programs().solver.run.fixed_sweeps
+
+            def control(count, handle, next_prepare=0):
+                fixed_sweeps(counter, count, handle, next_prepare, gpu.current_stream().native_handle)
+
+            with gpu.conditional(
+                gpu.ConditionalMode.WHILE, self._sweep_stream,
+                lambda handle: control(repeated, handle),
+            ) as handle:
+                if not separate_first:
+                    self.refresh_outer(0)
+                self.assemble_outer(0)
+                self.solve_outer()
+                if separate_first:
+                    with gpu.conditional(
+                        gpu.ConditionalMode.IF, self._prepare_stream,
+                        lambda following: control(0, handle, following),
+                    ):
+                        self.refresh_outer(0)
+                else:
+                    control(0, handle)
         else:
-            for outer in range(sweeps):
+            for outer in range(repeated):
                 self.prepare_outer(int(initial_dat and outer == 0))
                 self.solve_outer()
+        if self.final_accept is not None:
+            self.prepare_outer(int(initial_dat and repeated == 0))
+            self.solve_outer(self.final_accept)
         for stage in self.transitions[TransitionPhase.COMMIT]:
             stage()
         if self.joint is not None:
@@ -569,6 +802,9 @@ class DualStateSolve:
         for stage in self.finalizers:
             stage()
         if self.assembly.data.is_mpm:
+            from vertex_lab.model.mpm_step import MPMAssemblyAlgo
+            if not isinstance(self.assembly, MPMAssemblyAlgo):
+                raise RuntimeError("MPM transfer requires MPM assembly")
             for stage in self.assembly.transfer_out:
                 stage()
 
@@ -584,9 +820,16 @@ class DualStateSolve:
             joint.rows_kernel()
             joint.solve()
             if joint.has_coverage:
-                for stage in self.states[TransitionPhase.ANCHOR_ACCEPT]:
+                publish = self.states[TransitionPhase.ANCHOR_ACCEPT]
+                if self.point_calls and not reset:
+                    for stage in self.point_calls:
+                        stage()
+                    publish = self.point_publish
+                for stage in publish:
                     stage()
             joint.call_publish()
+            if self.body_transition is None:
+                raise RuntimeError("Joint acceptance requires body state")
             for stage in self.body_transition.anchor_calls:
                 stage()
             for stage in self.states[TransitionPhase.ANCHOR_BIND]:
@@ -600,10 +843,15 @@ class DualStateSolve:
         for stage in before:
             stage()
         self.dat.advance(reset)
-        for stage in self.transitions[TransitionPhase.ANCHOR_ACCEPT]:
+        publish = self.transitions[TransitionPhase.ANCHOR_ACCEPT]
+        if self.point_calls and not reset:
+            for stage in self.point_calls:
+                stage()
+            publish = self.point_publish
+        for stage in publish:
             stage()
 
-    def finish_outer(self):
+    def finish_outer(self, accept=None):
         if self.linesearch is not None:
             self.linesearch()
         for recover in self.contact_recovery.calls:
@@ -614,4 +862,4 @@ class DualStateSolve:
             self.joint.dual()
         for stage in self.dual_calls:
             stage()
-        self.accept(False)
+        (self.accept if accept is None else accept)(False)

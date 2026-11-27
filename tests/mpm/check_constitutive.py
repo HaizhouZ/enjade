@@ -5,9 +5,8 @@ from scipy.spatial.transform import Rotation
 from vertex_lab.common import runtime as gpu
 
 from vertex_lab.aot.dispatch import programs
-from vertex_lab.model.mpm_step import MPMGridData
-from vertex_lab.model.particles import MPMAlgo, MPMSettings
-from vertex_lab.model.mpm_step import MPMAssemblyAlgo
+from cuda.bindings import driver as cuda
+from cutlass import cute
 
 
 def main():
@@ -21,14 +20,17 @@ def main():
     cache = gpu.empty((cells, 90))
     status = gpu.zeros(1, dtype="int32")
     parameters = gpu.empty(4)
-    owner = MPMAssemblyAlgo()
-    owner.grid = MPMGridData.__new__(MPMGridData)
-    owner.grid.full_positions = q
-    owner.mpm = MPMAlgo()
-    owner.mpm.settings = MPMSettings(nodes=nn, spacing=h)
-    owner.mpm.parameters, owner.mpm.stretch = parameters, stretch
-    owner.mpm.centers, owner.mpm.cache, owner.mpm.status = centers, cache, status
-    evaluate = programs().model.mpm_solver.bind_kernel_hex_tangent(owner)
+    displacement = gpu.zeros_like(q)
+    def evaluate():
+        programs().model.mpm_solver.hex_tangent(
+            cute.runtime.from_dlpack(parameters).mark_layout_dynamic(leading_dim=0),
+            cute.runtime.from_dlpack(centers).mark_layout_dynamic(leading_dim=1),
+            cute.runtime.from_dlpack(q).mark_layout_dynamic(leading_dim=1),
+            cute.runtime.from_dlpack(displacement).mark_layout_dynamic(leading_dim=1),
+            cute.runtime.from_dlpack(stretch).mark_layout_dynamic(leading_dim=1),
+            cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=0),
+            cute.runtime.from_dlpack(cache).mark_layout_dynamic(leading_dim=1),
+            nn, h, cuda.CUstream(gpu.current_stream().cuda_stream))
     rng = np.random.default_rng(904)
     strains = [np.eye(3), np.diag([0.01, 0.9, 2]), np.diag([1, 1, 1.001])]
     for _ in range(25):

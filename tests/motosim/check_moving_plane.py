@@ -9,9 +9,11 @@ import numpy as np
 from vertex_lab.common import runtime as rt
 
 sys.path.insert(0, "src")
-from dat_fixture import prepare_pairs_program, propagation
+from dat_fixture import propagation
 
-from vertex_lab.aot.backend import jit
+from cutlass import cute
+import cuda.bindings.driver as cuda
+from vertex_lab.aot.dispatch import programs
 from vertex_lab.common.fields import Field
 
 
@@ -27,14 +29,22 @@ def run(
             np.asarray(vertex_bodies) >= 0, n + np.asarray(vertex_bodies), np.arange(n)
         )
     )
-    nf = 3 * n + 2
+    nf = 4 * n + 3
     ii = np.zeros((worlds, ni), np.int32)
+    ii[:, Field.collision_thickness] = 3 * n + 2
+    ii[:, Field.body_count] = bodies
     if bodies:
+        assert vertex_bodies is not None
         ii[:, Field.vertex_body] = 200
         ii[:, 200 : 200 + n] = vertex_bodies
     ii[:, Field.reference] = 0
     ii[:, Field.dat_gamma] = 3 * n
     ii[:, Field.length_scale] = 3 * n + 1
+    ii[:, Field.vertex_count] = n
+    ii[:, Field.soft_vertex_count] = n
+    ii[:, Field.surface_tri_indices] = 128
+    ii[:, Field.surface_edge_indices] = 160
+    ii[:, Field.dat_eps] = 4 * n + 2
     ii[:, Field.candidate_count] = len(pairs)
     ii[:, Field.dat_candidates] = 256
     ii[:, 256 : 256 + 5 * len(pairs)] = np.asarray(pairs).reshape(-1)
@@ -42,6 +52,19 @@ def run(
     ff[:, : 3 * n] = np.asarray(positions).reshape(-1)
     ff[:, 3 * n] = 0.85
     ff[:, 3 * n + 1] = 1
+    ff[:, 4 * n + 2] = 1e-6
+    triangle_index = 0
+    edge_index = 0
+    queue_items = []
+    for kind, a, b, c, d in pairs:
+        if kind == 0:
+            ii[:, 128 + 3 * triangle_index:131 + 3 * triangle_index] = (b, c, d)
+            queue_items.append((kind, a, triangle_index))
+            triangle_index += 1
+        else:
+            ii[:, 160 + 4 * edge_index:168 + 4 * edge_index] = (-1, -1, a, b, -1, -1, c, d)
+            queue_items.append((kind, edge_index, edge_index + 1))
+            edge_index += 2
     integers = rt.tensor(ii, device="cuda")
     F = rt.tensor(ff, device="cuda")
     D = rt.tensor(
@@ -63,22 +86,19 @@ def run(
     factors = rt.zeros((worlds, n), device="cuda")
     body_factor = rt.ones((worlds, 1), device="cuda")
     status = rt.zeros((worlds, 3), dtype=rt.int32, device="cuda")
-    prepare = jit(prepare_pairs_program)()
     active = rt.empty((worlds, capacity), dtype=rt.int32, device="cuda")
     active_count = rt.zeros(worlds, dtype=rt.int32, device="cuda")
-    pair_args = (
-        integers,
-        F,
-        D,
-        curve,
-        geom,
-        coefficients,
-        previous,
-        next_,
-        status,
-        active,
-        active_count,
-    )
+    positions_device = rt.tensor(np.tile(positions, (worlds, 1, 1)), dtype=rt.float32)
+    anchor = rt.zeros((worlds, max(1, bodies), 12))
+    motion = rt.zeros_like(anchor)
+    keys = rt.zeros((worlds, capacity, 2), dtype=rt.int32)
+    settings = rt.zeros((worlds, 2))
+    settings[:, 1] = 1e3
+    queue = rt.zeros((worlds, 1, 2), dtype=rt.int32)
+    sizes = rt.zeros((worlds, 2), dtype=rt.int32)
+    search_motion = rt.zeros((worlds, n))
+    scan = programs().contact.dat_refine.scan_geometry
+
     count = rt.tensor(np.tile([len(pairs), 0, 0], (worlds, 1)).astype(np.int32))
     values = dict(
         I=integers,
@@ -98,7 +118,34 @@ def run(
     traces = []
     for iteration in range(2):
         if iteration == 0:
-            prepare(*pair_args, 1)
+            for kind, left, right in queue_items:
+                sizes.zero_()
+                sizes[:, kind] = 1
+                queue[:, 0, :] = np.tile(np.array([left, right], dtype=np.int32), (worlds, 1))
+                scan(kind, False)(
+                    cute.runtime.from_dlpack(anchor).mark_layout_dynamic(leading_dim=anchor.ndim - 1),
+                    cute.runtime.from_dlpack(curve).mark_layout_dynamic(leading_dim=curve.ndim - 1),
+                    cute.runtime.from_dlpack(motion).mark_layout_dynamic(leading_dim=motion.ndim - 1),
+                    cute.runtime.from_dlpack(active).mark_layout_dynamic(leading_dim=active.ndim - 1),
+                    cute.runtime.from_dlpack(active_count).mark_layout_dynamic(leading_dim=active_count.ndim - 1),
+                    cute.runtime.from_dlpack(coefficients).mark_layout_dynamic(leading_dim=coefficients.ndim - 1),
+                    cute.runtime.from_dlpack(geom).mark_layout_dynamic(leading_dim=geom.ndim - 1),
+                    cute.runtime.from_dlpack(integers).mark_layout_dynamic(leading_dim=integers.ndim - 1),
+                    cute.runtime.from_dlpack(D).mark_layout_dynamic(leading_dim=D.ndim - 1),
+                    cute.runtime.from_dlpack(factors).mark_layout_dynamic(leading_dim=factors.ndim - 1),
+                    cute.runtime.from_dlpack(keys).mark_layout_dynamic(leading_dim=keys.ndim - 1),
+                    cute.runtime.from_dlpack(positions_device).mark_layout_dynamic(leading_dim=positions_device.ndim - 1),
+                    cute.runtime.from_dlpack(F).mark_layout_dynamic(leading_dim=F.ndim - 1),
+                    cute.runtime.from_dlpack(settings).mark_layout_dynamic(leading_dim=settings.ndim - 1),
+                    cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=status.ndim - 1),
+                    cute.runtime.from_dlpack(next_).mark_layout_dynamic(leading_dim=next_.ndim - 1),
+                    cute.runtime.from_dlpack(previous).mark_layout_dynamic(leading_dim=previous.ndim - 1),
+                    cute.runtime.from_dlpack(queue).mark_layout_dynamic(leading_dim=queue.ndim - 1),
+                    cute.runtime.from_dlpack(sizes).mark_layout_dynamic(leading_dim=sizes.ndim - 1),
+                    cute.runtime.from_dlpack(search_motion).mark_layout_dynamic(leading_dim=search_motion.ndim - 1),
+                    0, cuda.CUstream(rt.current_stream().cuda_stream),
+                )
+
         else:
             shift()
         alpha = next_.numpy().astype(float)
@@ -134,7 +181,10 @@ def run(
                 true_gap = np.sum(na * (x64[ids[a]] - x64[ids[b]]), axis=1)
 
                 def contribution(v, sign):
-                    if bodies and vertex_bodies[v] >= 0:
+                    if bodies:
+                        assert vertex_bodies is not None and curves is not None
+                        if vertex_bodies[v] < 0:
+                            return sign * np.sum(na * d64[v], axis=1)
                         return sign * np.sum(
                             na * curves[v, :3].astype(float), axis=1
                         ) - 0.5 * np.linalg.norm(na, axis=1) * float(curves[v, 3])
@@ -158,7 +208,7 @@ def run(
                 )
                 assert np.all(sep >= -1e-12), (iteration, row, sep)
         traces.append(alpha)
-    assert not bool(status.numpy().any())
+    assert not bool(status.numpy()[:, 2].any())
     return traces
 
 

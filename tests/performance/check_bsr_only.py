@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 import numpy as np
+from cutlass import cute
 from check_rigid import box
 from state_snapshot import restore, snapshot
 
@@ -22,12 +23,12 @@ from vertex_lab.solver.runtime import Simulation
 
 class NoCompiler(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split(".")[0] in ("tilelang", "tvm"):
+        if fullname.split(".")[0] in ("tilelang", "tvm", "tvm_ffi"):
             raise AssertionError("Runtime compiler import: " + fullname)
 
 
 def no_process(*args, **kwargs):
-    raise AssertionError("Runtime subprocess")
+    raise AssertionError("Runtime compilation or subprocess")
 
 
 def seed_contact_inputs(solver, response):
@@ -134,6 +135,7 @@ def reference(A, M, f, e, iterations, bodies):
 def run():
     sys.meta_path.insert(0, NoCompiler())
     subprocess.Popen = no_process
+    cute.compile = no_process
     assert not any(
         name.startswith(
             (

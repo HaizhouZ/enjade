@@ -4,58 +4,46 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import numpy as np
 from scipy.integrate import quad
-import tilelang.language as T
-from vertex_lab.aot.backend import jit
+import cutlass
+from cutlass import cute
+import cuda.bindings.driver as cuda
 from vertex_lab.common import runtime as gpu
-from vertex_lab.solver.soft_linesearch import TrialLineSearchAlgo
+from vertex_lab.solver.soft_linesearch import complementarity_work
 from vertex_lab.solver.dual_state_step import GAUSS
 from check_normal_complementarity import reference
 
 
-owner = TrialLineSearchAlgo()
-owner.quadrature = T.Tensor((12, 2), 'float32')
+@cute.kernel
+def _probe(rows: cute.Tensor, quadrature: cute.Tensor, output: cute.Tensor):
+    i = cute.arch.block_idx()[0] * 32 + cute.arch.thread_idx()[0]
+    if i < cute.size(rows, mode=[0]):
+        c = cute.make_rmem_tensor(cute.make_layout((42,)), cutlass.Float32)
+        value = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+        for k in cutlass.range_constexpr(42):
+            c[k] = rows[i, k]
+        complementarity_work(quadrature, c, cutlass.Float32(1), value)
+        output[i, 0], output[i, 1] = value[0], value[1]
 
 
-@jit
-def probe(n):
-    @T.prim_func
-    def main(C: T.Tensor((n, 42), 'float32'),
-             Q: owner.quadrature, Out: T.Tensor((n, 2), 'float32')):
-        with T.Kernel(T.ceildiv(n, 32), threads=32) as block:
-            for lane in T.Parallel(32):
-                i = block * 32 + lane
-                if i < n:
-                    c = T.alloc_local((42,), 'float32')
-                    value = T.alloc_local((2,), 'float32')
-                    for k in T.unroll(42):
-                        c[k] = C[i, k]
-                    owner.complementarity_work(c, T.float32(1), value)
-                    Out[i, 0], Out[i, 1] = value[0], value[1]
-    return main
+@cute.jit
+def probe(rows: cute.Tensor, quadrature: cute.Tensor, output: cute.Tensor, stream: cuda.CUstream):
+    _probe(rows, quadrature, output).launch(
+        grid=[cute.ceil_div(cute.size(rows, mode=[0]), 32), 1, 1], block=[32, 1, 1], stream=stream)
 
 
 def integrand(c, t):
     if c[27]<=0:return 0.
     depth = c[0] - c[1] * t
-    gap = -(depth if depth < 0 else depth - c[4])
-    fn = max(0., reference(np.array([[gap, max(0., c[2]), c[27]]]), c[26] == 2)[0, 0]) if c[27] > 0 else 0.
-    val = -fn * c[1]
-    if fn > 0:
-        slip = c[5] + c[1] * t
-        if slip < 0:
-            val += c[6] * slip * c[1]
-        norm = np.sqrt(max(0., c[8] + t * (2*c[9] + t*c[10])))
-        val -= min(1., c[7]*fn/max(norm, 1e-30)) * (c[11] + t*c[12])
-    if c[26]==2:
-        from fb_reference import reference as physical
-        # Test uses n=z, t1=y, t2=-x.
-        R=np.array([[0.,0,1],[0,1,0],[-1,0,0]])
-        slip=c[34:37]+t*c[37:40];g=R@slip;g[0]=gap
-        f=R@c[31:34];F,*_=physical(g,np.r_[c[27],c[40:42]],f,float(c[7]))
-        fn=max(F[0],0.);Ft=F[1:];Ft*=min(1.,c[7]*fn/max(np.linalg.norm(Ft),1e-30))
-        force=R.T@np.r_[fn,Ft]
-        val=-force@c[37:40]
-        if fn>0 and slip[2]<0:val+=c[6]*slip[2]*c[1]
+    slip = c[34:37]+t*c[37:40]
+    R = np.array([[0.,0,1],[0,1,0],[-1,0,0]])
+    g = R@slip
+    g[0] = -depth
+    from fb_reference import reference as physical
+    F,*_ = physical(g,np.r_[c[27],c[40:42]],R@c[31:34],float(c[7]),fb=c[26]==2)
+    fn = max(F[0],0.)
+    Ft = F[1:]*min(1., c[7]*fn/max(np.linalg.norm(F[1:]),1e-30))
+    val = -(R.T@np.r_[fn,Ft])@c[37:40]
+    if fn>0 and slip[2]<0:val+=c[6]*slip[2]*c[1]
     return val
 
 
@@ -81,8 +69,19 @@ if __name__ == '__main__':
             rows.append(c)
     rows = np.array(rows)
     out = gpu.empty((len(rows), 2))
-    probe(len(rows))(gpu.tensor(rows), gpu.tensor(np.array(GAUSS, 'float32')), out)
+    tensors = [gpu.tensor(rows), gpu.tensor(np.array(GAUSS, 'float32')), out]
+    args = [cute.runtime.from_dlpack(t) for t in tensors]
+    stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+    compiled = cute.compile(probe, *args, stream)
+    compiled(*args, stream)
     actual = out.numpy()
+    # Existing offsets in a restored work packet cannot change FB at any sample.
+    changed = rows.copy()
+    changed[:, 4] += .001
+    tensors[0].copy_(changed)
+    compiled(*args, stream)
+    alternate = out.numpy()
+    np.testing.assert_array_equal(alternate, actual)
     exact = []
     same_rule = []
     for c in rows.astype(float):

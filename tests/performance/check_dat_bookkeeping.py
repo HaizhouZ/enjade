@@ -1,6 +1,8 @@
 """Exact DAT initialization, publication and contact reset across world strides."""
 
 import numpy as np
+from cuda.bindings import driver as cuda
+from cutlass import cute
 
 from tests.motosim.dat_fixture import propagation
 from vertex_lab.aot.dispatch import programs
@@ -26,10 +28,10 @@ def run(worlds, n):
     body_factors = rt.full((worlds, bodies), 0.5)
     active_count = rt.full((worlds,), 7, dtype=rt.int32)
     acceptance = DATRefinementAlgo.__new__(DATRefinementAlgo)
-    acceptance.integration = IntegrationData(
-        integers=integers, scalars=scalars, positions=rt.zeros((worlds, n, 3)),
-        factors=factors, status=counts,
-    )
+    acceptance.integration = IntegrationData()
+    acceptance.integration.integers, acceptance.integration.scalars = integers, scalars
+    acceptance.integration.positions = rt.zeros((worlds, n, 3))
+    acceptance.integration.factors, acceptance.integration.status = factors, counts
     acceptance.candidates = ContactCandidatesData(
         integers, rt.zeros((worlds, cap, 10)), rt.full((worlds, cap, 8), 0.5),
         rt.zeros((worlds, cap), dtype=rt.int32), active_count,
@@ -41,7 +43,15 @@ def run(worlds, n):
     acceptance.body = RigidBodyStateData.__new__(RigidBodyStateData)
     acceptance.body.factor = body_factors
     kernels = programs().contact.dat_refine
-    kernels.bind_kernel_initialize_dat(acceptance)()
+    kernels.initialize_dat(
+        cute.runtime.from_dlpack(active_count).mark_layout_dynamic(leading_dim=0),
+        cute.runtime.from_dlpack(integers).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(counts).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(caps).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(next_).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(previous).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(sizes).mark_layout_dynamic(leading_dim=1),
+        cuda.CUstream(rt.current_stream().cuda_stream))
     np.testing.assert_array_equal(counts.numpy()[:, :2], 0)
     np.testing.assert_array_equal(counts.numpy()[:, 2], 7)
     np.testing.assert_array_equal(sizes.numpy(), 0)
@@ -52,7 +62,9 @@ def run(worlds, n):
     np.testing.assert_array_equal(integers[:, Field.contact_count].numpy(), 0)
     np.testing.assert_array_equal(integers[:, Field.candidate_count].numpy(), 0)
     counts[:, 0] = cap + 5
-    kernels.bind_kernel_header(acceptance)()
+    kernels.header(cute.runtime.from_dlpack(integers).mark_layout_dynamic(leading_dim=1),
+                   cute.runtime.from_dlpack(counts).mark_layout_dynamic(leading_dim=1),
+                   cap, cuda.CUstream(rt.current_stream().cuda_stream))
     np.testing.assert_array_equal(integers[:, Field.candidate_count].numpy(), cap)
     values = dict(I=integers, F=scalars, Coefficients=acceptance.candidates.Coefficients,
                   Previous=previous, Next=next_, Caps=caps, Active=acceptance.candidates.Active,
@@ -70,8 +82,10 @@ def run(worlds, n):
 
     contact = ContactAlgo.__new__(ContactAlgo)
     contact.integration = acceptance.integration
+    contact.integration.trial = contact.integration.positions
     contact.history = ContactHistoryData.__new__(ContactHistoryData)
     contact.history.control = rt.full((worlds, 4), 7, dtype=rt.int32)
+    contact.history.rows = rt.empty((worlds, cap), dtype=rt.int32)
     contact.history.control[0, 0] = 2147483647
     contact.history.numeric_slots = rt.full((worlds, cap+1), 7, dtype=rt.int32)
     contact.history.numeric_counts = rt.full((worlds, n+1), 7, dtype=rt.int32)
@@ -80,7 +94,17 @@ def run(worlds, n):
     contact.jobs = 1
     counts[:, 2] = 8
     sizes.fill_(19)
-    programs().contact.contact_area.bind_kernel_clear_reset(contact)()
+    programs().contact.contact_area.clear_reset(
+        cute.runtime.from_dlpack(contact.cursor).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(contact.degrees).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(contact.history.control).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(contact.history.numeric_counts).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(contact.history.numeric_slots).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(contact.history.rows).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(integers).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(counts).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(contact.integration.trial).mark_layout_dynamic(leading_dim=2),
+        contact.jobs, cuda.CUstream(rt.current_stream().cuda_stream))
     np.testing.assert_array_equal(counts.numpy()[:, :2], 0)
     assert int(contact.history.control[0, 0].item()) == 2147483647
     np.testing.assert_array_equal(contact.history.control.numpy()[1:, 0], 8)

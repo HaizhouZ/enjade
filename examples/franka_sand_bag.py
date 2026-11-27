@@ -21,7 +21,8 @@ from vertex_lab.model.robot import load_urdf
 from vertex_lab.model.body_model import BodyModel
 from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.scene import ContactSettings
-from vertex_lab.model.mpm_lite import MPMLite, MPMSand, MPMSettings
+from vertex_lab.model.particles import MPMAlgo, MPMSand, MPMSettings
+from mpm_scene import make_mpm_scene
 
 
 def motion(t):
@@ -48,7 +49,6 @@ def make_scene(frames):
     cap = np.array([(rim[0], rim[k], rim[k + 1]) for k in range(1, len(rim) - 1)])
     cavity = trimesh.Trimesh(bag, np.concatenate([faces, cap]), process=False).volume
     contact = ContactSettings(
-        normal_form="al",
         radius=0.0005,
         margin=0.004,
         friction=1.0,
@@ -123,7 +123,7 @@ def make_scene(frames):
         joint.target = float(refs[0][i])
         joint.kp, joint.kd = (800.0, 40.0) if i < 7 else (1000.0, 18.8)
     assert all(b.mode == "dynamic" for b in robot.bodies[1:])
-    assert np.all(fem.data["particle_flags"] == 1)
+    assert np.all(fem.data.particle_flags.numpy() == 1)
 
     def box(name, extent, center):
         mesh = trimesh.creation.box(extents=extent)
@@ -154,13 +154,13 @@ def make_scene(frames):
     ).reshape(-1, 3)
     q = q[np.linalg.norm(q[:, :2], axis=1) < 0.046]
     q[:, :2] += [0.31, 0.30]
-    sim = MPMLite(
+    sim = MPMAlgo(
         q,
         dx**3,
         material=MPMSand(),
         settings=MPMSettings(nodes=19, spacing=0.05, dt=1 / 240, sweeps=20, boundary=1),
     )
-    bridge = sim.attach_fem_contact(
+    bridge = make_mpm_scene(sim,
         fem=fem, bodies=bodies, joints=robot.joints, contact=contact, inner=5
     )
     meta = dict(
@@ -172,7 +172,7 @@ def make_scene(frames):
         particles=len(q),
         particle_spacing=dx,
         initial_volume_ml=len(q) * dx**3 * 1e6,
-        sand_mass_kg=float(sim.mass.sum().item()),
+        sand_mass_kg=float(sim.mass.numpy().sum()),
         fem_vertices=len(bag),
         inner=5,
         ik_max_error=max(errors),
@@ -199,10 +199,10 @@ def main():
         **{f"faces_{i}": b.triangles for i, b in enumerate(bodies)},
     )
     print("Built", meta, flush=True)
-    sim.enable_graph()
+    bridge.simulation.enable_graph()
     print("Graph captured", flush=True)
     cap = np.array([(rim[0], rim[k], rim[k + 1]) for k in range(1, len(rim) - 1)])
-    closed = np.concatenate([fem.surface_triangles, cap])
+    closed = np.concatenate([fem.surface_triangles.numpy(), cap])
     rows = []
     qs = []
     bags = []
@@ -236,7 +236,7 @@ def main():
                                 )
                             ),
                         )
-                    sim.step()
+                    bridge.simulation.step()
             s = sim.snapshot()
             bag = bridge.fem_positions.cpu().numpy().copy()
             contains = trimesh.Trimesh(bag, closed, process=False).contains(s["x"])
@@ -272,11 +272,11 @@ def main():
         a.output / "trajectory.npz",
         q=qs,
         bag=bags,
-        bag_triangles=fem.surface_triangles,
+        bag_triangles=fem.surface_triangles.numpy(),
         body_pose=poses,
         references=refs,
         rim=rim,
-        bag_rest=fem.rest,
+        bag_rest=fem.rest.numpy(),
         dt=1 / 60,
     )
     lifted = any(row["sand_com"][2] > 0.25 for row in rows)

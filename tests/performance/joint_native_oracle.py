@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 from scipy.spatial.transform import Rotation
 from vertex_lab.common import runtime as rt
 
@@ -111,8 +113,11 @@ def check_joints(programs):
     diag = dev(np.zeros((worlds, 3)), rt.int32)
     status = diag.clone()
     native = programs.model.joint
-    native.joint_state(2, 6)(ids, frames, params, state, controls, lam, response, partial,
-                              cross, poses, I, F, status, diag)
+    args = tuple(cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
+        for value in (poses, diag, ids, frames, params, state, I, F, status, error,
+                      lam, controls, response, partial, cross))
+    stream = cuda.CUstream(rt.current_stream().cuda_stream)
+    native.joint_state(2, 6)(*args, stream)
     np.testing.assert_array_equal(diag.numpy(), 0)
     gpu_response, gpu_lam = response.numpy(), lam.numpy()
     p = rng.normal(size=(12, worlds)).astype(np.float32)
@@ -137,9 +142,9 @@ def check_joints(programs):
             reconstructed[6:, :6] = offdiagonal[w, ji].T
             np.testing.assert_allclose(reconstructed, H, rtol=1e-4, atol=0.03)
             np.testing.assert_allclose(reconstructed @ p[:, w], H @ p[:, w], rtol=1e-4, atol=0.03)
-    native.joint_state(1, 6)(ids, frames, params, state, lam, poses, I, F, status, diag)
-    native.joint_state(3, 6)(ids, frames, params, state, lam, poses, I, F, status, diag)
-    native.joint_state(4, 6)(ids, frames, params, state, error, poses, I, F, status, diag)
+    native.joint_state(1, 6)(*args, stream)
+    native.joint_state(3, 6)(*args, stream)
+    native.joint_state(4, 6)(*args, stream)
     np.testing.assert_array_equal(diag.numpy(), 0)
     for w in range(worlds):
         for ji, j in enumerate(joints):

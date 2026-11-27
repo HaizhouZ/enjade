@@ -27,12 +27,19 @@ SHAPE_KINDS = {
 }
 
 
-@dataclass
+@dataclass(init=False)
 class Primitive:
     kind: PrimitiveKind
     size: np.ndarray
-    translation: np.ndarray | None = None
-    rotation: np.ndarray | None = None
+    translation: np.ndarray
+    rotation: np.ndarray
+
+    def __init__(self, kind, size, translation=None, rotation=None):
+        self.kind = kind
+        self.size = size
+        self.translation = np.zeros(3, dtype=np.float32) if translation is None else np.asarray(translation, np.float32).reshape(3).copy()
+        self.rotation = np.eye(3, dtype=np.float32) if rotation is None else np.asarray(rotation, np.float32).reshape(3, 3).copy()
+        self.__post_init__()
 
     def __post_init__(self):
         try:
@@ -42,16 +49,6 @@ class Primitive:
                 "Primitive kind must be sphere, box, capsule or cylinder"
             ) from exc
         self.size = np.asarray(self.size, np.float32).reshape(-1).copy()
-        self.translation = (
-            np.zeros(3, dtype=np.float32)
-            if self.translation is None
-            else np.asarray(self.translation, np.float32).reshape(3).copy()
-        )
-        self.rotation = (
-            np.eye(3, dtype=np.float32)
-            if self.rotation is None
-            else np.asarray(self.rotation, np.float32).reshape(3, 3).copy()
-        )
         self.validate()
 
     def validate(self):

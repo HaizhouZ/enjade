@@ -1,14 +1,16 @@
 """Contact-free native diagonal versus an independent material-block oracle."""
 from pathlib import Path
+import inspect
 import sys
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "src")]
 
 import numpy as np
-import tilelang
-from vertex_lab.aot.backend import _compile_flags, _pass_configs
-from vertex_lab.aot.declarations import Entry, export_methods
-from vertex_lab.assembly.bsr.runtime import soft_bulk_program
+import cutlass
+from cutlass import cute
+from cutlass.runtime import make_fake_stream
+import cuda.bindings.driver as cuda
+from vertex_lab.assembly.bsr.runtime import soft_bulk
 from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
 
@@ -46,14 +48,12 @@ def block(f, corner, kind):
     return h
 
 
-def compile_kernel(tetrahedral):
-    entry = Entry((tetrahedral,), "jit", "assembly.bsr.runtime.soft_bulk_program", soft_bulk_program)
-    function, operands = entry.lower()
-    kernel = tilelang.compile(
-        function, target="cuda", execution_backend="tvm_ffi",
-        compile_flags=_compile_flags, pass_configs=_pass_configs,
-    )
-    return kernel, tuple(operands)
+def tensor(value):
+    return cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
+
+
+def stream():
+    return cuda.CUstream(gpu.current_stream().cuda_stream)
 
 
 def check(tetrahedral):
@@ -100,25 +100,33 @@ def check(tetrahedral):
         "material.incidence": gpu.tensor(entries),
         "local.plan.tri_count": membranes,
     }
-    kernel, names = compile_kernel(tetrahedral)
-    kernel(*(operands[name] for name in names))
+    values = [tensor(operands[name]) for name in (
+        "integration.integers", "integration.scalars", "material.offsets",
+        "material.incidence", "data.factors", "data.diagnostic", "data.bulk_diagonal",
+    )]
+    kernel = cute.compile(
+        soft_bulk, *values, cutlass.Int32(0), cutlass.Boolean(False), make_fake_stream(),
+        options="--gpu-arch sm_89",
+    )
+    kernel(*values, membranes, tetrahedral, stream())
     actual = output.numpy()[0, :3*n].reshape(n, 3)
     np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-5)
     np.testing.assert_array_equal(output.numpy()[0, 3*n:], -123)
     np.testing.assert_array_equal(diagnostic.numpy(), 0)
     np.testing.assert_array_equal(operands["data.factors"].numpy(), factors)
     # The soft-diagonal kernel has no contact, plane or prior-response operand.
+    names = inspect.signature(soft_bulk).parameters
     assert not any("contact" in name or "plane" in name or "inverse" in name for name in names)
     # Invalid dynamic diagonal uses the assembly diagnostic, never an epsilon.
     broken = factors.copy(); broken[30, :membranes] = -1e9
     operands["data.factors"].copy_(broken)
-    kernel(*(operands[name] for name in names))
+    kernel(*values, membranes, tetrahedral, stream())
     assert diagnostic.numpy()[0, 0] != 0
     print(f"PASS native soft bulk tetrahedral={tetrahedral}: 133 vertices, dense material oracle, fixed/massless/empty rows, invalid diagonal diagnostic")
 
 
 def check_rigid():
-    from vertex_lab.model.body import RigidBody6DAlgo
+    from vertex_lab.model import body
     from scipy.spatial.transform import Rotation
 
     rng = np.random.default_rng(164)
@@ -145,10 +153,10 @@ def check_rigid():
     header = np.zeros((worlds, 65), "int32")
     scalar = np.full((worlds, 1), dt, "float32")
     for joints in (False, True):
-        factory = export_methods(RigidBody6DAlgo)["body_bulk_program"]
-        function, names = Entry((joints,), "jit", "model.body.body_bulk_program", factory).lower()
-        kernel = tilelang.compile(function, target="cuda", execution_backend="tvm_ffi",
-                                  compile_flags=_compile_flags, pass_configs=_pass_configs)
+        kernel = cute.compile(
+            body.body_bulk, *body.aot_arguments(body.body_bulk, (joints,)),
+            options="--gpu-arch sm_89",
+        )
         output = gpu.empty((worlds, 3*soft+6*count)); output.fill_(-123)
         diagnostic = gpu.zeros((worlds, 3), dtype=gpu.int32)
         args = {
@@ -156,6 +164,7 @@ def check_rigid():
             "integration.scalars": gpu.tensor(scalar),
             "assembly.bulk_diagonal": output,
             "assembly.diagnostic": diagnostic,
+            "assembly.displacement": gpu.zeros((soft + 2*count, 3, worlds)),
             "data.trial": gpu.tensor(pose),
             "data.params": gpu.tensor(params),
             "data.mass_matrix": gpu.empty((count, 10, worlds)),
@@ -165,7 +174,17 @@ def check_rigid():
             "joint_data.entries": gpu.tensor(np.arange(count, dtype="int32")),
             "joint_data.partial": gpu.tensor(partial),
         }
-        kernel(*(args[name] for name in names))
+        kernel(
+            tensor(args["data.mode"]), tensor(args["integration.scalars"]),
+            tensor(args["integration.integers"]), tensor(args["data.trial"]),
+            tensor(args["data.params"]), tensor(args["data.mass_matrix"]),
+            tensor(args["data.inertia"]),
+            tensor(args["joint_data.offsets"]) if joints else None,
+            tensor(args["joint_data.partial"]) if joints else None,
+            tensor(args["joint_data.entries"]) if joints else None,
+            tensor(args["assembly.diagnostic"]), tensor(args["assembly.bulk_diagonal"]),
+            tensor(args["assembly.displacement"]), stream(),
+        )
         answer = expected.copy()
         if joints:
             answer += partial[:, :, 6:][:, :, [0, 6, 11, 15, 18, 20]]
@@ -174,7 +193,8 @@ def check_rigid():
                                    answer, rtol=2e-6, atol=2e-4)
         np.testing.assert_array_equal(output.numpy()[:, :3*soft], -123)
         np.testing.assert_array_equal(diagnostic.numpy(), 0)
-        assert not any("contact" in name or name == "data.partial" for name in names)
+        names = inspect.signature(body.body_bulk).parameters
+        assert not any("contact" in name or name == "partial" for name in names)
         print(f"PASS native 6D bulk joints={joints}: two worlds, 35 rotated bodies, prescribed masking, no contact partial")
 
 
@@ -244,16 +264,33 @@ def check_affine():
         "integration.integers": gpu.tensor(np.zeros((worlds, 65), "int32")),
         "integration.scalars": gpu.tensor(np.full((worlds, 1), dt, "float32")),
         "assembly.diagnostic": diagnostic, "assembly.bulk_diagonal": output,
+        "assembly.displacement": gpu.zeros((soft + 4*count, 3, worlds)),
         "joint_data.offsets": gpu.tensor(np.arange(count+1, dtype="int32")),
         "joint_data.entries": gpu.tensor(np.arange(count, dtype="int32")),
         "joint_data.partial": gpu.tensor(joint),
     }
     def run(name, choices):
-        function, operands = Entry(choices, "grouped_jit", name, getattr(affine, name+"_program")).lower()
-        kernel = tilelang.compile(function, target="cuda", execution_backend="tvm_ffi",
-                                  compile_flags=_compile_flags,
-                                  pass_configs=_pass_configs | {"tl.disable_thread_storage_sync": True})
-        kernel(*(args[key] for key in operands))
+        function = getattr(affine, name)
+        kernel = cute.compile(
+            function, *affine.aot_arguments(function, choices), options="--gpu-arch sm_89"
+        )
+        common = [tensor(args[key]) for key in (
+            "data.mode", "data.basis", "data.rhs", "data.diagonal", "data.inverse",
+            "data.ranges", "data.partial",
+        )]
+        if name == "complete":
+            kernel(*common, tensor(args["assembly.diagnostic"]), stream())
+            return
+        values = [tensor(args[key]) for key in (
+            "data.trial", "data.parameters", "data.inertia",
+        )] + common + [tensor(args[key]) for key in (
+            "integration.integers", "integration.scalars", "assembly.diagnostic",
+            "assembly.displacement", "joint_data.offsets", "joint_data.entries",
+            "joint_data.partial",
+        )]
+        if name == "bulk":
+            values.append(tensor(args["assembly.bulk_diagonal"]))
+        kernel(*values, stream())
     def matrix():
         return diagonal.numpy().transpose(0, 1, 2, 4, 3, 5).reshape(worlds, count, 12, 12)
     run("bulk", (True,))

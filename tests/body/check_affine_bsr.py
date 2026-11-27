@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 from tests.body.check_affine import reference
 from tests.body.check_affine_contact import run as contact_fixture
@@ -16,10 +18,10 @@ def main():
     directory = artifact_directory()
     manifest = json.loads((directory / "manifest.json").read_text())
     required = {
-        ("assembly.bsr.affine.assemble_program", (True,)),
-        ("assembly.bsr.runtime.contact_program", (True, 12)),
-        ("assembly.bsr.runtime.body_program", (True, 12)),
-        ("solver.pcg.pcg_program", (12,)),
+        ("assembly.bsr.affine.assemble", (True,)),
+        ("assembly.bsr.runtime.contact", (12,)),
+        ("assembly.bsr.runtime.body", (12,)),
+        ("solver.pcg.pcg", (12,)),
     }
     checked = set()
     for entry in manifest["kernels"].values():
@@ -68,7 +70,12 @@ def main():
     joint_data.entries = gpu.tensor(np.array([0, 1], np.int32))
     joint_data.partial = gpu.tensor(jp)
     body.joint_data = joint_data
-    programs().assembly.bsr.affine.bind_kernel_assemble(body, True)()
+    fields = (rigid.trial, rigid.parameters, rigid.inertia, rigid.mode, rigid.basis,
+              rigid.rhs, rigid.diagonal, rigid.inverse, rigid.ranges, rigid.partial,
+              batch.integration.integers, batch.integration.scalars, body.assembly.diagnostic,
+              body.assembly.displacement, joint_data.offsets, joint_data.entries, joint_data.partial)
+    tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim-1) for t in fields]
+    programs().assembly.bsr.affine.assemble(True)(*tensors, cuda.CUstream(gpu.current_stream().cuda_stream))
     body_coefficients = rigid.diagonal
     body_rhs = rigid.rhs
     inverse = rigid.inverse
@@ -222,7 +229,7 @@ def main():
     assembly.data.inverse = global_inverse
     assembly.data.rhs = rhs
     assembly.data.diagnostic = error
-    assembly.data.residual = rhs
+    assembly.data.residual = rhs.view(nodes, 3, 1)
     assembly.data.active = bs_values["Active"]
     assembly.data.reserve = bs_values["Reserve"]
     assembly.data.contact_ends = bs_values["ContactEnds"].view(1, N)
@@ -249,8 +256,8 @@ def main():
     assembly.joints = joint_data
     assembly.initial_dt = dt
     native = programs().assembly.bsr.runtime
-    native.bind_kernel_contact(assembly, True, 12)()
-    native.bind_kernel_body(assembly, True, 12)()
+    assembly.call_contact(True, dt)
+    assembly.call_body(True)
     values = coefficients.numpy()
     actual = np.zeros_like(matrix)
     for (a, b), offset in references.items():
@@ -316,7 +323,8 @@ def main():
     pcg.cache_blocks = len(metadata)
     pcg.inner = 10
     pcg.residual_forwarding = False
-    programs().solver.pcg.bind_kernel_pcg(pcg, 12)()
+    data.body_dofs = 12
+    pcg._solve()
     residual = np.linalg.norm(actual @ solution.numpy() - rhs.numpy()) / np.linalg.norm(
         rhs.numpy()
     )

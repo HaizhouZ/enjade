@@ -2,8 +2,10 @@
 
 # ruff: noqa: E402
 import argparse
+import gc
 import json
 import sys
+import weakref
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -60,6 +62,10 @@ def check_lifecycle():
         pass
     else:
         raise AssertionError("Host step must not bypass the device clock")
+    previous_batch = weakref.ref(sim.runtime_batches[0])
+    previous_solver = weakref.ref(sim.solvers[0])
+    previous_dat = weakref.ref(sim.solvers[0].dat)
+    assert sim.solvers[0].dat.Bounds.numel() > 0
     sim.reset()
     try:
         run.launch(1)
@@ -67,6 +73,16 @@ def check_lifecycle():
         pass
     else:
         raise AssertionError("Reset must invalidate old device run")
+    # Dropping the invalidated graph must release its solver before the next capture.
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del run
+        assert previous_batch() is None and previous_solver() is None
+        assert previous_dat() is None
+    finally:
+        if was_enabled:
+            gc.enable()
     run = sim.capture_run(record=3)
     # Invalid state must stop on device, without running subsequent frames.
     # Inject the committed physical state; prediction overwrites trial state.
@@ -77,13 +93,50 @@ def check_lifecycle():
     print("PASS device clock, continuation, capacity, reset and error stop", flush=True)
 
 
+def check_counted_sweeps_reset():
+    model = cloth(5, height=2, ground=False)
+    reference = Simulation([model.clone()], sweeps=4, substeps=2, cache_capacity=4096)
+    expected = []
+    for _ in range(3):
+        reference.step()  # Eager path explicitly dispatches each outer sweep.
+        expected.append((reference.worlds[0].positions(), reference.worlds[0].velocities()))
+    sim = Simulation([model.clone()], sweeps=4, substeps=2, cache_capacity=4096)
+    for attempt in range(2):
+        if attempt:
+            sim.reset()
+        solver = sim.solvers[0]
+        assert solver._first_outer_differs
+        marks = gpu.full((9,), -1, dtype=gpu.int32)
+        head, previous, tail = marks[:1], marks[:-1], marks[1:]
+        scratch = gpu.empty_like(previous)
+
+        def mark(first):
+            scratch.copy_(previous)
+            tail.copy_(scratch)
+            head.fill_(first)
+
+        solver.refresh_calls = tuple(
+            (*stages, lambda first=first: mark(first))
+            for first, stages in enumerate(solver.refresh_calls)
+        )
+        run = sim.capture_run(record=3)
+        sealed_launch(run, 1)
+        assert run.result() == dict(completed=1, remaining=0, error=0, failed_frame=0)
+        np.testing.assert_array_equal(marks.numpy(), [0] * 7 + [1, -1])
+        for actual, target in zip((sim.worlds[0].positions(), sim.worlds[0].velocities()), expected[0]):
+            np.testing.assert_allclose(actual, target, rtol=1e-5, atol=1e-6)
+        sealed_launch(run, 2)
+        assert run.result() == dict(completed=3, remaining=0, error=0, failed_frame=0)
+        for actual, target in zip((sim.worlds[0].positions(), sim.worlds[0].velocities()), expected[2]):
+            np.testing.assert_allclose(actual, target, rtol=1e-5, atol=1e-6)
+    print("PASS counted nested sweeps, multi-step continuation and reset", flush=True)
+
+
 def check_nested_worlds():
     model = cloth(5, height=2, ground=False)
-    model.contact.normal_form = "al"  # Nested adaptive loops use the AL gate.
     reference = Simulation(
         [model.clone(), model.clone()], sweeps=3, substeps=2, cache_capacity=4096
     )
-    reference.install_pcg(SolverSettings(inner=5, residual_forwarding=True, outer_atol=1e-3))
     reference.enable_graph()
     for _ in range(5):
         reference.step()
@@ -96,7 +149,6 @@ def check_nested_worlds():
             batch_execution=execution,
             cache_capacity=4096,
         )
-        sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True, outer_atol=1e-3))
         run = sim.capture_run()
         producer, consumer = gpu.Stream(), gpu.Stream()
         with gpu.stream(producer):
@@ -291,6 +343,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with patch.object(gpu, "synchronize", forbidden):
         check_lifecycle()
+        check_counted_sweeps_reset()
         check_nested_worlds()
         if args.franka:
             check_franka(args.franka)

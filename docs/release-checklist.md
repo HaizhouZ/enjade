@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | 生产代码清理 | 6D/ABD共享生命周期；模型编号直接贯穿运行时；删除旧顶点重排、无效group_size接口、旧DAT核和对应AOT产物；状态布局唯一声明、地面/slot唯一owner、搜索内部绑定归搜索组件、顶点阶段按名绑定；旧PCG无消费者工作区和写入已删除。普通DAT及关节块通过现有显式开关选择，不保留旧后端。 | **已实现并通过定向回归** · [清理证据](records/production-cleanup.md) |
 | 帧初状态 | 动态软体、6D、ABD的trial和anchor从上一帧提交状态初始化；惯性target单独保存。固定点/运动学状态按目标设置；软体地面专用初始trial移动已移除。 | **已修复；定向测试通过** · [帧初记录](records/frame-initial-dual-state.md)；夹层无线搜索仍异常，见待办 |
-| outer流程 | 每轮刷新接触与装配，运行PCG；可选线搜索缩放增量，再更新trial和AL历史，最后通过DAT推进anchor。帧尾commit。 | **流程已实现；完整场景验收仍需分别检查** · [dual_state_step.py](../src/vertex_lab/solver/dual_state_step.py:457) |
+| outer流程 | 每轮刷新接触与装配，运行PCG；可选线搜索缩放增量，再更新trial和AL历史，最后通过DAT推进anchor。帧尾commit。 | **流程已实现；完整场景验收仍需分别检查** · [dual_state_step.py](../src/vertex_lab/solver/dual_state_step.py) |
 | ABD状态与动力学 | 每体保存平移3维和仿射矩阵9维；材料点用 `x=t+A·X` 更新。质量、接触、关节及正交势进入完整12维装配与PCG，保留6个形变方向。 | **已实现** · [affine.py](../src/vertex_lab/model/affine.py)、[ABD装配](../src/vertex_lab/assembly/bsr/affine.py)；`affine_bodies=True`启用，默认仍6D |
 | ABD参数入口 | `AffineMaterial(orthogonality_energy=...)`指定正交势系数，默认1e5 J；`from_stiffness(stiffness, volume)`按刚度×体积换算；`create_body`创建BodyModel，支持序列化与GPU参数绑定。 | **已实现** · [materials.py](../src/vertex_lab/model/materials.py) |
 | 普通多轮DAT | 保存接触几何、系数和双方接受比例；从零开始，同一轮读取旧比例、写新比例。最多轮数可配置。几何阶段融合第一轮；预算大于1轮时建立局部索引，再执行bounds/gather，最后发布接受比例。已删除旧两轮专用核；`joint_dat=False`使6D/ABD均走这条普通路径。**当前并非所有轮都在单个shared驻留kernel内完成。** | **已实现** · [dat_search.py](../src/vertex_lab/contact/dat_search.py)、[dat_refine.py](../src/vertex_lab/contact/dat_refine.py) |
@@ -28,7 +28,7 @@
 | ABD局部装配 | 利用点Jacobian的Kronecker结构，将12力+78上三角临时量改为12力+10×6小块，块内384B shared完成发布；输出仍为原90项，不增加全局打包阶段。 | **已实现并更新构建库** · [affine.py](../src/vertex_lab/assembly/bsr/affine.py) |
 | GPU状态与reset | 准备阶段创建GPU模型/工作区；图内使用预分配状态推进。world共享模型、分开状态；reset恢复包括DAT搜索缓存在内的可变状态。 | **已实现** · [runtime.py](../src/vertex_lab/solver/runtime.py)、[dual_state_local_pcg.py](../src/vertex_lab/solver/dual_state_local_pcg.py) |
 | MPM Lite | 背景网格自由度接入BSR；表面接触以单个四角面插值关联节点，沿用固定背景网格范围。 | **已接入；已知失败按用户要求暂缓处理** · C12/V13 |
-| 预编译与包 | 内核声明生成AOT产物与manifest；运行时加载原生TVM/FFI句柄，不依赖Torch或现场JIT。支持构建wheel/sdist，已有版本完成过独立安装。 | **当前570核、wheel/sdist重建及7项包内容检查通过；恢复后的独立安装待复验；正式发行候选尚未冻结** · [aot/build.py](../src/vertex_lab/aot/build.py)、[aot/library.py](../src/vertex_lab/aot/library.py) |
+| 预编译与包 | 内核声明生成 CuTe 原生 AOT 产物与 manifest；CMake 按模块聚合共享库，运行时不依赖 Torch、TileLang、TVM 或现场 JIT。支持构建 wheel/sdist。 | **当前清单 27 模块、399 个结构变体；本轮完整无缓存重编译和 wheel 打包 89.43 秒、编译峰值 12 线程；安装包在源码目录外、禁用 JIT/子进程条件下通过单/双 world 图运行与 reset 重放；正式发行候选尚未冻结** · [aot/build.py](../src/vertex_lab/aot/build.py)、[aot/library.py](../src/vertex_lab/aot/library.py) |
 
 **没有要求给每个实现再加功能。** 后面的剩余工作分三类：已知失败需要处理；现有实现需要补证据；发布需要打包签收。它们不是同一种“缺口”。
 
@@ -55,7 +55,7 @@
 | 定向轨迹一致性 | 最终128reg与149reg版保存轨迹逐位一致；冲击插桩与原轨迹一致。 | A13 |
 | 文档与接口静态检查 | 材料接口及测试Ruff通过；维护文档链接检查通过。 | Q01、Q03 |
 
-证据：[ABD性能报告](../build/abd-pcg/report.md)、[行构造报告](../build/abd-performance/report.md)、[冲击报告](../build/abd-impact/report.md)、[材料接口用法](material-usage.md)。
+证据：ABD性能报告（历史记录 `build/abd-pcg/report.md`，当前检出未包含）、行构造报告（历史记录 `build/abd-performance/report.md`，当前检出未包含）、冲击报告（历史记录 `build/abd-impact/report.md`，当前检出未包含）、[材料接口用法](material-usage.md)。
 
 ### 已批准的方案：无需重复审批
 
@@ -100,7 +100,7 @@
 | 旧测试链路 | 删除旧ABI转换、旧二进制装配对照入口和刚体全连接假设；保留当前支撑、数值与零力隔离断言。 | 当前库12项回归全部通过；不是删除失败断言来通过。 |
 | 非MPM示例接口 | Franka cloth/fold的统计与规划边界显式导出数组，修短片段无IK样本时max空列表。 | cloth跑完300帧；fold完整1260帧、含第601帧二次规划，无接口错误（影片待签收）；cloth按当前验收范围9项均通过。 |
 
-当前库回归证据：[12项结果](../build/acceptance-fixes/current-regression.json)、[夹层](../build/acceptance-fixes/current-sandwich/report.json)。Franka 5×10/8轮DAT完整1260帧重放两次，自动搬运通过，漂移7.073/7.724mm；本轮单次预热后计时3.460ms/帧，不替代此前三次中位计时。G1 20ms完整250帧通过，最小gap+0.758µm、关节位置分量误差0.238µm。这里修的是初始化/调度/测试接口，未改变接触物理模型或增加outer阶段。
+2026-10-28 回归证据：12项结果（历史记录 `build/acceptance-fixes/current-regression.json`，当前检出未包含）、夹层（历史记录 `build/acceptance-fixes/current-sandwich/report.json`，当前检出未包含）。Franka 5×10/8轮DAT完整1260帧重放两次，自动搬运通过，漂移7.073/7.724mm；本轮单次预热后计时3.460ms/帧，不替代此前三次中位计时。G1 20ms完整250帧通过，最小gap+0.758µm、关节位置分量误差0.238µm。这里修的是初始化/调度/测试接口，未改变接触物理模型或增加outer阶段。
 
 ### 尚未关闭的问题
 
@@ -147,7 +147,7 @@
 | 项目 | 剩余工作 | 原验收ID |
 | --- | --- | --- |
 | 生产入口 | 明确最终坐标路径及默认选择；当前ABD仍显式启用，默认6D未替换。 | A01、A02 |
-| 第三方声明 | 补TVM NOTICE、CUDA分发核对。 | R03、R10 |
+| 第三方声明 | 完成 CUDA 分发核对；当前包已移除 TileLang/TVM 运行时。 | R03、R10 |
 | 最终安装包 | 冻结源码/输入/库哈希；重做sdist冷构建、独立安装、无Torch/无JIT运行与reset，检查最终包内容。 | R01、R03–R07、R10、Q05 |
 | 渠道与平台 | conda、发布CI、多架构矩阵仍未提供；本机结果不扩展到其他平台。 | R08、R11 |
 | 最终发布 | 验收后提交、打tag、上传；目前均未完成。 | R01、R06、R11、Q05 |

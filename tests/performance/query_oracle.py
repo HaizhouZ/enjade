@@ -1,6 +1,8 @@
 """Independent exhaustive broad-phase oracle for the precompiled BVH query."""
 
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
@@ -136,18 +138,21 @@ def check_queries(
             native = library.contact.dat_search
             trees = device(np.tile(tree, (worlds, 1, 1)))
             wide = rt.empty((worlds, nn, 2, 8), dtype=rt.int32, device="cuda")
-            library.contact.bvh.wide_children(trees, wide)
+            library.contact.bvh.wide_children(
+                cute.runtime.from_dlpack(trees).iterator,
+                cute.runtime.from_dlpack(wide).iterator,
+                *trees.shape[:2], *trees.strides, *wide.strides,
+                cuda.CUstream(rt.current_stream().cuda_stream),
+            )
             dop = np.empty((worlds, leaves, 6, 2), np.float32)
             dop[..., 0], dop[..., 1] = -np.inf, np.inf
-            shared = (device(boxes), device(dop), device(control), device(dirty),
-                      device(node_dirty), sizes, 0.0, rows)
-            final = (device(integer), zeros((worlds, 3*n), rt.float32), device(q),
-                     counts, settings, device(np.stack(plans)), wide, jobs, 0)
-            kernel = native.group_query(kind, curved, False)
-            if kind == 0:
-                kernel(0, *shared, device(delta), *final)
-            else:
-                kernel(*shared, *final)
+            operands = (device(boxes), device(dop), device(np.stack(plans)), wide,
+                device(control), device(node_dirty), rows, sizes, device(delta),
+                device(dirty), device(integer), device(q),
+                zeros((worlds, 3*n), rt.float32), settings, counts)
+            native.group_query(kind, curved, False)(
+                *(cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1) for value in operands), jobs, 0, 0.0, 0,
+                cuda.CUstream(rt.current_stream().cuda_stream))
             directed_expected = expected
             if kind == 1:
                 expected = [[] for _ in range(worlds)]

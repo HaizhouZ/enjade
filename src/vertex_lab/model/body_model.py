@@ -11,6 +11,7 @@ from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
 import numpy as np
+import cuda.bindings.driver as cuda
 
 if TYPE_CHECKING:
     from vertex_lab.model.primitive import ConvexPolyhedron, Primitive
@@ -172,7 +173,9 @@ class BodyModel:
         mask = gpu.ones(len(self.points), dtype=gpu.int32)
         triangles = tensor(self.collision_surface, gpu.int32)
         if len(triangles):
-            programs().model.preparation.shape_routes_mark(triangles, mask)
+            programs().model.preparation.shape_routes_mark(
+                triangles.as_cute(1), mask.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+            )
         available = int(device.scan(mask)[-1:].numpy()[0]) if len(mask) else 0
         if count > available:
             self.points = np.pad(self.points, ((0, count - available), (0, 0)))
@@ -187,7 +190,9 @@ class BodyModel:
         if not len(points):
             return result
         pose = tensor([*self.translation, *self.quaternion], gpu.float32)
-        programs().model.preparation.body_points(points, pose, result)
+        import cuda.bindings.driver as cuda
+
+        programs().model.preparation.body_points(points.as_cute(1), pose.as_cute(0), result.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
         return result
 
     def rescale(self, scale):

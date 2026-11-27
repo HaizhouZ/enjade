@@ -18,7 +18,8 @@ from vertex_lab.model.body_model import BodyModel, rotation
 from vertex_lab.model.joints import JointModel
 from vertex_lab.model.robot import load_urdf
 from vertex_lab.model.scene import ContactSettings
-from vertex_lab.model.mpm_lite import MPMLite, MPMLiquid, MPMSettings
+from vertex_lab.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+from mpm_scene import make_mpm_scene
 from vertex_lab.model.trajectory import KinematicJointTrajectory
 
 
@@ -169,7 +170,7 @@ def make_scene(frames=260, steps_per_frame=4, motion="kinematic"):
     )
     p = np.c_[x.ravel(), y.ravel(), z.ravel()]
     p = p[np.linalg.norm(p[:, :2], axis=1) < 0.023] + plan(0)[0]
-    sim = MPMLite(
+    sim = MPMAlgo(
         p,
         dp**3,
         material=MPMLiquid(bulk_modulus=5e4, density=1000),
@@ -181,12 +182,11 @@ def make_scene(frames=260, steps_per_frame=4, motion="kinematic"):
             boundary=1,
         ),
     )
-    bridge = sim.attach_fem_contact(
+    bridge = make_mpm_scene(sim,
         bodies=bodies,
         joints=joints,
         inner=5,
         contact=ContactSettings(
-            normal_form="al",
             radius=0.0005,
             margin=0.003,
             stiffness=1e4,
@@ -243,13 +243,13 @@ def main():
     before = bridge.world.body_pose.cpu().numpy().copy()
     run = None
     if args.motion == "kinematic":
-        run = sim.capture_run(
+        run = bridge.simulation.capture_run(
             controller=KinematicJointTrajectory(
                 refs, steps_per_key=args.steps_per_frame
             )
         )
     else:
-        sim.enable_graph()
+        bridge.simulation.enable_graph()
     after = bridge.world.body_pose.cpu().numpy()
     assert np.max(abs(before - after)) < 1e-7, "Graph capture changed body state"
     print("Graph captured", flush=True)
@@ -284,7 +284,7 @@ def main():
                                 ),
                                 effort=float(efforts[j]),
                             )
-                        sim.step()
+                        bridge.simulation.step()
             state = sim.snapshot()
             pose = bridge.world.body_pose.cpu().numpy().copy()
             snap = bridge.world.joint_snapshot()
@@ -324,21 +324,6 @@ def main():
                 print(row, flush=True)
         except (RuntimeError, ValueError) as exc:
             error = str(exc)
-            dat = bridge.batch.nonlocal_step.retained_dat
-            np.savez_compressed(
-                args.output / "failure-dat.npz",
-                I=dat.dat_i.cpu().numpy(),
-                F=bridge.world.args[1].cpu().numpy(),
-                geometry=dat.geometry.cpu().numpy(),
-                header=bridge.world.header,
-            )
-            print(
-                "Native count",
-                bridge.batch.storage["count"].cpu().tolist(),
-                "PCG diagnostic",
-                bridge.pcg.diagnostic.cpu().tolist(),
-                flush=True,
-            )
             print("Failure", error, flush=True)
             break
     np.savez_compressed(

@@ -1,6 +1,8 @@
 """Compiler-free plane DAT and endpoint checks against independent geometry."""
 
 import numpy as np
+import cuda.bindings.driver as cuda
+from cutlass import cute
 
 from vertex_lab.common import runtime as rt
 from vertex_lab.common.fields import Field
@@ -28,7 +30,8 @@ def check_plane(programs, worlds, bodies, planes):
     I[:, 128:128+n] = -1
     if bodies:
         I[:, 128+soft:128+n] = 0
-    F = np.zeros((worlds, 3*n+1), np.float32)
+    I[:, Field.collision_thickness] = 3*n+1
+    F = np.zeros((worlds, 4*n+1), np.float32)
     F[:, :3*n] = q.reshape(worlds, -1)
     F[:, 3*n] = 0.9
     expected = np.ones((worlds, n+bodies))
@@ -49,10 +52,16 @@ def check_plane(programs, worlds, bodies, planes):
         return rt.tensor(np.asarray(value))
     ii, ff, displacement, plane = gpu(I), gpu(F), gpu(d), gpu(table)
     next_, caps = rt.ones((worlds, n+bodies)), rt.ones((worlds, n+bodies))
+    factors = rt.ones((worlds, n))
     curve = np.zeros((worlds, n, 5), np.float32)
     curve[:, :, :3] = d
-    programs.contact.dat_refine.planes(False)(next_, caps, ii, ff, displacement,
-                                             gpu(curve), plane, planes)
+    body_anchor = rt.zeros((worlds, bodies, 12))
+    body_motion = rt.zeros((worlds, bodies, 6))
+    stream = cuda.CUstream(rt.current_stream().cuda_stream)
+    operands = (body_anchor, gpu(curve), body_motion, ii, displacement, factors,
+                ff, caps, next_, plane)
+    programs.contact.dat_refine.planes(False)(
+        *(cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1) for value in operands), planes, bodies, stream)
     np.testing.assert_allclose(caps.numpy(), expected, atol=8e-7, rtol=3e-6)
     np.testing.assert_array_equal(next_.numpy(), caps.numpy())
     mesh = rng.uniform(0.1, 1, (worlds, n)).astype(np.float32)
@@ -65,10 +74,10 @@ def check_plane(programs, worlds, bodies, planes):
     status = rt.zeros((worlds,3), dtype=rt.int32)
     diagnostic = rt.zeros((worlds,3), dtype=rt.int32)
     aligned = rt.zeros((n,worlds,4))
+    operands = (diagnostic, aligned, anchor, gpu(d), gpu(mesh), ii, positions,
+                ff, status, target, trial, velocity, plane)
     programs.solver.dual_state_local_pcg.dual_state(3,128)(
-        diagnostic, trial, anchor, target, velocity, ii, ff, positions,
-        gpu(d), gpu(mesh), aligned, status, plane, planes,
-    )
+        *(cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1) for value in operands), stream)
     np.testing.assert_allclose(anchor.numpy(), target_anchor, atol=8e-7, rtol=3e-6)
     np.testing.assert_array_equal(status.numpy(), 0)
     return dict(plane_worlds=worlds, bodies=bodies, planes=planes)

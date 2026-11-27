@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.11,<0.12", "tilelang==0.1.14", "apache-tvm-ffi==0.1.12"]
+requires = ["scikit-build-core>=0.11,<0.12", "nvidia-cutlass-dsl==4.6.1"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -9,10 +9,10 @@ description = "Precompiled GPU BSR+PCG simulator with dual-state DAT"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.23.5", "apache-tvm-ffi==0.1.12"]
+dependencies = ["numpy>=1.23.5", "nvidia-cutlass-dsl==4.6.1", "cuda-bindings>=13,<14"]
 
 [project.optional-dependencies]
-build-kernels = ["tilelang==0.1.14"]
+build-kernels = ["nvidia-cutlass-dsl==4.6.1"]
 profiling = ["nvidia-nvtx>=12"]
 viewer = ["viser>=1.0,<2"]
 test = ["scipy>=1.10"]
@@ -21,7 +21,7 @@ robot = ["trimesh>=4", "yourdfpy>=0.0.60,<0.1"]
 render = ["Pillow>=10"]
 
 [tool.scikit-build]
-cmake.version = ">=3.24"
+cmake.version = ">=3.27"
 ninja.version = ">=1.11"
 build-dir = "build/cmake"
 wheel.packages = ["src/vertex_lab"]

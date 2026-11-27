@@ -12,9 +12,10 @@ from pathlib import Path
 sys.path.insert(0, "src")
 
 import numpy as np
-import tilelang.language.common as T
+import cutlass
+from cutlass import cute
 
-from vertex_lab.aot.backend import jit
+from cutlass.cute import jit
 from vertex_lab.assembly.bsr.runtime import factor_add, membrane_factors, inverse_row, membrane_geometry
 from vertex_lab.common import runtime as rt
 
@@ -31,90 +32,90 @@ def material_context(elements, aligned, factors, forces, prior):
 
 @jit
 def make_check(count, rest_inverse=(1.0, 0.0, 0.0, 1.0), mu=2.0, lam=3.0):
-    @T.prim_func
+    @cute.kernel
     def main(
-        X: T.Tensor((count, 3, 3), "float32"),
-        Geo: T.Tensor((count, 8, 3), "float32"),
-        Force: T.Tensor((count, 3, 3), "float32"),
-        Diagonal: T.Tensor((count, 3, 3, 3), "float32"),
-        Matrix: T.Tensor((count, 9, 9), "float32"),
-        Inverse: T.Tensor((count, 3, 3, 3), "float32"),
+        X: cute.Tensor,
+        Geo: cute.Tensor,
+        Force: cute.Tensor,
+        Diagonal: cute.Tensor,
+        Matrix: cute.Tensor,
+        Inverse: cute.Tensor,
     ):
-        with T.Kernel(T.ceildiv(count, 32), threads=32) as block:
-            for lane in T.Parallel(32):
-                sample = block * 32 + lane
-                if sample < count:
-                    x = T.alloc_local((3, 3), "float32")
-                    p = T.alloc_local((4,), "float32")
-                    coefficients = T.alloc_local((5,), "float32")
-                    geometry = T.alloc_local((8, 3), "float32")
-                    for c in T.unroll(3):
-                        for k in T.unroll(3):
-                            x[c, k] = X[sample, c, k]
-                    p[0], p[1] = rest_inverse[0], rest_inverse[1]
-                    p[2], p[3] = rest_inverse[2], rest_inverse[3]
-                    coefficients[0], coefficients[1], coefficients[2] = mu, lam, 0
-                    coefficients[3], coefficients[4] = mu + lam, 1.0 + mu / (mu + lam)
-                    membrane_geometry(x, p, geometry)
-                    elements = T.alloc_local((1, 17), "int32")
-                    aligned = T.alloc_local((3, 1, 4), "float32")
-                    factors = T.alloc_local((32, 1), "float32")
-                    forces = T.alloc_local((9, 1), "float32")
-                    prior = T.alloc_local((1, 1, 4), "float32")
-                    for k in T.unroll(17):
-                        elements[0, k] = 0
-                    for c in T.unroll(3):
-                        elements[0, c] = c
-                        for k in T.unroll(4):
-                            aligned[c, 0, k] = X[sample, c, k] if k < 3 else 0
-                    elements[0, 6] = 1
-                    for k in T.unroll(4):
-                        elements[0, 7 + k] = T.reinterpret(p[k], "int32")
-                        prior[0, 0, k] = 0
-                    for k in T.unroll(5):
-                        elements[0, 11 + k] = T.reinterpret(coefficients[k], "int32")
-                    elements[0, 16] = T.reinterpret(T.float32(0.5), "int32")
-                    state, history = material_context(elements, aligned, factors, forces, prior)
-                    membrane_factors(state, history, 0, 0.01)
-                    for i in T.unroll(8):
-                        for j in T.unroll(3):
-                            if (
-                                i < 2
-                                or i == 3
-                                or i == 4
-                                or i == 6
-                                or (i == 7 and j == 0)
-                            ):
-                                Geo[sample, i, j] = geometry[i, j]
-                    for corner in T.unroll(3):
-                        hessian = T.alloc_local((3, 3), "float32")
-                        for i in T.unroll(3):
-                            for j in T.unroll(3):
-                                hessian[i, j] = 0
-                        factor_add(factors, 0, corner, corner, hessian, 1)
-                        for i in T.unroll(3):
-                            Force[sample, corner, i] = forces[3 * corner + i, 0]
-                            for j in T.unroll(3):
-                                Diagonal[sample, corner, i, j] = hessian[i, j]
-                        inverse = T.alloc_local((3, 3), "float32")
-                        for i in T.unroll(3):
-                            hessian[i, i] += 1.0
-                        for axis in T.unroll(3):
-                            inverse_row(hessian, inverse, 0, axis)
-                        for i in T.unroll(3):
-                            for j in T.unroll(3):
-                                Inverse[sample, corner, i, j] = inverse[i, j]
-                        for peer in T.unroll(3):
-                            block = T.alloc_local((3, 3), "float32")
-                            for i in T.unroll(3):
-                                for j in T.unroll(3):
-                                    block[i, j] = 0
-                            factor_add(factors, 0, corner, peer, block, 1)
-                            for i in T.unroll(3):
-                                for j in T.unroll(3):
-                                    Matrix[sample, 3 * corner + i, 3 * peer + j] = (
-                                        block[i, j]
-                                    )
+        block = cute.arch.block_idx()[0]
+        for lane in range(cute.arch.thread_idx()[0], 32, cute.arch.block_dim()[0]):
+            sample = block * 32 + lane
+            if sample < count:
+                x = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
+                p = cute.make_rmem_tensor(cute.make_ordered_layout((4,), order=(0,)), cutlass.Float32)
+                coefficients = cute.make_rmem_tensor(cute.make_ordered_layout((5,), order=(0,)), cutlass.Float32)
+                geometry = cute.make_rmem_tensor(cute.make_ordered_layout((8, 3), order=(1, 0)), cutlass.Float32)
+                for c in cutlass.range_constexpr(3):
+                    for k in cutlass.range_constexpr(3):
+                        x[c, k] = X[sample, c, k]
+                p[0], p[1] = rest_inverse[0], rest_inverse[1]
+                p[2], p[3] = rest_inverse[2], rest_inverse[3]
+                coefficients[0], coefficients[1], coefficients[2] = mu, lam, 0
+                coefficients[3], coefficients[4] = mu + lam, 1.0 + mu / (mu + lam)
+                membrane_geometry(x, p, geometry)
+                elements = cute.make_rmem_tensor(cute.make_ordered_layout((1, 17), order=(1, 0)), cutlass.Int32)
+                aligned = cute.make_rmem_tensor(cute.make_ordered_layout((3, 1, 4), order=(2, 1, 0)), cutlass.Float32)
+                factors = cute.make_rmem_tensor(cute.make_ordered_layout((32, 1), order=(1, 0)), cutlass.Float32)
+                forces = cute.make_rmem_tensor(cute.make_ordered_layout((9, 1), order=(1, 0)), cutlass.Float32)
+                prior = cute.make_rmem_tensor(cute.make_ordered_layout((1, 1, 4), order=(2, 1, 0)), cutlass.Float32)
+                for k in cutlass.range_constexpr(17):
+                    elements[0, k] = 0
+                for c in cutlass.range_constexpr(3):
+                    elements[0, c] = c
+                    for k in cutlass.range_constexpr(4):
+                        aligned[c, 0, k] = X[sample, c, k] if k < 3 else 0
+                elements[0, 6] = 1
+                for k in cutlass.range_constexpr(4):
+                    elements[0, 7 + k] = (p[k]).bitcast(cutlass.Int32)
+                    prior[0, 0, k] = 0
+                for k in cutlass.range_constexpr(5):
+                    elements[0, 11 + k] = (coefficients[k]).bitcast(cutlass.Int32)
+                elements[0, 16] = cutlass.Float32(0.5).bitcast(cutlass.Int32)
+                state, history = material_context(elements, aligned, factors, forces, prior)
+                membrane_factors(state, history, 0, 0.01)
+                for i in cutlass.range_constexpr(8):
+                    for j in cutlass.range_constexpr(3):
+                        if (
+                            i < 2
+                            or i == 3
+                            or i == 4
+                            or i == 6
+                            or (i == 7 and j == 0)
+                        ):
+                            Geo[sample, i, j] = geometry[i, j]
+                for corner in cutlass.range_constexpr(3):
+                    hessian = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
+                    for i in cutlass.range_constexpr(3):
+                        for j in cutlass.range_constexpr(3):
+                            hessian[i, j] = 0
+                    factor_add(factors, 0, corner, corner, hessian, 1)
+                    for i in cutlass.range_constexpr(3):
+                        Force[sample, corner, i] = forces[3 * corner + i, 0]
+                        for j in cutlass.range_constexpr(3):
+                            Diagonal[sample, corner, i, j] = hessian[i, j]
+                    inverse = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
+                    for i in cutlass.range_constexpr(3):
+                        hessian[i, i] += 1.0
+                    for axis in cutlass.range_constexpr(3):
+                        inverse_row(hessian, inverse, 0, axis)
+                    for i in cutlass.range_constexpr(3):
+                        for j in cutlass.range_constexpr(3):
+                            Inverse[sample, corner, i, j] = inverse[i, j]
+                    for peer in cutlass.range_constexpr(3):
+                        block = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
+                        for i in cutlass.range_constexpr(3):
+                            for j in cutlass.range_constexpr(3):
+                                block[i, j] = 0
+                        factor_add(factors, 0, corner, peer, block, 1)
+                        for i in cutlass.range_constexpr(3):
+                            for j in cutlass.range_constexpr(3):
+                                Matrix[sample, 3 * corner + i, 3 * peer + j] = (
+                                    block[i, j]
+                                )
 
     return main
 

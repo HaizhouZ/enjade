@@ -93,11 +93,11 @@ def oracle(problem, passes=8):
     prepared = blocks(a, groups)
     x = np.zeros(a.shape[1])
     for _ in range(passes):
-        budget = b + np.maximum(-a, 0) @ x
+        slack = np.maximum(0, b - a @ x)
         updated = x.copy()
         for block in prepared:
             ids, rows = block.indices, block.rows
-            rhs = block.share * (budget[rows] - block.opening @ x[ids])
+            rhs = block.matrix @ x[ids] + block.share * slack[rows]
             if len(ids) == 1:
                 updated[ids] = min(1, np.min(rhs / block.matrix[:, 0], initial=1))
             else:
@@ -228,6 +228,34 @@ def check_basis_budget_gate():
     print("Basis gate: inactive relaxation reuses optimum; active relaxation re-solves")
 
 
+def check_unused_closure():
+    # One row caps the joint at 0.1. The other lets joint and cloth together
+    # move 0.8; later rounds return the unused part of the joint share.
+    matrix = np.array([[1., 0.], [1., 1.]]) * 1e-3
+    bounds = np.array([0.1, 0.8]) * 1e-3
+    for passes in (1, 2, 8):
+        values = packed(matrix, bounds, 1)
+        frozen_propagation(values, 1, passes)()
+        assert not values["Status"].numpy().any()
+        expected = 0.7 - 0.3 * 0.5 ** (passes - 1)
+        np.testing.assert_allclose(values["AcceptedSoft"].numpy(), expected, atol=2e-7)
+
+    # The same unused share can occur between two closing cloth endpoints.
+    for passes in (1, 2, 8):
+        values = packed(np.zeros((1, 3)), np.ones(1), 1)
+        fields = values["I"].numpy()
+        fields[0, Field.dat_candidates] = 100
+        fields[0, 100:105] = [0, 0, 1, 1, 1]
+        values["I"].copy_(fields)
+        values["ActiveCount"].fill_(1)
+        values["Coefficients"].copy_(np.array([[[0.8]*4 + [-1.0]*4]], np.float32))
+        values["Caps"].copy_(np.array([[0.1, 1.0]], np.float32))
+        frozen_propagation(values, 1, passes)()
+        expected = 0.7 - 0.3 * 0.5 ** (passes - 1)
+        assert not values["Status"].numpy().any()
+        np.testing.assert_allclose(values["AcceptedSoft"].numpy(), [[0.1, expected]], atol=2e-7)
+
+
 def check_full_motion_gate():
     # The joint only opens this inequality, while the soft endpoint closes it.
     values = packed(np.array([[-1.0, 1.0]]) * 1e-3, np.array([0.2]) * 1e-3, 1, worlds=4)
@@ -308,7 +336,6 @@ def check_graph_gate():
 
 def check_failed_publication():
     """An error in one world must leave its rigid anchor untouched."""
-    from vertex_lab.aot.dispatch import programs
     from vertex_lab.model.rigid_data import RigidBodyStateData
 
     values = packed(np.array([[1.0, -1.0, 0.0]]) * 1e-3,
@@ -322,7 +349,7 @@ def check_failed_publication():
     block.rigid.anchor = gpu.tensor(initial)
     block.JointPrevious.copy_(coefficients)
     values["Status"][1, 2] = 32
-    publish = programs().model.joint_block.bind_kernel_publish(block)
+    publish = block._call_publish
     original = gpu.tensor(initial)
     graph = gpu.Graph()
     with graph.capture():
@@ -346,6 +373,7 @@ def main():
     check_single_block()
     check_full_motion_gate()
     check_basis_budget_gate()
+    check_unused_closure()
     check_exact_duplicates()
     check_contact_fixture()
     check_contact_fixture(

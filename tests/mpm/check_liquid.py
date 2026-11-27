@@ -8,10 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from vertex_lab.aot.dispatch import programs
 import numpy as np
 from vertex_lab.common import runtime as gpu
-from vertex_lab.model.mpm_step import MPMGridData
-from vertex_lab.model.particles import MPMAlgo, MPMEmbeddingAlgo, MPMLiquid, MPMSettings
-from vertex_lab.model.mpm_step import MPMAssemblyAlgo
-from vertex_lab.solver.data import IntegrationData
+from cuda.bindings import driver as cuda
+from cutlass import cute
+from vertex_lab.model.particles import MPMAlgo, MPMLiquid, MPMSettings
 
 
 def main():
@@ -64,23 +63,24 @@ def check_step_bound():
     c = gpu.zeros((cells, 23), device="cuda")
     c[:, 1] = 0.001
     alpha = gpu.ones(1, device="cuda")
-    owner = MPMAssemblyAlgo()
-    owner.grid = MPMGridData.__new__(MPMGridData)
-    owner.grid.full_positions, owner.grid.full_displacement = q, d
-    owner.mpm = MPMAlgo()
-    owner.mpm.settings = MPMSettings(nodes=nn, spacing=h)
-    owner.mpm.centers = c
-    owner.fraction = alpha
-    programs().model.mpm_solver.bind_kernel_hex_step_bound(owner)()
+    programs().model.mpm_solver.hex_step_bound(
+        cute.runtime.from_dlpack(c).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(q).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(d).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(alpha).mark_layout_dynamic(leading_dim=0),
+        nn, h, cuda.CUstream(gpu.current_stream().cuda_stream))
     expected = min(1.0, 0.9 / np.linalg.norm(np.linalg.solve(F, delta)))
     np.testing.assert_allclose(alpha.item(), expected, rtol=2e-5)
     for t in np.linspace(0, 1, 100):
         assert np.linalg.det(F + t * alpha.item() * delta) > 0
     joint = gpu.ones((1, n, 3), device="cuda")
     before = d.clone()
-    owner.integration = IntegrationData(displacement=joint)
-    owner.data.displacement = d.view(n, 3, 1)
-    programs().model.mpm_solver.bind_kernel_scale_step(owner)()
+    displacement = d.view(n, 3, 1)
+    programs().model.mpm_solver.scale_step(
+        cute.runtime.from_dlpack(joint).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(displacement).mark_layout_dynamic(leading_dim=2),
+        cute.runtime.from_dlpack(alpha).mark_layout_dynamic(leading_dim=0),
+        cuda.CUstream(gpu.current_stream().cuda_stream))
     np.testing.assert_allclose(d.cpu(), before.numpy() * alpha.item(), atol=1e-7)
     np.testing.assert_allclose(joint.cpu(), alpha.item(), atol=1e-7)
     print(
@@ -108,13 +108,16 @@ def check_contact_loading():
         g = gpu.empty_like(f)
         status = gpu.zeros(1, dtype=gpu.int32)
         target = gpu.tensor(accepted)
-        mpm = MPMAlgo()
-        mpm.settings = MPMSettings(nodes=nn, spacing=h, dt=dt)
-        mpm.x, mpm.v, mpm.F, mpm.G = x, v, f, g
-        mpm.loaded, mpm.status = centers, status
-        mpm.embedding_state = MPMEmbeddingAlgo.__new__(MPMEmbeddingAlgo)
-        mpm.embedding_state.positions = target
-        run = programs().model.mpm_lite.bind_kernel_load_particles(mpm, volume_only, True)
+        def run():
+            programs().model.mpm_lite.load_particles(True)(
+                cute.runtime.from_dlpack(x).mark_layout_dynamic(leading_dim=1),
+                cute.runtime.from_dlpack(v).mark_layout_dynamic(leading_dim=1),
+                cute.runtime.from_dlpack(f).mark_layout_dynamic(leading_dim=1),
+                cute.runtime.from_dlpack(g).mark_layout_dynamic(leading_dim=1),
+                cute.runtime.from_dlpack(centers).mark_layout_dynamic(leading_dim=1),
+                cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=0),
+                cute.runtime.from_dlpack(target).mark_layout_dynamic(leading_dim=1),
+                volume_only, nn, h, dt, cuda.CUstream(gpu.current_stream().cuda_stream))
         run()
         assert status.item() == 0
         np.testing.assert_array_equal(x.numpy(), accepted)

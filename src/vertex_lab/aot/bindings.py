@@ -4,7 +4,6 @@ Only this load boundary refers to external operation labels. Simulation code
 uses the generated dataclasses and named members, never operation strings.
 """
 
-import ast
 import hashlib
 from collections import defaultdict
 from pathlib import Path
@@ -15,13 +14,33 @@ def module_path(operation):
     return tuple(
         part.removesuffix("_kernels")
         if i < len(parts) - 1
-        else part.removesuffix("_program")
+        else part
         for i, part in enumerate(parts)
     )
 
 
-def generate(manifest):
+def generate(manifest, *, type_stub=False):
     tree = {}
+    call_types, protocols = {}, []
+    protocol_types = {}
+    for entry in manifest["kernels"].values():
+        if "runtime_parameters" in entry:
+            key = (entry["operation"], tuple((p["name"], p["type"]) for p in entry["runtime_parameters"]))
+            if key in protocol_types:
+                call_types[(entry["operation"], tuple(entry["choices"]))] = protocol_types[key]
+                continue
+            call_type = entry["entry"].title().replace("_", "") + "Kernel"
+            parameters = ", ".join(
+                parameter["name"] + ": " + parameter["type"]
+                for parameter in entry["runtime_parameters"]
+            )
+            arguments = ", " + parameters if parameters else ""
+            protocols.append(
+                f"class {call_type}(Protocol):\n"
+                f"    def __call__(self{arguments}, /) -> None: ..."
+            )
+            protocol_types[key] = call_type
+            call_types[(entry["operation"], tuple(entry["choices"]))] = call_type
     for operation, signature in manifest["operations"].items():
         categorical = [
             i
@@ -39,34 +58,15 @@ def generate(manifest):
             node[path[-1]] = (operation, signature, categorical, variants)
 
     classes = []
-    field_binders, binder_names = [], {}
     entries = list(manifest["kernels"].values())
     indices = {
         (entry["operation"], tuple(entry["choices"])): index
         for index, entry in enumerate(entries)
     }
 
-    def field_binder(operation, choices):
-        entry = entries[indices[(operation, tuple(choices))]]
-        arguments = entry["arguments"]
-        runtime_arguments = entry["runtime_arguments"]
-        fields = tuple(
-            arguments[:-runtime_arguments] if runtime_arguments else arguments
-        )
-        if fields not in binder_names:
-            name = f"_bind_fields_{len(binder_names)}"
-            binder_names[fields] = name
-            operands = ", ".join(f"owner.{field}" for field in fields)
-            field_binders.append(
-                f"def {name}(function, owner):\n    return partial(function, {operands})"
-            )
-        return binder_names[fields]
-
     def emit(node, path=()):
         classname = "".join(part.title().replace("_", "") for part in path) + "Programs"
         fields, methods, initializers = [], [], []
-        owner_binders = defaultdict(list)
-        owner_parameters = defaultdict(dict)
         for name, value in node.items():
             if isinstance(value, dict):
                 child, initialization = emit(value, (*path, name))
@@ -74,6 +74,8 @@ def generate(manifest):
                 initializers.append(f"{name}={initialization}")
                 continue
             operation, signature, categorical, variants = value
+            variant_types = [call_types.get((operation, tuple(choice)), "NativeKernel") for choice in variants]
+            call_type = " | ".join(dict.fromkeys(variant_types))
             remaining = [
                 i for i in range(len(signature["parameters"])) if i not in categorical
             ]
@@ -94,86 +96,29 @@ def generate(manifest):
                 )
                 for choices in variants
             ]
-            try:
-                binding = signature["runtime_binding"]
-            except KeyError:
-                binding = None
-            if binding:
-                binder_parameters = "".join(
-                    f", {parameter}" for parameter in parameters
-                )
-                methods.append(
-                    f"    def bind_kernel_{name}(self, owner{binder_parameters}):"
-                )
-                if not remaining:
-                    binder = field_binder(operation, variants[0])
-                    methods.append(f"        return {binder}(self.{name}, owner)")
-                else:
-                    for index, (choices, condition) in enumerate(
-                        zip(variants, conditions, strict=True)
-                    ):
-                        binder = field_binder(operation, choices)
-                        methods.extend(
-                            (
-                                f"        if {condition}:",
-                                f"            return {binder}(self._{name}_{index}, owner)",
-                            )
-                        )
-                    methods.append(
-                        f"        raise ValueError('Unsupported native configuration for {'.'.join((*path, name))}')"
-                    )
-                methods.append("")
-                selected = binding["selected"] if "selected" in binding else False
-                grouped = binding["group"] if "group" in binding else True
-                for choices in (
-                    (variants[:1] if selected else variants) if grouped else ()
-                ):
-                    suffix = (
-                        "_" + "_".join(str(choices[i]).lower() for i in remaining)
-                        if len(variants) > 1 and not selected
-                        else ""
-                    )
-                    field = f"call_{name}{suffix}"
-                    if not field.isidentifier():
-                        raise ValueError(f"Invalid generated kernel member: {field}")
-                    arguments = []
-                    for i in remaining:
-                        values = {row[i] for row in variants}
-                        if selected and len(values) > 1:
-                            parameter = signature["parameters"][i]
-                            types = " | ".join(
-                                sorted({type(value).__name__ for value in values})
-                            )
-                            owner_parameters[binding["owner"]][parameter] = types
-                            arguments.append(parameter)
-                        else:
-                            arguments.append(repr(choices[i]))
-                    arguments = ", ".join(arguments)
-                    arguments = f", {arguments}" if arguments else ""
-                    call = f"self.bind_kernel_{name}(owner{arguments})"
-                    if "condition" in binding:
-                        condition = binding["condition"]
-                        owner_binders[binding["owner"]].append(
-                            f"        if owner.{condition}:\n            owner.{field} = {call}"
-                        )
-                    else:
-                        owner_binders[binding["owner"]].append(
-                            f"        owner.{field} = {call}"
-                        )
             if not remaining:
-                fields.append(f"    {name}: NativeKernel")
+                fields.append(f"    {name}: {call_type}")
                 initializers.append(
                     f"{name}=library.kernels[{indices[(operation, tuple(variants[0]))]}]"
                 )
                 continue
+            if type_stub and len(set(variant_types)) > 1:
+                for choice, variant_type in zip(variants, variant_types, strict=True):
+                    selected_parameters = ", ".join(
+                        f"{signature['parameters'][i]}: Literal[{choice[i]!r}]"
+                        for i in remaining
+                    )
+                    methods.extend(("    @overload",
+                                    f"    def {name}(self, {selected_parameters}) -> {variant_type}:"))
+                methods.append("    @overload")
             methods.append(
-                f"    def {name}(self, {', '.join(parameters)}) -> NativeKernel:"
+                f"    def {name}(self, {', '.join(parameters)}) -> {call_type}:"
             )
             for index, (choices, condition) in enumerate(
                 zip(variants, conditions, strict=True)
             ):
                 field = f"_{name}_{index}"
-                fields.append(f"    {field}: NativeKernel")
+                fields.append(f"    {field}: {variant_types[index]}")
                 initializers.append(
                     f"{field}=library.kernels[{indices[(operation, tuple(choices))]}]"
                 )
@@ -184,17 +129,10 @@ def generate(manifest):
                 f"        raise ValueError('Unsupported native configuration for {'.'.join((*path, name))}')"
             )
             methods.append("")
-        for owner, assignments in owner_binders.items():
-            parameters = "".join(
-                f", {name}: {kind}" for name, kind in owner_parameters[owner].items()
-            )
-            methods.extend(
-                (
-                    f"    def bind_{owner.lower()}(self, owner{parameters}):",
-                    *assignments,
-                    "",
-                )
-            )
+        if type_stub:
+            fields = [field for field in fields if not field.lstrip().startswith("_")]
+            methods = [line + " ..." if line.startswith("    def ") else line
+                       for line in methods if line.startswith(("    def ", "    @overload"))]
         classes.append(
             "\n".join(
                 (
@@ -212,35 +150,19 @@ def generate(manifest):
     return "\n\n".join(
         (
             '"""Generated native exports; regenerate through the AOT build."""',
-            "from dataclasses import dataclass\nfrom functools import partial\nfrom vertex_lab.aot.library import Library, NativeKernel",
-            *field_binders,
+            "from dataclasses import dataclass\nfrom vertex_lab.aot.library import Library, NativeKernel"
+            + ("\nfrom typing import Literal, Protocol, overload\nimport cutlass\nfrom cutlass import cute\nimport cuda.bindings.driver as cuda" if protocols else ""),
+            *protocols,
             *classes,
             "def bind(library: Library) -> Programs:\n"
-            + f"    return {initialization}\n",
+            + ("    ...\n" if type_stub else f"    return {initialization}\n"),
         )
     )
 
 
-def stub(source):
-    """Generate the public type surface from the same compiled export tree."""
-    tree = ast.parse(source)
-    tree.body = [node for node in tree.body if not isinstance(node, ast.FunctionDef)]
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            node.body = [
-                item
-                for item in node.body
-                if not isinstance(item, ast.AnnAssign)
-                or not item.target.id.startswith("_")
-            ]
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef):
-                    item.body = [ast.Expr(ast.Constant(Ellipsis))]
-        elif (
-            isinstance(node, ast.ImportFrom) and node.module == "vertex_lab.aot.library"
-        ):
-            node.names = [ast.alias("NativeKernel")]
-    return ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+def stub(manifest):
+    """Emit type declarations from export metadata, without parsing source."""
+    return generate(manifest, type_stub=True)
 
 
 def write(manifest, directory, *, update_stub=True):
@@ -249,11 +171,13 @@ def write(manifest, directory, *, update_stub=True):
         type_directory = Path(directory).parent / "types" / "vertex_lab" / "aot"
         type_directory.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256(source.encode()).hexdigest()
-        (type_directory / "_program_types.pyi").write_text(
-            f"# bindings-sha256: {digest}\n" + stub(source)
-        )
+        type_path = type_directory / "_program_types.pyi"
+        declarations = f"# bindings-sha256: {digest}\n" + stub(manifest)
+        if not type_path.is_file() or type_path.read_text() != declarations:
+            type_path.write_text(declarations)
     target = Path(directory) / "programs.py"
-    target.write_text(source)
+    if not target.is_file() or target.read_text() != source:
+        target.write_text(source)
     manifest["bindings"] = dict(
         file=target.name,
         sha256=hashlib.sha256(target.read_bytes()).hexdigest(),

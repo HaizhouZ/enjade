@@ -13,7 +13,8 @@ import numpy as np
 import trimesh
 from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.scene import ContactSettings
-from vertex_lab.model.mpm_lite import MPMLite, MPMLiquid, MPMSettings
+from vertex_lab.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+from mpm_scene import make_mpm_scene
 
 
 def revolved_surface(profile, sectors=24, center=(0.3, 0.3)):
@@ -69,7 +70,6 @@ def make_scene(*, sweeps=20, inner=5):
     ]
     bag, faces, rim = revolved_surface(profile)
     contact = ContactSettings(
-        normal_form="al",
         radius=0.0005,
         margin=0.005,
         friction=0.0,
@@ -99,8 +99,8 @@ def make_scene(*, sweeps=20, inner=5):
         nodes=13, spacing=0.05, dt=1 / 240, sweeps=sweeps, boundary=1
     )
     velocity = np.tile([0.12, 0, 0], (len(q), 1))
-    sim = MPMLite(q, volume, velocity, material=material, settings=settings)
-    bridge = sim.attach_fem_contact(fem=fem, contact=contact, inner=inner)
+    sim = MPMAlgo(q, volume, velocity, material=material, settings=settings)
+    bridge = make_mpm_scene(sim, fem=fem, contact=contact, inner=inner)
     return sim, bridge, fem, rim, shell
 
 
@@ -113,25 +113,28 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     sim, bridge, fem, rim, shell = make_scene(sweeps=args.sweeps, inner=args.inner)
+    bag_rest = fem.rest.numpy()
+    bag_faces = fem.surface_triangles.numpy()
     print(
         f"Built: {len(sim.x)} liquid particles, {bridge.surface} liquid surface vertices, {len(fem.rest)} FEM vertices",
         flush=True,
     )
-    sim.enable_graph()
+    bridge.simulation.enable_graph()
     print("Captured coupled step", flush=True)
     rows, positions, bag_positions, surface_positions = [], [], [], []
     # Close only the diagnostic volume at the fixed open rim, never the physics mesh.
     cap = np.array(
         [(rim[0], rim[k], rim[k + 1]) for k in range(1, len(rim) - 1)], np.int32
     )
-    closed = np.concatenate([fem.surface_triangles, cap])
+    closed = np.concatenate([bag_faces, cap])
     initial_volume = float(sim.volume.cpu().numpy().sum())
     start = time.monotonic()
     error = None
     try:
         for frame in range(args.frames + 1):
             if frame:
-                sim.step(4)
+                for _ in range(4):
+                    bridge.simulation.step()
             state = sim.snapshot()
             bag = bridge.fem_positions.cpu().numpy().copy()
             surface = bridge.surface_positions.cpu().numpy().copy()
@@ -139,7 +142,7 @@ def main():
             J = np.linalg.det(state["F"])
             container = trimesh.Trimesh(bag, closed, process=False)
             contained = container.contains(state["x"])
-            pin_error = float(np.linalg.norm(bag[rim] - fem.rest[rim], axis=1).max())
+            pin_error = float(np.linalg.norm(bag[rim] - bag_rest[rim], axis=1).max())
             row = dict(
                 frame=frame,
                 time_s=state["time"],
@@ -152,11 +155,11 @@ def main():
                 max_speed_m_s=float(np.linalg.norm(state["v"], axis=1).max()),
                 bag_bottom_m=float(bag[:, 2].min()),
                 max_bag_displacement_m=float(
-                    np.linalg.norm(bag - fem.rest, axis=1).max()
+                    np.linalg.norm(bag - bag_rest, axis=1).max()
                 ),
                 outside_particles=int((~contained).sum()),
                 pin_error_m=pin_error,
-                contacts=int(bridge.world.contact_slot_control[1].item()),
+                contacts=int(bridge.world.contact_history.control[1].item()),
             )
             rows.append(row)
             positions.append(state["x"])
@@ -181,9 +184,9 @@ def main():
         liquid_particles=len(sim.x),
         fem_vertices=len(fem.rest),
         liquid_surface_vertices=bridge.surface,
-        liquid_mass_kg=float(sim.mass.sum().item()),
+        liquid_mass_kg=float(sim.mass.numpy().sum()),
         initial_liquid_volume_liters=initial_volume * 1000,
-        bag_mass_kg=float(fem.data["particle_mass"].sum()),
+        bag_mass_kg=float(fem.data.particle_mass.numpy().sum()),
         frames_completed=len(rows) - 1,
         wall_s=time.monotonic() - start,
         error=error,
@@ -201,11 +204,11 @@ def main():
             args.output / "trajectory.npz",
             q=positions,
             bag=bag_positions,
-            bag_triangles=fem.surface_triangles,
+            bag_triangles=bag_faces,
             surface=surface_positions,
             triangles=bridge.surface_triangles,
             rim=rim,
-            bag_rest=fem.rest,
+            bag_rest=bag_rest,
         )
     if error:
         raise SystemExit(error)

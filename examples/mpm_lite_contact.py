@@ -11,12 +11,14 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import trimesh
-from vertex_lab.model.mpm_lite import MPMLite, MPMSettings
+from vertex_lab.model.particles import MPMAlgo, MPMSettings
+from vertex_lab.model.scene import Model
+from vertex_lab.solver.runtime import Simulation, SolverSettings
 from vertex_lab.model.body_model import BodyModel
 from vertex_lab.model.scene import ContactSettings
 
 
-def make_scene(*, dynamic=False, sweeps=20, inner=5):
+def make_scene(*, dynamic=False, sweeps=20, inner=5, normal_form="fb"):
     h = 0.05
     x = (np.indices((4, 4, 4)).reshape(3, -1).T + 0.5) * 0.025 + [0.25, 0.25, 0.3]
     settings = MPMSettings(
@@ -28,7 +30,7 @@ def make_scene(*, dynamic=False, sweeps=20, inner=5):
         gravity=(0, 0, 0) if dynamic else (0, 0, -9.81),
     )
     velocity = np.tile([0, 0, -0.1], (len(x), 1)) if dynamic else None
-    sim = MPMLite(x, 0.025**3, velocity, settings=settings)
+    mpm = MPMAlgo(x, 0.025**3, velocity, settings=settings)
     surface = trimesh.creation.box(extents=[0.1, 0.1, 0.1])
     surface.apply_translation([0.3, 0.3, 0.35])
     obstacle = trimesh.creation.box(extents=[0.5, 0.5, 0.05])
@@ -45,14 +47,15 @@ def make_scene(*, dynamic=False, sweeps=20, inner=5):
         translation=np.array([0.3, 0.3, 0.2748 if dynamic else 0.15]),
         name="rigid_slab",
     )
-    bridge = sim.attach_fem_contact(
-        surface.vertices,
-        surface.faces,
-        [body],
-        contact=ContactSettings(normal_form="al"),
-        inner=inner,
-    )
-    return sim, bridge, bridge.surface_triangles, body
+    model = Model.mesh([], bodies=[body], contact=ContactSettings(normal_form=normal_form),
+                       mpm=mpm, mpm_surface_vertices=surface.vertices,
+                       mpm_surface_triangles=surface.faces)
+    simulation = Simulation([model], dt=settings.dt, gravity=settings.gravity,
+                            sweeps=sweeps, solver_options=SolverSettings(inner=inner))
+    faces = model.surface_triangles.numpy()
+    faces = faces[np.all((faces >= mpm.nodes) & (faces < mpm.nodes + mpm.surface), axis=1)] - mpm.nodes
+    return mpm, simulation, faces, body
+
 
 
 def main():
@@ -62,13 +65,14 @@ def main():
     parser.add_argument("--dynamic", action="store_true")
     parser.add_argument("--sweeps", type=int, default=20)
     parser.add_argument("--inner", type=int, default=5)
+    parser.add_argument("--normal-form", choices=("fb", "minmap"), default="fb")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    sim, bridge, triangles, body = make_scene(
-        dynamic=args.dynamic, sweeps=args.sweeps, inner=args.inner
+    sim, simulation, triangles, body = make_scene(
+        dynamic=args.dynamic, sweeps=args.sweeps, inner=args.inner, normal_form=args.normal_form
     )
     print("Built native FEM contact scene", flush=True)
-    sim.enable_graph()
+    simulation.enable_graph()
     print("Captured complete unload/FEM-contact/load step", flush=True)
     positions, meshes, body_positions, rows = [], [], [], []
     start = time.monotonic()
@@ -77,11 +81,11 @@ def main():
         try:
             if frame:
                 for _ in range(4):
-                    sim.step()
+                    simulation.step()
                     # Check every physical step, not only rendered frames.
                     pz = float(sim.x.cpu().numpy()[:, 2].min())
                     top = float(
-                        bridge.q[bridge.world.model.soft_vertex_count :, 2]
+                        simulation.worlds[0].position_data[simulation.worlds[0].model.soft_vertex_count :, 2]
                         .cpu()
                         .numpy()
                         .max()
@@ -91,11 +95,11 @@ def main():
                             f"Particle/slab penetration: {top - pz:.6g} m"
                         )
             state = sim.snapshot()
-            surf = bridge.surface_positions.cpu().numpy().copy()
+            surf = sim.embedding_state.positions.cpu().numpy().copy()
             rigid = (
-                bridge.q[bridge.world.model.soft_vertex_count :].cpu().numpy().copy()
+                simulation.worlds[0].position_data[simulation.worlds[0].model.soft_vertex_count :].cpu().numpy().copy()
             )
-            pose = bridge.world.body_snapshot()
+            pose = simulation.worlds[0].body_snapshot()
             rows.append(
                 dict(
                     frame=frame,
@@ -104,7 +108,7 @@ def main():
                     min_particle_z=float(state["x"][:, 2].min()),
                     min_surface_z=float(surf[:, 2].min()),
                     slab_top=float(rigid[:, 2].max()),
-                    contacts=int(bridge.world.contact_slot_control[1].item()),
+                    contacts=int(simulation.worlds[0].contact_history.control[1].item()),
                     body_velocity=pose["velocity"][0].tolist(),
                 )
             )
@@ -133,7 +137,7 @@ def main():
         particles=len(sim.x),
         frames=args.frames,
         inner=args.inner,
-        method="native joint LocalPCG / AL / DAT with MPM hexahedra",
+        method=f"native joint LocalPCG / {args.normal_form} / DAT with MPM hexahedra",
         body_mode=body.mode,
         limitations=[
             "Elastic fixed-topology material surface",

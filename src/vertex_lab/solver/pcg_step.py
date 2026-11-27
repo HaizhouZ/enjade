@@ -11,14 +11,17 @@ from vertex_lab.solver.data import PcgWorkspaceData
 
 if TYPE_CHECKING:
     from vertex_lab.solver.data import AssemblyData
+    from vertex_lab.solver.galerkin_step import ClothGalerkin
 
 
 class PCGAlgo:
-    assembly: AssemblyData
+    coarse: ClothGalerkin
+    assembly: AssemblyData[gpu.Tensor]
     solve: Callable[[], None]
+    _submit_solve: Callable[[], None] | None = None
     history: gpu.Tensor
     soft_result: gpu.Tensor
-    workspace: PcgWorkspaceData
+    workspace: PcgWorkspaceData[gpu.Tensor]
     geometry_n: int
     nodes: int
     cache_blocks: int
@@ -49,11 +52,15 @@ class PCGAlgo:
             )
             self.history = gpu.zeros((nodes, 3, 1))
             self.soft_result = gpu.empty((nodes, 3))
-            self.solve = programs().solver.pcg.bind_kernel_pcg(self, 6)
+            self.solve = self._solve
+
             return
         self.history = gpu.zeros_like(data.residual)
         self.soft_result = self.assembly.soft_result
-        exchange = gpu.empty((n,), device="cuda")
+        scalar_bytes = data.rhs.element_size()
+        shared_base = 512 * scalar_bytes
+        entry_bytes = 9 * scalar_bytes + 4
+        exchange = gpu.empty((n,), dtype=data.rhs.dtype, device="cuda")
         device = gpu.device_properties(data.residual.device)
         support_bound = self.assembly.support_bound
         static_work = self.assembly.static_work
@@ -63,7 +70,7 @@ class PCGAlgo:
             device.shared_memory_per_sm // resident_limit,
         )
         cache_budget = 2048
-        while 2048 + 40 * cache_budget > shared_budget and cache_budget:
+        while shared_base + entry_bytes * cache_budget > shared_budget and cache_budget:
             cache_budget //= 2
         block_limit = device.multi_processor_count * resident_limit
         self.blocks = max(
@@ -106,11 +113,11 @@ class PCGAlgo:
             device.shared_memory_per_sm // resident,
         )
         self.cache_blocks = min(2048, min(96, nodes) * nodes, support_bound)
-        while 2048 + 40 * self.cache_blocks > shared_limit:
+        while shared_base + entry_bytes * self.cache_blocks > shared_limit:
             if self.cache_blocks == 0:
                 raise ValueError("Insufficient shared memory for cooperative PCGAlgo")
             self.cache_blocks //= 2
-        work = gpu.empty((2, 5, self.blocks), device="cuda")
+        work = gpu.empty((2, 5, self.blocks), dtype=data.rhs.dtype, device="cuda")
         data.unit_start = gpu.empty((n,), dtype=gpu.int32, device="cuda")
         data.unit_size = gpu.empty((n,), dtype=gpu.int32, device="cuda")
         data.cache_control = gpu.empty((1,), dtype=gpu.int32, device="cuda")
@@ -120,8 +127,40 @@ class PCGAlgo:
             work=work,
             residual=data.residual,
         )
-        self.solve = programs().solver.pcg.bind_kernel_pcg(
-            self, self.assembly.body_dofs
+        self.solve = self._solve
+
+    def _solve(self):
+        if self._submit_solve is None:
+            width = 6 if self.assembly.is_mpm else self.assembly.body_dofs
+            self._submit_solve = gpu.BoundLaunch.from_arguments(
+                programs().solver.pcg.pcg(width), self._solve_arguments
+            )
+        self._submit_solve()
+
+    def _solve_arguments(self):
+        width = 6 if self.assembly.is_mpm else self.assembly.body_dofs
+        basis = self.assembly.body_basis if width == 12 else None
+        direction = self.assembly.body_direction if width == 12 else None
+        return (
+            self.assembly.bounds.as_cute(0),
+            self.assembly.rhs.as_cute(0),
+            self.history.as_cute(2),
+            self.assembly.solution.as_cute(2),
+            self.workspace.residual.as_cute(2),
+            self.workspace.work.as_cute(2),
+            self.assembly.diagnostic.as_cute(1),
+            self.assembly.cache_control.as_cute(0),
+            self.assembly.rows.as_cute(0),
+            self.assembly.unit_start.as_cute(0),
+            self.assembly.unit_size.as_cute(0),
+            self.assembly.metadata.as_cute(1),
+            self.assembly.coefficients.as_cute(0),
+            self.assembly.inverse.as_cute(1),
+            self.workspace.exchange.as_cute(0),
+            self.soft_result.as_cute(1),
+            basis.as_cute(3) if basis is not None else None,
+            direction.as_cute(2) if direction is not None else None,
+            self.inner, self.residual_forwarding, self.assembly.solver_soft, self.cache_blocks,
         )
 
     def initialize(self):

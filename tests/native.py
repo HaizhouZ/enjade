@@ -32,7 +32,6 @@ class DATFixture:
 
 def block_fixture(values, nq, passes):
     """Bind isolated numerical inputs without constructing a robot scene."""
-    from vertex_lab.aot.dispatch import programs
     from vertex_lab.common import runtime as gpu
     from vertex_lab.common.fields import Field
     from vertex_lab.contact.data import ContactCandidatesData, DATIterationData
@@ -49,9 +48,10 @@ def block_fixture(values, nq, passes):
     block.Rows = values["Rows"]
     block.Work = values["Work"]
     block.Local = values["Local"]
-    block.integration = IntegrationData(
-        scalars=values["F"], factors=values["AcceptedSoft"], status=values["Status"]
-    )
+    block.integration = IntegrationData()
+    block.integration.scalars = values["F"]
+    block.integration.factors = values["AcceptedSoft"]
+    block.integration.status = values["Status"]
     block.candidates = ContactCandidatesData(
         I=values["I"], Geometry=gpu.empty((1, 1, 10)),
         Coefficients=values["Coefficients"], Active=values["Active"],
@@ -74,12 +74,7 @@ def block_fixture(values, nq, passes):
     block.BasisBudget = gpu.zeros((worlds, nq))
     block.soft0 = gpu.zeros((worlds, soft_count))
     block.soft1 = gpu.zeros_like(block.soft0)
-    kernels = programs().model.joint_block
-    block.iterations = tuple(
-        (kernels.bind_kernel_propagate(block, nq, soft_count != 0, parity),
-         kernels.bind_kernel_finish(block, nq, parity))
-        for parity in (0, 1)
-    )
+    block.iterations = block.bind_iterations(nq, soft_count)
     block.rounds = min(passes, 1) if soft_count == 0 else passes
     block.streams = [gpu.Stream() for _ in range(2, block.rounds, 2)]
     block.FinalSoft = values["AcceptedSoft"]

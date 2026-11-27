@@ -1,5 +1,6 @@
 """Independent CPU oracle for shared and ancestor BVH growth (W1/W8)."""
 
+from functools import partial
 # ruff: noqa: E402
 import sys
 
@@ -8,7 +9,6 @@ import numpy as np
 from vertex_lab.common import runtime as rt
 
 sys.path.insert(0, "src")
-from vertex_lab.aot.dispatch import programs
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.data import SearchData
 from vertex_lab.contact.runtime_dat import SearchTreeAlgo
@@ -153,19 +153,18 @@ def check_grow(leaves):
                     owner.data.query_sizes = rt.ones(worlds, dtype=rt.int32)
                     owner.data.search_delta = device(delta)
                     owner.data.slack = 0.01
-                    owner.integration = IntegrationData(
-                        integers=device(integer), positions=device(q)
-                    )
-                    kernels = programs().contact.dat_search
+                    owner.integration = IntegrationData()
+                    owner.integration.integers = device(integer)
+                    owner.integration.positions = device(q)
                     if small:
                         owner.Levels = level_map
                         owner.LevelRanges = rt.tensor(
                             [(count, sum(lengths[:i])) for i, count in enumerate(lengths)],
                             dtype="int32",
                         )
-                        call = kernels.bind_kernel_query_grow_small(owner, kind, curved, True, False)
+                        call = partial(owner._native_query_grow_small, kind, curved, False, owner.node_offset, owner.data.slack)
                     else:
-                        call = kernels.bind_kernel_query_grow_warp(owner, kind, 128, curved, False)
+                        call = partial(owner._native_query_grow_warp, kind, 128, curved, False, owner.node_offset, owner.data.slack)
                     call()
                     np.testing.assert_array_equal(owner.Bounds.numpy(), expected_b)
                     np.testing.assert_array_equal(owner.data.node_dirty.numpy(), expected_f)
@@ -233,18 +232,15 @@ def check_refit():
                         owner.data = SearchData()
                         owner.data.search_delta = device(delta)
                         owner.data.query_sizes = sizes
-                        owner.integration = IntegrationData(
-                            integers=device(integers),
-                            scalars=device(future.reshape(worlds, -1)),
-                            positions=device(q),
-                        )
+                        owner.integration = IntegrationData()
+                        owner.integration.integers = device(integers)
+                        owner.integration.scalars = device(future.reshape(worlds, -1))
+                        owner.integration.positions = device(q)
                         owner.predict = predict
-                        kernels = programs().contact.dat_search
                         for level, nodes in enumerate(levels):
                             owner.ArgAllLevel = device(np.broadcast_to(nodes, (worlds, len(nodes))))
-                            kernels.bind_kernel_refit(
-                                owner, kind, level == 0, 128, curved, False, True
-                            )()
+                            owner._native_refit(kind, level == 0, 128, curved, False,
+                                                owner.ArgAllLevel, owner.predict)
                         np.testing.assert_array_equal(bounds.numpy(), expected)
                         assert not sizes.numpy().any()
     print(

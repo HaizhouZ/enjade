@@ -224,12 +224,14 @@ def load_urdf(
                         primitive = Primitive.box(size * 0.5)
                 elif g.sphere is not None or g.cylinder is not None:
                     shape = g.sphere if g.sphere is not None else g.cylinder
+                    assert shape is not None
                     radius = positive(float(shape.radius))
                     if g.sphere is not None:
                         mesh = trimesh.creation.icosphere(subdivisions=2, radius=radius)
                         if analytic:
                             primitive = Primitive.sphere(radius)
                     else:
+                        assert g.cylinder is not None
                         height = positive(float(g.cylinder.length))
                         mesh = trimesh.creation.cylinder(
                             radius=radius, height=height, sections=16
@@ -252,6 +254,8 @@ def load_urdf(
                     if np.asarray(scale).shape != (3,) or not np.isfinite(scale).all():
                         raise ValueError("Invalid URDF mesh scale")
                     mesh.apply_scale(scale)
+                else:
+                    raise ValueError("Invalid collision geometry")
                 local = np.eye(4) if collision.origin is None else collision.origin
                 transform = Tlink @ local
                 if primitive is not None:
@@ -281,7 +285,7 @@ def load_urdf(
             center = transforms[leader][:3, 3]
             Iworld = np.eye(3)
         else:
-            center = sum(m * p for m, p, _ in inertials) / mass
+            center = sum((m * p for m, p, _ in inertials), np.zeros(3)) / mass
             Iworld = np.zeros((3, 3))
             for m, p, inertia_matrix in inertials:
                 r = p - center
@@ -312,8 +316,8 @@ def load_urdf(
             translation=center,
             quaternion=quat(R),
             name=leader,
-            primitives=primitives,
-            collision_faces=collision_faces if analytic else CollisionFaces.AUTO,
+            primitives=tuple(primitives),
+            collision_faces=tuple(collision_faces) if analytic else CollisionFaces.AUTO,
         )
         bi = len(bodies)
         bodies.append(body)

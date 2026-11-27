@@ -2,38 +2,45 @@
 
 from __future__ import annotations
 
+import cutlass
+from cutlass import cute
+
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from vertex_lab.common.runtime import Tensor
 
 if TYPE_CHECKING:
-    from tvm.tirx import Buffer, Var
+    import cutlass
+    from cutlass import cute
     from vertex_lab.solver.runtime import World
 
 
-class DATIterationData:
+TensorValue = TypeVar("TensorValue", Tensor, cute.Tensor)
+
+
+class DATIterationData(Generic[TensorValue]):
     """The shared Jacobi iterates and per-owner admissible caps."""
 
-    Previous: Tensor | Buffer
-    Next: Tensor | Buffer
-    Caps: Tensor | Buffer
+    Previous: TensorValue
+    Next: TensorValue
+    Caps: TensorValue
 
 
-class DATRefinementData:
-    candidates: ContactCandidatesData
-    iteration: DATIterationData
-    Owners: Tensor | Buffer
-    Kind: Tensor | Buffer
-    Values: Tensor | Buffer
-    Bounds: Tensor | Buffer
-    Entries: Tensor | Buffer
-    Counts: Tensor | Buffer
-    Offsets: Tensor | Buffer
-    Cursor: Tensor | Buffer
-    Dirty: Tensor | Buffer
+class DATRefinementData(Generic[TensorValue]):
+    candidates: ContactCandidatesData[TensorValue]
+    iteration: DATIterationData[TensorValue]
+    Owners: TensorValue
+    Kind: TensorValue
+    Values: TensorValue
+    Bounds: TensorValue
+    Entries: TensorValue
+    Counts: TensorValue
+    Offsets: TensorValue
+    Cursor: TensorValue
+    Dirty: TensorValue
 
-    def allocate_refinement_storage(self, allocate):
+    def allocate_refinement_storage(self: DATRefinementData[Tensor], allocate):
         worlds, capacity = self.candidates.Active.shape
         extent = self.iteration.Next.shape[1]
         self.Owners = allocate((worlds, capacity, 4), dtype="int32")
@@ -47,77 +54,77 @@ class DATRefinementData:
         self.Dirty = allocate((worlds, extent), dtype="int32")
 
 
-class TreeBuildData:
-    Rest: Tensor | Buffer
-    Primitives: Tensor | Buffer
-    Centers: Tensor | Buffer
-    Current: Tensor | Buffer
-    Queue: Tensor | Buffer
-    Tree: Tensor | Buffer
-    LevelMap: Tensor | Buffer
-    Keys: Tensor | Buffer
-    levels: list[Tensor]
-    level: int | Var
-    jobs: int | Var
-    local_sort: int | Var
-    internal_offset: int | Var
-    last_internal: int | Var
+class TreeBuildData(Generic[TensorValue]):
+    Rest: TensorValue
+    Primitives: TensorValue
+    Centers: TensorValue
+    Current: TensorValue
+    Queue: TensorValue
+    Tree: TensorValue
+    LevelMap: TensorValue
+    Keys: TensorValue
+    levels: list[TensorValue]
+    level: int | cutlass.Int32
+    jobs: int | cutlass.Int32
+    local_sort: int | cutlass.Int32
+    internal_offset: int | cutlass.Int32
+    last_internal: int | cutlass.Int32
 
 
-class QueryPlanData:
-    I: Tensor | Buffer
-    Tree: Tensor | Buffer
-    Leaves: Tensor | Buffer
-    Rest: Tensor | Buffer
-    Rank: Tensor | Buffer
-    Extent: Tensor | Buffer
-    Keys: Tensor | Buffer
-    Order: Tensor | Buffer
-    Plan: Tensor | Buffer
-    result: Tensor
-    leaves: int | Var
+class QueryPlanData(Generic[TensorValue]):
+    I: TensorValue
+    Tree: TensorValue
+    Leaves: TensorValue
+    Rest: TensorValue
+    Rank: TensorValue
+    Extent: TensorValue
+    Keys: TensorValue
+    Order: TensorValue
+    Plan: TensorValue
+    result: TensorValue
+    leaves: int | cutlass.Int32
 
 
-class SearchData:
+class SearchData(Generic[TensorValue]):
     """Persistent search state and grouped pages, allocated once per search."""
 
-    Raw: Tensor | Buffer
-    Canonical: Tensor | Buffer
-    Queue: Tensor | Buffer
-    Counts: Tensor | Buffer
-    Heads: Tensor | Buffer
-    Lengths: Tensor | Buffer
-    Mask: Tensor | Buffer
-    Changed: Tensor | Buffer
-    DependencyMask: Tensor | Buffer
-    Pages: Tensor | Buffer
-    Free: Tensor | Buffer
-    State: Tensor | Buffer
-    Sizes: Tensor | Buffer
+    Raw: TensorValue
+    Canonical: TensorValue
+    Queue: TensorValue
+    Counts: TensorValue
+    Heads: TensorValue
+    Lengths: TensorValue
+    Mask: TensorValue
+    Changed: TensorValue
+    DependencyMask: TensorValue
+    Pages: TensorValue
+    Free: TensorValue
+    State: TensorValue
+    Sizes: TensorValue
 
     world: World
     worlds: int
     trees: list[tuple]
-    query_plans: list[Tensor]
-    wide_trees: list[Tensor]
-    control: Tensor | Buffer
-    vertex_dirty: Tensor | Buffer
-    node_dirty: Tensor | Buffer
-    search_motion: Tensor | Buffer
-    cache_motion: Tensor | Buffer
-    search_delta: Tensor | Buffer
-    rest: Tensor | Buffer
-    query_sizes: Tensor | Buffer
-    query_rows: Tensor | Buffer
-    coverage: Tensor | Buffer
-    anchor: Tensor | Buffer
-    saved_settings: Tensor | Buffer
-    guard_partial: Tensor | Buffer
-    triangles: int | Var
-    capacity: int | Var
-    slack: float | Var
+    query_plans: list[TensorValue]
+    wide_trees: list[TensorValue]
+    control: TensorValue
+    vertex_dirty: TensorValue
+    node_dirty: TensorValue
+    search_motion: TensorValue
+    cache_motion: TensorValue
+    search_delta: TensorValue
+    rest: TensorValue
+    query_sizes: TensorValue
+    query_rows: TensorValue
+    coverage: TensorValue
+    anchor: TensorValue
+    saved_settings: TensorValue
+    guard_partial: TensorValue
+    triangles: int | cutlass.Int32
+    capacity: int | cutlass.Int32
+    slack: float | cutlass.Float32
 
-    def allocate_pages(self, allocate, worlds, capacity, groups, pages):
+    def allocate_pages(self: SearchData[Tensor], allocate, worlds, capacity, groups, pages):
         self.Raw = allocate((worlds, capacity, 4), dtype="int32")
         self.Queue = allocate((worlds, capacity, 2), dtype="int32")
         self.Counts = allocate((worlds, groups), dtype="int32")
@@ -132,27 +139,19 @@ class SearchData:
         self.Free = allocate((worlds, pages), dtype="int32")
         self.State = allocate((worlds, 3), dtype="int32")
 
-    @classmethod
-    def native_coverage(cls, worlds, vertices):
-        import tilelang.language as T
-
-        data = cls()
-        data.coverage = T.Tensor((worlds, vertices, 5), "float32")
-        return data
-
 
 @dataclass(eq=False)
-class ContactCandidatesData:
+class ContactCandidatesData(Generic[TensorValue]):
     """Candidate geometry produced by detection and consumed by DAT."""
 
-    I: Tensor | Buffer
-    Geometry: Tensor | Buffer
-    Coefficients: Tensor | Buffer
-    Active: Tensor | Buffer
-    ActiveCount: Tensor | Buffer
+    I: TensorValue
+    Geometry: TensorValue
+    Coefficients: TensorValue
+    Active: TensorValue
+    ActiveCount: TensorValue
 
     @classmethod
-    def allocate(cls, worlds, integers, capacity):
+    def allocate(cls: type[ContactCandidatesData[Tensor]], worlds, integers, capacity) -> ContactCandidatesData[Tensor]:
         from vertex_lab.common import runtime as gpu
         from vertex_lab.common.fields import Field
 
@@ -170,26 +169,26 @@ class ContactCandidatesData:
 
 
 @dataclass
-class ContactHistoryData:
-    keys: Tensor | Buffer
-    ids: Tensor | Buffer
-    weights: Tensor | Buffer
-    data: Tensor | Buffer
-    state: Tensor | Buffer
-    seen: Tensor | Buffer
-    free: Tensor | Buffer
-    free_count: Tensor | Buffer
-    previous: Tensor | Buffer
-    control: Tensor | Buffer
-    rows: Tensor | Buffer
-    births: Tensor | Buffer
-    order_rank: Tensor | Buffer
-    numeric_slots: Tensor | Buffer
-    numeric_counts: Tensor | Buffer
-    order_work: Tensor | Buffer
-    order_offsets: Tensor | Buffer
-    response_heads: Tensor | Buffer
-    response_geometry: Tensor | Buffer
+class ContactHistoryData(Generic[TensorValue]):
+    keys: TensorValue
+    ids: TensorValue
+    weights: TensorValue
+    data: TensorValue
+    state: TensorValue
+    seen: TensorValue
+    free: TensorValue
+    free_count: TensorValue
+    previous: TensorValue
+    control: TensorValue
+    rows: TensorValue
+    births: TensorValue
+    order_rank: TensorValue
+    numeric_slots: TensorValue
+    numeric_counts: TensorValue
+    order_work: TensorValue
+    order_offsets: TensorValue
+    response_heads: TensorValue
+    response_geometry: TensorValue
 
     def buffers(self):
         return (
@@ -231,64 +230,59 @@ class ContactHistoryData:
     ):
         from vertex_lab.common import runtime as gpu
 
-        native = worlds is not None
-        prefix = (worlds,) if native else ()
-        if native:
-            import tilelang.language as T
+        if worlds is not None:
+            raise ValueError("Contact history allocation requires a host world")
+        prefix = ()
+        finish = keys = basic = publication = birth = True
 
-            allocate = T.Tensor
-        else:
-            allocate = gpu.zeros
-        if not native:
-            finish = keys = basic = publication = birth = True
-
-        history = cls.__new__(cls)
+        if vertices is None:
+            raise ValueError("Contact history requires a vertex count")
+        host_history: ContactHistoryData[Tensor] = ContactHistoryData.__new__(ContactHistoryData)
         if keys:
-            history.keys = allocate((*prefix, 2, capacity), dtype="int32")
+            host_history.keys = gpu.zeros((*prefix, 2, capacity), dtype="int32")
         if basic:
-            history.ids = allocate((*prefix, 4, capacity), dtype="int32")
-            history.weights = allocate((*prefix, 4, capacity), dtype="float32")
-            history.data = allocate((*prefix, fields, capacity), dtype="float32")
-            history.state = allocate((*prefix, capacity, 8), dtype="float32")
-            history.rows = allocate((*prefix, capacity), dtype="int32")
+            host_history.ids = gpu.zeros((*prefix, 4, capacity), dtype="int32")
+            host_history.weights = gpu.zeros((*prefix, 4, capacity), dtype="float32")
+            host_history.data = gpu.zeros((*prefix, fields, capacity), dtype="float32")
+            host_history.state = gpu.zeros((*prefix, capacity, 8), dtype="float32")
+            host_history.rows = gpu.zeros((*prefix, capacity), dtype="int32")
         if publication:
-            history.seen = allocate((*prefix, capacity), dtype="int32")
+            host_history.seen = gpu.zeros((*prefix, capacity), dtype="int32")
         if birth:
-            history.free = allocate((*prefix, capacity), dtype="int32")
-            history.free_count = allocate(prefix, dtype="int32")
+            host_history.free = gpu.zeros((*prefix, capacity), dtype="int32")
+            host_history.free_count = gpu.zeros(prefix, dtype="int32")
         if finish:
-            history.previous = allocate((*prefix, capacity), dtype="int32")
-            history.control = allocate((*prefix, 4), dtype="int32")
+            host_history.previous = gpu.zeros((*prefix, capacity), dtype="int32")
+            host_history.control = gpu.zeros((*prefix, 4), dtype="int32")
         if publication:
-            history.births = allocate((*prefix, capacity), dtype="int32")
-        if not native:
-            history.order_rank = allocate((4 * capacity,), dtype="int32")
-            history.numeric_counts = allocate((vertices + 1,), dtype="int32")
-            history.order_work = allocate((8 * capacity,), dtype="int32")
-            history.order_offsets = allocate((2 * vertices,), dtype="int32")
+            host_history.births = gpu.zeros((*prefix, capacity), dtype="int32")
+        host_history.order_rank = gpu.zeros((4 * capacity,), dtype="int32")
+        host_history.numeric_counts = gpu.zeros((vertices + 1,), dtype="int32")
+        host_history.order_work = gpu.zeros((8 * capacity,), dtype="int32")
+        host_history.order_offsets = gpu.zeros((2 * vertices,), dtype="int32")
         if publication:
-            history.numeric_slots = allocate((*prefix, capacity + 1), dtype="int32")
+            host_history.numeric_slots = gpu.zeros((*prefix, capacity + 1), dtype="int32")
         if outputs is not None:
-            history.response_heads = allocate(
+            host_history.response_heads = gpu.zeros(
                 (*prefix, 4 * capacity + 2), dtype="int32"
             )
-            history.response_geometry = allocate(
+            host_history.response_geometry = gpu.zeros(
                 (*prefix, capacity, outputs), dtype="float32"
             )
-        return history
+        return host_history
 
     @classmethod
-    def stack(cls, histories):
+    def stack(cls, histories: list[ContactHistoryData[Tensor]]) -> ContactHistoryData[Tensor]:
         from vertex_lab.common import runtime as gpu
 
         if len(histories) == 1:
-            return cls(
+            return ContactHistoryData[Tensor](
                 *(buffer.view((1, *buffer.shape)) for buffer in histories[0].buffers())
             )
         groups = zip(*(history.buffers() for history in histories), strict=True)
-        return cls(*(gpu.stack(group, dim=0) for group in groups))
+        return ContactHistoryData[Tensor](*(gpu.stack(group, dim=0) for group in groups))
 
-    def world(self, index):
+    def world(self: ContactHistoryData[Tensor], index: int) -> ContactHistoryData[Tensor]:
         return ContactHistoryData(
             *(buffer.select(0, index) for buffer in self.buffers())
         )

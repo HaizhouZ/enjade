@@ -7,11 +7,13 @@ import json
 from pathlib import Path
 
 import numpy as np
-import tilelang
+import cuda.bindings.driver as cuda
+from cutlass import cute
+from datetime import datetime
 
-from vertex_lab.aot.backend import _compile_flags, _pass_configs
 from vertex_lab.common import runtime as gpu
-from vertex_lab.model.affine import energy_program
+from vertex_lab.aot.dispatch import programs, runtime_library
+from vertex_lab.aot.install import artifact_path
 
 
 def reference(q, target, parameters, dt):
@@ -41,7 +43,7 @@ def reference(q, target, parameters, dt):
     return energy, gradient, GN
 
 
-def main():
+def main(report_directory=None):
     rng = np.random.default_rng(782)
     count = 65  # Both partial and full GPU blocks.
     q = rng.normal(size=(count, 12)).astype(np.float32) * 0.08
@@ -59,26 +61,23 @@ def main():
         parameters[b, 1:10] = (np.trace(moment) * np.eye(3) - moment).ravel()
         parameters[b, 10] = 0.1 + 1e3 * rng.random()
     dt = np.float32(0.02)
-    kernel = tilelang.compile(
-        energy_program(),
-        target={"kind": "cuda", "arch": "sm_89"},
-        execution_backend="tvm_ffi",
-        compile_flags=_compile_flags,
-        pass_configs=_pass_configs | {"tl.disable_thread_storage_sync": True},
-    )
-    root = Path("build/abd-complete")
-    root.mkdir(exist_ok=True, parents=True)
-    kernel.export_library(str(root / "energy.so"))
-    assert b".f64" not in (root / "energy.so").read_bytes()
+    library = runtime_library()
+    artifact = library.manifest["kernels"]["model_affine_energy"]
+    artifact_path(library.directory, artifact)
+    kernel = programs().model.affine.energy
+    root = (Path(report_directory) if report_directory is not None else
+            Path("build/native/artifacts/checks") / datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+    root.mkdir(exist_ok=False, parents=True)
     output = [
         gpu.empty((count,)),
         gpu.empty((count, 12)),
         gpu.empty((count, 12, 12)),
         gpu.empty((count, 12, 12)),
     ]
-    kernel(
-        gpu.tensor(q), gpu.tensor(target), gpu.tensor(parameters), *output, float(dt)
-    )
+    inputs = [gpu.tensor(q), gpu.tensor(target), gpu.tensor(parameters)]
+    arguments = tuple(cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
+                      for value in (*inputs, *output))
+    kernel(*arguments, float(dt), cuda.CUstream(gpu.current_stream().cuda_stream))
     energy, gradient, hessian, positive = [a.numpy() for a in output]
     errors = np.zeros(4)
     smallest = np.inf
@@ -123,7 +122,8 @@ def main():
     assert smallest > 0
     result = dict(
         cases=count,
-        fp64_in_device=False,
+        precision="float32",
+        loaded_aot={key: artifact[key] for key in ("file", "sha256", "entry")},
         relative_errors=dict(
             zip(("energy", "gradient", "hessian", "gauss_newton"), errors.tolist())
         ),

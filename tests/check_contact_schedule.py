@@ -9,14 +9,21 @@ from vertex_lab.solver.dual_state_step import DualStateSolve
 
 def check(form, bodies):
     events = []
-    def stage(name):
-        return lambda: events.append(name)
+    def stage(name, *expected):
+        def call(*args):
+            assert args == expected
+            events.append(name)
+        return call
     assembly = AssemblyAlgo.__new__(AssemblyAlgo)
     assembly.indices_only = False
-    assembly.data = SimpleNamespace(normal_form=form, nt=1, tasks=1, soft=4, bodies=int(bodies))
+    assembly.analytic_collision = True
+    assembly.initial_dt = 0.02
+    assembly.data = SimpleNamespace(is_mpm=False, nt=1, tasks=1, soft=4, bodies=int(bodies))
     for name in ("prefix", "columns", "destinations", "references", "factors",
-                 "material", "contact", "body", "publish", "bulk"):
+                 "material", "publish", "bulk"):
         setattr(assembly, "call_"+name, stage(name))
+    assembly.call_contact = stage("contact", True, 0.02)
+    assembly.call_body = stage("body", True)
     solve = DualStateSolve.__new__(DualStateSolve)
     solve.assembly = assembly
     refresh = tuple(stage(name) for name in ("geometry", "support", "area", "trial_bind"))
@@ -29,25 +36,19 @@ def check(form, bodies):
     assert events[:6] == ["geometry", "support", "area", "trial_bind", "pcg_initialize", "joint_prepare"]
     assert events.count("factors") == 1
     assert events[-1] == "publish"
-    if form:
-        assert events.index("factors") < events.index("bulk") < events.index("planes") < events.index("mesh") < events.index("columns")
-        if bodies:
-            assert events.index("body_bulk") < events.index("planes")
-            assert events.index("mesh") < events.index("body_complete") < events.index("body")
-    else:
-        assert not {"bulk", "body_bulk", "planes", "mesh"}.intersection(events)
-        assert events.index("references") < events.index("factors") < events.index("material")
-        if bodies:
-            assert events.index("body_complete") < events.index("prefix")
+    assert events.index("factors") < events.index("bulk") < events.index("planes") < events.index("mesh") < events.index("columns")
+    if bodies:
+        assert events.index("body_bulk") < events.index("planes")
+        assert events.index("mesh") < events.index("body_complete") < events.index("body")
     events.clear()
     solve.prepare_outer(0)
-    assert ("outer_planes" in events) == bool(form)
+    assert "outer_planes" in events
     assert not {"planes", "mesh"}.intersection(events)
     print(f"PASS form={form}, bodies={bodies}: current-stage dependency order and one material-factor evaluation")
 
 
 if __name__ == "__main__":
-    for form in (0, 1, 2):
+    for form in (1, 2):
         for bodies in (False, True):
             check(form, bodies)
 

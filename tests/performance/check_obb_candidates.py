@@ -9,9 +9,10 @@ from pathlib import Path
 
 sys.path.insert(0, "src")
 import numpy as np
-import tilelang.language as T
+import cutlass
+from cutlass import cute
 
-from vertex_lab.aot.backend import jit
+from cutlass.cute import jit
 from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
 
@@ -39,101 +40,101 @@ def rotations():
 
 
 def build_program(vertices, primitives, width, rotations):
-    @T.prim_func
+    @cute.kernel
     def main(
-        Q: T.Tensor((vertices, 3), "float32"),
-        D: T.Tensor((vertices, 4), "float32"),
-        Ids: T.Tensor((primitives, width), "int32"),
-        R: T.Tensor((rotations, 3, 3), "float32"),
-        Boxes: T.Tensor((primitives, 2, 3), "float32"),
-        Choice: T.Tensor((primitives,), "int32"),
+        Q: cute.Tensor,
+        D: cute.Tensor,
+        Ids: cute.Tensor,
+        R: cute.Tensor,
+        Boxes: cute.Tensor,
+        Choice: cute.Tensor,
     ):
-        with T.Kernel(T.ceildiv(primitives, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                p = block * 128 + lane
-                if p < primitives:
-                    score = T.alloc_var("float32", init=T.infinity("float32"))
-                    for rotation in T.serial(rotations):
-                        lo = T.alloc_local((3,), "float32")
-                        hi = T.alloc_local((3,), "float32")
-                        for axis in T.unroll(3):
-                            lo[axis] = T.infinity("float32")
-                            hi[axis] = -T.infinity("float32")
-                            norm = T.alloc_var("float32", init=0)
-                            for k in T.unroll(3):
-                                norm += T.abs(R[rotation, axis, k])
-                            for h in T.unroll(width):
-                                v = Ids[p, h]
-                                start = T.alloc_var("float32", init=0)
-                                end = T.alloc_var("float32", init=0)
-                                for k in T.unroll(3):
-                                    start += R[rotation, axis, k] * Q[v, k]
-                                    end += R[rotation, axis, k] * (Q[v, k] + D[v, k])
-                                lo[axis] = T.min(
-                                    lo[axis], T.min(start, end) - norm * D[v, 3]
-                                )
-                                hi[axis] = T.max(
-                                    hi[axis], T.max(start, end) + norm * D[v, 3]
-                                )
-                        area = (
-                            (hi[0] - lo[0]) * (hi[1] - lo[1])
-                            + (hi[0] - lo[0]) * (hi[2] - lo[2])
-                            + (hi[1] - lo[1]) * (hi[2] - lo[2])
-                        )
-                        if area < score:
-                            score = area
-                            Choice[p] = rotation
-                            for axis in T.unroll(3):
-                                Boxes[p, 0, axis] = lo[axis]
-                                Boxes[p, 1, axis] = hi[axis]
+        block = cute.arch.block_idx()[0]
+        for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            p = block * 128 + lane
+            if p < primitives:
+                score = cutlass.Float32(cutlass.Float32(float("inf")))
+                for rotation in range(rotations):
+                    lo = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+                    hi = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
+                    for axis in cutlass.range_constexpr(3):
+                        lo[axis] = cutlass.Float32(float("inf"))
+                        hi[axis] = -cutlass.Float32(float("inf"))
+                        norm = cutlass.Float32(0)
+                        for k in cutlass.range_constexpr(3):
+                            norm += abs(R[rotation, axis, k])
+                        for h in cutlass.range_constexpr(width):
+                            v = Ids[p, h]
+                            start = cutlass.Float32(0)
+                            end = cutlass.Float32(0)
+                            for k in cutlass.range_constexpr(3):
+                                start += R[rotation, axis, k] * Q[v, k]
+                                end += R[rotation, axis, k] * (Q[v, k] + D[v, k])
+                            lo[axis] = min(
+                                lo[axis], min(start, end) - norm * D[v, 3]
+                            )
+                            hi[axis] = max(
+                                hi[axis], max(start, end) + norm * D[v, 3]
+                            )
+                    area = (
+                        (hi[0] - lo[0]) * (hi[1] - lo[1])
+                        + (hi[0] - lo[0]) * (hi[2] - lo[2])
+                        + (hi[1] - lo[1]) * (hi[2] - lo[2])
+                    )
+                    if area < score:
+                        score = area
+                        Choice[p] = rotation
+                        for axis in cutlass.range_constexpr(3):
+                            Boxes[p, 0, axis] = lo[axis]
+                            Boxes[p, 1, axis] = hi[axis]
 
     return main
 
 
 def filter_program(vertices, primitives, width, queries, rotations):
-    @T.prim_func
+    @cute.kernel
     def main(
-        Q: T.Tensor((vertices, 3), "float32"),
-        D: T.Tensor((vertices, 4), "float32"),
-        Ids: T.Tensor((primitives, width), "int32"),
-        R: T.Tensor((rotations, 3, 3), "float32"),
-        Boxes: T.Tensor((primitives, 2, 3), "float32"),
-        Choice: T.Tensor((primitives,), "int32"),
-        Pairs: T.Tensor((queries, 2), "int32"),
-        Keep: T.Tensor((queries,), "int32"),
-        radius: T.float32,
+        Q: cute.Tensor,
+        D: cute.Tensor,
+        Ids: cute.Tensor,
+        R: cute.Tensor,
+        Boxes: cute.Tensor,
+        Choice: cute.Tensor,
+        Pairs: cute.Tensor,
+        Keep: cute.Tensor,
+        radius: cutlass.Float32,
     ):
-        with T.Kernel(T.ceildiv(queries, 128), threads=128) as block:
-            for lane in T.Parallel(128):
-                p = block * 128 + lane
-                if p < queries:
-                    left, right = Pairs[p, 0], Pairs[p, 1]
-                    rotation = Choice[right]
-                    live = T.alloc_var("int32", init=1)
-                    for axis in T.unroll(3):
-                        lo = T.alloc_var("float32", init=T.infinity("float32"))
-                        hi = T.alloc_var("float32", init=-T.infinity("float32"))
-                        norm = T.alloc_var("float32", init=0)
-                        for k in T.unroll(3):
-                            norm += T.abs(R[rotation, axis, k])
-                        for h in T.unroll(1 if width == 3 else 2):
-                            v = left if width == 3 else Ids[left, h]
-                            start = T.alloc_var("float32", init=0)
-                            end = T.alloc_var("float32", init=0)
-                            for k in T.unroll(3):
-                                start += R[rotation, axis, k] * Q[v, k]
-                                end += R[rotation, axis, k] * (Q[v, k] + D[v, k])
-                            lo = T.min(lo, T.min(start, end) - norm * D[v, 3])
-                            hi = T.max(hi, T.max(start, end) + norm * D[v, 3])
-                        pad = radius * norm + 4e-6 * T.max(
-                            1, T.max(T.abs(lo), T.abs(hi))
-                        )
-                        if (
-                            lo > Boxes[right, 1, axis] + pad
-                            or hi < Boxes[right, 0, axis] - pad
-                        ):
-                            live = 0
-                    Keep[p] = live
+        block = cute.arch.block_idx()[0]
+        for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+            p = block * 128 + lane
+            if p < queries:
+                left, right = Pairs[p, 0], Pairs[p, 1]
+                rotation = Choice[right]
+                live = cutlass.Int32(1)
+                for axis in cutlass.range_constexpr(3):
+                    lo = cutlass.Float32(cutlass.Float32(float("inf")))
+                    hi = cutlass.Float32(-cutlass.Float32(float("inf")))
+                    norm = cutlass.Float32(0)
+                    for k in cutlass.range_constexpr(3):
+                        norm += abs(R[rotation, axis, k])
+                    for h in cutlass.range_constexpr(1 if width == 3 else 2):
+                        v = left if width == 3 else Ids[left, h]
+                        start = cutlass.Float32(0)
+                        end = cutlass.Float32(0)
+                        for k in cutlass.range_constexpr(3):
+                            start += R[rotation, axis, k] * Q[v, k]
+                            end += R[rotation, axis, k] * (Q[v, k] + D[v, k])
+                        lo = min(lo, min(start, end) - norm * D[v, 3])
+                        hi = max(hi, max(start, end) + norm * D[v, 3])
+                    pad = radius * norm + 4e-6 * max(
+                        1, max(abs(lo), abs(hi))
+                    )
+                    if (
+                        lo > Boxes[right, 1, axis] + pad
+                        or hi < Boxes[right, 0, axis] - pad
+                    ):
+                        live = 0
+                Keep[p] = live
 
     return main
 

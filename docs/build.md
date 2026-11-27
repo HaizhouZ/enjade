@@ -5,76 +5,63 @@
 
 ## 构建
 
-当前支持 Linux/CUDA，需要 Python 3.11+、CUDA Toolkit 13+（含 nvcc）及 C++ 编译器。默认目标 `sm_89`。
-Python 构建依赖由 `pyproject.toml` 声明。TileLang 0.1.14 上游强制依赖 Torch 及其适配扩展，隔离构建会间接安装；项目自身没有 Torch 调用，也不单独声明它。普通 wheel 安装不包含这些编译器依赖。
-CMake/Ninja 由构建后端按需提供。
+构建需要 Linux、Python 3.13+ 和 CUDA Toolkit 13+（含 nvcc）；运行已安装的
+wheel 仍支持 Python 3.11+。CUDA 13.3 需要 Clang 22+，并需可用的 C++ 编译器、
+CMake、Ninja 和 `taskset`。离线构建使用 `nvidia-cutlass-dsl==4.6.1`，依赖由
+`pyproject.toml` 声明。默认目标为 `sm_89`，须与运行 GPU 架构一致；可用
+`VERTEX_CLANGXX` 指定 Clang 22+ 的路径。
+
+在已有构建依赖的 Python 3.13 虚拟环境中：
 
 ```sh
-python -m pip install build
-python -m build --wheel
-# 显式选择其他 GPU 架构：
-python -m build --wheel -Ccmake.define.VERTEX_CUDA_ARCH=sm_XX
+cmake -S . -B build/cmake -G Ninja \
+  -DPython_EXECUTABLE="$PWD/.venv/bin/python" -DVERTEX_CUDA_ARCH=sm_89
+cmake --build build/cmake --parallel 3
 ```
 
-已有完整构建依赖的开发环境可以运行：
+CMake 使用共享的三任务池处理编译、链接和生成命令，并将每个 CuTe 代码生成进程
+分配到一个逻辑 CPU，优先调度耗时较长的模块。构建中的 Python 进程使用
+`PYTHON_CPU_COUNT=2`，BLAS、OpenMP 和 MKL 线程数设为 1。单个 CuTe 进程实测
+峰值为 4 个线程。当前机器清空产物、关闭 CuTe 缓存后，完整重编译并打包 wheel
+实测 **89.43 秒**，27 个模块、399 个变体，编译进程合计峰值 **12 线程**。
+包括 CMake/Ninja 等控制进程的整个子进程树峰值为 21 线程，两者分别统计；
+此测量不代表其他硬件或 SDK 版本的结果。
+
+已有构建依赖时生成 wheel：
 
 ```sh
-CMAKE_BUILD_PARALLEL_LEVEL=4 .venv/bin/python -m build --wheel --no-isolation
+CMAKE_BUILD_PARALLEL_LEVEL=3 .venv/bin/python -m build --wheel --no-isolation
 ```
 
-输出为 `dist/vertex_lab-*.whl`，编译缓存和产物在 `build/cmake/`、`build/native/`。
-源码树不存储生成的 `.so` 或 manifest。原生 Tensor 元数据接口与 TileLang 内核由同一构建入口完成；PCG、BSR 数值装配及支撑维护均由 TileLang 编译。
-TileLang 逐项核对 IR、编译策略、头文件及工具链指纹。
-中断后的构建可复用已完成项目。缺少变体、库损坏或两类库目标架构不一致时，打包失败。
+输出为 `dist/vertex_lab-*.whl`，编译产物位于 `build/cmake/` 和 `build/native/`。
+CMake 为每个模块用 `add_library` 聚合其 CuTe 入口和变体，并生成接口清单；
+安装时校验所需模块、变体、架构与文件哈希。PCG 通过原生 cooperative launch 执行，
+`common/grid_sync.cu` 使用 CUDA `cooperative_groups::this_grid().sync()` 实现网格同步。
 
 ## 运行
 
-安装 wheel 后不需要 Torch、TileLang 或 nvcc；使用随包原生 TVM runtime、tvm-ffi、NumPy 和兼容的 NVIDIA 驱动/GPU。NVTX 由独立 nvidia-nvtx 包提供。张量直接传给内核，不使用 DLPack 互操作；现有 Simulation 用户 API 保留。
-源码运行默认使用 `build/native/`，也可通过 `VERTEX_NATIVE_DIR` 指向另一份完整构建。
-`VERTEX_KERNEL_LIBRARY` 仅覆盖 TileLang 库位置，保留给已有对照工具。运行时没有 JIT 回退。
+安装 wheel 后不需要 nvcc；运行时使用 NumPy、CUDA bindings、CuTe runtime 和兼容的
+NVIDIA 驱动/GPU。源码运行默认使用 `build/native/`，也可用 `VERTEX_NATIVE_DIR`
+指定完整构建；运行时不做 JIT 回退。张量通过 DLPack 描述符传入原生入口。
 
-内核选择只在准备阶段调用 `aot.dispatch.kernel(operation, *choices)`。
-可选项及默认值来自构建时对真实函数签名的读取，运行时不导入设备源码或维护另一套参数表。
-需要的张量视图、布局偏移与工作量由调用模块准备；已有轻量调用适配位于 `common/launch.py`。
+在独立进程里频繁启动仿真时，可用标准 `python -m venv .venv-run` 创建运行环境，
+再用 `.venv-run/bin/python -m pip install dist/vertex_lab-*.whl` 安装已构建的 wheel。
+CuTe 4.6.1 会在导入时探测已安装的 Torch 和 JAX。独立运行环境只安装项目依赖，
+可省去这两项导入开销；具体分段计时见[实际仿真入口对照](records/cute-backend-performance.md)。
 
 ## 增加内核
 
-在设备函数旁声明支持的固定变体，参数签名只写一次：
-
-```python
-from vertex_lab.aot.declarations import variants
-
-@variants((128,), (256,))
-def example_program(tile=128):
-    # 原有 TileLang PrimFunc 定义。
-    ...
-```
-
-场景规模、物理参数仍是运行时数据，不能加入编译变体。构建器自动发现带声明的模块，
-生成变体与 GPU 参数清单；无 inventory、production.json 或 kernel_api 注册步骤。
-编译策略需要特殊处理时在同一声明中指定 `policy`，不增加运行时分支。
+在模块内用 `@cute.kernel` 定义设备核，以 `@cute.jit` 定义 launch 入口，并在入口上
+用 `@variants` 声明真正需要的结构变体。提供 `aot_exports()` 和 `aot_arguments()`，
+由 CMake 调用原生 CuTe AOT 编译并将模块内所有导出链接为一个库。场景尺寸、步长和
+物理参数保持运行时参数，不加入变体。
 
 产物架构必须与设备完全匹配；通用Linux wheel标签不编码GPU架构，不能将不同sm版本以相同文件名同时公开发布。当前公开发布前置条件见[发布状态](release.md)。
 
 ## 发布前验证
 
-局部 `--only` 构建只更新选中的变体，不会自动检查或重建内联了所改宏的其他调用者。
-发布或使用整套混合产物前，执行下列完整一致性检查；它只重新 lowering 并比较指纹，
-不编译或写入产物。任何过期、缺失或多余变体均返回非零，并逐项列出；将相关变体
-重新构建后再次检查。`--only` 也可用于缩小诊断范围，不能代替发布前完整检查。
+完成全部模块构建后，安装 wheel 并在源码目录外验证；安装器会检查原生清单和产物。
+源码回归与性能测量见[测试说明](../tests/performance/README.md)。物理验收需按相应
+场景单独执行，构建成功或单元检查通过不代表物理验收完成。
 
-```sh
-PYTHONPATH=src python -m vertex_lab.aot.build --verify --output build/native/artifacts --architecture sm_89 --jobs 4
-```
-
-```sh
-python -m build --sdist --no-isolation
-CMAKE_BUILD_PARALLEL_LEVEL=4 python -m build --wheel --no-isolation
-python tests/check_aot_build.py
-python -m venv build/release-venv
-build/release-venv/bin/pip install dist/vertex_lab-*.whl
-env -u PYTHONPATH -u VERTEX_NATIVE_DIR -u VERTEX_KERNEL_LIBRARY \
-  build/release-venv/bin/python tests/check_installed.py
-```
-
-安装测试会拒绝从源码目录导入，并封禁Torch及编译器模块。源码回归与完整Franka性能验收见[测试说明](../tests/performance/README.md)。
+可选布料低频修正使用 CUDA Toolkit 的 cuBLAS 与 cuSOLVER。启用 `coarse_modes` 时，运行环境需要能加载这两个共享库。材料和稀疏算子由 CuTe AOT 构建，稠密代数集中在 `vertex_galerkin` CMake 目标。Franka 示例和回放通过 `--coarse-modes 64` 启用，添加 `--pd-cloth` 切换布料装配。

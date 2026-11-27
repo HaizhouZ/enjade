@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import numpy as np
+import cuda.bindings.driver as cuda
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
 from vertex_lab.model.data import BodyPhase, SurfacePhase
@@ -10,8 +12,15 @@ from vertex_lab.model.body_model import BodyMode
 from vertex_lab.model.mesh import tensor
 from vertex_lab.model.rigid_data import RigidBodyStateData
 
+if TYPE_CHECKING:
+    from vertex_lab.model.joint_state import JointData
+
 class RigidBodySystemAlgo:
     call_bulk: Callable[[], None]
+    reduce: Callable[[], object]
+    body_dofs: int
+    data: RigidBodyStateData[gpu.Tensor]
+    joint_data: JointData[gpu.Tensor] | None
     def initialize_batch(self, batch):
         self.integration = batch.integration
         self.history = batch.contact_history
@@ -19,7 +28,6 @@ class RigidBodySystemAlgo:
         self.plane_data = batch.plane_data
         self.world_models = batch.worlds
         self.rigid_geometry_cache = batch.rigid_geometry_cache
-        self.data.rdot = None
         model = batch.worlds[0].model
         self.worlds, self.count = batch.size, len(model.bodies)
         self.soft_n, self.geometry_n = model.soft_vertex_count, len(model.rest)
@@ -79,7 +87,8 @@ class RigidBodySystemAlgo:
         self.data.partial = allocate(
             (self.worlds, chunks, self.body_dofs * (self.body_dofs + 3) // 2)
         )
-        self.data.curve = allocate((self.worlds, self.geometry_n, 5))
+        # Body kernels only write rigid vertices; soft vertices need zero curvature.
+        self.data.curve = gpu.zeros((self.worlds, self.geometry_n, 5))
         self.data.plane_tangent = gpu.zeros(
             (
                 self.worlds,
@@ -103,7 +112,6 @@ class RigidBodySystemAlgo:
             world.body_velocity = self.data.velocity[index]
             world.body_attached = True
             if self.body_dofs == 6:
-                assert self.data.rdot is not None
                 world.body_rotation_rate = self.data.rdot[index]
         del self.world_models
 
@@ -111,6 +119,8 @@ class RigidBodySystemAlgo:
         self.assembly = assembly
         native = programs().model
         self.states = {}
+        data = self.data
+        integration = self.integration
         for phase in (
             BodyPhase.BEGIN,
             BodyPhase.TRIAL,
@@ -119,13 +129,45 @@ class RigidBodySystemAlgo:
             BodyPhase.COMMIT,
         ):
             if self.body_dofs == 6:
-                self.states[phase.value] = native.body.bind_kernel_body_state(
-                    self, phase.value
-                )
+                def invoke(mode=phase.value):
+                    d, state = data, integration
+                    assert d.prior is not None
+                    native.body.body_state(mode)(
+                        d.committed.as_cute(2), d.prior.as_cute(2), d.anchor.as_cute(2), d.trial.as_cute(2),
+                        d.target.as_cute(2), d.inertia.as_cute(2), d.velocity.as_cute(2), d.force.as_cute(2),
+                        d.params.as_cute(2), d.rdot.as_cute(3), d.mode.as_cute(0), d.factor.as_cute(1),
+                        d.motion.as_cute(2), state.integers.as_cute(1), state.scalars.as_cute(1),
+                        state.status.as_cute(1), state.gravity.as_cute(1), assembly.displacement.as_cute(2),
+                        assembly.diagnostic.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+                    )
+                self.states[phase.value] = invoke
             else:
-                self.states[phase.value] = native.affine.bind_kernel_state(
-                    self, phase.value
-                )
+                def invoke_affine(mode=phase.value):
+                    d, state = data, integration
+                    assert d.prior is not None
+                    native.affine.state(mode)(
+                        d.committed.as_cute(2),
+                        d.prior.as_cute(2),
+                        d.anchor.as_cute(2),
+                        d.trial.as_cute(2),
+                        d.target.as_cute(2),
+                        d.velocity.as_cute(2),
+                        d.inertia.as_cute(2),
+                        d.force.as_cute(2),
+                        d.parameters.as_cute(2),
+                        d.mode.as_cute(0),
+                        d.basis.as_cute(3),
+                        d.factor.as_cute(1),
+                        d.motion.as_cute(2),
+                        state.integers.as_cute(1),
+                        state.scalars.as_cute(1),
+                        state.status.as_cute(1),
+                        state.gravity.as_cute(1),
+                        assembly.displacement.as_cute(2),
+                        assembly.diagnostic.as_cute(1),
+                        cuda.CUstream(gpu.current_stream().cuda_stream),
+                    )
+                self.states[phase.value] = invoke_affine
 
     def initialize(self):
         if len(self.data.chunks):
@@ -134,19 +176,46 @@ class RigidBodySystemAlgo:
 
     def bind_surfaces(self):
         native = programs().model
-        self.assemble_contact = native.body.bind_kernel_body_chunks(
-            self, self.analytic, self.body_dofs
+        data = self.data
+        integration = self.integration
+        history = self.history
+        plane_data = self.plane_data
+        contact_inputs = self.contact_inputs
+        assembly = self.assembly
+        analytic = self.analytic
+        body_dofs = self.body_dofs
+        def contact_args():
+            d, state, plane = data, integration, plane_data
+            assert d.prior is not None and d.points is not None
+            return (
+                history.ids.as_cute(2), history.weights.as_cute(2), history.data.as_cute(2),
+                contact_inputs.as_cute(2), assembly.contact_sources.as_cute(1),
+                state.integers.as_cute(1), state.positions.as_cute(2), d.trial.as_cute(2), d.points.as_cute(2),
+                state.scalars.as_cute(1), d.plane_tangent.as_cute(2), d.prior.as_cute(2), plane.table.as_cute(2),
+                plane.active.as_cute(2), plane.state.as_cute(3), plane.depth.as_cute(2),
+                plane.compliance.as_cute(2), plane.tangent_compliance.as_cute(3), d.chunks.as_cute(1),
+                assembly.contact_ends.as_cute(1), d.partial.as_cute(2),
+            )
+        self.assemble_contact = gpu.BoundLaunch.from_arguments(
+            native.body.body_chunks(analytic, body_dofs), contact_args
         )
         if self.geometry_n:
-            stages = []
-            for phase in (SurfacePhase.TRIAL, SurfacePhase.ANCHOR, SurfacePhase.CURVE):
-                stages.append(
-                    (
-                        native.body.bind_kernel_body_points(
-                            self, phase.value, self.body_dofs
-                        ),
+            def surface_call(phase):
+                def arguments():
+                    assert data.points is not None
+                    pose = data.trial if phase == SurfacePhase.TRIAL else data.anchor
+                    output = integration.trial if phase == SurfacePhase.TRIAL else integration.anchor
+                    return (
+                        data.points.as_cute(2), pose.as_cute(2), data.motion.as_cute(2),
+                        data.curve.as_cute(2), integration.integers.as_cute(1),
+                        integration.positions.as_cute(2), integration.displacement.as_cute(2),
+                        integration.aligned.as_cute(2), integration.scalars.as_cute(1),
+                        output.as_cute(2),
                     )
-                )
+                return (gpu.BoundLaunch.from_arguments(native.body.body_points(phase.value, body_dofs), arguments),)
+
+            stages = [surface_call(phase) for phase in
+                      (SurfacePhase.TRIAL, SurfacePhase.ANCHOR, SurfacePhase.CURVE)]
             self.trial_calls, self.anchor_calls, self.curve_calls = stages
         else:
             self.trial_calls = self.anchor_calls = self.curve_calls = ()
@@ -178,51 +247,111 @@ class RigidBody6DAlgo(RigidBodySystemAlgo):
         self.data.inertia = gpu.zeros((W, B, 12), device="cuda")
         self.data.motion = gpu.zeros((W, B, 6), device="cuda")
         self.data.factor = gpu.ones((W, B), device="cuda")
-        programs().model.body.bind_kernel_initialize_6d(self)(
-            tensor(self.data.committed, "float32"),
-            gpu.tensor([[body.angular_velocity for body in bodies]]),
+        pose = tensor(self.data.committed, "float32")
+        angular = gpu.tensor([[body.angular_velocity for body in bodies]])
+        programs().model.body.initialize_6d(
+            pose.as_cute(2),
+            angular.as_cute(2),
+            self.data.rdot.as_cute(3),
+            self.data.ranges.as_cute(0),
+            self.data.chunks.as_cute(1),
+            self.integration.integers.as_cute(1),
+            cuda.CUstream(gpu.current_stream().cuda_stream),
         )
         self.attach()
 
     def bind_assembly(self, assembly):
         super().bind_assembly(assembly)
-        self.reduce = programs().model.body.bind_kernel_body_reduce(
-            self, self.joint_data is not None
-        )
-        if assembly.normal_form:
-            self.call_bulk = programs().model.body.bind_kernel_body_bulk(self, self.joint_data is not None)
+        native = programs().model.body
+        data = self.data
+        integration = self.integration
+        joint_data = self.joint_data
+        def reduce():
+            joint = joint_data
+            if joint is not None:
+                native.body_reduce(True)(
+                    integration.scalars.as_cute(1),
+                    integration.integers.as_cute(1),
+                    data.trial.as_cute(2),
+                    data.params.as_cute(2),
+                    data.mass_matrix.as_cute(2),
+                    data.inertia.as_cute(2),
+                    data.ranges.as_cute(0),
+                    data.partial.as_cute(2),
+                    joint.offsets.as_cute(0),
+                    joint.partial.as_cute(2),
+                    joint.entries.as_cute(0),
+                    assembly.displacement.as_cute(2),
+                    data.mode.as_cute(0),
+                    assembly.diagnostic.as_cute(1),
+                    data.inverse.as_cute(3),
+                    assembly.residual.as_cute(2),
+                    cuda.CUstream(gpu.current_stream().cuda_stream),
+                )
+            else:
+                native.body_reduce(False)(
+                    integration.scalars.as_cute(1),
+                    integration.integers.as_cute(1),
+                    data.trial.as_cute(2),
+                    data.params.as_cute(2),
+                    data.mass_matrix.as_cute(2),
+                    data.inertia.as_cute(2),
+                    data.ranges.as_cute(0),
+                    data.partial.as_cute(2),
+                    None, None, None,
+                    assembly.displacement.as_cute(2),
+                    data.mode.as_cute(0),
+                    assembly.diagnostic.as_cute(1),
+                    data.inverse.as_cute(3),
+                    assembly.residual.as_cute(2),
+                    cuda.CUstream(gpu.current_stream().cuda_stream),
+                )
+        self.reduce = reduce
+        def bulk():
+            joint = joint_data
+            if joint is not None:
+                native.body_bulk(True)(
+                    data.mode.as_cute(0),
+                    integration.scalars.as_cute(1),
+                    integration.integers.as_cute(1),
+                    data.trial.as_cute(2),
+                    data.params.as_cute(2),
+                    data.mass_matrix.as_cute(2),
+                    data.inertia.as_cute(2),
+                    joint.offsets.as_cute(0),
+                    joint.partial.as_cute(2),
+                    joint.entries.as_cute(0),
+                    assembly.diagnostic.as_cute(1),
+                    assembly.bulk_diagonal.as_cute(1),
+                    assembly.displacement.as_cute(2),
+                    cuda.CUstream(gpu.current_stream().cuda_stream),
+                )
+            else:
+                native.body_bulk(False)(
+                    data.mode.as_cute(0),
+                    integration.scalars.as_cute(1),
+                    integration.integers.as_cute(1),
+                    data.trial.as_cute(2),
+                    data.params.as_cute(2),
+                    data.mass_matrix.as_cute(2),
+                    data.inertia.as_cute(2),
+                    None, None, None,
+                    assembly.diagnostic.as_cute(1),
+                    assembly.bulk_diagonal.as_cute(1),
+                    assembly.displacement.as_cute(2),
+                    cuda.CUstream(gpu.current_stream().cuda_stream),
+                )
+        self.call_bulk = bulk
 
 
 class AffineBodiesAlgo(RigidBodySystemAlgo):
     body_dofs: int = 12
 
     def __init__(
-        self, batch=None, *, native_worlds=None, native_bodies=None, native_chunks=None
+        self, batch=None
     ):
         self.data = RigidBodyStateData()
-        if batch is None and native_worlds is None:
-            return
-        if native_worlds is not None:
-            import tilelang.language as T
-
-            self.data.trial = T.Tensor((native_worlds, native_bodies, 12), "float32")
-            self.data.inertia = T.Tensor((native_worlds, native_bodies, 12), "float32")
-            self.data.parameters = T.Tensor(
-                (native_worlds, native_bodies, 11), "float32"
-            )
-            self.data.mode = T.Tensor((native_bodies,), "int32")
-            self.data.diagonal = T.Tensor(
-                (native_worlds, native_bodies, 4, 4, 3, 3), "float32"
-            )
-            self.data.rhs = T.Tensor((native_worlds, native_bodies, 12), "float32")
-            self.data.inverse = T.Tensor(
-                (native_bodies, 12, 12, native_worlds), "float32"
-            )
-            self.data.basis = T.Tensor(
-                (native_worlds, native_bodies, 12, 12), "float32"
-            )
-            self.data.ranges = T.Tensor((native_bodies + 1,), "int32")
-            self.data.partial = T.Tensor((native_worlds, native_chunks, 90), "float32")
+        if batch is None:
             return
         self.initialize_batch(batch)
         worlds, bodies = self.worlds, self.count
@@ -258,15 +387,54 @@ class AffineBodiesAlgo(RigidBodySystemAlgo):
             [[np.r_[b.velocity, b.angular_velocity] for b in body_models]],
             dtype="float32",
         )
-        programs().model.affine.bind_kernel_initialize_affine(self)()
+        d = self.data
+        assert d.prior is not None
+        programs().model.affine.initialize_affine(
+            d.initial_pose.as_cute(2),
+            d.initial_twist.as_cute(2),
+            d.committed.as_cute(2),
+            d.prior.as_cute(2),
+            d.trial.as_cute(2),
+            d.anchor.as_cute(2),
+            d.target.as_cute(2),
+            d.inertia.as_cute(2),
+            d.motion.as_cute(2),
+            d.velocity.as_cute(2),
+            d.basis.as_cute(3),
+            d.factor.as_cute(1),
+            d.ranges.as_cute(0),
+            d.chunks.as_cute(1),
+            self.integration.integers.as_cute(1),
+            cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
         self.attach()
         del self.data.initial_pose, self.data.initial_twist
 
     def bind_assembly(self, assembly):
         super().bind_assembly(assembly)
         native = programs().assembly.bsr.affine
-        if assembly.normal_form:
-            self.call_bulk = native.bind_kernel_bulk(self, self.joint_data is not None)
-            self.reduce = native.bind_kernel_complete(self)
-        else:
-            self.reduce = native.bind_kernel_assemble(self, self.joint_data is not None)
+        data = self.data
+        integration = self.integration
+        joint_data = self.joint_data
+        def complete_args():
+            return (
+                data.mode.as_cute(0), data.basis.as_cute(3), data.rhs.as_cute(2),
+                data.diagonal.as_cute(5), data.inverse.as_cute(3), data.ranges.as_cute(0),
+                data.partial.as_cute(2), assembly.diagnostic.as_cute(1),
+            )
+
+        def assembly_args():
+            return (
+                data.trial.as_cute(2), data.parameters.as_cute(2), data.inertia.as_cute(2),
+                data.mode.as_cute(0), data.basis.as_cute(3), data.rhs.as_cute(2),
+                data.diagonal.as_cute(5), data.inverse.as_cute(3), data.ranges.as_cute(0),
+                data.partial.as_cute(2), integration.integers.as_cute(1), integration.scalars.as_cute(1),
+                assembly.diagnostic.as_cute(1), assembly.displacement.as_cute(2),
+                joint_data.offsets.as_cute(0) if joint_data is not None else None,
+                joint_data.entries.as_cute(0) if joint_data is not None else None,
+                joint_data.partial.as_cute(2) if joint_data is not None else None,
+            )
+
+        self.call_bulk = gpu.BoundLaunch.from_arguments(native.bulk(joint_data is not None),
+            lambda: (*assembly_args(), assembly.bulk_diagonal.as_cute(1)))
+        self.reduce = gpu.BoundLaunch.from_arguments(native.complete, complete_args)

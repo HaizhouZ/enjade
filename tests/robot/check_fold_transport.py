@@ -22,14 +22,23 @@ def check(directory, reference=None):
     first = np.flatnonzero(
         (abs(rest[:, 0] - 0.22) < 0.016) & (abs(rest[:, 1] + 0.17525) < 0.02)
     )
-    phases = [(first, meta["fold_release_s"])]
+    def interval(release):
+        return tuple(round(t / meta["dt"]) for t in (release - 2.0, release))
+
+    phases = [(first, *interval(meta["fold_release_s"]))]
     if meta["folds"] == 2:
         second = meta["second_fold"]
-        phases.append((second["moving_vertex_ids"], second["release_s"]))
+        if meta.get("controller_mode") == "state_based_second_grasp":
+            feedback = json.loads((directory / "state-controller.json").read_text())
+            assert feedback["state"] == "done", feedback["failure"]
+            events = {row["state"]: row["frame"] for row in feedback["events"]}
+            begin, end = events["transfer"], events["release"]
+        else:
+            begin, end = interval(second["release_s"])
+        phases.append((second["moving_vertex_ids"], begin, end))
     frames = []
-    for ids, release in phases:
-        begin, end = (round(t / meta["dt"]) for t in (release - 2.0, release))
-        assert len(q) > end, "Incomplete transport interval"
+    for ids, begin, end in phases:
+        assert 0 <= begin < end < len(q), "Incomplete transport interval"
         center = q[begin : end + 1, ids].mean(axis=1)
         poses = hand[begin : end + 1]
         if poses.shape[1] == 12:
@@ -55,7 +64,7 @@ def check(directory, reference=None):
         )
         assert np.isfinite(drift).all() and drift.max() < diameter, row
         frames.append(row)
-    result = dict(no_early_release=True, folds=frames)
+    result: dict[str, object] = dict(no_early_release=True, folds=frames)
     if reference is not None:
         baseline = np.load(reference / "trajectory.npz")
         # Closure and preload precede the first lift; transport alone misses

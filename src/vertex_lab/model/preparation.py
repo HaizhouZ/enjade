@@ -1,260 +1,363 @@
-"""Compile-time mesh preparation kernels."""
-from __future__ import annotations
-
-import tilelang.language as T
-from tvm.tirx import Var
-from vertex_lab.aot.declarations import export_methods, variants
+"""Native mesh and surface preparation kernels."""
+import cutlass
+from cutlass import cute
+import cuda.bindings.driver as cuda
+from cutlass.runtime import make_fake_stream
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.math import cofactor
 from vertex_lab.common.views import local_arrays
-from vertex_lab.model.mesh import MeshGeometryAlgo as MeshGeometryRuntime
 
-vertices, triangles, edges, tets, n = T.dynamic("vertices triangles edges tets n")
 
-class SurfaceTopologyAlgo:
-    _aot_prune_unused = True
+@cute.kernel
+def _surface_keys(triangles: cute.Tensor, keys: cute.Tensor):
+    block = cute.arch.block_idx()[0]
+    index = block * 128 + cute.arch.thread_idx()[0]
+    if index < 3 * cute.size(triangles, mode=[0]):
+        triangle, corner = index // 3, index % 3
+        a = cutlass.Int32(triangles[triangle, corner])
+        b = cutlass.Int32(triangles[triangle, (corner + 1) % 3])
+        keys[index, 0] = cutlass.Uint32(min(a, b))
+        keys[index, 1] = cutlass.Uint32(max(a, b))
 
-    def _configure(self):
-        vertices, triangles, edges, output_vertices, output_triangles = T.dynamic(
-            "surface_vertex_count surface_triangle_count surface_edge_count "
-            "surface_output_vertex_count surface_output_triangle_count"
+
+
+@variants(())
+@cute.jit
+def surface_keys(
+    triangles: cute.Tensor,
+    keys: cute.Tensor,
+    stream: cuda.CUstream,
+):
+    count = 3 * cute.size(triangles, mode=[0])
+    if count > 0:
+        _surface_keys(triangles, keys).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
+
+
+@cute.kernel
+def _surface_inspect(positions: cute.Tensor, metadata: cute.Tensor, representatives: cute.Tensor, keys: cute.Tensor, spacing: cutlass.Float32):
+    metadata_ptr = metadata.iterator
+    metadata_stride = cutlass.Int64(cute.get(metadata.stride, mode=[0]))
+    block = cute.arch.block_idx()[0]
+    index = block * 128 + cute.arch.thread_idx()[0]
+    if index < cute.size(positions, mode=[0]):
+        for k in cutlass.range_constexpr(3):
+            value = cutlass.Float32(positions[index, k])
+            if (
+                not cute.math.isfinite(value)
+                or value < 0.5 * spacing
+                or value > (cutlass.Int32(metadata[3]) - 1.5) * spacing
+            ):
+                cute.arch.atomic_or(metadata_ptr + 2 * metadata_stride, cutlass.Int32(4))
+    if index < cutlass.Int32(metadata[0]):
+        representative = cutlass.Int32(representatives[index])
+        a, b = (
+            cutlass.Int32(cutlass.Uint32(keys[representative, 0])),
+            cutlass.Int32(cutlass.Uint32(keys[representative, 1])),
         )
-        self.positions = T.Tensor((vertices, 3), "float32")
-        self.triangles = T.Tensor((triangles, 3), "int32")
-        self.keys = T.Tensor((3 * triangles, 2), "uint32")
-        self.representatives = T.Tensor((edges,), "int32")
-        self.inverse = T.Tensor((3 * triangles,), "int32")
-        self.metadata = T.Tensor((4,), "int32")
-        self.output_positions = T.Tensor((output_vertices, 3), "float32")
-        self.output_triangles = T.Tensor((output_triangles, 3), "int32")
-        self.spacing = Var("spacing", "float32")
+        if (
+            a < 0
+            or b < 0
+            or a >= cute.size(positions, mode=[0])
+            or b >= cute.size(positions, mode=[0])
+            or a == b
+        ):
+            cute.arch.atomic_or(metadata_ptr + 2 * metadata_stride, cutlass.Int32(2))
+        else:
+            distance = cutlass.Float32(0)
+            for k in cutlass.range_constexpr(3):
+                difference = cutlass.Float32(positions[a, k]) - cutlass.Float32(positions[b, k])
+                distance += difference * difference
+            if cute.math.isfinite(distance):
+                if distance > spacing * spacing * (1 + 2e-6):
+                    cute.arch.atomic_or(metadata_ptr + metadata_stride, cutlass.Int32(1))
+            else:
+                cute.arch.atomic_or(metadata_ptr + 2 * metadata_stride, cutlass.Int32(4))
 
-    @variants((), bind=True)
-    def surface_keys(self):
-        with T.Kernel(
-            T.ceildiv(3 * self.triangles.shape[0], 128), threads=128
-        ) as block:
-            index = block * 128 + T.get_thread_binding()
-            if index < 3 * self.triangles.shape[0]:
-                triangle, corner = index // 3, index % 3
-                a = self.triangles[triangle, corner]
-                b = self.triangles[triangle, (corner + 1) % 3]
-                self.keys[index, 0] = T.uint32(T.min(a, b))
-                self.keys[index, 1] = T.uint32(T.max(a, b))
 
-    @variants((), bind=True)
-    def surface_inspect(self):
-        with T.Kernel(
-            T.ceildiv(
-                T.max(self.representatives.shape[0], self.positions.shape[0]), 128
-            ),
-            threads=128,
-        ) as block:
-            index = block * 128 + T.get_thread_binding()
-            if index < self.positions.shape[0]:
-                for k in T.unroll(3):
-                    value = self.positions[index, k]
-                    if (
-                        not T.isfinite(value)
-                        or value < 0.5 * self.spacing
-                        or value > (self.metadata[3] - 1.5) * self.spacing
-                    ):
-                        T.atomic_or(self.metadata[2], 4)
-            if index < self.metadata[0]:
-                representative = self.representatives[index]
-                a, b = (
-                    T.int32(self.keys[representative, 0]),
-                    T.int32(self.keys[representative, 1]),
+
+@variants(())
+@cute.jit
+def surface_inspect(
+    positions: cute.Tensor,
+    metadata: cute.Tensor,
+    representatives: cute.Tensor,
+    keys: cute.Tensor,
+    spacing: cutlass.Float32,
+    stream: cuda.CUstream,
+):
+    count = max(cute.size(positions, mode=[0]), cute.size(representatives, mode=[0]))
+    if count > 0:
+        _surface_inspect(positions, metadata, representatives, keys, spacing).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
+
+
+@cute.kernel
+def _surface_split(output_positions: cute.Tensor, positions: cute.Tensor, representatives: cute.Tensor, keys: cute.Tensor, output_triangles: cute.Tensor, triangles: cute.Tensor, inverse: cute.Tensor):
+    block = cute.arch.block_idx()[0]
+    index = block * 128 + cute.arch.thread_idx()[0]
+    if index < cute.size(output_positions, mode=[0]):
+        if index < cute.size(positions, mode=[0]):
+            for k in cutlass.range_constexpr(3):
+                output_positions[index, k] = cutlass.Float32(positions[index, k])
+        else:
+            representative = representatives[
+                index - cute.size(positions, mode=[0])
+            ]
+            a, b = (
+                cutlass.Int32(cutlass.Uint32(keys[representative, 0])),
+                cutlass.Int32(cutlass.Uint32(keys[representative, 1])),
+            )
+            for k in cutlass.range_constexpr(3):
+                output_positions[index, k] = 0.5 * (
+                    cutlass.Float32(positions[a, k]) + cutlass.Float32(positions[b, k])
                 )
-                if (
-                    a < 0
-                    or b < 0
-                    or a >= self.positions.shape[0]
-                    or b >= self.positions.shape[0]
-                    or a == b
-                ):
-                    T.atomic_or(self.metadata[2], 2)
-                else:
-                    distance = T.alloc_var("float32", init=0)
-                    for k in T.unroll(3):
-                        difference = self.positions[a, k] - self.positions[b, k]
-                        distance += difference * difference
-                    if T.isfinite(distance):
-                        if distance > self.spacing * self.spacing * (1 + 2e-6):
-                            T.atomic_or(self.metadata[1], 1)
-                    else:
-                        T.atomic_or(self.metadata[2], 4)
+    if index < cute.size(output_triangles, mode=[0]):
+        triangle, part = index // 4, index % 4
+        a, b, c = (
+            cutlass.Int32(triangles[triangle, 0]),
+            cutlass.Int32(triangles[triangle, 1]),
+            cutlass.Int32(triangles[triangle, 2]),
+        )
+        ab = cute.size(positions, mode=[0]) + cutlass.Int32(inverse[3 * triangle])
+        bc = cute.size(positions, mode=[0]) + cutlass.Int32(inverse[3 * triangle + 1])
+        ca = cute.size(positions, mode=[0]) + cutlass.Int32(inverse[3 * triangle + 2])
+        output_triangles[index, 0] = a if part == 0 else (ca if part == 2 else ab)
+        output_triangles[index, 1] = ab if part == 0 else (b if part == 1 else bc)
+        output_triangles[index, 2] = ca if part == 0 else (bc if part == 1 else (c if part == 2 else ca))
 
-    @variants((), bind=True)
-    def surface_split(self):
-        with T.Kernel(
-            T.ceildiv(
-                T.max(self.output_positions.shape[0], self.output_triangles.shape[0]),
-                128,
-            ),
-            threads=128,
-        ) as block:
-            index = block * 128 + T.get_thread_binding()
-            if index < self.output_positions.shape[0]:
-                if index < self.positions.shape[0]:
-                    for k in T.unroll(3):
-                        self.output_positions[index, k] = self.positions[index, k]
-                else:
-                    representative = self.representatives[
-                        index - self.positions.shape[0]
-                    ]
-                    a, b = (
-                        T.int32(self.keys[representative, 0]),
-                        T.int32(self.keys[representative, 1]),
+
+@variants(())
+@cute.jit
+def surface_split(
+    output_positions: cute.Tensor,
+    positions: cute.Tensor,
+    representatives: cute.Tensor,
+    keys: cute.Tensor,
+    output_triangles: cute.Tensor,
+    triangles: cute.Tensor,
+    inverse: cute.Tensor,
+    stream: cuda.CUstream,
+):
+    count = max(cute.size(output_positions, mode=[0]), cute.size(output_triangles, mode=[0]))
+    if count > 0:
+        _surface_split(output_positions, positions, representatives, keys, output_triangles, triangles, inverse).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
+
+
+@cute.kernel
+def _mesh_reference(Q: cute.Tensor, Error: cute.Tensor, tri_indices: cute.Tensor, tri_poses: cute.Tensor, tri_areas: cute.Tensor, edge_indices: cute.Tensor, edge_rest_length: cute.Tensor, edge_rest_angle: cute.Tensor, tet_indices: cute.Tensor, tet_poses: cute.Tensor):
+    _block = cute.arch.block_idx()[0]
+    for _lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
+        index = _block * 128 + _lane
+        if index < cute.size(tri_indices, mode=[0]):
+            u, v, cross = local_arrays(3, (3,), cutlass.Float32)
+            square = cutlass.Float32(0)
+            product = cutlass.Float32(0)
+            cross_square = cutlass.Float32(0)
+            for i in cutlass.range_constexpr(3):
+                u[i] = cutlass.Float32(Q[cutlass.Int32(tri_indices[index, 1]), i]) - cutlass.Float32(
+                    Q[cutlass.Int32(tri_indices[index, 0]), i]
+                )
+                v[i] = cutlass.Float32(Q[cutlass.Int32(tri_indices[index, 2]), i]) - cutlass.Float32(
+                    Q[cutlass.Int32(tri_indices[index, 0]), i]
+                )
+                square += u[i] * u[i]
+                product += u[i] * v[i]
+            for i in cutlass.range_constexpr(3):
+                j, k = (i + 1) % 3, (i + 2) % 3
+                cross[i] = u[j] * v[k] - u[k] * v[j]
+                cross_square += cross[i] * cross[i]
+            length, area2 = cute.math.sqrt(square), cute.math.sqrt(cross_square)
+            if area2 < 1e-12:
+                cute.arch.atomic_or(Error.iterator, cutlass.Int32(4))
+            tri_poses[index, 0, 0] = cutlass.Float32(cutlass.Float32(1) / length)
+            tri_poses[index, 0, 1] = cutlass.Float32(-product / (length * area2))
+            tri_poses[index, 1, 0] = cutlass.Float32(0)
+            tri_poses[index, 1, 1] = cutlass.Float32(length / area2)
+            tri_areas[index] = cutlass.Float32(area2 * cutlass.Float32(0.5))
+        if index < cute.size(edge_indices, mode=[0]):
+            ev, n1, n2 = local_arrays(3, (3,), cutlass.Float32)
+            square = cutlass.Float32(0)
+            for i in cutlass.range_constexpr(3):
+                ev[i] = cutlass.Float32(
+                    Q[cutlass.Int32(edge_indices[index, 3]), i]
+                ) - cutlass.Float32(Q[cutlass.Int32(edge_indices[index, 2]), i])
+                square += ev[i] * ev[i]
+            length = cute.math.sqrt(square)
+            edge_rest_length[index] = cutlass.Float32(length)
+            edge_rest_angle[index] = cutlass.Float32(0)
+            if (
+                cutlass.Int32(edge_indices[index, 0]) >= 0
+                and cutlass.Int32(edge_indices[index, 1]) >= 0
+            ):
+                vectors = cute.make_rmem_tensor(cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32)
+                for i in cutlass.range_constexpr(3):
+                    for vector in cutlass.range_constexpr(4):
+                        # The two oriented hinge triangles use (2,0),
+                        # (3,0), (3,1), (2,1) in that order.
+                        head = 3 if vector == 1 or vector == 2 else 2
+                        vectors[vector, i] = (
+                            cutlass.Float32(Q[cutlass.Int32(edge_indices[index, head]), i])
+                            - cutlass.Float32(Q[cutlass.Int32(edge_indices[index, vector // 2]), i])
+                        )
+                square1 = cutlass.Float32(0)
+                square2 = cutlass.Float32(0)
+                for i in cutlass.range_constexpr(3):
+                    j, k = (i + 1) % 3, (i + 2) % 3
+                    n1[i] = cutlass.Float32(
+                        cutlass.Float32(
+                            cutlass.Float32(vectors[0, j] * vectors[1, k])
+                            - cutlass.Float32(vectors[0, k] * vectors[1, j])
+                        )
                     )
-                    for k in T.unroll(3):
-                        self.output_positions[index, k] = 0.5 * (
-                            self.positions[a, k] + self.positions[b, k]
+                    n2[i] = cutlass.Float32(
+                        cutlass.Float32(
+                            cutlass.Float32(vectors[2, j] * vectors[3, k])
+                            - cutlass.Float32(vectors[2, k] * vectors[3, j])
                         )
-            if index < self.output_triangles.shape[0]:
-                triangle, part = index // 4, index % 4
-                a, b, c = (
-                    self.triangles[triangle, 0],
-                    self.triangles[triangle, 1],
-                    self.triangles[triangle, 2],
-                )
-                ab = self.positions.shape[0] + self.inverse[3 * triangle]
-                bc = self.positions.shape[0] + self.inverse[3 * triangle + 1]
-                ca = self.positions.shape[0] + self.inverse[3 * triangle + 2]
-                self.output_triangles[index, 0] = T.if_then_else(
-                    part == 0, a, T.if_then_else(part == 2, ca, ab)
-                )
-                self.output_triangles[index, 1] = T.if_then_else(
-                    part == 0, ab, T.if_then_else(part == 1, b, bc)
-                )
-                self.output_triangles[index, 2] = T.if_then_else(
-                    part == 0,
-                    ca,
-                    T.if_then_else(part == 1, bc, T.if_then_else(part == 2, c, ca)),
-                )
-
-
-class MeshGeometryAlgo(MeshGeometryRuntime):
-    def _configure(self):
-        self.data.tri_indices = T.Tensor((triangles, 3), "int32")
-        self.data.tet_indices = T.Tensor((tets, 4), "int32")
-        self.data.tri_poses = T.Tensor((triangles, 2, 2), "float32")
-        self.data.tri_areas = T.Tensor((triangles,), "float32")
-        self.data.edge_indices = T.Tensor((edges, 4), "int32")
-        self.data.edge_rest_angle = T.Tensor((edges,), "float32")
-        self.data.edge_rest_length = T.Tensor((edges,), "float32")
-        self.data.tet_poses = T.Tensor((tets, 3, 3), "float32")
-
-    @variants((), bind=True)
-    def mesh_reference(
-        self,
-        Q: T.Tensor((n, 3), "float32") = None,
-        Error: T.Tensor((1,), "int32") = None,
-    ):
-        with T.Kernel(
-            T.ceildiv(T.max(T.max(triangles, edges), tets), 128), threads=128
-        ) as _block:
-            for _lane in T.Parallel(128):
-                index = _block * 128 + _lane
-                if index < triangles:
-                    u, v, cross = local_arrays(3, (3,), "float32")
-                    square = T.alloc_var("float32", init=0)
-                    product = T.alloc_var("float32", init=0)
-                    cross_square = T.alloc_var("float32", init=0)
-                    for i in T.unroll(3):
-                        u[i] = T.float32(Q[self.data.tri_indices[index, 1], i]) - T.float32(
-                            Q[self.data.tri_indices[index, 0], i]
-                        )
-                        v[i] = T.float32(Q[self.data.tri_indices[index, 2], i]) - T.float32(
-                            Q[self.data.tri_indices[index, 0], i]
-                        )
-                        square += u[i] * u[i]
-                        product += u[i] * v[i]
-                    for i in T.unroll(3):
-                        j, k = (i + 1) % 3, (i + 2) % 3
-                        cross[i] = u[j] * v[k] - u[k] * v[j]
-                        cross_square += cross[i] * cross[i]
-                    length, area2 = T.sqrt(square), T.sqrt(cross_square)
-                    if area2 < 1e-12:
-                        T.atomic_or(Error[0], 4)
-                    self.data.tri_poses[index, 0, 0] = T.float32(T.float32(1) / length)
-                    self.data.tri_poses[index, 0, 1] = T.float32(-product / (length * area2))
-                    self.data.tri_poses[index, 1, 0] = 0
-                    self.data.tri_poses[index, 1, 1] = T.float32(length / area2)
-                    self.data.tri_areas[index] = T.float32(area2 * T.float32(0.5))
-                if index < edges:
-                    ev, n1, n2 = local_arrays(3, (3,), "float32")
-                    square = T.alloc_var("float32", init=0)
-                    for i in T.unroll(3):
-                        ev[i] = T.float32(
-                            Q[self.data.edge_indices[index, 3], i]
-                        ) - T.float32(Q[self.data.edge_indices[index, 2], i])
-                        square += ev[i] * ev[i]
-                    length = T.sqrt(square)
-                    self.data.edge_rest_length[index] = T.float32(length)
-                    self.data.edge_rest_angle[index] = 0
-                    if (
-                        self.data.edge_indices[index, 0] >= 0
-                        and self.data.edge_indices[index, 1] >= 0
-                    ):
-                        vectors = T.alloc_local((4, 3), "float32")
-                        for i in T.unroll(3):
-                            for vector in T.unroll(4):
-                                # The two oriented hinge triangles use (2,0),
-                                # (3,0), (3,1), (2,1) in that order.
-                                head = T.if_then_else(vector == 1 or vector == 2, 3, 2)
-                                vectors[vector, i] = (
-                                    Q[self.data.edge_indices[index, head], i]
-                                    - Q[self.data.edge_indices[index, vector // 2], i]
-                                )
-                        square1 = T.alloc_var("float32", init=0)
-                        square2 = T.alloc_var("float32", init=0)
-                        for i in T.unroll(3):
-                            j, k = (i + 1) % 3, (i + 2) % 3
-                            n1[i] = T.float32(
-                                T.float32(
-                                    T.float32(vectors[0, j] * vectors[1, k])
-                                    - T.float32(vectors[0, k] * vectors[1, j])
-                                )
-                            )
-                            n2[i] = T.float32(
-                                T.float32(
-                                    T.float32(vectors[2, j] * vectors[3, k])
-                                    - T.float32(vectors[2, k] * vectors[3, j])
-                                )
-                            )
-                            square1 += n1[i] * n1[i]
-                            square2 += n2[i] * n2[i]
-                        for i in T.unroll(3):
-                            n1[i] /= T.sqrt(square1)
-                            n2[i] /= T.sqrt(square2)
-                        sine = T.alloc_var("float32", init=0)
-                        cosine = T.alloc_var("float32", init=0)
-                        for i in T.unroll(3):
-                            j, k = (i + 1) % 3, (i + 2) % 3
-                            sine += (n1[j] * n2[k] - n1[k] * n2[j]) * (ev[i] / length)
-                            cosine += n1[i] * n2[i]
-                        self.data.edge_rest_angle[index] = T.float32(
-                            T.atan2(
-                                sine, T.min(T.float32(1), T.max(T.float32(-1), cosine))
-                            )
-                        )
-                if index < tets:
-                    dm, cof = local_arrays(2, (3, 3), "float32")
-                    for i, j in T.grid(3, 3):
-                        dm[i, j] = T.float32(
-                            Q[self.data.tet_indices[index, j + 1], i]
-                        ) - T.float32(Q[self.data.tet_indices[index, 0], i])
-                    for i, j in T.grid(3, 3):
-                        cof[i, j] = cofactor(dm, i, j)
-                    det = (
-                        dm[0, 0] * cof[0, 0]
-                        + dm[0, 1] * cof[0, 1]
-                        + dm[0, 2] * cof[0, 2]
                     )
-                    if det <= 1e-12:
-                        T.atomic_or(Error[0], 8)
-                    for i, j in T.grid(3, 3):
-                        self.data.tet_poses[index, i, j] = T.float32(cof[j, i] / det)
+                    square1 += n1[i] * n1[i]
+                    square2 += n2[i] * n2[i]
+                for i in cutlass.range_constexpr(3):
+                    n1[i] /= cute.math.sqrt(square1)
+                    n2[i] /= cute.math.sqrt(square2)
+                sine = cutlass.Float32(0)
+                cosine = cutlass.Float32(0)
+                for i in cutlass.range_constexpr(3):
+                    j, k = (i + 1) % 3, (i + 2) % 3
+                    sine += (n1[j] * n2[k] - n1[k] * n2[j]) * (ev[i] / length)
+                    cosine += n1[i] * n2[i]
+                edge_rest_angle[index] = cutlass.Float32(
+                    cute.math.atan2(
+                        sine, min(cutlass.Float32(1), max(cutlass.Float32(-1), cosine))
+                    )
+                )
+        if index < cute.size(tet_indices, mode=[0]):
+            dm, cof = local_arrays(2, (3, 3), cutlass.Float32)
+            for _index in cutlass.range_constexpr(9):
+                i, j = _index // 3, _index % 3
+                dm[i, j] = cutlass.Float32(
+                    Q[cutlass.Int32(tet_indices[index, j + 1]), i]
+                ) - cutlass.Float32(Q[cutlass.Int32(tet_indices[index, 0]), i])
+            for _index in cutlass.range_constexpr(9):
+                i, j = _index // 3, _index % 3
+                cof[i, j] = cofactor(dm, i, j)
+            det = (
+                dm[0, 0] * cof[0, 0]
+                + dm[0, 1] * cof[0, 1]
+                + dm[0, 2] * cof[0, 2]
+            )
+            if det <= 1e-12:
+                cute.arch.atomic_or(Error.iterator, cutlass.Int32(8))
+            for _index in cutlass.range_constexpr(9):
+                i, j = _index // 3, _index % 3
+                tet_poses[index, i, j] = cutlass.Float32(cof[j, i] / det)
 
 
-globals().update(export_methods(SurfaceTopologyAlgo, MeshGeometryAlgo))
+@variants(())
+@cute.jit
+def mesh_reference(
+    Q: cute.Tensor,
+    Error: cute.Tensor,
+    tri_indices: cute.Tensor,
+    tri_poses: cute.Tensor,
+    tri_areas: cute.Tensor,
+    edge_indices: cute.Tensor,
+    edge_rest_length: cute.Tensor,
+    edge_rest_angle: cute.Tensor,
+    tet_indices: cute.Tensor,
+    tet_poses: cute.Tensor,
+    stream: cuda.CUstream,
+):
+    count = max(cute.size(tri_indices, mode=[0]), max(cute.size(edge_indices, mode=[0]), cute.size(tet_indices, mode=[0])))
+    if count > 0:
+        _mesh_reference(Q, Error, tri_indices, tri_poses, tri_areas, edge_indices, edge_rest_length, edge_rest_angle, tet_indices, tet_poses).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
+
+
+@cute.kernel
+def _mark_tet_vertices(tets: cute.Tensor, membership: cute.Tensor):
+    index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if index < cute.size(tets, mode=[0]) * 4:
+        vertex = cutlass.Int32(tets[index // 4, index % 4])
+        if 0 <= vertex and vertex < cute.size(membership, mode=[0]):
+            cute.arch.atomic_or(membership.iterator + vertex, cutlass.Int32(1))
+
+
+@cute.kernel
+def _validate_shell(triangles: cute.Tensor, tets: cute.Tensor, membership: cute.Tensor,
+                    thickness: cute.Tensor, error: cute.Tensor, require_positive: cutlass.Int32,
+                    compute_max: cutlass.Int32):
+    tid = cute.arch.thread_idx()[0]
+    index = cute.arch.block_idx()[0] * 128 + tid
+    if compute_max != 0:
+        maximum = cutlass.Float64(0)
+        if index < cute.size(thickness, mode=[0]):
+            value = cutlass.Float64(thickness[index])
+            if value > 0:
+                maximum = value
+        for level in cutlass.range_constexpr(5):
+            maximum = max(maximum, cute.arch.shuffle_sync_down(maximum, 16 >> level))
+        if tid % 32 == 0:
+            bits = maximum.bitcast(cutlass.Uint64)
+            maximum_ptr = cute.recast_ptr(error.iterator + cutlass.Int32(4), dtype=cutlass.Uint64)
+            cute.arch.atomic_max(maximum_ptr, bits)
+    if index < cute.size(triangles, mode=[0]) * 3:
+        vertex = cutlass.Int32(triangles[index // 3, index % 3])
+        shell = cutlass.Boolean(False)
+        if 0 <= vertex and vertex < cute.size(thickness, mode=[0]):
+            if cute.size(tets, mode=[0]) == 0:
+                shell = True
+            else:
+                shell = cutlass.Int32(membership[vertex]) == 0
+            if shell and require_positive != 0:
+                shell = cutlass.Float64(thickness[vertex]) <= 0
+        if shell:
+            cute.arch.atomic_or(error.iterator + cutlass.Int32(2), cutlass.Int32(1))
+
+
+@variants(("float32",), ("float64",), ("int32",), ("int64",))
+@cute.jit
+def validate_shell(dtype: cutlass.Constexpr, triangles: cute.Tensor, tets: cute.Tensor,
+                   membership: cute.Tensor, thickness: cute.Tensor, error: cute.Tensor,
+                   require_positive: cutlass.Int32, compute_max: cutlass.Int32, stream: cuda.CUstream):
+    if cute.size(tets, mode=[0]) > 0 and cute.size(triangles, mode=[0]) > 0:
+        _mark_tet_vertices(tets, membership).launch(
+            grid=[cute.ceil_div(cute.size(tets, mode=[0]) * 4, 128), 1, 1],
+            block=[128, 1, 1], stream=stream)
+    work = max(cute.size(triangles, mode=[0]) * 3, cute.size(thickness, mode=[0]) if compute_max != 0 else 0)
+    if work > 0:
+        _validate_shell(triangles, tets, membership, thickness, error, require_positive, compute_max).launch(
+            grid=[cute.ceil_div(work, 128), 1, 1],
+            block=[128, 1, 1], stream=stream)
+
+
+# Native ABI descriptions are shared by inventory and compilation.
+_AOT_ENTRIES = (
+    (validate_shell, (('int32', 2), ('int32', 2), ('int32', 1), ('choice', 1), ('int32', 1), cutlass.Int32, cutlass.Int32)),
+    (surface_keys, (('int32', 2), ('uint32', 2))),
+    (surface_inspect, (('float32', 2), ('int32', 1), ('int32', 1), ('uint32', 2), cutlass.Float32)),
+    (surface_split, (('float32', 2), ('float32', 2), ('int32', 1), ('uint32', 2), ('int32', 2), ('int32', 2), ('int32', 1))),
+    (mesh_reference, (('float32', 2), ('int32', 1), ('int32', 2), ('float32', 3), ('float32', 1), ('int32', 2), ('float32', 1), ('float32', 1), ('int32', 2), ('float32', 3))),
+ )
+
+
+def aot_exports():
+    for function, _ in _AOT_ENTRIES:
+        for choices in function.aot_choices:
+            suffix = "_" + "_".join(map(str, choices)) if choices else ""
+            yield function, choices, "model_mesh_preparation_" + function.__name__ + suffix
+
+
+def aot_arguments(function, choices):
+    dtypes = {"int32": cutlass.Int32, "uint32": cutlass.Uint32, "int64": cutlass.Int64, "float32": cutlass.Float32, "float64": cutlass.Float64}
+    descriptors_by_function = dict(_AOT_ENTRIES)
+    arguments = []
+    for descriptor in descriptors_by_function[function]:
+        if isinstance(descriptor, tuple):
+            dtype, rank = descriptor
+            if dtype == "choice":
+                dtype = choices[0]
+            shape = tuple(cute.sym_int32() for _ in range(rank))
+            stride = tuple(cute.sym_int64() for _ in range(rank - 1)) + (1,)
+            arguments.append(cute.runtime.make_fake_tensor(dtypes[dtype], shape, stride))
+        else:
+            arguments.append(descriptor(0))
+    return (*choices, *arguments, make_fake_stream())

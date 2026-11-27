@@ -15,7 +15,8 @@ import trimesh
 from vertex_lab.model.body_model import BodyModel
 from vertex_lab.model.materials import ShellMaterial
 from vertex_lab.model.scene import ContactSettings
-from vertex_lab.model.mpm_lite import MPMLite, MPMSand, MPMSettings
+from vertex_lab.model.particles import MPMAlgo, MPMSand, MPMSettings
+from mpm_scene import make_mpm_scene
 
 
 def sack_mesh(nx=25, ny=17):
@@ -65,7 +66,6 @@ def make_contents():
     mesh = trimesh.Trimesh(bag, faces, process=False)
     assert mesh.is_watertight and mesh.is_winding_consistent and mesh.volume > 0
     contact = ContactSettings(
-        normal_form="al",
         radius=0.0005,
         margin=0.004,
         friction=0.65,
@@ -110,7 +110,7 @@ def main():
         translation=np.array([0.3, 0.3, 0.051]),
         name="floor",
     )
-    sim = MPMLite(
+    sim = MPMAlgo(
         q,
         volumes,
         material=MPMSand(),
@@ -118,7 +118,7 @@ def main():
             nodes=25, spacing=0.025, dt=1 / 240, sweeps=20, boundary=1
         ),
     )
-    bridge = sim.attach_fem_contact(fem=fem, bodies=[floor], contact=contact, inner=5)
+    bridge = make_mpm_scene(sim, fem=fem, bodies=[floor], contact=contact, inner=5)
     meta = dict(
         case="sealed_sand_bag",
         settings=asdict(sim.settings),
@@ -137,7 +137,7 @@ def main():
     )
     (args.output / "run.json").write_text(json.dumps(meta, indent=2))
     print(meta, flush=True)
-    sim.enable_graph()
+    bridge.simulation.enable_graph()
     print("Graph captured", flush=True)
     start = time.monotonic()
     qs = []
@@ -147,7 +147,8 @@ def main():
     try:
         for frame in range(args.frames + 1):
             if frame:
-                sim.step(4)
+                for _ in range(4):
+                    bridge.simulation.step()
             state = sim.snapshot()
             x = bridge.fem_positions.cpu().numpy().copy()
             m = trimesh.Trimesh(x, faces, process=False)

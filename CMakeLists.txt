@@ -1,47 +1,184 @@
-cmake_minimum_required(VERSION 3.24)
-project(vertex_lab LANGUAGES NONE)
-find_package(Python REQUIRED COMPONENTS Interpreter)
-find_program(NVCC NAMES nvcc REQUIRED)
-find_program(HOST_CXX NAMES c++ g++ REQUIRED)
+cmake_minimum_required(VERSION 3.27)
+project(vertex_lab LANGUAGES CXX CUDA)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build configuration" FORCE)
+endif()
+find_package(Python 3.13 REQUIRED COMPONENTS Interpreter)
+find_program(VERTEX_TASKSET taskset REQUIRED)
+set(VERTEX_PYTHON_ENV
+  "PYTHON_CPU_COUNT=2" "OMP_NUM_THREADS=1" "OPENBLAS_NUM_THREADS=1" "MKL_NUM_THREADS=1")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -E env ${VERTEX_PYTHON_ENV} "${Python_EXECUTABLE}" -c
+    "import os; print(';'.join(map(str, sorted(os.sched_getaffinity(0))[:12])))"
+  OUTPUT_VARIABLE VERTEX_CODEGEN_CPUS OUTPUT_STRIP_TRAILING_WHITESPACE
+  COMMAND_ERROR_IS_FATAL ANY)
+if(NOT VERTEX_CODEGEN_CPUS)
+  message(FATAL_ERROR "No CPUs available for CuTe AOT compilation")
+endif()
 find_package(CUDAToolkit 13 REQUIRED)
-set(VERTEX_CUDA_ARCH "sm_89" CACHE STRING "CUDA target architecture (e.g. sm_89)")
-if(NOT VERTEX_CUDA_ARCH MATCHES "^sm_[0-9]+[a-z]?$" )
+set(VERTEX_CUDA_ARCH "sm_89" CACHE STRING "CUDA target architecture")
+if(NOT VERTEX_CUDA_ARCH MATCHES "^sm_[0-9]+[a-z]?$")
   message(FATAL_ERROR "VERTEX_CUDA_ARCH must be an explicit sm_ target")
 endif()
+string(REGEX REPLACE "^sm_" "" VERTEX_ARCH_NUMBER "${VERTEX_CUDA_ARCH}")
+set(CMAKE_CUDA_ARCHITECTURES "${VERTEX_ARCH_NUMBER}-real")
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CUDA_STANDARD 17)
+# One CPU per CuTe process bounds its native pools to four threads, including
+# the caller and CUDA helper. Three compile/link jobs share the 12-thread budget.
+set_property(GLOBAL PROPERTY JOB_POOLS vertex_build=3)
+set(CMAKE_JOB_POOL_COMPILE vertex_build)
+set(CMAKE_JOB_POOL_LINK vertex_build)
 set(VERTEX_NATIVE_DIR "${CMAKE_SOURCE_DIR}/build/native" CACHE PATH "Native artifact output")
-execute_process(COMMAND "${Python_EXECUTABLE}" -c
-  "import importlib.util; print(next(iter(importlib.util.find_spec('tilelang').submodule_search_locations)))"
-  OUTPUT_VARIABLE TILELANG_DIR OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 set(SOURCE_ROOT "${CMAKE_SOURCE_DIR}/src/vertex_lab")
-file(GLOB_RECURSE KERNEL_SOURCES CONFIGURE_DEPENDS "${SOURCE_ROOT}/*.py" "${SOURCE_ROOT}/*.cuh")
-file(GLOB_RECURSE COMPILER_HEADERS CONFIGURE_DEPENDS "${TILELANG_DIR}/*.h" "${TILELANG_DIR}/*.hpp" "${TILELANG_DIR}/*.cuh")
-set(VERTEX_TYPE_STUB "${VERTEX_NATIVE_DIR}/types/vertex_lab/aot/_program_types.pyi")
-add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/manifest.json" "${VERTEX_TYPE_STUB}"
-  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src" "NVCC=${NVCC}"
-    "${Python_EXECUTABLE}" -m vertex_lab.aot.build
-    --output "${VERTEX_NATIVE_DIR}/artifacts" --architecture "${VERTEX_CUDA_ARCH}"
-  DEPENDS ${KERNEL_SOURCES} ${COMPILER_HEADERS} "${NVCC}" "${HOST_CXX}" "${CMAKE_CURRENT_LIST_FILE}"
-  VERBATIM USES_TERMINAL)
-add_custom_target(tilelang_kernels ALL DEPENDS "${VERTEX_NATIVE_DIR}/artifacts/manifest.json" "${VERTEX_TYPE_STUB}")
-execute_process(COMMAND "${Python_EXECUTABLE}" -m tvm_ffi.config --includedir
-  OUTPUT_VARIABLE FFI_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND "${Python_EXECUTABLE}" -m tvm_ffi.config --libfiles
-  OUTPUT_VARIABLE FFI_LIBRARY OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-set(RUNTIME_SUPPORT "${VERTEX_NATIVE_DIR}/pcg_artifacts/runtime.so")
-set(RUNTIME_INCLUDES ${CUDAToolkit_INCLUDE_DIRS})
-list(TRANSFORM RUNTIME_INCLUDES PREPEND "--include=")
-file(GLOB_RECURSE RUNTIME_HEADERS CONFIGURE_DEPENDS "${FFI_INCLUDE}/*.h")
-add_custom_command(OUTPUT "${RUNTIME_SUPPORT}" "${VERTEX_NATIVE_DIR}/pcg_artifacts/manifest.json"
-  COMMAND "${CMAKE_COMMAND}" -E env "CXX=${HOST_CXX}"
-    "${Python_EXECUTABLE}" "${SOURCE_ROOT}/aot/build_runtime.py"
+set(CODEGEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${VERTEX_PYTHON_ENV} "${Python_EXECUTABLE}" -c
+  "from cutlass.runtime import find_runtime_libraries; print(';'.join(find_runtime_libraries(enable_tvm_ffi=False)))"
+  OUTPUT_VARIABLE CUTE_RUNTIME_LIBRARIES OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+
+# Schedule the longest modules first so the final compile does not run alone.
+set(VERTEX_CUTE_MODULES
+  contact.contact_area contact.mpm_response model.mpm_solver assembly.bsr.runtime solver.soft_linesearch
+  contact.dat_search contact.dat_refine solver.vertex_kernels model.body
+  solver.dual_state_local_pcg contact.recovery model.preparation_kernels model.joint
+  model.joint_block assembly.bsr.affine model.mpm_lite
+  common.storage_kernels assembly.preparation model.control model.affine
+  contact.preparation_kernels solver.pcg solver.galerkin common.preparation solver.run
+  model.preparation assembly.local contact.bvh contact.point_dat)
+# Import CuTe once for all inventories, rather than restarting Python per module.
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src"
+    ${VERTEX_PYTHON_ENV}
+    "CUTE_DSL_ENABLE_TVM_FFI=0" "${Python_EXECUTABLE}" -m vertex_lab.aot.build
+    --modules ${VERTEX_CUTE_MODULES} --inventory
+  OUTPUT_VARIABLE VERTEX_CUTE_INVENTORY OUTPUT_STRIP_TRAILING_WHITESPACE
+  COMMAND_ERROR_IS_FATAL ANY)
+
+# CUDA 13.3 headers require the CUDA support shipped with Clang 22 or newer.
+find_program(VERTEX_CLANGXX NAMES clang++-22 clang++ REQUIRED)
+execute_process(COMMAND "${VERTEX_CLANGXX}" --version
+  OUTPUT_VARIABLE VERTEX_CLANG_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE
+  COMMAND_ERROR_IS_FATAL ANY)
+if(NOT VERTEX_CLANG_VERSION MATCHES "clang version ([0-9]+)")
+  message(FATAL_ERROR "Cannot determine Clang version: ${VERTEX_CLANGXX}")
+endif()
+if(CMAKE_MATCH_1 LESS 22)
+  message(FATAL_ERROR "CUDA 13.3 grid synchronization requires Clang 22 or newer; set VERTEX_CLANGXX")
+endif()
+find_path(VERTEX_CUDA_CCCL_INCLUDE cuda/std/type_traits
+  HINTS ${CUDAToolkit_INCLUDE_DIRS} PATH_SUFFIXES cccl REQUIRED)
+find_program(VERTEX_GCC NAMES gcc REQUIRED)
+get_filename_component(VERTEX_GCC_BIN "${VERTEX_GCC}" DIRECTORY)
+get_filename_component(VERTEX_GCC_ROOT "${VERTEX_GCC_BIN}" DIRECTORY)
+get_filename_component(VERTEX_CUDA_BIN "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+get_filename_component(VERTEX_CUDA_ROOT "${VERTEX_CUDA_BIN}" DIRECTORY)
+set(VERTEX_GRID_SYNC_BC "${CODEGEN_DIR}/grid_sync.bc")
+add_custom_command(OUTPUT "${VERTEX_GRID_SYNC_BC}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CODEGEN_DIR}"
+  COMMAND "${VERTEX_CLANGXX}" "--gcc-toolchain=${VERTEX_GCC_ROOT}" -x cuda --cuda-device-only
+    "--cuda-gpu-arch=${VERTEX_CUDA_ARCH}" "--cuda-path=${VERTEX_CUDA_ROOT}"
+    -I "${CUDAToolkit_INCLUDE_DIRS}" -I "${VERTEX_CUDA_CCCL_INCLUDE}" -nocudalib -emit-llvm -O3 -Wno-unknown-cuda-version -c
+    "${SOURCE_ROOT}/common/grid_sync.cu" -o "${VERTEX_GRID_SYNC_BC}"
+  DEPENDS "${SOURCE_ROOT}/common/grid_sync.cu" JOB_POOL vertex_build VERBATIM)
+
+# One native export invocation per owning module. The module supplies the
+# native symbols; CMake owns object dependencies and the final shared library.
+function(vertex_cute_module module)
+  list(FIND VERTEX_CUTE_MODULES "${module}" module_index)
+  list(LENGTH VERTEX_CODEGEN_CPUS cpu_count)
+  math(EXPR cpu_index "${module_index} % ${cpu_count}")
+  list(GET VERTEX_CODEGEN_CPUS ${cpu_index} codegen_cpu)
+  string(REPLACE "." "_" target "${module}")
+  string(REPLACE "." "/" source "${module}")
+  set(directory "${CODEGEN_DIR}/${target}")
+  get_filename_component(source_directory "${SOURCE_ROOT}/${source}.py" DIRECTORY)
+  set(package_initializer)
+  if(EXISTS "${source_directory}/__init__.py")
+    set(package_initializer "${source_directory}/__init__.py")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${SOURCE_ROOT}/${source}.py" "${SOURCE_ROOT}/aot/build.py"
+    "${SOURCE_ROOT}/aot/declarations.py")
+  string(JSON variant_count LENGTH "${VERTEX_CUTE_INVENTORY}" "${module}")
+  if(variant_count EQUAL 0)
+    message(FATAL_ERROR "No native symbols declared by ${module}")
+  endif()
+  math(EXPR last_variant "${variant_count} - 1")
+  set(symbols)
+  foreach(index RANGE ${last_variant})
+    string(JSON symbol GET "${VERTEX_CUTE_INVENTORY}" "${module}" ${index})
+    list(APPEND symbols "${symbol}")
+  endforeach()
+  message(STATUS "CuTe AOT ${module}: ${variant_count} declared specializations")
+  set(objects)
+  set(headers)
+  foreach(symbol IN LISTS symbols)
+    list(APPEND objects "${directory}/${symbol}.o")
+    list(APPEND headers "${directory}/${symbol}.h")
+  endforeach()
+  set(module_generated_deps)
+  if(module STREQUAL "solver.pcg")
+    list(APPEND module_generated_deps "${VERTEX_GRID_SYNC_BC}")
+  endif()
+  add_custom_command(OUTPUT "${directory}/codegen.stamp" ${objects} BYPRODUCTS ${headers}
+    COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src"
+      ${VERTEX_PYTHON_ENV}
+      "CUTE_DSL_ENABLE_TVM_FFI=0" "VERTEX_GRID_SYNC_BC=${VERTEX_GRID_SYNC_BC}"
+      "${VERTEX_TASKSET}" -c "${codegen_cpu}" "${Python_EXECUTABLE}" -m vertex_lab.aot.build
+      --module "${module}" --output "${directory}" --architecture "${VERTEX_CUDA_ARCH}"
+      --depfile "${directory}/dependencies.d"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${directory}/codegen.stamp"
+    DEPENDS "${SOURCE_ROOT}/${source}.py" "${SOURCE_ROOT}/__init__.py"
+      ${package_initializer} "${SOURCE_ROOT}/aot/__init__.py"
+      "${SOURCE_ROOT}/aot/build.py" "${SOURCE_ROOT}/aot/declarations.py"
+      ${module_generated_deps}
+    DEPFILE "${directory}/dependencies.d"
+    COMMENT "CuTe native AOT: ${module}" JOB_POOL vertex_build VERBATIM)
+  set_source_files_properties(${objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+  add_library(${target} MODULE ${objects})
+  set_target_properties(${target} PROPERTIES LINKER_LANGUAGE CXX PREFIX ""
+    LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/artifacts")
+  target_link_libraries(${target} PRIVATE ${CUTE_RUNTIME_LIBRARIES} CUDA::cuda_driver)
+  set_property(GLOBAL APPEND PROPERTY VERTEX_KERNEL_TARGETS ${target})
+  set_property(GLOBAL APPEND PROPERTY VERTEX_KERNEL_MODULES ${module})
+endfunction()
+
+foreach(module IN LISTS VERTEX_CUTE_MODULES)
+  vertex_cute_module("${module}")
+endforeach()
+
+get_property(KERNEL_MODULES GLOBAL PROPERTY VERTEX_KERNEL_MODULES)
+get_property(KERNEL_TARGETS GLOBAL PROPERTY VERTEX_KERNEL_TARGETS)
+add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/manifest.json"
+  BYPRODUCTS "${VERTEX_NATIVE_DIR}/artifacts/programs.py"
+    "${VERTEX_NATIVE_DIR}/types/vertex_lab/aot/_program_types.pyi"
+  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src"
+    ${VERTEX_PYTHON_ENV}
+    "${Python_EXECUTABLE}" -m vertex_lab.aot.build --manifest
+    --modules ${KERNEL_MODULES} --output "${VERTEX_NATIVE_DIR}/artifacts"
+    --architecture "${VERTEX_CUDA_ARCH}"
+  DEPENDS ${KERNEL_TARGETS} "${SOURCE_ROOT}/aot/build.py"
+    "${SOURCE_ROOT}/aot/bindings.py" "${SOURCE_ROOT}/aot/install.py"
+  JOB_POOL vertex_build VERBATIM)
+add_custom_target(cute_kernels ALL
+  DEPENDS "${VERTEX_NATIVE_DIR}/artifacts/manifest.json")
+
+add_library(vertex_galerkin MODULE "${SOURCE_ROOT}/solver/galerkin.cc")
+target_link_libraries(vertex_galerkin PRIVATE CUDA::cublas CUDA::cusolver CUDA::cudart)
+set_target_properties(vertex_galerkin PROPERTIES PREFIX "" OUTPUT_NAME galerkin
+  LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/pcg_artifacts")
+add_library(vertex_runtime MODULE "${SOURCE_ROOT}/common/runtime.cc")
+target_link_libraries(vertex_runtime PRIVATE CUDA::cudart_static ${CMAKE_DL_LIBS})
+set_target_properties(vertex_runtime PROPERTIES PREFIX "" OUTPUT_NAME runtime
+  LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/pcg_artifacts")
+add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/pcg_artifacts/manifest.json"
+  COMMAND "${CMAKE_COMMAND}" -E env ${VERTEX_PYTHON_ENV} "${Python_EXECUTABLE}" "${SOURCE_ROOT}/aot/build_runtime.py"
     "${VERTEX_NATIVE_DIR}/pcg_artifacts" "${VERTEX_CUDA_ARCH}"
-    "--toolkit=${CUDAToolkit_LIBRARY_ROOT}" ${RUNTIME_INCLUDES}
-  DEPENDS "${SOURCE_ROOT}/common/runtime.cc" "${SOURCE_ROOT}/aot/build_runtime.py"
-    "${TILELANG_DIR}/contrib/cc.py" "${TILELANG_DIR}/contrib/nvcc.py"
-    "${FFI_LIBRARY}" ${RUNTIME_HEADERS} ${COMPILER_HEADERS} "${HOST_CXX}"
-    "$<TARGET_FILE:CUDA::cudart_static>"
-    "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
-add_custom_target(runtime_support ALL DEPENDS "${RUNTIME_SUPPORT}" "${VERTEX_NATIVE_DIR}/pcg_artifacts/manifest.json")
-# Install only files named by a complete, hash-checked manifest.
-install(CODE "execute_process(COMMAND \"${Python_EXECUTABLE}\" \"${SOURCE_ROOT}/aot/install.py\"
+  DEPENDS vertex_runtime vertex_galerkin "${SOURCE_ROOT}/aot/build_runtime.py" JOB_POOL vertex_build VERBATIM)
+add_custom_target(runtime_support ALL DEPENDS "${VERTEX_NATIVE_DIR}/pcg_artifacts/manifest.json")
+install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E env PYTHON_CPU_COUNT=2 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \"${Python_EXECUTABLE}\" \"${SOURCE_ROOT}/aot/install.py\"
   \"${VERTEX_NATIVE_DIR}\" \"\${CMAKE_INSTALL_PREFIX}/vertex_lab/aot\" COMMAND_ERROR_IS_FATAL ANY)")
+
+# Fixed-base Franka central-grasp experiment, built only on request.
+add_library(center_hold_minimal MODULE EXCLUDE_FROM_ALL tests/contact/center_hold_minimal.cu)
+set_target_properties(center_hold_minimal PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/checks")

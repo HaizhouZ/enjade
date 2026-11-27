@@ -1,12 +1,12 @@
 """Swept support bounds and retained coverage under stationary-proxy rotation."""
 
+
 # ruff: noqa: E402, E741
 import json
 import sys
 from pathlib import Path
 
 sys.path[:0] = ["src", "tests/body"]
-from vertex_lab.aot.dispatch import programs
 
 sys.path.insert(0, ".")
 import numpy as np
@@ -104,12 +104,12 @@ def main():
     data.vertex_dirty, data.search_motion, data.cache_motion = dirty, motion, cached
     data.anchor, data.search_delta, data.slack = anchor, delta, 1e-5
     data.coverage = rt.zeros((W, n, 5))
-    integration = IntegrationData(integers=I, scalars=F, positions=q,
-                                  displacement=d, settings=settings)
-    body_state = RigidBodyStateData.__new__(RigidBodyStateData)
+    integration = IntegrationData()
+    integration.integers, integration.scalars, integration.positions = I, F, q
+    integration.displacement, integration.settings = d, settings
+    body_state = RigidBodyStateData()
     body_state.anchor, body_state.motion, body_state.curve = pose, body_motion, curve
     guard = SearchCoverageAlgo(data, integration=integration, body=body_state)
-    kernel = programs().contact.dat_search.bind_kernel_dat_guard_tiles(guard, 256, True, True)
     rng = np.random.default_rng(1342)
     cases, minimum_reserve = 0, np.inf
     for trial in range(16):
@@ -124,7 +124,7 @@ def main():
         body_motion.copy_(rt.tensor(m, **device))
         delta[:, :, 4:7] = float("inf")
         delta[:, :, 7:10] = -float("inf")
-        kernel()
+        guard._native_dat_guard_tiles(256, True, True, data.slack, guard.force, guard.dynamic_radius)
         bounds = delta.numpy()[:, proxies, 4:].reshape(W, B, 2, 3)
         assert (dirty.numpy()[:, proxies] == 1).all(), (
             "Rotation must invalidate a stationary proxy"
@@ -155,16 +155,16 @@ def main():
                                 assert reserve < 4e-5, "Static bounds must be tight"
                 cases += 1
         # The exact same covered proposal must reuse the original cache.
-        kernel()
+        guard._native_dat_guard_tiles(256, True, True, data.slack, guard.force, guard.dynamic_radius)
         assert (dirty.numpy()[:, proxies] == 0).all()
     # Change only orientation: Q, D and Curve stay zero throughout this test.
     body_motion.zero_()
     pose.zero_()
     pose[:, :, 3] = 1
-    kernel()
+    guard._native_dat_guard_tiles(256, True, True, data.slack, guard.force, guard.dynamic_radius)
     pose[:, :, 3] = np.sqrt(0.5)
     pose[:, :, 5] = np.sqrt(0.5)
-    kernel()
+    guard._native_dat_guard_tiles(256, True, True, data.slack, guard.force, guard.dynamic_radius)
     assert (dirty.numpy()[:, proxies[1]] == 1).all(), (
         "Stationary-origin box rotation was missed"
     )

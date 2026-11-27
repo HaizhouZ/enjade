@@ -1,4 +1,4 @@
-from vertex_lab.aot.dispatch import programs
+
 # ruff: noqa: E402
 """Check actual GPU rigid path bounds and plane acceptance against sampled SO(3)."""
 
@@ -36,7 +36,7 @@ def main():
     w = sim.worlds[0]
     acceptance = p.dat
     detection = acceptance
-    kernel = programs().contact.dat_refine.bind_kernel_planes(detection, w.model.analytic_collision)
+    kernel = detection.initializers[-1]
     table = p.plane_table
     rng = np.random.default_rng(87)
     points = w.model.bodies[0].points.astype(np.float64)

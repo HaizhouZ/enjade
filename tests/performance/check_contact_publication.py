@@ -4,36 +4,55 @@ import numpy as np
 
 from tests.body.check_rigid import box
 from tests.performance.contact_response_reference import response_inputs
+from vertex_lab.common import runtime as gpu
 from vertex_lab.model.scene import cloth
 from vertex_lab.model.primitive import Primitive
 from vertex_lab.solver.runtime import Simulation, SolverSettings
 
 
-def check(analytic, area):
-    model = cloth(5, size=0.06, height=0.5203, pinned=False, ground=False)
+def fixture(analytic, area, height):
+    model = cloth(5, size=0.06, height=height, pinned=False, ground=False)
     model.contact.capacity = 1024
     model.contact.reference_area = 1e-4 if area else 0
     rigid = box("static")
     if analytic:
-        rigid.primitives = [Primitive.sphere(0.02)]
+        rigid.primitives = (Primitive.sphere(0.02),)
     model = model.with_bodies([rigid])
     sim = Simulation([model] * 8, sweeps=3, cache_capacity=4096,
                      solver_options=SolverSettings(inner=5, residual_forwarding=True))
+    return sim, model
+
+
+def check_initial_overlap():
+    sim, _ = fixture(False, False, 0.5203)
+    try:
+        sim.step()
+    except RuntimeError:
+        assert sim.failed
+        assert all(int(s.integration.status[0, 2]) & 32 for s in sim.solvers)
+    else:
+        raise AssertionError("DAT accepted the overlapping initial anchor")
+
+
+def check(analytic, area):
+    # Start outside the 2 mm radius so publication sees an accepted contact.
+    sim, model = fixture(analytic, area, 0.525)
     totals = [0, 0, 0]
     for solver in sim.solvers:
         slots = solver.contact
         history = slots.history
         data = solver.assembly.data
+        assert isinstance(model.data.vertex_body, gpu.Tensor)
         owners = model.data.vertex_body.numpy()
-        originals = solver.refresh_calls
+        def refresh(first, original=solver.refresh_outer, slots=slots, history=history):
+            if not area:
+                history.data[:, 6:12].fill_(float("nan"))
+            original(first)
 
         def compare(first, solver=solver, slots=slots, history=history, data=data,
-                    owners=owners, originals=originals):
-            if not area:
-                slots.response.fill_(float("nan"))
-                history.data[:, 6:12].fill_(float("nan"))
-            for call in originals[first]:
-                call()
+                    owners=owners, original=solver.assemble_outer):
+            # FB publishes after bulk compliance is available, inside assembly.
+            original(first)
             cap = history.ids.shape[2]
             count = int(solver.integration.status[0, 1])
             live = history.rows.numpy()[0, :count].astype(np.int64)
@@ -85,13 +104,13 @@ def check(analytic, area):
                                        rtol=2e-5, atol=2e-5)
             if not area:
                 assert np.isnan(history.data[0, 6:12].numpy()).all()
-                assert np.isnan(slots.response.numpy()[0][:, live]).all()
             births = int(history.control[0, 2])
             totals[0] += count
             totals[1] += births
             totals[2] += count - births
 
-        solver.refresh_calls = ((lambda c=compare: c(0),), (lambda c=compare: c(1),))
+        solver.refresh_outer = refresh
+        solver.assemble_outer = compare
     for _ in range(16):
         sim.step()
     assert all(value > 0 for value in totals), totals
@@ -102,6 +121,7 @@ def check(analytic, area):
 
 
 if __name__ == "__main__":
+    check_initial_overlap()
     for analytic in (False, True):
         for area in (False, True):
             check(analytic, area)

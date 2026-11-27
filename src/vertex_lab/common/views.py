@@ -1,28 +1,26 @@
 """Compile-time numerical buffer views and local arrays."""
 
-from math import prod
+import cutlass
+from cutlass import cute
 
 
-def local_arrays(count, shape=(3,), dtype="float32"):
-    """Separate local buffers, created at expansion time without a device loop."""
-    import tilelang.language.common as T
+@cute.jit
+def local_arrays(count, shape=(3,), dtype=cutlass.Float32):
+    """Separate row-major local buffers, created at expansion time."""
+    layout = cute.make_ordered_layout(shape, order=tuple(reversed(range(len(shape)))))
+    return tuple(cute.make_rmem_tensor(layout, dtype) for _ in range(count))
 
-    return tuple(T.alloc_local(shape, dtype) for _ in range(count))
 
-
+@cute.jit
 def view(buffer, shape, *, offset=None, dtype=None):
-    """A compile-time buffer view; preserve the caller's exact address expression."""
-    import tilelang.language.common as T
-
-    pointer = (
-        buffer.access_ptr("rw")
-        if offset is None
-        else buffer.access_ptr("rw", offset=offset)
-    )
-    return T.make_tensor(pointer, shape, dtype or buffer.dtype)
+    """A contiguous row-major view at the caller's element offset."""
+    pointer = buffer.iterator if offset is None else buffer.iterator + offset
+    if cutlass.const_expr(dtype is not None):
+        pointer = cute.recast_ptr(pointer, dtype=dtype)
+    layout = cute.make_ordered_layout(shape, order=tuple(reversed(range(len(shape)))))
+    return cute.make_tensor(pointer, layout)
 
 
+@cute.jit
 def leading_slice(buffer, index):
-    """Select a contiguous leading slice without packing or device work."""
-    shape = tuple(buffer.shape[1:])
-    return view(buffer, shape, offset=index * prod(shape))
+    return buffer[(index, *([None] * (cute.rank(buffer.shape) - 1)))]

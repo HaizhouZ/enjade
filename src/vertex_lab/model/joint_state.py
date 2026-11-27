@@ -1,9 +1,9 @@
 """Joint runtime state and constraint dispatch."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 import numpy as np
+import cuda.bindings.driver as cuda
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
 from vertex_lab.model.data import JointPhase
@@ -11,44 +11,29 @@ from vertex_lab.model.joints import KINDS
 from vertex_lab.model.mesh import incidence, tensor
 
 if TYPE_CHECKING:
-    from tvm.tirx import Buffer
     from vertex_lab.solver.data import AssemblyData, IntegrationData
     from vertex_lab.model.rigid_data import RigidBodyStateData
 
-class JointData:
+JointTensor = TypeVar("JointTensor")
+
+class JointData(Generic[JointTensor]):
     count: int
-    ids: gpu.Tensor | Buffer
-    frames: gpu.Tensor | Buffer
-    params: gpu.Tensor | Buffer
-    control: gpu.Tensor | Buffer
-    values: gpu.Tensor | Buffer
-    multiplier: gpu.Tensor | Buffer
-    cross: gpu.Tensor | Buffer | None
-    response: gpu.Tensor | Buffer
-    error: gpu.Tensor | Buffer
-    partial: gpu.Tensor | Buffer | None
-    offsets: gpu.Tensor | Buffer
-    entries: gpu.Tensor | Buffer
+    ids: JointTensor
+    frames: JointTensor
+    params: JointTensor
+    control: JointTensor
+    values: JointTensor
+    multiplier: JointTensor
+    cross: JointTensor
+    response: JointTensor
+    error: JointTensor
+    partial: JointTensor
+    offsets: JointTensor
+    entries: JointTensor
 
     @classmethod
-    def native_monitor(cls, worlds, joints, *, recording=False):
-        import tilelang.language as T
-
-        result = cls.__new__(cls)
-        if recording:
-            result.control = T.Tensor((worlds, joints, 5), "float32")
-            result.values = T.Tensor((worlds, joints, 3), "float32")
-            result.error = T.Tensor((worlds, joints, 12), "float32")
-        else:
-            result.response = T.Tensor((worlds, joints, 13), "float32")
-            result.multiplier = T.Tensor((worlds, joints, 12), "float32")
-            result.params = T.Tensor((worlds, joints, 3), "float32")
-        return result
-
-    @classmethod
-    def empty_topology(cls, bodies, rows, empty_offsets):
-        joints = cls.__new__(cls)
-        joints.cross = joints.partial = None
+    def empty_topology(cls, bodies, rows, empty_offsets) -> JointData[gpu.Tensor]:
+        joints = JointData[gpu.Tensor]()
         if bodies == 0:
             joints.entries = gpu.empty((0,), dtype=gpu.int32)
             joints.ids = joints.entries.view(0, 3)
@@ -59,47 +44,31 @@ class JointData:
             joints.entries = gpu.zeros((rows,), dtype=gpu.int32)
         return joints
 
-    @classmethod
-    def native_topology(cls, bodies, joints, entries, *, rows=None, dofs=6):
-        import tilelang.language as T
-
-        result = cls.__new__(cls)
-        result.ids = T.Tensor((joints, 3), "int32")
-        result.offsets = T.Tensor((bodies + 1,), "int32")
-        result.entries = T.Tensor((entries,), "int32")
-        if rows is not None:
-            result.cross = T.Tensor((1, joints, dofs, dofs), "float32")
-            result.partial = T.Tensor((1, rows, 27), "float32") if dofs == 6 else None
-        return result
-
 
 class JointAlgo:
-    data: JointData
-    rigid: RigidBodyStateData
-    integration: IntegrationData
-    assembly: AssemblyData
+    data: JointData[gpu.Tensor]
+    rigid: RigidBodyStateData[gpu.Tensor]
+    integration: IntegrationData[gpu.Tensor]
+    assembly: AssemblyData[gpu.Tensor]
     body_count: int
     body_dofs: int
     diagnostic: gpu.Tensor | None
 
-    begin: Callable[[], object]
-    begin_continue: Callable[[], object]
-    prepare: Callable[[], object]
-    dual: Callable[[], object]
-    commit: Callable[[], object]
 
     def __init__(
         self,
         model_worlds=None,
         *,
-        integration=None,
+        integration: IntegrationData[gpu.Tensor] | None = None,
         body_count=0,
         body_dofs=6,
-        rigid=None,
+        rigid: RigidBodyStateData[gpu.Tensor] | None = None,
     ):
         self.data = JointData()
         if model_worlds is None:
             return
+        if integration is None or rigid is None:
+            raise ValueError("Joint state requires integration and rigid state")
         self.rigid = rigid
         self.integration = integration
         self.body_count, self.body_dofs = body_count, body_dofs
@@ -159,9 +128,7 @@ class JointAlgo:
         )
         if affine:
             self.diagnostic = diagnostic = gpu.zeros((W, 3), dtype="int32")
-            programs().model.joint.bind_kernel_joint_state(
-                self, JointPhase.INITIALIZE.value, 12
-            )()
+            self._call_state(JointPhase.INITIALIZE, diagnostic)
             if diagnostic.numpy().any():
                 raise ValueError("Singular affine joint frame")
             self.diagnostic = None
@@ -174,8 +141,15 @@ class JointAlgo:
 
     def initialize(self, raw_frames):
         metadata = gpu.zeros(1, dtype=gpu.int32)
-        programs().model.joint.bind_kernel_initialize_6d(self)(
-            tensor(self.rigid.committed, "float32"), raw_frames, metadata
+        pose = tensor(self.rigid.committed, "float32")
+        ids, values = self.data.ids, self.data.values
+        programs().model.joint.initialize_6d(
+            pose.as_cute(2),
+            raw_frames.as_cute(3),
+            metadata.as_cute(0),
+            ids.as_cute(1),
+            values.as_cute(2),
+            cuda.CUstream(gpu.current_stream().cuda_stream),
         )
         if int(metadata.numpy()[0]):
             raise ValueError("Singular revolute joint frame")
@@ -183,20 +157,38 @@ class JointAlgo:
             self.data.ids[:, :2].contiguous(), self.body_count
         )
 
+    def _call_state(self, phase, diagnostic):
+
+        if phase in (JointPhase.INITIALIZE, JointPhase.BEGIN, JointPhase.BEGIN_CONTINUE):
+            pose = self.rigid.committed
+        elif phase in (JointPhase.PREPARE, JointPhase.DUAL):
+            pose = self.rigid.trial
+        else:
+            pose = self.rigid.anchor
+        data, state = self.data, self.integration
+        programs().model.joint.joint_state(phase.value, self.body_dofs)(
+            pose.as_cute(2), diagnostic.as_cute(1), data.ids.as_cute(1), data.frames.as_cute(3),
+            data.params.as_cute(2), data.values.as_cute(2), state.integers.as_cute(1),
+            state.scalars.as_cute(1), state.status.as_cute(1), data.error.as_cute(2),
+            data.multiplier.as_cute(2), data.control.as_cute(2), data.response.as_cute(2),
+            data.partial.as_cute(2), data.cross.as_cute(3),
+            cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
+
     def bind_assembly(self, assembly):
         self.assembly = assembly
-        kernels = programs().model.joint
-        stages = []
-        for phase in (
-            JointPhase.BEGIN,
-            JointPhase.PREPARE,
-            JointPhase.DUAL,
-            JointPhase.COMMIT,
-        ):
-            stages.append(
-                kernels.bind_kernel_joint_state(self, phase.value, self.body_dofs)
-            )
-        self.begin, self.prepare, self.dual, self.commit = stages
-        self.begin_continue = kernels.bind_kernel_joint_state(
-            self, JointPhase.BEGIN_CONTINUE.value, self.body_dofs
-        )
+
+    def begin(self):
+        self._call_state(JointPhase.BEGIN, self.assembly.diagnostic)
+
+    def begin_continue(self):
+        self._call_state(JointPhase.BEGIN_CONTINUE, self.assembly.diagnostic)
+
+    def prepare(self):
+        self._call_state(JointPhase.PREPARE, self.assembly.diagnostic)
+
+    def dual(self):
+        self._call_state(JointPhase.DUAL, self.assembly.diagnostic)
+
+    def commit(self):
+        self._call_state(JointPhase.COMMIT, self.assembly.diagnostic)

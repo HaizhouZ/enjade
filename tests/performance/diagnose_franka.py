@@ -57,7 +57,7 @@ def traced(kernel, *values):
     if (
         args.counts
         and not captured
-        and entry["operation"] == "contact.contact_identity.response_geometry_program"
+        and entry["operation"] == "contact.contact_identity.response_geometry"
     ):
         save(output.with_suffix(".geometry.npz"), entry, kernel.argument_names, values)
         captured = True

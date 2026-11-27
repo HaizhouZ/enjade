@@ -18,9 +18,9 @@ sys.path.insert(0, "src")
 class NoCompiler(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split(".")[0] == "torch":
-            # TVM FFI probes for an optional framework; model its absence.
+            # Keep optional framework imports unavailable.
             raise ImportError("Torch is unavailable")
-        if fullname.split(".")[0] in ("tilelang", "tvm"):
+        if fullname.split(".")[0] in ("tilelang", "tvm", "tvm_ffi"):
             raise AssertionError("Runtime imported compiler: " + fullname)
 
 
@@ -53,5 +53,5 @@ gpu.device_properties()
 subprocess.Popen = no_process
 sys.argv = sys.argv[2:]
 runpy.run_path(script, run_name="__main__")
-assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm") for n in sys.modules)
+assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm", "tvm_ffi") for n in sys.modules)
 print("PASS: compiler imports=0, subprocesses=0")

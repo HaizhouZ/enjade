@@ -64,7 +64,7 @@ def main():
             if inner is not None:
                 from vertex_lab.aot.dispatch import programs
                 solver.pcg.inner=inner
-                bound_solve=programs().solver.pcg.bind_kernel_pcg(solver.pcg,solver.assembly.data.body_dofs)
+                bound_solve=solver.pcg._solve
                 def measured_solve():
                     bound_solve()
                     if step_index==0:

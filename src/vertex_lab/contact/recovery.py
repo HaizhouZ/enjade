@@ -1,283 +1,353 @@
 """Recover contact forces from the completed, frozen primal linear system."""
+from __future__ import annotations
 
-from functools import partialmethod
-import tilelang.language.common as T
-from vertex_lab.aot.declarations import variants, export_methods
+from typing import Optional
+import cutlass
+from cutlass import cute
+from cutlass.runtime import make_fake_stream
+import cuda.bindings.driver as cuda
+from vertex_lab.aot.declarations import variants
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import dot, sym_index
 from vertex_lab.common.views import local_arrays
-from vertex_lab.contact.response import projected_force, project_recovered_force, normal_complementarity
+from vertex_lab.contact.response import projected_force, project_recovered_force
 from vertex_lab.contact.geometry import transform_point
-from vertex_lab.contact.data import ContactHistoryData
-from vertex_lab.assembly.data import PlaneStateData
-from vertex_lab.solver.data import IntegrationData, AssemblyData
-from vertex_lab.model.rigid_data import RigidBodyStateData
 
-W, N, NI, NF, C, P, B, S = T.dynamic("worlds n ni nf cap planes bodies nodes")
 CONFIGS = ((0, False), (6, False), (6, True), (12, False), (12, True))
 
-
-class ContactRecoveryAlgo:
-    def _native(self, dofs, analytic):
-        self._aot_prune_unused = True
-        self.integration = IntegrationData.native(
-            W, N, NF, ni=NI, scalars=True, status=True
-        )
-        self.integration.trial = T.Tensor((W, N, 3), "float32")
-        self.assembly = AssemblyData(displacement=T.Tensor((S, 3, W), "float32"))
-        self.history = ContactHistoryData.allocate(
-            W, C, 32 if analytic else 16, finish=True
-        )
-        self.inputs = T.Tensor((W, C, 20), "float32")
-        self.compliance = T.Tensor((W, C), "float32")
-        self.plane = PlaneStateData.native(W, N, P, analytic)
-        self.body = RigidBodyStateData.native_pose(
-            W, B, 12 if dofs == 12 else 7, trial=True, prior=True
-        )
-        self.body.mode = T.Tensor((B,), "int32")
-        self.body.points = T.Tensor((T.dynamic("proxies"), 3, W), "float32")
-        self.body.basis = T.Tensor((W, B, 12, 12), "float32")
-        self.area_weight = T.Tensor(
-            (T.dynamic("area_worlds"), T.dynamic("area_capacity")), "float32"
-        )
-
-    @partialmethod
-    @T.macro
-    def point_step(self, w, v, point, material, dofs, out):
-        soft = self.integration.integers[w, Field.soft_vertex_count] if dofs else N
-        for k in T.unroll(3):
-            out[k] = 0.0
-            if v < soft:
-                out[k] = self.assembly.displacement[v, k, w]
-            elif dofs:
-                body = self.integration.integers[
-                    w, self.integration.integers[w, Field.vertex_body] + v
-                ]
-                if self.body.mode[body] == 0:
-                    if dofs == 12:
-                        for j in T.unroll(12):
-                            coefficient = T.alloc_var(
-                                "float32", init=self.body.basis[w, body, k, j]
+@cute.jit
+def _point_step(w, v, point, material, dofs: cutlass.Constexpr, out, integers: cute.Tensor, trial: cute.Tensor, displacement: cute.Tensor, body_mode: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_basis: Optional[cute.Tensor]):
+    soft = cute.size(trial, mode=[1])
+    if cutlass.const_expr(dofs != 0):
+        assert body_mode is not None and body_trial is not None
+        soft = cutlass.Int32(integers[w, Field.soft_vertex_count])
+    if cutlass.const_expr(dofs == 12):
+        assert body_basis is not None
+    for k in cutlass.range_constexpr(3):
+        out[k] = 0.0
+    if v < soft:
+        for k in cutlass.range_constexpr(3):
+            out[k] = cutlass.Float32(displacement[v, k, w])
+    elif cutlass.const_expr(dofs != 0):
+        assert body_mode is not None and body_trial is not None
+        body = cutlass.Int32(integers[
+            w, cutlass.Int32(integers[w, Field.vertex_body]) + v
+        ])
+        if cutlass.Int32(body_mode[body]) == 0:
+            if cutlass.const_expr(dofs == 12):
+                assert body_basis is not None
+                for k in cutlass.range_constexpr(3):
+                    for j in cutlass.range_constexpr(12):
+                        coefficient = cutlass.Float32(body_basis[w, body, k, j])
+                        for axis in cutlass.range_constexpr(3):
+                            coefficient += (
+                                cutlass.Float32(body_basis[w, body, 3 + 3 * axis + k, j])
+                                * material[axis]
                             )
-                            for axis in T.unroll(3):
-                                coefficient += (
-                                    self.body.basis[w, body, 3 + 3 * axis + k, j]
-                                    * material[axis]
-                                )
-                            out[k] += (
-                                coefficient
-                                * self.assembly.displacement[
-                                    soft + 4 * body + j // 3, j % 3, w
-                                ]
-                            )
-                    else:
-                        a, b = (k + 1) % 3, (k + 2) % 3
-                        out[k] = (
-                            self.assembly.displacement[soft + 2 * body, k, w]
-                            + self.assembly.displacement[soft + 2 * body + 1, a, w]
-                            * (point[b] - self.body.trial[w, body, b])
-                            - self.assembly.displacement[soft + 2 * body + 1, b, w]
-                            * (point[a] - self.body.trial[w, body, a])
+                        out[k] += (
+                            coefficient
+                            * displacement[soft + 4 * body + j // 3, j % 3, w]
                         )
-
-    @variants(*CONFIGS, state=_native, bind=True, selected=True)
-    def mesh(self, dofs, analytic):
-        jobs = T.min(T.ceildiv(C, 128), T.max(8, 128 // W))
-        with T.Kernel(jobs, W, threads=128) as (block, w):
-            for chunk in T.serial(
-                T.ceildiv(T.min(self.integration.status[w, 1], C), jobs * 128)
-            ):
-                for lane in T.Parallel(128):
-                    row = (chunk * jobs + block) * 128 + lane
-                    if row < T.min(self.integration.status[w, 1], C):
-                        slot = self.history.rows[w, row]
-                        if slot >= 0:
-                            delta, force, normal, point, material, step = local_arrays(
-                                6
-                            )
-                            soft = (
-                                self.integration.integers[w, Field.soft_vertex_count]
-                                if dofs
-                                else N
-                            )
-                            for k in T.unroll(3):
-                                delta[k] = 0.0
-                                normal[k] = self.history.state[w, slot, 4 + k]
-                            depth = T.alloc_var("float32", init=self.history.data[w, 15, slot])
-                            for corner in T.unroll(4):
-                                v = T.reinterpret(self.inputs[w, slot, corner], "int32")
-                                if v >= 0:
-                                    for k in T.unroll(3):
-                                        point[k] = self.integration.trial[w, v, k]
-                                        material[k] = 0.0
-                                    if dofs:
-                                        if v >= soft:
-                                            for k in T.unroll(3):
-                                                material[k] = self.body.points[
-                                                    v - soft, k, w
-                                                ]
-                                        if analytic:
-                                            owner = (
-                                                T.int32(
-                                                    self.history.data[
-                                                        w, 16 + corner, slot
-                                                    ]
-                                                )
-                                                - 1
-                                            )
-                                            if owner >= 0:
-                                                for k in T.unroll(3):
-                                                    material[k] = self.history.data[
-                                                        w, 20 + 3 * corner + k, slot
-                                                    ]
-                                                transform_point(
-                                                    self.body.trial,
-                                                    w,
-                                                    owner,
-                                                    material,
-                                                    point,
-                                                    dofs == 12,
-                                                )
-                                    depth -= self.inputs[w, slot, 4 + corner] * dot(normal, point)
-                                    self.point_step(w, v, point, material, dofs, step)
-                                    for k in T.unroll(3):
-                                        delta[k] += (
-                                            self.inputs[w, slot, 4 + corner] * step[k]
-                                        )
-                            for k in T.unroll(3):
-                                force[k] = self.inputs[w, slot, 8 + k]
-                                for j in T.unroll(3):
-                                    force[k] -= (
-                                        self.inputs[w, slot, 11 + sym_index(k, j, 3)]
-                                        * delta[j]
-                                    )
-                            project_recovered_force(
-                                normal, self.history.data[w, 12, slot], force
-                            )
-                            for k in T.unroll(3):
-                                value = T.alloc_var("float32")
-                                value = force[k]
-                                if (
-                                    self.integration.integers[
-                                        w, Field.contact_area_enabled
-                                    ]
-                                    != 0
-                                ):
-                                    value = value / T.max(
-                                        self.area_weight[w, slot], 1e-30
-                                    )
-                                self.inputs[w, slot, 17 + k] = value
-
-    @variants(*CONFIGS, state=_native, bind=True, selected=True)
-    def planes(self, dofs, analytic):
-        with T.Kernel(T.ceildiv(N, 128), W, threads=128) as (block, w):
-            for lane in T.Parallel(128):
-                v = block * 128 + lane
-                if v < N:
-                    soft = (
-                        self.integration.integers[w, Field.soft_vertex_count]
-                        if dofs
-                        else N
+            else:
+                for k in cutlass.range_constexpr(3):
+                    a, b = (k + 1) % 3, (k + 2) % 3
+                    out[k] = (
+                        cutlass.Float32(displacement[soft + 2 * body, k, w])
+                        + cutlass.Float32(displacement[soft + 2 * body + 1, a, w])
+                        * (point[b] - body_trial[w, body, b])
+                        - cutlass.Float32(displacement[soft + 2 * body + 1, b, w])
+                        * (point[a] - body_trial[w, body, a])
                     )
-                    for p in T.serial(P):
-                        if self.plane.active[p, v, w] != 0:
-                            (
-                                normal,
-                                point,
-                                previous,
-                                material,
-                                step,
-                                lam,
-                                slip,
-                                force,
-                            ) = local_arrays(8)
-                            for k in T.unroll(3):
-                                normal[k] = self.plane.table[w, p, k]
-                                point[k] = self.integration.trial[w, v, k]
-                                previous[k] = self.integration.scalars[
-                                    w,
-                                    self.integration.integers[w, Field.old_q]
-                                    + 3 * v
-                                    + k,
-                                ]
-                                material[k] = 0.0
-                                lam[k] = self.plane.state[p, v, k, w]
-                            if dofs:
-                                if v >= soft:
-                                    for k in T.unroll(3):
-                                        material[k] = self.body.points[v - soft, k, w]
-                                    if analytic:
-                                        if self.plane.state[p, v, 7, w] > 0:
-                                            body = self.integration.integers[
-                                                w,
-                                                self.integration.integers[
-                                                    w, Field.vertex_body
-                                                ]
-                                                + v,
-                                            ]
-                                            for k in T.unroll(3):
-                                                material[k] = self.plane.state[
-                                                    p, v, 4 + k, w
-                                                ]
-                                            transform_point(
-                                                self.body.trial,
-                                                w,
-                                                body,
-                                                material,
-                                                point,
-                                                dofs == 12,
-                                            )
-                                            transform_point(
-                                                self.body.prior,
-                                                w,
-                                                body,
-                                                material,
-                                                previous,
-                                                dofs == 12,
-                                            )
-                            self.point_step(w, v, point, material, dofs, step)
-                            for k in T.unroll(3):
-                                slip[k] = point[k] - previous[k]
-                            kn = self.plane.state[p, v, 3, w]
-                            mu = self.plane.table[w, p, 8]
-                            depth = (self.plane.table[w, p, 3] + self.integration.scalars[w, self.integration.integers[w, Field.collision_thickness] + v]) - dot(normal, point)
-                            area = T.alloc_var("float32", init=1.0)
-                            if self.integration.integers[w, Field.contact_area_enabled] != 0:
-                                area = self.integration.scalars[w, self.integration.integers[w, Field.contact_area] + v]
-                            st = T.alloc_local((2,), "float32")
-                            hessian = T.alloc_local((3,3), "float32")
-                            for j in T.unroll(2):
-                                st[j] = area*self.plane.tangent_compliance[p,v,j,w]
-                            fn, ns, tangent, response_k = projected_force(
-                                normal,
-                                slip,
-                                lam,
-                                depth,
-                                self.plane.table[w, p, 10] * self.plane.depth[p, v, w],
-                                kn,
-                                mu,
-                                force,
-                                self.integration.integers[w, Field.contact_normal_form],
-                                area * self.plane.compliance[p, v, w],
-                                st, hessian,
-                            )
-                            active = fn > 0
-                            eta = T.if_then_else(
-                                active and ns < 0, self.plane.table[w, p, 9], 0.0
-                            )
-                            normal_k = T.if_then_else(self.integration.integers[w, Field.contact_normal_form] != 0 or active, response_k, 0.0) + eta
-                            nd = dot(normal, step)
-                            for k in T.unroll(3):
-                                force[k] -= (
-                                    eta * ns * normal[k]
-                                    + eta * nd * normal[k]
+
+
+@cute.kernel
+def _mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute.Tensor, trial: cute.Tensor, displacement: cute.Tensor, status: cute.Tensor, history_rows: cute.Tensor, history_state: cute.Tensor, history_data: cute.Tensor, inputs: cute.Tensor, area_weight: cute.Tensor, body_mode: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_basis: Optional[cute.Tensor]):
+    jobs = min(cute.ceil_div(cute.size(history_rows, mode=[1]), 128), max(8, 128 // cute.size(status, mode=[0])))
+    if cutlass.const_expr(dofs != 0):
+        assert body_points is not None and body_mode is not None and body_trial is not None
+    block = cute.arch.block_idx()[0]
+    w = cute.arch.block_idx()[1]
+    for chunk in cutlass.range(
+        cute.ceil_div(min(cutlass.Int32(status[w, 1]), cute.size(history_rows, mode=[1])), jobs * 128)
+    ):
+        lane = cute.arch.thread_idx()[0]
+        row = (chunk * jobs + block) * 128 + lane
+        if row < min(cutlass.Int32(status[w, 1]), cute.size(history_rows, mode=[1])):
+            slot = cutlass.Int32(history_rows[w, row])
+            if slot >= 0:
+                delta, force, normal, point, material, step = local_arrays(
+                    6
+                )
+                soft = cute.size(trial, mode=[1])
+                if cutlass.const_expr(dofs != 0):
+                    soft = cutlass.Int32(integers[w, Field.soft_vertex_count])
+                for k in cutlass.range_constexpr(3):
+                    delta[k] = 0.0
+                    normal[k] = history_state[w, slot, 4 + k]
+                depth = cutlass.Float32(history_data[w, 15, slot])
+                for corner in cutlass.range_constexpr(4):
+                    v = (cutlass.Float32(inputs[w, slot, corner])).bitcast(cutlass.Int32)
+                    if v >= 0:
+                        for k in cutlass.range_constexpr(3):
+                            point[k] = cutlass.Float32(trial[w, v, k])
+                            material[k] = 0.0
+                        if cutlass.const_expr(dofs != 0):
+                            if v >= soft:
+                                assert body_points is not None
+                                for k in cutlass.range_constexpr(3):
+                                    material[k] = body_points[
+                                        v - soft, k, w
+                                    ]
+                            if cutlass.const_expr(analytic):
+                                owner = (
+                                    cutlass.Int32(
+                                        history_data[
+                                            w, 16 + corner, slot
+                                        ]
+                                    )
+                                    - 1
                                 )
-                            for k in T.unroll(3):
-                                for j in T.unroll(3):
-                                    force[k] -= hessian[k,j]*step[j]
-                            recovered_normal = project_recovered_force(normal, mu, force)
-                            for k in T.unroll(3):
-                                self.plane.recovered[p, v, k, w] = force[k]
+                                if owner >= 0:
+                                    for k in cutlass.range_constexpr(3):
+                                        material[k] = history_data[
+                                            w, 20 + 3 * corner + k, slot
+                                        ]
+                                    transform_point(
+                                        body_trial,
+                                        w,
+                                        owner,
+                                        material,
+                                        point,
+                                        dofs == 12,
+                                    )
+                        depth -= cutlass.Float32(inputs[w, slot, 4 + corner]) * dot(normal, point)
+                        _point_step(w, v, point, material, dofs, step, integers, trial, displacement, body_mode, body_trial, body_basis)
+                        for k in cutlass.range_constexpr(3):
+                            delta[k] += (
+                                cutlass.Float32(inputs[w, slot, 4 + corner]) * step[k]
+                            )
+                for k in cutlass.range_constexpr(3):
+                    force[k] = cutlass.Float32(inputs[w, slot, 8 + k])
+                    for j in cutlass.range_constexpr(3):
+                        force[k] -= (
+                            inputs[w, slot, 11 + sym_index(k, j, 3)]
+                            * delta[j]
+                        )
+                project_recovered_force(
+                    normal, history_data[w, 12, slot], force
+                )
+                for k in cutlass.range_constexpr(3):
+                    value = cutlass.Float32(0)
+                    value = force[k]
+                    if (
+                        integers[
+                            w, Field.contact_area_enabled
+                        ]
+                        != 0
+                    ):
+                        value = value / max(
+                            cutlass.Float32(area_weight[w, slot]), 1e-30
+                        )
+                    inputs[w, slot, 17 + k] = value
 
 
-globals().update(export_methods(ContactRecoveryAlgo))
+@cute.kernel
+def _planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute.Tensor, trial: cute.Tensor, displacement: cute.Tensor, scalars: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_compliance: cute.Tensor, plane_tangent: cute.Tensor, plane_recovered: cute.Tensor, body_mode: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_basis: Optional[cute.Tensor], body_prior: Optional[cute.Tensor]):
+    if cutlass.const_expr(dofs != 0):
+        assert body_points is not None and body_mode is not None and body_trial is not None
+    if cutlass.const_expr(analytic):
+        assert body_prior is not None
+    block = cute.arch.block_idx()[0]
+    w = cute.arch.block_idx()[1]
+    lane = cute.arch.thread_idx()[0]
+    v = block * 128 + lane
+    if v < cute.size(trial, mode=[1]):
+        soft = cute.size(trial, mode=[1])
+        if cutlass.const_expr(dofs != 0):
+            soft = cutlass.Int32(integers[w, Field.soft_vertex_count])
+        for p in cutlass.range(cute.size(plane_table, mode=[1])):
+            if plane_active[p, v, w] != 0:
+                (
+                    normal,
+                    point,
+                    previous,
+                    material,
+                    step,
+                    lam,
+                    slip,
+                    force,
+                ) = local_arrays(8)
+                for k in cutlass.range_constexpr(3):
+                    normal[k] = plane_table[w, p, k]
+                    point[k] = cutlass.Float32(trial[w, v, k])
+                    previous[k] = scalars[
+                        w,
+                        integers[w, Field.old_q]
+                        + 3 * v
+                        + k,
+                    ]
+                    material[k] = 0.0
+                    lam[k] = plane_state[p, v, k, w]
+                if cutlass.const_expr(dofs != 0):
+                    if v >= soft:
+                        assert body_points is not None
+                        for k in cutlass.range_constexpr(3):
+                            material[k] = cutlass.Float32(body_points[v - soft, k, w])
+                        if cutlass.const_expr(analytic):
+                            if cutlass.Float32(plane_state[p, v, 7, w]) > 0:
+                                body = integers[
+                                    w,
+                                    integers[
+                                        w, Field.vertex_body
+                                    ]
+                                    + v,
+                                ]
+                                for k in cutlass.range_constexpr(3):
+                                    material[k] = plane_state[
+                                        p, v, 4 + k, w
+                                    ]
+                                transform_point(
+                                    body_trial,
+                                    w,
+                                    body,
+                                    material,
+                                    point,
+                                    dofs == 12,
+                                )
+                                transform_point(
+                                    body_prior,
+                                    w,
+                                    body,
+                                    material,
+                                    previous,
+                                    dofs == 12,
+                                )
+                _point_step(w, v, point, material, dofs, step, integers, trial, displacement, body_mode, body_trial, body_basis)
+                for k in cutlass.range_constexpr(3):
+                    slip[k] = point[k] - previous[k]
+
+                mu = cutlass.Float32(plane_table[w, p, 8])
+                depth = (cutlass.Float32(plane_table[w, p, 3]) + cutlass.Float32(scalars[w, cutlass.Int32(integers[w, Field.collision_thickness]) + v])) - dot(normal, point)
+                area = cutlass.Float32(1.0)
+                if integers[w, Field.contact_area_enabled] != 0:
+                    area = scalars[w, integers[w, Field.contact_area] + v]
+                st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+                hessian = cute.make_rmem_tensor(cute.make_layout((3,3)), cutlass.Float32)
+                for j in cutlass.range_constexpr(2):
+                    st[j] = area * cutlass.Float32(plane_tangent[p,v,j,w])
+                fn, ns = projected_force(
+                    normal,
+                    slip,
+                    lam,
+                    depth,
+                    mu,
+                    force,
+                    integers[w, Field.contact_normal_form],
+                    area * cutlass.Float32(plane_compliance[p, v, w]),
+                    st, hessian,
+                )
+                active = fn > 0
+                eta = cutlass.Float32(0.0)
+                if active and ns < 0:
+                    eta = cutlass.Float32(plane_table[w, p, 9])
+                nd = dot(normal, step)
+                for k in cutlass.range_constexpr(3):
+                    force[k] -= (
+                        eta * ns * normal[k]
+                        + eta * nd * normal[k]
+                    )
+                for k in cutlass.range_constexpr(3):
+                    for j in cutlass.range_constexpr(3):
+                        force[k] -= hessian[k,j]*step[j]
+                project_recovered_force(normal, mu, force)
+                for k in cutlass.range_constexpr(3):
+                    plane_recovered[p, v, k, w] = force[k]
+
+
+@variants(*CONFIGS)
+@cute.jit
+def mesh(
+    dofs: cutlass.Constexpr,
+    analytic: cutlass.Constexpr,
+    integers: cute.Tensor,
+    trial: cute.Tensor,
+    displacement: cute.Tensor,
+    status: cute.Tensor,
+    history_rows: cute.Tensor,
+    history_state: cute.Tensor,
+    history_data: cute.Tensor,
+    inputs: cute.Tensor,
+    area_weight: cute.Tensor,
+    body_mode: Optional[cute.Tensor],
+    body_trial: Optional[cute.Tensor],
+    body_points: Optional[cute.Tensor],
+    body_basis: Optional[cute.Tensor],
+    stream: cuda.CUstream,
+):
+    if cute.size(status, mode=[0]) > 0 and cute.size(history_rows, mode=[1]) > 0:
+        _mesh(dofs, analytic, integers, trial, displacement, status, history_rows, history_state, history_data, inputs, area_weight, body_mode, body_trial, body_points, body_basis).launch(grid=[min(cute.ceil_div(cute.size(history_rows, mode=[1]), 128), max(8, 128 // cute.size(status, mode=[0]))), cute.size(status, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+
+@variants(*CONFIGS)
+@cute.jit
+def planes(
+    dofs: cutlass.Constexpr,
+    analytic: cutlass.Constexpr,
+    integers: cute.Tensor,
+    trial: cute.Tensor,
+    displacement: cute.Tensor,
+    scalars: cute.Tensor,
+    plane_table: cute.Tensor,
+    plane_active: cute.Tensor,
+    plane_state: cute.Tensor,
+    plane_depth: cute.Tensor,
+    plane_compliance: cute.Tensor,
+    plane_tangent: cute.Tensor,
+    plane_recovered: cute.Tensor,
+    body_mode: Optional[cute.Tensor],
+    body_trial: Optional[cute.Tensor],
+    body_points: Optional[cute.Tensor],
+    body_basis: Optional[cute.Tensor],
+    body_prior: Optional[cute.Tensor],
+    stream: cuda.CUstream,
+):
+    if cute.size(trial, mode=[0]) > 0 and cute.size(trial, mode=[1]) > 0:
+        _planes(dofs, analytic, integers, trial, displacement, scalars, plane_table, plane_active, plane_state, plane_depth, plane_compliance, plane_tangent, plane_recovered, body_mode, body_trial, body_points, body_basis, body_prior).launch(grid=[cute.ceil_div(cute.size(trial, mode=[1]), 128), cute.size(trial, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+
+def aot_exports():
+    for function in (mesh, planes):
+        for choices in function.aot_choices:
+            suffix = "_".join(str(choice).lower() for choice in choices)
+            yield function, choices, "contact_recovery_" + function.__name__ + "_" + suffix
+
+
+def aot_arguments(function, choices):
+    import inspect
+    from typing import get_args
+    int_names = {"integers", "status", "history_rows", "plane_active", "body_mode"}
+    ranks = {
+        "mesh": {'body_mode': 1, 'body_trial': 3, 'body_points': 3, 'body_basis': 4, 'integers': 2, 'trial': 3, 'displacement': 3, 'status': 2, 'history_rows': 2, 'history_state': 3, 'history_data': 3, 'inputs': 3, 'area_weight': 2},
+        "planes": {'body_mode': 1, 'body_trial': 3, 'body_points': 3, 'body_basis': 4, 'body_prior': 3, 'integers': 2, 'trial': 3, 'displacement': 3, 'scalars': 2, 'plane_table': 3, 'plane_active': 3, 'plane_state': 4, 'plane_depth': 3, 'plane_compliance': 3, 'plane_tangent': 4, 'plane_recovered': 4},
+    }
+    values = list(choices)
+    for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
+        annotation = parameter.annotation
+        members = get_args(annotation)
+        if type(None) in members:
+            needed = (choices[0] == 12 if name == "body_basis"
+                      else choices[1] if name == "body_prior" else choices[0] != 0)
+            if not needed:
+                values.append(None)
+                continue
+            annotation, = (member for member in members if member is not type(None))
+        if annotation is cute.Tensor:
+            rank = ranks[function.__name__][name]
+            dtype = cutlass.Int32 if name in int_names else cutlass.Float32
+            values.append(cute.runtime.make_fake_tensor(
+                dtype, tuple(cute.sym_int32() for _ in range(rank)),
+                tuple(cute.sym_int64() if i < rank - 1 else 1 for i in range(rank)),
+            ))
+        elif annotation is cuda.CUstream:
+            values.append(make_fake_stream())
+        else:
+            raise TypeError(f"Unsupported recovery argument: {function.__name__}.{name}")
+    return tuple(values)

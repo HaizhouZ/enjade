@@ -164,12 +164,14 @@ def main():
     owner.data.partial = partial
     owner.rigid = RigidBodyStateData()
     owner.rigid.committed = owner.rigid.trial = owner.rigid.anchor = poses
-    owner.integration = IntegrationData(
-        integers=rt.zeros((W, 64), dtype=rt.int32), scalars=F, status=status
-    )
-    owner.assembly = AssemblyData(diagnostic=diag)
-    kernels = programs().model.joint
-    kernels.bind_kernel_joint_state(owner, JointPhase.PREPARE.value, 6)()
+    owner.integration = IntegrationData()
+    owner.integration.integers = rt.zeros((W, 64), dtype=rt.int32)
+    owner.integration.scalars = F
+    owner.integration.status = status
+    owner.assembly = AssemblyData()
+    owner.assembly.diagnostic = diag
+    owner.body_dofs = 6
+    owner._call_state(JointPhase.PREPARE, diag)
     assert not diag.numpy().any()
     p = rng.normal(size=(12, W)).astype(np.float32)
     gpu_response = response.numpy()
@@ -212,7 +214,7 @@ def main():
                 reconstructed @ p[:, wi], H @ p[:, wi], rtol=1e-4, atol=0.03
             )
     for phase in (JointPhase.BEGIN, JointPhase.DUAL, JointPhase.COMMIT):
-        kernels.bind_kernel_joint_state(owner, phase.value, 6)()
+        owner._call_state(phase, diag)
     assert not diag.numpy().any()
     for wi in range(W):
         for ji, j in enumerate(joints):
