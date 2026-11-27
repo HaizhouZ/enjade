@@ -157,24 +157,3 @@ def trace_natural(sim, ctrl, reference, last_frame, out, friction_window=None, f
         (out/'friction.json').write_text(json.dumps(dict(window=friction_window,finger=friction_pad,rows=changed,
             top120_mm=float(points[120,:,2].max()*1000),top180_mm=float(points[180,:,2].max()*1000),
             drift_mm=drift,completed=status["completed"]),indent=2))
-
-
-
-def omit_response_keys(solver, keys):
-    """Omit the specified physical feature keys once, before native slot publication."""
-    history = solver.contact.history
-    cap = history.response_geometry.shape[1]
-    heads = history.response_heads[0]
-    count = int(heads[4*cap:4*cap+1].item())
-    assert 0 <= count <= cap
-    order = heads[3*cap:3*cap+count].numpy()
-    packed = heads[:2*cap].numpy().reshape(-1,2)
-    skip = np.array([tuple(row) in keys for row in packed[order]], dtype=bool)
-    found = {tuple(row) for row in packed[order[skip]]}
-    if found != keys:
-        raise ValueError(f"Missing diagnostic row keys: {keys-found}")
-    remaining = order[~skip]
-    if len(remaining):
-        heads[3*cap:3*cap+len(remaining)].copy_(remaining)
-    heads[4*cap:4*cap+1].fill_(len(remaining))
-    return dict(input_count=count,omitted=int(skip.sum()),remaining=len(remaining))

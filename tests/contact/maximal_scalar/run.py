@@ -104,14 +104,6 @@ def main():
                         help='Trace the first 300 frames with the indicated last acceptance')
     parser.add_argument('--include-jacobi-hybrid', action='store_true',
                         help='Pair Jacobi DAT intermediate accepts with either final dual objective')
-    parser.add_argument('--trace-right-closure', action='store_true', help='Trace pad friction and cloth transport during closure')
-    parser.add_argument('--left-response-check', choices=('keep','omit','omit-z','only-z','omit-force','omit-stiffness'), help='Test left-pad mesh support at frames 93..96 during the price audit')
-    parser.add_argument('--crossing-rhs', choices=('keep','membrane','bend','plane','plane-xy','plane-z','plane-84-xy','mesh','inertia'), help='Remove one cloth RHS term only from the first PCG direction of frame 98')
-    parser.add_argument('--replay-closure-controls', type=Path, help='Apply the recorded nine joint commands from frames 90 through 105 after native control')
-    parser.add_argument('--trace-price-mechanism', action='store_true', help='Record objective and accepted components of the pulse, through frame 105')
-    parser.add_argument('--closure-price-pulse', choices=('mm','alpha','cloth-mm','rigid-mm'), help='Use this price for just the first frame after the specified switch, then restore the original')
-    parser.add_argument('--switch-closure-after', type=int, help='Switch only spatial pricing after this committed frame')
-    parser.add_argument('--trace-left-closure', action='store_true', help='Record left pad/cloth contact normals and the six closure proposals')
     parser.add_argument('--from-start-grasp', choices=('mm','alpha','jacobi-mm','jacobi-alpha'),
                         help='Run this acceptance route from the initial scene through first transport')
     parser.add_argument('--compare-grasp-slip', choices=('alpha','mm','mm-to-alpha'),
@@ -146,64 +138,15 @@ def main():
     parser.add_argument('--table-force-effort', action='store_true', help='Apply the vertical wrench at the left leading edge')
     parser.add_argument('--table-force-n', type=float, help='Left finger table-normal force during closure; zero replays the control')
     parser.add_argument('--clearance-case', choices=('native','cloth-aside','cloth-aside-raised-arm','hold-before-crossing','smaller-mesh-radius','smaller-plane-radius'))
-    parser.add_argument('--finger-pulse-n', type=float, help='One frame of extra inward effort after the verified prefix')
     parser.add_argument('--finger-preload-n', type=float, default=0.0,
                         help='Extra PD effort per finger at full closure in the complete spatial fold')
     parser.add_argument('--trace-first-grasp',type=Path,metavar='TRAJECTORY')
-    parser.add_argument('--switch-grasp-at', type=int, metavar='FRAME')
-    parser.add_argument('--scalar-prefix', action='store_true')
-    parser.add_argument('--prefix-reference', type=Path, metavar='TRAJECTORY')
-    parser.add_argument('--dat-row-replay', type=int, choices=range(-1,6), metavar='CALL',
-                        help='Dump the native DAT rows (-1) or replace exactly one call by scalar from the same spatial prefix')
-    parser.add_argument('--spatial-calls', nargs='*', type=int, choices=range(6),
-                        help='Use spatial DAT at only these calls of the next frame, then resume scalar DAT')
     parser.add_argument('--trace-pads-until',type=int,metavar='FRAME',help='Record each outer of a first-grasp call crossover through this frame')
     parser.add_argument('--friction-pad', choices=('right','left'), default='right', help='Finger to change during the diagnostic friction window')
     parser.add_argument('--pad-friction-window', nargs=3, type=float, metavar=('FIRST','LAST','MU'))
-    parser.add_argument('--edge-heights-from', type=Path, metavar='TRAJECTORY',
-                        help='Copy only the outer two cloth rows in z after the recorded prefix, then replay')
-    parser.add_argument('--edge-columns', choices=('all','near','far'), default='all',
-                        help='Use columns 0..4, their complement, or all columns in the two free rows')
-    parser.add_argument('--cloth-floor-delta', type=Path, help='Recorded change to the vertical cloth/table diagonal for one outer')
-    parser.add_argument('--edge-audit', choices=('native','direct','direct4','holdz4','holdxy4','holdz2','settle','continue','raise4','swap-dat','cloth-floor2','cloth-floor4','unload-window','unload-frame','unload-control'), help='Audit the five assembled outer solves of the frame after the verified prefix')
-    parser.add_argument('--direct-grasp', choices=('native','scalar','spatial','unclipped','unclipped-frame'), help='Replay the target frame with full sparse LU from outer 2; native is the matched control')
-    parser.add_argument('--spatial-points',type=int,nargs='*',metavar='VERTEX',
-        help='Limit the single spatial acceptance to these soft vertices, using the verified scalar publication elsewhere')
-    parser.add_argument('--spatial-axis',choices=('all','x','y','none'),default='all',help='Use only this component of the selected point publication')
-    parser.add_argument('--scalar-call-reference',type=Path,metavar='ACCEPTS')
-    parser.add_argument('--omit-response-keys',type=Path,metavar='JSON',help='Diagnostic omission before native publication in one traced frame and outer')
     args=parser.parse_args()
-    if sum(bool(v) for v in (args.crossing_rhs,args.replay_closure_controls,args.left_response_check))>1:
-        parser.error('select one closure intervention')
-    if (args.replay_closure_controls or args.crossing_rhs) and not args.trace_price_mechanism:
-        parser.error('--replay-closure-controls requires a price mechanism capture')
-    if args.left_response_check and not args.trace_price_mechanism:
-        parser.error('--left-response-check requires a price mechanism capture')
-    if args.trace_price_mechanism and not (args.closure_price_pulse and args.switch_closure_after==88):
-        parser.error('Price mechanism capture requires a single price pulse after frame 88')
-    if args.closure_price_pulse and args.switch_closure_after is None:
-        parser.error('--closure-price-pulse needs --switch-closure-after')
-    if args.switch_closure_after is not None and not (args.trace_right_closure and 80 <= args.switch_closure_after < 145):
-        parser.error('--switch-closure-after requires a right closure trace and a committed frame in 80..144')
-    if (args.trace_right_closure or args.trace_left_closure) and args.from_start_grasp not in ('alpha', 'mm'):
-        parser.error('--trace-left-closure requires a from-start full dual run')
     if args.from_start_grasp:
-        flags = ['--trace-left-closure'] if args.trace_left_closure else []
-        if args.trace_right_closure:
-            flags += ['--trace-right-closure']
-        if args.switch_closure_after is not None:
-            flags += ['--switch-closure-after', str(args.switch_closure_after)]
-        if args.crossing_rhs:
-            flags += ['--crossing-rhs', args.crossing_rhs]
-        if args.replay_closure_controls:
-            flags += ['--replay-closure-controls',str(args.replay_closure_controls)]
-        if args.left_response_check:
-            flags += ['--left-response-check',args.left_response_check]
-        if args.trace_price_mechanism:
-            flags += ['--trace-price-mechanism']
-        if args.closure_price_pulse:
-            flags += ['--closure-price-pulse', args.closure_price_pulse]
-        if args != parser.parse_args(['--output', str(args.output), '--from-start-grasp', args.from_start_grasp, *flags]):
+        if args != parser.parse_args(['--output', str(args.output), '--from-start-grasp', args.from_start_grasp]):
             parser.error('--from-start-grasp takes only the route and --output')
         args.tilted_mm_first_grasp = 'unit'
         args.include_jacobi_hybrid = args.from_start_grasp.startswith('jacobi-')
@@ -272,25 +215,17 @@ def main():
     if args.table_force_effort and args.table_force_n is None:
         parser.error("The vertical effort requires a table force setpoint")
     if args.table_force_n is not None and (not np.isfinite(args.table_force_n) or args.table_force_n<0 or
-            not args.velocity or args.frames not in (180,1260) or args.finger_preload_n or args.switch_grasp_at
+            not args.velocity or args.frames not in (180,1260) or args.finger_preload_n
             or args.trace_first_grasp or args.clearance_case or args.tie_cloth or args.tie_rigid):
         parser.error('Table force uses the zero-preload spatial run of 180 or 1260 frames')
-    if args.clearance_case and (not args.velocity or args.frames != 150 or args.switch_grasp_at
+    if args.clearance_case and (not args.velocity or args.frames != 150
                                 or args.trace_first_grasp or args.finger_preload_n):
         parser.error('The floor clearance diagnostic uses --velocity --frames 150 without preload')
-    if args.finger_pulse_n is not None and (
-        not np.isfinite(args.finger_pulse_n) or args.finger_pulse_n < 0 or args.scalar_prefix
-        or not args.switch_grasp_at or args.finger_preload_n or args.edge_audit or args.direct_grasp
-        or args.edge_heights_from or args.dat_row_replay is not None or args.spatial_calls is not None
-    ):
-        parser.error('The finger pulse requires a plain spatial prefix and nonnegative inward effort')
     if not np.isfinite(args.finger_preload_n) or args.finger_preload_n < 0:
         parser.error('Finger preload must be finite and nonnegative')
     if args.finger_preload_n and (args.frozen or args.control or args.frames != 1260
-                                 or args.switch_grasp_at or args.trace_first_grasp):
+                                 or args.trace_first_grasp):
         parser.error('Finger preload requires a complete scalar or spatial fold')
-    if args.dat_row_replay is not None and (not args.switch_grasp_at or args.scalar_prefix or args.edge_audit or args.spatial_calls is not None or args.direct_grasp or args.edge_heights_from):
-        parser.error('Row replay requires an unmodified spatial prefix')
     if args.friction_pad == 'left' and not args.pad_friction_window:
         parser.error('Finger selection requires a diagnostic friction window')
     if args.pad_friction_window:
@@ -298,41 +233,13 @@ def main():
         if not (args.trace_first_grasp and args.trace_pads_until and start.is_integer() and stop.is_integer()
                 and 89 <= start <= stop <= args.trace_pads_until and np.isfinite(mu) and mu >= 0):
             parser.error('Pad friction requires a window within the natural pad trace and a nonnegative coefficient')
-    if bool(args.cloth_floor_delta) != (args.edge_audit in ('cloth-floor2','cloth-floor4')):
-        parser.error('A cloth/table audit requires its recorded diagonal change')
-    if args.edge_columns != 'all' and not args.edge_heights_from:
-        parser.error('Column selection requires a height donor')
-    if args.edge_heights_from and (not args.switch_grasp_at or args.spatial_calls is not None or args.edge_audit or args.direct_grasp):
-        parser.error('Edge height replay needs one verified, uninterrupted prefix')
-    if args.edge_audit and not (args.switch_grasp_at and args.spatial_calls is None and not args.direct_grasp):
-        parser.error("Edge audit needs one verified prefix")
-    if args.direct_grasp and not (args.scalar_prefix and args.switch_grasp_at == 88 and args.velocity and args.spatial_calls is None):
-        parser.error('--direct-grasp requires the scalar velocity prefix through frame 88')
-    if args.omit_response_keys and not args.trace_pads_until:
-        parser.error("--omit-response-keys requires --trace-pads-until")
-    if args.spatial_axis!="all" and args.spatial_points is None:
-        parser.error("--spatial-axis requires --spatial-points")
-    if (args.spatial_points is None) != (args.scalar_call_reference is None) or (
-        args.spatial_points is not None and (args.spatial_calls is None or len(args.spatial_calls)!=1)):
-        parser.error("--spatial-points requires one --spatial-calls index and --scalar-call-reference")
-    if args.trace_pads_until is not None and not args.trace_first_grasp and (args.spatial_calls is None or not args.switch_grasp_at
-            or not args.switch_grasp_at < args.trace_pads_until < 420):
-        parser.error("--trace-pads-until requires a call crossover and an end frame before 420")
-    if args.spatial_calls is not None and not (args.switch_grasp_at and args.scalar_prefix):
-        parser.error("--spatial-calls needs a scalar prefix and a switch frame")
-    if args.switch_grasp_at is not None:
-        if not (args.velocity and 0 < args.switch_grasp_at < 420 and args.prefix_reference
-                and not (args.trace_first_grasp or args.tie_cloth or args.tie_rigid)):
-            parser.error("Grasp crossover needs --velocity, a frame in 1..419 and its --prefix-reference")
-    elif args.scalar_prefix or args.prefix_reference:
-        parser.error("Prefix options require --switch-grasp-at")
-    if args.fem_dominance and (not args.velocity or args.tie_rigid or args.tie_cloth or args.switch_grasp_at is not None):
+    if args.fem_dominance and (not args.velocity or args.tie_rigid or args.tie_cloth):
         parser.error("--fem-dominance requires the untied live velocity path")
     if args.scalar_slide and not args.tie_rigid:
         parser.error("--scalar-slide requires --tie-rigid")
     if (args.tie_rigid or args.tie_cloth) and not args.velocity:
         parser.error("Tied factor comparisons require --velocity")
-    if args.trace_first_grasp and args.trace_pads_until is not None and not 89 <= args.trace_pads_until < 420:
+    if args.trace_pads_until is not None and not (args.trace_first_grasp and 89 <= args.trace_pads_until < 420):
         parser.error('Natural pad trace ends between frames 89 and 419')
     if args.trace_first_grasp and not args.velocity:
         parser.error("--trace-first-grasp requires --velocity")
@@ -343,7 +250,7 @@ def main():
     use_surface_gap = args.surface_gap or args.surface_gap_motion is not None
     scalar_point = not (args.velocity or args.frozen or args.control)
     if use_surface_gap and ((not args.velocity and not scalar_point) or args.frames != 1260 or args.table_force_n is not None
-                                    or args.clearance_case or args.switch_grasp_at):
+                                    or args.clearance_case):
         parser.error('Surface-gap folds require a full position-controlled scalar or velocity run')
     if args.cloth_fb_kernels and not use_surface_gap:
         parser.error('--cloth-fb-kernels requires --surface-gap or --surface-gap-motion')
@@ -355,8 +262,6 @@ def main():
     binding = nullcontext()
     sources = [__file__,HERE/'acceptance.cu',HERE/'../franka_shared_simplex.cu',library,baseline,
                fr.SOURCE/'model.npz',fr.SOURCE/'motion.npz']
-    if args.replay_closure_controls:
-        sources.append(args.replay_closure_controls.resolve())
     if args.velocity or scalar_point:
         from point_support import search_kernels
         from spatial_live import FrankaSpatial, OWNER_BACKEND, save_capacity_input
@@ -376,17 +281,8 @@ def main():
         if args.trace_table_wrench: sources.append(HERE/"table_wrench.py")
         if args.trace_table_wrench and args.table_force_roll: sources.extend([HERE/"palm_response.py",HERE.parent/"run_bulk_inverse.py"])
         if args.clearance_case: sources.extend([HERE/'floor_clearance.py', Path(fr.__file__)])
-        if args.cloth_floor_delta: sources.append(args.cloth_floor_delta)
-        if args.dat_row_replay is not None: sources.extend([HERE/"dat_row_replay.py", HERE/"grasp_pad_trace.py"])
-        if args.edge_audit or args.crossing_rhs: sources += [HERE/'edge_audit.py',HERE.parent/'run_bulk_inverse.py']
-        if args.direct_grasp: sources += [HERE/'grasp_direct.py', HERE.parent/'run_bulk_inverse.py']
         if args.trace_pads_until: sources.append(HERE/'grasp_pad_trace.py')
         if args.trace_first_grasp: sources.append(args.trace_first_grasp)
-        if args.prefix_reference: sources.append(args.prefix_reference)
-        if args.edge_heights_from and args.edge_heights_from != args.prefix_reference:
-            sources.append(args.edge_heights_from)
-        if args.scalar_call_reference: sources.append(args.scalar_call_reference)
-        if args.omit_response_keys: sources.append(args.omit_response_keys)
         if args.fem_dominance:
             sources += [HERE/"fem_dominance.cu", OWNER_BACKEND.with_name("libfem_dominance.so")]
         sources += [spatial_library,OWNER_BACKEND.with_name("body_box_support.so")]
@@ -553,21 +449,10 @@ def main():
                     meta['paired_hybrid'] = 'Jacobi DAT at prediction and corrections 1–4, spatial dual at correction 5; each final objective paired separately'
             if args.from_start_grasp:
                 from grasp_slip import from_start_transport
-                alternate = None
-                if args.switch_closure_after is not None:
-                    price = args.closure_price_pulse or ('mm' if args.from_start_grasp=='alpha' else 'alpha')
-                    alternate = FrankaSpatial(solver,m,metadata,library,library=spatial_library,ratio_probe={'alpha':0,'cloth-mm':1,'rigid-mm':2,'mm':3}[price])
-                    if args.closure_price_pulse:
-                        meta['single_frame_price'] = price
-                    j.solve = early.solve
-                    meta['alternate_objective_after_frame'] = args.switch_closure_after
-                grasp.segment = from_start_transport(grasp, m, solver, early, hybrid, out, trace_left=args.trace_left_closure,
-                                                     trace_right=args.trace_right_closure, switch=args.switch_closure_after, alternate=alternate, pulse=bool(args.closure_price_pulse), mechanism=args.trace_price_mechanism, left_response=args.left_response_check, control_source=args.replay_closure_controls, crossing_rhs=args.crossing_rhs)
+                grasp.segment = from_start_transport(grasp, m, solver, early, hybrid, out)
                 meta.update(dat_solver='Jacobi DAT + final dual' if hybrid else 'full spatial dual',
                             lp_objective=args.from_start_grasp.split('-')[-1], start_frame=0)
             prefix = 420 if grasp is not None else (None if args.audit_two_folds else 300)
-            if args.trace_price_mechanism:
-                prefix = 105
             fr.run_replanned(out, m, meta, reference, sim, ctrl, 2., table_force=grasp,
                              feedforward_preload=True, prefix_frames=prefix, prefix_trace=trace)
             if args.velocity and args.audit_grasp_final == 'ordinary':
@@ -575,11 +460,6 @@ def main():
             return
         if args.velocity:
             mdata = json.loads(str(read(fr.SOURCE/'model.npz')['metadata']))
-            if args.switch_grasp_at is not None:
-                from spatial_live import switch_grasp
-                switch_grasp(sim, m, mdata, ctrl, library, baseline, args.switch_grasp_at,
-                             args.scalar_prefix, args.prefix_reference, out, args.spatial_calls, args.trace_pads_until, args.spatial_points, args.scalar_call_reference, args.spatial_axis, args.omit_response_keys, args.direct_grasp, args.edge_audit, args.edge_heights_from, args.edge_columns, args.cloth_floor_delta, args.dat_row_replay, args.finger_pulse_n, spatial_library=spatial_library)
-                return
             candidate = FrankaSpatial(sim.solvers[0],m,mdata,library,args.tie_rigid,args.tie_cloth,args.scalar_slide,library=spatial_library, fem_dominance=args.fem_dominance)
             try:
                 if args.table_force_n is not None:

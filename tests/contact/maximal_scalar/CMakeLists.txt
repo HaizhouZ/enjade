@@ -173,8 +173,5 @@ set_target_properties(ordered_plane PROPERTIES PREFIX "" LINKER_LANGUAGE CXX)
 add_library(fem_dominance SHARED EXCLUDE_FROM_ALL fem_dominance.cu)
 set_target_properties(fem_dominance PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
 
-add_library(reversible_jacobi SHARED EXCLUDE_FROM_ALL reversible_jacobi.cu)
-set_target_properties(reversible_jacobi PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
 add_library(displacement_objective SHARED EXCLUDE_FROM_ALL displacement_objective.cu)
 set_target_properties(displacement_objective PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)

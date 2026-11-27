@@ -27,4 +27,4 @@ on_dir="$runs/coarse64"
 
 平布边缘抓取另用倾斜控制器。已有同状态实验表明，保留第 89 帧的 α 解并交换后续关节指令，就能避免该次右指越边。该失败按抓取控制问题记录。单次越边不足以判定 α 与毫米目标的普遍滑移差异。中央预褶抓持的通过结论只覆盖上述抬升及保持工况。
 
-其他场景的配置、失败输入、回放测量与旧方案见[历史实验日志](archive/contact-experiment-log-through-2026-11-27.md)。[接触测试入口](../../tests/contact/README.md)
+其他场景的配置、失败输入、回放测量与旧方案见[历史实验日志](historical-investigations.md)。[接触测试入口](../../tests/contact/README.md)

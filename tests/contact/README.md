@@ -1,5 +1,12 @@
 # 当前接触测试入口
 
+## Franka 常用回归
+
+- 第一抓从接近跑到抬升，使用倾斜控制器和 hybrid 毫米 DAT：`.venv/bin/python tests/contact/maximal_scalar/run.py --from-start-grasp jacobi-mm --output NEW`。
+- 中央预褶抓持从张指跑到十秒保持：`.venv/bin/python tests/contact/check_center_hold_controller.py hessian replay NEW --hybrid-mm-hold`。加 `--hold-coarse64` 仅在保持段开启 64 模态。[验收与对照](../../docs/records/contact-vibration-handoff.md)
+
+## 其他测试入口
+
 `check_point_normal_dat.py` 核对逐点 DAT 的法向截断、切向保留、共同切向零空间、各接触法向位移和原标量 DAT 的一致性。加 `--sandwich-output NEW` 运行相同负载的布夹层对照。Franka 对照使用 `run_franka_gpu.py --replan-second-grasp`，实验组加 `--point-dat`。
 
 ## Authorized pure-cloth FBA comparison (2026-11-13)
@@ -187,29 +194,18 @@ For a frozen spatial capacity failure, pass `--spatial-input capacity-input.npz`
 - The bounded seven-component Franka experiment runs the existing two-fold controller with `maximal_scalar/run.py --velocity --output NEW`. Add `--frames N` for a prefix of the first 600 frames. The graph reads live mesh counts, plane caps and trial displacements. A prefix reports solver status and does not establish two-fold transport.
   Use `--trace-first-grasp TRAJECTORY` on the same velocity trajectory to sample the first closure and check published steps against the independent ABD basis. `--tie-rigid` and `--tie-cloth` restrict the corresponding physical factors for a control. With rigid factors tied, `--scalar-slide` restores the original scalar transverse bound. For a same-input LP comparison on a successful scalar prefix, use `maximal_scalar/sample.py --uniform --compare-spatial --frame 89 --output NEW`.
 
-Franka 第一折的 DAT 切换实验用 maximal_scalar/run.py --velocity --switch-grasp-at FRAME --prefix-reference TRAJECTORY。默认先运行空间分解再接等权标量；--scalar-prefix 可反向切换。参考轨迹应来自相同求解器和坐标盒搜索。脚本逐位核对切换前的顶点和位姿，然后沿原控制运行到第一折松开；若设备提前停止，crossover.json 记录最后有效帧。
 
-在同一第 89 帧定位单次接受时，在上述切换实验中指定 --switch-grasp-at 88 --scalar-prefix，再用 --spatial-calls 2 等参数选择该帧调用，0 表示预测、1 至 5 表示 outer。之后始终回到标量。--spatial-calls 不带编号时逐位检验完整标量前 420 帧。单次空间调用保存实际装配 LP。对容量故障快照可用 check_maximal_scalar_dat.py --franka-pivot-replay FILE --output NEW，将 GPU 的发布解对照全行 FP64 LP。 在此对照上加 `--trace-pads-until 180` 可逐轮读取左右指垫与布的接触键、材料位置、法向载荷和 DAT 接受位置。
 
-单次接受的逐点对照使用 `--spatial-points 167 --spatial-axis y --scalar-call-reference FILE`。FILE 是当前脚本纯标量回放生成的 `accepts.npz`，含逐点比例。其余点和坐标使用同输入的标量接受位置。省略 `--spatial-axis` 时保留所选点的三个空间分量。`--trace-pads-until` 同时记录目标材料点的轮初、试探与接受位置。要从成功轨迹隔离某条接触，指定 `--spatial-calls --trace-pads-until 115 --omit-response-keys FILE`。JSON 例如 `{"frame":104,"outer":1,"keys":[[1972,7973]]}`，只在指定轮从响应列表去掉指定几何特征，随后照常运行到第 420 帧。空键列表可检查回放是否逐位复现。
 
-在同一第 88 帧标量前缀上，`--direct-grasp native|scalar|spatial|unclipped|unclipped-frame` 只重放下一帧。native 沿原五轮执行。其余分支把该帧延长至 192 轮，逐轮以 FP64 稀疏 LU 解完整装配并经原生线搜索。前三个直接解分支从第 2 轮开始，unclipped-frame 从预测开始接受完整试探并从第 1 轮用 LU。免截步分支的中间试探可以穿透地面。结果记录轮初及帧初材料相对位移、可行间隙和线性残差。
 
 自然三分量的指垫接触追踪用 `--velocity --trace-first-grasp TRAJECTORY --trace-pads-until 140`。该模式逐帧比对已有轨迹的全部顶点和位姿。可附加 `--pad-friction-window FIRST LAST MU`，只在指定帧改变右指垫与布的响应行摩擦系数，随后沿原生图跑至第 420 帧，输出布边高度和第一折搬运漂移。原摩擦对照须逐位复现参考轨迹。
 
-第 114 帧布边起褶用 `--velocity --switch-grasp-at 113 --prefix-reference TRAJECTORY --edge-audit MODE`。标量分支加 `--scalar-prefix`。native 核对 420 帧并保存完整线性系统。holdz4 和 holdxy4 在第 4 轮限制右指 ABD 世界竖直或水平修正，其他自由度按同一装配回算；holdz2 在第 2 轮生效。direct4 仅在第 4 轮用直接解，direct 覆盖该帧全部五轮。continue 保留原五轮并延长该帧至 192 轮，settle 则从该帧第 1 轮开始直接求解，随后均恢复原预算。
 
-同帧交换 DAT 使用上述入口的 `--edge-audit swap-dat`。指定 `--switch-grasp-at 88` 或 `113` 时，只在下一帧的预测接受和五次 outer 接受使用另一种 DAT，随后重放原前缀的图到第 420 帧。`native` 为同前缀对照。两种模式均保存六次调用的材料点与 ABD 的 anchor、trial 和接受状态到 dat-stages.npz。
 
-首折自由边形状干预在同一入口指定 `--switch-grasp-at FRAME --prefix-reference TRAJECTORY --edge-heights-from DONOR`，保留前缀的 DAT。只在帧末替换最外两排布点的世界 z，随后用已捕获的原图运行到 420 帧。`--edge-columns near` 选择靠近抓取角的第 0–4 列，共十点，`far` 取其余 72 点；默认使用两整排。两条轨迹传同一文件时核对到 420 帧的全部点与刚体位姿。
 
-第 114 帧单轮交换布的桌面 zz 对角项，沿用同一回放入口，使用 `--edge-audit cloth-floor2` 或 `cloth-floor4` 搭配 `--cloth-floor-delta FILE.npy`。文件为每软点一个 N/m 改变量。测试保留原刚体方向、布载荷和 PCG 线性残差，只回算该轮布增量；全零文件核对完整 420 帧与原轨迹。
 
-布边卸载诊断可用 `--edge-audit unload-frame` 只改变前缀后的第一帧，`unload-window` 改到第 150 帧，`unload-control` 记录原生对照。从已验前缀下一帧至第 150 帧，每个 outer 记录 15 个边缘点外推压力穿零的数量，随后按原图运行到 420 帧。左指钻底摩擦复核在自然首抓追踪的 `--pad-friction-window` 上指定 `--friction-pad left`，以原摩擦系数作整轨迹对照。
 
-对同一分量前缀检查 DAT 行，使用 `--velocity --switch-grasp-at 123 --prefix-reference TRAJECTORY --dat-row-replay -1`。该诊断记录下一帧的原始候选、端点预算、平面上界、归一化 LP 和六次发布。将 -1 改为 0–5，只在指定接受调用运行原标量实现，保留该调用以前的分量状态。每次运行使用独立输出目录。
 
-双折夹力对照用 `maximal_scalar/run.py --velocity --finger-preload-n N` 复用原控制器的闭合预载。已核验前缀的 `--finger-pulse-n N` 只在下一帧给两指增加向内驱动力，保留指距和速度目标，并记录实际接触载荷与第一折输运结果。
 
 零预载指底净距诊断用 `maximal_scalar/run.py --velocity --frames 150 --clearance-case CASE`。选项包含原生、移布空抓、空抓抬高整臂、停在首次钻入前及单独调整两类接触响应半径，逐轮保存指底高度与桌面反力。
 

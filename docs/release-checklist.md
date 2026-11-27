@@ -155,6 +155,6 @@
 ## 证据与口径
 
 - 原85个编号及新增C13、V14的43项合并映射、完整标准和日志索引，保存在[10-28证据快照](records/release-acceptance-20261028.md)。该快照不再更新状态；以本表为准。
-- 详细实验过程见[复测记录](records/release-retest.md)及[ABD恢复记录](records/abd-recovery.md)。
+- 详细实验过程见[复测记录](records/historical-investigations.md)及[ABD恢复记录](records/abd-recovery.md)。
 - 旧6D 20×5计时与当前ABD 5×10预算、轨迹均不同，不计算跨版本加速比；当前普通6D的3.809ms也不是等质量抓取对照。
 - 本轮已修复并重测非MPM问题，完成当前完整库12项回归和Franka/G1全程；未重跑MPM、全部公开示例或发布wheel冷构建。早期失败与过渡库阻断保留在build/acceptance-fixes/，最终状态以current-regression.json为准。

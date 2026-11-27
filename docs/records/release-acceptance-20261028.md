@@ -10,7 +10,7 @@
 
 证据缩写：
 
-- **H**：`build/release-retest/`，2026-10-27全项复测；详细旧检查标准/命令快照在 `build/checklist-update/before.md`，历史过程见[发布复测记录](../records/release-retest.md)。
+- **H**：`build/release-retest/`，2026-10-27全项复测；详细旧检查标准/命令快照在 `build/checklist-update/before.md`，历史过程见[发布复测记录](historical-investigations.md)。
 - **L**：`build/abd-complete/`，ABD复用旧LP的早期复验。
 - **P**：`build/abd-pcg/`，最终PCG/局部装配优化；`build/abd-performance/`保留此前行构造优化证据。
 - **I**：`build/abd-impact/`，自然冲击及能量/线搜索追踪；解释见[ABD记录](../records/abd-recovery.md)。
