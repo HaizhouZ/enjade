@@ -16,13 +16,10 @@
 | 材料 | [膜切线](contracts/membrane-tangent.md) | [膜切线](math/membrane-tangent.md) |
 
 单位见[单位约定](math/units.md)。
-`contracts/` 只保留当前生产算法的核心流程与不变量，`math/` 定义数学；`records/` 保存实测、失败及未解决问题。
+`contracts/` 收录生产规范及单独标注的实验契约，`math/` 定义数学；`records/` 保存实测、失败及未解决问题。
 
-## 验证记录
+## 接触与中央抓持
 
-当前接触默认FB、无承载力decay，AL/minmap为显式可选。FB直接保存物理力，采用bulk对角尺度，并以本轮法向预测力确定切向圆盘半径；软体、刚体及平面共享响应。[组件契约](contracts/contact-complementarity.md)与[数学定义](math/fb-physical-force.md)规定该路径。实现验证及尚未完成的物理场景验收见[生产链路记录](records/production-contact-update-plan.md)，不能把局部夹持通过视为全场景通过。
+默认接触方程为 FB，也可选择 minmap。两者共享接触准入与物理力更新规则。[组件契约](contracts/contact-complementarity.md) · [数学定义](math/fb-physical-force.md)
 
-接触调查的当前入口和待办只见[测试交接](records/contact-vibration-handoff.md)与[可执行入口清单](../tests/contact/README.md)。
-
-已删除退役实验设计。历史实测和未解决问题仍留在记录中，不能视为当前版本通过的证明。
-当前整理与验证见[算法工作记录](records/robot-contact-followup.md)和[结构清理记录](records/repository-structured-inputs.md#2026-10-27-全仓深度清理)。
+Franka 中央预褶抓持使用最大坐标 ABD PCG 和 hybrid 毫米 DAT，通过十秒保持。64 模态低频修正把布相对手掌的净位移从 10.75–11.16 mm 降至 2.03 mm。[配置与复现命令](records/contact-vibration-handoff.md) · [测试入口](../tests/contact/README.md)
