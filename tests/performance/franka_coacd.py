@@ -117,7 +117,7 @@ def install(path):
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument("mode", choices=["prepare", "grasp", "profile"])
+    parser.add_argument("mode", choices=["prepare", "profile"])
     parser.add_argument("--geometry", type=Path, required=True)
     parser.add_argument("--threshold", type=float, default=0.0005)
     args, rest = parser.parse_known_args()
@@ -126,11 +126,7 @@ def main():
         prepare(args.geometry, args.threshold)
         return
     install(args.geometry)
-    script = (
-        "tests/robot/check_franka_grasp.py"
-        if args.mode == "grasp"
-        else "tests/performance/profile_franka.py"
-    )
+    script = "tests/performance/profile_franka.py"
     sys.argv = [script, *rest]
     output = Path(rest[rest.index("--output") + 1])
     experiment = dict(

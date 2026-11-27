@@ -38,7 +38,7 @@ HASHES = {
 }
 
 
-def setup(max_frames=1260, *, point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None):
+def setup_joint_dat_workspace(max_frames=1260, *, point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None):
     for name, checksum in HASHES.items():
         if digest(SOURCE / name) != checksum:
             raise ValueError(f"Frozen Franka input changed: {SOURCE / name}")
@@ -82,20 +82,46 @@ def setup(max_frames=1260, *, point_dat=False, coarse_modes=0, pd_cloth=False, c
     return model, meta, reference, sim, clock, controls, controller
 
 
-def run(out, frames, contact_trace=False, state_based=False, trace_window=(240, 370),
-        center_hold=False, motion_only=False, ground_trace=False, replan=False, point_dat=False, finger_preload_n=0.0, shared_simplex=None, frame_timing=False, coarse_modes=0, pd_cloth=False):
+def setup(max_frames=1260, *, coarse_modes=0, pd_cloth=False, legacy_joint_dat=False, point_dat=False):
+    if legacy_joint_dat:
+        result = setup_joint_dat_workspace(max_frames, coarse_modes=coarse_modes, pd_cloth=pd_cloth, point_dat=point_dat)
+        result[1]["dat_solver"] = "legacy joint DAT" + (" + point DAT" if point_dat else "")
+        return result
+    directory = str(Path(__file__).with_name("maximal_scalar"))
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    from maximal_scalar.run import Scalar
+    from maximal_scalar.spatial_live import bind_final_dual, OWNER_BACKEND
+
+    result = setup_joint_dat_workspace(max_frames, coarse_modes=coarse_modes, pd_cloth=pd_cloth, point_dat=True)
+    model, meta, _, sim, *_ = result
+    solver = sim.solvers[0]
+    library = ROOT / "build/checks/maximal-scalar-native/libmaximal_scalar_dat.so"
+    with np.load(SOURCE/"model.npz") as fixture:
+        metadata = json.loads(str(fixture["metadata"]))
+    Scalar(solver.joint_acceptance, model, library, metadata=metadata)
+    bind_final_dual(solver, model, metadata, library, OWNER_BACKEND.with_name("libspatial_simplex.so"))
+    meta["dat_solver"] = "maximal scalar and point DAT, final maximal spatial dual (mm)"
+    return result
+
+
+def run(out, frames, contact_trace=False, trace_window=(240, 370),
+        motion_only=False, ground_trace=False, replan=False, point_dat=False, finger_preload_n=0.0, shared_simplex=None, frame_timing=False, coarse_modes=0, pd_cloth=False, legacy_joint_dat=False):
     out.mkdir(parents=True, exist_ok=False)
     inputs = [__file__, SOURCE / 'migration.json', *[SOURCE / n for n in HASHES]]
     if replan:
         inputs.extend([ROOT / 'examples/franka_fold_plan.py', ROOT / 'tests/robot/check_fold_transport.py'])
-    if state_based or center_hold:
-        inputs.append(Path(__file__).with_name('franka_state_controller.py'))
-    if center_hold:
-        inputs.append(Path(__file__).with_name('franka_center_hold.py'))
     if shared_simplex:
         inputs.extend([shared_simplex,Path(__file__).with_name('franka_shared_simplex.cu')])
+    elif not legacy_joint_dat:
+        module = Path(__file__).with_name("maximal_scalar")
+        backend = ROOT / "build/checks/point-support"
+        inputs.extend((module / "run.py", module / "spatial_live.py",
+                       ROOT / "build/checks/maximal-scalar-native/libmaximal_scalar_dat.so",
+                       backend / "libspatial_simplex.so", backend / "libdisplacement_objective.so",
+                       backend / "body_box_support.so"))
     with ExperimentRecord(out, inputs=inputs) as record:
-        model, meta, reference, sim, clock, controls, trajectory = setup(frames, point_dat=point_dat, coarse_modes=coarse_modes, pd_cloth=pd_cloth)
+        model, meta, reference, sim, clock, controls, trajectory = setup(frames, legacy_joint_dat=legacy_joint_dat or bool(shared_simplex), point_dat=point_dat, coarse_modes=coarse_modes, pd_cloth=pd_cloth)
         shared = None
         if shared_simplex:
             from franka_shared_simplex import SharedSimplex
@@ -103,13 +129,6 @@ def run(out, frames, contact_trace=False, state_based=False, trace_window=(240, 
             shared = SharedSimplex(joint,shared_simplex)
             joint.solve = shared.solve
             meta['dat_solver'] = 'shared_simplex_packet'
-        feedback = None
-        if state_based:
-            from franka_state_controller import SecondFoldController
-            feedback = SecondFoldController(model, meta, reference, sim.dt)
-        if center_hold:
-            from franka_center_hold import CenterHoldController
-            feedback = CenterHoldController(model, meta, reference, sim.dt)
         assert frames < len(reference)
         solver, world = sim.solvers[0], sim.worlds[0]
         observer = None
@@ -123,7 +142,7 @@ def run(out, frames, contact_trace=False, state_based=False, trace_window=(240, 
         shutil.copyfile(SOURCE / "migration.json", out / "thickness-migration.json")
         model.save(out / "model.npz")
         meta.update(outer=5, inner=10, pd_cloth=pd_cloth, coarse_modes=coarse_modes, frames=frames, normal_form="fb", force_decay=False,
-                    controller_mode="center_lift_hold" if center_hold else ("state_based_second_grasp" if state_based else ("replanned_second_grasp" if replan else "recorded")))
+                    controller_mode="replanned_second_grasp" if replan else "recorded")
         (out / "run.json").write_text(json.dumps(meta, indent=2))
         record.case("native_fb_history", sim, out / "model.npz")
         record.data.update(
@@ -168,8 +187,8 @@ def run(out, frames, contact_trace=False, state_based=False, trace_window=(240, 
         solver.accept = observed_accept
         finish = solver.finish_outer
 
-        def observed_finish():
-            finish()
+        def observed_finish(accept=None):
+            finish(accept)
             trial.append(solver.integration.trial[0, :model.soft_vertex_count])
             anchor.append(solver.integration.anchor[0, :model.soft_vertex_count])
             line.append(line_stats)
@@ -182,9 +201,6 @@ def run(out, frames, contact_trace=False, state_based=False, trace_window=(240, 
         failure = None
         try:
             for frame in range(frames):
-                if feedback is not None and frame >= feedback.settings.start_frame:
-                    reference[frame+1] = feedback.step(frame, world.positions(), world.body_pose.numpy())
-                    trajectory.targets[frame+1].copy_(reference[frame+1].astype(np.float32))
                 clock.copy_(np.array([0, frame, 0, 0], np.int32))
                 for call in controls:
                     call()
@@ -194,8 +210,6 @@ def run(out, frames, contact_trace=False, state_based=False, trace_window=(240, 
                 poses.append(world.body_pose)
                 if (frame + 1) % 210 == 0:
                     print("FRAME", frame + 1, flush=True)
-                if feedback is not None and feedback.state in ("done", "failed"):
-                    break
         except Exception as error:
             failure = repr(error)
             raise
@@ -222,18 +236,13 @@ def run(out, frames, contact_trace=False, state_based=False, trace_window=(240, 
                 frames=len(q) - 1, planned_frames=frames, seconds=seconds,
                 failed_frame=len(q) if failure else None, error=failure,
                 initial_errors=[soft_error, body_error],
-                execution_complete=failure is None and (len(q) == frames + 1 or (feedback is not None and feedback.state in ("done", "failed"))),
-                controller_complete=feedback.state == "done" if feedback is not None else None,
+                execution_complete=failure is None and len(q) == frames + 1,
                 physical_acceptance=False, visual_review_pending=True,
                 solver=asdict(sim.pcg_options),
                 solver_diagnostic=solver.assembly.data.diagnostic.numpy().tolist(),
             )
             (out / "report.json").write_text(json.dumps(report, indent=2))
             (out / "metrics.json").write_text(json.dumps(report, indent=2))
-            if feedback is not None:
-                feedback.export(out)
-                shutil.copyfile(out / "motion.npz", out / "source-motion.npz")
-                np.savez_compressed(out / "motion.npz", joint_targets=reference[:len(q)])
             if observer is not None:
                 observer.export(out / "finger-contacts.npz")
             print("RESULT", json.dumps(report), flush=True)
@@ -252,25 +261,16 @@ def apply_finger_preload(targets, model, preload_n):
             opening -= closed_fraction * (preload_n / joint.kp)
 
 
-def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n=0.0, frame_timing=False, table_force=None, fixed_motion=None, feedforward_preload=False, trace_trial_frame=None, trace_candidate=None, prefix_frames=None, prefix_trace=None):
+def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n=0.0, frame_timing=False, grasp_controller=None, fixed_motion=None, feedforward_preload=False, trace_trial_frame=None, trace_candidate=None, prefix_frames=None, prefix_trace=None):
     sys.path.insert(0, str(ROOT))
     from examples.franka_fold_plan import fk, second_fold
     from tests.robot.check_fold_transport import check
 
-    timed = getattr(table_force, "timed", False)
     split = 600
-    nominal_reference = reference
-    if timed:
-        reference = table_force.extend_timeline(nominal_reference)
-        trajectory.targets = gpu.tensor(reference, dtype="float32")
-        split += table_force.hold_frames
-        meta.update(controller_mode="timed_compliant_grasp", control="Compliant wrist and timed closure from approach",
-                    support_setpoint_per_pad_N=table_force.force, settle_frames_per_fold=table_force.hold_frames,
-                    planning=f"Replan second fold from accepted frame {split}",
-                    fold_release_s=meta["fold_release_s"] + table_force.hold_frames*sim.dt)
-        if getattr(table_force, "tilt_for_cloth", False):
-            meta.update(controller_mode="timed_tilted_grasp", control="Position control with wrist tilt about the supported right pad",
-                        layer_height_m=table_force.layer_height, support_setpoint_per_pad_N=None)
+    if grasp_controller is not None:
+        meta.update(controller_mode="timed_tilted_grasp", control="Position control with wrist tilt about the supported right pad",
+                    layer_height_m=grasp_controller.layer_height, settle_frames_per_fold=0,
+                    planning=f"Replan second fold from accepted frame {split}")
     frames = len(reference) - 1
     if fixed_motion is not None:
         with np.load(fixed_motion/'motion.npz') as motion:
@@ -302,11 +302,11 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
         trajectory.targets[:601].copy_(reference[:601].astype(np.float32))
     (out / "run.json").write_text(json.dumps(meta, indent=2))
     if prefix_frames is not None:
-        if not 0 < prefix_frames < split or (table_force is not None and prefix_trace is not None):
+        if not 0 < prefix_frames < split or (grasp_controller is not None and prefix_trace is not None):
             raise ValueError("The grasp prefix must finish before fold-two planning")
         run = sim.capture_run(controller=trajectory, record=prefix_frames)
-        if table_force is not None:
-            table_force.segment(run, reference, 1, prefix_frames)
+        if grasp_controller is not None:
+            grasp_controller.segment(run, reference, 1, prefix_frames)
         elif prefix_trace is None:
             run.launch(prefix_frames)
         else:
@@ -349,19 +349,15 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
         (out/'frame-timing.json').write_text(json.dumps(segments,indent=2))
         return status
     segments=[]
-    status = segment(split) if table_force is None else table_force.segment(run, reference, 1, split)
+    status = segment(split) if grasp_controller is None else grasp_controller.segment(run, reference, 1, split)
     if status["error"] == 0 and status["completed"] == split:
         if fixed_motion is None:
             with np.load(SOURCE / "motion.npz") as motion:
                 hand_targets = motion["hand_targets"].copy()
-            orientation, _ = fk(model, nominal_reference[180, :7])
+            orientation, _ = fk(model, reference[180, :7])
             meta["second_fold"] = second_fold(
-                model, sim.worlds[0].positions(), nominal_reference, hand_targets, orientation
+                model, sim.worlds[0].positions(), reference, hand_targets, orientation
             )
-            if timed:
-                reference = table_force.extend_timeline(nominal_reference)
-                hand_targets = table_force.extend_timeline(hand_targets)
-                meta["second_fold"]["release_s"] += 2 * table_force.hold_frames * sim.dt
             if not feedforward_preload:
                 apply_finger_preload(reference[split+1:], model, finger_preload_n)
             trajectory.targets[split+1:].copy_(reference[split+1:].astype(np.float32))
@@ -369,7 +365,7 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
             shutil.copyfile(SOURCE / "motion.npz", out / "source-motion.npz")
             np.savez_compressed(out / "motion.npz", joint_targets=reference, hand_targets=hand_targets)
         if trace_trial_frame is not None:
-            if not 601 <= trace_trial_frame <= frames or table_force is not None or trace_candidate is None:
+            if not 601 <= trace_trial_frame <= frames or grasp_controller is not None or trace_candidate is None:
                 raise ValueError("Trial tracing requires a spatial fold frame after frame 600")
             status = segment(trace_trial_frame - 1 - 600)
             if status["error"] or status["completed"] != trace_trial_frame - 1:
@@ -377,9 +373,9 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
             from spatial_live import trace_trial_frame as capture_trial_frame
             capture_trial_frame(sim, run, trace_candidate, out)
             return
-        status = segment(frames - split) if table_force is None else table_force.segment(run, reference, 2, frames)
+        status = segment(frames - split) if grasp_controller is None else grasp_controller.segment(run, reference, 2, frames)
     completed = status["completed"]
-    if timed and completed > split:
+    if grasp_controller is not None and fixed_motion is None and completed > split:
         np.savez_compressed(out/"motion.npz", joint_targets=trajectory.targets.numpy(), hand_targets=hand_targets)
     record = run.records[0]
     np.savez_compressed(out / "trajectory.npz",
@@ -404,13 +400,11 @@ def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--first-grasp-only", action="store_true", help="Original 420-frame prefix")
-    parser.add_argument("--state-based-second-grasp", action="store_true", help="Observe current cloth and gate second-fold transitions; maximum 2400 frames")
     parser.add_argument("--coarse-modes", type=int, default=0, help="Number of cloth topology modes per coordinate")
     parser.add_argument("--pd-cloth", action="store_true", help="Use PD membrane and bending assembly")
     parser.add_argument("--point-dat", action="store_true", help="Use normal-only point updates with the existing joint LP")
     parser.add_argument("--finger-preload-n", type=float, default=0.0, help="Extra inward PD effort per finger at full closure during the replanned double fold (N)")
     parser.add_argument("--replan-second-grasp", action="store_true", help="Replan the recorded second fold from accepted frame 600")
-    parser.add_argument("--center-hold", action="store_true", help="First grasp at cloth center; lift 30cm in 2s and hold 3s")
     parser.add_argument("--motion-only", action="store_true", help="Omit per-outer trial/anchor arrays from saved trajectory only")
     parser.add_argument("--ground-trace", action="store_true", help="Include cloth/ground state in contact-trace snapshots")
     parser.add_argument("--contact-trace", action="store_true", help="Read-only GPU finger/cloth snapshots at frames 240–370")
@@ -418,7 +412,10 @@ def main():
     parser.add_argument("--verify-setup", action="store_true", help="Check frozen inputs and bind current production; no simulation")
     parser.add_argument('--shared-simplex',type=Path,help='Use the experimental shared simplex library for the replanned Franka run')
     parser.add_argument('--frame-timing',action='store_true',help='Time complete captured frame loops with GPU events')
+    parser.add_argument("--legacy-joint-dat", action="store_true", help="Replay the historical joint-coordinate DAT")
     args = parser.parse_args()
+    if args.point_dat and not args.legacy_joint_dat:
+        parser.error("--point-dat configures --legacy-joint-dat; the default hybrid already includes point DAT")
     if (args.shared_simplex or args.frame_timing) and not args.replan_second_grasp:
         parser.error('Shared simplex and frame timing require the replanned full trajectory')
     if args.shared_simplex and args.point_dat:
@@ -431,22 +428,22 @@ def main():
         parser.error("--contact-trace requires the per-step observation path")
     if args.ground_trace and not args.contact_trace:
         parser.error("--ground-trace requires --contact-trace")
-    if not 1 <= args.contact_trace_window[0] <= args.contact_trace_window[1] <= (2400 if args.state_based_second_grasp or args.center_hold else 1260):
+    if not 1 <= args.contact_trace_window[0] <= args.contact_trace_window[1] <= 1260:
         parser.error("Invalid contact observation window")
     if args.verify_setup:
-        model, meta, reference, sim, _, _, _ = setup(point_dat=args.point_dat, coarse_modes=args.coarse_modes, pd_cloth=args.pd_cloth)
+        model, meta, reference, sim, _, _, _ = setup(legacy_joint_dat=args.legacy_joint_dat or bool(args.shared_simplex), point_dat=args.point_dat, coarse_modes=args.coarse_modes, pd_cloth=args.pd_cloth)
         assert sim.pcg_options is not None
         print(json.dumps(dict(input_hashes=HASHES, grid=meta["grid"], targets=list(reference.shape),
-            dt=sim.dt, outer=sim.sweeps, solver=asdict(sim.pcg_options),
+            dt=sim.dt, outer=sim.sweeps, dat_solver=meta["dat_solver"], solver=asdict(sim.pcg_options),
             contact=asdict(model.contact), simulated_frames=0), indent=2))
     else:
         if args.output is None:
             parser.error("--output is required")
-        if sum((args.state_based_second_grasp,args.first_grasp_only,args.center_hold,args.replan_second_grasp)) > 1:
+        if sum((args.first_grasp_only,args.replan_second_grasp)) > 1:
             parser.error("Choose only one grasp mode")
-        run(args.output.resolve(), 2400 if args.state_based_second_grasp or args.center_hold else (420 if args.first_grasp_only else 1260),
-            args.contact_trace, args.state_based_second_grasp, args.contact_trace_window,
-            args.center_hold, args.motion_only, args.ground_trace, args.replan_second_grasp, args.point_dat, args.finger_preload_n, args.shared_simplex, args.frame_timing, args.coarse_modes, args.pd_cloth)
+        run(args.output.resolve(), 420 if args.first_grasp_only else 1260,
+            args.contact_trace, args.contact_trace_window,
+            args.motion_only, args.ground_trace, args.replan_second_grasp, args.point_dat, args.finger_preload_n, args.shared_simplex, args.frame_timing, args.coarse_modes, args.pd_cloth,args.legacy_joint_dat)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ def main():
     lib=ROOT/'build/checks/maximal-scalar-native/libmaximal_scalar_dat.so'
     with ExperimentRecord(out,[__file__,HERE/'run.py',HERE/'ablation.py',HERE/'acceptance.cu',
             HERE/'../franka_shared_simplex.cu',lib,fr.SOURCE/'model.npz',fr.SOURCE/'motion.npz']) as record:
-        m,meta,reference,sim,_,_,ctrl=fr.setup()
+        m,meta,reference,sim,_,_,ctrl=fr.setup_joint_dat_workspace()
         j=sim.solvers[0].joint_acceptance
         solver=Diagnostic(j,m,lib)
         solver.unit,solver.relax,solver.saved=True,False,None

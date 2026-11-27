@@ -32,7 +32,7 @@ def main():
     with ExperimentRecord(out,[__file__,HERE/'run.py',HERE/'acceptance.cu',lib,
                                fr.SOURCE/'model.npz',fr.SOURCE/'motion.npz']) as record:
         for unit,relax in ((False,False),(True,False),(False,True),(True,True)):
-            m,meta,_,sim,_,_,ctrl=fr.setup()
+            m,meta,_,sim,_,_,ctrl=fr.setup_joint_dat_workspace()
             j=sim.solvers[0].joint_acceptance
             exp=Diagnostic(j,m,lib)
             exp.unit,exp.relax,exp.saved=unit,relax,fr.gpu.zeros_like(j.Rows)

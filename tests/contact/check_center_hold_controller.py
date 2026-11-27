@@ -60,7 +60,15 @@ def hold_session(
     different_basis=False,
     hybrid_end=None,
     hold_coarse64=False,
+    legacy_minimal=False,
 ):
+    if not legacy_minimal:
+        if (material, intervention) != ("hessian", "replay"):
+            raise ValueError("The maximal-coordinate hold uses hessian replay. Historical interventions require legacy_minimal=True.")
+        if hybrid_end is None:
+            hybrid_end = END
+    elif hybrid_end is not None:
+        raise ValueError("A hybrid hold cannot use legacy_minimal=True")
     if resident is None:
         resident = not intervention.startswith("fixed-")
     if resident and intervention.startswith("fixed-"):
@@ -618,14 +626,19 @@ if __name__ == "__main__":
     parser.add_argument("--hybrid-mm-lift", action="store_true", help="Run the 314/kp4 center grasp from frame zero through the end of lift with hybrid millimetre DAT")
     parser.add_argument("--hybrid-mm-hold", action="store_true", help="Continue the same hybrid center lift through a ten-second hold")
     parser.add_argument("--hold-coarse64", action="store_true", help="Enable the native 64-mode cloth Galerkin correction after the hybrid lift")
+    parser.add_argument("--legacy-minimal", action="store_true", help="Use the historical minimal-coordinate PCG and its DAT experiments")
     a = parser.parse_args()
+    if not a.legacy_minimal and not a.hybrid_mm_lift:
+        a.hybrid_mm_hold = True
+    if a.legacy_minimal and (a.hybrid_mm_hold or a.hybrid_mm_lift):
+        parser.error("Choose the maximal-coordinate hybrid or --legacy-minimal")
     if a.hold_coarse64 and not a.hybrid_mm_hold:
         parser.error("--hold-coarse64 requires --hybrid-mm-hold")
     if a.hybrid_mm_lift or a.hybrid_mm_hold:
         flag = "--hybrid-mm-hold" if a.hybrid_mm_hold else "--hybrid-mm-lift"
         extra = ["--hold-coarse64"] if a.hold_coarse64 else []
         if a != parser.parse_args(["hessian","replay",str(a.output),flag,*extra]):
-            parser.error(f"{flag} uses the hessian replay from its initial state")
+            parser.error(f"{flag} uses hessian replay from its initial state. Historical interventions require --legacy-minimal")
         run("hessian","replay",a.output,None,hybrid_end=END if a.hybrid_mm_hold else HOLD,hold_coarse64=a.hold_coarse64)
         sys.exit(0)
     if a.compare_worlds<1 or (a.compare_worlds!=1 and not a.compare_frames):
@@ -656,7 +669,7 @@ if __name__ == "__main__":
         parser.error(
             "The fixture intervention requires --adapter with its generalized-coordinate library"
         )
-    options=dict(material=a.material,intervention=a.intervention,adapter=a.adapter,
+    options=dict(legacy_minimal=a.legacy_minimal,material=a.material,intervention=a.intervention,adapter=a.adapter,
                  load_probe=a.load_probe,opening_um=a.opening_um,checkpoint=a.hold_checkpoint,
                  resident=False if a.reference_pcg else None,maximal_dat=a.maximal_dat,
                  profile_frame=a.profile_frame,compare_pivots=a.compare_pivots,compare_selection=a.compare_selection,

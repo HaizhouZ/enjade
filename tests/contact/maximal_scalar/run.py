@@ -110,8 +110,6 @@ def main():
                         help='Start paired transport replays from a tilted grasp acquired with this objective')
     parser.add_argument('--tilted-mm-first-grasp', nargs='?', const='unit', choices=('unit','mm'),
                         help='Replay the first grasp with prescribed wrist tilt and the mm objective; choose unit or raw mm coordinates')
-    parser.add_argument('--timed-two-fold', action='store_true',
-                        help='Run the Franka timed compliant controller, maximal/point DAT and final dual')
     parser.add_argument('--fem-dominance', action='store_true', help='Prune dominated cloth endpoint rows before the spatial simplex solve')
     parser.add_argument('--spatial-library',type=Path,help='Spatial simplex library to load and record for a velocity run')
     parser.add_argument('--trace-trial-frame',type=int,help='Capture each DAT trial and candidate set in the specified replay frame')
@@ -124,19 +122,6 @@ def main():
     parser.add_argument('--tie-cloth',action='store_true',help='Compare one physical factor per cloth point')
     parser.add_argument('--tie-rigid',action='store_true',help='Compare a single shared ratio per body in the same LP')
     parser.add_argument('--frames',type=int,default=1260)
-    parser.add_argument('--trace-table-wrench',action='store_true',help='Measure the direct-effort joint and contact wrenches during closure')
-    parser.add_argument('--support-settle-frames', type=int, default=0, help='Additional dwell before closing in the short bilateral grasp check')
-    parser.add_argument('--feedback-support-window', action='store_true', help='Recompute the compliant controller feedback after the verified solver-budget branch')
-    parser.add_argument('--record-support-input', action='store_true', help='Save the committed state history and drive commands for solver accuracy replay')
-    parser.add_argument('--replay-support-input', type=Path, help='Recorded native grasp input for an open-loop accuracy check')
-    parser.add_argument('--support-window', nargs=4, type=int, metavar=('FIRST','LAST','OUTER','INNER'))
-    parser.add_argument('--bare-table', choices=('close','hold','fixed-close','fixed-hold'), help='Settle the two open fingers on a bare table before closing or holding')
-    parser.add_argument('--compliant-wrist', action='store_true', help='Use wrist heave and tilt compliance for the bilateral position controller')
-    parser.add_argument('--bilateral-support', action='store_true', help='Adjust grasp position targets from the two vertical support reactions')
-    parser.add_argument('--right-support-n',type=float,help='Regulate the right finger support in the roll experiment')
-    parser.add_argument('--table-force-roll', action='store_true', help='Use left floor load to command world-x wrist tilt during closure')
-    parser.add_argument('--table-force-effort', action='store_true', help='Apply the vertical wrench at the left leading edge')
-    parser.add_argument('--table-force-n', type=float, help='Left finger table-normal force during closure; zero replays the control')
     parser.add_argument('--clearance-case', choices=('native','cloth-aside','cloth-aside-raised-arm','hold-before-crossing','smaller-mesh-radius','smaller-plane-radius'))
     parser.add_argument('--finger-preload-n', type=float, default=0.0,
                         help='Extra PD effort per finger at full closure in the complete spatial fold')
@@ -145,6 +130,9 @@ def main():
     parser.add_argument('--friction-pad', choices=('right','left'), default='right', help='Finger to change during the diagnostic friction window')
     parser.add_argument('--pad-friction-window', nargs=3, type=float, metavar=('FIRST','LAST','MU'))
     args=parser.parse_args()
+    default_fold = args == parser.parse_args(["--output", str(args.output)])
+    if default_fold:
+        args.from_start_grasp = "jacobi-mm"
     if args.from_start_grasp:
         if args != parser.parse_args(['--output', str(args.output), '--from-start-grasp', args.from_start_grasp]):
             parser.error('--from-start-grasp takes only the route and --output')
@@ -179,45 +167,11 @@ def main():
     if args.trace_audit_accepts and args.audit_grasp_final not in ('alpha', 'mm'):
         parser.error('--trace-audit-accepts requires an explicit final objective')
     if args.audit_grasp_final and not (args.cloth_fb_kernels and args.surface_gap and args.finger_preload_n == 2
-            and not args.timed_two_fold and not args.control and not args.frozen
+            and not args.control and not args.frozen
             and (args.velocity or args.audit_grasp_final != 'ordinary')):
         parser.error('Grasp audit requires mixed FB, normal position control and 2 N feedforward')
-    if args.timed_two_fold:
-        defaults = parser.parse_args(['--output', str(args.output), '--timed-two-fold'])
-        if args != defaults:
-            parser.error('--timed-two-fold takes only --output; other options select different experiments')
-        args.surface_gap = True
-        args.finger_preload_n = 2.
-        args.cloth_fb_kernels = ROOT/'outputs/maximal-scalar-videos/body-joint-axis/cloth-offset-01/any-cloth'
-
     if args.spatial_library and not args.velocity:
         parser.error("--spatial-library requires --velocity")
-    if args.bare_table and not (args.compliant_wrist and args.bilateral_support and args.table_force_n and args.frames==180 and not (args.clearance_case or args.record_support_input or args.replay_support_input or args.support_settle_frames)):
-        parser.error("Bare-table control uses the short bilateral compliant experiment")
-    if (args.record_support_input or args.replay_support_input) and not (args.bilateral_support and args.compliant_wrist and args.frames==180 and args.table_force_n):
-        parser.error("The support accuracy study requires the short compliant wrist experiment")
-    if args.feedback_support_window and not args.replay_support_input:
-        parser.error("Live feedback needs a verified support replay prefix")
-    if bool(args.replay_support_input) != bool(args.support_window) or (args.record_support_input and args.replay_support_input):
-        parser.error("Supply one recorded input together with its replay window")
-    if args.compliant_wrist and not args.bilateral_support:
-        parser.error("--compliant-wrist requires --bilateral-support")
-    if args.support_settle_frames and (not args.bilateral_support or args.frames != 180 or not args.table_force_n or not 0 < args.support_settle_frames <= 600):
-        parser.error('Extra settling requires the short bilateral grasp check')
-    if args.bilateral_support and (args.table_force_n is None or args.table_force_effort or args.table_force_roll):
-        parser.error("Bilateral support uses position targets and requires --table-force-n")
-    if args.right_support_n is not None and (not args.table_force_roll or not np.isfinite(args.right_support_n) or args.right_support_n < 0):
-        parser.error("The right support target requires the roll experiment and a nonnegative force")
-    if args.table_force_roll and (args.table_force_n is None or args.table_force_effort):
-        parser.error("Roll uses its own table-normal force loop")
-    if args.trace_table_wrench and not (args.table_force_effort or args.table_force_roll):
-        parser.error("The wrench trace requires direct effort or roll")
-    if args.table_force_effort and args.table_force_n is None:
-        parser.error("The vertical effort requires a table force setpoint")
-    if args.table_force_n is not None and (not np.isfinite(args.table_force_n) or args.table_force_n<0 or
-            not args.velocity or args.frames not in (180,1260) or args.finger_preload_n
-            or args.trace_first_grasp or args.clearance_case or args.tie_cloth or args.tie_rigid):
-        parser.error('Table force uses the zero-preload spatial run of 180 or 1260 frames')
     if args.clearance_case and (not args.velocity or args.frames != 150
                                 or args.trace_first_grasp or args.finger_preload_n):
         parser.error('The floor clearance diagnostic uses --velocity --frames 150 without preload')
@@ -249,7 +203,7 @@ def main():
         parser.error("A shortened velocity run covers the recorded first fold (1..600 frames)")
     use_surface_gap = args.surface_gap or args.surface_gap_motion is not None
     scalar_point = not (args.velocity or args.frozen or args.control)
-    if use_surface_gap and ((not args.velocity and not scalar_point) or args.frames != 1260 or args.table_force_n is not None
+    if use_surface_gap and ((not args.velocity and not scalar_point) or args.frames != 1260
                                     or args.clearance_case):
         parser.error('Surface-gap folds require a full position-controlled scalar or velocity run')
     if args.cloth_fb_kernels and not use_surface_gap:
@@ -272,25 +226,16 @@ def main():
             sources += [HERE/"displacement_objective.cu", OWNER_BACKEND.with_name("libdisplacement_objective.so")]
         sources += [HERE/name for name in ("spatial_live.py","spatial_franka.py","spatial_joints.cu",
                                           "abd_velocity.cuh","spatial_components.cuh","point_support.py")]
-        if args.table_force_n is not None: sources.extend([HERE/"table_force.py",Path(fr.__file__)])
-        if args.record_support_input or args.replay_support_input:
-            sources.append(HERE/"support_accuracy.py")
-        if args.replay_support_input: sources.append(args.replay_support_input)
-        if args.bare_table: sources.append(HERE/"empty_table_grasp.py")
-        if args.bilateral_support: sources.append(HERE/"supported_grasp.py")
-        if args.trace_table_wrench: sources.append(HERE/"table_wrench.py")
-        if args.trace_table_wrench and args.table_force_roll: sources.extend([HERE/"palm_response.py",HERE.parent/"run_bulk_inverse.py"])
         if args.clearance_case: sources.extend([HERE/'floor_clearance.py', Path(fr.__file__)])
         if args.trace_pads_until: sources.append(HERE/'grasp_pad_trace.py')
         if args.trace_first_grasp: sources.append(args.trace_first_grasp)
         if args.fem_dominance:
             sources += [HERE/"fem_dominance.cu", OWNER_BACKEND.with_name("libfem_dominance.so")]
         sources += [spatial_library,OWNER_BACKEND.with_name("body_box_support.so")]
-    timed_grasp = args.timed_two_fold
     if args.compare_grasp_slip or args.from_start_grasp:
         sources += [HERE/'grasp_slip.py', HERE/'recovery_timing.py']
-    if timed_grasp or args.tilted_mm_first_grasp:
-        sources += [HERE/'supported_grasp.py', HERE/'table_force.py']
+    if args.tilted_mm_first_grasp:
+        sources += [HERE/'supported_grasp.py']
     if args.trace_audit_accepts or args.audit_pad_window or args.audit_price_shadow:
         sources.append(HERE/'grasp_accept_trace.py')
     if args.audit_pad_window:
@@ -309,7 +254,7 @@ def main():
             sources.extend([args.surface_gap_motion/'motion.npz',args.surface_gap_motion/'run.json'])
     with ExperimentRecord(out,sources) as rec:
         with binding:
-            m,meta,reference,sim,_,_,ctrl=fr.setup(point_dat=scalar_point or args.include_jacobi_hybrid, clearance_case="cloth-aside" if args.bare_table else args.clearance_case)
+            m,meta,reference,sim,_,_,ctrl=fr.setup_joint_dat_workspace(point_dat=scalar_point or args.include_jacobi_hybrid, clearance_case=args.clearance_case)
         if scalar_point:
             meta['dat_solver'] = 'maximal Scalar.solve + point DAT; final full spatial dual (mm)'
         if use_surface_gap:
@@ -432,8 +377,8 @@ def main():
                 meta['dat_solver'] = 'full spatial dual, all calls ' + (args.audit_grasp_early or 'alpha')
             grasp = None
             if args.tilted_mm_first_grasp:
-                from supported_grasp import SupportedGrasp
-                grasp = SupportedGrasp(m, sim, ctrl, 0., out, timed=True, tilt_for_cloth=True)
+                from supported_grasp import TiltedGrasp
+                grasp = TiltedGrasp(m, sim, ctrl, out)
                 meta.update(dat_solver='full spatial dual, all calls', lp_objective='millimetres',
                             lp_coordinates=args.tilted_mm_first_grasp)
             if args.compare_grasp_slip:
@@ -448,12 +393,16 @@ def main():
                 if hybrid:
                     meta['paired_hybrid'] = 'Jacobi DAT at prediction and corrections 1–4, spatial dual at correction 5; each final objective paired separately'
             if args.from_start_grasp:
-                from grasp_slip import from_start_transport
-                grasp.segment = from_start_transport(grasp, m, solver, early, hybrid, out)
+                if default_fold:
+                    point, _, final = hybrid
+                    solver.accept, solver.final_accept = point.accept, final.accept
+                else:
+                    from grasp_slip import from_start_transport
+                    grasp.segment = from_start_transport(grasp, m, solver, early, hybrid, out)
                 meta.update(dat_solver='Jacobi DAT + final dual' if hybrid else 'full spatial dual',
                             lp_objective=args.from_start_grasp.split('-')[-1], start_frame=0)
-            prefix = 420 if grasp is not None else (None if args.audit_two_folds else 300)
-            fr.run_replanned(out, m, meta, reference, sim, ctrl, 2., table_force=grasp,
+            prefix = None if default_fold or args.audit_two_folds else (420 if grasp is not None else 300)
+            fr.run_replanned(out, m, meta, reference, sim, ctrl, 2., grasp_controller=grasp,
                              feedforward_preload=True, prefix_frames=prefix, prefix_trace=trace)
             if args.velocity and args.audit_grasp_final == 'ordinary':
                 (out/'simplex.json').write_text(json.dumps(early.device.stats.numpy().tolist()))
@@ -462,43 +411,7 @@ def main():
             mdata = json.loads(str(read(fr.SOURCE/'model.npz')['metadata']))
             candidate = FrankaSpatial(sim.solvers[0],m,mdata,library,args.tie_rigid,args.tie_cloth,args.scalar_slide,library=spatial_library, fem_dominance=args.fem_dominance)
             try:
-                if args.table_force_n is not None:
-                    from table_force import TableForce
-                    if args.bilateral_support:
-                        from supported_grasp import SupportedGrasp
-                        experiment = SupportedGrasp(m,sim,ctrl,args.table_force_n,out,compliant=args.compliant_wrist)
-                    else:
-                        experiment = TableForce(m,sim,ctrl,args.table_force_n,out,args.table_force_effort,roll=args.table_force_roll,right_support=args.right_support_n)
-                    if args.bare_table:
-                        from empty_table_grasp import observe
-                        observe(sim,ctrl,reference,experiment,out,args.bare_table)
-                        return
-                    if args.trace_table_wrench:
-                        from table_wrench import WrenchTrace
-                        experiment.wrench = WrenchTrace(sim, m, out)
-                    if args.frames==180:
-                        end = 180 + args.support_settle_frames
-                        if args.support_settle_frames:
-                            experiment.hold_frames = args.support_settle_frames
-                        run=sim.capture_run(controller=ctrl,record=end)
-                        if args.replay_support_input:
-                            from support_accuracy import replay
-                            replay(sim, ctrl, run, experiment, args.replay_support_input, args.support_window, out, reference if args.feedback_support_window else None)
-                            return
-                        status = experiment.segment(run,reference,1,end)
-                        if args.record_support_input:
-                            from support_accuracy import save
-                            save(ctrl,run,status,out)
-                            return
-                        if args.bilateral_support and args.table_force_n == 0:
-                            np.savez_compressed(out/'control-prefix.npz', q=run.records[0].positions.numpy(), pose=run.records[0].poses.numpy())
-                        if args.bilateral_support and args.table_force_n and not experiment.ready_to_lift:
-                            raise RuntimeError("Grasp ended without completing supported closure; see supported-grasp.json")
-                        if status["error"] or status["completed"] != end:
-                            raise RuntimeError(f"Grasp trajectory stopped at {status}")
-                    else:
-                        fr.run_replanned(out,m,meta,reference,sim,ctrl,table_force=experiment)
-                elif args.clearance_case:
+                if args.clearance_case:
                     from floor_clearance import observe
                     observe(sim,ctrl,m,out,hold=args.clearance_case=="hold-before-crossing")
                 elif args.trace_first_grasp and args.trace_pads_until:
@@ -566,13 +479,8 @@ def main():
                 from spatial_live import bind_final_dual
                 model_data = json.loads(str(read(fr.SOURCE/'model.npz')['metadata']))
                 final_dual = bind_final_dual(sim.solvers[0], m, model_data, library, spatial_library)
-            grasp = None
-            if timed_grasp:
-                from supported_grasp import SupportedGrasp
-                grasp = SupportedGrasp(m,sim,ctrl,12.,out,compliant=True,timed=True)
-                grasp.hold_frames = 600
             try:
-                fr.run_replanned(out,m,meta,reference,sim,ctrl,args.finger_preload_n,True,table_force=grasp,
+                fr.run_replanned(out,m,meta,reference,sim,ctrl,args.finger_preload_n,True,
                                  fixed_motion=args.surface_gap_motion, feedforward_preload=use_surface_gap)
             finally:
                 if not args.control:

@@ -90,7 +90,7 @@ def main():
     lib=ROOT/'build/checks/maximal-scalar-endpoint-native/libmaximal_scalar_dat.so'
     backend=ROOT/'build/checks/franka-adaptive951/adaptive.so'
     with ExperimentRecord(out,[__file__,HERE/'run.py',lib,backend,fr.SOURCE/'model.npz',fr.SOURCE/'motion.npz']) as record:
-        model,meta,reference,sim,_,_,controller=fr.setup()
+        model,meta,reference,sim,_,_,controller=fr.setup_joint_dat_workspace()
         solver=sim.solvers[0]
         joint=solver.joint_acceptance
         exp=Scalar(joint,model,lib, historical_endpoint=True)

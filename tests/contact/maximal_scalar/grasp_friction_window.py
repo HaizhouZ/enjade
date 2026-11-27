@@ -11,7 +11,7 @@ from run import HERE, ExperimentRecord, Scalar, SharedSimplex, fr
 
 
 def case(mode, first, end, coefficient, library, backend, reference, out, record):
-    model, _, _, sim, _, _, controller = fr.setup()
+    model, _, _, sim, _, _, controller = fr.setup_joint_dat_workspace()
     world, solver = sim.worlds[0], sim.solvers[0]
     scalar = Scalar(solver.joint_acceptance, model, library, historical_endpoint=mode != 'anchor')
     scalar.solver = SharedSimplex(solver.joint_acceptance, backend)
@@ -53,7 +53,7 @@ def case(mode, first, end, coefficient, library, backend, reference, out, record
 
 
 def right_outer(mode, rounds, library, backend, reference, out, record):
-    model, _, _, sim, _, _, controller = fr.setup()
+    model, _, _, sim, _, _, controller = fr.setup_joint_dat_workspace()
     world, solver = sim.worlds[0], sim.solvers[0]
     scalar = Scalar(solver.joint_acceptance, model, library, historical_endpoint=mode != 'anchor')
     scalar.solver = SharedSimplex(solver.joint_acceptance, backend)

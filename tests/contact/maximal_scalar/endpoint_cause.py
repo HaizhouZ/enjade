@@ -17,7 +17,7 @@ class Selected(Scalar):
 
 
 def case(lib, backend, starts, reference, control):
-    model,meta,_,sim,_,_,controller=fr.setup()
+    model,meta,_,sim,_,_,controller=fr.setup_joint_dat_workspace()
     j=sim.solvers[0].joint_acceptance
     exp=Selected(j,model,lib)
     exp.solver=SharedSimplex(j,backend)

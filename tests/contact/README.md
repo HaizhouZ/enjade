@@ -61,13 +61,12 @@ Contract: `docs/contracts/fba-primal-isolation-experiment.md`.
 ## 原生场景
 
 - `tests/contact/run_native.py --output results/contact-checks/NEW`：固定curved-split场景、当前原生算法双次重放。旧fixture缺物理厚度，当前加载会明确拒绝；须取得该fixture材料厚度并显式迁移后才能运行，不回退零厚度。
+- 双折默认入口为 `tests/contact/maximal_scalar/run.py --output NEW`。使用倾斜位置控制器，每指预载 2 N，第 600 帧重规划第二折。中间轮用最大坐标关节 DAT 加点 DAT，末轮用毫米目标的完整 dual。
 - `tests/contact/run_franka_gpu.py --output NEW [--first-grasp-only]`：恢复的原生生产Franka验证。冻结41×41模型与录制双折目标，输入SHA256检查；布料材料全厚度0.2mm固定对应碰撞半厚度0.1mm，迁移记录保留原始模型各数组及控制逐位一致；5×10、ABD、line search、joint DAT、8 passes、默认FB/no decay。默认1260帧，首抓前缀420帧；须先通过夹层。保存实际模型/初态/设置/当前AOT及完整轨迹，运行完成不等同物理验收。
 - `tests/contact/run_franka_gpu.py --first-grasp-only --contact-trace --output NEW`：同原生首抓，仅在240–370帧排队GPU接触快照；离线核对与189原轨迹是否一致，不改变物理算法。
-- `tests/contact/run_franka_gpu.py --state-based-second-grasp --output NEW`：第一抓记录不变，600帧后按接受布形选点/夹入建立第二抓；随后连续2秒搬运，实际手到位后松指、实际张开后抬手。选定材料覆盖仅作搬运观察，不据此停走或等待布片追上。最多2400帧，完成或明确超时停止。应用层CPU观测/IK，仅上传关节参考；物理仍为当前GPU原5×10。输出state-controller.json和实际motion.npz。
 - `tests/contact/run_franka_gpu.py --replan-second-grasp --output NEW`：运行原双折任务。原生图完成前600帧，从当次布角重算后660帧关节目标，续跑同一图；用原材料点和原26.16mm片区直径检查两段搬运。输出实际控制、轨迹和运输结果。
 - 双折入口可加 `--finger-preload-n N`，两指各增加 N 牛顿的闭合预载，轨迹保存逐帧双指法向载荷。见 `docs/contracts/franka-fold-preload.md`。
 - 同入口可加 `--contact-trace --contact-trace-window BEGIN END`，只观测指定帧段两侧接触力与接受运动，不修改控制或物理。重放若分叉，按新轨迹独立分析，不嫁接到旧轨迹。
-- 同入口 `--center-hold`：第一抓选择布片几何中心，沿用当前状态接近/闭合，竖直抬30cm（2s）再保持3s，不做折叠或自动松指。控制完成不等同夹持成功。
 - 同入口 `--motion-only`：仅减少落盘字段，不保存逐outer的trial/anchor；q/poses/commands/linesearch及dt保留，采样与物理步进不变。
 - `--contact-trace --ground-trace`：同一窗口加存布/地面的active、物理历史、柔度、深度与平面参数，只读核对吸力/摩擦；不改求解器。
 - `tests/contact/run_franka_gpu.py --verify-setup`：只检查冻结输入及当前接口绑定，不步进。
@@ -81,46 +80,7 @@ Contract: `docs/contracts/fba-primal-isolation-experiment.md`.
 只使用 `build/native/artifacts` 和 `build/native/pcg_artifacts`，每次用新输出目录。
 不执行归档代码、不自动恢复旧AOT、不以完成运行代替物理验收。其他非接触单元测试不受此入口表限制。
 
-## Deprecated，仅保留历史诊断
-
-`tests/robot/check_franka_grasp.py`保留可执行，运行会明确警告；它是另一个45×45、6D模型及控制器，不是上述生产场景。不得用其183–187结果判断生产方案退化，不作为当前接触验收推荐入口。
-
-## Authorized bulk inverse experiment (2026-11-13)
-`tests/contact/run_bulk_inverse.py --mode native|block|bulk --output NEW [--frames N]`:
-center-hold5×10/fullVT-EE. Native delegates unchanged; block/bulk share host RF-PCG.
-Bulk directly factors current contact-free matrix; no production default change.
-Contract: docs/contracts/bulk-inverse-experiment.md.
-`--mode cloth-bulk` isolates the full cloth bulk inverse while retaining original
-12x12 robot block inverses; full coupled contact A remains unchanged.
-`tests/contact/run_direct_contact.py --output NEW [--frames N]`: user-authorized
-full native contact-system sparse direct solve replacing PCG/RF, five outer,
-unchanged center-hold physical model, control, line search and DAT. Experimental.
-
-- `run_direct_touch.py`: isolated user-authorized full direct solve with bilateral
-  measured finger/cloth contact gate and bounded additional controller descent;
-  `--disabled` preserves the original center controller. See bulk-inverse contract.
-  `--native-pcg` uses unchanged native RF-PCG with this same contact-gated
-  controller for the authorized bending comparison (five outer, ten inner).
-
-- `run_pcg_lift_outer.py --output NEW`: isolated user-authorized 5/10/20 outer
-  branches from one native PCG center-grasp lift state, inner fixed at10.
-  Contract: `docs/contracts/pcg-lift-outer-experiment.md`. No direct solver.
-
-- `run_lift_direct.py --source COMPLETED223 --output NEW`: user-authorized
-  complete direct solve versus native RF-PCG from223's saved grasp state; both
-  five outer,120steps, unchanged physics and controller. Restored native first
-  step must exactly match223 before direct runs. Contract:
-  `docs/contracts/lift-direct-unloading-experiment.md`.
-  Same entry `--pcg-inner 10 20 50`: fixed5outer native PCG iteration diagnostic
-  from the same223 snapshot, no direct solve; baseline10 must match223.
-- `run_lift_direct.py --topology-coarse --source COMPLETED223 --output NEW`:
-  nativeRF10 + one fixed topology Galerkin residual correction, fiveouter;
-  native/body-only/16/64 scalar graph modes from identical saved grasp state.
-  Diagnostic only; contract `docs/contracts/topology-coarse-lift-experiment.md`.
-  Add `--cloth-only` to omit all robot columns from the topology coarse mapping;
-  native control plus cloth-only16/64, no body-only branch.
-  Add `--coarse-before` for a topology coarse initial correction before native
-  PCG solves the residual equation; no coarse correction after PCG.
+## 专项诊断
 
 - `run_fba_cloth.py --observe-primal`: read-only first-system capture for the
   upstream FBA control; `--primal` replaces only its global solve with recovered
@@ -139,12 +99,7 @@ nvcc -std=c++17 -O3 -arch=sm_89 --shared -Xcompiler=-fPIC tests/contact/franka_s
 `check_shared_simplex_capacity.py LIBRARY [--reference PREVIOUS_LIBRARY]` runs analytical acceptance-factor cases on the Franka buffers. It covers the supported limit of 768 consecutive pivots, 65,539 retained rows, and ties between disconnected constraints. Each run checks every output bit and the pivot count.
 For a frozen spatial capacity failure, pass `--spatial-input capacity-input.npz` with the spatial library to replay the input and compare all rows and the objective with HiGHS. An optional previous spatial library checks the original capacity failure.
 
-- `check_center_hold_controller.py` 核对 314/kp4 中央保持的控制器干预，使用当前 AOT、正式 coarse_modes=64、最小坐标与全局 DAT 实验组件。用 hessian replay 和 pd64 replay 分别指定独立输出目录，两次传入相同的 --hold-checkpoint FILE 即可从同一第 257 帧状态运行十秒；第一次创建快照，后续运行恢复它。 在空间 DAT 分支用 `--spatial-library LIB` 指定对照库。单独运行 `--compare-selection LIB` 或 `--compare-dat LIB`，分别在同一输入上对照端点压紧或从装配至 simplex 的 GPU 时间、端点及接受比例。 用 `--scalar-stages` 在空间轨迹上对照原标量及分解版的装配、simplex 和两步合计，并分项计时分解版的关节行、候选筛选及约束写入。`--compare-dat` 交错测量两套库的装配，在两者都使用双 owner 列时逐字节对照列、系数和边界。`--inspect-relaxation` 额外逐行检查求解子集。比较不同换基路径时，配合 `--compare-dat LIB --different-basis` 仍逐位核对输出。 用 `--compare-frames OLD_LIB` 从同一抓稳状态创建三个独立仿真，按十帧分段、轮换顺序比较两代分解库和标量的完整帧。 同时指定 `--compare-worlds N` 可在每种求解器上并发推进 N 个独立抓持世界，记录每十帧的批次耗时与每个世界的轨迹。
-
-  在当前 AOT 下对照最大坐标 DAT，使用 replay、同一份新建的 --hold-checkpoint FILE 和 --maximal-dat scalar 或 spatial。两者共用刚体坐标盒搜索和同一抓取前缀，以第 257 帧的位置、速度、夹力和接触历史复核起点。spatial 可用 --compare-pivots LIB 在十秒保持中抽取相同的 LP 交错计时，或用 --profile-frame 采集保持首帧的 GPU 核。
-  中央抓持的最小坐标模块单独构建：
-  `cmake --build build/cmake --target center_hold_minimal --parallel 3`。
-  创建模型求解器时预计算各刚体的 ABD 质量块。运动双指的保持段默认将布和九个关节坐标送入原生驻留 RF-PCG 的双精度特化，使用正式的 64 模态粗修正。第 257 帧前沿用共同的抓取过程。用 `--reference-pcg` 可重复历史双精度对照。原生内核变动时增量构建 `solver_pcg` 并更新 AOT 清单。
+- 中央保持使用 `check_center_hold_controller.py hessian replay NEW`。默认采用录制的 314/kp4 指令、最大坐标 PCG 和毫米目标 hybrid DAT，持续十秒。可加 `--hold-coarse64` 开启布料低频修正。历史最小坐标 PCG 与 DAT 对照须显式指定 `--legacy-minimal`。
 
 - `check_maximal_scalar_dat.py --output NEW` 从已保存的 G1 地面阻挡和 Franka 1135 原始输入离线重建单比例最大坐标 LP。只读取模型和状态，不启动仿真。见 `docs/contracts/maximal-scalar-dat-experiment.md`。
 - `check_maximal_scalar_dat.py --g1-axis-reference|--franka-axis-slides|--franka-axis-reference|--franka-spatial-reference|--rotation-reference --output NEW` 在冻结输入上检查三分量 ABD、滑动副、多行 LP 或有符号转动修正。每次只选择一个对照。
@@ -209,23 +164,6 @@ For a frozen spatial capacity failure, pass `--spatial-input capacity-input.npz`
 
 零预载指底净距诊断用 `maximal_scalar/run.py --velocity --frames 150 --clearance-case CASE`。选项包含原生、移布空抓、空抓抬高整臂、停在首次钻入前及单独调整两类接触响应半径，逐轮保存指底高度与桌面反力。
 
-左指贴桌实验用 `maximal_scalar/run.py --velocity --table-force-n N --table-force-effort --frames 180`，完整两折指定 1260。省略 effort 选项时使用手掌竖直位置导纳。两种实验均使用零夹爪预载，N 为桌面法向力目标。每次只读左指和桌面在上一提交帧的反力，输出物理前缘两端距桌净高。
-
-左指力控入口附加 `--trace-table-wrench`，逐轮记录实际 joint trial 驱动、腕与指关节传力和布/桌反力，全部力矩取左指前缘中点。
-
-用 `--table-force-roll` 替代 effort 选项，以左指桌面反力控制世界 x 轴腕部倾斜，保留手掌水平目标、右指底中心标称高度及原指距指令。闭合和双折用同一控制参数。
-同一倾斜实验可加 `--right-support-n 12`，用右指实测支撑力调节手掌高度。
-
-倾斜实验加 `--trace-table-wrench` 可原样重放 90–144 帧，输出每轮腕部 PCG 方向、线搜索试探及 DAT 接受，并记录恢复后各关节和接触反力。
-
-双指支撑的位置轨迹实验用 `maximal_scalar/run.py --velocity --bilateral-support --table-force-n 12 --frames 180`。两指目标各 12 N，夹爪额外预载为零。左指在空中收至闭合位置，手掌向布边外侧平移 8 mm，右指沿原指距曲线收拢。每帧记录每指的竖直支撑合力及直接桌面分量。实验仅在上一帧左指直接触桌、右指承载且手掌水平误差在 3 mm 内时推进闭合。180 帧入口未达到支撑闭合条件会报告失败。完整两折用 1260 帧。该实验尚未通过抓取验收。
-
-双指支撑入口附加 `--compliant-wrist`，在已提交状态上调整关节位置目标，使手腕升降和左右倾斜响应支撑力及速度，水平位置沿记录目标。用 `--frames 180 --support-settle-frames 600` 先固定指距五秒；该实验目前未通过连续承载和闭指验收。
-
-柔顺夹爪的求解预算对照沿用上述入口与五秒等待。`--record-support-input` 输出原生逐帧位置、姿态和九个关节的完整驱动指令。`--replay-support-input FILE --support-window FIRST LAST OUTER INNER` 先逐位核对原预算前缀，再用记录的驱动重放该窗口；单帧窗口输出每轮 DAT 接受后的位置和已回代的载荷。附加 `--feedback-support-window` 可改为在分支后读取新反力并重新计算控制器目标，此时只要求分支前的指令和状态一致。这些预算仅用于诊断。
-
-裸桌测试使用 `--velocity --frames 180 --bilateral-support --compliant-wrist --table-force-n 12 --bare-table MODE`。布移开 1 m。两指张开，直接桌面承载和指垫角点位置连续稳定 24 帧后，再运行 48 帧对称闭指（`close`）或保持张开（`hold`）。`fixed-close` 与 `fixed-hold` 在首次取得双侧载荷并完成加载斜坡后固定腕部位置指令，继续等到同一放稳判据。逐帧记录直接桌面反力、指底最低高度和指关节位置。
-
 `maximal_scalar/surface_gap_press.py --output NEW --law fb|minmap [--sheet] [--true-gap]` isolates the level Franka pad with a 12 N dead load. Configure the maximal_scalar CMake project at build/checks/surface-gap-press and incrementally build surface_gap_plane. Retain the existing velocity_mesh and body_box_support libraries. See the surface-gap press experiment contract.
 
 在同一 `maximal_scalar/surface_gap_press.py` 入口使用 `--replay-lp ORIGINAL --output NEW` 独立重放原始失败行，并核对完整 HiGHS 解。可用 `--library PATH` 指定用于比较的 shared simplex 模块。
@@ -247,7 +185,6 @@ fb=outputs/maximal-scalar-videos/body-joint-axis/cloth-offset-01/any-cloth
 
 比较最大坐标关节 DAT 加点 DAT、末轮完整 dual 时，去掉 `--velocity`。两条轨迹首折的 `trajectory.npz` 中，`commands[:600, :, :2]` 可逐帧核对下发的位置和速度目标。第二折随各自第 600 帧的布形重新规划。搬运验收使用 `tests/robot/check_fold_transport.py`。
 
-`--timed-two-fold` 复现单抓柔顺手腕实验延伸到双折的 2460 帧诊断。每折额外停稳 600 帧，第二抓在第 1200 帧重规划。
 
 原速双折的分阶段对照使用同一混合 FB 目录和每指 2 N 前馈。在上面的命令去掉 `--velocity`，加 `--audit-spatial-early prediction --audit-grasp-final alpha --audit-two-folds`，可复现分量 α 预测、四轮最大坐标关节 DAT 加点 DAT、末轮分量 α dual 的两折实验。不加 `--audit-two-folds` 时，此对照在首折 300 帧结束。
 

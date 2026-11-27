@@ -40,7 +40,7 @@ def frame_input(joint):
 
 
 def case(schedule, ref, control, lib, backend, out, record):
-    model, _, _, sim, _, _, controller = fr.setup()
+    model, _, _, sim, _, _, controller = fr.setup_joint_dat_workspace()
     solver = sim.solvers[0]
     j = solver.joint_acceptance
     scalar = Selected(j,model,lib)

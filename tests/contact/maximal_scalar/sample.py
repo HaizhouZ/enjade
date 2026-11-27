@@ -25,7 +25,7 @@ def main():
     if args.compare_spatial and (not args.uniform or not args.frame or args.endpoint or args.ref1135):
         cli.error("--compare-spatial requires --uniform and --frame on the scalar anchor trajectory")
     args.output.mkdir(parents=True,exist_ok=False)
-    m,_,_,sim,_,_,ctrl=fr.setup()
+    m,_,_,sim,_,_,ctrl=fr.setup_joint_dat_workspace()
     s=sim.solvers[0]
     j=s.joint_acceptance
     ns=j.soft_count
@@ -172,7 +172,7 @@ def main():
         (args.output/f'f{frame}.json').write_text(json.dumps(rows,indent=2))
         if not args.ref1135 and frame!=frames[-1]:
             sim.reset()
-            m,_,_,sim,_,_,ctrl=fr.setup()
+            m,_,_,sim,_,_,ctrl=fr.setup_joint_dat_workspace()
             s=sim.solvers[0]
             j=s.joint_acceptance
             candidate=install()

@@ -51,7 +51,7 @@ def main():
         sources.extend([HERE/'point_support.py', OWNER_BACKEND.with_name('body_box_support.so')])
     with ExperimentRecord(out,sources) as record:
         with search:
-            m,meta,reference,sim,_,_,ctrl=fr.setup()
+            m,meta,reference,sim,_,_,ctrl=fr.setup_joint_dat_workspace()
         j=sim.solvers[0].joint_acceptance
         exp=Scalar(j,m,lib, historical_endpoint=args.endpoint)
         exp.solver=SharedSimplex(j,backend)

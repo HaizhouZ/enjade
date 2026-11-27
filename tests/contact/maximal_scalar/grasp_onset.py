@@ -47,7 +47,7 @@ def main():
     source = CHECKS / REFERENCES[args.mode] / 'trajectory.npz'
     inputs = [__file__, HERE/'initial_accept.py', HERE/'run.py', scalar_lib, backend, source]
     with ExperimentRecord(out, inputs) as record, np.load(source) as trajectory:
-        model, _, _, sim, _, _, controller = fr.setup()
+        model, _, _, sim, _, _, controller = fr.setup_joint_dat_workspace()
         solver, world = sim.solvers[0], sim.worlds[0]
         joint = solver.joint_acceptance
         scalar = Scalar(joint, model, scalar_lib, historical_endpoint=args.mode != 'anchor')

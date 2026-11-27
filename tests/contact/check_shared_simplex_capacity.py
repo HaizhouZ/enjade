@@ -3,12 +3,12 @@ import argparse
 import json
 from pathlib import Path
 
-from run_franka_gpu import gpu, np, setup
+from run_franka_gpu import gpu, np, setup_joint_dat_workspace
 from franka_shared_simplex import SharedSimplex
 
 
 def check(library, reference):
-    _, _, _, sim, *_ = setup()
+    _, _, _, sim, *_ = setup_joint_dat_workspace()
     joint = sim.solvers[0].joint_acceptance
     solvers = [SharedSimplex(joint, path) for path in (library, reference) if path is not None]
     for columns, repeats, connected in ((768, 1, True), (2, 32769, True), (65, 1, False)):

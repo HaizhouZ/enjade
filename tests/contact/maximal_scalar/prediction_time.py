@@ -16,7 +16,7 @@ def checked(result):
 
 
 def sample(scalar):
-    model,_,_,sim,_,_,ctrl=fr.setup()
+    model,_,_,sim,_,_,ctrl=fr.setup_joint_dat_workspace()
     old=ROOT/'build/checks/franka-adaptive951/adaptive.so'
     s=sim.solvers[0]
     j=s.joint_acceptance
