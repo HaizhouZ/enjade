@@ -1029,7 +1029,7 @@ SIMPLEX_STAGE void simplex(Input q, Work *w, Compact c, float *x, const int *map
     __syncthreads();
     auto grid = cg::this_grid();
     int slots = seeded, active_count = nr, iter;
-#ifdef VERTEX_VELOCITY_DAT
+#if defined(VERTEX_VELOCITY_DAT) || defined(VERTEX_SPATIAL_ROWS)
     bool repriced_basis = false;
     int repricings = 0;
 #endif
@@ -1283,7 +1283,7 @@ SIMPLEX_STAGE void simplex(Input q, Work *w, Compact c, float *x, const int *map
         }
         __syncthreads();
         if (leave.id == INT_MAX) {
-#ifdef VERTEX_VELOCITY_DAT
+#if defined(VERTEX_VELOCITY_DAT) || defined(VERTEX_SPATIAL_ROWS)
             // Near-parallel contact rows amplify roundoff in incremental losses.
             // Reconstruct the basic primal point from the unshifted bounds before
             // treating an apparently violated row as proof of infeasibility.
@@ -1293,7 +1293,7 @@ SIMPLEX_STAGE void simplex(Input q, Work *w, Compact c, float *x, const int *map
                     double bound = 0.;
                     if (slot[active[a]] >= 0) {
                         if (id >= q.rows()) {
-                            bound = id < q.rows() + n ? 1. : 0.;
+                            bound = id < q.rows() + n ? q.cap(w->variable[id - q.rows()]) : 0.;
                         } else {
                             NativeRow row(q, id);
                             bound = row.bound;
@@ -1321,6 +1321,10 @@ SIMPLEX_STAGE void simplex(Input q, Work *w, Compact c, float *x, const int *map
                     changed[touched[p]] = 1;
                 }
                 __syncthreads();
+#ifdef VERTEX_SPATIAL_ROWS
+                if (!t) changed_columns = ~0u;
+                __syncthreads();
+#endif
                 repriced_basis = true;
                 ++repricings;
                 continue;
@@ -1330,7 +1334,7 @@ SIMPLEX_STAGE void simplex(Input q, Work *w, Compact c, float *x, const int *map
                 w->status = 2;
             break;
         }
-#ifdef VERTEX_VELOCITY_DAT
+#if defined(VERTEX_VELOCITY_DAT) || defined(VERTEX_SPATIAL_ROWS)
         repriced_basis = false;
 #endif
         int l = leave.owner, before = slots;
@@ -1407,7 +1411,7 @@ SIMPLEX_STAGE void simplex(Input q, Work *w, Compact c, float *x, const int *map
     if (!b) {
         if (!t) {
             w->steps = iter+seeded;
-#ifdef VERTEX_VELOCITY_DAT
+#if defined(VERTEX_VELOCITY_DAT) || defined(VERTEX_SPATIAL_ROWS)
             w->steps -= repricings;
 #endif
             w->stop = iter+seeded < 1024;
