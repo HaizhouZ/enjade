@@ -444,6 +444,13 @@ class World(Generic[WorldTensor]):
             values = tensor(data.vertex_body, gpu.int32).view(-1)
             integers.append(values)
             ni += len(values)
+        widths = np.asarray([body.soft_contact_width for body in model.bodies], dtype=np.float32)
+        if np.any(widths):
+            if np.any(widths > np.float32(model.contact.radius)):
+                raise ValueError("soft_contact_width exceeds the contact radius")
+            header[Field.body_soft_contact_width] = ni
+            integers.append(tensor(widths.view(np.int32), gpu.int32))
+            ni += len(widths)
         exclusions = data.excluded_body_pairs
         if model.joints or (exclusions is not None and len(exclusions)):
             body_filter = gpu.zeros(

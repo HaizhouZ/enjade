@@ -3,6 +3,7 @@
 import cutlass
 from cutlass import cute
 
+from vertex_lab.common.fields import Field
 from vertex_lab.common.math import dot
 
 
@@ -143,14 +144,48 @@ def project_recovered_force(normal, friction, force):
 
 
 @cute.jit
+def mesh_soft_contact_width(integers, world, ids, weights):
+    offset = integers[world, Field.body_soft_contact_width]
+    width = cutlass.Float32(0)
+    if offset != 0:
+        deformable = cutlass.Boolean(False)
+        for corner in cutlass.range_constexpr(4):
+            vertex = ids[corner]
+            if vertex >= 0 and weights[corner] != 0:
+                owner = integers[world, integers[world, Field.vertex_body] + vertex]
+                if owner < 0:
+                    deformable = True
+                else:
+                    width = max(width, integers[world, offset + owner].bitcast(cutlass.Float32))
+        if not deformable:
+            width = 0.0
+    return width
+
+
+@cute.jit
 def projected_force(normal, slip, multiplier, depth, friction, force,
-                    form, compliance, tangent_compliance, curvature=None):
+                    form, compliance, tangent_compliance, curvature=None, soft_width=0.0):
     normal_force = cutlass.Float32(0.0)
     normal_stiffness = cutlass.Float32(0.0)
     if compliance > 0:
         row = cute.make_rmem_tensor(cute.make_layout((6,)), cutlass.Float32)
-        normal_complementarity(-depth, max(dot(multiplier, normal), 0.0), compliance, form == 2, row)
+        old = max(dot(multiplier, normal), 0.0)
+        rho = cutlass.Float32(0.01) * compliance
+        shift = min(soft_width, rho * old)
+        normal_complementarity(-depth + shift, old, compliance, form == 2, row)
         normal_force, normal_stiffness = row[0], row[1]
+        if soft_width > 0.0:
+            limit = soft_width / rho
+            residual, a, d = row[2], row[3], row[5]
+            remaining = residual - d * (limit - old) - a * (soft_width - shift)
+            denominator = d
+            if remaining < 0.0:
+                denominator += a * rho
+                residual += a * (shift - rho * old)
+            else:
+                residual -= a * (soft_width - shift)
+            normal_force = old + residual / denominator
+            normal_stiffness = a / denominator
     h = cute.make_rmem_tensor(cute.make_layout((3,3)), cutlass.Float32)
     tf = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
     radial_tangent_response(normal, slip, multiplier, tangent_compliance, friction, tf, h, normal_force, form == 2)

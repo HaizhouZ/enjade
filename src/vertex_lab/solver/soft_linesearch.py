@@ -13,7 +13,7 @@ from vertex_lab.aot.declarations import variants
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import sym_index
 from vertex_lab.common.views import local_arrays, view
-from vertex_lab.contact.response import projected_force, project_recovered_force
+from vertex_lab.contact.response import mesh_soft_contact_width, projected_force, project_recovered_force
 from vertex_lab.contact.geometry import transform_point
 from vertex_lab.model.affine import joint_work_correction, orthogonality_correction
 
@@ -108,7 +108,7 @@ def complementarity_work(arg_quadrature: cute.Tensor, c, amount, result):
                     normal_vector[k],physical_history[k] = c[28+k],c[31+k]
                     sample_slip[k] = c[34+k]+t*c[37+k]
                 st[0],st[1] = c[40],c[41]
-                projected_force(normal_vector,sample_slip,physical_history,depth,c[7],sample_force,c[26],c[27],st)
+                projected_force(normal_vector,sample_slip,physical_history,depth,c[7],sample_force,c[26],c[27],st,soft_width=c[2])
                 physical_normal = project_recovered_force(normal_vector,c[7],sample_force)
                 value = 0.0
                 for k in cutlass.range_constexpr(3):
@@ -431,9 +431,12 @@ def _terms(mixed: cutlass.Constexpr, body_dofs: cutlass.Constexpr, has_joints: c
                             (State)[slot, k],
                         )
                         initial[k] = (Inputs)[slot, 8 + k]
+                    ids = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+                    weights = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
                     for corner in cutlass.range_constexpr(4):
                         vertex = ((Inputs)[slot, corner]).bitcast(cutlass.Int32)
                         weight = (Inputs)[slot, 4 + corner]
+                        ids[corner], weights[corner] = vertex, weight
                         if vertex >= 0 and weight != 0:
                             point, velocity = local_arrays(2)
                             for k in cutlass.range_constexpr(3):
@@ -497,6 +500,7 @@ def _terms(mixed: cutlass.Constexpr, body_dofs: cutlass.Constexpr, has_joints: c
                         arg_contact_compliance[0, slot],
                         st,
                     )
+                    payload[2] = mesh_soft_contact_width(arg_integration_integers, 0, ids, weights)
                 score_chunk(arg_quadrature,
                     payload,
                     needed,

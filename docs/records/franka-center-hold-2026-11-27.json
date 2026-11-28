@@ -95,5 +95,30 @@
         2.0336279546595177
       ]
     }
+  },
+  "flat_cloth_finger_layer": {
+    "request": "Retain the single-row compliant contact law and clean up temporary experiments.",
+    "setup": "Flat 41x41 cloth, rigid fingertips, 12.6 mm wrist descent, 2 N inward preload per finger, hybrid mm, five corrections, 120 Hz. Finger–cloth response begins at 0.5 mm with 0.1 mm compliant travel.",
+    "matched_frame_303": {
+      "right_slip_frames_306_308_mm": {
+        "hard": 3.672,
+        "layer": 0.009
+      },
+      "layer_right_normal_load_range_N": [
+        25.72,
+        29.92
+      ]
+    },
+    "from_flat": {
+      "closing_fold_height_mm": 20.31,
+      "hold_duration_s": 10,
+      "end_drift_left_right_mm": [
+        1.77,
+        3.09
+      ],
+      "lowest_cloth_point_at_end_mm": 49.35
+    },
+    "scope": "Measured on one flat-cloth fixture. At 9.6 mm descent the minimum right load was only 0.04 N.",
+    "native_replay": "Default library dispatch reproduced all recorded vertex positions and body poses exactly: width zero through frame 340 and 0.1 mm through frame 1911."
   }
 }

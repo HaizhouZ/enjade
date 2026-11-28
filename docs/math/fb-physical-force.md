@@ -58,3 +58,7 @@ inputs, so the original primal PCG remains applicable when B is SPD.
 The existing episode factor multiplies the assembled F/K. Recover from these
 same F/K and accepted dx, project the physical force to the Coulomb disk, and
 save that force directly. History transport/episode policy is otherwise unchanged.
+
+## Finite compliant layer
+
+For configured width $w$, signed gap $g$ from the outer contact surface and row normal compliance $c$, evaluate complementarity on $g+\min(w,\rho F_n)$ with $\rho=0.01c$. In loaded equilibrium the compression is $-g=\min(w,\rho F_n)$. Linearize about the transported force and solve the two affine branches at their common force $w/\rho$. The soft branch adds $a\rho$ to the regularized denominator, where $a$ is the normal gap derivative weight.

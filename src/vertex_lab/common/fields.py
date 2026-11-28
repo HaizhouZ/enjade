@@ -37,6 +37,7 @@ class Field:
     edge_rest_angle = 42
     edge_rest_length = 43
     collision_thickness = 44
+    body_soft_contact_width = 45
     dt = 48
     dat_eps = 49
     dat_gamma = 50

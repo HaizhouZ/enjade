@@ -18,7 +18,7 @@ from vertex_lab.contact.views import (
     packet4,
 )
 from vertex_lab.common.math import dot, sym_index
-from vertex_lab.contact.response import projected_force, warmstart_force, contact_frame
+from vertex_lab.contact.response import mesh_soft_contact_width, projected_force, warmstart_force, contact_frame
 from vertex_lab.model.body_math import quaternion_matrix, relative_position
 from vertex_lab.contact.mpm_compliance import _mpm_compliance
 
@@ -953,7 +953,7 @@ def _physical_mesh_geometry(world, kind, left, right, x, source_ids, key, ids, w
 
 
 @cute.jit
-def _evaluate_response_values(x, data, state, episode, result, form, compliance, tangent_compliance):
+def _evaluate_response_values(x, data, state, episode, result, form, compliance, tangent_compliance, width=0.0):
     slip, normal, lam, fc = local_arrays(4, (3,), cutlass.Float32)
     for k in cutlass.range_constexpr(3):
         slip[k] = x[k] - data[k]
@@ -964,7 +964,7 @@ def _evaluate_response_values(x, data, state, episode, result, form, compliance,
     eta = data[13]
     hessian = cute.make_rmem_tensor(cute.make_layout((3,3)), cutlass.Float32)
     _, ns = projected_force(
-        normal, slip, lam, depth, mu, fc, form, compliance, tangent_compliance, hessian
+        normal, slip, lam, depth, mu, fc, form, compliance, tangent_compliance, hessian, width
     )
     active = dot(fc, normal) > 0
     for k in cutlass.range_constexpr(3):
@@ -1161,7 +1161,8 @@ def _evaluate_mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_are
                             cute.arch.atomic_or(arg_assembly_data_diagnostic.iterator + (world) * cute.get(arg_assembly_data_diagnostic.stride, mode=[0]) + (0) * cute.get(arg_assembly_data_diagnostic.stride, mode=[1]), cutlass.Int32(2))
                     _evaluate_response_values(
                         x, data, state, cutlass.Float32(arg_history_state[world, slot, 7]), response,
-                        cutlass.Int32(arg_integration_integers[world, Field.contact_normal_form]), area * compliance, st)
+                        cutlass.Int32(arg_integration_integers[world, Field.contact_normal_form]), area * compliance, st,
+                        mesh_soft_contact_width(arg_integration_integers, world, ids, weights))
                     for k in cutlass.range_constexpr(9):
                         response[k] *= area
                 elif not cute.math.isfinite(compliance) or compliance < 0:

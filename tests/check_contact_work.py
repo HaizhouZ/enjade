@@ -55,7 +55,7 @@ if __name__ == '__main__':
             c = np.zeros(42, 'float32')
             c[0] = rng.uniform(-.002, .002)
             c[1] = rng.uniform(-.001, .001)
-            c[2] = rng.uniform(0, 30)
+            history_normal = rng.uniform(0, 30)
             c[3], c[4], c[5], c[6], c[7] = 1000, .00002, -.001, 2, .5
             z, d = rng.normal(size=2)*3, rng.normal(size=2)*.001
             dz = -c[3]*d
@@ -63,7 +63,7 @@ if __name__ == '__main__':
             c[23:28] = [.01, .003, .8, form, 10**rng.uniform(-4, -2)]
             if i == 0:
                 c[27] = 0
-            c[28:31]=[0,0,1];c[31:34]=[0,0,c[2]]
+            c[28:31]=[0,0,1];c[31:34]=[0,0,history_normal]
             c[34:37]=[.0001,-.0002,c[5]];c[37:40]=[.00003,.00001,c[1]]
             c[40:42]=[c[27],2*c[27]]
             rows.append(c)

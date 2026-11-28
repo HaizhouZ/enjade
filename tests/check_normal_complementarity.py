@@ -59,7 +59,10 @@ def force_probe_kernel(form: cutlass.Constexpr, X: cute.Tensor, Y: cute.Tensor):
             for k in cutlass.range_constexpr(3):
                 n[k]=cutlass.Float32(k==2);g[k]=X[i,k];f[k]=X[i,3+k]
             st[0],st[1]=X[i,7],X[i,8]
-            projected_force(n,g,f,-X[i,2],X[i,9],out,form,X[i,6],st,h)
+            width = cutlass.Float32(0)
+            if cutlass.const_expr(cute.size(X, mode=[1]) == 13):
+                width = X[i, 12]
+            projected_force(n,g,f,-X[i,2],X[i,9],out,form,X[i,6],st,h,width)
             for k in cutlass.range_constexpr(3):
                 Y[i,k]=out[k]
                 for j in cutlass.range_constexpr(3):Y[i,3+3*k+j]=h[k,j]
@@ -217,6 +220,7 @@ def check():
     check_shrinking_disk()
     check_tiny_tangent()
     check_force_rows()
+    check_layer_equilibrium()
 
 
 def check_force_rows():
@@ -237,5 +241,18 @@ def check_force_rows():
             np.testing.assert_allclose(actual[i,:3],R.T@F,rtol=5e-5,atol=2e-5)
             np.testing.assert_allclose(actual[i,3:].reshape(3,3),R.T@np.diag(K)@R,rtol=5e-5,atol=.003)
     print(f'PASS: {len(rows)} physical force/full-curvature states per form')
+
+def check_layer_equilibrium():
+    # From lightly loaded through full compression and onto the hard branch.
+    width, compliance = 1e-4, 1e-3
+    loads = np.array([0.1, 5., 9.99, 10., 10.01, 20.], dtype=np.float32)
+    x = np.zeros((len(loads), 13), dtype=np.float32)
+    x[:, 2] = -np.minimum(width, 0.01 * compliance * loads)
+    x[:, 5], x[:, 6:9], x[:, 12] = loads, compliance, width
+    for form in (1, 2):
+        y = gpu.zeros((len(x), 12))
+        force_probe(len(x), form)(gpu.tensor(x), y)
+        np.testing.assert_allclose(y.numpy()[:, 2], loads, rtol=2e-6)
+
 
 if __name__=='__main__':check()

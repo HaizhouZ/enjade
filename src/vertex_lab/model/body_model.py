@@ -54,6 +54,7 @@ class BodyModel:
     primitives: tuple[Primitive, ...] = ()
     collision_faces: np.ndarray | tuple[int, ...] | CollisionFaces = CollisionFaces.AUTO
     orthogonality_energy: float = 1e5
+    soft_contact_width: float = 0.0
 
     def __post_init__(self):
         try:
@@ -113,6 +114,8 @@ class BodyModel:
             )
         if not np.isfinite(self.mass) or self.mass <= 0:
             raise ValueError("Body mass must be finite and positive")
+        if not np.isfinite(self.soft_contact_width) or self.soft_contact_width < 0:
+            raise ValueError("soft_contact_width must be finite and nonnegative")
         if not np.isfinite(self.orthogonality_energy) or self.orthogonality_energy <= 0:
             raise ValueError("Body orthogonality energy must be finite and positive")
         for key, value in (
@@ -196,6 +199,7 @@ class BodyModel:
         return result
 
     def rescale(self, scale):
+        self.soft_contact_width *= scale
         self.points *= scale
         self.translation *= scale
         self.velocity *= scale

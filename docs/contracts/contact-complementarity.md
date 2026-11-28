@@ -91,3 +91,7 @@ the previous partition nor a force-dependent area rule is substituted.
 
 ## Contact continuity during complementarity iteration
 Within the existing geometric detection scope, retain a candidate and its physical history when the trial signed gap crosses zero. Trial gap alone does not retire a row or reset its history. The selected complementarity law determines its force and response during the coupled solve; separated zero force is a converged condition, not a separate publication switch. Geometric retirement remains distance based, without an episode bypass. DAT coverage is independent, and DAT acceptance does not rewrite recovered force.
+
+## Compliant finger–cloth contact
+
+A rigid body can opt into a finite compliant layer against deformable mesh vertices using its `soft_contact_width` in scene length units. Zero selects the ordinary contact response. Set the two finger bodies to 0.0001 in a metre scene with a 0.0005 contact radius to reproduce the tested layer. The existing row owns normal response, friction, work search and recovery. Pair admission and DAT keep their existing boundaries.
