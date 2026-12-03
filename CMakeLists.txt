@@ -42,9 +42,10 @@ set(VERTEX_CUTE_MODULES
   contact.dat_search contact.dat_refine solver.vertex_kernels model.body
   solver.dual_state_local_pcg contact.recovery model.preparation_kernels model.joint
   model.joint_block assembly.bsr.affine model.mpm_lite
-  common.storage_kernels assembly.preparation model.control model.affine
+  common.storage_kernels solver.refinement_kernels assembly.preparation model.control model.affine
   contact.preparation_kernels solver.pcg solver.galerkin common.preparation solver.run
-  model.preparation assembly.local contact.bvh contact.point_dat)
+  model.preparation assembly.local contact.bvh contact.point_dat
+  solver._hybrid_dat.component solver._hybrid_dat.screening solver._hybrid_dat.assembly solver._hybrid_dat.batch_admission solver._hybrid_dat.global_simplex solver._hybrid_dat.search solver._hybrid_dat.subset_simplex)
 # Import CuTe once for all inventories, rather than restarting Python per module.
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src"
@@ -117,7 +118,7 @@ function(vertex_cute_module module)
     list(APPEND headers "${directory}/${symbol}.h")
   endforeach()
   set(module_generated_deps)
-  if(module STREQUAL "solver.pcg")
+  if(module STREQUAL "solver.pcg" OR module STREQUAL "solver._hybrid_dat.global_simplex")
     list(APPEND module_generated_deps "${VERTEX_GRID_SYNC_BC}")
   endif()
   add_custom_command(OUTPUT "${directory}/codegen.stamp" ${objects} BYPRODUCTS ${headers}
@@ -163,6 +164,18 @@ add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/manifest.json"
 add_custom_target(cute_kernels ALL
   DEPENDS "${VERTEX_NATIVE_DIR}/artifacts/manifest.json")
 
+# A separate inventory permits incremental development against the current
+# artifact set without regenerating the ordinary simulation manifest.
+add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/hybrid_dat_manifest.json"
+  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src" ${VERTEX_PYTHON_ENV}
+    "${Python_EXECUTABLE}" "${SOURCE_ROOT}/solver/_hybrid_dat/build_manifest.py"
+    "${VERTEX_NATIVE_DIR}/artifacts" "${VERTEX_CUDA_ARCH}"
+  DEPENDS solver__hybrid_dat_component solver__hybrid_dat_global_simplex
+    solver__hybrid_dat_assembly solver__hybrid_dat_batch_admission solver__hybrid_dat_screening solver__hybrid_dat_search solver__hybrid_dat_subset_simplex
+    "${SOURCE_ROOT}/solver/_hybrid_dat/build_manifest.py" "${SOURCE_ROOT}/aot/build.py"
+  JOB_POOL vertex_build VERBATIM)
+add_custom_target(hybrid_dat_kernels ALL DEPENDS "${VERTEX_NATIVE_DIR}/artifacts/hybrid_dat_manifest.json")
+
 add_library(vertex_galerkin MODULE "${SOURCE_ROOT}/solver/galerkin.cc")
 target_link_libraries(vertex_galerkin PRIVATE CUDA::cublas CUDA::cusolver CUDA::cudart)
 set_target_properties(vertex_galerkin PROPERTIES PREFIX "" OUTPUT_NAME galerkin
@@ -179,6 +192,13 @@ add_custom_target(runtime_support ALL DEPENDS "${VERTEX_NATIVE_DIR}/pcg_artifact
 install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E env PYTHON_CPU_COUNT=2 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \"${Python_EXECUTABLE}\" \"${SOURCE_ROOT}/aot/install.py\"
   \"${VERTEX_NATIVE_DIR}\" \"\${CMAKE_INSTALL_PREFIX}/vertex_lab/aot\" COMMAND_ERROR_IS_FATAL ANY)")
 
-# Fixed-base Franka central-grasp experiment, built only on request.
-add_library(center_hold_minimal MODULE EXCLUDE_FROM_ALL tests/contact/center_hold_minimal.cu)
-set_target_properties(center_hold_minimal PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/checks")
+
+# Keep legacy packaging available for the existing native backend, while
+# allowing CuTe-only installations even when a legacy artifact directory exists.
+option(VERTEX_PACKAGE_LEGACY_HYBRID_DAT "Package the separately built legacy hybrid DAT backend" ON)
+if(VERTEX_PACKAGE_LEGACY_HYBRID_DAT AND IS_DIRECTORY "${VERTEX_NATIVE_DIR}/hybrid_dat")
+  foreach(lib IN ITEMS libjacobi_box libspatial_simplex libdisplacement_objective
+                       libbounded_dat body_box_support any recovery)
+    install(FILES "${VERTEX_NATIVE_DIR}/hybrid_dat/${lib}.so" DESTINATION vertex_lab/aot/hybrid_dat)
+  endforeach()
+endif()

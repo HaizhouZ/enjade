@@ -33,7 +33,19 @@ CMake 使用共享的三任务池处理编译、链接和生成命令，并将�
 CMAKE_BUILD_PARALLEL_LEVEL=3 .venv/bin/python -m build --wheel --no-isolation
 ```
 
+若运行 `build` 的 Python 不是 3.13，须显式指定具备 CuTe 构建依赖的 3.13 解释器，避免打包工具将自身解释器传给 CMake：
+
+```sh
+CMAKE_BUILD_PARALLEL_LEVEL=3 .venv/bin/python -m build --wheel --no-isolation \
+  -Ccmake.define.Python_EXECUTABLE=/path/to/python3.13 \
+  -Ccmake.define.VERTEX_CLANGXX=/path/to/clang++-22
+```
+
+Clang 的共享库必须可由构建环境加载；无历史 hybrid 库的 wheel 可另加 `-Ccmake.define.VERTEX_PACKAGE_LEGACY_HYBRID_DAT=OFF`。
+
 输出为 `dist/vertex_lab-*.whl`，编译产物位于 `build/cmake/` 和 `build/native/`。
+
+使用 CMake 配置 `-DVERTEX_PACKAGE_LEGACY_HYBRID_DAT=OFF` 可生成不包含历史 hybrid 库的安装产物，即使 `build/native/hybrid_dat` 目录存在。此时 hybrid DAT 必须显式选择尚未完成数值验证的 `cute_experimental` 后端；现有默认 `native` 后端仍需要这些历史库。开关默认为 ON，以保持现有安装行为。
 CMake 为每个模块用 `add_library` 聚合其 CuTe 入口和变体，并生成接口清单；
 安装时校验所需模块、变体、架构与文件哈希。PCG 通过原生 cooperative launch 执行，
 `common/grid_sync.cu` 使用 CUDA `cooperative_groups::this_grid().sync()` 实现网格同步。

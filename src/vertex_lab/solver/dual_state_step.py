@@ -416,6 +416,7 @@ class DualStateSolve:
         joint_dat=False,
         dat_max_passes=2,
         point_dat=False,
+        hybrid_dat=False,
     ):
         if assembly is None or local is None or plane is None or contact is None:
             raise ValueError("DualStateSolve requires assembly, local, plane and contact state")
@@ -423,6 +424,7 @@ class DualStateSolve:
         self.integration = integration
         self.plane_table = plane.data.table
         self.plane_count = plane.planes
+        self.refinement = None
         self.body_transition = body
         self.pcg = pcg
         self.assembly = assembly
@@ -645,6 +647,9 @@ class DualStateSolve:
                 contact.mesh_contacts,
                 dat_max_passes,
             )
+            if not hybrid_dat:
+                from ._hybrid_dat import bind_local_jacobi
+                bind_local_jacobi(self.joint_acceptance, w.model)
         self.point_calls = ()
         if point_dat:
             self.point_calls = self.dat.bind_point_motion(w.model)
@@ -704,13 +709,16 @@ class DualStateSolve:
         self.pcg.initialize()
         if self.joint is not None:
             self.joint.prepare()
-        self.assembly.prepare_bulk()
-        if self.body_transition is not None:
-            self.body_transition.call_bulk()
-            if self.assembly.data.is_mpm:
-                from vertex_lab.model.mpm_step import MPMAssemblyAlgo
-                assert isinstance(self.assembly, MPMAssemblyAlgo)
-                self.assembly.compact_body_bulk()
+        if self.refinement is not None:
+            self.refinement.bulk()
+        else:
+            self.assembly.prepare_bulk()
+            if self.body_transition is not None:
+                self.body_transition.call_bulk()
+                if self.assembly.data.is_mpm:
+                    from vertex_lab.model.mpm_step import MPMAssemblyAlgo
+                    assert isinstance(self.assembly, MPMAssemblyAlgo)
+                    self.assembly.compact_body_bulk()
         for response in self.contact.response_calls[first]:
             response()
         if self.body_transition is not None:
@@ -761,7 +769,11 @@ class DualStateSolve:
             for stage in self.transitions[TransitionPhase.ANCHOR_BIND]:
                 stage()
         repeated = sweeps if self.final_accept is None else sweeps - 1
-        if repeated > 2 and gpu.is_current_stream_capturing():
+        if self.refinement is not None:
+            for outer in range(repeated):
+                self.refinement.prepare(outer, int(initial_dat and outer == 0))
+                self.solve_outer()
+        elif repeated > 2 and gpu.is_current_stream_capturing():
             separate_first = initial_dat and self._first_outer_differs
             # Refresh before the first solve and only between subsequent solves.
             if separate_first:
@@ -850,6 +862,8 @@ class DualStateSolve:
             publish = self.point_publish
         for stage in publish:
             stage()
+        if self.refinement is not None:
+            self.refinement.restart_trial()
 
     def finish_outer(self, accept=None):
         if self.linesearch is not None:

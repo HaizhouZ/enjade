@@ -16,7 +16,7 @@ execute_process(COMMAND "${PATCH_EXECUTABLE}" --batch --fuzz=0 -p1 -i "${patch_f
                 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" COMMAND_ERROR_IS_FATAL ANY)
 add_library(bounded_dat SHARED
     "${CMAKE_CURRENT_BINARY_DIR}/franka_shared_simplex.cu"
-    "${admission}/resident_primal/resident.cu")
+    "${admission}/resident_primal/resident.cu" working_set.cu)
 target_include_directories(bounded_dat PRIVATE "${admission}/..")
 target_compile_definitions(bounded_dat PRIVATE VERTEX_DISTRIBUTED_INVERSE
     VERTEX_MAXIMAL_SCALAR_EXPERIMENT VERTEX_OWNER_ROWS VERTEX_SPARSE_SPATIAL_INVERSE VERTEX_SPATIAL_ROWS)

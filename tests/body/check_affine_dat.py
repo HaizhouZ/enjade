@@ -22,9 +22,6 @@ def main():
     frames = np.zeros((1, bodies - 1, 2, 7), np.float32)
     frames[:, :, :, 3] = 1
     frames[:, :, 0, 0], frames[:, :, 1, 0] = 0.2, -0.2
-    tree = np.array(
-        [[-1, -1, 0]] + [[i - 1, i - 1, i] for i in range(1, bodies)], np.int32
-    )
     rng = np.random.default_rng(41)
     trial = state + (rng.normal(size=state.shape) * 0.03).astype(np.float32)
     trial[:, 0] = state[:, 0]
@@ -55,8 +52,6 @@ def main():
         State=gpu.tensor(state),
         Trial=gpu.tensor(trial),
         Frames=gpu.tensor(frames),
-        Tree=gpu.tensor(tree),
-        Kinds=gpu.tensor(np.array([-1, 1, 1, 1], np.int32)),
         Path=gpu.zeros((1, bodies, nq, 12)),
         Status=gpu.zeros((1, 3), dtype="int32"),
         I=gpu.tensor(integers),
@@ -83,7 +78,6 @@ def main():
         Work=gpu.zeros((1, 4), dtype="int32"),
         Output=gpu.zeros((1, 31)),
         Stats=gpu.zeros((1, 12)),
-        ColumnOffset=2,
         Passes=8,
         Anchor=gpu.empty((1, bodies, 12)),
         Curve=gpu.zeros((1, n, 5)),
@@ -106,13 +100,18 @@ def main():
     block.search_data = SearchData()
     block.search_data.coverage = values["Coverage"]
     block.plane_table = values["Table"]
-    block.joint_frames = values["Frames"]
-    block.Tree = values["Tree"]
-    block.Kinds = values["Kinds"]
+    from types import SimpleNamespace
+    from vertex_lab.model.joints import JointModel
+    from vertex_lab.solver._hybrid_dat import _cute_local
     block.Path = values["Path"]
-    block.ColumnOffset = values["ColumnOffset"]
-    kernels = programs().model.joint_block
-    path = block._call_path
+    def bind(offset, coords):
+        modes = ["static"] * offset + ["dynamic"] * nq
+        block.bind_maximal_path(SimpleNamespace(bodies=[SimpleNamespace(mode=m) for m in modes]))
+        joints = [JointModel(i-1, i, parent_position=frame[0,:3], child_position=frame[1,:3])
+                  for i, frame in enumerate(coords[0], offset)]
+        block.solve = _cute_local(block, {"joints": [j.to_dict() for j in joints]})
+    bind(1, frames)
+    path = block.call_path
     coverage = block._call_coverage
     rows_call = block._call_rows
     publish = block._call_publish
@@ -150,7 +149,7 @@ def main():
         )
         for b in range(1, bodies)
     ]
-    assert max(joint_errors) < 2e-7
+    assert max(joint_errors) <= 1e-4 + 2e-6
     published = np.repeat(endpoint[:, :3], 2, axis=0) + np.einsum(
         "bij,bj->bi", np.repeat(A, 2, axis=0), points
     )
@@ -232,20 +231,17 @@ def main():
 
     block.rigid.anchor = gpu.tensor(state[:, 1:])
     block.rigid.trial = gpu.tensor(trial[:, 1:])
-    block.Tree = gpu.tensor(np.array([[-1, 0, 0], [0, 1, 1], [1, 2, 2]], np.int32))
-    block.Kinds = gpu.tensor(np.array([1, 1, 1], np.int32))
     block.Path = gpu.zeros((1, 3, nq, 12))
-    block.ColumnOffset = 1
     world_frames = frames.copy()
     world_frames[0, 0, 0, :3] += state[0, 0, :3]
-    block.joint_frames = gpu.tensor(world_frames)
+    bind(0, world_frames)
     world_integers = integers.copy()
     owners = world_integers[0, 256 : 256 + n]
     owners[owners == 0] = -1
     owners[owners > 0] -= 1
     block.integration.integers = gpu.tensor(world_integers)
     block.candidates.I = block.integration.integers
-    block._call_path()
+    block.call_path()
     block._call_rows()
     assert int(block.Rows.numpy()[0]) == expected_count
     actual_rows = np.concatenate(

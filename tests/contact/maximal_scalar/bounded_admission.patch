@@ -1,6 +1,26 @@
 --- a/franka_shared_simplex.cu
 +++ b/franka_shared_simplex.cu
-@@ -704,59 +704,7 @@
+@@ -271,6 +271,9 @@
+ #else
+ constexpr int RepairBlocks=Groups;
+ #endif
++#ifdef VERTEX_SPATIAL_ROWS
++#include "maximal_scalar/pricing_workspace.cuh"
++#endif
+ struct Work {
+ #ifdef VERTEX_POINT_WARM
+     int warm_steps, warm_result;
+@@ -286,6 +289,9 @@
+     union { unsigned long long proposal[N]; double cold_loss[N]; };
+     int seed_rows, seed_pivots, seed_col[N], seed_basis[N], seed_live[N], seed_slot[N];
+     double seed_loss[N], seed_basic[N], seed_inverse[N];
++#endif
++#ifdef VERTEX_SPATIAL_ROWS
++    PricingWorkspace pricing;
+ #endif
+ };
+ #if defined(VERTEX_CARTESIAN_DAT) || defined(VERTEX_VELOCITY_DAT)
+@@ -704,59 +710,7 @@
  #endif
  }
  
@@ -61,14 +81,16 @@
  // FP64 spatial rows occupy twice the coefficient storage. Keep the first two
  // warps resident and decode other rows directly from the original input.
  #ifdef VERTEX_VELOCITY_DAT
-@@ -1565,21 +1513,28 @@
+@@ -1565,21 +1519,30 @@
      return cudaLaunchCooperativeKernel((const void*)subset_front,Groups,Width,args,0,stream);
  }
  
 +extern "C" int dat_solve_prepared(Input q,Work *w,int *map,float *x,int *offset,int *kept,unsigned *masks,
 +        double *backing,float *joint,float *soft,int *status,int *stats,double tolerance,cudaStream_t stream) {
 +    Compact c={offset,kept};
-+    run_components<<<128,Width,0,stream>>>(q,w,map,x,c,backing);
++    void *scan_args[]={&q,&w,&map,&x,&c,&backing};
++    auto scan_error=cudaLaunchCooperativeKernel((const void*)run_components,Groups,Width,scan_args,0,stream);
++    if(scan_error!=cudaSuccess)return scan_error;
 +    finish_components<<<1,1,0,stream>>>(w,c,backing);
 +    void *args[]={&q,&w,&c,&x,&map,&masks,&backing};
 +    auto err=cudaLaunchCooperativeKernel((const void*)simplex,Groups,Width,args,simplex_dynamic_bytes,stream);
@@ -101,7 +123,12 @@
  SIMPLEX_STAGE void certify(Input q, Work *w, const float *x, int *status, double tolerance) {
 --- a/maximal_scalar/spatial_components.cuh
 +++ b/maximal_scalar/spatial_components.cuh
-@@ -53,13 +53,6 @@
+@@ -49,17 +49,11 @@
+         count=reinterpret_cast<int*>(cols+TERMS*pitch);raw=count+pitch;order=raw+pitch;offsets=order+pitch;
+     }
+ };
++#include "maximal_scalar/component_pricing.cuh"
+ struct ComponentSink {
      SpatialRows &r; int i;
      __device__ void put(int k,int j,double a) {r.cols[k*r.pitch+i]=j;r.values[k*r.pitch+i]=a;}
  };
@@ -115,7 +142,21 @@
  template<bool Shared=false> __device__ void partition_spatial(Input q,Work *w,const int *map,Compact c,const unsigned *masks,double *backing,double *external){
      q.resolve();
      int t=blockIdx.x*Width+threadIdx.x,stride=Width*gridDim.x,n=w->n,m=*c.kept;
-@@ -77,12 +70,7 @@
+@@ -72,17 +66,20 @@
+     auto grid=cg::this_grid();
+     grid.sync();
+     for(int i=t;i<m;i+=stride){
+-        int raw=raw_index(i,(q.rows()+31)/32,c.warp_offset,masks);r.raw[i]=raw;
++        r.raw[i]=raw_index(i,(q.rows()+31)/32,c.warp_offset,masks);
++    }
++    grid.sync();
++    for(int i=t;i<m;i+=stride){
++        int raw=r.raw[i];
+         decode_to(q,raw,map,ComponentSink{r,i},r.count[i],r.rhs[i],r.scale[i]);
++    }
++    // Finish streaming the row data before traversing the shared union-find forest.
++    grid.sync();
++    for(int i=t;i<m;i+=stride){
          int a=r.cols[i];
          for(int k=1;k<r.count[i];++k){
              int b=r.cols[k*r.pitch+i];
@@ -129,7 +170,7 @@
          }
      }
      grid.sync();
-@@ -94,46 +82,10 @@
+@@ -94,46 +91,10 @@
          auto groups=ids;auto index=ids+4096;auto widths=ids+8192;
          __shared__ int ng;
          int tid=threadIdx.x;
@@ -179,7 +220,7 @@
              if(tid<32){
                  unsigned cols=0,inv=0;
                  for(int base=0;base<ng;base+=32){
-@@ -193,77 +145,14 @@
+@@ -193,77 +154,17 @@
      }
      grid.sync();
      if(!s->enabled)return;
@@ -230,6 +271,9 @@
 -        }
 -    }
 +    });
++#ifndef VERTEX_PIVOT_TEAM
++    prepare_prices(w->pricing, r, s->groups, (!q.cache || *q.cache->round<=1));
++#endif
  }
  // The caller finishes reading the winner before the next block barrier reuses choices.
 -template<bool Min> __device__ Candidate group_best(Candidate c,Candidate *choices){
@@ -259,7 +303,36 @@
  __device__ int spatial_local_column(const int *columns,int size,int compact){
      int lo=0,hi=size;
      while(lo<hi){int mid=(lo+hi)/2;if(columns[mid]<compact)lo=mid+1;else hi=mid;}
-@@ -633,14 +522,14 @@
+@@ -336,6 +237,19 @@
+     __shared__ int support[!SaveLoss && sparse_inverse ? support_capacity : 1],support_count;
+     __shared__ double chosen_values[TERMS], chosen_scale;
+     __shared__ int chosen_cols[TERMS], chosen_count;
++    int blocks = 1;
++#ifndef VERTEX_PIVOT_TEAM
++    if constexpr (!SaveLoss) {
++        if (s->groups < gridDim.x) {
++            int group = blockIdx.x % s->groups, rank = blockIdx.x / s->groups;
++            blocks = pricing_blocks(rows.counts[group], rows.widths[group], s->groups, group);
++            if (rank) {
++                if (rank < blocks) serve_price_rows(w->pricing, rows, group, rank, blocks);
++                return;
++            }
++        }
++    }
++#endif
+     for(int g=blockIdx.x;g<s->groups;g+=gridDim.x){
+         unsigned long long t0=0;if(!t)asm volatile("mov.u64 %0, %%globaltimer;":"=l"(t0));
+         int d=rows.widths[g],m=rows.counts[g];
+@@ -618,6 +532,8 @@
+         int iter=0,reconstruction_passes=0;
+         // Each lane nominates one violated original row. Repeated pivots on these
+         // rows preserve dual feasibility. Termination requires a full pricing pass.
++        bool first_price = blocks > 1 && (!q.cache || *q.cache->round<=1);
++        int pricing_epoch=0;
+         bool refill=true;
+         int cached=-1, cached_id=INT_MAX, count=0, columns[TERMS];
+         double unit_cap=0.;
+@@ -633,16 +549,21 @@
                  columns[h]=rows.cols[k];values[h]=rows.values[k];}
          };
          if(one_row && t<m){cached=t;cached_id=rows.raw[t];load_row(t);}
@@ -274,9 +347,17 @@
 -            Candidate alt={1.e-10,INT_MAX,-1};
 +            Candidate alt={1.e-10,INT_MAX,-1},third=alt;
              if(refill && !one_row){
-                 for(int i=t;i<m;i+=Width){
+-                for(int i=t;i<m;i+=Width){
++                if (first_price) {
++                    pick = merge_price(w->pricing, rows, pick, g, s->groups, blocks, 0);
++                    first_price = false;
++                } else if (blocks > 1) {
++                    pick = cooperative_price(w->pricing, rows, g, s->groups, loss, blocks, ++pricing_epoch);
++                } else for(int i=t;i<m;i+=Width){
                      int row=order[i];double v=rows.rhs[row];
-@@ -672,12 +561,22 @@
+                     for(int h=0;h<rows.count[row];++h){int k=h*rows.pitch+row;v-=rows.values[k]*loss[rows.cols[k]];}
+                     v*=rows.scale[row];
+@@ -672,12 +593,22 @@
                  Candidate two=warp_best<false>(remaining);
                  if(t%32==0){ranks[2*(t/32)]=one;ranks[2*(t/32)+1]=two;}
                  __syncthreads();
@@ -305,7 +386,7 @@
              }else pick=group_best<false>(pick,nominees);
              if constexpr(SaveLoss) {
                  if(cached>=0 && cached==pick.owner) {
-@@ -693,38 +592,9 @@
+@@ -693,38 +624,9 @@
              Candidate leave={1e300,INT_MAX,-1};
              int peak_word=0;
              Candidate other={1e300,INT_MAX,-1};
@@ -346,7 +427,7 @@
              }else{
              for(int a=t;a<d;a+=Width){
                  int i=pick.owner;
-@@ -747,60 +617,14 @@
+@@ -747,60 +649,14 @@
              }
              leave=group_best<true>(leave,nominees);
              }
@@ -412,7 +493,7 @@
                          pick=alt;leave=other;
                          for(int a=t;a<d;a+=Width)dir[a]=second[a];
                      }
-@@ -910,17 +734,17 @@
+@@ -910,17 +766,17 @@
                  }
                  __syncthreads();
                  int nc=mapped[1],nr=mapped[0];
@@ -441,7 +522,7 @@
                  if(!t){
                      if(add1){sub.slot[l]=used;sub.original[used]=l;}
                      if(add2){sub.slot[r]=used+int(add1);sub.original[used+int(add1)]=r;}
-@@ -960,31 +784,22 @@
+@@ -960,31 +816,22 @@
                  for(int j=t;j<d;j+=Width)
                      pivot[j]=sub.slot[j]>=0 || j==l ? sub.read(l,j)/denom : 0.;
                  __syncthreads();
@@ -488,7 +569,15 @@
                  if(fresh) {
                      if(!t){sub.slot[l]=used;sub.original[used]=l;}
                      ++used;
-@@ -1076,7 +891,7 @@
+@@ -1007,6 +854,7 @@
+             __syncthreads();
+         }
+         if(!t){
++            if (blocks > 1) PriceFlag(w->pricing.request[g]).store(-1, cuda::memory_order_release);
+             atomicAdd(&s->steps,iter);
+             if(iter==pivot_limit)atomicCAS(&s->failed,0,3);
+         }
+@@ -1076,7 +924,7 @@
          if(!t && q.ticks && *q.pass<24 && g<4096){
              auto o=q.ticks+10*(4096*(*q.pass)+g);
              unsigned long long end;asm volatile("mov.u64 %0, %%globaltimer;":"=l"(end));

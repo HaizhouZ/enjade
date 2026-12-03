@@ -316,7 +316,7 @@ class SearchPagesAlgo:
             gpu.zeros((worlds,), dtype=gpu.int32) if data.trees else self.pages.Sizes
         )
 
-    def bind_trees(self):
+    def bind_trees(self, tree_kernels=None):
         data = self.pages
         w = data.world
         tree_calls = {force: [] for force in (False, True)}
@@ -331,7 +331,7 @@ class SearchPagesAlgo:
                 world=w,
                 query_plan=data.query_plans[index],
                 wide_tree=data.wide_trees[index],
-                curved=self.curved,
+                curved=self.curved, tree_kernels=tree_kernels,
             )
             for force in (False, True):
                 tree_calls[force].extend(tree.calls[force])
@@ -435,7 +435,7 @@ class SearchPagesAlgo:
             jobs, triangles, predict,
         ))
 
-    def bind(self, detection):
+    def bind(self, detection, *, tree_kernels=None):
         """Complete search with fused candidate detection and first acceptance."""
         w, worlds = (self.pages.world, self.pages.worlds)
         body, candidates = detection.body, detection.candidates
@@ -487,24 +487,26 @@ class SearchPagesAlgo:
                 predict,
             )
 
-        finish += tuple(
+        narrow_phase = tuple(
             gpu.BoundLaunch.from_arguments(
                 programs().contact.dat_refine.scan_geometry(kind, w.model.analytic_collision),
                 scan_arguments,
             )
             for kind in (0, 1)
         )
-        tree_calls = self.bind_trees()
+        tree_calls = self.bind_trees(tree_kernels)
         calls = {}
+        self.broad_phase = {}
         for force in (False, True):
             guard.force = int(force)
-            calls[force] = (
+            self.broad_phase[force] = (
                 guard._bind_dat_guard_tiles(256, self.curved, w.model.analytic_collision, float(self.pages.slack), guard.force, guard.dynamic_radius),
                 guard._bind_coverage_publish(guard.force, guard.prepared),
                 commit,
                 *tree_calls[force],
                 *finish,
             )
+            calls[force] = self.broad_phase[force] + narrow_phase
         return calls
 
 
@@ -605,7 +607,9 @@ class SearchTreeAlgo:
         query_plan,
         wide_tree,
         curved,
+        tree_kernels=None,
     ):
+        self.kernels = programs().contact.dat_search if tree_kernels is None else tree_kernels
         self.data = data
         self.integration = integration
         w, worlds = (world, integration.positions.shape[0])
@@ -654,7 +658,7 @@ class SearchTreeAlgo:
         refit_levels = []
         for level, (_, ids) in enumerate(refits):
             self.ArgAllLevel = ids.view(worlds, lengths[level])
-            kernel = programs().contact.dat_search.refit(
+            kernel = self.kernels.refit(
                 kind, level == 0, 128, curved, w.model.analytic_collision
             )
             refit_levels.append((kernel, self.ArgAllLevel.as_cute(1)))
@@ -675,14 +679,14 @@ class SearchTreeAlgo:
 
 
     def _native_parents(self):
-        programs().contact.dat_search.parents(
+        self.kernels.parents(
             self.Parents.as_cute(1),
             self.Tree.as_cute(2),
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
     def _bind_group_query(self, kind, curved, analytic, jobs, node_offset, slack, predict):
-        return gpu.BoundLaunch.from_arguments(programs().contact.dat_search.group_query(kind, curved, analytic), lambda: (
+        return gpu.BoundLaunch.from_arguments(self.kernels.group_query(kind, curved, analytic), lambda: (
             self.Bounds.as_cute(3),
             self.Dop.as_cute(3),
             self.QueryPlan.as_cute(2),
@@ -702,7 +706,7 @@ class SearchTreeAlgo:
         ))
 
     def _bind_group_pair_filter(self, kind, tile, analytic, jobs, slack, triangles, predict):
-        return gpu.BoundLaunch.from_arguments(programs().contact.dat_search.group_pair_filter(kind, tile, analytic), lambda: (
+        return gpu.BoundLaunch.from_arguments(self.kernels.group_pair_filter(kind, tile, analytic), lambda: (
             self.Bounds.as_cute(3),
             self.Tree.as_cute(2),
             self.data.Counts.as_cute(1),
@@ -728,7 +732,7 @@ class SearchTreeAlgo:
         self._bind_query_grow_warp(kind, tile, curved, analytic, node_offset, slack)()
 
     def _bind_query_grow_warp(self, kind, tile, curved, analytic, node_offset, slack):
-        return gpu.BoundLaunch.from_arguments(programs().contact.dat_search.query_grow_warp(kind, tile, curved, analytic), lambda: (
+        return gpu.BoundLaunch.from_arguments(self.kernels.query_grow_warp(kind, tile, curved, analytic), lambda: (
             self.Bounds.as_cute(3),
             self.Dop.as_cute(3),
             self.Leaf.as_cute(1),
@@ -767,7 +771,7 @@ class SearchTreeAlgo:
                 node_offset, slack,
             )
 
-        return gpu.BoundLaunch.from_arguments(programs().contact.dat_search.query_grow_small(kind, curved, analytic), arguments)
+        return gpu.BoundLaunch.from_arguments(self.kernels.query_grow_small(kind, curved, analytic), arguments)
 
     def _bind_refits(self, levels, predict):
         @lru_cache(maxsize=1)
@@ -790,5 +794,5 @@ class SearchTreeAlgo:
         return refit
 
     def _native_refit(self, kind, leaf, tile, curved, analytic, arg_level, predict):
-        kernel = programs().contact.dat_search.refit(kind, leaf, tile, curved, analytic)
+        kernel = self.kernels.refit(kind, leaf, tile, curved, analytic)
         self._bind_refits(((kernel, arg_level.as_cute(1)),), predict)()

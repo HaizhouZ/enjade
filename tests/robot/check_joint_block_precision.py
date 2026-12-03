@@ -85,7 +85,7 @@ def main():
     audited = set()
     tool = disassembler()
     required = {
-        "model.joint_block.path",
+        "model.joint_block.maximal_path",
         "model.joint_block.coverage",
         "model.joint_block.rows",
         "model.joint_block.primitive",

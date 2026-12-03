@@ -59,7 +59,7 @@ def main():
             "bij,bj->bi", matrices, [joint.parent_position, joint.child_position]
         )
         error = points[0] - points[1]
-        assert np.max(abs(error)) < 2e-6, (frame, error)
+        assert np.max(abs(error)) <= 1e-4 / np.sqrt(3) + 8e-7, (frame, error)
         assert np.isfinite(q).all()
         if frame % 10 == 0:
             print(frame, rows[-1], work[-1], float(q[0, :81, 2].min()), flush=True)

@@ -339,7 +339,31 @@ def kinematic_drive(
         )
 
 
+@cute.kernel
+def _joint_preload(control: cute.Tensor, joints: cute.Tensor, ramps: cute.Tensor, shared_opening: cutlass.Boolean):
+    i = cute.arch.block_idx()[0] * 32 + cute.arch.thread_idx()[0]
+    world = cute.arch.block_idx()[1]
+    if i < cute.size(joints, mode=[0]):
+        j = joints[i]
+        start, end, effort = ramps[i, 0], ramps[i, 1], ramps[i, 2]
+        opening = control[world, j, 0]
+        if shared_opening:
+            for other in cutlass.range(cute.size(joints, mode=[0])):
+                opening = max(opening, control[world, joints[other], 0])
+        fraction = (opening - start) / (end - start)
+        control[world, j, 2] += effort * min(1.0, max(0.0, fraction))
+
+
+@variants(())
+@cute.jit
+def joint_preload(control: cute.Tensor, joints: cute.Tensor, ramps: cute.Tensor, shared_opening: cutlass.Boolean, stream: cuda.CUstream):
+    _joint_preload(control, joints, ramps, shared_opening).launch(
+        grid=[(cute.size(joints, mode=[0]) + 31) // 32, cute.size(control, mode=[0]), 1],
+        block=[32, 1, 1], stream=stream)
+
+
 def aot_exports():
+    yield joint_preload, (), "model_control_joint_preload"
     yield build_descendants, (), "model_control_build_descendants"
     for gravity_compensation, sampled, body_dofs in joint_drive.aot_choices:
         yield joint_drive, (gravity_compensation, sampled, body_dofs), (
@@ -352,8 +376,9 @@ def aot_exports():
 def aot_arguments(function, choices):
     import inspect
     from typing import get_args
-    integers = {"joint_ids", "scratch", "descendants", "status", "clock"}
+    integers = {"joints", "joint_ids", "scratch", "descendants", "status", "clock"}
     ranks = {
+        "joint_preload": {"control": 3, "joints": 1, "ramps": 2},
         "build_descendants": {'joint_ids': 2, 'scratch': 2, 'descendants': 2},
         "joint_drive": {'keys': 1, 'descendants': 2, 'masses': 2, 'gravity': 2, 'committed': 3, 'joint_ids': 2, 'joint_frames': 4, 'joint_control': 3, 'status': 2, 'clock': 1, 'targets': 2},
         "kinematic_drive": {'target': 3, 'joint_ids': 2, 'joint_frames': 4, 'joint_control': 3, 'status': 2, 'targets': 2, 'clock': 1},

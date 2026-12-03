@@ -81,24 +81,14 @@ For EE, each query owns only leaves after its own leaf in preorder. Reject a chi
 the entire earlier prefix is excluded using the existing node metadata. Traverse
 using the query leaf's cached conservative bound. Grow/refit must finish first,
 so this bound contains the current swept edge. Publish unordered leaf-node pairs into the existing 8-byte-per-pair scratch.
-In the existing pair-filter kernel, two independent lanes evaluate
-the original directed predicates using current swept geometry versus the other
-edge's cached bound, including direction-specific dirty eligibility and rounding
-padding. Publish each qualifying original directed identity exactly once.
-Native tight-leaf checks remain in effect when enabled. Cached bounds may be
-asymmetric; merely mirroring every reported pair is not equivalent.
-
-The current directed candidate cache, geometry evaluation, AL identities and DAT
-endpoint constraints remain unchanged. This eliminates reversed tree walks, not
-one side of a physical constraint. Persistent capacity checks count original directed rows. Scratch capacity checks
-count unordered cached-bound pairs; these are conservative and may include pairs
-rejected in both directions. Scratch overflow still fails explicitly, never
-truncates. Symmetry adds no additional pair buffer or launch. The wide topology and DOP
-storage are owned by the bound representation below.
-VT has no same-set symmetry and retains its directed traversal. Empty and single
-leaf trees, arbitrary leaf identities, asymmetric cached bounds and dirty updates
-on either side must pass an exhaustive directed candidate oracle.
-
+The pair filter evaluates both directed predicates (current swept edge versus
+the opposite cached bound, including either side's dirty eligibility). If either
+qualifies, order the two primitive IDs from smaller to larger and evaluate the
+pair once. This order fixes the geometry, cache owner and DAT endpoint rows.
+Scratch capacity counts unordered cached-bound pairs; persistent capacity counts
+retained canonical pairs. Cache invalidation includes both edges' vertices.
+VT retains its directed traversal. Asymmetric cached bounds and partial dirty
+updates must preserve the union of the two directed predicates.
 
 Query and pair-filter artifacts publish matching leaf-pair ABI metadata. Scene
 preparation rejects mixed old/new query and filter artifacts before execution.

@@ -50,6 +50,11 @@ class Library:
             raise RuntimeError(
                 f"Library target {self.manifest['architecture']} does not match {arch}"
             )
+        modules = (*self.manifest.get("modules", ()), *self.manifest.get("required_modules", ()))
+        if any(name.startswith("solver._hybrid_dat.") for name in modules):
+            from vertex_lab.aot.hybrid_inventory import verify_hybrid_inventory
+
+            verify_hybrid_inventory(self.directory, self.manifest, arch)
         self.runtime_libraries = load_runtime(self.directory)
         self.modules = []
         self.kernels = []

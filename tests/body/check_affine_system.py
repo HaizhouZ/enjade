@@ -612,12 +612,6 @@ def check_dat():
     state = np.zeros((1, B, 12), np.float32)
     state[0, :, 0] = np.arange(B) * 0.4
     state[:, :, 3:] = np.eye(3).ravel()
-    frames = np.zeros((1, B - 1, 2, 7), np.float32)
-    frames[:, :, :, 3] = 1
-    frames[:, :, 0, 0] = 0.2
-    frames[:, :, 1, 0] = -0.2
-    tree = np.array([[-1, -1, 0]] + [[b - 1, b - 1, b] for b in range(1, B)], np.int32)
-    kinds = np.array([-1, 1, 1, 1], np.int32)
     rng = np.random.default_rng(23)
     trial = state + rng.normal(size=state.shape).astype(np.float32) * 0.02
     trial[:, 0] = state[:, 0]
@@ -626,36 +620,27 @@ def check_dat():
     block = JointBlockStep()
     block.Rows = gpu.zeros((1,), dtype="int32")
     block.Path = path
-    block.Tree = gpu.tensor(tree)
-    block.Kinds = gpu.tensor(kinds)
-    block.ColumnOffset = 2
     block.integration = IntegrationData()
     block.integration.status = status
     block.rigid = RigidBodyStateData()
     block.rigid.anchor = gpu.tensor(state)
     block.rigid.trial = gpu.tensor(trial)
-    block.joint_frames = gpu.tensor(frames)
+    from types import SimpleNamespace
+    block.bind_maximal_path(SimpleNamespace(bodies=[SimpleNamespace(mode=m) for m in ("static", "dynamic", "dynamic", "dynamic")]))
     directory = artifact_directory()
     manifest = json.loads((directory / "manifest.json").read_text())
     artifacts = [entry for entry in manifest["kernels"].values()
-                 if entry["operation"] == "model.joint_block.path"]
+                 if entry["operation"] == "model.joint_block.maximal_path"]
     assert len(artifacts) == 1
     assert b".f64" not in (directory / artifacts[0]["file"]).read_bytes()
-    block._call_path()
+    block.call_path()
     assert status.numpy()[0, 2] == 0
     D = path.numpy()[0].astype(float)
     worst = 0.0
     for alpha in rng.uniform(size=(100, nq)):
         q = state[0].astype(float) + np.einsum("bka,k->ba", D, alpha)
-        A = q[:, 3:].reshape(B, 3, 3).transpose(0, 2, 1)
-        for b in range(1, B):
-            parentpoint = q[b - 1, :3] + A[b - 1] @ frames[0, b - 1, 0, :3]
-            childpoint = q[b, :3] + A[b] @ frames[0, b - 1, 1, :3]
-            worst = max(
-                worst,
-                np.max(abs(parentpoint - childpoint)),
-                np.max(abs(A[b - 1, :, 2] - A[b, :, 2])),
-            )
+        expected = state[0] + np.r_[0, alpha][:, None] * (trial[0] - state[0])
+        worst = max(worst, np.max(abs(q - expected)))
     assert worst < 2e-7, worst
     # Exact plane pullback includes every affine column; no rotational remainder.
     rows = []
@@ -683,9 +668,9 @@ def check_dat():
     violation = float(np.max(rows @ x - bound))
     assert violation < 8e-7
     result = dict(
-        hinge_samples=100,
-        maximum_joint_error_m=float(worst),
-        simplex_solution=x.tolist(),
+        chord_samples=100,
+        maximum_chord_error=float(worst),
+        jacobi_solution=x.tolist(),
         oracle_solution=ref.x.tolist(),
         maximum_plane_violation_m=violation,
         fp64_in_device=False,

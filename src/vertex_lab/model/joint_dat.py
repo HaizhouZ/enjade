@@ -15,8 +15,18 @@ if TYPE_CHECKING:
     from vertex_lab.solver.data import IntegrationData
 
 
-
 class JointBlockStep:
+    def bind_maximal_path(self, model):
+        moving = [i for i, body in enumerate(model.bodies) if body.mode != "static"]
+        if not moving or len(moving) != self.Path.shape[2]:
+            raise ValueError("Maximal DAT requires one column per moving body")
+        columns = np.full(len(model.bodies), -1, dtype=np.int32)
+        columns[moving] = np.arange(len(moving), dtype=np.int32)
+        self._body_columns = gpu.tensor(columns)
+        self.call_path = gpu.BoundLaunch(programs().model.joint_block.maximal_path,
+                                         self.Path.as_cute(3), self.Rows.as_cute(0), self._body_columns.as_cute(0),
+                                         self.rigid.anchor.as_cute(2), self.rigid.trial.as_cute(2))
+
     def _call_publish(self):
         kernels = programs().model.joint_block
         kernels.publish(
@@ -24,20 +34,6 @@ class JointBlockStep:
             self.Path.as_cute(3),
             self.integration.status.as_cute(1),
             self.rigid.anchor.as_cute(2),
-            cuda.CUstream(gpu.current_stream().cuda_stream),
-        )
-
-    def _call_path(self):
-        kernels = programs().model.joint_block
-        kernels.path(
-            self.Kinds.as_cute(0),
-            self.Path.as_cute(3),
-            self.Rows.as_cute(0),
-            self.Tree.as_cute(1),
-            self.integration.status.as_cute(1),
-            self.joint_frames.as_cute(3),
-            self.rigid.anchor.as_cute(2),
-            self.rigid.trial.as_cute(2),
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
@@ -115,11 +111,8 @@ class JointBlockStep:
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
-    def _propagate_arguments(self, running, next_running, accepted_soft, factors, nq, save_basis, jobs):
+    def _propagate_arguments(self, running, next_running, accepted_soft, factors, nq, jobs):
         return (
-            self.Basis.as_cute(1),
-            self.BasisBudget.as_cute(1),
-            self.BasisInverse.as_cute(2),
             self.Bound.as_cute(1),
             self.Budget.as_cute(1),
             self.JointNext.as_cute(1),
@@ -142,12 +135,11 @@ class JointBlockStep:
             accepted_soft.as_cute(1),
             factors.as_cute(1),
             nq,
-            save_basis,
             jobs,
         )
 
-    def _call_propagate(self, running, next_running, accepted_soft, factors, nq, save_basis, jobs, handle):
-        args = self._propagate_arguments(running, next_running, accepted_soft, factors, nq, save_basis, jobs)
+    def _call_propagate(self, running, next_running, accepted_soft, factors, nq, jobs, handle):
+        args = self._propagate_arguments(running, next_running, accepted_soft, factors, nq, jobs)
         return programs().model.joint_block.propagate(*args, handle, cuda.CUstream(gpu.current_stream().cuda_stream))
 
     def _finish_arguments(self, running, next_running, accepted_soft, factors, nq, jobs):
@@ -180,7 +172,6 @@ class JointBlockStep:
         return programs().model.joint_block.finish(*args, cuda.CUstream(gpu.current_stream().cuda_stream))
 
     call_publish = _call_publish
-    call_path = _call_path
     coverage_kernel = _call_coverage
 
     @property
@@ -196,7 +187,7 @@ class JointBlockStep:
             (self.running1, self.running0, self.soft1, self.soft0),
         ):
             arguments = self._propagate_arguments(
-                running, next_running, accepted_soft, factors, nq, soft_count != 0, self.jobs)
+                running, next_running, accepted_soft, factors, nq, self.jobs)
             propagate = gpu.BoundLaunch(kernels.propagate, *arguments, 0).with_handle
             finish_arguments = self._finish_arguments(
                 running, next_running, accepted_soft, factors, nq, self.jobs)
@@ -215,9 +206,6 @@ class JointBlockStep:
         self.JointNext = gpu.zeros((worlds, nq))
         self.running0 = gpu.zeros((worlds,), dtype="int32")
         self.running1 = gpu.zeros((worlds,), dtype="int32")
-        self.Basis = gpu.zeros((worlds, nq), dtype="int32")
-        self.BasisInverse = gpu.zeros((worlds, nq, nq))
-        self.BasisBudget = gpu.zeros((worlds, nq))
         self.soft0 = gpu.zeros((worlds, self.soft_count))
         self.soft1 = gpu.zeros_like(self.soft0)
         self.iterations = self.bind_iterations(nq, self.soft0.shape[1])
@@ -335,8 +323,7 @@ class JointBlockStep:
             count,
             integration.positions.shape[1],
         )
-        offset = 1 if world_root else 2 if model.bodies[0].mode == "static" else 0
-        nq = count + 1 - offset
+        nq = sum(body.mode != "static" for body in model.bodies)
         self.PrimitiveCount = sum(len(body.primitives) for body in model.bodies)
         if analytic:
             rows = 2 * self.PrimitiveCount * len(model.planes)
@@ -344,23 +331,7 @@ class JointBlockStep:
             if search_data is None:
                 raise ValueError("Joint block mesh contacts require search data")
             rows = 4 * search_data.capacity + n * len(model.planes)
-        rows = max(1, rows)
-        self.Tree = gpu.tensor(np.array([parents, joints, order], np.int32).T.copy())
-        root_kind = (
-            (2 if model.joints[joints[0]].kind == "prismatic" else 1)
-            if world_root else (-1 if offset else -2)
-        )
-        self.Kinds = gpu.tensor(
-            np.array(
-                [root_kind]
-                + [
-                    2 if model.joints[joints[b]].kind == "prismatic" else 1
-                    for b in range(1, count)
-                ],
-                np.int32,
-            )
-        )
-        self.ColumnOffset = offset
+        rows = max(1, rows + sum(22 if j.kind == "prismatic" else 12 for j in model.joints))
         self.Path = gpu.zeros((worlds, count, nq, 12))
         self.Local = gpu.zeros((worlds, nq, rows))
         self.Raw = gpu.zeros((worlds, nq, rows))
@@ -373,3 +344,4 @@ class JointBlockStep:
         self.Work = gpu.zeros((worlds, 4), dtype="int32")
         self.initialize_propagation(passes)
         self.has_coverage = not analytic
+        self.bind_maximal_path(model)

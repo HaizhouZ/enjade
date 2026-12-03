@@ -49,6 +49,7 @@ struct SpatialRows {
         count=reinterpret_cast<int*>(cols+TERMS*pitch);raw=count+pitch;order=raw+pitch;offsets=order+pitch;
     }
 };
+#include "component_pricing.cuh"
 struct ComponentSink {
     SpatialRows &r; int i;
     __device__ void put(int k,int j,double a) {r.cols[k*r.pitch+i]=j;r.values[k*r.pitch+i]=a;}
@@ -138,6 +139,9 @@ __device__ void partition_spatial(Input q,Work *w,const int *map,Compact c,const
             for(int k=0;k<r.count[i];++k){auto &col=r.cols[k*r.pitch+i];col=r.index[col];}
         }
     }
+#ifndef VERTEX_PIVOT_TEAM
+    prepare_prices(w->pricing, r, s->groups, true);
+#endif
 }
 // The caller finishes reading the winner before the next block barrier reuses choices.
 template<bool Min> __device__ Candidate group_best(Candidate c,Candidate *choices){
@@ -239,6 +243,19 @@ template<bool SaveLoss=false> __device__ void component_simplex(Input q,Work *w,
 
     __shared__ double chosen_values[TERMS], chosen_scale;
     __shared__ int chosen_cols[TERMS], chosen_count;
+    int blocks = 1;
+#ifndef VERTEX_PIVOT_TEAM
+    if constexpr (!SaveLoss) {
+        if (s->groups < gridDim.x) {
+            int group = blockIdx.x % s->groups, rank = blockIdx.x / s->groups;
+            blocks = pricing_blocks(rows.counts[group], rows.widths[group], s->groups, group);
+            if (rank) {
+                if (rank < blocks) serve_price_rows(w->pricing, rows, group, rank, blocks);
+                return;
+            }
+        }
+    }
+#endif
     for(int g=blockIdx.x;g<s->groups;g+=gridDim.x){
         int d=rows.widths[g],m=rows.counts[g];
         const int *col=rows.columns+rows.col_begin[g],*order=rows.order+rows.row_begin[g];
@@ -298,6 +315,8 @@ template<bool SaveLoss=false> __device__ void component_simplex(Input q,Work *w,
         int iter=0,reconstruction_passes=0;
         // Each lane nominates one violated original row. Repeated pivots on these
         // rows preserve dual feasibility. Termination requires a full pricing pass.
+        bool first_price = blocks > 1 && true;
+        int pricing_epoch=0;
         bool refill=true;
         int cached=-1, cached_id=INT_MAX, count=0, columns[TERMS];
         double unit_cap=0.;
@@ -317,7 +336,12 @@ template<bool SaveLoss=false> __device__ void component_simplex(Input q,Work *w,
         for(;iter<pivot_limit;){
             Candidate pick={1.e-10,INT_MAX,-1};
             if(refill && !one_row){
-                for(int i=t;i<m;i+=Width){
+                if (first_price) {
+                    pick = merge_price(w->pricing, rows, pick, g, s->groups, blocks, 0);
+                    first_price = false;
+                } else if (blocks > 1) {
+                    pick = cooperative_price(w->pricing, rows, g, s->groups, loss, blocks, ++pricing_epoch);
+                } else for(int i=t;i<m;i+=Width){
                     int row=order[i];double v=rows.rhs[row];
                     for(int h=0;h<rows.count[row];++h){int k=h*rows.pitch+row;v-=rows.values[k]*loss[rows.cols[k]];}
                     v*=rows.scale[row];
@@ -617,6 +641,7 @@ template<bool SaveLoss=false> __device__ void component_simplex(Input q,Work *w,
             __syncthreads();
         }
         if(!t){
+            if (blocks > 1) PriceFlag(w->pricing.request[g]).store(-1, cuda::memory_order_release);
             atomicAdd(&s->steps,iter);
             if(iter==pivot_limit)atomicCAS(&s->failed,0,3);
         }

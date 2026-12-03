@@ -53,3 +53,7 @@ recovery output. The normal AL activation at the completed trial remains solely
 a penalty-growth predicate; it must not recompute tangential force or replace
 the recovered history. Warmstart, episode lifetime, DAT and initial state stay
 unchanged.
+
+### Optional refinement
+
+Enable with `SolverSettings(refinement=True)` on a joint-free mesh FEM scene (ABD for rigid bodies). `sweeps` counts dynamics corrections, and `inner` retains its usual PCG meaning. With 20 sweeps, corrections 1, 5, 9, 13 and 17 refresh the force-contact geometry and bulk tangent. Intervening corrections reuse the contact features, normals and bulk tangent, recompute the material load and both terms of the contact equation, and run PCG. Prediction and each correction restart the trial at the accepted anchor. Each DAT acceptance checks the current displacement through the native coverage guard and full VT/EE row path. Reusing only the previous DAT rows triggered a DAT geometry rejection on the native sandwich. Refinement defaults to off.

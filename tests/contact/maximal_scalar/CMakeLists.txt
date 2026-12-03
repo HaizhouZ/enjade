@@ -175,3 +175,6 @@ set_target_properties(fem_dominance PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDA
 
 add_library(displacement_objective SHARED EXCLUDE_FROM_ALL displacement_objective.cu)
 set_target_properties(displacement_objective PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
+
+add_library(jacobi_box SHARED EXCLUDE_FROM_ALL jacobi_box.cu)
+set_target_properties(jacobi_box PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)

@@ -1773,6 +1773,11 @@ def soft_bulk(tetrahedral: cutlass.Constexpr, integers: cute.Tensor, scalars: cu
 def _factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tensor, aligned: cute.Tensor, prior0: cute.Tensor, prior1: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, tri_count: cutlass.Int32, tetrahedral: cutlass.Boolean):
     _block = cute.arch.block_idx()[0]
     element = _block * 128 + cute.arch.thread_idx()[0]
+    element_factors(factors_out, forces, elements, aligned, prior0, prior1, integers, scalars, tri_count, tetrahedral, element)
+
+
+@cute.jit
+def element_factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tensor, aligned: cute.Tensor, prior0: cute.Tensor, prior1: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, tri_count: cutlass.Int32, tetrahedral: cutlass.Boolean, element: cutlass.Int32):
     if element < cute.size(elements, mode=[0]):
         dt = cutlass.Float32(scalars[0, cutlass.Int32(integers[0, Field.dt])])
         if element < tri_count:

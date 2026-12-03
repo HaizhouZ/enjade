@@ -13,7 +13,7 @@ from vertex_lab.common.device import warp_increment
 from vertex_lab.common.math import dot
 from vertex_lab.common.views import leading_slice, local_arrays, view
 from vertex_lab.contact.geometry import mesh_ids, pair_geometry, projected_gap, local_pair_radius, search_bound, shape_pair_eligible, swept_shape_bounds, vertex_shape
-from vertex_lab.contact.bvh import diagonal_bounds, update_leaf_dop
+from vertex_lab.contact.bvh import diagonal_bounds, update_leaf_dop, body_box_bound, body_box_diagonal
 from vertex_lab.contact.views import MotionBoundsData
 from vertex_lab.model.body_math import pair_ownership
 from vertex_lab.common.fields import Field
@@ -243,7 +243,26 @@ def _dirty_leaf(state, kind: cutlass.Constexpr, primitive, *, arg_data_vertex_di
 
 
 @cute.jit
-def _grow_leaf_geometry(state, node, kind: cutlass.Constexpr, primitive, lo, hi, slack: cutlass.Float32, *, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_integration_positions: cute.Tensor):
+def _coordinate_support(motion, vertex, axis, side, start, end, body_box: cutlass.Constexpr):
+    if cutlass.const_expr(body_box):
+        value = body_box_bound(motion, vertex, axis, axis, 0, side, start, end)
+        if motion.analytic and vertex_shape(motion.integers, vertex) >= 0:
+            value = search_bound(motion, vertex, axis, side, start, end)
+    else:
+        value = search_bound(motion, vertex, axis, side, start, end)
+    return value
+
+
+@cute.jit
+def _diagonal_support(motion, Q, F, vertex, axis, predict, result, body_box: cutlass.Constexpr):
+    if cutlass.const_expr(body_box):
+        body_box_diagonal(motion, Q, F, vertex, axis, predict, result)
+    else:
+        diagonal_bounds(motion, Q, F, vertex, axis, predict, result)
+
+
+@cute.jit
+def _grow_leaf_geometry(state, node, kind: cutlass.Constexpr, primitive, lo, hi, slack: cutlass.Float32, body_box: cutlass.Constexpr, *, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_integration_positions: cute.Tensor):
     I = state.integers
     world = state.world
     positions = leading_slice(arg_integration_positions, world)
@@ -257,6 +276,7 @@ def _grow_leaf_geometry(state, node, kind: cutlass.Constexpr, primitive, lo, hi,
         arg_Dop,
         False,
         slack,
+        body_box,
     )
     outside = cutlass.Int32(0)
     for k in cutlass.range_constexpr(3):
@@ -270,8 +290,8 @@ def _grow_leaf_geometry(state, node, kind: cutlass.Constexpr, primitive, lo, hi,
             )
             x = cutlass.Float32(positions[v, k])
             end = x + state.displacement[world, v, k]
-            lo[k] = min(cutlass.Float32(lo[k]), search_bound(state, v, k, 0, x, end))
-            hi[k] = max(cutlass.Float32(hi[k]), search_bound(state, v, k, 1, x, end))
+            lo[k] = min(cutlass.Float32(lo[k]), _coordinate_support(state, v, k, 0, x, end, body_box))
+            hi[k] = max(cutlass.Float32(hi[k]), _coordinate_support(state, v, k, 1, x, end, body_box))
         if (
             cutlass.Float32(lo[k]) < cutlass.Float32(arg_Bounds[world, node, 0, k])
             or cutlass.Float32(hi[k]) > cutlass.Float32(arg_Bounds[world, node, 1, k])
@@ -1064,7 +1084,7 @@ def parents(
         _parents(arg_Parents, arg_Tree).launch(grid=[cute.ceil_div(cute.size(arg_Tree, mode=[1]), 128), cute.size(arg_Tree, mode=[0]), 1], block=[128, 1, 1], stream=stream)
 
 @cute.kernel
-def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_QueryPlan: cute.Tensor, arg_Wide: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, jobs: cutlass.Int32, node_offset: cutlass.Int32, slack: cutlass.Float32, predict: cutlass.Int32):
+def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_QueryPlan: cute.Tensor, arg_Wide: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, jobs: cutlass.Int32, node_offset: cutlass.Int32, slack: cutlass.Float32, predict: cutlass.Int32):
     _ni = cute.size(arg_integration_integers, mode=[1])
     _n = cute.size(arg_integration_positions, mode=[1])
     _nf = cute.size(arg_integration_scalars, mode=[1])
@@ -1132,16 +1152,16 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
             if kind == 0:
                 end = (cutlass.Float32(F[cutlass.Int32(I[Field.inertia]) + left * 3 + lane]) if (predict) != 0 else cutlass.Float32(Q[left, lane])
                     + cutlass.Float32((arg_data_search_delta)[world, left, lane]))
-                low = search_bound(motion, left, lane, 0, cutlass.Float32(Q[left, lane]), end)
-                high = search_bound(motion, left, lane, 1, cutlass.Float32(Q[left, lane]), end)
+                low = _coordinate_support(motion, left, lane, 0, cutlass.Float32(Q[left, lane]), end, body_box)
+                high = _coordinate_support(motion, left, lane, 1, cutlass.Float32(Q[left, lane]), end, body_box)
             else:
                 low = cutlass.Float32((arg_Bounds)[world, own, 0, lane])
                 high = cutlass.Float32((arg_Bounds)[world, own, 1, lane])
         if lane < 6:
             extent = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
             if kind == 0:
-                diagonal_bounds(
-                    motion, Q, F, left, lane, (predict), extent
+                _diagonal_support(
+                    motion, Q, F, left, lane, (predict), extent, body_box
                 )
             else:
                 extent[0] = cutlass.Float32((arg_Dop)[world, left, lane, 0])
@@ -1281,7 +1301,7 @@ def group_query(
     stream: cuda.CUstream,
 ):
     if jobs > 0 and cute.size(arg_integration_integers, mode=[0]) > 0:
-        _group_query(kind, curved, analytic, arg_Bounds, arg_Dop, arg_QueryPlan, arg_Wide, arg_data_control, arg_data_node_dirty, arg_data_query_rows, arg_data_query_sizes, arg_data_search_delta, arg_data_vertex_dirty, arg_integration_integers, arg_integration_positions, arg_integration_scalars, arg_integration_settings, arg_integration_status, jobs, node_offset, slack, predict).launch(grid=[cute.ceil_div(jobs, 16), cute.size(arg_integration_integers, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+        _group_query(kind, curved, analytic, False, arg_Bounds, arg_Dop, arg_QueryPlan, arg_Wide, arg_data_control, arg_data_node_dirty, arg_data_query_rows, arg_data_query_sizes, arg_data_search_delta, arg_data_vertex_dirty, arg_integration_integers, arg_integration_positions, arg_integration_scalars, arg_integration_settings, arg_integration_status, jobs, node_offset, slack, predict).launch(grid=[cute.ceil_div(jobs, 16), cute.size(arg_integration_integers, mode=[0]), 1], block=[128, 1, 1], stream=stream)
 
 @cute.kernel
 def _group_pair_filter(kind: cutlass.Constexpr, tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Tree: cute.Tensor, arg_data_Counts: cute.Tensor, arg_data_Queue: cute.Tensor, arg_data_Raw: cute.Tensor, arg_data_cache_motion: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_rest: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, jobs: cutlass.Int32, slack: cutlass.Float32, triangles: cutlass.Int32, predict: cutlass.Int32):
@@ -1295,21 +1315,18 @@ def _group_pair_filter(kind: cutlass.Constexpr, tile: cutlass.Constexpr, analyti
     )
     for step in cutlass.range(
         cute.ceil_div(
-            min(cutlass.Int32((arg_data_query_sizes)[world]), _cache_cap)
-            * (2 if kind == 1 else 1),
+            min(cutlass.Int32((arg_data_query_sizes)[world]), _cache_cap),
             (jobs) * tile,
         )
     ):
         for j in cutlass.range(cute.arch.thread_idx()[0], tile, cute.arch.block_dim()[0]):
             row = (step * (jobs) + bx) * tile + j
-            if row < min(cutlass.Int32((arg_data_query_sizes)[world]), _cache_cap) * (
-                2 if kind == 1 else 1
-            ):
+            if row < min(cutlass.Int32((arg_data_query_sizes)[world]), _cache_cap):
                 left = cutlass.Int32((arg_data_query_rows)[
-                        world, row // (2 if kind == 1 else 1), 0
+                        world, row, 0
                     ])
                 right = cutlass.Int32((arg_data_query_rows)[
-                        world, row // (2 if kind == 1 else 1), 1
+                        world, row, 1
                     ])
                 accepted = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
                 accepted[0] = 1
@@ -1326,11 +1343,15 @@ def _group_pair_filter(kind: cutlass.Constexpr, tile: cutlass.Constexpr, analyti
                         ids[h + 2] = cutlass.Int32(I[
                             cutlass.Int32(I[Field.surface_edge_indices]) + 4 * right + h + 2
                         ])
-                    _edge_direction(
-                        ids, row % 2, own_node, node, world, accepted, slack, predict, arg_Bounds=arg_Bounds, arg_Tree=arg_Tree, arg_data_node_dirty=arg_data_node_dirty, arg_data_search_delta=arg_data_search_delta, arg_data_vertex_dirty=arg_data_vertex_dirty, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings)
-                    original_left = cutlass.Int32(left)
-                    left = (left if row % 2 == 0 else right)
-                    right = (right if row % 2 == 0 else original_left)
+                    hit = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
+                    accepted[0] = 0
+                    for direction in cutlass.range_constexpr(2):
+                        _edge_direction(
+                            ids, direction, own_node, node, world, hit, slack, predict, arg_Bounds=arg_Bounds, arg_Tree=arg_Tree, arg_data_node_dirty=arg_data_node_dirty, arg_data_search_delta=arg_data_search_delta, arg_data_vertex_dirty=arg_data_vertex_dirty, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings)
+                        accepted[0] = max(accepted[0], hit[0])
+                    first = min(left, right)
+                    right = max(left, right)
+                    left = first
                 if accepted[0] != 0:
                     _filter(world, kind, left, right, analytic, slack=slack, triangles=triangles, predict=predict, arg_data_Counts=arg_data_Counts, arg_data_Queue=arg_data_Queue, arg_data_Raw=arg_data_Raw, arg_data_cache_motion=arg_data_cache_motion, arg_data_control=arg_data_control, arg_data_rest=arg_data_rest, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
 
@@ -1401,7 +1422,7 @@ def _query_grow_warp(kind: cutlass.Constexpr, tile: cutlass.Constexpr, curved: c
             if changed != 0:
                 lo, hi = local_arrays(2)
                 outside = _grow_leaf_geometry(
-                    bounds_state, node, kind, primitive, lo, hi, slack, arg_Bounds=arg_Bounds, arg_Dop=arg_Dop, arg_integration_positions=arg_integration_positions)
+                    bounds_state, node, kind, primitive, lo, hi, slack, False, arg_Bounds=arg_Bounds, arg_Dop=arg_Dop, arg_integration_positions=arg_integration_positions)
                 # One thread owns this leaf; atomics are only needed
                 # above it, where different leaves can meet.
                 (arg_data_node_dirty)[world, (node_offset) + node] = 1
@@ -1463,7 +1484,7 @@ def query_grow_warp(
         _query_grow_warp(kind, tile, curved, analytic, arg_Bounds, arg_Dop, arg_Leaf, arg_Parents, arg_Tree, arg_data_control, arg_data_node_dirty, arg_data_query_sizes, arg_data_search_delta, arg_data_vertex_dirty, arg_integration_integers, arg_integration_positions, node_offset, slack).launch(grid=[max(1, cute.ceil_div(cute.size(arg_Leaf, mode=[1]), tile)), cute.size(arg_Leaf, mode=[0]), 1], block=[tile, 1, 1], stream=stream)
 
 @cute.kernel
-def _query_grow_small(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Leaf: cute.Tensor, arg_LevelRanges: cute.Tensor, arg_Levels: cute.Tensor, arg_Tree: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, node_offset: cutlass.Int32, slack: cutlass.Float32):
+def _query_grow_small(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Leaf: cute.Tensor, arg_LevelRanges: cute.Tensor, arg_Levels: cute.Tensor, arg_Tree: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, node_offset: cutlass.Int32, slack: cutlass.Float32):
     _worlds = cute.size(arg_integration_integers, mode=[0])
     _ni = cute.size(arg_integration_integers, mode=[1])
     _nn = cute.size(arg_Tree, mode=[1])
@@ -1502,7 +1523,7 @@ def _query_grow_small(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analyt
                 if changed != 0:
                     lo, hi = local_arrays(2)
                     outside = _grow_leaf_geometry(
-                        bounds_state, leaf_node, kind, primitive, lo, hi, slack, arg_Bounds=arg_Bounds, arg_Dop=arg_Dop, arg_integration_positions=arg_integration_positions)
+                        bounds_state, leaf_node, kind, primitive, lo, hi, slack, body_box, arg_Bounds=arg_Bounds, arg_Dop=arg_Dop, arg_integration_positions=arg_integration_positions)
                     Flags[leaf_node] = 1
                     if outside != 0:
                         for k in cutlass.range_constexpr(3):
@@ -1557,10 +1578,10 @@ def query_grow_small(
     stream: cuda.CUstream,
 ):
     if cute.size(arg_Tree, mode=[0]) > 0 and 1 > 0:
-        _query_grow_small(kind, curved, analytic, arg_Bounds, arg_Dop, arg_Leaf, arg_LevelRanges, arg_Levels, arg_Tree, arg_data_control, arg_data_node_dirty, arg_data_query_sizes, arg_data_search_delta, arg_data_vertex_dirty, arg_integration_integers, arg_integration_positions, node_offset, slack).launch(grid=[cute.size(arg_Tree, mode=[0]), 1, 1], block=[128, 1, 1], smem=cute.ceil_div(cute.size(arg_Tree, mode=[1]), 32) * 32 * 28, stream=stream)
+        _query_grow_small(kind, curved, analytic, False, arg_Bounds, arg_Dop, arg_Leaf, arg_LevelRanges, arg_Levels, arg_Tree, arg_data_control, arg_data_node_dirty, arg_data_query_sizes, arg_data_search_delta, arg_data_vertex_dirty, arg_integration_integers, arg_integration_positions, node_offset, slack).launch(grid=[cute.size(arg_Tree, mode=[0]), 1, 1], block=[128, 1, 1], smem=cute.ceil_div(cute.size(arg_Tree, mode=[1]), 32) * 32 * 28, stream=stream)
 
 @cute.kernel
-def _refit(kind: cutlass.Constexpr, leaf: cutlass.Constexpr, tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_ArgAllLevel: cute.Tensor, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Tree: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, predict: cutlass.Int32):
+def _refit(kind: cutlass.Constexpr, leaf: cutlass.Constexpr, tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_ArgAllLevel: cute.Tensor, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Tree: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, predict: cutlass.Int32):
     _worlds = cute.size(arg_integration_integers, mode=[0])
     _ni = cute.size(arg_integration_integers, mode=[1])
     _n = cute.size(arg_integration_positions, mode=[1])
@@ -1618,6 +1639,7 @@ def _refit(kind: cutlass.Constexpr, leaf: cutlass.Constexpr, tile: cutlass.Const
                     arg_Dop,
                     True,
                     0.0,
+                    body_box,
                 )
             for k in cutlass.range_constexpr(3):
                 if leaf:
@@ -1639,14 +1661,14 @@ def _refit(kind: cutlass.Constexpr, leaf: cutlass.Constexpr, tile: cutlass.Const
                                 + cutlass.Float32(arg_data_search_delta[world, vertex, k])))
                         lo = min(
                             lo,
-                            search_bound(
-                                bounds_state, vertex, k, 0, cutlass.Float32(Q[vertex, k]), future
+                            _coordinate_support(
+                                bounds_state, vertex, k, 0, cutlass.Float32(Q[vertex, k]), future, body_box
                             ),
                         )
                         hi = max(
                             hi,
-                            search_bound(
-                                bounds_state, vertex, k, 1, cutlass.Float32(Q[vertex, k]), future
+                            _coordinate_support(
+                                bounds_state, vertex, k, 1, cutlass.Float32(Q[vertex, k]), future, body_box
                             ),
                         )
                     Bounds[node, 0, k] = lo
@@ -1679,7 +1701,7 @@ def refit(
     stream: cuda.CUstream,
 ):
     if cute.size(arg_ArgAllLevel, mode=[0]) > 0 and cute.size(arg_ArgAllLevel, mode=[0]) > 0:
-        _refit(kind, leaf, tile, curved, analytic, arg_ArgAllLevel, arg_Bounds, arg_Dop, arg_Tree, arg_data_query_sizes, arg_data_search_delta, arg_integration_integers, arg_integration_positions, arg_integration_scalars, predict).launch(grid=[max(1, cute.ceil_div(cute.size(arg_ArgAllLevel, mode=[1]), tile)), cute.size(arg_ArgAllLevel, mode=[0]), 1], block=[tile, 1, 1], stream=stream)
+        _refit(kind, leaf, tile, curved, analytic, False, arg_ArgAllLevel, arg_Bounds, arg_Dop, arg_Tree, arg_data_query_sizes, arg_data_search_delta, arg_integration_integers, arg_integration_positions, arg_integration_scalars, predict).launch(grid=[max(1, cute.ceil_div(cute.size(arg_ArgAllLevel, mode=[1]), tile)), cute.size(arg_ArgAllLevel, mode=[0]), 1], block=[tile, 1, 1], stream=stream)
 
 def aot_exports():
     for function in (group_commit, group_prefix_tiles, group_prefix_offsets, group_scatter, group_filter, coverage_publish, dat_guard_tiles, parents, group_query, group_pair_filter, query_grow_warp, query_grow_small, refit):

@@ -69,9 +69,6 @@ def block_fixture(values, nq, passes):
     block.JointNext = gpu.zeros((worlds, nq))
     block.running0 = gpu.zeros((worlds,), dtype="int32")
     block.running1 = gpu.zeros((worlds,), dtype="int32")
-    block.Basis = gpu.zeros((worlds, nq), dtype="int32")
-    block.BasisInverse = gpu.zeros((worlds, nq, nq))
-    block.BasisBudget = gpu.zeros((worlds, nq))
     block.soft0 = gpu.zeros((worlds, soft_count))
     block.soft1 = gpu.zeros_like(block.soft0)
     block.iterations = block.bind_iterations(nq, soft_count)
@@ -82,9 +79,6 @@ def block_fixture(values, nq, passes):
         Output=block.JointPrevious,
         JointPrevious=block.JointPrevious,
         JointNext=block.JointNext,
-        Basis=block.Basis,
-        BasisInverse=block.BasisInverse,
-        BasisBudget=block.BasisBudget,
         SoftA=block.soft0,
         SoftB=block.soft1,
         RunningA=block.running0,

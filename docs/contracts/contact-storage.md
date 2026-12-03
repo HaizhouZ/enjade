@@ -125,3 +125,5 @@ adds its barycentrically interpolated pair thickness to its activation radius.
 
 ## Contact continuity during complementarity iteration
 Once activated within a timestep, retain the row and its physical history through subsequent outers, including anchor or trial separation beyond search margin. At the next timestep first outer, reassess physical-radius admission. Trial gap alone does not retire a row or reset its history. The selected complementarity law determines its force and response during the coupled solve; separated zero force is a converged condition, not a separate publication switch. New candidates still require physical-radius admission; there is no episode-based cross-timestep retention. DAT coverage is independent, and DAT acceptance does not rewrite recovered force.
+
+For plane row admission, round the plane offset plus vertex thickness outward by one FP32 spacing before testing the signed gap. Force evaluation uses the physical plane offset.

@@ -1,140 +1,71 @@
 // Experimental bounded admission for the native two-direction spatial LP.
 #pragma once
+#include "upper_corner.cuh"
 namespace dat_admission {
-enum Decision { working_set, full_batch, certified, measure_groups };
-// Compose upper bounds x_j <= gain*x_k + bias by pointer doubling. Any
-// subset of valid bounds is safe; publication requires ALL original rows.
+enum Decision { working_set, full_batch, certified, measure_groups, native_direct, screen_rows };
+// Read the packed final row in place; its layout differs from the intermediate scalar rows.
+struct PackedCornerRows {
+    Input q;
+    float *output;
+    const float *upper;
+
+    struct Coefficients {
+        const double *values;
+        int stride;
+        __device__ double operator[](int slot) const { return values[slot * stride]; }
+    };
+    struct Columns {
+        Input q;
+        int i;
+        __device__ int operator[](int slot) const { return q.spatial_column(i, slot); }
+    };
+    struct PackedRow {
+        double bound;
+        int size;
+        Coefficients val;
+        Columns col;
+    };
+    __device__ int count() const { return *q.mixed_count; }
+    __device__ int columns() const { return q.points; }
+    __device__ float cap(int j) const { return upper[j]; }
+    __device__ float cost(int j) const { return upper[q.points + 9 + j]; }
+    __device__ PackedRow read(int i) const {
+        return {q.bound[i], 14, {q.soft + i, count()}, {q, i}};
+    }
+    __device__ void publish(int j, float value) const { output[j] = value; }
+};
+
 __device__ bool certified_corner(Input q, float *output, const float *cap, double tolerance, int capacity,
                                  int &passes) {
-    const int m = *q.mixed_count, n = q.points, t = threadIdx.x;
-    if (m > 1024 || m <= 0 || m > capacity || n < 1 || n > 4096)
-        return false;
-    __shared__ int leader[4096], parent[1024];
-    __shared__ double upper[1024], gain[1024], bias[1024];
-    const float *cost = cap + n + 9;
-    bool bad = false, miss = false;
-    for (int j = t; j < n; j += blockDim.x) {
-        leader[j] = INT_MAX;
-        bad |= !(cap[j] >= 0 && isfinite(cap[j]) && cost[j] >= 0 && isfinite(cost[j]));
-    }
-    __syncthreads();
-    int pred[4];
-    for (int k = 0; k < 4; k++) {
-        int i = t + 256 * k;
-        pred[k] = -1;
-        if (i >= m)
-            continue;
-        int j = -1, p = -1, positive = 0, negative = 0;
-        double a = 0., b = 0., rhs = q.bound[i], excess = -rhs;
-        bad |= !isfinite(rhs);
-        for (int h = 0; h < 14; h++) {
-            double v = q.soft[h * m + i];
-            if (v == 0.)
-                continue;
-            int c = q.spatial_column(i, h);
-            bad |= c < 0 || c >= n || !isfinite(v);
-            if (c >= 0 && c < n)
-                excess = __dadd_ru(excess, __dmul_ru(v, double(cap[c])));
-            if (v > 0) {
-                positive++;
-                a = v;
-                j = c;
-            } else {
-                negative++;
-                b = -v;
-                p = c;
-            }
-        }
-        miss |= !(excess <= tolerance);
-        upper[i] = bias[i] = gain[i] = 0.;
-        parent[i] = -1;
-        if (positive != 1 || negative > 1 || j < 0 || j >= n || p >= n || p == j)
-            continue;
-        atomicMin(leader + j, i);
-        bias[i] = __ddiv_ru(rhs, a);
-        gain[i] = __ddiv_ru(b, a);
-        bad |= !isfinite(gain[i]) || !isfinite(bias[i]);
-        upper[i] = fmin(double(cap[j]), __fma_ru(gain[i], p >= 0 ? double(cap[p]) : 0., bias[i]));
-        pred[k] = p;
-    }
-    if (__syncthreads_or(bad))
-        return false;
-    if (!__syncthreads_or(miss)) {
-        passes = 0;
-        for (int j = t; j < n; j += blockDim.x)
-            output[j] = cap[j];
-        return true;
-    }
-    for (int k = 0; k < 4; k++) {
-        int i = t + 256 * k, p = pred[k];
-        if (i < m && p >= 0 && leader[p] != INT_MAX)
-            parent[i] = leader[p];
-    }
-    __syncthreads();
-    passes = 0;
-    for (int span = 1; span < m; span *= 2) {
-        double hi[4], a[4], b[4];
-        int next[4];
-        bool active = false;
-        for (int k = 0; k < 4; k++) {
-            int i = t + 256 * k, p = i < m ? parent[i] : -1;
-            next[k] = -2;
-            if (p < 0)
-                continue;
-            active = true;
-            hi[k] = fmin(upper[i], __fma_ru(gain[i], upper[p], bias[i]));
-            b[k] = __fma_ru(gain[i], bias[p], bias[i]);
-            a[k] = __dmul_ru(gain[i], gain[p]);
-            next[k] = parent[p];
-            bad |= !isfinite(hi[k]) || !isfinite(a[k]) || !isfinite(b[k]) || hi[k] < 0.;
-        }
-        if (!__syncthreads_or(active))
-            break;
-        for (int k = 0; k < 4; k++)
-            if (next[k] != -2) {
-                int i = t + 256 * k;
-                upper[i] = hi[k];
-                gain[i] = a[k];
-                bias[i] = b[k];
-                parent[i] = next[k];
-            }
-        __syncthreads();
-        ++passes;
-    }
-    for (int i = t; i < m; i += blockDim.x) {
-        double excess = -q.bound[i];
-        for (int h = 0; h < 14; h++) {
-            double v = q.soft[h * m + i];
-            if (!v)
-                continue;
-            int j = q.spatial_column(i, h), l = leader[j];
-            float x = l == INT_MAX ? cap[j] : __double2float_ru(upper[l]);
-            bad |= !(x >= 0. && x <= cap[j]);
-            excess = __dadd_ru(excess, __dmul_ru(v, double(x)));
-        }
-        bad |= !(excess <= tolerance);
-    }
-    if (__syncthreads_or(bad))
-        return false;
-    for (int j = t; j < n; j += blockDim.x)
-        output[j] = leader[j] == INT_MAX ? cap[j] : __double2float_ru(upper[leader[j]]);
-    return true;
+    bool eliminated = false;
+    return eliminate_upper_corner(PackedCornerRows{q,output,cap}, tolerance, capacity, passes, eliminated);
 }
 
 // Each row may tighten several coordinates at once, with outward rounding.
 __global__ void propagate(const int *rows, int n, const int *base, const double *a, const double *b,
-                          const float *previous, float *next) {
+                          const float *previous, float *next, unsigned long long *leaders) {
     int m = *rows;
     for (int i = threadIdx.x + blockIdx.x * blockDim.x; i < m; i += blockDim.x * gridDim.x) {
         double budget = b[i];
         unsigned pos = 0;
+        int negatives = 0;
         for (int k = 0; k < 14; k++) {
             double z = a[k * m + i];
             if (z > 0)
                 pos |= 1u << k;
             if (z < 0) {
+                ++negatives;
                 int j = base[2 * i + k / 7] + (k % 7);
                 budget = __dadd_ru(budget, __dmul_ru(-z, previous[j]));
+            }
+        }
+        if (leaders && __popc(pos) == 1) {
+            int slot = __ffs(pos) - 1, j = base[2 * i + slot / 7] + slot % 7;
+            if (negatives <= 1 && b[i] >= 0. && isfinite(budget)) {
+                float implied = __double2float_ru(__ddiv_ru(budget, a[slot * m + i]));
+                unsigned long long key =
+                    (static_cast<unsigned long long>(__float_as_uint(implied)) << 32) | unsigned(i);
+                atomicMin(leaders + j, key);
             }
         }
         if (!(budget >= 0.))
@@ -151,29 +82,97 @@ __global__ void propagate(const int *rows, int n, const int *base, const double 
     }
 }
 
+// The selected inequalities alone give upper bounds. Only the all-row check may certify them.
+constexpr int bound_columns = 1024;
+__global__ void compose_selected(Input q, const float *cap, const unsigned long long *leaders, float *corner,
+                                 int *state) {
+    __shared__ int parent[bound_columns];
+    __shared__ double gain[bound_columns], bias[bound_columns], upper[bound_columns];
+    int j = threadIdx.x, n = q.points, m = *q.mixed_count, p = -1;
+    double g = 0., d = 0., hi = j < n ? cap[j] : 0.;
+    bool bad = false;
+    if (j < n) {
+        bad = !(hi >= 0. && isfinite(hi) && cap[n + 9 + j] >= 0.f && isfinite(cap[n + 9 + j]));
+        if (leaders[j] != ~0ull) {
+            int i = int(leaders[j]), predecessor = -1;
+            double a = 0., b = 0.;
+            for (int h = 0; h < 14; ++h) {
+                double v = q.soft[h * m + i];
+                if (v > 0.)
+                    a = v;
+                if (v < 0.) {
+                    b = -v;
+                    predecessor = q.spatial_column(i, h);
+                }
+            }
+            p = predecessor;
+            g = __ddiv_ru(b, a);
+            d = __ddiv_ru(q.bound[i], a);
+            hi = fmin(hi, __fma_ru(g, p < 0 ? 0. : double(cap[p]), d));
+        }
+        parent[j] = p;
+        gain[j] = g;
+        bias[j] = d;
+        upper[j] = hi;
+    }
+    int passes = 0;
+    for (int span = 1; span < n; span *= 2) {
+        if (!__syncthreads_or(p >= 0))
+            break;
+        if (p >= 0) {
+            hi = fmin(hi, __fma_ru(g, upper[p], d));
+            d = __fma_ru(g, bias[p], d);
+            g = __dmul_ru(g, gain[p]);
+            p = parent[p];
+        }
+        __syncthreads();
+        if (j < n) {
+            upper[j] = hi;
+            parent[j] = p;
+            gain[j] = g;
+            bias[j] = d;
+        }
+        ++passes;
+    }
+    if (j < n) {
+        corner[j] = __double2float_ru(hi);
+        bad |= !(corner[j] >= 0.f && corner[j] <= cap[j] && isfinite(d) && isfinite(g));
+    }
+    bool invalid = __syncthreads_or(bad);
+    if (!j) {
+        state[0] = invalid ? working_set : certified;
+        state[3] = passes;
+    }
+}
+
 // Positive columns of an already violated row must be marked by the native
 // movable-column closure. Their connected components lower-bound final width.
-__global__ void reset(int n, int *p, int *count) {
+__global__ void reset(int n, int *p, int *count, unsigned long long *leaders) {
     for (int j = threadIdx.x + blockIdx.x * blockDim.x; j < n; j += blockDim.x * gridDim.x) {
+        if (leaders)
+            leaders[j] = ~0ull;
         p[j] = j;
         count[j] = 0;
     }
 }
 __global__ void positive_edges(int n, const int *live, const int *bases, const double *matrix,
-                               const double *rhs, const float *cap, int *p) {
+                               const double *rhs, const float *cap, int *p, const float *corner, double tol,
+                               int *state) {
     int m = *live;
     for (int i = threadIdx.x + blockIdx.x * blockDim.x; i < m; i += blockDim.x * gridDim.x) {
-        double lower = -rhs[i];
+        double lower = -rhs[i], excess = lower;
         unsigned bits = 0;
         for (int k = 0; k < 14; k++) {
             double a = matrix[k * m + i];
             if (!a)
                 continue;
             int j = bases[2 * i + k / 7] + k % 7;
+            if(corner) excess=__dadd_ru(excess,__dmul_ru(a,double(corner[j])));
             lower = __dadd_rd(lower, __dmul_rd(a, double(cap[j])));
             if (a > 0. && cap[j] > 0.f)
                 bits |= 1u << k;
         }
+        if(corner && !(excess<=tol)) atomicExch(state,working_set);
         if (lower <= 0. || !bits)
             continue;
         int k = __ffs(bits) - 1, first = bases[2 * i + k / 7] + k % 7;
@@ -197,7 +196,21 @@ __global__ void count_roots(int n, const int *p, int *count) {
         atomicAdd(count + root, 1);
     }
 }
-__global__ void check_width(int n, const int *count, int threshold, int *state) {
+__global__ void check_width(int n, const int *count, int threshold, int *state, Input q, const float *corner,
+                            float *x, float *joint) {
+    if (corner && state[0] == certified) {
+        for (int j = threadIdx.x; j < n; j += blockDim.x) {
+            x[j] = corner[j];
+            if (q.precise)
+                q.precise[9 + j] = x[j];
+        }
+        if (threadIdx.x < 9) {
+            joint[threadIdx.x] = 1.f;
+            if (q.precise)
+                q.precise[threadIdx.x] = 1.;
+        }
+        return;
+    }
     int w = 0;
     for (int j = threadIdx.x; j < n; j += blockDim.x)
         w = max(w, count[j]);
@@ -225,11 +238,14 @@ __global__ void classify_batch(Work *w, Compact c, double *backing, int maximum,
     // its ordinary single-component path when component tables are absent.
     auto header = reinterpret_cast<SpatialGroups *>(backing);
     int peak = 0;
+    bool wide_rows = false;
     if (!w->stop && w->n && *c.kept) {
         if (header->enabled) {
             SpatialRows r(backing, w->n, *c.kept);
-            for (int g = threadIdx.x; g < header->groups; g += blockDim.x)
+            for (int g = threadIdx.x; g < header->groups; g += blockDim.x) {
                 peak = max(peak, r.widths[g]);
+                wide_rows |= r.widths[g] > maximum && r.counts[g] > CacheSlots * Groups * Width;
+            }
         } else
             peak = w->n;
     }
@@ -238,9 +254,14 @@ __global__ void classify_batch(Work *w, Compact c, double *backing, int maximum,
         all = 0;
     __syncthreads();
     atomicMax(&all, peak);
-    __syncthreads();
+    bool any_wide_rows = __syncthreads_or(wide_rows);
     if (!threadIdx.x) {
-        decision[0] = !w->status && all <= maximum ? full_batch : working_set;
+        bool row_overflow = !header->enabled && all > PricingWorkspace::columns
+                         && *c.kept > CacheSlots * Groups * Width;
+        // Mode 1 reserves every group's complete inverse during partition.
+        // Mode 2 allocates inverse columns on demand and has no such guarantee.
+        bool reserved = all > maximum && header->enabled == 1 && !any_wide_rows;
+        decision[0] = !w->status && (all <= maximum || reserved) && !row_overflow ? full_batch : working_set;
         decision[1] = all;
         decision[2] = *c.kept;
     }
@@ -258,7 +279,7 @@ extern "C" int dat_prepare_batch(Input q, Work *w, int *map, float *x, int *offs
     return cudaPeekAtLastError();
 }
 
-__global__ void enter(Input q, float *x, float *joint, const int *status, const float *source, int capacity, double tol, int *state,
+__global__ void enter(Input q, float *x, float *joint, const int *status, const float *source, int capacity, double tol, int *state, bool has_native,
                       cudaGraphConditionalHandle h) {
     int rows = *q.mixed_count, passes = 0;
     bool packed = !status[2] && q.owner_bases && !*q.active_count && q.stride == 14 && rows >= 0 && rows <= capacity;
@@ -273,26 +294,35 @@ __global__ void enter(Input q, float *x, float *joint, const int *status, const 
         for (int j = threadIdx.x; j < q.points; j += blockDim.x)
             q.precise[9 + j] = x[j];
     if (!threadIdx.x) {
-        state[0] = corner ? certified : working_set;
+        bool native = has_native && rows < 4096 && !(rows > 0 && rows <= 1024 && q.points <= 4096);
+        state[0] = corner ? certified : native ? native_direct : packed && rows >= 4096 ? screen_rows : working_set;
         state[1] = state[2] = state[4] = 0;
         state[3] = passes;
-        cudaGraphSetConditional(h, packed && rows >= 4096);
+        cudaGraphSetConditional(h, !corner && !native);
     }
 }
-extern "C" int dat_enter_batch(Input q, float *output, float *joint, const int *status, const float *source, int capacity, double tolerance,
-                               int *state, cudaGraphConditionalHandle h, cudaStream_t stream) {
-    enter<<<1, q.points <= 4096 ? 256 : 1, 0, stream>>>(q, output, joint, status, source, capacity, tolerance, state, h);
+extern "C" int dat_dispatch_entry(Input q, float *output, float *joint, const int *status, const float *source, int capacity, double tolerance,
+                               int *state, int has_native, cudaGraphConditionalHandle h, cudaStream_t stream) {
+    enter<<<1, q.points <= 4096 ? 256 : 1, 0, stream>>>(q, output, joint, status, source, capacity, tolerance, state, has_native, h);
     return cudaPeekAtLastError();
 }
-extern "C" int dat_screen_batch(Input q, const float *source, float *working, int *parents, int *counts,
-                                int limit, int *state, cudaStream_t stream) {
+extern "C" int dat_screen_and_certify_batch(Input q, const float *source, float *working, int *parents, int *counts,
+                                int limit, int *state, unsigned long long *leaders, float *corner,
+                                float *x, float *joint, double tol, cudaStream_t stream) {
     int n = q.points;
-    propagate<<<128, 128, 0, stream>>>(q.mixed_count, n, q.owner_bases, q.soft, q.bound, source, working);
-    reset<<<32, 128, 0, stream>>>(n, parents, counts);
-    positive_edges<<<128, 128, 0, stream>>>(n, q.mixed_count, q.owner_bases, q.soft, q.bound, working,
-                                            parents);
+    if (n <= 0 || n > bound_columns) {
+        leaders = nullptr;
+        corner = nullptr;
+    }
+    reset<<<32, 128, 0, stream>>>(n, parents, counts, leaders);
+    propagate<<<128, 128, 0, stream>>>(q.mixed_count, n, q.owner_bases, q.soft, q.bound, source, working,
+                                       leaders);
+    if (leaders)
+        compose_selected<<<1, n, 0, stream>>>(q, source, leaders, corner, state);
+    positive_edges<<<128, 128, 0, stream>>>(n, q.mixed_count, q.owner_bases, q.soft, q.bound, working, parents,
+                                            corner, tol, state);
     count_roots<<<32, 128, 0, stream>>>(n, parents, counts);
-    check_width<<<1, 128, 0, stream>>>(n, counts, limit, state);
+    check_width<<<1, 128, 0, stream>>>(n, counts, limit, state, q, corner, x, joint);
     return cudaPeekAtLastError();
 }
 __global__ void state_gate(const int *state, int expected, cudaGraphConditionalHandle h) {

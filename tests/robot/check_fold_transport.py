@@ -60,9 +60,11 @@ def check(directory, reference=None):
             opening_frame=end,
             max_hand_relative_drift_m=float(drift.max()),
             patch_rest_diameter_m=float(diameter),
+            patch_lift_m=float(center[:, 2].max() - center[0, 2]),
             worst_frame=begin + int(drift.argmax()),
         )
         assert np.isfinite(drift).all() and drift.max() < diameter, row
+        assert row["patch_lift_m"] > 0, f"Grasp patch never lifted during transport: {row}"
         frames.append(row)
     result: dict[str, object] = dict(no_early_release=True, folds=frames)
     if reference is not None:

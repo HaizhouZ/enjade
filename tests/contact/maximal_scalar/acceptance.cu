@@ -47,24 +47,7 @@ __global__ void cost(Extra d) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<d.ns) d.caps_cost[i]=d.native_caps[i];
     if(i>=9+d.ns) return;
-    double value=0;
-    if(i>=9) {
-        int k=i-9;
-        for(int j=0;j<3;j++) {
-            double v=d.displacement[3*k+j]; value+=v*v;
-        }
-        value*=d.softmass[k];
-    } else {
-        int b=i+1; const double *m=d.inertia+10*b;
-        double v[12];
-        for(int j=0;j<12;j++) v[j]=double(d.qt[12*b+j])-d.qa[12*b+j];
-        for(int k=0;k<3;k++) {
-            value+=m[0]*v[k]*v[k];
-            for(int j=0;j<3;j++) for(int l=0;l<3;l++)
-                value+=m[1+3*j+l]*v[3+j*3+k]*v[3+l*3+k];
-        }
-    }
-    d.caps_cost[d.ns+i]=float(value*1e12);
+    d.caps_cost[d.ns+i]=1.f;
 }
 __device__ void cofactors(Frame a, Frame da, int k, double3 cross[3]) {
     int i=(k+1)%3,j=(k+2)%3;

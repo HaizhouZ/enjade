@@ -721,7 +721,7 @@ def _emit_pair(world, kind, left, right, analytic, predict: cutlass.Int32, *, ar
 
 
 @cute.jit
-def _primitive_coefficients(world, a, b, normal, ids, owners, c, gaps, valid, kind, *, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Next: cute.Tensor):
+def _primitive_coefficients(world, a, b, normal, ids, owners, c, gaps, valid, kind, support, *, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Next: cute.Tensor):
     w = world
     I = leading_slice(arg_candidates_I, w)
     F = leading_slice(arg_integration_scalars, w)
@@ -758,6 +758,7 @@ def _primitive_coefficients(world, a, b, normal, ids, owners, c, gaps, valid, ki
     for k in cutlass.range_constexpr(3):
         origin[k] = Pose[0, Shapes[a, 1], k]
         neg[k] = -normal[k]
+        pb[k] = cutlass.Float32(0.0)
     rigid_support(shape_state, 0, a, neg, origin, pa)
     shape_direction(shape_state, 0, a, normal, coefficient)
     ids[0] = I[I[meta + S.proxies] + a]
@@ -796,6 +797,11 @@ def _primitive_coefficients(world, a, b, normal, ids, owners, c, gaps, valid, ki
                 )
                 value = cute.math.add(value, -curvature, rounding=cute.math.RoundingMode.DOWN)
             c[1 + h] = value
+    # rigid_support returns offsets relative to the first body's origin.
+    # Save world-space shape supports before the mesh case reuses pb below.
+    for k in cutlass.range_constexpr(3):
+        support[0, k] = pa[k] + origin[k]
+        support[1, k] = pb[k] + origin[k] if b >= 0 else cutlass.Float32(0.0)
     for h in cutlass.range_constexpr(4):
         if b < 0:
             for k in cutlass.range_constexpr(3):
@@ -847,6 +853,7 @@ def _emit_primitive(world, left, right, *, arg_body_anchor: cute.Tensor, arg_bod
         ContactGeometryData(None, weights, normal, points, distance, status, None), source_integers=arg_candidates_I, source_scalars=arg_integration_scalars, source_positions=arg_integration_positions, source_pose=arg_body_anchor)
     ids, owners = local_arrays(2, (4,), cutlass.Int32)
     c, gaps = local_arrays(2, (4,))
+    support = cute.make_rmem_tensor(cute.make_layout((2, 3)), cutlass.Float32)
     valid = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
     kind = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
     valid[0] = status[0] == 1
@@ -861,13 +868,18 @@ def _emit_primitive(world, left, right, *, arg_body_anchor: cute.Tensor, arg_bod
             c,
             gaps,
             valid,
-            kind, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_iteration_Next=arg_iteration_Next)
+            kind, support, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_iteration_Next=arg_iteration_Next)
     if not valid[0]:
         cute.arch.atomic_or(count.iterator + (2) * cute.get(count.stride, mode=[0]), cutlass.Int32(32))
     else:
         row = cute.arch.atomic_add(count.iterator + (0) * cute.get(count.stride, mode=[0]), cutlass.Int32(1))
         if row < cute.size(arg_candidates_Geometry, mode=[1]):
             I[I[Field.dat_candidates] + 5 * row] = kind[0]
+            for k in cutlass.range_constexpr(3):
+                arg_candidates_Geometry[world, row, k] = normal[k]
+                arg_candidates_Geometry[world, row, 3 + k] = support[0, k]
+                arg_candidates_Geometry[world, row, 6 + k] = support[1, k]
+            arg_candidates_Geometry[world, row, 9] = cutlass.Float32(0.0)
             for h in cutlass.range_constexpr(4):
                 I[I[Field.dat_candidates] + 5 * row + 1 + h] = ids[h]
                 arg_candidates_Coefficients[world, row, h] = gaps[h]

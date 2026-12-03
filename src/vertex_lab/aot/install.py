@@ -87,6 +87,26 @@ def install(source, target):
                 artifact_path(source / kind, entry)
                 verified[filename] = signature
         files[kind] = set(verified)
+    # Validate the hybrid sidecar before any destination is changed. The
+    # ordinary manifest owns the same libraries; the sidecar adds an
+    # independently loadable inventory for incremental source checkouts.
+    hybrid_path = source / "artifacts" / "hybrid_dat_manifest.json"
+    hybrid_names = {"component", "global_simplex", "assembly", "batch_admission", "screening", "search", "subset_simplex"}
+    if any(name.startswith("solver._hybrid_dat.") for name in compiled.get("modules", ())):
+        hybrid = json.loads(hybrid_path.read_text())
+        if (hybrid.get("version") != 1 or hybrid.get("architecture") != compiled["architecture"]
+                or set(hybrid.get("modules", {})) != hybrid_names):
+            raise RuntimeError("Incomplete or incompatible hybrid DAT inventory")
+        for name, entry in hybrid["modules"].items():
+            if entry["file"] != f"solver__hybrid_dat_{name}.so":
+                raise RuntimeError(f"Invalid hybrid DAT filename: {name}")
+            path = artifact_path(source / "artifacts", entry)
+            if path.stat().st_size != entry["bytes"]:
+                raise RuntimeError(f"Invalid hybrid DAT artifact length: {path}")
+            original = {key for key, value in compiled["kernels"].items() if value["file"] == entry["file"]}
+            if original != set(entry["entries"]):
+                raise RuntimeError(f"Hybrid and ordinary inventories disagree: {name}")
+        files["artifacts"].add(hybrid_path.name)
     # Validate everything before altering an existing installation.
     for kind, names in files.items():
         destination = target / kind

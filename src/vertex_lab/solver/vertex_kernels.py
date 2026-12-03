@@ -9,7 +9,7 @@ import cuda.bindings.driver as cuda
 from vertex_lab.aot.declarations import variants
 from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
-from vertex_lab.common.math import dot
+from vertex_lab.common.math import dot, nextafter
 from vertex_lab.common.views import local_arrays, view
 from vertex_lab.contact.response import warmstart_force
 from vertex_lab.contact.geometry import plane_sample, transform_point
@@ -122,7 +122,10 @@ def _complete_plane(layout, prediction, position, vertex, world, live_planes, po
                 arg_plane_active,
                 arg_plane_depth,
             )
-            dist = cutlass.Float32(-cutlass.Float32(table[world, plane, 3]) - cutlass.Float32(F[world, cutlass.Int32(layout[Field.collision_thickness]) + vertex]))
+            thickness = cutlass.Float32(F[world, cutlass.Int32(layout[Field.collision_thickness]) + vertex])
+            boundary = cutlass.Float32(table[world, plane, 3]) + thickness
+            # A resting point can round one FP32 spacing outside the plane.
+            dist = -nextafter(boundary, cutlass.Float32(float("inf")))
             for k in cutlass.range_constexpr(3):
                 current_position = cutlass.Float32(point[k]) if Pose is not None else cutlass.Float32(position[k])
                 dist += cutlass.Float32(table[world, plane, k]) * current_position

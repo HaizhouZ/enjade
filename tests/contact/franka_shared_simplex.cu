@@ -264,6 +264,9 @@ constexpr int RepairBlocks=Groups;
 #ifdef VERTEX_PIVOT_TEAM
 #include "maximal_scalar/pivot_team.cuh"
 #endif
+#ifdef VERTEX_SPATIAL_ROWS
+#include "maximal_scalar/pricing_workspace.cuh"
+#endif
 struct Work {
 #ifdef VERTEX_POINT_WARM
     int warm_steps, warm_result;
@@ -282,6 +285,9 @@ struct Work {
     union { unsigned long long proposal[N]; double cold_loss[N]; };
     int seed_rows, seed_pivots, seed_col[N], seed_basis[N], seed_live[N], seed_slot[N];
     double seed_loss[N], seed_basic[N], seed_inverse[N];
+#endif
+#ifdef VERTEX_SPATIAL_ROWS
+    PricingWorkspace pricing;
 #endif
 };
 #if defined(VERTEX_CARTESIAN_DAT) || defined(VERTEX_VELOCITY_DAT)

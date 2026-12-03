@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+import numpy as np
 import cuda.bindings.driver as cuda
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
@@ -107,6 +108,31 @@ class RecordedJointTrajectory(JointTrajectory):
     """A stored target for each physical frame, including initial frame zero."""
 
     sampled: bool = True
+
+    def set_joint_preload(self, joints, start, end, effort, *, shared_opening=False):
+        """Ramp signed feedforward effort linearly from zero to effort over the target interval."""
+        indices = np.asarray(joints)
+        if (indices.ndim != 1 or not indices.size or indices.dtype.kind not in "iu"
+                or len(np.unique(indices)) != indices.size or np.any(indices < 0)
+                or np.any(indices >= self.targets.shape[1])):
+            raise ValueError("Expected distinct joint indices within the trajectory")
+        ramps = np.stack([np.broadcast_to(np.asarray(v, dtype=np.float32), indices.shape)
+                          for v in (start, end, effort)], axis=1)
+        if not np.isfinite(ramps).all() or np.any(ramps[:, 0] == ramps[:, 1]):
+            raise ValueError("Preload requires finite parameters and distinct start and end targets")
+        self._preload = (gpu.tensor(indices.astype(np.int32)), gpu.tensor(ramps), bool(shared_opening))
+
+    def bind(self, simulation, clock):
+        stages = super().bind(simulation, clock)
+        preload = getattr(self, "_preload", None)
+        if preload is None:
+            return stages
+        joints, ramps, shared_opening = preload
+        launch = programs().model.control.joint_preload
+        return (*stages, *(gpu.BoundLaunch(launch, batch.joint_data.control.as_cute(2),
+                                           joints.as_cute(0), ramps.as_cute(1), shared_opening)
+                           for batch in simulation.runtime_batches))
+
 
 class KinematicJointTrajectory:
     """Linearly sampled scalar joint targets and GPU tree forward kinematics."""

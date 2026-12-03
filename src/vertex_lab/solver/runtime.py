@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, replace
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 
 import numpy as np
 import cuda.bindings.driver as cuda
@@ -137,9 +137,15 @@ class DeviceRunAlgo:
                 )
                 recording.call_summary = kernels.summary
         self.stream = gpu.Stream()
-        self.graph = gpu.Graph()
-        with self.graph.capture():
-            self._record(1)
+        self._capture_frames(initial=True)
+        self.previous_stream = gpu.current_stream()
+        simulation.device_run = self
+
+    def _capture_frames(self, *, initial):
+        graph = gpu.Graph()
+        with graph.capture():
+            if initial:
+                self._record(1)
             with gpu.conditional(
                 gpu.ConditionalMode.WHILE, self.stream, lambda handle: self.call_begin(
                     self.state.cute_pointer,
@@ -150,8 +156,7 @@ class DeviceRunAlgo:
                 self._frame()
                 self.call_finish(self.state.cute_pointer,
                     self.state.strides[0], handle, cuda.CUstream(gpu.current_stream().cuda_stream))
-        self.previous_stream = gpu.current_stream()
-        simulation.device_run = self
+        self.graph = graph
 
     def _frame(self):
         for batch in self.batches:
@@ -286,8 +291,41 @@ class SolverSettings:
     point_dat: bool = False
     coarse_modes: int = 0
     pd_cloth: bool = False
+    hybrid_dat_coordinates: Literal["unit", "mm"] | None = None
+    record_dat_stats: bool = False
+    cloth_only_fb_offset: bool = False
+    hybrid_dat_backend: Literal["native", "cute_experimental"] = "native"
+
+    hybrid_ubt_jacobi_sweeps: int = 0
+    hybrid_final_ubt: bool = False
+
+    refinement: bool = False
 
     def __post_init__(self):
+        if type(self.hybrid_final_ubt) is not bool:
+            raise ValueError("hybrid_final_ubt must be a boolean")
+        if type(self.hybrid_ubt_jacobi_sweeps) is not int or self.hybrid_ubt_jacobi_sweeps not in (0, 1, 2, 4):
+            raise ValueError("Experimental UBT accepts 1, 2 or 4 Jacobi sweeps")
+        if (self.hybrid_ubt_jacobi_sweeps or self.hybrid_final_ubt) and (not self.hybrid_dat_coordinates or self.hybrid_dat_backend != "native"):
+            raise ValueError("Explicit UBT requires native hybrid DAT")
+        if not isinstance(self.refinement, bool):
+            raise ValueError("refinement must be a boolean")
+        if not isinstance(self.record_dat_stats, bool) or not isinstance(self.cloth_only_fb_offset, bool):
+            raise ValueError("record_dat_stats and cloth_only_fb_offset must be booleans")
+        if self.hybrid_dat_backend not in ("native", "cute_experimental"):
+            raise ValueError("hybrid_dat_backend must be native or cute_experimental")
+        if self.hybrid_dat_backend == "cute_experimental" and not self.hybrid_dat_coordinates:
+            raise ValueError("The experimental CuTe backend requires hybrid DAT")
+        if self.hybrid_dat_backend == "cute_experimental" and self.record_dat_stats:
+            raise ValueError("Experimental CuTe hybrid DAT does not yet support DAT statistics")
+        if self.hybrid_dat_backend == "cute_experimental" and self.cloth_only_fb_offset:
+            raise ValueError("Experimental CuTe hybrid DAT does not yet support cloth-only FB offset")
+        if self.hybrid_dat_coordinates not in (None, "unit", "mm"):
+            raise ValueError("hybrid_dat_coordinates must be unit or mm")
+        if self.hybrid_dat_coordinates and not (self.affine_bodies and self.joint_dat and self.point_dat):
+            raise ValueError("Hybrid DAT requires affine bodies, joint DAT and point DAT")
+        if (self.record_dat_stats or self.cloth_only_fb_offset) and not self.hybrid_dat_coordinates:
+            raise ValueError("These options require hybrid DAT")
         if isinstance(self.coarse_modes, bool) or not isinstance(self.coarse_modes, (int, np.integer)) or self.coarse_modes < 0:
             raise ValueError("coarse_modes must be a nonnegative integer")
         if not isinstance(self.pd_cloth, bool):
@@ -838,6 +876,8 @@ class World(Generic[WorldTensor]):
                 integers = self.integers.numpy()
                 floats = self.scalars.numpy()
                 slots = history.rows[:count].numpy().astype(np.int64)
+                slots = slots[slots >= 0]
+                count = len(slots)
                 data = history.data.numpy()[:, slots].T.copy()
                 state = history.state.numpy()[slots].copy()
                 contact_ids = history.ids.numpy()[:, slots].T.astype(np.int32, copy=True)
@@ -1220,6 +1260,11 @@ class Simulation:
     @staticmethod
     def _validate_solver_configuration(models, options):
         models = tuple(models)
+        if options.refinement:
+            for model in models:
+                if (model.mpm is not None or model.analytic_collision or model.joints or options.joint_dat
+                        or options.point_dat or (model.bodies and not options.affine_bodies)):
+                    raise ValueError("refinement supports mesh FEM and joint-free ABD with scalar DAT")
         if options.pd_cloth or options.coarse_modes:
             for model in models:
                 if model.mpm is not None or len(model.data.tet_indices) or not len(model.data.tri_indices):
@@ -1240,7 +1285,8 @@ class Simulation:
         self._validate_solver_configuration((w.model for w in self.worlds), options)
         self.device_run = None
         local_algorithms, plane_algorithms, contact_algorithms = self._group()
-        self.solvers: list[DualStateSolve] = []
+        self._solvers: list[DualStateSolve] = []
+        self._dat_reports = []
         from vertex_lab.model.rigid import AffineBodiesAlgo
         from vertex_lab.model.rigid import RigidBody6DAlgo
 
@@ -1330,7 +1376,11 @@ class Simulation:
                 batch.integration, pcg, assembly, joint, local, plane, contact, body,
                 dat_max_passes=options.dat_max_passes,
                 joint_dat=options.joint_dat, point_dat=options.point_dat,
+                hybrid_dat=options.hybrid_dat_coordinates is not None,
             )
+            if options.refinement:
+                from vertex_lab.solver.refinement import Refinement
+                owner.refinement = Refinement(owner)
             if options.linesearch:
                 owner.linesearch = TrialLineSearchAlgo(
                     w.model, assembly.data, pcg.soft_result, contact.mesh_contacts,
@@ -1340,9 +1390,48 @@ class Simulation:
                     contact_tangent_compliance=contact.tangent_compliance,
                     contact_area_weight=contact.area_weight,
                 )
-            self.solvers.append(owner)
+            if options.hybrid_dat_coordinates:
+                if options.cloth_only_fb_offset:
+                    from vertex_lab.solver._hybrid_dat.force_gap import cloth_fb_gap
+                    from vertex_lab.aot.dispatch import artifact_directory
+                    if w.model.contact.normal_form != "fb":
+                        raise ValueError("Cloth-only FB offset requires FB contact")
+                    owner._fb_resources = cloth_fb_gap(owner, artifact_directory("hybrid_dat"))
+                from vertex_lab.solver._hybrid_dat import bind
+                self._dat_reports.append(bind(
+                    owner, w.model, options.hybrid_dat_coordinates, options.record_dat_stats,
+                    backend=options.hybrid_dat_backend, jacobi_sweeps=options.hybrid_ubt_jacobi_sweeps,
+                    final_ubt=options.hybrid_final_ubt,
+                ))
+            self._solvers.append(owner)
         self.preparation.finish()
         return self
+
+    def set_coarse_correction(self, enabled):
+        """Toggle the configured coarse correction while preserving recorded frames."""
+        if self.graph is not None:
+            raise ValueError("Change coarse correction before enable_graph or use capture_run")
+        if self.pcg_options is None or not self.pcg_options.coarse_modes:
+            raise ValueError("Set coarse_modes before toggling coarse correction")
+        self._wait_for_device_run()
+        for owner in self._solvers:
+            pcg = owner.pcg
+            pcg.solve = pcg.coarse.solve if enabled else pcg._solve
+        if self.device_run is not None:
+            self.device_run._capture_frames(initial=False)
+
+    @property
+    def solvers(self):
+        """Legacy inspection for non-hybrid solvers."""
+        if self.pcg_options is not None and self.pcg_options.hybrid_dat_coordinates is not None:
+            raise AttributeError("Hybrid DAT is managed by Simulation; use dat_report() for diagnostics")
+        return self._solvers
+
+    def dat_report(self, world=0):
+        """Return a snapshot of the hybrid DAT configuration and requested counters."""
+        if not self._dat_reports:
+            raise ValueError("DAT reporting requires hybrid DAT")
+        return self._dat_reports[world]()
 
     def _group(self):
 
@@ -1385,13 +1474,13 @@ class Simulation:
     def _advance(self):
         if self.batch_execution == "serial" or len(self.runtime_batches) == 1:
             for substep in range(self.substeps):
-                for solver in self.solvers:
+                for solver in self._solvers:
                     solver.advance(self.sweeps, initial_dat=substep == 0)
         else:
             caller = gpu.current_stream()
             # Join only after every independent chain has been enqueued. Each
             # chain owns its state, reductions and internal material streams.
-            for solver, stream in zip(self.solvers, self._batch_streams):
+            for solver, stream in zip(self._solvers, self._batch_streams):
                 stream.wait_stream(caller)
                 with gpu.stream(stream):
                     for substep in range(self.substeps):

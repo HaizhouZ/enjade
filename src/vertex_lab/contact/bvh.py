@@ -106,7 +106,39 @@ def diagonal_bounds(motion, Q, F, vertex, axis, predict, result):
 
 
 @cute.jit
-def update_leaf_dop(kind, primitive, motion, Q, F, predict, Dop, reset, slack):
+def body_box_bound(motion, vertex, a, b, sign, side, start, end):
+    """Coordinate-box support used by hybrid spatial search (model units)."""
+    step, world = motion.displacement, motion.world
+    first = step[world, vertex, a]
+    second = sign * step[world, vertex, b]
+    rounding = 2e-6 * (abs(start) + abs(end) + step[world, vertex, 3]) + 1e-6
+    value = min(end, start + min(0.0, first) + min(0.0, second)) - rounding
+    if side != 0:
+        value = max(end, start + max(0.0, first) + max(0.0, second)) + rounding
+    return value
+
+
+@cute.jit
+def body_box_diagonal(motion, Q, F, vertex, axis, predict, result):
+    a, b = (0 if axis < 4 else 1), (1 if axis < 2 else 2)
+    sign = 1 - 2 * (axis % 2)
+    start = Q[vertex, a] + sign * Q[vertex, b]
+    d, world = motion.displacement, motion.world
+    end = start + d[world, vertex, a] + sign * d[world, vertex, b]
+    if cutlass.const_expr(F is not None):
+        if predict != 0:
+            at = motion.integers[Field.inertia] + 3 * vertex
+            end = F[at + a] + sign * F[at + b]
+    for side in cutlass.range_constexpr(2):
+        result[side] = body_box_bound(motion, vertex, a, b, sign, side, start, end)
+    # Analytic proxies carry swept shape support bounds rather than the
+    # mesh-vertex chord represented by the first three displacement entries.
+    if motion.analytic and vertex_shape(motion.integers, vertex) >= 0:
+        diagonal_bounds(motion, Q, F, vertex, axis, predict, result)
+
+
+@cute.jit
+def update_leaf_dop(kind, primitive, motion, Q, F, predict, Dop, reset, slack, body_box: cutlass.Constexpr = False):
     I, world = motion.integers, motion.world
     for axis in cutlass.range_constexpr(6):
         lo = cutlass.Float32(cutlass.Float32(float("inf")))
@@ -118,7 +150,10 @@ def update_leaf_dop(kind, primitive, motion, Q, F, predict, Dop, reset, slack):
                 else I[I[Field.surface_edge_indices] + primitive * 4 + h + 2]
             )
             extent = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
-            diagonal_bounds(motion, Q, F, vertex, axis, predict, extent)
+            if cutlass.const_expr(body_box):
+                body_box_diagonal(motion, Q, F, vertex, axis, predict, extent)
+            else:
+                diagonal_bounds(motion, Q, F, vertex, axis, predict, extent)
             lo = min(lo, extent[0])
             hi = max(hi, extent[1])
         if reset:
