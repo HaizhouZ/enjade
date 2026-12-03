@@ -3,7 +3,7 @@ import ctypes as C
 
 import numpy as np
 
-from .simplex import DeviceSimplex, Input, P, SpatialInput, gpu
+from franka_shared_simplex import DeviceSimplex, Input, P, SpatialInput, gpu
 from .bounded_admission import capture_bounded_admission
 
 
@@ -133,6 +133,9 @@ def bind_franka_admission(library, source_input, source_packed, coefficients, ro
     if native_library is not None:
         native = DeviceSimplex(native_library, source_input, rows, alloc(9, "float32"), unit, status,
                                tolerance, coefficients, workspace=full.buffers)
+        # Both final routes publish to the counters returned by dat_report().
+        native.stats = full.stats
+        native.args[-1] = native.stats.data_ptr()
     graph = capture_bounded_admission(full, unit, source_packed, packed, rows, prepare, restricted,
                                       native.solve if native is not None else None)
     graph.working_buffers = (buffers, subset, packed)

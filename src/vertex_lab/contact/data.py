@@ -5,14 +5,12 @@ from __future__ import annotations
 import cutlass
 from cutlass import cute
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 from vertex_lab.common.runtime import Tensor
 
 if TYPE_CHECKING:
-    import cutlass
-    from cutlass import cute
     from vertex_lab.solver.runtime import World
 
 
@@ -54,37 +52,6 @@ class DATRefinementData(Generic[TensorValue]):
         self.Dirty = allocate((worlds, extent), dtype="int32")
 
 
-class TreeBuildData(Generic[TensorValue]):
-    Rest: TensorValue
-    Primitives: TensorValue
-    Centers: TensorValue
-    Current: TensorValue
-    Queue: TensorValue
-    Tree: TensorValue
-    LevelMap: TensorValue
-    Keys: TensorValue
-    levels: list[TensorValue]
-    level: int | cutlass.Int32
-    jobs: int | cutlass.Int32
-    local_sort: int | cutlass.Int32
-    internal_offset: int | cutlass.Int32
-    last_internal: int | cutlass.Int32
-
-
-class QueryPlanData(Generic[TensorValue]):
-    I: TensorValue
-    Tree: TensorValue
-    Leaves: TensorValue
-    Rest: TensorValue
-    Rank: TensorValue
-    Extent: TensorValue
-    Keys: TensorValue
-    Order: TensorValue
-    Plan: TensorValue
-    result: TensorValue
-    leaves: int | cutlass.Int32
-
-
 class SearchData(Generic[TensorValue]):
     """Persistent search state and grouped pages, allocated once per search."""
 
@@ -104,7 +71,8 @@ class SearchData(Generic[TensorValue]):
 
     world: World
     worlds: int
-    trees: list[tuple]
+    trees: list[tuple[TensorValue, list[TensorValue]]]
+    bounds: list[TensorValue]
     query_plans: list[TensorValue]
     wide_trees: list[TensorValue]
     control: TensorValue
@@ -191,85 +159,28 @@ class ContactHistoryData(Generic[TensorValue]):
     response_geometry: TensorValue
 
     def buffers(self):
-        return (
-            self.keys,
-            self.ids,
-            self.weights,
-            self.data,
-            self.state,
-            self.seen,
-            self.free,
-            self.free_count,
-            self.previous,
-            self.control,
-            self.rows,
-            self.births,
-            self.order_rank,
-            self.numeric_slots,
-            self.numeric_counts,
-            self.order_work,
-            self.order_offsets,
-            self.response_heads,
-            self.response_geometry,
-        )
+        return tuple(getattr(self, field.name) for field in fields(self))
 
     @classmethod
-    def allocate(
-        cls,
-        worlds,
-        capacity,
-        fields,
-        *,
-        finish=False,
-        keys=False,
-        outputs=None,
-        basic=True,
-        publication=False,
-        birth=False,
-        vertices=None,
-    ):
+    def allocate(cls, capacity, fields, *, vertices, outputs) -> ContactHistoryData[Tensor]:
         from vertex_lab.common import runtime as gpu
 
-        if worlds is not None:
-            raise ValueError("Contact history allocation requires a host world")
-        prefix = ()
-        finish = keys = basic = publication = birth = True
+        def integers(*shape):
+            return gpu.zeros(shape, dtype="int32")
 
-        if vertices is None:
-            raise ValueError("Contact history requires a vertex count")
-        host_history: ContactHistoryData[Tensor] = ContactHistoryData.__new__(ContactHistoryData)
-        if keys:
-            host_history.keys = gpu.zeros((*prefix, 2, capacity), dtype="int32")
-        if basic:
-            host_history.ids = gpu.zeros((*prefix, 4, capacity), dtype="int32")
-            host_history.weights = gpu.zeros((*prefix, 4, capacity), dtype="float32")
-            host_history.data = gpu.zeros((*prefix, fields, capacity), dtype="float32")
-            host_history.state = gpu.zeros((*prefix, capacity, 8), dtype="float32")
-            host_history.rows = gpu.zeros((*prefix, capacity), dtype="int32")
-        if publication:
-            host_history.seen = gpu.zeros((*prefix, capacity), dtype="int32")
-        if birth:
-            host_history.free = gpu.zeros((*prefix, capacity), dtype="int32")
-            host_history.free_count = gpu.zeros(prefix, dtype="int32")
-        if finish:
-            host_history.previous = gpu.zeros((*prefix, capacity), dtype="int32")
-            host_history.control = gpu.zeros((*prefix, 4), dtype="int32")
-        if publication:
-            host_history.births = gpu.zeros((*prefix, capacity), dtype="int32")
-        host_history.order_rank = gpu.zeros((4 * capacity,), dtype="int32")
-        host_history.numeric_counts = gpu.zeros((vertices + 1,), dtype="int32")
-        host_history.order_work = gpu.zeros((8 * capacity,), dtype="int32")
-        host_history.order_offsets = gpu.zeros((2 * vertices,), dtype="int32")
-        if publication:
-            host_history.numeric_slots = gpu.zeros((*prefix, capacity + 1), dtype="int32")
-        if outputs is not None:
-            host_history.response_heads = gpu.zeros(
-                (*prefix, 4 * capacity + 2), dtype="int32"
-            )
-            host_history.response_geometry = gpu.zeros(
-                (*prefix, capacity, outputs), dtype="float32"
-            )
-        return host_history
+        return cls(
+            keys=integers(2, capacity), ids=integers(4, capacity),
+            weights=gpu.zeros((4, capacity), dtype="float32"),
+            data=gpu.zeros((fields, capacity), dtype="float32"),
+            state=gpu.zeros((capacity, 8), dtype="float32"),
+            seen=integers(capacity), free=integers(capacity), free_count=integers(),
+            previous=integers(capacity), control=integers(4), rows=integers(capacity),
+            births=integers(capacity), order_rank=integers(4 * capacity),
+            numeric_slots=integers(capacity + 1), numeric_counts=integers(vertices + 1),
+            order_work=integers(8 * capacity), order_offsets=integers(2 * vertices),
+            response_heads=integers(4 * capacity + 2),
+            response_geometry=gpu.zeros((capacity, outputs), dtype="float32"),
+        )
 
     @classmethod
     def stack(cls, histories: list[ContactHistoryData[Tensor]]) -> ContactHistoryData[Tensor]:
@@ -283,6 +194,4 @@ class ContactHistoryData(Generic[TensorValue]):
         return ContactHistoryData[Tensor](*(gpu.stack(group, dim=0) for group in groups))
 
     def world(self: ContactHistoryData[Tensor], index: int) -> ContactHistoryData[Tensor]:
-        return ContactHistoryData(
-            *(buffer.select(0, index) for buffer in self.buffers())
-        )
+        return ContactHistoryData(*(buffer.select(0, index) for buffer in self.buffers()))

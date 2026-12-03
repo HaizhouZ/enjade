@@ -21,6 +21,85 @@ def variant_suffix(choices):
     return "__" + "_".join(values) if values else ""
 
 
+def kernel_launcher(kernel, *, omit=()):
+    """Reuse the device signature for a flat CuTe launcher plus its stream.
+
+    Omitted arguments are supplied by the launcher at compile time. The
+    named tuple only exists during tracing, never during graph replay.
+    """
+    from collections import namedtuple
+
+    signature = inspect.signature(kernel, eval_str=True)
+    parameters = [p for name, p in signature.parameters.items() if name not in omit]
+    parameters.append(inspect.Parameter("stream", inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                        annotation=cuda.CUstream))
+    signature = signature.replace(parameters=parameters)
+
+    def decorate(launcher):
+        inspect.unwrap(launcher).__signature__ = signature
+        launcher.arguments = namedtuple("Launch", signature.parameters)
+        return launcher
+
+    return decorate
+
+
+def batched_kernel(kernel, tensor, *choices, jobs=None, tile=128, threads=128, guard=False):
+    """Use one block per world for tile=None, otherwise one grid row per world."""
+    @kernel_launcher(kernel)
+    @cute.jit
+    def launch(*args):
+        a = launch.arguments(*args)
+        batch = getattr(a, tensor)
+        worlds = cute.size(batch, mode=[0])
+        if cutlass.const_expr(tile is None):
+            blocks, worlds = worlds, 1
+        elif cutlass.const_expr(jobs is None):
+            blocks = cute.ceil_div(cute.size(batch, mode=[1]), tile)
+        else:
+            blocks = getattr(a, jobs)
+        width = a.threads if cutlass.const_expr(threads is None) else threads
+        if not guard or (blocks > 0 and worlds > 0):
+            kernel(*args[:-1]).launch(grid=[blocks, worlds, 1], block=[width, 1, 1], stream=a.stream)
+
+    launch.__name__ = kernel.__name__.lstrip("_")
+    launch.__module__ = kernel.__module__
+    return variants(*(choices or ((),)))(launch)
+
+
+def kernel_exports(prefix, *functions):
+    for function in functions:
+        for choices in function.aot_choices:
+            yield function, choices, "_".join((prefix, function.__name__, *(str(v).lower() for v in choices)))
+
+
+def tensor_arguments(function, choices, layout, enabled=None):
+    """Build row-major AOT descriptors in declaration order, omitting inactive optional tensors."""
+    from cutlass.runtime import make_fake_stream
+
+    values = list(choices)
+    parameters = inspect.signature(function, eval_str=True).parameters
+    for name, parameter in list(parameters.items())[len(choices):]:
+        dtype = parameter.annotation
+        members = get_args(dtype)
+        if type(None) in members:
+            if not enabled(name):
+                values.append(None)
+                continue
+            dtype, = (item for item in members if item is not type(None))
+        if dtype is cute.Tensor:
+            rank, kind = layout(name)
+            values.append(cute.runtime.make_fake_tensor(
+                {"i": cutlass.Int32, "u": cutlass.Uint32, "f": cutlass.Float32, "i64": cutlass.Int64}[kind],
+                tuple(cute.sym_int32() for _ in range(rank)),
+                (*[cute.sym_int64() for _ in range(rank - 1)], 1),
+            ))
+        elif dtype is cuda.CUstream:
+            values.append(make_fake_stream())
+        else:
+            values.append(dtype(0))
+    return tuple(values)
+
+
 def variants(*choices, policy="jit"):
     def declare(factory):
         # Omitted defaults and explicit defaults describe the same specialization.

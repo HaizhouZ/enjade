@@ -1,5 +1,4 @@
 """Closest points on full affine sphere/capsule images, with support certificates."""
-from vertex_lab.contact.views import _feature_ids, _reduce_key
 import cutlass
 from cutlass import cute
 
@@ -9,17 +8,17 @@ from vertex_lab.model.body_math import pose_matrix
 
 
 @cute.jit
-def support_lower(centers, matrices, radius, half, mesh, b_id, normal, result):
-    point = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-    result[0] = 0.0
+def update_support(centers, matrices, radius, half, mesh, b_id, normal, best, best_normal):
+    point, = local_arrays(1, (3,), cutlass.Float32)
+    result = cutlass.Float32(0)
     for side in cutlass.range_constexpr(2):
         if side == 0 or b_id >= 0:
             for k in cutlass.range_constexpr(3):
                 point[k] = 0.0
-                result[0] += (1 - 2*side) * normal[k] * centers[side, k]
+                result += (1 - 2*side) * normal[k] * centers[side, k]
                 for i in cutlass.range_constexpr(3):
                     point[k] += matrices[side, i, k] * normal[i]
-            result[0] -= radius[side] * cute.math.sqrt(dot(point, point)) + half[side] * abs(point[2])
+            result -= radius[side] * cute.math.sqrt(dot(point, point)) + half[side] * abs(point[2])
         else:
             support = cutlass.Float32(-cutlass.Float32(float("inf")))
             for h in cutlass.range_constexpr(3):
@@ -27,30 +26,26 @@ def support_lower(centers, matrices, radius, half, mesh, b_id, normal, result):
                 for k in cutlass.range_constexpr(3):
                     value += normal[k] * mesh[h, k]
                 support = max(support, value)
-            result[0] -= support
+            result -= support
+    if result > best:
+        best_normal.store(normal.load())
+        best = result
+    return best
 
 
 @cute.jit
 def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                   feature=None, canonical=None):
-    from vertex_lab.contact.geometry import closest_triangle, segment_witness, segment_triangle
+    from vertex_lab.contact.geometry import closest_triangle, segment_witness, segment_triangle, mesh_simplex, canonical_edge_weights, canonical_mesh_feature
 
     Shapes, Data, Pose, Q = state.shapes, state.data, state.pose, state.positions
-    Triangles = state.triangles
-    Status[w, row, 0], Status[w, row, 1] = 3, 0
-    for k in cutlass.range_constexpr(7):
-        Result[w, row, k] = 0.0
-    if cutlass.const_expr(Normals is not None):
-        assert Normals is not None
-        for k in cutlass.range_constexpr(3):
-            Normals[w, row, k] = 0.0
     valid = cutlass.Boolean(False)
     if a_id >= 0:
         valid = Shapes[a_id, 0] == 0 or Shapes[a_id, 0] == 2
         if b_id >= 0:
             valid = valid and (Shapes[b_id, 0] == 0 or Shapes[b_id, 0] == 2)
     if valid:
-        origin = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+        origin, = local_arrays(1, (3,), cutlass.Float32)
         centers = cute.make_rmem_tensor(cute.make_layout((2, 3)), cutlass.Float32)
         matrices = cute.make_rmem_tensor(cute.make_layout((2, 3, 3)), cutlass.Float32)
         radius, half = local_arrays(2, (2,))
@@ -60,26 +55,7 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
         for k in cutlass.range_constexpr(3):
             origin[k] = Pose[w, Shapes[a_id, 1], k]
         if b_id < 0:
-            mesh_count = 3
-            if cutlass.const_expr(feature is not None):
-                assert feature is not None
-                if feature[2] < 0:
-                    mesh_count = 1
-                elif feature[3] < 0:
-                    mesh_count = 2
-            elif -1 - b_id >= cute.size(Triangles, mode=[0]):
-                mesh_count = 1
-            for h in cutlass.range_constexpr(3):
-                v = cutlass.Int32(0)
-                if cutlass.const_expr(feature is not None):
-                    assert feature is not None
-                    v = feature[1 + min(h, mesh_count - 1)]
-                elif mesh_count == 1:
-                    v = -1 - b_id - cute.size(Triangles, mode=[0])
-                else:
-                    v = Triangles[-1 - b_id, h]
-                for k in cutlass.range_constexpr(3):
-                    mesh[h, k] = Q[w, v, k] - origin[k]
+            mesh_count = mesh_simplex(state, w, b_id, feature, origin, mesh)
         for side in cutlass.range_constexpr(2):
             shape = a_id if side == 0 else b_id
             radius[side], half[side] = 0.0, 0.0
@@ -127,15 +103,12 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
         x, y, old = local_arrays(3, (2, 4))
         endpoints = cute.make_rmem_tensor(cute.make_layout((2, 3)), cutlass.Float32)
         delta, normal, point, bary = local_arrays(4)
-        for side in cutlass.range_constexpr(2):
-            for k in cutlass.range_constexpr(4):
-                x[side, k], y[side, k] = 0.0, 0.0
+        x.fill(0.0)
         best_lower = cutlass.Float32(-cutlass.Float32(float("inf")))
-        best_normal = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-        bound = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
+        best_normal, = local_arrays(1, (3,), cutlass.Float32)
         if b_id < 0:
             for k in cutlass.range_constexpr(3):
-                x[1, k], y[1, k] = mesh[0, k], mesh[0, k]
+                x[1, k] = mesh[0, k]
             if mesh_count == 3:
                 # Face normals and capsule-axis/edge cross products are dual
                 # candidates, never assumed closest. Their support bounds and
@@ -160,11 +133,7 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                             side_value += normal[k] * (centers[0, k] - mesh[0, k])
                         for k in cutlass.range_constexpr(3):
                             normal[k] *= (1.0 if side_value >= 0 else -1.0) / magnitude
-                        support_lower(centers, matrices, radius, half, mesh, b_id, normal, bound)
-                        if bound[0] > best_lower:
-                            best_lower = bound[0]
-                            for k in cutlass.range_constexpr(3):
-                                best_normal[k] = normal[k]
+                        best_lower = update_support(centers, matrices, radius, half, mesh, b_id, normal, best_lower, best_normal)
                         for k in cutlass.range_constexpr(3):
                             radial[k] = 0.0
                             for i in cutlass.range_constexpr(3):
@@ -193,12 +162,9 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                             x[0, 3] = axial
                             for k in cutlass.range_constexpr(3):
                                 x[0, k], x[1, k] = radial[k], right[k]
-                for side in cutlass.range_constexpr(2):
-                    for k in cutlass.range_constexpr(4):
-                        y[side, k] = x[side, k]
+        y.store(x.load())
         momentum = cutlass.Float32(1)
         upper = cutlass.Float32(0)
-        lower = cutlass.Float32(0)
         iteration = cutlass.Int32(0)
         done = cutlass.Boolean(False)
         while iteration < 256 and not done:
@@ -209,10 +175,9 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                     for k in cutlass.range_constexpr(3):
                         delta[i] += sign * matrices[side, i, k] * y[side, k]
                     delta[i] += sign * matrices[side, i, 2] * y[side, 3]
+            old.store(x.load())
             for side in cutlass.range_constexpr(2):
                 shape = a_id if side == 0 else b_id
-                for k in cutlass.range_constexpr(4):
-                    old[side, k] = x[side, k]
                 for k in cutlass.range_constexpr(3):
                     gradient = cutlass.Float32(0)
                     for i in cutlass.range_constexpr(3):
@@ -227,7 +192,7 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                         x[side, k] = point[k] * ratio
                 else:
                     a, b, c = (leading_slice(mesh, 0), leading_slice(mesh, 1), leading_slice(mesh, 2))
-                    out = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                    out, = local_arrays(1, (3,), cutlass.Float32)
                     if mesh_count == 3:
                         closest_triangle(a, b, c, point, out)
                     elif mesh_count == 2:
@@ -247,17 +212,10 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
             upper = cute.math.sqrt(dot(delta, delta))
             for k in cutlass.range_constexpr(3):
                 normal[k] = delta[k] / max(upper, 1e-30)
-            support_lower(centers, matrices, radius, half, mesh, b_id, normal, bound)
-            if bound[0] > best_lower:
-                best_lower = bound[0]
-                for k in cutlass.range_constexpr(3):
-                    best_normal[k] = normal[k]
-            lower = best_lower
-            done = upper <= tolerance or (lower >= 0 and upper - lower <= tolerance)
+            best_lower = update_support(centers, matrices, radius, half, mesh, b_id, normal, best_lower, best_normal)
+            done = upper <= tolerance or (best_lower >= 0 and upper - best_lower <= tolerance)
             next_momentum = (1 + cute.math.sqrt(1 + 4 * momentum * momentum)) * .5
-            for side in cutlass.range_constexpr(2):
-                for k in cutlass.range_constexpr(4):
-                    y[side, k] = x[side, k] + (momentum - 1) / next_momentum * (x[side, k] - old[side, k])
+            y.store(x.load() + (x.load() - old.load()) * ((momentum - 1) / next_momentum))
             momentum = next_momentum
             iteration += 1
         if done:
@@ -272,7 +230,7 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                     Normals[w, row, k] = (best_normal[k] if separated else 0.0)
             if cutlass.const_expr(canonical is not None):
                 assert canonical is not None
-                source_integers, world, key, ids, weights = canonical
+                ids, weights = canonical[3], canonical[4]
                 for h in cutlass.range_constexpr(4):
                     weights[h] = 0.0
                 weights[0], weights[1] = 1.0, -1.0
@@ -289,15 +247,5 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                             ab[k], ap[k] = b[k] - a[k], target[k] - a[k]
                         t = min(1.0, max(0.0, dot(ab, ap) / max(dot(ab, ab), 1e-30)))
                         weights[1], weights[2] = -(1-t), -t
-                    _reduce_key(world, key, ids, weights, source_integers=source_integers)
-                    _feature_ids(world, key[0], key[1], ids, analytic=True, source_integers=source_integers)
-                    # Canonical edge/point ordering can differ from triangle order.
-                    if ids[3] < 0:
-                        weights[1], weights[2], weights[3] = -1.0, 0.0, 0.0
-                        if ids[2] >= 0:
-                            ab, ap = local_arrays(2)
-                            for k in cutlass.range_constexpr(3):
-                                ab[k] = Q[w, ids[2], k] - Q[w, ids[1], k]
-                                ap[k] = origin[k] + target[k] - Q[w, ids[1], k]
-                            t = min(1.0, max(0.0, dot(ab, ap) / max(dot(ab, ab), 1e-30)))
-                            weights[1], weights[2] = -(1-t), -t
+                    canonical_mesh_feature(canonical)
+                    canonical_edge_weights(Q, w, ids, weights, origin, target)

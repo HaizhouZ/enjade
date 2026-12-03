@@ -19,8 +19,8 @@ def quaternion_matrix(q, R):
 
 
 @cute.jit
-def pose_matrix(Pose, world, body, matrix):
-    if cute.size(Pose, mode=[2]) == 12:
+def pose_matrix(Pose, world, body, matrix, affine=False):
+    if affine or cute.size(Pose, mode=[2]) == 12:
         for i in cutlass.range_constexpr(3):
             for j in cutlass.range_constexpr(3):
                 matrix[i, j] = Pose[world, body, 3 + 3 * j + i]

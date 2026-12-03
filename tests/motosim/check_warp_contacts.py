@@ -26,9 +26,7 @@ def make_check():
             item = block * 128 + lane
             if item < 259:
                 if Keys[item] >= 0:
-                    output = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32)
-                    warp_increment(Counts, Keys[item], output)
-                    Ordinals[item] = output[0]
+                    Ordinals[item] = warp_increment(Counts, Keys[item])
 
     return check
 

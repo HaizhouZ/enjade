@@ -8,7 +8,7 @@ from cutlass import cute
 import cuda.bindings.driver as cuda
 from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
-from vertex_lab.contact.mpm_compliance import _mpm_compliance
+from vertex_lab.contact.response import _mpm_compliance
 
 @cute.kernel
 def _probe(I: cute.Tensor, D: cute.Tensor, P: cute.Tensor, T: cute.Tensor, M: cute.Tensor, W: cute.Tensor, G: cute.Tensor, L: cute.Tensor, IDs: cute.Tensor, X: cute.Tensor, O: cute.Tensor):

@@ -28,7 +28,7 @@ def main():
         integration.status = gpu.zeros((worlds, 3), dtype="int32")
         integration.settings = gpu.zeros((worlds, 14))
         owner = SearchCoverageAlgo(data, integration=integration, history=history)
-        publish = owner._bind_coverage_publish(owner.force, owner.prepared)
+        publish = owner._bind_search("coverage_publish", owner.force, owner.prepared)
         graph = gpu.Graph()
         with graph.capture():
             publish()

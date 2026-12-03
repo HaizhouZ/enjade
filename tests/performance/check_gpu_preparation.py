@@ -16,7 +16,7 @@ from vertex_lab.common import prepare as device
 from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.runtime_dat import SearchTreeAlgo
-from vertex_lab.contact.runtime_preparation import TreeBuildAlgo, QueryPlanAlgo
+from vertex_lab.contact.runtime import TreeBuildAlgo, QueryPlanAlgo
 from cuda.bindings import driver as cuda
 from cutlass import cute
 from vertex_lab.aot.dispatch import programs
@@ -162,7 +162,7 @@ def check_isolated_queries():
         world.tree_specs = [(kind, len(tree), tuple(len(ids) for ids in levels))]
         data = SearchData()
         data.world, data.worlds, data.rest = world, 1, gpu.tensor(rest)
-        data.trees = [(tree, None, [(None, x) for x in levels], None)]
+        data.trees = [(tree, levels)]
         integration = IntegrationData[gpu.Tensor]()
         integration.integers = integers.view(1, -1)
         with patch.object(gpu.Tensor, "numpy", metadata_only):

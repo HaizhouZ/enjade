@@ -2,84 +2,127 @@
 from __future__ import annotations
 
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, replace
 import cutlass
 from cutlass import cute
+from cutlass._mlir.dialects import nvvm
+from cutlass.cutlass_dsl import dsl_user_op
 
 # ruff: noqa: E741
 
+from vertex_lab.common.fields import Field, ShapeField as S
 from vertex_lab.common.views import leading_slice, view
 
-if TYPE_CHECKING:
-    pass
 
+# Layouts are keyed by the kernel field name, independent of argument order.
+_FIELDS = {
+    (1, "i"): """
+        body_mode candidates_ActiveCount data_query_sizes history_free_count mpm_grid_ids mpm_layout
+        plane_data_counts
+    """,
+    (2, "f"): """
+        area_weight assembly_data_bulk_diagonal body_factor caps compliance data_cache_motion
+        data_saved_settings data_search_motion factors integration_factors integration_scalars
+        integration_settings iteration_Caps iteration_Next iteration_Previous mpm_weights
+        pages_search_motion scalars search_data_search_motion
+    """,
+    (2, "i"): """
+        ArgAllLevel Counts Cursor Dirty Entries Kind Leaf LevelRanges Levels Offsets Parents
+        assembly_data_contact_ends assembly_data_contact_sources assembly_data_diagnostic
+        candidates_Active candidates_I cursor data_Counts data_DependencyMask data_control
+        data_node_dirty data_vertex_dirty degrees header heads history_births history_control
+        history_free history_numeric_counts history_numeric_slots history_previous
+        history_response_heads history_rows history_seen integers integration_integers
+        integration_status mpm_mapped pages_Changed pages_Counts pages_DependencyMask pages_Free
+        pages_Heads pages_Lengths pages_Sizes pages_State pages_control pages_node_dirty
+        pages_vertex_dirty search_data_Sizes search_pages_Sizes status
+    """,
+    (3, "f"): """
+        Bounds Values body_anchor body_curve body_motion body_points body_prior body_trial bounds
+        candidates_Coefficients candidates_Geometry data_anchor data_coverage data_rest
+        data_search_delta delta displacement geometry history_data history_response_geometry
+        history_state history_weights inputs integration_anchor integration_displacement
+        integration_positions integration_trial plane_compliance plane_data_compliance plane_data_table
+        plane_depth plane_table table tangent_compliance trial trial_pose
+    """,
+    (3, "i"): """
+        Owners QueryPlan Tree data_Queue data_Raw data_guard_partial data_query_rows history_ids
+        history_keys integration_keys links pages_Canonical pages_Mask pages_Pages pages_Queue pages_Raw
+        plane_active plane_data_active search_data_Queue search_pages_Queue
+    """,
+    (4, "f"): """
+        Dop body_basis plane_data_state plane_data_tangent_compliance plane_recovered plane_state
+        plane_tangent
+    """,
+    (4, "i"): "Wide",
+}
+_LAYOUTS = {name: layout for layout, fields in _FIELDS.items() for name in fields.split()}
+
+
+def contact_layout(name):
+    return _LAYOUTS[name.removeprefix("arg_")]
+
+
+def search_layout(name):
+    # BVH node boxes have an extra side dimension compared with DAT row bounds.
+    return (4, "f") if name == "arg_Bounds" else contact_layout(name)
+
+
+@dsl_user_op
+def block_any(predicate, *, loc=None, ip=None):
+    """CUDA __syncthreads_or, including its block barrier."""
+    return cutlass.Boolean(nvvm.barrier_cta_red(
+        cutlass.Boolean(predicate).ir_value(loc=loc, ip=ip),
+        cutlass.Int32(0).ir_value(loc=loc, ip=ip),
+        nvvm.BarrierReduxKind.OR, aligned=True, loc=loc, ip=ip))
+
+
+def shared_arrays(mem, count, dtype, layout):
+    """Allocate distinct shared buffers with one layout at trace time."""
+    return tuple(mem.allocate_tensor(dtype, layout) for _ in range(count))
+
+
+@cute.jit
+def world_block(data, world):
+    """Select one world while preserving the leading batch dimension."""
+    n, width = cute.size(data, mode=[1]), cute.size(data, mode=[2])
+    return view(data, (1, n, width), offset=world * n * width, dtype=cutlass.Float32)
+
+
+@cute.jit
+def element_ptr(tensor, *coords):
+    """Address a tensor element for a device atomic."""
+    offset = sum(i * cute.get(tensor.stride, mode=[k]) for k, i in enumerate(coords))
+    return tensor.iterator + offset
+
+
+@dataclass
 class ShapeStateData:
-    pose: cute.Tensor
-    positions: cute.Tensor
-    motion: cute.Tensor
-    shapes: cute.Tensor
-    data: cute.Tensor
-    vertices: cute.Tensor
-    radii: cute.Tensor
-    triangles: cute.Tensor
+    pose: cute.Tensor | None = None
+    shapes: cute.Tensor | None = None
+    data: cute.Tensor | None = None
+    positions: cute.Tensor | None = None
+    triangles: cute.Tensor | None = None
+    motion: cute.Tensor | None = None
+    vertices: cute.Tensor | None = None
+    radii: cute.Tensor | None = None
 
     def with_pose(self, pose):
-        state = type(self)()
-        state.__dict__.update(self.__dict__)
-        state.pose = pose
-        return state
+        return replace(self, pose=pose)
 
     @classmethod
-    def from_packed(
-        cls,
-        I,
-        F,
-        meta,
-        pose,
-        positions=None,
-        motion=None,
-        *,
-        shapes=False,
-        data=False,
-        vertices=False,
-        radii=False,
-        triangles=False,
-    ):
-        """Create only the views used by this compile-time geometry path."""
-        from vertex_lab.common.fields import Field, ShapeField as S
-
-        state = cls()
-        state.pose = pose
-        if positions is not None:
-            state.positions = positions
+    def from_packed(cls, I, F, pose, *, positions=None, motion=None):
+        """Pair distances need triangle connectivity, swept bounds need support vertices."""
+        meta = I[Field.shape_geometry]
+        count = I[meta + S.count]
+        shapes = view(I, (count, S.shape_stride), offset=I[meta + S.shapes], dtype=cutlass.Int32)
+        data = view(F, (count, S.data_stride), offset=I[meta + S.data])
         if motion is not None:
-            state.motion = motion
-        if shapes:
-            state.shapes = view(
-                I,
-                (I[meta + S.count], S.shape_stride),
-                offset=I[meta + S.shapes],
-                dtype=cutlass.Int32,
-            )
-        if data:
-            state.data = view(
-                F, (I[meta + S.count], S.data_stride), offset=I[meta + S.data]
-            )
-        if vertices:
-            state.vertices = view(
-                F, (I[meta + S.vertices], 3), offset=I[meta + S.points]
-            )
-        if radii:
-            state.radii = view(F, (I[meta + S.count],), offset=I[meta + S.radii])
-        if triangles:
-            state.triangles = view(
-                I,
-                (I[meta + S.triangles], 3),
-                offset=I[Field.surface_tri_indices],
-                dtype=cutlass.Int32,
-            )
-        return state
+            vertices = view(F, (I[meta + S.vertices], 3), offset=I[meta + S.points])
+            radii = view(F, (count,), offset=I[meta + S.radii])
+            return cls(pose, shapes, data, motion=motion, vertices=vertices, radii=radii)
+        triangles = view(I, (I[meta + S.triangles], 3), offset=I[Field.surface_tri_indices], dtype=cutlass.Int32)
+        return cls(pose, shapes, data, positions=positions, triangles=triangles)
 
 
 @dataclass(frozen=True)
@@ -92,10 +135,10 @@ class MotionBoundsData:
 
 
 @cute.jit
-def packet4(destination, source, store=False):
-    destination_view = cute.make_tensor(destination, cute.make_layout(4))
-    source_view = cute.make_tensor(source, cute.make_layout(4))
-    for k in cutlass.range_constexpr(4):
+def copy_packet(destination, source):
+    destination_view = cute.make_tensor(destination, cute.make_layout(8))
+    source_view = cute.make_tensor(source, cute.make_layout(8))
+    for k in cutlass.range_constexpr(8):
         destination_view[k] = source_view[k]
 
 
@@ -124,12 +167,11 @@ class DATPairData:
     gaps: cute.Tensor
     owners: cute.Tensor
     ids: cute.Tensor | None = None
-    normal: cute.Tensor | None = None
+    geometry: cute.Tensor | None = None
 
 
 @cute.jit
 def _mesh_feature(world, face, ids, weights, start, count, *, source_integers: cute.Tensor):
-    from vertex_lab.common.fields import Field
 
     I = leading_slice(source_integers, world)
     meta = I[Field.contact_features]
@@ -153,38 +195,8 @@ def _mesh_feature(world, face, ids, weights, start, count, *, source_integers: c
     return feature
 
 
-
-@cute.jit
-def _classify(world, kind, left, right, ids, weights, key, *, source_integers: cute.Tensor):
-    from vertex_lab.common.fields import Field, ShapeField as S
-
-    I = leading_slice(source_integers, world)
-    meta = I[Field.contact_features]
-    if kind == 0:
-        key[0] = ids[0]
-        key[1] = _mesh_feature(world, right, ids, weights, 1, 3, source_integers=source_integers)
-    elif kind == 1:
-        key[0] = _mesh_feature(world, left, ids, weights, 0, 2, source_integers=source_integers)
-        key[1] = _mesh_feature(world, right, ids, weights, 2, 2, source_integers=source_integers)
-    else:
-        key[0] = I[meta + 2] + left
-        if right >= 0:
-            key[1] = I[meta + 2] + right
-        elif -1 - right < I[I[Field.shape_geometry] + S.triangles]:
-            key[1] = _mesh_feature(world, -1 - right, ids, weights, 1, 3, source_integers=source_integers)
-        else:
-            key[1] = ids[1]
-            # Mesh: point precedes edge/face; equal-kind pairs use feature order.
-            # Shape-mesh always keeps the shape first; shape-shape uses feature order.
-    if (kind < 2 or key[1] >= I[meta + 2]) and key[0] > key[1]:
-        saved = cutlass.Int32(key[0])
-        key[0], key[1] = key[1], saved
-
-
-
 @cute.jit
 def _feature_ids(world, a, b, ids, analytic=False, *, source_integers: cute.Tensor):
-    from vertex_lab.common.fields import Field, ShapeField as S
 
     I = leading_slice(source_integers, world)
     meta = I[Field.contact_features]
@@ -213,10 +225,8 @@ def _feature_ids(world, a, b, ids, analytic=False, *, source_integers: cute.Tens
             ids[1 + h] = I[I[Field.surface_tri_indices] + 3 * (b - face) + h]
 
 
-
 @cute.jit
 def _reduce_key(world, key, ids, weights, *, source_integers: cute.Tensor):
-    from vertex_lab.common.fields import Field
 
     I = leading_slice(source_integers, world)
     meta = I[Field.contact_features]
@@ -234,20 +244,15 @@ def _reduce_key(world, key, ids, weights, *, source_integers: cute.Tensor):
         key[0], key[1] = key[1], saved
 
 
-
 @cute.jit
 def _geometry_support(world, kind, left, right, support, *, source_integers: cute.Tensor):
-    from vertex_lab.common.fields import Field, ShapeField as S
 
     I = leading_slice(source_integers, world)
     meta = I[Field.contact_features]
     if kind == 0:
         support[0], support[1] = left, I[meta + 1] + right
     elif kind == 1:
-        support[0], support[1] = (
-            I[meta] + min(left, right),
-            I[meta] + max(left, right),
-        )
+        support[0], support[1] = (I[meta] + min(left, right), I[meta] + max(left, right))
     else:
         support[0] = I[meta + 2] + left
         if right >= 0:
@@ -261,20 +266,13 @@ def _geometry_support(world, kind, left, right, support, *, source_integers: cut
             support[1] = -1 - right - I[I[Field.shape_geometry] + S.triangles]
 
 
-
 @cute.jit
 def _primitive_distance(w, a, b, result_geometry, feature=None, *, source_integers: cute.Tensor, source_scalars: cute.Tensor, source_positions: cute.Tensor, source_pose: cute.Tensor):
-    from vertex_lab.common.fields import Field
     from vertex_lab.common.views import leading_slice, local_arrays
-    from vertex_lab.contact.geometry import closest_triangle
-    from vertex_lab.contact.geometry import pair_distance
+    from vertex_lab.contact.geometry import mesh_weights, pair_distance
     from vertex_lab.model.body_math import pose_matrix, inverse_frame
 
-    ids, weights, normal = (
-        result_geometry.ids,
-        result_geometry.weights,
-        result_geometry.normal,
-    )
+    ids, weights, normal = (result_geometry.ids, result_geometry.weights, result_geometry.normal)
     points, distance, status = (
         result_geometry.points,
         result_geometry.distance,
@@ -284,18 +282,9 @@ def _primitive_distance(w, a, b, result_geometry, feature=None, *, source_intege
     I = leading_slice(source_integers, w)
     F = leading_slice(source_scalars, w)
     Q = leading_slice(source_positions, w)
-    BodyPose = source_pose
-    meta = I[Field.shape_geometry]
-    Pose = view(
-        BodyPose,
-        (1, cute.size(BodyPose, mode=[1]), cute.size(BodyPose, mode=[2])),
-        offset=w * cute.size(BodyPose, mode=[1]) * cute.size(BodyPose, mode=[2]),
-        dtype=cutlass.Float32,
-    )
+    Pose = world_block(source_pose, w)
     Positions = view(Q, (1, cute.size(Q, mode=[0]), 3), dtype=cutlass.Float32)
-    shape_state = ShapeStateData.from_packed(
-        I, F, meta, Pose, Positions, shapes=True, data=True, triangles=True
-    )
+    shape_state = ShapeStateData.from_packed(I, F, Pose, positions=Positions)
     Shapes, Triangles = shape_state.shapes, shape_state.triangles
     result = cute.make_rmem_tensor(cute.make_layout((1, 1, 7)), cutlass.Float32)
     flags = cute.make_rmem_tensor(cute.make_layout((1, 1, 2)), cutlass.Int32)
@@ -332,7 +321,7 @@ def _primitive_distance(w, a, b, result_geometry, feature=None, *, source_intege
             R, inverse = local_arrays(2, (3, 3))
             pose_matrix(Pose, 0, body, R)
             if cute.size(Pose, mode=[2]) == 12:
-                valid = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
+                valid, = local_arrays(1, (1,), cutlass.Int32)
                 inverse_frame(R, inverse, valid)
                 if valid[0] == 0:
                     status[0] = 3
@@ -347,78 +336,79 @@ def _primitive_distance(w, a, b, result_geometry, feature=None, *, source_intege
                         result[0, 0, 1 + 3 * side + j] - Pose[0, body, j]
                     )
     if cutlass.const_expr(key is None):
-        if b < 0 and (
-            (-1 - b < cute.size(Triangles, mode=[0])) if feature is None else (feature[3] >= 0)
-        ):
-            target, aa, bb, cc, closest, bary = local_arrays(6, (3,), cutlass.Float32)
+        if b < 0:
+            witness, = local_arrays(1)
             for k in cutlass.range_constexpr(3):
-                origin = Q[
-                    Triangles[-1 - b, 0] if feature is None else feature[1], k
-                ]
-                aa[k] = 0.0
-                bb[k] = (
-                    Q[Triangles[-1 - b, 1] if feature is None else feature[2], k]
-                    - origin
-                )
-                cc[k] = (
-                    Q[Triangles[-1 - b, 2] if feature is None else feature[3], k]
-                    - origin
-                )
-                target[k] = result[0, 0, 4 + k] - origin
-            closest_triangle(aa, bb, cc, target, closest, bary=bary)
-            for h in cutlass.range_constexpr(3):
-                weights[1 + h] = -bary[h]
-
-        elif cutlass.const_expr(feature is not None):
-
-            assert feature is not None
-            if b < 0 and feature[2] >= 0:
-                numerator = cutlass.Float32(0)
-                denominator = cutlass.Float32(0)
-                for k in cutlass.range_constexpr(3):
-                    edge = Q[feature[2], k] - Q[feature[1], k]
-                    numerator += (result[0, 0, 4 + k] - Q[feature[1], k]) * edge
-                    denominator += edge * edge
-                t = min(1.0, max(0.0, numerator / max(denominator, 1e-30)))
-                weights[1], weights[2] = -(1 - t), -t
-
+                witness[k] = result[0, 0, 4 + k]
+            if cutlass.const_expr(feature is not None):
+                mesh_weights(Positions, 0, feature, weights, witness)
+            elif -1 - b < cute.size(Triangles, mode=[0]):
+                face, = local_arrays(1, (4,), cutlass.Int32)
+                for h in cutlass.range_constexpr(3):
+                    face[h + 1] = Triangles[-1 - b, h]
+                mesh_weights(Positions, 0, face, weights, witness)
 
 
 @cute.jit
-def _prepare_mesh(world, kind, left, right, ids, x, lo, hi, ownership, canonical=False, predict=0, *, source_integers: cute.Tensor, source_scalars: cute.Tensor, source_positions: cute.Tensor):
-    from vertex_lab.contact.geometry import mesh_ids
-    from vertex_lab.common.fields import Field
-    from vertex_lab.common.views import leading_slice
+def mesh_eligible(integers, kind, ids, ownership):
     from vertex_lab.model.body_math import pair_ownership
-
-    predict = 0 if canonical else predict
-    integers = leading_slice(source_integers, world)
-    scalars = leading_slice(source_scalars, world)
-    positions = leading_slice(source_positions, world)
-    mesh_ids(integers, kind, left, right, ids)
-    if canonical and kind == 1:
-        for side in cutlass.range_constexpr(2):
-            aa, bb = ids[2 * side], ids[2 * side + 1]
-            saved = cutlass.Int32(min(aa, bb))
-            ids[2 * side + 1] = max(aa, bb)
-            ids[2 * side] = saved
     pair_ownership(integers, ids, ownership)
-    valid = cutlass.Int32(1 - ownership[0])
+    a, b, c, d = ids[0], ids[1], ids[2], ids[3]
+    valid = ownership[0] == 0 and a != c and a != d
     if kind == 0:
-        for h in cutlass.range_constexpr(1, 4):
-            if ids[0] == ids[h]:
-                valid = 0
+        valid = valid and a != b
     else:
-        if left == right:
-            valid = 0
-        for a in cutlass.range_constexpr(2):
-            for b in cutlass.range_constexpr(2):
-                if ids[a] == ids[b + 2]:
-                    valid = 0
-    for h in cutlass.range_constexpr(4):
-        for k in cutlass.range_constexpr(3):
-            x[h, k] = positions[ids[h], k]
-            future = (scalars[integers[Field.inertia] + ids[h] * 3 + k] if predict != 0 else x[h, k])
-            lo[h, k] = min(x[h, k], future)
-            hi[h, k] = max(x[h, k], future)
+        valid = valid and b != c and b != d
     return valid
+
+
+@cute.jit
+def _prepare_mesh(I, F, positions, kind, left, right, ids, x, radius, predict=None):
+    """Check a static contact box or the predicted DAT sweep before narrow phase."""
+    from vertex_lab.contact.geometry import mesh_ids
+    from vertex_lab.common.views import local_arrays
+
+    mesh_ids(I, kind, left, right, ids)
+    if cutlass.const_expr(predict is None):
+        if kind == 1:
+            for side in cutlass.range_constexpr(2):
+                a, b = ids[2 * side], ids[2 * side + 1]
+                ids[2 * side], ids[2 * side + 1] = min(a, b), max(a, b)
+    ownership, = local_arrays(1, (2,), cutlass.Int32)
+    valid = mesh_eligible(I, kind, ids, ownership)
+    lo, hi = local_arrays(2, (4,))
+    for k in cutlass.range_constexpr(3):
+        for h in cutlass.range_constexpr(4):
+            v = ids[h]
+            current = positions[v, k]
+            x[h, k] = current
+            future = current
+            if cutlass.const_expr(predict is not None):
+                if predict != 0:
+                    future = F[I[Field.inertia] + v * 3 + k]
+            lo[h], hi[h] = min(current, future), max(current, future)
+        amin, amax = lo[0], hi[0]
+        bmin, bmax = min(lo[2], lo[3]), max(hi[2], hi[3])
+        if kind == 0:
+            bmin, bmax = min(lo[1], bmin), max(hi[1], bmax)
+        else:
+            amin, amax = min(amin, lo[1]), max(amax, hi[1])
+        # Keep the original rounding at both thresholds.
+        if cutlass.const_expr(predict is None):
+            if amin > bmax + radius or amax < bmin - radius:
+                valid = False
+        else:
+            if max(amin - bmax, bmin - amax) > radius:
+                valid = False
+    return valid, ownership[1]
+
+
+@cute.jit
+def grid_stride():
+    width = cute.arch.block_dim()[0]
+    return cute.arch.block_idx()[0] * width + cute.arch.thread_idx()[0], width * cute.arch.grid_dim()[0]
+
+
+@cute.jit
+def column(bases: cute.Tensor, i, k):
+    return bases[2 * i + k // 7] + k % 7

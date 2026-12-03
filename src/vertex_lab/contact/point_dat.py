@@ -4,10 +4,10 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 from cutlass import cute
-from cutlass.runtime import make_fake_stream
 
-from vertex_lab.aot.declarations import variants
+from vertex_lab.aot.declarations import kernel_exports, tensor_arguments, variants
 from vertex_lab.common.fields import Field
+from vertex_lab.contact.views import contact_layout
 from vertex_lab.common.math import cross, dot
 from vertex_lab.common.views import local_arrays
 
@@ -38,8 +38,7 @@ def _incidence(header: cute.Tensor, heads: cute.Tensor, links: cute.Tensor, stat
 
 @cute.jit
 def _greater(a, b):
-    return (a[0] > b[0] or (a[0] == b[0] and
-            (a[1] > b[1] or (a[1] == b[1] and a[2] > b[2]))))
+    return (a[0] > b[0] or (a[0] == b[0] and (a[1] > b[1] or (a[1] == b[1] and a[2] > b[2]))))
 
 
 @cute.kernel
@@ -164,16 +163,8 @@ def coverage(delta: cute.Tensor, bounds: cute.Tensor, ns: cutlass.Int32, stream:
 
 
 def aot_exports():
-    for function in (project, coverage):
-        yield function, (), "point_normal_dat_" + function.__name__
+    return kernel_exports("point_normal_dat", project, coverage)
 
 
 def aot_arguments(function, choices):
-    def tensor(dtype, rank):
-        return cute.runtime.make_fake_tensor(dtype, tuple(cute.sym_int32() for _ in range(rank)),
-            tuple(cute.sym_int64() for _ in range(rank - 1)) + (1,))
-    f, i = cutlass.Float32, cutlass.Int32
-    if function is coverage:
-        return (tensor(f, 3), tensor(f, 3), i(1), make_fake_stream())
-    return (tensor(i, 2), tensor(f, 3), tensor(f, 3), tensor(i, 2), tensor(i, 3),
-            tensor(f, 3), tensor(f, 2), tensor(f, 2), tensor(i, 2), f(0), make_fake_stream())
+    return tensor_arguments(function, choices, contact_layout)

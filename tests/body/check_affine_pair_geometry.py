@@ -62,14 +62,13 @@ def support():
                 n=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
                 zero=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
                 point=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
-                value=cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32)
                 for k in cutlass.range_constexpr(3):
                     n[k],zero[k]=Directions[w,shape,k],0.0
                 rigid_support(state,w,shape,n,zero,point)
-                shape_direction(state,w,shape,n,value)
+                value = shape_direction(state,w,shape,n)
                 for k in cutlass.range_constexpr(3):
                     Result[w,shape,k]=point[k]
-                Result[w,shape,3]=value[0]
+                Result[w,shape,3]=value
     @cute.jit
     def launch(Shapes: cute.Tensor, Data: cute.Tensor, Vertices: cute.Tensor,
                Pose: cute.Tensor, Motion: cute.Tensor, Radii: cute.Tensor,

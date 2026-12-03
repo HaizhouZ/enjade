@@ -91,8 +91,9 @@ def install(source, target):
     # ordinary manifest owns the same libraries; the sidecar adds an
     # independently loadable inventory for incremental source checkouts.
     hybrid_path = source / "artifacts" / "hybrid_dat_manifest.json"
-    hybrid_names = {"component", "global_simplex", "assembly", "batch_admission", "screening", "search", "subset_simplex"}
-    if any(name.startswith("solver._hybrid_dat.") for name in compiled.get("modules", ())):
+    hybrid_names = {name.rsplit(".", 1)[-1] for name in compiled.get("modules", ())
+                    if name.startswith("solver._hybrid_dat.")}
+    if hybrid_names:
         hybrid = json.loads(hybrid_path.read_text())
         if (hybrid.get("version") != 1 or hybrid.get("architecture") != compiled["architecture"]
                 or set(hybrid.get("modules", {})) != hybrid_names):

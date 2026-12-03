@@ -12,19 +12,20 @@ from vertex_lab.common.fields import ShapeField as S
 from vertex_lab.common.math import cross, dot
 from vertex_lab.common.views import leading_slice, local_arrays
 from vertex_lab.contact.views import ShapeStateData
-from vertex_lab.model.body_math import quaternion_matrix, pose_matrix
+from vertex_lab.model.body_math import pose_matrix
 
 
 @cute.jit
-def pair_fraction(ca, cb, gap, previous_a, previous_b, gamma, bound):
+def pair_fraction(ca, cb, gap, previous_a, previous_b, gamma):
     closing = cute.math.add(max(-ca, 0.0), max(-cb, 0.0), rounding=cute.math.RoundingMode.UP)
-    bound[0] = 1.0
+    fraction = cutlass.Float32(1.0)
     if closing > 0:
         budget = cute.math.mul(gamma, gap, rounding=cute.math.RoundingMode.DOWN)
         budget = cute.math.fma(max(ca, 0.0), previous_a, budget, rounding=cute.math.RoundingMode.DOWN)
         budget = cute.math.fma(max(cb, 0.0), previous_b, budget, rounding=cute.math.RoundingMode.DOWN)
         if budget < closing:
-            bound[0] = max(0.0, cute.math.div(budget, closing, rounding=cute.math.RoundingMode.DOWN))
+            fraction = max(0.0, cute.math.div(budget, closing, rounding=cute.math.RoundingMode.DOWN))
+    return fraction
 
 
 @cute.jit
@@ -38,20 +39,28 @@ def vertex_witness(point, corner, out, bary):
 
 
 @cute.jit
-def closest_triangle(a, b, c, p, out, dtype=cutlass.Float32, bary=None):
-    ab, ac, ap, bp, cp = local_arrays(5, (3,), dtype)
+def edge_witness(a, b, i, j, fraction, out, bary):
+    if cutlass.const_expr(bary is not None):
+        bary[i], bary[j], bary[3 - i - j] = 1.0 - fraction, fraction, 0.0
     for k in cutlass.range_constexpr(3):
-        ab[k] = b[k] - a[k]
-        ac[k] = c[k] - a[k]
-        ap[k] = p[k] - a[k]
-        bp[k] = p[k] - b[k]
-        cp[k] = p[k] - c[k]
-    d1 = dtype(dot(ab, ap))
-    d2 = dtype(dot(ac, ap))
-    d3 = dtype(dot(ab, bp))
-    d4 = dtype(dot(ac, bp))
-    d5 = dtype(dot(ab, cp))
-    d6 = dtype(dot(ac, cp))
+        out[k] = a[k] + (b[k] - a[k]) * fraction
+
+
+@cute.jit
+def _delta(a, b, dtype=cutlass.Float32):
+    out, = local_arrays(1, (3,), dtype)
+    for k in cutlass.range_constexpr(3):
+        out[k] = a[k] - b[k]
+    return out
+
+
+@cute.jit
+def closest_triangle(a, b, c, p, out, dtype=cutlass.Float32, bary=None):
+    ab, ac = _delta(b, a, dtype), _delta(c, a, dtype)
+    ap, bp, cp = _delta(p, a, dtype), _delta(p, b, dtype), _delta(p, c, dtype)
+    d1, d2 = dot(ab, ap), dot(ac, ap)
+    d3, d4 = dot(ab, bp), dot(ac, bp)
+    d5, d6 = dot(ab, cp), dot(ac, cp)
     vc = dtype(d1 * d4 - d3 * d2)
     vb = dtype(d5 * d2 - d1 * d6)
     va = dtype(d3 * d6 - d5 * d4)
@@ -62,26 +71,11 @@ def closest_triangle(a, b, c, p, out, dtype=cutlass.Float32, bary=None):
     elif d6 >= 0 and d5 <= d6:
         vertex_witness(c, 2, out, bary)
     elif vc <= 0 and d1 >= 0 and d3 <= 0:
-        if cutlass.const_expr(bary is not None):
-            assert bary is not None
-            v = dtype(d1 / (d1 - d3))
-            bary[0], bary[1], bary[2] = 1.0 - v, v, 0.0
-        for k in cutlass.range_constexpr(3):
-            out[k] = a[k] + ab[k] * (d1 / (d1 - d3))
+        edge_witness(a, b, 0, 1, dtype(d1 / (d1 - d3)), out, bary)
     elif vb <= 0 and d2 >= 0 and d6 <= 0:
-        if cutlass.const_expr(bary is not None):
-            assert bary is not None
-            v = dtype(d2 / (d2 - d6))
-            bary[0], bary[1], bary[2] = 1.0 - v, 0.0, v
-        for k in cutlass.range_constexpr(3):
-            out[k] = a[k] + ac[k] * (d2 / (d2 - d6))
+        edge_witness(a, c, 0, 2, dtype(d2 / (d2 - d6)), out, bary)
     elif va <= 0 and d4 - d3 >= 0 and d5 - d6 >= 0:
-        if cutlass.const_expr(bary is not None):
-            assert bary is not None
-            v = dtype((d4 - d3) / ((d4 - d3) + (d5 - d6)))
-            bary[0], bary[1], bary[2] = 0.0, 1.0 - v, v
-        for k in cutlass.range_constexpr(3):
-            out[k] = b[k] + (c[k] - b[k]) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))
+        edge_witness(b, c, 1, 2, dtype((d4 - d3) / ((d4 - d3) + (d5 - d6))), out, bary)
     else:
         inv = dtype(1.0 / (va + vb + vc))
         if cutlass.const_expr(bary is not None):
@@ -108,18 +102,23 @@ def unit(a, out):
 
 
 @cute.jit
-def diff_product(a, b, c, d, out):
+def diff_product(a, b, c, d):
     # Keep the separately rounded product and both original fused operations.
     cd = cutlass.Float32(c * d)
     err = cutlass.Float32(cute.math.fma(-c, d, cd))
-    out[0] = cute.math.fma(a, b, -cd) + err
+    return cute.math.fma(a, b, -cd) + err
+
+
+@cute.jit
+def _cross_component(u, v, k: cutlass.Constexpr):
+    a, b = (k + 1) % 3, (k + 2) % 3
+    return diff_product(u[a], v[b], u[b], v[a])
 
 
 @cute.jit
 def separating_edge_normal(points, normal, valid):
     """Certify a separating normal for two skew edges using FP32 arithmetic."""
     hi1, lo1, hi2, lo2, axis = local_arrays(5, (3,), cutlass.Float32)
-    product = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
     for k in cutlass.range_constexpr(3):
         for edge in cutlass.range_constexpr(2):
             a = points[2 * edge + 1, k]
@@ -136,8 +135,7 @@ def separating_edge_normal(points, normal, valid):
     direction = cutlass.Float32(0)
     for k in cutlass.range_constexpr(3):
         a, b = (k + 1) % 3, (k + 2) % 3
-        diff_product(hi1[a], hi2[b], hi1[b], hi2[a], product)
-        axis[k] = product[0] + (hi1[a] * lo2[b] + lo1[a] * hi2[b]) - (
+        axis[k] = _cross_component(hi1, hi2, k) + (hi1[a] * lo2[b] + lo1[a] * hi2[b]) - (
             hi1[b] * lo2[a] + lo1[b] * hi2[a]
         )
         squared = cute.math.fma(axis[k], axis[k], squared)
@@ -159,31 +157,23 @@ def separating_edge_normal(points, normal, valid):
 @cute.jit
 def edge_separation(edge, offset, out):
     """Point-to-line separation without subtracting nearly equal closest points."""
-    cross_value = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-    product = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
+    cross_value, = local_arrays(1, (3,), cutlass.Float32)
     squared = cutlass.Float32(0)
     for k in cutlass.range_constexpr(3):
-        a, b = (k + 1) % 3, (k + 2) % 3
-        diff_product(offset[a], edge[b], offset[b], edge[a], product)
-        cross_value[k] = product[0]
+        cross_value[k] = _cross_component(offset, edge, k)
         squared = cute.math.fma(edge[k], edge[k], squared)
     if squared > 0:
         for k in cutlass.range_constexpr(3):
-            a, b = (k + 1) % 3, (k + 2) % 3
-            diff_product(edge[a], cross_value[b], edge[b], cross_value[a], product)
-            out[k] = product[0] / squared
+            out[k] = _cross_component(edge, cross_value, k) / squared
 
 
 @cute.jit
 def interior_separation(u, v, offset, out):
     """Project onto the feature normal without subtracting near-coincident points."""
-    normal = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-    product = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
+    normal, = local_arrays(1, (3,), cutlass.Float32)
     squared = cutlass.Float32(0)
     for k in cutlass.range_constexpr(3):
-        a, b = (k + 1) % 3, (k + 2) % 3
-        diff_product(u[a], v[b], u[b], v[a], product)
-        normal[k] = product[0]
+        normal[k] = _cross_component(u, v, k)
         squared += normal[k] * normal[k]
     if squared > 0:
         signed_distance = cutlass.Float32(0)
@@ -196,17 +186,9 @@ def interior_separation(u, v, offset, out):
 
 @cute.jit
 def edge_st(p1, q1, p2, q2, out, epsilon=None, dtype=cutlass.Float32):
-    d1, d2, r = local_arrays(3, (3,), dtype)
-    den, numerator = local_arrays(2, (1,), dtype)
-    for k in cutlass.range_constexpr(3):
-        d1[k] = q1[k] - p1[k]
-        d2[k] = q2[k] - p2[k]
-        r[k] = p1[k] - p2[k]
-    a = dtype(dot(d1, d1))
-    e = dtype(dot(d2, d2))
-    f = dtype(dot(d2, r))
-    out[0] = 0.0
-    out[1] = 0.0
+    d1, d2, r = _delta(q1, p1, dtype), _delta(q2, p2, dtype), _delta(p1, p2, dtype)
+    a, e, f = dot(d1, d1), dot(d2, d2), dot(d2, r)
+    out[0], out[1] = 0.0, 0.0
     # A physical displacement tolerance must not collapse valid short edges.
     if (a == 0.0 and e == 0.0) if epsilon is None else (a <= epsilon and e <= epsilon):
         pass
@@ -221,28 +203,12 @@ def edge_st(p1, q1, p2, q2, out, epsilon=None, dtype=cutlass.Float32):
             # |d1 x d2|^2 avoids subtracting nearly equal rounded dot products.
             axis, bridge = local_arrays(2, (3,), dtype)
             for k in cutlass.range_constexpr(3):
-                diff_product(
-                    d1[(k + 1) % 3],
-                    d2[(k + 2) % 3],
-                    d1[(k + 2) % 3],
-                    d2[(k + 1) % 3],
-                    den,
-                )
-                axis[k] = den[0]
-                diff_product(
-                    d2[(k + 1) % 3],
-                    r[(k + 2) % 3],
-                    d2[(k + 2) % 3],
-                    r[(k + 1) % 3],
-                    numerator,
-                )
-                bridge[k] = numerator[0]
-            den[0] = dot(axis, axis)
-            numerator[0] = dot(bridge, axis)
+                axis[k] = _cross_component(d1, d2, k)
+                bridge[k] = _cross_component(d2, r, k)
+            den, numerator = dot(axis, axis), dot(bridge, axis)
         else:
-            diff_product(a, e, b, b, den)
-            diff_product(b, f, c, e, numerator)
-        si = dtype(clamp(numerator[0] / den[0], 0.0, 1.0) if den[0] > 0 else 0.0)
+            den, numerator = diff_product(a, e, b, b), diff_product(b, f, c, e)
+        si = dtype(clamp(numerator / den, 0.0, 1.0) if den > 0 else 0.0)
         ti = dtype((b * si + f) / e)
         if ti < 0:
             out[0] = clamp(-c / a, 0.0, 1.0)
@@ -255,50 +221,44 @@ def edge_st(p1, q1, p2, q2, out, epsilon=None, dtype=cutlass.Float32):
 
 
 @cute.jit
-def robust_normal(a, b, c, d, out, length_scale=1.0):
-    v, w, ref, bridge, axis, temp = local_arrays(6, (3,), cutlass.Float32)
-    for k in cutlass.range_constexpr(3):
-        v[k] = b[k] - a[k]
-        w[k] = d[k] - c[k]
-    lv = cutlass.Float32(norm(v))
-    lw = cutlass.Float32(norm(w))
-    for k in cutlass.range_constexpr(3):
-        v[k] = (v[k] * (1.0 / lv) if lv > 1e-6 * length_scale else 0.0)
-        w[k] = (w[k] * (1.0 / lw) if lw > 1e-6 * length_scale else 0.0)
-    cross(v, w, temp)
-    if norm(temp) > 1e-6:
-        unit(temp, out)
-    else:
-        for k in cutlass.range_constexpr(3):
-            ref[k] = (v[k] if norm(v) > 1e-6 else w[k])
-        if norm(ref) <= 1e-6:
-            for k in cutlass.range_constexpr(3):
-                out[k] = cutlass.Float32(k == 0)
+def robust_normal(a, b, c, d, out):
+    """Try the edge cross product, midpoint offset, then coordinate axes."""
+    v, w = _delta(b, a), _delta(d, c)
+    axis, candidate = local_arrays(2)
+    for idx in cutlass.range_constexpr(2):
+        edge = (v, w)[idx]
+        length = norm(edge)
+        if length > 1e-6:
+            edge.store(edge.load() * (1.0 / length))
         else:
-            found = cutlass.Int32(0)
-            for k in cutlass.range_constexpr(3):
-                bridge[k] = 0.5 * ((c[k] + d[k]) - (a[k] + b[k]))
-            if norm(bridge) > 1e-6 * length_scale:
-                unit(bridge, axis)
-                cross(ref, axis, temp)
-                if norm(temp) > 1e-6:
-                    unit(temp, out)
-                    found = 1
-            if found == 0:
-                for k in cutlass.range_constexpr(3):
-                    axis[k] = (cutlass.Float32(k == 1) if abs(ref[0]) > 0.9 else cutlass.Float32(k == 0))
-                cross(ref, axis, temp)
-                if norm(temp) > 1e-6:
-                    unit(temp, out)
-                else:
-                    for k in cutlass.range_constexpr(3):
-                        axis[k] = cutlass.Float32(k == 2)
-                    cross(ref, axis, temp)
-                    if norm(temp) > 1e-6:
-                        unit(temp, out)
+            edge.fill(0.)
+    cross(v, w, candidate)
+    if norm(candidate) > 1e-6:
+        unit(candidate, out)
+    else:
+        out.fill(0.)
+        out[0] = 1.
+        if norm(v) <= 1e-6:
+            v.store(w.load())
+        if norm(v) > 1e-6:
+            bridge = (c.load() + d.load() - (a.load() + b.load())) * 0.5
+            axis.store(bridge)
+            found = cutlass.Boolean(False)
+            for attempt in cutlass.range_constexpr(3):
+                if not found:
+                    if attempt == 0:
+                        if norm(axis) > 1e-6:
+                            unit(axis, axis)
+                        else:
+                            axis.fill(0.)
                     else:
+                        axis.fill(0.)
                         for k in cutlass.range_constexpr(3):
-                            out[k] = cutlass.Float32(k == 0)
+                            axis[k] = cutlass.Float32(k == (cutlass.Int32(abs(v[0]) > 0.9) if attempt == 1 else 2))
+                    cross(v, axis, candidate)
+                    found = norm(candidate) > 1e-6
+                    if found:
+                        unit(candidate, out)
 
 
 @cute.jit
@@ -320,19 +280,14 @@ def pair_geometry(kind, x, weights, normal, distance, epsilon=None):
     DAT supplies its own degeneracy tolerance and preserves its original
     world-coordinate projection and distance rounding.
     """
-    a, b, c, d, point, bary = local_arrays(6, (3,), cutlass.Float32)
-    st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
-    for k in cutlass.range_constexpr(3):
-        if cutlass.const_expr(epsilon is None):
-            a[k] = 0.0
-            b[k] = x[1, k] - x[0, k]
-            c[k] = x[2, k] - x[0, k]
-            d[k] = x[3, k] - x[0, k]
-        else:
-            a[k] = x[0, k]
-            b[k] = x[1, k]
-            c[k] = x[2, k]
-            d[k] = x[3, k]
+    a, b, c, d, point, bary = local_arrays(6)
+    st, = local_arrays(1, (2,))
+    for h in cutlass.range_constexpr(4):
+        for k in cutlass.range_constexpr(3):
+            value = x[h, k]
+            if cutlass.const_expr(epsilon is None):
+                value = 0.0 if h == 0 else value - x[0, k]
+            (a, b, c, d)[h][k] = value
     if kind == 0:
         closest_triangle(b, c, d, a, point, bary=bary)
         weights[0] = 1.0
@@ -367,26 +322,19 @@ def pair_geometry(kind, x, weights, normal, distance, epsilon=None):
 
 
 @cute.jit
-def projected_gap(kind, values, result):
+def projected_gap(kind, values):
+    gap = cutlass.Float32(0)
+    a, b, c, d = values[0], values[1], values[2], values[3]
     if kind == 0:
-        result[0] = max(
-            values[0] - max(values[1], max(values[2], values[3])),
-            min(values[1], min(values[2], values[3])) - values[0],
-        )
+        gap = max(a - max(b, max(c, d)), min(b, min(c, d)) - a)
     else:
-        result[0] = max(
-            min(values[0], values[1]) - max(values[2], values[3]),
-            min(values[2], values[3]) - max(values[0], values[1]),
-        )
+        gap = max(min(a, b) - max(c, d), min(c, d) - max(a, b))
+    return gap
 
 
 @cute.jit
 def rigid_support(state, w, shape, d, origin, out):
-    Shapes, Data, Vertices = (
-        state.shapes,
-        state.data,
-        state.vertices,
-    )
+    Shapes, Data, Vertices = (state.shapes, state.data, state.vertices)
     Pose = state.pose
     body = Shapes[shape, 1]
     kind = Shapes[shape, 0]
@@ -452,40 +400,22 @@ def shape_axis(state, w, shape, origin, center, axis):
 
 @cute.jit
 def segment_witness(p0, p1, q0, q1, left, right, centered=False):
-    st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+    st, = local_arrays(1, (2,), cutlass.Float32)
     edge_st(p0, p1, q0, q1, st, epsilon=0)
     if centered:
-        aa = cutlass.Float32(0)
-        ab = cutlass.Float32(0)
-        bb = cutlass.Float32(0)
-        ap = cutlass.Float32(0)
-        bp = cutlass.Float32(0)
-        u, v = local_arrays(2, (3,), cutlass.Float32)
-        for k in cutlass.range_constexpr(3):
-            u[k] = p1[k] - p0[k]
-            v[k] = q1[k] - q0[k]
-            delta = q0[k] - p0[k]
-            aa += u[k] * u[k]
-            ab += u[k] * v[k]
-            bb += v[k] * v[k]
-            ap += delta * u[k]
-            bp += delta * v[k]
+        u, v, delta = _delta(p1, p0), _delta(q1, q0), _delta(q0, p0)
+        aa, ab, bb = dot(u, u), dot(u, v), dot(v, v)
+        ap, bp = dot(delta, u), dot(delta, v)
         cross_square = cutlass.Float32(0)
-        product = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
         for k in cutlass.range_constexpr(3):
-            diff_product(
-                u[(k + 1) % 3], v[(k + 2) % 3],
-                u[(k + 2) % 3], v[(k + 1) % 3], product,
-            )
-            cross_square += product[0] * product[0]
+            component = _cross_component(u, v, k)
+            cross_square += component * component
         if aa > 0 and bb > 0 and cross_square <= 1e-14 * aa * bb:
             lo = max(0.0, min(ap / aa, (ap + ab) / aa))
             hi = min(1.0, max(ap / aa, (ap + ab) / aa))
             if lo <= hi:
                 st[0] = cutlass.Float32((lo + hi) * 0.5)
-                st[1] = cutlass.Float32(
-                    min(1.0, max(0.0, (st[0] * ab - bp) / bb))
-                )
+                st[1] = cutlass.Float32(min(1.0, max(0.0, (st[0] * ab - bp) / bb)))
     for k in cutlass.range_constexpr(3):
         left[k] = p0[k] + st[0] * (p1[k] - p0[k])
         right[k] = q0[k] + st[1] * (q1[k] - q0[k])
@@ -514,7 +444,7 @@ def segment_triangle(p0, p1, a, b, c, left, right):
             best = square
             for k in cutlass.range_constexpr(3):
                 left[k], right[k] = x[k], y[k]
-                # The remaining closest feature is a segment crossing the face interior.
+    # The remaining closest feature is a segment crossing the face interior.
     u, v, d, r, crossed = local_arrays(5, (3,), cutlass.Float32)
     for k in cutlass.range_constexpr(3):
         u[k], v[k], d[k], r[k] = b[k] - a[k], c[k] - a[k], p1[k] - p0[k], p0[k] - a[k]
@@ -532,27 +462,89 @@ def segment_triangle(p0, p1, a, b, c, left, right):
 
 
 @cute.jit
-def pair_distance(
-    state,
-    Result,
-    Status,
-    w,
-    row,
-    a_id,
-    b_id,
-    Normals=None,
-    feature=None,
-    canonical=None,
-):
+def mesh_simplex(state, w, b_id, feature, origin, points):
+    """Decode a vertex, edge, or face. Repeat the last vertex for lower-dimensional features."""
+    triangle = -1 - b_id
+    count = cutlass.Int32(3)
+    if cutlass.const_expr(feature is not None):
+        count = 1 if feature[2] < 0 else (2 if feature[3] < 0 else 3)
+    elif triangle >= cute.size(state.triangles, mode=[0]):
+        count = 1
+    for h in cutlass.range_constexpr(3):
+        v = cutlass.Int32(0)
+        if cutlass.const_expr(feature is not None):
+            v = feature[1 + min(h, count - 1)]
+        elif count == 1:
+            v = triangle - cute.size(state.triangles, mode=[0])
+        else:
+            v = state.triangles[triangle, h]
+        for k in cutlass.range_constexpr(3):
+            points[h, k] = state.positions[w, v, k] - origin[k]
+    return count
+
+
+@cute.jit
+def mesh_weights(Q, w, ids, weights, witness, origin=None):
+    """Project a world or origin-relative witness onto a mesh face or edge."""
+    if ids[2] >= 0:
+        a, b, c, target, closest, bary = local_arrays(6)
+        for k in cutlass.range_constexpr(3):
+            base = Q[w, ids[1], k]
+            a[k] = 0.0
+            b[k] = Q[w, ids[2], k] - base
+            if cutlass.const_expr(origin is None):
+                target[k] = witness[k] - base
+            else:
+                target[k] = cutlass.Float32(origin[k] + witness[k]) - base
+        if ids[3] >= 0:
+            for k in cutlass.range_constexpr(3):
+                c[k] = Q[w, ids[3], k] - Q[w, ids[1], k]
+            closest_triangle(a, b, c, target, closest, bary=bary)
+            for h in cutlass.range_constexpr(3):
+                weights[1 + h] = -bary[h]
+        else:
+            t = min(1.0, max(0.0, dot(b, target) / max(dot(b, b), 1e-30)))
+            weights[1], weights[2] = -(1 - t), -t
+
+
+@cute.jit
+def canonical_mesh_feature(canonical):
+    integers, world, key, ids, weights = canonical
+    _reduce_key(world, key, ids, weights, source_integers=integers)
+    _feature_ids(world, key[0], key[1], ids, analytic=True, source_integers=integers)
+
+
+@cute.jit
+def canonical_edge_weights(Q, w, ids, weights, origin, target):
+    # Reduction can reorder the two remaining vertices.
+    if ids[3] < 0:
+        weights[1], weights[2], weights[3] = -1.0, 0.0, 0.0
+        mesh_weights(Q, w, ids, weights, target, origin)
+
+
+@cute.jit
+def _shape_segment(state, w, shape, origin, center, axis, start, end):
+    shape_axis(state, w, shape, origin, center, axis)
+    half = state.data[shape, 13] if state.shapes[shape, 0] == 2 else 0.0
+    for k in cutlass.range_constexpr(3):
+        start[k] = center[k] - half * axis[k]
+        end[k] = center[k] + half * axis[k]
+
+
+@cute.jit
+def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None, feature=None, canonical=None):
+    Status[w, row, 0], Status[w, row, 1] = 3, 0
+    for k in cutlass.range_constexpr(7):
+        Result[w, row, k] = 0.0
+    if cutlass.const_expr(Normals is not None):
+        assert Normals is not None
+        for k in cutlass.range_constexpr(3):
+            Normals[w, row, k] = 0.0
     if state.pose.shape[2] == 12:
         from vertex_lab.contact.affine_geometry import pair_distance as affine_distance
         affine_distance(state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical)
     else:
-        Shapes, Data, Triangles = (
-            state.shapes,
-            state.data,
-            state.triangles,
-        )
+        Shapes, Data, Triangles = (state.shapes, state.data, state.triangles)
         Q, Pose = state.positions, state.pose
         valid = cutlass.Boolean(False)
         if a_id >= 0:
@@ -562,145 +554,55 @@ def pair_distance(
                 else:
                     valid = Shapes[b_id, 0] == 0 or Shapes[b_id, 0] == 2
             elif Shapes[a_id, 0] == 3 and b_id < 0:
-                valid = (
-                    (-1 - b_id >= Triangles.shape[0])
-                    if feature is None
-                    else (feature[2] < 0)
-                )
-        Status[w, row, 0], Status[w, row, 1] = 3, 0
-        for k in cutlass.range_constexpr(7):
-            Result[w, row, k] = 0.0
-        if cutlass.const_expr(Normals is not None):
-            assert Normals is not None
-            for k in cutlass.range_constexpr(3):
-                Normals[w, row, k] = 0.0
+                valid = ((-1 - b_id >= Triangles.shape[0]) if feature is None else (feature[2] < 0))
         if valid:
             origin, p0, p1, center, axis, left, right = local_arrays(7, (3,), cutlass.Float32)
             for k in cutlass.range_constexpr(3):
                 origin[k] = Pose[w, Shapes[a_id, 1], k]
-            shape_axis(state, w, a_id, origin, center, axis)
-            half = (Data[a_id, 13] if Shapes[a_id, 0] == 2 else 0.0)
-            for k in cutlass.range_constexpr(3):
-                p0[k] = center[k] - half * axis[k]
-                p1[k] = center[k] + half * axis[k]
+            _shape_segment(state, w, a_id, origin, center, axis, p0, p1)
             rb = cutlass.Float32(0)
             if b_id < 0:
-                triangle = -1 - b_id
-                feature_edge = cutlass.Boolean(False)
-                if cutlass.const_expr(feature is not None):
-                    assert feature is not None
-                    feature_edge = feature[3] < 0
-                if (
-                    (triangle >= Triangles.shape[0])
-                    if feature is None
-                    else (feature[2] < 0)
-                ):
+                mesh = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
+                count = mesh_simplex(state, w, b_id, feature, origin, mesh)
+                a, b, c = leading_slice(mesh, 0), leading_slice(mesh, 1), leading_slice(mesh, 2)
+                if count == 1:
                     for k in cutlass.range_constexpr(3):
-                        right[k] = (
-                            Q[
-                                w,
-                                triangle - Triangles.shape[0]
-                                if feature is None
-                                else feature[1],
-                                k,
-                            ]
-                            - origin[k]
-                        )
+                        right[k] = a[k]
                     if Shapes[a_id, 0] != 3:
                         segment_witness(p0, p1, right, right, left, right)
-                elif feature_edge:
-                    if cutlass.const_expr(feature is not None):
-                        assert feature is not None
-                        q0, q1 = local_arrays(2)
-                        for k in cutlass.range_constexpr(3):
-                            q0[k] = Q[w, feature[1], k] - origin[k]
-                            q1[k] = Q[w, feature[2], k] - origin[k]
-                        segment_witness(p0, p1, q0, q1, left, right)
+                elif count == 2:
+                    segment_witness(p0, p1, a, b, left, right)
+                elif Shapes[a_id, 0] == 0:
+                    closest_triangle(a, b, c, center, right)
+                    for k in cutlass.range_constexpr(3):
+                        left[k] = center[k]
                 else:
-                    triangle_points = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
-                    for corner in cutlass.range_constexpr(3):
-                        for k in cutlass.range_constexpr(3):
-                            triangle_points[corner, k] = (
-                                Q[
-                                    w,
-                                    Triangles[triangle, corner]
-                                    if feature is None
-                                    else feature[corner + 1],
-                                    k,
-                                ]
-                                - origin[k]
-                            )
-                    a = leading_slice(triangle_points, 0)
-                    b = leading_slice(triangle_points, 1)
-                    c = leading_slice(triangle_points, 2)
-                    if Shapes[a_id, 0] == 0:
-                        bary = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-                        closest_triangle(a, b, c, center, right, bary=bary)
-                        for k in cutlass.range_constexpr(3):
-                            left[k] = center[k]
-                    else:
-                        segment_triangle(p0, p1, a, b, c, left, right)
+                    segment_triangle(p0, p1, a, b, c, left, right)
             else:
-                shape_axis(state, w, b_id, origin, center, axis)
-                half_b = (Data[b_id, 13] if Shapes[b_id, 0] == 2 else 0.0)
                 q0, q1 = local_arrays(2)
-                for k in cutlass.range_constexpr(3):
-                    q0[k] = center[k] - half_b * axis[k]
-                    q1[k] = center[k] + half_b * axis[k]
+                _shape_segment(state, w, b_id, origin, center, axis, q0, q1)
                 segment_witness(p0, p1, q0, q1, left, right, centered=True)
                 rb = Data[b_id, 12]
             if cutlass.const_expr(canonical is not None):
                 assert canonical is not None
-                source_integers, world, key, contact_ids, contact_weights = canonical
+                contact_ids, contact_weights = canonical[3], canonical[4]
                 for h in cutlass.range_constexpr(4):
                     contact_weights[h] = 0.0
                 contact_weights[0], contact_weights[1] = 1.0, -1.0
                 if b_id < 0:
-                    # Classify with the existing world-space witness, before the
-                    # single final gap/normal and body-local witness construction.
-                    if contact_ids[3] >= 0:
-                        aa, bb, cc, target, closest, bary = local_arrays(6, (3,), cutlass.Float32)
-                        for k in cutlass.range_constexpr(3):
-                            mesh_origin = Q[w, contact_ids[1], k]
-                            aa[k] = 0.0
-                            bb[k] = Q[w, contact_ids[2], k] - mesh_origin
-                            cc[k] = Q[w, contact_ids[3], k] - mesh_origin
-                            world_witness = cutlass.Float32(origin[k] + right[k])
-                            target[k] = world_witness - mesh_origin
-                        closest_triangle(aa, bb, cc, target, closest, bary=bary)
-                        for h in cutlass.range_constexpr(3):
-                            contact_weights[1 + h] = -bary[h]
-                    elif contact_ids[2] >= 0:
-                        numerator = cutlass.Float32(0)
-                        denominator = cutlass.Float32(0)
-                        for k in cutlass.range_constexpr(3):
-                            direction = Q[w, contact_ids[2], k] - Q[w, contact_ids[1], k]
-                            world_witness = cutlass.Float32(origin[k] + right[k])
-                            numerator += (
-                                world_witness - Q[w, contact_ids[1], k]
-                            ) * direction
-                            denominator += direction * direction
-                        t = min(1.0, max(0.0, numerator / max(denominator, 1e-30)))
-                        contact_weights[1], contact_weights[2] = -(1 - t), -t
-                    _reduce_key(world, key, contact_ids, contact_weights, source_integers=source_integers)
-                    _feature_ids(world, key[0], key[1], contact_ids, analytic=True, source_integers=source_integers)
+                    mesh_weights(Q, w, contact_ids, contact_weights, right, origin)
+                    canonical_mesh_feature(canonical)
                     if contact_ids[3] < 0 and Shapes[a_id, 0] != 3:
                         q0, q1 = local_arrays(2)
                         for k in cutlass.range_constexpr(3):
                             q0[k] = Q[w, contact_ids[1], k] - origin[k]
-                            q1[k] = (
-                                Q[
-                                    w,
-                                    (contact_ids[2] if contact_ids[2] >= 0 else contact_ids[1]),
-                                    k,
-                                ]
-                                - origin[k]
-                            )
+                            other = contact_ids[2] if contact_ids[2] >= 0 else contact_ids[1]
+                            q1[k] = Q[w, other, k] - origin[k]
                         segment_witness(p0, p1, q0, q1, left, right)
             gap = cutlass.Float32(0)
             if Shapes[a_id, 0] == 3:
                 z = cutlass.Float32(0)
-                radial = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                radial, = local_arrays(1, (3,), cutlass.Float32)
                 for k in cutlass.range_constexpr(3):
                     z += (right[k] - center[k]) * axis[k]
                 for k in cutlass.range_constexpr(3):
@@ -713,9 +615,7 @@ def pair_distance(
                 rr = min(length, Data[a_id, 12])
                 zz = min(Data[a_id, 13], max(-Data[a_id, 13], z))
                 for k in cutlass.range_constexpr(3):
-                    left[k] = (
-                        center[k] + zz * axis[k] + radial[k] * rr / max(length, 1e-30)
-                    )
+                    left[k] = (center[k] + zz * axis[k] + radial[k] * rr / max(length, 1e-30))
                     if cutlass.const_expr(Normals is not None):
                         assert Normals is not None
                         component = (
@@ -746,28 +646,13 @@ def pair_distance(
                 )
 
             if cutlass.const_expr(canonical is not None):
-
-                assert canonical is not None
-                if b_id < 0 and canonical[3][3] < 0:
-                    contact_ids, contact_weights = canonical[3], canonical[4]
-                    for h in cutlass.range_constexpr(4):
-                        contact_weights[h] = 0.0
-                    contact_weights[0], contact_weights[1] = 1.0, -1.0
-                    if contact_ids[2] >= 0:
-                        numerator = cutlass.Float32(0)
-                        denominator = cutlass.Float32(0)
-                        for k in cutlass.range_constexpr(3):
-                            direction = Q[w, contact_ids[2], k] - Q[w, contact_ids[1], k]
-                            numerator += (
-                                Result[w, row, 4 + k] - Q[w, contact_ids[1], k]
-                            ) * direction
-                            denominator += direction * direction
-                        t = min(1.0, max(0.0, numerator / max(denominator, 1e-30)))
-                        contact_weights[1], contact_weights[2] = -(1 - t), -t
+                if b_id < 0:
+                    canonical_edge_weights(Q, w, canonical[3], canonical[4], origin, right)
 
 
 @cute.jit
-def shape_direction(state, w, shape, normal, out):
+def shape_direction(state, w, shape, normal):
+    bound = cutlass.Float32(0)
     delta = state.with_pose(state.motion)
     if cute.size(state.pose, mode=[2]) == 12:
         # An affine increment is itself a point map; its support gives the
@@ -784,7 +669,7 @@ def shape_direction(state, w, shape, normal, out):
             magnitude += abs(normal[k] * state.motion[w, body, k])
             for j in cutlass.range_constexpr(3):
                 magnitude += abs(normal[k] * state.motion[w, body, 3 + 3*j + k]) * state.radii[shape]
-        out[0] = cute.math.add(value, -64 * 2**-23 * magnitude, rounding=cute.math.RoundingMode.DOWN)
+        bound = cute.math.add(value, -64 * 2**-23 * magnitude, rounding=cute.math.RoundingMode.DOWN)
     else:
         Shapes, Radii = state.shapes, state.radii
         Pose = state.pose
@@ -823,7 +708,8 @@ def shape_direction(state, w, shape, normal, out):
             64 * 2**-23, nextafter(cute.math.sqrt(norm_product), infinity), rounding=cute.math.RoundingMode.UP
         )
         margin = cute.math.mul(margin, radius, rounding=cute.math.RoundingMode.UP)
-        out[0] = cute.math.add(value, -margin, rounding=cute.math.RoundingMode.DOWN)
+        bound = cute.math.add(value, -margin, rounding=cute.math.RoundingMode.DOWN)
+    return bound
 
 
 @cute.jit
@@ -859,21 +745,9 @@ def shape_pair_eligible(kind, left, right, I):
 def swept_shape_bounds(I, F, Pose, Motion, world, shape, bounds):
     # Support extrema plus whole-shape directional motion cover every fraction
     # of the existing rigid proposal, including rotation about a fixed origin.
-    meta = I[Field.shape_geometry]
-    shape_state = ShapeStateData.from_packed(
-        I,
-        F,
-        meta,
-        Pose,
-        motion=Motion,
-        shapes=True,
-        data=True,
-        vertices=True,
-        radii=True,
-    )
+    shape_state = ShapeStateData.from_packed(I, F, Pose, motion=Motion)
     Shapes, Radii = shape_state.shapes, shape_state.radii
     origin, normal, query, point = local_arrays(4, (3,), cutlass.Float32)
-    motion = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
     body = Shapes[shape, 1]
     for k in cutlass.range_constexpr(3):
         origin[k] = Pose[world, body, k]
@@ -883,14 +757,14 @@ def swept_shape_bounds(I, F, Pose, Motion, world, shape, bounds):
                 normal[k] = cutlass.Float32(k == axis) * (1 - 2 * side)
                 query[k] = -normal[k]
             rigid_support(shape_state, world, shape, query, origin, point)
-            shape_direction(shape_state, world, shape, normal, motion)
+            motion = shape_direction(shape_state, world, shape, normal)
             pad = 64 * 2**-23 * max(1.0, abs(origin[axis]) + Radii[shape])
             sign = cutlass.Float32(1 - 2 * side)
             value = cute.math.add(
                 sign * origin[axis], sign * point[axis], rounding=cute.math.RoundingMode.DOWN
             )
             value = cute.math.add(
-                value, min(cutlass.Float32(0), motion[0]), rounding=cute.math.RoundingMode.DOWN
+                value, min(cutlass.Float32(0), motion), rounding=cute.math.RoundingMode.DOWN
             )
             value = cute.math.add(value, -pad, rounding=cute.math.RoundingMode.DOWN)
             bounds[side, axis] = sign * value
@@ -912,16 +786,8 @@ def search_bound(motion, vertex, axis, side, start, end):
 
 @cute.jit
 def transform_point(Pose, world, body, local, out, affine=False):
-    quat = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
-    R = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
-    if affine or cute.size(Pose, mode=[2]) == 12:
-        for i in cutlass.range_constexpr(3):
-            for j in cutlass.range_constexpr(3):
-                R[i, j] = Pose[world, body, 3 + 3 * j + i]
-    else:
-        for k in cutlass.range_constexpr(4):
-            quat[k] = Pose[world, body, 3 + k]
-        quaternion_matrix(quat, R)
+    R, = local_arrays(1, (3, 3))
+    pose_matrix(Pose, world, body, R, affine)
     for k in cutlass.range_constexpr(3):
         out[k] = Pose[world, body, k]
         for j in cutlass.range_constexpr(3):
@@ -1005,7 +871,7 @@ def plane_positions(
         point[k] = Q[vertex, k]
         previous[k] = F[I[Field.old_q] + 3 * vertex + k]
     if State[plane, vertex, 7, w] > 0:
-        local = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+        local, = local_arrays(1, (3,), cutlass.Float32)
         body = I[I[Field.vertex_body] + vertex]
         for k in cutlass.range_constexpr(3):
             local[k] = State[plane, vertex, 4 + k, w]
@@ -1015,7 +881,7 @@ def plane_positions(
 
 @cute.jit
 def local_pair_radius(
-    kind, left, right, I, Motion, world, margin, Radius, analytic=False
+    kind, left, right, I, Motion, world, margin, analytic=False
 ):
     a = cutlass.Float32(0.0)
     b = cutlass.Float32(0.0)
@@ -1030,7 +896,7 @@ def local_pair_radius(
             vb = I[I[Field.surface_edge_indices] + 4 * right + 2 + h]
             a = max(a, Motion[world, va])
             b = max(b, Motion[world, vb])
-    Radius[0] = margin + a + b
+    return margin + a + b
 
 
 @cute.jit
@@ -1064,3 +930,37 @@ def primitive_ids(I, a, b, ids):
             ids[1 + h] = I[I[Field.surface_tri_indices] + 3 * (-1 - b) + h]
     else:
         ids[1] = -1 - b - triangles
+
+@cute.jit
+def contact_point(w, v, soft, dofs, trial, points, point, local):
+    for k in cutlass.range_constexpr(3):
+        point[k], local[k] = trial[w, v, k], 0.0
+    if cutlass.const_expr(dofs == 12):
+        if v >= soft:
+            for k in cutlass.range_constexpr(3):
+                local[k] = points[v - soft, k, w]
+
+
+@cute.jit
+def mesh_witness(w, v, soft, dofs, analytic, trial, points, pose, data, slot, corner, point, local):
+    contact_point(w, v, soft, dofs, trial, points, point, local)
+    if cutlass.const_expr(analytic):
+        owner = cutlass.Int32(data[w, 16 + corner, slot]) - 1
+        if owner >= 0:
+            for k in cutlass.range_constexpr(3):
+                local[k] = data[w, 20 + 3 * corner + k, slot]
+            transform_point(pose, w, owner, local, point, dofs == 12)
+
+
+@cute.jit
+def plane_witness(w, v, soft, dofs, analytic, trial, points, pose, integers, state, p,
+                  point, local, prior=None, previous=None):
+    contact_point(w, v, soft, dofs, trial, points, point, local)
+    if cutlass.const_expr(analytic):
+        if v >= soft and state[p, v, 7, w] > 0:
+            owner = integers[w, integers[w, Field.vertex_body] + v]
+            for k in cutlass.range_constexpr(3):
+                local[k] = state[p, v, 4 + k, w]
+            transform_point(pose, w, owner, local, point, dofs == 12)
+            if cutlass.const_expr(prior is not None):
+                transform_point(prior, w, owner, local, previous, dofs == 12)

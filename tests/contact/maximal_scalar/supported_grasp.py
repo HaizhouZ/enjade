@@ -6,14 +6,13 @@ from scipy.spatial.transform import Rotation
 
 
 class TiltedGrasp:
-    def __init__(self, model, sim, controller, out):
+    def __init__(self, model, sim, controller, out, *, first_fold_nominal=None):
         self.sim, self.ctrl, self.out = sim, controller, out
         def rot(quat):
             return Rotation.from_quat(np.roll(quat,-1)).as_matrix()
         self.base = (rot(model.bodies[0].quaternion),model.bodies[0].translation)
         self.arm = [(rot(j.parent_quaternion),rot(j.child_quaternion).T,
                      j.parent_position,j.child_position) for j in model.joints[:7]]
-        self.plane = sim.solvers[0].plane.data
         self.max_command_error = 0.
         # Height from the bare table to a pad resting on one cloth layer.
         half = np.asarray(model.data.collision_thickness)[:model.soft_vertex_count]
@@ -31,6 +30,9 @@ class TiltedGrasp:
         self.owner = np.asarray(model.data.vertex_body)
         self.pads = [np.flatnonzero(self.owner == body) for body in (8, 9)]
         self.samples = []
+        self.feedback = None
+        self.first_fold_nominal = first_fold_nominal
+        self.opening = None
 
     def fk(self, angles):
         R, t = self.base
@@ -59,62 +61,68 @@ class TiltedGrasp:
         raise ValueError('Hand IK failed to reach the requested pose')
 
     def supports(self):
-        plane = self.plane
-        table = np.array([
-            np.sum(np.maximum(0., plane.state[0, ids[0]:ids[-1]+1, 2, 0].numpy()) *
-                   (plane.active[0, ids[0]:ids[-1]+1, 0].numpy() != 0), dtype=float)
-            for ids in self.pads
-        ])
-        history = self.sim.solvers[0].contact.history
-        count = int(history.control[0, 1].item())
-        slots = history.rows[0, :count].numpy()
-        slots = slots[slots >= 0]
-        ids = history.ids[0].numpy()[:, slots].T
-        weights = history.weights[0].numpy()[:, slots].T.astype(float)
+        contact = self.sim.worlds[0].contact_snapshot()
+        ids, weights = contact["ids"], contact["weights"].astype(float)
         owners = self.owner[ids.clip(min=0)]
         valid = (ids >= 0) & (weights != 0.)
-        cloth = ((owners < 0) & valid).any(axis=1)
-        state = history.state[0].numpy()[slots].astype(float)
-        pressure = (state[:, :3] * state[:, 4:7]).sum(axis=1).clip(min=0.)
+        plane = contact["keys"][:, 0] < 0
+        cloth = ((owners < 0) & valid).any(axis=1) & ~plane
+        normal = contact["normals"].astype(float)
+        pressure = (contact["lam"].astype(float) * normal).sum(axis=1).clip(min=0.) * normal[:, 2]
+        table = np.array([pressure[plane & (owners[:, 0] == body)].sum() for body in (8, 9)])
         total = table.copy()
         for index, body in enumerate((8, 9)):
             share = (weights * valid * (owners == body)).sum(axis=1)
-            total[index] += np.sort((share * pressure * state[:, 6])[cloth]).sum()
-        return total, table
+            total[index] += np.sort((share * pressure)[cloth]).sum()
+        # World-space resultant on the right jaw, including friction.
+        share = (weights * valid * (owners == 9)).sum(axis=1)
+        if self.feedback is not None:
+            self.reactions = np.array([((weights * valid * (owners == b)).sum(axis=1) * contact["lam"][:,2]).sum() for b in (8,9)])
+        reaction = (share[:, None] * contact["lam"]).sum(axis=0)
+        return total, table, reaction
 
     def segment(self, run, reference, fold, end):
         begin, close, closed, lift = (89, 96, 144, 180) if fold == 1 else (735, 744, 804, 840)
         pregrasp = np.array([reference[closed, 7], reference[close, 8]])
+        if fold == 1 and self.opening is not None:
+            pregrasp[1] = self.opening - pregrasp[0]
         reference = reference.copy()
         first = 25 if fold == 1 else 601
         # Place the closing line at the near cloth edge. With the original
         # center the outer pad ends its stroke on top of the sheet.
         last = lift+16
-        for step in range(first, last+1):
-            mix = min(np.clip((step-first)/32, 0., 1.), np.clip((last-step)/16, 0., 1.))
-            mix = mix*mix*(3.-2.*mix)
-            R, t, _ = self.fk(reference[step,:7])
-            target = t + [0., -.008*mix, 0.]
-            left, right = [origin + axis*opening for (origin, axis), opening
-                           in zip(self.pad_frames, pregrasp)]
-            separation = R@(right-left)
-            axis = np.cross(separation, [0.,0.,1.])
-            span = np.linalg.norm(axis)
-            # Once the inner pad lands on cloth, lower the outer pad about that support.
-            settle = np.clip((step-begin+1)/(close-begin+1), 0., 1.)
-            settle = settle*settle*(3.-2.*settle)
-            tilt = Rotation.from_rotvec(axis/span * settle*mix*np.arctan2(self.layer_height, span))
-            tilted = tilt.as_matrix()@R
-            target += (R-tilted)@right
-            R = tilted
-            reference[step,:7] = self.ik(reference[step,:7].astype(float), R, target)
-        self.ctrl.targets[first:last+1, :7].copy_(reference[first:last+1, :7].astype(np.float32))
-        air = np.arange(first, close)
-        mix = np.clip((air-first)/32., 0., 1.)
-        mix = (mix*mix*(3.-2.*mix))[:, None]
-        original = reference[air, 7:]
-        self.ctrl.targets[first:close, 7:].copy_((original + mix*(pregrasp-original)).astype(np.float32))
+        shared_policy = fold == 1 and self.first_fold_nominal is not None
+        if shared_policy:
+            reference[first:end+1] = self.first_fold_nominal[first:end+1]
+            self.ctrl.targets[first:end+1].copy_(reference[first:end+1].astype(np.float32))
+        else:
+            for step in range(first, last+1):
+                mix = min(np.clip((step-first)/32, 0., 1.), np.clip((last-step)/16, 0., 1.))
+                mix = mix*mix*(3.-2.*mix)
+                R, t, _ = self.fk(reference[step,:7])
+                target = t + [0., -.008*mix, 0.]
+                left, right = [origin + axis*opening for (origin, axis), opening
+                               in zip(self.pad_frames, pregrasp)]
+                separation = R@(right-left)
+                axis = np.cross(separation, [0.,0.,1.])
+                span = np.linalg.norm(axis)
+                # Once the inner pad lands on cloth, lower the outer pad about that support.
+                settle = np.clip((step-begin+1)/(close-begin+1), 0., 1.)
+                settle = settle*settle*(3.-2.*settle)
+                tilt = Rotation.from_rotvec(axis/span * settle*mix*np.arctan2(self.layer_height, span))
+                tilted = tilt.as_matrix()@R
+                target += (R-tilted)@right
+                R = tilted
+                reference[step,:7] = self.ik(reference[step,:7].astype(float), R, target)
+            self.ctrl.targets[first:last+1, :7].copy_(reference[first:last+1, :7].astype(np.float32))
+            air = np.arange(first, close)
+            mix = np.clip((air-first)/32., 0., 1.)
+            mix = (mix*mix*(3.-2.*mix))[:, None]
+            original = reference[air, 7:]
+            self.ctrl.targets[first:close, 7:].copy_((original + mix*(pregrasp-original)).astype(np.float32))
         run.launch(begin - 1 - run.result()['completed'])
+        if self.feedback is not None and shared_policy:
+            self.supports()
         record = run.records[0]
         dt = self.sim.dt
         phase = close
@@ -141,9 +149,11 @@ class TiltedGrasp:
                     phase = min(closed, phase+1)
             release = np.clip((frame-lift)/16., 0., 1.)
             blend = 1.-release*release*(3.-2.*release)
+            if shared_policy and self.feedback is not None:
+                R, t = self.feedback.correct(frame, R, t, nominal[7:], self.reactions, dt)
             command = nominal.copy()
             command[:7] = self.ik(nominal[:7].astype(float), R, t+blend*np.r_[trim,0.])
-            if frame <= lift:
+            if frame <= lift and not shared_policy:
                 fraction = (reference[phase, 7:]-reference[closed, 7:])/(reference[close, 7:]-reference[closed, 7:])
                 command[7:] = reference[closed, 7:] + fraction*(pregrasp-reference[closed, 7:])
             self.ctrl.targets[frame].copy_(command.astype(np.float32))
@@ -151,14 +161,16 @@ class TiltedGrasp:
             status = run.result()
             if status['error']:
                 break
-            load, direct = self.supports()
+            load, direct, right_force = self.supports()
             position = record.poses[frame, 7].numpy()[:3]
-            self.samples.append([fold, frame, phase, *load, *(position[:2]-t[:2]), height_error, measured_roll, *direct])
+            self.samples.append([fold, frame, phase, *load, *(position[:2]-t[:2]), height_error, measured_roll, *direct, *right_force])
             if frame == lift:
                 ready = phase == closed
                 if not ready:
                     break
-        fields = 'fold frame closure_phase left_N right_N x_error_m y_error_m previous_wrist_height_error_m previous_wrist_tilt_rad left_table_N right_table_N'.split()
+        if shared_policy and self.feedback is not None:
+            np.savetxt(self.out/"feedback.csv", self.feedback.history, delimiter=",")
+        fields = 'fold frame closure_phase left_N right_N x_error_m y_error_m previous_wrist_height_error_m previous_wrist_tilt_rad left_table_N right_table_N right_Fx_N right_Fy_N right_Fz_N'.split()
         np.savetxt(self.out/'supported-grasp.csv', self.samples, delimiter=',', header=','.join(fields), comments='')
         summary_path = self.out/'supported-grasp.json'
         summary = json.loads(summary_path.read_text()) if summary_path.exists() else {}

@@ -138,10 +138,6 @@ class JointBlockStep:
             jobs,
         )
 
-    def _call_propagate(self, running, next_running, accepted_soft, factors, nq, jobs, handle):
-        args = self._propagate_arguments(running, next_running, accepted_soft, factors, nq, jobs)
-        return programs().model.joint_block.propagate(*args, handle, cuda.CUstream(gpu.current_stream().cuda_stream))
-
     def _finish_arguments(self, running, next_running, accepted_soft, factors, nq, jobs):
         return (
             self.Bound.as_cute(1),
@@ -166,10 +162,6 @@ class JointBlockStep:
             nq,
             jobs,
         )
-
-    def _call_finish(self, running, next_running, accepted_soft, factors, nq, jobs):
-        args = self._finish_arguments(running, next_running, accepted_soft, factors, nq, jobs)
-        return programs().model.joint_block.finish(*args, cuda.CUstream(gpu.current_stream().cuda_stream))
 
     call_publish = _call_publish
     coverage_kernel = _call_coverage

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from operator import attrgetter
+import cuda.bindings.driver as cuda
 from typing import TYPE_CHECKING
 from vertex_lab.aot.dispatch import programs
 from vertex_lab.common import runtime as gpu
 from vertex_lab.common.fields import Field
 from vertex_lab.contact.data import ContactHistoryData, SearchData
-from vertex_lab.model.mesh import arange
+from vertex_lab.model.mesh import arange, gather
 
 if TYPE_CHECKING:
     from vertex_lab.solver.runtime import World
@@ -17,33 +19,47 @@ if TYPE_CHECKING:
     from vertex_lab.model.rigid_data import RigidBodyStateData
 
 
-class ContactRecoveryAlgo:
-    integration: IntegrationData[gpu.Tensor]
-    assembly: AssemblyData[gpu.Tensor]
-    inputs: gpu.Tensor
-    history: ContactHistoryData[gpu.Tensor]
-    plane: PlaneStateData[gpu.Tensor]
-    body: RigidBodyStateData
-    area_weight: gpu.Tensor
-    compliance: gpu.Tensor
-    tangent_compliance: gpu.Tensor
-    calls: tuple[Callable[[], object], ...]
+def tensor_views(*tensors):
+    """Bind row-major contact buffers along their innermost dimension."""
+    return tuple(t.as_cute(len(t.shape) - 1) for t in tensors)
 
+
+def _bind_fields(owner, module, kernels, name, options, scalars, refresh=True, *, disabled=()):
+    """Resolve the AOT tensor order once, retaining live buffer lookups for graph rebinding."""
+    kernel = getattr(kernels, name)
+    if options:
+        kernel = kernel(*options)
+    paths = []
+    for key in getattr(module, name).arguments._fields:
+        if key.startswith("arg_"):
+            field = key[4:]
+            for group in ("assembly_data", "plane_data", "search_data", "search_pages",
+                          "history", "body", "integration", "iteration", "candidates", "pages", "data"):
+                if field.startswith(group + "_"):
+                    field = group + "." + field[len(group) + 1:]
+                    break
+            paths.append(field)
+    omitted = [i for i, path in enumerate(paths) if path in disabled]
+    buffers = attrgetter(*(path for path in paths if path not in disabled))
+
+    def arguments():
+        tensors = tensor_views(*buffers(owner))
+        for i in omitted:
+            tensors = (*tensors[:i], None, *tensors[i:])
+        return (*tensors, *scalars)
+
+    if refresh:
+        return gpu.BoundLaunch.from_arguments(kernel, arguments)
+    return gpu.BoundLaunch(kernel, *arguments())
+
+
+class ContactRecoveryAlgo:
     def __init__(self, contact, assembly, body):
-        self.integration = contact.integration
-        self.assembly = assembly
-        self.inputs = contact.inputs
-        self.history = contact.history
-        self.plane = contact.plane_data
-        self.body = body
-        self.area_weight = contact.area_weight
-        self.compliance = contact.compliance
-        self.tangent_compliance = contact.tangent_compliance
+        self.body, self.assembly, self.inputs = body, assembly, contact.inputs
+        state, history, plane = contact.integration, contact.history, contact.plane_data
         dofs = assembly.body_dofs if assembly.bodies else 0
         analytic = bool(dofs and contact.search_pages.world.model.analytic_collision)
         native = programs().contact.recovery
-        state, history, plane, body = self.integration, self.history, self.plane, self.body
-        inputs, area_weight = self.inputs, self.area_weight
         if dofs not in (0, 6, 12):
             raise ValueError("Unsupported rigid degrees of freedom")
 
@@ -57,7 +73,7 @@ class ContactRecoveryAlgo:
         def mesh_args():
             return (state.integers.as_cute(1), state.trial.as_cute(2), assembly.displacement.as_cute(2),
                     state.status.as_cute(1), history.rows.as_cute(1), history.state.as_cute(2),
-                    history.data.as_cute(2), inputs.as_cute(2), area_weight.as_cute(1), *body_args())
+                    history.data.as_cute(2), contact.inputs.as_cute(2), contact.area_weight.as_cute(1), *body_args())
 
         def plane_args():
             assert plane.compliance is not None and plane.tangent_compliance is not None
@@ -105,7 +121,8 @@ class ContactAlgo:
         self.world_group = worlds
         data.worlds = len(worlds)
         data.rest = w.rest.view(1, w.n, 3)
-        data.trees = list(w.trees)
+        data.trees = w.trees
+        data.bounds = []
         data.slack, data.capacity = float(cache_slack), cache_capacity
         self.mesh_contacts = any(world.has_mesh_contact_pairs() for world in worlds)
         self.plane_data = plane_data
@@ -117,7 +134,6 @@ class ContactAlgo:
         for world in worlds:
             if world.contact_history is None:
                 world.contact_history = ContactHistoryData.allocate(
-                    None,
                     w.cap,
                     32 if w.model.analytic_collision else 16,
                     vertices=w.n,
@@ -142,197 +158,123 @@ class ContactAlgo:
 
     def bind(self, retire):
         w, worlds = self.search_pages.world, self.search_pages.worlds
-        history, integration, body = self.history, self.integration, self.body
-        assembly_data, search_pages, plane_data = self.assembly_data, self.search_pages, self.plane_data
-        cursor, degrees, inputs = self.cursor, self.degrees, self.inputs
-        compliance, tangent_compliance = self.compliance, self.tangent_compliance
+        from vertex_lab.contact import contact_area, mpm_response
+
+        analytic = w.model.analytic_collision
+        assembly = self.assembly_data
+        dofs = assembly.body_dofs if w.model.bodies else 0
+        disabled = set()
+        if not analytic:
+            disabled.add("body.prior")
+        if dofs != 12:
+            disabled.update(("body.basis", "body.points"))
+        if not dofs:
+            disabled.add("body.trial")
+
+        def bind(name, *scalars, options=(analytic,), module=contact_area):
+            kernels = getattr(programs().contact, module.__name__.split(".")[-1])
+            return _bind_fields(self, module, kernels, name, options, scalars, disabled=disabled)
+
         self.area_enabled = bool(w.header[Field.contact_area_enabled])
         self.area_weight = gpu.ones((1, 1))
         if self.area_enabled:
             self.area_weight = gpu.ones((worlds, w.cap), device="cuda")
-            area_weight = self.area_weight
             for index, world in enumerate(self.world_group):
                 world.contact_slot_area_weight = self.area_weight[index]
             self.area_jobs = max(1, min((w.cap + 127) // 128, (w.n + 127) // 128))
-            self.area_call = gpu.BoundLaunch.from_arguments(programs().contact.contact_area.contact_area, lambda area_jobs=self.area_jobs: (area_weight.as_cute(1),
-                assembly_data.contact_ends.as_cute(1),
-                assembly_data.contact_sources.as_cute(1),
-                history.ids.as_cute(2),
-                history.numeric_slots.as_cute(1),
-                history.rows.as_cute(1),
-                history.state.as_cute(2),
-                history.weights.as_cute(2),
-                inputs.as_cute(2),
-                integration.anchor.as_cute(2),
-                integration.integers.as_cute(1),
-                integration.scalars.as_cute(1),
-                integration.status.as_cute(1),
-                integration.trial.as_cute(2),
-                area_jobs))
-        analytic = w.model.analytic_collision
+            self.area_call = bind("contact_area", self.area_jobs, options=())
         self.trial_pose = self.body.trial if w.model.bodies else self.body.anchor
-        area_weight, trial_pose = self.area_weight, self.trial_pose
-        self.birth_jobs = max(
-            (w.n + 127) // 128, min((w.cap + 127) // 128, max(1, 128 // worlds))
-        )
+        self.birth_jobs = max((w.n + 127) // 128, min((w.cap + 127) // 128, max(1, 128 // worlds)))
         self.jobs = max(1, self.birth_jobs)
         self.jobs_limit = max(1, 128 // worlds)
         self.history_jobs = max(1, min((w.cap + 127) // 128, 128 // worlds))
         self.publish_jobs = min((w.cap + 127) // 128, max(1, 128 // worlds))
-        clear = gpu.BoundLaunch.from_arguments(programs().contact.contact_area.clear_reset, lambda jobs=self.jobs: (cursor.as_cute(1),
-            degrees.as_cute(1),
-            history.control.as_cute(1),
-            history.numeric_counts.as_cute(1),
-            history.numeric_slots.as_cute(1),
-            history.rows.as_cute(1),
-            integration.integers.as_cute(1),
-            integration.status.as_cute(1),
-            integration.trial.as_cute(2), jobs))
-        self.finish = gpu.BoundLaunch.from_arguments(programs().contact.contact_area.finish(analytic), lambda jobs=self.jobs: (history.control.as_cute(1),
-            history.data.as_cute(2),
-            history.ids.as_cute(2),
-            history.previous.as_cute(1),
-            history.rows.as_cute(1),
-            history.state.as_cute(2),
-            history.weights.as_cute(2),
-            inputs.as_cute(2),
-            integration.integers.as_cute(1),
-            integration.settings.as_cute(1),
-            integration.status.as_cute(1),
-            integration.trial.as_cute(2),
-            trial_pose.as_cute(2), jobs))
-        responses: list[Callable[[], object]] = []
-        plane_compliance = plane_data.compliance
-        plane_tangent = plane_data.tangent_compliance
-        if plane_compliance is None or plane_tangent is None:
+        clear = bind("clear_reset", self.jobs, options=())
+        self.finish = bind("finish", self.jobs)
+        if self.plane_data.compliance is None or self.plane_data.tangent_compliance is None:
             raise ValueError("Plane response requires compliance buffers")
-        dofs = assembly_data.body_dofs if w.model.bodies else 0
-        native = programs().contact.mpm_response if assembly_data.is_mpm else programs().contact.contact_area
-        def mpm_args():
-            if not assembly_data.is_mpm:
-                return ()
-            grid = assembly_data.mpm_grid
-            return (grid.mapped.as_cute(1), assembly_data.mpm_weights.as_cute(1), grid.grid_ids.as_cute(0), grid.layout.as_cute(0))
-        if self.plane_count:
-            responses.append(gpu.BoundLaunch.from_arguments(native.evaluate_planes(dofs, analytic), lambda: (
-                *mpm_args(),
-                assembly_data.bulk_diagonal.as_cute(1),
-                assembly_data.diagnostic.as_cute(1),
-                body.basis.as_cute(3) if dofs == 12 else None,
-                body.points.as_cute(2) if dofs == 12 else None,
-                body.trial.as_cute(2) if dofs != 0 else None,
-                integration.integers.as_cute(1),
-                integration.trial.as_cute(2),
-                plane_data.active.as_cute(2),
-                plane_compliance.as_cute(2),
-                plane_data.state.as_cute(3),
-                plane_data.table.as_cute(2),
-                plane_tangent.as_cute(3),
-            )))
-        if self.mesh_contacts:
-            responses.append(gpu.BoundLaunch.from_arguments(native.evaluate_mesh(dofs, analytic), lambda: (
-                area_weight.as_cute(1),
-                *mpm_args(),
-                assembly_data.bulk_diagonal.as_cute(1),
-                assembly_data.diagnostic.as_cute(1),
-                body.basis.as_cute(3) if dofs == 12 else None,
-                body.points.as_cute(2) if dofs == 12 else None,
-                body.trial.as_cute(2) if dofs != 0 else None,
-                compliance.as_cute(1),
-                history.data.as_cute(2),
-                history.ids.as_cute(2),
-                history.numeric_slots.as_cute(1),
-                history.rows.as_cute(1),
-                history.state.as_cute(2),
-                history.weights.as_cute(2),
-                inputs.as_cute(2),
-                integration.integers.as_cute(1),
-                integration.status.as_cute(1),
-                integration.trial.as_cute(2),
-                tangent_compliance.as_cute(2),
-            )))
-        response_calls = tuple(responses)
-        self.response_calls = [response_calls, response_calls]
-        self.refresh_calls = []
-        for self.first in (0, 1):
-            produce = gpu.BoundLaunch.from_arguments(programs().contact.contact_area.response_geometry(analytic), lambda jobs_limit=self.jobs_limit, first=self.first: (body.anchor.as_cute(2),
-                history.data.as_cute(2),
-                history.keys.as_cute(2),
-                history.response_geometry.as_cute(2),
-                history.response_heads.as_cute(1),
-                integration.integers.as_cute(1),
-                integration.positions.as_cute(2),
-                integration.scalars.as_cute(1),
-                integration.settings.as_cute(1),
-                integration.status.as_cute(1),
-                search_pages.Queue.as_cute(2),
-                search_pages.Sizes.as_cute(1), jobs_limit, first))
-            persistent = gpu.BoundLaunch.from_arguments(programs().contact.contact_area.persistent_geometry(analytic), lambda history_jobs=self.history_jobs, first=self.first: (body.anchor.as_cute(2),
-                history.control.as_cute(1),
-                history.data.as_cute(2),
-                history.ids.as_cute(2),
-                history.keys.as_cute(2),
-                history.previous.as_cute(1),
-                history.response_geometry.as_cute(2),
-                history.response_heads.as_cute(1),
-                history.state.as_cute(2),
-                history.weights.as_cute(2),
-                integration.integers.as_cute(1),
-                integration.positions.as_cute(2),
-                integration.scalars.as_cute(1),
-                integration.settings.as_cute(1),
-                integration.status.as_cute(1), history_jobs, first))
-            birth = gpu.BoundLaunch.from_arguments(programs().contact.contact_area.response_birth(analytic), lambda birth_jobs=self.birth_jobs, first=self.first: (body.prior.as_cute(2) if analytic else None,
-                degrees.as_cute(1),
-                history.births.as_cute(1),
-                history.control.as_cute(1),
-                history.data.as_cute(2),
-                history.free.as_cute(1),
-                history.free_count.as_cute(0),
-                history.ids.as_cute(2),
-                history.keys.as_cute(2),
-                history.numeric_slots.as_cute(1),
-                history.response_geometry.as_cute(2),
-                history.response_heads.as_cute(1),
-                history.rows.as_cute(1),
-                history.seen.as_cute(1),
-                history.state.as_cute(2),
-                history.weights.as_cute(2),
-                inputs.as_cute(2),
-                integration.integers.as_cute(1),
-                integration.scalars.as_cute(1),
-                integration.settings.as_cute(1),
-                integration.status.as_cute(1),
-                integration.trial.as_cute(2),
-                trial_pose.as_cute(2), birth_jobs, first))
-            publish = gpu.BoundLaunch.from_arguments(programs().contact.contact_area.response_publish_fused(analytic), lambda publish_jobs=self.publish_jobs, first=self.first: (body.prior.as_cute(2) if analytic else None,
-                degrees.as_cute(1),
-                history.births.as_cute(1),
-                history.control.as_cute(1),
-                history.data.as_cute(2),
-                history.ids.as_cute(2),
-                history.keys.as_cute(2),
-                history.numeric_slots.as_cute(1),
-                history.response_geometry.as_cute(2),
-                history.response_heads.as_cute(1),
-                history.rows.as_cute(1),
-                history.seen.as_cute(1),
-                history.state.as_cute(2),
-                history.weights.as_cute(2),
-                inputs.as_cute(2),
-                integration.integers.as_cute(1),
-                integration.scalars.as_cute(1),
-                integration.settings.as_cute(1),
-                integration.status.as_cute(1),
-                integration.trial.as_cute(2),
-                trial_pose.as_cute(2), publish_jobs, first))
-            self.refresh_calls.append(
-                (
-                    clear,
-                    persistent,
-                    produce,
-                    publish,
-                    retire,
-                    birth,
-                )
+        if assembly.is_mpm:
+            grid = assembly.mpm_grid
+            self.mpm_mapped, self.mpm_weights = grid.mapped, assembly.mpm_weights
+            self.mpm_grid_ids, self.mpm_layout = grid.grid_ids, grid.layout
+        response = mpm_response if assembly.is_mpm else contact_area
+        stages = (("evaluate_planes", self.plane_count), ("evaluate_mesh", self.mesh_contacts))
+        calls = tuple(bind(name, options=(dofs, analytic), module=response) for name, enabled in stages if enabled)
+        self.response_calls = [calls, calls]
+        self.refresh_calls = [
+            (clear, bind("persistent_geometry", self.history_jobs, first),
+             bind("response_geometry", self.jobs_limit, first),
+             bind("response_publish_fused", self.publish_jobs, first), retire,
+             bind("response_birth", self.birth_jobs, first))
+            for first in (0, 1)
+        ]
+
+
+class TreeBuildAlgo:
+    """Build the tree and expose its bottom-up refit levels."""
+
+    def __init__(self, rest, primitives):
+        from vertex_lab.common.prepare import order
+
+        primitives = primitives.contiguous()
+        leaves = len(primitives)
+        if not leaves:
+            self.Tree = gpu.tensor([[-1, -1, 1, -1]], dtype=gpu.int32)
+            self.levels = [gpu.empty(0, dtype=gpu.int32)]
+            return
+        height = (leaves - 1).bit_length()
+        nodes = 2 * leaves - 1
+        self.Tree = gpu.full((nodes, 4), -1, dtype=gpu.int32)
+        level_map = gpu.empty(nodes, dtype=gpu.int32)
+        queue = gpu.full(((1 << height + 1) - 1, 3), -1, dtype=gpu.int32)
+        queue[0].copy_(gpu.tensor([0, leaves, 0], dtype=gpu.int32))
+        centers = gpu.empty((leaves, 3))
+        kernels = programs().contact.preparation
+        stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+        kernels.centers(*tensor_views(rest, primitives, centers), stream)
+        current = arange(leaves)
+        keys = gpu.empty((leaves, 2), dtype=gpu.uint32)
+        shapes = [(-1, leaves)] + [
+            (d, leaves - (1 << d) if d == height - 1 else 1 << d)
+            for d in reversed(range(height))
+        ]
+        self.levels, offsets, cursor = ([], {}, 0)
+        for level, count in shapes:
+            self.levels.append(level_map[cursor : cursor + count])
+            offsets[level] = cursor
+            cursor += count
+        for level in range(height + 1):
+            local = leaves <= 128 * (1 << level)
+            kernels.bvh_level(
+                *tensor_views(primitives, centers, current, queue, self.Tree, level_map, keys),
+                level, int(local), offsets.get(level, 0), height - 1, stream,
             )
+            if not local:
+                current = gather(current, order(keys))
+
+
+class QueryPlanAlgo:
+    def __init__(self, data, index, *, integration):
+        from vertex_lab.common.prepare import order
+
+        world = data.world
+        kind, nodes, lengths = world.tree_specs[index]
+        count = world.n if kind == 0 else len(world.model.collision_surfaces()[1])
+        self.result = gpu.empty((data.worlds, count + (8 if kind == 0 else 2), 2), dtype=gpu.int32)
+        trees = data.trees[index][0].view(data.worlds, nodes, 4)
+        leaves = data.trees[index][1][0].view(data.worlds, lengths[0])
+        kernels = programs().contact.preparation
+        stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+        indices = gpu.empty(count, dtype=gpu.int32)
+        for w in range(data.worlds):
+            integers = integration.integers[w]
+            if kind == 0 and count:
+                rest = data.rest.view(data.worlds, world.n, 3)[w]
+                rank = gpu.full(world.n, lengths[0], dtype=gpu.int32)
+                extent = gpu.empty(4, dtype="float32")
+                keys = gpu.empty((count, 4), dtype=gpu.uint32)
+                kernels.leaf_ranks(*tensor_views(integers, trees[w], leaves[w], rank), stream)
+                kernels.query_extent(*tensor_views(integers, rest, extent), stream)
+                kernels.query_keys(*tensor_views(integers, rest, rank, extent, keys, leaves[w], indices), stream)
+                indices = order(keys)
+            kernels.query_plan(kind)(*tensor_views(integers, trees[w], leaves[w], indices, self.result[w]), stream)

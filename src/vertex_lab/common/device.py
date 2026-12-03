@@ -5,7 +5,7 @@ from cutlass import cute
 
 
 @cute.jit
-def warp_increment(counter, index, result):
+def warp_increment(counter, index):
     mask = cute.arch.activemask()
     group = cute.arch.match_sync(mask, cutlass.Int32(index), kind="any")
     leader = 31 - cute.arch.clz(group & (cutlass.Uint32(0) - group))
@@ -18,7 +18,7 @@ def warp_increment(counter, index, result):
         )
     start = cute.arch.shuffle_sync(base, leader, mask=group)
     before = group & ((cutlass.Uint32(1) << cutlass.Uint32(lane)) - cutlass.Uint32(1))
-    result[0] = start + cutlass.Int32(cute.arch.popc(before))
+    return start + cutlass.Int32(cute.arch.popc(before))
 
 
 @cute.jit

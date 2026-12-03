@@ -294,38 +294,34 @@ class SolverSettings:
     hybrid_dat_coordinates: Literal["unit", "mm"] | None = None
     record_dat_stats: bool = False
     cloth_only_fb_offset: bool = False
-    hybrid_dat_backend: Literal["native", "cute_experimental"] = "native"
 
     hybrid_ubt_jacobi_sweeps: int = 0
     hybrid_final_ubt: bool = False
 
     refinement: bool = False
+    global_ccd: bool = False
 
     def __post_init__(self):
+        if type(self.global_ccd) is not bool:
+            raise ValueError("global_ccd must be a boolean")
+        if self.global_ccd and (self.hybrid_dat_coordinates or self.point_dat or self.joint_dat or self.refinement):
+            raise ValueError("Select one geometric acceptance method")
         if type(self.hybrid_final_ubt) is not bool:
             raise ValueError("hybrid_final_ubt must be a boolean")
         if type(self.hybrid_ubt_jacobi_sweeps) is not int or self.hybrid_ubt_jacobi_sweeps not in (0, 1, 2, 4):
             raise ValueError("Experimental UBT accepts 1, 2 or 4 Jacobi sweeps")
-        if (self.hybrid_ubt_jacobi_sweeps or self.hybrid_final_ubt) and (not self.hybrid_dat_coordinates or self.hybrid_dat_backend != "native"):
-            raise ValueError("Explicit UBT requires native hybrid DAT")
+        if (self.hybrid_ubt_jacobi_sweeps or self.hybrid_final_ubt) and not self.hybrid_dat_coordinates:
+            raise ValueError("Explicit UBT requires hybrid DAT")
         if not isinstance(self.refinement, bool):
             raise ValueError("refinement must be a boolean")
         if not isinstance(self.record_dat_stats, bool) or not isinstance(self.cloth_only_fb_offset, bool):
             raise ValueError("record_dat_stats and cloth_only_fb_offset must be booleans")
-        if self.hybrid_dat_backend not in ("native", "cute_experimental"):
-            raise ValueError("hybrid_dat_backend must be native or cute_experimental")
-        if self.hybrid_dat_backend == "cute_experimental" and not self.hybrid_dat_coordinates:
-            raise ValueError("The experimental CuTe backend requires hybrid DAT")
-        if self.hybrid_dat_backend == "cute_experimental" and self.record_dat_stats:
-            raise ValueError("Experimental CuTe hybrid DAT does not yet support DAT statistics")
-        if self.hybrid_dat_backend == "cute_experimental" and self.cloth_only_fb_offset:
-            raise ValueError("Experimental CuTe hybrid DAT does not yet support cloth-only FB offset")
         if self.hybrid_dat_coordinates not in (None, "unit", "mm"):
             raise ValueError("hybrid_dat_coordinates must be unit or mm")
         if self.hybrid_dat_coordinates and not (self.affine_bodies and self.joint_dat and self.point_dat):
             raise ValueError("Hybrid DAT requires affine bodies, joint DAT and point DAT")
-        if (self.record_dat_stats or self.cloth_only_fb_offset) and not self.hybrid_dat_coordinates:
-            raise ValueError("These options require hybrid DAT")
+        if (self.record_dat_stats or self.cloth_only_fb_offset) and not (self.hybrid_dat_coordinates or self.global_ccd):
+            raise ValueError("These options require hybrid DAT or global CCD")
         if isinstance(self.coarse_modes, bool) or not isinstance(self.coarse_modes, (int, np.integer)) or self.coarse_modes < 0:
             raise ValueError("coarse_modes must be a nonnegative integer")
         if not isinstance(self.pd_cloth, bool):
@@ -746,11 +742,7 @@ class World(Generic[WorldTensor]):
                     kind,
                 )
                 nn = len(tree)
-                nodes = tree
-                bounds = gpu.empty((nn, 2, 3), device="cuda")
-                refits = [(None, ids) for ids in levels]
-                query = None
-                self.trees.append((nodes, bounds, refits, query))
+                self.trees.append((tree, levels))
                 self.tree_specs.append((kind, nn, tuple((len(ids) for ids in levels))))
         self.initial = (
             q_public.clone(),
@@ -1390,19 +1382,23 @@ class Simulation:
                     contact_tangent_compliance=contact.tangent_compliance,
                     contact_area_weight=contact.area_weight,
                 )
-            if options.hybrid_dat_coordinates:
+            if options.hybrid_dat_coordinates or options.global_ccd:
                 if options.cloth_only_fb_offset:
                     from vertex_lab.solver._hybrid_dat.force_gap import cloth_fb_gap
                     from vertex_lab.aot.dispatch import artifact_directory
                     if w.model.contact.normal_form != "fb":
                         raise ValueError("Cloth-only FB offset requires FB contact")
                     owner._fb_resources = cloth_fb_gap(owner, artifact_directory("hybrid_dat"))
-                from vertex_lab.solver._hybrid_dat import bind
-                self._dat_reports.append(bind(
-                    owner, w.model, options.hybrid_dat_coordinates, options.record_dat_stats,
-                    backend=options.hybrid_dat_backend, jacobi_sweeps=options.hybrid_ubt_jacobi_sweeps,
-                    final_ubt=options.hybrid_final_ubt,
-                ))
+                if options.global_ccd:
+                    from vertex_lab.contact.global_ccd import bind as bind_ccd
+                    self._dat_reports.append(bind_ccd(owner, w.model, options.record_dat_stats))
+                else:
+                    from vertex_lab.solver._hybrid_dat import bind
+                    self._dat_reports.append(bind(
+                        owner, w.model, options.hybrid_dat_coordinates, options.record_dat_stats,
+                        jacobi_sweeps=options.hybrid_ubt_jacobi_sweeps,
+                        final_ubt=options.hybrid_final_ubt,
+                    ))
             self._solvers.append(owner)
         self.preparation.finish()
         return self

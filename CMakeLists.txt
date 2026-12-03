@@ -44,8 +44,14 @@ set(VERTEX_CUTE_MODULES
   model.joint_block assembly.bsr.affine model.mpm_lite
   common.storage_kernels solver.refinement_kernels assembly.preparation model.control model.affine
   contact.preparation_kernels solver.pcg solver.galerkin common.preparation solver.run
-  model.preparation assembly.local contact.bvh contact.point_dat
-  solver._hybrid_dat.component solver._hybrid_dat.screening solver._hybrid_dat.assembly solver._hybrid_dat.batch_admission solver._hybrid_dat.global_simplex solver._hybrid_dat.search solver._hybrid_dat.subset_simplex)
+  model.preparation assembly.local contact.bvh contact.point_dat contact.global_ccd
+)
+set(HYBRID_DAT_MODULES local_jacobi search)
+set(HYBRID_DAT_TARGETS)
+foreach(name IN LISTS HYBRID_DAT_MODULES)
+  list(APPEND VERTEX_CUTE_MODULES "solver._hybrid_dat.${name}")
+  list(APPEND HYBRID_DAT_TARGETS "solver__hybrid_dat_${name}")
+endforeach()
 # Import CuTe once for all inventories, rather than restarting Python per module.
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src"
@@ -118,7 +124,7 @@ function(vertex_cute_module module)
     list(APPEND headers "${directory}/${symbol}.h")
   endforeach()
   set(module_generated_deps)
-  if(module STREQUAL "solver.pcg" OR module STREQUAL "solver._hybrid_dat.global_simplex")
+  if(module STREQUAL "solver.pcg")
     list(APPEND module_generated_deps "${VERTEX_GRID_SYNC_BC}")
   endif()
   add_custom_command(OUTPUT "${directory}/codegen.stamp" ${objects} BYPRODUCTS ${headers}
@@ -170,8 +176,8 @@ add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/hybrid_dat_manifest.js
   COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src" ${VERTEX_PYTHON_ENV}
     "${Python_EXECUTABLE}" "${SOURCE_ROOT}/solver/_hybrid_dat/build_manifest.py"
     "${VERTEX_NATIVE_DIR}/artifacts" "${VERTEX_CUDA_ARCH}"
-  DEPENDS solver__hybrid_dat_component solver__hybrid_dat_global_simplex
-    solver__hybrid_dat_assembly solver__hybrid_dat_batch_admission solver__hybrid_dat_screening solver__hybrid_dat_search solver__hybrid_dat_subset_simplex
+    ${HYBRID_DAT_MODULES}
+  DEPENDS ${HYBRID_DAT_TARGETS}
     "${SOURCE_ROOT}/solver/_hybrid_dat/build_manifest.py" "${SOURCE_ROOT}/aot/build.py"
   JOB_POOL vertex_build VERBATIM)
 add_custom_target(hybrid_dat_kernels ALL DEPENDS "${VERTEX_NATIVE_DIR}/artifacts/hybrid_dat_manifest.json")
@@ -193,12 +199,24 @@ install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E env PYTHON_CPU_COU
   \"${VERTEX_NATIVE_DIR}\" \"\${CMAKE_INSTALL_PREFIX}/vertex_lab/aot\" COMMAND_ERROR_IS_FATAL ANY)")
 
 
-# Keep legacy packaging available for the existing native backend, while
-# allowing CuTe-only installations even when a legacy artifact directory exists.
-option(VERTEX_PACKAGE_LEGACY_HYBRID_DAT "Package the separately built legacy hybrid DAT backend" ON)
-if(VERTEX_PACKAGE_LEGACY_HYBRID_DAT AND IS_DIRECTORY "${VERTEX_NATIVE_DIR}/hybrid_dat")
-  foreach(lib IN ITEMS libjacobi_box libspatial_simplex libdisplacement_objective
-                       libbounded_dat body_box_support any recovery)
-    install(FILES "${VERTEX_NATIVE_DIR}/hybrid_dat/${lib}.so" DESTINATION vertex_lab/aot/hybrid_dat)
-  endforeach()
+# Optional cloth-only FB geometry and recovery modules.
+if(EXISTS "${VERTEX_NATIVE_DIR}/hybrid_dat/any.so" AND EXISTS "${VERTEX_NATIVE_DIR}/hybrid_dat/recovery.so")
+  install(FILES "${VERTEX_NATIVE_DIR}/hybrid_dat/any.so" "${VERTEX_NATIVE_DIR}/hybrid_dat/recovery.so"
+          DESTINATION vertex_lab/aot/hybrid_dat)
+endif()
+
+# Optional comparison against libuipc's native ACCD implementation.
+set(VERTEX_LIBUIPC_SOURCE "${CMAKE_SOURCE_DIR}/build/external/libuipc-al" CACHE PATH "libuipc source checkout")
+set(VERTEX_LIBUIPC_DEPS "${CMAKE_SOURCE_DIR}/build/external/libuipc-probe" CACHE PATH "libuipc header dependencies")
+if(EXISTS "${VERTEX_LIBUIPC_SOURCE}/src/backends/cuda/utils/distance/ccd.h")
+  add_library(enjade_libuipc_accd MODULE EXCLUDE_FROM_ALL "${SOURCE_ROOT}/contact/libuipc_accd.cu")
+  set_target_properties(enjade_libuipc_accd PROPERTIES PREFIX "" OUTPUT_NAME libuipc_accd
+    CUDA_STANDARD 20 LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/artifacts")
+  target_compile_definitions(enjade_libuipc_accd PRIVATE FMT_HEADER_ONLY)
+  target_compile_options(enjade_libuipc_accd PRIVATE --expt-relaxed-constexpr --extended-lambda)
+  target_include_directories(enjade_libuipc_accd PRIVATE "${VERTEX_LIBUIPC_SOURCE}/include"
+    "${VERTEX_LIBUIPC_SOURCE}/src" "${VERTEX_LIBUIPC_SOURCE}/src/backends/cuda"
+    "${VERTEX_LIBUIPC_SOURCE}/src/backends/cuda/cuda_tool" "${VERTEX_LIBUIPC_SOURCE}/src/backends/common"
+    "${VERTEX_LIBUIPC_DEPS}/cpptrace/include" "${VERTEX_LIBUIPC_DEPS}/fmt/include"
+    "${VERTEX_LIBUIPC_DEPS}/cppitertools" /usr/include/eigen3 "$ENV{CONDA_PREFIX}/include")
 endif()

@@ -90,11 +90,8 @@ Contract: `docs/contracts/fba-primal-isolation-experiment.md`.
   pre-PCG correction using the actual FBA bulk SPD low eigenvectors; zero disables.
   See `docs/contracts/fba-bulk-low-space-experiment.md`.
 
-Franka shared simplex 双折实验沿用上述重规划入口和搬运验收。单独编译实验库后，实验组添加 `--shared-simplex build/checks/franka-shared-fold/shared_simplex.so`，对照组使用原八轮 DAT。两组使用相同的 `--finger-preload-n` 以及 `--frame-timing`。后者以 CUDA event 分别测前 600 帧、后 660 帧的完整运行图，含设备轨迹记录，CPU 第二折重规划和落盘在计时外。实验契约见 `docs/contracts/gpu-global-dat-simplex-experiment.md`。
-```sh
-mkdir -p build/checks/franka-shared-fold
-nvcc -std=c++17 -O3 -arch=sm_89 --shared -Xcompiler=-fPIC tests/contact/franka_shared_simplex.cu -o build/checks/franka-shared-fold/shared_simplex.so
-```
+Hybrid DAT 的生产入口仅使用 CuTeDSL。`tests/robot/check_hybrid_port.py NEW 3 --dense` 检查两种目标权重，可加 `--final-ubt`。
+历史 CUDA DAT 的源码及配套实验见提交 `a05f3da`。依赖旧库的离线诊断不属于生产入口。
 
 `check_shared_simplex_capacity.py LIBRARY [--reference PREVIOUS_LIBRARY]` runs analytical acceptance-factor cases on the Franka buffers. It covers the supported limit of 768 consecutive pivots, 65,539 retained rows, and ties between disconnected constraints. Each run checks every output bit and the pivot count.
 For a frozen spatial capacity failure, pass `--spatial-input capacity-input.npz` with the spatial library to replay the input and compare all rows and the objective with HiGHS. An optional previous spatial library checks the original capacity failure.

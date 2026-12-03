@@ -4,12 +4,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
 import cutlass
 from cutlass import cute
-from vertex_lab.common.math import nextafter
+from vertex_lab.contact.views import contact_layout, element_ptr
+from vertex_lab.common.math import cross, dot, nextafter
 from cutlass.utils import SmemAllocator
-from vertex_lab.aot.declarations import variants
+from vertex_lab.aot.declarations import batched_kernel, kernel_launcher, kernel_exports, tensor_arguments, variants
 from vertex_lab.common.fields import Field
 from vertex_lab.common.views import local_arrays, view
 from vertex_lab.contact.geometry import pair_fraction, rigid_support, shape_direction
@@ -34,76 +34,49 @@ from vertex_lab.contact.views import (
     DATPairData,
     ContactGeometryData,
     _primitive_distance, _prepare_mesh,
-    ShapeStateData,
+    ShapeStateData, world_block,
 )
-from vertex_lab.common.math import dot
 
-
-if TYPE_CHECKING:
-    pass
-
-
-from cutlass.runtime import make_fake_stream
-import cuda.bindings.driver as cuda
 
 @cute.jit
-def _unknown(w, v, out, *, arg_candidates_I: cute.Tensor, arg_integration_factors: cute.Tensor, arg_iteration_Next: cute.Tensor):
-    I = view(
-        arg_candidates_I,
-        (cute.size(arg_candidates_I, mode=[1]),),
-        offset=w * cute.size(arg_candidates_I, mode=[1]),
-    )
-    n = cute.size(arg_integration_factors, mode=[1])
-    bodies = cute.size(arg_iteration_Next, mode=[1]) - n
-    out[0] = v
+def _unknown(I, v, factors, fractions):
+    n = cute.size(factors, mode=[1])
+    index = v
     if I[Field.dat_group] != 0:
-        out[0] = I[I[Field.dat_group] + v]
-    if bodies > 0:
+        index = I[I[Field.dat_group] + v]
+    if cute.size(fractions, mode=[1]) > n:
         owner = I[I[Field.vertex_body] + v]
         if owner >= 0:
-            out[0] = n + owner
-
+            index = n + owner
+    return index
 
 
 @cute.jit
-def _pair_bounds(w, pair, bounds, updated=False, *, arg_candidates_I: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor):
-    gamma = arg_integration_scalars[w, cutlass.Int32(arg_candidates_I[w, Field.dat_gamma])]
-    previous = arg_iteration_Next if updated else arg_iteration_Previous
+def _pair_bounds(w, pair, bounds, integers, scalars, previous):
+    gamma = scalars[w, integers[w, Field.dat_gamma]]
     kind, c, gaps, owners = pair.kind, pair.coefficients, pair.gaps, pair.owners
-    fraction = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
     for h in cutlass.range_constexpr(4):
         bounds[h] = 1.0
     for h in cutlass.range_constexpr(4):
         if kind != 0 or h < 3:
             a = (0 if kind == 0 else h // 2)
             b = (h + 1 if kind == 0 else 2 + h % 2)
-            pair_fraction(
-                c[a],
-                c[b],
-                gaps[h],
-                previous[w, owners[a]],
-                previous[w, owners[b]],
-                gamma,
-                fraction,
-            )
+            fraction = pair_fraction(c[a], c[b], gaps[h], previous[w, owners[a]], previous[w, owners[b]], gamma)
             if c[a] < 0:
-                bounds[a] = min(bounds[a], fraction[0])
+                bounds[a] = min(bounds[a], fraction)
             if c[b] < 0:
-                bounds[b] = min(bounds[b], fraction[0])
-
+                bounds[b] = min(bounds[b], fraction)
 
 
 @cute.jit
 def _publish_factors(w, v, *, arg_body_factor: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_factors: cute.Tensor, arg_iteration_Next: cute.Tensor):
     n = cute.size(arg_integration_factors, mode=[1])
     if v < n:
-        arg_integration_factors[w, v] = arg_iteration_Next[
-            w,
-            (arg_candidates_I[w, cutlass.Int32(arg_candidates_I[w, Field.dat_group]) + v] if cutlass.Int32(arg_candidates_I[w, Field.dat_group]) != 0 else v),
-        ]
+        group = arg_candidates_I[w, Field.dat_group]
+        index = arg_candidates_I[w, group + v] if group != 0 else v
+        arg_integration_factors[w, v] = arg_iteration_Next[w, index]
     else:
         arg_body_factor[w, v - n] = arg_iteration_Next[w, v]
-
 
 
 @cute.jit
@@ -119,146 +92,91 @@ def _initialize_vertex(w, v, *, arg_candidates_ActiveCount: cute.Tensor, arg_int
         arg_candidates_ActiveCount[w] = 0
 
 
-
 @cute.jit
 def _plane_accept_point(w, v, analytic, plane_count: cutlass.Int32, bodies: cutlass.Int32, *, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Caps: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_plane_data_table: cute.Tensor):
     n = cute.size(arg_integration_factors, mode=[1])
-    I, F, D, Curve, Table = (
-        arg_candidates_I,
-        arg_integration_scalars,
-        arg_integration_displacement,
-        arg_body_curve,
-        arg_plane_data_table,
-    )
-    Caps, Next, planes = arg_iteration_Caps, arg_iteration_Next, plane_count
-    Pose = arg_body_anchor if analytic else None
-    Motion = arg_body_motion if analytic else None
-    integers = view(I, (cute.size(I, mode=[1]),), offset=w * cute.size(I, mode=[1]), dtype=cutlass.Int32)
-    scalars = view(F, (cute.size(F, mode=[1]),), offset=w * cute.size(F, mode=[1]), dtype=cutlass.Float32)
-
-    enabled = cutlass.Boolean(False)
+    I = leading_slice(arg_candidates_I, w)
+    F = leading_slice(arg_integration_scalars, w)
     if v < n:
-        enabled = (integers[Field.rigid_dat_disabled] == 0
-                   or bodies == 0 or v < integers[Field.soft_vertex_count])
-        mask = cutlass.Int32(integers[Field.collision_vertex_mask])
+        enabled = I[Field.rigid_dat_disabled] == 0 or bodies == 0 or v < I[Field.soft_vertex_count]
+        mask = I[Field.collision_vertex_mask]
         if mask != 0:
-            enabled = enabled and integers[mask + v] != 0
-    if enabled:
-        index = cutlass.Int32(v)
-        if integers[Field.dat_group] != 0:
-            index = integers[integers[Field.dat_group] + v]
-        rigid = cutlass.Boolean(False)
-        if bodies > 0:
-            owner = integers[integers[Field.vertex_body] + v]
-            if owner >= 0:
-                index = n + owner
-                rigid = True
-        cap = cutlass.Float32(1)
-        for plane in cutlass.range(planes):
+            enabled = enabled and I[mask + v] != 0
+        if enabled:
+            index = _unknown(I, v, arg_integration_factors, arg_iteration_Next)
+            rigid = index >= n
             shape = cutlass.Int32(-1)
-            if Pose is not None:
-                shape = vertex_shape(integers, v)
-            t = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
-            if cutlass.const_expr(Pose is not None):
-                if shape >= 0:
-                    meta = integers[Field.shape_geometry]
-                    shape_state = ShapeStateData.from_packed(
-                        integers,
-                        scalars,
-                        meta,
-                        Pose,
-                        motion=Motion,
-                        shapes=True,
-                        data=True,
-                        vertices=True,
-                        radii=True,
-                    )
-                    normal, negative, origin, point = local_arrays(4, (3,), cutlass.Float32)
-                    coefficient = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
-                    for k in cutlass.range_constexpr(3):
-                        normal[k] = Table[w, plane, k]
-                        negative[k] = -normal[k]
-                        origin[k] = 0.0
-                    rigid_support(shape_state, w, shape, negative, origin, point)
-                    shape_direction(shape_state, w, shape, normal, coefficient)
-                    gap = cutlass.Float32(-cutlass.Float32(Table[w, plane, 7]) - scalars[integers[Field.collision_thickness] + v])
-                    scale = cutlass.Float32(scalars[integers[Field.length_scale]])
-                    for k in cutlass.range_constexpr(3):
-                        gap = cute.math.fma(
-                            normal[k], point[k], gap, rounding=cute.math.RoundingMode.DOWN
-                        )
-                        scale = max(scale, abs(cutlass.Float32(point[k])))
-                    curve_fraction(
-                        -coefficient[0],
-                        0.0,
-                        max(
-                            0.0, cute.math.fma(-8e-7, scale, gap, rounding=cute.math.RoundingMode.DOWN)
-                        ),
-                        scalars[integers[Field.dat_gamma]],
-                        t,
-                    )
-            if shape < 0:
-                budget = cutlass.Float32(-cutlass.Float32(Table[w, plane, 7]) - scalars[integers[Field.collision_thickness] + v])
-                closing = cutlass.Float32(0)
-                curvature = cutlass.Float32(0)
-                if bodies > 0:
+            if cutlass.const_expr(analytic):
+                shape = vertex_shape(I, v)
+            cap = cutlass.Float32(1)
+            for plane in cutlass.range(plane_count):
+                normal = leading_slice(leading_slice(arg_plane_data_table, w), plane)
+                budget = -normal[7] - F[I[Field.collision_thickness] + v]
+                closing, curvature = cutlass.Float32(0), cutlass.Float32(0)
+                if cutlass.const_expr(analytic):
+                    if shape >= 0:
+                        state = ShapeStateData.from_packed(I, F, arg_body_anchor, motion=arg_body_motion)
+                        negative, origin, point = local_arrays(3)
+                        for k in cutlass.range_constexpr(3):
+                            negative[k], origin[k] = -normal[k], 0.0
+                        rigid_support(state, w, shape, negative, origin, point)
+                        closing = -shape_direction(state, w, shape, normal)
+                        scale = F[I[Field.length_scale]]
+                        for k in cutlass.range_constexpr(3):
+                            budget = cute.math.fma(normal[k], point[k], budget, rounding=cute.math.RoundingMode.DOWN)
+                            scale = max(scale, abs(point[k]))
+                        budget = max(0.0, cute.math.fma(-8e-7, scale, budget, rounding=cute.math.RoundingMode.DOWN))
+                if shape < 0:
                     if rigid:
-                        curvature = Curve[w, v, 3]
-                for k in cutlass.range_constexpr(3):
-                    budget = cute.math.fma(
-                        Table[w, plane, k],
-                        scalars[integers[Field.reference] + 3 * v + k],
-                        budget,
-                        rounding=cute.math.RoundingMode.DOWN,
-                    )
-                    velocity = cutlass.Float32(D[w, v, k])
-                    if bodies > 0:
-                        if rigid:
-                            velocity = Curve[w, v, k]
-                    closing = cute.math.fma(
-                        -cutlass.Float32(Table[w, plane, k]), velocity, closing, rounding=cute.math.RoundingMode.UP
-                    )
-                curve_fraction(
-                    cutlass.Float32(closing),
-                    curvature,
-                    cutlass.Float32(budget),
-                    scalars[integers[Field.dat_gamma]],
-                    t,
-                )
-            cap = min(cap, t[0])
-        cute.arch.atomic_fmin(Caps.iterator + (w) * cute.get(Caps.stride, mode=[0]) + (index) * cute.get(Caps.stride, mode=[1]), cap)
-        cute.arch.atomic_fmin(Next.iterator + (w) * cute.get(Next.stride, mode=[0]) + (index) * cute.get(Next.stride, mode=[1]), cap)
-
+                        curvature = arg_body_curve[w, v, 3]
+                    for k in cutlass.range_constexpr(3):
+                        x = F[I[Field.reference] + 3 * v + k]
+                        velocity = arg_body_curve[w, v, k] if rigid else arg_integration_displacement[w, v, k]
+                        budget = cute.math.fma(normal[k], x, budget, rounding=cute.math.RoundingMode.DOWN)
+                        closing = cute.math.fma(-normal[k], velocity, closing, rounding=cute.math.RoundingMode.UP)
+                fraction, = local_arrays(1, (1,))
+                curve_fraction(closing, curvature, budget, F[I[Field.dat_gamma]], fraction)
+                cap = min(cap, fraction[0])
+            cute.arch.atomic_fmin(element_ptr(arg_iteration_Caps, w, index), cap)
+            cute.arch.atomic_fmin(element_ptr(arg_iteration_Next, w, index), cap)
 
 
 @cute.jit
-def _accept(world, pair, changed, *, arg_candidates_I: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor):
-    w = world
-    I = leading_slice(arg_candidates_I, w)
+def _publish_pair(w, row, pair, integers, scalars, coefficients, active, count, previous, accepted):
+    """Store the row once and index pairs that limit the initial motion."""
+    I = leading_slice(integers, w)
+    base = I[Field.dat_candidates] + 5 * row
+    I[base] = pair.kind
+    for h in cutlass.range_constexpr(4):
+        I[base + 1 + h] = pair.ids[h]
+        coefficients[w, row, h] = pair.gaps[h]
+        coefficients[w, row, 4 + h] = pair.coefficients[h]
     owners = pair.owners
     enabled = cutlass.Boolean(True)
     if I[Field.rigid_dat_disabled] != 0:
         for h in cutlass.range_constexpr(4):
             if owners[h] >= I[Field.vertex_count]:
                 enabled = False
-    changed[0] = False
     if enabled:
-        bounds = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
-        _pair_bounds(w, pair, bounds, arg_candidates_I=arg_candidates_I, arg_integration_scalars=arg_integration_scalars, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous)
+        bounds, = local_arrays(1, (4,))
+        _pair_bounds(w, pair, bounds, integers, scalars, previous)
+        changed = cutlass.Boolean(False)
         for h in cutlass.range_constexpr(4):
             if bounds[h] < 1.0:
-                changed[0] = True
-                cute.arch.atomic_fmin(arg_iteration_Next.iterator + (w) * cute.get(arg_iteration_Next.stride, mode=[0]) + (owners[h]) * cute.get(arg_iteration_Next.stride, mode=[1]), bounds[h])
-
+                changed = True
+                cute.arch.atomic_fmin(element_ptr(accepted, w, owners[h]), bounds[h])
+        if changed:
+            slot = cute.arch.atomic_add(element_ptr(count, w), cutlass.Int32(1))
+            active[w, slot] = row
 
 
 @cute.jit
-def _direction(world, pair, *, arg_body_curve: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_iteration_Previous: cute.Tensor):
+def _direction(world, pair, arg_body_curve: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_iteration_Previous: cute.Tensor):
     w = world
     n = cute.size(arg_integration_displacement, mode=[1])
     bodies = cute.size(arg_iteration_Previous, mode=[1]) - n
     kind, ids, owners = pair.kind, pair.ids, pair.owners
-    normal, c = pair.normal, pair.coefficients
+    normal, c = pair.geometry, pair.coefficients
     D, Curve = arg_integration_displacement, arg_body_curve
     for h in cutlass.range_constexpr(4):
         sign = (1.0 if (h == 0 if kind == 0 else h < 2) else -1.0)
@@ -285,133 +203,82 @@ def _direction(world, pair, *, arg_body_curve: cute.Tensor, arg_integration_disp
         c[h] = value
 
 
+@cute.jit
+def _project_pair(I, F, ids, normal, a, b, thickness):
+    u, v = ids[a], ids[b]
+    distance = cutlass.Float32(0)
+    if cutlass.const_expr(thickness):
+        offset = I[Field.collision_thickness]
+        distance = -F[offset + u] - F[offset + v]
+    scale = F[I[Field.length_scale]]
+    for k in cutlass.range_constexpr(3):
+        x = F[I[Field.reference] + 3 * u + k]
+        y = F[I[Field.reference] + 3 * v + k]
+        scale = max(scale, max(abs(x), abs(y)))
+        distance = cute.math.fma(normal[k], x, distance, rounding=cute.math.RoundingMode.DOWN)
+        distance = cute.math.fma(-normal[k], y, distance, rounding=cute.math.RoundingMode.DOWN)
+    return distance, scale
+
 
 @cute.jit
-def _prepare_geometry(world, pair, e, *, arg_body_curve: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Previous: cute.Tensor):
-    w = world
-    I = leading_slice(arg_candidates_I, w)
-    F = leading_slice(arg_integration_scalars, w)
-    Geometry = arg_candidates_Geometry
+def _reference_points(I, F, ids, centered: cutlass.Constexpr):
+    a, b, c, d, origin = local_arrays(5)
+    base = I[Field.reference]
+    for k in cutlass.range_constexpr(3):
+        origin[k] = F[base + 3 * ids[0] + k] if centered else 0.0
+        for h in cutlass.range_constexpr(4):
+            (a, b, c, d)[h][k] = F[base + 3 * ids[h] + k] - origin[k]
+    return a, b, c, d, origin
+
+
+@cute.jit
+def _prepare_geometry(w, pair, curve, integers, displacement, scalars, status, previous):
+    I, F = leading_slice(integers, w), leading_slice(scalars, w)
     kind, ids = pair.kind, pair.ids
-    normal, c, gaps = pair.normal, pair.coefficients, pair.gaps
-    _direction(world, pair, arg_body_curve=arg_body_curve, arg_integration_displacement=arg_integration_displacement, arg_iteration_Previous=arg_iteration_Previous)
-    unrestricted = cutlass.Boolean((normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
-        >= 0.5)
+    normal, c, gaps = pair.geometry, pair.coefficients, pair.gaps
+    _direction(w, pair, curve, displacement, previous)
+    projected, scales = local_arrays(2, (4,))
+    length2 = dot(normal, normal)
+    unrestricted, repair = length2 >= 0.5, length2 < 0.5
+    gamma = F[I[Field.dat_gamma]]
     for k in cutlass.range_constexpr(3):
         unrestricted = unrestricted and cute.math.isfinite(normal[k])
     for h in cutlass.range_constexpr(4):
-        a = (0 if kind == 0 else h // 2)
-        b = (min(h + 1, 3) if kind == 0 else 2 + h % 2)
-        gaps[h] = -F[I[Field.collision_thickness] + ids[a]] - F[I[Field.collision_thickness] + ids[b]]
-        publication_scale = cutlass.Float32(F[I[Field.length_scale]])
-        for k in cutlass.range_constexpr(3):
-            publication_scale = max(
-                publication_scale,
-                max(
-                    abs(F[I[Field.reference] + 3 * ids[a] + k]),
-                    abs(F[I[Field.reference] + 3 * ids[b] + k]),
-                ),
-            )
-            gaps[h] = cute.math.fma(
-                normal[k],
-                F[I[Field.reference] + 3 * ids[a] + k],
-                gaps[h],
-                rounding=cute.math.RoundingMode.DOWN,
-            )
-            gaps[h] = cute.math.fma(
-                -normal[k],
-                F[I[Field.reference] + 3 * ids[b] + k],
-                gaps[h],
-                rounding=cute.math.RoundingMode.DOWN,
-            )
-            # Preserve a positive separation through FP32 anchor publication.
-        if (
-            cute.math.mul(gaps[h], 1.0 - F[I[Field.dat_gamma]], rounding=cute.math.RoundingMode.DOWN)
-            < 8e-7 * publication_scale
-        ):
-            gaps[h] = cute.math.add(
-                gaps[h], -(8e-7 * publication_scale), rounding=cute.math.RoundingMode.DOWN
-            )
-        closing = cute.math.add(
-            max(-c[a], 0.0), max(-c[b], 0.0), rounding=cute.math.RoundingMode.UP
-        )
-        budget = cute.math.mul(F[I[Field.dat_gamma]], gaps[h], rounding=cute.math.RoundingMode.DOWN)
-        unrestricted = (
-            unrestricted
-            and gaps[h] >= 0
-            and budget >= closing
-            and cute.math.isfinite(gaps[h])
-            and cute.math.isfinite(c[h])
-        )
+        a, b = (0 if kind == 0 else h // 2), (min(h + 1, 3) if kind == 0 else 2 + h % 2)
+        gap, scale = _project_pair(I, F, ids, normal, a, b, True)
+        projected[h], scales[h] = gap, scale
+        repair = repair or gap < 0
+        # Reserve the rounding margin only for publication, never for the repair test.
+        if cute.math.mul(gap, 1.0 - gamma, rounding=cute.math.RoundingMode.DOWN) < 8e-7 * scale:
+            gap = cute.math.add(gap, -8e-7 * scale, rounding=cute.math.RoundingMode.DOWN)
+        gaps[h] = gap
+        closing = cute.math.add(max(-c[a], 0.0), max(-c[b], 0.0), rounding=cute.math.RoundingMode.UP)
+        budget = cute.math.mul(gamma, gap, rounding=cute.math.RoundingMode.DOWN)
+        unrestricted = (unrestricted and gap >= 0 and budget >= closing
+                        and cute.math.isfinite(gap) and cute.math.isfinite(c[h]))
     if not unrestricted:
-        projected, scales = local_arrays(2, (4,))
-        repair = cutlass.Boolean((
-                normal[0] * normal[0]
-                + normal[1] * normal[1]
-                + normal[2] * normal[2]
-            )
-            < 0.5)
-        for h in cutlass.range_constexpr(4):
-            a = (0 if kind == 0 else h // 2)
-            b = (min(h + 1, 3) if kind == 0 else 2 + h % 2)
-            projected[h] = -F[I[Field.collision_thickness] + ids[a]] - F[I[Field.collision_thickness] + ids[b]]
-            scales[h] = cutlass.Float32(F[I[Field.length_scale]])
-            for k in cutlass.range_constexpr(3):
-                ra = cutlass.Float32(F[I[Field.reference] + 3 * ids[a] + k])
-                rb = cutlass.Float32(F[I[Field.reference] + 3 * ids[b] + k])
-                projected[h] = cute.math.fma(
-                    normal[k], ra, projected[h], rounding=cute.math.RoundingMode.DOWN
-                )
-                projected[h] = cute.math.fma(
-                    -normal[k], rb, projected[h], rounding=cute.math.RoundingMode.DOWN
-                )
-                scales[h] = max(scales[h], max(abs(ra), abs(rb)))
-            if projected[h] < 0:
-                repair = True
         if repair:
-            p0, p1, p2, p3, nearest, sep = local_arrays(6, (3,), cutlass.Float32)
-            st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
-            bary = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-            u, v, offset = local_arrays(3, (3,), cutlass.Float32)
-            for k in cutlass.range_constexpr(3):
-                origin = cutlass.Float32(F[I[Field.reference] + 3 * ids[0] + k])
-                p0[k] = 0.0
-                p1[k] = cutlass.Float32(F[I[Field.reference] + 3 * ids[1] + k]) - origin
-                p2[k] = cutlass.Float32(F[I[Field.reference] + 3 * ids[2] + k]) - origin
-                p3[k] = cutlass.Float32(F[I[Field.reference] + 3 * ids[3] + k]) - origin
+            p0, p1, p2, p3, origin = _reference_points(I, F, ids, True)
+            nearest, sep, bary, u, v, offset = local_arrays(6)
+            st, = local_arrays(1, (2,))
             if kind == 0:
                 closest_triangle(p1, p2, p3, p0, nearest, cutlass.Float32, bary)
-                for k in cutlass.range_constexpr(3):
-                    sep[k] = -nearest[k]
-                if bary[0] > 0 and bary[1] > 0 and bary[2] > 0:
+                sep.store(-nearest.load())
+                use_a, use_b, use_c = bary[0] > 0, bary[1] > 0, bary[2] > 0
+                if use_a and use_b and use_c:
                     for k in cutlass.range_constexpr(3):
                         u[k], v[k], offset[k] = p2[k] - p1[k], p3[k] - p1[k], -p1[k]
                     interior_separation(u, v, offset, sep)
-                elif bary[0] > 0 and bary[2] > 0:
+                elif (use_a and use_b) or (use_a and use_c) or (use_b and use_c):
                     for k in cutlass.range_constexpr(3):
-                        u[k], offset[k] = p3[k] - p1[k], -p1[k]
-                    edge_separation(u, offset, sep)
-                elif bary[0] > 0 and bary[1] > 0:
-                    for k in cutlass.range_constexpr(3):
-                        u[k], offset[k] = p2[k] - p1[k], -p1[k]
-                    edge_separation(u, offset, sep)
-                elif bary[1] > 0 and bary[2] > 0:
-                    for k in cutlass.range_constexpr(3):
-                        u[k], offset[k] = p3[k] - p2[k], -p2[k]
+                        start = p1[k] if use_a else p2[k]
+                        u[k], offset[k] = (p3[k] if use_c else p2[k]) - start, -start
                     edge_separation(u, offset, sep)
             else:
-                edge_st(
-                    p0,
-                    p1,
-                    p2,
-                    p3,
-                    st,
-                    1e-24 * F[I[Field.length_scale]] * F[I[Field.length_scale]],
-                    cutlass.Float32,
-                )
-                for k in cutlass.range_constexpr(3):
-                    nearest[k] = p2[k] + st[1] * (p3[k] - p2[k])
-                    sep[k] = st[0] * p1[k] - nearest[k]
+                scale = F[I[Field.length_scale]]
+                edge_st(p0, p1, p2, p3, st, 1e-24 * scale * scale, cutlass.Float32)
+                nearest.store(p2.load() + (p3.load() - p2.load()) * st[1])
+                sep.store(p1.load() * st[0] - nearest.load())
                 if st[0] > 0 and st[0] < 1 and st[1] > 0 and st[1] < 1:
                     for k in cutlass.range_constexpr(3):
                         u[k], v[k], offset[k] = p1[k], p3[k] - p2[k], -p2[k]
@@ -426,67 +293,33 @@ def _prepare_geometry(world, pair, e, *, arg_body_curve: cute.Tensor, arg_candid
                         u[k] = p3[k] - p2[k]
                         offset[k] = (p0[k] if st[0] == 0 else p1[k]) - p2[k]
                     edge_separation(u, offset, sep)
-            length = cute.math.sqrt(sep[0] * sep[0] + sep[1] * sep[1] + sep[2] * sep[2])
+            length = norm(sep)
             valid_length = cutlass.Boolean(length >= 1e-14 * F[I[Field.length_scale]])
             for k in cutlass.range_constexpr(3):
                 normal[k] = cutlass.Float32(sep[k] / max(length, 1e-30))
-            if kind == 0:
-                invalid = cutlass.Boolean(not valid_length)
-                for h in cutlass.range_constexpr(3):
-                    projection = cutlass.Float32(0)
-                    for k in cutlass.range_constexpr(3):
-                        ra = F[I[Field.reference] + 3 * ids[0] + k]
-                        rb = F[I[Field.reference] + 3 * ids[h + 1] + k]
-                        projection = cute.math.fma(
-                            normal[k], ra, projection, rounding=cute.math.RoundingMode.DOWN
-                        )
-                        projection = cute.math.fma(
-                            -normal[k], rb, projection, rounding=cute.math.RoundingMode.DOWN
-                        )
-                    invalid = invalid or projection < -8e-7 * scales[h]
-                if invalid:
-                    face = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+            invalid = cutlass.Boolean(not valid_length)
+            for h in cutlass.range_constexpr(4):
+                if kind != 0 or h < 3:
+                    a, b = (0 if kind == 0 else h // 2), (min(h + 1, 3) if kind == 0 else 2 + h % 2)
+                    value, _ = _project_pair(I, F, ids, normal, a, b, False)
+                    invalid = invalid or value < -8e-7 * scales[h]
+            if invalid:
+                if kind == 0:
+                    face, = local_arrays(1, (3,), cutlass.Float32)
                     for k in cutlass.range_constexpr(3):
                         u[k] = p2[k] - p1[k]
                         v[k] = p3[k] - p1[k]
-                    for k in cutlass.range_constexpr(3):
-                        face[k] = (
-                            u[(k + 1) % 3] * v[(k + 2) % 3]
-                            - u[(k + 2) % 3] * v[(k + 1) % 3]
-                        )
-                    face_length = cute.math.sqrt(
-                        face[0] * face[0]
-                        + face[1] * face[1]
-                        + face[2] * face[2]
-                    )
-                    side_value = -(
-                        face[0] * p1[0] + face[1] * p1[1] + face[2] * p1[2]
-                    )
-                    if (
-                        face_length
-                        > 1e-14 * F[I[Field.length_scale]] * F[I[Field.length_scale]]
-                        and abs(side_value) > 0
-                    ):
+                    cross(u, v, face)
+                    face_length, side_value = norm(face), -dot(face, p1)
+                    scale = F[I[Field.length_scale]]
+                    if face_length > 1e-14 * scale * scale and abs(side_value) > 0:
                         valid_length = True
                         for k in cutlass.range_constexpr(3):
-                            normal[k] = (
-                                (face[k] if side_value >= 0 else -face[k])
-                                / face_length
-                            )
-            if kind == 1:
-                invalid = cutlass.Boolean(not valid_length)
-                for h in cutlass.range_constexpr(4):
-                    value = cutlass.Float32(0)
-                    for k in cutlass.range_constexpr(3):
-                        ra = F[I[Field.reference] + 3 * ids[h // 2] + k]
-                        rb = F[I[Field.reference] + 3 * ids[2 + h % 2] + k]
-                        value = cute.math.fma(normal[k], ra, value, rounding=cute.math.RoundingMode.DOWN)
-                        value = cute.math.fma(-normal[k], rb, value, rounding=cute.math.RoundingMode.DOWN)
-                    invalid = invalid or value < -8e-7 * scales[h]
-                if invalid:
+                            normal[k] = (face[k] if side_value >= 0 else -face[k]) / face_length
+                else:
                     points = cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32)
-                    candidate = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-                    valid = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
+                    candidate, = local_arrays(1, (3,), cutlass.Float32)
+                    valid, = local_arrays(1, (1,), cutlass.Boolean)
                     for h in cutlass.range_constexpr(4):
                         for k in cutlass.range_constexpr(3):
                             points[h, k] = F[I[Field.reference] + 3 * ids[h] + k]
@@ -496,129 +329,58 @@ def _prepare_geometry(world, pair, e, *, arg_body_curve: cute.Tensor, arg_candid
                         for k in cutlass.range_constexpr(3):
                             normal[k] = candidate[k]
             for k in cutlass.range_constexpr(3):
-                Geometry[w, e, k] = normal[k]
-                Geometry[w, e, 3 + k] = cutlass.Float32(
-                    nearest[k] + cutlass.Float32(F[I[Field.reference] + 3 * ids[0] + k])
-                )
-                Geometry[w, e, 6 + k] = cutlass.Float32(sep[k])
+                pair.geometry[3 + k] = nearest[k] + origin[k]
+                pair.geometry[6 + k] = sep[k]
             if not valid_length:
-                cute.arch.atomic_or(arg_integration_status.iterator + (w) * cute.get(arg_integration_status.stride, mode=[0]) + (2) * cute.get(arg_integration_status.stride, mode=[1]), cutlass.Int32(32))
+                cute.arch.atomic_or(element_ptr(status, w, 2), cutlass.Int32(32))
         for k in cutlass.range_constexpr(3):
             if not cute.math.isfinite(normal[k]):
-                cute.arch.atomic_or(arg_integration_status.iterator + (w) * cute.get(arg_integration_status.stride, mode=[0]) + (2) * cute.get(arg_integration_status.stride, mode=[1]), cutlass.Int32(32))
-        _direction(world, pair, arg_body_curve=arg_body_curve, arg_integration_displacement=arg_integration_displacement, arg_iteration_Previous=arg_iteration_Previous)
+                cute.arch.atomic_or(element_ptr(status, w, 2), cutlass.Int32(32))
+        if repair:
+            _direction(w, pair, curve, displacement, previous)
         for h in cutlass.range_constexpr(4):
             a = (0 if kind == 0 else h // 2)
             b = (min(h + 1, 3) if kind == 0 else 2 + h % 2)
             value = cutlass.Float32(projected[h])
             if repair:
-                value = -F[I[Field.collision_thickness] + ids[a]] - F[I[Field.collision_thickness] + ids[b]]
-                for k in cutlass.range_constexpr(3):
-                    ra = cutlass.Float32(F[I[Field.reference] + 3 * ids[a] + k])
-                    rb = cutlass.Float32(F[I[Field.reference] + 3 * ids[b] + k])
-                    value = cute.math.fma(normal[k], ra, value, rounding=cute.math.RoundingMode.DOWN)
-                    value = cute.math.fma(-normal[k], rb, value, rounding=cute.math.RoundingMode.DOWN)
+                value, _ = _project_pair(I, F, ids, normal, a, b, True)
             if value < -8e-7 * scales[h]:
-                cute.arch.atomic_or(arg_integration_status.iterator + (w) * cute.get(arg_integration_status.stride, mode=[0]) + (2) * cute.get(arg_integration_status.stride, mode=[1]), cutlass.Int32(32))
+                cute.arch.atomic_or(element_ptr(status, w, 2), cutlass.Int32(32))
             if value * (1.0 - cutlass.Float32(F[I[Field.dat_gamma]])) < 8e-7 * scales[h]:
                 value = max(cutlass.Float32(0), value - 8e-7 * scales[h])
             gaps[h] = cutlass.Float32(value)
 
-    for h in cutlass.range_constexpr(4):
-        arg_candidates_Coefficients[w, e, h] = gaps[h]
-        arg_candidates_Coefficients[w, e, 4 + h] = c[h]
-
-
 
 @cute.jit
-def _reference(world, e, geometry, *, arg_candidates_I: cute.Tensor, arg_integration_scalars: cute.Tensor):
-    I = leading_slice(arg_candidates_I, world)
-    F = leading_slice(arg_integration_scalars, world)
-    r = cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32)
-    a, b, c, d, close, c1, c2, sep, normal, base = local_arrays(10, (3,), cutlass.Float32)
-    st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
-    for j in cutlass.range_constexpr(4):
-        v = I[I[Field.dat_candidates] + 5 * e + j + 1]
-        for k in cutlass.range_constexpr(3):
-            r[j, k] = F[I[Field.reference] + 3 * v + k]
-    for k in cutlass.range_constexpr(3):
-        a[k], b[k], c[k], d[k] = r[0, k], r[1, k], r[2, k], r[3, k]
-    if I[I[Field.dat_candidates] + 5 * e] == 0:
-        closest_triangle(b, c, d, a, close)
-        for k in cutlass.range_constexpr(3):
-            sep[k] = r[0, k] - close[k]
-        if norm(sep) < 1e-12:
-            for k in cutlass.range_constexpr(3):
-                normal[k] = 0.0
-                base[k] = r[0, k]
-        else:
-            unit(sep, normal)
-            for k in cutlass.range_constexpr(3):
-                base[k] = close[k]
+def _reference(I, F, kind, ids, geometry, centered: cutlass.Constexpr):
+    # Rigid contacts use a local origin to retain precision near the surface.
+    a, b, c, d, origin = _reference_points(I, F, ids, centered)
+    first, second, sep, normal = local_arrays(4)
+    st, = local_arrays(1, (2,))
+    if kind == 0:
+        closest_triangle(b, c, d, a, second)
+        first.store(a.load())
     else:
-        edge_st(a, b, c, d, st, epsilon=1e-6)
-        for k in cutlass.range_constexpr(3):
-            c1[k] = r[0, k] + (r[1, k] - r[0, k]) * st[0]
-            c2[k] = r[2, k] + (r[3, k] - r[2, k]) * st[1]
-            sep[k] = c1[k] - c2[k]
-        if norm(sep) < 1e-12:
+        edge_st(a, b, c, d, st, epsilon=0.0 if centered else 1e-6)
+        first.store(a.load() + (b.load() - a.load()) * st[0])
+        second.store(c.load() + (d.load() - c.load()) * st[1])
+    sep.store(first.load() - second.load())
+    length = norm(sep)
+    if cutlass.const_expr(centered):
+        inverse = cutlass.Float32(1.0) / max(length, cutlass.Float32(1e-30))
+        normal.store(sep.load() * inverse)
+    elif length < 1e-12:
+        if kind == 0:
+            for k in cutlass.range_constexpr(3):
+                normal[k], second[k] = 0.0, first[k]
+        else:
             robust_normal(a, b, c, d, normal)
-            for k in cutlass.range_constexpr(3):
-                base[k] = c1[k] * 0.5 + c2[k] * 0.5
-        else:
-            unit(sep, normal)
-            for k in cutlass.range_constexpr(3):
-                base[k] = c2[k]
-    for k in cutlass.range_constexpr(3):
-        geometry[k] = normal[k]
-        geometry[k + 3] = base[k]
-        geometry[k + 6] = sep[k]
-    geometry[9] = cutlass.Float32(norm(sep) < 1e-12)
-
-
-
-@cute.jit
-def _body_reference(world, e, geometry, *, arg_candidates_I: cute.Tensor, arg_integration_scalars: cute.Tensor):
-    I = leading_slice(arg_candidates_I, world)
-    F = leading_slice(arg_integration_scalars, world)
-    points = cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32)
-    a, b, c, d, first, second, sep = local_arrays(7)
-    st = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
-    origin = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-    for k in cutlass.range_constexpr(3):
-        origin[k] = F[
-            I[Field.reference] + 3 * I[I[Field.dat_candidates] + 5 * e + 1] + k
-        ]
-    for h in cutlass.range_constexpr(4):
-        vertex = I[I[Field.dat_candidates] + 5 * e + h + 1]
-        for k in cutlass.range_constexpr(3):
-            points[h, k] = F[I[Field.reference] + 3 * vertex + k] - origin[k]
-    for k in cutlass.range_constexpr(3):
-        a[k], b[k], c[k], d[k] = (
-            points[0, k],
-            points[1, k],
-            points[2, k],
-            points[3, k],
-        )
-    if I[I[Field.dat_candidates] + 5 * e] == 0:
-        closest_triangle(b, c, d, a, second, dtype=cutlass.Float32)
-        for k in cutlass.range_constexpr(3):
-            first[k] = a[k]
+            second.store(first.load() * 0.5 + second.load() * 0.5)
     else:
-        edge_st(a, b, c, d, st, epsilon=0.0, dtype=cutlass.Float32)
-        for k in cutlass.range_constexpr(3):
-            first[k] = a[k] + st[0] * (b[k] - a[k])
-            second[k] = c[k] + st[1] * (d[k] - c[k])
+        unit(sep, normal)
     for k in cutlass.range_constexpr(3):
-        sep[k] = first[k] - second[k]
-    length = cute.math.sqrt(dot(sep, sep))
-    inverse_length = cutlass.Float32(cutlass.Float32(1.0) / max(length, cutlass.Float32(1e-30)))
-    for k in cutlass.range_constexpr(3):
-        geometry[k] = cutlass.Float32(sep[k] * inverse_length)
-        geometry[k + 3] = second[k] + origin[k]
-        geometry[k + 6] = cutlass.Float32(sep[k])
+        geometry[k], geometry[k + 3], geometry[k + 6] = normal[k], second[k] + origin[k], sep[k]
     geometry[9] = cutlass.Float32(length < 1e-12)
-
 
 
 @cute.jit
@@ -637,87 +399,40 @@ def _emit_pair(world, kind, left, right, analytic, predict: cutlass.Int32, *, ar
         _emit_primitive(world, left, right, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_Active=arg_candidates_Active, arg_candidates_ActiveCount=arg_candidates_ActiveCount, arg_candidates_Coefficients=arg_candidates_Coefficients, arg_candidates_Geometry=arg_candidates_Geometry, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_status=arg_integration_status, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous)
     else:
         cap = cute.size(arg_candidates_Geometry, mode=[1])
-        ids = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
-        x, lo, hi = local_arrays(3, (4, 3), cutlass.Float32)
-        radius = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
-        local_pair_radius(
-            kind,
-            left,
-            right,
-            I,
-            arg_search_data_search_motion,
-            world,
-            cutlass.Float32(arg_integration_settings[world, 1]),
-            radius,
-        )
-        ownership = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Int32)
-        valid = cutlass.Int32(_prepare_mesh(
-                world,
-                kind,
-                left,
-                right,
-                ids,
-                x,
-                lo,
-                hi,
-                ownership,
-                predict=predict, source_integers=arg_candidates_I, source_scalars=arg_integration_scalars, source_positions=arg_integration_positions))
-        for k in cutlass.range_constexpr(3):
-            gap = cutlass.Float32(0.0)
-            if kind == 0:
-                gap = max(
-                    lo[0, k] - max(hi[1, k], max(hi[2, k], hi[3, k])),
-                    min(lo[1, k], min(lo[2, k], lo[3, k])) - hi[0, k],
-                )
-            else:
-                gap = max(
-                    min(lo[0, k], lo[1, k]) - max(hi[2, k], hi[3, k]),
-                    min(lo[2, k], lo[3, k]) - max(hi[0, k], hi[1, k]),
-                )
-            if gap > radius[0]:
-                valid = 0
-        if valid != 0:
-            weights = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
-            normal = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-            distance = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
+        ids, = local_arrays(1, (4,), cutlass.Int32)
+        x, = local_arrays(1, (4, 3))
+        radius = local_pair_radius(kind, left, right, I, arg_search_data_search_motion, world,
+                                   cutlass.Float32(arg_integration_settings[world, 1]))
+        valid, soft_pair = _prepare_mesh(I, F, leading_slice(arg_integration_positions, world),
+                                    kind, left, right, ids, x, radius, predict)
+        if valid:
+            weights, = local_arrays(1, (4,), cutlass.Float32)
+            normal, = local_arrays(1, (3,), cutlass.Float32)
+            distance, = local_arrays(1, (1,), cutlass.Float32)
             pair_geometry(kind, x, weights, normal, distance, F[I[Field.dat_eps]])
-            if distance[0] < radius[0] or predict != 0:
-                row = cutlass.Int32(0)
-                reserved = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
-                warp_increment(count, 0, reserved)
-                row = reserved[0]
+            if distance[0] < radius or predict != 0:
+                row = warp_increment(count, 0)
                 if row < cap:
-                    I[I[Field.dat_candidates] + row * 5] = kind
-                    for h in cutlass.range_constexpr(4):
-                        I[I[Field.dat_candidates] + row * 5 + h + 1] = ids[h]
-                    prepared = cute.make_rmem_tensor(cute.make_layout((10,)), cutlass.Float32)
-                    if bodies > 0 and ownership[1] == 0:
-                        _body_reference(world, row, prepared, arg_candidates_I=arg_candidates_I, arg_integration_scalars=arg_integration_scalars)
+                    prepared, = local_arrays(1, (10,), cutlass.Float32)
+                    if bodies > 0 and soft_pair == 0:
+                        _reference(I, F, kind, ids, prepared, True)
                     else:
-                        _reference(world, row, prepared, arg_candidates_I=arg_candidates_I, arg_integration_scalars=arg_integration_scalars)
-                    for component in cutlass.range_constexpr(10):
-                        arg_candidates_Geometry[world, row, component] = prepared[
-                            component
-                        ]
-                    owners = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+                        _reference(I, F, kind, ids, prepared, False)
+                    owners, = local_arrays(1, (4,), cutlass.Int32)
                     c, gaps = local_arrays(2, (4,))
-                    normal_ref = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
                     for h in cutlass.range_constexpr(4):
-                        idx = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
-                        _unknown(world, ids[h], idx, arg_candidates_I=arg_candidates_I, arg_integration_factors=arg_integration_factors, arg_iteration_Next=arg_iteration_Next)
-                        owners[h] = idx[0]
-                    for k in cutlass.range_constexpr(3):
-                        normal_ref[k] = prepared[k]
-                    pair = DATPairData(kind, c, gaps, owners, ids, normal_ref)
-                    _prepare_geometry(world, pair, row, arg_body_curve=arg_body_curve, arg_candidates_Coefficients=arg_candidates_Coefficients, arg_candidates_Geometry=arg_candidates_Geometry, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_scalars=arg_integration_scalars, arg_integration_status=arg_integration_status, arg_iteration_Previous=arg_iteration_Previous)
-                    changed = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
-                    _accept(world, pair, changed, arg_candidates_I=arg_candidates_I, arg_integration_scalars=arg_integration_scalars, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous)
-                    if changed[0]:
-                        active_row = cute.arch.atomic_add(arg_candidates_ActiveCount.iterator + (world) * cute.get(arg_candidates_ActiveCount.stride, mode=[0]), cutlass.Int32(1))
-                        arg_candidates_Active[world, active_row] = row
+                        owners[h] = _unknown(I, ids[h], arg_integration_factors, arg_iteration_Next)
+                    # The first three entries are the normal. Repair the record before its only store.
+                    pair = DATPairData(kind, c, gaps, owners, ids, prepared)
+                    _prepare_geometry(world, pair, arg_body_curve, arg_candidates_I, arg_integration_displacement,
+                                      arg_integration_scalars, arg_integration_status, arg_iteration_Previous)
+                    for k in cutlass.range_constexpr(10):
+                        arg_candidates_Geometry[world, row, k] = prepared[k]
+                    _publish_pair(world, row, pair, arg_candidates_I, arg_integration_scalars,
+                                  arg_candidates_Coefficients, arg_candidates_Active, arg_candidates_ActiveCount,
+                                  arg_iteration_Previous, arg_iteration_Next)
                 else:
-                    cute.arch.atomic_or(count.iterator + (2) * cute.get(count.stride, mode=[0]), cutlass.Int32(1))
-
+                    cute.arch.atomic_or(element_ptr(count, 2), cutlass.Int32(1))
 
 
 @cute.jit
@@ -729,48 +444,25 @@ def _primitive_coefficients(world, a, b, normal, ids, owners, c, gaps, valid, ki
     BodyPose, BodyMotion = arg_body_anchor, arg_body_motion
     D, Curve = arg_integration_displacement, arg_body_curve
     meta = I[Field.shape_geometry]
-    Pose = view(
-        BodyPose,
-        (1, cute.size(BodyPose, mode=[1]), cute.size(BodyPose, mode=[2])),
-        offset=w * cute.size(BodyPose, mode=[1]) * cute.size(BodyPose, mode=[2]),
-        dtype=cutlass.Float32,
-    )
-    Motion = view(
-        BodyMotion,
-        (1, cute.size(BodyMotion, mode=[1]), cute.size(BodyMotion, mode=[2])),
-        offset=w * cute.size(BodyMotion, mode=[1]) * cute.size(BodyMotion, mode=[2]),
-        dtype=cutlass.Float32,
-    )
-    shape_state = ShapeStateData.from_packed(
-        I,
-        F,
-        meta,
-        Pose,
-        motion=Motion,
-        shapes=True,
-        data=True,
-        vertices=True,
-        radii=True,
-    )
+    Pose, Motion = world_block(BodyPose, w), world_block(BodyMotion, w)
+    shape_state = ShapeStateData.from_packed(I, F, Pose, motion=Motion)
     Shapes = shape_state.shapes
     origin, neg, pa, pb = local_arrays(4, (3,), cutlass.Float32)
-    coefficient = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
     for k in cutlass.range_constexpr(3):
         origin[k] = Pose[0, Shapes[a, 1], k]
         neg[k] = -normal[k]
         pb[k] = cutlass.Float32(0.0)
     rigid_support(shape_state, 0, a, neg, origin, pa)
-    shape_direction(shape_state, 0, a, normal, coefficient)
     ids[0] = I[I[meta + S.proxies] + a]
-    c[0] = coefficient[0]
+    c[0] = shape_direction(shape_state, 0, a, normal)
     kind[0] = 0
     if b >= 0:
         kind[0] = 1
         ids[1], c[1] = ids[0], c[0]
         ids[2] = I[I[meta + S.proxies] + b]
         ids[3] = ids[2]
-        shape_direction(shape_state, 0, b, neg, coefficient)
-        c[2], c[3] = coefficient[0], coefficient[0]
+        coefficient = shape_direction(shape_state, 0, b, neg)
+        c[2], c[3] = coefficient, coefficient
         rigid_support(shape_state, 0, b, normal, origin, pb)
     else:
         for h in cutlass.range_constexpr(3):
@@ -829,23 +521,20 @@ def _primitive_coefficients(world, a, b, normal, ids, owners, c, gaps, valid, ki
             and abs(c[h]) < cutlass.Float32(float("inf"))
         )
         gaps[h] = max(0.0, cute.math.fma(-8e-7, scale, gap, rounding=cute.math.RoundingMode.DOWN))
-        owner = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
-        _unknown(w, ids[h], owner, arg_candidates_I=arg_candidates_I, arg_integration_factors=arg_integration_factors, arg_iteration_Next=arg_iteration_Next)
-        owners[h] = owner[0]
-
+        owners[h] = _unknown(I, ids[h], arg_integration_factors, arg_iteration_Next)
 
 
 @cute.jit
 def _emit_primitive(world, left, right, *, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor):
     I = leading_slice(arg_candidates_I, world)
     count = leading_slice(arg_integration_status, world)
-    pair = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Int32)
+    pair, = local_arrays(1, (2,), cutlass.Int32)
     primitive_pair(I, left, right, pair)
-    weights = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
-    normal = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-    distance = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
+    weights, = local_arrays(1, (4,), cutlass.Float32)
+    normal, = local_arrays(1, (3,), cutlass.Float32)
+    distance, = local_arrays(1, (1,), cutlass.Float32)
     points = cute.make_rmem_tensor(cute.make_layout((4, 3)), cutlass.Float32)
-    status = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
+    status, = local_arrays(1, (1,), cutlass.Int32)
     _primitive_distance(
         world,
         pair[0],
@@ -854,8 +543,8 @@ def _emit_primitive(world, left, right, *, arg_body_anchor: cute.Tensor, arg_bod
     ids, owners = local_arrays(2, (4,), cutlass.Int32)
     c, gaps = local_arrays(2, (4,))
     support = cute.make_rmem_tensor(cute.make_layout((2, 3)), cutlass.Float32)
-    valid = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
-    kind = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
+    valid, = local_arrays(1, (1,), cutlass.Boolean)
+    kind, = local_arrays(1, (1,), cutlass.Int32)
     valid[0] = status[0] == 1
     if valid[0]:
         _primitive_coefficients(
@@ -870,31 +559,20 @@ def _emit_primitive(world, left, right, *, arg_body_anchor: cute.Tensor, arg_bod
             valid,
             kind, support, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_iteration_Next=arg_iteration_Next)
     if not valid[0]:
-        cute.arch.atomic_or(count.iterator + (2) * cute.get(count.stride, mode=[0]), cutlass.Int32(32))
+        cute.arch.atomic_or(element_ptr(count, 2), cutlass.Int32(32))
     else:
-        row = cute.arch.atomic_add(count.iterator + (0) * cute.get(count.stride, mode=[0]), cutlass.Int32(1))
+        row = cute.arch.atomic_add(element_ptr(count, 0), cutlass.Int32(1))
         if row < cute.size(arg_candidates_Geometry, mode=[1]):
-            I[I[Field.dat_candidates] + 5 * row] = kind[0]
             for k in cutlass.range_constexpr(3):
                 arg_candidates_Geometry[world, row, k] = normal[k]
                 arg_candidates_Geometry[world, row, 3 + k] = support[0, k]
                 arg_candidates_Geometry[world, row, 6 + k] = support[1, k]
             arg_candidates_Geometry[world, row, 9] = cutlass.Float32(0.0)
-            for h in cutlass.range_constexpr(4):
-                I[I[Field.dat_candidates] + 5 * row + 1 + h] = ids[h]
-                arg_candidates_Coefficients[world, row, h] = gaps[h]
-                arg_candidates_Coefficients[world, row, 4 + h] = c[h]
-            changed = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Boolean)
-            pair_kind = kind[0]
-            _accept(world, DATPairData(pair_kind, c, gaps, owners), changed, arg_candidates_I=arg_candidates_I, arg_integration_scalars=arg_integration_scalars, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous)
-            if changed[0]:
-                active_row = cute.arch.atomic_add(arg_candidates_ActiveCount.iterator + (world) * cute.get(arg_candidates_ActiveCount.stride, mode=[0]), cutlass.Int32(1))
-                arg_candidates_Active[world, active_row] = row
+            _publish_pair(world, row, DATPairData(kind[0], c, gaps, owners, ids), arg_candidates_I,
+                          arg_integration_scalars, arg_candidates_Coefficients, arg_candidates_Active,
+                          arg_candidates_ActiveCount, arg_iteration_Previous, arg_iteration_Next)
         else:
-            cute.arch.atomic_or(count.iterator + (2) * cute.get(count.stride, mode=[0]), cutlass.Int32(1))
-
-
-
+            cute.arch.atomic_or(element_ptr(count, 2), cutlass.Int32(1))
 
 
 @cute.kernel
@@ -906,17 +584,7 @@ def _publish(arg_body_factor: cute.Tensor, arg_candidates_I: cute.Tensor, arg_in
         _publish_factors(w, v, arg_body_factor=arg_body_factor, arg_candidates_I=arg_candidates_I, arg_integration_factors=arg_integration_factors, arg_iteration_Next=arg_iteration_Next)
 
 
-
-@variants(())
-@cute.jit
-def publish(
-    arg_body_factor: cute.Tensor,
-    arg_candidates_I: cute.Tensor,
-    arg_integration_factors: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    _publish(arg_body_factor, arg_candidates_I, arg_integration_factors, arg_iteration_Next).launch(grid=[cute.ceil_div(cute.size(arg_iteration_Next, mode=[1]), 128), cute.size(arg_iteration_Next, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+publish = batched_kernel(_publish, "arg_iteration_Next")
 
 @cute.kernel
 def _header(arg_candidates_I: cute.Tensor, arg_integration_status: cute.Tensor, capacity: cutlass.Int32):
@@ -926,16 +594,7 @@ def _header(arg_candidates_I: cute.Tensor, arg_integration_status: cute.Tensor, 
     )
 
 
-
-@variants(())
-@cute.jit
-def header(
-    arg_candidates_I: cute.Tensor,
-    arg_integration_status: cute.Tensor,
-    capacity: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _header(arg_candidates_I, arg_integration_status, capacity).launch(grid=[cute.size(arg_candidates_I, mode=[0]), 1, 1], block=[1, 1, 1], stream=stream)
+header = batched_kernel(_header, "arg_candidates_I", tile=None, threads=1)
 
 @cute.kernel
 def _initialize_dat(arg_candidates_ActiveCount: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Caps: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_Sizes: cute.Tensor):
@@ -945,21 +604,7 @@ def _initialize_dat(arg_candidates_ActiveCount: cute.Tensor, arg_integration_int
     _initialize_vertex(w, v, arg_candidates_ActiveCount=arg_candidates_ActiveCount, arg_integration_integers=arg_integration_integers, arg_integration_status=arg_integration_status, arg_iteration_Caps=arg_iteration_Caps, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous, arg_search_data_Sizes=arg_search_data_Sizes)
 
 
-
-
-@variants(())
-@cute.jit
-def initialize_dat(
-    arg_candidates_ActiveCount: cute.Tensor,
-    arg_integration_integers: cute.Tensor,
-    arg_integration_status: cute.Tensor,
-    arg_iteration_Caps: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    arg_iteration_Previous: cute.Tensor,
-    arg_search_data_Sizes: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    _initialize_dat(arg_candidates_ActiveCount, arg_integration_integers, arg_integration_status, arg_iteration_Caps, arg_iteration_Next, arg_iteration_Previous, arg_search_data_Sizes).launch(grid=[cute.ceil_div(cute.size(arg_iteration_Next, mode=[1]), 128), cute.size(arg_iteration_Next, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+initialize_dat = batched_kernel(_initialize_dat, "arg_iteration_Next")
 
 @cute.kernel
 def _initialize_refinement(arg_Counts: cute.Tensor, arg_Cursor: cute.Tensor, arg_Dirty: cute.Tensor, arg_Offsets: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor):
@@ -976,191 +621,95 @@ def _initialize_refinement(arg_Counts: cute.Tensor, arg_Cursor: cute.Tensor, arg
         arg_Offsets[w, 0] = 0
 
 
-
-@variants(())
-@cute.jit
-def initialize_refinement(
-    arg_Counts: cute.Tensor,
-    arg_Cursor: cute.Tensor,
-    arg_Dirty: cute.Tensor,
-    arg_Offsets: cute.Tensor,
-    arg_candidates_Active: cute.Tensor,
-    arg_candidates_I: cute.Tensor,
-    arg_integration_status: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    _initialize_refinement(arg_Counts, arg_Cursor, arg_Dirty, arg_Offsets, arg_candidates_Active, arg_candidates_I, arg_integration_status, arg_iteration_Next).launch(grid=[cute.ceil_div(cute.size(arg_iteration_Next, mode=[1]), 128), cute.size(arg_iteration_Next, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+initialize_refinement = batched_kernel(_initialize_refinement, "arg_iteration_Next")
 
 @cute.kernel
 def _index(arg_Counts: cute.Tensor, arg_Kind: cute.Tensor, arg_Owners: cute.Tensor, arg_Values: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_factors: cute.Tensor, arg_iteration_Next: cute.Tensor, jobs: cutlass.Int32):
-
-    block = cute.arch.block_idx()[0]
-    w = cute.arch.block_idx()[1]
-    integers = view(
-        arg_candidates_I,
-        (cute.size(arg_candidates_I, mode=[1]),),
-        offset=w * cute.size(arg_candidates_I, mode=[1]),
-    )
-    for step in cutlass.range(
-        cute.ceil_div(cutlass.Int32(arg_candidates_ActiveCount[w]), jobs * 128)
-    ):
-        row = (step * jobs + block) * 128 + cute.arch.thread_idx()[0]
-        if row < cutlass.Int32(arg_candidates_ActiveCount[w]):
-            e = cutlass.Int32(arg_candidates_Active[w, row])
-            enabled = cutlass.Boolean(True)
-            ids = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
-            for h in cutlass.range_constexpr(4):
-                owner = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32)
-                _unknown(
-                    w,
-                    integers[integers[Field.dat_candidates] + 5 * e + 1 + h],
-                    owner, arg_candidates_I=arg_candidates_I, arg_integration_factors=arg_integration_factors, arg_iteration_Next=arg_iteration_Next)
-                ids[h] = owner[0]
-                if (
-                    integers[Field.rigid_dat_disabled] != 0
-                    and ids[h] >= integers[Field.vertex_count]
-                ):
-                    enabled = False
-            arg_Kind[w, row] = (integers[integers[Field.dat_candidates] + 5 * e] if enabled else -1)
-            for h in cutlass.range_constexpr(4):
-                arg_Owners[w, row, h] = ids[h]
-                if enabled and cutlass.Float32(arg_candidates_Coefficients[w, e, 4 + h]) < 0:
-                    cute.arch.atomic_add(arg_Counts.iterator + (w) * cute.get(arg_Counts.stride, mode=[0]) + (ids[h]) * cute.get(arg_Counts.stride, mode=[1]), cutlass.Int32(1))
-            for h in cutlass.range_constexpr(8):
-                arg_Values[w, row, h] = cutlass.Float32(arg_candidates_Coefficients[w, e, h])
+    block, w = cute.arch.block_idx()[:2]
+    integers = leading_slice(arg_candidates_I, w)
+    for row in cutlass.range(block * 128 + cute.arch.thread_idx()[0], arg_candidates_ActiveCount[w], jobs * 128):
+        e = cutlass.Int32(arg_candidates_Active[w, row])
+        enabled = cutlass.Boolean(True)
+        ids, = local_arrays(1, (4,), cutlass.Int32)
+        for h in cutlass.range_constexpr(4):
+            v = integers[integers[Field.dat_candidates] + 5 * e + 1 + h]
+            ids[h] = _unknown(integers, v, arg_integration_factors, arg_iteration_Next)
+            if (
+                integers[Field.rigid_dat_disabled] != 0
+                and ids[h] >= integers[Field.vertex_count]
+            ):
+                enabled = False
+        arg_Kind[w, row] = (integers[integers[Field.dat_candidates] + 5 * e] if enabled else -1)
+        for h in cutlass.range_constexpr(4):
+            arg_Owners[w, row, h] = ids[h]
+            if enabled and cutlass.Float32(arg_candidates_Coefficients[w, e, 4 + h]) < 0:
+                cute.arch.atomic_add(element_ptr(arg_Counts, w, ids[h]), cutlass.Int32(1))
+        for h in cutlass.range_constexpr(8):
+            arg_Values[w, row, h] = cutlass.Float32(arg_candidates_Coefficients[w, e, h])
 
 
-
-@variants(())
-@cute.jit
-def index(
-    arg_Counts: cute.Tensor,
-    arg_Kind: cute.Tensor,
-    arg_Owners: cute.Tensor,
-    arg_Values: cute.Tensor,
-    arg_candidates_Active: cute.Tensor,
-    arg_candidates_ActiveCount: cute.Tensor,
-    arg_candidates_Coefficients: cute.Tensor,
-    arg_candidates_I: cute.Tensor,
-    arg_integration_factors: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    jobs: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _index(arg_Counts, arg_Kind, arg_Owners, arg_Values, arg_candidates_Active, arg_candidates_ActiveCount, arg_candidates_Coefficients, arg_candidates_I, arg_integration_factors, arg_iteration_Next, jobs).launch(grid=[jobs, cute.size(arg_iteration_Next, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+index = batched_kernel(_index, "arg_iteration_Next", jobs="jobs")
 
 @cute.kernel
 def _prefix(arg_Counts: cute.Tensor, arg_Offsets: cute.Tensor, arg_iteration_Next: cute.Tensor):
 
-    w = cute.arch.block_idx()[0]
-    values = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((128,), order=(0,)))
-    carry = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((1,), order=(0,)))
-    for once in cutlass.range(cute.arch.thread_idx()[0], 1, cute.arch.block_dim()[0]):
-        carry[0] = 0
-    cute.arch.sync_threads()
-    for chunk in cutlass.range(cute.ceil_div(cute.size(arg_iteration_Next, mode=[1]), 128)):
-        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
-            i = chunk * 128 + lane
-            values[lane] = 0
-            if i < cute.size(arg_iteration_Next, mode=[1]):
-                values[lane] = cutlass.Int32(arg_Counts[w, i])
+    w, lane = cute.arch.block_idx()[0], cute.arch.thread_idx()[0]
+    count = cute.size(arg_iteration_Next, mode=[1])
+    values = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout((128,)))
+    carry = cutlass.Int32(0)
+    for start in cutlass.range(0, count, 128):
+        i = start + lane
+        values[lane] = arg_Counts[w, i] if i < count else cutlass.Int32(0)
         cute.arch.sync_threads()
-        lane = cute.arch.thread_idx()[0]
         for step in cutlass.range_constexpr(7):
             shift = 1 << step
-            previous = cutlass.Int32(values[lane - shift] if lane >= shift else 0)
+            previous = values[lane - shift] if lane >= shift else cutlass.Int32(0)
             cute.arch.sync_threads()
             values[lane] += previous
             cute.arch.sync_threads()
-        for lane in cutlass.range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
-            i = chunk * 128 + lane
-            if i < cute.size(arg_iteration_Next, mode=[1]):
-                arg_Offsets[w, i + 1] = carry[0] + values[lane]
-        cute.arch.sync_threads()
-        for once in cutlass.range(cute.arch.thread_idx()[0], 1, cute.arch.block_dim()[0]):
-            carry[0] += values[127]
+        if i < count:
+            arg_Offsets[w, i + 1] = carry + values[lane]
+        carry += values[127]
         cute.arch.sync_threads()
 
 
-
-@variants(())
-@cute.jit
-def prefix(
-    arg_Counts: cute.Tensor,
-    arg_Offsets: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    _prefix(arg_Counts, arg_Offsets, arg_iteration_Next).launch(grid=[cute.size(arg_iteration_Next, mode=[0]), 1, 1], block=[128, 1, 1], stream=stream)
+prefix = batched_kernel(_prefix, "arg_iteration_Next", tile=None)
 
 @cute.kernel
 def _bounds(arg_Bounds: cute.Tensor, arg_Cursor: cute.Tensor, arg_Dirty: cute.Tensor, arg_Entries: cute.Tensor, arg_Kind: cute.Tensor, arg_Offsets: cute.Tensor, arg_Owners: cute.Tensor, arg_Values: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, first: cutlass.Boolean, jobs: cutlass.Int32):
-
-    block = cute.arch.block_idx()[0]
-    w = cute.arch.block_idx()[1]
-    for step in cutlass.range(
-        cute.ceil_div(cutlass.Int32(arg_candidates_ActiveCount[w]), jobs * 128)
-    ):
-        row = (step * jobs + block) * 128 + cute.arch.thread_idx()[0]
-        if row < cutlass.Int32(arg_candidates_ActiveCount[w]):
-            if cutlass.Int32(arg_Kind[w, row]) >= 0:
-                ids = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
-                c, gaps = local_arrays(2, (4,))
-                dirty = cutlass.Boolean(first)
+    block, w = cute.arch.block_idx()[:2]
+    for row in cutlass.range(block * 128 + cute.arch.thread_idx()[0], arg_candidates_ActiveCount[w], jobs * 128):
+        if cutlass.Int32(arg_Kind[w, row]) >= 0:
+            ids, = local_arrays(1, (4,), cutlass.Int32)
+            c, gaps = local_arrays(2, (4,))
+            dirty = cutlass.Boolean(first)
+            for h in cutlass.range_constexpr(4):
+                ids[h] = cutlass.Int32(arg_Owners[w, row, h])
+                c[h] = cutlass.Float32(arg_Values[w, row, 4 + h])
+                if not first:
+                    if c[h] > 0:
+                        if arg_iteration_Next[w, ids[h]] != arg_iteration_Previous[w, ids[h]]:
+                            dirty = True
+            if dirty:
                 for h in cutlass.range_constexpr(4):
-                    ids[h] = cutlass.Int32(arg_Owners[w, row, h])
-                    c[h] = cutlass.Float32(arg_Values[w, row, 4 + h])
-                    if not first:
-                        if c[h] > 0:
-                            if arg_iteration_Next[w, ids[h]] != arg_iteration_Previous[w, ids[h]]:
-                                dirty = True
-                if dirty:
-                    for h in cutlass.range_constexpr(4):
-                        gaps[h] = cutlass.Float32(arg_Values[w, row, h])
-                    bounds = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
-                    _pair_bounds(
-                        w,
-                        DATPairData(cutlass.Int32(arg_Kind[w, row]), c, gaps, ids),
-                        bounds,
-                        updated=True, arg_candidates_I=arg_candidates_I, arg_integration_scalars=arg_integration_scalars, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous)
-                    for h in cutlass.range_constexpr(4):
-                        if c[h] < 0:
-                            changed = cutlass.Boolean(first)
-                            if not first:
-                                changed = bounds[h] != cutlass.Float32(arg_Bounds[w, row, h])
-                            if changed:
-                                arg_Bounds[w, row, h] = bounds[h]
-                                cute.arch.atomic_or(arg_Dirty.iterator + (w) * cute.get(arg_Dirty.stride, mode=[0]) + (ids[h]) * cute.get(arg_Dirty.stride, mode=[1]), cutlass.Int32(1))
-                            if first:
-                                slot = cute.arch.atomic_add(arg_Cursor.iterator + (w) * cute.get(arg_Cursor.stride, mode=[0]) + (ids[h]) * cute.get(arg_Cursor.stride, mode=[1]), cutlass.Int32(1))
-                                arg_Entries[w, arg_Offsets[w, ids[h]] + slot] = (
-                                    4 * row + h
-                                )
+                    gaps[h] = cutlass.Float32(arg_Values[w, row, h])
+                bounds, = local_arrays(1, (4,), cutlass.Float32)
+                pair = DATPairData(arg_Kind[w, row], c, gaps, ids)
+                _pair_bounds(w, pair, bounds, arg_candidates_I, arg_integration_scalars, arg_iteration_Next)
+                for h in cutlass.range_constexpr(4):
+                    if c[h] < 0:
+                        changed = cutlass.Boolean(first)
+                        if not first:
+                            changed = bounds[h] != cutlass.Float32(arg_Bounds[w, row, h])
+                        if changed:
+                            arg_Bounds[w, row, h] = bounds[h]
+                            cute.arch.atomic_or(element_ptr(arg_Dirty, w, ids[h]), cutlass.Int32(1))
+                        if first:
+                            slot = cute.arch.atomic_add(element_ptr(arg_Cursor, w, ids[h]), cutlass.Int32(1))
+                            arg_Entries[w, arg_Offsets[w, ids[h]] + slot] = (4 * row + h)
 
 
-
-@variants(())
-@cute.jit
-def bounds(
-    arg_Bounds: cute.Tensor,
-    arg_Cursor: cute.Tensor,
-    arg_Dirty: cute.Tensor,
-    arg_Entries: cute.Tensor,
-    arg_Kind: cute.Tensor,
-    arg_Offsets: cute.Tensor,
-    arg_Owners: cute.Tensor,
-    arg_Values: cute.Tensor,
-    arg_candidates_ActiveCount: cute.Tensor,
-    arg_candidates_I: cute.Tensor,
-    arg_integration_scalars: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    arg_iteration_Previous: cute.Tensor,
-    first: cutlass.Boolean,
-    jobs: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _bounds(arg_Bounds, arg_Cursor, arg_Dirty, arg_Entries, arg_Kind, arg_Offsets, arg_Owners, arg_Values, arg_candidates_ActiveCount, arg_candidates_I, arg_integration_scalars, arg_iteration_Next, arg_iteration_Previous, first, jobs).launch(grid=[jobs, cute.size(arg_iteration_Next, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+bounds = batched_kernel(_bounds, "arg_iteration_Next", jobs="jobs")
 
 @cute.kernel
 def _gather(arg_Bounds: cute.Tensor, arg_Counts: cute.Tensor, arg_Dirty: cute.Tensor, arg_Entries: cute.Tensor, arg_Offsets: cute.Tensor, arg_iteration_Caps: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor):
@@ -1176,14 +725,9 @@ def _gather(arg_Bounds: cute.Tensor, arg_Counts: cute.Tensor, arg_Dirty: cute.Te
             minimum = cutlass.Float32(arg_iteration_Caps[w, owner])
             count = cutlass.Int32(arg_Counts[w, owner])
             offset = cutlass.Int32(arg_Offsets[w, owner])
-            for step in cutlass.range(cute.ceil_div(count, 32)):
-                i = step * 32 + lane
-                if i < count:
-                    entry = cutlass.Int32(arg_Entries[w, offset + i])
-                    minimum = min(
-                        minimum,
-                        cutlass.Float32(arg_Bounds[w, entry // 4, entry % 4]),
-                    )
+            for i in cutlass.range(lane, count, 32):
+                entry = arg_Entries[w, offset + i]
+                minimum = min(minimum, arg_Bounds[w, entry // 4, entry % 4])
     for level in cutlass.range_constexpr(5):
         minimum = min(minimum, cute.arch.shuffle_sync_down(minimum, 16 >> level))
     if lane == 0 and owner < cute.size(arg_iteration_Next, mode=[1]):
@@ -1193,22 +737,7 @@ def _gather(arg_Bounds: cute.Tensor, arg_Counts: cute.Tensor, arg_Dirty: cute.Te
         arg_Dirty[w, owner] = 0
 
 
-
-
-@variants(())
-@cute.jit
-def gather(
-    arg_Bounds: cute.Tensor,
-    arg_Counts: cute.Tensor,
-    arg_Dirty: cute.Tensor,
-    arg_Entries: cute.Tensor,
-    arg_Offsets: cute.Tensor,
-    arg_iteration_Caps: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    arg_iteration_Previous: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    _gather(arg_Bounds, arg_Counts, arg_Dirty, arg_Entries, arg_Offsets, arg_iteration_Caps, arg_iteration_Next, arg_iteration_Previous).launch(grid=[cute.ceil_div(cute.size(arg_iteration_Next, mode=[1]), 4), cute.size(arg_iteration_Next, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+gather = batched_kernel(_gather, "arg_iteration_Next", tile=4)
 
 @cute.kernel
 def _empty_refresh(arg_assembly_data_contact_ends: cute.Tensor, arg_history_control: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_status: cute.Tensor, arg_plane_data_counts: cute.Tensor, local_n: cutlass.Int32, local_capacity: cutlass.Int32):
@@ -1222,9 +751,7 @@ def _empty_refresh(arg_assembly_data_contact_ends: cute.Tensor, arg_history_cont
                 w, layout[Field.contact_offsets] + v
             ]
         if v == local_n:
-            arg_integration_integers[
-                w, layout[Field.contact_offsets] + local_n
-            ] = 0
+            arg_integration_integers[w, layout[Field.contact_offsets] + local_n] = 0
         if v == 0:
             arg_integration_integers[w, Field.candidate_count] = 0
             arg_integration_integers[w, Field.contact_count] = 0
@@ -1232,30 +759,23 @@ def _empty_refresh(arg_assembly_data_contact_ends: cute.Tensor, arg_history_cont
             arg_integration_status[w, 0] = 0
             arg_integration_status[w, 1] = 0
             if cutlass.Int32(arg_plane_data_counts[w]) > local_capacity:
-                cute.arch.atomic_or(arg_integration_status.iterator + (w) * cute.get(arg_integration_status.stride, mode=[0]) + (2) * cute.get(arg_integration_status.stride, mode=[1]), cutlass.Int32(1))
+                cute.arch.atomic_or(element_ptr(arg_integration_status, w, 2), cutlass.Int32(1))
             if cutlass.Int32(arg_history_control[w, 0]) < 2147483647:
                 arg_history_control[w, 0] = cutlass.Int32(arg_history_control[w, 0]) + 1
             else:
-                cute.arch.atomic_or(arg_integration_status.iterator + (w) * cute.get(arg_integration_status.stride, mode=[0]) + (2) * cute.get(arg_integration_status.stride, mode=[1]), cutlass.Int32(2))
+                cute.arch.atomic_or(element_ptr(arg_integration_status, w, 2), cutlass.Int32(2))
             arg_history_control[w, 1] = 0
             arg_history_control[w, 2] = 0
             arg_history_control[w, 3] = 0
 
 
-
 @variants(())
+@kernel_launcher(_empty_refresh)
 @cute.jit
-def empty_refresh(
-    arg_assembly_data_contact_ends: cute.Tensor,
-    arg_history_control: cute.Tensor,
-    arg_integration_integers: cute.Tensor,
-    arg_integration_status: cute.Tensor,
-    arg_plane_data_counts: cute.Tensor,
-    local_n: cutlass.Int32,
-    local_capacity: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _empty_refresh(arg_assembly_data_contact_ends, arg_history_control, arg_integration_integers, arg_integration_status, arg_plane_data_counts, local_n, local_capacity).launch(grid=[cute.ceil_div(local_n + 1, 128), cute.size(arg_integration_integers, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+def empty_refresh(*args):
+    a = empty_refresh.arguments(*args)
+    _empty_refresh(*args[:-1]).launch(
+        grid=[cute.ceil_div(a.local_n + 1, 128), cute.size(a.arg_integration_integers, mode=[0]), 1], block=[128, 1, 1], stream=a.stream)
 
 @cute.kernel
 def _planes(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Caps: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_plane_data_table: cute.Tensor, plane_count: cutlass.Int32, bodies: cutlass.Int32):
@@ -1266,26 +786,7 @@ def _planes(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_
         _plane_accept_point(w, v, analytic, plane_count, bodies, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_scalars=arg_integration_scalars, arg_iteration_Caps=arg_iteration_Caps, arg_iteration_Next=arg_iteration_Next, arg_plane_data_table=arg_plane_data_table)
 
 
-
-@variants((False,), (True,))
-@cute.jit
-def planes(
-    analytic: cutlass.Constexpr,
-    arg_body_anchor: cute.Tensor,
-    arg_body_curve: cute.Tensor,
-    arg_body_motion: cute.Tensor,
-    arg_candidates_I: cute.Tensor,
-    arg_integration_displacement: cute.Tensor,
-    arg_integration_factors: cute.Tensor,
-    arg_integration_scalars: cute.Tensor,
-    arg_iteration_Caps: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    arg_plane_data_table: cute.Tensor,
-    plane_count: cutlass.Int32,
-    bodies: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _planes(analytic, arg_body_anchor, arg_body_curve, arg_body_motion, arg_candidates_I, arg_integration_displacement, arg_integration_factors, arg_integration_scalars, arg_iteration_Caps, arg_iteration_Next, arg_plane_data_table, plane_count, bodies).launch(grid=[cute.ceil_div(cute.size(arg_iteration_Next, mode=[1]), 128), cute.size(arg_iteration_Next, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+planes = batched_kernel(_planes, "arg_iteration_Next", (False,), (True,))
 
 @cute.kernel
 def _prepare(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_factor: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Caps: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_plane_data_table: cute.Tensor, arg_search_data_Sizes: cute.Tensor, threads: cutlass.Int32, empty_mesh: cutlass.Boolean, plane_count: cutlass.Int32, bodies: cutlass.Int32):
@@ -1304,111 +805,29 @@ def _prepare(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body
             (arg_candidates_I)[w, Field.candidate_count] = 0
 
 
-
-@variants((False,), (True,))
-@cute.jit
-def prepare(
-    analytic: cutlass.Constexpr,
-    arg_body_anchor: cute.Tensor,
-    arg_body_curve: cute.Tensor,
-    arg_body_factor: cute.Tensor,
-    arg_body_motion: cute.Tensor,
-    arg_candidates_ActiveCount: cute.Tensor,
-    arg_candidates_I: cute.Tensor,
-    arg_integration_displacement: cute.Tensor,
-    arg_integration_factors: cute.Tensor,
-    arg_integration_integers: cute.Tensor,
-    arg_integration_scalars: cute.Tensor,
-    arg_integration_status: cute.Tensor,
-    arg_iteration_Caps: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    arg_iteration_Previous: cute.Tensor,
-    arg_plane_data_table: cute.Tensor,
-    arg_search_data_Sizes: cute.Tensor,
-    threads: cutlass.Int32,
-    empty_mesh: cutlass.Boolean,
-    plane_count: cutlass.Int32,
-    bodies: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _prepare(analytic, arg_body_anchor, arg_body_curve, arg_body_factor, arg_body_motion, arg_candidates_ActiveCount, arg_candidates_I, arg_integration_displacement, arg_integration_factors, arg_integration_integers, arg_integration_scalars, arg_integration_status, arg_iteration_Caps, arg_iteration_Next, arg_iteration_Previous, arg_plane_data_table, arg_search_data_Sizes, threads, empty_mesh, plane_count, bodies).launch(grid=[cute.size(arg_iteration_Next, mode=[0]), 1, 1], block=[threads, 1, 1], stream=stream)
+prepare = batched_kernel(_prepare, "arg_iteration_Next", (False,), (True,), tile=None, threads=None)
 
 @cute.kernel
 def _scan_geometry(kind: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_keys: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_Queue: cute.Tensor, arg_search_data_Sizes: cute.Tensor, arg_search_data_search_motion: cute.Tensor, predict: cutlass.Int32):
-    worlds = cute.size(arg_search_data_Sizes, mode=[0])
-    cap, cache_cap = cute.size(arg_integration_keys, mode=[1]), cute.size(arg_search_data_Queue, mode=[1])
-    tile = 32
-    jobs = min(cute.ceil_div(cap, tile), max(1, 512 // worlds))
-    bx = cute.arch.block_idx()[0]
-    world = cute.arch.block_idx()[1]
-    total = cutlass.Int32(arg_search_data_Sizes[world, kind])
-    for step in cutlass.range(cute.ceil_div(total, jobs * tile)):
-        for j in cutlass.range(cute.arch.thread_idx()[0], tile, cute.arch.block_dim()[0]):
-            slot = (step * jobs + bx) * tile + j
-            if slot < total:
-                source = slot if kind == 0 else cache_cap - 1 - slot
-                _emit_pair(
-                    world,
-                    kind,
-                    cutlass.Int32(arg_search_data_Queue[world, source, 0]),
-                    cutlass.Int32(arg_search_data_Queue[world, source, 1]),
-                    analytic,
-                    predict, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_Active=arg_candidates_Active, arg_candidates_ActiveCount=arg_candidates_ActiveCount, arg_candidates_Coefficients=arg_candidates_Coefficients, arg_candidates_Geometry=arg_candidates_Geometry, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous, arg_search_data_search_motion=arg_search_data_search_motion)
-
+    block, world, _ = cute.arch.block_idx()
+    queue = leading_slice(arg_search_data_Queue, world)
+    start = block * 32 + cute.arch.thread_idx()[0]
+    for slot in cutlass.range(start, arg_search_data_Sizes[world, kind], cute.arch.grid_dim()[0] * 32):
+        source = slot if kind == 0 else cute.size(queue, mode=[0]) - 1 - slot
+        _emit_pair(world, kind, queue[source, 0], queue[source, 1], analytic, predict, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_Active=arg_candidates_Active, arg_candidates_ActiveCount=arg_candidates_ActiveCount, arg_candidates_Coefficients=arg_candidates_Coefficients, arg_candidates_Geometry=arg_candidates_Geometry, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous, arg_search_data_search_motion=arg_search_data_search_motion)
 
 
 @variants((0, False), (1, False), (0, True), (1, True))
+@kernel_launcher(_scan_geometry)
 @cute.jit
-def scan_geometry(
-    kind: cutlass.Constexpr,
-    analytic: cutlass.Constexpr,
-    arg_body_anchor: cute.Tensor,
-    arg_body_curve: cute.Tensor,
-    arg_body_motion: cute.Tensor,
-    arg_candidates_Active: cute.Tensor,
-    arg_candidates_ActiveCount: cute.Tensor,
-    arg_candidates_Coefficients: cute.Tensor,
-    arg_candidates_Geometry: cute.Tensor,
-    arg_candidates_I: cute.Tensor,
-    arg_integration_displacement: cute.Tensor,
-    arg_integration_factors: cute.Tensor,
-    arg_integration_keys: cute.Tensor,
-    arg_integration_positions: cute.Tensor,
-    arg_integration_scalars: cute.Tensor,
-    arg_integration_settings: cute.Tensor,
-    arg_integration_status: cute.Tensor,
-    arg_iteration_Next: cute.Tensor,
-    arg_iteration_Previous: cute.Tensor,
-    arg_search_data_Queue: cute.Tensor,
-    arg_search_data_Sizes: cute.Tensor,
-    arg_search_data_search_motion: cute.Tensor,
-    predict: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _scan_geometry(kind, analytic, arg_body_anchor, arg_body_curve, arg_body_motion, arg_candidates_Active, arg_candidates_ActiveCount, arg_candidates_Coefficients, arg_candidates_Geometry, arg_candidates_I, arg_integration_displacement, arg_integration_factors, arg_integration_keys, arg_integration_positions, arg_integration_scalars, arg_integration_settings, arg_integration_status, arg_iteration_Next, arg_iteration_Previous, arg_search_data_Queue, arg_search_data_Sizes, arg_search_data_search_motion, predict).launch(grid=[min(cute.ceil_div(cute.size(arg_integration_keys, mode=[1]), 32), max(1, 512 // cute.size(arg_integration_keys, mode=[0]))), cute.size(arg_integration_keys, mode=[0]), 1], block=[32, 1, 1], stream=stream)
+def scan_geometry(*args):
+    a = scan_geometry.arguments(*args)
+    _scan_geometry(*args[:-1]).launch(
+        grid=[min(cute.ceil_div(cute.size(a.arg_integration_keys, mode=[1]), 32), max(1, 512 // cute.size(a.arg_integration_keys, mode=[0]))), cute.size(a.arg_integration_keys, mode=[0]), 1], block=[32, 1, 1], stream=a.stream)
 
 def aot_exports():
-    for function in (publish, header, initialize_dat, initialize_refinement, index, prefix, bounds, gather, empty_refresh, planes, prepare, scan_geometry):
-        for choices in function.aot_choices:
-            suffix = "_".join(str(choice).lower() for choice in choices)
-            yield function, choices, "contact_dat_refine_" + function.__name__ + ("_" + suffix if suffix else "")
+    return kernel_exports("contact_dat_refine", publish, header, initialize_dat, initialize_refinement, index, prefix, bounds, gather, empty_refresh, planes, prepare, scan_geometry)
 
 
 def aot_arguments(function, choices):
-    import inspect
-    layouts = {'arg_integration_factors': (2, 'f'), 'arg_integration_integers': (2, 'i'), 'arg_integration_scalars': (2, 'f'), 'arg_integration_status': (2, 'i'), 'arg_integration_displacement': (3, 'f'), 'arg_integration_positions': (3, 'f'), 'arg_integration_settings': (2, 'f'), 'arg_integration_keys': (3, 'i'), 'arg_iteration_Next': (2, 'f'), 'arg_iteration_Previous': (2, 'f'), 'arg_iteration_Caps': (2, 'f'), 'arg_candidates_I': (2, 'i'), 'arg_candidates_ActiveCount': (1, 'i'), 'arg_candidates_Active': (2, 'i'), 'arg_candidates_Coefficients': (3, 'f'), 'arg_candidates_Geometry': (3, 'f'), 'arg_body_anchor': (3, 'f'), 'arg_body_motion': (3, 'f'), 'arg_body_curve': (3, 'f'), 'arg_body_factor': (2, 'f'), 'arg_search_data_Sizes': (2, 'i'), 'arg_search_data_Queue': (3, 'i'), 'arg_search_data_search_motion': (2, 'f'), 'arg_plane_data_table': (3, 'f'), 'arg_plane_data_counts': (1, 'i'), 'arg_history_control': (2, 'i'), 'arg_assembly_data_contact_ends': (2, 'i'), 'arg_Bounds': (3, 'f'), 'arg_Values': (3, 'f'), 'arg_Owners': (3, 'i'), 'arg_Kind': (2, 'i'), 'arg_Entries': (2, 'i'), 'arg_Counts': (2, 'i'), 'arg_Offsets': (2, 'i'), 'arg_Cursor': (2, 'i'), 'arg_Dirty': (2, 'i')}
-    values = list(choices)
-    for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
-        annotation = parameter.annotation
-        if annotation is cute.Tensor:
-            rank, kind = layouts[name]
-            values.append(cute.runtime.make_fake_tensor(
-                cutlass.Int32 if kind == "i" else cutlass.Float32,
-                tuple(cute.sym_int32() for _ in range(rank)),
-                (*[cute.sym_int64() for _ in range(rank - 1)], 1),
-            ))
-        elif annotation is cuda.CUstream:
-            values.append(make_fake_stream())
-        else:
-            values.append(annotation(0))
-    return tuple(values)
+    return tensor_arguments(function, choices, contact_layout)

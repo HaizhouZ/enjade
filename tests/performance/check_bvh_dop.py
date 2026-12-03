@@ -164,8 +164,8 @@ def run():
                     owner.data.node_dirty = flags
                     owner.data.control = device(control)
                     owner.data.slack = 0.001
-                    owner._native_query_grow_warp(kind, 128, curved, analytic,
-                                                  owner.node_offset, owner.data.slack)
+                    owner._bind_search("query_grow_warp", kind, 128, curved, analytic,
+                                                  owner.node_offset, owner.data.slack)()
                     lo, hi = oracle()
                     actual = dop.numpy()
                     for w in range(worlds):

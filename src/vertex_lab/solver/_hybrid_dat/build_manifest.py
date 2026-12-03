@@ -6,13 +6,10 @@ import subprocess
 from pathlib import Path
 from vertex_lab.aot.build import native_exports
 
-MODULES = ("component", "global_simplex", "assembly", "batch_admission", "screening", "search", "subset_simplex")
-
-
-def main(directory, architecture):
+def main(directory, architecture, *names):
     directory = Path(directory)
     modules = {}
-    for name in MODULES:
+    for name in names:
         module = "solver._hybrid_dat." + name
         filename = "solver__hybrid_dat_" + name + ".so"
         path = directory / filename

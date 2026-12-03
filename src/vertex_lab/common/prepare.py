@@ -240,7 +240,7 @@ class InitializationAlgo:
     def query_plan(self, batch, index, search_data):
         key = (tuple(world.input_key for world in batch.worlds), index)
         if key not in self.query_plans:
-            from vertex_lab.contact.runtime_preparation import QueryPlanAlgo
+            from vertex_lab.contact.runtime import QueryPlanAlgo
 
             self.query_plans[key] = QueryPlanAlgo(
                 search_data, index, integration=batch.integration
@@ -296,7 +296,7 @@ class InitializationAlgo:
         key = (kind, rest.shape, primitives.shape)
         token = self._intern(key, words)
         if token not in self.trees:
-            from vertex_lab.contact.runtime_preparation import TreeBuildAlgo
+            from vertex_lab.contact.runtime import TreeBuildAlgo
 
             build = TreeBuildAlgo(rest, primitives)
             self.trees[token] = build.Tree, build.levels

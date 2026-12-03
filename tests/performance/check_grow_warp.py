@@ -1,6 +1,5 @@
 """Independent CPU oracle for shared and ancestor BVH growth (W1/W8)."""
 
-from functools import partial
 # ruff: noqa: E402
 import sys
 
@@ -162,9 +161,9 @@ def check_grow(leaves):
                             [(count, sum(lengths[:i])) for i, count in enumerate(lengths)],
                             dtype="int32",
                         )
-                        call = partial(owner._native_query_grow_small, kind, curved, False, owner.node_offset, owner.data.slack)
+                        call = owner._bind_search("query_grow_small", kind, curved, False, owner.node_offset, owner.data.slack)
                     else:
-                        call = partial(owner._native_query_grow_warp, kind, 128, curved, False, owner.node_offset, owner.data.slack)
+                        call = owner._bind_search("query_grow_warp", kind, 128, curved, False, owner.node_offset, owner.data.slack)
                     call()
                     np.testing.assert_array_equal(owner.Bounds.numpy(), expected_b)
                     np.testing.assert_array_equal(owner.data.node_dirty.numpy(), expected_f)

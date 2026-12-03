@@ -548,13 +548,12 @@ def _propagate(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, 
                                     cutlass.Float32(candidates_Coefficients[w, e, 4 + b]),
                                 )
                                 za, zb = accepted_soft[w, va], accepted_soft[w, vb]
-                                safe = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
-                                pair_fraction(ca, cb, candidates_Coefficients[w, e, h], za, zb,
-                                              integration_scalars[w, integers[Field.dat_gamma]], safe)
+                                safe = pair_fraction(ca, cb, candidates_Coefficients[w, e, h], za, zb,
+                                              integration_scalars[w, integers[Field.dat_gamma]])
                                 for endpoint in cutlass.range_constexpr(2):
                                     v, c = (va, ca) if endpoint == 0 else (vb, cb)
                                     if c < 0:
-                                        limit = safe[0]
+                                        limit = safe
                                         if ca < 0 and cb < 0 and za != zb:
                                             # Rebalance this row's remaining gap when the endpoints
                                             # used different amounts of their previous offers.

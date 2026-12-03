@@ -41,11 +41,11 @@ CMAKE_BUILD_PARALLEL_LEVEL=3 .venv/bin/python -m build --wheel --no-isolation \
   -Ccmake.define.VERTEX_CLANGXX=/path/to/clang++-22
 ```
 
-Clang 的共享库必须可由构建环境加载；无历史 hybrid 库的 wheel 可另加 `-Ccmake.define.VERTEX_PACKAGE_LEGACY_HYBRID_DAT=OFF`。
+Clang 的共享库必须可由构建环境加载。
 
 输出为 `dist/vertex_lab-*.whl`，编译产物位于 `build/cmake/` 和 `build/native/`。
 
-使用 CMake 配置 `-DVERTEX_PACKAGE_LEGACY_HYBRID_DAT=OFF` 可生成不包含历史 hybrid 库的安装产物，即使 `build/native/hybrid_dat` 目录存在。此时 hybrid DAT 必须显式选择尚未完成数值验证的 `cute_experimental` 后端；现有默认 `native` 后端仍需要这些历史库。开关默认为 ON，以保持现有安装行为。
+Hybrid DAT 在捕获计算图前使用 CuTeDSL 编译，需提供 `build/cmake/generated/grid_sync.bc`（可用 `VERTEX_GRID_SYNC_BC` 指定路径）。启用 `cloth_only_fb_offset=True` 还需要 `hybrid_dat/any.so` 和 `hybrid_dat/recovery.so`，CMake 在两者都存在时打包。
 CMake 为每个模块用 `add_library` 聚合其 CuTe 入口和变体，并生成接口清单；
 安装时校验所需模块、变体、架构与文件哈希。PCG 通过原生 cooperative launch 执行，
 `common/grid_sync.cu` 使用 CUDA `cooperative_groups::this_grid().sync()` 实现网格同步。

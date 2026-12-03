@@ -45,9 +45,9 @@ positions = sim.worlds[0].positions()  # 显式导出到主机
 生产求解器只有BSR+PCG。普通DAT使用从零开始的有限轮传播；`dat_max_passes` 控制最大轮数。
 `affine_bodies=True, joint_dat=True` 对 ABD 关节树启用最大坐标 Jacobi。Hybrid 的预测与中间轮仅收紧上界和分配剩余间隙，末轮使用完整 dual simplex。`linesearch=True` 启用统一trial线搜索。
 两者有明确的输入限制，默认关闭，不会在不支持的输入上静默切换算法。
-Franka 的 hybrid DAT 通过 `SolverSettings(affine_bodies=True, joint_dat=True, point_dat=True, dat_max_passes=8, hybrid_dat_coordinates="unit")` 选择。双折场景使用五轮动力学迭代、十次 PCG 预算，并设置 `cloth_only_fb_offset=True`。用 `sim.capture_run(...)` 执行，`sim.dat_report()` 读取调度配置；需要分支计数时在创建仿真前设置 `record_dat_stats=True`。发布时将配套原生库放入 `VERTEX_NATIVE_DIR/hybrid_dat`，CMake 安装时会将整组库随包交付。
+Franka 的 hybrid DAT 通过 `SolverSettings(affine_bodies=True, joint_dat=True, point_dat=True, dat_max_passes=8, hybrid_dat_coordinates="unit")` 选择。双折场景使用五轮动力学迭代、十次 PCG 预算，并设置 `cloth_only_fb_offset=True`。用 `sim.capture_run(...)` 执行，`sim.dat_report()` 读取调度配置；需要分支计数时在创建仿真前设置 `record_dat_stats=True`。
 
-实验性 CuTe hybrid DAT 可在相同配置中显式设置 `hybrid_dat_backend="cute_experimental"`。它尚未进行数值或性能验证，入口限定单 world、水平平面、非解析碰撞几何以及模型层支持的旋转／平移关节树（包括世界父根关节）；DAT 统计和布料专用 FB 偏移尚不支持。中间轮和末轮均接入本仓库 CuTe AOT，筛选保留的原始行及盒界验收通过后才发布；工作区耗尽或求解失败会锁存状态。默认 `hybrid_dat_backend="native"` 不变。实验入口复用普通 AOT 生成绑定，并核对普通与 hybrid 清单及产物散列；更新 hybrid 模块后须同时刷新 `hybrid_dat_kernels` 和 `cute_kernels` 清单。
+Hybrid DAT 使用 CuTeDSL，在计算图捕获前编译。启用 `cloth_only_fb_offset=True` 时仍需 `hybrid_dat/any.so` 和 `hybrid_dat/recovery.so`。
 
 多world线搜索沿用同一入口：`Simulation(models, batch_execution="concurrent", solver_options=SolverSettings(linesearch=True))`。
 各world独立选择步长，在独立GPU流上推进；没有跨world最小步长归约。

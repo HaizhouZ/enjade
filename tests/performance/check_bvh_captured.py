@@ -122,7 +122,7 @@ def main():
                 owner.node_offset = int(x["node_offset"])
                 owner.integration.status = failure
                 owner.integration.settings = device(x["Physical"])
-                query = owner._bind_group_query(
+                query = owner._bind_search("group_query",
                     kind, True, False, owner.jobs, owner.node_offset, owner.data.slack, owner.predict
                 )
                 if frame == 1200 and kind == 0 and step == 0:

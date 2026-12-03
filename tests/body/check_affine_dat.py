@@ -102,14 +102,14 @@ def main():
     block.plane_table = values["Table"]
     from types import SimpleNamespace
     from vertex_lab.model.joints import JointModel
-    from vertex_lab.solver._hybrid_dat import _cute_local
+    from vertex_lab.solver._hybrid_dat import bind_local_jacobi
     block.Path = values["Path"]
     def bind(offset, coords):
         modes = ["static"] * offset + ["dynamic"] * nq
         block.bind_maximal_path(SimpleNamespace(bodies=[SimpleNamespace(mode=m) for m in modes]))
         joints = [JointModel(i-1, i, parent_position=frame[0,:3], child_position=frame[1,:3])
                   for i, frame in enumerate(coords[0], offset)]
-        block.solve = _cute_local(block, {"joints": [j.to_dict() for j in joints]})
+        bind_local_jacobi(block, SimpleNamespace(bodies=[], joints=joints))
     bind(1, frames)
     path = block.call_path
     coverage = block._call_coverage

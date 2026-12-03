@@ -1,16 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
 project(maximal_scalar_dat LANGUAGES CXX CUDA)
-add_library(maximal_scalar_dat SHARED acceptance.cu)
-set_target_properties(maximal_scalar_dat PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-option(MAXIMAL_ENDPOINT_BOUND "Build the historical endpoint comparison entry point" OFF)
-if(MAXIMAL_ENDPOINT_BOUND)
-    target_compile_definitions(maximal_scalar_dat PRIVATE MAXIMAL_ENDPOINT_BOUND)
-endif()
-
-add_library(maximal_scene_rows SHARED scene_rows.cu)
-set_target_properties(maximal_scene_rows PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
 # Isolated W1 sandwich experiment. Its two CuTe entry points share one library.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(HISTORY_OBJECTS "${CMAKE_CURRENT_BINARY_DIR}/recover_history.o" "${CMAKE_CURRENT_BINARY_DIR}/prepare_history.o")
@@ -82,61 +71,6 @@ set_source_files_properties(${FORCE_OBJECT} PROPERTIES EXTERNAL_OBJECT TRUE GENE
 add_library(trial_force MODULE EXCLUDE_FROM_ALL ${FORCE_OBJECT})
 set_target_properties(trial_force PROPERTIES PREFIX "" LINKER_LANGUAGE CXX)
 
-add_library(cartesian_simplex SHARED ../franka_shared_simplex.cu cartesian_points.cu)
-target_compile_definitions(cartesian_simplex PRIVATE VERTEX_CARTESIAN_DAT)
-set_target_properties(cartesian_simplex PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-# Same solver source and compiler settings as the Cartesian diagnostic, with scalar rows.
-add_library(scalar_simplex_timing SHARED EXCLUDE_FROM_ALL ../franka_shared_simplex.cu)
-set_target_properties(scalar_simplex_timing PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-# Same Cartesian global LP and presolve with the independent point solves disabled.
-add_library(cartesian_direct SHARED EXCLUDE_FROM_ALL ../franka_shared_simplex.cu cartesian_points.cu)
-target_compile_definitions(cartesian_direct PRIVATE VERTEX_CARTESIAN_DAT VERTEX_CARTESIAN_DIRECT)
-set_target_properties(cartesian_direct PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-add_library(cartesian_warm SHARED EXCLUDE_FROM_ALL ../franka_shared_simplex.cu cartesian_points.cu)
-target_compile_definitions(cartesian_warm PRIVATE VERTEX_CARTESIAN_DAT VERTEX_POINT_WARM)
-set_target_properties(cartesian_warm PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-add_library(cartesian_warm_rebase SHARED EXCLUDE_FROM_ALL ../franka_shared_simplex.cu cartesian_points.cu)
-target_compile_definitions(cartesian_warm_rebase PRIVATE VERTEX_CARTESIAN_DAT VERTEX_POINT_WARM VERTEX_WARM_REBASE)
-set_target_properties(cartesian_warm_rebase PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-add_library(cartesian_warm_resident SHARED EXCLUDE_FROM_ALL ../franka_shared_simplex.cu cartesian_points.cu)
-target_compile_definitions(cartesian_warm_resident PRIVATE VERTEX_CARTESIAN_DAT VERTEX_POINT_WARM VERTEX_WARM_REBASE VERTEX_WARM_RESIDENT)
-set_target_properties(cartesian_warm_resident PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-set(VERTEX_REPAIR_PROBE "" CACHE STRING "Optional resident solver probe (placement or cold)")
-if(VERTEX_REPAIR_PROBE STREQUAL "placement")
-    target_compile_definitions(cartesian_warm_resident PRIVATE VERTEX_REPAIR_PLACEMENT)
-elseif(VERTEX_REPAIR_PROBE STREQUAL "cold")
-    target_compile_definitions(cartesian_warm_resident PRIVATE VERTEX_REPAIR_FORCE_COLD)
-endif()
-
-add_library(body_simplex SHARED EXCLUDE_FROM_ALL ../franka_shared_simplex.cu)
-target_compile_definitions(body_simplex PRIVATE VERTEX_OWNER_ROWS VERTEX_MAXIMAL_SCALAR_EXPERIMENT VERTEX_DISTRIBUTED_INVERSE VERTEX_RESIDENT_TABLEAU)
-set_target_properties(body_simplex PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-add_library(body_cartesian SHARED EXCLUDE_FROM_ALL ../franka_shared_simplex.cu cartesian_points.cu scene_rows.cu)
-target_compile_definitions(body_cartesian PRIVATE VERTEX_CARTESIAN_DAT VERTEX_CARTESIAN_DIRECT VERTEX_BODY_XYZ)
-set_target_properties(body_cartesian PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-add_library(spatial_simplex SHARED EXCLUDE_FROM_ALL ../franka_shared_simplex.cu spatial_joints.cu)
-target_compile_definitions(spatial_simplex PRIVATE VERTEX_OWNER_ROWS VERTEX_SPATIAL_ROWS VERTEX_MAXIMAL_SCALAR_EXPERIMENT VERTEX_DISTRIBUTED_INVERSE)
-option(VERTEX_SPARSE_SPATIAL_INVERSE "Use the experimental sparse inverse update in spatial simplex" OFF)
-if(VERTEX_SPARSE_SPATIAL_INVERSE)
-    target_compile_definitions(spatial_simplex PRIVATE VERTEX_SPARSE_SPATIAL_INVERSE)
-endif()
-option(VERTEX_COOPERATIVE_PIVOT_UPDATE "Use idle cooperative-grid blocks for sparse inverse updates" OFF)
-if(VERTEX_COOPERATIVE_PIVOT_UPDATE)
-    target_compile_definitions(spatial_simplex PRIVATE VERTEX_SPARSE_SPATIAL_INVERSE VERTEX_PIVOT_TEAM)
-endif()
-set_target_properties(spatial_simplex PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-add_library(velocity_mesh SHARED EXCLUDE_FROM_ALL ../franka_shared_simplex.cu scene_rows.cu)
-target_compile_definitions(velocity_mesh PRIVATE VERTEX_OWNER_ROWS VERTEX_VELOCITY_DAT VERTEX_MAXIMAL_SCALAR_EXPERIMENT VERTEX_DISTRIBUTED_INVERSE)
-set_target_properties(velocity_mesh PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
 
 set(PRESS_OBJECTS "${CMAKE_CURRENT_BINARY_DIR}/prediction.o" "${CMAKE_CURRENT_BINARY_DIR}/continued.o" "${CMAKE_CURRENT_BINARY_DIR}/outer.o")
 add_custom_command(OUTPUT ${PRESS_OBJECTS}
@@ -169,12 +103,3 @@ add_custom_command(OUTPUT ${ORDERED_OBJECTS}
 set_source_files_properties(${ORDERED_OBJECTS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 add_library(ordered_plane MODULE EXCLUDE_FROM_ALL ${ORDERED_OBJECTS})
 set_target_properties(ordered_plane PROPERTIES PREFIX "" LINKER_LANGUAGE CXX)
-
-add_library(fem_dominance SHARED EXCLUDE_FROM_ALL fem_dominance.cu)
-set_target_properties(fem_dominance PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-add_library(displacement_objective SHARED EXCLUDE_FROM_ALL displacement_objective.cu)
-set_target_properties(displacement_objective PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)
-
-add_library(jacobi_box SHARED EXCLUDE_FROM_ALL jacobi_box.cu)
-set_target_properties(jacobi_box PROPERTIES CUDA_ARCHITECTURES 89 CUDA_STANDARD 17)

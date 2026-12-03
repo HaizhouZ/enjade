@@ -124,7 +124,7 @@ def main():
         body_motion.copy_(rt.tensor(m, **device))
         delta[:, :, 4:7] = float("inf")
         delta[:, :, 7:10] = -float("inf")
-        guard._native_dat_guard_tiles(256, True, True, data.slack, guard.force, guard.dynamic_radius)
+        guard._bind_search("dat_guard_tiles", 256, True, True, data.slack, guard.force, guard.dynamic_radius)()
         bounds = delta.numpy()[:, proxies, 4:].reshape(W, B, 2, 3)
         assert (dirty.numpy()[:, proxies] == 1).all(), (
             "Rotation must invalidate a stationary proxy"
@@ -155,16 +155,16 @@ def main():
                                 assert reserve < 4e-5, "Static bounds must be tight"
                 cases += 1
         # The exact same covered proposal must reuse the original cache.
-        guard._native_dat_guard_tiles(256, True, True, data.slack, guard.force, guard.dynamic_radius)
+        guard._bind_search("dat_guard_tiles", 256, True, True, data.slack, guard.force, guard.dynamic_radius)()
         assert (dirty.numpy()[:, proxies] == 0).all()
     # Change only orientation: Q, D and Curve stay zero throughout this test.
     body_motion.zero_()
     pose.zero_()
     pose[:, :, 3] = 1
-    guard._native_dat_guard_tiles(256, True, True, data.slack, guard.force, guard.dynamic_radius)
+    guard._bind_search("dat_guard_tiles", 256, True, True, data.slack, guard.force, guard.dynamic_radius)()
     pose[:, :, 3] = np.sqrt(0.5)
     pose[:, :, 5] = np.sqrt(0.5)
-    guard._native_dat_guard_tiles(256, True, True, data.slack, guard.force, guard.dynamic_radius)
+    guard._bind_search("dat_guard_tiles", 256, True, True, data.slack, guard.force, guard.dynamic_radius)()
     assert (dirty.numpy()[:, proxies[1]] == 1).all(), (
         "Stationary-origin box rotation was missed"
     )

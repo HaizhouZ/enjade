@@ -1,6 +1,5 @@
 """Primary/secondary mask publication equals the full candidate vertex union."""
 
-from functools import partial
 import numpy as np
 
 from vertex_lab.common import runtime as gpu
@@ -88,9 +87,9 @@ def main():
     owner.pages.DependencyMask = gpu.zeros((worlds, 32), dtype="int32")
     owner.pages.node_dirty = gpu.zeros((worlds, vertices), dtype="int32")
     calls = (
-        partial(owner._native_group_prefix_tiles, 256),
-        partial(owner._native_group_prefix_offsets, 256, owner.pages.capacity, owner.pages.triangles),
-        partial(owner._native_group_scatter, 128, owner.jobs, owner.pages.triangles),
+        owner._bind_search("group_prefix_tiles", 256),
+        owner._bind_search("group_prefix_offsets", 256, owner.pages.capacity, owner.pages.triangles),
+        owner._bind_search("group_scatter", 128, owner.jobs, owner.pages.triangles),
     )
     graph = gpu.Graph()
     with graph.capture():
