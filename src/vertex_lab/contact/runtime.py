@@ -198,11 +198,16 @@ class ContactAlgo:
             self.mpm_mapped, self.mpm_weights = grid.mapped, assembly.mpm_weights
             self.mpm_grid_ids, self.mpm_layout = grid.grid_ids, grid.layout
         response = mpm_response if assembly.is_mpm else contact_area
-        stages = (("evaluate_planes", self.plane_count), ("evaluate_mesh", self.mesh_contacts))
-        calls = tuple(bind(name, options=(dofs, analytic), module=response) for name, enabled in stages if enabled)
+        calls = ()
+        if self.plane_count:
+            calls += (bind("evaluate_planes", options=(dofs, analytic), module=response),)
+        if self.mesh_contacts:
+            def mesh(jobs):
+                return bind("evaluate_mesh", jobs, options=(dofs, analytic), module=response)
+            calls += (gpu.by_contact_count(self.integration.status, mesh, 128),)
         self.response_calls = [calls, calls]
         self.refresh_calls = [
-            (clear, bind("persistent_geometry", self.history_jobs, first),
+            (clear, gpu.by_contact_count(self.history.control, lambda jobs: bind("persistent_geometry", jobs, first), self.history_jobs),
              bind("response_geometry", self.jobs_limit, first),
              bind("response_publish_fused", self.publish_jobs, first), retire,
              bind("response_birth", self.birth_jobs, first))

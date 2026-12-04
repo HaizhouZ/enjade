@@ -1,13 +1,11 @@
 """Run the isolated scalar ABD acceptance through the original Franka frame graph."""
 import argparse
-import ctypes as C
 from functools import partial
 import json
 from pathlib import Path
 import sys
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
@@ -19,59 +17,56 @@ from evidence import ExperimentRecord
 ROOT = fr.ROOT
 
 
-class Extra(C.Structure):
-    _fields_ = [(s,P) for s in ('qa','qt','displacement','softmass','native_caps','inertia','frame_data',
-                                'parents','caps_cost','raw','bound','soft','ids','rows','status')] + [
-                                    ('stride',C.c_int),('ns',C.c_int)]
+import ctypes as C
+from vertex_lab.solver._hybrid_dat import model_metadata
+from franka_shared_simplex import Extra
+from vertex_lab.solver._hybrid_dat.rows import joint_rotation
+from vertex_lab.common import runtime as gpu
 
 
 class Scalar:
     def __init__(self,j,m,library, *, historical_endpoint=False, metadata=None, uniform_solver=None):
-        self.solver = uniform_solver if uniform_solver is not None else SharedSimplex(j,library)
+        self.solver = (uniform_solver if uniform_solver is not None else SharedSimplex(j,library))
         self.j = j
         ns = j.soft_count
-        meta = metadata if metadata is not None else json.loads(str(read(fr.SOURCE/'model.npz')['metadata']))
+        meta = metadata if metadata is not None else model_metadata(m)
         moments,frames,parents = [],[],[]
         for body in meta['bodies']:
-            inertia=np.asarray(body['inertia'])
+            inertia=np.asarray(body['inertia'], dtype=np.float64)
             moments.append(np.r_[body['mass'],(inertia.trace()/2*np.eye(3)-inertia).ravel()])
         for c,joint in enumerate(meta['joints'],1):
             assert joint['child']==c and (joint['kind']=='prismatic')==(c>=8)
             parents.append(joint['parent'])
             f = []
             for side in ('parent','child'):
-                u = Rotation.from_quat(np.roll(joint[side+'_quaternion'],-1)).as_matrix()
+                u = joint_rotation(joint[side+'_quaternion'])
                 f.extend(np.r_[joint[side+'_position'],u.T.ravel()])
             frames.append(f)
-        self.tables = [fr.gpu.tensor(x) for x in (m.data.particle_mass[:ns],np.asarray(moments),
+        self.tables = [gpu.tensor(x) for x in (m.data.particle_mass[:ns],np.asarray(moments),
                                                   np.asarray(frames),np.asarray(parents,np.int32))]
         # The existing caps pointer addresses a contiguous [soft caps, all costs] buffer.
-        self.caps_cost = fr.gpu.empty(2*ns+9)
+        self.caps_cost = gpu.empty(2*ns+j.Raw.shape[1])
         if uniform_solver is None:
             self.solver.q.caps = self.caps_cost.data_ptr()
         mass,inertia,frame,parent=self.tables
         self.data = Extra(*(t.data_ptr() for t in (j.rigid.anchor,j.rigid.trial,j.integration.displacement,
                      mass,j.iteration.Caps,inertia,frame,parent,self.caps_cost,j.Raw,j.Bound,j.Soft,
                      j.SoftId,j.Rows,j.integration.status)),j.Raw.shape[-1],ns)
-        self.lib=C.CDLL(str(library)) if uniform_solver is not None else self.solver.lib
-        self.lib.path_only.argtypes=[P]*5
-        self.lib.append_scalar.argtypes=[Extra,P]
-        self.append_rows = partial(self.lib.append_scalar, self.data)
+        self.lib = (C.CDLL(str(library)) if uniform_solver is not None else self.solver.lib)
+        self.append_rows = None
+        if not historical_endpoint:
+            self.lib.append_scalar.argtypes=[Extra,P]
+            self.append_rows = partial(self.lib.append_scalar, self.data)
         if historical_endpoint:
-            self.selection = fr.gpu.tensor(np.array([(1 << len(m.joints)) - 1], dtype=np.int32))
+            self.selection = gpu.tensor(np.array([(1 << len(m.joints)) - 1], dtype=np.int32))
             self.lib.append_selected_scalar.argtypes = [Extra, P, P]
             self.append_rows = partial(self.lib.append_selected_scalar, self.data, self.selection.data_ptr())
-        self.path_args=[t.data_ptr() for t in (j.Path,j.Rows,j.rigid.anchor,j.rigid.trial)]
-        assert j.Path.strides[-3:] == (108,12,1) and j.integration.displacement.strides[-2:]==(3,1)
-        j.call_path=self.path
-        j.solve=self.solve
-
-    def path(self):
-        if self.lib.path_only(*self.path_args,int(fr.gpu.current_stream().cuda_stream)):
-            raise RuntimeError('Scalar ABD path launch failed')
+        j.bind_maximal_path(m)
+        self.path = j.call_path
+        j.solve = self.solve
 
     def assemble(self):
-        if self.append_rows(int(fr.gpu.current_stream().cuda_stream)):
+        if self.append_rows(int(gpu.current_stream().cuda_stream)):
             raise RuntimeError('Scalar joint row assembly failed')
 
     def solve(self):
@@ -132,10 +127,12 @@ def main():
     args=parser.parse_args()
     default_fold = args == parser.parse_args(["--output", str(args.output)])
     if default_fold:
-        args.from_start_grasp = "jacobi-mm"
+        return fr.run_tilted_fold(args.output)
     if args.from_start_grasp:
         if args != parser.parse_args(['--output', str(args.output), '--from-start-grasp', args.from_start_grasp]):
             parser.error('--from-start-grasp takes only the route and --output')
+        if args.from_start_grasp == "jacobi-mm":
+            return fr.run_tilted_fold(args.output, first_grasp=True)
         args.tilted_mm_first_grasp = 'unit'
         args.include_jacobi_hybrid = args.from_start_grasp.startswith('jacobi-')
     if args.include_jacobi_hybrid and not (args.compare_grasp_slip or args.from_start_grasp):
@@ -214,8 +211,10 @@ def main():
     baseline=ROOT/'build/checks/franka-adaptive951/adaptive.so'
     from contextlib import nullcontext
     binding = nullcontext()
-    sources = [__file__,HERE/'acceptance.cu',HERE/'../franka_shared_simplex.cu',library,baseline,
+    sources = [__file__,HERE/'acceptance.cu',HERE/'upper_corner.cuh',HERE/'../franka_shared_simplex.cu',library,
                fr.SOURCE/'model.npz',fr.SOURCE/'motion.npz']
+    if args.frozen or args.control:
+        sources.append(baseline)
     if args.velocity or scalar_point:
         from point_support import search_kernels
         from spatial_live import FrankaSpatial, OWNER_BACKEND, save_capacity_input
@@ -252,9 +251,13 @@ def main():
             sources.extend(args.cloth_fb_kernels / name for name in ('any.so', 'recovery.so'))
         if args.surface_gap_motion:
             sources.extend([args.surface_gap_motion/'motion.npz',args.surface_gap_motion/'run.json'])
+    if scalar_point or args.audit_grasp_final in ("alpha", "mm"):
+        sources.extend([HERE/"franka_admission.py", HERE/"bounded_admission/working_set.cu",
+                        OWNER_BACKEND.parent.parent/"dual-primal-three/libbounded_dat.so"])
     with ExperimentRecord(out,sources) as rec:
         with binding:
-            m,meta,reference,sim,_,_,ctrl=fr.setup_joint_dat_workspace(point_dat=scalar_point or args.include_jacobi_hybrid, clearance_case=args.clearance_case)
+            m,meta,reference,sim,_,_,ctrl=fr.setup_joint_dat_workspace(point_dat=scalar_point or args.include_jacobi_hybrid, clearance_case=args.clearance_case,
+                hybrid_dat_coordinates="mm" if scalar_point else None, record_dat_stats=scalar_point)
         if scalar_point:
             meta['dat_solver'] = 'maximal Scalar.solve + point DAT; final full spatial dual (mm)'
         if use_surface_gap:
@@ -283,7 +286,7 @@ def main():
         if scalar_point:
             name = 'franka-maximal-point-final-dual'
         rec.case(name,sim,out/'model.npz')
-        j=sim.solvers[0].joint_acceptance
+        j = sim.solvers[0].joint_acceptance if not scalar_point else None
         if args.audit_grasp_final:
             from spatial_live import bind_final_dual
             metadata = json.loads(str(read(fr.SOURCE/'model.npz')['metadata']))
@@ -393,15 +396,11 @@ def main():
                 if hybrid:
                     meta['paired_hybrid'] = 'Jacobi DAT at prediction and corrections 1–4, spatial dual at correction 5; each final objective paired separately'
             if args.from_start_grasp:
-                if default_fold:
-                    point, _, final = hybrid
-                    solver.accept, solver.final_accept = point.accept, final.accept
-                else:
-                    from grasp_slip import from_start_transport
-                    grasp.segment = from_start_transport(grasp, m, solver, early, hybrid, out)
+                from grasp_slip import from_start_transport
+                grasp.segment = from_start_transport(grasp, m, solver, early, hybrid, out)
                 meta.update(dat_solver='Jacobi DAT + final dual' if hybrid else 'full spatial dual',
                             lp_objective=args.from_start_grasp.split('-')[-1], start_frame=0)
-            prefix = None if default_fold or args.audit_two_folds else (420 if grasp is not None else 300)
+            prefix = None if args.audit_two_folds else (420 if grasp is not None else 300)
             fr.run_replanned(out, m, meta, reference, sim, ctrl, 2., grasp_controller=grasp,
                              feedforward_preload=True, prefix_frames=prefix, prefix_trace=trace)
             if args.velocity and args.audit_grasp_final == 'ordinary':
@@ -474,18 +473,14 @@ def main():
             except Captured:pass
             assert (out/'sample.json').is_file()
         else:
-            if not args.control:
-                candidate=Scalar(j,m,library)
-                from spatial_live import bind_final_dual
-                model_data = json.loads(str(read(fr.SOURCE/'model.npz')['metadata']))
-                final_dual = bind_final_dual(sim.solvers[0], m, model_data, library, spatial_library)
             try:
                 fr.run_replanned(out,m,meta,reference,sim,ctrl,args.finger_preload_n,True,
                                  fixed_motion=args.surface_gap_motion, feedforward_preload=use_surface_gap)
             finally:
                 if not args.control:
-                    (out/'simplex.json').write_text(json.dumps(dict(scalar=candidate.solver.stats.numpy().tolist(),
-                                                                    final_dual=final_dual.device.stats.numpy().tolist())))
+                    report = sim.dat_report()
+                    (out/'simplex.json').write_text(json.dumps({k: report[k] for k in ("scalar", "final_dual")}))
+
 
 
 if __name__=='__main__':

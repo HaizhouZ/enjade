@@ -26,7 +26,7 @@ def _scalar_joint_rows(
     columns: cutlass.Int32,
     stride: cutlass.Int32,
 ):
-    # As in add_joints, one warp per joint, one signed constraint per lane.
+    # One warp per joint, one signed constraint per lane.
     # Atomic reservation preserves the CUDA append/failure semantics; the order
     # among concurrently scheduled blocks/lanes is not deterministic.
     joint, lane = cute.arch.block_idx()[0], cute.arch.thread_idx()[0]

@@ -80,6 +80,8 @@ get_filename_component(VERTEX_GCC_ROOT "${VERTEX_GCC_BIN}" DIRECTORY)
 get_filename_component(VERTEX_CUDA_BIN "${CMAKE_CUDA_COMPILER}" DIRECTORY)
 get_filename_component(VERTEX_CUDA_ROOT "${VERTEX_CUDA_BIN}" DIRECTORY)
 set(VERTEX_GRID_SYNC_BC "${CODEGEN_DIR}/grid_sync.bc")
+# The cooperative simplex kernels specialize against this bitcode at graph binding.
+install(FILES "${VERTEX_GRID_SYNC_BC}" DESTINATION vertex_lab/solver)
 add_custom_command(OUTPUT "${VERTEX_GRID_SYNC_BC}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CODEGEN_DIR}"
   COMMAND "${VERTEX_CLANGXX}" "--gcc-toolchain=${VERTEX_GCC_ROOT}" -x cuda --cuda-device-only
@@ -199,11 +201,40 @@ install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E env PYTHON_CPU_COU
   \"${VERTEX_NATIVE_DIR}\" \"\${CMAKE_INSTALL_PREFIX}/vertex_lab/aot\" COMMAND_ERROR_IS_FATAL ANY)")
 
 
-# Optional cloth-only FB geometry and recovery modules.
-if(EXISTS "${VERTEX_NATIVE_DIR}/hybrid_dat/any.so" AND EXISTS "${VERTEX_NATIVE_DIR}/hybrid_dat/recovery.so")
-  install(FILES "${VERTEX_NATIVE_DIR}/hybrid_dat/any.so" "${VERTEX_NATIVE_DIR}/hybrid_dat/recovery.so"
-          DESTINATION vertex_lab/aot/hybrid_dat)
-endif()
+# Cloth-only FB uses the same launch ABI as the ordinary contact kernels.
+set(fb_dir "${CODEGEN_DIR}/cloth_fb")
+set(fb_any response_birth response_publish_fused prediction continued outer predict_planes)
+set(fb_recovery planes)
+set(fb_objects)
+foreach(lib IN ITEMS any recovery)
+  set(objects)
+  foreach(symbol IN LISTS fb_${lib})
+    list(APPEND objects "${fb_dir}/${symbol}.o")
+  endforeach()
+  list(APPEND fb_objects ${objects})
+  set_source_files_properties(${objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+  add_library(cloth_fb_${lib} MODULE ${objects})
+  set_target_properties(cloth_fb_${lib} PROPERTIES LINKER_LANGUAGE CXX PREFIX "" OUTPUT_NAME "${lib}"
+    LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/hybrid_dat")
+  target_link_libraries(cloth_fb_${lib} PRIVATE ${CUTE_RUNTIME_LIBRARIES} CUDA::cuda_driver)
+endforeach()
+list(GET VERTEX_CODEGEN_CPUS 0 fb_cpu)
+add_custom_command(OUTPUT ${fb_objects}
+  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src" ${VERTEX_PYTHON_ENV}
+    "CUTE_DSL_ENABLE_TVM_FFI=0" "${VERTEX_TASKSET}" -c "${fb_cpu}" "${Python_EXECUTABLE}"
+    -m vertex_lab.aot.build_cloth_fb "${fb_dir}" "${VERTEX_CUDA_ARCH}"
+  DEPENDS "${SOURCE_ROOT}/aot/build_cloth_fb.py" "${SOURCE_ROOT}/solver/vertex_kernels.py"
+    "${SOURCE_ROOT}/contact/contact_area.py" "${SOURCE_ROOT}/contact/recovery.py"
+    "${SOURCE_ROOT}/contact/response.py" "${SOURCE_ROOT}/contact/geometry.py"
+    "${SOURCE_ROOT}/contact/views.py" "${SOURCE_ROOT}/aot/declarations.py"
+  JOB_POOL vertex_build VERBATIM)
+add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/hybrid_dat/manifest.json"
+  COMMAND "${CMAKE_COMMAND}" -E env ${VERTEX_PYTHON_ENV} "${Python_EXECUTABLE}"
+    "${SOURCE_ROOT}/aot/cloth_fb_inventory.py" "${VERTEX_NATIVE_DIR}/hybrid_dat" "${VERTEX_CUDA_ARCH}"
+  DEPENDS cloth_fb_any cloth_fb_recovery "${SOURCE_ROOT}/aot/cloth_fb_inventory.py"
+  JOB_POOL vertex_build VERBATIM)
+add_custom_target(cloth_fb_kernels DEPENDS "${VERTEX_NATIVE_DIR}/hybrid_dat/manifest.json")
+add_dependencies(hybrid_dat_kernels cloth_fb_kernels)
 
 # Optional comparison against libuipc's native ACCD implementation.
 set(VERTEX_LIBUIPC_SOURCE "${CMAKE_SOURCE_DIR}/build/external/libuipc-al" CACHE PATH "libuipc source checkout")

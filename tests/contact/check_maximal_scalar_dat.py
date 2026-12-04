@@ -13,7 +13,7 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[2]
 G1 = ROOT / 'results/contact-checks/production-update-001'
 FR = ROOT / 'build/checks/grasp-vibration-diagnosis'
-FR_MODEL = ROOT / 'build/production-acceptance/franka-combined-thickness/model.npz'
+FR_MODEL = ROOT / 'tests/contact/fixtures/franka-combined-thickness/model.npz'
 
 
 def read(path):

@@ -105,7 +105,7 @@ def write_manifest(directory, architecture, modules):
     required_modules = sorted(
         ".".join(path.relative_to(root).with_suffix("").parts)
         for path in root.rglob("*.py")
-        if any(line.lstrip().startswith("@variants(") for line in path.read_text().splitlines())
+        if any(line.startswith("def aot_exports(") for line in path.read_text().splitlines())
     )
     manifest = dict(abi_version=ARTIFACT_ABI, architecture=architecture,
                     modules=sorted(set(modules)), required_modules=required_modules,

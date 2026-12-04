@@ -5,43 +5,12 @@ import numpy as np
 
 from vertex_lab.common import runtime as gpu
 from .rows import joint_tables
-from vertex_lab.common.fields import Field
 from .spatial import bind_final_dual
 
 
 def model_metadata(model):
     return dict(bodies=[dict(mass=b.mass, inertia=b.inertia) for b in model.bodies],
                 joints=[j.to_dict() for j in model.joints])
-
-
-def _bind_local(j, meta):
-    """Tighten contact bounds once, then solve only the moving body columns."""
-    desc, frames, _ = joint_tables(meta)
-    j.local_frames = gpu.tensor(np.asarray(frames, dtype=np.float64))
-    j.local_parents = gpu.tensor(np.asarray(desc, dtype=np.int32)[:, 0].copy())
-    ns = j.soft_count
-    caps = j.iteration.Caps[0, :ns]
-    saved = gpu.empty(ns)
-    upper = gpu.empty(9 + ns)
-    original = gpu.empty(1, dtype="int32")
-    c = j.candidates
-    header = c.I.numpy()[0]
-    params = j.integration.scalars.numpy()[0]
-    from vertex_lab.contact.dat_joint import bind_local_rows
-    append, prepare = bind_local_rows(j, original, upper, header, params[header[Field.dat_gamma]])
-
-    def solve():
-        original.copy_(j.Rows.view(-1))
-        append()
-        saved.copy_(caps)
-        upper[:9].fill_(1.)
-        upper[9:].copy_(caps)
-        prepare()
-        caps.copy_(upper[9:])
-        j.soft1[0].copy_(caps)
-        type(j).solve(j)
-        caps.copy_(saved)
-    return solve
 
 
 def bind_local_jacobi(j, model):
@@ -75,13 +44,20 @@ def bind_local_jacobi(j, model):
         type(j).solve(j)
 
     j.solve = solve
+    return launches
 
 
-def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt=False):
-    if (len(model.bodies) != 10 or len(model.joints) != 9 or model.bodies[0].mode != "static"
-            or any(j.child != i or j.kind != ("revolute" if i <= 7 else "prismatic") or not 0 <= j.parent < i
-                   for i, j in enumerate(model.joints, 1))):
-        raise ValueError("Franka hybrid DAT requires one fixed base, seven arm joints and two finger joints")
+def bind(solver, model, coordinates, record_stats, *, program_cache=None, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False):
+    if model.analytic_collision:
+        if joint_solver == "primal_simplex_jacobi":
+            raise ValueError("Primal joint baseline requires mesh contacts")
+        if coordinates != "unit" or final_ubt or jacobi_sweeps:
+            raise ValueError("Analytic rigid Hybrid DAT supports unit weights and dat_max_passes")
+        return _bind_analytic(solver, model, program_cache, joint_solver, scalar_final, record_stats)
+    if scalar_final:
+        raise ValueError("Scalar final LP requires analytic contacts")
+    if any(j.parent < 0 for j in model.joints):
+        raise ValueError("Mesh Hybrid DAT final spatial rows do not support a world-parent joint")
     if not solver.point_calls or not solver.point_publish:
         raise ValueError("Hybrid DAT requires point projection")
     metadata = model_metadata(model)
@@ -90,18 +66,25 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
         if jacobi_sweeps > j.rounds:
             raise ValueError("Jacobi sweeps exceed the configured DAT budget")
         j.rounds = jacobi_sweeps
-    j.solve = _bind_local(j, metadata)
-    dual = bind_final_dual(solver, model, metadata,
+    from functools import partial
+    from vertex_lab.contact.dat_joint import bind_program
+    compile_program = partial(bind_program, cache=program_cache)
+
+    dual = bind_final_dual(solver, model, metadata, compile_program,
                            ratio_probe=3 if coordinates == "unit" else 0,
                            final_ubt=final_ubt)
 
+    width = _bind_intermediate(solver, model, joint_solver)
+    method = "maximal joint Jacobi with pair UBT" if joint_solver == "maximal_jacobi" else "joint primal simplex"
+
     def report():
-        result = dict(dat_solver="maximal joint Jacobi + point DAT, final spatial dual",
+        result = dict(joint_columns=width,
+                      hybrid_joint_solver=joint_solver, dat_solver=f"{method} + point DAT, final spatial dual",
                       final_simplex_backend="cute",
-                      intermediate_inequality_elimination=True, lp_coordinates=coordinates,
+                      intermediate_inequality_elimination=joint_solver == "maximal_jacobi", lp_coordinates=coordinates,
                       lp_objective="displacement", final_dual_scheduler=True,
                       hybrid_dat_backend="cute", intermediate_block_jacobi_sweeps=j.rounds,
-                      local_upper_bound_pass=True,
+                      local_upper_bound_pass=joint_solver != "primal_simplex_jacobi",
                       explicit_final_upper_bound_pass=final_ubt)
         if record_stats:
             from .bounded_admission import Admission
@@ -110,5 +93,68 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
             result["final_route"] = Admission(int(state[0])).name
             result["final_rows"] = int(dual.packed_rows[0].numpy()[0])
             result["selected_endpoints"] = int(dual.selected_count.numpy()[0])
+        return result
+    return report
+
+def _bind_intermediate(solver, model, mode):
+    from copy import copy
+
+    local = solver.joint_acceptance = copy(solver.joint_acceptance)
+    width = local.Local.shape[1]
+    if width > (31 if mode == "primal_simplex_jacobi" else 64):
+        raise ValueError("Joint block exceeds the local solver capacity")
+    local.initialize_propagation(local.rounds, primal=mode == "primal_simplex_jacobi")
+    bind_local_jacobi(local, model)
+    return width
+
+
+def _bind_analytic(solver, model, cache, joint_solver, scalar_final, record_stats):
+    """Reuse the primitive and joint inequalities for the last coupled solve."""
+    from copy import copy
+    from functools import partial
+    import cutlass
+    from vertex_lab.contact.dat_joint import bind_program, pack_rigid_rows
+    from vertex_lab.contact.dat_rows import bind_admission
+
+    j = solver.joint_acceptance
+    worlds, n, capacity = j.Local.shape
+    if worlds != 1 or n < 7 or j.soft_count:
+        raise ValueError("Analytic hybrid requires one rigid world with at least seven moving bodies")
+    if (not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
+            and all(b.mode == "dynamic" for b in model.bodies)):
+        from .analytic import bind_spatial
+        report = bind_spatial(solver, model, cache, record_stats)
+        width = _bind_intermediate(solver, model, joint_solver)
+        return lambda: dict(report(), hybrid_joint_solver=joint_solver, joint_columns=width)
+    append, = bind_local_jacobi(j, model)
+    bind_kernel = partial(bind_program, cache=cache)
+    owners = gpu.empty(2 * capacity, dtype="int32")
+    values = gpu.empty(14 * capacity, dtype="float64")
+    rhs = gpu.empty(capacity, dtype="float64")
+    source = gpu.zeros(2 * n + 9)
+    source[:n].fill_(1.)
+    source[n + 9:].fill_(1.)
+    pack = bind_kernel(pack_rigid_rows, j.Local, j.Budget, j.Rows, owners, values, rhs,
+                       cutlass.Int32(n), cutlass.Int32(capacity), blocks=(capacity + 127) // 128)
+    device, solve = bind_admission(owners, values, rhs, j.Rows, source, j.JointPrevious.view(-1),
+                                   j.integration.status, 8e-7, bind_kernel)
+    final = copy(solver)
+    final.joint_acceptance = copy(j)
+
+    def coupled():
+        append()
+        pack()
+        solve()
+
+    final.joint_acceptance.solve = coupled
+    solver.final_accept = final.accept
+    width = _bind_intermediate(solver, model, joint_solver)
+
+    def report():
+        result = dict(hybrid_joint_solver=joint_solver, joint_columns=width,
+                      intermediate_block_jacobi_sweeps=j.rounds, lp_coordinates="unit",
+                      final_columns=n)
+        if record_stats:
+            result.update(final_rows=int(j.Rows.numpy()[0]), final_dual=device.stats.numpy().tolist())
         return result
     return report

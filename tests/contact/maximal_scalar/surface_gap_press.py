@@ -19,7 +19,7 @@ PLANE = ROOT/'build/checks/surface-gap-press/surface_gap_plane.so'
 LIB = ROOT/'build/checks/point-support/libvelocity_mesh.so'
 
 
-def fixture(law, sheet):
+def fixture(law, sheet, load=12.):
     with np.load(SOURCE/'model.npz') as a:
         mesh = a['tri_indices']
         ns = int(mesh.max()) + 1
@@ -32,7 +32,7 @@ def fixture(law, sheet):
         triangles = a['surface_tri_indices']
         faces = triangles[np.isin(triangles,ids).all(1)] - ids[0]
         assert len(faces)==12
-        mass = 12./9.81
+        mass = load/9.81
         size = np.ptp(p,axis=0)
         inertia = np.diag(mass*(sum(size**2)-size**2)/12.)
         pad = BodyModel(p,faces,mass,inertia,translation=(0.,0.,.0015-p[:,2].min()),name='panda_leftfinger_pad')
@@ -50,75 +50,11 @@ def fixture(law, sheet):
         return m
 
 
+from vertex_lab.solver._hybrid_dat.force_gap import cloth_fb_gap, physical_gap as _physical_gap
+
+
 def physical_gap(s, plane_library=PLANE):
-    complete = s.complete
-    plane = s.plane.data.table
-    assert plane.shape[1]==1 and s.outer_finish_call is None
-    radius_plane = plane[0,0,3:4]
-    geometric_plane = plane[0,0,7:8]
-    def use_surface():
-        radius_plane.copy_(geometric_plane)
-    for name in ('prediction','prediction_continue'):
-        build, predict = getattr(complete,name)
-        setattr(complete,name,(build,use_surface,predict))
-    module = load_module(str(plane_library))
-    for attr,key in [('prediction_complete','prediction'),('prediction_complete_continue','continued'),('anchor_complete','outer')]:
-        old = getattr(complete,attr)
-        new = gpu.BoundLaunch(module[key],*old._arguments)
-        setattr(complete,attr,new)
-        if key=='outer':
-            assert old in s.dual_calls
-            s.dual_calls = tuple(new if x is old else x for x in s.dual_calls)
-    # Only the two geometry publication stages consume the replacement settings.
-    # Admission, candidate search and DAT retain the original settings tensor.
-    settings = s.integration.settings
-    assert abs(settings[0,0].item()-.0005)<1.e-10
-    force = settings.clone()
-    force[0,0:1].zero_()
-    old_arg, new_arg = settings.as_cute(1),force.as_cute(1)
-    calls = []
-    for schedule in s.refresh_calls:
-        stages=list(schedule)
-        for i in (3,5):
-            bound=getclosurevars(stages[i]).nonlocals['bound']
-            args=list(bound._arguments)
-            args[args.index(old_arg)] = new_arg
-            stages[i]=gpu.BoundLaunch(bound._function,*args)
-        calls.append(tuple(stages))
-    s.refresh_calls=tuple(calls)
-    return module,force
-
-
-def cloth_fb_gap(s, directory):
-    module, settings = physical_gap(s, directory / "any.so")
-    for name in ("prediction", "prediction_continue"):
-        build, reset, predict = getattr(s.complete, name)
-        setattr(s.complete, name, (build, reset, gpu.BoundLaunch(module["predict_planes"], *predict._arguments)))
-    schedules = []
-    for schedule in s.refresh_calls:
-        stages = list(schedule)
-        for i, key in ((3, "response_publish_fused"), (5, "response_birth")):
-            stages[i] = gpu.BoundLaunch(module[key], *stages[i]._arguments)
-        schedules.append(tuple(stages))
-    s.refresh_calls = tuple(schedules)
-
-    plane_radius = s.plane.data.table[0, 0, 3:4]
-    def cloth_plane(call):
-        def assemble(*args):
-            plane_radius.fill_(0.0005)
-            call(*args)
-            plane_radius.fill_(0.0)
-        return assemble
-    for name in ("call_material", "call_contact"):
-        if hasattr(s.assembly, name):
-            setattr(s.assembly, name, cloth_plane(getattr(s.assembly, name)))
-
-    recovery = load_module(str(directory / "recovery.so"))
-    calls = list(s.contact_recovery.calls)
-    bound = getclosurevars(calls[-1]).nonlocals["bound"]
-    calls[-1] = gpu.BoundLaunch(recovery["planes"], *bound._arguments)
-    s.contact_recovery.calls = tuple(calls)
-    return module, settings, recovery
+    return _physical_gap(s, plane_library)
 
 
 def bind_ordered_plane(s, model, module):
@@ -272,7 +208,32 @@ if __name__=='__main__':
     p.add_argument('--ordered-plane',action='store_true',help='Publish rigid pad–plane force rows on the accepted geometry below one layer thickness')
     p.add_argument('--audit-rejection',action='store_true')
     p.add_argument('--frames',type=int,default=300)
+    p.add_argument('--ccd-dead-load', type=float)
     a=p.parse_args()
+    if a.ccd_dead_load:
+        import trimesh
+        from vertex_lab.model.materials import AffineMaterial
+        m=fixture("fb",True,a.ccd_dead_load)
+        body=m.bodies[0]
+        body.soft_contact_width=.0002
+        body.orthogonality_energy=AffineMaterial.from_stiffness(stiffness=1e8,volume=abs(trimesh.Trimesh(body.points,body.triangles,process=False).volume)).orthogonality_energy
+        m.contact.force_decay=False
+        a.output.mkdir(parents=True)
+        m.save(a.output/'model.npz')
+        with ExperimentRecord(a.output,[__file__,SOURCE/'model.npz']) as rec:
+            sim=fr.Simulation([m],dt=1/120,sweeps=5,gravity=(0,0,-9.81),cache_capacity=16384,
+                solver_options=fr.SolverSettings(inner=100,linesearch=True,residual_forwarding=True,comparison=fr.SolverComparison(global_ccd=True),joint_dat=False,point_dat=False,affine_bodies=True))
+            rec.case('ccd-dead-load',sim,a.output/'model.npz')
+            rows=[]
+            for frame in range(a.frames):
+                sim.step()
+                c=sim.worlds[0].contact_snapshot()
+                z=((c['ids']>=m.soft_vertex_count)*c['weights']).sum(1)*c['lam'][:,2]
+                plane=c['keys'][:,0]<0
+                rows.append([frame,z[~plane].sum(),z[plane].sum()])
+            np.savetxt(a.output/'load.csv',rows,delimiter=',')
+            print(np.array(rows)[-48:].min(0),np.array(rows)[-48:].mean(0))
+        raise SystemExit
     if a.replay_lp:
         from press_pivot_replay import replay
         a.output.mkdir(parents=True,exist_ok=False)

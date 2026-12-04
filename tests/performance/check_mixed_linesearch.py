@@ -91,9 +91,9 @@ def audit(analytic):
     )
 
 
-def contact_oracle():
-    """Independent quadrature of mixed rows, including zero-force transitions."""
-    from scipy.integrate import quad
+def contact_oracle(slanted=False):
+    """Independent endpoint work of mixed rows, including zero-force transitions."""
+    from check_trial_linesearch_work import endpoint_force
 
     sim = simulation(False, capacity=32768)
     batch = sim.runtime_batches[0]
@@ -115,6 +115,9 @@ def contact_oracle():
     batch.integration.status[0, 1] = 1
     slots.ids[0, :, 0] = ids.astype(np.int32)
     slots.weights[0, :, 0] = weights
+    compliance = 0.001
+    search.contact_compliance.fill_(compliance)
+    search.contact_tangent_compliance.fill_(compliance)
     maximum = 0
     for zero in (True, False):
         for sample in range(12):
@@ -142,23 +145,18 @@ def contact_oracle():
             x = np.sum(weights[:, None] * q[ids].astype(float), axis=0)
             d = np.sum(weights[:, None] * point_direction, axis=0)
             normal = np.array([0, 0, 1.0])
+            if slanted:
+                normal = rng.normal(size=3)
+                normal /= np.linalg.norm(normal)
             prior = (x - np.array([0.00012, -0.00008, 0.00004])).astype(np.float32)
             kn, mu, eta, episode = 1000.0, 0.7, 3.0, np.float32(0.8)
-            bias = np.float32(x[2] + (-0.0005 if zero else 0.0001))
+            bias = np.float32(normal @ x + (-0.0005 if zero else 0.0001))
             lam = np.array([0.05, -0.03, 0.2], np.float32)
 
             def force(t):
                 at = x + t * d
-                slip = at - prior
-                fn = max(0.0, lam[2] + kn * (bias - at[2]))
-                ft = (
-                    lam.astype(float) - normal * lam[2] - kn * (slip - normal * slip[2])
-                )
-                ft *= min(1.0, mu * fn / max(np.linalg.norm(ft), 1e-30))
-                return (
-                    normal * (fn - (eta * slip[2] if fn > 0 and slip[2] < 0 else 0.0))
-                    + ft
-                )
+                return endpoint_force(normal, at-prior, lam.astype(float), bias-normal@at,
+                                      mu, eta, compliance)
 
             f = force(0)
             h = kn * np.eye(3) if not zero else np.zeros((3, 3))
@@ -177,27 +175,18 @@ def contact_oracle():
             state = np.zeros(slots.state.shape, np.float32)
             state[0, 0] = [*lam, kn, *normal, episode]
             slots.state.copy_(state)
-            program = search.call_terms
+            program = search
             program()
             actual = search.work.numpy().sum(0)[:9]
             quadratic = episode * d @ h @ d
             expected = []
             for choice in range(9):
                 alpha = 2.0 ** (-choice)
-                crossing = (bias - x[2] + lam[2] / kn) / d[2] if d[2] else -1
-                points = [crossing] if 0 < crossing < alpha else []
-                work = quad(
-                    lambda t: -episode * force(t) @ d,
-                    0,
-                    alpha,
-                    points=points,
-                    epsabs=1e-11,
-                    limit=100,
-                )[0]
+                work = -episode * (force(alpha) @ d)
                 expected.append(
                     work
-                    + alpha * (packed[0, 8:11].astype(float) @ d)
-                    - 0.5 * alpha**2 * quadratic
+                    + (packed[0, 8:11].astype(float) @ d)
+                    - 0.5 * alpha * quadratic
                 )
             difference = float(np.max(np.abs(actual - expected)))
             maximum = max(maximum, difference)
@@ -231,6 +220,8 @@ def contact_oracle():
     )
     for count in counts:
         batch.integration.status[0, 1] = count
+        data.displacement.copy_(direction[:, :, None])
+        pcg.soft_result[: data.soft].copy_(direction[: data.soft])
         search.work.fill_(float("nan"))
         program()
         np.testing.assert_allclose(

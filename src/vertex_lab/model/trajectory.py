@@ -63,8 +63,11 @@ class JointTrajectory:
         return gpu.tensor(value, dtype="float32")
 
     def bind(self, simulation, clock):
+        return self._bind_batches(simulation, clock, simulation.runtime_batches)
+
+    def _bind_batches(self, simulation, clock, batches):
         self.stages = []
-        for batch in simulation.runtime_batches:
+        for batch in batches:
             body = batch.rigid_data
             if body is None:
                 raise ValueError("Joint trajectories require articulated bodies")
@@ -122,8 +125,8 @@ class RecordedJointTrajectory(JointTrajectory):
             raise ValueError("Preload requires finite parameters and distinct start and end targets")
         self._preload = (gpu.tensor(indices.astype(np.int32)), gpu.tensor(ramps), bool(shared_opening))
 
-    def bind(self, simulation, clock):
-        stages = super().bind(simulation, clock)
+    def _bind_batches(self, simulation, clock, batches):
+        stages = super()._bind_batches(simulation, clock, batches)
         preload = getattr(self, "_preload", None)
         if preload is None:
             return stages
@@ -131,7 +134,21 @@ class RecordedJointTrajectory(JointTrajectory):
         launch = programs().model.control.joint_preload
         return (*stages, *(gpu.BoundLaunch(launch, batch.joint_data.control.as_cute(2),
                                            joints.as_cute(0), ramps.as_cute(1), shared_opening)
-                           for batch in simulation.runtime_batches))
+                           for batch in batches))
+
+
+class IndependentJointTrajectories:
+    """One independently writable target sequence per world."""
+
+    def __init__(self, trajectories):
+        self.trajectories = tuple(trajectories)
+
+    def bind(self, simulation, clock):
+        batches = simulation.runtime_batches
+        if len(batches) != len(self.trajectories) or any(b.size != 1 for b in batches):
+            raise ValueError("Expected one joint trajectory per independent world")
+        return tuple(call for traj, batch in zip(self.trajectories, batches)
+                     for call in traj._bind_batches(simulation, clock, (batch,)))
 
 
 class KinematicJointTrajectory:

@@ -124,13 +124,15 @@ class ContactCandidatesData(Generic[TensorValue]):
         from vertex_lab.common.fields import Field
 
         ni = integers.shape[1]
-        packed = gpu.empty((worlds, ni + 5 * capacity), dtype="int32")
+        # The live prefix is usually much smaller than the VT/EE capacity.
+        sparse = capacity >= 1 << 18
+        packed = gpu.empty((worlds, ni + 5 * capacity), dtype="int32", sparse=sparse)
         packed[:, :ni].copy_(integers)
         packed[:, Field.dat_candidates] = ni
         return cls(
             packed,
-            gpu.empty((worlds, capacity, 10)),
-            gpu.empty((worlds, capacity, 8)),
+            gpu.empty((worlds, capacity, 10), sparse=sparse),
+            gpu.empty((worlds, capacity, 8), sparse=sparse),
             gpu.empty((worlds, capacity), dtype="int32"),
             gpu.zeros((worlds,), dtype="int32"),
         )

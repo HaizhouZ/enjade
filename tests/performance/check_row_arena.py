@@ -13,9 +13,7 @@ from vertex_lab.assembly.bsr.runtime import arena_release, arena_take
 from vertex_lab.common import runtime as gpu
 
 
-@jit
 def allocator_program():
-    count, extent = cute.sym_int32(), cute.sym_int32()
 
     @cute.kernel
     def main(
@@ -27,7 +25,7 @@ def allocator_program():
     ):
         if cute.arch.thread_idx()[0] == 0:
             result = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32)
-            for at in range(count):
+            for at in range(cute.size(Requests, mode=[0])):
                 if Requests[at, 0] == 0:
                     arena_take(Tree, pool, unit, Requests[at, 1], result)
                     Results[at] = result[0]
@@ -37,7 +35,12 @@ def allocator_program():
                     )
                     Results[at] = -2
 
-    return main
+    @jit
+    def launch(tree: cute.Tensor, requests: cute.Tensor, results: cute.Tensor,
+               pool: cutlass.Int32, unit: cutlass.Int32):
+        main(tree, requests, results, pool, unit).launch(grid=[1, 1, 1], block=[32, 1, 1])
+
+    return launch
 
 
 def main():
@@ -81,7 +84,8 @@ def main():
             tree = gpu.full((2 * pool // unit,), -1, dtype=gpu.int8)
             tree[1] = order
             results = gpu.empty((len(requests),), dtype=gpu.int32)
-            program(tree, gpu.tensor(requests, dtype=gpu.int32), results, pool, unit)
+            req = gpu.tensor(requests, dtype=gpu.int32)
+            program(tree.as_cute(0), req.as_cute(1), results.as_cute(0), pool, unit)
             np.testing.assert_array_equal(results.numpy(), expected)
             checked += len(requests)
     print(f"PASS: {checked} GPU allocation/release and coalescence checks")

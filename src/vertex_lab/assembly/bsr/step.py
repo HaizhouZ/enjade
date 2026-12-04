@@ -166,8 +166,11 @@ class AssemblyAlgo:
         self.data.bits = gpu.empty((nodes, words), dtype=gpu.uint32, device="cuda")
         self.data.degrees = gpu.empty((nodes,), dtype=gpu.int32, device="cuda")
         self.data.rows = gpu.empty((4 * nodes + 1,), dtype=gpu.int32, device="cuda")
-        self.data.metadata = gpu.empty((capacity, 2), dtype=gpu.int32, device="cuda")
-        self.data.destinations = gpu.empty((self.data.tasks, 6), dtype=gpu.int32, device="cuda")
+        # The arena reserves worst-case fill. Back only touched pages for
+        # large matrices, without reducing the addressable row capacity.
+        sparse_arena = capacity >= 1 << 20
+        self.data.metadata = gpu.empty((capacity, 2), dtype=gpu.int32, sparse=sparse_arena)
+        self.data.destinations = gpu.empty((4, (self.data.tasks + 31) & ~31), dtype=gpu.int32, device="cuda")[:, :self.data.tasks]
         self.data.active = gpu.empty((soft + 1,), dtype=gpu.int32, device="cuda")
         self.data.contact_sources = gpu.empty((1, 8 * cap), dtype=gpu.int32, device="cuda")
         self.data.reserve = gpu.empty((4 * geometry_n,), dtype=gpu.int32, device="cuda")
@@ -205,7 +208,7 @@ class AssemblyAlgo:
             raise ValueError(
                 "BSR coefficient addresses exceed the encoded reference range"
             )
-        self.data.coefficients = gpu.empty((coefficient_count,), device="cuda")
+        self.data.coefficients = gpu.empty((coefficient_count,), sparse=sparse_arena)
         self.data.inverse = gpu.empty((n, self.data.body_dofs), device="cuda")
         self.data.bulk_diagonal = gpu.empty((1, n), device="cuda")
         self.data.rhs = gpu.empty((n,), device="cuda")
@@ -335,7 +338,7 @@ class AssemblyAlgo:
                 cursor.as_cute(1),
                 self.data.body_dofs // 3, self.data.tasks,
             )
-        self.call_emit = gpu.BoundLaunch(native.emit(indices_only, self.data.body_dofs // 3 if not indices_only else 2),
+        emit_args = (native.emit(indices_only, self.data.body_dofs // 3 if not indices_only else 2),
             self.integration.status.as_cute(1),
             self.integration.integers.as_cute(1),
             history.control.as_cute(1),
@@ -347,6 +350,8 @@ class AssemblyAlgo:
             self.local.births.as_cute(1),
             self.data.bits.as_cute(1) if not indices_only else None,
         )
+        self.call_emit = gpu.by_contact_count(self.integration.status,
+            lambda jobs: gpu.BoundLaunch(*emit_args, jobs), 128)
         self.call_order = gpu.BoundLaunch(native.order(indices_only, self.data.body_dofs // 3 if not indices_only else 2),
             self.integration.status.as_cute(1),
             self.integration.integers.as_cute(1),

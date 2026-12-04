@@ -71,7 +71,7 @@ def probe(solver, lp, original, *, stats=None, slots=6, offset=0, rings=None):
             if name not in rings:
                 rings[name] = gpu.empty((6, *value.shape), dtype=value.dtype)
             ring = rings[name][offset:]
-            launches.append(kernel(lp.device.lib, 'spatial_trace_words', [P,P,C.c_int,P,C.c_int,C.c_int],
+            launches.append(kernel(lp.geometry_library, 'spatial_trace_words', [P,P,C.c_int,P,C.c_int,C.c_int],
                                    [value.data_ptr(), ring.data_ptr(), value.numel()*value.element_size()//4, counter.data_ptr(), slots, after]))
         return launches
     before = copies(dict(x0=g.anchor, xt=g.trial, p0=rigid.anchor, pt=rigid.trial), 0)

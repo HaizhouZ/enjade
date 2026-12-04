@@ -20,6 +20,7 @@ from vertex_lab.contact.views import (
 from vertex_lab.common.math import cross, dot, sym_index
 from vertex_lab.contact.response import mesh_soft_contact_width, projected_force, warmstart_force, contact_frame
 from vertex_lab.model.body_math import quaternion_matrix, relative_position
+from vertex_lab.contact import response as contact_response
 from vertex_lab.contact.response import affine_point_jacobian, _mpm_compliance, rigid_jacobian, diagonal_compliance
 
 
@@ -80,8 +81,13 @@ def _key_hash(a, b, *, arg_history_response_geometry: cute.Tensor):
 
 
 @cute.jit
-def _contact_radius(pair, w, settings, integers, scalars):
+def _contact_radius(pair, w, settings, integers, scalars, publish: cutlass.Constexpr = False):
     radius = cutlass.Float32(settings[w, 0])
+    if cutlass.const_expr(publish and contact_response.CLOTH_FB):
+        radius = cutlass.Float32(0.)
+        for h in cutlass.range_constexpr(4):
+            if pair.ids[h] >= 0 and pair.ids[h] < integers[w, Field.soft_vertex_count] and pair.weights[h] != 0.:
+                radius = cutlass.Float32(0.0005)
     base = integers[w, Field.collision_thickness]
     for corner in cutlass.range_constexpr(4):
         vertex = pair.ids[corner]
@@ -446,7 +452,7 @@ def _persistent_contact(w, row, first: cutlass.Int32, primitive: cutlass.Constex
 
 @cute.jit
 def _publish_geometry(world, pair, slot, born, first: cutlass.Int32, *, arg_body_prior: Optional[cute.Tensor], arg_degrees: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_keys: cute.Tensor, arg_history_numeric_slots: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_trial: cute.Tensor, arg_trial_pose: cute.Tensor):
-    rho = _contact_radius(pair, world, arg_integration_settings, arg_integration_integers, arg_integration_scalars)
+    rho = _contact_radius(pair, world, arg_integration_settings, arg_integration_integers, arg_integration_scalars, True)
     normal, ids, weights = pair.normal, pair.ids, pair.weights
     local_points = pair.points
     I, F, Settings = (arg_integration_integers, arg_integration_scalars, arg_integration_settings)
@@ -741,7 +747,7 @@ def _evaluate_planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_m
 
 
 @cute.kernel
-def _evaluate_mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_area_weight: cute.Tensor, arg_mpm_mapped: Optional[cute.Tensor], arg_mpm_weights: Optional[cute.Tensor], arg_mpm_grid_ids: Optional[cute.Tensor], arg_mpm_layout: Optional[cute.Tensor], arg_assembly_data_bulk_diagonal: cute.Tensor, arg_assembly_data_diagnostic: cute.Tensor, arg_body_basis: Optional[cute.Tensor], arg_body_points: Optional[cute.Tensor], arg_body_trial: Optional[cute.Tensor], arg_compliance: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_numeric_slots: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_tangent_compliance: cute.Tensor):
+def _evaluate_mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_area_weight: cute.Tensor, arg_mpm_mapped: Optional[cute.Tensor], arg_mpm_weights: Optional[cute.Tensor], arg_mpm_grid_ids: Optional[cute.Tensor], arg_mpm_layout: Optional[cute.Tensor], arg_assembly_data_bulk_diagonal: cute.Tensor, arg_assembly_data_diagnostic: cute.Tensor, arg_body_basis: Optional[cute.Tensor], arg_body_points: Optional[cute.Tensor], arg_body_trial: Optional[cute.Tensor], arg_compliance: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_numeric_slots: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_tangent_compliance: cute.Tensor, jobs_limit: cutlass.Int32):
     if cutlass.const_expr(dofs != 0):
         assert arg_body_trial is not None
     if cutlass.const_expr(dofs == 12):
@@ -820,7 +826,7 @@ def response_launchers(*, mpm):
     def evaluate_mesh(*args):
         a = evaluate_mesh.arguments(*args)
         worlds, rows = a.arg_history_rows.shape
-        jobs = min(cute.ceil_div(rows, 128), max(1, 128 // worlds))
+        jobs = min(cute.ceil_div(rows, 128), max(1, 128 // worlds), a.jobs_limit)
         inputs = args[:-1] if cutlass.const_expr(mpm) else (*args[:3], None, None, None, None, *args[3:-1])
         _evaluate_mesh(*inputs).launch(grid=[jobs, worlds, 1], block=[128, 1, 1], stream=a.stream)
 

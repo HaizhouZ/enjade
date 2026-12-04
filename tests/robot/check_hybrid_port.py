@@ -9,7 +9,7 @@ import numpy as np
 from tests.body.check_rigid import box
 from vertex_lab.model.joints import JointModel
 from vertex_lab.model.scene import cloth, Model
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from vertex_lab.solver.runtime import Simulation, SolverComparison, SolverSettings
 from vertex_lab.aot.dispatch import artifact_directory
 
 
@@ -34,7 +34,7 @@ def fixture(contact, dense):
 def run(backend, coord, frames, out, contact, final_ubt):
     settings = SolverSettings(inner=10, affine_bodies=True, joint_dat=True, point_dat=True,
                               dat_max_passes=8, hybrid_dat_coordinates=coord,
-                              hybrid_final_ubt=final_ubt, record_dat_stats=True, linesearch=True)
+                              comparison=SolverComparison(hybrid_final_ubt=final_ubt), record_dat_stats=True, linesearch=True)
     model = Model.load(out/"model.npz")
     capacity = 2 * model.contact.capacity
     sim = Simulation([model], dt=1/120, sweeps=5, cache_capacity=capacity, solver_options=settings)

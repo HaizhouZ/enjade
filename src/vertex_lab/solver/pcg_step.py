@@ -29,7 +29,7 @@ class PCGAlgo:
     residual_forwarding: bool
     blocks: int
 
-    def __init__(self, assembly, inner=0, *, residual_forwarding=True):
+    def __init__(self, assembly, inner=0, *, residual_forwarding=True, concurrent_batches=1):
         self.assembly = assembly
         data = self.assembly
         self.inner = int(inner)
@@ -108,6 +108,9 @@ class PCGAlgo:
         resident = (
             self.blocks + device.multi_processor_count - 1
         ) // device.multi_processor_count
+        # Leave room for another independent world on the same SM.
+        if concurrent_batches > 1:
+            resident = max(resident, min(2, resident_limit))
         shared_limit = min(
             device.shared_memory_per_block_optin,
             device.shared_memory_per_sm // resident,

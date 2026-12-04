@@ -61,7 +61,7 @@ def compare_geometry():
                 tri.extend(((a, a + 1, a + n + 1), (a, a + n + 1, a + n)))
         tri = np.asarray(tri, np.int32)
         with sealed_preparation():
-            model = Model.mesh(q, tri)
+            model = Model.mesh(q, tri, collision_thickness=0.0001)
         rest, expected = oracle.mesh(q, tri)
         for name, value in expected.items():
             actual = host(vars(model.data)[name])
@@ -91,7 +91,7 @@ def compare_area():
         [[0, 0, 0], [1, 0, 0], [0, 1, 0], [3, 0, 0], [4, 0, 0], [3, 1, 0]], np.float32
     )
     m = Model.mesh(
-        q, [[1, 2, 0], [4, 5, 3]], contact=ContactSettings(reference_area=0.03)
+        q, [[1, 2, 0], [4, 5, 3]], collision_thickness=0.0001, contact=ContactSettings(reference_area=0.03)
     )
     raw = AreaModel(
         rest=q,
@@ -158,7 +158,7 @@ def invalid_inputs():
         [[0, 1, 2], [1, 0, 2], [0, 1, 2]],
     ):
         try:
-            Model.mesh(q, tri)
+            Model.mesh(q, tri, collision_thickness=0.0001)
         except ValueError:
             pass
         else:
@@ -167,7 +167,7 @@ def invalid_inputs():
 
 
 def validation_inputs():
-    model = Model.mesh(np.eye(3), [[0, 1, 2]])
+    model = Model.mesh(np.eye(3), [[0, 1, 2]], collision_thickness=0.0001)
     invalid = (
         ("collision_vertex_mask", np.array([1, 0.5, 0], np.float32)),
         ("collision_vertex_mask", np.ones(2, np.int32)),

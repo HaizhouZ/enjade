@@ -42,12 +42,20 @@ positions = sim.worlds[0].positions()  # 显式导出到主机
 需要逐帧从主机更新控制时，在循环前调用一次 `sim.enable_graph()`，每帧更新已有控制缓冲区并调用
 `sim.step()`。每步同步返回，沿用同一张图。reset 后缓冲区会重建，需要再次捕获。
 
-生产求解器只有BSR+PCG。普通DAT使用从零开始的有限轮传播；`dat_max_passes` 控制最大轮数。
-`affine_bodies=True, joint_dat=True` 对 ABD 关节树启用最大坐标 Jacobi。Hybrid 的预测与中间轮仅收紧上界和分配剩余间隙，末轮使用完整 dual simplex。`linesearch=True` 启用统一trial线搜索。
-两者有明确的输入限制，默认关闭，不会在不支持的输入上静默切换算法。
-Franka 的 hybrid DAT 通过 `SolverSettings(affine_bodies=True, joint_dat=True, point_dat=True, dat_max_passes=8, hybrid_dat_coordinates="unit")` 选择。双折场景使用五轮动力学迭代、十次 PCG 预算，并设置 `cloth_only_fb_offset=True`。用 `sim.capture_run(...)` 执行，`sim.dat_report()` 读取调度配置；需要分支计数时在创建仿真前设置 `record_dat_stats=True`。
+通用入口为 `Simulation` 和 `SolverSettings`。普通场景默认使用 BSR + PCG 和两轮 DAT，不要求模型具有关节。带关节的网格机器人与布料使用同一个生产预设：
 
-Hybrid DAT 使用 CuTeDSL，在计算图捕获前编译。启用 `cloth_only_fb_offset=True` 时仍需 `hybrid_dat/any.so` 和 `hybrid_dat/recovery.so`。
+```python
+from vertex_lab.solver.runtime import Simulation, SolverSettings
+
+settings = SolverSettings.mesh_hybrid(cloth_only_fb_offset=True)
+sim = Simulation([model], dt=0.01, sweeps=5, solver_options=settings)
+```
+
+预设开启 ABD、线搜索、10 次 PCG、8 轮最大坐标 Jacobi、关节和点 DAT。预测不执行额外点投影，中间轮执行点投影，末轮联合求解完整 LP。默认坐标为 `unit`，目标为位移。仅在使用布料 FB 偏置的场景显式传入 `cloth_only_fb_offset=True`。当前网格路径支持单个 z=0 水平面、独立布点和刚体间的转动或移动关节。并发模式为每个 world 绑定独立求解器。
+
+用 `sim.dat_report()` 查看路径，创建时传入 `record_dat_stats=True` 可读设备统计。通过 `sim.effective_pcg_options` 查看逐批实际配置。MPM 不支持 residual forwarding，会明确警告。仅做对照时使用 `SolverComparison`，例如 `SolverSettings.mesh_hybrid(comparison=SolverComparison(hybrid_final_ubt=True))`。全局 CCD 与 Hybrid DAT 互斥。
+
+Hybrid DAT 使用 CuTeDSL，在计算图捕获前编译。启用 `cloth_only_fb_offset=True` 时，可用 `cmake --build build/cmake --target cloth_fb_kernels -j1` 从源码编译 `build/native/hybrid_dat/any.so` 和 `recovery.so`。
 
 多world线搜索沿用同一入口：`Simulation(models, batch_execution="concurrent", solver_options=SolverSettings(linesearch=True))`。
 各world独立选择步长，在独立GPU流上推进；没有跨world最小步长归约。

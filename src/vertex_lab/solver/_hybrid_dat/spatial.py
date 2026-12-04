@@ -1,4 +1,4 @@
-"""Bind the bounded spatial LP to the Franka frame graph, using live DAT buffers."""
+"""Bind the bounded spatial LP to an articulated mesh using live DAT buffers."""
 import numpy as np
 
 from vertex_lab.aot.dispatch import artifact_directory, programs
@@ -7,15 +7,22 @@ from vertex_lab.common import runtime as gpu
 from .rows import joint_tables
 
 
-class FrankaSpatial:
-    def __init__(self, solver, model, meta, *, ratio_probe, final_ubt):
+def final_row_capacity(model, capacity):
+    rigid_vertices = model.data.vertex_body.shape[0] - model.soft_vertex_count
+    joint_rows = sum(42 if joint.kind == "prismatic" else 12 for joint in model.joints)
+    return 6 * rigid_vertices + joint_rows + 4 * capacity
+
+
+class MeshSpatial:
+    def __init__(self, solver, model, meta, bind, *, ratio_probe, final_ubt):
         j = solver.joint_acceptance
         dat, g = solver.dat, solver.integration
         ns, nb = model.soft_vertex_count, len(model.bodies)
         nv = g.displacement.shape[1]
-        assert (nb, len(model.joints)) == (10, 9) and model.bodies[0].mode == "static"
-        assert g.displacement.shape[0] == 1 and model.data.dat_group is None
-        np.testing.assert_array_equal(model.planes, [[0., 0., 1., 0.]])
+        if g.displacement.shape[0] != 1 or model.data.dat_group is not None:
+            raise ValueError("Mesh Hybrid DAT requires a single world and independent points")
+        if not np.array_equal(model.planes, [[0., 0., 1., 0.]]):
+            raise ValueError("Mesh Hybrid DAT currently requires one horizontal plane at z=0")
         self.buffers = []
 
         def hold(buffer):
@@ -25,8 +32,8 @@ class FrankaSpatial:
         def array(data, dtype):
             return hold(gpu.tensor(np.asarray(data, dtype)))
 
-        def empty(shape, dtype):
-            return hold(gpu.empty(shape, dtype=dtype))
+        def empty(shape, dtype, *, sparse=False):
+            return hold(gpu.empty(shape, dtype=dtype, sparse=sparse))
 
         c = dat.candidates
         header = c.I.numpy()[0]
@@ -37,6 +44,9 @@ class FrankaSpatial:
         modes = empty((nb, 4, 3, 3), "float64")
         vertex_body = model.data.vertex_body
         owners = np.asarray(vertex_body.numpy() if isinstance(vertex_body, gpu.Tensor) else vertex_body, dtype='i')
+        expected = np.repeat(np.arange(nb, dtype=np.int32), [len(b.points) for b in model.bodies])
+        if owners.shape != (nv,) or not np.array_equal(owners[ns:], expected):
+            raise ValueError("Mesh Hybrid DAT requires contiguous body vertices in body order")
         owner = array(owners, 'i')
         rest = array(j.rigid.points.numpy()[:, :, 0], 'd')
         fixed = array([b.mode == "static" for b in model.bodies], 'i')
@@ -54,7 +64,9 @@ class FrankaSpatial:
         unit = empty((n,), "float32")
         words = (capacity+7)//8
         prefix = empty((words + 1,), "int32")
-        ids = empty((4*capacity,), "int32")
+        # Scatter has consumed Raw before final selection. The next search
+        # reconstructs it from Canonical and the new query results.
+        ids = dat.search_data.Raw.view(4 * capacity)
         self.live_count = c.I[0,Field.candidate_count:Field.candidate_count+1]
         self.pair_capacity = capacity
         plane = dat.iteration.Caps
@@ -62,14 +74,14 @@ class FrankaSpatial:
         self.endpoint_ids = ids
         mask_offset = int(header[Field.collision_vertex_mask])
         rows = faces.shape[0] + nj + ids.shape[0]
-        cols = empty((2 * rows,), "int32")
-        vals, bounds = empty((14*rows,), "float64"), empty((rows,), "float64")
+        cols = empty((2 * rows,), "int32", sparse=rows >= 1 << 20)
+        vals = j.row_storage[:28 * rows].view("float64")
+        bounds = empty((rows,), "float64", sparse=rows >= 1 << 20)
         count = empty((1,), "int32")
         tolerance = 8e-7*float(g.scalars.numpy()[0,header[Field.length_scale]])
         import cutlass
         from vertex_lab.contact import dat_joint as dat_kernels
         from vertex_lab.contact.dat_rows import bind_admission
-        bind = dat_kernels.bind_program
         i32, f32 = cutlass.Int32, cutlass.Float32
         scalars = g.scalars.view(-1)
         src = dat_kernels.SpatialSourceRows(
@@ -106,7 +118,7 @@ class FrankaSpatial:
                 tighten()
                 packed[:n].copy_(tightened)
             self.stages.append(apply_ubt)
-        self.admission, solve_lp = bind_admission(cols, vals, bounds, count, packed, unit, status, tolerance)
+        self.admission, solve_lp = bind_admission(cols, vals, bounds, count, packed, unit, status, tolerance, bind)
         self.device = self.admission
         self.stages.extend([solve_lp, bind(dat_kernels.restore_ratios, unit, upper, flip, i32(n), blocks=(n+127)//128),
                             bind(dat_kernels.accept_spatial_motion, unit, caps, a, t, modes, delta, i32(ns),
@@ -124,11 +136,14 @@ class FrankaSpatial:
             launch()
 
 
-def bind_final_dual(solver, model, metadata, *, ratio_probe=0, final_ubt=False):
+def bind_final_dual(solver, model, metadata, bind, *, ratio_probe=0, final_ubt=False):
     """Share the live state and attach the component LP only to final acceptance."""
     from copy import copy
     from dataclasses import fields, replace
     from cutlass.cute.runtime import load_module
+
+    if solver.dat.search_builder is None:
+        raise ValueError("Mesh Hybrid DAT requires mesh contact search trees")
 
     final = copy(solver)
     final.dat = copy(solver.dat)
@@ -152,6 +167,6 @@ def bind_final_dual(solver, model, metadata, *, ratio_probe=0, final_ubt=False):
             overrides[attr] = module[entry]
     spatial_search = final.dat.search_builder.bind(final.dat, tree_kernels=replace(search, **overrides))[True]
     final.dat.search = {False: (*spatial_search, solver.dat.search[True][-1])}
-    dual = FrankaSpatial(final, model, metadata, ratio_probe=ratio_probe, final_ubt=final_ubt)
+    dual = MeshSpatial(final, model, metadata, bind, ratio_probe=ratio_probe, final_ubt=final_ubt)
     solver.final_accept = final.accept
     return dual

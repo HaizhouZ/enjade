@@ -321,21 +321,28 @@ def _body_chunks(analytic: cutlass.Constexpr, body_dofs: cutlass.Constexpr, ids:
     accum = cute.make_rmem_tensor(cute.make_layout((72 if body_dofs == 12 else channels,)), cutlass.Float32)
     for i in cutlass.range_constexpr(accum.shape[0]):
         accum[i] = 0.0
+    has_mesh = cutlass.Boolean(False)
     if vertex < end:
         lo = cutlass.Int32(I[cutlass.Int32(layout[Field.contact_offsets]) + vertex])
         hi = cutlass.Int32(ends[w, vertex])
+        has_mesh = hi > lo
         for idx in cutlass.range(cute.ceil_div(hi - lo, threads)):
             pos = lo + idx * threads + lane
             if pos < hi:
                 _chunk_contact(body, w, pos, accum, analytic, body_dofs, ids, weights, contact_data, inputs, sources, integers, positions, trial, points, scalars, plane_tangent, prior, plane_table, plane_active, plane_state, plane_depth, plane_compliance, plane_tangent_compliance, chunks, ends, partial)
         if cute.size(plane_table, mode=[1]) > 0 and lane == 0:
             _chunk_plane(vertex, body, w, accum, analytic, body_dofs, integers, positions, trial, points, scalars, plane_tangent, prior, plane_table, plane_active, plane_state, plane_depth, plane_compliance, plane_tangent_compliance)
-    for i in cutlass.range_constexpr(reduced_channels):
-        value = cutlass.Float32(accum[i])
-        for level in cutlass.range_constexpr(5):
-            value += cute.arch.shuffle_sync_bfly(value, 16 >> level)
-        if lane == 0:
-            reduced[i] = value
+    if has_mesh:
+        for i in cutlass.range_constexpr(reduced_channels):
+            value = cutlass.Float32(accum[i])
+            for level in cutlass.range_constexpr(5):
+                value += cute.arch.shuffle_sync_bfly(value, 16 >> level)
+            if lane == 0:
+                reduced[i] = value
+    elif lane == 0:
+        # Plane terms are evaluated by lane zero alone.
+        for i in cutlass.range_constexpr(reduced_channels):
+            reduced[i] = accum[i]
     cute.arch.sync_warp()
     if body_dofs == 12:
         for i in cutlass.range(cute.arch.thread_idx()[0], 12, cute.arch.block_dim()[0]):

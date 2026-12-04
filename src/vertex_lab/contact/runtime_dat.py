@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
+from weakref import proxy
 import cuda.bindings.driver as cuda
 from typing import TYPE_CHECKING
 
@@ -121,7 +122,8 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor]):
     def _bind(self, name, options=(), *scalars, refresh=False):
         from vertex_lab.contact import dat_refine
 
-        return _bind_fields(self, dat_refine, programs().contact.dat_refine, name, options, scalars, refresh)
+        # Rebinding reads live buffers without retaining the owner through its cached launches.
+        return _bind_fields(proxy(self), dat_refine, programs().contact.dat_refine, name, options, scalars, refresh)
 
     def bind_point_motion(self, model):
         state, candidates = self.integration, self.candidates
@@ -141,14 +143,29 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor]):
 
     @cached_property
     def _refinement_calls(self):
+        rounds = self.refinement_rounds
         # As with search and publication, buffers are fixed for the lifetime of the graph.
         bind = self._bind
         gather = bind("gather")
-        setup = (bind("initialize_refinement"), bind("index", (), self.jobs), bind("prefix"))
-        calls = (*setup, bind("bounds", (), True, self.jobs), gather)
-        if self.refinement_rounds > 1:
-            calls += (bind("bounds", (), False, self.jobs), gather) * (self.refinement_rounds - 1)
-        return calls
+        prefix = bind("prefix")
+
+        def schedule(jobs):
+            index = bind("index", (), jobs)
+            first = bind("bounds", (), True, jobs)
+            repeat = bind("bounds", (), False, jobs)
+
+            def sweep():
+                index()
+                prefix()
+                first()
+                gather()
+                for _ in range(1, rounds):
+                    repeat()
+                    gather()
+            return sweep
+
+        dispatch = gpu.by_contact_count(self.candidates.ActiveCount, schedule, self.jobs)
+        return bind("initialize_refinement"), dispatch
 
     def advance(self, reset):
         for stage in self.initializers:
@@ -241,26 +258,46 @@ class SearchPagesAlgo(_SearchKernels):
         finish = (
             self._bind_search("group_prefix_tiles", 256),
             self._bind_search("group_prefix_offsets", 256, int(self.pages.capacity), int(self.pages.triangles)),
-            self._bind_search("group_scatter", 128, jobs, int(self.pages.triangles)),
-            self._bind_search("group_filter", 128, w.model.analytic_collision, jobs, int(self.pages.triangles), self.predict),
         )
-        narrow_phase = tuple(
-            detection._bind("scan_geometry", (kind, w.model.analytic_collision), detection.predict, refresh=True)
-            for kind in (0, 1)
-        )
+
+        def bind_queue(blocks, *, scan):
+            # The prefix pass has published the retained and new pair counts.
+            # Scatter and page filtering use 128 lanes, scans use one warp.
+            jobs = max(1, (blocks + 3) // 4)
+            scatter = self._bind_search("group_scatter", 128, jobs, int(self.pages.triangles))
+            select = self._bind_search("group_filter", 128, w.model.analytic_collision,
+                                       jobs, int(self.pages.triangles), self.predict)
+            scans = tuple(detection._bind("scan_geometry", (kind, w.model.analytic_collision),
+                                          detection.predict, blocks, refresh=True)
+                          for kind in (0, 1)) if scan else ()
+
+            def run():
+                scatter()
+                select()
+                for launch in scans:
+                    launch()
+            return run
+
+        def queue(scan):
+            return gpu.by_contact_count(self.pages.State[:, 2], lambda n: bind_queue(n, scan=scan),
+                                        max(1, 512 // worlds), rows_per_block=32,
+                                        other=self.pages.control[:, 1])
+
+        broad, combined = queue(False), queue(True)
         tree_calls = self.bind_trees(tree_kernels)
         calls = {}
         self.broad_phase = {}
         for force in (False, True):
             guard.force = int(force)
-            self.broad_phase[force] = (
+            prefix = (
                 guard._bind_search("dat_guard_tiles", 256, self.curved, w.model.analytic_collision, float(self.pages.slack), guard.force, guard.dynamic_radius),
                 guard._bind_search("coverage_publish", guard.force, guard.prepared),
                 commit,
                 *tree_calls[force],
                 *finish,
             )
-            calls[force] = self.broad_phase[force] + narrow_phase
+            self.broad_phase[force] = (*prefix, broad)
+            calls[force] = (*prefix, combined)
         return calls
 
 
@@ -320,16 +357,30 @@ class SearchTreeAlgo(_SearchKernels):
         if w.n <= 1024:
             jobs = max(jobs, min((data.capacity + 127) // 128, max(1, 128 // worlds)))
         analytic, bind = w.model.analytic_collision, self._bind_search
+        # Only the contiguous suffix of narrow parent levels fits one CTA.
+        split = len(lengths)
+        while split > 1 and lengths[split - 1] <= 128:
+            split -= 1
+        self.top = None
+        if len(lengths) - split >= 2:
+            self.top = (
+                gpu.cat([ids.view(worlds, -1) for ids in refits[split:]], dim=1),
+                gpu.tensor([(lengths[i], sum(lengths[split:i]))
+                            for i in range(split, len(lengths))], dtype=gpu.int32),
+            )
+        else:
+            split = len(lengths)
         refit_levels = [(self.kernels.refit(kind, level == 0, 128, curved, analytic),
                          ids.view(worlds, lengths[level]).as_cute(1))
-                        for level, ids in enumerate(refits)]
-        refit = self._bind_refits(refit_levels, self.predict)
+                        for level, ids in enumerate(refits[:split])]
+        refit = self._bind_refits(refit_levels, self.predict, self.top)
         query_calls = []
         if query_count:
             query_calls.append(bind("group_query", kind, curved, analytic, query_count,
                                     node_offset, data.slack, self.predict))
-        query_calls.append(bind("group_pair_filter", kind, 128, analytic, jobs,
-                                data.slack, data.triangles, self.predict))
+        query_calls.append(gpu.by_contact_count(data.query_sizes, lambda count: bind(
+            "group_pair_filter", kind, 128, analytic, count, data.slack, data.triangles, self.predict),
+            min(512, max(jobs, (data.capacity + 127) // 128))))
         self.calls = {False: (grow, *query_calls), True: (refit, *query_calls)}
 
 
@@ -340,12 +391,15 @@ class SearchTreeAlgo(_SearchKernels):
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
-    def _bind_refits(self, levels, predict):
+    def _bind_refits(self, levels, predict, top=None):
         @lru_cache(maxsize=1)
         def bind(*buffers):
             shared = tensor_views(*buffers)
-            return tuple(gpu.BoundLaunch(kernel, level, *shared, predict)
-                         for kernel, level in levels)
+            calls = tuple(gpu.BoundLaunch(kernel, level, *shared, predict)
+                          for kernel, level in levels)
+            if top is not None:
+                calls += (gpu.BoundLaunch(self.kernels.refit_top, *tensor_views(self.Bounds, self.Tree, *top)),)
+            return calls
 
         def launches():
             return bind(self.Bounds, self.Dop, self.Tree, self.data.query_sizes,

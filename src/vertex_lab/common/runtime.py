@@ -87,7 +87,7 @@ def _device(value: str | Device = "cuda") -> Device:
 
 
 class _Allocation:
-    def __init__(self, nbytes, device):
+    def __init__(self, nbytes, device, *, sparse=False):
         self.device = device
         self.nbytes = nbytes
         self.host = None
@@ -96,7 +96,11 @@ class _Allocation:
             self.address = self.host.ctypes.data
         else:
             _cuda(cudart.cudaSetDevice, device.index)
-            self.address = int(_cuda(cudart.cudaMalloc, max(nbytes, 1)))
+            if sparse and _device_attribute(device, cudart.cudaDeviceAttr.cudaDevAttrConcurrentManagedAccess):
+                # Sparse scratch touches only live prefixes. Leave unused pages unbacked.
+                self.address = int(_cuda(cudart.cudaMallocManaged, max(nbytes, 1), 1))
+            else:
+                self.address = int(_cuda(cudart.cudaMalloc, max(nbytes, 1)))
 
     def __del__(self, _set_device=cudart.cudaSetDevice, _free=cudart.cudaFree):
         if self.device.kind == "cuda" and getattr(self, "address", 0):
@@ -500,13 +504,13 @@ def _dlpack_capsule(value):
         raise
 
 
-def empty(shape, *, dtype=float32, device="cuda"):
+def empty(shape, *, dtype=float32, device="cuda", sparse=False):
     shape = (shape,) if isinstance(shape, (int, np.integer)) else tuple(shape)
     if any((type(n) is not int and not isinstance(n, Integral)) or n < 0 for n in shape):
         raise ValueError("Tensor dimensions must be nonnegative integers")
     target = _device(device)
     shape = tuple(map(int, shape))
-    return Tensor(_Allocation(math.prod(shape) * np.dtype(dtype).itemsize, target), shape, dtype)
+    return Tensor(_Allocation(math.prod(shape) * np.dtype(dtype).itemsize, target, sparse=sparse), shape, dtype)
 
 
 def tensor(values, *, dtype=None, device="cuda"):
@@ -743,6 +747,7 @@ def _graph_library():
     lib.vertex_conditional_handle.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_uint64)]
     lib.vertex_conditional_begin.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
                                              ctypes.c_uint64, ctypes.POINTER(ctypes.c_int64)]
+    lib.vertex_conditional_next.argtypes = [ctypes.c_int64, ctypes.c_int64]
     lib.vertex_conditional_end.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int]
     return lib
 
@@ -838,3 +843,55 @@ def conditional(kind: ConditionalMode, capture_stream, prepare=None):
         error = library.vertex_conditional_end(parent, capture_stream.cuda_stream, node.value, int(success))
         if success:
             _graph_check(error)
+
+
+_concurrent = ContextVar("concurrent_worlds", default=False)
+
+
+@contextmanager
+def concurrent_worlds():
+    token = _concurrent.set(True)
+    try:
+        yield
+    finally:
+        _concurrent.reset(token)
+
+
+def by_contact_count(status, bind, maximum, *, rows_per_block=128, other=None):
+    """Capture one SWITCH node. Choose the smallest grid covering the live rows."""
+    if maximum <= 1 or status.shape[0] != 1:
+        return bind(maximum)
+    count = status[0, 1:2] if status.ndim == 2 else status
+    second = count if other is None else other
+    sizes = [1]
+    while sizes[-1] < maximum:
+        sizes.append(min(maximum, sizes[-1] * 2))
+    calls = tuple(map(bind, sizes))
+    branch = Stream()
+
+    def launch():
+        # A lone stream cannot hide a graph branch when no other world can use the freed SMs.
+        if not _concurrent.get() or not is_current_stream_capturing():
+            return calls[-1]()
+        from vertex_lab.aot.dispatch import programs
+        lib = _graph_library()
+        parent, child = current_stream().cuda_stream, branch.cuda_stream
+        handle = ctypes.c_uint64()
+        _graph_check(lib.vertex_conditional_handle(parent, ctypes.byref(handle)))
+        programs().solver.run.row_gate(count.cute_pointer, second.cute_pointer, rows_per_block, len(calls) - 1,
+                                       handle.value, current_stream().native_handle)
+        node = (ctypes.c_int64 * len(calls))()
+        _graph_check(lib.vertex_conditional_begin(len(calls), parent, child, handle.value, node))
+        success = False
+        try:
+            with stream(branch):
+                for i, call in enumerate(calls):
+                    if i:
+                        _graph_check(lib.vertex_conditional_next(child, node[i]))
+                    call()
+            success = True
+        finally:
+            error = lib.vertex_conditional_end(parent, child, node[0], int(success))
+            if success:
+                _graph_check(error)
+    return launch

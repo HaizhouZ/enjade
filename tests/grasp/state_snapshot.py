@@ -27,9 +27,8 @@ def snapshot(sim, *, host=False):
         ):
             if owner is not None:
                 tensors.extend(v for v in vars(owner).values() if isinstance(v, gpu.Tensor))
-        for w in b.worlds:
-            for nodes, bounds, *_ in w.trees:
-                tensors.extend([nodes, bounds])
+        tensors.extend(solver.dat.search_data.bounds)
+        tensors.extend(nodes for nodes, _ in solver.dat.search_data.trees)
     # Avoid cloning identical views more than once. Distinct overlapping views
     # are restored from the same instant and therefore agree on shared elements.
     unique = {}

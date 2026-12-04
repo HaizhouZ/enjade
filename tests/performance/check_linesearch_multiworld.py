@@ -1,10 +1,8 @@
 """Independent line-search choices and multiworld captured motion/reset."""
 import json
-from pathlib import Path
 import numpy as np
 from vertex_lab.solver.runtime import Simulation, SolverSettings
 from vertex_lab.common import runtime as gpu
-from vertex_lab.model.joint_dat import JointBlockStep
 from vertex_lab.model.scene import cloth
 
 
@@ -38,6 +36,7 @@ def check_choices():
             stream.wait_stream(caller)
             with gpu.stream(stream):
                 search()
+        searches[-1]()
         for stream in sim._batch_streams:
             caller.wait_stream(stream)
     graph.replay()
@@ -130,14 +129,17 @@ def check_motion(affine):
 
 def check_limits():
     from vertex_lab.model.scene import Model
+    from vertex_lab.model.joints import JointModel
     from tests.body.check_rigid import box
 
     for count in (1, 31):
-        model = Model.mesh([], bodies=[box() for _ in range(count)])
+        model = Model.mesh([], bodies=[box(center=(0.1*i, 0, 1)) for i in range(count)])
+        if count > 1:
+            model = model.with_joints([JointModel(i-1, i, "revolute") for i in range(1, count)])
         try:
-            JointBlockStep(model=model)
+            Simulation([model], solver_options=SolverSettings(affine_bodies=True, joint_dat=True))
         except ValueError as error:
-            assert "2–30-body" in str(error), error
+            assert ("requires rigid bodies with joints" if count == 1 else "2–30-body") in str(error), error
         else:
             raise AssertionError(f"Unsupported body count {count} accepted")
 
@@ -147,9 +149,6 @@ def main():
     result = dict(
         choices=check_choices(), motion=[check_motion(False), check_motion(True)]
     )
-    path = Path("build/acceptance-fixes/multiworld-linesearch.json")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
 
 

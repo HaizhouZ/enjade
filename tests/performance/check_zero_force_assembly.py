@@ -56,7 +56,7 @@ def response_transitions(solver, samples):
         slot for slot in live
         if np.any((ids[slot] >= 0) & (ids[slot] < data.soft) & (weights[slot] != 0))
     ]
-    assert selected
+    assert selected, "Expected at least one live soft contact"
     frozen = [history.keys, history.state, history.rows]
     before = [tensor.numpy() for tensor in frozen]
     results = []
@@ -76,6 +76,9 @@ def response_transitions(solver, samples):
         history.numeric_slots[0].copy_(queue)
         history.numeric_counts[0].copy_(counts)
         solver.pcg.initialize()
+        assembly.prepare_bulk()
+        if solver.body_transition is not None:
+            solver.body_transition.call_bulk()
         if solver.body_transition is not None:
             solver.body_transition.initialize()
         assembly()
@@ -90,7 +93,7 @@ def response_transitions(solver, samples):
             if data.tasks:
                 soft_calls.append(assembly.call_material)
             if data.soft:
-                soft_calls.append(assembly.call_contact)
+                soft_calls.append(lambda: assembly.call_contact(assembly.analytic_collision, assembly.initial_dt))
             for call in soft_calls:
                 call()
             expected = [t.numpy() for t in (data.coefficients, data.inverse, data.rhs)]
@@ -139,6 +142,8 @@ def main():
         with patch.object(type(assembly), "__call__", tracked):
             for _ in range(12):
                 sim.step()
+                if int(solver.contact.history.control[0, 1]) and any(total > kept for total, kept in samples):
+                    break
         assert samples
         assert any(total > kept for total, kept in samples)
         response_transitions(solver, samples)

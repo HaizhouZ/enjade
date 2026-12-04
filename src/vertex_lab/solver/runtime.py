@@ -7,6 +7,7 @@ CUDA owns storage and transfers; the execution owner manages CUDA graphs.
 from __future__ import annotations
 
 import time
+import warnings
 from dataclasses import dataclass, replace
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
@@ -137,15 +138,19 @@ class DeviceRunAlgo:
                 )
                 recording.call_summary = kernels.summary
         self.stream = gpu.Stream()
-        self._capture_frames(initial=True)
+        # Continuation launches already have the previous frame recorded.
+        self._initial_pending = bool(self.records)
+        if self._initial_pending:
+            self._initial_graph = gpu.Graph()
+            with self._initial_graph.capture():
+                self._record(1)
+        self._capture_frames()
         self.previous_stream = gpu.current_stream()
         simulation.device_run = self
 
-    def _capture_frames(self, *, initial):
+    def _capture_frames(self):
         graph = gpu.Graph()
         with graph.capture():
-            if initial:
-                self._record(1)
             with gpu.conditional(
                 gpu.ConditionalMode.WHILE, self.stream, lambda handle: self.call_begin(
                     self.state.cute_pointer,
@@ -189,7 +194,7 @@ class DeviceRunAlgo:
                        record.history.state, record.history.rows, record.history.control,
                        record.plane.state, record.plane.active, record.plane.table,
                        record.run_state, record.body_loads, record.body_forces,
-                       record.body_contacts, record.plane_load)
+                       record.body_contacts, record.plane_load, record.reactions)
             operands = tuple(tensor.as_cute(tensor.ndim - 1) for tensor in tensors)
             record.call_summary(*operands, initial, stream)
 
@@ -214,6 +219,9 @@ class DeviceRunAlgo:
             raise ValueError("Steps must be a positive int32")
         current = gpu.current_stream()
         current.wait_stream(self.previous_stream)
+        if self._initial_pending:
+            self._initial_graph.replay()
+            self._initial_pending = False
         self.request.fill_(steps)
         self.graph.replay()
         self.previous_stream = current
@@ -254,6 +262,7 @@ class RunRecordingAlgo:
     body_loads: gpu.Tensor
     body_forces: gpu.Tensor
     body_contacts: gpu.Tensor
+    reactions: gpu.Tensor
     plane_load: gpu.Tensor
 
     def __init__(self, batch, run):
@@ -277,7 +286,40 @@ class RunRecordingAlgo:
         self.body_loads = gpu.empty((frames, bodies))
         self.body_forces = gpu.empty((frames, bodies, 3))
         self.body_contacts = gpu.empty((frames, bodies), dtype=gpu.int32)
+        self.reactions = gpu.empty((frames, bodies, 5))
         self.plane_load = gpu.empty((frames, 1))
+
+
+@dataclass(frozen=True, slots=True)
+class SolverComparison:
+    """Explicit ablation controls. Defaults retain the production algorithm."""
+    hybrid_ubt_jacobi_sweeps: int = 0
+    hybrid_final_ubt: bool = False
+
+    global_ccd: bool = False
+    analytic_scalar_final: bool = False
+    hybrid_joint_solver: Literal["maximal_jacobi", "primal_simplex_jacobi"] = "maximal_jacobi"
+
+    def validate(self, settings):
+        hybrid = settings.hybrid_dat_coordinates is not None
+        if type(self.analytic_scalar_final) is not bool or (self.analytic_scalar_final and not hybrid):
+            raise ValueError("Scalar final LP requires analytic Hybrid DAT")
+        if self.hybrid_joint_solver not in ("maximal_jacobi", "primal_simplex_jacobi"):
+            raise ValueError("Unknown hybrid joint solver")
+        if self.hybrid_joint_solver == "primal_simplex_jacobi" and (
+            not hybrid or not settings.point_dat or self.hybrid_ubt_jacobi_sweeps
+        ):
+            raise ValueError("Primal joint baseline requires Hybrid DAT with point DAT and no Jacobi UBT override")
+        if type(self.global_ccd) is not bool:
+            raise ValueError("global_ccd must be a boolean")
+        if self.global_ccd and (hybrid or settings.point_dat or settings.joint_dat or settings.refinement):
+            raise ValueError("Select one geometric acceptance method")
+        if type(self.hybrid_final_ubt) is not bool:
+            raise ValueError("hybrid_final_ubt must be a boolean")
+        if type(self.hybrid_ubt_jacobi_sweeps) is not int or self.hybrid_ubt_jacobi_sweeps not in (0, 1, 2, 4):
+            raise ValueError("Experimental UBT accepts 1, 2 or 4 Jacobi sweeps")
+        if (self.hybrid_ubt_jacobi_sweeps or self.hybrid_final_ubt) and not hybrid:
+            raise ValueError("Explicit UBT requires hybrid DAT")
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,39 +337,43 @@ class SolverSettings:
     record_dat_stats: bool = False
     cloth_only_fb_offset: bool = False
 
-    hybrid_ubt_jacobi_sweeps: int = 0
-    hybrid_final_ubt: bool = False
-
     refinement: bool = False
-    global_ccd: bool = False
+    comparison: SolverComparison = SolverComparison()
+
+    @classmethod
+    def mesh_hybrid(cls, *, inner=10, coordinates="unit", passes=8, **options):
+        """Production articulated mesh protocol. Set sweeps=5 on Simulation."""
+        if coordinates not in ("unit", "mm"):
+            raise ValueError("Mesh Hybrid DAT requires unit or mm coordinates")
+        return cls(inner=inner, affine_bodies=True, joint_dat=True, point_dat=True,
+                   linesearch=True, dat_max_passes=passes, hybrid_dat_coordinates=coordinates,
+                   **options)
 
     def __post_init__(self):
-        if type(self.global_ccd) is not bool:
-            raise ValueError("global_ccd must be a boolean")
-        if self.global_ccd and (self.hybrid_dat_coordinates or self.point_dat or self.joint_dat or self.refinement):
-            raise ValueError("Select one geometric acceptance method")
-        if type(self.hybrid_final_ubt) is not bool:
-            raise ValueError("hybrid_final_ubt must be a boolean")
-        if type(self.hybrid_ubt_jacobi_sweeps) is not int or self.hybrid_ubt_jacobi_sweeps not in (0, 1, 2, 4):
-            raise ValueError("Experimental UBT accepts 1, 2 or 4 Jacobi sweeps")
-        if (self.hybrid_ubt_jacobi_sweeps or self.hybrid_final_ubt) and not self.hybrid_dat_coordinates:
-            raise ValueError("Explicit UBT requires hybrid DAT")
+        if not isinstance(self.comparison, SolverComparison):
+            raise TypeError("comparison must be SolverComparison")
+        if not isinstance(self.residual_forwarding, bool):
+            raise ValueError("residual_forwarding must be a boolean")
+        if not isinstance(self.point_dat, bool) or not isinstance(self.linesearch, bool):
+            raise ValueError("point_dat and linesearch must be booleans")
+        self.comparison.validate(self)
         if not isinstance(self.refinement, bool):
             raise ValueError("refinement must be a boolean")
         if not isinstance(self.record_dat_stats, bool) or not isinstance(self.cloth_only_fb_offset, bool):
             raise ValueError("record_dat_stats and cloth_only_fb_offset must be booleans")
         if self.hybrid_dat_coordinates not in (None, "unit", "mm"):
             raise ValueError("hybrid_dat_coordinates must be unit or mm")
-        if self.hybrid_dat_coordinates and not (self.affine_bodies and self.joint_dat and self.point_dat):
-            raise ValueError("Hybrid DAT requires affine bodies, joint DAT and point DAT")
-        if (self.record_dat_stats or self.cloth_only_fb_offset) and not (self.hybrid_dat_coordinates or self.global_ccd):
+        if self.hybrid_dat_coordinates and not (self.affine_bodies and self.joint_dat):
+            raise ValueError("Hybrid DAT requires affine bodies and joint DAT")
+        if (self.record_dat_stats or self.cloth_only_fb_offset) and not (self.hybrid_dat_coordinates or self.comparison.global_ccd):
             raise ValueError("These options require hybrid DAT or global CCD")
         if isinstance(self.coarse_modes, bool) or not isinstance(self.coarse_modes, (int, np.integer)) or self.coarse_modes < 0:
             raise ValueError("coarse_modes must be a nonnegative integer")
         if not isinstance(self.pd_cloth, bool):
             raise ValueError("pd_cloth must be a boolean")
-        if self.inner < 1:
-            raise ValueError("inner must be positive")
+        if (isinstance(self.inner, bool) or not isinstance(self.inner, (int, np.integer))
+                or not 1 <= self.inner <= np.iinfo(np.int32).max):
+            raise ValueError("inner must be a positive int32 integer")
         if (
             isinstance(self.dat_max_passes, bool)
             or not isinstance(self.dat_max_passes, (int, np.integer))
@@ -846,8 +892,8 @@ class World(Generic[WorldTensor]):
             result["rotation_rate"] = self.body_rotation_rate.numpy()
         return result
 
-    def contact_snapshot(self: World[gpu.Tensor]):
-        """Explicit diagnostic export; no compatibility rows in the GPU sweep."""
+    def contact_snapshot(self: World[gpu.Tensor], *, forces_only=False):
+        """Export live rows. Forces-only snapshots omit params and slip."""
         out: dict[str, npt.NDArray[np.number]] = {
             name: np.empty((0, width), dtype=dtype)
             for name, width, dtype in (
@@ -865,12 +911,9 @@ class World(Generic[WorldTensor]):
             history = self.contact_history
             count = int(history.control[1].item())
             if count:
-                integers = self.integers.numpy()
-                floats = self.scalars.numpy()
                 slots = history.rows[:count].numpy().astype(np.int64)
                 slots = slots[slots >= 0]
                 count = len(slots)
-                data = history.data.numpy()[:, slots].T.copy()
                 state = history.state.numpy()[slots].copy()
                 contact_ids = history.ids.numpy()[:, slots].T.astype(np.int32, copy=True)
                 out.update(
@@ -883,38 +926,41 @@ class World(Generic[WorldTensor]):
                     params=np.empty((count, 7), np.float32),
                     slip=np.zeros((count, 3), np.float32),
                 )
-                settings = self.settings.numpy()
-                params = out["params"]
-                params[:, 0] = settings[7]
-                params[:, 1] = settings[2]
-                params[:, 2] = settings[3]
-                params[:, 4] = settings[4]
-                params[:, 5] = data[:, 15]
-                params[:, 6] = settings[5]
-                start = self.header[Field.old_q]
-                prior = floats[start : start + self.n * 3].reshape(self.n, 3)
-                depth = data[:, 15].copy()
-                for corner in range(4):
-                    ids = contact_ids[:, corner]
-                    valid = ids >= 0
-                    for k in range(3):
-                        depth[valid] -= (
-                            out["normals"][valid, k]
-                            * out["weights"][valid, corner]
-                            * prior[ids[valid], k]
-                        )
-                analytic = (
-                    out["keys"][:, 0] >= integers[integers[Field.contact_features] + 2]
-                )
-                depth[analytic] = data[analytic, 15] - np.einsum(
-                    "ij,ij->i", out["normals"][analytic], data[analytic, :3]
-                )
-                params[:, 3] = np.maximum(depth, 0)
+                if not forces_only:
+                    data = history.data.numpy()[:, slots].T.copy()
+                    settings = self.settings.numpy()
+                    params = out["params"]
+                    params[:, 0] = settings[7]
+                    params[:, 1] = settings[2]
+                    params[:, 2] = settings[3]
+                    params[:, 4] = settings[4]
+                    params[:, 5] = data[:, 15]
+                    params[:, 6] = settings[5]
+                    start = self.header[Field.old_q]
+                    prior = self.scalars[start : start + self.n * 3].numpy().reshape(self.n, 3)
+                    depth = data[:, 15].copy()
+                    for corner in range(4):
+                        ids = contact_ids[:, corner]
+                        valid = ids >= 0
+                        for k in range(3):
+                            depth[valid] -= (
+                                out["normals"][valid, k]
+                                * out["weights"][valid, corner]
+                                * prior[ids[valid], k]
+                            )
+                    analytic = (
+                        out["keys"][:, 0] >= self.integers[self.header[Field.contact_features] + 2].item()
+                    )
+                    depth[analytic] = data[analytic, 15] - np.einsum(
+                        "ij,ij->i", out["normals"][analytic], data[analytic, :3]
+                    )
+                    params[:, 3] = np.maximum(depth, 0)
                 if self.model.contact.reference_area > 0:
                     area = self.contact_slot_area_weight.numpy()[slots]
                     out["lam"] *= area[:, None]
                     out["stiffness"] *= area
-                    params[:, [0, 2, 6]] *= area[:, None]
+                    if not forces_only:
+                        params[:, [0, 2, 6]] *= area[:, None]
         if self.plane_history is not None:
             active = self.plane_history.active.numpy()
             planes, vertices = np.nonzero(active)
@@ -922,21 +968,23 @@ class World(Generic[WorldTensor]):
             if total:
                 table = self.plane_table.numpy()
                 state = self.plane_history.state.numpy()
-                depth = self.plane_history.depth.numpy()
                 ids = np.full((total, 4), -1, np.int32)
                 ids[:, 0] = vertices
                 weights = np.zeros((total, 4), np.float32)
                 weights[:, 0] = 1.0
                 params = np.zeros((total, 7), np.float32)
-                params[:, 0] = table[planes, 13]
-                params[:, 1] = table[planes, 8]
-                params[:, 2] = table[planes, 9] * float(
-                    self.scalars[self.header[Field.dt]]
-                )
-                params[:, 3] = depth[planes, vertices]
-                params[:, 4] = table[planes, 10]
-                params[:, 5] = table[planes, 3] + self.scalars.numpy()[self.header[Field.collision_thickness] + vertices]
-                params[:, 6] = table[planes, 11]
+                if not forces_only:
+                    depth = self.plane_history.depth.numpy()
+                    params[:, 0] = table[planes, 13]
+                    params[:, 1] = table[planes, 8]
+                    params[:, 2] = table[planes, 9] * float(
+                        self.scalars[self.header[Field.dt]]
+                    )
+                    params[:, 3] = depth[planes, vertices]
+                    params[:, 4] = table[planes, 10]
+                    start = self.header[Field.collision_thickness]
+                    params[:, 5] = table[planes, 3] + self.scalars[start:start + self.n].numpy()[vertices]
+                    params[:, 6] = table[planes, 11]
                 added = dict(
                     keys=np.column_stack((-1 - planes, vertices)).astype(np.int32),
                     ids=ids,
@@ -948,9 +996,8 @@ class World(Generic[WorldTensor]):
                     stiffness=state[planes, vertices, 3],
                 )
                 if self.model.contact.reference_area > 0:
-                    floats = self.scalars.numpy()
                     start = self.header[Field.contact_area]
-                    area = floats[start + vertices]
+                    area = self.scalars[start:start + self.n].numpy()[vertices]
                     added["lam"] *= area[:, None]
                     added["stiffness"] *= area
                     added["params"][:, [0, 2, 6]] *= area[:, None]
@@ -960,6 +1007,8 @@ class World(Generic[WorldTensor]):
                 }
                 # Export logical identities, not the scheduling-dependent slot order.
                 # This also fixes the accumulation order of diagnostic force totals.
+        if forces_only:
+            del out["params"], out["slip"]
         order = np.lexsort(out["keys"].T[::-1])
         return {key: value[order] for key, value in out.items()}
 
@@ -1207,7 +1256,10 @@ class Simulation:
             ):
                 raise ValueError("Simulation and MPM must use the same dt and gravity")
         cache_slack = 0.001 * scale if cache_slack is None else cache_slack
-        if not np.isfinite(dt) or dt <= 0 or min(sweeps, substeps) < 1:
+        if (not np.isfinite(dt) or dt <= 0
+                or any(isinstance(value, bool) or not isinstance(value, (int, np.integer))
+                       or not 1 <= value <= np.iinfo(np.int32).max
+                       for value in (sweeps, substeps))):
             raise ValueError("Invalid step budget")
         if not np.isfinite(cache_slack) or cache_slack < 0 or cache_capacity < 0:
             raise ValueError("Invalid search cache settings")
@@ -1237,7 +1289,10 @@ class Simulation:
     def install_pcg(self, options: SolverSettings):
         if self.graph is not None or self.time != 0:
             raise ValueError("Install PCGAlgo before the first step and graph capture")
+        requested = options
+        options = self._effective_settings(options)
         self._validate_solver_configuration((w.model for w in self.worlds), options)
+        self.requested_pcg_options = requested
         if self.pcg_options == options and all(
             batch.local_data.material_revisions
             == tuple(w.material_revision for w in batch.worlds)
@@ -1248,6 +1303,21 @@ class Simulation:
         self.pcg_options = options
         self._rebuild_solver()
         return self
+
+    def _effective_settings(self, requested):
+        if not requested.residual_forwarding or not any(w.model.mpm is not None for w in self.worlds):
+            return requested
+        warnings.warn("MPM disables residual forwarding. See effective_pcg_options for per-batch settings.",
+                      RuntimeWarning, stacklevel=3)
+        if all(w.model.mpm is not None for w in self.worlds):
+            return replace(requested, residual_forwarding=False)
+        return requested
+
+    @property
+    def effective_pcg_options(self):
+        """Effective settings in runtime_batches order, including MPM overrides."""
+        return tuple(replace(self.pcg_options, residual_forwarding=solver.pcg.residual_forwarding)
+                     for solver in self._solvers)
 
     @staticmethod
     def _validate_solver_configuration(models, options):
@@ -1279,6 +1349,7 @@ class Simulation:
         local_algorithms, plane_algorithms, contact_algorithms = self._group()
         self._solvers: list[DualStateSolve] = []
         self._dat_reports = []
+        dat_programs = {}
         from vertex_lab.model.rigid import AffineBodiesAlgo
         from vertex_lab.model.rigid import RigidBody6DAlgo
 
@@ -1332,6 +1403,7 @@ class Simulation:
             pcg = PCGAlgo(
                 assembly.data,
                 options.inner,
+                concurrent_batches=len(self.runtime_batches) if self.batch_execution == "concurrent" else 1,
                 residual_forwarding=options.residual_forwarding
                 if mpm is None
                 else False,
@@ -1369,6 +1441,7 @@ class Simulation:
                 dat_max_passes=options.dat_max_passes,
                 joint_dat=options.joint_dat, point_dat=options.point_dat,
                 hybrid_dat=options.hybrid_dat_coordinates is not None,
+                cloth_only_fb_offset=options.cloth_only_fb_offset,
             )
             if options.refinement:
                 from vertex_lab.solver.refinement import Refinement
@@ -1382,22 +1455,26 @@ class Simulation:
                     contact_tangent_compliance=contact.tangent_compliance,
                     contact_area_weight=contact.area_weight,
                 )
-            if options.hybrid_dat_coordinates or options.global_ccd:
+            if options.hybrid_dat_coordinates or options.comparison.global_ccd:
                 if options.cloth_only_fb_offset:
                     from vertex_lab.solver._hybrid_dat.force_gap import cloth_fb_gap
-                    from vertex_lab.aot.dispatch import artifact_directory
+                    from vertex_lab.aot.dispatch import artifact_directory, runtime_library
+                    from vertex_lab.aot.cloth_fb_inventory import verify_cloth_fb_inventory
                     if w.model.contact.normal_form != "fb":
                         raise ValueError("Cloth-only FB offset requires FB contact")
-                    owner._fb_resources = cloth_fb_gap(owner, artifact_directory("hybrid_dat"))
-                if options.global_ccd:
+                    directory = artifact_directory("hybrid_dat")
+                    verify_cloth_fb_inventory(directory, runtime_library().manifest["architecture"])
+                    owner._fb_resources = cloth_fb_gap(owner, directory)
+                if options.comparison.global_ccd:
                     from vertex_lab.contact.global_ccd import bind as bind_ccd
                     self._dat_reports.append(bind_ccd(owner, w.model, options.record_dat_stats))
                 else:
                     from vertex_lab.solver._hybrid_dat import bind
                     self._dat_reports.append(bind(
                         owner, w.model, options.hybrid_dat_coordinates, options.record_dat_stats,
-                        jacobi_sweeps=options.hybrid_ubt_jacobi_sweeps,
-                        final_ubt=options.hybrid_final_ubt,
+                        program_cache=dat_programs, jacobi_sweeps=options.comparison.hybrid_ubt_jacobi_sweeps,
+                        final_ubt=options.comparison.hybrid_final_ubt, joint_solver=options.comparison.hybrid_joint_solver,
+                        scalar_final=options.comparison.analytic_scalar_final,
                     ))
             self._solvers.append(owner)
         self.preparation.finish()
@@ -1414,7 +1491,7 @@ class Simulation:
             pcg = owner.pcg
             pcg.solve = pcg.coarse.solve if enabled else pcg._solve
         if self.device_run is not None:
-            self.device_run._capture_frames(initial=False)
+            self.device_run._capture_frames()
 
     @property
     def solvers(self):
@@ -1461,7 +1538,7 @@ class Simulation:
             local_algorithms.append(local)
             self.runtime_batches.append(batch)
         self._batch_streams = (
-            [gpu.Stream() for _ in self.runtime_batches]
+            [gpu.Stream() for _ in self.runtime_batches[:-1]]
             if len(self.runtime_batches) > 1
             else []
         )
@@ -1473,16 +1550,24 @@ class Simulation:
                 for solver in self._solvers:
                     solver.advance(self.sweeps, initial_dat=substep == 0)
         else:
-            caller = gpu.current_stream()
-            # Join only after every independent chain has been enqueued. Each
-            # chain owns its state, reductions and internal material streams.
-            for solver, stream in zip(self._solvers, self._batch_streams):
-                stream.wait_stream(caller)
-                with gpu.stream(stream):
-                    for substep in range(self.substeps):
-                        solver.advance(self.sweeps, initial_dat=substep == 0)
-            for stream in self._batch_streams:
-                caller.wait_stream(stream)
+            with gpu.concurrent_worlds():
+                self._advance_concurrent()
+
+    def _advance_concurrent(self):
+        caller = gpu.current_stream()
+        # Join only after every independent chain has been enqueued. Each
+        # chain owns its state, reductions and internal material streams.
+        for solver, stream in zip(self._solvers, self._batch_streams):
+            stream.wait_stream(caller)
+            with gpu.stream(stream):
+                for substep in range(self.substeps):
+                    solver.advance(self.sweeps, initial_dat=substep == 0)
+        # Keep one independent chain on the caller to avoid a redundant
+        # fork and join in the captured frame.
+        for substep in range(self.substeps):
+            self._solvers[-1].advance(self.sweeps, initial_dat=substep == 0)
+        for stream in self._batch_streams:
+            caller.wait_stream(stream)
 
     def step(self):
         if self.device_run is not None:
@@ -1597,6 +1682,7 @@ class Simulation:
             self.gravity,
             preparation=self.preparation,
         )
+        self.pcg_options = self._effective_settings(self.requested_pcg_options)
         self._rebuild_solver()
 
     def reset(self):

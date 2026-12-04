@@ -13,7 +13,7 @@ from vertex_lab.common import runtime as gpu
 from vertex_lab.model.affine import joint_work_correction
 
 
-def program():
+def program(directional=False):
     @cute.kernel
     def main(
         State: cute.Tensor,
@@ -38,7 +38,7 @@ def program():
             for r in cutlass.range_constexpr(13):
                 response[r] = Response[task, r]
             joint_work_correction(
-                state, direction, frames, task % 4, 1e3, 30.0, response, work
+                state, direction, frames, task % 4, 1e3, 30.0, response, work, directional
             )
             for choice in cutlass.range_constexpr(9):
                 Result[task, choice] = work[choice]
@@ -66,11 +66,16 @@ def main():
     stream = cuda.CUstream(gpu.current_stream().cuda_stream)
     kernel = cute.compile(program(), *tensors, stream, options="--gpu-arch sm_89")
     destination = Path("build/abd-complete")
+    destination.mkdir(parents=True, exist_ok=True)
     kernel.export_to_c(str(destination), "joint-work")
     assert b".f64" not in (destination / "joint-work.o").read_bytes()
     kernel(*tensors, stream)
     actual = result.numpy()
+    slope_kernel = cute.compile(program(True), *tensors, stream, options="--gpu-arch sm_89")
+    slope_kernel(*tensors, stream)
+    slopes = result.numpy()
     expected = np.zeros((n, 9))
+    reference_slopes = np.zeros_like(expected)
     weight = np.r_[np.full(12, 1e3), 30.0]
     for task in range(n):
         x, d = state[task].astype(float), direction[task].astype(float)
@@ -86,14 +91,24 @@ def main():
             change = joint_reference(x + alpha * d, frames[task], kind) - initial
             if kind == 1:
                 change[-1] = np.arctan2(np.sin(change[-1]), np.cos(change[-1]))
+            rate = (
+                joint_reference(x + (alpha + eps) * d, frames[task], kind)
+                - joint_reference(x + (alpha - eps) * d, frames[task], kind)
+            ) / (2 * eps)
             predicted = alpha * derivative
+            reference_slopes[task, choice] = np.sum(
+                rate * (weight * change - response[task])
+                - derivative * (weight * predicted - response[task])
+            )
             expected[task, choice] = np.sum(
                 (change - predicted)
                 * (-response[task] + 0.5 * weight * (change + predicted))
             )
     error = np.max(np.abs(actual - expected))
     np.testing.assert_allclose(actual, expected, atol=1.5e-5, rtol=4e-4)
+    np.testing.assert_allclose(slopes, reference_slopes, atol=3e-5, rtol=4e-4)
     report = dict(
+        maximum_absolute_slope_error=float(np.max(np.abs(slopes - reference_slopes))),
         cases=n,
         choices=9,
         maximum_absolute_work_error=float(error),

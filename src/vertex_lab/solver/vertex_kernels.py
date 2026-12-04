@@ -11,7 +11,8 @@ from vertex_lab.common.fields import Field
 from vertex_lab.common.fields import ShapeField as S
 from vertex_lab.common.math import dot, nextafter
 from vertex_lab.common.views import local_arrays, view
-from vertex_lab.contact.response import warmstart_force
+from vertex_lab.contact import response
+from vertex_lab.contact.response import warmstart_force, plane_boundary
 from vertex_lab.contact.geometry import plane_sample, transform_point
 from vertex_lab.model.body import _update_point
 from vertex_lab.model.affine import _update_affine
@@ -90,7 +91,7 @@ def _complete_plane(layout, prediction, position, vertex, world, live_planes, po
                     for k in cutlass.range_constexpr(3):
                         dual_normal[k] = cutlass.Float32(table[world, plane, k])
                         lam[k] = cutlass.Float32(st[k])
-                    penetration = (cutlass.Float32(table[world, plane, 3]) + cutlass.Float32(F[world, cutlass.Int32(layout[Field.collision_thickness]) + vertex])) - dot(dual_normal, point)
+                    penetration = (plane_boundary(table, world, plane, vertex, layout[Field.soft_vertex_count]) + cutlass.Float32(F[world, cutlass.Int32(layout[Field.collision_thickness]) + vertex])) - dot(dual_normal, point)
                     # Penalty growth never supplies the force written to history.
                     if dot(lam, dual_normal) + cutlass.Float32(st[3]) * penetration > 0:
                         st[3] += cutlass.Float32(table[world, plane, 11]) * max(penetration, 0.0)
@@ -123,9 +124,15 @@ def _complete_plane(layout, prediction, position, vertex, world, live_planes, po
                 arg_plane_depth,
             )
             thickness = cutlass.Float32(F[world, cutlass.Int32(layout[Field.collision_thickness]) + vertex])
-            boundary = cutlass.Float32(table[world, plane, 3]) + thickness
-            # A resting point can round one FP32 spacing outside the plane.
-            dist = -nextafter(boundary, cutlass.Float32(float("inf")))
+            boundary = plane_boundary(table, world, plane, vertex, layout[Field.soft_vertex_count]) + thickness
+            admission = cutlass.Float32(0.)
+            if cutlass.const_expr(response.CLOTH_FB):
+                dist = -boundary
+                if vertex >= layout[Field.soft_vertex_count]:
+                    admission = cutlass.Float32(0.0005)
+            else:
+                # A resting point can round one FP32 spacing outside the plane.
+                dist = -nextafter(boundary, cutlass.Float32(float("inf")))
             for k in cutlass.range_constexpr(3):
                 current_position = cutlass.Float32(point[k]) if Pose is not None else cutlass.Float32(position[k])
                 dist += cutlass.Float32(table[world, plane, k]) * current_position
@@ -144,7 +151,7 @@ def _complete_plane(layout, prediction, position, vertex, world, live_planes, po
                         and vertex >= cutlass.Int32(layout[Field.soft_vertex_count])
                     )
                 )
-                and (dist <= 0.0 or (not prediction and was_active != 0))
+                and (dist <= admission or (not prediction and was_active != 0))
             )
             if live:
                 live_planes[0] += 1
@@ -445,7 +452,7 @@ def _predict_planes(tile: cutlass.Constexpr, with_bodies: cutlass.Constexpr, arg
                     for plane in cutlass.range(planes):
                         dist = cutlass.Float32(-cutlass.Float32(Table[world, plane, 7]))
                         future = cutlass.Float32(-cutlass.Float32(Table[world, plane, 7]))
-                        c0 = cutlass.Float32((cutlass.Float32(Table[world, plane, 3]) + cutlass.Float32(F[world, cutlass.Int32(layout[Field.collision_thickness]) + v])))
+                        c0 = cutlass.Float32((plane_boundary(Table, world, plane, v, layout[Field.soft_vertex_count]) + cutlass.Float32(F[world, cutlass.Int32(layout[Field.collision_thickness]) + v])))
                         for k in cutlass.range_constexpr(3):
                             coord = (cutlass.Float32(F[world, cutlass.Int32(layout[Field.old_q]) + 3 * v + k]) if cutlass.Float32(Table[world, plane, 15]) != 0 else cutlass.Float32(point[k]))
                             dist += cutlass.Float32(Table[world, plane, k]) * coord

@@ -95,7 +95,7 @@ class CartesianPoints:
         self.solve()
         self.publish()
 
-    def audit(self, solver, directory, outer):
+    def audit(self, solver, directory, outer, *, return_system=False):
         """Independently assemble FP64 endpoint inequalities on the unmodified scalar trajectory."""
         from scipy.optimize import linprog
         from scipy.sparse import coo_matrix
@@ -136,6 +136,8 @@ class CartesianPoints:
         b = self.simplex.q.gamma * coeff[e, h]
         caps = self.box.numpy().astype(float)
         weight = self.weight.numpy().astype(float)
+        if return_system:
+            return A, b, caps, weight
         scale = np.asarray(abs(A).max(axis=1).toarray()).ravel() if len(h) else np.empty(0)
         scale[scale == 0] = 1.
         full = A @ caps <= b
@@ -155,5 +157,7 @@ class CartesianPoints:
         if directory is not None:
             np.savez(directory / f"matched-{outer}.npz", alpha=alpha, delta=delta, box=caps,
                      scalar=dat.iteration.Next.numpy()[0], candidates=count, rows=len(h),
-                     objective_gap=gap, excess=excess)
+                     objective_gap=gap, excess=excess, bounds=b, row_candidate=e, pairs=pairs,
+                     row_endpoint=h, normals=normal, cost=weight, csr_data=A.data,
+                     csr_indices=A.indices, csr_indptr=A.indptr)
         return not full.all(), excess, abs(gap)

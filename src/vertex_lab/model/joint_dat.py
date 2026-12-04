@@ -138,7 +138,7 @@ class JointBlockStep:
             jobs,
         )
 
-    def _finish_arguments(self, running, next_running, accepted_soft, factors, nq, jobs):
+    def _finish_arguments(self, running, next_running, accepted_soft, factors, nq, jobs, caps):
         return (
             self.Bound.as_cute(1),
             self.Budget.as_cute(1),
@@ -154,7 +154,7 @@ class JointBlockStep:
             self.integration.factors.as_cute(1),
             self.integration.scalars.as_cute(1),
             self.integration.status.as_cute(1),
-            self.iteration.Caps.as_cute(1),
+            caps.as_cute(1),
             running.as_cute(0),
             next_running.as_cute(0),
             accepted_soft.as_cute(1),
@@ -170,44 +170,65 @@ class JointBlockStep:
     def rows_kernel(self):
         return self._call_rows if self.has_coverage else self._call_primitive
 
-    def bind_iterations(self, nq, soft_count):
+    def bind_iterations(self, nq, caps, *, primal=False, point_jobs=None):
         """Bind the alternating buffers for both propagation rounds."""
         kernels = programs().model.joint_block
+        if primal:
+            worlds = self.Local.shape[0]
+            self.basis = gpu.zeros((worlds, nq), dtype="int32")
+            self.basis_budget = gpu.zeros((worlds, nq))
+            self.basis_inverse = gpu.zeros((worlds, nq, nq))
         iterations = []
         for running, next_running, accepted_soft, factors in (
             (self.running0, self.running1, self.soft0, self.soft1),
             (self.running1, self.running0, self.soft1, self.soft0),
         ):
             arguments = self._propagate_arguments(
-                running, next_running, accepted_soft, factors, nq, self.jobs)
-            propagate = gpu.BoundLaunch(kernels.propagate, *arguments, 0).with_handle
+                running, next_running, accepted_soft, factors, nq, point_jobs or self.jobs)
+            if primal:
+                propagate = gpu.BoundLaunch(
+                    kernels.primal_propagate, self.basis.as_cute(1), self.basis_budget.as_cute(1),
+                    self.basis_inverse.as_cute(2), *arguments[:-1], True, self.jobs, 0,
+                ).with_handle
+            else:
+                propagate = gpu.BoundLaunch(kernels.propagate, *arguments, 0).with_handle
             finish_arguments = self._finish_arguments(
-                running, next_running, accepted_soft, factors, nq, self.jobs)
+                running, next_running, accepted_soft, factors, nq, self.jobs, caps)
             finish = gpu.BoundLaunch(kernels.finish, *finish_arguments)
             iterations.append((propagate, finish))
         return tuple(iterations)
 
-    def initialize_propagation(self, passes):
+    def initialize_propagation(self, passes, *, defer_binding=False, primal=False):
         worlds, nq, rows = self.Local.shape
-        self.jobs = min(
-            128,
-            max(1, gpu.device_properties().multi_processor_count // worlds),
-            max(1, (rows + 1023) // 1024),
-        )
         self.JointPrevious = gpu.zeros((worlds, nq))
         self.JointNext = gpu.zeros((worlds, nq))
         self.running0 = gpu.zeros((worlds,), dtype="int32")
         self.running1 = gpu.zeros((worlds,), dtype="int32")
         self.soft0 = gpu.zeros((worlds, self.soft_count))
         self.soft1 = gpu.zeros_like(self.soft0)
-        self.iterations = self.bind_iterations(nq, self.soft0.shape[1])
-        self.rounds = min(passes, 1) if self.soft0.shape[1] == 0 else passes
+        self.rounds = passes
+        if defer_binding:
+            return
+        self.jobs = min(128, max(1, gpu.device_properties().multi_processor_count // worlds),
+                        max(1, (rows + 1023) // 1024))
+        self.iterations = self.bind_iterations(nq, self.iteration.Caps, primal=primal)
         self.streams = [gpu.Stream() for _ in range(2, self.rounds, 2)]
 
+        self.dispatch = lambda: self._sweep(self.iterations)
+        if self.soft_count and self.jobs > 1 and not primal:
+            def bind(jobs):
+                steps = self.bind_iterations(nq, self.iteration.Caps, point_jobs=jobs)
+                return lambda: self._sweep(steps)
+            self.dispatch = gpu.by_contact_count(
+                self.candidates.ActiveCount, bind, self.jobs, rows_per_block=1024)
+
     def solve(self):
+        self.dispatch()
+
+    def _sweep(self, iterations):
         with ExitStack() as scopes:
             for iteration in range(self.rounds):
-                propagate, finish = self.iterations[iteration % 2]
+                propagate, finish = iterations[iteration % 2]
                 if (
                     iteration
                     and iteration % 2 == 0
@@ -236,6 +257,7 @@ class JointBlockStep:
         plane_table: gpu.Tensor | None = None,
         mesh_contacts=False,
         passes=1,
+        *, final_rows=0,
     ):
         if model is None:
             return
@@ -325,15 +347,28 @@ class JointBlockStep:
             rows = 4 * search_data.capacity + n * len(model.planes)
         rows = max(1, rows + sum(22 if j.kind == "prismatic" else 12 for j in model.joints))
         self.Path = gpu.zeros((worlds, count, nq, 12))
-        self.Local = gpu.zeros((worlds, nq, rows))
-        self.Raw = gpu.zeros((worlds, nq, rows))
-        self.Bound = gpu.zeros((worlds, rows))
-        self.Budget = gpu.zeros((worlds, rows))
-        self.SoftId = gpu.zeros((worlds, rows, 2), dtype="int32")
-        self.Soft = gpu.zeros((worlds, rows, 2))
-        self.Scale = gpu.zeros((worlds, rows, 2))
+        # Local Jacobi and final simplex materialize rows in disjoint phases.
+        # Each phase writes all live rows before reading them.
+        local_slots = worlds * rows * (2 * nq + 8)
+        # Each final row has 14 double coefficients (28 float slots).
+        if final_rows:
+            self.row_storage = gpu.empty(max(local_slots, 28 * final_rows), sparse=True)
+        else:
+            self.row_storage = gpu.zeros(local_slots)
+        offset = 0
+
+        def take(*shape):
+            nonlocal offset
+            size = worlds * int(np.prod(shape))
+            start, offset = offset, offset + size
+            return self.row_storage[start:offset].view(worlds, *shape)
+
+        self.Local, self.Raw = take(nq, rows), take(nq, rows)
+        self.Bound, self.Budget = take(rows), take(rows)
+        self.SoftId = take(rows, 2).view("int32")
+        self.Soft, self.Scale = take(rows, 2), take(rows, 2)
         self.Rows = gpu.zeros((worlds,), dtype="int32")
         self.Work = gpu.zeros((worlds, 4), dtype="int32")
-        self.initialize_propagation(passes)
+        self.initialize_propagation(passes, defer_binding=bool(final_rows))
         self.has_coverage = not analytic
         self.bind_maximal_path(model)

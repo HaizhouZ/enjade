@@ -97,3 +97,34 @@ Search conservatively includes thickness in addition to its activation/motion
 extent. Physical force rows use distance minus interpolated collision thickness;
 activation radius remains additional clearance. Analytic rigid shape dimensions
 already describe their surface, so added mesh radii default to zero there.
+
+For joint-block Jacobi, the input point caps remain immutable. Initialize the
+tightening buffer alongside joint row emission, seed the first point sweep
+from the tightened bounds, and reuse those bounds for subsequent sweeps.
+The final point projection still reads the original caps.
+
+Simulation installation may share compiled programs across worlds for matching
+entry points, tensor layouts, scalar types and compile-time choices. Each world
+binds its own operands and conditional handles. No state or workspace is shared.
+
+### 2026-12-04 Hybrid intermediate update
+Prediction and intermediate Hybrid steps use a floating or fixed base and one
+motion coordinate per revolute/prismatic joint. Build the tangent map N at
+the anchor, enforce homogeneous joint compatibility without error variables,
+and pull back both sides of each signed ABD trial interval through N. The
+origin is the zero displacement. Existing anchor errors are not a new
+motion budget. Contact rows use the same map. Keep trial and final LP intact.
+
+### Franka Hybrid DAT 可选对照
+显式设置 `comparison=SolverComparison(hybrid_joint_solver="primal_simplex_jacobi")` 时，预测与中间更新在每轮块 Jacobi 内用 primal simplex 求解机械臂局部 LP。布点只参与原有点更新。基仅在本次接受的各轮间复用。保持末轮联合 LP、候选和预算不变。默认 "maximal_jacobi" 使用逐刚体配对消元，无自动回退。该对照不支持解析碰撞或额外 UBT 扫描选项。
+
+Joint Jacobi and LP UBT share binary inequality substitution. Preserve inward
+rounding for Jacobi proposals and outward rounding for LP bounds. Same-sign
+budget allocation stays local to Jacobi and cannot reduce the LP feasible set.
+Both UBT paths may combine a two-positive row with a directed implication
+on the same pair before propagation. Certification still checks all rows.
+
+### Production API consolidation (2026-12-04)
+Mesh Hybrid DAT accepts supported articulated trees by joint type and buffer capacity, independent of robot name. Unsupported plane configurations, topology or capacity must fail explicitly. The articulated mesh preset selects ABD, joint and point DAT, eight passes, displacement objective with unit coordinates, ten PCG iterations and line search. Five outer iterations belong to the simulation protocol. Keep ordinary non-articulated simulations available. Comparison-only solver overrides must be explicit and separate from the production preset. Iteration budgets must be positive integers. Report effective settings. Frozen Franka inputs belong to test fixtures, independent of the native build directory.
+
+DAT 绑定生命周期：可重绑参数必须读取当前缓冲区。缓存的调度回调不得强持有其 DAT 所有者。reset 后释放失效的 run 不依赖 Python 循环垃圾回收。

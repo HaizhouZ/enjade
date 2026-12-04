@@ -1,0 +1,149 @@
+{
+  "case": "franka_cloth_fold",
+  "grid": 41,
+  "rest_exclusion_m": 0.001,
+  "cloth_vertices": 1681,
+  "cloth_size_m": 0.37,
+  "cloth_mass_kg": 0.021903999731875956,
+  "material": {
+    "model": "stable_neo_hookean",
+    "young": 999999.9964237213,
+    "poisson": 0.2499999955296516,
+    "thickness": 0.0002,
+    "density": 799.9999821186066,
+    "membrane_damping_time": 6.666666649834951e-07,
+    "bending_damping_time": 4.999999873689376e-06,
+    "bending_modulus": 3.5555549402488396e-05
+  },
+  "areal_density_kg_m2": 0.1599999964237213,
+  "membrane_N_m": 199.99999928474426,
+  "bending_Nm": 3.5555549402488396e-05,
+  "bending_damping_time_s": 4.999999873689376e-06,
+  "membrane_damping_time_s": 6.666666649834951e-07,
+  "poisson": 0.2499999955296516,
+  "finger_ids": [
+    8,
+    9
+  ],
+  "joint_names": [
+    "panda_joint1",
+    "panda_joint2",
+    "panda_joint3",
+    "panda_joint4",
+    "panda_joint5",
+    "panda_joint6",
+    "panda_joint7",
+    "panda_finger_joint1",
+    "panda_finger_joint2"
+  ],
+  "body_ids": {
+    "panda_link0": 0,
+    "panda_link1": 1,
+    "panda_link2": 2,
+    "panda_link3": 3,
+    "panda_link4": 4,
+    "panda_link5": 5,
+    "panda_link6": 6,
+    "panda_link7": 7,
+    "panda_link8": 7,
+    "panda_hand": 7,
+    "panda_hand_tcp": 7,
+    "panda_leftfinger": 8,
+    "panda_rightfinger": 9
+  },
+  "duration": 10.5,
+  "hold_begin": 2.0,
+  "urdf": "/home/harper/Documents/vertex_lab/examples/assets/panda/panda.urdf",
+  "rf": true,
+  "limits": false,
+  "control": "Original second_fold planning from this run at frame600; GPU joint PD and live gravity",
+  "source": "/home/harper/Documents/vertex_lab/results/franka-contact-area/source/src",
+  "contact_reference_area_m2": 0.0,
+  "dt": 0.008333333333333333,
+  "outer": 20,
+  "inner": 5,
+  "folds": 2,
+  "frames": 1260,
+  "membrane_variant": "old-normal-new-tangent",
+  "material_source": "/home/harper/Documents/vertex_lab/results/test-videos-9b72057/robot_cloth_grasp/scene/model.npz",
+  "material_config": {
+    "schema_version": 1,
+    "id": "franka-fold-double-finger-half-v1",
+    "description": "Saved successful independent-finger cloth: membrane and bending rigidity scaled by 0.5; density, Poisson ratio and material damping times retained. Contact settings are separate.",
+    "source": "/home/harper/Documents/vertex_lab/results/test-videos-9b72057/robot_cloth_grasp/scene/model.npz",
+    "stiffness_scale": 0.5,
+    "material": {
+      "model": "stable_neo_hookean",
+      "young": 999999.9964237213,
+      "poisson": 0.2499999955296516,
+      "thickness": 0.0002,
+      "density": 799.9999821186066,
+      "membrane_damping_time": 6.666666649834951e-07,
+      "bending_damping_time": 4.999999873689376e-06,
+      "bending_modulus": 3.5555549402488396e-05
+    }
+  },
+  "stiffness_scale": 0.5,
+  "ik_max_error": 2.2890059891685568e-09,
+  "fold_release_s": 3.5,
+  "source_hashes": {
+    "tile_math.py": "f8645cb1c15a64a6e62cfff37ef2e36ed3bbbbc1ff30c61b9825168429eb425f",
+    "tile_local_pcg.py": "39a8789312ccadbccc67ced0ccd95581be3605614a2b2644817fe72ab13b5d34",
+    "dual_state_local_pcg.py": "c817f13df3b29039969b90a7fb31bbc3e93e3abad37347cc6dd43f4dfe583865"
+  },
+  "second_fold": {
+    "source_patch_m": [
+      0.573967456817627,
+      -0.15654751658439636,
+      0.015353121794760227
+    ],
+    "destination_patch_m": [
+      0.24588777124881744,
+      0.19226901233196259,
+      0.0009575334843248129
+    ],
+    "grasp_hand_target_m": [
+      0.5746073646395047,
+      -0.1584124506299976,
+      0.12124353058287385
+    ],
+    "release_s": 9.0,
+    "ik_max_error": 1.4906938549982992e-09,
+    "moving_vertex_ids": [
+      37,
+      38,
+      39,
+      78,
+      79,
+      80,
+      119,
+      120,
+      121
+    ],
+    "receiving_vertex_ids": [
+      1518,
+      1519,
+      1520,
+      1559,
+      1560,
+      1561,
+      1600,
+      1601,
+      1602,
+      1641,
+      1642,
+      1643
+    ]
+  },
+  "input_model_sha256": "3cfc487b729fdd7edaf0440d777bc07f9282415aa4e06f6b0f0b8eb54901c18f",
+  "input_motion_sha256": "2e2f4d78491aa6efc0e3bac45ba398313a0d4b1196f6235bbb289886079ee259",
+  "reference_mode": "stored joint targets; live GPU gravity; solver-owned physical state",
+  "planning": "Original CPU/SciPy phase planning once at frame600; not GPU-native planning",
+  "persistence": "Production identity/episode/history rules unchanged; rigid-only zero-force damping",
+  "native_library": "/home/harper/Documents/vertex_lab/build/native/artifacts",
+  "linesearch": true,
+  "dat_graph": true,
+  "collision_half_thickness_m": 0.0001,
+  "collision_thickness_source": "material.thickness / 2; mandatory shell collision geometry",
+  "thickness_migration_source": "build/production-acceptance/franka-combined"
+}

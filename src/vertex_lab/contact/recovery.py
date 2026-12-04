@@ -9,7 +9,7 @@ from vertex_lab.common.fields import Field
 from vertex_lab.contact.views import contact_layout
 from vertex_lab.common.math import dot, sym_index
 from vertex_lab.common.views import local_arrays
-from vertex_lab.contact.response import affine_point_jacobian, projected_force, project_recovered_force
+from vertex_lab.contact.response import plane_boundary, affine_point_jacobian, projected_force, project_recovered_force
 from vertex_lab.contact.geometry import mesh_witness, plane_witness
 
 CONFIGS = ((0, False), (6, False), (6, True), (12, False), (12, True))
@@ -93,7 +93,7 @@ def _planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute
                 slip.store(point.load() - previous.load())
 
                 mu = cutlass.Float32(plane_table[w, p, 8])
-                depth = (cutlass.Float32(plane_table[w, p, 3]) + cutlass.Float32(scalars[w, cutlass.Int32(integers[w, Field.collision_thickness]) + v])) - dot(normal, point)
+                depth = (plane_boundary(plane_table, w, p, v, soft) + cutlass.Float32(scalars[w, cutlass.Int32(integers[w, Field.collision_thickness]) + v])) - dot(normal, point)
                 area = cutlass.Float32(1.0)
                 if integers[w, Field.contact_area_enabled] != 0:
                     area = scalars[w, integers[w, Field.contact_area] + v]

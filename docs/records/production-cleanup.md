@@ -689,3 +689,28 @@ A02 补充：MPM 共用材料装配的四个缓冲区补入现有网格数据所
 ## V02 — vertex 单文件完成
 
 用户更正顺序：每个文件完成全部优化并验收后才进入下一个。继续清理 vertex 的地面状态转发，合并重复数据声明，核对计算和性能；不以局部通过声称全文件完成。
+
+## 2026-12-04 Contact 收缩与优化
+
+按用户要求从生产调用链清除失效入口与重复的数据展开，合并准备调度与接触柔度辅助模块。对照第一折 firstfold.h6eO 以及公开 Hybrid 双目标夹层输入。保留非关节网格的接受路径和原始几何检查。
+
+本轮按工作树快照统计，contact Python 文件 22 → 20，15,335 → 14,836 行。合并准备调度、MPM 柔度和独立关节绑定，统一历史缓冲区、行主序视图及 AOT 描述，删除无调用的关节装配分支。收紧阶段每行仅解码一次端点，末轮复用已有点运动缓存。默认后端与预算不变。
+
+公开接口 check_hybrid_port.py 的 --dense 三帧及 --contact 六帧均通过 mm 和 unit 两种目标对照（api.9hww0z6_、api.dt6k67bd）。后者 CuTe/CUDA 整步中位数分别为 7.73/8.29、7.02/7.50 ms，仅作冒烟检查。旧快照 profiling 因缺少相对路径下的 grid_sync.bc 未完成，未据此宣称提速。GPU preparation 和 MPM compliance 检查通过，五个模块的 100 个 AOT 导出描述与快照一致。
+
+## Contact 10k
+按 contact 内 Python、CUDA 生产源文件物理行计数，基线 15000。保留 VT/EE、求解调度和基础几何支持，不以转移实现或压行替代精简。
+
+2026-12-04 用户要求处理生产审查五项：通用网格 Hybrid DAT、隔离对照选项、统一生产配置、补齐可复现输入和构建、禁止隐式预算截断及配置覆盖。沿用 5×10 Franka 和完整 VT/EE，先夹层后 Franka。
+
+生产审查验证（build/production-audit.NTt5）：预算与配置检查 4 项通过。mesh4 通过公开 API 运行双连杆和 9×9 布 20 帧，确认 2 个关节求解列、8 轮 Jacobi 和末轮约束装配，仅验证路径。finalflat、finaledge、finalsteep、finalcorner 四组 10 kg 夹层的 q、pose 与 prod-work.wkg0 逐帧完全相同。finalFold 为 5×10 单 world Franka 第一折 600 帧，error=0，no_early_release=true。独立源码目录构建并安装 33 个 AOT 模块，安装目录下完成 Franka 初始化与 CUDA Graph 捕获（installed.log，未推进帧）。未做 wheel 打包或完整回归。
+
+## 2026-12-04 性能检查修复
+- [x] 逐项核对 perf-final.gHW1 的 16 项失败，更新或删除失效检查，修复生产缺陷并复测。遵循 dual-state-dat-acceptance 和当前接触、装配及线搜索约定，不更改数学定义。
+
+复测 build/perf-repair.s0Ml/final。原 16 项中 14 项保留并通过，另两项为同一独立 OBB 原型的 VT/EE 诊断。修正 CuTe 启动后两者通过原 FP64 判据，按用户要求移除该原型。生产 BVH 的 84 份捕获输入与 BVH8 覆盖检查均通过。
+
+- device_run 在禁用循环 GC 后发现 DAT 参数绑定与 sweep 闭包反向持有所有者。改用弱引用和局部轮数后通过原释放断言。
+- contact_identity 原始输入已触发初始重叠，改为从有效间隙进入接触，在装配完毕后核对 BSR 和持久载荷，验证 9 次换特征。zero_force_assembly 在接触仍存在时做加载、卸载、再加载，重建 bulk 并调用当前接触装配接口。
+- identity_index、row_arena、shared_atomic 改用实际 CuTe 启动与当前接口。移除已淘汰的外部 seq_cst 探针。routes 和 model_preparation 显式传壳半厚。precompiled_simulation 模拟可选 FFI 缺失，保持无编译器导入及子进程断言。
+- multiworld 线搜索补调调用流的最后一个 world，关节数量经公开接口验证。混合、斜法向和刚体平面检查改验九点终点功。substep 调度桩对应内部求解器列表。未调整生产数值参数。

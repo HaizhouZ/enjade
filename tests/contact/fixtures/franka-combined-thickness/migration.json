@@ -1,0 +1,35 @@
+{
+  "source_hashes": {
+    "model.npz": "3cfc487b729fdd7edaf0440d777bc07f9282415aa4e06f6b0f0b8eb54901c18f",
+    "motion.npz": "91beeae0e54ef8b011a50a71e23b1aae4c6ec1eed6302fd6322b390b47b34b66",
+    "run.json": "e1a46d37f0ebdd324a02310800f43c974e45d5763ad651ad62a07c4aec58eff8"
+  },
+  "target_hashes": {
+    "model.npz": "751712c94c593912b37fd9228802882919f3c351a2b0dee568fa2a51e7de1e7c",
+    "motion.npz": "91beeae0e54ef8b011a50a71e23b1aae4c6ec1eed6302fd6322b390b47b34b66",
+    "run.json": "6ed2e80df299714b2af8c4a973772a4e87802be5db0b3aa6cb490fb02f7a9e50"
+  },
+  "unchanged_original_model_arrays": {
+    "rest": true,
+    "planes": true,
+    "metadata": true,
+    "particle_mass": true,
+    "particle_flags": true,
+    "tri_indices": true,
+    "tri_poses": true,
+    "tri_areas": true,
+    "tri_materials": true,
+    "tet_indices": true,
+    "tet_poses": true,
+    "tet_materials": true,
+    "edge_indices": true,
+    "edge_rest_angle": true,
+    "edge_rest_length": true,
+    "edge_bending_properties": true,
+    "particle_colors": true,
+    "surface_tri_indices": true,
+    "surface_edge_indices": true,
+    "vertex_body": true
+  },
+  "intervention": "Only add collision_thickness: soft vertices0.0001m, rigid mesh0; no position/control/material/solver changes"
+}

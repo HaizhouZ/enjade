@@ -808,7 +808,7 @@ def _prepare(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body
 prepare = batched_kernel(_prepare, "arg_iteration_Next", (False,), (True,), tile=None, threads=None)
 
 @cute.kernel
-def _scan_geometry(kind: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_keys: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_Queue: cute.Tensor, arg_search_data_Sizes: cute.Tensor, arg_search_data_search_motion: cute.Tensor, predict: cutlass.Int32):
+def _scan_geometry(kind: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_keys: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_Queue: cute.Tensor, arg_search_data_Sizes: cute.Tensor, arg_search_data_search_motion: cute.Tensor, predict: cutlass.Int32, jobs: cutlass.Int32):
     block, world, _ = cute.arch.block_idx()
     queue = leading_slice(arg_search_data_Queue, world)
     start = block * 32 + cute.arch.thread_idx()[0]
@@ -823,7 +823,7 @@ def _scan_geometry(kind: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_bod
 def scan_geometry(*args):
     a = scan_geometry.arguments(*args)
     _scan_geometry(*args[:-1]).launch(
-        grid=[min(cute.ceil_div(cute.size(a.arg_integration_keys, mode=[1]), 32), max(1, 512 // cute.size(a.arg_integration_keys, mode=[0]))), cute.size(a.arg_integration_keys, mode=[0]), 1], block=[32, 1, 1], stream=a.stream)
+        grid=[min(cute.ceil_div(cute.size(a.arg_integration_keys, mode=[1]), 32), a.jobs), cute.size(a.arg_integration_keys, mode=[0]), 1], block=[32, 1, 1], stream=a.stream)
 
 def aot_exports():
     return kernel_exports("contact_dat_refine", publish, header, initialize_dat, initialize_refinement, index, prefix, bounds, gather, empty_refresh, planes, prepare, scan_geometry)

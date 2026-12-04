@@ -18,8 +18,13 @@ from vertex_lab.common.views import local_arrays, view
 from vertex_lab.common.math import packed_read
 
 
+_sync_bc = Path(__file__).with_name("grid_sync.bc")
+if not _sync_bc.is_file():
+    _sync_bc = Path(__file__).resolve().parents[3] / "build/cmake/generated/grid_sync.bc"
+
+
 @cute.extern(name="vertex_grid_sync", overloaded=False, source=cute.BitCode(
-    os.environ.get("VERTEX_GRID_SYNC_BC", str(Path(__file__).resolve().parents[3] / "build/cmake/generated/grid_sync.bc"))
+    os.environ.get("VERTEX_GRID_SYNC_BC", str(_sync_bc))
 ))
 def _grid_sync() -> None:
     ...

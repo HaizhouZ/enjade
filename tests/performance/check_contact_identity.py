@@ -1,8 +1,6 @@
 # ruff: noqa: E402
 """Unique current records, history transitions and frozen-response oracle.
 
-Duplicate producer geometry is checked before deduplication by
-check_contact_identity_geometry.py.
 """
 
 import json
@@ -13,6 +11,7 @@ sys.path.insert(0, "src")
 import numpy as np
 
 from vertex_lab.common import runtime as rt
+from vertex_lab.common.fields import Field
 
 sys.path.append("tests/body")
 from check_rigid import box
@@ -25,7 +24,7 @@ from vertex_lab.solver.runtime import Simulation
 
 analytic = bool(os.getenv("ANALYTIC"))
 area = bool(os.getenv("AREA"))
-m = cloth(5, size=0.06, height=0.5203, pinned=False, ground=False)
+m = cloth(5, size=0.06, height=0.525, pinned=False, ground=False)
 m.contact.capacity = 1024
 body = box("kinematic")
 if analytic:
@@ -44,6 +43,7 @@ slots = b.contact
 local = b.assembly
 rekeys = 0
 original = dual.refresh_calls
+assemble = dual.assemble_outer
 checked = 0
 unique_total = 0
 prior = {}
@@ -54,7 +54,6 @@ publication = slots
 
 
 def refresh(first):
-    global checked, unique_total, prior, kept, retained_only, rekeys
     old_history = vars(slots.history)["state"][0].numpy().copy()
     old_keys = vars(slots.history)["keys"][0].numpy().copy()
     old_ids = vars(slots.history)["ids"][0].numpy().copy()
@@ -65,6 +64,13 @@ def refresh(first):
     heads = publication.history.response_heads.numpy()[0].copy()
     for stage in stages[3:]:
         stage()
+    return old_history, old_keys, old_ids, old_weights, heads
+
+
+def compare(first):
+    global checked, unique_total, prior, kept, retained_only, rekeys
+    old_history, old_keys, old_ids, old_weights, heads = pending
+    assemble(first)
     cap = slots.history.ids.shape[2]
     assert np.all(
         (vars(publication.history)["response_heads"][0, : 3 * cap].numpy() == np.asarray(-1))
@@ -132,7 +138,7 @@ def refresh(first):
         assert entries[offsets[v] : ends[v]].tolist() == expected, (
             checked,
             v,
-            "stale or unordered BSR sources",
+            "stale or unordered BSR sources", entries[offsets[v]:ends[v]].tolist(), expected, count, extent,
         )
 
     for key, slot in current.items():
@@ -164,7 +170,7 @@ def refresh(first):
                     1, float(settings[2]) * ln / max(np.linalg.norm(tangent), 1e-30)
                 )
                 expected = (ln * n + tangent) * (
-                    settings[4] * settings[6] if first else 1
+                    settings[4] * settings[6] if first and not (ln > 0 and int(b.integration.integers[0, Field.preserve_contact_force])) else 1
                 )
                 stiff = max(stiff, float(a[3]) * (settings[6] if first else 1))
             np.testing.assert_allclose(
@@ -213,9 +219,14 @@ def refresh(first):
     checked += 1
 
 
-dual.refresh_calls = ((lambda: refresh(0),), (lambda: refresh(1),))
-for frame in range(5):
-    if frame == 3:
+def capture(first):
+    global pending
+    pending = refresh(first)
+
+dual.refresh_outer = capture
+dual.assemble_outer = compare
+for frame in range(16):
+    if frame == 7:
         s.worlds[0].set_body_target(0, [0.005, 0, 0.5], [1, 0, 0, 0])
     s.step()
 print(

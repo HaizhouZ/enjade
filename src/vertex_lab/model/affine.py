@@ -57,7 +57,7 @@ def orthogonality_correction(state, direction, coefficient, polynomial):
 
 @cute.jit
 def joint_work_correction(
-    states, direction, frames, kind, stiffness, drive_stiffness, response, work
+    states, direction, frames, kind, stiffness, drive_stiffness, response, work, directional: cutlass.Constexpr = False
 ):
     """Actual frozen-AL work minus GN; affine attachment rows cancel exactly."""
     for choice in cutlass.range_constexpr(9):
@@ -141,17 +141,38 @@ def joint_work_correction(
                     or current[0] * current[0] + current[1] * current[1] < 1e-12
                 ):
                     valid[0] = 0
-            model = alpha * slope
-            value = cutlass.Float32((change - model)
-                * (-response[12] + 0.5 * drive_stiffness * (change + model)),
-            )
-            if kind == 2:
-                for r in cutlass.range_constexpr(2):
-                    change = current[r] - relative[r]
-                    model = alpha * derivative[r]
-                    value += (change - model) * (
-                        -response[r] + 0.5 * stiffness * (change + model)
-                    )
+            if cutlass.const_expr(directional):
+                # Differentiate M(a) y(a) = b(a) in the current joint frame.
+                rate = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+                for i in cutlass.range_constexpr(3):
+                    rate[i] = 0.0
+                    for k in cutlass.range_constexpr(3):
+                        rem = cutlass.Float32(rhs_delta[k])
+                        for j in cutlass.range_constexpr(3):
+                            rem -= delta[k,j] * current[j]
+                        rate[i] += inverse[i,k] * rem
+                speed = cutlass.Float32(rate[2])
+                if kind == 1:
+                    speed = (current[0]*rate[1] - current[1]*rate[0]) / max(
+                        current[0]*current[0] + current[1]*current[1], 1e-12)
+                value = (speed - slope) * (-response[12]) + drive_stiffness * (
+                    change * speed - alpha * slope * slope)
+                if kind == 2:
+                    for r in cutlass.range_constexpr(2):
+                        value += (rate[r] - derivative[r]) * (-response[r]) + stiffness * (
+                            (current[r] - relative[r]) * rate[r] - alpha * derivative[r] * derivative[r])
+            else:
+                model = alpha * slope
+                value = cutlass.Float32((change - model)
+                    * (-response[12] + 0.5 * drive_stiffness * (change + model)),
+                )
+                if kind == 2:
+                    for r in cutlass.range_constexpr(2):
+                        change = current[r] - relative[r]
+                        model = alpha * derivative[r]
+                        value += (change - model) * (
+                            -response[r] + 0.5 * stiffness * (change + model)
+                        )
             work[choice] = value if valid[0] != 0 else cutlass.Float32(1e30)
 
 

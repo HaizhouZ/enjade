@@ -5,6 +5,10 @@ import json
 import shutil
 import sys
 from pathlib import Path
+if __package__:
+    from .cloth_fb_inventory import verify_cloth_fb_inventory
+else:
+    from cloth_fb_inventory import verify_cloth_fb_inventory
 
 ARTIFACT_ABI = 5
 
@@ -29,6 +33,7 @@ def install(source, target):
     }
     if len({m["architecture"] for m in manifests.values()}) != 1:
         raise RuntimeError("CuTe and CUDA targets differ")
+    cloth_fb = verify_cloth_fb_inventory(source / "hybrid_dat", manifests["artifacts"]["architecture"])
     if (
         not manifests["artifacts"]["operations"]
         or not manifests["artifacts"]["kernels"]
@@ -108,6 +113,7 @@ def install(source, target):
             if original != set(entry["entries"]):
                 raise RuntimeError(f"Hybrid and ordinary inventories disagree: {name}")
         files["artifacts"].add(hybrid_path.name)
+    files["hybrid_dat"] = {entry["file"] for entry in cloth_fb["kernels"].values()}
     # Validate everything before altering an existing installation.
     for kind, names in files.items():
         destination = target / kind

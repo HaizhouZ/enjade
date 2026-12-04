@@ -7,6 +7,19 @@ from cutlass import cute
 from vertex_lab.common.fields import Field
 from vertex_lab.common.math import dot
 
+# Enabled only in the isolated cloth FB export process.
+CLOTH_FB = False
+
+
+@cute.jit
+def plane_boundary(table, w, plane, vertex, soft_count):
+    boundary = cutlass.Float32(table[w, plane, 3])
+    if cutlass.const_expr(CLOTH_FB):
+        if vertex < soft_count:
+            boundary += cutlass.Float32(0.0005)
+    return boundary
+
+
 
 @cute.jit
 def normal_complementarity(gap, multiplier, compliance, fb, result):
@@ -65,15 +78,30 @@ def contact_frame(normal, basis):
 @cute.jit
 def radial_tangent_response(normal, slip, history, compliance, friction, force, curvature, normal_force, fb):
     """Freeze the selected radial complementarity law in physical-force coordinates."""
+    basis, prior = tangent_history(normal, history)
+    tangent_from_frame(basis, slip, prior, compliance, friction, force, curvature, normal_force, fb)
+
+
+@cute.jit
+def tangent_history(normal, history):
     basis = cute.make_rmem_tensor(cute.make_layout((3,3)), cutlass.Float32)
     contact_frame(normal, basis)
+    prior = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+    for j in cutlass.range_constexpr(2):
+        prior[j] = 0.0
+        for k in cutlass.range_constexpr(3):
+            prior[j] += basis[j+1,k]*history[k]
+    return basis, prior
+
+
+@cute.jit
+def tangent_from_frame(basis, slip, prior, compliance, friction, force, curvature, normal_force, fb):
     ft = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
     gt = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
     fn = max(normal_force, 0.0)
     for j in cutlass.range_constexpr(2):
-        ft[j], gt[j] = 0.0, 0.0
+        ft[j], gt[j] = prior[j], 0.0
         for k in cutlass.range_constexpr(3):
-            ft[j] += basis[j+1,k]*history[k]
             gt[j] += basis[j+1,k]*slip[k]
     for k in cutlass.range_constexpr(3):
         force[k] = 0.0
@@ -164,13 +192,11 @@ def mesh_soft_contact_width(integers, world, ids, weights):
 
 
 @cute.jit
-def projected_force(normal, slip, multiplier, depth, friction, force,
-                    form, compliance, tangent_compliance, curvature=None, soft_width=0.0):
+def normal_response(depth, old, compliance, form, soft_width):
     normal_force = cutlass.Float32(0.0)
     normal_stiffness = cutlass.Float32(0.0)
     if compliance > 0:
         row = cute.make_rmem_tensor(cute.make_layout((6,)), cutlass.Float32)
-        old = max(dot(multiplier, normal), 0.0)
         rho = cutlass.Float32(0.01) * compliance
         shift = min(soft_width, rho * old)
         normal_complementarity(-depth + shift, old, compliance, form == 2, row)
@@ -187,6 +213,14 @@ def projected_force(normal, slip, multiplier, depth, friction, force,
                 residual -= a * (soft_width - shift)
             normal_force = old + residual / denominator
             normal_stiffness = a / denominator
+    return normal_force, normal_stiffness
+
+
+@cute.jit
+def projected_force(normal, slip, multiplier, depth, friction, force,
+                    form, compliance, tangent_compliance, curvature=None, soft_width=0.0):
+    normal_force, normal_stiffness = normal_response(
+        depth, max(dot(multiplier, normal), 0.0), compliance, form, soft_width)
     h = cute.make_rmem_tensor(cute.make_layout((3,3)), cutlass.Float32)
     tf = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
     radial_tangent_response(normal, slip, multiplier, tangent_compliance, friction, tf, h, normal_force, form == 2)

@@ -730,45 +730,41 @@ def jacobi_joint_bound(anchor, trial, frames, joint, p, c, slide, k, sign, statu
     return gp, gc, bound, valid
 
 
-@cute.kernel
-def add_joints(d, anchor, trial, frames, parents):
-    c = cute.arch.block_idx()[0] + 1
-    p = parents[c - 1]
-    lane = cute.arch.thread_idx()[0]
-    sign, k = (1 if lane % 2 else -1), lane // 2
-    slide = c >= 8
-    if k < (11 if slide else 6):
-        gp, gc, bound, valid = jacobi_joint_bound(
-            anchor, trial, frames, c - 1, p, c, slide, k, sign, d.status, False)
-        if p == 0:
-            gp = cutlass.Float64(0.0)
-        if valid and max(gp, 0.0) + max(gc, 0.0) > bound:
-            row = cute.arch.atomic_add(d.rows.iterator, cutlass.Int32(1))
-            if row >= d.stride:
-                cute.arch.atomic_or(d.status.iterator + 2, cutlass.Int32(1))
-            else:
-                for j in cutlass.range_constexpr(9):
-                    d.raw[j * d.stride + row] = cutlass.Float32(gc if j + 1 == c else gp if j + 1 == p else cutlass.Float64(0.0))
-                d.soft[2 * row], d.soft[2 * row + 1] = 0.0, 0.0
-                d.ids[2 * row], d.ids[2 * row + 1] = 0, 0
-                d.bound[row] = cutlass.Float32(bound)
+@cute.jit
+def eliminate_pair(a, b, r, c, d, s, jacobi: cutlass.Constexpr):
+    """Eliminate y from a*x-b*y<=r and c*y-d*x<=s, including d<0."""
+    limit = cutlass.Float64(1)
+    if cutlass.const_expr(jacobi):
+        # FP32 products are exact here. Reserve two downward roundings per direction.
+        ac = a * c
+        det = ac - b * d
+        if det > 0:
+            eps = 1.1920928955078125e-7
+            limit = (c * r + b * s) / (det + ac * ((1.0 - eps) ** -4 - 1.0))
+    else:
+        # The LP uses normalized implications (a=1). Never lower a valid upper bound.
+        up = cute.math.RoundingMode.UP
+        det = cute.math.fma(-b, d, c, rounding=cute.math.RoundingMode.DOWN)
+        num = cute.math.fma(b, s, cute.math.mul(c, r, rounding=up), rounding=up)
+        if det > 0 and num >= 0:
+            limit = cute.math.div(num, det, rounding=up)
+        else:
+            limit = cutlass.Float64(float("inf"))
+    return limit
 
 
-class JacobiRows(NamedTuple):
-    status: cute.Tensor
-    raw: cute.Tensor
-    soft: cute.Tensor
-    bound: cute.Tensor
-    caps: cute.Tensor
-    coeff: cute.Tensor
-    ids: cute.Tensor
-    pairs: cute.Tensor
-    active: cute.Tensor
-    stride: cutlass.Int32
-    points: cutlass.Int32
-    rows: cute.Tensor
-    active_count: cute.Tensor
-    gamma: cutlass.Float32
+@cute.jit
+def binary_bound(a, b, rhs, parent_cap, normalize: cutlass.Constexpr):
+    """a*x <= rhs + b*y. LP needs an outer affine bound, Jacobi a feasible step."""
+    if cutlass.const_expr(normalize):
+        up = cute.math.RoundingMode.UP
+        gain = cute.math.div(b, a, rounding=up)
+        bias = cute.math.div(rhs, a, rounding=up)
+        return cute.math.fma(gain, parent_cap, bias, rounding=up), gain, bias
+    else:
+        down = cute.math.RoundingMode.DOWN
+        room = cute.math.fma(b, parent_cap, rhs, rounding=down)
+        return cute.math.div(room, a, rounding=down)
 
 
 @cute.jit
@@ -781,91 +777,6 @@ def contract_term(out, j, a, budget):
             bits += cutlass.Uint32(1)
         ptr = cute.recast_ptr(out.iterator + j, dtype=cutlass.Uint32)
         cute.arch.atomic_min(ptr, bits)
-
-
-@cute.kernel
-def tighten_scalar(q, upper):
-    mixed = q.rows[0]
-    start, stride = grid_stride()
-    if mixed <= q.stride:
-        for i in cutlass.range(start, mixed + 4 * q.active_count[0], stride):
-            active = cutlass.Boolean(True)
-            j0, j1 = cutlass.Int32(0), cutlass.Int32(0)
-            a0, a1, budget = cutlass.Float64(0), cutlass.Float64(0), cutlass.Float64(0)
-            # Decode each pair once. Read the previous caps and publish to a
-            # separate array so every row observes the same Jacobi iterate.
-            if i < mixed:
-                budget = cutlass.Float64(q.bound[i])
-                for k in cutlass.range_constexpr(9):
-                    a = cutlass.Float64(q.raw[k * q.stride + i])
-                    if a < 0.0:
-                        budget = cute.math.fma(-a, cutlass.Float64(1.0), budget, rounding=cute.math.RoundingMode.UP)
-                j0, j1 = q.ids[2 * i], q.ids[2 * i + 1]
-                a0, a1 = cutlass.Float64(q.soft[2 * i]), cutlass.Float64(q.soft[2 * i + 1])
-            else:
-                h = (i - mixed) % 4
-                c = q.active[(i - mixed) // 4]
-                edge = q.pairs[5 * c] != 0
-                active = edge or h < 3
-                left = h // 2 if edge else 0
-                right = 2 + h % 2 if edge else min(h + 1, 3)
-                j0, j1 = q.pairs[5 * c + 1 + left], q.pairs[5 * c + 1 + right]
-                a0 = cutlass.Float64(-q.coeff[8 * c + 4 + left])
-                a1 = cutlass.Float64(-q.coeff[8 * c + 4 + right])
-                budget = cutlass.Float64(q.gamma) * q.coeff[8 * c + h]
-            if active and (a0 == 0.0 or j0 < q.points) and (a1 == 0.0 or j1 < q.points):
-                if a0 < 0.0:
-                    budget = cute.math.fma(-a0, cutlass.Float64(q.caps[j0]), budget, rounding=cute.math.RoundingMode.UP)
-                if a1 < 0.0:
-                    budget = cute.math.fma(-a1, cutlass.Float64(q.caps[j1]), budget, rounding=cute.math.RoundingMode.UP)
-                if i < mixed:
-                    for k in cutlass.range_constexpr(9):
-                        contract_term(upper, k, cutlass.Float64(q.raw[k * q.stride + i]), budget)
-                contract_term(upper, 9 + j0, a0, budget)
-                contract_term(upper, 9 + j1, a1, budget)
-
-
-@cute.kernel
-def joint_local_rows(d, original, upper, local, scale, budget):
-    lane = cute.arch.thread_idx()[0]
-    smem = SmemAllocator()
-    info = smem.allocate_tensor(cutlass.Int32, cute.make_layout((3,)))
-    if lane < 32:
-        tightened = cutlass.Boolean(False)
-        if lane < 9:
-            tightened = upper[lane] < 1.0
-        mask = cutlass.Uint32(cute.arch.vote_ballot_sync(tightened))
-        if lane == 0:
-            info[0], info[1] = d.rows[0], original[0]
-            info[2] = d.rows[0] + cutlass.Int32(cute.arch.popc(mask))
-            if info[2] > d.stride:
-                cute.arch.atomic_or(d.status.iterator + 2, cutlass.Int32(1))
-        cute.arch.sync_warp()
-        if (mask & (cutlass.Uint32(1) << lane)) != 0 and info[2] <= d.stride and info[1] <= info[0]:
-            r = info[0] + cutlass.Int32(cute.arch.popc(mask & ((cutlass.Uint32(1) << lane) - cutlass.Uint32(1))))
-            d.bound[r] = upper[lane]
-            for c in cutlass.range_constexpr(9):
-                d.raw[c * d.stride + r] = cutlass.Float32(c == lane)
-            d.soft[2 * r], d.soft[2 * r + 1] = 0.0, 0.0
-            d.ids[2 * r], d.ids[2 * r + 1] = 0, 0
-    cute.arch.sync_threads()
-    if info[2] <= d.stride and info[1] <= info[0]:
-        for r in cutlass.range(info[1] + lane, info[2], cute.arch.block_dim()[0]):
-            norm, closing = cutlass.Float32(1e-30), cutlass.Float32(0.0)
-            for c in cutlass.range_constexpr(9):
-                a = d.raw[c * d.stride + r]
-                norm, closing = max(norm, abs(a)), closing + max(0.0, a)
-            for c in cutlass.range_constexpr(9):
-                local[c * d.stride + r] = d.raw[c * d.stride + r] / norm
-            scale[2 * r], scale[2 * r + 1], budget[r] = 1.0 / norm, closing, d.bound[r] / norm
-        if lane == 0:
-            d.rows[0] = info[2]
-
-
-@cute.jit
-def prepare_jacobi_box(q, original, upper, local, scale, budget, stream):
-    tighten_scalar(q, upper).launch(grid=[32, 1, 1], block=[128, 1, 1], stream=stream)
-    joint_local_rows(q, original, upper, local, scale, budget).launch(grid=[1, 1, 1], block=[128, 1, 1], stream=stream)
 
 
 @cute.jit
@@ -997,7 +908,7 @@ def prepare_objective(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, pack
     displacement_rows(count, owner, values, rhs, upper, flip).launch(grid=[128, 1, 1], block=[128, 1, 1], stream=stream)
 
 
-def bind_program(fn, *args, conditional=False, blocks=None, threads=128, cooperative=False):
+def bind_program(fn, *args, cache=None, conditional=False, blocks=None, threads=128, cooperative=False):
     """Compile before graph capture. Keep every input view alive for replay."""
     import cuda.bindings.driver as cuda
     from vertex_lab.common import runtime as gpu
@@ -1019,7 +930,19 @@ def bind_program(fn, *args, conditional=False, blocks=None, threads=128, coopera
             fn(*values[:-1]).launch(grid=[blocks, 1, 1], block=[threads, 1, 1],
                                     cooperative=cooperative, stream=values[-1])
 
-    program = cute.compile(entry, *inputs, *handle, cuda.CUstream(0), options="--opt-level 2")
+    def signature(x):
+        if isinstance(x, gpu.Tensor):
+            return x.dtype, x.shape, x.strides, x.data_ptr() % 16
+        if isinstance(x, tuple):
+            return type(x), tuple(map(signature, x))
+        return type(x), repr(x)
+
+    key = fn, blocks, threads, cooperative, conditional, tuple(map(signature, args))
+    program = cache.get(key) if cache is not None else None
+    if program is None:
+        program = cute.compile(entry, *inputs, *handle, cuda.CUstream(0), options="--opt-level 2")
+        if cache is not None:
+            cache[key] = program
     # CuTe strips compile-time parameters from the executable signature.
     import inspect
     parameters = inspect.signature(fn).parameters
@@ -1034,15 +957,22 @@ def bind_program(fn, *args, conditional=False, blocks=None, threads=128, coopera
     return launch
 
 
-def bind_local_rows(j, original, upper, header, gamma):
-    from vertex_lab.common.fields import Field
-
-    c = j.candidates
-    stride, ns = cutlass.Int32(j.Raw.shape[-1]), cutlass.Int32(j.soft_count)
-    pairs = c.I.view(-1)[int(header[Field.dat_candidates]):]
-    q = JacobiRows(j.integration.status, j.Raw, j.Soft, j.Bound, j.iteration.Caps,
-                   c.Coefficients, j.SoftId, pairs, c.Active, stride, ns, j.Rows,
-                   c.ActiveCount, cutlass.Float32(float(gamma)))
-    return (bind_program(add_joints, q, j.rigid.anchor, j.rigid.trial, j.local_frames,
-                         j.local_parents, blocks=9, threads=32),
-            bind_program(prepare_jacobi_box, q, original, upper, j.Local, j.Scale, j.Budget))
+@cute.kernel
+def pack_rigid_rows(local: cute.Tensor, budget: cute.Tensor, count: cute.Tensor,
+                    owners: cute.Tensor, values: cute.Tensor, rhs: cute.Tensor,
+                    n: cutlass.Int32, stride: cutlass.Int32):
+    # Primitive-plane rows have one moving owner, joint rows at most two.
+    row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if row < count[0]:
+        rhs[row] = cutlass.Float64(budget[row])
+        for k in cutlass.range_constexpr(14):
+            values[k * count[0] + row] = cutlass.Float64(0)
+        owners[2 * row], owners[2 * row + 1] = 0, 0
+        slot = cutlass.Int32(0)
+        for j in cutlass.range(n):
+            v = local[j * stride + row]
+            if v != 0:
+                base = max(0, j - 6)
+                owners[2 * row + slot] = base
+                values[(7 * slot + j - base) * count[0] + row] = cutlass.Float64(v)
+                slot += 1

@@ -22,7 +22,7 @@ def case(worlds):
             base.data.tri_indices.numpy() + len(base.rest),
         )
     )
-    m = Model.mesh(q, faces, pinned=range(9), name="two-layer-contact")
+    m = Model.mesh(q, faces, collision_thickness=0.0001, pinned=range(9), name="two-layer-contact")
     m.contact.capacity = 512
     s = Simulation([m] * worlds, sweeps=3, gravity=(0, 0, 0), cache_capacity=4096,
                    solver_options=SolverSettings(inner=5, residual_forwarding=True))

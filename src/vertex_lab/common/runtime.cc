@@ -59,7 +59,7 @@ int vertex_conditional_handle(int64_t parent, uint64_t *out) {
   return int(error);
 }
 int vertex_conditional_begin(int kind, int64_t parent, int64_t child, uint64_t handle, int64_t *out) {
-  if (kind != 0 && kind != 1) return int(cudaErrorInvalidValue);
+  if (kind < 0 || kind > 10) return int(cudaErrorInvalidValue);
   cudaStreamCaptureStatus status; cudaGraph_t graph; const cudaGraphNode_t *dependencies; size_t count;
   auto error = cudaStreamGetCaptureInfo(stream(parent), &status, nullptr, &graph, &dependencies, nullptr, &count);
   if (error != cudaSuccess) return int(error);
@@ -67,14 +67,23 @@ int vertex_conditional_begin(int kind, int64_t parent, int64_t child, uint64_t h
   cudaGraphNodeParams params{};
   params.type = cudaGraphNodeTypeConditional;
   params.conditional.handle = cudaGraphConditionalHandle(handle);
-  params.conditional.type = kind == 1 ? cudaGraphCondTypeWhile : cudaGraphCondTypeIf;
-  params.conditional.size = 1;
+  params.conditional.type = kind >= 2 ? cudaGraphCondTypeSwitch :
+      (kind == 1 ? cudaGraphCondTypeWhile : cudaGraphCondTypeIf);
+  params.conditional.size = kind >= 2 ? kind : 1;
   cudaGraphNode_t node;
   error = cudaGraphAddNode(&node, graph, dependencies, nullptr, count, &params);
   if (error != cudaSuccess) return int(error);
+  for (int i = 1; i < kind; ++i) out[i] = reinterpret_cast<int64_t>(params.conditional.phGraph_out[i]);
   error = cudaStreamBeginCaptureToGraph(stream(child), params.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed);
   if (error == cudaSuccess) *out = reinterpret_cast<int64_t>(node);
   return int(error);
+}
+int vertex_conditional_next(int64_t child, int64_t graph) {
+  cudaGraph_t borrowed;
+  auto error = cudaStreamEndCapture(stream(child), &borrowed);
+  if (error != cudaSuccess) return int(error);
+  return int(cudaStreamBeginCaptureToGraph(stream(child), reinterpret_cast<cudaGraph_t>(graph),
+      nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed));
 }
 int vertex_conditional_end(int64_t parent, int64_t child, int64_t node, int success) {
   cudaGraph_t borrowed;

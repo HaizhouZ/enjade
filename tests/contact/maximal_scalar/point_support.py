@@ -133,7 +133,7 @@ def bind_coverage(s, model):
     pages.coverage = gpu.zeros_like(dat.body.curve)
     guard = SearchCoverageAlgo(pages, integration=s.integration, history=s.contact.history, body=dat.body)
     for reset, calls in dat.search.items():
-        dat.search[reset] = (guard._bind_dat_guard_tiles(256, True, False, float(pages.slack), int(reset), guard.dynamic_radius), *calls[1:])
+        dat.search[reset] = (guard._bind_search("dat_guard_tiles", 256, True, False, float(pages.slack), int(reset), guard.dynamic_radius), *calls[1:])
     dat.initializers += (lambda: pages.coverage.copy_(dat.body.curve), gpu.BoundLaunch(
         programs().contact.point_dat.coverage, s.integration.displacement.as_cute(2),
         dat.search_data.coverage.as_cute(2), ns,

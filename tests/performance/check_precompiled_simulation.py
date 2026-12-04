@@ -25,10 +25,12 @@ os.environ["VERTEX_KERNEL_LIBRARY"] = str(args.library.resolve())
 
 class NoCompiler(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] == "tvm_ffi":
+            raise ModuleNotFoundError("Optional TVM FFI unavailable", name=fullname)
         if fullname.split(".")[0] == "torch":
             # Keep optional framework imports unavailable.
             raise ImportError("Torch is unavailable")
-        if fullname.split(".")[0] in ("tilelang", "tvm", "tvm_ffi"):
+        if fullname.split(".")[0] in ("tilelang", "tvm"):
             raise AssertionError("Simulation imported compiler: " + fullname)
 
 

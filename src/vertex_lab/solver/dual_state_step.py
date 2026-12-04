@@ -86,7 +86,6 @@ class TrialLineSearchAlgo:
         self.contact_compliance = contact_compliance
         self.contact_tangent_compliance = contact_tangent_compliance
         self.contact_area_weight = contact_area_weight
-        self.quadrature = gpu.tensor(GAUSS, dtype="float32")
         self.plane = plane
         self.body = body if model.bodies else None
         self.joint_data = joints if model.joints else None
@@ -139,7 +138,7 @@ class TrialLineSearchAlgo:
             else nodes
         )
         blocks = (vector_tasks + 127) // 128 + (planes * n + 31) // 32 + 128
-        self.work = gpu.empty((blocks, 19), dtype=self.dtype)
+        self.work = gpu.empty((blocks, 10), dtype=self.dtype)
         self.old_q_offset = int(local.layout[Field.old_q])
         has_joints = bool(self.affine and model.joints)
         if dt is None:
@@ -151,7 +150,7 @@ class TrialLineSearchAlgo:
         assert self.contact_area_weight is not None and self.contact_compliance is not None
         assert self.contact_tangent_compliance is not None
         assert self.plane.compliance is not None and self.plane.tangent_compliance is not None
-        self.call_terms = gpu.BoundLaunch(
+        terms = (
             native.terms(mixed, dofs, has_joints, pure_rigid_mesh),
             self.assembly.displacement.as_cute(2) if mixed else None,
             self.assembly.residual.as_cute(2),
@@ -185,18 +184,24 @@ class TrialLineSearchAlgo:
             self.plane.state.as_cute(3),
             self.plane.table.as_cute(2),
             self.plane.tangent_compliance.as_cute(3),
-            self.quadrature.as_cute(1),
-            self.work.as_cute(1),
-            self.dt,
         )
-        self.call_finish = gpu.BoundLaunch(
-            native.finish(mixed, dofs, pure_rigid_mesh),
-            self.assembly.displacement.as_cute(2) if mixed else None,
-            self.direction.as_cute(1),
-            self.stats.as_cute(1),
-            self.work.as_cute(1),
-            self.assembly.solver_soft,
-        )
+
+        def bind(work):
+            evaluate = gpu.BoundLaunch(*terms, work.as_cute(1), self.dt)
+            finish = gpu.BoundLaunch(
+                native.finish(mixed, dofs, pure_rigid_mesh),
+                self.assembly.displacement.as_cute(2) if mixed else None,
+                self.direction.as_cute(1), self.stats.as_cute(1), work.as_cute(1),
+                self.assembly.solver_soft,
+            )
+            def search():
+                evaluate()
+                finish()
+            return search
+
+        self.call_terms = None
+        self.call_finish = gpu.by_contact_count(self.integration.status,
+            lambda jobs: bind(self.work[:blocks - 128 + jobs]), 128, rows_per_block=16)
 
     def _validate_rigid(self, model, mesh_contacts):
         count = len(model.bodies)
@@ -234,7 +239,7 @@ class TrialLineSearchAlgo:
             raise ValueError("Rigid line search requires one tree rooted at body 0")
 
     def _rigid(self):
-        # Compile-time quadrature constants, mapped to [0,1]. No online host work.
+        self.quadrature = gpu.tensor(GAUSS, dtype="float32")
         self.call_terms = None
         if self.body is None or self.joint_data is None:
             raise ValueError("Rigid line search requires body and joint state")
@@ -417,6 +422,7 @@ class DualStateSolve:
         dat_max_passes=2,
         point_dat=False,
         hybrid_dat=False,
+        cloth_only_fb_offset=False,
     ):
         if assembly is None or local is None or plane is None or contact is None:
             raise ValueError("DualStateSolve requires assembly, local, plane and contact state")
@@ -588,7 +594,8 @@ class DualStateSolve:
         threads = 1 << (max(32, w.n) - 1).bit_length()
         device = gpu.device_properties(self.integration.positions.device)
         if (
-            threads <= device.max_threads_per_block
+            not cloth_only_fb_offset  # Cloth-specific plane completion runs separately.
+            and threads <= device.max_threads_per_block
             and 4 * (threads + 1) + 12 * w.n <= device.shared_memory_per_block
         ):
             analytic = bool(local.data.layout[Field.shape_geometry])
@@ -635,6 +642,10 @@ class DualStateSolve:
 
             if body is None or body.joint_data is None:
                 raise ValueError("Joint DAT requires rigid bodies with joints")
+            final_rows = 0
+            if hybrid_dat and not w.model.analytic_collision:
+                from ._hybrid_dat.spatial import final_row_capacity
+                final_rows = final_row_capacity(w.model, self.dat.search_data.capacity)
             self.joint_acceptance = JointBlockStep(
                 w.model,
                 self.integration,
@@ -646,6 +657,7 @@ class DualStateSolve:
                 plane.data.table,
                 contact.mesh_contacts,
                 dat_max_passes,
+                final_rows=final_rows,
             )
             if not hybrid_dat:
                 from ._hybrid_dat import bind_local_jacobi

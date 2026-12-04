@@ -34,9 +34,9 @@ from vertex_lab.common import runtime as gpu
 from vertex_lab.aot.dispatch import artifact_directory
 from vertex_lab.model.scene import Model
 from vertex_lab.model.trajectory import RecordedJointTrajectory
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from vertex_lab.solver.runtime import Simulation, SolverComparison, SolverSettings
 
-SOURCE = ROOT / "build/production-acceptance/franka-combined-thickness"
+SOURCE = ROOT / "tests/contact/fixtures/franka-combined-thickness"
 HASHES = {
     "model.npz": "751712c94c593912b37fd9228802882919f3c351a2b0dee568fa2a51e7de1e7c",
     "motion.npz": "91beeae0e54ef8b011a50a71e23b1aae4c6ec1eed6302fd6322b390b47b34b66",
@@ -44,9 +44,9 @@ HASHES = {
 }
 
 
-def setup_joint_dat_workspace(max_frames=1260, *, point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None,
+def setup_joint_dat_workspace(max_frames=1260, *, worlds=1, execution="serial", point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None,
                               hybrid_dat_coordinates=None, record_dat_stats=False, cloth_only_fb_offset=False,
-                              jacobi_sweeps=0, final_ubt=False, global_ccd=False, match_ccd_scene=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False):
+                              joint_solver="maximal_jacobi", jacobi_sweeps=0, final_ubt=False, global_ccd=False, match_ccd_scene=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False):
     for name, checksum in HASHES.items():
         if digest(SOURCE / name) != checksum:
             raise ValueError(f"Frozen Franka input changed: {SOURCE / name}")
@@ -97,15 +97,21 @@ def setup_joint_dat_workspace(max_frames=1260, *, point_dat=False, coarse_modes=
         reference = np.concatenate([reference, np.repeat(reference[-1:], max_frames+1-len(reference), axis=0)])
     # The recorded second fold needs 395,025 mesh pairs during withdrawal.
     meta["cache_capacity"] = 524288
+    comparison = SolverComparison(global_ccd=global_ccd, hybrid_joint_solver=joint_solver,
+                                  hybrid_ubt_jacobi_sweeps=jacobi_sweeps, hybrid_final_ubt=final_ubt)
+    options = dict(inner=inner, coarse_modes=coarse_modes, pd_cloth=pd_cloth,
+                   record_dat_stats=record_dat_stats, cloth_only_fb_offset=cloth_only_fb_offset,
+                   comparison=comparison)
+    if hybrid_dat_coordinates:
+        if global_ccd or not point_dat:
+            raise ValueError("Mesh Hybrid DAT requires point DAT and excludes global CCD")
+        settings = SolverSettings.mesh_hybrid(coordinates=hybrid_dat_coordinates, **options)
+    else:
+        settings = SolverSettings(affine_bodies=True, joint_dat=not global_ccd, point_dat=point_dat,
+                                  dat_max_passes=8, linesearch=True, **options)
     sim = Simulation(
-        [model], dt=meta["dt"], sweeps=5, cache_capacity=meta["cache_capacity"],
-        solver_options=SolverSettings(
-            inner=inner, residual_forwarding=True, linesearch=True,
-            joint_dat=not global_ccd, global_ccd=global_ccd, point_dat=point_dat, dat_max_passes=8, affine_bodies=True,
-            coarse_modes=coarse_modes, pd_cloth=pd_cloth, hybrid_dat_coordinates=hybrid_dat_coordinates,
-            record_dat_stats=record_dat_stats, cloth_only_fb_offset=cloth_only_fb_offset,
-            hybrid_ubt_jacobi_sweeps=jacobi_sweeps, hybrid_final_ubt=final_ubt,
-        ),
+        [model] + [model.clone() for _ in range(worlds-1)], batch_execution=execution,
+        dt=meta["dt"], sweeps=5, cache_capacity=meta["cache_capacity"], solver_options=settings,
     )
     if hybrid_dat_coordinates or global_ccd:
         meta.update(sim.dat_report())
@@ -116,12 +122,12 @@ def setup_joint_dat_workspace(max_frames=1260, *, point_dat=False, coarse_modes=
 
 
 def setup(max_frames=1260, *, coarse_modes=0, pd_cloth=False,
-          hybrid_dat_coordinates="mm"):
+          hybrid_dat_coordinates="unit"):
     return setup_joint_dat_workspace(max_frames, coarse_modes=coarse_modes, pd_cloth=pd_cloth,
-                                     point_dat=True, hybrid_dat_coordinates=hybrid_dat_coordinates)
+                                     point_dat=True, cloth_only_fb_offset=True, hybrid_dat_coordinates=hybrid_dat_coordinates)
 
 
-def run_tilted_fold(out, *, original_tilt=False, first_grasp=False, first_fold=False, jacobi_sweeps=0, final_ubt=False, timing=False, global_ccd=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False):
+def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, first_grasp=False, first_fold=False, jacobi_sweeps=0, final_ubt=False, timing=False, global_ccd=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False):
     """Production tilted-controller regression, using the public simulation API."""
     from maximal_scalar.supported_grasp import TiltedGrasp
 
@@ -136,7 +142,7 @@ def run_tilted_fold(out, *, original_tilt=False, first_grasp=False, first_fold=F
         inputs.extend(artifact_directory() / name for name in ("contact_global_ccd.so", "libuipc_accd.so"))
     with ExperimentRecord(out, inputs) as record:
         model, meta, targets, sim, _, _, trajectory = setup_joint_dat_workspace(
-            match_ccd_scene=original_tilt, libuipc_grasp=libuipc_grasp, along_hem=along_hem, cross_hem=cross_hem, load_feedback=load_feedback, soft_pad=soft_pad, inner=inner, point_dat=not global_ccd, global_ccd=global_ccd, hybrid_dat_coordinates=None if global_ccd else "unit", cloth_only_fb_offset=not libuipc_grasp, jacobi_sweeps=jacobi_sweeps, final_ubt=final_ubt, record_dat_stats=timing)
+            joint_solver=joint_solver, match_ccd_scene=original_tilt, libuipc_grasp=libuipc_grasp, along_hem=along_hem, cross_hem=cross_hem, load_feedback=load_feedback, soft_pad=soft_pad, inner=inner, point_dat=not global_ccd, global_ccd=global_ccd, hybrid_dat_coordinates=None if global_ccd else "unit", cloth_only_fb_offset=not libuipc_grasp, jacobi_sweeps=jacobi_sweeps, final_ubt=final_ubt, record_dat_stats=timing)
         meta["original_tilt"] = original_tilt
         meta.update(jacobi_sweeps=meta.get("intermediate_block_jacobi_sweeps", 0), explicit_final_ubt=final_ubt, force_gap=("all enabled pairs 0.5 mm" if libuipc_grasp else "cloth 0.5 mm, rigid 0 mm"), start_frame=0, outer=sim.sweeps,
                     inner=sim.pcg_options.inner, normal_form=model.contact.normal_form)
@@ -404,8 +410,94 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
         (out / "report.json").write_text(json.dumps(report, indent=2))
 
 
+def benchmark_fold(out, worlds, execution, joint_solver):
+    from functools import lru_cache
+    from cuda.bindings import runtime as cu
+    from maximal_scalar.supported_grasp import TiltedGrasp
+    from vertex_lab.model.trajectory import IndependentJointTrajectories
+    from tests.robot.check_fold_transport import check
+
+    out.mkdir(parents=True, exist_ok=False)
+    model, meta, targets, sim, _, _, first = setup_joint_dat_workspace(
+        worlds=worlds, execution=execution, joint_solver=joint_solver, point_dat=True, hybrid_dat_coordinates="unit",
+        cloth_only_fb_offset=True, record_dat_stats=True)
+    meta.update(folds=1, frames=600, start_frame=0, duration=600 * sim.dt,
+                outer=sim.sweeps, inner=sim.pcg_options.inner, substeps=sim.substeps,
+                finger_preload_n=2., worlds=worlds, execution=execution,
+                controller_mode="timed_tilted_grasp")
+    meta["aot_manifests"] = {str(path): digest(path) for path in
+                             sorted(artifact_directory().glob("*manifest.json"))}
+    model.save(out/"model.npz")
+    (out/"run.json").write_text(json.dumps(meta, indent=2))
+    controls = [first] + [RecordedJointTrajectory(targets, gravity_compensation=True)
+                          for _ in range(worlds-1)]
+    fingers = [meta["joint_names"].index(f"panda_finger_joint{i}") for i in (1, 2)]
+    for control in controls:
+        control.set_joint_preload(fingers, .025, .0003, -2.)
+    run = sim.capture_run(controller=IndependentJointTrajectories(controls), record=600)
+    # All controllers observe the same completed launch and device error.
+    read_status = lru_cache(maxsize=1)(run.result)
+    generators = []
+    nominal_cache = {}  # Shared reference only. Each world computes its own feedback and IK.
+    for i, control in enumerate(controls):
+        path = out/str(i)
+        path.mkdir()
+        for name in ("model.npz", "run.json"):
+            os.link(out/name, path/name)
+        grasp = TiltedGrasp(model, sim, control, path, world=i)
+        generators.append(grasp.commands(run, targets[:601], 1, 600, nominal_cache=nominal_cache,
+                                         read_status=read_status))
+
+    def checked(result):
+        if int(result[0]):
+            raise RuntimeError(result)
+        return result[1] if len(result)>1 else None
+
+    stream = gpu.current_stream().cuda_stream
+    events = []
+    start = time.perf_counter()
+    for counts in zip(*generators, strict=True):
+        if len(set(counts)) != 1:
+            raise RuntimeError(counts)
+        count = counts[0]
+        a, b = (checked(cu.cudaEventCreate()) for _ in range(2))
+        checked(cu.cudaEventRecord(a, stream))
+        run.launch(count)
+        checked(cu.cudaEventRecord(b, stream))
+        events.append((count, a, b))
+        read_status.cache_clear()
+    status = run.result()
+    wall = time.perf_counter()-start
+    segments = []
+    for count, a, b in events:
+        segments.append(dict(frames=count, gpu_ms=checked(cu.cudaEventElapsedTime(a,b))))
+        checked(cu.cudaEventDestroy(a))
+        checked(cu.cudaEventDestroy(b))
+    total = sum(s["gpu_ms"] for s in segments)
+    report = dict(status=status, solver=asdict(sim.pcg_options), segments=segments,
+                  outer=sim.sweeps, substeps=sim.substeps, dt=sim.dt,
+                  worlds=worlds, execution=execution, wall_s=wall, gpu_ms=total,
+                  dat=[sim.dat_report(i) for i in range(worlds)])
+    result = out/"report.json"
+    result.write_text(json.dumps(report,indent=2))
+    if status["error"] or status["completed"] != 600:
+        raise RuntimeError(status)
+    transport = []
+    for i, record in enumerate(run.records):
+        path = out/str(i)
+        np.savez(path/"trajectory.npz", q=record.positions.numpy(), pose=record.poses.numpy(),
+                 commands=record.controls[1:].numpy(),dt=sim.dt)
+        transport.append(check(path))
+    report.update(transport=transport, world_steps_s=worlds*600000/total, ms_step=total/600)
+    result.write_text(json.dumps(report,indent=2))
+    print(worlds, execution, total/600, worlds*600000/total)
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
+    parser.add_argument("--worlds", type=int)
+    parser.add_argument("--joint-solver", choices=("maximal_jacobi", "primal_simplex_jacobi"), default="maximal_jacobi")
+    parser.add_argument("--execution", choices=("serial","concurrent"),default="concurrent")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--first-fold-only", action="store_true", help="Tilted fold through release and withdrawal (600 frames)")
     parser.add_argument("--first-grasp-only", action="store_true", help="Original 420-frame prefix")
@@ -418,7 +510,7 @@ def main():
     parser.add_argument("--contact-trace", action="store_true", help="Export accepted frame-end finger/cloth contacts in the selected window")
     parser.add_argument("--contact-trace-window", type=int, nargs=2, default=(240, 370), metavar=("BEGIN", "END"), help="Observation window only; requires --contact-trace")
     parser.add_argument("--verify-setup", action="store_true", help="Check frozen inputs and bind current production; no simulation")
-    parser.add_argument("--verify-hybrid-coordinates", choices=("mm", "unit"), default="mm",
+    parser.add_argument("--verify-hybrid-coordinates", choices=("mm", "unit"), default="unit",
                         help="Hybrid coordinates for --verify-setup only")
     parser.add_argument("--verify-capture", action="store_true",
                         help="With --verify-setup, capture but do not launch the public device graph")
@@ -441,8 +533,8 @@ def main():
         parser.error("--verify-capture requires --verify-setup")
     if args.verify_installed_wheel and not args.verify_setup:
         parser.error("--verify-installed-wheel requires --verify-setup")
-    if args.verify_hybrid_coordinates != "mm" and not args.verify_setup:
-        parser.error("--verify-hybrid-coordinates unit requires --verify-setup")
+    if args.verify_hybrid_coordinates != "unit" and not args.verify_setup:
+        parser.error("--verify-hybrid-coordinates mm requires --verify-setup")
     if (args.ubt_jacobi or args.final_ubt or args.first_fold_only) and not args.tilted_fold:
         parser.error("The UBT comparison uses --tilted-fold")
     if args.inner != 10 and not args.tilted_fold:
@@ -459,8 +551,17 @@ def main():
         parser.error("Choose one shared grasp policy with --global-ccd or --libuipc-grasp")
     if args.along_hem and not (args.tilted_fold and (args.global_ccd or args.libuipc_grasp)):
         parser.error("--along-hem requires the shared libuipc controller")
+    if args.joint_solver == "primal_simplex_jacobi" and (not args.tilted_fold or args.global_ccd or args.ubt_jacobi):
+        parser.error("--joint-solver primal_simplex_jacobi requires a tilted Hybrid DAT run without --ubt-jacobi")
+    if args.worlds is not None:
+        if args.worlds < 1 or args.output is None or args != parser.parse_args([
+            "--tilted-fold", "--first-fold-only", "--frame-timing", "--output", str(args.output),
+            "--worlds", str(args.worlds), "--execution", args.execution, "--joint-solver", args.joint_solver]):
+            parser.error("World benchmarks require the default timed first fold")
+        return benchmark_fold(args.output, args.worlds, args.execution, args.joint_solver)
     if args.tilted_fold:
         flags = ["--first-grasp-only"] if args.first_grasp_only else []
+        flags.extend(["--joint-solver", args.joint_solver])
         if args.first_fold_only:
             if args.first_grasp_only:
                 parser.error("Choose one stopping frame")
@@ -489,7 +590,7 @@ def main():
             flags.append("--final-ubt")
         if args.output is None or args != parser.parse_args(["--tilted-fold", "--output", str(args.output), *flags]):
             parser.error("Unsupported option for the tilted-fold protocol")
-        return run_tilted_fold(args.output, original_tilt=args.original_tilt, first_grasp=args.first_grasp_only, first_fold=args.first_fold_only, jacobi_sweeps=args.ubt_jacobi or 0, final_ubt=args.final_ubt, timing=args.frame_timing, global_ccd=args.global_ccd, inner=args.inner, libuipc_grasp=args.libuipc_grasp, along_hem=args.along_hem, cross_hem=args.cross_hem, load_feedback=args.load_feedback, soft_pad=args.soft_pad)
+        return run_tilted_fold(args.output, joint_solver=args.joint_solver, original_tilt=args.original_tilt, first_grasp=args.first_grasp_only, first_fold=args.first_fold_only, jacobi_sweeps=args.ubt_jacobi or 0, final_ubt=args.final_ubt, timing=args.frame_timing, global_ccd=args.global_ccd, inner=args.inner, libuipc_grasp=args.libuipc_grasp, along_hem=args.along_hem, cross_hem=args.cross_hem, load_feedback=args.load_feedback, soft_pad=args.soft_pad)
     if args.frame_timing and not args.replan_second_grasp:
         parser.error("Frame timing requires the replanned full trajectory")
     if not np.isfinite(args.finger_preload_n) or args.finger_preload_n < 0:

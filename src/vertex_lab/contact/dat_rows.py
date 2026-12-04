@@ -6,7 +6,7 @@ from cutlass import cute
 
 from vertex_lab.contact.views import block_any, shared_arrays, grid_stride, column
 from vertex_lab.common.views import local_arrays
-from vertex_lab.contact.dat_joint import scan_endpoint_segments, endpoint_threads, tighten_final, _float_up
+from vertex_lab.contact.dat_joint import scan_endpoint_segments, endpoint_threads, tighten_final, _float_up, binary_bound, eliminate_pair
 from vertex_lab.contact.dat_simplex import full_prepare, Groups, Width, label_root, merge_labels, _first_lane, _before_lane
 from vertex_lab.common.math import nextafter
 from vertex_lab.aot.backend import set_conditional
@@ -441,6 +441,42 @@ def fallback_gate(status: cute.Tensor, round_: cute.Tensor, stats: cute.Tensor,
 
 
 @cute.jit
+def _pair_caps(m, bases, matrix, rhs, parent, gain, bias, upper, leader=None):
+    """Intersect each shared budget with the selected implication in either direction."""
+    cute.arch.sync_threads()
+    for i in cutlass.range(cute.arch.thread_idx()[0], m, cute.arch.block_dim()[0]):
+        x, y, nnz = cutlass.Int32(-1), cutlass.Int32(-1), cutlass.Int32(0)
+        e, c = cutlass.Float64(0), cutlass.Float64(0)
+        for k in cutlass.range_constexpr(14):
+            v = matrix[k * m + i]
+            if v != 0:
+                nnz += 1
+                x, e = y, c
+                y, c = column(bases, i, k), v
+        if nnz == 2 and e > 0 and c > 0 and x != y:
+            for side in cutlass.range_constexpr(2):
+                j, other, u, v = (x, y, e, c) if side == 0 else (y, x, c, e)
+                slot = j
+                if cutlass.const_expr(leader is not None):
+                    slot = leader[j]
+                if slot != 2147483647:
+                    if parent[slot] == other:
+                        bound = eliminate_pair(cutlass.Float64(1), gain[slot], bias[slot],
+                                               v, -u, rhs[i], False)
+                        ptr = cute.recast_ptr(upper.iterator + slot, dtype=cutlass.Uint64)
+                        cute.arch.atomic_min(ptr, max(cutlass.Float64(0), bound).bitcast(cutlass.Uint64))
+    cute.arch.sync_threads()
+
+
+@cute.jit
+def _compose_upper(hi, g, d, parent_hi, parent_g, parent_d):
+    up = cute.math.RoundingMode.UP
+    return (min(hi, cute.math.fma(g, parent_hi, d, rounding=up)),
+            cute.math.mul(g, parent_g, rounding=up),
+            cute.math.fma(g, parent_d, d, rounding=up))
+
+
+@cute.jit
 def eliminate_upper_corner(m, n, bases: cute.Tensor, matrix: cute.Tensor,
                            rhs: cute.Tensor, cap: cute.Tensor, cost: cute.Tensor,
                            output: cute.Tensor, tolerance, capacity,
@@ -487,17 +523,19 @@ def eliminate_upper_corner(m, n, bases: cute.Tensor, matrix: cute.Tensor,
                 parent[i] = -1
                 if positive == 1 and negative <= 1 and j >= 0 and j < n and p < n and p != j:
                     cute.arch.atomic_min(leader.iterator + j, i)
-                    d = cute.math.div(bound, a, rounding=cute.math.RoundingMode.UP)
-                    g = cute.math.div(b, a, rounding=cute.math.RoundingMode.UP)
-                    bias[i], gain[i] = d, g
-                    bad = bad or not cute.math.isfinite(g) or not cute.math.isfinite(d)
                     pc = cutlass.Float64(0.0)
                     if p >= 0:
                         pc = cutlass.Float64(cap[p])
-                    bound_hi = min(cutlass.Float64(cap[j]), cute.math.fma(g, pc, d, rounding=cute.math.RoundingMode.UP))
+                    implied, g, d = binary_bound(a, b, bound, pc, True)
+                    bound_hi = min(cutlass.Float64(cap[j]), implied)
+                    bias[i], gain[i] = d, g
+                    bad = bad or not cute.math.isfinite(g) or not cute.math.isfinite(d)
                     upper[i] = bound_hi
                     shrinks = shrinks or bound_hi < cap[j]
+                    parent[i] = p
                     predecessors[k] = p
+                if positive == 2 and negative == 0:
+                    shrinks = True
         any_bad = block_any(bad)
         any_miss = block_any(miss)
         any_shrinks = block_any(shrinks)
@@ -506,9 +544,11 @@ def eliminate_upper_corner(m, n, bases: cute.Tensor, matrix: cute.Tensor,
                 output[j] = cap[j]
             success = True
         elif not any_bad and any_shrinks:
+            _pair_caps(m, bases, matrix, rhs, parent, gain, bias, upper, leader)
             for k in cutlass.range_constexpr(4):
                 i, p = t + 256 * k, predecessors[k]
                 if i < m and p >= 0:
+                    parent[i] = -1
                     if leader[p] != 2147483647:
                         parent[i] = leader[p]
             cute.arch.sync_threads()
@@ -526,9 +566,7 @@ def eliminate_upper_corner(m, n, bases: cute.Tensor, matrix: cute.Tensor,
                     next_parent[k] = -2
                     if p >= 0:
                         active = True
-                        hi[k] = min(upper[i], cute.math.fma(gain[i], upper[p], bias[i], rounding=cute.math.RoundingMode.UP))
-                        bi[k] = cute.math.fma(gain[i], bias[p], bias[i], rounding=cute.math.RoundingMode.UP)
-                        ga[k] = cute.math.mul(gain[i], gain[p], rounding=cute.math.RoundingMode.UP)
+                        hi[k], ga[k], bi[k] = _compose_upper(upper[i], gain[i], bias[i], upper[p], gain[p], bias[p])
                         next_parent[k] = parent[p]
                         bad = bad or not cute.math.isfinite(hi[k]) or not cute.math.isfinite(ga[k]) or not cute.math.isfinite(bi[k]) or hi[k] < 0.0
                 active = block_any(active)
@@ -622,13 +660,15 @@ def compose_selected(live: cute.Tensor, bases: cute.Tensor, matrix: cute.Tensor,
                 if v < 0.0:
                     b = -v
                     p = column(bases, i, h)
-            g = cute.math.div(b, a, rounding=cute.math.RoundingMode.UP)
-            d = cute.math.div(rhs[i], a, rounding=cute.math.RoundingMode.UP)
             pc = cutlass.Float64(0.0)
             if p >= 0:
                 pc = cutlass.Float64(cap[p])
-            hi = min(hi, cute.math.fma(g, pc, d, rounding=cute.math.RoundingMode.UP))
+            implied, g, d = binary_bound(a, b, rhs[i], pc, True)
+            hi = min(hi, implied)
         parent[j], gain[j], bias[j], upper[j] = p, g, d, hi
+    _pair_caps(m, bases, matrix, rhs, parent, gain, bias, upper)
+    if j < n:
+        hi = upper[j]
     passes = cutlass.Int32(0)
     span = cutlass.Int32(1)
     active = True
@@ -636,9 +676,7 @@ def compose_selected(live: cute.Tensor, bases: cute.Tensor, matrix: cute.Tensor,
         active = block_any(p >= 0)
         if active:
             if p >= 0:
-                hi = min(hi, cute.math.fma(g, upper[p], d, rounding=cute.math.RoundingMode.UP))
-                d = cute.math.fma(g, bias[p], d, rounding=cute.math.RoundingMode.UP)
-                g = cute.math.mul(g, gain[p], rounding=cute.math.RoundingMode.UP)
+                hi, g, d = _compose_upper(hi, g, d, upper[p], gain[p], bias[p])
                 p = parent[p]
             cute.arch.sync_threads()
             if j < n:
@@ -853,13 +891,11 @@ def live_gate(live, capacity, status, round_, missing, temp_status, count, maxim
         fallback_gate(status, round_, stats, handle).launch(grid=[1, 1, 1], block=[1, 1, 1], stream=stream)
 
 
-def bind_admission(owners, values, rhs, live, source, unit, status, tolerance):
+def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, bind):
     """Bind full, restricted and direct solves to the same device-side admission graph."""
-    import numpy as np
     from vertex_lab.common import runtime as gpu
     from vertex_lab.solver._hybrid_dat.bounded_admission import Admission
     from . import dat_simplex as lp
-    from .dat_joint import bind_program as bind
 
     i32, i64 = cutlass.Int32, cutlass.Int64
     n, capacity = unit.numel(), rhs.numel()
@@ -887,9 +923,8 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance):
     pattern, subset_mask = alloc(cap, "uint32"), alloc(small, "uint32")
     seed, epoch, wide, position = alloc(n + 10), alloc(nv), alloc(15 * nv), alloc(capacity)
     position.fill_(-1)
-    identity = gpu.tensor(np.arange(capacity, dtype="int32"))
     cache = lp.BasisCache(epoch, *(alloc(nv) for _ in range(4)), dp(nv), dp(nv), dp(64 * nv),
-                          step, identity, gpu.zeros(6, dtype="int32"), wide, dp(256 * nv), position)
+                          step, None, gpu.zeros(6, dtype="int32"), wide, dp(256 * nv), position)
     pricing = lp.PricingWorkspace(dp(16 * 64), dp(16 * 128), alloc(16 * 128), alloc(16), alloc(16))
     work = lp.Work(alloc(5), alloc(lp.N), alloc(32), dp(32), dp(32 * 20))
     mapping, x = alloc(nv), fp(nv)
@@ -911,11 +946,25 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance):
 
     def bind_solve(q, basis, result, flags, counters, index):
         size = i64(q.soft.numel())
+        # Only the direct route is bounded by the dispatcher's row cutoff.
+        # Keep the full grid for working sets, retries and full preparation.
+        front_blocks = Groups // 4 if q is direct else Groups
         front = bind(lp.subset_front, q, *common, unit, flags, counters, tol,
-                     result, basis, pricing, blocks=Groups, threads=Width, cooperative=True, conditional=True)
+                     result, basis, pricing, blocks=front_blocks, threads=Width, cooperative=True, conditional=True)
         finish = bind(full_prepare, q, *common, size, basis, pricing,
                       blocks=Groups, threads=Width, cooperative=True)
-        solve = bind(lp.dat_solve_prepared, q, *common, size, basis, pricing, unit, flags, counters, tol)
+        components = bind(lp.dat_solve_prepared, q, *common, size, basis, pricing, unit, flags, counters, tol)
+
+        def price(blocks):
+            return bind(lp.price_grid, q, work, compact, x, mapping, masks, backing, basis, i32(blocks))
+
+        pricing_pass = gpu.by_contact_count(compact.kept, price, Groups // 2 if basis is None else Groups)
+        publish = bind(lp.certify_and_publish, q, work, x, unit, flags, counters, tol)
+
+        def solve():
+            components()
+            pricing_pass()
+            publish()
 
         def run():
             with gpu.conditional(gpu.ConditionalMode.IF, streams[index], front):

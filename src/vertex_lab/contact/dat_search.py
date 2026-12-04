@@ -3,6 +3,7 @@
 """Search-cache ownership and fixed native call sequences."""
 from __future__ import annotations
 import cutlass
+import cuda.bindings.driver as cuda
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 from vertex_lab.contact.views import element_ptr
@@ -650,6 +651,11 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
             Projection[group, lane, 0] = extent[0] - 2 * padding
             Projection[group, lane, 1] = extent[1] + 2 * padding
         cute.arch.sync_warp(mask)
+        # Every visited node uses the same query bounds.
+        bounds = cute.make_rmem_tensor(cute.make_layout((3, 2)), cutlass.Float32)
+        for k in cutlass.range_constexpr(3):
+            bounds[k, 0] = cute.arch.shuffle_sync(low, k, mask=mask, mask_and_clamp=0x181f)
+            bounds[k, 1] = cute.arch.shuffle_sync(high, k, mask=mask, mask_and_clamp=0x181f)
         top = cutlass.Int32(0)
         node = cutlass.Int32(0)
         while node >= 0:
@@ -657,16 +663,15 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
             hit = cutlass.Boolean(child >= 0)
             right = cutlass.Int32(-1)
             if child >= 0:
-                right = cutlass.Int32(arg_Wide[world, node, 1, lane])
-                if dirty == 0 and arg_data_node_dirty[world, node_offset + child] == 0:
-                    hit = False
+                if dirty == 0:
+                    hit = arg_data_node_dirty[world, node_offset + child] != 0
                 if kind == 1:
+                    right = cutlass.Int32(arg_Wide[world, node, 1, lane])
                     escape = (child + 1 if right >= 0 else -right - 1)
                     if escape <= own + 1:
                         hit = False
             for k in cutlass.range_constexpr(3):
-                lo = cute.arch.shuffle_sync(low, k, mask=mask, mask_and_clamp=0x181f)
-                hi = cute.arch.shuffle_sync(high, k, mask=mask, mask_and_clamp=0x181f)
+                lo, hi = bounds[k, 0], bounds[k, 1]
                 if hit:
                     lower = cutlass.Float32(arg_Bounds[world, child, 0, k])
                     upper = cutlass.Float32(arg_Bounds[world, child, 1, k])
@@ -676,6 +681,9 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
                     pad = padding + 1e-6 * scale
                     if lo > upper + pad or hi < lower - pad:
                         hit = False
+            # VT only needs the leaf tag after spatial rejection.
+            if kind == 0 and hit:
+                right = cutlass.Int32(arg_Wide[world, node, 1, lane])
             valid = cutlass.Boolean(hit and right >= 0)
             if valid:
                 ids, = local_arrays(1, (4,), cutlass.Int32)
@@ -709,20 +717,27 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
                 cute.arch.vote_ballot_sync(cutlass.Boolean(branch), mask) >> ((tid % 32 // 8) * 8)
             ) & cutlass.Uint32(255)
             rank = cutlass.Int32(cute.arch.popc(branches & ((cutlass.Uint32(1) << lane) - cutlass.Uint32(1))))
-            if branch:
-                if top + rank < 80:
-                    Stack[group, top + rank] = child
+            # Visit the last child directly, stacking only deferred siblings.
+            # The highest lane is the same child the LIFO traversal popped first.
+            if branches != 0:
+                last = cutlass.Int32(31 - cute.arch.clz(branches))
+                pending = cutlass.Int32(cute.arch.popc(branches)) - 1
+                if top + pending >= 80:
+                    if lane == 0:
+                        cute.arch.atomic_or(element_ptr(Count, 2), cutlass.Int32(5))
+                    node = -1
                 else:
-                    cute.arch.atomic_or(element_ptr(Count, 2), cutlass.Int32(5))
-            top += cutlass.Int32(cute.arch.popc(branches))
-            cute.arch.sync_warp(mask)
-            if top > 0 and top <= 80:
+                    if branch and lane != last:
+                        Stack[group, top + rank] = child
+                    top += pending
+                    node = cute.arch.shuffle_sync(child, last, mask=mask, mask_and_clamp=0x181f)
+            elif top > 0:
                 top -= 1
+                cute.arch.sync_warp(mask)
                 node = cutlass.Int32(Stack[group, top])
+                cute.arch.sync_warp(mask)
             else:
                 node = -1
-            # Finish every lane's pop before another lane reuses the stack slot.
-            cute.arch.sync_warp(mask)
 
 
 @cute.kernel
@@ -840,6 +855,35 @@ def _query_grow_small(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analyt
             arg_data_node_dirty[world, node_offset + node] = Flags[node]
 
 
+@cute.jit
+def refit_parent(bounds, tree, node):
+    a, b = tree[node, 0], tree[node, 1]
+    for k in cutlass.range_constexpr(3):
+        bounds[node, 0, k] = min(bounds[a, 0, k], bounds[b, 0, k])
+        bounds[node, 1, k] = max(bounds[a, 1, k], bounds[b, 1, k])
+
+
+@cute.kernel
+def _refit_top(arg_Bounds: cute.Tensor, arg_Tree: cute.Tensor,
+               arg_Levels: cute.Tensor, arg_LevelRanges: cute.Tensor):
+    world = cute.arch.block_idx()[0]
+    lane = cute.arch.thread_idx()[0]
+    bounds = leading_slice(arg_Bounds, world)
+    tree = leading_slice(arg_Tree, world)
+    for level in cutlass.range(cute.size(arg_LevelRanges, mode=[0])):
+        if lane < arg_LevelRanges[level, 0]:
+            refit_parent(bounds, tree, arg_Levels[world, arg_LevelRanges[level, 1] + lane])
+        cute.arch.sync_threads()
+
+
+@variants(())
+@cute.jit
+def refit_top(arg_Bounds: cute.Tensor, arg_Tree: cute.Tensor, arg_Levels: cute.Tensor,
+              arg_LevelRanges: cute.Tensor, stream: cuda.CUstream):
+    _refit_top(arg_Bounds, arg_Tree, arg_Levels, arg_LevelRanges).launch(
+        grid=[cute.size(arg_Bounds, mode=[0]), 1, 1], block=[128, 1, 1], stream=stream)
+
+
 @cute.kernel
 def _refit(kind: cutlass.Constexpr, leaf: cutlass.Constexpr, tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_ArgAllLevel: cute.Tensor, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Tree: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, predict: cutlass.Int32):
     bx, world, _ = cute.arch.block_idx()
@@ -862,10 +906,7 @@ def _refit(kind: cutlass.Constexpr, leaf: cutlass.Constexpr, tile: cutlass.Const
                 lo, hi = _leaf_interval(state, kind, primitive, k, Q, F, predict, body_box)
                 Bounds[node, 0, k], Bounds[node, 1, k] = lo, hi
         else:
-            a, b = Tree[node, 0], Tree[node, 1]
-            for k in cutlass.range_constexpr(3):
-                Bounds[node, 0, k] = min(Bounds[a, 0, k], Bounds[b, 0, k])
-                Bounds[node, 1, k] = max(Bounds[a, 1, k], Bounds[b, 1, k])
+            refit_parent(Bounds, Tree, node)
 
 
 def search_launchers(*, body_box):
@@ -906,7 +947,7 @@ refit, group_query, query_grow_small = search_launchers(body_box=False)
 
 
 def aot_exports():
-    return kernel_exports("contact_dat_search", group_commit, group_prefix_tiles, group_prefix_offsets, group_scatter, group_filter, coverage_publish, dat_guard_tiles, parents, group_query, group_pair_filter, query_grow_warp, query_grow_small, refit)
+    return kernel_exports("contact_dat_search", group_commit, group_prefix_tiles, group_prefix_offsets, group_scatter, group_filter, coverage_publish, dat_guard_tiles, parents, group_query, group_pair_filter, query_grow_warp, query_grow_small, refit, refit_top)
 
 
 def aot_arguments(function, selected):

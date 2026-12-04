@@ -45,7 +45,7 @@ Clang 的共享库必须可由构建环境加载。
 
 输出为 `dist/vertex_lab-*.whl`，编译产物位于 `build/cmake/` 和 `build/native/`。
 
-Hybrid DAT 在捕获计算图前使用 CuTeDSL 编译，需提供 `build/cmake/generated/grid_sync.bc`（可用 `VERTEX_GRID_SYNC_BC` 指定路径）。启用 `cloth_only_fb_offset=True` 还需要 `hybrid_dat/any.so` 和 `hybrid_dat/recovery.so`，CMake 在两者都存在时打包。
+Hybrid DAT 部分入口在捕获计算图前使用 CuTeDSL 编译，wheel 自带 `vertex_lab/solver/grid_sync.bc`，源码构建使用 `build/cmake/generated/grid_sync.bc`（可用 `VERTEX_GRID_SYNC_BC` 指定路径）。默认构建也编译 `build/native/hybrid_dat/any.so` 和 `recovery.so`，并为两者生成包含架构和哈希的清单；安装和加载时校验清单。可单独用 `cmake --build build/cmake --target cloth_fb_kernels -j1` 重建。
 CMake 为每个模块用 `add_library` 聚合其 CuTe 入口和变体，并生成接口清单；
 安装时校验所需模块、变体、架构与文件哈希。PCG 通过原生 cooperative launch 执行，
 `common/grid_sync.cu` 使用 CUDA `cooperative_groups::this_grid().sync()` 实现网格同步。
@@ -55,6 +55,8 @@ CMake 为每个模块用 `add_library` 聚合其 CuTe 入口和变体，并生�
 安装 wheel 后不需要 nvcc；运行时使用 NumPy、CUDA bindings、CuTe runtime 和兼容的
 NVIDIA 驱动/GPU。源码运行默认使用 `build/native/`，也可用 `VERTEX_NATIVE_DIR`
 指定完整构建；运行时不做 JIT 回退。张量通过 DLPack 描述符传入原生入口。
+
+生产 Franka 测试使用 `tests/contact/fixtures/franka-combined-thickness/` 下随源码提供的冻结输入，需安装 `test` 可选依赖（SciPy）。具体入口和夹层先行的验收顺序见 `tests/contact/README.md`；测试使用源码检出和新输出目录，wheel 本身不包含测试夹具。
 
 在独立进程里频繁启动仿真时，可用标准 `python -m venv .venv-run` 创建运行环境，
 再用 `.venv-run/bin/python -m pip install dist/vertex_lab-*.whl` 安装已构建的 wheel。

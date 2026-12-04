@@ -1,6 +1,16 @@
 # 当前接触测试入口
 
+## 生产入口
+
+- `tests/check_solver_budgets.py` 验证生产预设、预算和 MPM 配置。
+- `tests/contact/check_mesh_hybrid.py --output NEW` 验证两连杆与布料的网格绑定。该检查仅验证执行路径。
+- Franka 冻结输入存放在 `tests/contact/fixtures/franka-combined-thickness`，不依赖历史构建目录。默认倾斜控制器和 `--verify-setup` 都使用 unit 坐标、布料 FB 偏置和 5×10 预算。
+
 ## Franka 常用回归
+
+生产双折用 `.venv/bin/python tests/contact/run_franka_gpu.py --tilted-fold --output NEW`。双折、中央抓持和 `run_franka_gpu.setup` 的默认 hybrid 使用同一个绑定入口。预测与中间轮默认使用 maximal_jacobi，每个动态刚体一个比例，关节不等式参与配对消元。布点独立更新。中间轮随后执行点 DAT。Franka 仅末轮联合求解刚体和布点。G1 所用的全动态球体/胶囊树在单个 z=0 地面上，末轮按每个刚体七分量联合求解，关节仍受误差界约束。记录中的 `lp_objective` 表示目标，`lp_coordinates` 单独标明变量尺度。`--from-start-grasp jacobi-mm` 也进入同一个生产首抓入口。其他目标对照与 `--compare-grasp-slip` 单独用于诊断。
+
+可选对照在上述倾斜控制器入口增加 `--joint-solver primal_simplex_jacobi`，对应 `SolverSettings.mesh_hybrid(comparison=SolverComparison(hybrid_joint_solver="primal_simplex_jacobi"))`。仅替换预测与中间轮的关节求解，点 DAT、末轮 LP 和默认最大坐标 Jacobi 不变。
 
 - 第一抓从接近跑到抬升，使用倾斜控制器和 hybrid 毫米 DAT：`.venv/bin/python tests/contact/maximal_scalar/run.py --from-start-grasp jacobi-mm --output NEW`。
 - 中央预褶抓持从张指跑到十秒保持：`.venv/bin/python tests/contact/check_center_hold_controller.py hessian replay NEW --hybrid-mm-hold`。加 `--hold-coarse64` 仅在保持段开启 64 模态。[验收与对照](../../docs/records/contact-vibration-handoff.md)
@@ -186,3 +196,11 @@ fb=outputs/maximal-scalar-videos/body-joint-axis/cloth-offset-01/any-cloth
 原速双折的分阶段对照使用同一混合 FB 目录和每指 2 N 前馈。在上面的命令去掉 `--velocity`，加 `--audit-spatial-early prediction --audit-grasp-final alpha --audit-two-folds`，可复现分量 α 预测、四轮最大坐标关节 DAT 加点 DAT、末轮分量 α dual 的两折实验。不加 `--audit-two-folds` 时，此对照在首折 300 帧结束。
 
 Franka 抓取失败按控制器问题记录。比较毫米和 α 目标的滑移时，使用已抬离桌面且两指均承载的同一状态，直接量布相对指垫的切向运动。使用 `tests/contact/maximal_scalar/run.py --compare-grasp-slip mm --output NEW`；`alpha` 使用 α 准备抓取，`mm-to-alpha` 在开始抬手时切换准备阶段的目标。三种入口均在第 230 帧核对抓持，然后从同一份快照用两个目标分别续跑到开指前。 加上 `--include-jacobi-hybrid` 可在同一快照对照两种末轮目标。Jacobi DAT 指最大坐标关节 DAT 加点 DAT。Hybrid 在预测及前四轮调用原有 Jacobi DAT 路径（点修正在校正轮执行），第五轮调用完整空间 dual simplex。 要从第 0 帧直接跑到首抓开指前，可用 `--from-start-grasp {mm,alpha,jacobi-mm,jacobi-alpha} --output NEW`。此入口包含闭指和抬手，不筛选初始抓持状态。
+
+### G1 最大坐标 Jacobi
+
+G1 第 13 帧历史对照使用 `maximal_scalar/shared_scenes.py g1 --production-impact outputs/g1-hybrid-SsbP/run1986/model.npz --impact-no-linesearch --outer 5 --inner 10 --g1-passes 16 --g1-scalar-final --g1-joint-solver maximal_jacobi --output NEW`。
+
+Production impact throughput uses shared_scenes.py with --production-impact MODEL --worlds N --outer 5 --inner 10 and a fresh --output. Optional --profile-impact brackets graph replay for Nsight Systems. Exclude profiled runs from throughput.
+
+Wuji GPU throughput uses `maximal_scalar/shared_scenes.py wuji --production-impact outputs/wuji-tet/driven-servo-stiff-64/model.npz --worlds 16 --outer 5 --inner 10 --output NEW`. Uses model and adjacent trajectory cmd only. Public joint servo, 490 steps, 5 ms, joint DAT without a final LP. Check ball z over frames 290–330 and after release.

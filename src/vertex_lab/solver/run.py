@@ -17,6 +17,24 @@ from vertex_lab.common.fields import Field
 
 
 @cute.kernel
+def _row_gate(status: cute.Tensor, other: cute.Tensor, width: cutlass.Int32, last: cutlass.Int32, handle: cutlass.Int64):
+    rows = max(status[0], other[0])
+    index = cutlass.Int32(0)
+    for level in cutlass.range_constexpr(9):
+        if rows > (width << level):
+            index = level + 1
+    set_conditional(cutlass.Uint64(handle), cutlass.Uint32(min(index, last)))
+
+
+@variants(())
+@cute.jit
+def row_gate(status: cute.Pointer, other: cute.Pointer, width: cutlass.Int32, last: cutlass.Int32, handle: cutlass.Int64, stream: cuda.CUstream):
+    state = cute.make_tensor(status, cute.make_layout((1,)))
+    second = cute.make_tensor(other, cute.make_layout((1,)))
+    _row_gate(state, second, width, last, handle).launch(grid=(1,1,1), block=(1,1,1), stream=stream)
+
+
+@cute.kernel
 def _begin(state: cute.Tensor, request: cute.Tensor, handle: cutlass.Int64, capacity: cutlass.Int32):
     if cute.arch.thread_idx()[0] == 0:
         state[0] = cutlass.Int32(request[0])
@@ -122,123 +140,113 @@ def _record(has_bodies: cutlass.Constexpr, has_joints: cutlass.Constexpr, positi
 
 
 @cute.kernel
-def _summary(I: cute.Tensor, Ids: cute.Tensor, Weights: cute.Tensor, History: cute.Tensor, Rows: cute.Tensor, Control: cute.Tensor, PlaneValues: cute.Tensor, PlaneActive: cute.Tensor, PlaneTable: cute.Tensor, State: cute.Tensor, BodyLoads: cute.Tensor, BodyForces: cute.Tensor, BodyContacts: cute.Tensor, PlaneLoad: cute.Tensor, initial: cutlass.Int32):
+def _summary(I: cute.Tensor, Ids: cute.Tensor, Weights: cute.Tensor, History: cute.Tensor, Rows: cute.Tensor, Control: cute.Tensor, PlaneValues: cute.Tensor, PlaneActive: cute.Tensor, PlaneTable: cute.Tensor, State: cute.Tensor, BodyLoads: cute.Tensor, BodyForces: cute.Tensor, BodyContacts: cute.Tensor, PlaneLoad: cute.Tensor, Reactions: cute.Tensor, initial: cutlass.Int32):
     cap = cute.size(History, mode=[1])
     bodies, frames = cute.size(BodyLoads, mode=[1]), cute.size(BodyLoads, mode=[0])
     plane_count = cute.size(PlaneValues, mode=[0])
     body = cute.arch.block_idx()[0]
-    load = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((128,), order=(0,)))
-    force = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((3, 128), order=(1, 0)))
-    contacts = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((128,), order=(0,)))
-    total = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((1,), order=(0,)))
-    count = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((1,), order=(0,)))
-    total_force = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((3,), order=(0,)))
-    for _fill_index in range(cute.arch.thread_idx()[0], (128), cute.arch.block_dim()[0]):
-        load[_fill_index] = cutlass.Float32(0)
-    cute.arch.sync_threads()
-    for _fill_index in range(cute.arch.thread_idx()[0], (3) * (128), cute.arch.block_dim()[0]):
-        force[_fill_index // (128), _fill_index % (128)] = cutlass.Float32(0)
-    cute.arch.sync_threads()
-    for _fill_index in range(cute.arch.thread_idx()[0], (128), cute.arch.block_dim()[0]):
-        contacts[_fill_index] = 0
-    cute.arch.sync_threads()
+    lane = cute.arch.thread_idx()[0]
+    load = cutlass.Float32(0)
+    contacts = cutlass.Int32(0)
+    # Normal resultant, total resultant, cloth and plane vertical support.
+    force = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.Float32)
+    for k in cutlass.range_constexpr(8):
+        force[k] = 0.0
     if body < bodies and State[2] == 0:
         for block in range(cute.ceil_div(min(Control[0, 1], cap), 128)):
             for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
                 row = block * 128 + lane
                 if row < min(Control[0, 1], cap):
                     slot = cutlass.Int32(Rows[0, row])
-                    soft = cutlass.Boolean(False)
-                    owned = cutlass.Boolean(False)
-                    nonzero = cutlass.Int32(0)
-                    weight = cutlass.Float32(0)
-                    for h in cutlass.range_constexpr(4):
-                        vertex = cutlass.Int32(Ids[0, h, slot])
-                        if Weights[0, h, slot] != 0:
-                            nonzero += 1
-                        if vertex >= 0:
-                            owner = cutlass.Int32(I[0, cutlass.Int32(I[0, Field.vertex_body]) + vertex])
-                            soft = soft or owner < 0
-                            owned = owned or owner == body
-                            if owner == body:
-                                weight += Weights[0, h, slot]
-                    if soft and owned and nonzero > 1:
-                        value = cutlass.Float32(0)
-                        for k in cutlass.range_constexpr(3):
-                            value += (
-                                cutlass.Float32(History[0, slot, k]) * cutlass.Float32(History[0, slot, 4 + k])
-                            )
-                        value = max(cutlass.Float32(0), value)
-                        load[lane] += value
-                        contacts[lane] += cutlass.Int32(value > 1e-6)
-                        for k in cutlass.range_constexpr(3):
-                            force[k, lane] += (
-                                weight * value * History[0, slot, 4 + k]
-                            )
-    elif body == bodies and State[2] == 0:
-        for p in range(plane_count):
-            for block in range(
-                cute.ceil_div(I[0, Field.soft_vertex_count], 128)
-            ):
-                for lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
-                    vertex = block * 128 + lane
-                    if vertex < cutlass.Int32(I[0, Field.soft_vertex_count]):
-                        if PlaneActive[p, vertex, 0] != 0:
+                    if slot >= 0 and slot < cap:
+                        soft = cutlass.Boolean(False)
+                        cloth = cutlass.Boolean(False)
+                        owned = cutlass.Boolean(False)
+                        nonzero = cutlass.Int32(0)
+                        weight = cutlass.Float32(0)
+                        for h in cutlass.range_constexpr(4):
+                            vertex = cutlass.Int32(Ids[0, h, slot])
+                            if Weights[0, h, slot] != 0:
+                                nonzero += 1
+                            if vertex >= 0:
+                                owner = cutlass.Int32(I[0, cutlass.Int32(I[0, Field.vertex_body]) + vertex])
+                                soft = soft or owner < 0
+                                cloth = cloth or (owner < 0 and Weights[0, h, slot] != 0)
+                                owned = owned or owner == body
+                                if owner == body:
+                                    weight += Weights[0, h, slot]
+                        if weight != 0:
+                            for k in cutlass.range_constexpr(3):
+                                force[3 + k] += weight * History[0, slot, k]
+                        if soft and owned and nonzero > 1:
                             value = cutlass.Float32(0)
                             for k in cutlass.range_constexpr(3):
                                 value += (
-                                    cutlass.Float32(PlaneValues[p, vertex, k, 0])
-                                    * cutlass.Float32(PlaneTable[0, p, k])
+                                    cutlass.Float32(History[0, slot, k]) * cutlass.Float32(History[0, slot, 4 + k])
                                 )
-                            load[lane] += max(cutlass.Float32(0), value)
-    frame = cutlass.Int32(State[1]) + 1 - initial
+                            value = max(cutlass.Float32(0), value)
+                            if cloth:
+                                force[6] += weight * value * History[0, slot, 6]
+                            load += value
+                            contacts += cutlass.Int32(value > 1e-6)
+                            for k in cutlass.range_constexpr(3):
+                                force[k] += (
+                                    weight * value * History[0, slot, 4 + k]
+                                )
+    if State[2] == 0:
+        soft_count = I[0, Field.soft_vertex_count]
+        start = 0 if body == bodies else soft_count
+        end = soft_count if body == bodies else cute.size(PlaneValues, mode=[1])
+        for p in range(plane_count):
+            for v in cutlass.range(start + lane, end, 128):
+                if PlaneActive[p, v, 0] != 0:
+                    if body == bodies or I[0, I[0, Field.vertex_body] + v] == body:
+                        value = cutlass.Float32(0)
+                        for k in cutlass.range_constexpr(3):
+                            f = PlaneValues[p, v, k, 0]
+                            value += f * PlaneTable[0, p, k]
+                            if body < bodies:
+                                force[3 + k] += f
+                        if body == bodies:
+                            load += max(cutlass.Float32(0), value)
+                        else:
+                            force[7] += max(cutlass.Float32(0), value) * PlaneTable[0, p, 2]
+    # Preserve the reduction tree (64, 32, ..., 1) with one CTA barrier.
+    smem = SmemAllocator()
+    sums = smem.allocate_tensor(cutlass.Float32, cute.make_ordered_layout((9, 96), order=(1, 0)))
+    hits = smem.allocate_tensor(cutlass.Int32, cute.make_layout((96,)))
+    if lane >= 32:
+        for k in cutlass.range_constexpr(8):
+            sums[k, lane - 32] = force[k]
+        sums[8, lane - 32], hits[lane - 32] = load, contacts
     cute.arch.sync_threads()
-    _reduce_stride = (128) // 2
-    while _reduce_stride > 0:
-        _reduce_lane = cute.arch.thread_idx()[0]
-        if _reduce_lane < _reduce_stride:
-            load[_reduce_lane] = load[_reduce_lane] + load[_reduce_lane + _reduce_stride]
-        cute.arch.sync_threads()
-        _reduce_stride //= 2
-    if cute.arch.thread_idx()[0] == 0:
-        total[0] = load[0]
-    cute.arch.sync_threads()
-    cute.arch.sync_threads()
-    _reduce_stride = (128) // 2
-    while _reduce_stride > 0:
-        _reduce_lane = cute.arch.thread_idx()[0]
-        if _reduce_lane < _reduce_stride:
-            contacts[_reduce_lane] = contacts[_reduce_lane] + contacts[_reduce_lane + _reduce_stride]
-        cute.arch.sync_threads()
-        _reduce_stride //= 2
-    if cute.arch.thread_idx()[0] == 0:
-        count[0] = contacts[0]
-    cute.arch.sync_threads()
-    if State[2] == 0 and frame < frames:
-        for once in range(cute.arch.thread_idx()[0], 1, cute.arch.block_dim()[0]):
-            if body < bodies:
-                BodyLoads[frame, body] = total[0]
-                BodyContacts[frame, body] = count[0]
+    if lane < 32:
+        for k in cutlass.range_constexpr(9):
+            value = load
+            if cutlass.const_expr(k < 8):
+                value = force[k]
+            value += sums[k, lane + 32]
+            value += sums[k, lane] + sums[k, lane + 64]
+            for level in cutlass.range_constexpr(5):
+                value += cute.arch.shuffle_sync_down(value, 16 >> level)
+            if cutlass.const_expr(k < 8):
+                force[k] = value
             else:
-                PlaneLoad[frame, 0] = total[0]
-    cute.arch.sync_threads()
-    _reduce_stride = (128) // 2
-    while _reduce_stride > 0:
-        _reduce_lane = cute.arch.thread_idx()[0]
-        if _reduce_lane < _reduce_stride:
-            for _reduce_row in cutlass.range_constexpr(3):
-                force[_reduce_row, _reduce_lane] = force[_reduce_row, _reduce_lane] + force[_reduce_row, _reduce_lane + _reduce_stride]
-        cute.arch.sync_threads()
-        _reduce_stride //= 2
-    if cute.arch.thread_idx()[0] == 0:
-        for _reduce_row in cutlass.range_constexpr(3):
-            total_force[_reduce_row] = force[_reduce_row, 0]
-    cute.arch.sync_threads()
-    for k in cutlass.range_constexpr(3):
-        if State[2] == 0 and frame < frames:
-            for once in range(cute.arch.thread_idx()[0], 1, cute.arch.block_dim()[0]):
-                if body < bodies:
-                    BodyForces[frame, body, k] = total_force[k]
+                load = value
+        contacts += hits[lane + 32] + hits[lane] + hits[lane + 64]
+        for level in cutlass.range_constexpr(5):
+            contacts += cute.arch.shuffle_sync_down(contacts, 16 >> level)
+    frame = cutlass.Int32(State[1]) + 1 - initial
+    if lane == 0 and State[2] == 0 and frame < frames:
+        if body < bodies:
+            BodyLoads[frame, body] = load
+            BodyContacts[frame, body] = contacts
+            for k in cutlass.range_constexpr(3):
+                BodyForces[frame, body, k] = force[k]
+            for k in cutlass.range_constexpr(5):
+                Reactions[frame, body, k] = force[3 + k]
+        else:
+            PlaneLoad[frame, 0] = load
 
 
 @variants((False, False), (True, False), (True, True))
@@ -287,15 +295,16 @@ def summary(
     BodyForces: cute.Tensor,
     BodyContacts: cute.Tensor,
     PlaneLoad: cute.Tensor,
+    Reactions: cute.Tensor,
     initial: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _summary(I, Ids, Weights, History, Rows, Control, PlaneValues, PlaneActive, PlaneTable, State, BodyLoads, BodyForces, BodyContacts, PlaneLoad, initial).launch(
+    _summary(I, Ids, Weights, History, Rows, Control, PlaneValues, PlaneActive, PlaneTable, State, BodyLoads, BodyForces, BodyContacts, PlaneLoad, Reactions, initial).launch(
         grid=(cute.size(BodyLoads, mode=[1]) + 1, 1, 1), block=(128, 1, 1), stream=stream)
 
 
 def aot_exports():
-    for function in (begin, finish, fixed_sweeps, latch, record, summary):
+    for function in (begin, finish, fixed_sweeps, row_gate, latch, record, summary):
         for choices in function.aot_choices:
             suffix = "_" + "_".join(str(choice).lower() for choice in choices) if choices else ""
             yield function, choices, "run_" + function.__name__ + suffix
@@ -308,6 +317,8 @@ def aot_arguments(function, choices):
         args = (pointer(cutlass.Int32), pointer(cutlass.Int32), i64, i64, i64, i32, stream)
     elif function is finish:
         args = (pointer(cutlass.Int32), i64, i64, stream)
+    elif function is row_gate:
+        args = (pointer(cutlass.Int32), pointer(cutlass.Int32), i32, i32, i64, stream)
     elif function is fixed_sweeps:
         args = (pointer(cutlass.Int32), i32, i64, i64, stream)
     elif function is latch:
@@ -321,7 +332,7 @@ def aot_arguments(function, choices):
                        (cutlass.Float32, 4), (cutlass.Int32, 3),
                        (cutlass.Float32, 3), (cutlass.Int32, 1),
                        (cutlass.Float32, 2), (cutlass.Float32, 3),
-                       (cutlass.Int32, 2), (cutlass.Float32, 2)])
+                       (cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 3)])
         tensors = tuple(cute.runtime.make_fake_tensor(
             dtype, tuple(cute.sym_int32() for _ in range(rank)),
             (*[cute.sym_int64() for _ in range(rank - 1)], 1),
