@@ -60,7 +60,7 @@ Each world advances ten steps. The host waits at `result()`. Reset invalidates t
 - [Viser controls](docs/sphinx/viewer.rst)
 - [Parallel environments](docs/sphinx/batch.rst)
 - [API reference](docs/sphinx/api.rst)
-- [Regression and performance checks](tests/performance/README.md)
+- [Unit tests](tests) and [simulation experiments](experiments/contact/README.md)
 
 Generate the English manual from the repository root in an environment with EnJade's Python dependencies.
 

@@ -1646,7 +1646,6 @@ class Simulation:
         self._dat_reports = []
         # The compiled programs depend on layout, not the world buffers.
         # Rebind to the new buffers on reset and reuse matching programs.
-        dat_programs = getattr(self, "_dat_programs", {}).copy()
         from enjade.model.rigid import AffineBodiesAlgo
         from enjade.model.rigid import RigidBody6DAlgo
 
@@ -1769,13 +1768,12 @@ class Simulation:
                     from enjade.solver._hybrid_dat import bind
                     self._dat_reports.append(bind(
                         owner, w.model, options.hybrid_dat_coordinates, options.record_dat_stats,
-                        program_cache=dat_programs, jacobi_sweeps=options.comparison.hybrid_ubt_jacobi_sweeps,
+                        jacobi_sweeps=options.comparison.hybrid_ubt_jacobi_sweeps,
                         final_ubt=options.comparison.hybrid_final_ubt, joint_solver=options.comparison.hybrid_joint_solver,
                         scalar_final=options.comparison.analytic_scalar_final,
                     ))
             self._solvers.append(owner)
         self.preparation.finish()
-        self._dat_programs = dat_programs
         return self
 
     def set_coarse_correction(self, enabled):
@@ -1924,11 +1922,6 @@ class Simulation:
                         "DAT acceptance failed (invalid geometry or joint solve); anchor step rejected",
                     ),
                     (
-                        16,
-                        RuntimeError,
-                        "Local PCG diagnostic failure; dual-state step rejected",
-                    ),
-                    (
                         4,
                         RuntimeError,
                         "Search cache capacity overflow; result invalid. Increase cache_capacity and reset.",
@@ -1937,6 +1930,11 @@ class Simulation:
                         1,
                         RuntimeError,
                         "Contact/candidate capacity overflow; result invalid. Increase capacity and reset.",
+                    ),
+                    (
+                        16,
+                        RuntimeError,
+                        "Local PCG diagnostic failure; dual-state step rejected",
                     ),
                     (2, FloatingPointError, "Nonfinite dynamic state; result invalid"),
                 ):

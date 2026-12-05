@@ -5,7 +5,7 @@ Existing uncommitted edits span multiple tasks: do not reset or clean them.
 
 ## Test and AOT selection
 
-- Current contact-investigation executable allowlist is in `tests/contact/README.md`.
+- Current contact-investigation executable allowlist is in `experiments/contact/README.md`.
   Only its listed entry points may be used for that investigation. Do not execute
   archived scripts or recreate old result-folder launchers.
 - Use `build/native/artifacts` and `build/native/pcg_artifacts` for current checks.

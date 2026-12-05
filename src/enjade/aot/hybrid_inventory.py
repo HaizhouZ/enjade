@@ -8,7 +8,7 @@ def verify_hybrid_inventory(directory, ordinary, architecture):
     directory = Path(directory)
     names = {name.rsplit(".", 1)[-1] for name in ordinary["modules"]
              if name.startswith("solver._hybrid_dat.")}
-    if not {"local_jacobi", "search"} <= names:
+    if not {"local_jacobi", "search", "programs"} <= names:
         raise RuntimeError("Obsolete hybrid DAT inventory; rebuild the AOT targets")
     manifest_path = directory / "hybrid_dat_manifest.json"
     if not manifest_path.is_file():

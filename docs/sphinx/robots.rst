@@ -10,7 +10,7 @@ Install the robot extra from the repository root.
 Configure the robot, floor, and cloth
 -------------------------------------
 
-Download :download:`arm.urdf <../../tests/robot/fixtures/arm.urdf>` into
+Download :download:`arm.urdf <../../experiments/robot/fixtures/arm.urdf>` into
 your working directory. Each scene supports one URDF robot. This example gives the arm a fixed base and places
 a square sheet near it.
 

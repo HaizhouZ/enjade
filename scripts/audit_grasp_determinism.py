@@ -10,7 +10,7 @@ import sys
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts"), str(ROOT / "tests/grasp")]
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts"), str(ROOT / "experiments/grasp")]
 from grasp_input import load_input
 from state_snapshot import snapshot, restore
 from enjade.solver.runtime import Simulation, SimulationCfg

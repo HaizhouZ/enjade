@@ -1,0 +1,90 @@
+"""Build the standalone native compliance fixture alongside the unit tests."""
+from pathlib import Path
+import sys
+
+import cutlass
+from cutlass import cute
+import cuda.bindings.driver as cuda
+from enjade.contact.contact_area import _normal_compliance
+
+
+@cute.kernel
+def _probe(dofs: cutlass.Constexpr, I: cute.Tensor, Bulk: cute.Tensor,
+           Pose: cute.Tensor, Basis: cute.Tensor, Trial: cute.Tensor,
+           IDs: cute.Tensor, X: cute.Tensor, Out: cute.Tensor):
+    block = cute.arch.block_idx()[0]
+    world = cute.arch.block_idx()[1]
+    for lane in cutlass.range(cute.arch.thread_idx()[0], 32, cute.arch.block_dim()[0]):
+        row = block * 32 + lane
+        if row < cute.size(IDs, mode=[0]):
+            ids = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Int32)
+            weights = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+            normal = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+            points = cute.make_rmem_tensor(cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32)
+            material = cute.make_rmem_tensor(cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32)
+            for c in cutlass.range_constexpr(4):
+                ids[c], weights[c] = IDs[row, c], X[row, c]
+                for k in cutlass.range_constexpr(3):
+                    points[c, k] = X[row, 7 + 3*c + k]
+                    material[c, k] = X[row, 19 + 3*c + k]
+            for k in cutlass.range_constexpr(3):
+                normal[k] = X[row, 4 + k]
+            Out[world, row] = _normal_compliance(world, ids, weights, normal, points, material, dofs,
+                arg_assembly_data_bulk_diagonal=Bulk, arg_body_basis=Basis,
+                arg_body_trial=Pose, arg_integration_integers=I, arg_integration_trial=Trial)
+
+
+@cute.jit
+def _launch_probe(dofs: cutlass.Constexpr, I: cute.Tensor, Bulk: cute.Tensor,
+                  Pose: cute.Tensor, Basis: cute.Tensor, Trial: cute.Tensor,
+                  IDs: cute.Tensor, X: cute.Tensor, Out: cute.Tensor, stream: cuda.CUstream):
+    _probe(dofs, I, Bulk, Pose, Basis, Trial, IDs, X, Out).launch(
+        grid=[cute.ceil_div(cute.size(IDs, mode=[0]), 32), cute.size(I, mode=[0]), 1],
+        block=[32, 1, 1], stream=stream)
+
+
+from enjade.assembly.bsr.runtime import arena_release, arena_take
+
+
+@cute.kernel
+def main(
+    Tree: cute.Tensor,
+    Requests: cute.Tensor,
+    Results: cute.Tensor,
+    pool: cutlass.Int32,
+    unit: cutlass.Int32,
+):
+    if cute.arch.thread_idx()[0] == 0:
+        result = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Int32)
+        for at in range(cute.size(Requests, mode=[0])):
+            if Requests[at, 0] == 0:
+                arena_take(Tree, pool, unit, Requests[at, 1], result)
+                Results[at] = result[0]
+            else:
+                arena_release(
+                    Tree, pool, unit, Requests[at, 1], Requests[at, 2]
+                )
+                Results[at] = -2
+
+@cute.jit
+def launch(tree: cute.Tensor, requests: cute.Tensor, results: cute.Tensor,
+           pool: cutlass.Int32, unit: cutlass.Int32, stream: cuda.CUstream):
+    main(tree, requests, results, pool, unit).launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream)
+
+def tensor(dtype, rank):
+    shape = tuple(cute.sym_int32() for _ in range(rank))
+    strides = tuple(cute.sym_int64() for _ in range(rank - 1)) + (1,)
+    return cute.runtime.make_fake_tensor(dtype, shape, strides)
+
+
+if __name__ == "__main__":
+    dest = Path(sys.argv[1])
+    dest.mkdir(parents=True, exist_ok=True)
+    i, f = cutlass.Int32, cutlass.Float32
+    args = [tensor(t, n) for t, n in ((i, 2), (f, 2), (f, 3), (f, 4), (f, 3), (i, 2), (f, 2), (f, 2))]
+    for dofs in (0, 6, 12):
+        cute.compile(_launch_probe, dofs, *args, cute.runtime.make_fake_stream(),
+                     options=f"--gpu-arch {sys.argv[2]} --opt-level 2").export_to_c(str(dest), f"probe_{dofs}")
+    cute.compile(launch, tensor(cutlass.Int8, 1), tensor(i, 2), tensor(i, 1), i(0), i(0),
+                 cute.runtime.make_fake_stream(), options=f"--gpu-arch {sys.argv[2]} --opt-level 2"
+                 ).export_to_c(str(dest), "row_arena")

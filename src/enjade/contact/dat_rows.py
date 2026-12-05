@@ -308,19 +308,25 @@ def live_pack(live: cute.Tensor, count: cute.Tensor, rows: cute.Tensor,
 @cute.kernel
 def restrict_components(rows: cute.Tensor, count: cute.Tensor, keep: cute.Tensor,
                         pair_keys: cute.Tensor, component_limit: cutlass.Int32,
-                        n: cutlass.Constexpr):
+                        n: cutlass.Int32, capacity: cutlass.Constexpr, scratch: cute.Tensor):
     """Bound component width while preserving the selected-row order."""
     smem = SmemAllocator()
-    parent = smem.allocate_tensor(cutlass.Uint16, cute.make_layout((n,)))
-    # Reuse the parallel union workspace for component sizes after extracting roots.
-    size_type = cutlass.Int32 if n <= 6144 else cutlass.Uint16
-    size = smem.allocate_tensor(size_type, cute.make_layout((n,)))
+    index_type = cutlass.Uint16 if capacity else cutlass.Int32
+    size_type = cutlass.Int32 if capacity <= 6144 else cutlass.Uint16
+    if cutlass.const_expr(capacity == 0):
+        # Nomination has finished. Its uint64 buffer holds two int32 arrays.
+        ptr = cute.recast_ptr(scratch.iterator, dtype=cutlass.Int32)
+        parent = cute.make_tensor(ptr, cute.make_layout((n,)))
+        size = cute.make_tensor(ptr + n, cute.make_layout((n,)))
+    else:
+        parent = smem.allocate_tensor(index_type, cute.make_layout((capacity,)))
+        size = smem.allocate_tensor(size_type, cute.make_layout((capacity,)))
     aa, bb, tags = shared_arrays(smem, 3, cutlass.Int32, cute.make_layout((128,)))
     edge_bits = smem.allocate_tensor(cutlass.Uint32, cute.make_layout((4,)))
     lengths = smem.allocate_tensor(cutlass.Int32, cute.make_layout((4,)))
     t = cute.arch.thread_idx()[0]
     count_value = count[0]
-    if cutlass.const_expr(n <= 6144):
+    if cutlass.const_expr(capacity <= 6144):
         for j in cutlass.range(t, n, 128):
             size[j] = j
         cute.arch.sync_threads()
@@ -331,7 +337,7 @@ def restrict_components(rows: cute.Tensor, count: cute.Tensor, keep: cute.Tensor
                     merge_labels(size, a, b)
         cute.arch.sync_threads()
         for j in cutlass.range(t, n, 128):
-            parent[j] = cutlass.Uint16(label_root(size, j))
+            parent[j] = index_type(label_root(size, j))
         cute.arch.sync_threads()
         for j in cutlass.range(t, n, 128):
             size[j] = 0
@@ -340,10 +346,10 @@ def restrict_components(rows: cute.Tensor, count: cute.Tensor, keep: cute.Tensor
             cute.arch.atomic_add(size.iterator + cutlass.Int32(parent[j]), cutlass.Int32(1))
     else:
         for j in cutlass.range(t, n, 128):
-            parent[j], size[j] = cutlass.Uint16(j), cutlass.Uint16(1)
+            parent[j], size[j] = index_type(j), index_type(1)
     cute.arch.sync_threads()
     dest = cutlass.Int32(0)
-    first_pass = 2 if n <= 6144 else 1
+    first_pass = 2 if capacity <= 6144 else 1
     for phase in cutlass.range(first_pass, 3):
         for first in cutlass.range(0, count_value, 128):
             k = first + t
@@ -382,7 +388,7 @@ def restrict_components(rows: cute.Tensor, count: cute.Tensor, keep: cute.Tensor
                             else:
                                 if size[a] < size[b]:
                                     a, b = b, a
-                                parent[b], size[a] = cutlass.Uint16(a), size_type(total)
+                                parent[b], size[a] = index_type(a), size_type(total)
             cute.arch.sync_threads()
             if phase == 2:
                 if k < count_value and tags[t] < 0:
@@ -778,10 +784,9 @@ def dat_screen_and_certify_batch(live: cute.Tensor, bases: cute.Tensor, matrix: 
                                  working: cute.Tensor, parents: cute.Tensor, counts: cute.Tensor,
                                  leaders: cute.Tensor, corner: cute.Tensor, x: cute.Tensor,
                                  state: cute.Tensor,
-                                 n: cutlass.Constexpr, limit: cutlass.Int32,
+                                 n: cutlass.Int32, limit: cutlass.Int32,
                                  tolerance: cutlass.Float64,
-                                 stream):
-    has_corner = 0 < n <= 1024
+                                 has_corner: cutlass.Constexpr, stream):
     reset(n, parents, counts, leaders, has_corner).launch(grid=[32, 1, 1], block=[128, 1, 1], stream=stream)
     tighten_final(live, bases, matrix, rhs, source, working, leaders, has_corner).launch(
         grid=[128, 1, 1], block=[128, 1, 1], stream=stream)
@@ -796,9 +801,8 @@ def dat_screen_and_certify_batch(live: cute.Tensor, bases: cute.Tensor, matrix: 
 
 
 @cute.jit
-def dat_dispatch_entry(q, cost, output, status, state, n: cutlass.Constexpr,
+def dat_dispatch_entry(q, cost, output, status, state, threads: cutlass.Constexpr,
                        capacity, tolerance, handle: cutlass.Uint64, stream):
-    threads = 256 if n <= 4096 else 1
     enter(q, cost, output, status, state, capacity, tolerance, handle).launch(
         grid=[1, 1, 1], block=[threads, 1, 1], stream=stream)
 
@@ -856,8 +860,8 @@ def clear_selection(best, missing, seed, n, pack: cutlass.Constexpr):
 @cute.jit
 def live_select(bases, matrix, rhs, x, upper, precise, live, round_, status, keep, pattern,
                 scale, endpoint, dual, pred_x, best, keys, missing, rows, count, pair_keys,
-                out_bases, out_matrix, out_rhs, subset_mask, seed, totals, n: cutlass.Constexpr,
-                maximum, component_limit, tolerance, stream):
+                out_bases, out_matrix, out_rhs, subset_mask, seed, totals, n: cutlass.Int32,
+                maximum, component_limit, tolerance, width: cutlass.Constexpr, stream):
     block = [128, 1, 1]
     clear_selection(best, missing, seed, n, False).launch(grid=[32, 1, 1], block=block, stream=stream)
     live_price(bases, matrix, rhs, x, upper, precise, live, round_, status, keep, pattern,
@@ -871,7 +875,7 @@ def live_select(bases, matrix, rhs, x, upper, precise, live, round_, status, kee
         grid=[1, 1, 1], block=[endpoint_threads, 1, 1], stream=stream)
     compact_flags(keep, rows, totals, capacity, True).launch(grid=[128, 1, 1], block=block, stream=stream)
     live_pairs(count, rows, pattern, bases, pair_keys).launch(grid=[32, 1, 1], block=block, stream=stream)
-    restrict_components(rows, count, keep, pair_keys, component_limit, n).launch(
+    restrict_components(rows, count, keep, pair_keys, component_limit, n, width, best).launch(
         grid=[1, 1, 1], block=block, stream=stream)
     clear_selection(best, missing, seed, n, True).launch(grid=[32, 1, 1], block=block, stream=stream)
     live_pack(live, count, rows, bases, matrix, rhs, pattern, endpoint, scale, upper,
@@ -889,6 +893,15 @@ def live_gate(live, capacity, status, round_, missing, temp_status, count, maxim
             grid=[1, 1, 1], block=[1, 1, 1], stream=stream)
     else:
         fallback_gate(status, round_, stats, handle).launch(grid=[1, 1, 1], block=[1, 1, 1], stream=stream)
+
+
+COMPONENT_WIDTHS = (1024, 4096, 6144, 11264, 0)
+
+def component_width(n):
+    for capacity in COMPONENT_WIDTHS:
+        if n <= capacity:
+            return capacity
+    return 0
 
 
 def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, bind):
@@ -936,12 +949,12 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
     direct = full._replace(caps=source)
     common = work, mapping, x, compact, masks, backing
     streams = [gpu.Stream() for _ in range(9)]
-    route = bind(dat_dispatch_entry, direct, source[n+9:], unit, status, state, n,
+    route = bind(dat_dispatch_entry, direct, source[n+9:], unit, status, state, 256 if n <= 4096 else 1,
                  i32(capacity), tol, conditional=True)
     gates = {tag: bind(state_gate, state, i32(int(tag)), blocks=1, threads=1, conditional=True) for tag in Admission}
     screen = bind(dat_screen_and_certify_batch, live, owners, values, rhs, source,
                   source[n+9:], packed, alloc(n), alloc(n), alloc(n, "uint64"), fp(n),
-                  unit, state, n, i32(256), tol)
+                  unit, state, i32(n), i32(256), tol, 0 < n <= 1024)
     prepare = bind(dat_prepare_batch, full, *common, i64(values.numel()), cache, pricing, i32(256), state)
 
     def bind_solve(q, basis, result, flags, counters, index):
@@ -983,7 +996,7 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
     select = bind(live_select, owners, values, rhs, unit, packed, precise, live, step, error,
                   keep, pattern, scale, endpoint, dual, prediction, alloc(n, "uint64"), alloc(cap, "uint64"),
                   missing, ids, selected, pairs, subset_owners, subset_values, subset_rhs, subset_mask,
-                  seed, alloc(512), n, i32(small), i32(64), tol)
+                  seed, alloc(512), i32(n), i32(small), i32(64), tol, component_width(n))
     check = [bind(live_gate, live, i32(cap), error, step, missing, temporary[2:], selected,
                   i32(small), gate_stats, op, conditional=True) for op in range(3)]
 

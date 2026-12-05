@@ -77,12 +77,11 @@ def pack(a, t, m, points, body, cols, jv, jh, owners, vals, bounds, nj, nf, n):
             vals[k * n + i] = v[k] / scale if top > h else F(0)
 
 
-def bind_spatial(solver, model, cache, record_stats):
+def bind_spatial(solver, model, record_stats):
     from enjade.solver._hybrid_dat import joint_tables, model_metadata
     from enjade.contact import dat_joint as dk
     from enjade.contact.dat_rows import bind_admission
     from enjade.common import runtime as gpu
-    from functools import partial
     from copy import copy
 
     j = solver.joint_acceptance
@@ -111,7 +110,7 @@ def bind_spatial(solver, model, cache, record_stats):
     def dp(k):
         return gpu.empty(k, dtype="float64")
 
-    bind = partial(dk.bind_program, cache=cache)
+    bind = dk.bind_program
     I = cutlass.Int32
     a, t = j.rigid.anchor, j.rigid.trial
     st = j.integration.status

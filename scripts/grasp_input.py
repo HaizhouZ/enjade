@@ -115,7 +115,7 @@ def code_identity():
         return subprocess.check_output(["git", *args], cwd=ROOT)
 
     revision = git("rev-parse", "HEAD").decode().strip()
-    diff = git("diff", "HEAD", "--", "src", "scripts", "configs", "tests/grasp")
+    diff = git("diff", "HEAD", "--", "src", "scripts", "configs", "experiments/grasp")
     untracked = (
         git(
             "ls-files",
@@ -125,7 +125,7 @@ def code_identity():
             "src",
             "scripts",
             "configs",
-            "tests/grasp",
+            "experiments/grasp",
         )
         .decode()
         .splitlines()

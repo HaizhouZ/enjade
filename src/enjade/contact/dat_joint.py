@@ -908,50 +908,27 @@ def prepare_objective(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, pack
     displacement_rows(count, owner, values, rhs, upper, flip).launch(grid=[128, 1, 1], block=[128, 1, 1], stream=stream)
 
 
-def bind_program(fn, *args, cache=None, conditional=False, blocks=None, threads=128, cooperative=False):
-    """Compile before graph capture. Keep every input view alive for replay."""
+def bind_program(fn, *args, conditional=False, blocks=None, threads=128, cooperative=False):
+    """Bind the AOT export once and retain its buffers for graph replay."""
     import cuda.bindings.driver as cuda
     from enjade.common import runtime as gpu
+    from enjade.aot.dispatch import programs
+    from enjade.solver._hybrid_dat.programs import flatten, key, SPECS
 
-    def descriptor(x):
-        if isinstance(x, gpu.Tensor):
-            return x.view(-1).as_cute(0)
-        if isinstance(x, tuple) and hasattr(x, '_fields'):
-            return type(x)(*map(descriptor, x))
-        return x
-
-    inputs = tuple(map(descriptor, args))
-    handle = (cutlass.Uint64(0),) if conditional else ()
-    # A known grid can launch a kernel directly. Multi-kernel programs supply their own grid.
-    entry = fn
-    if blocks is not None:
-        @cute.jit
-        def entry(*values):
-            fn(*values[:-1]).launch(grid=[blocks, 1, 1], block=[threads, 1, 1],
-                                    cooperative=cooperative, stream=values[-1])
-
-    def signature(x):
-        if isinstance(x, gpu.Tensor):
-            return x.dtype, x.shape, x.strides, x.data_ptr() % 16
-        if isinstance(x, tuple):
-            return type(x), tuple(map(signature, x))
-        return type(x), repr(x)
-
-    key = fn, blocks, threads, cooperative, conditional, tuple(map(signature, args))
-    program = cache.get(key) if cache is not None else None
-    if program is None:
-        program = cute.compile(entry, *inputs, *handle, cuda.CUstream(0), options="--opt-level 2")
-        if cache is not None:
-            cache[key] = program
-    # CuTe strips compile-time parameters from the executable signature.
-    import inspect
-    parameters = inspect.signature(fn).parameters
-    inputs = tuple(arg for name, arg in zip(parameters, inputs)
-                   if parameters[name].annotation not in (cutlass.Constexpr, "cutlass.Constexpr"))
+    name = key(fn, args)
+    spec = SPECS[name]
+    if blocks is not None and (threads, cooperative) != (spec.threads, spec.cooperative):
+        raise ValueError(f"Unexpected launch configuration for {name}")
+    program = getattr(programs().solver._hybrid_dat.programs, name)
+    inputs = tuple(x.view(-1).as_cute(0) if isinstance(x, gpu.Tensor) else x
+                   for x in flatten(args) if x is not None and type(x) not in (bool, int))
+    grid = () if blocks is None else (cutlass.Int32(blocks),)
+    if len(inputs) + int(conditional) != sum(isinstance(x, str) for x in flatten(spec.arguments)):
+        raise ValueError(f"Invalid argument count for {name}")
 
     def launch(*handles):
         stream = cuda.CUstream(gpu.current_stream().cuda_stream)
-        program(*inputs, *(cutlass.Uint64(h) for h in handles), stream)
+        program(*inputs, *(cutlass.Uint64(h) for h in handles), *grid, stream)
 
     launch.buffers = args
     return launch

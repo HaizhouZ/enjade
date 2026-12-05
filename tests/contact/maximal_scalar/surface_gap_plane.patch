@@ -1,5 +1,0 @@
---- vertex_kernels.py
-+++ vertex_kernels.py
-@@ -145,1 +145,1 @@
--                and (dist <= 0.0 or (not prediction and was_active != 0))
-+                and (dist <= 0.0005 or (not prediction and was_active != 0))

@@ -1,6 +1,6 @@
-# 文档索引
+# EnJade 文档索引
 
-使用入口：[构建](build.md)、[发布状态](release.md)、[布料材料](material-usage.md)、
+使用入口：[用户手册](sphinx/index.rst)、[构建](build.md)、[发布状态](release.md)、[布料材料](material-usage.md)、
 [机器人](robot-usage.md)、[MPM Lite](mpm-lite-usage.md)、[发布验收表](release-checklist.md)。
 
 ## 当前生产规范
@@ -22,4 +22,4 @@
 
 默认接触方程为 FB，也可选择 minmap。两者共享接触准入与物理力更新规则。[组件契约](contracts/contact-complementarity.md) · [数学定义](math/fb-physical-force.md)
 
-Franka 中央预褶抓持使用最大坐标 ABD PCG 和 hybrid 毫米 DAT，通过十秒保持。64 模态低频修正把布相对手掌的净位移从 10.75–11.16 mm 降至 2.03 mm。[配置与复现命令](records/contact-vibration-handoff.md) · [测试入口](../tests/contact/README.md)
+Franka 中央预褶抓持使用最大坐标 ABD PCG 和 hybrid 毫米 DAT，通过十秒保持。64 模态低频修正把布相对手掌的净位移从 10.75–11.16 mm 降至 2.03 mm。[配置与复现命令](records/contact-vibration-handoff.md) · [测试入口](../experiments/contact/README.md)

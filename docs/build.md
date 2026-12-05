@@ -15,7 +15,7 @@ cmake -S . -B build/cmake -G Ninja \
 cmake --build build/cmake --parallel 3
 ```
 
-CMake schedules three jobs and pins code generators to individual logical CPUs. The default output directories are `build/native/artifacts` and `build/native/pcg_artifacts`. Hybrid DAT uses `build/cmake/generated/grid_sync.bc` in a checkout and `enjade/solver/grid_sync.bc` in a wheel. To rebuild the cloth FB libraries under `build/native/hybrid_dat`, run `cmake --build build/cmake --target cloth_fb_kernels -j1`.
+CMake schedules three jobs and pins code generators to individual logical CPUs. The default output directories are `build/native/artifacts` and `build/native/pcg_artifacts`. CMake links the Hybrid DAT kernels ahead of time. Checkout builds also produce `build/native/unit_probes.so` for pytest. To rebuild the cloth FB libraries under `build/native/hybrid_dat`, run `cmake --build build/cmake --target cloth_fb_kernels -j1`.
 
 ## Packaging with a separate toolchain
 
@@ -35,10 +35,10 @@ Install EnJade into a fresh virtual environment, then run this from the reposito
 
 ```sh
 repo="$PWD"
-(cd /tmp && env -u PYTHONPATH -u VERTEX_NATIVE_DIR -u VERTEX_KERNEL_LIBRARY python "$repo/tests/check_installed.py")
+(cd /tmp && env -u PYTHONPATH -u VERTEX_NATIVE_DIR -u VERTEX_KERNEL_LIBRARY python -m pytest -c /dev/null "$repo/release/test_installed.py")
 ```
 
-This checks package isolation, single and multiple worlds, and reset/replay. The [performance guide](../tests/performance/README.md) covers benchmarks. Physical validation uses the [contact fixtures](../tests/contact/README.md) separately.
+This checks package isolation, single and multiple worlds, and reset/replay. Run the unit suite from the checkout with `python -m pytest`. The suite rejects runtime CuTe compilation. Physical validation uses the [contact fixtures](../experiments/contact/README.md) separately.
 
 ## Kernel authors
 

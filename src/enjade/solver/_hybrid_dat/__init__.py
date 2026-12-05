@@ -47,13 +47,13 @@ def bind_local_jacobi(j, model):
     return launches
 
 
-def bind(solver, model, coordinates, record_stats, *, program_cache=None, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False):
+def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False):
     if model.analytic_collision:
         if joint_solver == "primal_simplex_jacobi":
             raise ValueError("Primal joint baseline requires mesh contacts")
         if coordinates != "unit" or final_ubt or jacobi_sweeps:
             raise ValueError("Analytic rigid Hybrid DAT supports unit weights and dat_max_passes")
-        return _bind_analytic(solver, model, program_cache, joint_solver, scalar_final, record_stats)
+        return _bind_analytic(solver, model, joint_solver, scalar_final, record_stats)
     if scalar_final:
         raise ValueError("Scalar final LP requires analytic contacts")
     if any(j.parent < 0 for j in model.joints):
@@ -68,11 +68,9 @@ def bind(solver, model, coordinates, record_stats, *, program_cache=None, jacobi
         if jacobi_sweeps > j.rounds:
             raise ValueError("Jacobi sweeps exceed the configured DAT budget")
         j.rounds = jacobi_sweeps
-    from functools import partial
     from enjade.contact.dat_joint import bind_program
-    compile_program = partial(bind_program, cache=program_cache)
 
-    dual = bind_final_dual(solver, model, metadata, compile_program,
+    dual = bind_final_dual(solver, model, metadata, bind_program,
                            ratio_probe=3 if coordinates == "unit" else 0,
                            final_ubt=final_ubt)
 
@@ -113,10 +111,9 @@ def _bind_intermediate(solver, model, mode):
     return width
 
 
-def _bind_analytic(solver, model, cache, joint_solver, scalar_final, record_stats):
+def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats):
     """Reuse the primitive and joint inequalities for the last coupled solve."""
     from copy import copy
-    from functools import partial
     import cutlass
     from enjade.contact.dat_joint import bind_program, pack_rigid_rows
     from enjade.contact.dat_rows import bind_admission
@@ -128,11 +125,11 @@ def _bind_analytic(solver, model, cache, joint_solver, scalar_final, record_stat
     if (not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
             and all(b.mode == "dynamic" for b in model.bodies)):
         from .analytic import bind_spatial
-        report = bind_spatial(solver, model, cache, record_stats)
+        report = bind_spatial(solver, model, record_stats)
         width = _bind_intermediate(solver, model, joint_solver)
         return lambda: dict(report(), hybrid_joint_solver=joint_solver, joint_columns=width)
     append, = bind_local_jacobi(j, model)
-    bind_kernel = partial(bind_program, cache=cache)
+    bind_kernel = bind_program
     owners = gpu.empty(2 * capacity, dtype="int32")
     values = gpu.empty(14 * capacity, dtype="float64")
     rhs = gpu.empty(capacity, dtype="float64")

@@ -40,5 +40,4 @@ extraPaths = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "tests/performance", "tests/body", "tests/grasp"]
-python_files = ["test_*.py", "*_test.py", "check_public_api.py", "check_contact_compliance.py", "check_cloth_galerkin.py", "check_pinned_pcg.py"]
+pythonpath = ["src", "tests", "scripts"]

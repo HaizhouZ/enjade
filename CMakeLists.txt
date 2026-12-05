@@ -56,7 +56,7 @@ set(VERTEX_CUTE_MODULES
   contact.preparation_kernels solver.pcg solver.galerkin common.preparation solver.run
   model.preparation assembly.local contact.bvh contact.point_dat contact.global_ccd
 )
-set(HYBRID_DAT_MODULES local_jacobi search)
+set(HYBRID_DAT_MODULES local_jacobi search programs)
 set(HYBRID_DAT_TARGETS)
 foreach(name IN LISTS HYBRID_DAT_MODULES)
   list(APPEND VERTEX_CUTE_MODULES "solver._hybrid_dat.${name}")
@@ -90,7 +90,7 @@ get_filename_component(VERTEX_GCC_ROOT "${VERTEX_GCC_BIN}" DIRECTORY)
 get_filename_component(VERTEX_CUDA_BIN "${CMAKE_CUDA_COMPILER}" DIRECTORY)
 get_filename_component(VERTEX_CUDA_ROOT "${VERTEX_CUDA_BIN}" DIRECTORY)
 set(VERTEX_GRID_SYNC_BC "${CODEGEN_DIR}/grid_sync.bc")
-# The cooperative simplex kernels specialize against this bitcode at graph binding.
+# PCG and cooperative simplex link this bitcode during AOT generation.
 install(FILES "${VERTEX_GRID_SYNC_BC}" DESTINATION enjade/solver)
 add_custom_command(OUTPUT "${VERTEX_GRID_SYNC_BC}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CODEGEN_DIR}"
@@ -136,7 +136,7 @@ function(vertex_cute_module module)
     list(APPEND headers "${directory}/${symbol}.h")
   endforeach()
   set(module_generated_deps)
-  if(module STREQUAL "solver.pcg")
+  if(module STREQUAL "solver.pcg" OR module STREQUAL "solver._hybrid_dat.programs")
     list(APPEND module_generated_deps "${VERTEX_GRID_SYNC_BC}")
   endif()
   add_custom_command(OUTPUT "${directory}/codegen.stamp" ${objects} BYPRODUCTS ${headers}
@@ -260,4 +260,19 @@ if(EXISTS "${VERTEX_LIBUIPC_SOURCE}/src/backends/cuda/utils/distance/ccd.h")
     "${VERTEX_LIBUIPC_SOURCE}/src/backends/cuda/cuda_tool" "${VERTEX_LIBUIPC_SOURCE}/src/backends/common"
     "${VERTEX_LIBUIPC_DEPS}/cpptrace/include" "${VERTEX_LIBUIPC_DEPS}/fmt/include"
     "${VERTEX_LIBUIPC_DEPS}/cppitertools" /usr/include/eigen3 "$ENV{CONDA_PREFIX}/include")
+endif()
+
+# The independent compliance oracle is never linked into the installed runtime.
+if(NOT SKBUILD)
+  set(probe_dir "${CODEGEN_DIR}/unit_probes")
+  set(probe_objects "${probe_dir}/probe_0.o" "${probe_dir}/probe_6.o" "${probe_dir}/probe_12.o" "${probe_dir}/row_arena.o")
+  add_custom_command(OUTPUT ${probe_objects}
+    COMMAND "${CMAKE_COMMAND}" -E env --modify "PYTHONPATH=path_list_prepend:${CMAKE_SOURCE_DIR}/src"
+      ${VERTEX_PYTHON_ENV} "CUTE_DSL_ENABLE_TVM_FFI=0" "${Python_EXECUTABLE}"
+      "${CMAKE_SOURCE_DIR}/release/build_probe.py" "${probe_dir}" "${VERTEX_CUDA_ARCH}"
+    DEPENDS release/build_probe.py "${SOURCE_ROOT}/assembly/bsr/runtime.py" "${SOURCE_ROOT}/contact/contact_area.py"
+    JOB_POOL vertex_build VERBATIM)
+  add_library(unit_probes MODULE ${probe_objects})
+  set_target_properties(unit_probes PROPERTIES LINKER_LANGUAGE CXX PREFIX ""
+    LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}")
 endif()

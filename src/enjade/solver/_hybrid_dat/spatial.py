@@ -41,10 +41,10 @@ class MeshSpatial:
             return hold(gpu.empty(shape, dtype=dtype, sparse=sparse))
 
         c = dat.candidates
-        header = c.I.numpy()[0]
+        header = solver.contact.world_group[0].header
         capacity = int(dat.search_data.capacity)
         stride = c.Geometry.shape[-1]
-        gamma = float(g.scalars.numpy()[0, header[Field.dat_gamma]])
+        gamma = float(np.float32(model.contact.dat_gamma))
         delta, status = g.displacement, g.status
         a, t = (j.rigid.anchor, j.rigid.trial) if j is not None else (g.anchor, g.trial)
         modes = empty((max(nb, 1), 4, 3, 3), "float64")
@@ -85,18 +85,18 @@ class MeshSpatial:
                 else empty((14 * rows,), "float64", sparse=rows >= 1 << 20))
         bounds = empty((rows,), "float64", sparse=rows >= 1 << 20)
         count = empty((1,), "int32")
-        tolerance = 8e-7*float(g.scalars.numpy()[0,header[Field.length_scale]])
+        tolerance = 8e-7*float(np.float32(model.units_per_meter))
         import cutlass
         from enjade.contact import dat_joint as dat_kernels
         from enjade.contact.dat_rows import bind_admission
         i32, f32 = cutlass.Int32, cutlass.Float32
         scalars = g.scalars.view(-1)
         src = dat_kernels.SpatialSourceRows(
-            faces, owner, jc, ids, self.selected_count, c.I.view(-1)[int(header[Field.dat_candidates]):],
+            faces, owner, jc, ids, self.selected_count, c.I.view(-1)[g.integers.shape[1]:],
             rest, modes, jv, jh, caps, a, t, c.Geometry, c.Coefficients, delta, g.positions,
             scalars[int(header[Field.collision_thickness]):], c.I.view(-1)[mask_offset:], status,
             i32(faces.shape[0]), i32(nj), i32(ids.numel()), i32(ns), i32(stride),
-            cutlass.Float64(gamma), f32(float(tolerance)), f32(float(scalars[header[Field.dat_bound_push]])), cutlass.Boolean(bool(mask_offset)))
+            cutlass.Float64(gamma), f32(float(tolerance)), f32(model.contact.dat_bound_push * model.units_per_meter), cutlass.Boolean(bool(mask_offset)))
         cache = empty((max(1, 12 * (nv - ns)),), "float64")
         chords = vals if vals.numel() >= 3 * nv else empty((3 * nv,), "float64")
         masks = empty((words,), "uint32")

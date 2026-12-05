@@ -279,6 +279,7 @@ def rigid_edges(triangles, offset):
 
 def shell_mass(q, faces, density):
     q, faces = tensor(q, "float32"), tensor(faces, gpu.int32)
+    validate_array(faces, lower=0, upper=len(q) - 1)
     offsets, entries = incidence(faces, len(q))
     mass = gpu.empty(len(q))
     programs().model.preparation.shell_mass(
