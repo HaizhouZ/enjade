@@ -10,8 +10,8 @@ from pathlib import Path
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.common.runtime import Tensor
-from vertex_lab.model.scene import Model, cloth
+from enjade.common.runtime import Tensor
+from enjade.model.scene import Model, cloth
 
 
 def _host(value):

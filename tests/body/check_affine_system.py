@@ -11,7 +11,7 @@ from pathlib import Path
 def joint_reference(s, f, kind):
     import numpy as np
 
-    from vertex_lab.model.body_model import rotation
+    from enjade.model.body_model import rotation
 
     A = s[:, 3:].reshape(2, 3, 3).transpose(0, 2, 1)
     U = np.array([rotation(x[3:]) for x in f])
@@ -46,8 +46,8 @@ def check_joint_geometry():
     import cuda.bindings.driver as cuda
     from cutlass import cute
 
-    from vertex_lab.common import runtime as gpu
-    from vertex_lab.model.joint import affine_joint_geometry
+    from enjade.common import runtime as gpu
+    from enjade.model.joint import affine_joint_geometry
 
     def program():
         @cute.kernel
@@ -149,11 +149,11 @@ def check_state():
     from pathlib import Path
 
     import numpy as np
-    from vertex_lab.aot.dispatch import artifact_directory, programs
-    from vertex_lab.common import runtime as gpu
-    from vertex_lab.model.rigid_data import RigidBodyStateData
-    from vertex_lab.model.body_model import rotation
-    from vertex_lab.model.data import BodyPhase
+    from enjade.aot.dispatch import artifact_directory, programs
+    from enjade.common import runtime as gpu
+    from enjade.model.rigid_data import RigidBodyStateData
+    from enjade.model.body_model import rotation
+    from enjade.model.data import BodyPhase
 
     W, B = 2, 3
     s = RigidBodyStateData()
@@ -273,9 +273,9 @@ def check_diagonal():
     import numpy as np
 
     from tests.body.check_affine import reference
-    from vertex_lab.aot.dispatch import artifact_directory, programs
-    from vertex_lab.model.rigid_data import RigidBodyStateData
-    from vertex_lab.common import runtime as gpu
+    from enjade.aot.dispatch import artifact_directory, programs
+    from enjade.model.rigid_data import RigidBodyStateData
+    from enjade.common import runtime as gpu
 
     rng = np.random.default_rng(71)
     N = 20
@@ -366,10 +366,10 @@ def check_pcg():
 
     import numpy as np
 
-    from vertex_lab.aot.dispatch import artifact_directory
-    from vertex_lab.common import runtime as gpu
-    from vertex_lab.solver.pcg_step import PCGAlgo
-    from vertex_lab.solver.data import AssemblyData, PcgWorkspaceData
+    from enjade.aot.dispatch import artifact_directory
+    from enjade.common import runtime as gpu
+    from enjade.solver.pcg_step import PCGAlgo
+    from enjade.solver.data import AssemblyData, PcgWorkspaceData
 
     rng = np.random.default_rng(22)
     soft, bodies = 3, 3
@@ -484,12 +484,12 @@ def check_joint_assembly():
 
     import numpy as np
 
-    from vertex_lab.aot.dispatch import artifact_directory
-    from vertex_lab.common import runtime as gpu
-    from vertex_lab.model.data import JointPhase
-    from vertex_lab.model.rigid_data import RigidBodyStateData
-    from vertex_lab.model.joint_state import JointAlgo
-    from vertex_lab.solver.data import AssemblyData, IntegrationData
+    from enjade.aot.dispatch import artifact_directory
+    from enjade.common import runtime as gpu
+    from enjade.model.data import JointPhase
+    from enjade.model.rigid_data import RigidBodyStateData
+    from enjade.model.joint_state import JointAlgo
+    from enjade.solver.data import AssemblyData, IntegrationData
 
     rng = np.random.default_rng(331)
     J = 4
@@ -601,11 +601,11 @@ def check_dat():
     from scipy.optimize import linprog
 
     from tests.robot.check_joint_block_solver import frozen_propagation, packed
-    from vertex_lab.aot.dispatch import artifact_directory
-    from vertex_lab.common import runtime as gpu
-    from vertex_lab.model.rigid_data import RigidBodyStateData
-    from vertex_lab.model.joint_dat import JointBlockStep
-    from vertex_lab.solver.data import IntegrationData
+    from enjade.aot.dispatch import artifact_directory
+    from enjade.common import runtime as gpu
+    from enjade.model.rigid_data import RigidBodyStateData
+    from enjade.model.joint_dat import JointBlockStep
+    from enjade.solver.data import IntegrationData
 
     B = 4
     nq = B - 1
@@ -684,10 +684,10 @@ def check_dynamics():
     from pathlib import Path
 
     import numpy as np
-    from vertex_lab.aot.dispatch import artifact_directory
-    from vertex_lab.model.body_model import BodyModel
-    from vertex_lab.model.scene import Model
-    from vertex_lab.solver.runtime import Simulation, SolverSettings
+    from enjade.aot.dispatch import artifact_directory
+    from enjade.model.body_model import BodyModel
+    from enjade.model.scene import Model
+    from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
     bodies = [
         BodyModel(
@@ -700,8 +700,7 @@ def check_dynamics():
     model = Model.mesh([], bodies=bodies)
     model.contact.self_contact = False
     sim = Simulation(
-        [model], dt=1 / 120, sweeps=5, gravity=(0, 0, 0),
-        solver_options=SolverSettings(inner=10, affine_bodies=True),
+        model, cfg=SimulationCfg(dt=1 / 120, sweeps=5, gravity=(0, 0, 0), solver=SolverSettings(inner=10, affine_bodies=True)),
     )
     owner = sim.solvers[0]
     # The public model requires positive stiffness; set the explicit zero-stiffness

@@ -11,8 +11,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from vertex_lab.model.scene import ContactSettings, Model  # noqa: E402
-from vertex_lab.common import runtime as gpu  # noqa: E402
+from enjade.model.scene import ContactSettings, Model  # noqa: E402
+from enjade.common import runtime as gpu  # noqa: E402
 
 
 DEFAULT_PROFILE = ROOT / "configs/grasp/high-stiffness-v1.json"
@@ -160,7 +160,6 @@ def save_run_config(path, model, motion, identity, args):
             dat="retained-dynamic-radius",
             dat_acceptance="zero-start-finite-pass-jacobi",
             tetrahedral_inversion_guard=False,
-            physical_substeps=1,
             coarse=False,
             persistent_trial=False,
             inner_budget="1 RF action + inner-1 PCG"

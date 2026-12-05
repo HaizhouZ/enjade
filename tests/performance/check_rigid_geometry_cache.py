@@ -8,8 +8,8 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 
 from check_rigid import box
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.model.scene import cloth
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
 
 def model(scale=1):
@@ -23,8 +23,9 @@ def model(scale=1):
 def main():
     options = SolverSettings(inner=5)
     sim = Simulation(
-        [model(), model(), model(1.1)], dt=1 / 120, sweeps=3, solver_options=options
+        model(), num_envs=3, cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=options)
     )
+    sim.replace_world(2, model(1.1), None, None)
     bodies = [solver.body_transition.data for solver in sim.solvers]
     assert sum(map(len, sim.rigid_geometry_cache.values())) == 2
     assert bodies[0].points is bodies[1].points
@@ -33,9 +34,9 @@ def main():
     assert bodies[0].ranges is not bodies[2].ranges
     assert bodies[0].committed is not bodies[1].committed
     shared = bodies[0].points
-    sim.install_pcg(SolverSettings(inner=6))
+    sim.solver_options = SolverSettings(inner=6)
     assert sim.solvers[0].body_transition.data.points is shared
-    sim.install_pcg(options)
+    sim.solver_options = options
     assert sim.solvers[0].body_transition.data.points is shared
     for _ in range(3):
         sim.step()
@@ -44,7 +45,7 @@ def main():
     velocities = [world.velocity.numpy() for world in sim.worlds]
     for index, scale in enumerate((1, 1, 1.1)):
         independent = Simulation(
-            [model(scale)], dt=1 / 120, sweeps=3, solver_options=options
+            model(scale), cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=options)
         )
         for _ in range(3):
             independent.step()
@@ -63,10 +64,10 @@ def main():
     assert bodies[0].points is not bodies[2].points
 
     changed = Simulation(
-        [model(), model()], dt=1 / 120, sweeps=3, solver_options=options
+        model(), num_envs=2, cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=options)
     )
     changed.worlds[1].model.bodies[0].points[0, 0] += 0.001
-    changed.install_pcg(SolverSettings(inner=6))
+    changed.solver_options = SolverSettings(inner=6)
     bodies = [solver.body_transition.data for solver in changed.solvers]
     assert bodies[0].points is not bodies[1].points
     np.testing.assert_array_equal(

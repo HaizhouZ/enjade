@@ -10,9 +10,9 @@ import cutlass
 from cutlass import cute
 from cutlass.runtime import make_fake_stream
 import cuda.bindings.driver as cuda
-from vertex_lab.assembly.bsr.runtime import soft_bulk
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
+from enjade.assembly.bsr.runtime import soft_bulk
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
 
 
 def block(f, corner, kind):
@@ -126,7 +126,7 @@ def check(tetrahedral):
 
 
 def check_rigid():
-    from vertex_lab.model import body
+    from enjade.model import body
     from scipy.spatial.transform import Rotation
 
     rng = np.random.default_rng(164)
@@ -199,7 +199,7 @@ def check_rigid():
 
 
 def check_affine():
-    from vertex_lab.assembly.bsr import affine
+    from enjade.assembly.bsr import affine
     from scipy.spatial.transform import Rotation
 
     rng = np.random.default_rng(165)

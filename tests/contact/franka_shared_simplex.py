@@ -1,6 +1,6 @@
 """Offline readers for pre-retirement CUDA fixtures only."""
 import ctypes as C
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 
 P = C.c_void_p
 
@@ -116,7 +116,7 @@ def kernel(lib, name, types, args):
     return call
 
 
-from vertex_lab.common.fields import Field
+from enjade.common.fields import Field
 
 
 class Extra(C.Structure):

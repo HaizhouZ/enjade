@@ -6,10 +6,10 @@ sys.path[:0] = ["src", "tests/grasp"]
 import numpy as np
 from state_snapshot import restore, snapshot
 
-from vertex_lab.common import runtime as rt
-from vertex_lab.model.scene import Model, cloth
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common import runtime as rt
+from enjade.model.scene import Model, cloth
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def case(worlds):
@@ -24,8 +24,8 @@ def case(worlds):
     )
     m = Model.mesh(q, faces, collision_thickness=0.0001, pinned=range(9), name="two-layer-contact")
     m.contact.capacity = 512
-    s = Simulation([m] * worlds, sweeps=3, gravity=(0, 0, 0), cache_capacity=4096,
-                   solver_options=SolverSettings(inner=5, residual_forwarding=True))
+    s = Simulation(m, num_envs=worlds, cfg=SimulationCfg(sweeps=3, gravity=(0, 0, 0), solver=SolverSettings(inner=5, residual_forwarding=True)), cache_capacity=4096,
+                   )
     initial = q.copy()
     initial[9:, 2] = 0.2003
     for w in s.worlds:

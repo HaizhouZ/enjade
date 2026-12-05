@@ -10,10 +10,10 @@ import numpy as np
 from box_oracle import separating_gap
 from check_rigid import box
 
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.body_model import rotation
+from enjade.model.scene import Model
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def run(kind):
@@ -32,9 +32,9 @@ def run(kind):
     model.contact.beta = 1000
     model.contact.friction = 0.4
     sim = Simulation(
-        [model], dt=1 / 120, sweeps=20, gravity=gravity, cache_capacity=8192,
-        solver_options=SolverSettings(inner=5, residual_forwarding=True),
-    )
+        model, cfg=SimulationCfg(dt=1 / 120, sweeps=20, gravity=gravity, solver=SolverSettings(inner=5, residual_forwarding=True)),
+    cache_capacity=8192,
+        )
     sim.enable_graph()
     path, velocities, peak_contacts = [], [], 0
     for _ in range(120):

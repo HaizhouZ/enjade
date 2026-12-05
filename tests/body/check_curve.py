@@ -5,13 +5,13 @@
 import json
 import sys
 
-from vertex_lab.model.data import BodyPhase
+from enjade.model.data import BodyPhase
 
 sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import make_scene
 
-from vertex_lab.model.body_model import rotation
+from enjade.model.body_model import rotation
 
 
 def quat(theta):

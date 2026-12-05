@@ -11,9 +11,9 @@ import cuda.bindings.driver as cuda
 from cutlass import cute
 from datetime import datetime
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.aot.dispatch import programs, runtime_library
-from vertex_lab.aot.install import artifact_path
+from enjade.common import runtime as gpu
+from enjade.aot.dispatch import programs, runtime_library
+from enjade.aot.install import artifact_path
 
 
 def reference(q, target, parameters, dt):

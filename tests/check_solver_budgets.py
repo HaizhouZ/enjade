@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.solver.runtime import Simulation, SolverComparison, SolverSettings
+from enjade import Model, Simulation, SolverSettings, SimulationCfg
+from enjade.solver.runtime import SolverComparison
 
 
 class SolverBudgetTests(unittest.TestCase):
@@ -25,6 +26,19 @@ class SolverBudgetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SolverSettings(residual_forwarding=1)
 
+    def test_direct_edits_validate_before_assignment(self):
+        base = SolverSettings.mesh_hybrid()
+        base.inner = 20
+        with self.assertRaises(ValueError):
+            base.inner = 0
+        self.assertEqual(base.inner, 20)
+        for field in ("joint_dat", "affine_bodies", "linesearch"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                setattr(base, field, 1)
+        with self.assertRaises(ValueError):
+            base.joint_dat = False
+        self.assertTrue(base.joint_dat)
+
     def test_inner_requires_positive_int32(self):
         for value in (True, 1.9, 0, -1, 2**31, float("nan")):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -32,16 +46,37 @@ class SolverBudgetTests(unittest.TestCase):
         self.assertEqual(SolverSettings(inner=np.int64(3)).inner, 3)
 
     def test_simulation_rejects_invalid_budgets_before_device_setup(self):
-        model = SimpleNamespace(length_unit="m", units_per_meter=1, mpm=None)
-        for name in ("sweeps", "substeps"):
-            for value in (True, 1.9, 0, -1, 2**31, float("nan")):
-                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
-                    Simulation([model], **{name: value})
+        model = Model.__new__(Model)
+        model.length_unit, model.mpm = "m", None
+        for value in (True, 1.9, 0, -1, 2**31, float("nan")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                Simulation(model, cfg=SimulationCfg(sweeps=value))
+
+    def test_cloth_dat_selection(self):
+        sim = Simulation.__new__(Simulation)
+        model = SimpleNamespace(mpm=None, analytic_collision=False, joints=[], soft_vertex_count=3,
+                                contact=SimpleNamespace(self_contact=True), bodies=[],
+                                data=SimpleNamespace(tri_indices=[0], dat_group=None), planes=[])
+        sim.worlds = [SimpleNamespace(model=model)]
+        defaults = SolverSettings()
+        for bodies in ([], [SimpleNamespace(mode="static")]):
+            model.bodies = bodies
+            for planes in ([], np.array([[0., 0., 1., 0.]])):
+                model.planes = planes
+                cfg = sim._effective_settings(defaults)
+                self.assertEqual((cfg.hybrid_dat_coordinates, cfg.dat_max_passes), ("unit", 8))
+                self.assertFalse(cfg.point_dat)
+        self.assertEqual(defaults.hybrid_dat_coordinates, "auto")
+        for comparison in (SolverSettings(hybrid_dat_coordinates=None, dat_max_passes=2),
+                           SolverSettings(comparison=SolverComparison(global_ccd=True))):
+            self.assertIsNone(sim._effective_settings(comparison).hybrid_dat_coordinates)
+        model.bodies[0].mode = "dynamic"
+        self.assertIsNone(sim._effective_settings(defaults).hybrid_dat_coordinates)
 
     def test_mpm_effective_settings(self):
         def make_sim(mpm_flags):
             sim = Simulation.__new__(Simulation)
-            sim.graph, sim.time, sim.pcg_options = None, 0, None
+            sim.graph, sim.time, sim.pcg_options, sim.device_run = None, 0, None, None
             sim.worlds = [SimpleNamespace(model=SimpleNamespace(mpm=object() if flag else None))
                           for flag in mpm_flags]
             sim.runtime_batches = []
@@ -58,7 +93,7 @@ class SolverBudgetTests(unittest.TestCase):
             sim = make_sim(flags)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                sim.install_pcg(SolverSettings())
+                sim.solver_options = SolverSettings()
             self.assertTrue(caught)
             self.assertEqual(sim.pcg_options.residual_forwarding, requested)
             self.assertEqual(tuple(o.residual_forwarding for o in sim.effective_pcg_options), expected)

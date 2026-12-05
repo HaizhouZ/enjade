@@ -11,7 +11,7 @@ import json
 import subprocess
 import numpy as np
 from PIL import ImageDraw
-from vertex_lab.model.scene import Model
+from enjade.model.scene import Model
 import render_grasp_iterations as renderer
 from render_depth import render as render_depth
 
@@ -99,7 +99,7 @@ def main():
         group=group,
         run_id=meta["case"],
         sweeps=meta["outer"],
-        summary=dict(substeps=1),
+        summary={},
         metrics=[dict(cloth_max_z_mm=0, negative_tets=0)] * len(q),
     )
     width, height = (1440 if a.detail else 960), 720

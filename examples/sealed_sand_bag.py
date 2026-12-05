@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 import numpy as np
 import trimesh
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.materials import ShellMaterial
-from vertex_lab.model.scene import ContactSettings
-from vertex_lab.model.particles import MPMAlgo, MPMSand, MPMSettings
+from enjade.model.body_model import BodyModel
+from enjade.model.materials import ShellMaterial
+from enjade.model.scene import ContactSettings
+from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
 from mpm_scene import make_mpm_scene
 
 

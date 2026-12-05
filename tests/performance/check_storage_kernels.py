@@ -7,8 +7,8 @@ sys.path.insert(0, "src")
 import numpy as np
 import cuda.bindings.driver as cuda
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model.mesh import arange, gather, tensor
+from enjade.common import runtime as gpu
+from enjade.model.mesh import arange, gather, tensor
 
 
 def fill(target, value):

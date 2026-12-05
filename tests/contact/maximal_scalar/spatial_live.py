@@ -7,7 +7,7 @@ from shared_scenes import DeviceSimplex, Field, Input, OWNER_BACKEND, P, gpu, ke
 from spatial_franka import SourceRows, bind_prepared_selection, host_columns, joint_tables
 
 
-from vertex_lab.solver._hybrid_dat.spatial import MeshSpatial as FrankaSpatial, bind_final_dual
+from enjade.solver._hybrid_dat.spatial import MeshSpatial as FrankaSpatial, bind_final_dual
 
 
 def trace_first_grasp(sim, ctrl, candidate, trajectory, out):

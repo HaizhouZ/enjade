@@ -2,16 +2,15 @@
 
 import numpy as np
 
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import cloth
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def check(ground):
-    models = [cloth(3, height=0.05, pinned=False, ground=ground) for _ in range(2)]
-    for model in models:
-        model.contact.capacity = 128
-    simulation = Simulation(models, sweeps=2, solver_options=SolverSettings(linesearch=True))
+    model = cloth(3, height=0.05, pinned=False, ground=ground)
+    model.contact.capacity = 128
+    simulation = Simulation(model, num_envs=2, cfg=SimulationCfg(sweeps=2, solver=SolverSettings(linesearch=True)))
     saved = []
     for batch, solver in zip(simulation.runtime_batches, simulation.solvers, strict=True):
         assert solver.integration is batch.integration
@@ -23,7 +22,7 @@ def check(ground):
         world.plane_history.state.fill_(index + 3)
         saved.append((world.contact_history.state.numpy(), world.plane_history.state.numpy()))
         assert world.plane_history.state.shape[0] == int(ground)
-    simulation.install_pcg(SolverSettings(inner=6, linesearch=True))
+    simulation.solver_options = SolverSettings(inner=6, linesearch=True)
     for world, (slots, planes) in zip(simulation.worlds, saved, strict=True):
         np.testing.assert_array_equal(world.contact_history.state.numpy(), slots)
         np.testing.assert_array_equal(world.plane_history.state.numpy(), planes)

@@ -4,7 +4,7 @@ import json
 
 import numpy as np
 
-from vertex_lab.common.runtime import Tensor
+from enjade.common.runtime import Tensor
 
 
 def save(path, entry, arguments, values):

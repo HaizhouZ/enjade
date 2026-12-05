@@ -11,10 +11,10 @@ from pathlib import Path
 
 import numpy as np
 
-from vertex_lab.aot.dispatch import kernel
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.launch import arguments_for
-from vertex_lab.contact.dat_refine import Refinement
+from enjade.aot.dispatch import kernel
+from enjade.common import runtime as gpu
+from enjade.common.launch import arguments_for
+from enjade.contact.dat_refine import Refinement
 
 
 def bind(operation, values, *choices):

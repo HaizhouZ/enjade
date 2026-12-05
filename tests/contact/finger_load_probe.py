@@ -4,7 +4,7 @@ import ctypes as C
 import json
 
 import numpy as np
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 
 
 class Probe(C.Structure):

@@ -14,7 +14,7 @@ sys.path[:0] = ["src", "examples"]
 import franka_cloth as fixture
 import numpy as np
 
-from vertex_lab.model.primitive import ConvexPolyhedron
+from enjade.model.primitive import ConvexPolyhedron
 
 
 def identity(body):

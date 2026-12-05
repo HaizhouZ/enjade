@@ -47,7 +47,7 @@ except AssertionError:
     pass
 else:
     raise AssertionError("Compiler import guard did not reject TileLang")
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 
 gpu.device_properties()
 subprocess.Popen = no_process

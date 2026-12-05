@@ -5,14 +5,14 @@ from cuda.bindings import driver as cuda
 from cutlass import cute
 
 from tests.motosim.dat_fixture import propagation
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as rt
-from vertex_lab.common.fields import Field
-from vertex_lab.contact.runtime import ContactAlgo
-from vertex_lab.contact.data import ContactCandidatesData, ContactHistoryData, DATIterationData, SearchData
-from vertex_lab.contact.runtime_dat import DATRefinementAlgo
-from vertex_lab.model.rigid_data import RigidBodyStateData
-from vertex_lab.solver.data import IntegrationData
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as rt
+from enjade.common.fields import Field
+from enjade.contact.runtime import ContactAlgo
+from enjade.contact.data import ContactCandidatesData, ContactHistoryData, DATIterationData, SearchData
+from enjade.contact.runtime_dat import DATRefinementAlgo
+from enjade.model.rigid_data import RigidBodyStateData
+from enjade.solver.data import IntegrationData
 
 
 def run(worlds, n):

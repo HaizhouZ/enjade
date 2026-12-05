@@ -9,11 +9,11 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.common.fields import Field
-from vertex_lab.model.scene import Model
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common.fields import Field
+from enjade.model.scene import Model
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -29,13 +29,10 @@ def main():
     model = Model.mesh(q, [[0, 1, 2]], pinned=[0, 1, 2, 3], bodies=bodies)
     model.contact.capacity = 256
     sim = Simulation(
-        [model.clone() for _ in range(8)],
-        dt=1 / 120,
-        sweeps=3,
-        gravity=(0, 0, 0),
-        cache_capacity=4096,
-        solver_options=SolverSettings(inner=5, residual_forwarding=True),
-    )
+        model, num_envs=8,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=3, gravity=(0, 0, 0), solver=SolverSettings(inner=5, residual_forwarding=True)),
+    cache_capacity=4096,
+        )
     sim.enable_graph()
     sim.step()
     # All bodies lie over the large triangle's interior, far from its vertices.
@@ -74,9 +71,9 @@ def main():
     cycle_model = Model.mesh([], bodies=bs)
     cycle_model.contact.capacity = 256
     cycle = Simulation(
-        [cycle_model], dt=1 / 120, sweeps=10, gravity=(0, 0, 0), cache_capacity=4096,
-        solver_options=SolverSettings(inner=5, residual_forwarding=True),
-    )
+        cycle_model, cfg=SimulationCfg(dt=1 / 120, sweeps=10, gravity=(0, 0, 0), solver=SolverSettings(inner=5, residual_forwarding=True)),
+    cache_capacity=4096,
+        )
     cycle.enable_graph()
     for _ in range(2):
         cycle.step()
@@ -102,9 +99,9 @@ def main():
         invalid = Model.mesh([], bodies=bs)
         invalid.contact.capacity = capacity
         rejected = Simulation(
-            [invalid], dt=1 / 120, sweeps=1, gravity=(0, 0, 0), cache_capacity=4096,
-            solver_options=SolverSettings(inner=5, residual_forwarding=True),
-        )
+            invalid, cfg=SimulationCfg(dt=1 / 120, sweeps=1, gravity=(0, 0, 0), solver=SolverSettings(inner=5, residual_forwarding=True)),
+        cache_capacity=4096,
+            )
         try:
             rejected.step()
         except RuntimeError as error:

@@ -6,10 +6,10 @@ from pathlib import Path
 import numpy as np
 import cuda.bindings.driver as cuda
 
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model.robot import load_urdf
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as gpu
+from enjade.model.robot import load_urdf
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
 
 def check_frozen_paths():
@@ -55,8 +55,7 @@ def check_urdf_contact():
                 if body.mode == 'dynamic':
                     body.angular_velocity = np.array([0, 2, 0], np.float32)
             simulations.append(Simulation(
-                [model], dt=1/120, sweeps=2,
-                solver_options=SolverSettings(affine_bodies=True, joint_dat=True, inner=5),
+                model, cfg=SimulationCfg(dt=1/120, sweeps=2, solver=SolverSettings(affine_bodies=True, joint_dat=True, inner=5)),
             ))
         maximum, max_rows = 0., 0
         max_joint_error, min_gap = 0., float("inf")

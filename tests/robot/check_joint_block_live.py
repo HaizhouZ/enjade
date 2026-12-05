@@ -11,10 +11,10 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import Simulation
+from enjade.solver.runtime import SolverSettings
+from enjade.model.joints import JointModel
+from enjade.model.scene import cloth
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def scene(worlds=1, mode=True, passes=8):
@@ -29,14 +29,12 @@ def scene(worlds=1, mode=True, passes=8):
     model = model.with_bodies(bodies).with_joints([joint])
     model.contact.capacity = 4096
     sim = Simulation(
-        [model.clone() for _ in range(worlds)],
-        dt=1 / 120,
-        sweeps=5,
-        cache_capacity=8192,
-        solver_options=SolverSettings(
+        model, num_envs=worlds,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=SolverSettings(
             inner=5, affine_bodies=True, joint_dat=mode, dat_max_passes=passes
-        ),
-    )
+        )),
+    cache_capacity=8192,
+        )
     return sim, joint
 
 

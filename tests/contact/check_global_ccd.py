@@ -1,10 +1,10 @@
 """Analytic swept VT, EE and plane cases through the EnJade GPU CCD kernel."""
 
 import numpy as np
-from vertex_lab.contact.global_ccd import bind_sweeps
+from enjade.contact.global_ccd import bind_sweeps
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
 
 
 def check():

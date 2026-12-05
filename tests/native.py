@@ -32,11 +32,11 @@ class DATFixture:
 
 def block_fixture(values, nq, passes):
     """Bind isolated numerical inputs without constructing a robot scene."""
-    from vertex_lab.common import runtime as gpu
-    from vertex_lab.common.fields import Field
-    from vertex_lab.contact.data import ContactCandidatesData, DATIterationData
-    from vertex_lab.model.joint_dat import JointBlockStep
-    from vertex_lab.solver.data import IntegrationData
+    from enjade.common import runtime as gpu
+    from enjade.common.fields import Field
+    from enjade.contact.data import ContactCandidatesData, DATIterationData
+    from enjade.model.joint_dat import JointBlockStep
+    from enjade.solver.data import IntegrationData
 
     block = JointBlockStep()
     block.Raw = values["Raw"]

@@ -6,13 +6,13 @@ import json
 import sys
 from pathlib import Path
 
-from vertex_lab.model.data import BodyPhase
+from enjade.model.data import BodyPhase
 
 sys.path[:0] = ["src", "tests/body", "tests/performance"]
 import numpy as np
 from check_rigid import make_scene
 
-from vertex_lab.model.body_model import rotation
+from enjade.model.body_model import rotation
 
 
 def skew(r):
@@ -31,10 +31,10 @@ def main():
     if args.primitive:
         from check_rigid import box
 
-        from vertex_lab.model.scene import cloth
-        from vertex_lab.model.primitive import Primitive
-        from vertex_lab.solver.runtime import SolverSettings
-        from vertex_lab.solver.runtime import Simulation
+        from enjade.model.scene import cloth
+        from enjade.model.primitive import Primitive
+        from enjade.solver.runtime import SolverSettings
+        from enjade.solver.runtime import Simulation, SimulationCfg
 
         model = cloth(3, height=2.0, ground=False)
         model.data.particle_flags[:] = 0
@@ -43,9 +43,9 @@ def main():
         for body in bodies:
             body.primitives = [Primitive.sphere(0.02)]
         sim = Simulation(
-            [model.with_bodies(bodies)], dt=1 / 120, sweeps=3, cache_capacity=4096,
-            solver_options=SolverSettings(inner=5),
-        )
+            model.with_bodies(bodies), cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=SolverSettings(inner=5)),
+        cache_capacity=4096,
+            )
     else:
         sim = make_scene()
     batch = sim.runtime_batches[0]

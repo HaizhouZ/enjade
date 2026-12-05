@@ -3,7 +3,7 @@
 import numpy as np
 from scipy.sparse import save_npz
 from run_bulk_inverse import matrix
-from vertex_lab.common.fields import Field
+from enjade.common.fields import Field
 
 
 def capture(s, out):
@@ -156,7 +156,7 @@ def replay_contact_history(s, gpu, rows, ids, *, accepted_increment=False):
 
 def probe_tangent(dat, model, out, frame, outer):
     """Apply native point DAT to copies of the scalar step and published factors."""
-    from vertex_lab.aot.dispatch import programs
+    from enjade.aot.dispatch import programs
     from shared_scenes import gpu
 
     ns = model.soft_vertex_count

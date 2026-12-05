@@ -10,17 +10,17 @@ import sys
 sys.path.insert(0, "src")
 import numpy as np
 
-from vertex_lab.common import runtime as rt
-from vertex_lab.common.fields import Field
+from enjade.common import runtime as rt
+from enjade.common.fields import Field
 
 sys.path.append("tests/body")
 from check_rigid import box
 from contact_response_reference import response_inputs
 
-from vertex_lab.model.scene import cloth
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import cloth
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 analytic = bool(os.getenv("ANALYTIC"))
 area = bool(os.getenv("AREA"))
@@ -35,8 +35,8 @@ if analytic:
     ]
 m = m.with_bodies([body])
 m.contact.reference_area = 1e-4 if area else 0
-s = Simulation([m], sweeps=3, cache_capacity=4096,
-               solver_options=SolverSettings(inner=5, residual_forwarding=True))
+s = Simulation(m, cfg=SimulationCfg(sweeps=3, solver=SolverSettings(inner=5, residual_forwarding=True)), cache_capacity=4096,
+               )
 b = s.solvers[0]
 dual = b
 slots = b.contact

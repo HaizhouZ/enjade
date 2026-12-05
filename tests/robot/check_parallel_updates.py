@@ -3,16 +3,16 @@
 # ruff: noqa: E402
 import sys
 
-from vertex_lab.model.data import BodyPhase, TransitionPhase
+from enjade.model.data import BodyPhase, TransitionPhase
 
 sys.path[:0] = ["src", "tests/robot"]
 
 import numpy as np
 from check_gripper import model as gripper
 
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import cloth
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -20,8 +20,8 @@ def main():
     model = cloth(3, height=1.0, ground=False)
     model = model.with_bodies(robot.bodies).with_joints(robot.joints)
     model.contact.capacity = 2048
-    sim = Simulation([model], dt=1 / 120, sweeps=3, cache_capacity=4096,
-                     solver_options=SolverSettings(inner=5))
+    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=SolverSettings(inner=5)), cache_capacity=4096,
+                     )
     batch = sim.runtime_batches[0]
     owner = sim.solvers[0]
     bodies = owner.body_transition

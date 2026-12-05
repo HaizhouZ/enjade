@@ -1,9 +1,9 @@
 [build-system]
-requires = ["scikit-build-core>=0.11,<0.12", "nvidia-cutlass-dsl==4.6.1"]
+requires = ["scikit-build-core>=0.11,<0.12", "nvidia-cutlass-dsl==4.6.1", "numpy>=1.23.5", "cuda-bindings>=13,<14"]
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "vertex-lab"
+name = "enjade"
 version = "0.1.0"
 description = "Precompiled GPU BSR+PCG simulator with dual-state DAT"
 readme = "README.md"
@@ -15,8 +15,9 @@ dependencies = ["numpy>=1.23.5", "nvidia-cutlass-dsl==4.6.1", "cuda-bindings>=13
 build-kernels = ["nvidia-cutlass-dsl==4.6.1"]
 profiling = ["nvidia-nvtx>=12"]
 viewer = ["viser>=1.0,<2"]
-test = ["scipy>=1.10"]
+test = ["scipy>=1.10", "pytest>=8"]
 dev = ["build>=1", "ruff>=0.9"]
+docs = ["sphinx>=8,<9"]
 robot = ["trimesh>=4", "yourdfpy>=0.0.60,<0.1"]
 render = ["Pillow>=10"]
 
@@ -24,7 +25,7 @@ render = ["Pillow>=10"]
 cmake.version = ">=3.27"
 ninja.version = ">=1.11"
 build-dir = "build/cmake"
-wheel.packages = ["src/vertex_lab"]
+wheel.packages = ["src/enjade"]
 wheel.py-api = "py3"
 wheel.exclude = ["**/__pycache__/**"]
 wheel.license-files = ["LICENSE", "THIRD_PARTY.md", "licenses/*.txt"]
@@ -36,3 +37,8 @@ mypy_path = ["build/native/types", "src"]
 [tool.pyright]
 stubPath = "build/native/types"
 extraPaths = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests/performance", "tests/body", "tests/grasp"]
+python_files = ["test_*.py", "*_test.py", "check_public_api.py", "check_contact_compliance.py", "check_cloth_galerkin.py", "check_pinned_pcg.py"]

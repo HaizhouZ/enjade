@@ -14,9 +14,9 @@ sys.path[:0] = [
 ]
 from check_rigid import box  # noqa: E402
 
-from vertex_lab.model.materials import AffineMaterial  # noqa: E402
-from vertex_lab.model.scene import Model, cloth  # noqa: E402
-from vertex_lab.solver.runtime import Simulation, SolverSettings  # noqa: E402
+from enjade.model.materials import AffineMaterial  # noqa: E402
+from enjade.model.scene import Model, cloth  # noqa: E402
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg  # noqa: E402
 
 
 class AffineMaterialChecks(unittest.TestCase):
@@ -80,7 +80,7 @@ class AffineMaterialChecks(unittest.TestCase):
             cm.save(path)
             loaded = Model.load(path)
         self.assertEqual(loaded.bodies[0].to_dict(), cm.bodies[0].to_dict())
-        simulation = Simulation([model], solver_options=SolverSettings(affine_bodies=True))
+        simulation = Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=True)))
         parameters = simulation.runtime_batches[0].rigid_data.parameters.numpy()
         self.assertEqual(float(parameters[0, 0, 10]), 1234)
 

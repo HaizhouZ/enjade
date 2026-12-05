@@ -11,7 +11,7 @@ import trimesh
 from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model.body_model import rotation
+from enjade.model.body_model import rotation
 
 
 def main():

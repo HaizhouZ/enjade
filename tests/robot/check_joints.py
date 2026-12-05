@@ -10,13 +10,13 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as rt
-from vertex_lab.model.data import JointPhase
-from vertex_lab.model.rigid_data import RigidBodyStateData
-from vertex_lab.solver.data import AssemblyData, IntegrationData
-from vertex_lab.model.joint_state import JointAlgo
-from vertex_lab.model.joints import JointModel
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as rt
+from enjade.model.data import JointPhase
+from enjade.model.rigid_data import RigidBodyStateData
+from enjade.solver.data import AssemblyData, IntegrationData
+from enjade.model.joint_state import JointAlgo
+from enjade.model.joints import JointModel
 
 
 def reference_residual(joint, pose):

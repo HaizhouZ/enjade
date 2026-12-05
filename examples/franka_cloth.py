@@ -13,13 +13,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
-from vertex_lab.model.robot import load_urdf
-from vertex_lab.model.scene import ContactSettings
-from vertex_lab.model.cloth import rectangular_cloth_mesh
-from vertex_lab.model.materials import ShellMaterial
-from vertex_lab.model.modeling import SceneBuilder
-from vertex_lab.model.body_model import rotation
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.model.scene import ContactSettings
+from enjade.model.cloth import rectangular_cloth_mesh
+from enjade.model.materials import ShellMaterial
+from enjade import ClothCfg, PlaneCfg, SceneCfg, TriangleMeshCfg, URDFCfg
+from enjade.model.body_model import rotation
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
 ASSET = Path(__file__).with_name("assets") / "panda" / "panda.urdf"
 MATERIAL_CONFIG = Path(__file__).resolve().parents[1] / "configs/franka/cloth.json"
@@ -85,7 +84,7 @@ def targets(time):
 
 def trajectory():
     """Upload seven keyframes once; interpolation and feedback run on device."""
-    from vertex_lab.model.trajectory import JointTrajectory
+    from enjade.model.trajectory import JointTrajectory
 
     times = [0.0, 0.2, 0.8, 1.2, 1.5, HOLD_BEGIN, DURATION]
     values = [
@@ -103,43 +102,35 @@ def trajectory():
     return JointTrajectory(times, values, gravity_compensation=True)
 
 
-from vertex_lab.model.mesh import sum_value
+from enjade.model.mesh import sum_value
 
 
 def build(grid=41, rest_exclusion=0.001, *, material=None, normal_form=None):
     """All inputs SI; arm and finger masses/inertias come from the derived URDF."""
-    robot = load_urdf(
-        ASSET,
-        joint_positions=dict(zip(JOINT_NAMES, targets(0))),
-        stiffness=1e6,
-    )
     q, tri = rectangular_cloth_mesh((0.20, -0.18025, 0.0005), n=grid, size=0.37)
     if material is None:
         material = ShellMaterial(**json.loads(MATERIAL_CONFIG.read_text())["material"])
-    soft = (
-        SceneBuilder()
-        .add_shell_material("cloth", **material.to_dict())
-        .add_mesh("cloth_mesh", q, tri)
-        .add_shell_object("cloth", "cloth_mesh", "cloth")
-        .add_plane("ground")
-        .build(
-            contact=ContactSettings(
-                normal_form=normal_form if normal_form is not None else ContactSettings().normal_form,
-                radius=0.0005,
-                margin=0.001,
-                friction=1.6,
-                plane_friction=0.7,
-                stiffness=1600,
-                beta=1000,
-                damping=0,
-                plane_damping=0,
-                rest_exclusion=rest_exclusion,
-                capacity=0,
-            ),
-            name="franka_cloth",
-        )
-    )
-    model = robot.to_model(soft)
+    model = SceneCfg(
+        robot=URDFCfg(path=ASSET, joint_positions=dict(zip(JOINT_NAMES, targets(0))), stiffness=1e6),
+        cloth={"cloth": ClothCfg(
+            geometry=TriangleMeshCfg(vertices=q, faces=tri), material=material,
+        )},
+        planes={"ground": PlaneCfg()},
+        contact=ContactSettings(
+            normal_form=normal_form if normal_form is not None else ContactSettings().normal_form,
+            radius=0.0005,
+            margin=0.001,
+            friction=1.6,
+            plane_friction=0.7,
+            stiffness=1600,
+            beta=1000,
+            damping=0,
+            plane_damping=0,
+            rest_exclusion=rest_exclusion,
+            capacity=0,
+        ),
+        name="franka_cloth",
+    ).to_model()
     for i, joint in enumerate(model.joints):
         joint.target = float(targets(0)[i])
         joint.kp, joint.kd = (800.0, 40.0) if i < 7 else (1000.0, 18.8)
@@ -150,7 +141,7 @@ def build(grid=41, rest_exclusion=0.001, *, material=None, normal_form=None):
         rest_exclusion_m=rest_exclusion,
         cloth_vertices=len(q),
         cloth_size_m=0.37,
-        cloth_mass_kg=sum_value(soft.data.particle_mass),
+        cloth_mass_kg=sum_value(model.data.particle_mass),
         material=material.to_dict(),
         areal_density_kg_m2=material.areal_density,
         membrane_N_m=material.membrane_modulus,
@@ -159,11 +150,11 @@ def build(grid=41, rest_exclusion=0.001, *, material=None, normal_form=None):
         membrane_damping_time_s=material.membrane_damping_time,
         poisson=material.poisson,
         finger_ids=[
-            robot.body_ids["panda_leftfinger"],
-            robot.body_ids["panda_rightfinger"],
+            model.body_id("panda_leftfinger"),
+            model.body_id("panda_rightfinger"),
         ],
         joint_names=JOINT_NAMES,
-        body_ids=robot.body_ids,
+        body_ids={name: model.body_id(name) for name in model.body_names},
         duration=DURATION,
         hold_begin=HOLD_BEGIN,
         urdf=str(ASSET),
@@ -263,16 +254,14 @@ def main():
     m.save(out / "model.npz")
     (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
     sim = Simulation(
-        [m],
-        dt=a.dt,
-        sweeps=a.outer,
-        cache_capacity=a.cache_capacity,
-        cache_slack=a.cache_slack,
-        solver_options=SolverSettings(
+        m,
+        cfg=SimulationCfg(dt=a.dt, sweeps=a.outer, solver=SolverSettings(
             inner=a.inner,
             residual_forwarding=not a.no_rf,
-        ),
-    )
+        )),
+    cache_capacity=a.cache_capacity,
+        cache_slack=a.cache_slack,
+        )
     run = sim.capture_run(controller=trajectory(), record=frames)
     run.launch(frames)
     status = run.result()

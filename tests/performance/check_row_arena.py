@@ -9,8 +9,8 @@ import cutlass
 from cutlass import cute
 
 from cutlass.cute import jit
-from vertex_lab.assembly.bsr.runtime import arena_release, arena_take
-from vertex_lab.common import runtime as gpu
+from enjade.assembly.bsr.runtime import arena_release, arena_take
+from enjade.common import runtime as gpu
 
 
 def allocator_program():

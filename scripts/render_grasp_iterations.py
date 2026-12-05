@@ -70,14 +70,14 @@ def render(case, frame, width=620, height=440, zoom=False):
     draw.text(
         (14, 5),
         case["summary"].get(
-            "display_label", f"{case['sweeps']} iterations / substep | trial {trial}"
+            "display_label", f"{case['sweeps']} iterations / step | trial {trial}"
         ),
         font=font(18),
         fill="white",
     )
     draw.text(
         (14, 31),
-        f"{case['summary']['substeps']} substeps/frame | frame {actual:03d} / 204",
+        f"frame {actual:03d} / 204",
         font=font(13),
         fill="#c3d8e8",
     )
@@ -130,7 +130,6 @@ def assess(case):
     return dict(
         run_id=case["run_id"],
         sweeps=case["sweeps"],
-        substeps=case["summary"]["substeps"],
         completed_frames=len(rows),
         tracked_patch_vertices=int(patch.sum()),
         min_hold_patch_median_z_mm=min_hold,
@@ -223,7 +222,6 @@ def main():
     diagnostic_plot(cases, args.root, args.prefix)
     report = dict(
         frame_dt=1 / 120,
-        substeps=sorted({c["summary"]["substeps"] for c in all_cases}),
         visual_criterion="Complete 204 frames; fixed initial cloth patch |x-.22|<=.01, |y+.175|<=.01 m has median z>=50 mm in every hold frame 156..204. This is a visual lift criterion, not a collision/physical validity certificate.",
         cases=assessments,
     )

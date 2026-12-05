@@ -167,3 +167,25 @@ GPU 准备按原始 uint32 位字典序去重，代表为原始最小元素号�
 `SolverSettings(coarse_modes=k, pd_cloth=False)` 将每个标量布模态沿三个坐标方向展开，粗系统维度为 `3*k`。`pd_cloth=True` 同时切换膜和弯曲材料。固定点和非布点的粗位移为零，刚体仍参与余量求解。启用 PD 时，具有面内弹性的膜要求正剪切系数。两项选项独立，适用于非 MPM 的三角布壳及其耦合刚体。
 
 初始化在设备端去重三角形边，在自由布点上组装图拉普拉斯的主子矩阵，使用 cuSOLVER 求最小的 k 个特征对。当前求谱临时矩阵的元素数是自由布点数的平方。只保留标量基。网格拓扑与固定标志相同且已有足够多模态时，同一个仿真内的材料切换、同模型多世界与 reset 复用该基。每轮用 cuBLAS 和 cuSOLVER 形成并分解完整粗矩阵。CuTe 原生 AOT、稠密库调用和 PCG 一同进入 CUDA Graph。
+
+### Prescribed cloth vertices
+
+The unknown is a correction to the current trial. Prescribed vertex corrections
+are zero. Evaluate material and contact terms at the prescribed motion, retaining
+their contributions to free vertices. Before PCG, publish the projected system
+`P A P, P b`, where P masks prescribed coordinates. Both orientations of an
+off-diagonal BSR block share storage. Keep the sparsity pattern for reuse and
+clear the numeric block once. Apply the same mask to forwarded directions and
+Galerkin corrections. Reassemble released vertices on the next solve.
+Check live pinning and release with `python -m pytest tests/performance/check_pinned_pcg.py`.
+
+### Optional friction predictor and cloth correction
+
+With PDAS enabled, cache the recovered force before Coulomb projection.
+For a matching deformable contact, express its tangential part in the current
+frame. If the norm of that force minus tangential displacement divided by
+mean tangential compliance exceeds the current Coulomb radius, set the radial
+slack to zero for this linearization. Retain the normal law and final disk
+projection. Reset validity at step start and invalidate mesh slots before
+recovery. The optional Galerkin solve remains independent and runs every
+outer iteration. Defaults disable both options.

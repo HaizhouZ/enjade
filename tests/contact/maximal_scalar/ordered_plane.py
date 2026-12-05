@@ -2,8 +2,8 @@
 import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
-from vertex_lab.common.fields import Field
-from vertex_lab.common.views import view
+from enjade.common.fields import Field
+from enjade.common.views import view
 from surface_gap_vertex import _complete_plane
 
 

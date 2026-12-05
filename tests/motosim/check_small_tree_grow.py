@@ -6,12 +6,12 @@ import sys
 sys.path.insert(0, "src")
 import numpy as np
 
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.contact.data import SearchData
-from vertex_lab.contact.runtime_dat import SearchTreeAlgo
-from vertex_lab.solver.data import IntegrationData
-from vertex_lab.common import runtime as rt
-from vertex_lab.common.fields import Field
+from enjade.aot.dispatch import programs
+from enjade.contact.data import SearchData
+from enjade.contact.runtime_dat import SearchTreeAlgo
+from enjade.solver.data import IntegrationData
+from enjade.common import runtime as rt
+from enjade.common.fields import Field
 
 
 def main():

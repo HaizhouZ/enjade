@@ -4,8 +4,8 @@ import numpy as np
 import cuda.bindings.driver as cuda
 from cutlass import cute
 
-from vertex_lab.common import runtime as rt
-from vertex_lab.common.fields import Field
+from enjade.common import runtime as rt
+from enjade.common.fields import Field
 
 
 def check_plane(programs, worlds, bodies, planes):

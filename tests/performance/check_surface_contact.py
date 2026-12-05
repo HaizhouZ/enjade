@@ -4,21 +4,21 @@
 import sys
 
 sys.path[:0] = ["src"]
-from vertex_lab.aot.dispatch import programs
+from enjade.aot.dispatch import programs
 
 sys.path.insert(0, ".")
 import numpy as np
 from cuda.bindings import driver as cuda
 from cutlass import cute
 
-from vertex_lab.common import runtime as rt
-from vertex_lab.common.fields import Field
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import World
-from vertex_lab.solver.data import IntegrationData
-from vertex_lab.model.data import TransitionPhase
-from vertex_lab.contact.data import SearchData
-from vertex_lab.contact.runtime_dat import SearchCoverageAlgo
+from enjade.common import runtime as rt
+from enjade.common.fields import Field
+from enjade.model.scene import Model
+from enjade.solver.runtime import World
+from enjade.solver.data import IntegrationData
+from enjade.model.data import TransitionPhase
+from enjade.contact.data import SearchData
+from enjade.contact.runtime_dat import SearchCoverageAlgo
 
 q = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0.2, 0.2, 0.2]], np.float32)
 tets = [[0, 2, 1, 4], [0, 1, 3, 4], [0, 3, 2, 4], [1, 2, 3, 4]]

@@ -9,17 +9,17 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent))
 from check_rigid import make_scene
 
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
 
 def main():
     model = make_scene().worlds[0].model
     sim = Simulation(
-        [model], dt=1 / 120, sweeps=5, cache_capacity=4096,
-        solver_options=SolverSettings(
+        model, cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=SolverSettings(
             inner=10, residual_forwarding=True, affine_bodies=True, linesearch=True
-        ),
-    )
+        )),
+    cache_capacity=4096,
+        )
     owner = sim.solvers[0]
     body, pcg = owner.rigid_data, owner.pcg
     initial = body.committed.numpy().copy()

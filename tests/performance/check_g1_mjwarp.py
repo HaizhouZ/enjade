@@ -13,12 +13,12 @@ import mujoco_warp as mjw
 import numpy as np
 import warp as wp
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.robot import load_urdf
-from vertex_lab.solver.runtime import Simulation
+from enjade.solver.runtime import SolverSettings
+from enjade.common import runtime as gpu
+from enjade.model.body_model import rotation
+from enjade.model.joints import JointModel
+from enjade.model.robot import load_urdf
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def model_inputs(source, output, dt, speed):
@@ -133,7 +133,7 @@ def main():
         # Diagnostic inertial-equivalent model; contact is disabled.
         import trimesh
 
-        from vertex_lab.model.scene import Model
+        from enjade.model.scene import Model
 
         shape = trimesh.creation.box(extents=[0.001] * 3)
         for body in model.bodies:
@@ -161,11 +161,8 @@ def main():
     reference.opt.integrator = mujoco.mjtIntegrator.mjINT_EULER
     reference.opt.timestep = a.dt
     sim = Simulation(
-        [model.clone() for _ in range(a.worlds)],
-        dt=a.dt,
-        sweeps=a.outer,
-        gravity=(0, 0, 0),
-        solver_options=SolverSettings(inner=a.inner, residual_forwarding=not a.no_rf),
+        model, num_envs=a.worlds,
+        cfg=SimulationCfg(dt=a.dt, sweeps=a.outer, gravity=(0, 0, 0), solver=SolverSettings(inner=a.inner, residual_forwarding=not a.no_rf)),
         batch_execution="concurrent" if a.concurrent else "serial",
     )
     run = sim.capture_run(record=a.frames if a.worlds == 1 else 0)
@@ -243,9 +240,9 @@ def main():
         mjwarp_euler_cpu_difference_rad=float(
             abs(warp_q[0, order] - euler_q[-1]).max()
         ),
-        reference_integrator="MuJoCo CPU RK4, ten substeps per output frame",
+        reference_integrator="MuJoCo CPU RK4, ten integration steps per output frame",
         scope="fixed base, no collisions, zero gravity, same URDF inertia, passive joints",
-        timing="single GPU graph run including recording on VertexLab W1; no host stepping",
+        timing="single GPU graph run including recording on EnJade W1; no host stepping",
     )
     if run.records:
         result["max_recorded_joint_translation_error_m"] = float(

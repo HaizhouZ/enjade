@@ -11,10 +11,10 @@ from pathlib import Path
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.joints import JointModel
+from enjade.model.scene import Model
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def make_box(center, size, mass):
@@ -83,12 +83,11 @@ def main():
     a = ap.parse_args()
     m = model()
     sim = Simulation(
-        [m.clone() for _ in range(a.worlds)],
-        dt=1 / 120,
-        sweeps=20,
+        m, num_envs=a.worlds,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=20),
         cache_capacity=16384,
     )
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     sim.enable_graph()
     poses = []
     errors = []

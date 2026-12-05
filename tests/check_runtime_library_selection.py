@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from vertex_lab.aot import library
+from enjade.aot import library
 
 
 def test_runtime_selection():
@@ -18,7 +18,7 @@ def test_runtime_selection():
         binary.write_bytes(content)
         entry = {"file": binary.name, "sha256": hashlib.sha256(content).hexdigest()}
         (support / "manifest.json").write_text(json.dumps({"kernels": {"runtime": entry}}))
-        with patch("vertex_lab.aot.dispatch.artifact_directory", return_value=support) as directory, \
+        with patch("enjade.aot.dispatch.artifact_directory", return_value=support) as directory, \
              patch.object(library.ctypes, "CDLL", side_effect=lambda path, mode: path):
             library.load_runtime.cache_clear()
             assert library.load_runtime() == [str(binary.resolve())]

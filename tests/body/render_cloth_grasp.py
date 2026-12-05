@@ -13,7 +13,7 @@ import render_grasp_iterations as renderer
 from grasp_input import sha256
 from PIL import Image, ImageDraw
 
-from vertex_lab.model.scene import Model
+from enjade.model.scene import Model
 
 
 def main():
@@ -39,7 +39,7 @@ def main():
         group=group,
         run_id=model.name,
         sweeps=20,
-        summary=dict(substeps=1),
+        summary={},
         metrics=[dict(row, negative_tets=0) for row in report["rows"]],
     )
     width, height = 720, 640

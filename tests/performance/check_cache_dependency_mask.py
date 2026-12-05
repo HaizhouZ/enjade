@@ -2,10 +2,10 @@
 
 import numpy as np
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.contact.data import ContactHistoryData, SearchData
-from vertex_lab.contact.runtime_dat import SearchCoverageAlgo
-from vertex_lab.solver.data import IntegrationData
+from enjade.common import runtime as gpu
+from enjade.contact.data import ContactHistoryData, SearchData
+from enjade.contact.runtime_dat import SearchCoverageAlgo
+from enjade.solver.data import IntegrationData
 
 
 def main():

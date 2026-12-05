@@ -5,7 +5,7 @@ import numpy as np
 import cuda.bindings.driver as cuda
 from cutlass import cute
 from scipy.spatial.transform import Rotation
-from vertex_lab.common import runtime as rt
+from enjade.common import runtime as rt
 
 
 @dataclass

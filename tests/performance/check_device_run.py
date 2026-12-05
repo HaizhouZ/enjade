@@ -14,12 +14,12 @@ sys.path[:0] = ["src", "examples"]
 import franka_cloth as fixture
 import numpy as np
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model.trajectory import JointTrajectory, RecordedJointTrajectory
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.dual_state_step import DualStateSolve
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common import runtime as gpu
+from enjade.model.trajectory import JointTrajectory, RecordedJointTrajectory
+from enjade.model.scene import cloth
+from enjade.solver.dual_state_step import DualStateSolve
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def forbidden(*args, **kwargs):
@@ -44,7 +44,7 @@ def sealed_launch(run, steps):
 
 
 def check_lifecycle():
-    sim = Simulation([cloth(5, height=2, ground=False)], sweeps=2, cache_capacity=4096)
+    sim = Simulation(cloth(5, height=2, ground=False), cfg=SimulationCfg(sweeps=2), cache_capacity=4096)
     original = sim.worlds[0].positions()
     run = sim.capture_run(record=8)
     np.testing.assert_array_equal(original, sim.worlds[0].positions())
@@ -95,12 +95,12 @@ def check_lifecycle():
 
 def check_counted_sweeps_reset():
     model = cloth(5, height=2, ground=False)
-    reference = Simulation([model.clone()], sweeps=4, substeps=2, cache_capacity=4096)
+    reference = Simulation(model.clone(), cfg=SimulationCfg(sweeps=4), cache_capacity=4096)
     expected = []
     for _ in range(3):
         reference.step()  # Eager path explicitly dispatches each outer sweep.
         expected.append((reference.worlds[0].positions(), reference.worlds[0].velocities()))
-    sim = Simulation([model.clone()], sweeps=4, substeps=2, cache_capacity=4096)
+    sim = Simulation(model.clone(), cfg=SimulationCfg(sweeps=4), cache_capacity=4096)
     for attempt in range(2):
         if attempt:
             sim.reset()
@@ -122,7 +122,7 @@ def check_counted_sweeps_reset():
         run = sim.capture_run(record=3)
         sealed_launch(run, 1)
         assert run.result() == dict(completed=1, remaining=0, error=0, failed_frame=0)
-        np.testing.assert_array_equal(marks.numpy(), [0] * 7 + [1, -1])
+        np.testing.assert_array_equal(marks.numpy(), [0] * 3 + [1] + [-1] * 5)
         for actual, target in zip((sim.worlds[0].positions(), sim.worlds[0].velocities()), expected[0]):
             np.testing.assert_allclose(actual, target, rtol=1e-5, atol=1e-6)
         sealed_launch(run, 2)
@@ -135,7 +135,7 @@ def check_counted_sweeps_reset():
 def check_nested_worlds():
     model = cloth(5, height=2, ground=False)
     reference = Simulation(
-        [model.clone(), model.clone()], sweeps=3, substeps=2, cache_capacity=4096
+        model, num_envs=2, cfg=SimulationCfg(sweeps=3), cache_capacity=4096
     )
     reference.enable_graph()
     for _ in range(5):
@@ -143,9 +143,8 @@ def check_nested_worlds():
     expected = [w.positions() for w in reference.worlds]
     for execution in ("serial", "concurrent"):
         sim = Simulation(
-            [model.clone(), model.clone()],
-            sweeps=3,
-            substeps=2,
+            model, num_envs=2,
+            cfg=SimulationCfg(sweeps=3),
             batch_execution=execution,
             cache_capacity=4096,
         )
@@ -156,10 +155,11 @@ def check_nested_worlds():
         with gpu.stream(consumer):
             sealed_launch(run, 3)
         assert run.result()["completed"] == 5
+        assert sim.time == 5 * sim.dt
         for world, q in zip(sim.worlds, expected):
             np.testing.assert_array_equal(world.positions(), q)
     print(
-        "PASS nested outer loops, independent worlds, substeps and launch streams",
+        "PASS nested outer loops, independent worlds and launch streams",
         flush=True,
     )
 
@@ -262,8 +262,8 @@ def check_controller(sim, model):
 
 def check_franka(output):
     model, metadata = fixture.build(45)
-    sim = Simulation([model], dt=1 / 120, sweeps=20)
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 120, sweeps=20))
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     check_controller(sim, model)
     run = sim.capture_run(controller=fixture.trajectory(), record=420)
     sealed_launch(run, 420)

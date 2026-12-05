@@ -1,17 +1,17 @@
 """Independent line-search choices and multiworld captured motion/reset."""
 import json
 import numpy as np
-from vertex_lab.solver.runtime import Simulation, SolverSettings
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model.scene import cloth
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+from enjade.common import runtime as gpu
+from enjade.model.scene import cloth
 
 
 def check_choices():
     model = cloth(5, height=0.03, pinned=False)
     model.contact.capacity = 256
     sim = Simulation(
-        [model.clone() for _ in range(8)],
-        solver_options=SolverSettings(linesearch=True),
+        model, num_envs=8,
+        cfg=SimulationCfg(solver=SolverSettings(linesearch=True)),
         batch_execution="concurrent",
     )
     wanted = (1.0, 0.5, 0.25, 0.0) * 2
@@ -53,12 +53,12 @@ def check_choices():
 
 def execute(models, options, frames, concurrent):
     sim = Simulation(
-        [model.clone() for model in models],
-        dt=1 / 120,
-        sweeps=5,
-        solver_options=SolverSettings(**options) if isinstance(options, dict) else options,
+        models[0], num_envs=len(models),
+        cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=SolverSettings(**options) if isinstance(options, dict) else options),
         batch_execution="concurrent" if concurrent else "serial",
     )
+    for i, item in enumerate(models[1:], 1):
+        sim.replace_world(i, item, None, None)
     assert len(sim.runtime_batches) == len(models)
     runs = []
     for repeat in range(2):
@@ -128,8 +128,8 @@ def check_motion(affine):
 
 
 def check_limits():
-    from vertex_lab.model.scene import Model
-    from vertex_lab.model.joints import JointModel
+    from enjade.model.scene import Model
+    from enjade.model.joints import JointModel
     from tests.body.check_rigid import box
 
     for count in (1, 31):
@@ -137,7 +137,7 @@ def check_limits():
         if count > 1:
             model = model.with_joints([JointModel(i-1, i, "revolute") for i in range(1, count)])
         try:
-            Simulation([model], solver_options=SolverSettings(affine_bodies=True, joint_dat=True))
+            Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=True, joint_dat=True)))
         except ValueError as error:
             assert ("requires rigid bodies with joints" if count == 1 else "2–30-body") in str(error), error
         else:

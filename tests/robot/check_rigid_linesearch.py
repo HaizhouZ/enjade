@@ -3,17 +3,17 @@
 # ruff: noqa: E402
 import sys
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.model.data import TransitionPhase
+from enjade.solver.runtime import SolverSettings
+from enjade.model.data import TransitionPhase
 
 sys.path.insert(0, "src")
 import numpy as np
 
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.scene import Model
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.body_model import BodyModel
+from enjade.model.joints import JointModel
+from enjade.model.scene import Model
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def simulation():
@@ -36,7 +36,7 @@ def simulation():
     model.planes = np.array([[0, 0, 1, 0]], np.float32)
     model.contact.self_contact = False
     model.contact.capacity = 128
-    return Simulation([model], dt=0.05, sweeps=5, solver_options=SolverSettings(linesearch=True))
+    return Simulation(model, cfg=SimulationCfg(dt=0.05, sweeps=5, solver=SolverSettings(linesearch=True)))
 
 
 def audit(effort):

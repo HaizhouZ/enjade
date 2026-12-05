@@ -9,8 +9,8 @@ import cuda.bindings.driver as cuda
 from cutlass import cute
 
 from tests.body.check_affine_system import joint_reference
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model.affine import joint_work_correction
+from enjade.common import runtime as gpu
+from enjade.model.affine import joint_work_correction
 
 
 def program(directional=False):

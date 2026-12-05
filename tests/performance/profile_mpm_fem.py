@@ -18,12 +18,12 @@ import numpy as np
 import trimesh
 from profile_scenes import capture_operations
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.packing import snapshot_storages
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.scene import ContactSettings, Model
-from vertex_lab.solver.runtime import Simulation
+from enjade.solver.runtime import SolverSettings
+from enjade.common import runtime as gpu
+from enjade.common.packing import snapshot_storages
+from enjade.model.body_model import BodyModel
+from enjade.model.scene import ContactSettings, Model
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def fem_scene(nodes, pinned):
@@ -64,12 +64,10 @@ def fem_scene(nodes, pinned):
         ),
     )
     simulation = Simulation(
-        [model],
-        dt=1 / 240,
-        sweeps=20,
-        cache_capacity=131072,
-        solver_options=SolverSettings(inner=5, residual_forwarding=False),
-    )
+        model,
+        cfg=SimulationCfg(dt=1 / 240, sweeps=20, solver=SolverSettings(inner=5, residual_forwarding=False)),
+    cache_capacity=131072,
+        )
     pcg = simulation.solvers[0].pcg
     return simulation, pcg
 

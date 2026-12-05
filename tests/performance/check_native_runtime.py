@@ -28,9 +28,9 @@ sys.meta_path.insert(0, NoFramework())
 import numpy as np
 from cutlass import cute
 
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.solver.runtime import Simulation
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as gpu
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 properties = gpu.device_properties()
 assert properties.max_threads_per_block > 0
@@ -237,8 +237,8 @@ from examples.franka_cloth import build
 for worlds, concurrent in ((1, False), (3, True)):
     model, _ = build(15)
     sim = Simulation(
-        [model.clone() for _ in range(worlds)],
-        sweeps=2,
+        model, num_envs=worlds,
+        cfg=SimulationCfg(sweeps=2),
         batch_execution="concurrent" if concurrent else "serial",
     )
     before = [w.positions() for w in sim.worlds]

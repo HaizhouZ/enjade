@@ -6,9 +6,9 @@ import numpy as np
 from cuda.bindings import driver as cuda
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src'))
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
 
 
 def main():

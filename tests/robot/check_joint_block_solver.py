@@ -4,8 +4,8 @@ from pathlib import Path
 
 import numpy as np
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
 from tests.native import block_fixture
 
 
@@ -224,7 +224,7 @@ def check_graph_gate():
 
 def check_failed_publication():
     """An error in one world must leave its rigid anchor untouched."""
-    from vertex_lab.model.rigid_data import RigidBodyStateData
+    from enjade.model.rigid_data import RigidBodyStateData
 
     values = packed(np.array([[1.0, -1.0, 0.0]]) * 1e-3,
                     np.array([0.2]) * 1e-3, 2, worlds=4)

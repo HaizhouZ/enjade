@@ -11,8 +11,8 @@ from pathlib import Path
 import numpy as np
 from check_chain import model
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -30,8 +30,8 @@ def main():
     j.kp = 0
     j.kd = 0.02
     j.target_velocity = 5
-    sim = Simulation([m], dt=1 / 120, sweeps=20, gravity=(0, 0, 0), cache_capacity=4096,
-                     solver_options=SolverSettings(inner=args.inner, residual_forwarding=True))
+    sim = Simulation(m, cfg=SimulationCfg(dt=1 / 120, sweeps=20, gravity=(0, 0, 0), solver=SolverSettings(inner=args.inner, residual_forwarding=True)), cache_capacity=4096,
+                     )
     sim.enable_graph()
     w = sim.worlds[0]
     initial = np.average(

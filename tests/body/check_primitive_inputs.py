@@ -11,10 +11,10 @@ import numpy as np
 from check_primitive_geometry import hull
 from check_rigid import box
 
-from vertex_lab.model.body_model import BodyModel, rotation
-from vertex_lab.model.scene import Model
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.model.robot import load_urdf
+from enjade.model.body_model import BodyModel, rotation
+from enjade.model.scene import Model
+from enjade.model.primitive import Primitive
+from enjade.model.robot import load_urdf
 
 
 def main():

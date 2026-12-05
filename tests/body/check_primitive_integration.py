@@ -10,10 +10,10 @@ sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.model.scene import Model
-from vertex_lab.model.primitive import ConvexPolyhedron, Primitive
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import Model
+from enjade.model.primitive import ConvexPolyhedron, Primitive
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -79,12 +79,11 @@ def main():
     m.contact.stiffness = 1600
     m.contact.beta = 1000
     sim = Simulation(
-        [m.clone() for _ in range(args.worlds)],
-        dt=1 / 120,
-        sweeps=10,
+        m, num_envs=args.worlds,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=10),
         cache_capacity=4096,
     )
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     sim.enable_graph()
     path = []
     for _ in range(args.frames):
@@ -114,7 +113,7 @@ def main():
                 "graph replay changed body state"
             )
         sim.reset()
-        sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+        sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
         sim.enable_graph()
         for frame in range(args.frames):
             sim.step()

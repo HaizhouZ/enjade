@@ -8,7 +8,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 from simulate_grasp import metrics, volumes
 from grasp_input import DEFAULT_PROFILE, load_input, save_run_config, sha256
 from assess_dual_state_grasp import assess
@@ -77,13 +77,10 @@ def main():
         flush=True,
     )
     sim = Simulation(
-        [model.clone() for _ in range(args.worlds)],
-        dt=args.dt,
-        sweeps=args.outer,
-
-        cache_capacity=args.cache_capacity,
-        solver_options=SolverSettings(inner=args.inner, residual_forwarding=args.residual_forwarding),
-    )
+        model, num_envs=args.worlds,
+        cfg=SimulationCfg(dt=args.dt, sweeps=args.outer, solver=SolverSettings(inner=args.inner, residual_forwarding=args.residual_forwarding)),
+    cache_capacity=args.cache_capacity,
+        )
     if not args.no_graph:
         sim.enable_graph()
     w = sim.worlds[0]
@@ -151,7 +148,6 @@ def main():
             outer=args.outer,
             inner=args.inner,
             dt=args.dt,
-            substeps=1,
             rf=args.residual_forwarding,
             coarse=False,
             persistent_trial=False,

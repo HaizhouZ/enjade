@@ -7,7 +7,7 @@ from cuda.bindings import runtime as cu
 import numpy as np
 from run import ROOT,fr,Scalar,SharedSimplex
 from check_maximal_scalar_dat import FR,read
-from vertex_lab.model.data import TransitionPhase
+from enjade.model.data import TransitionPhase
 
 
 def checked(result):

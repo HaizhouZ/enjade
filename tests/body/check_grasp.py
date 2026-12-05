@@ -11,9 +11,9 @@ import numpy as np
 from check_rotation_contact import cuboid
 from state_snapshot import restore, snapshot
 
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import Model
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -36,12 +36,11 @@ def main():
     model.contact.beta = 1000
     model.contact.friction = 1.0
     sim = Simulation(
-        [model.clone() for _ in range(a.worlds)],
-        dt=1 / 120,
-        sweeps=a.outer,
+        model, num_envs=a.worlds,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=a.outer),
         cache_capacity=32768,
     )
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     sim.enable_graph()
     saved = snapshot(sim) if a.replay else None
     poses, forces, hold_forces = [], [], []

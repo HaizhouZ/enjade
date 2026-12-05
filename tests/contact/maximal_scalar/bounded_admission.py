@@ -1,6 +1,6 @@
 import ctypes as C
-from vertex_lab.common import runtime as gpu
-from vertex_lab.solver._hybrid_dat.bounded_admission import Admission
+from enjade.common import runtime as gpu
+from enjade.solver._hybrid_dat.bounded_admission import Admission
 
 
 def capture_bounded_admission(device, factors, source_packed, solver_packed, row_capacity,

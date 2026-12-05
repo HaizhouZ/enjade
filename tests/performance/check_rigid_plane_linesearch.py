@@ -7,7 +7,7 @@ sys.path[:0] = ["src", "tests/performance", "tests/body"]
 import numpy as np
 
 from check_mixed_linesearch import simulation
-from vertex_lab.common.fields import Field
+from enjade.common.fields import Field
 
 
 def main():

@@ -2,9 +2,9 @@
 
 import numpy as np
 from scipy.spatial.transform import Rotation
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 
-from vertex_lab.aot.dispatch import programs
+from enjade.aot.dispatch import programs
 from cuda.bindings import driver as cuda
 from cutlass import cute
 

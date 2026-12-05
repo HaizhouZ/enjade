@@ -2,11 +2,11 @@
 
 import numpy as np
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.contact.runtime_dat import SearchPagesAlgo
-from vertex_lab.contact.data import SearchData
-from vertex_lab.solver.data import IntegrationData
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.contact.runtime_dat import SearchPagesAlgo
+from enjade.contact.data import SearchData
+from enjade.solver.data import IntegrationData
 
 
 def main():

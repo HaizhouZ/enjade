@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from run import ROOT,HERE,fr,Scalar,SharedSimplex,ExperimentRecord
-from vertex_lab.model.data import TransitionPhase
+from enjade.model.data import TransitionPhase
 
 
 def install(solver,mode):

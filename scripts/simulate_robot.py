@@ -7,9 +7,9 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
-from vertex_lab.model.robot import load_urdf
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from enjade.model.robot import load_urdf
+from enjade.solver.runtime import Simulation, SimulationCfg
+from enjade.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def main():
@@ -64,7 +64,7 @@ def main():
         )
         + "\n"
     )
-    sim = Simulation([model.clone() for _ in range(a.worlds)], dt=a.dt, sweeps=a.outer)
+    sim = Simulation(model, num_envs=a.worlds, cfg=SimulationCfg(dt=a.dt, sweeps=a.outer))
     install_dual_state_local_pcg(sim, a.inner, residual_forwarding=True)
     sim.enable_graph()
     poses = []

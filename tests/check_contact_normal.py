@@ -6,8 +6,8 @@ import sys
 sys.path[:0] = ["src", "tests"]
 import numpy as np
 from check_contact_area import plane_probe
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.common import runtime as gpu
+from enjade.solver.runtime import SolverSettings
+from enjade.common import runtime as gpu
 
 
 def main():
@@ -61,17 +61,14 @@ def main():
 
 
 def check_bsr():
-    from vertex_lab.model.scene import cloth
-    from vertex_lab.solver.runtime import Simulation
+    from enjade.model.scene import cloth
+    from enjade.solver.runtime import Simulation, SimulationCfg
 
     model = cloth(3, height=0.005, ground=True)
     model.contact.self_contact = False
     simulation = Simulation(
-        [model],
-        dt=0.01,
-        sweeps=1,
-        gravity=(0, 0, 0),
-        solver_options=SolverSettings(inner=5, residual_forwarding=True),
+        model,
+        cfg=SimulationCfg(dt=0.01, sweeps=1, gravity=(0, 0, 0), solver=SolverSettings(inner=5, residual_forwarding=True)),
     )
     simulation.step()
     solve = simulation.solvers[0]

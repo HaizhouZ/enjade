@@ -17,11 +17,11 @@ from scipy.spatial.transform import Rotation
 from franka_pour import fk, smooth
 import franka_cloth as fixture
 from mpm_liquid_bag import revolved_surface
-from vertex_lab.model.robot import load_urdf
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.materials import ShellMaterial
-from vertex_lab.model.scene import ContactSettings
-from vertex_lab.model.particles import MPMAlgo, MPMSand, MPMSettings
+from enjade.model.robot import load_urdf
+from enjade.model.body_model import BodyModel
+from enjade.model.materials import ShellMaterial
+from enjade.model.scene import ContactSettings
+from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
 from mpm_scene import make_mpm_scene
 
 

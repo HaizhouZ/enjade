@@ -3,7 +3,7 @@ import numpy as np
 
 def build_surface(case):
     from scenes import box,contact,rectangular_cloth_mesh,shell_mass
-    from vertex_lab.model.scene import Model
+    from enjade.model.scene import Model
     scenario,subdivision=case.rsplit('-',1)
     ground=scenario=='ground';n=21 if scenario=='fine-cloth' else 11
     q,faces=rectangular_cloth_mesh((-.025,-.025,.001 if ground else .0195),n=n)

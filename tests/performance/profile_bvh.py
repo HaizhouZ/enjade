@@ -13,11 +13,11 @@ from unittest.mock import patch
 sys.path[:0] = ["src", "tests/performance"]
 from profile_scenes import load_case
 
-from vertex_lab.aot.dispatch import runtime_library
-from vertex_lab.aot.library import NativeKernel
-from vertex_lab.common import runtime as gpu
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.aot.dispatch import runtime_library
+from enjade.aot.library import NativeKernel
+from enjade.common import runtime as gpu
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -31,8 +31,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     model, metadata, controller = load_case("franka_2fold")
-    sim = Simulation([model], dt=metadata["dt"], sweeps=metadata["outer"])
-    sim.install_pcg(SolverSettings(inner=metadata["inner"], residual_forwarding=True))
+    sim = Simulation(model, cfg=SimulationCfg(dt=metadata["dt"], sweeps=metadata["outer"]))
+    sim.solver_options = SolverSettings(inner=metadata["inner"], residual_forwarding=True)
     run = sim.capture_run(controller=controller)
     if args.frame > 1:
         run.launch(args.frame - 1)

@@ -6,8 +6,8 @@ import numpy as np
 import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
-from vertex_lab.common import runtime as gpu
-from vertex_lab.contact.response import normal_complementarity, projected_force, radial_tangent_response
+from enjade.common import runtime as gpu
+from enjade.contact.response import normal_complementarity, projected_force, radial_tangent_response
 
 
 def reference(x,fb):

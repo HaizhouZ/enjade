@@ -13,15 +13,15 @@ from check_primitive_geometry import hull
 from check_rigid import box
 
 import cuda.bindings.driver as cuda
-from vertex_lab.common import runtime as rt
-from vertex_lab.common.fields import Field
-from vertex_lab.common.fields import ShapeField as S
-from vertex_lab.contact.dat_refine import _accept, _primitive_coefficients
-from vertex_lab.contact.views import DATPairData
-from vertex_lab.solver.runtime import World
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.scene import Model
-from vertex_lab.model.primitive import Primitive
+from enjade.common import runtime as rt
+from enjade.common.fields import Field
+from enjade.common.fields import ShapeField as S
+from enjade.contact.dat_refine import _accept, _primitive_coefficients
+from enjade.contact.views import DATPairData
+from enjade.solver.runtime import World
+from enjade.model.body_model import rotation
+from enjade.model.scene import Model
+from enjade.model.primitive import Primitive
 
 
 @cute.kernel

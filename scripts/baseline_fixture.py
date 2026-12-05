@@ -1,8 +1,8 @@
 """Recorded soft-gripper grasp input for baseline checks and Nsight."""
 
 import numpy as np
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.model.scene import Model
+from enjade.solver.runtime import Simulation, SimulationCfg
+from enjade.model.scene import Model
 
 
 def build(worlds=8, sweeps=50):
@@ -15,9 +15,8 @@ def build(worlds=8, sweeps=50):
     for side in (1, 2):
         goal[group == side] += targets[110, side - 1] - targets[0, side - 1]
     sim = Simulation(
-        [model.clone() for _ in range(worlds)],
-        dt=1 / 480,
-        sweeps=sweeps,
+        model, num_envs=worlds,
+        cfg=SimulationCfg(dt=1 / 480, sweeps=sweeps),
 
     )
     for w in sim.worlds:

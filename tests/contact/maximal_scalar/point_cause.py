@@ -20,7 +20,7 @@ def observe(solver, gpu, out, window, vertices, clock, rhs95):
         advance(reset)
         if clock() != (12, 20):
             return
-        from vertex_lab.common.fields import Field
+        from enjade.common.fields import Field
 
         cand = dat.candidates
         header = cand.I.numpy()[0]

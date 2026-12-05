@@ -8,9 +8,9 @@ from cutlass import cute
 from cuda.bindings import driver as cuda
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.preparation import before
-from vertex_lab.contact.contact_area import _key_hash
+from enjade.common import runtime as gpu
+from enjade.common.preparation import before
+from enjade.contact.contact_area import _key_hash
 
 
 @cute.kernel

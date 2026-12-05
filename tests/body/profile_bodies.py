@@ -14,11 +14,11 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.common import runtime as rt
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.scene import Model, cloth
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common import runtime as rt
+from enjade.model.body_model import BodyModel
+from enjade.model.scene import Model, cloth
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def build(worlds, bodies, boxes):
@@ -59,9 +59,9 @@ def build(worlds, bodies, boxes):
             )
         m = m.with_bodies(shapes)
     sim = Simulation(
-        [m.clone() for _ in range(worlds)], dt=1 / 120, sweeps=20, cache_capacity=16384
+        m, num_envs=worlds, cfg=SimulationCfg(dt=1 / 120, sweeps=20), cache_capacity=16384
     )
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     return sim
 
 

@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "src")]
-from vertex_lab.model.scene import Model  # noqa: E402
+from enjade.model.scene import Model  # noqa: E402
 import render_grasp_iterations as renderer  # noqa: E402
 from grasp_input import verify_saved_input  # noqa: E402
 
@@ -103,7 +103,7 @@ def main():
                     group=group,
                     run_id="r1",
                     sweeps=0,
-                    summary={"substeps": 1},
+                    summary={},
                 )
                 im = renderer.render(case, 0, width, height, True)
                 draw = ImageDraw.Draw(im)

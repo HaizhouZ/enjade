@@ -9,10 +9,10 @@ import cutlass
 from cutlass import cute
 
 import cuda.bindings.driver as cuda
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.contact.contact_area import _evaluate_response_values
-from vertex_lab.model.body_math import relative_position
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.contact.contact_area import _evaluate_response_values
+from enjade.model.body_math import relative_position
 
 
 @cute.kernel

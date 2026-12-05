@@ -1,0 +1,165 @@
+"""Internal single-world hybrid DAT implementation."""
+
+
+import numpy as np
+
+from enjade.common import runtime as gpu
+from .rows import joint_tables
+from .spatial import bind_final_dual
+
+
+def model_metadata(model):
+    return dict(bodies=[dict(mass=b.mass, inertia=b.inertia) for b in model.bodies],
+                joints=[j.to_dict() for j in model.joints])
+
+
+def bind_local_jacobi(j, model):
+    import cutlass
+    from enjade.aot.dispatch import programs
+
+    desc, frames, _ = joint_tables(model_metadata(model))
+    j.local_desc = gpu.tensor(np.asarray(desc, dtype=np.int32).reshape(-1))
+    j.local_frames = gpu.tensor(np.asarray(frames, dtype=np.float64))
+    kernel = programs().solver._hybrid_dat.local_jacobi.append_scalar
+    sizes = tuple(map(cutlass.Int32, (j.Raw.shape[1], len(desc), j.Raw.shape[-1])))
+    desc_view, frames_view, columns = (
+        t.view(-1).as_cute(0) for t in (j.local_desc, j.local_frames, j._body_columns)
+    )
+
+    def bind_world(w):
+        def flat(t):
+            return t[w:w + 1].view(-1).as_cute(0)
+
+        return gpu.BoundLaunch(
+            kernel, flat(j.rigid.anchor), flat(j.rigid.trial), desc_view, j.Local[w].as_cute(1),
+            flat(j.Scale), flat(j.Budget), frames_view, columns, j.Raw[w].as_cute(1),
+            *map(flat, (j.Bound, j.Soft, j.SoftId, j.Rows, j.integration.status)), *sizes,
+        )
+
+    launches = tuple(map(bind_world, range(j.Local.shape[0])))
+
+    def solve():
+        for append in launches:
+            append()
+        type(j).solve(j)
+
+    j.solve = solve
+    return launches
+
+
+def bind(solver, model, coordinates, record_stats, *, program_cache=None, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False):
+    if model.analytic_collision:
+        if joint_solver == "primal_simplex_jacobi":
+            raise ValueError("Primal joint baseline requires mesh contacts")
+        if coordinates != "unit" or final_ubt or jacobi_sweeps:
+            raise ValueError("Analytic rigid Hybrid DAT supports unit weights and dat_max_passes")
+        return _bind_analytic(solver, model, program_cache, joint_solver, scalar_final, record_stats)
+    if scalar_final:
+        raise ValueError("Scalar final LP requires analytic contacts")
+    if any(j.parent < 0 for j in model.joints):
+        raise ValueError("Mesh Hybrid DAT final spatial rows do not support a world-parent joint")
+    if not solver.point_publish or (solver.joint_acceptance is not None and not solver.point_calls):
+        raise ValueError("Hybrid DAT requires point projection")
+    metadata = model_metadata(model)
+    j = solver.joint_acceptance
+    if jacobi_sweeps:
+        if j is None:
+            raise ValueError("Joint Jacobi sweeps require an articulated model")
+        if jacobi_sweeps > j.rounds:
+            raise ValueError("Jacobi sweeps exceed the configured DAT budget")
+        j.rounds = jacobi_sweeps
+    from functools import partial
+    from enjade.contact.dat_joint import bind_program
+    compile_program = partial(bind_program, cache=program_cache)
+
+    dual = bind_final_dual(solver, model, metadata, compile_program,
+                           ratio_probe=3 if coordinates == "unit" else 0,
+                           final_ubt=final_ubt)
+
+    width = _bind_intermediate(solver, model, joint_solver) if j is not None else 0
+    method = "maximal joint Jacobi with pair UBT" if joint_solver == "maximal_jacobi" else "joint primal simplex"
+
+    def report():
+        result = dict(joint_columns=width,
+                      hybrid_joint_solver=joint_solver, dat_solver=f"{method} + point DAT, final spatial dual",
+                      final_simplex_backend="cute",
+                      intermediate_inequality_elimination=joint_solver == "maximal_jacobi", lp_coordinates=coordinates,
+                      lp_objective="displacement", final_dual_scheduler=True,
+                      hybrid_dat_backend="cute", intermediate_block_jacobi_sweeps=j.rounds if j is not None else solver.dat.refinement_rounds + 1,
+                      local_upper_bound_pass=joint_solver != "primal_simplex_jacobi",
+                      explicit_final_upper_bound_pass=final_ubt)
+        if j is None:
+            result.update(dat_solver="point DAT, final spatial dual", hybrid_joint_solver=None,
+                          intermediate_inequality_elimination=False, local_upper_bound_pass=False)
+        if record_stats:
+            from .bounded_admission import Admission
+            result["final_dual"] = dual.device.stats.numpy().tolist()
+            state = dual.admission.admission_state.numpy()
+            result["final_route"] = Admission(int(state[0])).name
+            result["final_rows"] = int(dual.packed_rows[0].numpy()[0])
+            result["selected_endpoints"] = int(dual.selected_count.numpy()[0])
+        return result
+    return report
+
+def _bind_intermediate(solver, model, mode):
+    from copy import copy
+
+    local = solver.joint_acceptance = copy(solver.joint_acceptance)
+    width = local.Local.shape[1]
+    if width > (31 if mode == "primal_simplex_jacobi" else 64):
+        raise ValueError("Joint block exceeds the local solver capacity")
+    local.initialize_propagation(local.rounds, primal=mode == "primal_simplex_jacobi")
+    bind_local_jacobi(local, model)
+    return width
+
+
+def _bind_analytic(solver, model, cache, joint_solver, scalar_final, record_stats):
+    """Reuse the primitive and joint inequalities for the last coupled solve."""
+    from copy import copy
+    from functools import partial
+    import cutlass
+    from enjade.contact.dat_joint import bind_program, pack_rigid_rows
+    from enjade.contact.dat_rows import bind_admission
+
+    j = solver.joint_acceptance
+    worlds, n, capacity = j.Local.shape
+    if worlds != 1 or n < 7 or j.soft_count:
+        raise ValueError("Analytic hybrid requires one rigid world with at least seven moving bodies")
+    if (not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
+            and all(b.mode == "dynamic" for b in model.bodies)):
+        from .analytic import bind_spatial
+        report = bind_spatial(solver, model, cache, record_stats)
+        width = _bind_intermediate(solver, model, joint_solver)
+        return lambda: dict(report(), hybrid_joint_solver=joint_solver, joint_columns=width)
+    append, = bind_local_jacobi(j, model)
+    bind_kernel = partial(bind_program, cache=cache)
+    owners = gpu.empty(2 * capacity, dtype="int32")
+    values = gpu.empty(14 * capacity, dtype="float64")
+    rhs = gpu.empty(capacity, dtype="float64")
+    source = gpu.zeros(2 * n + 9)
+    source[:n].fill_(1.)
+    source[n + 9:].fill_(1.)
+    pack = bind_kernel(pack_rigid_rows, j.Local, j.Budget, j.Rows, owners, values, rhs,
+                       cutlass.Int32(n), cutlass.Int32(capacity), blocks=(capacity + 127) // 128)
+    device, solve = bind_admission(owners, values, rhs, j.Rows, source, j.JointPrevious.view(-1),
+                                   j.integration.status, 8e-7, bind_kernel)
+    final = copy(solver)
+    final.joint_acceptance = copy(j)
+
+    def coupled():
+        append()
+        pack()
+        solve()
+
+    final.joint_acceptance.solve = coupled
+    solver.final_accept = final.accept
+    width = _bind_intermediate(solver, model, joint_solver)
+
+    def report():
+        result = dict(hybrid_joint_solver=joint_solver, joint_columns=width,
+                      intermediate_block_jacobi_sweeps=j.rounds, lp_coordinates="unit",
+                      final_columns=n)
+        if record_stats:
+            result.update(final_rows=int(j.Rows.numpy()[0]), final_dual=device.stats.numpy().tolist())
+        return result
+    return report

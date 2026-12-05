@@ -7,21 +7,19 @@ sys.path[:0] = ["src", "examples"]
 import numpy as np
 from franka_cloth import build
 
-from vertex_lab.common.fields import Field
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common.fields import Field
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
     model, _ = build()
     sim = Simulation(
-        [model],
-        dt=1 / 120,
-        sweeps=10,
-        cache_capacity=262144,
+        model,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=10, solver=SolverSettings(inner=5, residual_forwarding=True)),
+    cache_capacity=262144,
         cache_slack=0.001,
-        solver_options=SolverSettings(inner=5, residual_forwarding=True),
-    )
+        )
     batch = sim.runtime_batches[0]
     complete = sim.solvers[0].complete
     n, ns = len(model.rest), model.soft_vertex_count

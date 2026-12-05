@@ -17,11 +17,11 @@ from pathlib import Path
 import numpy as np
 from profile_scenes import ROOT, capture_operations, load_case
 
-from vertex_lab.aot.dispatch import runtime_library
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.packing import snapshot_storages
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import Simulation
+from enjade.aot.dispatch import runtime_library
+from enjade.common import runtime as gpu
+from enjade.common.packing import snapshot_storages
+from enjade.model.scene import Model
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def source_identity():
@@ -90,7 +90,7 @@ def main():
         affine_bodies=True,
     )
     simulation = Simulation(
-        [model], dt=dt, sweeps=metadata["outer"], solver_options=options
+        model, cfg=SimulationCfg(dt=dt, sweeps=metadata["outer"], solver=options)
     )
     setup_seconds = time.perf_counter() - started
     operations = []

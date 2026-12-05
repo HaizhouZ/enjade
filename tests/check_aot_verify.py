@@ -23,7 +23,7 @@ def dry_run():
 class VerifyBuild(unittest.TestCase):
     def test_inlined_helper_dependency_and_incremental_reuse(self):
         self.assertIn("no work to do", dry_run(), "Complete the native build first")
-        source = ROOT / "src/vertex_lab/contact/geometry.py"
+        source = ROOT / "src/enjade/contact/geometry.py"
         before = source.stat()
         # Only change freshness; never alter the user's source contents.
         try:

@@ -4,8 +4,8 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from vertex_lab.common.runtime import Tensor
-from vertex_lab.model.body_model import rotation
+from enjade.common.runtime import Tensor
+from enjade.model.body_model import rotation
 
 
 def fk(model, angles):

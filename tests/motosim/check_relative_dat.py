@@ -6,15 +6,15 @@ import sys
 
 import numpy as np
 
-from vertex_lab.common import runtime as rt
+from enjade.common import runtime as rt
 
 sys.path.insert(0, "src")
 from dat_fixture import propagation
 
 from cutlass import cute
 import cuda.bindings.driver as cuda
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common.fields import Field
+from enjade.aot.dispatch import programs
+from enjade.common.fields import Field
 
 
 def run(worlds, positions, displacement, pairs, cap_at=None, thickness=None):

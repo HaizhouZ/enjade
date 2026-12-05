@@ -5,12 +5,12 @@ import cuda.bindings.driver as cuda
 from cutlass import cute
 from preparation_oracle import build_tree
 
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.contact.data import SearchData
-from vertex_lab.contact.runtime_dat import SearchTreeAlgo
-from vertex_lab.solver.data import IntegrationData
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.contact.data import SearchData
+from enjade.contact.runtime_dat import SearchTreeAlgo
+from enjade.solver.data import IntegrationData
 
 AXES = np.array(
     [[1, 1, 0], [1, -1, 0], [1, 0, 1], [1, 0, -1], [0, 1, 1], [0, 1, -1]], float

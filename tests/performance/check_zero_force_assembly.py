@@ -12,10 +12,10 @@ import numpy as np
 from check_mixed_linesearch import simulation
 from check_rigid import box
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.model.scene import cloth
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import Simulation
+from enjade.solver.runtime import SolverSettings
+from enjade.model.scene import cloth
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def check_assembly(assembly, samples):
@@ -127,7 +127,7 @@ def main():
             model.contact.capacity = 1024
             model.contact.reference_area = 1e-4
             sim = Simulation(
-                [model], dt=1 / 120, sweeps=3, solver_options=SolverSettings(linesearch=False)
+                model, cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=SolverSettings(linesearch=False))
             )
         solver = sim.solvers[0]
         assembly = solver.assembly

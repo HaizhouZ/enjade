@@ -11,9 +11,9 @@ sys.path[:0] = ["src", "examples", "tests/grasp", "tests/performance"]
 import state_snapshot
 from capture import save
 
-from vertex_lab.aot.dispatch import runtime_library
-from vertex_lab.aot.library import NativeKernel
-from vertex_lab.common import runtime as rt
+from enjade.aot.dispatch import runtime_library
+from enjade.aot.library import NativeKernel
+from enjade.common import runtime as rt
 
 parser = argparse.ArgumentParser(__doc__)
 parser.add_argument("--geometry", type=Path)

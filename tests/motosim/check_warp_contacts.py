@@ -9,8 +9,8 @@ import cutlass
 from cutlass import cute
 
 from cutlass.cute import jit
-from vertex_lab.common import runtime as rt
-from vertex_lab.common.device import warp_increment
+from enjade.common import runtime as rt
+from enjade.common.device import warp_increment
 
 
 @jit

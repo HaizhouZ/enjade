@@ -1,7 +1,7 @@
 """Read-only native contact support, queued on the simulation stream."""
 import numpy as np
 import warp as wp
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 
 def tensor_view(tensor, dtype):
     """Borrow a Tensor's allocation. The adapter retains its owning data object."""

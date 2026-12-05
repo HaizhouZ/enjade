@@ -6,7 +6,7 @@ import sys
 sys.path[:0] = ["src"]
 import numpy as np
 
-from vertex_lab.model.scene import Model, cloth
+from enjade.model.scene import Model, cloth
 
 q = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0.2, 0.2, 0.2]], np.float32)
 tets = [[0, 2, 1, 4], [0, 1, 3, 4], [0, 3, 2, 4], [1, 2, 3, 4]]

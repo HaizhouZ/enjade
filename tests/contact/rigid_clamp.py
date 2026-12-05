@@ -4,9 +4,9 @@ from controlled_clamp import DT, FRAMES
 
 def build_specimen(kind,mu):
     from controlled_clamp import build
-    from vertex_lab.model.scene import Model
-    from vertex_lab.model.body_model import BodyModel
-    from vertex_lab.common import runtime as gpu
+    from enjade.model.scene import Model
+    from enjade.model.body_model import BodyModel
+    from enjade.common import runtime as gpu
     original,mass=build(mu)
     if kind=='cloth':return original,mass,np.arange(len(mass))
     assert kind=='rigid'

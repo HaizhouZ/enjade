@@ -9,15 +9,14 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import Model
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def check():
     model = Model.mesh([], bodies=[box()], planes=[(0, 0, 1, 0)])
-    sim = Simulation([model], dt=1 / 120, sweeps=3,
-                     solver_options=SolverSettings(inner=5, residual_forwarding=True))
+    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=SolverSettings(inner=5, residual_forwarding=True)))
     batch = sim.runtime_batches[0]
     offsets = batch.local_data.contact_offsets[0]
     ends = sim.solvers[0].assembly.data.contact_ends[0]

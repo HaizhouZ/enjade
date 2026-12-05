@@ -17,10 +17,10 @@ import numpy as np
 import cuda.bindings.driver as cuda
 from cutlass import cute
 
-from vertex_lab.aot.dispatch import artifact_directory, programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.aot.dispatch import artifact_directory, programs
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
 sys.path.insert(0, str(Path(__file__).parent))
 from check_rigid import make_scene
@@ -28,7 +28,7 @@ from check_rigid import make_scene
 
 def run(analytic):
     model = make_scene().worlds[0].model
-    sim = Simulation([model], solver_options=SolverSettings(affine_bodies=True))
+    sim = Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=True)))
     batch = sim.runtime_batches[0]
     body = sim.solvers[0].body_transition
     state = body.data

@@ -13,8 +13,8 @@ from franka_cloth import (  # noqa: E402
     targets,
 )
 
-from vertex_lab.model.joints import JointModel  # noqa: E402
-from vertex_lab.model.robot import load_urdf  # noqa: E402
+from enjade.model.joints import JointModel  # noqa: E402
+from enjade.model.robot import load_urdf  # noqa: E402
 
 
 def main():

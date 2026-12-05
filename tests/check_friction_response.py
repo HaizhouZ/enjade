@@ -9,8 +9,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from fb_reference import reference
-from vertex_lab.common import runtime as gpu
-from vertex_lab.contact.response import projected_force, project_recovered_force
+from enjade.common import runtime as gpu
+from enjade.contact.response import projected_force, project_recovered_force
 
 
 @cute.kernel

@@ -1,0 +1,199 @@
+"""ContactAlgo layouts shared by device declarations and runtime ownership."""
+
+from __future__ import annotations
+
+import cutlass
+from cutlass import cute
+
+from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING, Generic, TypeVar
+
+from enjade.common.runtime import Tensor
+
+if TYPE_CHECKING:
+    from enjade.solver.runtime import World
+
+
+TensorValue = TypeVar("TensorValue", Tensor, cute.Tensor)
+
+
+class DATIterationData(Generic[TensorValue]):
+    """The shared Jacobi iterates and per-owner admissible caps."""
+
+    Previous: TensorValue
+    Next: TensorValue
+    Caps: TensorValue
+
+
+class DATRefinementData(Generic[TensorValue]):
+    candidates: ContactCandidatesData[TensorValue]
+    iteration: DATIterationData[TensorValue]
+    Owners: TensorValue
+    Kind: TensorValue
+    Values: TensorValue
+    Bounds: TensorValue
+    Entries: TensorValue
+    Counts: TensorValue
+    Offsets: TensorValue
+    Cursor: TensorValue
+    Dirty: TensorValue
+
+    def allocate_refinement_storage(self: DATRefinementData[Tensor], allocate):
+        worlds, capacity = self.candidates.Active.shape
+        extent = self.iteration.Next.shape[1]
+        self.Owners = allocate((worlds, capacity, 4), dtype="int32")
+        self.Kind = allocate((worlds, capacity), dtype="int32")
+        self.Values = allocate((worlds, capacity, 8), dtype="float32")
+        self.Bounds = allocate((worlds, capacity, 4), dtype="float32")
+        self.Entries = allocate((worlds, 4 * capacity), dtype="int32")
+        self.Counts = allocate((worlds, extent), dtype="int32")
+        self.Offsets = allocate((worlds, extent + 1), dtype="int32")
+        self.Cursor = allocate((worlds, extent), dtype="int32")
+        self.Dirty = allocate((worlds, extent), dtype="int32")
+
+
+class SearchData(Generic[TensorValue]):
+    """Persistent search state and grouped pages, allocated once per search."""
+
+    Raw: TensorValue
+    Canonical: TensorValue
+    Queue: TensorValue
+    Counts: TensorValue
+    Heads: TensorValue
+    Lengths: TensorValue
+    Mask: TensorValue
+    Changed: TensorValue
+    DependencyMask: TensorValue
+    Pages: TensorValue
+    Free: TensorValue
+    State: TensorValue
+    Sizes: TensorValue
+
+    world: World
+    worlds: int
+    trees: list[tuple[TensorValue, list[TensorValue]]]
+    bounds: list[TensorValue]
+    query_plans: list[TensorValue]
+    wide_trees: list[TensorValue]
+    control: TensorValue
+    vertex_dirty: TensorValue
+    node_dirty: TensorValue
+    search_motion: TensorValue
+    cache_motion: TensorValue
+    search_delta: TensorValue
+    rest: TensorValue
+    query_sizes: TensorValue
+    query_rows: TensorValue
+    coverage: TensorValue
+    anchor: TensorValue
+    saved_settings: TensorValue
+    guard_partial: TensorValue
+    triangles: int | cutlass.Int32
+    capacity: int | cutlass.Int32
+    slack: float | cutlass.Float32
+
+    def allocate_pages(self: SearchData[Tensor], allocate, worlds, capacity, groups, pages):
+        self.Raw = allocate((worlds, capacity, 4), dtype="int32")
+        self.Queue = allocate((worlds, capacity, 2), dtype="int32")
+        self.Counts = allocate((worlds, groups), dtype="int32")
+        self.Sizes = allocate((worlds, 2), dtype="int32")
+        self.DependencyMask = allocate((worlds, 32), dtype="int32")
+        self.Canonical = allocate((worlds, pages * 16, 4), dtype="int32")
+        self.Heads = allocate((worlds, groups), dtype="int32")
+        self.Lengths = allocate((worlds, groups), dtype="int32")
+        self.Mask = allocate((worlds, groups, 32), dtype="int32")
+        self.Changed = allocate((worlds, groups), dtype="int32")
+        self.Pages = allocate((worlds, pages, 3), dtype="int32")
+        self.Free = allocate((worlds, pages), dtype="int32")
+        self.State = allocate((worlds, 3), dtype="int32")
+
+
+@dataclass(eq=False)
+class ContactCandidatesData(Generic[TensorValue]):
+    """Candidate geometry produced by detection and consumed by DAT."""
+
+    I: TensorValue
+    Geometry: TensorValue
+    Coefficients: TensorValue
+    Active: TensorValue
+    ActiveCount: TensorValue
+
+    @classmethod
+    def allocate(cls: type[ContactCandidatesData[Tensor]], worlds, integers, capacity) -> ContactCandidatesData[Tensor]:
+        from enjade.common import runtime as gpu
+        from enjade.common.fields import Field
+
+        ni = integers.shape[1]
+        # The live prefix is usually much smaller than the VT/EE capacity.
+        sparse = capacity >= 1 << 18
+        packed = gpu.empty((worlds, ni + 5 * capacity), dtype="int32", sparse=sparse)
+        packed[:, :ni].copy_(integers)
+        packed[:, Field.dat_candidates] = ni
+        return cls(
+            packed,
+            gpu.empty((worlds, capacity, 10), sparse=sparse),
+            gpu.empty((worlds, capacity, 8), sparse=sparse),
+            gpu.empty((worlds, capacity), dtype="int32"),
+            gpu.zeros((worlds,), dtype="int32"),
+        )
+
+
+@dataclass
+class ContactHistoryData(Generic[TensorValue]):
+    keys: TensorValue
+    ids: TensorValue
+    weights: TensorValue
+    data: TensorValue
+    state: TensorValue
+    seen: TensorValue
+    free: TensorValue
+    free_count: TensorValue
+    previous: TensorValue
+    control: TensorValue
+    rows: TensorValue
+    births: TensorValue
+    order_rank: TensorValue
+    numeric_slots: TensorValue
+    numeric_counts: TensorValue
+    order_work: TensorValue
+    order_offsets: TensorValue
+    response_heads: TensorValue
+    response_geometry: TensorValue
+
+    def buffers(self):
+        return tuple(getattr(self, field.name) for field in fields(self))
+
+    @classmethod
+    def allocate(cls, capacity, fields, *, vertices, outputs) -> ContactHistoryData[Tensor]:
+        from enjade.common import runtime as gpu
+
+        def integers(*shape):
+            return gpu.zeros(shape, dtype="int32")
+
+        return cls(
+            keys=integers(2, capacity), ids=integers(4, capacity),
+            weights=gpu.zeros((4, capacity), dtype="float32"),
+            data=gpu.zeros((fields, capacity), dtype="float32"),
+            state=gpu.zeros((capacity, 8), dtype="float32"),
+            seen=integers(capacity), free=integers(capacity), free_count=integers(),
+            previous=integers(capacity), control=integers(4), rows=integers(capacity),
+            births=integers(capacity), order_rank=integers(4 * capacity),
+            numeric_slots=integers(capacity + 1), numeric_counts=integers(vertices + 1),
+            order_work=integers(8 * capacity), order_offsets=integers(2 * vertices),
+            response_heads=integers(4 * capacity + 2),
+            response_geometry=gpu.zeros((capacity, outputs), dtype="float32"),
+        )
+
+    @classmethod
+    def stack(cls, histories: list[ContactHistoryData[Tensor]]) -> ContactHistoryData[Tensor]:
+        from enjade.common import runtime as gpu
+
+        if len(histories) == 1:
+            return ContactHistoryData[Tensor](
+                *(buffer.view((1, *buffer.shape)) for buffer in histories[0].buffers())
+            )
+        groups = zip(*(history.buffers() for history in histories), strict=True)
+        return ContactHistoryData[Tensor](*(gpu.stack(group, dim=0) for group in groups))
+
+    def world(self: ContactHistoryData[Tensor], index: int) -> ContactHistoryData[Tensor]:
+        return ContactHistoryData(*(buffer.select(0, index) for buffer in self.buffers()))

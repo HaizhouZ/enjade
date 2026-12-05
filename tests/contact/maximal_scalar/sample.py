@@ -10,7 +10,7 @@ from scipy.sparse import coo_matrix, csr_matrix, hstack, vstack
 from run import Scalar, fr, ROOT, SharedSimplex
 from check_maximal_scalar_dat import read, joint_rows, weights, errors, solve
 from maximal_scalar_franka import pair_rows
-from vertex_lab.common.fields import Field
+from enjade.common.fields import Field
 
 
 def main():

@@ -8,10 +8,10 @@ from cutlass import cute
 
 from tests.body.check_affine import reference
 from tests.body.check_affine_contact import run as contact_fixture
-from vertex_lab.aot.dispatch import artifact_directory, programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.model.joint_state import JointData
+from enjade.aot.dispatch import artifact_directory, programs
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.model.joint_state import JointData
 
 
 def main():

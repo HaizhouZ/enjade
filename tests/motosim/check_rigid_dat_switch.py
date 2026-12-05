@@ -3,9 +3,9 @@
 import numpy as np
 from cutlass import cute
 from cuda.bindings import driver as cuda
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.aot.dispatch import programs
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.aot.dispatch import programs
 q=np.array([[.2,.2,.2],[0,0,0],[1,0,0],[0,1,0]],np.float32)
 d=np.array([[0,0,-1],[0,0,1],[0,0,1],[0,0,1]],np.float32)
 for disabled in (0,1):

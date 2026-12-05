@@ -7,10 +7,10 @@ import numpy as np
 import cuda.bindings.driver as cuda
 from cutlass import cute
 
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model.trajectory import JointControlAlgo
-from vertex_lab.model.body_model import rotation
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as gpu
+from enjade.model.trajectory import JointControlAlgo
+from enjade.model.body_model import rotation
 
 
 def main(report_path=Path("build/abd-complete/control.json")):

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import nvidia
 
-from vertex_lab.aot.dispatch import artifact_directory
+from enjade.aot.dispatch import artifact_directory
 
 
 def disassembler():

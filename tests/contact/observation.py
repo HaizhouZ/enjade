@@ -1,7 +1,7 @@
 """Queue observations on the simulation stream; export only after stepping."""
 import numpy as np
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
 
 
 class DeviceSeries:

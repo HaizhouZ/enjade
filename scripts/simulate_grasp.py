@@ -8,8 +8,8 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import Model
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def volumes(q, tet):
@@ -96,9 +96,8 @@ def run(args):
         raise ValueError("Not enough recorded targets")
     begin = time.perf_counter()
     sim = Simulation(
-        [model.clone() for _ in range(args.worlds)],
-        dt=(1 / 120) / args.substeps,
-        sweeps=args.sweeps,
+        model, num_envs=args.worlds,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=args.sweeps),
         cache_capacity=args.cache_capacity,
     )
     sim.enable_graph()
@@ -119,10 +118,8 @@ def run(args):
                 )
             for w in sim.worlds:
                 w.set_targets(goal)
-            for _ in range(args.substeps):
-                for w in sim.worlds:
-                    w.state("drive")
-                step_times.append(sim.step()["complete_seconds"])
+                w.state("drive")
+            step_times.append(sim.step()["complete_seconds"])
             times.append(time.perf_counter() - begin)
             row = metrics(sim.worlds[0], motion, rest_volume, frame)
             row["wall_ms"] = times[-1] * 1000
@@ -157,7 +154,6 @@ def run(args):
         worlds=args.worlds,
         vertices=len(model.rest),
         dt=sim.dt,
-        substeps=args.substeps,
         sweeps=args.sweeps,
         startup_seconds=startup,
         world_counts=[w.count.cpu().tolist() for w in sim.worlds],
@@ -171,14 +167,13 @@ def run(args):
         ],
         frame_ms_p50=float(np.median(seconds) * 1000) if seconds else None,
         frame_ms_p95=float(np.percentile(seconds, 95) * 1000) if seconds else None,
-        world_substeps_per_second=args.worlds
-        * args.substeps
+        world_steps_per_second=args.worlds
         * len(seconds)
         / sum(seconds)
         if seconds
         else None,
-        complete_substep_ms_p50=float(np.median(step_times[args.substeps :]) * 1000)
-        if len(step_times) > args.substeps
+        complete_step_ms_p50=float(np.median(step_times[1:]) * 1000)
+        if len(step_times) > 1
         else None,
         worst_min_tet_volume_ratio=min(
             (r["min_tet_volume_ratio"] for r in rows), default=None
@@ -220,7 +215,6 @@ if __name__ == "__main__":
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--frames", type=int, default=204)
     p.add_argument("--sweeps", type=int, default=100)
-    p.add_argument("--substeps", type=int, default=4)
     p.add_argument("--cache-capacity", type=int, default=0)
     p.add_argument("--worlds", type=int, default=1)
     run(p.parse_args())

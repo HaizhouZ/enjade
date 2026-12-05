@@ -12,10 +12,10 @@ from box_oracle import separating_gap
 from check_rigid import box
 from state_snapshot import restore, snapshot
 
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.body_model import rotation
+from enjade.model.scene import cloth
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -38,12 +38,11 @@ def main():
     fixed = box("static", center=(0, 0, 0.02))
     m = m.with_bodies([dynamic, fixed])
     sim = Simulation(
-        [m.clone() for _ in range(args.worlds)],
-        dt=1 / 120,
-        sweeps=10,
+        m, num_envs=args.worlds,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=10),
         cache_capacity=16384,
     )
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     sim.enable_graph()
     saved = snapshot(sim)
     paths = []

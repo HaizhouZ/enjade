@@ -7,9 +7,9 @@ from scipy.integrate import quad
 import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
-from vertex_lab.common import runtime as gpu
-from vertex_lab.solver.soft_linesearch import complementarity_work
-from vertex_lab.solver.dual_state_step import GAUSS
+from enjade.common import runtime as gpu
+from enjade.solver.soft_linesearch import complementarity_work
+from enjade.solver.dual_state_step import GAUSS
 from check_normal_complementarity import reference
 
 

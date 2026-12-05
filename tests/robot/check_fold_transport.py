@@ -9,8 +9,8 @@ from pathlib import Path
 sys.path.insert(0, "src")
 import numpy as np
 
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.scene import Model
+from enjade.model.body_model import rotation
+from enjade.model.scene import Model
 
 
 def check(directory, reference=None):

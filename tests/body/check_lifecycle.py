@@ -9,16 +9,16 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import Model
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
     model = Model.mesh([], bodies=[box(), box("kinematic", center=(0.2, 0, 0.5))])
     model.contact.capacity = 256
-    sim = Simulation([model], dt=1 / 120, sweeps=3, cache_capacity=4096,
-                     solver_options=SolverSettings(inner=5, residual_forwarding=True))
+    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=SolverSettings(inner=5, residual_forwarding=True)), cache_capacity=4096,
+                     )
     w = sim.worlds[0]
     w.set_body_target(1, [0.2, 0.01, 0.5], [1, 0, 0, 0])
     before = w.body_snapshot()

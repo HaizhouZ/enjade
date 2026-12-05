@@ -5,12 +5,12 @@ from pathlib import Path
 
 import numpy as np
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
 from tests.native import block_fixture
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.model.rigid_data import RigidBodyStateData
-from vertex_lab.contact.data import SearchData
+from enjade.aot.dispatch import programs
+from enjade.model.rigid_data import RigidBodyStateData
+from enjade.contact.data import SearchData
 
 
 def main():
@@ -101,8 +101,8 @@ def main():
     block.search_data.coverage = values["Coverage"]
     block.plane_table = values["Table"]
     from types import SimpleNamespace
-    from vertex_lab.model.joints import JointModel
-    from vertex_lab.solver._hybrid_dat import bind_local_jacobi
+    from enjade.model.joints import JointModel
+    from enjade.solver._hybrid_dat import bind_local_jacobi
     block.Path = values["Path"]
     def bind(offset, coords):
         modes = ["static"] * offset + ["dynamic"] * nq

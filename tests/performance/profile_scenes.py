@@ -17,14 +17,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples"), str(ROOT / "tests/motosim")]
 import numpy as np
 
-from vertex_lab.aot.dispatch import runtime_library
-from vertex_lab.aot.library import NativeKernel
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.packing import snapshot_storages
-from vertex_lab.model.trajectory import JointTrajectory, RecordedJointTrajectory
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.aot.dispatch import runtime_library
+from enjade.aot.library import NativeKernel
+from enjade.common import runtime as gpu
+from enjade.common.packing import snapshot_storages
+from enjade.model.trajectory import JointTrajectory, RecordedJointTrajectory
+from enjade.model.scene import Model
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def load_case(name, franka_input=None):
@@ -187,13 +187,11 @@ def main():
             "positive worlds/repeats and frame extent within the scenario required"
         )
     sim = Simulation(
-        [model.clone() for _ in range(args.worlds)],
-        dt=metadata["dt"],
-        sweeps=metadata["outer"],
-        gravity=metadata.get("gravity"),
+        model, num_envs=args.worlds,
+        cfg=SimulationCfg(dt=metadata["dt"], sweeps=metadata["outer"], gravity=metadata.get("gravity")),
         cache_capacity=metadata.get("cache_capacity", 0),
     )
-    sim.install_pcg(SolverSettings(inner=metadata["inner"], residual_forwarding=True, linesearch=args.linesearch, joint_dat=args.joint_dat, affine_bodies=args.affine_bodies, dat_max_passes=args.dat_max_passes))
+    sim.solver_options = SolverSettings(inner=metadata["inner"], residual_forwarding=True, linesearch=args.linesearch, joint_dat=args.joint_dat, affine_bodies=args.affine_bodies, dat_max_passes=args.dat_max_passes)
     calls = []
     if args.trace_capture:
         gpu.profiler(True)

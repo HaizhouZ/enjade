@@ -60,7 +60,7 @@ def device_geometry(qa, qt):
     return lib, anchor, trial, modes, status
 
 
-from vertex_lab.solver._hybrid_dat.rows import joint_tables
+from enjade.solver._hybrid_dat.rows import joint_tables
 from franka_shared_simplex import P, kernel, pointers
 
 

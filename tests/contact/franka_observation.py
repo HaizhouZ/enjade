@@ -1,7 +1,7 @@
 """Read-only GPU snapshots of finger/cloth rows; never modifies solver state."""
 import numpy as np
 import warp as wp
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 from observation import DeviceSeries
 from support_observation import tensor_view
 

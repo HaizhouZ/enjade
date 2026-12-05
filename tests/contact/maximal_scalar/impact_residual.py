@@ -49,8 +49,8 @@ def attach(s, out, search, current_frame):
 
 def trace_frame_history(s, out, frame):
     """Observe the persistent cloth/lower-plate pair on either side of commit and warmstart."""
-    from vertex_lab.common.fields import Field
-    from vertex_lab.model.data import TransitionPhase
+    from enjade.common.fields import Field
+    from enjade.model.data import TransitionPhase
 
     g, h = s.integration, s.contact.history
     pair = np.array([95, 125, 127, 128])

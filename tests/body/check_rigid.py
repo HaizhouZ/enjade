@@ -8,9 +8,9 @@ from pathlib import Path
 sys.path.insert(0, "src")
 import numpy as np
 
-from vertex_lab.model.body_model import BodyModel, rotation
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.model.body_model import BodyModel, rotation
+from enjade.model.scene import cloth
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
 
 def box(mode="dynamic", center=(0, 0, 0.5), angular=(0, 0, 0)):
@@ -68,9 +68,11 @@ def make_scene(worlds=1, rf=False, planes=False):
     for wi, model in enumerate(models):
         model.bodies[0].velocity[0] = wi * 0.01
     sim = Simulation(
-        models, dt=1 / 120, sweeps=3, cache_capacity=4096,
-        solver_options=SolverSettings(inner=5, residual_forwarding=rf),
-    )
+        m, num_envs=worlds, cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=SolverSettings(inner=5, residual_forwarding=rf)),
+    cache_capacity=4096,
+        )
+    for i, item in enumerate(models[1:], 1):
+        sim.replace_world(i, item, None, None)
     return sim
 
 

@@ -3,10 +3,10 @@
 import numpy as np
 from cuda.bindings import driver as cuda
 from cutlass import cute
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.model.data import TransitionPhase
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.model.data import TransitionPhase
 
 
 def check(worlds, bodies, planes, rigid_disabled=False, thickness=0.0):

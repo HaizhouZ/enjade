@@ -1,6 +1,6 @@
 """Snapshot and restore native grasp state for graph replay checks."""
 
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 
 
 def snapshot(sim, *, host=False):

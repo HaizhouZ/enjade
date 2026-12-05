@@ -13,9 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts"), str(ROOT / "tests/grasp")]
 from grasp_input import load_input
 from state_snapshot import snapshot, restore
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.common.fields import Field
-from vertex_lab.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from enjade.solver.runtime import Simulation, SimulationCfg
+from enjade.common.fields import Field
+from enjade.solver.dual_state_local_pcg import install_dual_state_local_pcg
 
 
 def main():
@@ -30,9 +30,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     model, motion, _ = load_input()
     sim = Simulation(
-        [model.clone() for _ in range(args.worlds)],
-        dt=1 / 120,
-        sweeps=args.outer,
+        model, num_envs=args.worlds,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=args.outer),
         cache_capacity=1048576,
     )
     install_dual_state_local_pcg(sim, 5, residual_forwarding=args.rf)

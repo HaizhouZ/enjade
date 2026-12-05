@@ -4,7 +4,7 @@ from pathlib import Path
 import cutlass
 from cutlass import cute
 from cutlass.cute.runtime import load_module
-from vertex_lab.contact import contact_area as area
+from enjade.contact import contact_area as area
 
 
 @cute.jit

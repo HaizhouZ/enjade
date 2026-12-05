@@ -5,12 +5,12 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from vertex_lab.aot.dispatch import programs
+from enjade.aot.dispatch import programs
 import numpy as np
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 from cuda.bindings import driver as cuda
 from cutlass import cute
-from vertex_lab.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
 
 
 def main():

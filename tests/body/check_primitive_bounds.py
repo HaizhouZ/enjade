@@ -12,15 +12,15 @@ sys.path.insert(0, ".")
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.common import runtime as rt
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import World
-from vertex_lab.solver.data import IntegrationData
-from vertex_lab.model.rigid_data import RigidBodyStateData
-from vertex_lab.contact.data import SearchData
-from vertex_lab.contact.runtime_dat import SearchCoverageAlgo
-from vertex_lab.model.primitive import (
+from enjade.common import runtime as rt
+from enjade.model.body_model import rotation
+from enjade.model.scene import Model
+from enjade.solver.runtime import World
+from enjade.solver.data import IntegrationData
+from enjade.model.rigid_data import RigidBodyStateData
+from enjade.contact.data import SearchData
+from enjade.contact.runtime_dat import SearchCoverageAlgo
+from enjade.model.primitive import (
     ConvexPolyhedron,
     Primitive,
 )

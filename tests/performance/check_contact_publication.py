@@ -4,10 +4,10 @@ import numpy as np
 
 from tests.body.check_rigid import box
 from tests.performance.contact_response_reference import response_inputs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model.scene import cloth
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.common import runtime as gpu
+from enjade.model.scene import cloth
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
 
 def fixture(analytic, area, height):
@@ -18,8 +18,8 @@ def fixture(analytic, area, height):
     if analytic:
         rigid.primitives = (Primitive.sphere(0.02),)
     model = model.with_bodies([rigid])
-    sim = Simulation([model] * 8, sweeps=3, cache_capacity=4096,
-                     solver_options=SolverSettings(inner=5, residual_forwarding=True))
+    sim = Simulation(model, num_envs=8, cfg=SimulationCfg(sweeps=3, solver=SolverSettings(inner=5, residual_forwarding=True)), cache_capacity=4096,
+                     )
     return sim, model
 
 

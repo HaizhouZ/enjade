@@ -3,16 +3,16 @@
 
 from cutlass import cute
 
-from vertex_lab.contact.data import ContactCandidatesData, DATIterationData
-from vertex_lab.model.rigid_data import RigidBodyStateData
-from vertex_lab.solver.data import IntegrationData
+from enjade.contact.data import ContactCandidatesData, DATIterationData
+from enjade.model.rigid_data import RigidBodyStateData
+from enjade.solver.data import IntegrationData
 
 
 def propagation(values, passes):
     """Bind the production refinement for a fixture's completed first pass."""
-    from vertex_lab.aot.dispatch import programs
-    from vertex_lab.common import runtime as gpu
-    from vertex_lab.contact.runtime_dat import DATRefinementAlgo
+    from enjade.aot.dispatch import programs
+    from enjade.common import runtime as gpu
+    from enjade.contact.runtime_dat import DATRefinementAlgo
 
     worlds = values["Next"].shape[0]
     vertices = values["Factors"].shape[1]

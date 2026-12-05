@@ -10,7 +10,7 @@ from cutlass import cute
 from cuda.bindings import driver as cuda
 from cutlass.utils import SmemAllocator
 
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 
 
 def program(dtype):

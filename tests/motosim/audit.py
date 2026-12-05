@@ -10,9 +10,9 @@ from pathlib import Path
 
 import numpy as np
 
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.scene import Model
-from vertex_lab.common.runtime import Tensor
+from enjade.model.body_model import rotation
+from enjade.model.scene import Model
+from enjade.common.runtime import Tensor
 
 
 def geometry_checks(m, q, poses, case, impact_windows=(), amplitude_limit_mm=None):

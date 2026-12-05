@@ -41,9 +41,9 @@ import numpy as np
 import cuda.bindings.driver as cuda
 from cutlass import cute
 
-from vertex_lab.aot import Library
-from vertex_lab.aot.dispatch import programs, runtime_library
-from vertex_lab.common import runtime as rt
+from enjade.aot import Library
+from enjade.aot.dispatch import programs, runtime_library
+from enjade.common import runtime as rt
 
 rt.device_properties()
 assert not any(n.split(".")[0] in ("torch", "tilelang", "tvm", "tvm_ffi") for n in sys.modules)
@@ -53,7 +53,7 @@ library = runtime_library()
 kernels = programs()
 # A second simulator may load and bind the same library in one Python process.
 second_library = Library(a.library)
-second_kernels = sys.modules["vertex_lab.aot._native_programs"].bind(second_library)
+second_kernels = sys.modules["enjade.aot._native_programs"].bind(second_library)
 rng = np.random.default_rng(31)
 checks = []
 for worlds, planes, nf, offset in ((1, 1, 17, 3), (8, 3, 137, 91)):

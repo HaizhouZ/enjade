@@ -10,10 +10,10 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.joints import JointModel
+from enjade.model.scene import Model
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def model():
@@ -65,9 +65,8 @@ def main():
     ap.add_argument("--frames", type=int, default=120)
     ap.add_argument("--output", type=Path, required=True)
     a = ap.parse_args()
-    models = [model() for _ in range(a.worlds)]
-    sim = Simulation(models, dt=1 / 120, sweeps=20, cache_capacity=4096)
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim = Simulation(model(), num_envs=a.worlds, cfg=SimulationCfg(dt=1 / 120, sweeps=20), cache_capacity=4096)
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     for wi, w in enumerate(sim.worlds):
         w.set_joint_control(0, target=0.3 + 0.05 * wi)
         w.set_joint_control(1, target=-0.4)
@@ -89,7 +88,7 @@ def main():
         np.testing.assert_allclose(angles[-1][wi], [0.3 + 0.05 * wi, -0.4], atol=0.035)
     saved = np.array(poses)
     sim.reset()
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     for wi, w in enumerate(sim.worlds):
         w.set_joint_control(0, target=0.3 + 0.05 * wi)
         w.set_joint_control(1, target=-0.4)

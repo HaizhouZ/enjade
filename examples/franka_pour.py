@@ -14,13 +14,13 @@ import numpy as np
 import trimesh
 from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
-from vertex_lab.model.body_model import BodyModel, rotation
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.robot import load_urdf
-from vertex_lab.model.scene import ContactSettings
-from vertex_lab.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+from enjade.model.body_model import BodyModel, rotation
+from enjade.model.joints import JointModel
+from enjade.model.robot import load_urdf
+from enjade.model.scene import ContactSettings
+from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
 from mpm_scene import make_mpm_scene
-from vertex_lab.model.trajectory import KinematicJointTrajectory
+from enjade.model.trajectory import KinematicJointTrajectory
 
 
 def quat(matrix):

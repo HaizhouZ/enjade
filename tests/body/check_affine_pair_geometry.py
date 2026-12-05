@@ -11,10 +11,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT/'src'), str(ROOT/'tests/body')]
 from cutlass.cute import jit
 import cuda.bindings.driver as cuda
-from vertex_lab.common import runtime as gpu
-from vertex_lab.contact.geometry import pair_distance, rigid_support, shape_direction
-from vertex_lab.contact.views import ShapeStateData
-from vertex_lab.model.primitive import Primitive
+from enjade.common import runtime as gpu
+from enjade.contact.geometry import pair_distance, rigid_support, shape_direction
+from enjade.contact.views import ShapeStateData
+from enjade.model.primitive import Primitive
 from check_primitive_geometry import table, evaluate, shape_state
 
 

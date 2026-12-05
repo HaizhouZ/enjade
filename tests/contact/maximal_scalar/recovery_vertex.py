@@ -3,14 +3,14 @@
 import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
-from vertex_lab.common.views import local_arrays, view
-from vertex_lab.common.fields import Field
-from vertex_lab.model.body import _surface_point
-from vertex_lab.model.data import SurfacePhase, TransitionPhase
-from vertex_lab.model.affine import _update_affine
-from vertex_lab.solver.dual_state_local_pcg import update_point
-from vertex_lab.contact.recovery import _point_step
-from vertex_lab.solver.vertex_kernels import _complete_plane
+from enjade.common.views import local_arrays, view
+from enjade.common.fields import Field
+from enjade.model.body import _surface_point
+from enjade.model.data import SurfacePhase, TransitionPhase
+from enjade.model.affine import _update_affine
+from enjade.solver.dual_state_local_pcg import update_point
+from enjade.contact.recovery import _point_step
+from enjade.solver.vertex_kernels import _complete_plane
 
 
 @cute.kernel

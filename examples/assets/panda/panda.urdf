@@ -337,7 +337,7 @@
         <dynamics damping="0.3" />
     </joint>
     <joint name="panda_finger_joint2" type="prismatic">
-        <!--VertexLab demo: independently actuated symmetric finger, not a mimic constraint.--><parent link="panda_hand" />
+        <!--EnJade demo: independently actuated symmetric finger, not a mimic constraint.--><parent link="panda_hand" />
         <child link="panda_rightfinger" />
         <origin rpy="0 0 0" xyz="0 0 0.0584" />
         <axis xyz="0 -1 0" />

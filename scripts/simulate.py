@@ -8,20 +8,19 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model.scene import Model, cloth, tetrahedron
-from vertex_lab.solver.runtime import Simulation
+from enjade import Model, Simulation, SimulationCfg, tetrahedron
+from enjade.model.scene import cloth
 
 
 def main():
     p = argparse.ArgumentParser(__doc__)
     p.add_argument("--scene", choices=["cloth", "drop", "tet"], default="cloth")
-    p.add_argument("--model", type=Path, help="Load a saved vertex_lab Model NPZ")
+    p.add_argument("--model", type=Path, help="Load a saved enjade Model NPZ")
     p.add_argument("--length-unit", choices=("m", "cm"), default="cm")
     p.add_argument("--resolution", type=int, default=9)
     p.add_argument("--worlds", type=int, default=1)
     p.add_argument("--steps", type=int, default=240)
     p.add_argument("--dt", type=float, default=1 / 240)
-    p.add_argument("--substeps", type=int, default=1)
     p.add_argument("--sweeps", type=int, default=10)
     p.add_argument("--capacity", type=int, default=4096)
     p.add_argument("--viser", action="store_true")
@@ -42,18 +41,13 @@ def main():
         p.error("steps and worlds must be positive")
     begin = time.perf_counter()
     sim = Simulation(
-        [model.clone() for _ in range(args.worlds)],
-        args.dt,
-        args.sweeps,
-        args.substeps,
+        model, cfg=SimulationCfg(dt=args.dt, sweeps=args.sweeps), num_envs=args.worlds,
     )
     if not args.no_graph:
         sim.enable_graph()
     startup = time.perf_counter() - begin
     if args.viser:
-        from vertex_lab.common.viewer import serve
-
-        serve(sim, args.port, graph=not args.no_graph)
+        sim.view(port=args.port, graph=not args.no_graph)
         return
     if args.output:
         args.output.mkdir(parents=True, exist_ok=False)
@@ -73,14 +67,12 @@ def main():
         pipeline=sim.pipeline,
         vertices=len(model.rest),
         dt=args.dt,
-        substeps=args.substeps,
         sweeps=args.sweeps,
         steps=args.steps,
         startup_seconds=startup,
         first_step=first,
         complete_step_ms_p50=float(np.median(seconds) * 1e3) if seconds else None,
-        world_substeps_per_second=args.worlds
-        * args.substeps
+        world_steps_per_second=args.worlds
         * len(seconds)
         / sum(seconds)
         if seconds
@@ -98,7 +90,7 @@ def main():
             units_per_meter=model.units_per_meter,
             length_unit=model.length_unit,
             tri=model.data["tri_indices"],
-            dt=args.dt * args.substeps,
+            dt=args.dt,
         )
     print(json.dumps(report, indent=2))
 

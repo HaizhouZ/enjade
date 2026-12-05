@@ -6,8 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.solver.runtime import SolverSettings
+from enjade.common import runtime as gpu
+from enjade.solver.runtime import SolverSettings
 
 sys.path[:0] = ["tests/robot", "tests/body"]
 from check_joint_block_live import scene  # noqa: E402
@@ -15,7 +15,7 @@ from check_joint_block_live import scene  # noqa: E402
 
 def main():
     sim, joint = scene()
-    sim.install_pcg(SolverSettings(inner=10, affine_bodies=True, joint_dat=True, linesearch=True, dat_max_passes=8))
+    sim.solver_options = SolverSettings(inner=10, affine_bodies=True, joint_dat=True, linesearch=True, dat_max_passes=8)
     batch = sim.runtime_batches[0]
     owner = sim.solvers[0]
     bodies = owner.rigid_data

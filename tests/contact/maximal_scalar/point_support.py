@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 import cutlass
 from cutlass import cute
-from vertex_lab.common.fields import Field
-from vertex_lab.contact import bvh, dat_search
-from vertex_lab.contact.geometry import search_bound
+from enjade.common.fields import Field
+from enjade.contact import bvh, dat_search
+from enjade.contact.geometry import search_bound
 
 original_diagonal = bvh.diagonal_bounds
 use_horizontal_plane = True
@@ -101,7 +101,7 @@ def export(directory):
 @contextmanager
 def search_kernels(directory, name):
     from cutlass.cute.runtime import load_module
-    from vertex_lab.contact import runtime_dat
+    from enjade.contact import runtime_dat
 
     lib = load_module(str(directory / (name + ".so")))
     progs = runtime_dat.programs()
@@ -119,7 +119,7 @@ def search_kernels(directory, name):
 
 
 def bind_coverage(s, model):
-    from vertex_lab.contact.runtime_dat import SearchCoverageAlgo
+    from enjade.contact.runtime_dat import SearchCoverageAlgo
 
     from shared_scenes import gpu, programs
 

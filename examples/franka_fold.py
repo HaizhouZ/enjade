@@ -31,15 +31,15 @@ if a.frames is None:
 if a.grid < 2 or a.frames < 1:
     p.error("grid must be >= 2 and frames must be positive")
 sys.path[:0] = [str(a.source.resolve()), str(ROOT / "examples")]
-import vertex_lab  # noqa: F401
+import enjade  # noqa: F401
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 import franka_cloth as fixture
 from franka_fold_plan import fk, second_fold, smooth
-from vertex_lab.model.materials import ShellMaterial
-from vertex_lab.model.trajectory import RecordedJointTrajectory
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.model.materials import ShellMaterial
+from enjade.model.trajectory import RecordedJointTrajectory
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
 
 def main():
@@ -106,7 +106,7 @@ def main():
         ik_max_error=max(errors, default=0),
         fold_release_s=3.5,
         source_hashes={
-            s: hashlib.sha256((a.source / "vertex_lab" / s).read_bytes()).hexdigest()
+            s: hashlib.sha256((a.source / "enjade" / s).read_bytes()).hexdigest()
             for s in (
                 "common/math.py",
                 "solver/pcg.py",
@@ -124,8 +124,8 @@ def main():
         {k: meta[k] for k in ("material", "ik_max_error", "frames")},
         flush=True,
     )
-    sim = Simulation([m], dt=dt, sweeps=20, cache_slack=0.001,
-                     solver_options=SolverSettings(inner=5, residual_forwarding=True, coarse_modes=a.coarse_modes, pd_cloth=a.pd_cloth))
+    sim = Simulation(m, cfg=SimulationCfg(dt=dt, sweeps=20, solver=SolverSettings(inner=5, residual_forwarding=True, coarse_modes=a.coarse_modes, pd_cloth=a.pd_cloth)), cache_slack=0.001,
+                     )
     controller = RecordedJointTrajectory(reference, gravity_compensation=True)
     run = sim.capture_run(controller=controller, record=a.frames)
     n = m.soft_vertex_count

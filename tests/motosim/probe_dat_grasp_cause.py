@@ -7,7 +7,7 @@ sys.path[:0] = ["src", "tests/performance", "tests/body", "tests/motosim"]
 import numpy as np
 from probe_grasp_dat_stall import Observer
 
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 
 
 class Trace(Observer):

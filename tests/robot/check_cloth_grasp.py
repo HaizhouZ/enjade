@@ -17,10 +17,10 @@ import numpy as np
 from check_rigid import box
 from grasp_input import save_run_config, sha256
 
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.joints import JointModel
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.body_model import BodyModel
+from enjade.model.joints import JointModel
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 @dataclass
@@ -142,8 +142,8 @@ def main():
         robot_change="dynamic finger prismatic drives with kinematic base lift",
     )
     save_run_config(out, model, actual_motion, identity, args)
-    sim = Simulation([model], dt=args.dt, sweeps=20, cache_capacity=args.cache_capacity,
-                     solver_options=SolverSettings(inner=5, residual_forwarding=True))
+    sim = Simulation(model, cfg=SimulationCfg(dt=args.dt, sweeps=20, solver=SolverSettings(inner=5, residual_forwarding=True)), cache_capacity=args.cache_capacity,
+                     )
     sim.enable_graph()
     w = sim.worlds[0]
     patch = (

@@ -9,12 +9,12 @@ from cutlass import cute
 
 from cutlass.cute import jit
 import cuda.bindings.driver as cuda
-from vertex_lab.common import runtime as rt
-from vertex_lab.contact.views import ShapeStateData
-from vertex_lab.contact.geometry import pair_distance
-from vertex_lab.model.body_model import BodyModel, rotation
-from vertex_lab.model.primitive import ConvexPolyhedron, Primitive
-from vertex_lab.model.scene import Model
+from enjade.common import runtime as rt
+from enjade.contact.views import ShapeStateData
+from enjade.contact.geometry import pair_distance
+from enjade.model.body_model import BodyModel, rotation
+from enjade.model.primitive import ConvexPolyhedron, Primitive
+from enjade.model.scene import Model
 
 
 def shape_state(shapes, data, triangles, positions, pose):

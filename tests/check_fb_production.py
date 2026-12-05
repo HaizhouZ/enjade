@@ -9,8 +9,8 @@ sys.path[:0]=[str(ROOT/'src'),str(ROOT/'tests'),str(ROOT/'tests/body')]
 
 
 def main(out, runtime):
-    from vertex_lab.common import runtime as gpu
-    from vertex_lab.model.scene import Model, ContactSettings
+    from enjade.common import runtime as gpu
+    from enjade.model.scene import Model, ContactSettings
     from check_normal_complementarity import force_probe
     from check_shared_contact_response import check_responses, check_history, check_plane_entry, check_plane_recovery, check_preparation_identity
     out.mkdir(parents=True,exist_ok=False)
@@ -51,11 +51,11 @@ def main(out, runtime):
 
 
 def runtime_checks(out,result,record):
-    from vertex_lab.model.scene import Model
+    from enjade.model.scene import Model
     from check_rigid import box
-    from vertex_lab.model.primitive import Primitive
-    from vertex_lab.solver.runtime import Simulation,SolverSettings
-    from vertex_lab.common.fields import Field
+    from enjade.model.primitive import Primitive
+    from enjade.solver.runtime import Simulation,SolverSettings, SimulationCfg
+    from enjade.common.fields import Field
     for kind in ('soft','rigid6','abd'):
         for analytic in ((False,) if kind=='soft' else (False,True)):
             for form in ('fb','minmap'):
@@ -73,8 +73,8 @@ def runtime_checks(out,result,record):
                 # Roundtrip verifies stored defaults, not just dataclass construction.
                 path=out/f'{kind}-{analytic}-{form}.npz';model.save(path);model=Model.load(path)
                 assert model.contact.normal_form==form and not model.contact.force_decay
-                sim=Simulation([model.clone() for _ in range(2)],dt=.01,sweeps=5,cache_capacity=4096,
-                    solver_options=SolverSettings(inner=10,linesearch=kind!='rigid6',affine_bodies=kind=='abd'))
+                sim=Simulation(model, num_envs=2,cfg=SimulationCfg(dt=.01, sweeps=5, solver=SolverSettings(inner=10,linesearch=kind!='rigid6',affine_bodies=kind=='abd')), cache_capacity=4096,
+                    )
                 sim.graph=None
                 record.case(f'{kind}-{analytic}-{form}',sim,path)
                 for solver in sim.solvers:
@@ -99,8 +99,8 @@ def runtime_checks(out,result,record):
                     for body in bodies:body.primitives=[Primitive.sphere(.02)]
                 model=Model.mesh([],bodies=bodies);model.contact.capacity=256
                 model.contact.normal_form=form
-                sim=Simulation([model],dt=.01,sweeps=5,cache_capacity=4096,
-                    solver_options=SolverSettings(inner=10,linesearch=kind=='abd',affine_bodies=kind=='abd'))
+                sim=Simulation(model,cfg=SimulationCfg(dt=.01, sweeps=5, solver=SolverSettings(inner=10,linesearch=kind=='abd',affine_bodies=kind=='abd')), cache_capacity=4096,
+                    )
                 sim.graph=None
                 path=out/f'{kind}-pair-{analytic}-{form}.npz';model.save(path)
                 record.case(f'{kind}-pair-{analytic}-{form}',sim,path)

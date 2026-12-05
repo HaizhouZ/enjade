@@ -8,7 +8,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model.scene import Model
+from enjade.model.scene import Model
 from grasp_input import verify_saved_input
 
 
@@ -66,7 +66,6 @@ def assess(path):
             inner=report["inner"],
             rf=report["rf"],
             dt=report["dt"],
-            substeps=report["substeps"],
         ),
         criterion="Original cloth patch median z >= 50 mm and bilateral loaded contact at every frame 156..204; no inverted finger tetrahedra or root error above 10 um. Requires separate visual inspection; not a collision-free certificate.",
         tracked_patch_vertices=int(patch.sum()),

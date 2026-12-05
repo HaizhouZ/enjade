@@ -14,11 +14,11 @@ from cutlass import cute
 from check_rigid import box
 from state_snapshot import restore, snapshot
 
-from vertex_lab.aot.dispatch import runtime_library
-from vertex_lab.model.scene import Model, cloth
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.pcg_step import PCGAlgo
-from vertex_lab.solver.runtime import Simulation
+from enjade.aot.dispatch import runtime_library
+from enjade.model.scene import Model, cloth
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.pcg_step import PCGAlgo
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 class NoCompiler(importlib.abc.MetaPathFinder):
@@ -62,7 +62,7 @@ def seed_contact_inputs(solver, response):
     history.numeric_counts[0].copy_(numeric_counts)
 
 
-def matrix(owner, operator=None):
+def matrix(owner, operator=None, *, raw=False):
     operator = owner.assembly if operator is None else operator
     rp = operator.rows.numpy()
     metadata = operator.metadata.numpy()
@@ -98,6 +98,8 @@ def matrix(owner, operator=None):
         lo = operator.soft * 3 + b * width
         M[lo : lo + width, lo : lo + width] = inv[lo : lo + width, :width]
     free = np.diag(M) > 0
+    if raw:
+        return A, M, free
     A[~free, :] = 0
     A[:, ~free] = 0
     return A, M, free
@@ -151,8 +153,8 @@ def run():
     for rf in (False, True):
         m = cloth(5, height=0.4, pinned=True)
         m.contact.capacity = 256
-        s = Simulation([m], sweeps=3, cache_capacity=4096)
-        s.install_pcg(SolverSettings(inner=5, residual_forwarding=rf))
+        s = Simulation(m, cfg=SimulationCfg(sweeps=3), cache_capacity=4096)
+        s.solver_options = SolverSettings(inner=5, residual_forwarding=rf)
         p = s.solvers[0].pcg
         assert isinstance(p, PCGAlgo) and not hasattr(p, "base")
         s.step()
@@ -204,8 +206,10 @@ def run():
         )
     # Independent worlds, pure-rigid zero-material launches, graph restoration.
     models = [Model.mesh([], bodies=[box(center=(i * 0.2, 0, 0.5))]) for i in range(8)]
-    s = Simulation(models, sweeps=3, cache_capacity=4096)
-    s.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    s = Simulation(models[0], num_envs=len(models), cfg=SimulationCfg(sweeps=3), cache_capacity=4096)
+    for i, item in enumerate(models[1:], 1):
+        s.replace_world(i, item, None, None)
+    s.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     assert len(s.runtime_batches) == 8
     assert all(isinstance(solver.pcg, PCGAlgo) for solver in s.solvers)
     saved = snapshot(s)

@@ -8,10 +8,10 @@ import numpy as np
 from check_bsr_only import NoCompiler, matrix
 from check_rigid import box
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.model.scene import cloth
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import Simulation
+from enjade.solver.runtime import SolverSettings
+from enjade.model.scene import cloth
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def simulation(analytic, capacity=1024):
@@ -22,10 +22,8 @@ def simulation(analytic, capacity=1024):
     model = model.with_bodies([body])
     model.contact.capacity = capacity
     return Simulation(
-        [model],
-        dt=1 / 120,
-        sweeps=3,
-        solver_options=SolverSettings(linesearch=True),
+        model,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=SolverSettings(linesearch=True)),
     )
 
 

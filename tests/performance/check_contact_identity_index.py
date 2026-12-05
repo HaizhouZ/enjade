@@ -9,9 +9,9 @@ import cutlass
 from cutlass import cute
 
 from cutlass.cute import jit
-from vertex_lab.common import runtime as rt
-from vertex_lab.contact.views import ContactPairData
-from vertex_lab.contact.contact_area import _stage_active_response
+from enjade.common import runtime as rt
+from enjade.contact.views import ContactPairData
+from enjade.contact.contact_area import _stage_active_response
 
 
 def program():

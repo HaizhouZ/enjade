@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.27)
-project(vertex_lab LANGUAGES CXX CUDA)
+project(enjade LANGUAGES CXX CUDA)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build configuration" FORCE)
 endif()
@@ -16,7 +16,17 @@ if(NOT VERTEX_CODEGEN_CPUS)
   message(FATAL_ERROR "No CPUs available for CuTe AOT compilation")
 endif()
 find_package(CUDAToolkit 13 REQUIRED)
-set(VERTEX_CUDA_ARCH "sm_89" CACHE STRING "CUDA target architecture")
+set(VERTEX_CUDA_ARCH "auto" CACHE STRING "CUDA target architecture (auto or sm_NN)")
+if(VERTEX_CUDA_ARCH STREQUAL "auto")
+  set(native_archs ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+  list(REMOVE_DUPLICATES native_archs)
+  list(LENGTH native_archs arch_count)
+  if(NOT arch_count EQUAL 1 OR NOT native_archs MATCHES "^([0-9]+[a-z]?)(-real)?$")
+    message(FATAL_ERROR "No unique GPU target detected. Set -DVERTEX_CUDA_ARCH=sm_NN for the target device.")
+  endif()
+  set(VERTEX_CUDA_ARCH "sm_${CMAKE_MATCH_1}")
+endif()
+message(STATUS "EnJade CUDA target: ${VERTEX_CUDA_ARCH}")
 if(NOT VERTEX_CUDA_ARCH MATCHES "^sm_[0-9]+[a-z]?$")
   message(FATAL_ERROR "VERTEX_CUDA_ARCH must be an explicit sm_ target")
 endif()
@@ -30,7 +40,7 @@ set_property(GLOBAL PROPERTY JOB_POOLS vertex_build=3)
 set(CMAKE_JOB_POOL_COMPILE vertex_build)
 set(CMAKE_JOB_POOL_LINK vertex_build)
 set(VERTEX_NATIVE_DIR "${CMAKE_SOURCE_DIR}/build/native" CACHE PATH "Native artifact output")
-set(SOURCE_ROOT "${CMAKE_SOURCE_DIR}/src/vertex_lab")
+set(SOURCE_ROOT "${CMAKE_SOURCE_DIR}/src/enjade")
 set(CODEGEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${VERTEX_PYTHON_ENV} "${Python_EXECUTABLE}" -c
   "from cutlass.runtime import find_runtime_libraries; print(';'.join(find_runtime_libraries(enable_tvm_ffi=False)))"
@@ -54,9 +64,9 @@ foreach(name IN LISTS HYBRID_DAT_MODULES)
 endforeach()
 # Import CuTe once for all inventories, rather than restarting Python per module.
 execute_process(
-  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src"
+  COMMAND "${CMAKE_COMMAND}" -E env --modify "PYTHONPATH=path_list_prepend:${CMAKE_SOURCE_DIR}/src"
     ${VERTEX_PYTHON_ENV}
-    "CUTE_DSL_ENABLE_TVM_FFI=0" "${Python_EXECUTABLE}" -m vertex_lab.aot.build
+    "CUTE_DSL_ENABLE_TVM_FFI=0" "${Python_EXECUTABLE}" -m enjade.aot.build
     --modules ${VERTEX_CUTE_MODULES} --inventory
   OUTPUT_VARIABLE VERTEX_CUTE_INVENTORY OUTPUT_STRIP_TRAILING_WHITESPACE
   COMMAND_ERROR_IS_FATAL ANY)
@@ -81,7 +91,7 @@ get_filename_component(VERTEX_CUDA_BIN "${CMAKE_CUDA_COMPILER}" DIRECTORY)
 get_filename_component(VERTEX_CUDA_ROOT "${VERTEX_CUDA_BIN}" DIRECTORY)
 set(VERTEX_GRID_SYNC_BC "${CODEGEN_DIR}/grid_sync.bc")
 # The cooperative simplex kernels specialize against this bitcode at graph binding.
-install(FILES "${VERTEX_GRID_SYNC_BC}" DESTINATION vertex_lab/solver)
+install(FILES "${VERTEX_GRID_SYNC_BC}" DESTINATION enjade/solver)
 add_custom_command(OUTPUT "${VERTEX_GRID_SYNC_BC}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CODEGEN_DIR}"
   COMMAND "${VERTEX_CLANGXX}" "--gcc-toolchain=${VERTEX_GCC_ROOT}" -x cuda --cuda-device-only
@@ -130,10 +140,10 @@ function(vertex_cute_module module)
     list(APPEND module_generated_deps "${VERTEX_GRID_SYNC_BC}")
   endif()
   add_custom_command(OUTPUT "${directory}/codegen.stamp" ${objects} BYPRODUCTS ${headers}
-    COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src"
+    COMMAND "${CMAKE_COMMAND}" -E env --modify "PYTHONPATH=path_list_prepend:${CMAKE_SOURCE_DIR}/src"
       ${VERTEX_PYTHON_ENV}
       "CUTE_DSL_ENABLE_TVM_FFI=0" "VERTEX_GRID_SYNC_BC=${VERTEX_GRID_SYNC_BC}"
-      "${VERTEX_TASKSET}" -c "${codegen_cpu}" "${Python_EXECUTABLE}" -m vertex_lab.aot.build
+      "${VERTEX_TASKSET}" -c "${codegen_cpu}" "${Python_EXECUTABLE}" -m enjade.aot.build
       --module "${module}" --output "${directory}" --architecture "${VERTEX_CUDA_ARCH}"
       --depfile "${directory}/dependencies.d"
     COMMAND "${CMAKE_COMMAND}" -E touch "${directory}/codegen.stamp"
@@ -160,10 +170,10 @@ get_property(KERNEL_MODULES GLOBAL PROPERTY VERTEX_KERNEL_MODULES)
 get_property(KERNEL_TARGETS GLOBAL PROPERTY VERTEX_KERNEL_TARGETS)
 add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/manifest.json"
   BYPRODUCTS "${VERTEX_NATIVE_DIR}/artifacts/programs.py"
-    "${VERTEX_NATIVE_DIR}/types/vertex_lab/aot/_program_types.pyi"
-  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src"
+    "${VERTEX_NATIVE_DIR}/types/enjade/aot/_program_types.pyi"
+  COMMAND "${CMAKE_COMMAND}" -E env --modify "PYTHONPATH=path_list_prepend:${CMAKE_SOURCE_DIR}/src"
     ${VERTEX_PYTHON_ENV}
-    "${Python_EXECUTABLE}" -m vertex_lab.aot.build --manifest
+    "${Python_EXECUTABLE}" -m enjade.aot.build --manifest
     --modules ${KERNEL_MODULES} --output "${VERTEX_NATIVE_DIR}/artifacts"
     --architecture "${VERTEX_CUDA_ARCH}"
   DEPENDS ${KERNEL_TARGETS} "${SOURCE_ROOT}/aot/build.py"
@@ -175,7 +185,7 @@ add_custom_target(cute_kernels ALL
 # A separate inventory permits incremental development against the current
 # artifact set without regenerating the ordinary simulation manifest.
 add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/hybrid_dat_manifest.json"
-  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src" ${VERTEX_PYTHON_ENV}
+  COMMAND "${CMAKE_COMMAND}" -E env --modify "PYTHONPATH=path_list_prepend:${CMAKE_SOURCE_DIR}/src" ${VERTEX_PYTHON_ENV}
     "${Python_EXECUTABLE}" "${SOURCE_ROOT}/solver/_hybrid_dat/build_manifest.py"
     "${VERTEX_NATIVE_DIR}/artifacts" "${VERTEX_CUDA_ARCH}"
     ${HYBRID_DAT_MODULES}
@@ -198,12 +208,12 @@ add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/pcg_artifacts/manifest.json"
   DEPENDS vertex_runtime vertex_galerkin "${SOURCE_ROOT}/aot/build_runtime.py" JOB_POOL vertex_build VERBATIM)
 add_custom_target(runtime_support ALL DEPENDS "${VERTEX_NATIVE_DIR}/pcg_artifacts/manifest.json")
 install(CODE "execute_process(COMMAND \"${CMAKE_COMMAND}\" -E env PYTHON_CPU_COUNT=2 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \"${Python_EXECUTABLE}\" \"${SOURCE_ROOT}/aot/install.py\"
-  \"${VERTEX_NATIVE_DIR}\" \"\${CMAKE_INSTALL_PREFIX}/vertex_lab/aot\" COMMAND_ERROR_IS_FATAL ANY)")
+  \"${VERTEX_NATIVE_DIR}\" \"\${CMAKE_INSTALL_PREFIX}/enjade/aot\" COMMAND_ERROR_IS_FATAL ANY)")
 
 
 # Cloth-only FB uses the same launch ABI as the ordinary contact kernels.
 set(fb_dir "${CODEGEN_DIR}/cloth_fb")
-set(fb_any response_birth response_publish_fused prediction continued outer predict_planes)
+set(fb_any response_birth response_publish_fused prediction outer predict_planes)
 set(fb_recovery planes)
 set(fb_objects)
 foreach(lib IN ITEMS any recovery)
@@ -220,9 +230,9 @@ foreach(lib IN ITEMS any recovery)
 endforeach()
 list(GET VERTEX_CODEGEN_CPUS 0 fb_cpu)
 add_custom_command(OUTPUT ${fb_objects}
-  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${CMAKE_SOURCE_DIR}/src" ${VERTEX_PYTHON_ENV}
+  COMMAND "${CMAKE_COMMAND}" -E env --modify "PYTHONPATH=path_list_prepend:${CMAKE_SOURCE_DIR}/src" ${VERTEX_PYTHON_ENV}
     "CUTE_DSL_ENABLE_TVM_FFI=0" "${VERTEX_TASKSET}" -c "${fb_cpu}" "${Python_EXECUTABLE}"
-    -m vertex_lab.aot.build_cloth_fb "${fb_dir}" "${VERTEX_CUDA_ARCH}"
+    -m enjade.aot.build_cloth_fb "${fb_dir}" "${VERTEX_CUDA_ARCH}"
   DEPENDS "${SOURCE_ROOT}/aot/build_cloth_fb.py" "${SOURCE_ROOT}/solver/vertex_kernels.py"
     "${SOURCE_ROOT}/contact/contact_area.py" "${SOURCE_ROOT}/contact/recovery.py"
     "${SOURCE_ROOT}/contact/response.py" "${SOURCE_ROOT}/contact/geometry.py"

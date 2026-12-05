@@ -10,10 +10,10 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.model.scene import Model
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import Model
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -24,13 +24,10 @@ def main():
     model.contact.capacity = 256
     model.contact.radius = model.contact.margin = 0.0005
     sim = Simulation(
-        [model.clone() for _ in range(8)],
-        dt=1 / 120,
-        sweeps=1,
-        gravity=(0, 0, 0),
-        cache_capacity=4096,
-        solver_options=SolverSettings(inner=5, residual_forwarding=True),
-    )
+        model, num_envs=8,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=1, gravity=(0, 0, 0), solver=SolverSettings(inner=5, residual_forwarding=True)),
+    cache_capacity=4096,
+        )
     for b in sim.solvers:
         b.advance(0)
         b.prepare_outer(1)

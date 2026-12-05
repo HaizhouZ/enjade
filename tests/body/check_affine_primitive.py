@@ -6,16 +6,16 @@ from pathlib import Path
 
 import numpy as np
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 sys.path.insert(0, "tests/body")
 from check_rigid import box  # noqa: E402
 from scipy.spatial.transform import Rotation  # noqa: E402
 
-from vertex_lab.model.joints import JointModel  # noqa: E402
-from vertex_lab.model.scene import Model  # noqa: E402
-from vertex_lab.model.primitive import Primitive  # noqa: E402
+from enjade.model.joints import JointModel  # noqa: E402
+from enjade.model.scene import Model  # noqa: E402
+from enjade.model.primitive import Primitive  # noqa: E402
 
 
 def scene_model():
@@ -53,16 +53,15 @@ def scene_model():
 def main():
     model = scene_model()
     sim = Simulation(
-        [model],
-        sweeps=5,
-        solver_options=SolverSettings(
+        model,
+        cfg=SimulationCfg(sweeps=5, solver=SolverSettings(
             affine_bodies=True,
             inner=10,
             residual_forwarding=True,
             joint_dat=True,
             linesearch=True,
             dat_max_passes=8,
-        ),
+        )),
     )
     run = sim.capture_run(record=120)
     run.launch(120)

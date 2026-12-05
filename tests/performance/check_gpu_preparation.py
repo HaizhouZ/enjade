@@ -12,17 +12,17 @@ import franka_cloth as fixture
 import numpy as np
 import preparation_oracle as oracle
 
-from vertex_lab.common import prepare as device
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.contact.runtime_dat import SearchTreeAlgo
-from vertex_lab.contact.runtime import TreeBuildAlgo, QueryPlanAlgo
+from enjade.common import prepare as device
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.contact.runtime_dat import SearchTreeAlgo
+from enjade.contact.runtime import TreeBuildAlgo, QueryPlanAlgo
 from cuda.bindings import driver as cuda
 from cutlass import cute
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.solver.runtime import Simulation
-from vertex_lab.contact.data import SearchData
-from vertex_lab.solver.data import IntegrationData
+from enjade.aot.dispatch import programs
+from enjade.solver.runtime import Simulation, SimulationCfg
+from enjade.contact.data import SearchData
+from enjade.solver.data import IntegrationData
 
 export = gpu.Tensor.numpy
 
@@ -180,7 +180,7 @@ def check_isolated_queries():
 
 
 def check_shell_validation():
-    from vertex_lab.model.scene import Model, _validate_shell_thickness
+    from enjade.model.scene import Model, _validate_shell_thickness
 
     # Tetrahedron owns vertices 0–3; vertex 4 belongs only to a shell.
     tet = gpu.tensor(np.array([[0, 1, 2, 3]], np.int32))
@@ -226,7 +226,7 @@ def check_shell_validation():
         model.data.collision_thickness = gpu.tensor(np.full(3, 1e-100, np.float64))
         assert model.validate() is None
         assert model.max_collision_thickness == 1e-100
-        tiny_sim = Simulation([model], sweeps=1)
+        tiny_sim = Simulation(model, cfg=SimulationCfg(sweeps=1))
         assert tiny_sim.worlds[0].collision_padding == 2e-100
         model.data.collision_thickness = gpu.tensor(np.zeros(3, np.float64))
         try:
@@ -283,7 +283,9 @@ def check_materials():
             values[1::5, 1] *= 2 + world
             value.copy_(values)
     with patch.object(gpu.Tensor, "numpy", metadata_only):
-        sim = Simulation(models, sweeps=2)
+        sim = Simulation(models[0], num_envs=len(models), cfg=SimulationCfg(sweeps=2))
+        for i, item in enumerate(models[1:], 1):
+            sim.replace_world(i, item, None, None)
     for batch, solver in zip(sim.runtime_batches, sim.solvers, strict=True):
         current = batch.worlds[0].model
         plan = batch.local_data.plan

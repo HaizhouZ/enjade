@@ -8,18 +8,18 @@ from pathlib import Path
 sys.path.insert(0, "src")
 import numpy as np
 
-from vertex_lab.common.fields import Field
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.scene import Model
-from vertex_lab.model.robot import load_urdf
-from vertex_lab.solver.runtime import Simulation
+from enjade.common.fields import Field
+from enjade.model.body_model import BodyModel
+from enjade.model.scene import Model
+from enjade.model.robot import load_urdf
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
     dt, frames = 1 / 120, 10
     body = BodyModel([], [], 1, np.eye(3), translation=[0, 0, 1])
     model = Model.mesh([], bodies=[body])
-    simulation = Simulation([model.clone() for _ in range(2)], dt=dt, sweeps=5)
+    simulation = Simulation(model, num_envs=2, cfg=SimulationCfg(dt=dt, sweeps=5))
     run = simulation.capture_run()
     run.launch(frames)
     assert run.result()["error"] == 0
@@ -41,7 +41,7 @@ def main():
     for bodies in ([body, surface], [surface, body]):
         mixed = Model.mesh([], bodies=bodies)
         mixed.contact.self_contact = False
-        sim = Simulation([mixed], dt=dt, sweeps=5)
+        sim = Simulation(mixed, cfg=SimulationCfg(dt=dt, sweeps=5))
         execution = sim.capture_run()
         execution.launch(frames)
         assert execution.result()["error"] == 0
@@ -64,7 +64,7 @@ def main():
         model = Model.load(directory / "model.npz")
         assert not model.contact.rigid_dat
         np.testing.assert_array_equal(model.data.excluded_body_pairs, [[0, 1]])
-        simulation = Simulation([model], dt=dt, sweeps=20)
+        simulation = Simulation(model, cfg=SimulationCfg(dt=dt, sweeps=20))
         run = simulation.capture_run()
         run.launch(frames)
         assert run.result()["error"] == 0

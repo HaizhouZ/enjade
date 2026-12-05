@@ -8,12 +8,12 @@ sys.path[:0] = ["src", "tests/body", "tests/grasp"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.common import runtime as gpu
+from enjade.solver.runtime import SolverSettings
+from enjade.common import runtime as gpu
 from state_snapshot import snapshot, restore
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.joints import JointModel
+from enjade.model.scene import Model
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def check(soft, bodies, affine=False):
@@ -29,10 +29,8 @@ def check(soft, bodies, affine=False):
     if bodies > 1:
         model = model.with_joints([JointModel(i - 1, i) for i in range(1, bodies)])
     sim = Simulation(
-        [model],
-        gravity=(0, 0, 0),
-        sweeps=1,
-        solver_options=SolverSettings(affine_bodies=affine),
+        model,
+        cfg=SimulationCfg(gravity=(0, 0, 0), sweeps=1, solver=SolverSettings(affine_bodies=affine)),
     )
     pcg = sim.solvers[0].pcg
     assembly = sim.solvers[0].assembly

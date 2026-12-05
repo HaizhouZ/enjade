@@ -7,9 +7,9 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path[:0]=[str(ROOT/'src'),str(ROOT/'tests/body'),str(ROOT/'tests/contact')]
 from check_rigid import box
 from evidence import ExperimentRecord
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import Simulation,SolverSettings
+from enjade.model.primitive import Primitive
+from enjade.model.scene import Model
+from enjade.solver.runtime import Simulation,SolverSettings, SimulationCfg
 
 
 def scene(kind):
@@ -35,8 +35,9 @@ def main(out):
         for kind in ('sphere','capsule','sphere-mesh','capsule-mesh','soft'):
             model=scene(kind);other=model.clone()
             other.bodies[0].mass*=2;other.bodies[0].inertia*=2
-            sim=Simulation([model,other],dt=.01,sweeps=5,cache_capacity=4096,
-                solver_options=SolverSettings(inner=10,linesearch=True,affine_bodies=True))
+            sim=Simulation(model, num_envs=2,cfg=SimulationCfg(dt=.01, sweeps=5, solver=SolverSettings(inner=10,linesearch=True,affine_bodies=True)), cache_capacity=4096,
+                )
+            sim.replace_world(1, other, None, None)
             path=out/f'{kind}.npz';model.save(path);other.save(out/f'{kind}-world1.npz')
             evidence.case(kind,sim,path)
             run=sim.capture_run(record=12);run.launch(12);status=run.result()

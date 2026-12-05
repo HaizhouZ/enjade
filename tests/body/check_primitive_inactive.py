@@ -12,11 +12,11 @@ sys.path[:0] = ["src", "examples"]
 import franka_cloth as fixture
 import numpy as np
 
-from vertex_lab.common.fields import Field
-from vertex_lab.model.body_model import rotation
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common.fields import Field
+from enjade.model.body_model import rotation
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def model_with_capsules(placement):
@@ -44,12 +44,11 @@ def model_with_capsules(placement):
 
 def run(model, worlds, frames, baseline=None):
     sim = Simulation(
-        [model.clone() for _ in range(worlds)],
-        dt=1 / 120,
-        sweeps=20,
+        model, num_envs=worlds,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=20),
         cache_capacity=262144,
     )
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     sim.enable_graph()
     trajectory = []
     max_joint_error = 0.0

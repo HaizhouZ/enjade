@@ -10,8 +10,8 @@ from pathlib import Path
 import numpy as np
 
 from tests.motosim.dat_fixture import propagation
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
 
 
 @dataclass
@@ -232,7 +232,7 @@ def main():
             "eight_worlds", 32, [(i, i + 1, 0.01, -1, 1) for i in range(31)], worlds=8
         )
     )
-    from vertex_lab.solver.runtime import SolverSettings
+    from enjade.solver.runtime import SolverSettings
 
     for options in [
         dict(dat_max_passes=value) for value in (0, -1, True, 2.5, 2**31)

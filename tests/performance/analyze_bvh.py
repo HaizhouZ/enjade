@@ -14,7 +14,7 @@ def analyze(path, kind, *, reverse=False):
         integers = data["AllI"][0]
         dirty, node_dirty = data["Dirty"][0], data["NodeDirty"][0]
         jobs, offset = int(data["jobs"]), int(data["node_offset"])
-        from vertex_lab.common.fields import Field
+        from enjade.common.fields import Field
 
         tile = int(data["tile"]) if "tile" in data else 128
         query_tile = tile // (8 if kind == 0 else 2)

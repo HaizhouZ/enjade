@@ -11,8 +11,8 @@ import unittest
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.aot.install import ARTIFACT_ABI, install
-from vertex_lab.aot.library import Library
+from enjade.aot.install import ARTIFACT_ABI, install
+from enjade.aot.library import Library
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "build/native"
@@ -72,7 +72,7 @@ class BuildContract(unittest.TestCase):
         wheel = max(wheels, key=lambda path: path.stat().st_mtime)
         with zipfile.ZipFile(wheel) as archive:
             for kind in ("artifacts", "pcg_artifacts"):
-                prefix = "vertex_lab/aot/" + kind + "/"
+                prefix = "enjade/aot/" + kind + "/"
                 manifest = json.loads(archive.read(prefix + "manifest.json"))
                 local = json.loads((NATIVE / kind / "manifest.json").read_text())
                 # An sdist rebuild has different build timings/cache provenance.
@@ -171,7 +171,7 @@ class BuildContract(unittest.TestCase):
             }
         required = {
             str(path.relative_to(ROOT))
-            for directory in ("src/vertex_lab", "tests/robot/fixtures")
+            for directory in ("src/enjade", "tests/robot/fixtures")
             for path in (ROOT / directory).rglob("*")
             if path.is_file() and "__pycache__" not in path.parts
         }

@@ -7,18 +7,17 @@ sys.path[:0] = ["src", "tests/performance"]
 import numpy as np
 from check_bsr_only import NoCompiler, matrix
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import Simulation
+from enjade.solver.runtime import SolverSettings
+from enjade.model.scene import cloth
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def simulation():
     model = cloth(5, height=0.0005, pinned=True)
     model.contact.capacity = 256
     return Simulation(
-        [model],
-        sweeps=3,
-        solver_options=SolverSettings(inner=5, residual_forwarding=True, linesearch=True),
+        model,
+        cfg=SimulationCfg(sweeps=3, solver=SolverSettings(inner=5, residual_forwarding=True, linesearch=True)),
     )
 
 

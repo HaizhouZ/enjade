@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from vertex_lab.model.scene import array
+from enjade.model.scene import array
 
 
 def mesh(

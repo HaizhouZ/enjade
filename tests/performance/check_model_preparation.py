@@ -9,10 +9,10 @@ from unittest.mock import patch
 import model_preparation_oracle as oracle
 import numpy as np
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model import mesh as preparation
-from vertex_lab.model.scene import ContactSettings, Model
-from vertex_lab.model.modeling import SceneBuilder
+from enjade.common import runtime as gpu
+from enjade.model import mesh as preparation
+from enjade.model.scene import ContactSettings, Model
+from enjade import ClothCfg, PlaneCfg, SceneCfg, TriangleMeshCfg
 
 
 @dataclass
@@ -128,15 +128,14 @@ def compare_tets():
 def compare_builder():
     q = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float64)
     with sealed_preparation():
-        m = (
-            SceneBuilder()
-            .add_shell_material("a")
-            .add_mesh("triangle", q, [[0, 1, 2]])
-            .add_shell_object("one", "triangle", "a")
-            .add_shell_object("two", "triangle", "a", position=(2, 0, 0))
-            .add_plane("floor", normal=(0, 0, 2), offset=1)
-            .build()
-        )
+        mesh = TriangleMeshCfg(vertices=q, faces=[[0, 1, 2]])
+        m = SceneCfg(
+            cloth={
+                "one": ClothCfg(geometry=mesh),
+                "two": ClothCfg(geometry=mesh, position=(2, 0, 0)),
+            },
+            planes={"floor": PlaneCfg(normal=(0, 0, 2), offset=1)},
+        ).to_model()
         scaled = m.to_length_unit("cm")
     np.testing.assert_array_equal(
         host(m.rest), np.concatenate([q, q + [2, 0, 0]]).astype(np.float32)
@@ -203,22 +202,28 @@ def validation_inputs():
 
 
 def multiworld_reuse():
-    from vertex_lab.model.scene import cloth
-    from vertex_lab.solver.runtime import Simulation
+    from enjade.model.scene import cloth
+    from enjade.solver.runtime import Simulation, SimulationCfg
 
     model = cloth(5)
     model.contact.capacity = 256
     changed = model.clone()
     changed.data.tri_materials[0, 0] = 21.0
     with sealed_preparation():
-        sim = Simulation([model.clone(), model.clone(), changed], sweeps=2)
+        sim = Simulation(model, num_envs=3, cfg=SimulationCfg(sweeps=2))
+        assert sim.preparation.statistics == {
+            "inputs": 1, "bvh": 2, "compact-plan": 1, "material-plan": 1,
+            "query-plan": 2, "wide-children": 2,
+        }
+        # Replacing one world rebuilds the batch with two distinct materials.
+        sim.replace_world(2, changed, None, None)
     assert sim.preparation.statistics == {
         "inputs": 2,
-        "bvh": 2,
+        "bvh": 4,
         "compact-plan": 2,
-        "material-plan": 2,
-        "query-plan": 4,
-        "wide-children": 4,
+        "material-plan": 3,
+        "query-plan": 6,
+        "wide-children": 6,
     }, sim.preparation.statistics
     assert not sim.preparation.inputs and not sim.preparation.material_plans
     a, b, c = [batch.local_data for batch in sim.runtime_batches]

@@ -18,10 +18,10 @@ ROOT = fr.ROOT
 
 
 import ctypes as C
-from vertex_lab.solver._hybrid_dat import model_metadata
+from enjade.solver._hybrid_dat import model_metadata
 from franka_shared_simplex import Extra
-from vertex_lab.solver._hybrid_dat.rows import joint_rotation
-from vertex_lab.common import runtime as gpu
+from enjade.solver._hybrid_dat.rows import joint_rotation
+from enjade.common import runtime as gpu
 
 
 class Scalar:

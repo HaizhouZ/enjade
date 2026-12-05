@@ -3,8 +3,8 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.assembly.bsr.step import AssemblyAlgo
-from vertex_lab.solver.dual_state_step import DualStateSolve
+from enjade.assembly.bsr.step import AssemblyAlgo
+from enjade.solver.dual_state_step import DualStateSolve
 
 
 def check(form, bodies):
@@ -26,6 +26,7 @@ def check(form, bodies):
     assembly.call_body = stage("body", True)
     solve = DualStateSolve.__new__(DualStateSolve)
     solve.assembly = assembly
+    solve.refinement = None
     refresh = tuple(stage(name) for name in ("geometry", "support", "area", "trial_bind"))
     solve.refresh_calls = (refresh, refresh)
     solve.pcg = SimpleNamespace(initialize=stage("pcg_initialize"))
@@ -60,13 +61,16 @@ def check_finish_order():
     solve.linesearch=stage('search')
     solve.contact_recovery=SimpleNamespace(calls=(stage('recovery'),))
     solve.contact=SimpleNamespace()
-    from vertex_lab.model.data import TransitionPhase
+    from enjade.model.data import TransitionPhase
     solve.transitions={TransitionPhase.TRIAL:(stage('trial'),)}
     solve.joint=None
     solve.dual_calls=(stage('history'),)
     solve.accept=lambda reset:events.append('DAT')
     solve.finish_outer()
     assert events==['search','recovery','trial','history','DAT'],events
-    print('PASS no force rewrite after DAT')
+    events.clear()
+    solve.finish_outer(lambda reset: events.append('full DAT'))
+    assert events == ['search', 'recovery', 'trial', 'history', 'full DAT'], events
+    print('PASS local and final DAT follow force recovery exactly once')
 
 if __name__=='__main__':check_finish_order()

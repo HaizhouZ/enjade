@@ -9,13 +9,13 @@ import numpy as np
 sys.path[:0] = ["src", "tests/grasp"]
 from state_snapshot import restore, snapshot
 
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as gpu
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as gpu
 from cuda.bindings import driver as cuda
 from cutlass import cute
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import cloth
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def check_arena_initialization():
@@ -48,8 +48,8 @@ def main():
         model.contact.capacity = capacity
         # Isolate material/allocator behavior: cap=3 cannot cover cloth contacts.
         model.data.collision_vertex_mask = np.zeros(len(model.rest), np.int32)
-        sim = Simulation([model], sweeps=2, cache_capacity=8192)
-        sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+        sim = Simulation(model, cfg=SimulationCfg(sweeps=2), cache_capacity=8192)
+        sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
         owner = sim.solvers[0].pcg
         assembly = sim.solvers[0].assembly
         batch = sim.runtime_batches[0]

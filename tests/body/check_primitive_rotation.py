@@ -8,11 +8,11 @@ from pathlib import Path
 sys.path.insert(0, "src")
 import numpy as np
 
-from vertex_lab.model.body_model import BodyModel, rotation
-from vertex_lab.model.scene import Model
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.body_model import BodyModel, rotation
+from enjade.model.scene import Model
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -38,8 +38,8 @@ def main():
     ]
     m = Model.mesh([], bodies=bodies, planes=[[0, 0, 1, 0]])
     m.contact.capacity = 256
-    sim = Simulation([m], dt=1 / 120, sweeps=10, gravity=(0, 0, 0), cache_capacity=4096,
-                     solver_options=SolverSettings(inner=5, residual_forwarding=True))
+    sim = Simulation(m, cfg=SimulationCfg(dt=1 / 120, sweeps=10, gravity=(0, 0, 0), solver=SolverSettings(inner=5, residual_forwarding=True)), cache_capacity=4096,
+                     )
     sim.enable_graph()
     gaps = []
     for _ in range(10):

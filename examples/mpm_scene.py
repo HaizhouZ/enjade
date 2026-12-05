@@ -1,8 +1,8 @@
 """Shared scene setup for the MPM examples."""
 from types import SimpleNamespace
 import numpy as np
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import Simulation, SolverSettings
+from enjade.model.scene import Model
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
 
 
 def make_mpm_scene(mpm, *, fem=None, bodies=(), joints=(), contact=None, inner=5):
@@ -14,8 +14,7 @@ def make_mpm_scene(mpm, *, fem=None, bodies=(), joints=(), contact=None, inner=5
             model.contact = contact
         model.add_mpm(mpm)
     cfg = mpm.settings
-    simulation = Simulation([model], dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps,
-                            solver_options=SolverSettings(inner=inner))
+    simulation = Simulation(model, cfg=SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps, solver=SolverSettings(inner=inner)))
     world = simulation.worlds[0]
     return SimpleNamespace(
         simulation=simulation, world=world, surface=mpm.surface,

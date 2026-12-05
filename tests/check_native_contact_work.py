@@ -7,10 +7,10 @@ import numpy as np
 from scipy.integrate import quad
 from cuda.bindings import driver as cuda
 from cutlass import cute
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.solver.dual_state_step import GAUSS
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.solver.dual_state_step import GAUSS
 from check_normal_complementarity import reference
 
 

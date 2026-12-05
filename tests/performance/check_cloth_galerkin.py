@@ -9,9 +9,9 @@ import numpy as np
 sys.path[:0] = ["src", "tests/body"]
 from check_rigid import box
 from check_bsr_only import matrix
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import Simulation, SolverSettings
-from vertex_lab.model.primitive import Primitive
+from enjade.model.scene import cloth
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+from enjade.model.primitive import Primitive
 
 
 def check(pd, affine):
@@ -23,8 +23,8 @@ def check(pd, affine):
     options = SolverSettings(
         inner=10, coarse_modes=7, pd_cloth=pd, affine_bodies=affine
     )
-    sim = Simulation([model], dt=1 / 240, sweeps=2, solver_options=options)
-    owner = sim.solvers[0]
+    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 240, sweeps=2, solver=options))
+    owner = sim._solvers[0]
     pcg = owner.pcg
     coarse = pcg.coarse
     q = coarse.basis.numpy().astype(float)
@@ -98,12 +98,12 @@ def check(pd, affine):
     print(f"PD={pd} affine={affine} coupled outer solves={len(coupling)}")
 
 
-def check_graph():
+def test_graph():
     model = cloth(7)
     defaults = SolverSettings()
 
     def trajectory(opts):
-        sim = Simulation([model], sweeps=3, solver_options=opts)
+        sim = Simulation(model, cfg=SimulationCfg(sweeps=3, solver=opts))
         run = sim.capture_run(record=4)
         run.launch(4)
         assert run.result()["error"] == 0
@@ -111,32 +111,50 @@ def check_graph():
 
     native = trajectory(defaults)
     np.testing.assert_array_equal(
-        native, trajectory(replace(defaults, coarse_modes=0, pd_cloth=False))
+        native, trajectory(replace(defaults, coarse_modes=0, pd_cloth=False, pdas=False))
     )
     for pd in (False, True):
         opts = replace(defaults, coarse_modes=7, pd_cloth=pd)
         first = trajectory(opts)
         np.testing.assert_allclose(first, trajectory(opts), atol=5e-7, rtol=0)
-    sim = Simulation([model], solver_options=replace(defaults, coarse_modes=8))
-    basis = sim.solvers[0].pcg.coarse.basis
-    sim.install_pcg(replace(defaults, pd_cloth=True, coarse_modes=5))
-    assert sim.solvers[0].pcg.coarse.basis.data_ptr() == basis.data_ptr()
+    sim = Simulation(model, cfg=SimulationCfg(solver=replace(defaults, coarse_modes=8)))
+    basis = sim._solvers[0].pcg.coarse.basis
+    sim.solver_options = replace(defaults, pd_cloth=True, coarse_modes=5)
+    assert sim._solvers[0].pcg.coarse.basis.data_ptr() == basis.data_ptr()
     sim.reset()
-    assert sim.solvers[0].pcg.coarse.basis.data_ptr() == basis.data_ptr()
-    sim.install_pcg(defaults)
-    assert not np.any(sim.solvers[0].local.data.plan.elements.numpy()[:, 6] & 4)
+    assert sim._solvers[0].pcg.coarse.basis.data_ptr() == basis.data_ptr()
+    sim.solver_options = defaults
+    assert not np.any(sim._solvers[0].local.data.plan.elements.numpy()[:, 6] & 4)
 
 
-def check_failure():
+def test_predictor():
+    model = cloth(9, height=0.0005, pinned=False)
+    cfg = SimulationCfg(sweeps=5, solver=SolverSettings(inner=10, pdas=True, coarse_modes=64))
+    sim = Simulation(model, cfg=cfg, num_envs=2)
+    for enabled in (False, True):
+        sim.solver_options = replace(sim.solver_options, pdas=enabled)
+        for world in sim.worlds:
+            assert world.plane_history.state.shape[-1] == (12 if enabled else 4)
+    run = sim.capture_run()
+    run.launch(1)
+    assert not run.result()["error"]
+    for world in sim.worlds:
+        assert np.isfinite(world.positions()).all()
+        assert world.plane_history.active.numpy().any()
+        assert world.plane_history.state.numpy()[..., 11].all()
+    np.testing.assert_allclose(sim.worlds[0].positions(), sim.worlds[1].positions(), atol=1e-6)
+
+
+def test_failure():
     model = cloth(4)
     try:
-        Simulation([model], solver_options=SolverSettings(coarse_modes=16))
+        Simulation(model, cfg=SimulationCfg(solver=SolverSettings(coarse_modes=16)))
     except ValueError as error:
         assert "free cloth" in str(error)
     else:
         raise AssertionError("Accepted more modes than free cloth vertices")
-    sim = Simulation([model], solver_options=SolverSettings(coarse_modes=3))
-    coarse = sim.solvers[0].pcg.coarse
+    sim = Simulation(model, cfg=SimulationCfg(solver=SolverSettings(coarse_modes=3)))
+    coarse = sim._solvers[0].pcg.coarse
 
     def zero_action():
         coarse.image.zero_()
@@ -151,9 +169,7 @@ def check_failure():
     sim.step()
 
 
-if __name__ == "__main__":
+def test_cloth_galerkin():
     for pd in (False, True):
         for affine in (False, True):
             check(pd, affine)
-    check_graph()
-    check_failure()

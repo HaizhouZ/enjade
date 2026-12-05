@@ -57,26 +57,24 @@ except AssertionError:
     pass
 else:
     raise AssertionError("Compiler import guard did not reject TileLang")
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 
 gpu.device_properties()
 subprocess.Popen = no_process
 from franka_cloth import build
 
-from vertex_lab.aot.dispatch import runtime_library
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.aot.dispatch import runtime_library
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 checks = []
 for grid in args.grids:
     model, _ = build(grid=grid)
     sim = Simulation(
-        [model.clone() for _ in range(args.worlds)],
-        dt=1 / 120,
-        sweeps=20,
-        cache_capacity=262144,
-        solver_options=SolverSettings(inner=5, residual_forwarding=True),
-    )
+        model, num_envs=args.worlds,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=20, solver=SolverSettings(inner=5, residual_forwarding=True)),
+    cache_capacity=262144,
+        )
     sim.step()
     sim.enable_graph()
     for _ in range(3):

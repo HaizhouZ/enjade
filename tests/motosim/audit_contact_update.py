@@ -18,7 +18,7 @@ def check_boundary(directory, frame):
     sys.path[:0] = ["src", "tests/performance"]
     from contact_response_reference import response_probe
 
-    from vertex_lab.common import runtime as rt
+    from enjade.common import runtime as rt
 
     trace = np.load(directory / f"dual-impact-frame{frame}.npz")
     meta = json.loads((directory / "run.json").read_text())

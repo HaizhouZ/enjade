@@ -6,10 +6,10 @@ from types import SimpleNamespace
 import numpy as np
 import cuda.bindings.driver as cuda
 from cutlass import cute
-from vertex_lab.common import runtime as gpu
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.assembly.plan import MaterialPlanAlgo, MaterialTopologyData
-from vertex_lab.common.fields import Field
+from enjade.common import runtime as gpu
+from enjade.aot.dispatch import programs
+from enjade.assembly.plan import MaterialPlanAlgo, MaterialTopologyData
+from enjade.common.fields import Field
 
 
 def check_topology():

@@ -10,11 +10,11 @@ import numpy as np
 import cuda.bindings.driver as cuda
 from cutlass import cute
 
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as rt
-from vertex_lab.common.fields import Field
-from vertex_lab.contact.contact_area import EPISODE_DECAY
-from vertex_lab.model.body_model import rotation
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as rt
+from enjade.common.fields import Field
+from enjade.contact.contact_area import EPISODE_DECAY
+from enjade.model.body_model import rotation
 
 
 def main():

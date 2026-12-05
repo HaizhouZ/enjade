@@ -11,10 +11,10 @@ sys.path[:0] = ["src", "scripts"]
 import numpy as np
 from grasp_input import load_input, save_run_config, sha256
 
-from vertex_lab.common.runtime import Tensor
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common.runtime import Tensor
+from enjade.model.body_model import BodyModel
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def _host(value):
@@ -189,9 +189,9 @@ def main():
     save_run_config(args.output, model, motion, identity, args)
     print(identity["input_changes"], flush=True)
     sim = Simulation(
-        [model], dt=args.dt, sweeps=args.outer, cache_capacity=args.cache_capacity,
-        solver_options=SolverSettings(inner=args.inner, residual_forwarding=True),
-    )
+        model, cfg=SimulationCfg(dt=args.dt, sweeps=args.outer, solver=SolverSettings(inner=args.inner, residual_forwarding=True)),
+    cache_capacity=args.cache_capacity,
+        )
     sim.enable_graph()
     world = sim.worlds[0]
     group = motion["group"]

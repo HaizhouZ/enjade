@@ -1,6 +1,6 @@
-from vertex_lab.solver.data import AssemblyData, IntegrationData
-from vertex_lab.assembly.local_step import CompactLocalData
-from vertex_lab.assembly.plan import CompactMaterialData
+from enjade.solver.data import AssemblyData, IntegrationData
+from enjade.assembly.local_step import CompactLocalData
+from enjade.assembly.plan import CompactMaterialData
 
 # ruff: noqa: E402
 """Production membrane force/action versus FP64 area and energy derivatives."""
@@ -16,8 +16,8 @@ import cutlass
 from cutlass import cute
 
 from cutlass.cute import jit
-from vertex_lab.assembly.bsr.runtime import factor_add, membrane_factors, inverse_row, membrane_geometry
-from vertex_lab.common import runtime as rt
+from enjade.assembly.bsr.runtime import factor_add, membrane_factors, inverse_row, membrane_geometry
+from enjade.common import runtime as rt
 
 
 def material_context(elements, aligned, factors, forces, prior):

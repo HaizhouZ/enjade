@@ -6,10 +6,10 @@ import numpy as np
 import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.contact.contact_area import _normal_compliance
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
+from enjade.aot.dispatch import programs
+from enjade.contact.contact_area import _normal_compliance
 
 
 @cute.kernel
@@ -105,13 +105,13 @@ def check(dofs):
     print(f"PASS {dofs} DOFs: 192 rows, shared-column cancellation, mixed contacts, prescribed columns, current body basis")
 
 
-if __name__ == "__main__":
+def test_contact_compliance():
     for dofs in (0, 6, 12):
         check(dofs)
 
     import cutlass
     from cutlass import cute
-    from vertex_lab.contact.contact_area import evaluate_mesh
+    from enjade.contact.contact_area import evaluate_mesh
     from check_normal_complementarity import reference
 
     native = programs().contact
@@ -144,7 +144,7 @@ if __name__ == "__main__":
         "history.rows": gpu.tensor(np.array([[3, 1, 0, 2]], "int32")),
         "history.state": gpu.tensor(state), "history.data": gpu.tensor(data),
         "history.numeric_slots": gpu.zeros((1, cap+1), dtype=gpu.int32),
-        "area_weight": gpu.tensor(area), "inputs": gpu.empty((1, cap, 20)),
+        "area_weight": gpu.tensor(area), "inputs": gpu.empty((1, cap, 20)), "predictor": gpu.zeros((1, 1, 1)),
         "compliance": gpu.empty((1, cap)), "tangent_compliance": gpu.empty((1,cap,2)),
     }
     for form in (1, 2):
@@ -157,8 +157,9 @@ if __name__ == "__main__":
             None, None, None,
             *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
               for name in ("compliance", "history.data", "history.ids", "history.numeric_slots",
-                           "history.rows", "history.state", "history.weights", "inputs",
+                           "history.rows", "history.state", "history.weights", "inputs", "predictor",
                            "integration.integers", "integration.status", "integration.trial", "tangent_compliance")],
+            128,
             cuda.CUstream(gpu.current_stream().cuda_stream))
         actual = args["inputs"].numpy()[0]
         loaded = []
@@ -185,7 +186,7 @@ if __name__ == "__main__":
     print("PASS native mesh publication: physical area conversion, episode, frozen force/matrix, zero area, numerical slots and unchanged history")
 
     # Exercise the actual recovery entry, not a second copy of its scalar helper.
-    from vertex_lab.contact.recovery import mesh, planes
+    from enjade.contact.recovery import mesh, planes
 
     direction = np.zeros((n, 3, 1), "float32")
     direction[:4, 2, 0] = [.0002, -.0001, .0001, 0]
@@ -200,15 +201,16 @@ if __name__ == "__main__":
             None, None, None,
             *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
               for name in ("compliance", "history.data", "history.ids", "history.numeric_slots",
-                           "history.rows", "history.state", "history.weights", "inputs",
+                           "history.rows", "history.state", "history.weights", "inputs", "predictor",
                            "integration.integers", "integration.status", "integration.trial", "tangent_compliance")],
+            128,
             cuda.CUstream(gpu.current_stream().cuda_stream))
         frozen = args["inputs"].numpy().copy()
         native.recovery.mesh(0, False)(
             *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
               for name in ("integration.integers", "integration.trial", "assembly.displacement",
                            "integration.status", "history.rows", "history.state", "history.data",
-                           "inputs", "area_weight")],
+                           "inputs", "predictor", "area_weight")],
             None, None, None, None, cuda.CUstream(gpu.current_stream().cuda_stream))
         recovered = args["inputs"].numpy()[0, :, 17:20]
         for i in range(cap):
@@ -233,8 +235,9 @@ if __name__ == "__main__":
             None, None, None,
             *[cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim-1)
               for name in ("compliance", "history.data", "history.ids", "history.numeric_slots",
-                           "history.rows", "history.state", "history.weights", "inputs",
+                           "history.rows", "history.state", "history.weights", "inputs", "predictor",
                            "integration.integers", "integration.status", "integration.trial", "tangent_compliance")],
+            128,
             cuda.CUstream(gpu.current_stream().cuda_stream))
     np.testing.assert_array_equal(args["inputs"].numpy()[:,:,:17], frozen[:,:,:17])
     np.testing.assert_array_equal(args["history.state"].numpy(), state)
@@ -248,7 +251,7 @@ if __name__ == "__main__":
             assert exported(*variant) is not None
     print("PASS all native recovery variants available")
 
-    from vertex_lab.contact.contact_area import evaluate_planes
+    from enjade.contact.contact_area import evaluate_planes
 
     table = np.zeros((1, 2, 22), "float32")
     table[0, :, :3] = [[0, 0, 1], [.6, 0, .8]]

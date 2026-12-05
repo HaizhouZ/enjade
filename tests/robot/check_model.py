@@ -9,9 +9,9 @@ from pathlib import Path
 
 import numpy as np
 
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.scene import Model
-from vertex_lab.model.robot import load_urdf
+from enjade.model.joints import JointModel
+from enjade.model.scene import Model
+from enjade.model.robot import load_urdf
 
 
 def main():

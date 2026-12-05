@@ -9,7 +9,7 @@ import numpy as np
 
 from endpoint_cause import Selected
 from run import ROOT, HERE, ExperimentRecord, SharedSimplex, Extra, P, fr
-from vertex_lab.common.fields import Field
+from enjade.common.fields import Field
 
 ALL = (1 << 9) - 1
 BASE_Z = 1 << 9

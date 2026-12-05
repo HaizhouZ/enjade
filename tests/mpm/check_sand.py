@@ -1,9 +1,9 @@
 """Granular material: yield cone, objectivity, dissipation and volume identity."""
 
 import numpy as np
-from vertex_lab.common import runtime as gpu
+from enjade.common import runtime as gpu
 from scipy.spatial.transform import Rotation
-from vertex_lab.model.particles import MPMAlgo, MPMSand, MPMSettings
+from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
 
 
 def main():

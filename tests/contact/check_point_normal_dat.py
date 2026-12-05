@@ -1,9 +1,9 @@
 """Check the common DAT nullspace, signed normal motion and the scalar plane cap."""
 import numpy as np
 
-from vertex_lab.aot.dispatch import programs
-from vertex_lab.common import runtime as gpu
-from vertex_lab.common.fields import Field
+from enjade.aot.dispatch import programs
+from enjade.common import runtime as gpu
+from enjade.common.fields import Field
 
 
 def project(trial, pairs, normals, planes, factors, caps):
@@ -64,7 +64,7 @@ def check_sandwich(out):
     out.mkdir(parents=True, exist_ok=False)
     jobs = [f"{mode}-load{load}" for mode in ("disabled", "fb") for load in (25, 80)]
     watched = [Path(__file__).resolve(), ROOT / "tests/contact/controlled_clamp.py",
-               ROOT / "src/vertex_lab/contact/point_dat.py", ROOT / "build/native/artifacts/manifest.json"]
+               ROOT / "src/enjade/contact/point_dat.py", ROOT / "build/native/artifacts/manifest.json"]
     plan = dict(jobs=jobs, source_hashes={str(p.relative_to(ROOT)): digest(p) for p in watched})
     (out / "batch.json").write_text(json.dumps(plan, indent=2))
     results = {}

@@ -1,0 +1,113 @@
+:root {
+  color-scheme: light dark;
+  --page: #fcfefd;
+  --ink: #1c3029;
+  --muted: #50665d;
+  --accent: #087044;
+  --hover: #00482c;
+  --panel: #edf7f0;
+  --line: #c9dfd1;
+  --mark: #b8efce;
+  --string: #276452;
+  --number: #305e91;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #101915;
+    --ink: #e1eee6;
+    --muted: #acbfb4;
+    --accent: #67dfa1;
+    --hover: #acffcd;
+    --panel: #192c22;
+    --line: #325440;
+    --mark: #285d41;
+    --string: #a0dab8;
+    --number: #97caff;
+  }
+}
+body, div.body, div.document, div.sphinxsidebar {
+  background: var(--page);
+  color: var(--ink);
+  font-family: Arial, sans-serif;
+}
+body { margin: 0; border-top: 4px solid var(--accent); }
+div.body { font-size: 16px; }
+div.body p, div.body li { line-height: 1.6; }
+div.body :is(h1,h2,h3,h4,h5,h6), div.sphinxsidebar :is(h1,h2,h3,h4,p,label),
+div.sphinxsidebar input, div.footer {
+  font-family: Arial, sans-serif;
+  color: var(--ink);
+}
+div.body h1 { font-weight: 700; font-size: 2.15em; letter-spacing: -.035em; }
+div.body h2 { font-weight: 600; font-size: 1.4em; margin-top: 1.5em; }
+div.sphinxsidebar h1.logo a { color: var(--accent); border: none; }
+div.sphinxsidebar a, div.sphinxsidebar h3 a, div.footer a, a, a:visited {
+  color: var(--accent);
+  border-color: var(--line);
+}
+div.sphinxsidebar a:hover, div.footer a:hover, a:hover { color: var(--hover); }
+div.sphinxsidebar input, div.sphinxsidebar input[type="submit"] {
+  background: var(--panel); border: 1px solid var(--line); color: var(--ink);
+}
+div.footer, div.sphinxsidebar p { color: var(--muted); }
+div.body .highlight, div.body pre, div.body code, div.body .sig,
+div.body div.admonition, div.body table.docutils th {
+  background: var(--panel);
+  color: var(--ink);
+}
+div.body pre, div.body .sig {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 5px;
+  padding: .85em 1em;
+  line-height: 1.55;
+}
+div.body .sig { overflow-wrap: anywhere; }
+div.body .highlight span, div.body .sig span { color: inherit; }
+div.body .highlight :is(.k,.kn,.kc,.nb,.nf,.nc,.gp), div.body .sig .sig-name {
+  color: var(--accent); font-weight: bold;
+}
+div.body .highlight :is(.s,.s1,.s2,.sa) { color: var(--string); }
+div.body .highlight :is(.mi,.mf,.m) { color: var(--number); }
+div.body .highlight :is(.c,.c1,.cm) { color: var(--muted); }
+div.body :target, div.body .highlighted, div.body .highlight .hll, ::selection {
+  background: var(--mark); color: var(--ink);
+}
+
+/* Keep the navigation readable without crowding adjacent links. */
+div.sphinxsidebar { font-size: 14px; }
+div.sphinxsidebar h3 { font-size: 16px; font-weight: 600; margin: 1.5em 0 .6em; }
+div.sphinxsidebar ul { padding: 0; list-style: none; }
+div.sphinxsidebar ul li { list-style: none; margin: 3px 0; line-height: 1.45; }
+div.sphinxsidebar ul li > a {
+  font-size: 13px;
+  display: block;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--muted);
+  text-decoration: none;
+}
+div.sphinxsidebar ul ul { margin: 4px 0 8px 10px; padding-left: 5px; border-left: 1px solid var(--line); }
+div.sphinxsidebar ul ul li > a { font-size: 13px; padding: 5px 8px; }
+div.sphinxsidebar li > a:hover { background: var(--panel); color: var(--hover); }
+div.sphinxsidebar li > a:is(.current, [aria-current], :active) {
+  color: var(--accent);
+  font-weight: 700;
+  background: var(--panel);
+}
+div.body section:target { background: transparent; scroll-margin-top: 24px; }
+@media screen and (min-width: 941px) {
+  div.document { display: flow-root; }
+  div.sphinxsidebar {
+    position: fixed;
+    left: calc(50% - 470px);
+    float: none;
+    margin: 0;
+    width: 220px;
+    scrollbar-width: thin;
+    top: 20px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+  }
+}

@@ -1,0 +1,62 @@
+Robots and URDF
+===============
+
+Install the robot extra from the repository root.
+
+.. code-block:: bash
+
+   python -m pip install '.[robot,viewer]'
+
+Configure the robot, floor, and cloth
+-------------------------------------
+
+Download :download:`arm.urdf <../../tests/robot/fixtures/arm.urdf>` into
+your working directory. Each scene supports one URDF robot. This example gives the arm a fixed base and places
+a square sheet near it.
+
+.. code-block:: python
+
+   from enjade import ClothCfg, PlaneCfg, SceneCfg, Simulation, SimulationCfg, URDFCfg
+
+   scene = SceneCfg(
+       robot=URDFCfg(path="arm.urdf", fixed_base=True),
+       planes={"floor": PlaneCfg()},
+       cloth={"sheet": ClothCfg(position=(0.3, 0, 0.15))},
+   )
+   cfg = SimulationCfg(dt=1/120, sweeps=5)
+   cfg.solver.inner = 10
+   sim = Simulation(scene, cfg=cfg, num_envs=2)
+
+Drive joints by name
+--------------------
+
+The two targets below follow environment order. A single value applies
+to every environment.
+
+.. code-block:: python
+
+   sim.set_joint_control("shoulder", target=[-0.3, 0.3], kp=20, kd=1)
+   sim.step()
+
+   print(sim.worlds[0].model.joint_names)
+   print(sim.joint_positions("shoulder"))
+   print(sim.positions("sheet").shape)
+   print(sim.body_poses("tool"))
+
+Joint positions and body poses return NumPy arrays by default. Pass
+``device="cuda"`` to keep the results on the GPU. The tool in this URDF
+shares the lower link's rigid body, so its lookup returns that body's pose.
+
+Import conventions
+------------------
+
+* URDF lengths are in metres. Base quaternions use w, x, y, z. Set
+  ``fixed_base=False`` for a floating base.
+* Set ``packages={"my_robot": "/path/to/my_robot"}`` on ``URDFCfg``
+  to resolve package URIs.
+* Revolute targets use radians and prismatic targets use metres.
+* The loader rejects mimic and transmission elements. Joint limits and
+  effort saturation are not enforced.
+* The example arm has a joint attached directly to the world. Use the
+  standard solver here. Mesh Hybrid DAT requires body-to-body joints and
+  its point update requires independent deformable vertices.

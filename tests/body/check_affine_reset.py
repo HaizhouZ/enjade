@@ -4,8 +4,8 @@ import sys
 
 import numpy as np
 
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 sys.path.insert(0, "tests/robot")
 from check_joint_block_live import scene  # noqa: E402
@@ -15,16 +15,14 @@ def main():
     reference, _ = scene()
     model = reference.worlds[0].model
     sim = Simulation(
-        [model.clone(), model.clone()],
-        dt=1 / 120,
-        sweeps=5,
-        solver_options=SolverSettings(
+        model, num_envs=2,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=SolverSettings(
             inner=10,
             joint_dat=True,
             linesearch=True,
             dat_max_passes=8,
             affine_bodies=True,
-        ),
+        )),
     )
     previous = None
     for repetition in range(2):

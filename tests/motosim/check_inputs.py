@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from scenes import ASSETS, CASES, build, targets
 
-from vertex_lab.common.runtime import Tensor
+from enjade.common.runtime import Tensor
 
 
 def _host(value):

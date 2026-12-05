@@ -7,10 +7,10 @@ import time
 from dataclasses import asdict
 import numpy as np
 from tests.body.check_rigid import box
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.scene import cloth, Model
-from vertex_lab.solver.runtime import Simulation, SolverComparison, SolverSettings
-from vertex_lab.aot.dispatch import artifact_directory
+from enjade.model.joints import JointModel
+from enjade.model.scene import cloth, Model
+from enjade.solver.runtime import Simulation, SolverComparison, SolverSettings, SimulationCfg
+from enjade.aot.dispatch import artifact_directory
 
 
 def fixture(contact, dense):
@@ -37,7 +37,7 @@ def run(backend, coord, frames, out, contact, final_ubt):
                               comparison=SolverComparison(hybrid_final_ubt=final_ubt), record_dat_stats=True, linesearch=True)
     model = Model.load(out/"model.npz")
     capacity = 2 * model.contact.capacity
-    sim = Simulation([model], dt=1/120, sweeps=5, cache_capacity=capacity, solver_options=settings)
+    sim = Simulation(model, cfg=SimulationCfg(dt=1/120, sweeps=5, solver=settings), cache_capacity=capacity, )
     world = sim.worlds[0]
     if contact:
         q, v = world.positions(), world.velocities()

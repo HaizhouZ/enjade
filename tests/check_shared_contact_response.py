@@ -7,15 +7,15 @@ import numpy as np
 import cutlass
 from cutlass import cute
 from cutlass.cute import jit
-from vertex_lab.common import runtime as gpu
-from vertex_lab.contact.response import (
+from enjade.common import runtime as gpu
+from enjade.contact.response import (
     projected_force, project_recovered_force, warmstart_force,
 )
 from check_normal_complementarity import reference
-from vertex_lab.common.fields import Field
-from vertex_lab.common.views import leading_slice
-from vertex_lab.solver.data import IntegrationData
-from vertex_lab.assembly.data import PlaneStateData
+from enjade.common.fields import Field
+from enjade.common.views import leading_slice
+from enjade.solver.data import IntegrationData
+from enjade.assembly.data import PlaneStateData
 from cuda.bindings import driver as cuda
 
 
@@ -137,7 +137,7 @@ def check_plane_entry():
     expected = np.array([[.9405,0,2.8215,1980],[1,0,3,1980],[1,0,3,1980],[0,0,0,1000]])
     np.testing.assert_allclose(tensors[6].numpy()[0,0].T, expected, atol=1e-6)
     np.testing.assert_array_equal(tensors[7].numpy(),0)
-    from vertex_lab.model.scene import ContactSettings
+    from enjade.model.scene import ContactSettings
     from dataclasses import asdict
     for decay in (False, True):
         settings = ContactSettings(force_decay=decay)
@@ -148,8 +148,8 @@ def check_plane_entry():
 
 
 def check_preparation_identity():
-    from vertex_lab.common.prepare import InitializationAlgo
-    from vertex_lab.model.scene import Model
+    from enjade.common.prepare import InitializationAlgo
+    from enjade.model.scene import Model
     model = Model.mesh([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [[0, 1, 2]],
                        collision_thickness=.0005)
     preparation = InitializationAlgo()
@@ -173,7 +173,7 @@ def check_preparation_identity():
 
 
 def check_plane_recovery():
-    from vertex_lab.aot.dispatch import programs
+    from enjade.aot.dispatch import programs
     kernel = programs().contact.recovery.planes(0,False)
     n = 6
     header = np.zeros((1, 65), 'int32')
@@ -227,13 +227,13 @@ def check_plane_recovery():
 
 
 def check_native_runtime():
-    from vertex_lab.model.scene import Model, ContactSettings
-    from vertex_lab.solver.runtime import Simulation, SolverSettings
+    from enjade.model.scene import Model, ContactSettings
+    from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
     for area in (0., .01):
         model=Model.mesh([[0,0,.0001],[.1,0,.0001],[0,.1,.0001]],[[0,1,2]],
                          planes=[(0,0,1,0)],collision_thickness=.00005,contact=ContactSettings(normal_form='fb',force_decay=False,reference_area=area))
         # Reference-area contact retains its existing no-line-search boundary.
-        sim=Simulation([model],dt=.01,sweeps=5,solver_options=SolverSettings(inner=10,linesearch=area == 0.))
+        sim=Simulation(model,cfg=SimulationCfg(dt=.01, sweeps=5, solver=SolverSettings(inner=10,linesearch=area == 0.)))
         sim.graph=None
         solver=sim.solvers[0]
         assert not hasattr(solver.contact.history,'normal_multiplier')

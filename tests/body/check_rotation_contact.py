@@ -13,9 +13,9 @@ sys.path[:0] = ["src", "tests/body"]
 import numpy as np
 from check_rigid import box
 
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import Model
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def cuboid(halfsize, center, mode):
@@ -37,9 +37,8 @@ def main():
     model = Model.mesh([], bodies=[rod, wall])
     model.contact.capacity = 2048
     sim = Simulation(
-        [model], dt=1 / 120, sweeps=20, cache_capacity=16384, gravity=(0, 0, 0),
-        solver_options=SolverSettings(inner=5, residual_forwarding=True),
-    )
+        model, cfg=SimulationCfg(dt=1 / 120, sweeps=20, gravity=(0, 0, 0), solver=SolverSettings(inner=5, residual_forwarding=True)),
+    cache_capacity=16384, )
     world = sim.worlds[0]
     theta = 0.95 * np.pi
     world.set_body_target(0, [0, 0, 0.3], [np.cos(theta / 2), 0, 0, np.sin(theta / 2)])

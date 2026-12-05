@@ -8,12 +8,12 @@ import numpy as np
 from check_bsr_only import matrix
 from check_chain import model as chain_model
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.model.data import BodyPhase
-from vertex_lab.model.joints import JointModel
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common import runtime as gpu
+from enjade.model.data import BodyPhase
+from enjade.model.joints import JointModel
+from enjade.model.scene import Model
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def check(reverse):
@@ -39,9 +39,9 @@ def check(reverse):
         ]
     )
     sim = Simulation(
-        [model], dt=1 / 120, sweeps=20, gravity=(0, 0, 0), cache_capacity=4096
+        model, cfg=SimulationCfg(dt=1 / 120, sweeps=20, gravity=(0, 0, 0)), cache_capacity=4096
     )
-    sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+    sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
     owner = sim.solvers[0]
     bodies = owner.body_transition
     joints, pcg = owner.joint.data, owner.pcg
@@ -113,7 +113,7 @@ def check_sparse_support():
         chain.joints
     )
     model.contact.self_contact = False
-    sim = Simulation([model], dt=1 / 120, sweeps=3, gravity=(0, 0, 0))
+    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 120, sweeps=3, gravity=(0, 0, 0)))
     sim.step()
     pcg = sim.solvers[0].pcg
     rows = pcg.assembly.rows.numpy()

@@ -1,15 +1,15 @@
 # ruff: noqa: E402
 """Rigid-only zero-force damping: mixed-contact BSR vs independent projection."""
 
-from vertex_lab.solver.runtime import SolverSettings
+from enjade.solver.runtime import SolverSettings
 import sys
 
 sys.path[:0] = ["src", "tests/body", "tests/performance"]
 import numpy as np
 from check_rigid import box
 from check_bsr_only import matrix, seed_contact_inputs
-from vertex_lab.model.scene import cloth
-from vertex_lab.solver.runtime import Simulation
+from enjade.model.scene import cloth
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def main():
@@ -17,11 +17,8 @@ def main():
     model.contact.capacity = 256
     model = model.with_bodies([box(center=(0.2 * i, 0, 0.5)) for i in range(2)])
     simulation = Simulation(
-        [model],
-        dt=0.01,
-        sweeps=1,
-        gravity=(0, 0, 0),
-        solver_options=SolverSettings(inner=5, residual_forwarding=True),
+        model,
+        cfg=SimulationCfg(dt=0.01, sweeps=1, gravity=(0, 0, 0), solver=SolverSettings(inner=5, residual_forwarding=True)),
     )
     simulation.step()
     batch = simulation.runtime_batches[0]

@@ -14,9 +14,9 @@ sys.path[:0] = ["src", "examples", "tests/grasp"]
 from franka_cloth import build, gravity_efforts, targets
 from state_snapshot import restore, snapshot
 
-from vertex_lab.common import runtime as gpu
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common import runtime as gpu
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 p = argparse.ArgumentParser(__doc__)
 p.add_argument("--worlds", type=int, default=1)
@@ -37,16 +37,15 @@ p.add_argument("--output", type=Path, required=True)
 a = p.parse_args()
 m, _ = build(45)
 sim = Simulation(
-    [m.clone() for _ in range(a.worlds)],
-    dt=1 / 120,
-    sweeps=20,
+    m, num_envs=a.worlds,
+    cfg=SimulationCfg(dt=1 / 120, sweeps=20),
     batch_execution=a.execution,
 )
-sim.install_pcg(SolverSettings(inner=5, residual_forwarding=True))
+sim.solver_options = SolverSettings(inner=5, residual_forwarding=True)
 label = "mesh"
 if a.nodes:
-    from vertex_lab.aot.dispatch import runtime_library
-    from vertex_lab.aot.library import NativeKernel
+    from enjade.aot.dispatch import runtime_library
+    from enjade.aot.library import NativeKernel
 
     entries = {
         e["input_sha256"]: e for e in runtime_library().manifest["kernels"].values()

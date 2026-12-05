@@ -8,22 +8,22 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.aot.dispatch import programs
+from enjade.aot.dispatch import programs
 import cuda.bindings.driver as cuda
 from cutlass import cute
 
 sys.path.insert(0, ".")
 import numpy as np
 
-from vertex_lab.common import runtime as rt
-from vertex_lab.common.fields import Field
-from vertex_lab.contact.runtime import ContactAlgo
-from vertex_lab.contact.data import ContactHistoryData
-from vertex_lab.solver.data import AssemblyData, IntegrationData
-from vertex_lab.model.cloth import rectangular_cloth_mesh
-from vertex_lab.model.materials import ShellMaterial
-from vertex_lab.model.scene import ContactSettings
-from vertex_lab.model.mesh import incidence
+from enjade.common import runtime as rt
+from enjade.common.fields import Field
+from enjade.contact.runtime import ContactAlgo
+from enjade.contact.data import ContactHistoryData
+from enjade.solver.data import AssemblyData, IntegrationData
+from enjade.model.cloth import rectangular_cloth_mesh
+from enjade.model.materials import ShellMaterial
+from enjade.model.scene import ContactSettings
+from enjade.model.mesh import incidence
 
 
 @dataclass
@@ -146,7 +146,7 @@ def fixture(duplicate):
 def check_response_order():
     from unittest.mock import MagicMock
 
-    from vertex_lab.solver.pcg_step import PCGAlgo
+    from enjade.solver.pcg_step import PCGAlgo
 
     calls = []
 
@@ -204,11 +204,11 @@ import cutlass
 from cutlass import cute
 
 from cutlass.cute import jit
-from vertex_lab.common.math import sym_index
+from enjade.common.math import sym_index
 
 
 
-from vertex_lab.model.body import _chunk_plane
+from enjade.model.body import _chunk_plane
 
 
 def plane_program():

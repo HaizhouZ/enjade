@@ -3,9 +3,9 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import numpy as np
-from vertex_lab.common.fields import Field
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import Simulation
+from enjade.common.fields import Field
+from enjade.model.scene import Model
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def check_batch(b, separated_trial=False, thickness=0.):
@@ -106,7 +106,7 @@ def check(form='fb', separated_trial=False, thickness=0.):
     m.contact.capacity = 16
     m.contact.normal_form = form
     m.contact.force_decay = False
-    sim = Simulation([m], sweeps=1, gravity=(0, 0, 0), cache_capacity=1024)
+    sim = Simulation(m, cfg=SimulationCfg(sweeps=1, gravity=(0, 0, 0)), cache_capacity=1024)
     for b in sim.solvers:
         print(form, 'trial-separated' if separated_trial else 'both-separated', check_batch(b,separated_trial,thickness))
 

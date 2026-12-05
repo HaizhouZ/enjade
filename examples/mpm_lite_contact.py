@@ -11,11 +11,11 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 import trimesh
-from vertex_lab.model.particles import MPMAlgo, MPMSettings
-from vertex_lab.model.scene import Model
-from vertex_lab.solver.runtime import Simulation, SolverSettings
-from vertex_lab.model.body_model import BodyModel
-from vertex_lab.model.scene import ContactSettings
+from enjade.model.particles import MPMAlgo, MPMSettings
+from enjade.model.scene import Model
+from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+from enjade.model.body_model import BodyModel
+from enjade.model.scene import ContactSettings
 
 
 def make_scene(*, dynamic=False, sweeps=20, inner=5, normal_form="fb"):
@@ -50,8 +50,7 @@ def make_scene(*, dynamic=False, sweeps=20, inner=5, normal_form="fb"):
     model = Model.mesh([], bodies=[body], contact=ContactSettings(normal_form=normal_form),
                        mpm=mpm, mpm_surface_vertices=surface.vertices,
                        mpm_surface_triangles=surface.faces)
-    simulation = Simulation([model], dt=settings.dt, gravity=settings.gravity,
-                            sweeps=sweeps, solver_options=SolverSettings(inner=inner))
+    simulation = Simulation(model, cfg=SimulationCfg(dt=settings.dt, gravity=settings.gravity, sweeps=sweeps, solver=SolverSettings(inner=inner)))
     faces = model.surface_triangles.numpy()
     faces = faces[np.all((faces >= mpm.nodes) & (faces < mpm.nodes + mpm.surface), axis=1)] - mpm.nodes
     return mpm, simulation, faces, body

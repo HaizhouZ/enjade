@@ -9,21 +9,21 @@ import numpy as np
 import cutlass
 from cutlass import cute
 
-from vertex_lab.common import runtime as rt
+from enjade.common import runtime as rt
 
 sys.path.append("tests/body")
 from check_rigid import box
 
 import cuda.bindings.driver as cuda
-from vertex_lab.common.fields import Field
-from vertex_lab.common.views import leading_slice
-from vertex_lab.contact.views import ContactGeometryData, _feature_ids, _primitive_distance
-from vertex_lab.contact.contact_area import _mesh_geometry, _physical_mesh_geometry
-from vertex_lab.contact.geometry import primitive_ids
-from vertex_lab.model.scene import cloth
-from vertex_lab.model.primitive import Primitive
-from vertex_lab.solver.runtime import SolverSettings
-from vertex_lab.solver.runtime import Simulation
+from enjade.common.fields import Field
+from enjade.common.views import leading_slice
+from enjade.contact.views import ContactGeometryData, _feature_ids, _primitive_distance
+from enjade.contact.contact_area import _mesh_geometry, _physical_mesh_geometry
+from enjade.contact.geometry import primitive_ids
+from enjade.model.scene import cloth
+from enjade.model.primitive import Primitive
+from enjade.solver.runtime import SolverSettings
+from enjade.solver.runtime import Simulation, SimulationCfg
 
 
 def program():
@@ -145,8 +145,8 @@ for shape_name in ("mesh", "sphere", "capsule"):
                 else Primitive.capsule(0.012, 0.018)
             ]
     m = m.with_bodies(bodies)
-    s = Simulation([m], sweeps=1, cache_capacity=4096,
-                   solver_options=SolverSettings(inner=5, residual_forwarding=True))
+    s = Simulation(m, cfg=SimulationCfg(sweeps=1, solver=SolverSettings(inner=5, residual_forwarding=True)), cache_capacity=4096,
+                   )
     w = s.worlds[0]
     batch = s.runtime_batches[0]
     I = w.integers.view(1, -1)

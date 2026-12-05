@@ -8,11 +8,11 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from vertex_lab.model.materials import ShellMaterial
-from vertex_lab.model.cloth import rectangular_cloth_mesh
+from enjade.model.materials import ShellMaterial
+from enjade.model.cloth import rectangular_cloth_mesh
 
 
-from vertex_lab.common.runtime import Tensor
+from enjade.common.runtime import Tensor
 
 
 def _host(value):

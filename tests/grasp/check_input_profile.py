@@ -13,7 +13,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
-from vertex_lab.model.scene import Model
+from enjade.model.scene import Model
 from configure_grasp_cloth import configure
 from grasp_input import (
     DEFAULT_PROFILE,
