@@ -1,7 +1,7 @@
 {
   "old_baseline_mm": 10.62697701732197,
   "prefix_check": "All frames 0..257 have identical cloth and rigid vertex coordinates and ABD poses to the prior ten-second experiment.",
-  "baseline_file": "/home/harper/Documents/vertex_lab/outputs/franka-center-hold-hybrid-mm-ViYQGG/hold/hold.json",
+  "baseline_file": "/home/harper/Documents/enjade/outputs/franka-center-hold-hybrid-mm-ViYQGG/hold/hold.json",
   "cases": {
     "coarse64": {
       "seconds": 10.0,

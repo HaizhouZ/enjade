@@ -291,7 +291,7 @@ CL-21仅完成dual_transition重复转发合并；树叶更新等其余重复仍
 
 用户要求直接使用现成工具检查重复，禁止再手写检测器。本次使用npx临时运行jscpd@5.4.2，没有增加生产依赖、检测脚本或修改生产代码，也未运行仿真测试。
 
-扫描src/vertex_lab的Python源码，忽略注释；工具计入111个非空文件、32035行。报告保存在build/production-cleanup/duplicates，HTML由工具直接生成。
+扫描src/enjade的Python源码，忽略注释；工具计入111个非空文件、32035行。报告保存在build/production-cleanup/duplicates，HTML由工具直接生成。
 
 | 模式 | 设置 | 命中对数 | 工具报告重复行 | 比例 |
 | --- | --- | ---: | ---: | ---: |
@@ -299,7 +299,7 @@ CL-21仅完成dual_transition重复转发合并；树叶更新等其余重复仍
 | 一致重命名 | 上述设置，ignore-identifiers=consistent，ignore-literals，similarity=0.85，min-nodes=80 | 42 | 579 | 1.81% |
 | 宽松候选 | min-lines=5，min-tokens=50，ignore-identifiers=blind，ignore-literals，similarity=0.7，min-nodes=40，max-gap-lines=3 | 488 | 4305 | 13.44% |
 
-复现命令：`npx --yes jscpd@5.4.2 src/vertex_lab --format python --mode weak --min-lines 5 --min-tokens 50 --ignore-identifiers=blind --ignore-literals --similarity=0.7 --min-nodes 40 --max-gap-lines 3 --reporters json,html --output build/production-cleanup/duplicates/broad`。另外单独扫描runtime.cc与atomics.cuh。
+复现命令：`npx --yes jscpd@5.4.2 src/enjade --format python --mode weak --min-lines 5 --min-tokens 50 --ignore-identifiers=blind --ignore-literals --similarity=0.7 --min-nodes 40 --max-gap-lines 3 --reporters json,html --output build/production-cleanup/duplicates/broad`。另外单独扫描runtime.cc与atomics.cuh。
 
 4305行不是可净删除行数：宽松匹配包含同文件交叠、枚举连续字段、不同张量的相似声明；不同扫描的结果也不能相加。已人工核对下列真实重复，作为后续重构定位依据；工具不证明整个算法语义等价。
 
@@ -713,4 +713,4 @@ A02 补充：MPM 共用材料装配的四个缓冲区补入现有网格数据所
 - device_run 在禁用循环 GC 后发现 DAT 参数绑定与 sweep 闭包反向持有所有者。改用弱引用和局部轮数后通过原释放断言。
 - contact_identity 原始输入已触发初始重叠，改为从有效间隙进入接触，在装配完毕后核对 BSR 和持久载荷，验证 9 次换特征。zero_force_assembly 在接触仍存在时做加载、卸载、再加载，重建 bulk 并调用当前接触装配接口。
 - identity_index、row_arena、shared_atomic 改用实际 CuTe 启动与当前接口。移除已淘汰的外部 seq_cst 探针。routes 和 model_preparation 显式传壳半厚。precompiled_simulation 模拟可选 FFI 缺失，保持无编译器导入及子进程断言。
-- multiworld 线搜索补调调用流的最后一个 world，关节数量经公开接口验证。混合、斜法向和刚体平面检查改验九点终点功。substep 调度桩对应内部求解器列表。未调整生产数值参数。
+- multiworld 线搜索补调调用流的最后一个 world，关节数量经公开接口验证。混合、斜法向和刚体平面检查改验九点终点功。integration step 调度桩对应内部求解器列表。未调整生产数值参数。

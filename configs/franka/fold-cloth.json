@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "franka-fold-double-finger-half-v1",
   "description": "Saved successful independent-finger cloth: membrane and bending rigidity scaled by 0.5; density, Poisson ratio and material damping times retained. Contact settings are separate.",
-  "source": "/home/harper/Documents/vertex_lab/results/test-videos-9b72057/robot_cloth_grasp/scene/model.npz",
+  "source": "/home/harper/Documents/enjade/results/test-videos-9b72057/robot_cloth_grasp/scene/model.npz",
   "stiffness_scale": 0.5,
   "material": {
     "model": "stable_neo_hookean",

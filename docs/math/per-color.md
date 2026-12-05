@@ -1,6 +1,6 @@
 # Per-color DAT reference
 
-Positions and displacements use the model length unit (m or cm); mass and time use kg and s. See [unit scaling](units.md). The native VBD collision reference r is fixed between collision refreshes; current position x=r+d. Physical prior positions and inertial targets stay fixed for the physical substep.
+Positions and displacements use the model length unit (m or cm); mass and time use kg and s. See [unit scaling](units.md). The native VBD collision reference r is fixed between collision refreshes; current position x=r+d. Physical prior positions and inertial targets stay fixed for the physical step.
 
 For each color C, evaluate forces f and local 3x3 blocks H at current x. On active vertices the original determinant branch adds H^{-1}f to d; otherwise it retains the previous d. Prescribed vertices retain the native particle-flag behavior. Other vertices retain their accumulated displacements.
 

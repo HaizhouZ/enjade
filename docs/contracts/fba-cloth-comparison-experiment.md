@@ -14,8 +14,7 @@ it cannot certify bending, friction or Franka performance.
 
 The same area-lumped physical masses, initial positions, zero velocities and
 triangle connectivity are exported once. Vertex uses its native stable
-Neo-Hookean membrane, five outer/ten inner RF-PCG, linesearch enabled, dt1/120,
-one substep. FBA uses its upstream Neo-Hookean model, five PD iterations and
+Neo-Hookean membrane, five outer/ten inner RF-PCG, linesearch enabled, dt1/120. FBA uses its upstream Neo-Hookean model, five PD iterations and
 native prefactored bulk inverse. Set its triangle mu=Eh/(2(1+nu)) and
 lambda=Eh*nu/(1-nu^2). Retain its automatic small-strain gauge; explicitly
 record it. Do not claim the nonlinear constitutive laws are identical.

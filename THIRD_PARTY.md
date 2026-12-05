@@ -1,6 +1,6 @@
 # Numerical source provenance
 
-`src/vertex_lab/common/math.py`, `src/vertex_lab/solver/integration.py`, `src/vertex_lab/contact/contact.py`, the DAT contact/geometry kernels in `src/vertex_lab/contact/`, and reference-shape construction in `src/vertex_lab/model/model.py` adapt original formulas/branches from:
+`src/enjade/common/math.py`, `src/enjade/solver/integration.py`, `src/enjade/contact/contact.py`, the DAT contact/geometry kernels in `src/enjade/contact/`, and reference-shape construction in `src/enjade/model/model.py` adapt original formulas/branches from:
 
 - Local Newton `newton/_src/solvers/vbd/particle_vbd_kernels.py`, `soft_avbd.py`, and `newton/_src/geometry/kernels.py`. Copyright (c) 2025–2026 The Newton Developers, Apache-2.0. Local material/contact changes are experimental; they are not represented as official upstream behavior.
 - NVIDIA Warp `warp/native/intersect.h`, closest edge-pair routine. Copyright (c) NVIDIA CORPORATION & AFFILIATES, Apache-2.0.

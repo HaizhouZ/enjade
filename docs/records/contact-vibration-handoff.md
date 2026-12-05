@@ -13,18 +13,8 @@
 
 低频修正使这组漂移减少约 81%。此前最大坐标、无低频对照为 8.18 和 8.63 mm。按本轮“无大幅退步”的标准，中央保持通过。历史亚毫米记录使用不同配置。[逐次测量](franka-center-hold-2026-11-27.json)
 
-复现实验使用已有 AOT 和 314/kp4 本地输入。两次运行各指定新目录。
+## 复核范围
 
-```sh
-runs=$(mktemp -d)
-off_dir="$runs/baseline"
-on_dir="$runs/coarse64"
-.venv/bin/python tests/contact/check_center_hold_controller.py hessian replay "$off_dir" --hybrid-mm-hold
-.venv/bin/python tests/contact/check_center_hold_controller.py hessian replay "$on_dir" --hybrid-mm-hold --hold-coarse64
-```
+以上测量仅适用于预置褶皱的中央保持。平布起褶和搬运需分别验证。新实验按[接触入口](../../experiments/contact/README.md)选择场景，使用[当前预编译产物](../build.md)，先验证夹层，再进行 Franka 验收。
 
-## 首抓记录的适用范围
-
-平布边缘抓取另用倾斜控制器。已有同状态实验表明，保留第 89 帧的 α 解并交换后续关节指令，就能避免该次右指越边。该失败按抓取控制问题记录。单次越边不足以判定 α 与毫米目标的普遍滑移差异。中央预褶抓持的通过结论只覆盖上述抬升及保持工况。
-
-其他场景的配置、失败输入、回放测量与旧方案见[历史实验日志](historical-investigations.md)。[接触测试入口](../../tests/contact/README.md)
+[拖布异常的冻结输入分析](viewer-688-first-outer.md)记录了第 688 帧力的来源，尚不能据此确定此前积力的原因。

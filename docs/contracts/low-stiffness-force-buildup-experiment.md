@@ -251,7 +251,7 @@ and original flat cloth sandwich. Preserve target, dt.01,5x10,RF,fullVT/EE,
 200frames and searchOFF. Native/disabled controls per model, then two repetitions
 each of the accepted capped FB/saturated friction configuration and identical
 uncapped FB configuration. Only the cap differs between candidate pairs. No
-retuning, substeps, mass-dependent thresholds or production edits. Failure data
+retuning, time subdivision, mass-dependent thresholds or production edits. Failure data
 remain retained. GPU-only observations record net vertical normal/tangent
 reaction on the upper body, each outer's assembled normal response/cap and
 committed body motion. Export once after stepping; do not confuse row force sums

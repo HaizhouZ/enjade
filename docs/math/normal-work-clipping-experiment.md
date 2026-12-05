@@ -7,7 +7,7 @@ $u=n^T(r_1-r_0)$, and $\lambda\geq0$ the normal force recovered at the end.
 The tested restriction is $W=\lambda u\leq0$. Force has units N,
 displacement m and work J. With step $h$, impulse $P=h\lambda$ and average
 relative velocity $U=(r_1-r_0)/h$, this equals $P n^T U$.
-Outer iterates are alternative endpoints, not physical substeps.
+Outer iterates are alternative endpoints, not physical steps.
 
 ## Shortening is not generally a nonzero feasible correction
 
@@ -170,7 +170,7 @@ This restricts both retained-force work and work under the affine response;
 it does not establish force balance, optimal retained motion, or freedom from
 locking. Choosing the branch containing zero motion can forbid a reachable
 unloaded endpoint in another branch. Finite-precision feasibility still needs
-an endpoint check. No interpretation of outer iterates as physical substeps
+an endpoint check. No interpretation of outer iterates as physical steps
 is used in this construction.
 
 An alternative local propagation keeps both halfspaces. For one row

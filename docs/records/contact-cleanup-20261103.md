@@ -15,7 +15,7 @@
 - 历史 build 输出和源码副本归档移出；保留现用 native、production-acceptance 场景输入、dobb-bvh/warm 固定输入及交接记录。
 - 保留原生基线、stiffness-history 诊断数据和新基线验证结果。历史证明链中的源码/输出可能已经归档，不应把旧路径缺失解释为本次实验失败。
 
-仓库外归档：`/home/harper/Documents/vertex_lab_archive/20261103-contact-cleanup/`。
+仓库外归档：`/home/harper/Documents/enjade_archive/20261103-contact-cleanup/`。
 
 | 文件 | 内容 |
 | --- | --- |

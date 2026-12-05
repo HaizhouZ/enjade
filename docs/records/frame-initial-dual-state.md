@@ -24,7 +24,7 @@
 接触代理完成修改并停止写产物后，执行一次合并增量构建：
 
 ```sh
-PYTHONPATH=src .venv/bin/python -m vertex_lab.aot.build --output build/native/artifacts --only solver.vertex_kernels.predict_planes_program solver.vertex_kernels.vertex_complete_program model.body.body_state_program model.affine.state_program solver.soft_linesearch.terms_program contact.contact_area.finish_program contact.contact_area.persistent_geometry_program --jobs 4
+PYTHONPATH=src .venv/bin/python -m enjade.aot.build --output build/native/artifacts --only solver.vertex_kernels.predict_planes_program solver.vertex_kernels.vertex_complete_program model.body.body_state_program model.affine.state_program solver.soft_linesearch.terms_program contact.contact_area.finish_program contact.contact_area.persistent_geometry_program --jobs 4
 ```
 
 构建 37 variants，退出码0，日志 `/tmp/frame-init-final-aot.log`。`.venv/bin/python tests/motosim/check_frame_initial.py` 四项通过。最终库原配置帧全程：布-地面盒和双夹爪现有 audit 通过；夹层20×10、RF、2 DAT 无线搜索运行完成但面积比0.0644–3.8118，现有面积 gate 失败；线搜索开启时面积比0.9553–1.0596通过。帧80–100的单顶点相对布平均最大z峰峰，分别为4.890mm和0.04493mm；双夹爪现行冲击窗口波动0.5161mm并通过现有阈值。源数据 `/tmp/frame-init-final-*`。两个不同生产代码组合的轨迹独立演化，不能把振幅差单归因于某一改动。

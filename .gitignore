@@ -1,4 +1,6 @@
 .venv/
+.build-env/
+.run-env/
 __pycache__/
 *.py[cod]
 .pytest_cache/

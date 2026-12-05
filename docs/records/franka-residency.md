@@ -81,7 +81,7 @@ DAT 候选容量达到 2^18 时按访问分配几何和打包数组，末轮 LP 
 
 ## 生产入口核验
 
-旧 benchmark_fold 把输入轨迹的 20×5、1260 帧写入 run.json。实际 Simulation 使用 sweeps=5，report.json 中 inner=10。已修改入口，从实例导出 outer、inner、substeps 和实际长度。旧输出不改写。
+旧 benchmark_fold 把输入轨迹的 20×5、1260 帧写入 run.json。实际 Simulation 使用 sweeps=5，report.json 中 inner=10。已修改入口，从实例导出 outer、inner、integration steps 和实际长度。旧输出不改写。
 
 verified1 和 verified13 核验模型与参考输入、两个 AOT manifest、单子步 5×10、每指 2 N、8 轮中间 Jacobi、600 次末轮 dual、全部 601 个位置和姿态及 600 个指令有限、无提前脱手。单 world 4.150 ms，13 world 每批 21.869 ms，即 GPU 594.4、含控制 543.5 world-steps/s，最低抬升 0.1898 m。相同两 world 的 base2 到 finaltwo，GPU 306.2 到 381.2，含控制 212.5 到 345.1。1000 world-steps/s 尚未达到。
 

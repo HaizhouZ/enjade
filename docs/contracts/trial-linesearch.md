@@ -71,7 +71,7 @@ FP32局部计算与FP64归约的误差须用旧高精度响应核验；失败不
 
 ## 实际接入范围与调用
 
-`Simulation(..., solver_options=dict(linesearch=True, ...))` 是唯一开关，默认False；
+`Simulation(..., cfg=SimulationCfg(solver=SolverSettings(linesearch=True)))` 是唯一开关，默认False；
 原实验 `rigid_linesearch` 开关由它替代。统一 `TrialLineSearch` 在 PCG 后、trial
 发布前运行。软体用两个GPU核（并行评价、选择并缩放），G1沿用一个GPU核。
 普通运行不导入TileLang编译器，不增加主机回读或cooperative全局同步。

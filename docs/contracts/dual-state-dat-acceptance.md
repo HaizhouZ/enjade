@@ -5,7 +5,7 @@
 1. 接收冻结anchor、trial-anchor、原动态半径VT/EE候选及参考几何，输出soft逐顶点系数和rigid整body系数；不修改trial、物理prior、AL、摩擦、材料或候选筛选。
 2. 在当轮候选几何生成之前初始化接受系数、活动计数及解析plane上限。每次从零接受量开始；plane上限先参与传播，不能发布后再缩小某个已被其他约束依赖的开启端点。
 3. 候选通过原过滤并得到分离几何后，就地计算相对系数和第一pass，缓存系数并收集可能限步的活动候选。VT三组、EE四组跨侧端点条件完整参与；同一候选的端点限制先局部取min，跳过值为1的恒等原子写入。
-4. 两类候选几何生成结束后发布候选count，默认再执行第二pass（可选局部多轮预算见下节）。每pass只读上一pass的开启接受量，闭合端点取全部关联限制的min；每一pass在数学假设下均可行，不要求等到收敛。默认两pass是几何接受预算，不增加物理substep或PCG outer。没有全局标量回溯或旧DAT兜底。
+4. 两类候选几何生成结束后发布候选count，默认再执行第二pass（可选局部多轮预算见下节）。每pass只读上一pass的开启接受量，闭合端点取全部关联限制的min；每一pass在数学假设下均可行，不要求等到收敛。默认两pass是几何接受预算，不增加物理时间步或PCG outer。没有全局标量回溯或旧DAT兜底。
 5. 若首次计算证明所有跨侧条件的gamma*g不小于闭合系数之和，则该候选在任何[0,1]接受量下均不限制，无需进入第二pass队列。其余候选完整保留。队列仅本次接受有效；队列排列只影响有限非负数min的执行顺序，输出须逐位确定。
 6. soft沿原线段接受，rigid沿原旋转曲线保守接受；一个body的全部proxy共享一个系数，不逐点变形刚体。anchor只发布一次，不覆写trial。原解析plane最终检查为已参与传播的同一上限的幂等交集；后续physical geometry仍在新anchor刷新。
 
@@ -128,3 +128,7 @@ on the same pair before propagation. Certification still checks all rows.
 Mesh Hybrid DAT accepts supported articulated trees by joint type and buffer capacity, independent of robot name. Unsupported plane configurations, topology or capacity must fail explicitly. The articulated mesh preset selects ABD, joint and point DAT, eight passes, displacement objective with unit coordinates, ten PCG iterations and line search. Five outer iterations belong to the simulation protocol. Keep ordinary non-articulated simulations available. Comparison-only solver overrides must be explicit and separate from the production preset. Iteration budgets must be positive integers. Report effective settings. Frozen Franka inputs belong to test fixtures, independent of the native build directory.
 
 DAT 绑定生命周期：可重绑参数必须读取当前缓冲区。缓存的调度回调不得强持有其 DAT 所有者。reset 后释放失效的 run 不依赖 Python 循环垃圾回收。
+
+### 2026-12-05 · Independent cloth Hybrid DAT
+
+For ungrouped triangle cloth with mesh self-contact, no moving rigid bodies and either no plane or one horizontal ground plane, automatic selection uses eight local passes and point DAT for prediction and intermediate updates, then the coupled spatial LP on the final trial. Static mesh vertices have zero motion. Refit the final search for componentwise bounds, include all VT/EE pairs and apply the plane budget once. Retain explicit CCD and local-only comparison settings. No change to the dynamics budget.

@@ -33,7 +33,7 @@
 | A04 / A05 / A06 | GPU准备、图内推进及multiworld | 初始化按合同在GPU进行；图内无CPU数值回读/分配；共享模型、独立状态。 | **部分通过**：旧GPU准备/复用/device-run夹具通过；新增ABD有2world reset与6D 8world隔离证据。全初始化分支审计仍缺。 | H/checks/performance-check_gpu_preparation.log；H/final-tests.json；H/checks/performance-check_model_preparation.log；H/checks/performance-check_device_run.log |
 | A03 / A07 / A08 | 状态所有权、生命周期与reset | trial/anchor/history写入明确；stream/graph存活正确；reset使旧run失效并可重放。 | **对应夹具通过**：旧生命周期与状态测试通过；10-28 ABD 2world×120帧reset、旧graph拒绝及安装库reset通过。 | P/report.md；L/simple-lp-affine-reset.log；旧项详见H及原ID |
 | A09 / A10 / A11 | 容量、空碰撞及开关 | 溢出/非法输入显式拒绝；无collision保留动力学；自碰撞/rigid DAT开关只改声明范围。 | **部分通过/仍有失败**：输入及rigid DAT开关有通过证据；旧无collision health grid=0、零尺寸BVH query及开关组合尚未复验通过。 | H/checks/performance-check_row_capacity.log；H/checks/body-check_primitive_inputs.log；H/final-robot-check_collision_options.log；H/checks/motosim-check_rigid_dat_switch.log |
-| A12 / D07 | 精度与数值失败处理 | 关节块及ABD FP32，原始行校验/失败锁存；其他精度用途公开。 | **部分通过**：关节块FP32检查、ABD现行FP32实验通过；旧6D线搜索仍含FP64，不能写全仓纯FP32。 | I/run.py；src/vertex_lab/model/trial_search.py；旧项详见H及原ID |
+| A12 / D07 | 精度与数值失败处理 | 关节块及ABD FP32，原始行校验/失败锁存；其他精度用途公开。 | **部分通过**：关节块FP32检查、ABD现行FP32实验通过；旧6D线搜索仍含FP64，不能写全仓纯FP32。 | I/run.py；src/enjade/model/trial_search.py；旧项详见H及原ID |
 | A13 | 跨次确定性（RS-1） | 同冻结版本多次轨迹一致，或定位差异及其物理影响。 | **部分通过，RS-1开放**：新ABD最终128reg与149reg轨迹逐位一致；冲击插桩与原轨迹逐位一致。旧958帧分叉及旧26CTA版1027帧error21未解决，不能因新夹具通过而关闭。 | P/report.md；I/energy-ledger.json；I/linesearch-trace.npz；旧项详见H及原ID |
 
 

@@ -24,6 +24,6 @@
 
 设备函数与宏的 AST 对照改动前完全相同，298 项 GPU 参数清单相同；显式补齐真实函数默认值后，变体与编译策略集合完全相同。发现旧构建 manifest 中 292 项输入指纹与当前源码不符，统一构建已刷新；未将旧文件直接冒充新构建结果。三份 CUDA 源文件和数值编译选项未改动。
 
-`python -m build --wheel --no-isolation` 成功，输出 `dist/vertex_lab-0.1.0-py3-none-linux_x86_64.whl`。再次增量构建复用全部 298 项 TileLang 产物。`tests/check_aot_build.py` 三项检查通过：全部变体的位置/关键字选择、拒绝不完整清单、wheel 文件集合和哈希完整性。生产模块导入与全部 298 个原生句柄加载/选择在禁止导入 TileLang/TVM 编译器的进程中通过，没有启动仿真。静态未定义名检查、编译语法检查通过。
+`python -m build --wheel --no-isolation` 成功，输出 `dist/enjade-0.1.0-py3-none-linux_x86_64.whl`。再次增量构建复用全部 298 项 TileLang 产物。`tests/check_aot_build.py` 三项检查通过：全部变体的位置/关键字选择、拒绝不完整清单、wheel 文件集合和哈希完整性。生产模块导入与全部 298 个原生句柄加载/选择在禁止导入 TileLang/TVM 编译器的进程中通过，没有启动仿真。静态未定义名检查、编译语法检查通过。
 
 构建证据与旧源码保存在忽略目录 `build/aot-migration/`，没有恢复已清理的 results。未运行完整 Franka/MPM 数值与性能验收，未创建 conda 配方或发布 CI。本次不更新先前性能结论或抓取验收状态。
