@@ -1,26 +1,77 @@
-"""Independent cloth eigenspace, Galerkin, and full BSR residual checks."""
-
-# ruff: noqa: E402
 from dataclasses import replace
 
 import numpy as np
+from solver_helpers import box, matrix, reference
 
-from solver_helpers import box
-from solver_helpers import matrix
-from enjade.model.scene import cloth
-from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+from enjade.common.fields import Field
 from enjade.model.primitive import Primitive
+from enjade.model.scene import cloth
+from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
-def check(pd, affine):
+def _check_pinned_pcg(modes):
+    model = cloth(11, pinned=False, ground=False)
+    sim = Simulation(
+        model,
+        cfg=SimulationCfg(
+            sweeps=5, solver=SolverSettings(inner=10, coarse_modes=modes, residual_forwarding=True)
+        ),
+    )
+    w = sim.world
+    pcg = sim._solvers[0].pcg
+    solve = pcg.solve
+    pins = [59, 60, 61]
+    locked = np.repeat(np.isin(np.arange(121), pins), 3)
+    flags = [w.integers[w.header[Field.particle_flags] + j] for j in pins]
+    old = [v.numpy().copy() for v in flags]
+    sim.step()
+    for j, flag, value in zip(pins, flags, old):
+        flag.copy_(np.asarray(int(value) & ~1, np.int32))
+        w.target[j].copy_(w.positions()[j] + np.array([0, 0, 0.001], np.float32))
+
+    calls = []
+
+    def probe():
+        A, M, free = matrix(pcg, raw=True)
+        np.testing.assert_array_equal(~free, locked)
+        assert not A[locked].any() and not A[:, locked].any()
+        b = pcg.assembly.rhs.numpy().astype(float)
+        assert not b[locked].any()
+        history = pcg.history.numpy().reshape(-1)
+        history[locked] = 10
+        pcg.history.copy_(history.reshape(pcg.history.shape))
+        solve()
+        x = pcg.soft_result.numpy().ravel()
+        assert not x[locked].any() and not pcg.history.numpy().ravel()[locked].any()
+        if not modes and not calls:
+            ix = np.ix_(free, free)
+            expected, _ = reference(A[ix], M[ix], b[free], history[free].astype(float), 9, False)
+            np.testing.assert_allclose(x[free], expected, atol=2e-7, rtol=2e-4)
+        calls.append(1)
+
+    pcg.solve = probe
+    sim.step()
+    assert len(calls) == 5
+    pcg.solve = solve
+    for flag, value in zip(flags, old):
+        flag.copy_(value)
+    sim.step()
+    A, _, free = matrix(pcg, raw=True)
+    assert free.all() and A[locked][:, ~locked].any()
+
+
+def test_pinned_pcg():
+    for modes in (0, 7):
+        _check_pinned_pcg(modes)
+
+
+def _check_cloth_galerkin(pd, affine):
     model = cloth(7, height=0.022, pinned=True)
     obstacle = box(center=(0, 0, 0))
     obstacle.primitives = [Primitive.sphere(0.02)]
     model = model.with_bodies([obstacle])
     model.contact.capacity = 1024
-    options = SolverSettings(
-        inner=10, coarse_modes=7, pd_cloth=pd, affine_bodies=affine
-    )
+    options = SolverSettings(inner=10, coarse_modes=7, pd_cloth=pd, affine_bodies=affine)
     sim = Simulation(model, cfg=SimulationCfg(dt=1 / 240, sweeps=2, solver=options))
     owner = sim._solvers[0]
     pcg = owner.pcg
@@ -28,9 +79,7 @@ def check(pd, affine):
     q = coarse.basis.numpy().astype(float)
     n = q.shape[1]
     tri = model.data.tri_indices.numpy()
-    edges = np.unique(
-        np.sort(tri[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0
-    )
+    edges = np.unique(np.sort(tri[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0)
     lap = np.zeros((n, n))
     a, b = edges.T
     lap[a, b] = lap[b, a] = -1
@@ -40,16 +89,9 @@ def check(pd, affine):
     reduced = lap[free][:, free]
     values = np.linalg.eigvalsh(reduced)[: len(q)]
     assert np.linalg.norm(q @ q.T - np.eye(len(q))) < 2e-5
-    np.testing.assert_allclose(
-        q[:, free] @ reduced, values[:, None] * q[:, free], atol=3e-5
-    )
+    np.testing.assert_allclose(q[:, free] @ reduced, values[:, None] * q[:, free], atol=3e-5)
     mapping = np.zeros((coarse.dofs, 3 * len(q)))
-    mapping[: 3 * n] = (
-        np.kron(q.T, np.eye(3))
-        .reshape(n * 3, len(q), 3)
-        .transpose(0, 2, 1)
-        .reshape(n * 3, -1)
-    )
+    mapping[: 3 * n] = np.kron(q.T, np.eye(3)).reshape(n * 3, len(q), 3).transpose(0, 2, 1).reshape(n * 3, -1)
     coupling = []
 
     def checked():
@@ -79,7 +121,7 @@ def check(pd, affine):
             coarse.preserve_rigid_load()
         coarse.publish()
         if affine:
-            np.testing.assert_array_equal(system.rhs.numpy()[:3*n], rhs[:3*n])
+            np.testing.assert_array_equal(system.rhs.numpy()[: 3 * n], rhs[: 3 * n])
             np.testing.assert_allclose(system.rhs.numpy()[rigid], rhs[rigid], rtol=1e-5, atol=2e-6)
         else:
             np.testing.assert_array_equal(system.rhs.numpy(), rhs)
@@ -93,7 +135,6 @@ def check(pd, affine):
     pcg.solve = checked
     sim.step()
     assert max(coupling) > 0
-    print(f"PD={pd} affine={affine} coupled outer solves={len(coupling)}")
 
 
 def test_graph():
@@ -170,4 +211,4 @@ def test_failure():
 def test_cloth_galerkin():
     for pd in (False, True):
         for affine in (False, True):
-            check(pd, affine)
+            _check_cloth_galerkin(pd, affine)

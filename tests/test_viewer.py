@@ -1,13 +1,23 @@
-"""Exercise Viser over localhost with a real GPU scene and no desktop."""
-from importlib.util import find_spec
 import time
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from urllib.request import urlopen
 
 import numpy as np
 
-from enjade import ClothCfg, ClothGridCfg, ContactSettings, PlaneCfg, SceneCfg, ShellMaterial, URDFCfg, Simulation, SolverSettings, SimulationCfg
+from enjade import (
+    ClothCfg,
+    ClothGridCfg,
+    ContactSettings,
+    PlaneCfg,
+    SceneCfg,
+    ShellMaterial,
+    Simulation,
+    SimulationCfg,
+    SolverSettings,
+    URDFCfg,
+)
 from enjade.common.viewer import Viewer
 
 
@@ -91,6 +101,7 @@ class ViewerTests(unittest.TestCase):
     def test_async_kinematic_cloth_drag_holds_and_releases(self):
         sim = Simulation(SceneCfg(cloth={"sheet": ClothCfg(position=(0, 0, 0.15))}))
         with Viewer(sim, port=18768, asynchronous=True, kinematic_cloth_drag=True) as view:
+
             def step():
                 view.step_once()
                 view.update(publish=False)
@@ -124,9 +135,12 @@ class ViewerTests(unittest.TestCase):
             self.assertLess(sim.world.positions()[vertex, 2], target[2] - 1e-5)
 
     def test_contact_overlays_and_fps_plot(self):
-        scene = SceneCfg(planes={"floor": PlaneCfg()}, cloth={
-            "sheet": ClothCfg(position=(0, 0, 0.02)),
-        })
+        scene = SceneCfg(
+            planes={"floor": PlaneCfg()},
+            cloth={
+                "sheet": ClothCfg(position=(0, 0, 0.02)),
+            },
+        )
         sim = Simulation(scene, cfg=SimulationCfg(dt=0.01, sweeps=5))
         with Viewer(sim, port=18766) as view:
             view.contacts_input.value = True
@@ -148,9 +162,12 @@ class ViewerTests(unittest.TestCase):
             self.assertFalse(view.contact_forces.visible)
 
     def test_kinematic_drag_bounds_motion_from_the_accepted_position(self):
-        scene = SceneCfg(planes={"floor": PlaneCfg()}, cloth={
-            "sheet": ClothCfg(position=(0, 0, 0.001)),
-        })
+        scene = SceneCfg(
+            planes={"floor": PlaneCfg()},
+            cloth={
+                "sheet": ClothCfg(position=(0, 0, 0.001)),
+            },
+        )
         sim = Simulation(scene)
         with Viewer(sim, port=18768, kinematic_cloth_drag=True) as view:
             vertex = 60
@@ -194,12 +211,14 @@ class ViewerTests(unittest.TestCase):
         scene = SceneCfg(
             planes={"floor": PlaneCfg()},
             contact=ContactSettings(friction=0.4),
-            cloth={"sheet": ClothCfg(
-                geometry=ClothGridCfg(vertices_per_side=9),
-                material=ShellMaterial(young=1e5),
-                position=(0, 0, 0.2),
-                pin_where=lambda x, y, z: (y == y.min()) & (np.abs(x) == np.abs(x).max()),
-            )},
+            cloth={
+                "sheet": ClothCfg(
+                    geometry=ClothGridCfg(vertices_per_side=9),
+                    material=ShellMaterial(young=1e5),
+                    position=(0, 0, 0.2),
+                    pin_where=lambda x, y, z: (y == y.min()) & (np.abs(x) == np.abs(x).max()),
+                )
+            },
         )
         sim = Simulation(scene, num_envs=2, cfg=SimulationCfg(sweeps=5, solver=SolverSettings(inner=10)))
         with Viewer(sim, port=18761) as view:

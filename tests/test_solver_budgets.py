@@ -1,11 +1,10 @@
-"""Host-only validation of public solver budgets and MPM effective settings."""
 import unittest
 import warnings
 from types import SimpleNamespace
 
 import numpy as np
 
-from enjade import Model, Simulation, SolverSettings, SimulationCfg
+from enjade import Model, Simulation, SimulationCfg, SolverSettings
 from enjade.solver.runtime import SolverComparison
 
 
@@ -13,7 +12,9 @@ class SolverBudgetTests(unittest.TestCase):
     def test_mesh_preset(self):
         settings = SolverSettings.mesh_hybrid()
         self.assertEqual((settings.inner, settings.dat_max_passes), (10, 8))
-        self.assertTrue(settings.joint_dat and settings.point_dat and settings.linesearch and settings.affine_bodies)
+        self.assertTrue(
+            settings.joint_dat and settings.point_dat and settings.linesearch and settings.affine_bodies
+        )
         self.assertEqual(settings.hybrid_dat_coordinates, "unit")
         self.assertEqual(settings.comparison, SolverComparison())
         with self.assertRaises(ValueError):
@@ -51,21 +52,30 @@ class SolverBudgetTests(unittest.TestCase):
 
     def test_cloth_dat_selection(self):
         sim = Simulation.__new__(Simulation)
-        model = SimpleNamespace(mpm=None, analytic_collision=False, joints=[], soft_vertex_count=3,
-                                contact=SimpleNamespace(self_contact=True), bodies=[],
-                                data=SimpleNamespace(tri_indices=[0], dat_group=None), planes=[])
+        model = SimpleNamespace(
+            mpm=None,
+            analytic_collision=False,
+            joints=[],
+            soft_vertex_count=3,
+            contact=SimpleNamespace(self_contact=True),
+            bodies=[],
+            data=SimpleNamespace(tri_indices=[0], dat_group=None),
+            planes=[],
+        )
         sim.worlds = [SimpleNamespace(model=model)]
         defaults = SolverSettings()
         for bodies in ([], [SimpleNamespace(mode="static")]):
             model.bodies = bodies
-            for planes in ([], np.array([[0., 0., 1., 0.]])):
+            for planes in ([], np.array([[0.0, 0.0, 1.0, 0.0]])):
                 model.planes = planes
                 cfg = sim._effective_settings(defaults)
                 self.assertEqual((cfg.hybrid_dat_coordinates, cfg.dat_max_passes), ("unit", 8))
                 self.assertFalse(cfg.point_dat)
         self.assertEqual(defaults.hybrid_dat_coordinates, "auto")
-        for comparison in (SolverSettings(hybrid_dat_coordinates=None, dat_max_passes=2),
-                           SolverSettings(comparison=SolverComparison(global_ccd=True))):
+        for comparison in (
+            SolverSettings(hybrid_dat_coordinates=None, dat_max_passes=2),
+            SolverSettings(comparison=SolverComparison(global_ccd=True)),
+        ):
             self.assertIsNone(sim._effective_settings(comparison).hybrid_dat_coordinates)
         model.bodies[0].mode = "dynamic"
         self.assertIsNone(sim._effective_settings(defaults).hybrid_dat_coordinates)
@@ -74,19 +84,26 @@ class SolverBudgetTests(unittest.TestCase):
         def make_sim(mpm_flags):
             sim = Simulation.__new__(Simulation)
             sim.graph, sim.time, sim.pcg_options, sim.device_run = None, 0, None, None
-            sim.worlds = [SimpleNamespace(model=SimpleNamespace(mpm=object() if flag else None))
-                          for flag in mpm_flags]
+            sim.worlds = [
+                SimpleNamespace(model=SimpleNamespace(mpm=object() if flag else None)) for flag in mpm_flags
+            ]
             sim.runtime_batches = []
             sim._wait_for_device_run = lambda: None
+
             def rebuild():
-                sim._solvers = [SimpleNamespace(pcg=SimpleNamespace(
-                    residual_forwarding=sim.pcg_options.residual_forwarding and not flag))
-                    for flag in mpm_flags]
+                sim._solvers = [
+                    SimpleNamespace(
+                        pcg=SimpleNamespace(
+                            residual_forwarding=sim.pcg_options.residual_forwarding and not flag
+                        )
+                    )
+                    for flag in mpm_flags
+                ]
+
             sim._rebuild_solver = rebuild
             return sim
 
-        for flags, expected, requested in (([True], (False,), False),
-                                           ([True, False], (False, True), True)):
+        for flags, expected, requested in (([True], (False,), False), ([True, False], (False, True), True)):
             sim = make_sim(flags)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -94,3 +111,55 @@ class SolverBudgetTests(unittest.TestCase):
             self.assertTrue(caught)
             self.assertEqual(sim.pcg_options.residual_forwarding, requested)
             self.assertEqual(tuple(o.residual_forwarding for o in sim.effective_pcg_options), expected)
+
+
+def model(form, mpm=None):
+    return SimpleNamespace(contact=SimpleNamespace(normal_form=form), mpm=mpm, length_unit="m")
+
+
+def simulation(models, options):
+    sim = Simulation.__new__(Simulation)
+    sim.worlds = [SimpleNamespace(model=m) for m in models]
+    sim.pcg_options = options
+    sim.device_run = object()
+    sim.graph = None
+    sim.time = 0
+    sim.length_unit = "m"
+    sim.runtime_batches = []
+    return sim
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_contact_forms(self):
+        for item in (model("fb"), model("minmap", object())):
+            Simulation._validate_solver_configuration([item], SolverSettings())
+        with self.assertRaises(TypeError):
+            SolverSettings(coupled_contact=True)
+
+    def test_incompatible_mpm(self):
+        options = SolverSettings(affine_bodies=True)
+        models = [model("fb"), model("minmap", object())]
+        with self.assertRaises(ValueError):
+            Simulation._validate_solver_configuration(models, options)
+        sim = simulation(models[1:], options)
+        device = sim.device_run
+        with self.assertRaises(ValueError):
+            sim._rebuild_solver()
+        self.assertIs(sim.device_run, device)
+
+    def test_failed_updates_are_atomic(self):
+        affine = SolverSettings(affine_bodies=True)
+        mpm = model("fb", object())
+        for item, options in ((mpm, SolverSettings()), (model("fb"), affine)):
+            with self.subTest(options=options):
+                sim = simulation([item], options)
+                world, device = sim.worlds[0], sim.device_run
+                if item is mpm:
+                    with self.assertWarns(RuntimeWarning), self.assertRaises(ValueError):
+                        sim.solver_options = affine
+                else:
+                    with self.assertRaises(ValueError):
+                        sim.replace_world(0, mpm, None, None)
+                self.assertIs(sim.pcg_options, options)
+                self.assertIs(sim.worlds[0], world)
+                self.assertIs(sim.device_run, device)

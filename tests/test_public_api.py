@@ -1,11 +1,14 @@
-"""Public imports and single/multi-world smoke checks using the documented API."""
-from copy import copy, deepcopy
-from dataclasses import replace
 import pickle
 import unittest
+from copy import copy, deepcopy
+from dataclasses import replace
+
+import numpy as np
+import pytest
 
 import enjade
-import pytest
+from enjade.model.scene import cloth
+from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
 class PublicApiTests(unittest.TestCase):
@@ -13,13 +16,15 @@ class PublicApiTests(unittest.TestCase):
         vertices = [(-0.15, 0, 0), (0.15, 0, 0), (0, 0, -0.2)]
         for _ in range(3):
             vertices = vertices[1:] + vertices[:1]
-            scene = enjade.SceneCfg(cloth={
-                "scarf": enjade.ClothCfg(
-                    geometry=enjade.TriangleMeshCfg(vertices=vertices, faces=[(0, 1, 2)]),
-                    position=(0, 0, 0.4),
-                    pin_where=lambda x, y, z: z > 1,
-                ),
-            })
+            scene = enjade.SceneCfg(
+                cloth={
+                    "scarf": enjade.ClothCfg(
+                        geometry=enjade.TriangleMeshCfg(vertices=vertices, faces=[(0, 1, 2)]),
+                        position=(0, 0, 0.4),
+                        pin_where=lambda x, y, z: z > 1,
+                    ),
+                }
+            )
             with self.assertRaisesRegex(ValueError, "no vertices"):
                 scene.to_model()
             scene.cloth["scarf"].pin_where = lambda x, y, z: z >= -0.005
@@ -44,7 +49,10 @@ class PublicApiTests(unittest.TestCase):
     def test_settings_snapshot(self):
         settings = enjade.SolverSettings()
         settings.inner = 10
-        sim = enjade.Simulation(enjade.SceneCfg(cloth={"sheet": enjade.ClothCfg()}).to_model(), cfg=enjade.SimulationCfg(solver=settings))
+        sim = enjade.Simulation(
+            enjade.SceneCfg(cloth={"sheet": enjade.ClothCfg()}).to_model(),
+            cfg=enjade.SimulationCfg(solver=settings),
+        )
         settings.inner = 20
         self.assertEqual(sim.effective_pcg_options[0].inner, 10)
         sim.solver_options = settings
@@ -87,8 +95,7 @@ class PublicApiTests(unittest.TestCase):
         forces[:, 0] = 0.001
         sim.worlds[0].set_forces(forces)
         sim.step()
-        self.assertGreater(sim.worlds[0].positions()[:, 0].mean(),
-                           sim.worlds[1].positions()[:, 0].mean())
+        self.assertGreater(sim.worlds[0].positions()[:, 0].mean(), sim.worlds[1].positions()[:, 0].mean())
         sim.reset()
         self.assertEqual(sim.num_envs, 4)
         for n in (0, -1, 1.5, True):
@@ -114,7 +121,58 @@ def test_precompiled_hybrid_grid_sizes(size, mode):
     # Hold edge length fixed so density does not change the contact workload per vertex.
     mesh = enjade.ClothGridCfg(vertices_per_side=size, size=0.03 * (size - 1))
     scene = enjade.SceneCfg(cloth={"sheet": enjade.ClothCfg(geometry=mesh, position=(0, 0, 0.2))})
-    sim = enjade.Simulation(scene, cfg=enjade.SimulationCfg(solver=enjade.SolverSettings(hybrid_dat_coordinates=mode)))
+    sim = enjade.Simulation(
+        scene, cfg=enjade.SimulationCfg(solver=enjade.SolverSettings(hybrid_dat_coordinates=mode))
+    )
     sim.step()
     assert np.isfinite(sim.worlds[0].positions()).all()
     del sim
+
+
+def _check_state_ownership(ground):
+    model = cloth(3, height=0.05, pinned=False, ground=ground)
+    model.contact.capacity = 128
+    simulation = Simulation(
+        model, num_envs=2, cfg=SimulationCfg(sweeps=2, solver=SolverSettings(linesearch=True))
+    )
+    saved = []
+    for batch, solver in zip(simulation.runtime_batches, simulation._solvers, strict=True):
+        assert solver.integration is batch.integration
+        assert solver.contact.integration is batch.integration
+        assert solver.plane.data is batch.plane_data
+        assert batch.plane_data.table.shape[1] == int(ground)
+    for index, world in enumerate(simulation.worlds):
+        world.contact_history.state.fill_(index + 1)
+        world.plane_history.state.fill_(index + 3)
+        saved.append((world.contact_history.state.numpy(), world.plane_history.state.numpy()))
+        assert world.plane_history.state.shape[0] == int(ground)
+    simulation.solver_options = SolverSettings(inner=6, linesearch=True)
+    for world, (slots, planes) in zip(simulation.worlds, saved, strict=True):
+        np.testing.assert_array_equal(world.contact_history.state.numpy(), slots)
+        np.testing.assert_array_equal(world.plane_history.state.numpy(), planes)
+    simulation.worlds[1].contact_history.state[0, 0] = 9
+    simulation.worlds[0].contact_history.state.fill_(7)
+    assert float(simulation.worlds[1].contact_history.state.numpy()[0, 0]) == 9
+    simulation.reset()
+    for world in simulation.worlds:
+        np.testing.assert_array_equal(world.contact_history.state.numpy(), 0)
+        np.testing.assert_array_equal(world.plane_history.state.numpy(), 0)
+    histories = [
+        (
+            world.contact_history.state.numpy(),
+            world.plane_history.state.numpy(),
+        )
+        for world in simulation.worlds
+    ]
+    run = simulation.capture_run(record=10)
+    for world, (slots, planes) in zip(simulation.worlds, histories, strict=True):
+        np.testing.assert_array_equal(world.contact_history.state.numpy(), slots)
+        np.testing.assert_array_equal(world.plane_history.state.numpy(), planes)
+    run.launch(10)
+    result = run.result()
+    assert result["completed"] == 10 and result["error"] == 0, result
+
+
+def test_state_ownership():
+    for ground in (False, True):
+        _check_state_ownership(ground)

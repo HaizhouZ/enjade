@@ -1,13 +1,18 @@
-"""Independent native AOT topology and plane preparation checks."""
-# ruff: noqa: E402
 from types import SimpleNamespace
-import numpy as np
+
 import cuda.bindings.driver as cuda
+import numpy as np
 from cutlass import cute
-from enjade.common import runtime as gpu
+from solver_helpers import box
+
 from enjade.aot.dispatch import programs
 from enjade.assembly.plan import MaterialPlanAlgo, MaterialTopologyData
+from enjade.common import runtime as gpu
 from enjade.common.fields import Field
+from enjade.model.materials import ShellMaterial
+from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+from enjade.model.scene import Model
+from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
 def check_topology():
@@ -24,37 +29,45 @@ def check_topology():
                 for j in range(i, width):
                     a, b = int(corners[i]), int(corners[j])
                     expected.setdefault((min(a, b), max(a, b)), []).append(
-                        16 * element + (4 * i + j if a <= b else 4 * j + i))
+                        16 * element + (4 * i + j if a <= b else 4 * j + i)
+                    )
         topology = MaterialTopologyData(gpu.tensor(elements), triangles)
-        plan = MaterialPlanAlgo(SimpleNamespace(plan=topology),
-                               SimpleNamespace(model=SimpleNamespace(soft_vertex_count=vertices))).data
+        plan = MaterialPlanAlgo(
+            SimpleNamespace(plan=topology), SimpleNamespace(model=SimpleNamespace(soft_vertex_count=vertices))
+        ).data
         pairs, offsets, sources = plan.pairs.numpy(), plan.contributions.numpy(), plan.sources.numpy()
-        actual = {tuple(map(int, pair)): sorted(map(int, sources[offsets[i]:offsets[i + 1]]))
-                  for i, pair in enumerate(pairs) if offsets[i] != offsets[i + 1]}
+        actual = {
+            tuple(map(int, pair)): sorted(map(int, sources[offsets[i] : offsets[i + 1]]))
+            for i, pair in enumerate(pairs)
+            if offsets[i] != offsets[i + 1]
+        }
         assert actual == {pair: sorted(items) for pair, items in expected.items()}
         rows, columns = plan.rows.numpy(), plan.columns.numpy()
         for vertex in range(vertices):
             neighbors = {b if a == vertex else a for a, b in expected if a == vertex or b == vertex}
-            assert set(map(int, columns[rows[vertex]:rows[vertex + 1]])) == neighbors
-    print("PASS native material pair/source ownership and CSR topology across block tails")
+            assert set(map(int, columns[rows[vertex] : rows[vertex + 1]])) == neighbors
 
 
 def check_planes():
     native = programs().assembly.local
     rng = np.random.default_rng(52)
     planes = rng.normal(size=(3, 5, 4)).astype(np.float32)
-    settings = rng.uniform(.1, 2, size=(3, 14)).astype(np.float32)
+    settings = rng.uniform(0.1, 2, size=(3, 14)).astype(np.float32)
     previous = rng.normal(size=(3, 5, 3)).astype(np.float32)
     scalars = np.zeros((3, 7), np.float32)
-    scalars[:, 6] = [.01, .02, .04]
+    scalars[:, 6] = [0.01, 0.02, 0.04]
     inputs, options, old, floats = [gpu.tensor(x) for x in (planes, settings, previous, scalars)]
     table, counts = gpu.empty((3, 5, 22)), gpu.full((3,), 99, dtype="int32")
     status = gpu.zeros((3, 4), dtype="int32")
     stream = cuda.CUstream(gpu.current_stream().cuda_stream)
-    operands = tuple(cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
-                     for value in (inputs, options, floats, old, table, counts))
+    operands = tuple(
+        cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
+        for value in (inputs, options, floats, old, table, counts)
+    )
+
     def prepare():
         native.plane_table(*operands, 6, cuda.CUstream(gpu.current_stream().cuda_stream))
+
     expected = np.empty((3, 5, 22), np.float32)
     expected[:, :, :3] = planes[:, :, :3]
     expected[:, :, 3] = planes[:, :, 3] + settings[:, 9, None]
@@ -65,7 +78,7 @@ def check_planes():
     expected[:, :, 10:14] = settings[:, None, 4:8]
     expected[:, :, 14] = settings[:, 10, None]
     expected[:, :, 15] = settings[:, 13, None]
-    for index, (i, j) in enumerate(((0,0),(0,1),(0,2),(1,1),(1,2),(2,2))):
+    for index, (i, j) in enumerate(((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))):
         expected[:, :, 16 + index] = planes[:, :, i] * planes[:, :, j]
     prepare()
     np.testing.assert_allclose(table.numpy(), expected, rtol=1e-6)
@@ -77,10 +90,12 @@ def check_planes():
     graph.replay()
     np.testing.assert_allclose(table.numpy(), expected, rtol=1e-6)
     counts.copy_(np.array([3, 7, 11], np.int32))
-    native.plane_count(cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=1),
-                       cute.runtime.from_dlpack(counts).mark_layout_dynamic(leading_dim=0), stream)
-    np.testing.assert_array_equal(status.numpy()[:, 1], [3,7,11])
-    print("PASS native plane tables, world-dependent dt and graph replay")
+    native.plane_count(
+        cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=1),
+        cute.runtime.from_dlpack(counts).mark_layout_dynamic(leading_dim=0),
+        stream,
+    )
+    np.testing.assert_array_equal(status.numpy()[:, 1], [3, 7, 11])
 
 
 def check_counts_capacity():
@@ -102,13 +117,26 @@ def check_counts_capacity():
     planes = gpu.zeros((1,), dtype="int32")
     cursor = gpu.zeros((1, vertices), dtype="int32")
     vertex_degrees, contact_offsets = gpu.tensor(degrees), gpu.tensor(offsets)
-    operands = tuple(cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
-                     for value in (integers, status, ends, reserve, arena, control, ids,
-                                   work, planes, cursor, vertex_degrees, contact_offsets))
+    operands = tuple(
+        cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
+        for value in (
+            integers,
+            status,
+            ends,
+            reserve,
+            arena,
+            control,
+            ids,
+            work,
+            planes,
+            cursor,
+            vertex_degrees,
+            contact_offsets,
+        )
+    )
 
     def counts():
-        programs().assembly.bsr.runtime.counts(
-            *operands, cuda.CUstream(gpu.current_stream().cuda_stream))
+        programs().assembly.bsr.runtime.counts(*operands, cuda.CUstream(gpu.current_stream().cuda_stream))
 
     graph = gpu.Graph()
     with graph.capture():
@@ -126,10 +154,11 @@ def check_counts_capacity():
             overflow = plane_count == 3
             assert status.numpy()[0, 2] == int(overflow)
             np.testing.assert_array_equal(integers.numpy()[0, 2:4], [0, 2])
-            expected = np.full((1, vertices), -1, np.int32) if overflow else offsets[:, :vertices] + degrees[:, 1:]
+            expected = (
+                np.full((1, vertices), -1, np.int32) if overflow else offsets[:, :vertices] + degrees[:, 1:]
+            )
             np.testing.assert_array_equal(ends.numpy(), expected)
             assert contact_offsets.numpy()[0, vertices] == (0 if overflow else 4)
-    print("PASS native contact counts capacity and graph replay")
 
 
 def check_order_support():
@@ -137,15 +166,10 @@ def check_order_support():
     for nodes, contacts in ((125, False), (4129, False), (125, True)):
         words = (nodes + 31) // 32
         width = 70 if nodes == 125 else 145
-        neighbors = [
-            {(row + j * 29) % nodes for j in range(1, width + 1)} - {row}
-            for row in range(nodes)
-        ]
+        neighbors = [{(row + j * 29) % nodes for j in range(1, width + 1)} - {row} for row in range(nodes)]
         material_rows = np.zeros(nodes + 1, np.int32)
         material_rows[1:] = np.cumsum([len(row) for row in neighbors])
-        material_columns = np.array(
-            [column for row in neighbors for column in sorted(row)], np.int32
-        )
+        material_columns = np.array([column for row in neighbors for column in sorted(row)], np.int32)
         integers = np.zeros((1, 64), np.int32)
         integers[0, Field.soft_vertex_count] = nodes
         capacity, row = 4, 85
@@ -173,16 +197,27 @@ def check_order_support():
                 expected_bits[vertex, column // 32] |= np.uint32(1 << (column % 32))
         expected_degrees = np.array([~len(row) for row in neighbors], np.int32)
         arrays = [
-            np.zeros((1, 3), np.int32), integers, np.array([[1, 0, 0, 0]], np.int32),
-            ids, np.full((1, 4 * capacity), -1, np.int32), keys,
-            np.zeros((1, 8 * capacity), np.int32), old_offsets, ends,
-            np.zeros(4 * nodes, np.int32), sources, cursor,
-            np.zeros((1, nodes + 1), np.int32), births, material_rows, material_columns,
-            np.zeros((nodes, words), np.uint32), np.zeros(nodes, np.int32),
+            np.zeros((1, 3), np.int32),
+            integers,
+            np.array([[1, 0, 0, 0]], np.int32),
+            ids,
+            np.full((1, 4 * capacity), -1, np.int32),
+            keys,
+            np.zeros((1, 8 * capacity), np.int32),
+            old_offsets,
+            ends,
+            np.zeros(4 * nodes, np.int32),
+            sources,
+            cursor,
+            np.zeros((1, nodes + 1), np.int32),
+            births,
+            material_rows,
+            material_columns,
+            np.zeros((nodes, words), np.uint32),
+            np.zeros(nodes, np.int32),
         ]
         tensors = [gpu.tensor(a) for a in arrays]
-        operands = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim - 1)
-                    for t in tensors]
+        operands = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim - 1) for t in tensors]
 
         def order():
             native(*operands, cuda.CUstream(gpu.current_stream().cuda_stream))
@@ -202,7 +237,6 @@ def check_order_support():
             if contacts:
                 np.testing.assert_array_equal(tensors[10].numpy()[0, :4], [0, 8, 4, 12])
                 np.testing.assert_array_equal(tensors[4].numpy()[0, [0, 8, 4, 12]], [0, 1, 2, 3])
-    print("PASS native support reconstruction, contact merge and graph replay")
 
 
 def test_assembly_preparation_native():
@@ -210,3 +244,87 @@ def test_assembly_preparation_native():
     check_planes()
     check_counts_capacity()
     check_order_support()
+
+
+def _check_bulk_diagonal(with_fem):
+    cfg = MPMSettings(nodes=8, spacing=0.1, gravity=(0, 0, 0), sweeps=2, boundary=1)
+    mpm = MPMAlgo(
+        [[0.35, 0.35, 0.35], [0.38, 0.35, 0.35]], [0.001, 0.001], material=MPMLiquid(), settings=cfg
+    )
+    if with_fem:
+        shell = ShellMaterial(young=1000, poisson=0.3, thickness=0.001, density=1000)
+        model = shell.create_model(
+            [[0.2, 0.2, 0.2], [0.3, 0.2, 0.2], [0.2, 0.3, 0.2]], [[0, 1, 2]], pinned_vertices=[0]
+        )
+        model.add_mpm(mpm)
+    else:
+        model = Model.mesh([], mpm=mpm)
+    sim = Simulation(model, cfg=SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps))
+    sim.step()
+    assembly = sim.solvers[0].assembly
+    data = assembly.data
+    active = int(assembly.grid.layout.numpy()[1])
+    rows, metadata = data.rows.numpy(), data.metadata.numpy()
+    coeff, diag = data.coefficients.numpy(), data.bulk_diagonal.numpy()[0]
+    expected = []
+    for row in range(active):
+        matches = [i for i in range(rows[4 * row], rows[4 * row + 1]) if metadata[i, 0] == row]
+        assert len(matches) == 1
+        ref = int(metadata[matches[0], 1])
+        block = coeff[ref >> 2 : (ref >> 2) + 9].reshape(3, 3)
+        expected.extend(np.diag(block))
+    actual = diag[: 3 * active]
+    movable = actual > 0
+    np.testing.assert_allclose(actual[movable], np.asarray(expected)[movable], rtol=2e-5, atol=1e-5)
+    assert active > 0 and np.all(np.isfinite(actual))
+    if with_fem:
+        grid = int(assembly.grid.layout.numpy()[0])
+        assert active == grid + 3 and np.all(actual[3 * grid : 3 * grid + 3] == 0)
+        assert np.all(actual[3 * (grid + 1) : 3 * active] > 0)
+
+
+def test_bulk_diagonal():
+    _check_bulk_diagonal(False)
+    _check_bulk_diagonal(True)
+
+
+def _check_empty_support():
+    model = Model.mesh([], bodies=[box()], planes=[(0, 0, 1, 0)])
+    sim = Simulation(
+        model,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=3, solver=SolverSettings(inner=5, residual_forwarding=True)),
+    )
+    batch = sim.runtime_batches[0]
+    offsets = batch.local_data.contact_offsets[0]
+    ends = sim.solvers[0].assembly.data.contact_ends[0]
+    starts = offsets.numpy()[:-1].copy()
+    assert np.any(starts != 0)
+
+    def empty():
+        np.testing.assert_array_equal(offsets.numpy()[:-1], starts)
+        np.testing.assert_array_equal(ends.numpy(), starts)
+        assert offsets.numpy()[-1] == 0
+
+    for captured in (False, True):
+        sim.reset()
+        # Unused response memory is deliberately invalid. Empty rows must never
+        # consume it, regardless of their reserved addresses.
+        batch.contact_inputs.fill_(float("nan"))
+        if captured:
+            run = sim.capture_run()
+            run.launch(4)
+            status = run.result()
+            assert status["error"] == 0 and status["completed"] == 4, status
+        else:
+            for _ in range(4):
+                sim.step()
+                empty()
+        empty()
+        expected = 0.5 - 9.81 / 120**2 * 4 * 5 / 2
+        pose = sim.worlds[0].body_pose.numpy()
+        np.testing.assert_allclose(pose[0, 2], expected, atol=2e-6)
+        assert np.isfinite(pose).all()
+
+
+def test_empty_support():
+    _check_empty_support()

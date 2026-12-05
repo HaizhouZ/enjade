@@ -1,21 +1,16 @@
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
-
-"""Independent initialization oracles and explicit preparation traffic boundary."""
-
-from contextlib import contextmanager
 from unittest.mock import patch
 
-from enjade.model.scene import array
 import numpy as np
 
+from enjade import ClothCfg, PlaneCfg, SceneCfg, TriangleMeshCfg
 from enjade.common import runtime as gpu
 from enjade.model import mesh as preparation
-from enjade.model.scene import ContactSettings, Model
-from enjade import ClothCfg, PlaneCfg, SceneCfg, TriangleMeshCfg
+from enjade.model.scene import ContactSettings, Model, array
 
-
-
+"""Independent initialization oracles and explicit preparation traffic boundary."""
 
 
 def reference_mesh(
@@ -42,9 +37,7 @@ def reference_mesh(
                 boundary.setdefault(tuple(sorted(face)), []).append(face)
         if any((len(faces) > 2 for faces in boundary.values())):
             raise ValueError("Nonmanifold tetrahedral boundary")
-        tri = array(
-            [faces[0] for faces in boundary.values() if len(faces) == 1], 3, np.int32
-        )
+        tri = array([faces[0] for faces in boundary.values() if len(faces) == 1], 3, np.int32)
     if membrane is None:
         membrane = (0.0, 0.0, 0.0) if len(tet) else (20.0, 20.0, 0.0)
     if bending is None:
@@ -142,9 +135,7 @@ def reference_map_plate_bending(model, modulus):
         for a, b in ((0, 1), (1, 2), (2, 0)):
             key = tuple(sorted((int(tri[a]), int(tri[b]))))
             areas[key] = areas.get(key, 0.0) + float(area)
-    for index, (edge, length) in enumerate(
-        zip(model.data["edge_indices"], model.data["edge_rest_length"])
-    ):
+    for index, (edge, length) in enumerate(zip(model.data["edge_indices"], model.data["edge_rest_length"])):
         if edge[1] >= 0:
             model.data["edge_bending_properties"][index, 0] = (
                 modulus * float(length) / areas[tuple(sorted(map(int, edge[2:])))]
@@ -153,9 +144,7 @@ def reference_map_plate_bending(model, modulus):
 
 def reference_build_contact_areas(model):
     if len(model.data["tet_indices"]):
-        raise ValueError(
-            "Area-weighted contact currently supports shells and rigid bodies"
-        )
+        raise ValueError("Area-weighted contact currently supports shells and rigid bodies")
     if model.contact.reference_area <= 0:
         raise ValueError("A positive fixed contact reference area is required")
     n = len(model.rest)
@@ -215,9 +204,10 @@ def sealed_preparation():
     export = gpu.Tensor.numpy
 
     def metadata(value):
-        assert (
-            value.dtype in ("int32", "float64") and value.ndim == 1 and len(value) <= 10
-        ), (value.shape, value.dtype)
+        assert value.dtype in ("int32", "float64") and value.ndim == 1 and len(value) <= 10, (
+            value.shape,
+            value.dtype,
+        )
         return export(value)
 
     with patch.object(gpu.Tensor, "numpy", metadata):
@@ -227,9 +217,7 @@ def sealed_preparation():
 def compare_geometry():
     rng = np.random.default_rng(836)
     for n in (2, 5, 17):
-        q = np.array(
-            [[i / n, j / n, 0.01 * rng.normal()] for j in range(n) for i in range(n)]
-        )
+        q = np.array([[i / n, j / n, 0.01 * rng.normal()] for j in range(n) for i in range(n)])
         tri = []
         for j in range(n - 1):
             for i in range(n - 1):
@@ -257,15 +245,13 @@ def compare_geometry():
         np.testing.assert_allclose(
             host(model.data.edge_bending_properties),
             raw.data["edge_bending_properties"],
-            rtol=1e-6, atol=0,
+            rtol=1e-6,
+            atol=0,
         )
-    print("PASS reference matrices, hinge winding/order, mass and plate mapping")
 
 
 def compare_area():
-    q = np.array(
-        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [3, 0, 0], [4, 0, 0], [3, 1, 0]], np.float32
-    )
+    q = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [3, 0, 0], [4, 0, 0], [3, 1, 0]], np.float32)
     m = Model.mesh(
         q, [[1, 2, 0], [4, 5, 3]], collision_thickness=0.0001, contact=ContactSettings(reference_area=0.03)
     )
@@ -281,10 +267,7 @@ def compare_area():
         area, components, _, _ = m.contact_areas()
     np.testing.assert_allclose(host(area), expected, rtol=1e-6, atol=0)
     result = host(components)
-    np.testing.assert_array_equal(
-        result[:, None] == result[None, :], labels[:, None] == labels[None, :]
-    )
-    print("PASS ordered contact area and connected-surface equivalence")
+    np.testing.assert_array_equal(result[:, None] == result[None, :], labels[:, None] == labels[None, :])
 
 
 def compare_tets():
@@ -295,10 +278,7 @@ def compare_tets():
         m = Model.mesh(q, tets=tets)
     for name in ("tri_indices", "edge_indices"):
         np.testing.assert_array_equal(host(vars(m.data)[name]), expected[name])
-    np.testing.assert_allclose(
-        host(m.data.tet_poses), expected["tet_poses"], rtol=1e-6, atol=1e-7
-    )
-    print("PASS GPU tetrahedral exterior and inverse rest matrices")
+    np.testing.assert_allclose(host(m.data.tet_poses), expected["tet_poses"], rtol=1e-6, atol=1e-7)
 
 
 def compare_builder():
@@ -313,15 +293,10 @@ def compare_builder():
             planes={"floor": PlaneCfg(normal=(0, 0, 2), offset=1)},
         ).to_model()
         scaled = m.to_length_unit("cm")
-    np.testing.assert_array_equal(
-        host(m.rest), np.concatenate([q, q + [2, 0, 0]]).astype(np.float32)
-    )
+    np.testing.assert_array_equal(host(m.rest), np.concatenate([q, q + [2, 0, 0]]).astype(np.float32))
     np.testing.assert_array_equal(host(m.planes), [[0, 0, 1, 0.5]])
     np.testing.assert_array_equal(host(scaled.rest), host(m.rest) * 100)
-    np.testing.assert_array_equal(
-        host(scaled.data.particle_mass), host(m.data.particle_mass)
-    )
-    print("PASS multi-object ownership, translation, plane and unit preparation")
+    np.testing.assert_array_equal(host(scaled.data.particle_mass), host(m.data.particle_mass))
 
 
 def invalid_inputs():
@@ -338,7 +313,6 @@ def invalid_inputs():
             pass
         else:
             raise AssertionError(("accepted invalid mesh", tri))
-    print("PASS invalid index, repeated corner, winding and nonmanifold rejection")
 
 
 def validation_inputs():
@@ -374,7 +348,6 @@ def validation_inputs():
     raw.data.collision_vertex_mask = np.array([True, False, True])
     raw.data.dat_group = np.arange(3, dtype=np.uint64)
     raw.validate()
-    print("PASS host/device validation parity, binary masks and DAT representatives")
 
 
 def multiworld_reuse():
@@ -388,8 +361,12 @@ def multiworld_reuse():
     with sealed_preparation():
         sim = Simulation(model, num_envs=3, cfg=SimulationCfg(sweeps=2))
         assert sim.preparation.statistics == {
-            "inputs": 1, "bvh": 2, "compact-plan": 1, "material-plan": 1,
-            "query-plan": 2, "wide-children": 2,
+            "inputs": 1,
+            "bvh": 2,
+            "compact-plan": 1,
+            "material-plan": 1,
+            "query-plan": 2,
+            "wide-children": 2,
         }
         # Replacing one world rebuilds the batch with two distinct materials.
         sim.replace_world(2, changed, None, None)
@@ -441,7 +418,6 @@ def multiworld_reuse():
     sim.reset()
     assert sim.preparation.statistics["bvh"] == 2
     assert sim.preparation.statistics["material-plan"] == 3
-    print("PASS multiworld immutable reuse, heterogeneous inputs, isolation and reset")
 
 
 def test_model_preparation():

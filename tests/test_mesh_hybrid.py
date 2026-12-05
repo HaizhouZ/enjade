@@ -1,22 +1,24 @@
-"""Joint and point DAT on a two-link mechanism with a deformable sheet."""
 import numpy as np
-from solver_helpers import box
+from solver_helpers import box, joint_scene
+
 from enjade.model.joints import JointModel
 from enjade.model.scene import cloth
-from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
 def test_mesh_hybrid():
     model = cloth(9, size=0.4, height=0.10, pinned=True)
     bodies = [box(center=(-0.04, 0, 0.16)), box(center=(0.04, 0, 0.16), angular=(0, 0, 0.2))]
 
-    joint = JointModel(0, 1, "revolute", parent_position=[0.04, 0, 0],
-                       child_position=[-0.04, 0, 0])
+    joint = JointModel(0, 1, "revolute", parent_position=[0.04, 0, 0], child_position=[-0.04, 0, 0])
     model = model.with_bodies(bodies).with_joints([joint])
     model.contact.capacity = 4096
     settings = SolverSettings.mesh_hybrid(record_dat_stats=True)
-    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=settings), cache_capacity=8192,
-                     )
+    sim = Simulation(
+        model,
+        cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=settings),
+        cache_capacity=8192,
+    )
     sim.enable_graph()
     for _ in range(20):
         sim.step()
@@ -25,3 +27,34 @@ def test_mesh_hybrid():
     assert dat["joint_columns"] == 2
     assert dat["intermediate_block_jacobi_sweeps"] == 8
     assert dat["final_rows"] > 0
+
+
+def test_joint_block_live():
+    sim, joint = joint_scene()
+    sim.enable_graph()
+    owner = sim.solvers[0]
+    block = owner.joint_acceptance
+    trajectory = []
+    constrained = False
+    for frame in range(120):
+        sim.step()
+        pose = block.rigid.anchor.numpy()
+        q = owner.integration.anchor.numpy()
+        trajectory.append((pose.copy(), q.copy()))
+        constrained |= block.Rows.numpy()[0] > 0
+        matrices = pose[0, :, 3:].reshape(-1, 3, 3).transpose(0, 2, 1)
+        points = pose[0, :, :3] + np.einsum(
+            "bij,bj->bi", matrices, [joint.parent_position, joint.child_position]
+        )
+        error = points[0] - points[1]
+        assert np.max(abs(error)) <= 1e-4 / np.sqrt(3) + 8e-7, (frame, error)
+        assert np.isfinite(q).all()
+    assert constrained, "No constrained contact exercised"
+    sim.reset()
+    sim.enable_graph()
+    owner = sim.solvers[0]
+    for frame, (pose, q) in enumerate(trajectory):
+        sim.step()
+        # Atomic candidate publication need not preserve row order. Compare actual states.
+        np.testing.assert_allclose(owner.integration.anchor.numpy(), q, atol=2e-6, rtol=0)
+        np.testing.assert_allclose(owner.rigid_data.anchor.numpy(), pose, atol=2e-6, rtol=0)

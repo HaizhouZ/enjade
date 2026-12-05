@@ -39,7 +39,7 @@ MPM Lite当前表面接触采用四角面插值，依赖固定背景网格范围
 
 10-27清理时生产源码31631→31510行（净减121），相对HEAD仍净增3147；未声称完成此前净删万行目标。上述清理历史证据位于 `build/head-chain-cleanup/`；本次全项复测证据位于 `build/release-retest/`；详细检查和历史证据见[清理记录](records/historical-investigations.md)。
 
-维护者可按[构建说明](build.md)和[回归说明](../tests/performance/README.md)复测。
+维护者可按[构建说明](build.md)和[回归说明](release-checklist.md)复测。
 历史实验与结果留在 `records/`，不作为生产入口。
 
 ## 尚未关闭的发布事项

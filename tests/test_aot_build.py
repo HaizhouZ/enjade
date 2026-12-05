@@ -1,12 +1,13 @@
-"""Build contracts only: declarations, completeness and wheel contents; no simulation."""
-
 import hashlib
 import json
 import re
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+from enjade.aot import library
 from enjade.aot.install import ARTIFACT_ABI, install
 from enjade.aot.library import Library
 
@@ -22,9 +23,7 @@ class BuildContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for version in range(2, ARTIFACT_ABI):
-                (root / "manifest.json").write_text(
-                    json.dumps(self.manifest | {"abi_version": version})
-                )
+                (root / "manifest.json").write_text(json.dumps(self.manifest | {"abi_version": version}))
                 with self.assertRaisesRegex(RuntimeError, "artifact ABI"):
                     Library(root)
 
@@ -63,7 +62,6 @@ class BuildContract(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Incomplete"):
                 install(root, root / "destination")
 
-
     def test_runtime_libraries_are_required_before_installation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -89,8 +87,33 @@ class BuildContract(unittest.TestCase):
             self.assertFalse(stale.exists())
             for entry in self.manifest["runtime_libraries"]:
                 self.assertEqual(
-                    hashlib.sha256(
-                        (destination / "artifacts" / entry["file"]).read_bytes()
-                    ).hexdigest(),
+                    hashlib.sha256((destination / "artifacts" / entry["file"]).read_bytes()).hexdigest(),
                     entry["sha256"],
                 )
+
+
+def test_runtime_selection():
+    with TemporaryDirectory() as temporary:
+        support = Path(temporary) / "pcg_artifacts"
+        support.mkdir()
+        binary = support / "runtime.so"
+        content = b"native CUDA support"
+        binary.write_bytes(content)
+        entry = {"file": binary.name, "sha256": hashlib.sha256(content).hexdigest()}
+        (support / "manifest.json").write_text(json.dumps({"kernels": {"runtime": entry}}))
+        with (
+            patch("enjade.aot.dispatch.artifact_directory", return_value=support) as directory,
+            patch.object(library.ctypes, "CDLL", side_effect=lambda path, mode: path),
+        ):
+            library.load_runtime.cache_clear()
+            assert library.load_runtime() == [str(binary.resolve())]
+            directory.assert_called_once_with("pcg_artifacts")
+            binary.write_bytes(b"corrupt CUDA support")
+            library.load_runtime.cache_clear()
+            try:
+                library.load_runtime()
+            except RuntimeError as error:
+                assert "Invalid native artifact" in str(error)
+            else:
+                raise AssertionError("corrupt runtime was accepted")
+        library.load_runtime.cache_clear()

@@ -177,7 +177,7 @@ their contributions to free vertices. Before PCG, publish the projected system
 off-diagonal BSR block share storage. Keep the sparsity pattern for reuse and
 clear the numeric block once. Apply the same mask to forwarded directions and
 Galerkin corrections. Reassemble released vertices on the next solve.
-Check live pinning and release with `python -m pytest tests/performance/check_pinned_pcg.py`.
+Check live pinning and release with `python -m pytest tests/test_pcg.py::test_pinned_pcg`.
 
 ### Optional friction predictor and cloth correction
 

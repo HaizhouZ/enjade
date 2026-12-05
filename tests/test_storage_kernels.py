@@ -1,22 +1,21 @@
-"""Bit-exact storage oracle for native storage."""
-
-# ruff: noqa: E402
-
-import numpy as np
 import cuda.bindings.driver as cuda
+import numpy as np
+from solver_helpers import probe_library
 
 from enjade.common import runtime as gpu
 from enjade.model.mesh import arange, gather, tensor
 
 
 def fill(target, value):
-    bits = int(
-        np.asarray(value, dtype=target.dtype).view(f"int{8 * target.element_size()}")
-    )
+    bits = int(np.asarray(value, dtype=target.dtype).view(f"int{8 * target.element_size()}"))
     matrix = target._storage_matrix()
     gpu._storage_kernels()[np.dtype(target.dtype)][1](
         matrix.cute_pointer,
-        matrix.shape[0], matrix.shape[1], matrix.strides[0], matrix.strides[1], bits,
+        matrix.shape[0],
+        matrix.shape[1],
+        matrix.strides[0],
+        matrix.strides[1],
+        bits,
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
 
@@ -26,9 +25,12 @@ def copy(source, target):
     gpu._storage_kernels()[np.dtype(target.dtype)][0](
         source_matrix.cute_pointer,
         target_matrix.cute_pointer,
-        source_matrix.shape[0], source_matrix.shape[1],
-        source_matrix.strides[0], source_matrix.strides[1],
-        target_matrix.strides[0], target_matrix.strides[1],
+        source_matrix.shape[0],
+        source_matrix.shape[1],
+        source_matrix.strides[0],
+        source_matrix.strides[1],
+        target_matrix.strides[0],
+        target_matrix.strides[1],
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
 
@@ -39,9 +41,7 @@ def check_index_operations():
         for reverse in (False, True):
             result = arange(count, reverse=reverse)
             expected = np.arange(count, dtype=np.int32)
-            np.testing.assert_array_equal(
-                result.numpy(), expected[::-1] if reverse else expected
-            )
+            np.testing.assert_array_equal(result.numpy(), expected[::-1] if reverse else expected)
         for dtype in ("float32", "int32"):
             for width in (0, 1, 4):
                 source = rng.integers(-100, 100, size=(17, width)).astype(dtype)
@@ -59,9 +59,6 @@ def check_index_operations():
         values = np.array([-1, 0, 1, 65535, 65536, 16777217], dtype=source)
         result = tensor(gpu.tensor(values), dtype=target)
         np.testing.assert_array_equal(result.numpy(), values.astype(target))
-    print(
-        "PASS shared cast, range and gather: empty, tails, repeats and integer boundaries"
-    )
 
 
 def test_storage_kernels():
@@ -119,10 +116,54 @@ def test_storage_kernels():
             base[1:2050].fill_(value)
             actual = base.numpy()[1:2050]
             expected = np.full(2049, value, dtype=dtype)
-            np.testing.assert_array_equal(
-                actual.view(np.uint8), expected.view(np.uint8)
+            np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8))
+
+
+def test_row_arena():
+    random = np.random.default_rng(71239)
+    program = probe_library()["row_arena"]
+    checked = 0
+    for unit in (1, 8):
+        for order in range(1, 13):
+            pool = unit << order
+            occupied = np.zeros(pool, bool)
+            slots = {}
+            requests, expected = [], []
+            for _ in range(2000):
+                row = int(random.integers(32))
+                if row in slots:
+                    base, size = slots.pop(row)
+                    occupied[base : base + size] = False
+                    requests.append((1, base, size))
+                    expected.append(-2)
+                else:
+                    length = int(random.integers(1, min(pool, 128 * unit) + 1))
+                    size = unit << (((length + unit - 1) // unit - 1).bit_length())
+                    base = next(
+                        (at for at in range(0, pool, size) if not occupied[at : at + size].any()),
+                        -1,
+                    )
+                    if base >= 0:
+                        slots[row] = base, size
+                        occupied[base : base + size] = True
+                    requests.append((0, length, 0))
+                    expected.append(base)
+            for base, size in slots.values():
+                requests.append((1, base, size))
+                expected.append(-2)
+            requests.extend(((0, pool, 0), (0, 1, 0)))
+            expected.extend((0, -1))
+            tree = gpu.full((2 * pool // unit,), -1, dtype=gpu.int8)
+            tree[1] = order
+            results = gpu.empty((len(requests),), dtype=gpu.int32)
+            req = gpu.tensor(requests, dtype=gpu.int32)
+            program(
+                tree.as_cute(0),
+                req.as_cute(1),
+                results.as_cute(0),
+                pool,
+                unit,
+                cuda.CUstream(gpu.current_stream().cuda_stream),
             )
-    print(
-        "PASS 11 dtypes, strided aliases, padding, tails and captured replay",
-        flush=True,
-    )
+            np.testing.assert_array_equal(results.numpy(), expected)
+            checked += len(requests)

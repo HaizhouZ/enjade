@@ -1,16 +1,16 @@
-"""Independent line-search choices and multiworld captured motion/reset."""
-import json
 import numpy as np
-from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
+
 from enjade.common import runtime as gpu
 from enjade.model.scene import cloth
+from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
 def check_choices():
     model = cloth(5, height=0.03, pinned=False)
     model.contact.capacity = 256
     sim = Simulation(
-        model, num_envs=8,
+        model,
+        num_envs=8,
         cfg=SimulationCfg(solver=SolverSettings(linesearch=True)),
         batch_execution="concurrent",
     )
@@ -53,8 +53,11 @@ def check_choices():
 
 def execute(models, options, frames, concurrent):
     sim = Simulation(
-        models[0], num_envs=len(models),
-        cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=SolverSettings(**options) if isinstance(options, dict) else options),
+        models[0],
+        num_envs=len(models),
+        cfg=SimulationCfg(
+            dt=1 / 120, sweeps=5, solver=SolverSettings(**options) if isinstance(options, dict) else options
+        ),
         batch_execution="concurrent" if concurrent else "serial",
     )
     for i, item in enumerate(models[1:], 1):
@@ -67,18 +70,13 @@ def execute(models, options, frames, concurrent):
         status = run.result()
         assert status["completed"] == frames and status["error"] == 0, status
         data = [
-            {"positions": record.positions.numpy(), "poses": record.poses.numpy()}
-            for record in run.records
+            {"positions": record.positions.numpy(), "poses": record.poses.numpy()} for record in run.records
         ]
-        assert all(
-            np.isfinite(value).all() for record in data for value in record.values()
-        )
+        assert all(np.isfinite(value).all() for record in data for value in record.values())
         if repeat:
             for previous, current in zip(runs[0], data):
                 for name in previous:
-                    np.testing.assert_allclose(
-                        current[name], previous[name], atol=2e-6, rtol=0
-                    )
+                    np.testing.assert_allclose(current[name], previous[name], atol=2e-6, rtol=0)
         runs.append(data)
         if not repeat:
             sim.reset()
@@ -113,10 +111,9 @@ def check_motion(affine):
             model.contact.capacity = 256
         options = dict(inner=5, linesearch=True)
     combined = execute(models, options, 40, True)
-    assert any(
-        not np.array_equal(combined[0]["positions"], state["positions"])
-        for state in combined[1:]
-    ), "The worlds must exercise distinct physical trajectories"
+    assert any(not np.array_equal(combined[0]["positions"], state["positions"]) for state in combined[1:]), (
+        "The worlds must exercise distinct physical trajectories"
+    )
     error = 0.0
     for model, actual in zip(models, combined):
         expected = execute([model], options, 40, False)[0]
@@ -128,14 +125,15 @@ def check_motion(affine):
 
 
 def check_limits():
-    from enjade.model.scene import Model
-    from enjade.model.joints import JointModel
     from solver_helpers import box
 
+    from enjade.model.joints import JointModel
+    from enjade.model.scene import Model
+
     for count in (1, 31):
-        model = Model.mesh([], bodies=[box(center=(0.1*i, 0, 1)) for i in range(count)])
+        model = Model.mesh([], bodies=[box(center=(0.1 * i, 0, 1)) for i in range(count)])
         if count > 1:
-            model = model.with_joints([JointModel(i-1, i, "revolute") for i in range(1, count)])
+            model = model.with_joints([JointModel(i - 1, i, "revolute") for i in range(1, count)])
         try:
             Simulation(model, cfg=SimulationCfg(solver=SolverSettings(affine_bodies=True, joint_dat=True)))
         except ValueError as error:
@@ -146,7 +144,6 @@ def check_limits():
 
 def test_linesearch_multiworld():
     check_limits()
-    result = dict(
-        choices=check_choices(), motion=[check_motion(False), check_motion(True)]
-    )
-    print(json.dumps(result, indent=2))
+    check_choices()
+    check_motion(False)
+    check_motion(True)
