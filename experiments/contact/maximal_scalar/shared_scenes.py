@@ -1,4 +1,4 @@
-"""Replay a saved G1, Wuji or sandwich model with the production solver."""
+"""Replay a saved G1, Wuji, mesh-ball or sandwich model with the production solver."""
 import argparse
 import json
 from pathlib import Path
@@ -25,8 +25,9 @@ def production_impact(args):
         raise ValueError("This ACCD comparison requires the sandwich mesh scene")
     g1 = args.scene == "g1"
     wuji = args.scene == "wuji"
+    mesh_ball = args.scene == "mesh-ball"
     controller = None
-    frames, dt = (100, 0.02) if g1 else (200, 0.01)
+    frames, dt = {"g1": (100, 0.02), "mesh-ball": (200, 0.005)}.get(args.scene, (200, 0.01))
     if wuji:
         from enjade.model.trajectory import RecordedJointTrajectory
         assert (len(model.bodies), len(model.joints), model.soft_vertex_count) == (21, 21, 158)
@@ -41,7 +42,10 @@ def production_impact(args):
             joint.kd = (.012 if i else 120.) * 24
         controller = RecordedJointTrajectory(targets)
     else:
-        assert (len(model.bodies), len(model.joints)) == ((30, 29) if g1 else (2, 0))
+        expected = {"g1": (30, 29), "mesh-ball": (1, 0)}.get(args.scene, (2, 0))
+        assert (len(model.bodies), len(model.joints)) == expected
+        if mesh_ball:
+            assert len(model.data.tet_indices) and not model.analytic_collision
     options = SolverSettings(inner=args.inner, linesearch=not args.impact_no_linesearch, affine_bodies=True,
                                 linesearch_method=args.linesearch_method, joint_dat=g1 or wuji, comparison=SolverComparison(
                                     global_ccd=args.global_ccd,
@@ -52,7 +56,7 @@ def production_impact(args):
     if worlds < 1:
         raise ValueError("worlds must be positive")
     sim = Simulation(model, num_envs=worlds,
-                        batch_execution="concurrent", cfg=SimulationCfg(dt=dt, sweeps=args.outer, gravity=(0, 0, -9.81), solver=options), cache_capacity=4096 if g1 else 32768 if wuji else 262144, )
+                        batch_execution="concurrent", cfg=SimulationCfg(dt=dt, sweeps=args.outer, gravity=(0, 0, -9.81), solver=options), cache_capacity=4096 if g1 else 32768 if (wuji or mesh_ball) else 262144, )
     files = [args.production_impact, artifact_directory() / "manifest.json",
              artifact_directory("pcg_artifacts") / "manifest.json"]
     if wuji:
@@ -99,6 +103,8 @@ def production_impact(args):
         name = f"trajectory-{index}.npz" if index else "trajectory.npz"
         np.savez(out / name, q=q, pose=pose)
         assert np.isfinite(q).all() and np.isfinite(pose).all()
+    if mesh_ball:
+        np.save(out / "body-contacts.npy", run.records[0].body_contacts.numpy())
     if g1:
         (out / "dat.json").write_text(json.dumps(sim.dat_report(0)))
     print(args.scene, status, q.shape, pose.shape)
@@ -114,7 +120,7 @@ if __name__ == "__main__":
     parser.add_argument("--freeze-friction-limit", nargs="?", const="both",
                         choices=("assembly", "recovery", "both", "neither"),
                         help="Use the incoming normal load at these stages (default for new models: assembly)")
-    parser.add_argument("scene", choices=["g1", "sandwich", "wuji"])
+    parser.add_argument("scene", choices=["g1", "sandwich", "wuji", "mesh-ball"])
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--profile-impact", action="store_true", help="Bracket the production graph replay for Nsight Systems")
     parser.add_argument("--worlds", type=int, help="Measure concurrent whole-frame sandwich throughput")

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Optional
 import cutlass
 from cutlass import cute
-from enjade.aot.declarations import batched_kernel, kernel_launcher, kernel_exports, tensor_arguments, variants
+from enjade.aot.declarations import kernel_launcher, kernel_exports, tensor_arguments, variants
 from enjade.common.fields import Field
 from enjade.contact.views import contact_layout
 from enjade.common.math import dot, sym_index
@@ -90,10 +90,13 @@ def _mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute.T
 
 
 @cute.kernel
-def _planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute.Tensor, trial: cute.Tensor, displacement: cute.Tensor, scalars: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_compliance: cute.Tensor, plane_tangent: cute.Tensor, plane_recovered: cute.Tensor, body_mode: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_basis: Optional[cute.Tensor], body_prior: Optional[cute.Tensor]):
+def _planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute.Tensor, trial: cute.Tensor, displacement: cute.Tensor, scalars: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_compliance: cute.Tensor, plane_tangent: cute.Tensor, plane_recovered: cute.Tensor, plane_vertices: cute.Tensor, body_mode: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_basis: Optional[cute.Tensor], body_prior: Optional[cute.Tensor]):
     block, w = cute.arch.block_idx()[:2]
     v = block * 128 + cute.arch.thread_idx()[0]
-    if v < cute.size(trial, mode=[1]):
+    count = cute.size(plane_vertices, mode=[0])
+    if v < (count if count else cute.size(trial, mode=[1])):
+        if count:
+            v = plane_vertices[v]
         soft = integers[w, Field.soft_vertex_count] if cutlass.const_expr(dofs != 0) else cute.size(trial, mode=[1])
         for p in cutlass.range(cute.size(plane_table, mode=[1])):
             if plane_active[p, v, w] != 0:
@@ -144,7 +147,17 @@ def mesh(*args):
         _mesh(*args[:-1]).launch(
             grid=[min(cute.ceil_div(cute.size(a.history_rows, mode=[1]), 128), max(8, 128 // cute.size(a.status, mode=[0]))), cute.size(a.status, mode=[0]), 1], block=[128, 1, 1], stream=a.stream)
 
-planes = batched_kernel(_planes, "trial", *CONFIGS, guard=True)
+@variants(*CONFIGS)
+@kernel_launcher(_planes)
+@cute.jit
+def planes(*args):
+    a = planes.arguments(*args)
+    worlds, n = a.trial.shape[:2]
+    count = cute.size(a.plane_vertices, mode=[0])
+    if n > 0 and worlds > 0:
+        _planes(*args[:-1]).launch(
+            grid=[cute.ceil_div(count if count else n, 128), worlds, 1],
+            block=[128, 1, 1], stream=a.stream)
 
 
 def aot_exports():

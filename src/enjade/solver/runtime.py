@@ -1889,6 +1889,7 @@ class Simulation:
                 pdas=self.pcg_options.pdas,
                 cache_slack=self.cache_slack,
                 cache_capacity=self.cache_capacity,
+                compact_planes=self.num_envs > 1 and self.batch_execution == "concurrent",
             )
             batch.contact_history = contact.history
             batch.contact_inputs = contact.inputs

@@ -706,7 +706,7 @@ def _contact_stencil():
 
 
 @cute.kernel
-def _evaluate_planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_mpm_mapped: Optional[cute.Tensor], arg_mpm_weights: Optional[cute.Tensor], arg_mpm_grid_ids: Optional[cute.Tensor], arg_mpm_layout: Optional[cute.Tensor], arg_assembly_data_bulk_diagonal: cute.Tensor, arg_assembly_data_diagnostic: cute.Tensor, arg_body_basis: Optional[cute.Tensor], arg_body_points: Optional[cute.Tensor], arg_body_trial: Optional[cute.Tensor], arg_integration_integers: cute.Tensor, arg_integration_trial: cute.Tensor, arg_plane_data_active: cute.Tensor, arg_plane_data_compliance: cute.Tensor, arg_plane_data_state: cute.Tensor, arg_plane_data_table: cute.Tensor, arg_plane_data_tangent_compliance: cute.Tensor):
+def _evaluate_planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_mpm_mapped: Optional[cute.Tensor], arg_mpm_weights: Optional[cute.Tensor], arg_mpm_grid_ids: Optional[cute.Tensor], arg_mpm_layout: Optional[cute.Tensor], arg_assembly_data_bulk_diagonal: cute.Tensor, arg_assembly_data_diagnostic: cute.Tensor, arg_body_basis: Optional[cute.Tensor], arg_body_points: Optional[cute.Tensor], arg_body_trial: Optional[cute.Tensor], arg_integration_integers: cute.Tensor, arg_integration_trial: cute.Tensor, arg_plane_data_active: cute.Tensor, arg_plane_data_compliance: cute.Tensor, arg_plane_data_state: cute.Tensor, arg_plane_data_table: cute.Tensor, arg_plane_data_tangent_compliance: cute.Tensor, arg_plane_vertices: cute.Tensor):
     if cutlass.const_expr(dofs != 0):
         assert arg_body_trial is not None
     if cutlass.const_expr(dofs == 12):
@@ -716,7 +716,10 @@ def _evaluate_planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_m
     block = cute.arch.block_idx()[0]
     world = cute.arch.block_idx()[1]
     v = block * 128 + cute.arch.thread_idx()[0]
-    if v < cute.size(arg_integration_trial, mode=[1]):
+    count = cute.size(arg_plane_vertices, mode=[0])
+    if v < (count if count else cute.size(arg_integration_trial, mode=[1])):
+        if count:
+            v = arg_plane_vertices[v]
         soft = cutlass.Int32(arg_integration_integers[world, Field.soft_vertex_count]) if dofs else cute.size(arg_integration_trial, mode=[1])
         for p in cutlass.range(cute.size(arg_plane_data_table, mode=[1])):
             arg_plane_data_compliance[p, v, world] = 0.0
@@ -829,7 +832,10 @@ def response_launchers(*, mpm):
         a = evaluate_planes.arguments(*args)
         worlds, n = a.arg_integration_trial.shape[:2]
         inputs = args[:-1] if cutlass.const_expr(mpm) else (*args[:2], None, None, None, None, *args[2:-1])
-        _evaluate_planes(*inputs).launch(grid=[cute.ceil_div(n, 128), worlds, 1], block=[128, 1, 1], stream=a.stream)
+        count = cute.size(a.arg_plane_vertices, mode=[0])
+        _evaluate_planes(*inputs).launch(
+            grid=[cute.ceil_div(count if count else n, 128), worlds, 1],
+            block=[128, 1, 1], stream=a.stream)
 
     @variants(*modes)
     @kernel_launcher(_evaluate_mesh, omit=omit)

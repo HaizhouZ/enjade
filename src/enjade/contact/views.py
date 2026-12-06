@@ -18,7 +18,7 @@ from enjade.common.views import leading_slice, view
 _FIELDS = {
     (1, "i"): """
         body_mode candidates_ActiveCount data_query_sizes history_free_count mpm_grid_ids mpm_layout
-        plane_data_counts
+        plane_data_counts plane_vertices
     """,
     (2, "f"): """
         area_weight assembly_data_bulk_diagonal body_factor caps compliance data_cache_motion

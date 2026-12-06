@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from operator import attrgetter
-import cuda.bindings.driver as cuda
 from typing import TYPE_CHECKING
+
+import cuda.bindings.driver as cuda
+import numpy as np
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
-from enjade.common.fields import Field
+from enjade.common.fields import Field, ShapeField
 from enjade.contact.data import ContactHistoryData, SearchData
-from enjade.model.mesh import arange, gather
+from enjade.model.mesh import arange, gather, tensor
 
 if TYPE_CHECKING:
     from enjade.solver.runtime import World
@@ -81,7 +83,8 @@ class ContactRecoveryAlgo:
             return (state.integers.as_cute(1), state.trial.as_cute(2), assembly.displacement.as_cute(2),
                     state.scalars.as_cute(1), plane.table.as_cute(2), plane.active.as_cute(2),
                     plane.state.as_cute(3), plane.depth.as_cute(2), plane.compliance.as_cute(2),
-                    plane.tangent_compliance.as_cute(3), plane.recovered.as_cute(3), *body_args(),
+                    plane.tangent_compliance.as_cute(3), plane.recovered.as_cute(3),
+                    contact.plane_vertices.as_cute(0), *body_args(),
                     body.prior.as_cute(2) if analytic and body.prior is not None else None)
 
         calls = []
@@ -110,7 +113,7 @@ class ContactAlgo:
     response_calls: list[tuple[Callable[..., object], ...]]
 
     def __init__(
-        self, worlds, integration, plane_data, *, pdas=False, cache_slack=0.001, cache_capacity=0
+        self, worlds, integration, plane_data, *, pdas=False, cache_slack=0.001, cache_capacity=0, compact_planes=False
     ):
         self.integration = integration
         from enjade.contact.data import SearchData
@@ -127,6 +130,7 @@ class ContactAlgo:
         self.mesh_contacts = any(world.has_mesh_contact_pairs() for world in worlds)
         self.plane_data = plane_data
         self.plane_count = plane_data.table.shape[1]
+        self.compact_planes = compact_planes
         self.local_n, self.local_capacity = w.n, w.cap
         self.degrees = w.degrees.view(1, w.n + 1)
         self.cursor = w.cursor.view(1, w.n)
@@ -160,11 +164,29 @@ class ContactAlgo:
         self.compliance = gpu.zeros((self.search_pages.worlds, w.cap), device="cuda")
         self.tangent_compliance = gpu.zeros((self.search_pages.worlds, w.cap, 2), device="cuda")
 
+    def _plane_vertex_list(self, n):
+        if self.compact_planes and self.plane_count and self.search_pages.world.model.analytic_collision:
+            eligible = np.zeros(n, dtype=bool)
+            for packed in self.integration.integers.numpy():
+                mask = packed[Field.collision_vertex_mask]
+                if not mask:
+                    break
+                geometry = packed[Field.shape_geometry]
+                samples = packed[geometry + ShapeField.plane_map]
+                eligible |= packed[mask:mask + n] != 0
+                eligible |= packed[samples:samples + 2 * n:2] >= 0
+            else:
+                vertices = np.flatnonzero(eligible).astype(np.int32)
+                if 0 < (len(vertices) + 127) // 128 < (n + 127) // 128:
+                    return tensor(vertices)
+        return gpu.empty((0,), dtype=gpu.int32)
+
     def bind(self, retire):
         w, worlds = self.search_pages.world, self.search_pages.worlds
         from enjade.contact import contact_area, mpm_response
 
         analytic = w.model.analytic_collision
+        self.plane_vertices = self._plane_vertex_list(w.n)
         assembly = self.assembly_data
         dofs = assembly.body_dofs if w.model.bodies else 0
         disabled = set()

@@ -46,3 +46,10 @@ activity. During subsequent outer updates, an eligible plane contact that has
 activated stays active for the rest of this timestep even after separation.
 Use the current witness and ordinary complementarity response to unload; do not
 clear or freeze force on separation or add any geometric exit tolerance.
+
+Plane compliance and force recovery may traverse a compact vertex list for
+analytic geometry in concurrent multi-environment runs. Build this list from
+the union of packed plane-eligible
+vertices and analytic sample slots in the batch. Keep the original vertex
+indices for all state and output accesses. Vertices excluded by this list
+have no plane activation and their compliance buffers remain zero.

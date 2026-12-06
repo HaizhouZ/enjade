@@ -288,6 +288,7 @@ def test_contact_compliance():
                 "plane_data.tangent_compliance",
             )
         ],
+        gpu.empty((0,), dtype=gpu.int32).as_cute(0),
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     expected = np.zeros((2, n, 1))
