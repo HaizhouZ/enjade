@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import numpy as np
 from enjade.common import runtime as gpu
-from enjade.model.scene import Model
+from enjade.model.scene import Model, CONTACT_FORMS
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings, SolverComparison
 
 
@@ -17,6 +17,12 @@ def production_impact(args):
     out = args.output
     out.mkdir(parents=True, exist_ok=False)
     model = Model.load(args.production_impact)
+    if args.contact_form:
+        model.contact.normal_form = args.contact_form
+    if args.freeze_friction_limit:
+        model.contact.freeze_friction_limit = args.freeze_friction_limit
+    if args.global_ccd and args.scene != "sandwich":
+        raise ValueError("This ACCD comparison requires the sandwich mesh scene")
     g1 = args.scene == "g1"
     wuji = args.scene == "wuji"
     controller = None
@@ -37,7 +43,8 @@ def production_impact(args):
     else:
         assert (len(model.bodies), len(model.joints)) == ((30, 29) if g1 else (2, 0))
     options = SolverSettings(inner=args.inner, linesearch=not args.impact_no_linesearch, affine_bodies=True,
-                                joint_dat=g1 or wuji, comparison=SolverComparison(
+                                linesearch_method=args.linesearch_method, joint_dat=g1 or wuji, comparison=SolverComparison(
+                                    global_ccd=args.global_ccd,
                                     hybrid_joint_solver=args.g1_joint_solver, analytic_scalar_final=args.g1_scalar_final),
                                 dat_max_passes=args.g1_passes, coarse_modes=args.coarse_modes,
                                 hybrid_dat_coordinates="unit" if g1 else None, record_dat_stats=g1)
@@ -51,7 +58,7 @@ def production_impact(args):
     if wuji:
         files.append(commands)
         model.save(out / "servo.npz")
-    info = dict(worlds=worlds, execution="concurrent", scene=args.scene, frames=frames, dt=dt, outer=args.outer, settings=asdict(options),
+    info = dict(freeze_friction_limit=model.contact.freeze_friction_limit, contact_form=model.contact.normal_form, worlds=worlds, execution="concurrent", scene=args.scene, frames=frames, dt=dt, outer=args.outer, settings=asdict(options),
                 hashes={str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
     (out / "run.json").write_text(json.dumps(info, indent=2))
     world = sim.worlds[0]
@@ -82,6 +89,9 @@ def production_impact(args):
     print(timing)
     (out / "status.json").write_text(json.dumps(status, indent=2))
     if status["error"] or status["completed"] != frames:
+        for index, rec in enumerate(run.records):
+            end = status["completed"] + 1
+            np.savez(out / f"partial-{index}.npz", q=rec.positions.numpy()[:end], pose=rec.poses.numpy()[:end])
         raise RuntimeError(status)
     assert len(run.records) == worlds
     for index, rec in enumerate(run.records):
@@ -98,6 +108,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--inner", type=int, default=10, help="PCG iterations per dynamics correction")
     parser.add_argument("--outer", type=int, default=20)
+    parser.add_argument("--contact-form", choices=CONTACT_FORMS)
+    parser.add_argument("--global-ccd", action="store_true", help="Replace sandwich DAT with ACCD")
+    parser.add_argument("--linesearch-method", choices=("endpoint", "integral"), default="endpoint")
+    parser.add_argument("--freeze-friction-limit", nargs="?", const="both",
+                        choices=("assembly", "recovery", "both", "neither"),
+                        help="Use the incoming normal load at these stages (default for new models: assembly)")
     parser.add_argument("scene", choices=["g1", "sandwich", "wuji"])
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--profile-impact", action="store_true", help="Bracket the production graph replay for Nsight Systems")
@@ -108,4 +124,5 @@ if __name__ == "__main__":
     parser.add_argument("--g1-joint-solver", choices=("maximal_jacobi",), default="maximal_jacobi")
     parser.add_argument("--impact-no-linesearch", action="store_true", help="Match the G1 no-line-search reference")
     parser.add_argument("--production-impact", required=True, type=Path, help="Frozen model for public ABD impact replay")
-    production_impact(parser.parse_args())
+    args = parser.parse_args()
+    production_impact(args)

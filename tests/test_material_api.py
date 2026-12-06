@@ -118,6 +118,20 @@ class ShellApiChecks(unittest.TestCase):
         self.assertEqual(b.contact.damping, 0)
         self.assertEqual(contact.radius, 0.0005)
 
+    def test_contact_law_round_trip(self):
+        self.assertEqual(ContactSettings().normal_form, "fb")
+        with self.assertRaisesRegex(ValueError, "normal_form"):
+            ContactSettings(normal_form="unknown").validate()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scene.npz"
+            for law in ("fb", "minmap"):
+                with self.subTest(law=law):
+                    scene = SceneCfg(contact=ContactSettings(normal_form=law),
+                                     cloth={"sheet": ClothCfg(geometry=TriangleMeshCfg(
+                                         vertices=self.q, faces=self.faces), material=self.material)})
+                    scene.to_model().save(path)
+                    self.assertEqual(Model.load(path).contact.normal_form, law)
+
     def test_units_and_serialization(self):
         params = json.loads(json.dumps(self.material.to_dict()))
         self.assertEqual(ShellMaterial(**params), self.material)

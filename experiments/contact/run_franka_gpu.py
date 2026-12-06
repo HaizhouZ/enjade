@@ -23,10 +23,11 @@ if "--verify-installed-wheel" in sys.argv:
 else:
     os.environ["VERTEX_NATIVE_DIR"] = str(ROOT / "build/native")
     os.environ["VERTEX_KERNEL_LIBRARY"] = str(ROOT / "build/native/artifacts")
-    sys.path[:0] = [str(ROOT / "src"), str(Path(__file__).parent)]
+    sys.path[:0] = [str(ROOT / "src"), str(Path(__file__).parent), str(ROOT)]
 
 import numpy as np
 import enjade
+from enjade.model.scene import CONTACT_FORMS
 if "--verify-installed-wheel" in sys.argv and Path(enjade.__file__).resolve().is_relative_to(ROOT / "src"):
     raise ValueError("Installed-wheel verification must not import enjade from this source checkout")
 from evidence import ExperimentRecord, digest
@@ -40,13 +41,13 @@ SOURCE = ROOT / "experiments/contact/fixtures/franka-combined-thickness"
 HASHES = {
     "model.npz": "751712c94c593912b37fd9228802882919f3c351a2b0dee568fa2a51e7de1e7c",
     "motion.npz": "91beeae0e54ef8b011a50a71e23b1aae4c6ec1eed6302fd6322b390b47b34b66",
-    "run.json": "6ed2e80df299714b2af8c4a973772a4e87802be5db0b3aa6cb490fb02f7a9e50",
+    "run.json": "a8e08d927c9887f63e7a6dd24e9e84f158ac1599451fd4901bc0678484f893cb",
 }
 
 
 def setup_joint_dat_workspace(max_frames=1260, *, worlds=1, execution="serial", point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None,
                               hybrid_dat_coordinates=None, record_dat_stats=False, cloth_only_fb_offset=False,
-                              joint_solver="maximal_jacobi", jacobi_sweeps=0, final_ubt=False, global_ccd=False, match_ccd_scene=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False):
+                              joint_solver="maximal_jacobi", jacobi_sweeps=0, final_ubt=False, global_ccd=False, match_ccd_scene=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False, contact_form="fb", freeze_friction_limit=None, linesearch_method="endpoint", soft_contact_width=None):
     for name, checksum in HASHES.items():
         if digest(SOURCE / name) != checksum:
             raise ValueError(f"Frozen Franka input changed: {SOURCE / name}")
@@ -88,7 +89,11 @@ def setup_joint_dat_workspace(max_frames=1260, *, worlds=1, execution="serial", 
             if {a, b} != fingers], dtype=np.int32)
     half_thickness = np.asarray(model.data.collision_thickness)
     assert np.all(half_thickness[:model.soft_vertex_count] == np.float32(0.0001))
-    model.contact.normal_form = "fb"
+    model.contact.normal_form = contact_form
+    if freeze_friction_limit is not None:
+        model.contact.freeze_friction_limit = freeze_friction_limit
+    if soft_contact_width is not None:
+        model.contact.soft_contact_width = soft_contact_width
     model.contact.force_decay = False
     meta = json.loads((SOURCE / "run.json").read_text())
     with np.load(SOURCE / "motion.npz") as motion:
@@ -99,7 +104,7 @@ def setup_joint_dat_workspace(max_frames=1260, *, worlds=1, execution="serial", 
     meta["cache_capacity"] = 524288
     comparison = SolverComparison(global_ccd=global_ccd, hybrid_joint_solver=joint_solver,
                                   hybrid_ubt_jacobi_sweeps=jacobi_sweeps, hybrid_final_ubt=final_ubt)
-    options = dict(inner=inner, coarse_modes=coarse_modes, pd_cloth=pd_cloth,
+    options = dict(inner=inner, linesearch_method=linesearch_method, coarse_modes=coarse_modes, pd_cloth=pd_cloth,
                    record_dat_stats=record_dat_stats, cloth_only_fb_offset=cloth_only_fb_offset,
                    comparison=comparison)
     if hybrid_dat_coordinates:
@@ -127,7 +132,7 @@ def setup(max_frames=1260, *, coarse_modes=0, pd_cloth=False,
                                      point_dat=True, cloth_only_fb_offset=True, hybrid_dat_coordinates=hybrid_dat_coordinates)
 
 
-def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, first_grasp=False, first_fold=False, jacobi_sweeps=0, final_ubt=False, timing=False, global_ccd=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False):
+def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, first_grasp=False, first_fold=False, jacobi_sweeps=0, final_ubt=False, timing=False, global_ccd=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False, contact_form="fb", freeze_friction_limit=None, linesearch_method="endpoint", soft_contact_width=None):
     """Production tilted-controller regression, using the public simulation API."""
     from maximal_scalar.supported_grasp import TiltedGrasp
 
@@ -142,10 +147,12 @@ def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, 
         inputs.extend(artifact_directory() / name for name in ("contact_global_ccd.so", "libuipc_accd.so"))
     with ExperimentRecord(out, inputs) as record:
         model, meta, targets, sim, _, _, trajectory = setup_joint_dat_workspace(
-            joint_solver=joint_solver, match_ccd_scene=original_tilt, libuipc_grasp=libuipc_grasp, along_hem=along_hem, cross_hem=cross_hem, load_feedback=load_feedback, soft_pad=soft_pad, inner=inner, point_dat=not global_ccd, global_ccd=global_ccd, hybrid_dat_coordinates=None if global_ccd else "unit", cloth_only_fb_offset=not libuipc_grasp, jacobi_sweeps=jacobi_sweeps, final_ubt=final_ubt, record_dat_stats=timing)
-        meta["original_tilt"] = original_tilt
+            linesearch_method=linesearch_method, soft_contact_width=soft_contact_width,
+            contact_form=contact_form, freeze_friction_limit=freeze_friction_limit, joint_solver=joint_solver, match_ccd_scene=original_tilt, libuipc_grasp=libuipc_grasp, along_hem=along_hem, cross_hem=cross_hem, load_feedback=load_feedback, soft_pad=soft_pad, inner=inner, point_dat=not global_ccd, global_ccd=global_ccd, hybrid_dat_coordinates=None if global_ccd else "unit", cloth_only_fb_offset=not libuipc_grasp, jacobi_sweeps=jacobi_sweeps, final_ubt=final_ubt, record_dat_stats=timing)
+        meta.update(original_tilt=original_tilt, linesearch_method=linesearch_method,
+                    soft_contact_width=model.contact.soft_contact_width)
         meta.update(jacobi_sweeps=meta.get("intermediate_block_jacobi_sweeps", 0), explicit_final_ubt=final_ubt, force_gap=("all enabled pairs 0.5 mm" if libuipc_grasp else "cloth 0.5 mm, rigid 0 mm"), start_frame=0, outer=sim.sweeps,
-                    inner=sim.pcg_options.inner, normal_form=model.contact.normal_form)
+                    inner=sim.pcg_options.inner, normal_form=model.contact.normal_form, freeze_friction_limit=model.contact.freeze_friction_limit)
         model.save(out / "model.npz")
         record.case("franka-global-ccd" if global_ccd else "franka-maximal-point-final-dual", sim, out / "model.npz")
         if first_fold:
@@ -486,6 +493,12 @@ def benchmark_fold(out, worlds, execution, joint_solver):
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
+    parser.add_argument("--contact-form", choices=CONTACT_FORMS, default="fb")
+    parser.add_argument("--linesearch-method", choices=("endpoint", "integral"), default="endpoint")
+    parser.add_argument("--soft-contact-width", type=float, help="Override the compliant contact width in meters")
+    parser.add_argument("--freeze-friction-limit", nargs="?", const="both",
+                        choices=("assembly", "recovery", "both", "neither"),
+                        help="Use the incoming normal load at these stages (default for new models: assembly)")
     parser.add_argument("--worlds", type=int)
     parser.add_argument("--joint-solver", choices=("maximal_jacobi", "primal_simplex_jacobi"), default="maximal_jacobi")
     parser.add_argument("--execution", choices=("serial","concurrent"),default="concurrent")
@@ -528,6 +541,9 @@ def main():
         parser.error("--verify-hybrid-coordinates mm requires --verify-setup")
     if (args.ubt_jacobi or args.final_ubt or args.first_fold_only) and not args.tilted_fold:
         parser.error("The UBT comparison uses --tilted-fold")
+    if (args.contact_form != "fb" or args.freeze_friction_limit or args.linesearch_method != "endpoint"
+            or args.soft_contact_width is not None) and not args.tilted_fold:
+        parser.error("Contact options require --tilted-fold")
     if args.inner != 10 and not args.tilted_fold:
         parser.error("--inner requires --tilted-fold")
     if args.original_tilt and (not args.tilted_fold or args.libuipc_grasp or args.along_hem or args.cross_hem or args.load_feedback or args.soft_pad):
@@ -553,6 +569,12 @@ def main():
     if args.tilted_fold:
         flags = ["--first-grasp-only"] if args.first_grasp_only else []
         flags.extend(["--joint-solver", args.joint_solver])
+        flags.extend(["--contact-form", args.contact_form])
+        flags.extend(["--linesearch-method", args.linesearch_method])
+        if args.soft_contact_width is not None:
+            flags.extend(["--soft-contact-width", str(args.soft_contact_width)])
+        if args.freeze_friction_limit:
+            flags.extend(["--freeze-friction-limit", args.freeze_friction_limit])
         if args.first_fold_only:
             if args.first_grasp_only:
                 parser.error("Choose one stopping frame")
@@ -581,7 +603,7 @@ def main():
             flags.append("--final-ubt")
         if args.output is None or args != parser.parse_args(["--tilted-fold", "--output", str(args.output), *flags]):
             parser.error("Unsupported option for the tilted-fold protocol")
-        return run_tilted_fold(args.output, joint_solver=args.joint_solver, original_tilt=args.original_tilt, first_grasp=args.first_grasp_only, first_fold=args.first_fold_only, jacobi_sweeps=args.ubt_jacobi or 0, final_ubt=args.final_ubt, timing=args.frame_timing, global_ccd=args.global_ccd, inner=args.inner, libuipc_grasp=args.libuipc_grasp, along_hem=args.along_hem, cross_hem=args.cross_hem, load_feedback=args.load_feedback, soft_pad=args.soft_pad)
+        return run_tilted_fold(args.output, linesearch_method=args.linesearch_method, soft_contact_width=args.soft_contact_width, contact_form=args.contact_form, freeze_friction_limit=args.freeze_friction_limit, joint_solver=args.joint_solver, original_tilt=args.original_tilt, first_grasp=args.first_grasp_only, first_fold=args.first_fold_only, jacobi_sweeps=args.ubt_jacobi or 0, final_ubt=args.final_ubt, timing=args.frame_timing, global_ccd=args.global_ccd, inner=args.inner, libuipc_grasp=args.libuipc_grasp, along_hem=args.along_hem, cross_hem=args.cross_hem, load_feedback=args.load_feedback, soft_pad=args.soft_pad)
     if args.frame_timing and not args.replan_second_grasp:
         parser.error("Frame timing requires the replanned full trajectory")
     if not np.isfinite(args.finger_preload_n) or args.finger_preload_n < 0:

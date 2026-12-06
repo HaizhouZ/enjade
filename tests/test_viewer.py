@@ -55,6 +55,27 @@ class ViewerTests(unittest.TestCase):
             view._pointer_drag(0, None, 1, "end", start, end)
             self.assertFalse(view.drag)
 
+    def test_switch_truncation(self):
+        sim = Simulation(SceneCfg(cloth={"sheet": ClothCfg(position=(0, 0, 0.15))}))
+        original = sim.pcg_options
+        with Viewer(sim, port=18765, asynchronous=True, iteration_controls=True) as view:
+            for method in ("CCD", "DAT"):
+                view._device_run.launch(1)
+                view._device_run.result()
+                before = sim.world.positions().copy()
+                clock, world = sim.time, sim.world
+                view.method_input.value = method
+                view._apply_iteration_budget()
+                self.assertIs(sim.world, world)
+                self.assertEqual(sim.time, clock)
+                np.testing.assert_array_equal(sim.world.positions(), before)
+                self.assertEqual(sim._using_ccd, method == "CCD",
+                                 view.solver_status.content)
+                view._device_run.launch(1)
+                view._device_run.result()
+                self.assertGreater(sim.time, 0)
+            self.assertEqual(sim.pcg_options, original)
+
     def test_async_viewer_reset(self):
         sim = Simulation(SceneCfg(cloth={"sheet": ClothCfg(position=(0, 0, 0.15))}))
         initial = sim.world.positions()

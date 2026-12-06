@@ -10,8 +10,8 @@ User-authorized physical-force integration, 2026-11-10.
    For both laws use the physical normal and radial tangent equations in
    [mathematics](../math/fb-physical-force.md). Normal and tangent coefficients
    are derived independently; neither copies the other's derivative.
-   Compute the normal affine intercept first. Its nonnegative part supplies the
-   tangent Coulomb radius at the same evaluation point. If the tangent history
+   Use the incoming normal load for the tangent Coulomb radius by default.
+   When assembly freezing is disabled, use the nonnegative normal affine intercept. If the tangent history
    lies outside this new disk, project a local evaluation copy onto the disk
    before the radial complementarity calculation. Persistent physical history remains unchanged.
    Inputs already inside the disk follow the original calculation unchanged.
@@ -29,8 +29,8 @@ User-authorized physical-force integration, 2026-11-10.
    recovery use those same values, followed by physical Coulomb projection.
    Save only the resulting physical force.
 5. Force-work search evaluates this same physical-force law with frozen history
-   and compliance along the candidate displacement, retaining Gauss4/8 and the
-   existing search budget. It does not invert at candidate positions.
+   and compliance along the candidate displacement. Mesh line search uses
+   endpoint work by default and optionally supports Gauss 4/8 quadrature.
 6. The selectable contact forms are FB (default) and minmap. They share the physical-force formulation, normal and tangent compliance, Coulomb disk, recovery and work. Only the scalar complementarity function changes. Explicit historical AL models must select a supported law before running. The same contract applies to embedded MPM contact.
 
 Physical force transport retains identity/normal validity, Coulomb transport,
@@ -95,3 +95,14 @@ Within the existing geometric detection scope, retain a candidate and its physic
 ## Compliant finger–cloth contact
 
 A rigid body can opt into a finite compliant layer against deformable mesh vertices using its `soft_contact_width` in scene length units. Zero selects the ordinary contact response. Set the two finger bodies to 0.0001 in a metre scene with a 0.0005 contact radius to reproduce the tested layer. The existing row owns normal response, friction, work search and recovery. Pair admission and DAT keep their existing boundaries.
+
+Production contact laws are FB and min-map. Both default to the incoming normal load for tangent assembly and the recovered normal load for final projection.
+
+### Default contact distances and confinement diagnostics
+The automatic search distance targets 1 mm including thickness and must cover activation. Explicit margins retain surface-relative semantics. FB starts 0.5 mm outside the surface. The existing compliant branch spans 0.1 mm by default, capped by the offset. A zero width disables it. Apply the same width in assembly, line search and recovery. For live normal rows J d >= b after allowing the compliant width, warn on a verified nonnegative certificate with J^T y = 0, sum(y) = 1 and b^T y > 0 within numerical tolerances. No force history, particular contact topology or fixed point is required. Diagnostics never change the solve.
+
+### Coulomb radius by stage
+
+`freeze_friction_limit` selects which stages reuse the nonnegative incoming normal multiplier in the refreshed contact frame. The default `assembly` uses it for tangent assembly and line search. Recovery evaluates the same linearized response and projects the resulting tangent using the updated normal load. A new unloaded contact therefore has zero initial friction capacity. The normal solve, area weights and episode weights are unchanged.
+
+`neither` uses predicted and recovered loads. `both` uses the incoming load for both stages. `recovery` uses predicted and incoming loads. The latter two options can retain excess friction during unloading. Saved boolean values map to `both` and `neither` respectively for true and false.

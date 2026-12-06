@@ -24,7 +24,7 @@ from enjade.model.body_math import (
 )
 from enjade.common.math import dot
 from enjade.contact.geometry import plane_positions
-from enjade.contact.response import projected_force
+from enjade.contact.response import plane_width, projected_force
 from typing import TYPE_CHECKING, Optional
 
 
@@ -267,7 +267,7 @@ def _chunk_plane(vertex, body, w, accum, analytic: cutlass.Constexpr, body_dofs:
                         fc,
                         cutlass.Int32(integers[w, Field.contact_normal_form]),
                         area * plane_compliance[plane, vertex, w],
-                        st, hessian,
+                        st, hessian, plane_width(integers, w, vertex),
                     )
                     active = dot(fc, normal) > 0
                     for a in cutlass.range_constexpr(3):

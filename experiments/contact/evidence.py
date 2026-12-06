@@ -75,7 +75,6 @@ class ExperimentRecord:
         library = runtime_library()
         files = set((ROOT / 'src').rglob('*.py'))
         files.update(Path(__file__).parent.glob('*.py'))
-        files.add(ROOT / 'experiments/motosim/scenes.py')
         files.update(Path(p).resolve() for p in inputs)
         for directory in (library.directory, artifact_directory('pcg_artifacts')):
             manifest = directory / 'manifest.json'

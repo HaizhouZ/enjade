@@ -12,6 +12,18 @@ simulation.
 >>> cfg.solver.inner
 10
 
+For mesh contacts, the default ``"endpoint"`` search accepts the largest
+candidate step that passes the Armijo test. To compare the work along each
+candidate step using Gauss quadrature, select ``"integral"`` before creating
+the simulation. This costs more per step and leaves contact compliance unchanged.
+
+>>> cfg.solver.linesearch_method = "integral"
+>>> cfg.solver.linesearch_method
+'integral'
+
+Both methods require ``linesearch=True``. The analytic rigid-body solver
+already uses quadrature and does not use this mesh setting.
+
 .. code-block:: python
 
    sim = Simulation(scene, cfg=cfg)
@@ -34,10 +46,14 @@ after switching between rigid and affine coordinates.
   to ten PCG iterations. If you change ``sim.sweeps`` after calling
   ``enable_graph()``, call ``enable_graph()`` again before stepping.
 * **Which preset should I use?** For cloth with self-contact and no moving
-  rigid bodies, the default Hybrid DAT runs eight local passes during
-  prediction and intermediate updates, then solves a coupled linear program
+  rigid bodies, the default Hybrid DAT runs eight local passes at
+  each intermediate update, then solves a coupled linear program
   on the final update. This applies to ungrouped triangle meshes with no
   plane or one ground plane at zero height. Static mesh obstacles are supported.
+  By default, the final LP scales each cloth vertex’s displacement by one
+  fraction, preserving its direction. Set ``cloth_final_lp="component"`` in
+  ``SolverSettings`` to scale X, Y and Z independently. This choice affects
+  only the final cloth update and works with both unit and mm coordinates.
   Check the selected method with ``sim.dat_report()`` after a step.
   For a robot with body-to-body joints interacting with a deformable
   mesh, see :py:meth:`enjade.SolverSettings.mesh_hybrid`.
@@ -66,3 +82,96 @@ Both are off by default.
 * ``coarse_modes`` adds a global correction before each PCG solve. Choose at
   most as many modes as there are free cloth vertices. With 64 modes the
   correction solves a dense 192-by-192 system per environment and iteration.
+
+Choose a contact law
+--------------------
+
+Set the contact law on the scene before creating the simulation.
+
+.. code-block:: python
+
+   scene.contact.normal_form = "minmap"
+   sim = Simulation(scene, cfg=cfg)
+
+The default **fb** and the alternative **minmap** use scalar normal and
+radial friction equations.
+
+By default, friction uses the normal load at the start of each outer
+iteration when assembling the system and evaluating the line search.
+After the position update, the solver projects the tangential force onto
+the Coulomb disk of the newly recovered normal load. A new contact with
+zero incoming load starts contributing friction on the next iteration.
+
+Set ``scene.contact.freeze_friction_limit`` before creating the simulation.
+The setting selects where to reuse the incoming load.
+
+=========================  ========================  =================
+Setting                    Assembly and line search  Final projection
+=========================  ========================  =================
+``"assembly"`` (default)   Incoming                  Recovered
+``"neither"``              Predicted                 Recovered
+``"both"``                 Incoming                  Incoming
+``"recovery"``             Predicted                 Incoming
+=========================  ========================  =================
+
+For example, set ``scene.contact.freeze_friction_limit = "neither"`` to use
+the previous predicted-load formulation. Freezing the final projection
+can leave the tangential force above the updated limit during unloading.
+
+Contact distances and warnings
+------------------------------
+
+In a metre-based scene, contact starts 0.5 mm outside the physical surfaces.
+The first 0.1 mm of the normal response is compliant. Set
+``scene.contact.soft_contact_width = 0.0`` for a hard response throughout.
+The width cannot extend beyond the configured contact offset.
+
+Leave ``scene.contact.margin`` at ``None`` for a 1 mm candidate range including
+thickness. EnJade widens it when needed to cover contact onset. An explicit
+margin is measured from the surfaces, so the search adds thickness to it.
+
+Install ``enjade[diagnostics]`` and set ``SimulationCfg(contact_warning_interval=1)``
+to check every completed step. The first detected conflict reports the world,
+contact IDs and minimum uniform relaxation needed after allowing for compliance.
+The check covers live linearized normal constraints, including self-contact.
+It excludes friction, joint limits and DAT displacement bounds. A warning
+applies to the current contact geometry only. An unchanged conflict is
+reported once.
+
+The check reads back GPU data and runs a sparse linear program on the host.
+It is off by default, including in the viewer.
+Device runs check the final state when you collect results.
+
+Compare cloth motion with DAT and CCD
+-------------------------------------
+
+CCD requires a source build configured with the libuipc checkout and
+headers (CMake options ``VERTEX_LIBUIPC_SOURCE`` and ``VERTEX_LIBUIPC_DEPS``).
+For DAT alone, pass ``--method dat``. To enable the comparison, build
+the optional target first.
+
+.. code-block:: console
+
+   cmake --build build/cmake --target enjade_libuipc_accd
+
+From the repository root, run the same pressure plate over eight layers
+of cloth with both solvers. The plate settles for half a second, then its
+target moves 60 mm over 0.75 seconds. The example reports how far the
+plate and the cloth actually travel along the drive axis.
+
+.. code-block:: console
+
+   python examples/folded_cloth_drag.py --hz 30 --output results/drag-30
+   python examples/folded_cloth_drag.py --hz 120 --output results/drag-120
+
+Choose a new output directory for each run, or omit the output option
+to print the measurements only. Use ``--method dat`` or ``--method ccd``
+to run just one solver. The supported rates are 30, 60 and 120 Hz.
+All rates use the same 100 kPa material, a 0.5 mm compliant layer,
+five outer iterations and ten PCG iterations per outer iteration.
+
+Compare plate travel with the command to spot stalls. If the plate moves
+but the cloth stays behind, inspect the saved vertex positions for slip
+between layers. Each NPZ stores positions in metres, including the rigid
+mesh vertices after the cloth. The JSON file records the solver settings
+and displacements in millimetres.

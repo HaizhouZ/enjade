@@ -85,6 +85,7 @@ class SpatialSourceRows(NamedTuple):
     allowance: cutlass.Float32
     push: cutlass.Float32
     has_plane_mask: cutlass.Boolean
+    scalar_cloth: cute.Tensor
 
 
 # --- maximal_scalar/spatial_joints.cu ---
@@ -243,7 +244,12 @@ def joint_rows(anchor, trial, all_modes, joint, frames, status, values, bounds):
                     a = sign * motion(ca, ct, cm, cdir, axis, col - 7, point)
                 else:
                     a = -sign * motion(pa, pt, pm, pdir, axis, col, point)
-                rhs = max(abs(residual), _joint_tolerance(point)) - sign * residual
+                # An affine joint row along the full trial segment lies between its endpoint errors.
+                limit = max(abs(residual), _joint_tolerance(point))
+                if not slide:
+                    trial_error = attachment(ct, cdir, axis, point) - attachment(pt, pdir, axis, point)
+                    limit = max(limit, abs(trial_error))
+                rhs = limit - sign * residual
             values[14 * first + entry] = a
             if col == 0:
                 bounds[first + row] = rhs
@@ -251,7 +257,7 @@ def joint_rows(anchor, trial, all_modes, joint, frames, status, values, bounds):
 
 # Convert physical box factors to unit variables.
 @cute.jit
-def write_box_cost(v, soft, plane, fixed, ns, nb, caps, packed):
+def write_box_cost(v, soft, plane, fixed, ns, nb, caps, packed, scalar_cloth):
     n = 3 * ns + 7 * nb
     if v < ns:
         norm = cutlass.Float64(0.0)
@@ -261,6 +267,8 @@ def write_box_cost(v, soft, plane, fixed, ns, nb, caps, packed):
         for k in cutlass.range_constexpr(3):
             j = 3 * v + k
             cap = plane[v] if k == 2 else cutlass.Float32(1.0)
+            if scalar_cloth[v]:
+                cap = plane[v] if k == 0 else cutlass.Float32(0.0)
             caps[j] = cap
             d = cutlass.Float64(soft[j])
             packed[n + 9 + j] = cutlass.Float32(d * d / norm * cap if norm != 0.0 else cutlass.Float64(0.0))
@@ -367,11 +375,24 @@ def write_endpoints(masks, prefix, totals, live_count, capacity, id_capacity, id
 
 
 @cute.jit
+def cloth_column(s, v, mode, normal):
+    # A shared fraction occupies the first slot of the existing XYZ block.
+    j = 3 * v
+    value = cutlass.Float64(normal[mode]) * s.soft[j + mode]
+    if s.scalar_cloth[v]:
+        value = cutlass.Float64(0.0)
+        if mode == 0:
+            for axis in cutlass.range_constexpr(3):
+                value += cutlass.Float64(normal[axis]) * s.soft[j + axis]
+    return value
+
+
+@cute.jit
 def endpoint_value(s, v, mode, normal, point_modes):
     value, col = cutlass.Float64(0.0), cutlass.Int32(0)
     if v < s.ns and mode < 3:
         col = 3 * v + mode
-        value = cutlass.Float64(normal[mode]) * s.soft[col]
+        value = cloth_column(s, v, mode, normal)
     elif v >= s.ns:
         body = s.owner[v]
         col = 3 * s.ns + 7 * body + mode
@@ -484,7 +505,7 @@ def pack_endpoint(s, left, right, normal, bound, row, rows, columns, values, bou
         v = left if from_left else right
         if cutlass.const_expr(width == 3):
             col = 3 * v + mode
-            value = cutlass.Float64(normal[mode]) * s.soft[col]
+            value = cloth_column(s, v, mode, normal)
         else:
             value, col = endpoint_value(s, v, mode, normal, point_modes)
         cols[k], coeff[k] = col, (-value if from_left else value)
@@ -555,11 +576,12 @@ def pack_all_velocity_rows(s, base_blocks, count, columns, values, bounds, point
 
 # Cloth publication applies its physical factors before the anchor update.
 @cute.kernel
-def accept_spatial_motion(unit, caps, a, t, modes, delta, ns, nb, status, soft_delta, factor, pose):
+def accept_spatial_motion(unit, caps, a, t, modes, delta, ns, nb, status, soft_delta, factor, pose, scalar_cloth):
     i = grid_stride()[0]
     if status[2] == 0:
         if i < 3 * ns:
-            soft_delta[i] = cutlass.Float32(cutlass.Float64(delta[i]) * (caps[i] * unit[i]))
+            col = i - i % 3 if scalar_cloth[i // 3] else i
+            soft_delta[i] = cutlass.Float32(cutlass.Float64(delta[i]) * (caps[col] * unit[col]))
         if i < ns:
             factor[i] = 1.0
         if i < 12 * nb:
@@ -579,7 +601,7 @@ def prepare_point_modes(s, plane, fixed, bodies, rigid_points, caps, packed, cac
     t = grid_stride()[0]
     count = s.ns + bodies
     if t < count:
-        write_box_cost(t, s.soft, plane, fixed, s.ns, bodies, caps, packed)
+        write_box_cost(t, s.soft, plane, fixed, s.ns, bodies, caps, packed, s.scalar_cloth)
     if t < s.ns:
         for axis in cutlass.range_constexpr(3):
             chords[3 * t + axis] = s.soft[3 * t + axis]
@@ -835,7 +857,7 @@ def tighten_final(rows: cute.Tensor, bases: cute.Tensor, matrix: cute.Tensor,
 
 
 @cute.kernel
-def displacement_bounds(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, ratio_probe):
+def displacement_bounds(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, ratio_probe, scalar_cloth):
     # One warp per body. Reuse the point modes from endpoint selection and
     # accumulate in vertex order to preserve the original FP64 objective.
     thread = grid_stride()[0]
@@ -847,6 +869,8 @@ def displacement_bounds(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, pa
         extent, price = cutlass.Float64(0.0), cutlass.Float64(1.0)
         if thread < 3 * ns:
             extent = abs(cutlass.Float64(delta[j]))
+            if scalar_cloth[j // 3] and j % 3 == 0:
+                extent += abs(cutlass.Float64(delta[j + 1])) + abs(cutlass.Float64(delta[j + 2]))
         else:
             j = 3 * ns + 7 * body + mode
             total = cutlass.Float64(0.0)
@@ -901,9 +925,9 @@ def restore_ratios(x, upper, flip, n):
 
 
 @cute.jit
-def prepare_objective(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, count, owner, values, rhs, selection, stream):
+def prepare_objective(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, count, owner, values, rhs, selection, scalar_cloth, stream):
     threads = (cute.ceil_div(3 * ns, 32) + nb) * 32
-    displacement_bounds(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, selection).launch(
+    displacement_bounds(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, selection, scalar_cloth).launch(
         grid=[cute.ceil_div(threads, 128), 1, 1], block=[128, 1, 1], stream=stream)
     displacement_rows(count, owner, values, rhs, upper, flip).launch(grid=[128, 1, 1], block=[128, 1, 1], stream=stream)
 

@@ -13,7 +13,7 @@ import cuda.bindings.driver as cuda
 from cutlass.utils import SmemAllocator
 
 from enjade.aot.declarations import variants
-from enjade.contact.response import plane_predictor, projected_force
+from enjade.contact.response import plane_width, plane_predictor, projected_force
 from enjade.common.fields import Field
 from enjade.common.math import (
     cofactor,
@@ -1109,7 +1109,7 @@ def plane_axis_response(integers, scalars, positions, plane_table, plane_active,
                 cutlass.Float32(plane_table[0, plane, 8]), fc,
                 cutlass.Int32(integers[0, Field.contact_normal_form]),
                 area * cutlass.Float32(plane_compliance[plane, vertex, 0]) if plane_compliance is not None else 0.0,
-                st, hessian, 0.0, plane_predictor(plane_state, plane, vertex, 0),
+                st, hessian, plane_width(integers, 0, vertex), plane_predictor(plane_state, plane, vertex, 0),
             )
             active = fn > 0
             force[0] += area * (

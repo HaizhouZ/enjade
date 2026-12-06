@@ -74,7 +74,7 @@ class TrialLineSearchAlgo:
 
     def __init__(self, model, assembly, direction, mesh_contacts=False,
                  integration=None, history=None, inputs=None, plane=None, body=None,
-                 joints=None, local=None, dt=None, contact_compliance=None, contact_tangent_compliance=None, contact_area_weight=None):
+                 joints=None, local=None, dt=None, contact_compliance=None, contact_tangent_compliance=None, contact_area_weight=None, integral=False):
         if integration is None:
             raise ValueError("TrialLineSearchAlgo requires integration positions")
         if plane is None:
@@ -119,11 +119,11 @@ class TrialLineSearchAlgo:
         )
         self.stats = gpu.zeros((self.integration.positions.shape[0], 8), dtype=self.dtype)
         if model.soft_vertex_count or self.affine or pure_rigid_mesh:
-            self._local(model, local, dt, pure_rigid_mesh)
+            self._local(model, local, dt, pure_rigid_mesh, integral)
         else:
             self._rigid()
 
-    def _local(self, model, local, dt, pure_rigid_mesh=False):
+    def _local(self, model, local, dt, pure_rigid_mesh, integral):
         if (self.history is None or self.inputs is None
                 or self.contact_compliance is None or self.contact_tangent_compliance is None
                 or self.contact_area_weight is None or local is None):
@@ -138,7 +138,9 @@ class TrialLineSearchAlgo:
             else nodes
         )
         blocks = (vector_tasks + 127) // 128 + (planes * n + 31) // 32 + 128
-        self.work = gpu.empty((blocks, 10), dtype=self.dtype)
+        self.work = gpu.empty((blocks, 19 if integral else 10), dtype=self.dtype)
+        if integral:
+            self.quadrature = gpu.tensor(GAUSS, dtype="float32")
         self.old_q_offset = int(local.layout[Field.old_q])
         has_joints = bool(self.affine and model.joints)
         if dt is None:
@@ -151,7 +153,7 @@ class TrialLineSearchAlgo:
         assert self.contact_tangent_compliance is not None
         assert self.plane.compliance is not None and self.plane.tangent_compliance is not None
         terms = (
-            native.terms(mixed, dofs, has_joints, pure_rigid_mesh),
+            native.terms(mixed, dofs, has_joints, pure_rigid_mesh, integral),
             self.assembly.displacement.as_cute(2) if mixed else None,
             self.assembly.residual.as_cute(2),
             self.assembly.rhs.as_cute(0),
@@ -184,12 +186,13 @@ class TrialLineSearchAlgo:
             self.plane.state.as_cute(3),
             self.plane.table.as_cute(2),
             self.plane.tangent_compliance.as_cute(3),
+            self.quadrature.as_cute(1) if integral else None,
         )
 
         def bind(work):
             evaluate = gpu.BoundLaunch(*terms, work.as_cute(1), self.dt)
             finish = gpu.BoundLaunch(
-                native.finish(mixed, dofs, pure_rigid_mesh),
+                native.finish(mixed, dofs, pure_rigid_mesh, integral),
                 self.assembly.displacement.as_cute(2) if mixed else None,
                 self.direction.as_cute(1), self.stats.as_cute(1), work.as_cute(1),
                 self.assembly.solver_soft,
@@ -200,7 +203,8 @@ class TrialLineSearchAlgo:
             return search
 
         self.call_terms = None
-        self.call_finish = gpu.by_contact_count(self.integration.status,
+        # Preserve the original quadrature reduction order.
+        self.call_finish = bind(self.work) if integral else gpu.by_contact_count(self.integration.status,
             lambda jobs: bind(self.work[:blocks - 128 + jobs]), 128, rows_per_block=16)
 
     def _validate_rigid(self, model, mesh_contacts):
@@ -752,6 +756,19 @@ class DualStateSolve:
         else:
             self.finish_outer(accept)
 
+    def bind_anchor_search(self, reset):
+        """Search from the accepted anchor without advancing it to the inertial trial."""
+        for stage in self.transitions[TransitionPhase.ANCHOR_BIND]:
+            stage()
+        if self.body_transition is not None:
+            start = self.dat.search_data.world.model.soft_vertex_count
+            self.integration.displacement[:, start:].copy_(self.dat.body.curve[:, start:, :3])
+        self.dat.search_data.Sizes.zero_()
+        self.integration.status[:, :2].zero_()
+        if self.dat.search_builder is not None:
+            for stage in self.dat.search_builder.broad_phase[reset]:
+                stage()
+
     def advance(self, sweeps):
         self._reset_predictor(True)
         if self.assembly.data.is_mpm:
@@ -777,7 +794,10 @@ class DualStateSolve:
         if self.integration.positions.numel():
             self.complete.prediction_complete()
         self.integration.trial.copy_(self.integration.positions)
-        self.accept(True)
+        if self.final_accept is None:
+            self.accept(True)
+        else:
+            self.bind_anchor_search(True)
         repeated = sweeps if self.final_accept is None else sweeps - 1
         if self.refinement is not None:
             for outer in range(repeated):

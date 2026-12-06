@@ -27,12 +27,15 @@ def _check_global_ccd():
         "compress",
         "rotating_release",
         "rotating_compress",
+        "abd_close",
+        "abd_release",
+        "abd_ee_close",
     )
     worlds = len(cases)
     x = np.zeros((worlds, 4, 3), np.float32)
     dx = np.zeros_like(x)
     header = max(v for v in vars(Field).values() if type(v) is int) + 1
-    ints = np.zeros((worlds, header + 11), np.int32)
+    ints = np.zeros((worlds, header + 15), np.int32)
     f = np.zeros((worlds, 5), np.float32)
     queue = np.zeros((worlds, 2, 2), np.int32)
     sizes = np.zeros((worlds, 2), np.int32)
@@ -45,7 +48,7 @@ def _check_global_ccd():
         ints[i, Field.surface_tri_indices] = header
         ints[i, header : header + 3] = [1, 2, 3]
         ints[i, Field.surface_edge_indices] = header + 3
-        ints[i, header + 3 :] = [0, 0, 0, 1, 0, 0, 2, 3]
+        ints[i, header + 3 : header + 11] = [0, 0, 0, 1, 0, 0, 2, 3]
         ints[i, Field.dat_gamma] = 4
         f[i, 4] = 0.9
         sizes[i, 0] = 1
@@ -113,6 +116,22 @@ def _check_global_ccd():
             dx[i, 1, 2] = -2
             sizes[i] = [0, 1]
             queue[i, -1] = [0, 1]
+        if case.startswith("abd_"):
+            # A single float32 ulp of clearance must survive ABD publication.
+            ints[i, Field.body_count] = 2
+            ints[i, Field.vertex_body] = header + 11
+            x[i, :, 2] = 1
+            high = np.nextafter(np.float32(1), np.float32(2))
+            if case == "abd_ee_close":
+                x[i] = [[-1, 0, high], [1, 0, high], [0, -1, 1], [0, 1, 1]]
+                ints[i, -4:] = [0, 0, 1, 1]
+                dx[i, :2, 2] = -0.001
+                sizes[i] = [0, 1]
+                queue[i, -1] = [0, 1]
+            else:
+                ints[i, -4:] = [0, 1, 1, 1]
+                x[i, 0, 2] = high
+                dx[i, 0, 2] = 0.001 if case == "abd_release" else -0.001
         if case == "plane":
             sizes[i] = 0
             planes[i, 0, 7] = 0
@@ -133,7 +152,7 @@ def _check_global_ccd():
     bodies = gpu.ones((worlds, 1))
     counts = gpu.zeros((worlds, 8), dtype="int64")
     bind_sweeps(*inputs, alpha, factors, bodies, counts, 0.0005)()
-    expected = np.array([0.4995, 0.4995, 0.4995, 1.0, 1.0, 0.4995, 0.3996, 1.0, 0.0, 1.0, 0.0])
+    expected = np.array([0.4995, 0.4995, 0.4995, 1.0, 1.0, 0.4995, 0.3996, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0])
     np.testing.assert_allclose(factors.numpy(), np.tile(expected[:, None], (1, 4)), atol=2e-7)
     np.testing.assert_allclose(bodies.numpy()[:, 0], expected, atol=2e-7)
 

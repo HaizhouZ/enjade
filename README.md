@@ -55,6 +55,7 @@ Each world advances ten steps. The host waits at `result()`. Reset invalidates t
 - [Configure a scene](docs/sphinx/modeling.rst)
 - [Create a simulation](docs/sphinx/simulation.rst)
 - [Configure the solver](docs/sphinx/configuration.rst)
+- [Drag an eight-layer cloth with Hybrid DAT and CCD](examples/folded_cloth_drag.py)
 - [Step and read state](docs/sphinx/state.rst)
 - [Robots and URDF](docs/sphinx/robots.rst)
 - [Viser controls](docs/sphinx/viewer.rst)

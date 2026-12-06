@@ -277,6 +277,10 @@ class Viewer:
                 ).on_update(lambda e: self.commands.put(partial(self.set_gain, float(e.target.value))))
         if iteration_controls:
             with self.server.gui.add_folder("Solver"):
+                active = "CCD" if simulation._using_ccd else "DAT"
+                self.method_input = self.server.gui.add_dropdown(
+                    "Truncation", ("DAT", "CCD"), initial_value=active
+                )
                 self.outer_input = self.server.gui.add_number(
                     "Outer iterations", simulation.sweeps, min=1, max=50, step=1
                 )
@@ -287,7 +291,7 @@ class Viewer:
                     lambda e: self.commands.put(self._apply_iteration_budget)
                 )
                 self.solver_status = self.server.gui.add_markdown(
-                    f"Active · {simulation.sweeps} outer / {simulation.solver_options.inner} PCG"
+                    f"Active · {active} · {simulation.sweeps} outer / {simulation.solver_options.inner} PCG"
                 )
         self.force_gain = drag_strength
         self.contact_points, self.contact_forces = contact_overlays(self.server.scene)
@@ -391,6 +395,7 @@ class Viewer:
             return
         self.single = False
         self.set_drag(False)
+        use_ccd = self.sim._using_ccd
         self.sim.reset()
         self._step_ms = 0.0
         self._error_message = None
@@ -402,6 +407,7 @@ class Viewer:
         self.fps_plot.data = (np.array([-12., 0.]), np.zeros(2))
         if self._async:
             self._device_run = self.sim.capture_run()
+            self._device_run.set_global_ccd(use_ccd)
             self._async_seconds = 0.0
             self._next_frame = 0.0
         elif self.graph:
@@ -574,14 +580,19 @@ class Viewer:
             self._applied_pin_target = None
 
     def _apply_iteration_budget(self):
+        if self._pending:
+            self.commands.put(self._apply_iteration_budget)
+            return
+        method = self.method_input.value
         outer = int(self.outer_input.value)
         inner = int(self.inner_input.value)
         try:
+            self._device_run.set_global_ccd(method == "CCD")
             self._device_run.set_iteration_budget(outer=outer, inner=inner)
-        except (RuntimeError, ValueError) as error:
+        except (RuntimeError, ValueError, OSError) as error:
             self.solver_status.content = str(error)
             return
-        self.solver_status.content = f"Active · {outer} outer / {inner} PCG"
+        self.solver_status.content = f"Active · {method} · {outer} outer / {inner} PCG"
 
     def set_gain(self, gain: float):
         self.force_gain = gain

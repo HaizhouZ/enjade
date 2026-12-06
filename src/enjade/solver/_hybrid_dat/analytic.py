@@ -170,6 +170,7 @@ def bind_spatial(solver, model, record_stats):
             j.integration.displacement,
             j.integration.factors,
             a,
+            arr([0], "i"),  # No cloth vertices in this rigid-only launch.
             blocks=(nb * 12 + 127) // 128,
         ),
     ]

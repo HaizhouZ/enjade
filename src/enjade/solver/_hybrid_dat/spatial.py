@@ -14,7 +14,7 @@ def final_row_capacity(model, capacity):
 
 
 class MeshSpatial:
-    def __init__(self, solver, model, meta, bind, *, ratio_probe, final_ubt):
+    def __init__(self, solver, model, meta, bind, *, ratio_probe, final_ubt, cloth_final_lp):
         j = solver.joint_acceptance
         dat, g = solver.dat, solver.integration
         ns, nb = model.soft_vertex_count, len(model.bodies)
@@ -54,6 +54,25 @@ class MeshSpatial:
         if owners.shape != (nv,) or not np.array_equal(owners[ns:], expected):
             raise ValueError("Mesh Hybrid DAT requires contiguous body vertices in body order")
         owner = array(owners, 'i')
+        # Tetrahedral surface vertices and static mesh proxies keep their existing modes.
+        scalar_cloth = hold(gpu.zeros((max(1, nv),), dtype=gpu.int32))
+        if cloth_final_lp == "scalar" and model.soft_vertex_count:
+            from cuda.bindings import driver as cuda
+            from enjade.model.mesh import tensor
+
+            stream = cuda.CUstream(gpu.current_stream().cuda_stream)
+            kernels = programs().model.preparation
+            triangles = tensor(model.data.tri_indices, gpu.int32)
+            tets = tensor(model.data.tet_indices, gpu.int32)
+            if len(triangles):
+                edges = gpu.empty((0, 4), dtype=gpu.int32)
+                kernels.membership_geometry_surface(
+                    triangles.as_cute(1), edges.as_cute(1), scalar_cloth.as_cute(0), stream
+                )
+            if len(tets):
+                kernels.membership_tetrahedra(tets.as_cute(1), scalar_cloth.as_cute(0), stream)
+            if nv > model.soft_vertex_count:
+                scalar_cloth[model.soft_vertex_count:].fill_(0)
         rest = array(j.rigid.points.numpy()[:, :, 0], 'd') if nb else modes
         fixed = array([b.mode == "static" for b in model.bodies], 'i') if nb else owner
         desc, frames, joint_cols = joint_tables(meta)
@@ -96,7 +115,7 @@ class MeshSpatial:
             rest, modes, jv, jh, caps, a, t, c.Geometry, c.Coefficients, delta, g.positions,
             scalars[int(header[Field.collision_thickness]):], c.I.view(-1)[mask_offset:], status,
             i32(faces.shape[0]), i32(nj), i32(ids.numel()), i32(ns), i32(stride),
-            cutlass.Float64(gamma), f32(float(tolerance)), f32(model.contact.dat_bound_push * model.units_per_meter), cutlass.Boolean(bool(mask_offset)))
+            cutlass.Float64(gamma), f32(float(tolerance)), f32(model.contact.dat_bound_push * model.units_per_meter), cutlass.Boolean(bool(mask_offset)), scalar_cloth)
         cache = empty((max(1, 12 * (nv - ns)),), "float64")
         chords = vals if vals.numel() >= 3 * nv else empty((3 * nv,), "float64")
         masks = empty((words,), "uint32")
@@ -119,7 +138,7 @@ class MeshSpatial:
             bind(dat_kernels.spatial_pack_cached_velocity, src, count, cols, vals, bounds, cache),
             bind(dat_kernels.prepare_objective,
                  a, t, cache, ranges, delta, caps, i32(ns), i32(nb), upper, flip, packed,
-                 count, cols, vals, bounds, i32(ratio_probe)),
+                 count, cols, vals, bounds, i32(ratio_probe), scalar_cloth),
         ]
         if final_ubt:
             tightened = empty((n,), "float32")
@@ -133,7 +152,7 @@ class MeshSpatial:
         self.device = self.admission
         self.stages.extend([solve_lp, bind(dat_kernels.restore_ratios, unit, upper, flip, i32(n), blocks=(n+127)//128),
                             bind(dat_kernels.accept_spatial_motion, unit, caps, a, t, modes, delta, i32(ns),
-                                 i32(nb), status, delta, g.factors, a, blocks=(max(3*ns, 12*nb)+127)//128)])
+                                 i32(nb), status, delta, g.factors, a, scalar_cloth, blocks=(max(3*ns, 12*nb)+127)//128)])
         if j is not None:
             j.bind_maximal_path(model)
             j._call_rows = lambda: None
@@ -148,7 +167,7 @@ class MeshSpatial:
             launch()
 
 
-def bind_final_dual(solver, model, metadata, bind, *, ratio_probe=0, final_ubt=False):
+def bind_final_dual(solver, model, metadata, bind, *, ratio_probe=0, final_ubt=False, cloth_final_lp="scalar"):
     """Share the live state and attach the component LP only to final acceptance."""
     from copy import copy
     from dataclasses import fields, replace
@@ -179,7 +198,7 @@ def bind_final_dual(solver, model, metadata, bind, *, ratio_probe=0, final_ubt=F
             overrides[attr] = module[entry]
     spatial_search = final.dat.search_builder.bind(final.dat, tree_kernels=replace(search, **overrides))[True]
     final.dat.search = {False: (*spatial_search, solver.dat.search[True][-1])}
-    dual = MeshSpatial(final, model, metadata, bind, ratio_probe=ratio_probe, final_ubt=final_ubt)
+    dual = MeshSpatial(final, model, metadata, bind, ratio_probe=ratio_probe, final_ubt=final_ubt, cloth_final_lp=cloth_final_lp)
     if final.joint_acceptance is None:
         dual.final_dat = final.dat  # Bound search kernels hold weak references.
         header = final.dat._bind("header", (), final.dat.search_data.capacity, refresh=True)

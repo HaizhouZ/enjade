@@ -11,7 +11,7 @@ from enjade.model.scene import ContactSettings, Model
 from enjade.solver.runtime import Simulation, SimulationCfg
 
 
-def reference(g, s, f, mu, fb=True):
+def reference(g, s, f, mu, fb=True, frozen=False):
     # Independent force-variable residual and frozen block, using float64.
     fn = max(f[0], 0.0)
     r = np.hypot(g[0], s[0] * fn)
@@ -27,7 +27,7 @@ def reference(g, s, f, mu, fb=True):
     residual = np.array([-phi, 0.0, 0.0])
     D = np.array([d, 1.0, 1.0])
     W = np.array([w, 0.0, 0.0])
-    radius_fn = max(F[0], 0.0)
+    radius_fn = max(f[0] if frozen else F[0], 0.0)
     if radius_fn > 0 and mu > 0:
         ft = np.array(f[1:], dtype=float, copy=True)
         ell = np.linalg.norm(ft)
@@ -120,7 +120,7 @@ def _check_plane_blocks(form):
             areas[i] * scales.astype(float),
             frame @ history[0, 4 + i, :3, 0],
             0.5,
-            fb=form == 2,
+            fb=abs(form) == 2, frozen=form < 0,
         )
         force += areas[i] * jac[:, None] * (frame.T @ f)
         dense += areas[i] * np.einsum("i,ab,j->iajb", jac, frame.T @ np.diag(k) @ frame, jac)
@@ -134,7 +134,7 @@ def _check_plane_blocks(form):
 
 
 def test_plane_blocks():
-    for form in (1, 2):
+    for form in (1, 2, -1, -2):
         _check_plane_blocks(form)
 
 

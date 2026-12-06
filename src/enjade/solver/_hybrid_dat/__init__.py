@@ -47,7 +47,7 @@ def bind_local_jacobi(j, model):
     return launches
 
 
-def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False):
+def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False, cloth_final_lp="scalar"):
     if model.analytic_collision:
         if joint_solver == "primal_simplex_jacobi":
             raise ValueError("Primal joint baseline requires mesh contacts")
@@ -70,7 +70,7 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
         j.rounds = jacobi_sweeps
     from enjade.contact.dat_joint import bind_program
 
-    dual = bind_final_dual(solver, model, metadata, bind_program,
+    dual = bind_final_dual(solver, model, metadata, bind_program, cloth_final_lp=cloth_final_lp,
                            ratio_probe=3 if coordinates == "unit" else 0,
                            final_ubt=final_ubt)
 
@@ -78,7 +78,7 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
     method = "maximal joint Jacobi with pair UBT" if joint_solver == "maximal_jacobi" else "joint primal simplex"
 
     def report():
-        result = dict(joint_columns=width,
+        result = dict(cloth_final_lp=cloth_final_lp, joint_columns=width,
                       hybrid_joint_solver=joint_solver, dat_solver=f"{method} + point DAT, final spatial dual",
                       final_simplex_backend="cute",
                       intermediate_inequality_elimination=joint_solver == "maximal_jacobi", lp_coordinates=coordinates,

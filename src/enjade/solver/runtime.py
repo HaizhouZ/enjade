@@ -216,6 +216,36 @@ class DeviceRunAlgo:
         ):
             raise RuntimeError("Device graph invalidated; reset and capture again")
 
+    def set_global_ccd(self, enabled: bool):
+        """Switch anchor acceptance between frames without rebuilding world state."""
+        self._check_current()
+        sim = self.simulation
+        if enabled == sim._using_ccd:
+            return
+        if sim.failed or sim.pcg_options.refinement:
+            raise ValueError("Live truncation requires a healthy, non-refinement solver")
+        self.previous_stream.synchronize()
+        previous = [(owner.accept, owner.final_accept) for owner in sim._solvers]
+        reports = []
+        try:
+            if enabled:
+                from enjade.contact.global_ccd import bind
+                for owner, batch in zip(sim._solvers, self.batches, strict=True):
+                    reports.append(bind(owner, batch.worlds[0].model, sim.pcg_options.record_dat_stats))
+            else:
+                callbacks, reports = sim._saved_dat
+                for owner, pair in zip(sim._solvers, callbacks, strict=True):
+                    owner.accept, owner.final_accept = pair
+            self._capture_frames()
+        except Exception:
+            for owner, pair in zip(sim._solvers, previous, strict=True):
+                owner.accept, owner.final_accept = pair
+            raise
+        if enabled:
+            sim._saved_dat = previous, sim._dat_reports
+        sim._dat_reports = reports
+        sim._using_ccd = enabled
+
     def set_iteration_budget(self, *, outer: int, inner: int):
         """Change solver budgets between launches while retaining simulation state."""
         self._check_current()
@@ -278,6 +308,8 @@ class DeviceRunAlgo:
             if mpm is not None:
                 mpm.steps = completed
         self.simulation.failed = bool(error)
+        if not error and self.simulation._warning_interval:
+            self.simulation._check_confinement(completed)
         return dict(
             completed=completed,
             remaining=remaining,
@@ -392,13 +424,17 @@ class SolverSettings(_SettingsBinding):
     pd_cloth: bool = False
     #: Automatic Hybrid DAT for cloth, explicit unit or mm objectives, or None for local DAT.
     hybrid_dat_coordinates: Literal["auto", "unit", "mm"] | None = "auto"
+    #: Share one final LP fraction across XYZ per cloth vertex, or truncate each axis independently.
+    cloth_final_lp: Literal["scalar", "component"] = "scalar"
     #: Collect device counters for dat_report.
     record_dat_stats: bool = False
     cloth_only_fb_offset: bool = False
 
-    #: Enable additional updates with the current linearization.
+    #: Refresh geometry every fourth outer iteration and restart the trial at each accepted anchor.
     refinement: bool = False
     comparison: SolverComparison = SolverComparison()
+    #: Mesh contact work evaluation when line search is enabled.
+    linesearch_method: Literal["endpoint", "integral"] = "endpoint"
 
     def __setattr__(self, name, value):
         # During construction __post_init__ validates all fields together.
@@ -434,7 +470,11 @@ class SolverSettings(_SettingsBinding):
                      "refinement"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a boolean")
+        if self.linesearch_method not in ("endpoint", "integral"):
+            raise ValueError("linesearch_method must be endpoint or integral")
         self.comparison.validate(self)
+        if self.cloth_final_lp not in ("scalar", "component"):
+            raise ValueError("cloth_final_lp must be scalar or component")
         if self.hybrid_dat_coordinates not in (None, "auto", "unit", "mm"):
             raise ValueError("hybrid_dat_coordinates must be auto, unit, mm or None")
         if self.hybrid_dat_coordinates in ("unit", "mm") and self.affine_bodies != self.joint_dat:
@@ -566,10 +606,16 @@ class World(Generic[WorldTensor]):
         header = np.zeros(65, dtype=np.int32)
         header[Field.contact_area_enabled] = int(model.contact.reference_area > 0)
         header[Field.preserve_contact_force] = int(not model.contact.force_decay)
-        header[Field.contact_normal_form] = {"minmap": 1, "fb": 2}[model.contact.normal_form]
+        from enjade.model.scene import CONTACT_FORMS
+        # Signed law code travels with each line-search payload. Negative freezes the friction radius.
+        law = CONTACT_FORMS[model.contact.normal_form]
+        freeze = model.contact.freeze_friction_limit
+        header[Field.contact_normal_form] = -law if freeze in ("assembly", "both") else law
+        header[Field.freeze_friction_recovery] = int(freeze in ("recovery", "both"))
         header[:4] = [n, int(not model.contact.rigid_dat), 0, 0]
         header[Field.body_count] = len(model.bodies)
         header[Field.soft_vertex_count] = model.soft_vertex_count
+        header[Field.mesh_width:Field.plane_width + 1] = np.asarray(model.contact.widths(), np.float32).view(np.int32)
         integers, floats = [], []
         ni, nf = len(header), 0
         for field, values in (
@@ -841,9 +887,7 @@ class World(Generic[WorldTensor]):
         )
         c = model.contact
         self.collision_padding = 2 * self.model.max_collision_thickness
-        settings = c.packed()
-        settings[1] += self.collision_padding
-        settings[10] += self.collision_padding
+        settings = c.packed(self.collision_padding, model.units_per_meter)
         self.settings = tensor(settings, dtype=gpu.float32)
         self.count = gpu.zeros(3, dtype=gpu.int32, device="cuda")
         self.keys = gpu.full((self.cap, 2), -1, dtype=gpu.int32, device="cuda")
@@ -1155,9 +1199,12 @@ class World(Generic[WorldTensor]):
         gamma=None,
         stiffness=None,
         rest_exclusion=None,
+        soft_contact_width=None,
     ):
         """Update coefficients in place; capacity/topology changes require replacement."""
         contact = replace(self.model.contact)
+        if soft_contact_width is not None:
+            contact.soft_contact_width = float(soft_contact_width)
         if radius is not None:
             contact.radius = float(radius)
         if margin is not None:
@@ -1177,9 +1224,11 @@ class World(Generic[WorldTensor]):
         if rest_exclusion is not None:
             contact.rest_exclusion = float(rest_exclusion)
         contact.validate()
-        settings = contact.packed()
-        settings[1] += self.collision_padding
-        settings[10] += self.collision_padding
+        settings = contact.packed(self.collision_padding, self.model.units_per_meter)
+        widths = np.asarray(contact.widths(), np.float32).view(np.int32)
+        region = slice(Field.mesh_width, Field.plane_width + 1)
+        self.header[region] = widths
+        self.integers[region].copy_(widths)
         self.settings.copy_(tensor(settings, dtype=gpu.float32))
         self.model.contact = contact
 
@@ -1325,6 +1374,8 @@ class SimulationCfg:
     viewer: bool = False
     #: TCP port used when viewer is enabled.
     viewer_port: int = 8080
+    #: Check linearized contact feasibility every N steps. Zero disables host diagnostics.
+    contact_warning_interval: int = 0
 
 
 class Simulation:
@@ -1380,6 +1431,12 @@ class Simulation:
             raise ValueError("Expected dt and sweeps in cfg")
         solver_options = cfg.solver
         self._log_startup = cfg.log_startup
+        interval = cfg.contact_warning_interval
+        if isinstance(interval, bool) or not isinstance(interval, (int, np.integer)) or interval < 0:
+            raise ValueError("contact_warning_interval must be a nonnegative integer")
+        self._warning_interval = int(interval)
+        self._last_warning_check = 0
+        self._confinement = None
         self.viewer = None
         self._step_seconds = 0.0
         viewer_enabled, viewer_port = cfg.viewer, cfg.viewer_port
@@ -1644,6 +1701,8 @@ class Simulation:
         local_algorithms, plane_algorithms, contact_algorithms = self._group()
         self._solvers: list[DualStateSolve] = []
         self._dat_reports = []
+        self._using_ccd = options.comparison.global_ccd
+        self._saved_dat = ([], [])
         # The compiled programs depend on layout, not the world buffers.
         # Rebind to the new buffers on reset and reuse matching programs.
         from enjade.model.rigid import AffineBodiesAlgo
@@ -1713,7 +1772,7 @@ class Simulation:
                     cuda.CUstream(gpu.current_stream().cuda_stream))
             if options.coarse_modes:
                 from enjade.solver.galerkin_step import ClothGalerkin
-                pcg.coarse = ClothGalerkin(pcg, batch.worlds[0], options.coarse_modes)
+                pcg.coarse = ClothGalerkin(pcg, batch.worlds[0], options.coarse_modes, local.data, options.pd_cloth)
                 pcg.solve = pcg.coarse.solve
             if joint is not None:
                 joint.bind_assembly(assembly.data)
@@ -1750,19 +1809,21 @@ class Simulation:
                     contact_compliance=contact.compliance,
                     contact_tangent_compliance=contact.tangent_compliance,
                     contact_area_weight=contact.area_weight,
+                    integral=options.linesearch_method == "integral",
                 )
             if options.hybrid_dat_coordinates or options.comparison.global_ccd:
                 if options.cloth_only_fb_offset:
                     from enjade.solver._hybrid_dat.force_gap import cloth_fb_gap
                     from enjade.aot.dispatch import artifact_directory, runtime_library
                     from enjade.aot.cloth_fb_inventory import verify_cloth_fb_inventory
-                    if w.model.contact.normal_form != "fb":
+                    if w.model.contact.normal_form == "minmap":
                         raise ValueError("Cloth-only FB offset requires FB contact")
                     directory = artifact_directory("hybrid_dat")
                     verify_cloth_fb_inventory(directory, runtime_library().manifest["architecture"])
                     owner._fb_resources = cloth_fb_gap(owner, directory)
                 if options.comparison.global_ccd:
                     from enjade.contact.global_ccd import bind as bind_ccd
+                    self._saved_dat[0].append((owner.accept, owner.final_accept))
                     self._dat_reports.append(bind_ccd(owner, w.model, options.record_dat_stats))
                 else:
                     from enjade.solver._hybrid_dat import bind
@@ -1771,6 +1832,7 @@ class Simulation:
                         jacobi_sweeps=options.comparison.hybrid_ubt_jacobi_sweeps,
                         final_ubt=options.comparison.hybrid_final_ubt, joint_solver=options.comparison.hybrid_joint_solver,
                         scalar_final=options.comparison.analytic_scalar_final,
+                        cloth_final_lp=options.cloth_final_lp,
                     ))
             self._solvers.append(owner)
         self.preparation.finish()
@@ -1882,6 +1944,17 @@ class Simulation:
         if self.viewer is not None:
             self.viewer.close()
 
+    def _check_confinement(self, frame):
+        if not self._warning_interval or frame - self._last_warning_check < self._warning_interval:
+            return
+        from enjade.contact.confinement import ConfinementMonitor
+
+        self._last_warning_check = frame
+        if self._confinement is None:
+            self._confinement = ConfinementMonitor()
+        for index, world in enumerate(self.worlds):
+            self._confinement.check(index, world, self.solver_options.cloth_only_fb_offset)
+
     def step(self):
         """Advance all worlds by dt seconds and wait for completion."""
         if self.device_run is not None:
@@ -1942,6 +2015,8 @@ class Simulation:
                         self.failed = True
                         raise error(message)
         self.time += self.dt
+        if self._warning_interval:
+            self._check_confinement(round(self.time / self.dt))
         for world in self.worlds:
             mpm = world.model.mpm
             if mpm is not None:
@@ -2030,4 +2105,6 @@ class Simulation:
         self._rebuild_solver()
         self.failed = False
         self.time = 0.0
+        self._last_warning_check = 0
+        self._confinement = None
         self._step_seconds = 0.0

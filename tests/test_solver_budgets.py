@@ -17,6 +17,15 @@ class SolverBudgetTests(unittest.TestCase):
         )
         self.assertEqual(settings.hybrid_dat_coordinates, "unit")
         self.assertEqual(settings.comparison, SolverComparison())
+        self.assertEqual(settings.linesearch_method, "endpoint")
+        self.assertEqual(SolverSettings.mesh_hybrid(linesearch_method="integral").linesearch_method, "integral")
+        with self.assertRaisesRegex(ValueError, "linesearch_method"):
+            settings.linesearch_method = "invalid"
+        self.assertEqual(settings.cloth_final_lp, "scalar")
+        self.assertEqual(SolverSettings.mesh_hybrid(cloth_final_lp="component").cloth_final_lp, "component")
+        with self.assertRaisesRegex(ValueError, "cloth_final_lp"):
+            settings.cloth_final_lp = "unit"
+        self.assertEqual(settings.cloth_final_lp, "scalar")
         with self.assertRaises(ValueError):
             SolverSettings.mesh_hybrid(coordinates=None)
         with self.assertRaises(ValueError):

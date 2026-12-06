@@ -119,7 +119,6 @@ def build(grid=41, rest_exclusion=0.001, *, material=None, normal_form=None):
         contact=ContactSettings(
             normal_form=normal_form if normal_form is not None else ContactSettings().normal_form,
             radius=0.0005,
-            margin=0.001,
             friction=1.6,
             plane_friction=0.7,
             stiffness=1600,

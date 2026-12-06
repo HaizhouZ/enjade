@@ -15,7 +15,7 @@ from . import analytic
 _TYPES = dict(i=c.Int32, f=c.Float32, d=c.Float64, u=c.Uint32, b=c.Uint8,
               l=c.Uint64, I=c.Int32, L=c.Int64, D=c.Float64, F=c.Float32,
               B=c.Boolean, H=c.Uint64)
-_SOURCE = joint.SpatialSourceRows(*"iiiiiidddddfffffffiiIIIIIDFFB")
+_SOURCE = joint.SpatialSourceRows(*"iiiiiidddddfffffffiiIIIIIDFFBi")
 _WORK = lp.Work(*"iiidd")
 _COMMON = (_WORK, "i", "f", lp.Compact("i", "i"), "u", "d")
 _PRICING = lp.PricingWorkspace(*"ddiii")
@@ -34,10 +34,10 @@ def inventory():
     yield Launch(joint.joint_rows, tuple("ffdididd"), 128)
     yield Launch(joint.spatial_select_prepared, (_SOURCE, *"diIuiii"))
     yield Launch(joint.spatial_pack_cached_velocity, (_SOURCE, *"iiddd"))
-    yield Launch(joint.prepare_objective, tuple("ffdifdIIdifiiddI"))
+    yield Launch(joint.prepare_objective, tuple("ffdifdIIdifiiddIi"))
     yield Launch(joint.tighten_final, tuple("iiddff"), 128)
     yield Launch(joint.restore_ratios, tuple("fdiI"), 128)
-    yield Launch(joint.accept_spatial_motion, tuple("fdffdfIIifff"), 128)
+    yield Launch(joint.accept_spatial_motion, tuple("fdffdfIIifffi"), 128)
     yield Launch(joint.pack_rigid_rows, tuple("ffiiddII"), 128)
     yield Launch(analytic.pack, tuple("ffddiiddiddIII"), 128)
     yield Launch(rows.state_gate, tuple("iIH"), 1)

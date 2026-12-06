@@ -115,7 +115,11 @@ target and the rest of the cloth continues to simulate. Releasing the
 button restores the vertex to the dynamics solve. Large cursor jumps are
 spread over several simulation frames.
 
-In **Solver**, set **Outer iterations** and **PCG iterations**, then click
+In **Solver**, choose **DAT** or **CCD** under **Truncation** and click
+**Apply solver settings**. The method changes between frames without resetting the scene.
+CCD requires the optional libuipc ACCD target described in :doc:`configuration`.
+
+To change only the iteration budget, set **Outer iterations** and **PCG iterations**, then click
 **Apply solver settings**. The viewer applies the budget between frames and
 continues from the current state. The first update may take longer while
 the CUDA graph is recaptured. Use ``iteration_controls=True`` to enable these

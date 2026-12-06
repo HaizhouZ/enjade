@@ -78,18 +78,33 @@ def _check_cloth_galerkin(pd, affine):
     coarse = pcg.coarse
     q = coarse.basis.numpy().astype(float)
     n = q.shape[1]
-    tri = model.data.tri_indices.numpy()
-    edges = np.unique(np.sort(tri[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0)
-    lap = np.zeros((n, n))
-    a, b = edges.T
-    lap[a, b] = lap[b, a] = -1
-    lap[np.diag_indices(n)] = -lap.sum(axis=1)
+    from copy import copy
+    from enjade.solver.galerkin_step import prepare_pd
+
+    local = copy(owner.local.data)
+    if not pd:
+        prepare_pd(local, sim.worlds[0])
+    # Build the independent weighted strain/curvature map on coordinate probes.
+    probes = np.eye(n)
+    rows = []
+    for i, element in enumerate(local.plan.elements.numpy()):
+        data = element.view(np.float32).astype(float)
+        if i < local.plan.tri_count:
+            a, b, c = probes[element[:3]]
+            strain = data[7:11].reshape(2, 2).T @ np.stack((b - a, c - a))
+            rows.extend(np.sqrt(data[14] * data[16]) * strain)
+        else:
+            rows.append(np.sqrt(data[11]) * (data[7:11] @ probes[element[:4]]))
+    lap = np.asarray(rows).T @ np.asarray(rows)
     free = (model.data.particle_flags.numpy()[:n] & 1).astype(bool)
     assert not q[:, ~free].any()
-    reduced = lap[free][:, free]
+    mass = model.data.particle_mass.numpy()[:n][free].astype(float)
+    mass /= mass.mean()
+    reduced = lap[free][:, free] / np.sqrt(np.outer(mass, mass))
     values = np.linalg.eigvalsh(reduced)[: len(q)]
-    assert np.linalg.norm(q @ q.T - np.eye(len(q))) < 2e-5
-    np.testing.assert_allclose(q[:, free] @ reduced, values[:, None] * q[:, free], atol=3e-5)
+    u = q[:, free] * np.sqrt(mass)
+    assert np.linalg.norm(u @ u.T - np.eye(len(q))) < 2e-5
+    assert np.linalg.norm(u @ reduced - values[:, None] * u) < 1e-5 * np.linalg.norm(reduced)
     mapping = np.zeros((coarse.dofs, 3 * len(q)))
     mapping[: 3 * n] = np.kron(q.T, np.eye(3)).reshape(n * 3, len(q), 3).transpose(0, 2, 1).reshape(n * 3, -1)
     coupling = []

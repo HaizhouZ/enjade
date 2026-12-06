@@ -116,7 +116,7 @@ origin is the zero displacement. Existing anchor errors are not a new
 motion budget. Contact rows use the same map. Keep trial and final LP intact.
 
 ### Franka Hybrid DAT 可选对照
-显式设置 `comparison=SolverComparison(hybrid_joint_solver="primal_simplex_jacobi")` 时，预测与中间更新在每轮块 Jacobi 内用 primal simplex 求解机械臂局部 LP。布点只参与原有点更新。基仅在本次接受的各轮间复用。保持末轮联合 LP、候选和预算不变。默认 "maximal_jacobi" 使用逐刚体配对消元，无自动回退。该对照不支持解析碰撞或额外 UBT 扫描选项。
+显式设置 `comparison=SolverComparison(hybrid_joint_solver="primal_simplex_jacobi")` 时，中间更新在每轮块 Jacobi 内用 primal simplex 求解机械臂局部 LP。布点只参与原有点更新。基仅在本次接受的各轮间复用。保持末轮联合 LP、候选和预算不变。默认 "maximal_jacobi" 使用逐刚体配对消元，无自动回退。该对照不支持解析碰撞或额外 UBT 扫描选项。
 
 Joint Jacobi and LP UBT share binary inequality substitution. Preserve inward
 rounding for Jacobi proposals and outward rounding for LP bounds. Same-sign
@@ -131,4 +131,9 @@ DAT 绑定生命周期：可重绑参数必须读取当前缓冲区。缓存的�
 
 ### 2026-12-05 · Independent cloth Hybrid DAT
 
-For ungrouped triangle cloth with mesh self-contact, no moving rigid bodies and either no plane or one horizontal ground plane, automatic selection uses eight local passes and point DAT for prediction and intermediate updates, then the coupled spatial LP on the final trial. Static mesh vertices have zero motion. Refit the final search for componentwise bounds, include all VT/EE pairs and apply the plane budget once. Retain explicit CCD and local-only comparison settings. No change to the dynamics budget.
+Hybrid DAT and global CCD start each frame with the committed anchor and the inertial trial. Refresh the candidate search before the first dynamics solve. Advance the anchor only after a dynamics update.
+
+For ungrouped triangle cloth with mesh self-contact, no moving rigid bodies and either no plane or one horizontal ground plane, automatic selection uses eight local passes and point DAT for intermediate updates, then the coupled spatial LP on the final trial. Static mesh vertices have zero motion. Refit the final search for componentwise bounds, include all VT/EE pairs and apply the plane budget once. Retain explicit CCD and local-only comparison settings. No change to the dynamics budget.
+
+### 2026-12-06 · Cloth final LP
+Mesh Hybrid DAT defaults to one shared motion fraction per cloth vertex in the final coupled LP. SolverSettings.cloth_final_lp="component" retains independent Cartesian fractions. Keep the same VT/EE search, local passes, rigid modes, tetrahedral vertices and unit/mm options. Fold the plane limit into the scalar bound before solving. No post-solve projection or host solve.

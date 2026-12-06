@@ -218,6 +218,8 @@ class InitializationAlgo:
             capacity,
             model.length_unit,
             tuple(contact.packed()),
+            contact.margin, contact.soft_contact_width,
+            tuple(b.soft_contact_width for b in model.bodies),
             contact.capacity,
             contact.self_contact,
             contact.rigid_dat,
@@ -232,6 +234,7 @@ class InitializationAlgo:
             contact.reference_area,
             contact.force_decay,
             contact.normal_form,
+            contact.freeze_friction_limit,
             tuple((j.parent, j.child, j.collide_connected) for j in model.joints),
         )
         words = concatenate(typed)

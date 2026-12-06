@@ -9,6 +9,7 @@ class Field:
     particle_flags = 4
     contact_normal_form = 5
     preserve_contact_force = 6
+    freeze_friction_recovery = 7
     tri_indices = 8
     tet_indices = 9
     edge_indices = 10
@@ -38,6 +39,8 @@ class Field:
     edge_rest_length = 43
     collision_thickness = 44
     body_soft_contact_width = 45
+    mesh_width = 46
+    plane_width = 47
     dt = 48
     dat_eps = 49
     dat_gamma = 50

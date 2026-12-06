@@ -32,3 +32,6 @@ $g=n^T(r_a-r_b)-r_a^{\rm col}-r_b^{\rm col}$。
 平面间隙为 $n^Tr_i-b-r_i^{\rm col}$（单位法向）。
 接触行的实体厚度为 $\xi=\sum_i|w_i|r_i^{\rm col}$，力律使用
 $\rho+\xi-n^Tx$，其中 $\rho$ 仍为厚度之外的作用半径。
+
+### Scalar cloth acceptance
+For a cloth vertex with chord \(d_i\) and plane cap \(p_i\), use \(r_i=p_i u_i d_i\), \(0\le u_i\le1\). Each endpoint contributes \(\pm p_i(n^T d_i)u_i\) to its row and \(p_i\|d_i\|_1 u_i\) to the retained displacement objective. This is the component LP restricted to equal physical XYZ fractions. Zero chords and zero caps retain zero displacement.

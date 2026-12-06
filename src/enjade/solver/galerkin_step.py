@@ -1,6 +1,7 @@
-"""Fixed cloth topology basis and a current-operator Galerkin initial guess."""
+"""Rest-state PD basis and a current-operator Galerkin initial guess."""
 
 import ctypes
+import numpy as np
 import json
 import weakref
 from copy import copy
@@ -12,7 +13,7 @@ from enjade.aot.dispatch import artifact_directory, programs
 from enjade.aot.install import artifact_path
 from enjade.common import runtime as gpu
 from enjade.common.prepare import scan
-from enjade.model.mesh import equal, rigid_edges, tensor
+from enjade.model.mesh import equal, tensor
 
 
 def prepare_pd(local, world):
@@ -55,8 +56,29 @@ def _library():
     return lib
 
 
+def _pd_stiffness(plan, n):
+    """Scalar rest operator from the same packed PD elements as the fine solve."""
+    elements = plan.elements.numpy()
+    stiffness = np.zeros((n, n), dtype=np.float64)
+    for rows, width in ((elements[:plan.tri_count], 3), (elements[plan.tri_count:], 4)):
+        if not len(rows):
+            continue
+        ids = rows[:, :width]
+        data = rows.view(np.float32).astype(float)
+        if width == 3:
+            rest = data[:, 7:11].reshape(-1, 2, 2)
+            gradients = np.concatenate((-rest.sum(axis=1, keepdims=True), rest), axis=1)
+            weights = data[:, 14] * data[:, 16]
+        else:
+            gradients = data[:, 7:11, None]
+            weights = data[:, 11]
+        blocks = (gradients @ gradients.transpose(0, 2, 1)) * weights[:, None, None]
+        np.add.at(stiffness, (ids[:, :, None], ids[:, None, :]), blocks)
+    return stiffness
+
+
 class ClothGalerkin:
-    def __init__(self, pcg, world, modes):
+    def __init__(self, pcg, world, modes, local, pd_cloth):
         self.pcg = pcg
         system = pcg.assembly
         self.dofs = system.rhs.numel()
@@ -76,19 +98,24 @@ class ClothGalerkin:
         model = world.model
         flags = tensor(model.data.particle_flags, gpu.int32)[: system.soft]
         triangles = tensor(model.data.tri_indices, gpu.int32)
+        data = model.data
+        mass = tensor(data.particle_mass)[:system.soft]
+        inputs = tuple(map(tensor, (
+            flags, triangles, mass, world.rest[:system.soft], data.tri_poses,
+            data.tri_areas, data.tri_materials, data.edge_indices,
+            data.edge_rest_length, data.edge_bending_properties,
+        )))
         cache = world.preparation.cloth_bases
-        candidates = (cache[model],) if model in cache else tuple(cache.values())
-        for cached_flags, cached_triangles, basis in candidates:
-            if (
-                len(basis) >= modes
-                and equal(flags, cached_flags)
-                and equal(triangles, cached_triangles)
-            ):
+        for saved, basis in tuple(cache.values()):
+            if len(basis) >= modes and all(equal(x, y) for x, y in zip(inputs, saved)):
                 break
         else:
-            basis = self._basis(flags, triangles, modes)
-            cached_flags, cached_triangles = flags.clone(), triangles.clone()
-        cache[model] = cached_flags, cached_triangles, basis
+            if not pd_cloth:
+                local = copy(local)
+                prepare_pd(local, world)
+            basis = self._basis(flags, triangles, modes, mass, local.plan)
+            saved = tuple(x.clone() for x in inputs)
+        cache[model] = saved, basis
         self.basis = basis[:modes]
         self.image = gpu.empty((3, self.dimension, self.dofs // 3))
         kernels = programs().solver.galerkin
@@ -133,7 +160,7 @@ class ClothGalerkin:
             )
         )
 
-    def _basis(self, flags, triangles, modes):
+    def _basis(self, flags, triangles, modes, mass, plan):
         n = self.pcg.assembly.soft
         offsets = gpu.zeros(n + 1, dtype=gpu.int32)
         stream = cuda.CUstream(gpu.current_stream().cuda_stream)
@@ -145,11 +172,15 @@ class ClothGalerkin:
         free = int(offsets[n : n + 1].item())
         if modes > free:
             raise ValueError("coarse_modes exceeds the number of free cloth vertices")
-        edges = rigid_edges(triangles, 0)
-        matrix = gpu.zeros((free, free))
-        kernels.laplacian(
-            edges.as_cute(1), offsets.as_cute(0), matrix.as_cute(1), stream
-        )
+        selected = np.diff(offsets.numpy()).astype(bool)
+        masses = mass.numpy()[selected].astype(float)
+        if not np.all(np.isfinite(masses) & (masses > 0)):
+            raise ValueError("Free cloth vertices require positive finite mass")
+        scale = np.sqrt(masses.mean() / masses)
+        stiffness = _pd_stiffness(plan, n)[np.ix_(selected, selected)]
+        stiffness *= scale[:, None]
+        stiffness *= scale[None, :]
+        matrix = tensor(stiffness.astype(np.float32))
         eigenvalues = gpu.empty(free)
         status = self.lib.vertex_galerkin_spectrum(
             self.handle,
@@ -161,13 +192,14 @@ class ClothGalerkin:
             self.info.data_ptr(),
         )
         if status:
-            raise RuntimeError(f"GPU cloth topology eigensolve failed at stage {status}")
+            raise RuntimeError(f"GPU cloth PD eigensolve failed at stage {status}")
         info = int(self.info.item())
         if info:
-            raise RuntimeError(f"GPU cloth topology eigensolve returned info={info}")
-        basis = gpu.empty((modes, n))
-        kernels.expand(matrix.as_cute(1), offsets.as_cute(0), basis.as_cute(1), stream)
-        return basis
+            raise RuntimeError(f"GPU cloth PD eigensolve returned info={info}")
+        # Back-transform mass-whitened eigenvectors, leaving pinned vertices zero.
+        basis = np.zeros((modes, n), dtype=np.float32)
+        basis[:, selected] = matrix[:modes].numpy() * scale
+        return tensor(basis)
 
     def prepare(self):
         self.action()

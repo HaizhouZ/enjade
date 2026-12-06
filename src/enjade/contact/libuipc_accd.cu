@@ -99,7 +99,7 @@ template <bool vt> __global__ void mesh_accd(MeshInput q) {
       }
     }
     constexpr int split = vt ? 1 : 2;
-    bool excluded = false;
+    bool excluded = false, affine = false;
     for (int j = 0; j < 4; ++j) {
       if (layout[q.mask_field] && !layout[layout[q.mask_field] + ids[j]])
         excluded = true;
@@ -110,6 +110,7 @@ template <bool vt> __global__ void mesh_accd(MeshInput q) {
     if (layout[q.body_count_field]) {
       const int *owner = layout + layout[q.owner_field];
       int a = owner[ids[0]], b = owner[ids[3]];
+      affine = a >= 0 || b >= 0;
       bool same = a >= 0;
       for (int j = 1; j < 4; ++j)
         same &= owner[ids[j]] == a;
@@ -132,7 +133,21 @@ template <bool vt> __global__ void mesh_accd(MeshInput q) {
     }
     double thickness = vt ? uc::PT_thickness(r[0], r[1], r[2], r[3])
                           : uc::EE_thickness(r[0], r[1], r[2], r[3]);
-    // d_hat expands the pretest only. ACCD receives the physical thickness.
+    // ABD publishes float32 vertices after advancing the affine transform.
+    // Preserve roundoff clearance when the physical surface has zero thickness.
+    if (thickness == 0 && affine) {
+      double scale = 0;
+      for (int j = 0; j < 4; ++j)
+        scale = fmax(scale, x[j].cwiseAbs().maxCoeff() + dx[j].cwiseAbs().maxCoeff());
+      // Four float ulps at the scale of the swept coordinates.
+      thickness = 4 * 0x1p-23 * scale;
+      Vector3 axis = Vector3::Zero();
+      if (supporting_axis<vt>(x, axis) <= thickness) {
+        if (!separates_after_roundoff<vt>(x, dx, 0.0))
+          atomicMin(reinterpret_cast<unsigned *>(q.alpha + 3 * w + kind), 0u);
+        continue;
+      }
+    }
     double window = thickness + q.radius;
     double toi = 1.1;
     bool hit = false;

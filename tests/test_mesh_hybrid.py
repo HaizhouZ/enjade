@@ -19,7 +19,23 @@ def test_mesh_hybrid():
         cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=settings),
         cache_capacity=8192,
     )
+    # Record scheduling during capture without synchronizing the device.
+    owner = sim._solvers[0]
+    search, accept = owner.bind_anchor_search, owner.accept
+    events = []
+
+    def record_search(reset):
+        events.append(("search", reset))
+        search(reset)
+
+    def record_accept(reset):
+        events.append(("accept", reset))
+        accept(reset)
+
+    owner.bind_anchor_search, owner.accept = record_search, record_accept
     sim.enable_graph()
+    assert events[0] == ("search", True)
+    assert ("accept", True) not in events
     for _ in range(20):
         sim.step()
     assert np.isfinite(sim.worlds[0].positions()).all()

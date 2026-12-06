@@ -186,19 +186,7 @@ def bind(owner, model, record_stats=False):
     )
 
     def accept(reset):
-        for launch in owner.transitions[TransitionPhase.ANCHOR_BIND]:
-            launch()
-        if model.bodies:
-            start = model.soft_vertex_count
-            integ.displacement[:, start:].copy_(d.body.curve[:, start:, :3])
-        pages.Sizes.zero_()
-        integ.status[:, :2].zero_()
-        if d.search_builder is not None:
-            for launch in d.search_builder.broad_phase[reset]:
-                launch()
-        if reset:
-            # AL starts the first contact linearization at the frame-start anchor.
-            return
+        owner.bind_anchor_search(reset)
         alpha.fill_(1.0)
         check()
         for launch in publish:

@@ -61,6 +61,9 @@ class PublicApiTests(unittest.TestCase):
     def test_edit_solver_settings(self):
         sim = enjade.Simulation(enjade.SceneCfg(cloth={"sheet": enjade.ClothCfg()}).to_model())
         options = sim.solver_options
+        self.assertEqual(sim.dat_report()["cloth_final_lp"], "scalar")
+        options.cloth_final_lp = "component"
+        self.assertEqual(sim.dat_report()["cloth_final_lp"], "component")
         options.inner = 10
         options.linesearch = True
         self.assertEqual(options.hybrid_dat_coordinates, "auto")
@@ -129,6 +132,25 @@ def test_precompiled_hybrid_grid_sizes(size, mode):
     del sim
 
 
+@pytest.mark.parametrize("coordinates", ["unit", "mm"])
+def test_cloth_final_plane_cap(coordinates):
+    """At oblique impact only the shared fraction limits tangential progress."""
+    def motion(**options):
+        solver = SolverSettings(hybrid_dat_coordinates=coordinates, **options)
+        sim = Simulation(cloth(3, height=0.002, pinned=False),
+                         cfg=SimulationCfg(dt=1 / 120, sweeps=1, solver=solver))
+        initial = sim.world.positions().copy()
+        sim.world.set_kinematics(initial, np.tile(np.float32([1, 0, -2]), (9, 1)))
+        sim.step()
+        return (sim.world.positions() - initial)[4]
+
+    scalar = motion()
+    component = motion(cloth_final_lp="component")
+    np.testing.assert_allclose(scalar[2], component[2], atol=1e-7)
+    assert -0.0015 <= scalar[2] < 0
+    assert 0 < scalar[0] < component[0]
+
+
 def _check_state_ownership(ground):
     model = cloth(3, height=0.05, pinned=False, ground=ground)
     model.contact.capacity = 128
@@ -176,3 +198,30 @@ def _check_state_ownership(ground):
 def test_state_ownership():
     for ground in (False, True):
         _check_state_ownership(ground)
+
+
+@pytest.mark.parametrize("normal_form", ["fb", "minmap"])
+def test_friction_limit_stages(normal_form, tmp_path):
+    """The contact law and final projection must be independently selectable."""
+    from enjade.common.fields import Field
+
+    model = cloth(3, height=0.002, pinned=False)
+    assert model.contact.freeze_friction_limit == "assembly"
+    model.contact.normal_form = normal_form
+    law = 2 if normal_form == "fb" else 1
+    for mode, form, recovery in (
+        ("assembly", -law, 0), ("neither", law, 0),
+        ("both", -law, 1), ("recovery", law, 1),
+    ):
+        model.contact.freeze_friction_limit = mode
+        path = tmp_path / f"{mode}.npz"
+        model.save(path)
+        loaded = enjade.Model.load(path)
+        assert loaded.contact.freeze_friction_limit == mode
+        sim = Simulation(loaded)
+        header = sim.world.integers[:8].numpy()
+        assert header[Field.contact_normal_form] == form
+        assert header[Field.freeze_friction_recovery] == recovery
+    model.contact.freeze_friction_limit = "invalid"
+    with pytest.raises(ValueError, match="freeze_friction_limit"):
+        model.validate()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 from numpy.typing import DTypeLike
 
 import numpy as np
@@ -57,12 +57,15 @@ def contact_capacity(dofs: int, minimum: int, multiplier: int) -> int:
     return 1 << (max(minimum, multiplier * dofs) - 1).bit_length()
 
 
+CONTACT_FORMS = {"minmap": 1, "fb": 2}
+
+
 @dataclass
 class ContactSettings:
     #: Mesh contact radius in model length units.
-    radius: float = 0.002
-    #: Search margin for mesh contacts.
-    margin: float = 0.01
+    radius: float = 0.0005
+    #: None targets 1 mm including thickness. Explicit margins are surface distances.
+    margin: float | None = None
     #: Coulomb friction coefficient for mesh contacts.
     friction: float = 0.5
     damping: float = 0.0
@@ -91,14 +94,32 @@ class ContactSettings:
     swept_prediction: bool = True
     reference_area: float = 0.0
     force_decay: bool = False
-    #: Normal complementarity residual, fb or minmap.
+    #: Contact residual: fb or minmap.
     normal_form: str = "fb"
 
-    def packed(self):
-        """Device contact settings, including inherited plane coefficients."""
+    #: Width of the compliant normal response, capped at each contact offset.
+    soft_contact_width: float = 0.0001
+
+    #: Stages that use the incoming normal load for the Coulomb radius.
+    #: Assembly includes line search. Recovery controls the final projection.
+    freeze_friction_limit: Literal["assembly", "recovery", "both", "neither"] = "assembly"
+
+    def widths(self):
+        plane = self.radius if self.plane_radius < 0 else self.plane_radius
+        return min(self.soft_contact_width, self.radius), min(self.soft_contact_width, plane)
+
+    def packed(self, padding=0.0, units_per_meter=1.0):
+        """Device settings. Preserve explicit surface margins when adding thickness."""
+        plane = self.radius if self.plane_radius < 0 else self.plane_radius
+        margin = self.margin
+        if margin is None:
+            margin = max(self.radius, 0.001 * units_per_meter - padding)
+        plane_margin = self.plane_margin
+        if plane_margin < 0:
+            plane_margin = max(plane, margin)
         return [
             self.radius,
-            self.margin,
+            margin + padding,
             self.friction,
             self.damping,
             self.alpha,
@@ -107,15 +128,17 @@ class ContactSettings:
             self.stiffness,
             self.rest_exclusion,
             self.radius if self.plane_radius < 0 else self.plane_radius,
-            self.margin if self.plane_margin < 0 else self.plane_margin,
+            plane_margin + padding,
             self.friction if self.plane_friction < 0 else self.plane_friction,
             self.damping if self.plane_damping < 0 else self.plane_damping,
             float(self.plane_frozen),
         ]
 
     def validate(self):
-        if self.normal_form not in ("minmap", "fb"):
-            raise ValueError("Contact normal_form must be minmap or fb")
+        if self.freeze_friction_limit not in ("assembly", "recovery", "both", "neither"):
+            raise ValueError("freeze_friction_limit must be assembly, recovery, both or neither")
+        if self.normal_form not in CONTACT_FORMS:
+            raise ValueError(f"Contact normal_form must be one of {tuple(CONTACT_FORMS)}")
         if not isinstance(self.force_decay, (bool, np.bool_)):
             raise ValueError("Contact force_decay must be boolean")
         if not isinstance(self.capacity, (int, np.integer)):
@@ -148,6 +171,7 @@ class ContactSettings:
                 self.dat_bound_push,
                 self.swept_prediction,
                 self.reference_area,
+                self.soft_contact_width,
             )
         ):
             raise ValueError("ContactAlgo settings must be finite")
@@ -158,7 +182,7 @@ class ContactSettings:
         ):
             raise ValueError("Invalid DAT parameters")
         if not (
-            0 <= self.radius <= self.margin
+            0 <= self.radius and (self.margin is None or self.radius <= self.margin)
             and 0 <= self.alpha <= 1
             and 0 <= self.gamma <= 1
         ):
@@ -170,6 +194,7 @@ class ContactSettings:
                 self.beta,
                 self.rest_exclusion,
                 self.reference_area,
+                self.soft_contact_width,
             )
             < 0
             or self.stiffness <= 0
@@ -881,7 +906,9 @@ class Model:
             result.data.edge_bending_properties, scale
         )
         result.contact.radius *= scale
-        result.contact.margin *= scale
+        if result.contact.margin is not None:
+            result.contact.margin *= scale
+        result.contact.soft_contact_width *= scale
         result.contact.rest_exclusion *= scale
         result.contact.dat_epsilon *= scale
         if result.contact.plane_radius >= 0:
@@ -1114,6 +1141,10 @@ class Model:
             mesh_data.edge_indices = data["edge_indices"].copy()
             mesh_data.edge_rest_angle = data["edge_rest_angle"].copy()
             mesh_data.edge_rest_length = data["edge_rest_length"].copy()
+            # Older snapshots used a single switch for both stages.
+            contact = meta["contact"]
+            if isinstance(contact.get("freeze_friction_limit"), bool):
+                contact["freeze_friction_limit"] = "both" if contact["freeze_friction_limit"] else "neither"
             model = cls(
                 data["rest"].copy(),
                 mesh_data,

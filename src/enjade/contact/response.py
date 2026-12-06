@@ -181,14 +181,15 @@ def tangent_from_frame(basis, slip, prior, compliance, friction, force, curvatur
 
 
 @cute.jit
-def project_recovered_force(normal, friction, force):
+def project_recovered_force(normal, friction, force, frozen_load=-1.0):
     normal_component = dot(normal, force)
     normal_force = max(0.0, normal_component)
     tangent = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
     for k in cutlass.range_constexpr(3):
         tangent[k] = force[k] - normal_component * normal[k]
     length = cute.math.sqrt(dot(tangent, tangent))
-    scale = min(1.0, friction * normal_force / max(length, 1e-30))
+    load = frozen_load if frozen_load >= 0.0 else normal_force
+    scale = min(1.0, friction * load / max(length, 1e-30))
     for k in cutlass.range_constexpr(3):
         force[k] = normal_force * normal[k] + scale * tangent[k]
     return normal_force
@@ -197,8 +198,9 @@ def project_recovered_force(normal, friction, force):
 @cute.jit
 def mesh_soft_contact_width(integers, world, ids, weights):
     offset = integers[world, Field.body_soft_contact_width]
-    width = cutlass.Float32(0)
+    width = cutlass.Int32(integers[world, Field.mesh_width]).bitcast(cutlass.Float32)
     if offset != 0:
+        override = cutlass.Float32(0)
         deformable = cutlass.Boolean(False)
         for corner in cutlass.range_constexpr(4):
             vertex = ids[corner]
@@ -207,8 +209,17 @@ def mesh_soft_contact_width(integers, world, ids, weights):
                 if owner < 0:
                     deformable = True
                 else:
-                    width = max(width, integers[world, offset + owner].bitcast(cutlass.Float32))
-        if not deformable:
+                    override = max(override, integers[world, offset + owner].bitcast(cutlass.Float32))
+        if deformable and override > 0.0:
+            width = override
+    return width
+
+
+@cute.jit
+def plane_width(integers, w, v):
+    width = cutlass.Int32(integers[w, Field.plane_width]).bitcast(cutlass.Float32)
+    if cutlass.const_expr(CLOTH_FB):
+        if v >= integers[w, Field.soft_vertex_count]:
             width = 0.0
     return width
 
@@ -241,18 +252,19 @@ def normal_response(depth, old, compliance, form, soft_width):
 @cute.jit
 def projected_force(normal, slip, multiplier, depth, friction, force,
                     form, compliance, tangent_compliance, curvature=None, soft_width=0.0, predictor=None):
-    normal_force, normal_stiffness = normal_response(
-        depth, max(dot(multiplier, normal), 0.0), compliance, form, soft_width)
+    incoming = max(dot(multiplier, normal), 0.0)
+    fn, normal_stiffness = normal_response(depth, incoming, compliance, abs(form), soft_width)
     h = cute.make_rmem_tensor(cute.make_layout((3,3)), cutlass.Float32)
     tf = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-    radial_tangent_response(normal, slip, multiplier, tangent_compliance, friction, tf, h, normal_force, form == 2, predictor)
+    radial_tangent_response(normal, slip, multiplier, tangent_compliance, friction, tf, h,
+                            incoming if form < 0 else fn, abs(form) == 2, predictor)
     for k in cutlass.range_constexpr(3):
-        force[k] = normal[k]*normal_force+tf[k]
+        force[k] = normal[k]*fn+tf[k]
         if cutlass.const_expr(curvature is not None):
             assert curvature is not None
             for j in cutlass.range_constexpr(3):
                 curvature[k,j] = h[k,j]+normal_stiffness*normal[k]*normal[j]
-    return normal_force, dot(normal, slip)
+    return fn, dot(normal, slip)
 
 
 @cute.jit

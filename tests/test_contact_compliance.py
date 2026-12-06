@@ -127,6 +127,8 @@ def test_contact_compliance():
         np.testing.assert_array_equal(args["history.state"].numpy(), state)
         np.testing.assert_array_equal(args["assembly_data.diagnostic"].numpy(), 0)
 
+    points[0, 1, 0] = 0
+    args["integration.trial"].copy_(points)
     # Exercise the actual recovery entry, not a second copy of its scalar helper.
     from enjade.contact.recovery import mesh, planes
 
@@ -390,3 +392,62 @@ def _check_compliance_probe(dofs):
 def test_compliance_probe():
     for dofs in (0, 6, 12):
         _check_compliance_probe(dofs)
+
+
+def test_default_contact_distances():
+    import pytest
+    from enjade.model.scene import ContactSettings, cloth
+    from enjade.solver.runtime import Simulation
+
+    c = ContactSettings()
+    assert c.widths() == (0.0001, 0.0001)
+    assert c.packed(.0005)[:2] == [.0005, .001]
+    assert c.packed(.0005)[9:11] == [.0005, .001]
+    assert c.packed(.001)[:2] == [.0005, .0015]
+    assert ContactSettings(margin=.001).packed(.0005)[1] == .0015
+    assert ContactSettings(radius=0).widths() == (0., 0.)
+    with pytest.raises(ValueError):
+        ContactSettings(soft_contact_width=-1).validate()
+    sim = Simulation(cloth(4, thickness=.0005))
+    world = sim.world
+    np.testing.assert_allclose(world.settings.numpy()[[0, 1, 9, 10]], [.0005, .001]*2)
+    region = slice(Field.mesh_width, Field.plane_width+1)
+    np.testing.assert_allclose(world.integers[region].numpy().view('f'), .0001)
+    world.update_contact(soft_contact_width=0.)
+    np.testing.assert_array_equal(world.integers[region].numpy(), [0, 0])
+    sim.reset()
+    np.testing.assert_array_equal(sim.world.integers[region].numpy(), [0, 0])
+
+
+def test_contact_infeasibility_certificate():
+    from scipy.sparse import csr_matrix
+    from enjade.contact.confinement import certificate
+
+    # Three contacts around a cycle, no fixed vertices and no ground.
+    J = csr_matrix([[1., -1., 0.], [0., 1., -1.], [-1., 0., 1.]])
+    y = certificate(J, np.array([.2, .1, -.1]))
+    np.testing.assert_allclose(y, np.full(3, 1/3))
+    assert certificate(J, np.array([.2, .1, -.31])) is None
+    assert certificate(J[:2], np.array([.2, .1])) is None
+    assert certificate(csr_matrix((1, 0)), np.array([.2])) is not None
+
+
+def test_contact_warning_on_first_step():
+    import pytest
+    from enjade.model.scene import Model
+    from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
+
+    def run(interval):
+        points = np.array([[-.01, -.01, .0005], [.01, -.01, .0005], [0, .01, .0005]], 'f')
+        model = Model.mesh(points, [[0, 1, 2]], mass=.001, collision_thickness=.00025,
+                           planes=[(0, 0, 1, 0), (0, 0, -1, -.001)])
+        cfg = SimulationCfg(dt=1/120, sweeps=5, contact_warning_interval=interval,
+                            solver=SolverSettings(inner=10, hybrid_dat_coordinates=None))
+        sim = Simulation(model, cfg=cfg)
+        sim.step()
+        return sim.world.positions().copy()
+
+    baseline = run(0)
+    with pytest.warns(RuntimeWarning, match="Infeasible linearized.*0.15 mm"):
+        checked = run(1)
+    np.testing.assert_array_equal(checked, baseline)

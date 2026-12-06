@@ -5,18 +5,20 @@ from enjade.model.scene import cloth
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
-def check_choices():
+def check_choices(method):
     model = cloth(5, height=0.03, pinned=False)
     model.contact.capacity = 256
     sim = Simulation(
         model,
         num_envs=8,
-        cfg=SimulationCfg(solver=SolverSettings(linesearch=True)),
+        cfg=SimulationCfg(solver=SolverSettings(linesearch=True, linesearch_method=method)),
         batch_execution="concurrent",
     )
-    wanted = (1.0, 0.5, 0.25, 0.0) * 2
+    # At b=.6 the full step passes Armijo, but the half step has lower work.
+    first = 0.5 if method == "integral" else 1.0
+    wanted = (first, 0.5, 0.25, 0.0) * 2
     searches = []
-    for batch, owner, optimum in zip(sim.runtime_batches, sim._solvers, wanted):
+    for batch, owner, b in zip(sim.runtime_batches, sim._solvers, (0.6, 0.5, 0.25, -1.0) * 2):
         pcg = owner.pcg
         batch.plane_data.active.zero_()
         batch.integration.status.zero_()
@@ -25,7 +27,6 @@ def check_choices():
         pcg.assembly.rhs.zero_()
         pcg.assembly.residual.zero_()
         # Independent quadratic m(a) = -.01*b*a + .005*a*a.
-        b = optimum if optimum else -1.0
         pcg.assembly.rhs[0] = b
         pcg.assembly.residual[0, 0, 0] = b - 1.0
         searches.append(owner.linesearch)
@@ -144,6 +145,7 @@ def check_limits():
 
 def test_linesearch_multiworld():
     check_limits()
-    check_choices()
+    check_choices("endpoint")
+    check_choices("integral")
     check_motion(False)
     check_motion(True)

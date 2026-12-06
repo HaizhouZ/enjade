@@ -9,7 +9,7 @@ from enjade.common.fields import Field
 from enjade.contact.views import contact_layout
 from enjade.common.math import dot, sym_index
 from enjade.common.views import local_arrays
-from enjade.contact.response import plane_predictor, plane_boundary, affine_point_jacobian, projected_force, project_recovered_force
+from enjade.contact.response import plane_width, plane_predictor, plane_boundary, affine_point_jacobian, projected_force, project_recovered_force
 from enjade.contact.geometry import mesh_witness, plane_witness
 
 CONFIGS = ((0, False), (6, False), (6, True), (12, False), (12, True))
@@ -73,7 +73,15 @@ def _mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute.T
                 for k in cutlass.range_constexpr(4):
                     predictor[w, 3+k, slot] = inputs[w, slot, k]
                 predictor[w, 7, slot] = 1.0
-            project_recovered_force(normal, history_data[w, 12, slot], force)
+            frozen = cutlass.Float32(-1.0)
+            if integers[w, Field.freeze_friction_recovery] != 0:
+                load = cutlass.Float32(0.0)
+                for k in cutlass.range_constexpr(3):
+                    load += normal[k] * history_state[w, slot, k]
+                frozen = max(load, 0.0) * history_state[w, slot, 7]
+                if integers[w, Field.contact_area_enabled] != 0:
+                    frozen *= area_weight[w, slot]
+            project_recovered_force(normal, history_data[w, 12, slot], force, frozen)
             for k in cutlass.range_constexpr(3):
                 value = force[k]
                 if integers[w, Field.contact_area_enabled] != 0:
@@ -110,7 +118,7 @@ def _planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute
                     st[j] = area * cutlass.Float32(plane_tangent[p,v,j,w])
                 fn, ns = projected_force(normal, slip, lam, depth, mu, force,
                                          integers[w, Field.contact_normal_form],
-                                         area * plane_compliance[p, v, w], st, hessian, 0.0, plane_predictor(plane_state, p, v, w))
+                                         area * plane_compliance[p, v, w], st, hessian, plane_width(integers, w, v), plane_predictor(plane_state, p, v, w))
                 eta = plane_table[w, p, 9] if fn > 0 and ns < 0 else cutlass.Float32(0)
                 nd = dot(normal, step)
                 for k in cutlass.range_constexpr(3):
@@ -121,7 +129,8 @@ def _planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute
                     for k in cutlass.range_constexpr(3):
                         plane_state[p, v, 8+k, w] = force[k]
                     plane_state[p, v, 11, w] = cutlass.Float32(v < soft)
-                project_recovered_force(normal, mu, force)
+                frozen = max(dot(normal, lam), 0.0) if integers[w, Field.freeze_friction_recovery] != 0 else cutlass.Float32(-1.0)
+                project_recovered_force(normal, mu, force, frozen)
                 for k in cutlass.range_constexpr(3):
                     plane_recovered[p, v, k, w] = force[k]
 
