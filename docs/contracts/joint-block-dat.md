@@ -1,32 +1,26 @@
-# ABD关节块DAT
+# Articulated DAT
 
-2026-10-28用户要求删除6D刚体关节LP。当前关节块仅服务完整ABD；普通软体和独立刚体的标量DAT仍按各自合同运行。旧旋转曲率LP、关节坐标提取/FK发布与对应调度不再提供。IPM仅为隔离实验，不是生产选项或回退。
+Mesh Hybrid DAT for an articulated body uses maximal-coordinate affine body
+dynamics (ABD). `SolverSettings.mesh_hybrid()` selects ABD, joint DAT, point
+DAT, eight intermediate passes, a unit-coordinate final LP, ten PCG
+iterations, and line search. The number of outer iterations belongs to
+`SimulationCfg.sweeps`.
 
-## 输入与传播
+Intermediate updates give each moving rigid body one fraction of its
+anchor-to-trial affine displacement. Joint and contact inequalities bound
+these fractions. The default `maximal_jacobi` update uses
+[pairwise inequality elimination](joint-pair-ubt.md) and checks the original
+rows before publishing the accepted motion. The soft vertices also undergo
+point DAT. Rigid proxy vertices follow the accepted body displacement.
 
-1. 读取本轮冻结anchor、trial及原DAT候选几何。由[仿射动力学](affine-body-dynamics.md)生成整棵树的仿射运动列；材料点沿路径严格线性。曲面与静态平面使用该合同指定的支持函数保守行。
-2. 从零开始同步传播。每轮各块均读取上一代已接受的运动。每个动态刚体用一个比例截短自身从 anchor 到 trial 的完整 ABD 位移，关节行和接触行共同约束这些比例，其余软体顶点按剩余行预算更新标量。Hybrid 预测与中间轮采用这一更新，仅末轮求解完整 dual LP。
-3. 接触几何、原始系数和间隙预算只生成一次。刚软混合行及同次传播中的软体点对每轮用两侧上一代的实际接受运动计算剩余间隙，按各块闭合系数的比例分配给本轮新增运动；接受量不低于上一轮，不以浮点残差向外推动边界。
-4. 每轮检查原始行、比例上下界及有限性。失败锁存状态，禁止发布，不回退6D或IPM。
-5. 交换双缓冲代次后继续传播，最多轮数由输入控制。全体变量不变时早停；无软体外部块时只解一次。有限轮不声称全局LP最优。
-6. 验收成功后统一发布软体线段终点与仿射端点；不对ABD执行FK或SO(3)覆写。trial、AL和材料历史由原生命周期管理。
+Mesh Hybrid DAT couples rigid and soft displacements in the final spatial
+dual LP. For supported all-dynamic analytic rigid trees over a single
+horizontal plane, the final LP uses seven motion components per body by
+default. The analytic scalar comparison selects one fraction per body for
+the final LP. The final LP retains the joint error inequalities.
 
-## 局部求解与数据复用
-
-- 所有设备运算FP32。原始几何违反及点积误差界不超过原DAT的8e-7倍场景长度发布预算；此预算不是额外可走步长。不增加独立容差或手动屏蔽约束。
-- 行数不超过 1024 时，在共享内存从全 1 开始，对仅有一个正项、至多两个非零项的行同步收紧上界，最多执行刚体列数次。候选通过全部局部行才接受。
-- 超过容量或候选未通过时，从上一代可行点出发，按各闭合分量的剩余闭合量分摊行余量。逐列取各行限制的最小值，暂不使用本轮新产生的分离量。两条分支都不换基、不存基逆。最终由原始行检查决定是否允许发布。
-- 软体工作块只处理其标量传播，不保存整套关节求解副本。关节行不重复去重，不建立第二套接触身份。
-- 每代读上一代接受量、写本代输出，用 kernel 边界交换代次；早停标记使用双缓冲与已有kernel边界。图内条件节点按两代分组跳过剩余空核，不引入CPU回读、分配或跨block自旋。
-- 关节块独占其接受调度，不分配普通标量refinement调度；共享几何准备与最终发布阶段。
-
-## 支持范围与验证
-
-当前入口为`affine_bodies=True, joint_dat=True`；6D与joint_dat组合在安装前明确拒绝。支持2–30body、单树、旋转/平移关节、静态或动态根及动态子体，要求启用rigid DAT。解析几何限球/胶囊与静态平面；动态曲面接触和依赖MPM表面明确拒绝。容量与失败不静默截断。
-
-固定世界根可由一个 parent 为 -1 的关节连接到第一个动态body；世界父帧固定且父运动为零。比例只分配给动态刚体，不改变公开body编号。
-
-
-仿射关节线性/非线性边界见[仿射动力学](affine-body-dynamics.md)及[数学](../math/affine-body-dynamics.md)。本合同不将有限步移动轴约束称为精确等式。
-
-验收覆盖独立可行性检查、每代原行可行性/单调性、早停、零预算共同运动、长链、混合场景、primitive实际支持点、FP32产物、graph/reset及multiworld。性能包含准备、搜索、行构造、传播与发布全链路。
+The explicit mesh comparison
+`SolverComparison(hybrid_joint_solver="primal_simplex_jacobi")` replaces the
+intermediate joint update with local primal simplex. The final LP and soft
+acceptance retain their configured methods. See [affine body dynamics](affine-body-dynamics.md)
+and [joint constraints](robot-articulation.md) for geometry and error bounds.

@@ -74,7 +74,7 @@ FP32局部计算与FP64归约的误差须用旧高精度响应核验；失败不
 `Simulation(..., cfg=SimulationCfg(solver=SolverSettings(linesearch=True)))` 是唯一开关，默认False；
 原实验 `rigid_linesearch` 开关由它替代。统一 `TrialLineSearch` 在 PCG 后、trial
 发布前运行。软体用两个GPU核（并行评价、选择并缩放），G1沿用一个GPU核。
-普通运行不导入TileLang编译器，不增加主机回读或cooperative全局同步。
+生产运行直接使用预编译内核。
 
 当前支持多world纯软体和动态刚柔混合（网格或解析几何；不含reference-area
 或依赖网格表面），以及原G1的浮动revolute树、sphere/capsule与单平面范围。

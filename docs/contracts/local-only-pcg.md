@@ -2,7 +2,7 @@
 
 Authorized2026-10-13: remove the native matrix-free PCG backend. The existing local and dual-state installers construct PCG directly; there is no native solver selector, wrapper, monkey patch or fallback. The independent FEM VBD method was removed on 2026-10-14; shared material/contact/body formulas remain.
 
-At each outer, freeze trial material state and anchor contact response. Assemble the complete current symmetric free-DOF operator, RHS and block-Jacobi inverse once, then consume them in the cooperative PCG. Material topology may be planned at setup; contact support comes from the complete current ordered physical contact incidence on device. Include all live episode terms, soft/body coupling, inertia, planes and joints. Geometry proxies are not solver DOFs. Soft inverse blocks are3x3, rigid blocks6x6. See [BSR publication](pcg.md) and [RF](local-pcg-residual-forwarding.md).
+At each outer, freeze trial material state and anchor contact response. Assemble the complete current symmetric free-DOF operator, RHS and block-Jacobi inverse once, then consume them in the cooperative PCG. Material topology may be planned at setup; contact support comes from the complete current ordered physical contact incidence on device. Include all live episode terms, soft/body coupling, inertia, planes and joints. Geometry proxies are not solver DOFs. Soft inverse blocks are 3×3. Rigid blocks are 6×6 or 12×12 for the selected body coordinates. See [BSR publication](pcg.md) and [RF](local-pcg-residual-forwarding.md).
 
 Publish displacement, unfinished history and residual to the existing state arrays. Fixed/massless soft rows and non-dynamic rigid rows have exactly zero directions and displacement. Invalid nonfinite/nonpositive curvature, singular free preconditioners, missing symbolic destinations or capacity overflow set the existing diagnostic and prevent state acceptance; no numerical repair or alternate solver.
 
@@ -10,7 +10,7 @@ Keep the configured inner budget: RF uses one recycled action and inner-1 PCG ac
 
 Install before stepping/capture and reject material regrouping until reinstallation. All mutable arrays belong to existing batch snapshots. The contiguous BSR ABI uses one world per existing runtime batch; multiple worlds retain independent state and the existing serial/concurrent batch execution policy. This changes packing, not physical steps or world coupling. No claim of preserved packed-W8 throughput follows from functional support.
 
-Current assembled materials are membrane/bending, plus material-free soft and rigid bodies. Tetrahedral terms remain unsupported and must reject before stepping. MPM contributes directly through the grid assembly interface in mpm-fem-contact; it uses the same BSR PCG, with device-owned packed active rows. Neither path can fall back to deleted native PCG or VBD.
+The assembled materials include membrane, bending and tetrahedral FEM terms, with support for material-free soft and rigid bodies. MPM contributes directly through the grid assembly interface in mpm-fem-contact; it uses the same BSR PCG, with device-owned packed active rows. Neither path can fall back to deleted native PCG or VBD.
 
 Acceptance requires independent LHS/RHS and RF reference tests, changing-contact coverage, fixed rows, failure latching, eager/captured/reset equivalence and full Franka/capsule trajectories. Report full physical-step timing including symbolic and numeric assembly;7ms remains a separate performance requirement.
 

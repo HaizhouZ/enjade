@@ -1,6 +1,6 @@
 # 双状态DAT的相对运动接受
 
-用户2026-10-04授权改造DAT以适配独立trial和feasible anchor。此数学定义只属于双状态接受，不改变原生VBD、AVBD力律或trial目标。
+以下公式描述双状态求解的几何接受。
 
 令anchor为$r_i$，trial为$y_i$，$d_i=y_i-r_i$。soft顶点$i$一个标量$\alpha_i\in[0,u_i]$，每个rigid body一个共享标量；$u_i\le1$包括解析plane的允许量。提交soft轨迹$r_i+t\alpha_i d_i$，$t\in[0,1]$，不覆写$y_i$。
 

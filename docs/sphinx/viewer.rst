@@ -45,8 +45,8 @@ over the curve to read a sample in the legend. The play state, simulation
 time, and latest step duration appear above the chart. Geometry and contact overlays
 transfer data to the host. Run without Viser to measure GPU throughput.
 
-For application-controlled playback, use a context manager. All simulation
-changes run on the thread that calls update.
+For application-controlled stepping and display, use a context manager.
+Call ``update()`` from your application loop to process queued controls.
 
 .. code-block:: python
 
@@ -95,8 +95,9 @@ Asynchronous realtime simulation
 GPU to finish. Call ``viewer.update()`` to poll each frame and dispatch
 queued controls. Drag forces and resets are applied between completed
 steps. During dragging, the viewer samples the grab point up to 30 times
-per second and retains the force on the device between updates. ``viewer.fps`` in this mode measures the time from submission to
-completion as observed by the viewer.
+per second and retains the force on the device between updates. Once two
+steps have completed, ``viewer.fps`` in this mode reports the observed step
+rate over recent completions, including playback pacing.
 
 The :download:`G1 drop example <../../examples/g1_drop_viewer.py>` uses
 this mode. Pass a saved G1 drop model to the script. In the browser,

@@ -14,11 +14,11 @@ EnJade in the active environment.
 Requirements
 ------------
 
-Use Linux with an NVIDIA GPU, CUDA Toolkit 13 or later (including nvcc),
-a compatible C++ compiler and taskset. Put the compilers
-on PATH and make their shared libraries available to the dynamic linker.
-See docs/build.md for a separate Python 3.13 build interpreter when running
-on Python 3.11 or 3.12.
+Use Linux with an NVIDIA GPU, CUDA Toolkit 13 or later (including nvcc)
+and the tools in the :download:`developer build guide <../build.md>`.
+Put the compilers on PATH and make their shared libraries available to the
+dynamic linker. The build needs a Python 3.13 or newer interpreter. The
+installed package supports Python 3.11 and newer.
 
 Check your GPU
 --------------

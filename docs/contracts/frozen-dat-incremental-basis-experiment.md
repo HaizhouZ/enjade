@@ -1,3 +1,0 @@
-# Incremental row admission in GPU DAT
-
-Frozen-input experiment. Start each potential connected component with its box basis. Price admitted rows and variable bounds. When no violation remains there, scan the remaining component rows. Admit violated rows and preserve the primal losses, dual multipliers, basis IDs and inverse. New rows start with zero dual multiplier. Track connected supports of admitted rows. Union of supports changes metadata only and the first crossing pivot subsequently couples their inverse entries. Require a complete search before termination and the existing original-row and box checks at publication. Retain the old production route pending numerical and timing evidence.

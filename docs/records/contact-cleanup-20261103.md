@@ -5,7 +5,7 @@
 
 ## 可调用入口
 
-以 [现行 allowlist](../../tests/contact/README.md) 为准。本文件仅记录2026-11-03的磁盘清理，不规定当前实验入口。
+以 [现行 allowlist](../../experiments/contact/README.md) 为准。本文件仅记录2026-11-03的磁盘清理，不规定当前实验入口。
 
 ## 清理内容
 

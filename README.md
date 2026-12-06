@@ -12,7 +12,7 @@ python -m pip install '.[viewer]'
 
 For headless use, run `python -m pip install .`. Pip builds and installs EnJade directly from source.
 
-Requires Linux, CUDA Toolkit 13+, a compatible C++ compiler and taskset. The build detects the local GPU architecture. See [installation](docs/sphinx/install.rst) for other architectures and [developer builds](docs/build.md) for a separate build interpreter.
+Requires Linux, CUDA Toolkit 13+, and the build toolchain listed in [developer builds](docs/build.md). The build detects the local GPU architecture. See [installation](docs/sphinx/install.rst) for cross-building and using a separate build interpreter.
 
 ## Try a scene
 
@@ -29,7 +29,7 @@ sim = Simulation(scene, cfg=cfg)
 sim.view()
 ```
 
-Open the printed localhost URL. Click **Run** or **Single step**. Select a free vertex and enable **Apply drag force** to move it with the gizmo. Stop the server with Ctrl+C.
+Open the printed localhost URL. Click **Run** or **Single step**. Drag a free vertex directly in the viewport. Stop the server with Ctrl+C.
 
 For a headless rollout, start a fresh simulation and use the device graph.
 

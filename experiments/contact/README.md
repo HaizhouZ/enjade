@@ -21,7 +21,7 @@
 imports the existing flat-cloth first-grasp fixture into native ABD joints and
 AL-IPC. No Genesis FK backprojection. Default 300 frames, dt=1/120,
 2 N closing preload, native nonlinear convergence settings (not 5x10 timing).
-See `docs/contracts/libuipc-native-franka-experiment.md` for material mapping.
+The material mapping is defined in `experiments/baselines/run_libuipc_franka.py`.
 `experiments/baselines/render_libuipc_franka.py NEW` renders native affine surfaces;
 `experiments/baselines/audit_libuipc_franka.py NEW` checks saved endpoint crossings.
 Native libuipc diagnostics: `--frames 180 --contact-trace` stops at closure and
@@ -35,14 +35,12 @@ may load the read-only receiver in `experiments/baselines/libuipc_contact_probe.
 It is optional, disabled by default, and not a timing path. Use
 `experiments/baselines/split_libuipc_al_contact.py OUTPUT CONSOLE` and
 `experiments/baselines/summarize_libuipc_contact.py OUTPUT` to process its saved data.
-No contact forces are reconstructed by these analysis tools. See the native
-libuipc experimental contract and record for unresolved replay variation.
+No contact forces are reconstructed by these analysis tools. Replays can vary under the native adaptive stopping policy.
 
 Native AL-IPC impact diagnostic: `experiments/baselines/run_libuipc_box.py --output NEW` imports current paper10kg/5kg/100kPa snapshot,dt10ms,200frames,unlimited native nonlinear budget1024; reportsouter/PCG/CCD. It reads archived model data but never imports or executes archived launchers.
 
 Native AL-IPC Wuji baseline: `experiments/baselines/run_libuipc_wuji.py --output NEW`,
-490frames,5ms, dynamic native joint servo, original stiff-64 inputs. See Wuji
-experimental contract for material mapping and collision exclusions.
+490frames,5ms, dynamic native joint servo, original stiff-64 inputs. The runner defines the material mapping and collision exclusions.
 
 `experiments/baselines/run_libuipc_cloth_drop.py --output NEW --speed 0` runs the
 native AL-IPC inclined-cloth/table diagnostic,180frames,dt1/120. Speed in m/s
