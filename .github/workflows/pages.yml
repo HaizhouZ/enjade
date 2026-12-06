@@ -1,0 +1,40 @@
+name: Documentation
+on:
+  push:
+    branches: [main, release]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency: pages
+
+jobs:
+  pages:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install 'sphinx>=8,<9' sphinx-multiversion==0.2.4 numpy
+          ENJADE_MULTIVERSION=1 sphinx-multiversion docs/sphinx site -W
+          test -s site/main/index.html
+          echo '<meta http-equiv="refresh" content="0;url=main/">' > site/index.html
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4
+        id: deploy

@@ -1,0 +1,8 @@
+{% if versions is defined %}
+<nav aria-label="Documentation versions">
+  {% for version in versions.branches + versions.tags %}
+    {% if version.name == current_version.name %}<strong>{{ version.name }}</strong>
+    {% else %}<a href="{{ version.url }}">{{ version.name }}</a>{% endif %}
+  {% endfor %}
+</nav>
+{% endif %}
