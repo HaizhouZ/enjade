@@ -14,7 +14,9 @@ html_js_files = ["navigation.js"]
 templates_path = ["_templates"]
 html_sidebars = {"**": ["about.html", "versions.html", "searchfield.html", "navigation.html", "relations.html"]}
 if os.environ.get("ENJADE_MULTIVERSION"):
-    extensions.append("sphinx_multiversion")
+    extensions.extend(["sphinx_multiversion", "sphinx_sitemap"])
+    sitemap_url_scheme = "{link}"
+    sitemap_excludes = ["search.html", "genindex.html", "py-modindex.html"]
     autodoc_mock_imports = ["cuda", "cutlass"]
     smv_latest_version = "main"
     smv_branch_whitelist = r"^(main|release)$"

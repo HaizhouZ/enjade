@@ -29,8 +29,17 @@ jobs:
         with:
           python-version: '3.11'
       - run: |
-          pip install 'sphinx>=8,<9' sphinx-multiversion==0.2.4 numpy
-          ENJADE_MULTIVERSION=1 sphinx-multiversion docs/sphinx site -W
+          pip install 'sphinx>=8,<9' sphinx-multiversion==0.2.4 sphinx-sitemap==2.9.1 numpy
+          base=https://haizhouz.github.io/enjade
+          ENJADE_MULTIVERSION=1 sphinx-multiversion docs/sphinx site -W -D "html_baseurl=$base/\${name}/"
+          test -s site/main/sitemap.xml
+          {
+            echo '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            for map in site/*/sitemap.xml; do
+              echo "<sitemap><loc>$base/${map#site/}</loc></sitemap>"
+            done
+            echo '</sitemapindex>'
+          } > site/sitemap.xml
           test -s site/main/index.html
           echo '<meta http-equiv="refresh" content="0;url=main/">' > site/index.html
       - uses: actions/upload-pages-artifact@v4
