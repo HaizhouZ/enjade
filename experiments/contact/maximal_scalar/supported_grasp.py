@@ -90,18 +90,20 @@ class TiltedGrasp:
             run.launch(count)
         return run.result()
 
-    def commands(self, run, reference, fold, end, *, nominal_cache=None, read_status=None):
+    def commands(self, run, reference, fold, end, *, nominal_cache=None, read_status=None, rate_scale=1):
         if read_status is None:
             read_status = run.result
-        begin, close, closed, lift = (89, 96, 144, 180) if fold == 1 else (735, 744, 804, 840)
+        schedule = (89, 96, 144, 180) if fold == 1 else (735, 744, 804, 840)
+        begin, close, closed, lift = (round(step * rate_scale) for step in schedule)
+        entry_ramp, exit_ramp = (round(step * rate_scale) for step in (32, 16))
         pregrasp = np.array([reference[closed, 7], reference[close, 8]])
         if fold == 1 and self.opening is not None:
             pregrasp[1] = self.opening - pregrasp[0]
         reference = reference.copy()
-        first = 25 if fold == 1 else 601
+        first = round((25 if fold == 1 else 601) * rate_scale)
         # Place the closing line at the near cloth edge. With the original
         # center the outer pad ends its stroke on top of the sheet.
-        last = lift+16
+        last = lift + exit_ramp
         shared_policy = fold == 1 and self.first_fold_nominal is not None
         if shared_policy:
             reference[first:end+1] = self.first_fold_nominal[first:end+1]
@@ -111,7 +113,7 @@ class TiltedGrasp:
                 reference[first:last+1, :7] = nominal_cache["angles"]
             else:
                 for step in range(first, last+1):
-                    mix = min(np.clip((step-first)/32, 0., 1.), np.clip((last-step)/16, 0., 1.))
+                    mix = min(np.clip((step-first)/entry_ramp, 0., 1.), np.clip((last-step)/exit_ramp, 0., 1.))
                     mix = mix*mix*(3.-2.*mix)
                     R, t, _ = self.fk(reference[step,:7])
                     target = t + [0., -.008*mix, 0.]
@@ -121,7 +123,7 @@ class TiltedGrasp:
                     axis = np.cross(separation, [0.,0.,1.])
                     span = np.linalg.norm(axis)
                     # Once the inner pad lands on cloth, lower the outer pad about that support.
-                    settle = np.clip((step-begin+1)/(close-begin+1), 0., 1.)
+                    settle = np.clip((step-begin+rate_scale)/(close-begin+rate_scale), 0., 1.)
                     settle = settle*settle*(3.-2.*settle)
                     tilt = Rotation.from_rotvec(axis/span * settle*mix*np.arctan2(self.layer_height, span))
                     tilted = tilt.as_matrix()@R
@@ -132,7 +134,7 @@ class TiltedGrasp:
                     nominal_cache["angles"] = reference[first:last+1, :7].copy()
             self.ctrl.targets[first:last+1, :7].copy_(reference[first:last+1, :7].astype(np.float32))
             air = np.arange(first, close)
-            mix = np.clip((air-first)/32., 0., 1.)
+            mix = np.clip((air-first)/entry_ramp, 0., 1.)
             mix = (mix*mix*(3.-2.*mix))[:, None]
             original = reference[air, 7:]
             self.ctrl.targets[first:close, 7:].copy_((original + mix*(pregrasp-original)).astype(np.float32))
@@ -147,7 +149,7 @@ class TiltedGrasp:
         status = read_status()
         ready = False
         poses = {} if nominal_cache is None else nominal_cache
-        for frame in range(begin, min(lift+16, end)+1):
+        for frame in range(begin, min(last, end)+1):
             if status['error']:
                 break
             nominal = reference[frame]
@@ -168,7 +170,7 @@ class TiltedGrasp:
                 trim = np.clip(trim + dt*np.clip(5*xy_error, -.03, .03), -.018, .018)
                 if frame > close:
                     phase = min(closed, phase+1)
-            release = np.clip((frame-lift)/16., 0., 1.)
+            release = np.clip((frame-lift)/exit_ramp, 0., 1.)
             blend = 1.-release*release*(3.-2.*release)
             if shared_policy and self.feedback is not None:
                 R, t = self.feedback.correct(frame, R, t, nominal[7:], self.reactions, dt)

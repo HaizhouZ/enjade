@@ -67,3 +67,20 @@ travel was 42.22 versus 3.08 mm, and mean cloth travel was 3.96 versus
 0.24 mm. At 120 Hz the plate traveled 51.35 versus 51.20 mm. These are
 observations for this scene, not universal tolerances. Plate progress does
 not establish that the cloth follows without slipping.
+
+300 Hz diagnostic: isolate sensitivity to joint multiplier history and residual
+forwarding at fixed 5x10 Native FB on the captured first-grasp trajectory.
+Verify unchanged control against the recorded 135-frame prefix.
+
+Main 454eeff, results/franka-main-300-QhJqST. 300 Hz original and RF-off
+both reject frame 136 with no prior measured finger load. At joint carry
+0.5 and 0 both complete 1050 frames, lifting cloth to 208 and 209 mm.
+
+The follow-up sweep (results/joint-carry-tVujza) supersedes partial carry.
+With full carry and fixed 1e6 penalty, 300 and 480 Hz failed at frames 110
+and 86. Scaling by (reference_dt / dt)² completed 3.5 s at 120, 240, 300
+and 480 Hz with peak cloth heights 209, 206, 216 and 210 mm respectively.
+This first-grasp diagnostic does not establish full-fold acceptance.
+
+TODO: Compare per-row joint penalties based on pre-joint diagonal compliance
+against this time-step scaling across different link masses and inertias.

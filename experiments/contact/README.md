@@ -77,3 +77,9 @@ G1 第 13 帧历史对照使用 `maximal_scalar/shared_scenes.py g1 --production
 Production impact throughput uses shared_scenes.py with --production-impact MODEL --worlds N --outer 5 --inner 10 and a fresh --output. Optional --profile-impact brackets graph replay for Nsight Systems. Exclude profiled runs from throughput.
 
 Wuji GPU throughput uses `maximal_scalar/shared_scenes.py wuji --production-impact outputs/wuji-tet/driven-servo-stiff-64/model.npz --worlds 16 --outer 5 --inner 10 --output NEW`. Uses model and adjacent trajectory cmd only. Public joint servo, 490 steps, 5 ms, joint DAT without a final LP. Check ball z over frames 290–330 and after release.
+
+Native FB first grasp uses `run_franka_gpu.py --tilted-fold --first-grasp-only
+--native-fb-hz 300 --output NEW`. Supported rates are 120, 240, 300 and 480 Hz.
+Resample the controller in physical time, retain 5×10 and carry joint multipliers
+in full. Scale joint penalties by (reference_dt / dt)². Omitting the flag keeps
+the original model settings.

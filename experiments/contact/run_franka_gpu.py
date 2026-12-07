@@ -45,7 +45,7 @@ HASHES = {
 }
 
 
-def setup_joint_dat_workspace(max_frames=1260, *, worlds=1, execution="serial", point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None,
+def setup_joint_dat_workspace(max_frames=1260, *, diagnostic_hz=None, worlds=1, execution="serial", point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None,
                               hybrid_dat_coordinates=None, record_dat_stats=False, cloth_only_fb_offset=False,
                               joint_solver="maximal_jacobi", jacobi_sweeps=0, final_ubt=False, global_ccd=False, match_ccd_scene=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False, contact_form="fb", freeze_friction_limit=None, linesearch_method="endpoint", soft_contact_width=None):
     for name, checksum in HASHES.items():
@@ -100,6 +100,22 @@ def setup_joint_dat_workspace(max_frames=1260, *, worlds=1, execution="serial", 
         reference = motion["joint_targets"].copy()
     if max_frames >= len(reference):
         reference = np.concatenate([reference, np.repeat(reference[-1:], max_frames+1-len(reference), axis=0)])
+    if diagnostic_hz is not None:
+        # Keep the penalty relative to the inertial diagonal M / dt².
+        if cloth_only_fb_offset and contact_form == "fb":
+            penalty_scale = (meta["dt"] * diagnostic_hz) ** 2
+            for joint in model.joints:
+                joint.warmstart = 1.0
+                joint.stiffness *= penalty_scale
+            meta["joint_penalty"] = [j.stiffness for j in model.joints]
+            meta["joint_warmstart"] = [joint.warmstart for joint in model.joints]
+        source_time = np.arange(len(reference)) * meta["dt"]
+        meta["reference_dt"] = meta["dt"]
+        meta["dt"] = 1 / diagnostic_hz
+        target_time = np.arange(round(source_time[-1] * diagnostic_hz) + 1) / diagnostic_hz
+        reference = np.stack(
+            [np.interp(target_time, source_time, joint) for joint in reference.T], axis=1
+        ).astype(reference.dtype)
     # The recorded second fold needs 395,025 mesh pairs during withdrawal.
     meta["cache_capacity"] = 524288
     comparison = SolverComparison(global_ccd=global_ccd, hybrid_joint_solver=joint_solver,
@@ -132,7 +148,7 @@ def setup(max_frames=1260, *, coarse_modes=0, pd_cloth=False,
                                      point_dat=True, cloth_only_fb_offset=True, hybrid_dat_coordinates=hybrid_dat_coordinates)
 
 
-def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, first_grasp=False, first_fold=False, jacobi_sweeps=0, final_ubt=False, timing=False, global_ccd=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False, contact_form="fb", freeze_friction_limit=None, linesearch_method="endpoint", soft_contact_width=None):
+def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, first_grasp=False, first_fold=False, jacobi_sweeps=0, final_ubt=False, timing=False, global_ccd=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False, contact_form="fb", freeze_friction_limit=None, linesearch_method="endpoint", soft_contact_width=None, diagnostic_hz=None):
     """Production tilted-controller regression, using the public simulation API."""
     from maximal_scalar.supported_grasp import TiltedGrasp
 
@@ -147,6 +163,7 @@ def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, 
         inputs.extend(artifact_directory() / name for name in ("contact_global_ccd.so", "libuipc_accd.so"))
     with ExperimentRecord(out, inputs) as record:
         model, meta, targets, sim, _, _, trajectory = setup_joint_dat_workspace(
+            diagnostic_hz=diagnostic_hz,
             linesearch_method=linesearch_method, soft_contact_width=soft_contact_width,
             contact_form=contact_form, freeze_friction_limit=freeze_friction_limit, joint_solver=joint_solver, match_ccd_scene=original_tilt, libuipc_grasp=libuipc_grasp, along_hem=along_hem, cross_hem=cross_hem, load_feedback=load_feedback, soft_pad=soft_pad, inner=inner, point_dat=not global_ccd, global_ccd=global_ccd, hybrid_dat_coordinates=None if global_ccd else "unit", cloth_only_fb_offset=not libuipc_grasp, jacobi_sweeps=jacobi_sweeps, final_ubt=final_ubt, record_dat_stats=timing)
         meta.update(original_tilt=original_tilt, linesearch_method=linesearch_method,
@@ -180,7 +197,7 @@ def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, 
             meta["cross_hem"] = cross_hem
             meta["along_hem"] = along_hem
         run_replanned(out, model, meta, targets, sim, trajectory, 2., grasp_controller=grasp,
-                      feedforward_preload=True, prefix_frames=420 if first_grasp else None, frame_timing=timing)
+                      feedforward_preload=True, prefix_frames=round(3.5 / sim.dt) if first_grasp else None, frame_timing=timing)
 
 
 def run(out, frames, contact_trace=False, trace_window=(240, 370),
@@ -265,11 +282,8 @@ def apply_finger_preload(targets, model, preload_n):
 
 
 def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n=0.0, frame_timing=False, grasp_controller=None, fixed_motion=None, feedforward_preload=False, prefix_frames=None, prefix_trace=None):
-    sys.path.insert(0, str(ROOT))
-    from examples.franka_fold_plan import fk, second_fold
-    from experiments.robot.fold_transport import check
-
-    split = 600
+    rate_scale = (1 / sim.dt) / 120 if "reference_dt" in meta else 1
+    split = round(600 * rate_scale)
     if grasp_controller is not None:
         meta.update(controller_mode="timed_tilted_grasp", control="Fold one uses wrist tilt about the right pad. Fold two follows the replanned joint targets.",
                     layer_height_m=grasp_controller.layer_height, settle_frames_per_fold=0,
@@ -304,7 +318,8 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
             raise ValueError("The grasp prefix must finish before fold-two planning")
         run = sim.capture_run(controller=trajectory, record=prefix_frames)
         if grasp_controller is not None:
-            grasp_controller.segment(run, reference, 1, prefix_frames)
+            for count in grasp_controller.commands(run, reference, 1, prefix_frames, rate_scale=rate_scale):
+                run.launch(count)
         elif prefix_trace is None:
             run.launch(prefix_frames)
         else:
@@ -312,12 +327,16 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
         result = run.result()
         end = result['completed'] + 1
         record = run.records[0]
-        np.savez(out/'prefix.npz', q=record.positions[:end].numpy(), pose=record.poses[:end].numpy(),
+        np.savez(out/'prefix.npz', errors=record.joint_errors[:end].numpy(), q=record.positions[:end].numpy(), pose=record.poses[:end].numpy(),
                  commands=record.controls[1:end].numpy(), loads=record.body_loads[:end].numpy()[:, meta['finger_ids']])
         (out/'prefix-status.json').write_text(json.dumps(result))
         if result['error'] or end != prefix_frames + 1:
             raise RuntimeError(result)
         return
+    sys.path.insert(0, str(ROOT))
+    from examples.franka_fold_plan import fk, second_fold
+    from experiments.robot.fold_transport import check
+
     run = sim.capture_run(controller=trajectory, record=frames)
     if frame_timing and grasp_controller is not None:
         from cuda.bindings import runtime as cu
@@ -532,7 +551,14 @@ def main():
     parser.add_argument("--global-ccd", action="store_true")
     parser.add_argument("--tilted-fold", action="store_true", help="Production 2 N tilted fold; optionally stop after the first grasp")
     parser.add_argument('--frame-timing',action='store_true',help='Time complete captured frame loops with GPU events')
+    parser.add_argument("--native-fb-hz", type=int, choices=(120, 240, 300, 480))
     args = parser.parse_args()
+    if args.native_fb_hz:
+        if args.output is None or args != parser.parse_args([
+            "--tilted-fold", "--first-grasp-only", "--native-fb-hz", str(args.native_fb_hz), "--output", str(args.output)
+        ]):
+            parser.error("--native-fb-hz requires --tilted-fold --first-grasp-only --output NEW")
+        return run_tilted_fold(args.output, first_grasp=True, diagnostic_hz=args.native_fb_hz)
     if args.verify_capture and not args.verify_setup:
         parser.error("--verify-capture requires --verify-setup")
     if args.verify_installed_wheel and not args.verify_setup:
