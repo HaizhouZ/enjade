@@ -1,0 +1,279 @@
+--- a/src/enjade/common/fields.py
++++ b/src/enjade/common/fields.py
+@@ -15,6 +15,8 @@
+     edge_indices = 10
+     tri_offsets = 11
+     tri_inc = 12
++    pair_table = 13
++    fb_inverse = 14
+     contact_offsets = 18
+     contact_inc = 19
+     dat_candidates = 20
+--- a/src/enjade/model/scene.py
++++ b/src/enjade/model/scene.py
+@@ -62,6 +62,8 @@
+ 
+ @dataclass
+ class ContactSettings:
++    pair_table: tuple = ()
++    fb_scale: float = 100.0
+     #: Mesh contact radius in model length units.
+     radius: float = 0.0005
+     #: None targets 1 mm including thickness. Explicit margins are surface distances.
+--- a/src/enjade/solver/runtime.py
++++ b/src/enjade/solver/runtime.py
+@@ -635,6 +635,14 @@
+             header[field] = ni
+             integers.append(values)
+             ni += len(values)
++        header[Field.fb_inverse] = np.float32(1.0 / model.contact.fb_scale).view(np.int32)
++        if model.contact.pair_table:
++            table = np.asarray(model.contact.pair_table, dtype=np.int32)
++            if len(table) != 1 + n + int(table[0])**2:
++                raise ValueError("invalid cloth pair table")
++            header[Field.pair_table] = ni
++            integers.append(tensor(table, gpu.int32))
++            ni += len(table)
+         if data.vertex_body is not None:
+             header[Field.vertex_body] = ni
+             values = tensor(data.vertex_body, gpu.int32).view(-1)
+--- a/src/enjade/contact/response.py
++++ b/src/enjade/contact/response.py
+@@ -9,6 +9,42 @@
+ 
+ # Enabled only in the isolated cloth FB export process.
+ CLOTH_FB = False
++
++
++@cute.jit
++def fb_inverse(I, w):
++    return cutlass.Int32(I[w, Field.fb_inverse]).bitcast(cutlass.Float32)
++
++
++@cute.jit
++def plane_mu(I, w, v, fallback):
++    start = cutlass.Int32(I[w, Field.pair_table])
++    mu = cutlass.Float32(fallback)
++    if start > 0:
++        size = I[w, start]
++        row = I[w, start+1+v]
++        mu = cutlass.Int32(I[w, start+I[w, Field.vertex_count]+(row+1)*size]).bitcast(cutlass.Float32)
++    return mu
++
++
++@cute.jit
++def mesh_mu(I, w, ids, weights, fallback):
++    start = cutlass.Int32(I[w, Field.pair_table])
++    mu = cutlass.Float32(fallback)
++    if start > 0:
++        # Opposite signed supports identify the two sides of VT and EE.
++        left = cutlass.Int32(0)
++        right = cutlass.Int32(0)
++        for k in cutlass.range_constexpr(4):
++            if weights[k] > 0:
++                left = ids[k]
++            if weights[k] < 0:
++                right = ids[k]
++        size = I[w, start]
++        row = I[w, start+1+left]
++        col = I[w, start+1+right]
++        mu = cutlass.Int32(I[w, start+1+I[w, Field.vertex_count]+row*size+col]).bitcast(cutlass.Float32)
++    return mu
+ 
+ 
+ @cute.jit
+@@ -33,7 +69,7 @@
+ 
+ 
+ @cute.jit
+-def normal_complementarity(gap, multiplier, compliance, fb, result):
++def normal_complementarity(gap, multiplier, compliance, fb, result, inv_scale=0.01):
+     """Physical-force increment: result=(F,K,phi,w,c,d), before projection."""
+     a = cutlass.Float32(0.0)
+     b = cutlass.Float32(compliance)
+@@ -57,7 +93,7 @@
+         if gap <= scaled:
+             a = 1.0
+             b = 0.0
+-    d = cutlass.Float32(1.01 * b + 0.01 * a * a * compliance)
++    d = cutlass.Float32((1.0+inv_scale) * b + inv_scale * a * a * compliance)
+     result[0] = multiplier + phi / d
+     result[1] = a / d
+     result[2] = phi
+@@ -87,10 +123,10 @@
+ 
+ 
+ @cute.jit
+-def radial_tangent_response(normal, slip, history, compliance, friction, force, curvature, normal_force, fb, predictor=None):
++def radial_tangent_response(normal, slip, history, compliance, friction, force, curvature, normal_force, fb, predictor=None, inv_scale=0.01):
+     """Freeze the selected radial complementarity law in physical-force coordinates."""
+     basis, prior = tangent_history(normal, history)
+-    tangent_from_frame(basis, slip, prior, compliance, friction, force, curvature, normal_force, fb, predictor)
++    tangent_from_frame(basis, slip, prior, compliance, friction, force, curvature, normal_force, fb, predictor, inv_scale)
+ 
+ 
+ @cute.jit
+@@ -106,7 +142,7 @@
+ 
+ 
+ @cute.jit
+-def tangent_from_frame(basis, slip, prior, compliance, friction, force, curvature, normal_force, fb, predictor=None):
++def tangent_from_frame(basis, slip, prior, compliance, friction, force, curvature, normal_force, fb, predictor=None, inv_scale=0.01):
+     ft = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+     gt = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+     fn = max(normal_force, 0.0)
+@@ -162,14 +198,14 @@
+                 # Tiny retained forces can make e overflow although F,K are
+                 # finite. den=0 uses the same continuous 1/e -> 0 limit.
+                 inverse_e = den/numerator
+-                scaled_d = 1.01+0.01*compliance[j]*inverse_e
++                scaled_d = (1.0+inv_scale)+inv_scale*compliance[j]*inverse_e
+                 kappa = inverse_e/scaled_d
+-                f = ((0.01+0.01*compliance[j]*inverse_e)/scaled_d)*ft[j]-kappa*gt[j]
++                f = ((inv_scale+inv_scale*compliance[j]*inverse_e)/scaled_d)*ft[j]-kappa*gt[j]
+             else:
+                 e = cutlass.Float32(0.0)
+                 if den != 0:
+                     e = numerator/den
+-                d = 1.01*e+0.01*compliance[j]
++                d = (1.0+inv_scale)*e+inv_scale*compliance[j]
+                 if d > 0:
+                     kappa = 1.0/d
+                     f = ft[j]-(gt[j]+e*ft[j])/d
+@@ -225,14 +261,14 @@
+ 
+ 
+ @cute.jit
+-def normal_response(depth, old, compliance, form, soft_width):
++def normal_response(depth, old, compliance, form, soft_width, inv_scale=0.01):
+     normal_force = cutlass.Float32(0.0)
+     normal_stiffness = cutlass.Float32(0.0)
+     if compliance > 0:
+         row = cute.make_rmem_tensor(cute.make_layout((6,)), cutlass.Float32)
+-        rho = cutlass.Float32(0.01) * compliance
++        rho = cutlass.Float32(inv_scale) * compliance
+         shift = min(soft_width, rho * old)
+-        normal_complementarity(-depth + shift, old, compliance, form == 2, row)
++        normal_complementarity(-depth + shift, old, compliance, form == 2, row, inv_scale)
+         normal_force, normal_stiffness = row[0], row[1]
+         if soft_width > 0.0:
+             limit = soft_width / rho
+@@ -251,13 +287,13 @@
+ 
+ @cute.jit
+ def projected_force(normal, slip, multiplier, depth, friction, force,
+-                    form, compliance, tangent_compliance, curvature=None, soft_width=0.0, predictor=None):
++                    form, compliance, tangent_compliance, curvature=None, soft_width=0.0, predictor=None, inv_scale=0.01):
+     incoming = max(dot(multiplier, normal), 0.0)
+-    fn, normal_stiffness = normal_response(depth, incoming, compliance, abs(form), soft_width)
++    fn, normal_stiffness = normal_response(depth, incoming, compliance, abs(form), soft_width, inv_scale)
+     h = cute.make_rmem_tensor(cute.make_layout((3,3)), cutlass.Float32)
+     tf = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+     radial_tangent_response(normal, slip, multiplier, tangent_compliance, friction, tf, h,
+-                            incoming if form < 0 else fn, abs(form) == 2, predictor)
++                            incoming if form < 0 else fn, abs(form) == 2, predictor, inv_scale)
+     for k in cutlass.range_constexpr(3):
+         force[k] = normal[k]*fn+tf[k]
+         if cutlass.const_expr(curvature is not None):
+--- a/src/enjade/contact/contact_area.py
++++ b/src/enjade/contact/contact_area.py
+@@ -470,7 +470,7 @@
+         history_packet[7] = 1.0
+     else:
+         copy_packet(history_packet.iterator, element_ptr(State, world, slot, 0))
+-    mu = cutlass.Float32(Settings[world, 2])
++    mu = contact_response.mesh_mu(I, world, ids, weights, Settings[world, 2])
+     eta = cutlass.Float32(Settings[world, 3])
+     history, old, weighted_old = local_arrays(3)
+     for k in cutlass.range_constexpr(3):
+@@ -645,7 +645,7 @@
+ 
+ 
+ @cute.jit
+-def _evaluate_response_values(x, data, state, episode, result, form, compliance, tangent_compliance, width, predictor):
++def _evaluate_response_values(x, data, state, episode, result, form, compliance, tangent_compliance, width, predictor, inv_scale):
+     slip, normal, lam, fc = local_arrays(4, (3,), cutlass.Float32)
+     for k in cutlass.range_constexpr(3):
+         slip[k] = x[k] - data[k]
+@@ -656,7 +656,7 @@
+     eta = data[13]
+     hessian = cute.make_rmem_tensor(cute.make_layout((3,3)), cutlass.Float32)
+     _, ns = projected_force(
+-        normal, slip, lam, depth, mu, fc, form, compliance, tangent_compliance, hessian, width, predictor
++        normal, slip, lam, depth, mu, fc, form, compliance, tangent_compliance, hessian, width, predictor, inv_scale
+     )
+     active = dot(fc, normal) > 0
+     for k in cutlass.range_constexpr(3):
+@@ -812,7 +812,7 @@
+                 _evaluate_response_values(
+                     x, data, state, cutlass.Float32(arg_history_state[world, slot, 7]), response,
+                     cutlass.Int32(arg_integration_integers[world, Field.contact_normal_form]), area * compliance, st,
+-                    mesh_soft_contact_width(arg_integration_integers, world, ids, weights), raw)
++                    mesh_soft_contact_width(arg_integration_integers, world, ids, weights), raw, contact_response.fb_inverse(arg_integration_integers, world))
+                 response.store(response.load() * area)
+             elif not cute.math.isfinite(compliance) or compliance < 0:
+                 cute.arch.atomic_or(element_ptr(arg_assembly_data_diagnostic, world, 0), cutlass.Int32(2))
+--- a/src/enjade/solver/vertex_kernels.py
++++ b/src/enjade/solver/vertex_kernels.py
+@@ -166,7 +166,7 @@
+                     cutlass.Int32(active[plane, vertex, world]) != 0,
+                     prediction == 1,
+                     (
+-                        cutlass.Float32(table[world, plane, 8]),
++                        response.plane_mu(arg_integration_integers, world, vertex, table[world, plane, 8]),
+                         cutlass.Float32(table[world, plane, 10]),
+                         cutlass.Float32(table[world, plane, 12]),
+                         cutlass.Float32(table[world, plane, 13]),
+--- a/src/enjade/assembly/bsr/runtime.py
++++ b/src/enjade/assembly/bsr/runtime.py
+@@ -13,7 +13,7 @@
+ from cutlass.utils import SmemAllocator
+ 
+ from enjade.aot.declarations import variants
+-from enjade.contact.response import plane_width, plane_predictor, projected_force
++from enjade.contact.response import fb_inverse, plane_mu, plane_width, plane_predictor, projected_force
+ from enjade.common.fields import Field
+ from enjade.common.math import (
+     cofactor,
+@@ -1106,10 +1106,10 @@
+                 st[j] = area*cutlass.Float32(plane_tangent[plane,vertex,j,0]) if plane_tangent is not None else 0.0
+             fn, ns = projected_force(
+                 normal, slip, lam, depth,
+-                cutlass.Float32(plane_table[0, plane, 8]), fc,
++                plane_mu(integers, 0, vertex, plane_table[0, plane, 8]), fc,
+                 cutlass.Int32(integers[0, Field.contact_normal_form]),
+                 area * cutlass.Float32(plane_compliance[plane, vertex, 0]) if plane_compliance is not None else 0.0,
+-                st, hessian, plane_width(integers, 0, vertex), plane_predictor(plane_state, plane, vertex, 0),
++                st, hessian, plane_width(integers, 0, vertex), plane_predictor(plane_state, plane, vertex, 0), fb_inverse(integers, 0),
+             )
+             active = fn > 0
+             force[0] += area * (
+--- a/src/enjade/contact/recovery.py
++++ b/src/enjade/contact/recovery.py
+@@ -9,7 +9,7 @@
+ from enjade.contact.views import contact_layout
+ from enjade.common.math import dot, sym_index
+ from enjade.common.views import local_arrays
+-from enjade.contact.response import plane_width, plane_predictor, plane_boundary, affine_point_jacobian, projected_force, project_recovered_force
++from enjade.contact.response import fb_inverse, plane_mu, plane_width, plane_predictor, plane_boundary, affine_point_jacobian, projected_force, project_recovered_force
+ from enjade.contact.geometry import mesh_witness, plane_witness
+ 
+ CONFIGS = ((0, False), (6, False), (6, True), (12, False), (12, True))
+@@ -110,7 +110,7 @@
+                 _point_step(w, v, point, material, dofs, step, integers, soft, displacement, body_mode, body_trial, body_basis)
+                 slip.store(point.load() - previous.load())
+ 
+-                mu = cutlass.Float32(plane_table[w, p, 8])
++                mu = plane_mu(integers, w, v, plane_table[w, p, 8])
+                 depth = (plane_boundary(plane_table, w, p, v, soft) + cutlass.Float32(scalars[w, cutlass.Int32(integers[w, Field.collision_thickness]) + v])) - dot(normal, point)
+                 area = cutlass.Float32(1.0)
+                 if integers[w, Field.contact_area_enabled] != 0:
+@@ -121,7 +121,7 @@
+                     st[j] = area * cutlass.Float32(plane_tangent[p,v,j,w])
+                 fn, ns = projected_force(normal, slip, lam, depth, mu, force,
+                                          integers[w, Field.contact_normal_form],
+-                                         area * plane_compliance[p, v, w], st, hessian, plane_width(integers, w, v), plane_predictor(plane_state, p, v, w))
++                                         area * plane_compliance[p, v, w], st, hessian, plane_width(integers, w, v), plane_predictor(plane_state, p, v, w), fb_inverse(integers, w))
+                 eta = plane_table[w, p, 9] if fn > 0 and ns < 0 else cutlass.Float32(0)
+                 nd = dot(normal, step)
+                 for k in cutlass.range_constexpr(3):

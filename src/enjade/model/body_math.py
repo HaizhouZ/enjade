@@ -112,6 +112,14 @@ def inverse6(H, inv, valid):
 @cute.jit
 def pair_ownership(I, ids, result):
     result[0], result[1] = 0, 1
+    # Bit 0 is the free-DOF flag. Bit 1 marks a prescribed deforming collider.
+    # Keep cloth–collider contact while omitting constraints with no free side.
+    flags = I[Field.particle_flags]
+    prescribed = cutlass.Boolean(True)
+    for h in cutlass.range_constexpr(4):
+        prescribed = prescribed and (I[flags + ids[h]] & 2 != 0)
+    if prescribed:
+        result[0] = 1
     if I[Field.collision_vertex_mask] != 0:
         for h in cutlass.range_constexpr(4):
             if I[I[Field.collision_vertex_mask] + ids[h]] == 0:

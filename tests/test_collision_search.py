@@ -330,3 +330,33 @@ def test_small_tree_grow():
                     )
                     assert np.array_equal(sizes.numpy(), s2.numpy())
                     q.copy_(q.numpy() + delta.numpy()[:, :, :3].reshape(-1, 3))
+
+
+def test_hybrid_anchor_initializes_incremental_leaf_bounds():
+    """Final spatial binding must not redirect the next frame's anchor refit."""
+    from unittest.mock import patch
+
+    from enjade.model.scene import cloth
+
+    model = cloth(9, pinned=False, ground=False)
+    model.contact.self_contact = True
+    trees = []
+    init = SearchTreeAlgo.__init__
+
+    def record(tree, *args, **kwargs):
+        init(tree, *args, **kwargs)
+        if kwargs.get("tree_kernels") is None:
+            trees.append(tree)
+
+    with patch.object(SearchTreeAlgo, "__init__", record):
+        sim = Simulation(model, cfg=SimulationCfg(dt=1 / 60, sweeps=2), cache_capacity=8192)
+    owner = sim._solvers[0]
+    assert owner.final_accept is not None and len(trees) == 2
+    # Unchanged VT and EE leaves retain their frame-start projections on grow.
+    for tree in trees:
+        tree.Dop.fill_(float("nan"))
+    owner.begin_frame()
+    for tree in trees:
+        bounds = tree.Dop.numpy()
+        assert np.isfinite(bounds).all()
+        assert (bounds[..., 0] <= bounds[..., 1]).all()

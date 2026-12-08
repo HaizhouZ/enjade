@@ -756,7 +756,7 @@ class DualStateSolve:
         else:
             self.finish_outer(accept)
 
-    def bind_anchor_search(self, reset):
+    def bind_anchor_search(self, reset, *, paged_only=False):
         """Search from the accepted anchor without advancing it to the inertial trial."""
         for stage in self.transitions[TransitionPhase.ANCHOR_BIND]:
             stage()
@@ -766,10 +766,19 @@ class DualStateSolve:
         self.dat.search_data.Sizes.zero_()
         self.integration.status[:, :2].zero_()
         if self.dat.search_builder is not None:
-            for stage in self.dat.search_builder.broad_phase[reset]:
+            builder = self.dat.search_builder
+            phases = builder.scatter_phase if paged_only else builder.broad_phase
+            for stage in phases[reset]:
                 stage()
 
-    def advance(self, sweeps):
+    def begin_frame(self):
+        self._prepare_frame()
+        if self.final_accept is None:
+            self.accept(True)
+        else:
+            self.bind_anchor_search(True)
+
+    def _prepare_frame(self):
         self._reset_predictor(True)
         if self.assembly.data.is_mpm:
             from enjade.model.mpm_step import MPMAssemblyAlgo
@@ -794,10 +803,19 @@ class DualStateSolve:
         if self.integration.positions.numel():
             self.complete.prediction_complete()
         self.integration.trial.copy_(self.integration.positions)
-        if self.final_accept is None:
-            self.accept(True)
-        else:
+
+    def begin_cloth_training_frame(self, *, search=True):
+        """Initialize the cloth frame, optionally building VT/EE coverage."""
+        if (self.assembly.data.is_mpm or self.body_transition is not None
+                or self.joint is not None or self.refinement is not None
+                or self.final_accept is not None or self.linesearch is not None):
+            raise ValueError("Direct cloth training requires the cloth-only solver with line search disabled")
+        self._prepare_frame()
+        if search:
             self.bind_anchor_search(True)
+
+    def advance(self, sweeps):
+        self.begin_frame()
         repeated = sweeps if self.final_accept is None else sweeps - 1
         if self.refinement is not None:
             for outer in range(repeated):
@@ -837,6 +855,9 @@ class DualStateSolve:
         if self.final_accept is not None:
             self.prepare_outer(int(repeated == 0))
             self.solve_outer(self.final_accept)
+        self.commit_frame()
+
+    def commit_frame(self):
         for stage in self.transitions[TransitionPhase.COMMIT]:
             stage()
         if self.joint is not None:

@@ -453,18 +453,23 @@ def _dlpack_release(managed, _is_finalizing=sys.is_finalizing):
     if _is_finalizing():
         return
     holder = ctypes.cast(managed.contents.manager_ctx, ctypes.py_object).value
-    ctypes.pythonapi.Py_DecRef(ctypes.py_object(holder))
+    _decref(holder)
 
 
-_capsule_new = ctypes.pythonapi.PyCapsule_New
-_capsule_new.restype = ctypes.py_object
-_capsule_new.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p)
-_capsule_valid = ctypes.pythonapi.PyCapsule_IsValid
-_capsule_valid.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
-_capsule_get = ctypes.pythonapi.PyCapsule_GetPointer
-_capsule_get.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
-_capsule_get.restype = ctypes.c_void_p
-
+# A shared ctypes.pythonapi attribute can be reconfigured by another
+# DLPack binding imported later. Keep private signatures for raw pointers
+# passed by the capsule destructor and retain the GIL in every call.
+_capsule_new = ctypes.PYFUNCTYPE(
+    ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p
+)(("PyCapsule_New", ctypes.pythonapi))
+_capsule_valid = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p)(
+    ("PyCapsule_IsValid", ctypes.pythonapi)
+)
+_capsule_get = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(
+    ("PyCapsule_GetPointer", ctypes.pythonapi)
+)
+_incref = ctypes.PYFUNCTYPE(None, ctypes.py_object)(("Py_IncRef", ctypes.pythonapi))
+_decref = ctypes.PYFUNCTYPE(None, ctypes.py_object)(("Py_DecRef", ctypes.pythonapi))
 
 @ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 def _dlpack_capsule_destructor(capsule, _is_finalizing=sys.is_finalizing):
@@ -496,11 +501,11 @@ class _DLPackOwner:
 
 def _dlpack_capsule(value):
     owner = _DLPackOwner(value)
-    ctypes.pythonapi.Py_IncRef(ctypes.py_object(owner))
+    _incref(owner)
     try:
         return _capsule_new(ctypes.addressof(owner.managed), b"dltensor", ctypes.cast(_dlpack_capsule_destructor, ctypes.c_void_p))
     except BaseException:
-        ctypes.pythonapi.Py_DecRef(ctypes.py_object(owner))
+        _decref(owner)
         raise
 
 

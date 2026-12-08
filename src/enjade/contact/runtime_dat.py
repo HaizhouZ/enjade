@@ -263,11 +263,15 @@ class SearchPagesAlgo(_SearchKernels):
             self._bind_search("group_prefix_offsets", 256, int(self.pages.capacity), int(self.pages.triangles)),
         )
 
-        def bind_queue(blocks, *, scan):
+        def bind_scatter(blocks):
             # The prefix pass has published the retained and new pair counts.
             # Scatter and page filtering use 128 lanes, scans use one warp.
             jobs = max(1, (blocks + 3) // 4)
-            scatter = self._bind_search("group_scatter", 128, jobs, int(self.pages.triangles))
+            return self._bind_search("group_scatter", 128, jobs, int(self.pages.triangles))
+
+        def bind_queue(blocks, *, scan):
+            jobs = max(1, (blocks + 3) // 4)
+            scatter = bind_scatter(blocks)
             select = self._bind_search("group_filter", 128, w.model.analytic_collision,
                                        jobs, int(self.pages.triangles), self.predict)
             scans = tuple(detection._bind("scan_geometry", (kind, w.model.analytic_collision),
@@ -287,9 +291,13 @@ class SearchPagesAlgo(_SearchKernels):
                                         other=self.pages.control[:, 1])
 
         broad, combined = queue(False), queue(True)
+        scatter = gpu.by_contact_count(self.pages.State[:, 2], bind_scatter,
+                                       max(1, 512 // worlds), rows_per_block=32,
+                                       other=self.pages.control[:, 1])
         tree_calls = self.bind_trees(tree_kernels)
         calls = {}
         self.broad_phase = {}
+        self.scatter_phase = {}
         for force in (False, True):
             guard.force = int(force)
             prefix = (
@@ -300,6 +308,7 @@ class SearchPagesAlgo(_SearchKernels):
                 *finish,
             )
             self.broad_phase[force] = (*prefix, broad)
+            self.scatter_phase[force] = (*prefix, scatter)
             calls[force] = (*prefix, combined)
         return calls
 

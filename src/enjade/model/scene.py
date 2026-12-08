@@ -1186,6 +1186,7 @@ class Model:
         mpm_surface_triangles=None,
         joints=None,
         collision_thickness=None,
+        omit_nonmanifold_hinges=False,
     ):
         q = array(positions, 3)
         tri, tet = array(triangles, 3, np.int32), array(tets, 4, np.int32)
@@ -1252,7 +1253,7 @@ class Model:
             tet_indices=tet,
             tet_materials=broadcast([mu, lam, kd], len(tet)),
         )
-        MeshGeometryAlgo(data).prepare(q)
+        MeshGeometryAlgo(data).prepare(q, omit_nonmanifold_hinges=omit_nonmanifold_hinges)
         data.edge_bending_properties = broadcast(bending, len(data.edge_indices))
         model = cls(q, data, array(planes, 4), contact or ContactSettings(), name)
         if bodies:

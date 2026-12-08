@@ -71,7 +71,7 @@ class MeshGeometryAlgo(Generic[MeshTensor]):
 
 
 
-    def prepare(self: MeshGeometryAlgo[np.ndarray | gpu.Tensor], q):
+    def prepare(self: MeshGeometryAlgo[np.ndarray | gpu.Tensor], q, *, omit_nonmanifold_hinges=False):
         q = tensor(q, gpu.float32)
         triangles = tensor(self.data.tri_indices, gpu.int32)
         tets = tensor(self.data.tet_indices, gpu.int32)
@@ -111,6 +111,10 @@ class MeshGeometryAlgo(Generic[MeshTensor]):
                 q.as_cute(1), error.as_cute(0), self.data.tri_indices.as_cute(1), self.data.tri_poses.as_cute(2), self.data.tri_areas.as_cute(0), self.data.edge_indices.as_cute(1), self.data.edge_rest_length.as_cute(0), self.data.edge_rest_angle.as_cute(0), self.data.tet_indices.as_cute(1), self.data.tet_poses.as_cute(2), cuda.CUstream(gpu.current_stream().cuda_stream),
             )
         status = int(error.numpy()[0])
+        if omit_nonmanifold_hinges:
+            # mesh_edge_publish already leaves the second opposite vertex unset
+            # for an ambiguous hinge. The triangles and collision edge remain.
+            status &= ~1
         for bit, message in (
             (1, "Nonmanifold surface edge"),
             (2, "Surface winding must be consistent"),
