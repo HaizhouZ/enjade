@@ -72,6 +72,8 @@ class ContactSettings:
     alpha: float = 0.95
     beta: float = 1e5
     gamma: float = 0.99
+    # TODO: Remove stiffness and its legacy penalty history after checking API compatibility.
+    # The FB force and curvature calculations do not use this value.
     stiffness: float = 1e3
     rest_exclusion: float = 0.0
     #: Contact storage capacity. Zero selects automatic sizing.
