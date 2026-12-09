@@ -178,6 +178,10 @@ def bind_final_dual(solver, model, metadata, bind, *, ratio_probe=0, final_ubt=F
 
     final = copy(solver)
     final.dat = copy(solver.dat)
+    # bind() replaces the builder's broad phase. Keep the scalar
+    # anchor refit paired with the Dop buffers used by incremental VT/EE grow.
+    # The spatial pass still shares the page arena and always refits its trees.
+    final.dat.search_builder = copy(solver.dat.search_builder)
     final.joint_acceptance = copy(solver.joint_acceptance)
     final.point_calls = ()
     final.dat.initializers = solver.dat.scalar_initializers
