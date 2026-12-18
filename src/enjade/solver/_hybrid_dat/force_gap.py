@@ -1,72 +1,57 @@
-from inspect import getclosurevars
+"""Bind the cloth-only FB variants without sharing world buffers."""
+
+from functools import lru_cache
+from types import SimpleNamespace
+
 from cutlass.cute.runtime import load_module
-from enjade.common import runtime as gpu
+
+from enjade.aot.cloth_fb_inventory import NAMES, verify_cloth_fb_inventory
+from enjade.aot.dispatch import artifact_directory, runtime_library
 
 
-def physical_gap(s, plane_library):
-    complete = s.complete
-    plane = s.plane.data.table
-    assert plane.shape[1]==1 and s.outer_finish_call is None
-    radius_plane = plane[0,0,3:4]
-    geometric_plane = plane[0,0,7:8]
+def cloth_fb_kernels():
+    directory = artifact_directory("hybrid_dat").resolve()
+    architecture = runtime_library().manifest["architecture"]
+    manifest = verify_cloth_fb_inventory(directory, architecture)
+    signatures = tuple(manifest["kernels"][name]["sha256"] for name in NAMES)
+    return _load_kernels(directory, architecture, signatures)
+
+
+@lru_cache(maxsize=1)
+def _load_kernels(directory, architecture, signatures):
+    # Looking up a CuTe export creates a fresh function with its own CUDA library.
+    # Retain both modules and their decoded exports across worlds and resets.
+    contact = load_module(str(directory / "any.so"))
+    recovery = load_module(str(directory / "recovery.so"))
+    return SimpleNamespace(
+        modules=(contact, recovery),
+        prediction=contact["prediction"],
+        outer=contact["outer"],
+        predict_planes=contact["predict_planes"],
+        response_publish_fused=contact["response_publish_fused"],
+        response_birth=contact["response_birth"],
+        planes=recovery["planes"],
+    )
+
+
+def bind_cloth_plane(assembly, plane):
+    """Use the original radius during assembly and the physical surface elsewhere."""
+    plane_radius = plane[0, 0, 3:4]
+    geometric_plane = plane[0, 0, 7:8]
+
     def use_surface():
-        radius_plane.copy_(geometric_plane)
-    build, predict = complete.prediction
-    complete.prediction = build, use_surface, predict
-    module = load_module(str(plane_library))
-    for attr,key in [('prediction_complete','prediction'),('anchor_complete','outer')]:
-        old = getattr(complete,attr)
-        new = gpu.BoundLaunch(module[key],*old._arguments)
-        setattr(complete,attr,new)
-        if key=='outer':
-            assert old in s.dual_calls
-            s.dual_calls = tuple(new if x is old else x for x in s.dual_calls)
-    # Only the two geometry publication stages consume the replacement settings.
-    # Admission, candidate search and DAT retain the original settings tensor.
-    settings = s.integration.settings
-    assert abs(settings[0,0].item()-.0005)<1.e-10
-    force = settings.clone()
-    force[0,0:1].zero_()
-    old_arg, new_arg = settings.as_cute(1),force.as_cute(1)
-    calls = []
-    for schedule in s.refresh_calls:
-        stages=list(schedule)
-        for i in (3,5):
-            bound=getclosurevars(stages[i]).nonlocals['bound']
-            args=list(bound._arguments)
-            args[args.index(old_arg)] = new_arg
-            stages[i]=gpu.BoundLaunch(bound._function,*args)
-        calls.append(tuple(stages))
-    s.refresh_calls=tuple(calls)
-    return module,force
+        plane_radius.copy_(geometric_plane)
 
-
-def cloth_fb_gap(s, directory):
-    module, settings = physical_gap(s, directory / "any.so")
-    build, reset, predict = s.complete.prediction
-    s.complete.prediction = build, reset, gpu.BoundLaunch(module["predict_planes"], *predict._arguments)
-    schedules = []
-    for schedule in s.refresh_calls:
-        stages = list(schedule)
-        for i, key in ((3, "response_publish_fused"), (5, "response_birth")):
-            stages[i] = gpu.BoundLaunch(module[key], *stages[i]._arguments)
-        schedules.append(tuple(stages))
-    s.refresh_calls = tuple(schedules)
-
-    plane_radius = s.plane.data.table[0, 0, 3:4]
     def cloth_plane(call):
         def assemble(*args):
             plane_radius.fill_(0.0005)
             call(*args)
             plane_radius.fill_(0.0)
-        return assemble
-    for name in ("call_material", "call_contact"):
-        if hasattr(s.assembly, name):
-            setattr(s.assembly, name, cloth_plane(getattr(s.assembly, name)))
 
-    recovery = load_module(str(directory / "recovery.so"))
-    calls = list(s.contact_recovery.calls)
-    bound = getclosurevars(calls[-1]).nonlocals["bound"]
-    calls[-1] = gpu.BoundLaunch(recovery["planes"], *bound._arguments)
-    s.contact_recovery.calls = tuple(calls)
-    return module, settings, recovery
+        return assemble
+
+    for name in ("call_material", "call_contact"):
+        if hasattr(assembly, name):
+            setattr(assembly, name, cloth_plane(getattr(assembly, name)))
+
+    return use_surface

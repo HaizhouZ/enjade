@@ -230,6 +230,28 @@ def test_dat_prepare():
         _check_dat_prepare(worlds)
 
 
+def test_dat_prefix_multiworld_replay():
+    # Carry across warp and block boundaries, including a partial last tile.
+    for n in (1, 31, 32, 33, 127, 128, 129, 1027, 2047, 2048, 2049, 15953, 32769):
+        counts = gpu.zeros((3, n), dtype=gpu.int32)
+        offsets = gpu.zeros((3, n + 1), dtype=gpu.int32)
+        points = gpu.zeros((3, n))
+        launch = gpu.BoundLaunch(
+            programs().contact.dat_refine.prefix,
+            counts.as_cute(1), offsets.as_cute(1), points.as_cute(1),
+        )
+        graph = gpu.Graph()
+        with graph.capture():
+            launch()
+        rows = np.arange(3 * n, dtype=np.int32).reshape(3, n) % 17
+        for values in (rows, np.zeros_like(rows), rows[::-1].copy()):
+            counts.copy_(values)
+            graph.replay()
+            expected = np.zeros((3, n + 1), np.int32)
+            expected[:, 1:] = np.cumsum(values, axis=1)
+            np.testing.assert_array_equal(offsets.numpy(), expected)
+
+
 def test_dat_gather():
     worlds, owners = 3, 13  # 13 leaves a partially occupied four-warp block.
     counts_row = np.array([0, 1, 31, 32, 33, 65, 0, 1, 31, 32, 33, 65, 1], dtype=np.int32)

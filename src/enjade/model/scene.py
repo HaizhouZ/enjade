@@ -937,7 +937,6 @@ class Model:
             arange,
             concatenate,
             tensor,
-            validate_array,
             validate_into,
         )
 
@@ -1064,7 +1063,8 @@ class Model:
 
         if self.bodies:
             for rows in (self.surface_triangles, self.surface_edges[:, 2:]):
-                validate_array(tensor(rows, gpu.int32), lower=0, upper=n - 1)
+                if len(rows):
+                    validate_into(tensor(rows, gpu.int32), error, lower=0, upper=n - 1)
         _validate_shell_thickness(data.tri_indices, data.tet_indices, data.collision_thickness,
                                   n, validation, True, compute_max=True)
         metadata = validation.numpy()

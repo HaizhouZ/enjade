@@ -1,0 +1,129 @@
+"""Whole-primitive final DAT bounds independent of the surface triangulation."""
+
+from types import SimpleNamespace
+
+import cutlass
+import numpy as np
+import pytest
+
+from enjade.common import runtime as gpu
+from enjade.contact.dat_joint import bind_program
+from enjade.model.primitive import Primitive
+from enjade.solver._hybrid_dat.analytic import (
+    ROWS_PER_SHAPE,
+    _motion_shapes,
+    pack_spatial,
+)
+from enjade.solver.runtime import SolverComparison, SolverSettings
+
+
+def test_primitive_motion_scope():
+    with pytest.raises(ValueError, match="spatial"):
+        SolverSettings(
+            hybrid_dat_coordinates="unit",
+            comparison=SolverComparison(analytic_motion_bounds=True, analytic_scalar_final=True),
+        )
+    body = SimpleNamespace(
+        primitives=[Primitive.capsule(0.1, 0.5), Primitive.sphere(0.1)],
+        collision_surface=[],
+        convex_parts=[],
+        points=[[0, 0, 0.6]],
+    )
+    model = SimpleNamespace(bodies=[body])
+    shapes, owners = _motion_shapes(model)
+    assert owners == [0, 0]
+    np.testing.assert_allclose(np.array(shapes)[:, 4:], [[0, 0, 0.5], [0, 0, 0]])
+    body.points = [[0.2, 0, 0]]
+    with pytest.raises(ValueError, match="outside"):
+        _motion_shapes(model)
+
+
+def motion_inequalities(dx, modes, half_axis):
+    q = gpu.tensor(np.zeros(12, np.float32))
+    shape = gpu.tensor(np.array([0.0, 0.0, 0.0, 0.125, *half_axis], np.float64))
+    owner = gpu.zeros(1, dtype="int32")
+    scratch = gpu.zeros(1, dtype="float64")
+    owners = gpu.empty(2 * ROWS_PER_SHAPE, dtype="int32")
+    vals = gpu.empty(14 * ROWS_PER_SHAPE, dtype="float64")
+    bounds = gpu.empty(ROWS_PER_SHAPE, dtype="float64")
+    trial = np.zeros(12, np.float32)
+    trial[0] = dx
+    trial[3:] = modes.sum(0).T.ravel()
+    kernel = bind_program(
+        pack_spatial,
+        q,
+        gpu.tensor(trial),
+        gpu.tensor(modes.ravel()),
+        scratch,
+        owner,
+        owner,
+        scratch,
+        scratch,
+        owners,
+        vals,
+        bounds,
+        cutlass.Int32(0),
+        cutlass.Int32(0),
+        cutlass.Int32(ROWS_PER_SHAPE),
+        shape,
+        owner,
+        cutlass.Int32(ROWS_PER_SHAPE),
+        blocks=1,
+    )
+    kernel()
+    A = vals.numpy().reshape(14, ROWS_PER_SHAPE).T
+    h = bounds.numpy()
+    assert not A[:, 7:].any()
+    A = A[:, :7]
+    return A, h
+
+
+@pytest.mark.parametrize("half_axis", [[0, 0, 0], [0, 0.24, 0.32]])
+def test_support_rows(half_axis):
+    # A rotation about +z makes the x displacement depend on the entire y extent.
+    # Include both signs, a stationary axis and a trial that reverses inside the solid.
+    modes = np.zeros((4, 3, 3))
+    modes[2, 0, 1] = -1
+    modes[2, 1, 0] = 1
+    for dx in (-1.0, 0.05, 1.0):
+        A, h = motion_inequalities(dx, modes, half_axis)
+        # Uniform scaling is always feasible.
+        assert np.all(A @ np.ones(7) <= h + 1e-12)
+        assert (h >= 0).all()
+        if abs(dx) == 1:
+            # Tight translation/rotation limit at the cap, including its radius.
+            extent = abs(half_axis[1]) + 0.125
+            x = np.ones(7)
+            x[0] = extent
+            assert np.all(A @ x <= h + 1e-12)
+            x[0] -= 0.01
+            assert (A @ x > h).any()
+        else:
+            x = np.ones(7)
+            x[5] = 0.5
+            assert (A @ x > h).any()
+
+
+def test_cancelling_modes_keep_translation_independent():
+    # A spin and a strain cancel on the x axis. Separate radius bounds
+    # would incorrectly infer a sign change and tie x translation to rotation.
+    modes = np.zeros((4, 3, 3))
+    modes[2, 0, 1] = -1
+    modes[2, 1, 0] = 1
+    modes[3, 0, 1] = 1
+    modes[3, 1, 0] = 1
+    A, h = motion_inequalities(0.0625, modes, [0, 0.25, 0])
+    x = np.ones(7)
+    x[0] = 0.5
+    assert np.all(A @ x <= h + 1e-12)
+    # Unequal spin and strain now reverse the displacement at one end.
+    x[5] = 0.0
+    assert (A @ x > h).any()
+
+
+def test_crossing_motion_does_not_constrain_zero_translation():
+    modes = np.zeros((4, 3, 3))
+    modes[2, 0, 1] = -1
+    modes[2, 1, 0] = 1
+    A, h = motion_inequalities(0.0, modes, [0, 0.25, 0])
+    assert not A[:, :3].any()

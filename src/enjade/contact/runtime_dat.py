@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
-from weakref import proxy
-import cuda.bindings.driver as cuda
 from typing import TYPE_CHECKING
+from weakref import proxy
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
@@ -128,12 +127,22 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor]):
         # Rebinding reads live buffers without retaining the owner through its cached launches.
         return _bind_fields(proxy(self), dat_refine, programs().contact.dat_refine, name, options, scalars, refresh)
 
-    def bind_point_motion(self, model):
+    def bind_point_motion(self, model, *, row_storage=None):
         state, candidates = self.integration, self.candidates
         worlds, capacity, _ = candidates.Geometry.shape
         ns = model.soft_vertex_count
         heads = gpu.empty((worlds, ns), dtype="int32", device=state.displacement.device)
-        links = gpu.empty((worlds, capacity, 4), dtype="int32", device=state.displacement.device)
+        # Projection follows the last gather or joint commit. Both scratch
+        # arrays are dead here, and the next solve rebuilds every live row.
+        # Incidence clears heads and writes every reachable link on each use.
+        slots = 4 * worlds * capacity
+        if self.refinement_rounds:
+            links = self.Entries.view(worlds, capacity, 4)
+        elif row_storage is not None and row_storage.numel() >= slots:
+            links = row_storage[:slots].view("int32").view(worlds, capacity, 4)
+        else:
+            links = gpu.empty((worlds, capacity, 4), dtype="int32", device=state.displacement.device,
+                              sparse=capacity >= 1 << 18)
         return (gpu.BoundLaunch(programs().contact.point_dat.project,
             candidates.I.as_cute(1), candidates.Geometry.as_cute(2), self.plane_data.table.as_cute(2),
             heads.as_cute(1), links.as_cute(2), state.displacement[:, :ns, :].as_cute(2),
@@ -167,7 +176,7 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor]):
                     gather()
             return sweep
 
-        dispatch = gpu.by_contact_count(self.candidates.ActiveCount, schedule, self.jobs)
+        dispatch = gpu.by_contact_count(self.candidates.ActiveCount, schedule, self.jobs, grid=self.search_data.world.contact_grid)
         return bind("initialize_refinement"), dispatch
 
     def advance(self, reset):
@@ -185,11 +194,13 @@ class _SearchKernels:
     def kernels(self):
         return programs().contact.dat_search
 
-    def _bind_search(self, name, *args):
+    def _bind_search(self, name, *args, refresh=True, kernels=None):
         from enjade.contact import dat_search
 
         n = len(getattr(dat_search, name).aot_choices[0])
-        return _bind_fields(self, dat_search, self.kernels, name, args[:n], args[n:], True)
+        if kernels is None:
+            kernels = self.kernels
+        return _bind_fields(self, dat_search, kernels, name, args[:n], args[n:], refresh)
 
 
 class SearchPagesAlgo(_SearchKernels):
@@ -208,8 +219,11 @@ class SearchPagesAlgo(_SearchKernels):
         self.history = history
         w, worlds = (data.world, data.worlds)
         self.curved = bool(w.model.bodies) or point_dat
+        # The native mesh scheduler reads (dx, dy, dz, bend) even for
+        # linear ACCD. Keep bend zero without enabling curved motion.
+        packed = self.curved or w.contact_schedule is not None
         self.pages.search_delta = gpu.zeros(
-            (worlds, w.n, 10 if w.model.analytic_collision else 4 if self.curved else 3)
+            (worlds, w.n, 10 if w.model.analytic_collision else 4 if packed else 3)
         )
         self.pages.search_motion = gpu.zeros((worlds, w.n))
         self.pages.cache_motion = gpu.zeros_like(self.pages.search_motion)
@@ -231,31 +245,39 @@ class SearchPagesAlgo(_SearchKernels):
         self.pages.node_dirty = gpu.zeros(
             (worlds, sum((spec[1] for spec in w.tree_specs))), dtype=gpu.int32
         )
-        data.query_rows = gpu.empty((worlds, capacity, 2), dtype=gpu.int32)
+        data.query_rows = gpu.empty((worlds, capacity, 2), dtype=gpu.int32, sparse=capacity >= 1 << 18)
         data.query_sizes = gpu.zeros((worlds,), dtype=gpu.int32)
 
-    def bind_trees(self, tree_kernels=None):
+    def bind_trees(self, *, terminal):
         data = self.pages
         w = data.world
         tree_calls = {force: [] for force in (False, True)}
+        trees = []
         node_offset = 0
         for index, (_, nodes, _) in enumerate(w.tree_specs):
-            tree = SearchTreeAlgo(data, index, node_offset, integration=self.integration,
-                                  curved=self.curved, tree_kernels=tree_kernels)
-            for force in (False, True):
-                tree_calls[force].extend(tree.calls[force])
-            tree.calls = {}
+            tree = SearchTreeAlgo(data, index, node_offset, integration=self.integration)
+            forced, incremental = tree.bind(self.curved, terminal=terminal)
+            tree_calls[True].extend(forced)
+            tree_calls[False].extend(incremental)
+            trees.append((tree, forced))
             node_offset += nodes
-        return tree_calls
+        return tree_calls, trees
 
-    def bind(self, detection, *, tree_kernels=None):
+    def bind(self, detection, *, terminal=False):
         """Complete search with fused candidate detection and first acceptance."""
         w, worlds = (self.pages.world, self.pages.worlds)
-        jobs = max(
-            (w.n + 127) // 128,
-            min((self.pages.capacity + 127) // 128, max(1, 128 // worlds)),
-            1,
-        )
+        # One warp commits a primary primitive. Page filtering uses
+        # 128-thread blocks, geometry scans use one warp per block.
+        if w.contact_grid:
+            jobs = w.contact_grid
+            queue_blocks = 4 * jobs
+        else:
+            jobs = max(
+                (w.n + 127) // 128,
+                min((self.pages.capacity + 127) // 128, max(1, 128 // worlds)),
+                1,
+            )
+            queue_blocks = max(1, 512 // worlds)
         guard = SearchCoverageAlgo(self.pages, self.integration, self.history, self.body)
         commit = self._bind_search("group_commit", 128, jobs, int(self.pages.triangles))
         finish = (
@@ -269,44 +291,93 @@ class SearchPagesAlgo(_SearchKernels):
             jobs = max(1, (blocks + 3) // 4)
             return self._bind_search("group_scatter", 128, jobs, int(self.pages.triangles))
 
-        def bind_queue(blocks, *, scan):
+        def geometry_scans(blocks):
+            return tuple(
+                detection._bind(
+                    "scan_geometry", (kind, w.model.analytic_collision), detection.predict, blocks, refresh=True
+                )
+                for kind in (0, 1)
+            )
+
+        def bind_queue(blocks, *, scan, cached=False):
             jobs = max(1, (blocks + 3) // 4)
-            scatter = bind_scatter(blocks)
-            select = self._bind_search("group_filter", 128, w.model.analytic_collision,
-                                       jobs, int(self.pages.triangles), self.predict)
-            scans = tuple(detection._bind("scan_geometry", (kind, w.model.analytic_collision),
-                                          detection.predict, blocks, refresh=True)
-                          for kind in (0, 1)) if scan else ()
+            scatter = None if cached else bind_scatter(blocks)
+            select = self._bind_search(
+                "group_filter", 128, w.model.analytic_collision, jobs, int(self.pages.triangles), self.predict
+            )
+            scans = geometry_scans(blocks) if scan else ()
 
             def run():
-                scatter()
+                if scatter is not None:
+                    scatter()
                 select()
                 for launch in scans:
                     launch()
+
             return run
 
-        def queue(scan):
-            return gpu.by_contact_count(self.pages.State[:, 2], lambda n: bind_queue(n, scan=scan),
-                                        max(1, 512 // worlds), rows_per_block=32,
-                                        other=self.pages.control[:, 1])
-
-        broad, combined = queue(False), queue(True)
-        scatter = gpu.by_contact_count(self.pages.State[:, 2], bind_scatter,
-                                       max(1, 512 // worlds), rows_per_block=32,
-                                       other=self.pages.control[:, 1])
-        tree_calls = self.bind_trees(tree_kernels)
-        calls = {}
-        self.broad_phase = {}
-        self.scatter_phase = {}
-        for force in (False, True):
-            guard.force = int(force)
-            prefix = (
-                guard._bind_search("dat_guard_tiles", 256, self.curved, w.model.analytic_collision, float(self.pages.slack), guard.force, guard.dynamic_radius),
-                guard._bind_search("coverage_publish", guard.force, guard.prepared),
-                commit,
-                *tree_calls[force],
-                *finish,
+        def queue(*, scan):
+            return gpu.by_contact_count(
+                self.pages.State[:, 2],
+                lambda n: bind_queue(n, scan=scan),
+                queue_blocks,
+                rows_per_block=32,
+                other=self.pages.control[:, 1],
+                grid=w.contact_grid,
             )
+
+        tree_calls, passes = self.bind_trees(terminal=terminal)
+
+        def guard_tiles(forced):
+            return guard._bind_search("dat_guard_tiles", 256, self.curved, w.model.analytic_collision,
+                                      float(self.pages.slack), int(forced), guard.dynamic_radius)
+
+        def publish(forced):
+            return guard._bind_search("coverage_publish", int(forced), guard.prepared)
+
+        def rebuild(forced):
+            return (commit, *tree_calls[forced], *finish)
+
+        schedule = w.contact_schedule
+        if schedule is not None and terminal:
+            # Terminal search publishes its own queues. Only an audit needs
+            # the reference scatter/filter path to produce a second set.
+            reference = queue(scan=False) if schedule.audit else None
+            forced = schedule.forced(passes, rebuild(True), reference, spatial=True)
+            scans = geometry_scans(min(512, queue_blocks))
+            return {True: (guard_tiles(True), publish(True), *forced, *scans)}
+
+        broad = queue(scan=False)
+        combined = queue(scan=True)
+        scatter = gpu.by_contact_count(self.pages.State[:, 2], bind_scatter,
+                                       queue_blocks, rows_per_block=32,
+                                       other=self.pages.control[:, 1], grid=w.contact_grid)
+        if schedule is not None:
+            forced = schedule.forced(passes, rebuild(True), broad, spatial=False)
+            initial = (guard_tiles(True), publish(True))
+            check = guard_tiles(False)
+            refresh = rebuild(False)
+            incremental = (check, schedule.incremental(guard, refresh))
+            # Global CCD consumes the broad queue without the DAT geometry scan.
+            # The paged consumer stops before selection in both generations.
+            self.broad_phase = {True: (*initial, *forced), False: (*incremental, broad)}
+            self.scatter_phase = {True: (*initial, schedule.stages["anchor"], scatter),
+                                  False: (*incremental, scatter)}
+            schedule.page_grids = schedule.budget.page_grids(w)
+            if schedule.page_grids is None:
+                update = (*incremental, combined)
+            else:
+                # Page reuse skips scatter. The coverage publisher clears
+                # the output heads before either cached queue is filtered.
+                cached = tuple(bind_queue(4 * n, scan=True, cached=True) for n in schedule.page_grids)
+                update = (check, schedule.incremental(guard, refresh, queues=(*cached, combined)))
+            return {False: update, True: (*initial, schedule.stages["anchor"], combined)}
+
+        # General DAT and analytic contacts can request arbitrary reset/scan
+        # combinations. Mesh Hybrid DAT above has a fixed phase order.
+        self.broad_phase, self.scatter_phase, calls = {}, {}, {}
+        for force in (False, True):
+            prefix = (guard_tiles(force), publish(force), *rebuild(force))
             self.broad_phase[force] = (*prefix, broad)
             self.scatter_phase[force] = (*prefix, scatter)
             calls[force] = (*prefix, combined)
@@ -319,7 +390,6 @@ class SearchCoverageAlgo(_SearchKernels):
     integration: IntegrationData[gpu.Tensor]
     history: ContactHistoryData[gpu.Tensor] | None = None
     body: RigidBodyStateData | None = None
-    force: int = 0
     dynamic_radius: int = 1
     prepared: int = 0
 
@@ -327,103 +397,165 @@ class SearchCoverageAlgo(_SearchKernels):
 class SearchTreeAlgo(_SearchKernels):
     predict = 0
 
-    def __init__(self, data, index, node_offset, *, integration, curved, tree_kernels=None):
-        if tree_kernels is not None:
-            self.kernels = tree_kernels
+    def __init__(self, data, index, node_offset, *, integration):
         self.data = data
+        self.index = index
         self.integration = integration
-        w, worlds = data.world, data.worlds
-        kind, nodes, lengths = w.tree_specs[index]
+        self.node_offset = node_offset
+        worlds = data.worlds
+        self.kind, nodes, lengths = data.world.tree_specs[index]
         tree, refits = data.trees[index]
         self.Tree = tree.view(worlds, nodes, 4)
         self.Leaf = refits[0].view(worlds, lengths[0])
-        self.Parents = gpu.full((worlds, nodes), -1, dtype=gpu.int32)
-        self._native_parents()
-        data.bounds[index][:, :, 0].fill_(float("inf"))
-        data.bounds[index][:, :, 1].fill_(-float("inf"))
         self.Dop = gpu.empty((worlds, lengths[0], 6, 2))
-        small = (1 << (nodes - 1).bit_length()) * 28 <= gpu.device_properties(
-            integration.positions.device
-        ).shared_memory_per_block
-        levels = None
-        level_ranges = None
-        if small:
-            levels = gpu.cat([ids.reshape(worlds, -1) for ids in refits], dim=1).contiguous()
-            level_ranges = gpu.tensor(
-                [(count, sum(lengths[:level])) for level, count in enumerate(lengths)],
-                dtype=gpu.int32,
-            )
         self.Bounds = data.bounds[index]
-        self.node_offset = node_offset
+        self.Bounds[:, :, 0].fill_(float("inf"))
+        self.Bounds[:, :, 1].fill_(-float("inf"))
         self.QueryPlan = data.query_plans[index]
         self.Wide = data.wide_trees[index]
-        self.Levels = levels
-        self.LevelRanges = level_ranges
-        grow = (
-            self._bind_search("query_grow_small", kind, curved, w.model.analytic_collision, node_offset, data.slack)
-            if small
-            else self._bind_search("query_grow_warp", kind, 128, curved, w.model.analytic_collision, node_offset, data.slack)
-        )
-        query_count = w.n if kind == 0 else len(w.model.collision_surfaces()[1])
+
+    def bind(self, curved, *, terminal):
+        """Return the full refit and the optional incremental pass in launch order."""
+        data = self.data
+        w, worlds = data.world, data.worlds
+        refits = data.trees[self.index][1]
+        lengths = w.tree_specs[self.index][2]
+        schedule = w.contact_schedule
+        analytic = w.model.analytic_collision
+        # The spatial LP uses box support for leaf bounds and queries only.
+        # Internal nodes and pair filters retain the common DAT kernels.
+        geometry = programs().solver._hybrid_dat.search if terminal else self.kernels
+        refit = self._bind_full_refit(refits, lengths, curved, analytic, geometry)
+        query_count = w.n if self.kind == 0 else len(w.model.collision_surfaces()[1])
+        queries = ()
+        if query_count:
+            query = self._bind_search(
+                "group_query",
+                self.kind,
+                curved,
+                analytic,
+                query_count,
+                self.node_offset,
+                data.slack,
+                self.predict,
+                kernels=geometry,
+            )
+            queries = (query,)
         jobs = max(1, (query_count + 127) // 128)
         if w.n <= 1024:
             jobs = max(jobs, min((data.capacity + 127) // 128, max(1, 128 // worlds)))
-        analytic, bind = w.model.analytic_collision, self._bind_search
+        grid = w.contact_grid
+        if grid and schedule is not None and not terminal:
+            grid = schedule.budget.filter_grid(grid)
+        select = gpu.by_contact_count(
+            data.query_sizes,
+            lambda count: self._bind_search(
+                "group_pair_filter", self.kind, 128, analytic, count, data.slack, data.triangles, self.predict
+            ),
+            min(512, max(jobs, (data.capacity + 127) // 128)),
+            grid=grid,
+        )
+        forced = (refit, *queries, select)
+        # The terminal spatial pass always refits, including the audit reference.
+        if terminal:
+            return forced, ()
+        grow = self._bind_growth(refits, lengths, curved, analytic)
+        if queries and schedule is not None:
+            queries = (schedule.incremental_query(self, queries[0]),)
+        return forced, (grow, *queries, select)
+
+    def _bind_growth(self, refits, lengths, curved, analytic):
+        worlds, nodes = self.Tree.shape[:2]
+        schedule = self.data.world.contact_schedule
+        small = (1 << (nodes - 1).bit_length()) * 28 <= gpu.device_properties(
+            self.integration.positions.device
+        ).shared_memory_per_block
+        use_leaves = schedule is not None and not schedule.audit
+        # Both warp launchers take a parent table. Only full growth walks it.
+        if not small or use_leaves:
+            self.Parents = gpu.full((worlds, nodes), -1, dtype=gpu.int32)
+            self.kernels.parents(
+                self.Parents.as_cute(1), self.Tree.as_cute(2), gpu.current_stream().native_handle
+            )
+        tail = (curved, analytic, self.node_offset, self.data.slack)
+        if small:
+            self.Levels, self.LevelRanges = self._pack_levels(refits, lengths)
+            full = self._bind_search("query_grow_small", self.kind, *tail)
+        else:
+            full = self._bind_search("query_grow_warp", self.kind, 128, *tail)
+        if not use_leaves:
+            return full
+        leaves = self._bind_search("query_grow_leaves", self.kind, 128, *tail)
+
+        def grow():
+            (leaves if schedule.anchor_grid else full)()
+
+        return grow
+
+    def _pack_levels(self, refits, lengths):
+        # Refit orders are immutable. The same BVH backs anchor, terminal
+        # and replicated worlds. Keep only a preparation-scoped lookup.
+        cache = self.data.world.preparation.refit_levels
+        key = (self.data.worlds, tuple(refits))
+        if key in cache:
+            return cache[key]
+        levels = gpu.cat([ids.view(self.data.worlds, -1) for ids in refits], dim=1)
+        ranges = []
+        offset = 0
+        for count in lengths:
+            ranges.append((count, offset))
+            offset += count
+        cache[key] = levels, gpu.tensor(ranges, dtype=gpu.int32)
+        return cache[key]
+
+    def _bind_full_refit(self, refits, lengths, curved, analytic, geometry):
         # Only the contiguous suffix of narrow parent levels fits one CTA.
         split = len(lengths)
         while split > 1 and lengths[split - 1] <= 128:
             split -= 1
-        self.top = None
+        top = None
         if len(lengths) - split >= 2:
-            self.top = (
-                gpu.cat([ids.view(worlds, -1) for ids in refits[split:]], dim=1),
-                gpu.tensor([(lengths[i], sum(lengths[split:i]))
-                            for i in range(split, len(lengths))], dtype=gpu.int32),
-            )
+            top = self._pack_levels(refits[split:], lengths[split:])
         else:
             split = len(lengths)
-        refit_levels = [(self.kernels.refit(kind, level == 0, 128, curved, analytic),
-                         ids.view(worlds, lengths[level]).as_cute(1))
-                        for level, ids in enumerate(refits[:split])]
-        refit = self._bind_refits(refit_levels, self.predict, self.top)
-        query_calls = []
-        if query_count:
-            query_calls.append(bind("group_query", kind, curved, analytic, query_count,
-                                    node_offset, data.slack, self.predict))
-        query_calls.append(gpu.by_contact_count(data.query_sizes, lambda count: bind(
-            "group_pair_filter", kind, 128, analytic, count, data.slack, data.triangles, self.predict),
-            min(512, max(jobs, (data.capacity + 127) // 128))))
-        self.calls = {False: (grow, *query_calls), True: (refit, *query_calls)}
+        levels = [
+            (
+                (geometry if level == 0 else self.kernels).refit(self.kind, level == 0, 128, curved, analytic),
+                ids.view(self.data.worlds, lengths[level]).as_cute(1),
+            )
+            for level, ids in enumerate(refits[:split])
+        ]
+        if self.data.world.contact_schedule is not None:
+            self.refit_leaves = self._bind_refits(levels[:1])
+        return self._bind_refits(levels, top)
 
-
-    def _native_parents(self):
-        self.kernels.parents(
-            self.Parents.as_cute(1),
-            self.Tree.as_cute(2),
-            cuda.CUstream(gpu.current_stream().cuda_stream),
-        )
-
-    def _bind_refits(self, levels, predict, top=None):
+    def _bind_refits(self, levels, top=None):
         @lru_cache(maxsize=1)
         def bind(*buffers):
             shared = tensor_views(*buffers)
-            calls = tuple(gpu.BoundLaunch(kernel, level, *shared, predict)
-                          for kernel, level in levels)
+            calls = tuple(gpu.BoundLaunch(kernel, level, *shared, self.predict) for kernel, level in levels)
             if top is not None:
-                calls += (gpu.BoundLaunch(self.kernels.refit_top, *tensor_views(self.Bounds, self.Tree, *top)),)
+                calls += (
+                    gpu.BoundLaunch(self.kernels.refit_top, *tensor_views(self.Bounds, self.Tree, *top)),
+                )
             return calls
 
         def launches():
-            return bind(self.Bounds, self.Dop, self.Tree, self.data.query_sizes,
-                        self.data.search_delta, self.integration.integers,
-                        self.integration.positions, self.integration.scalars)
+            return bind(
+                self.Bounds,
+                self.Dop,
+                self.Tree,
+                self.data.query_sizes,
+                self.data.search_delta,
+                self.integration.integers,
+                self.integration.positions,
+                self.integration.scalars,
+            )
 
         launches()
+
         def refit():
             for launch in launches():
                 launch()
-        return refit
 
-    def _native_refit(self, kind, leaf, tile, curved, analytic, arg_level, predict):
-        kernel = self.kernels.refit(kind, leaf, tile, curved, analytic)
-        self._bind_refits(((kernel, arg_level.as_cute(1)),), predict)()
+        return refit

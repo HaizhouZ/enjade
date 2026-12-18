@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+
 import numpy as np
 import cuda.bindings.driver as cuda
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 
-if TYPE_CHECKING:
-    pass
 
 class JointTrajectory:
     sampled: bool = False
@@ -143,6 +141,12 @@ class IndependentJointTrajectories:
     def __init__(self, trajectories):
         self.trajectories = tuple(trajectories)
 
+    def bind_world(self, simulation, index, clock):
+        batches = simulation.runtime_batches
+        if len(batches) != len(self.trajectories) or batches[index].size != 1:
+            raise ValueError("Expected one joint trajectory per independent world")
+        return self.trajectories[index]._bind_batches(simulation, clock, (batches[index],))
+
     def bind(self, simulation, clock):
         batches = simulation.runtime_batches
         if len(batches) != len(self.trajectories) or any(b.size != 1 for b in batches):
@@ -171,8 +175,11 @@ class KinematicJointTrajectory:
         self.stages = []
 
     def bind(self, simulation, clock):
+        return self._bind_batches(simulation, clock, simulation.runtime_batches)
+
+    def _bind_batches(self, simulation, clock, batches):
         self.stages = []
-        for batch in simulation.runtime_batches:
+        for batch in batches:
             body = batch.rigid_data
             if body is None or batch.joint_data is None:
                 raise ValueError("Kinematic trajectory requires articulated bodies")

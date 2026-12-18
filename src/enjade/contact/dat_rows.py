@@ -620,12 +620,23 @@ def enter(q, cost, output, status, state, capacity, tolerance, handle):
     rows, n = q.mixed_count[0], q.points
     packed = status[2] == 0 and rows >= 0 and rows <= capacity
     corner, passes = False, cutlass.Int32(0)
-    if packed and n <= 4096 and rows <= 1024:
+    if packed and rows == 0:
+        # The upper corner maximizes the nonnegative objective on an empty LP.
+        bad = cutlass.Boolean(False)
+        for j in cutlass.range(t, n, cute.arch.block_dim()[0]):
+            value = q.caps[j]
+            bad = bad or not (value >= 0. and cute.math.isfinite(value) and cost[j] >= 0. and cute.math.isfinite(cost[j]))
+            output[j] = value
+        failed = block_any(bad)
+        if t == 0 and failed:
+            cute.arch.atomic_or(status.iterator + 2, cutlass.Int32(32))
+        corner = True
+    elif packed and n <= 4096 and rows <= 1024:
         corner, passes = eliminate_upper_corner(rows, n, q.owner_bases, q.soft, q.bound, q.caps,
                                                 cost, output, tolerance, capacity, leader, parent,
                                                 upper, gain, bias)
     if t == 0:
-        native = rows < 4096 and not (0 < rows and rows <= 1024 and n <= 4096)
+        native = packed and rows < 4096 and not (rows <= 1024 and n <= 4096)
         decision = cutlass.Int32(0)  # working_set
         if corner:
             decision = 2  # certified
@@ -906,8 +917,10 @@ def component_width(n):
 
 def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, bind):
     """Bind full, restricted and direct solves to the same device-side admission graph."""
+    import numpy as np
+
     from enjade.common import runtime as gpu
-    from enjade.solver._hybrid_dat.bounded_admission import Admission
+    from enjade.solver._hybrid_dat.bounded_admission import Admission, AdmissionGraph
     from . import dat_simplex as lp
 
     i32, i64 = cutlass.Int32, cutlass.Int64
@@ -927,51 +940,52 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
     def dp(count):
         return alloc(count, "float64")
 
-    packed, precise = source.clone(), dp(nv)
-    state, stats, temporary = gpu.zeros(5, dtype="int32"), gpu.zeros(6, dtype="int32"), gpu.zeros(3, dtype="int32")
-    selected, missing, step, error, gate_stats = (alloc(k) for k in (1, 1, 1, 1, 3))
-    gate_stats.zero_()
-    keep, ids, pairs = alloc(cap, "uint8"), alloc(cap), alloc(2 * cap)
-    subset_owners, subset_values, subset_rhs = alloc(2 * small), dp(14 * small), dp(small)
-    pattern, subset_mask = alloc(cap, "uint32"), alloc(small, "uint32")
-    seed, epoch, wide, position = alloc(n + 10), alloc(nv), alloc(15 * nv), alloc(capacity)
-    position.fill_(-1)
-    cache = lp.BasisCache(epoch, *(alloc(nv) for _ in range(4)), dp(nv), dp(nv), dp(64 * nv),
-                          step, None, gpu.zeros(6, dtype="int32"), wide, dp(256 * nv), position)
+    # The large-row screen and iterative working set cannot run below
+    # 4096 rows. In that case the full solver reads the source directly.
+    large = capacity >= 4096
+    can_direct = n > 4096 or capacity > 1024
+    # enqueue_large refreshes the entire packed buffer before its first use.
+    packed = gpu.empty_like(source) if large else source
+    precise = dp(nv)
+    state, stats = gpu.zeros(5, dtype="int32"), gpu.zeros(6, dtype="int32")
     pricing = lp.PricingWorkspace(dp(16 * 64), dp(16 * 128), alloc(16 * 128), alloc(16), alloc(16))
     work = lp.Work(alloc(5), alloc(lp.N), alloc(32), dp(32), dp(32 * 20))
     mapping, x = alloc(nv), fp(nv)
-    words = (max(capacity, small) + 31) // 32
+    row_bound = max(capacity, small) if large else capacity
+    words = (row_bound + 31) // 32
     compact, masks = lp.Compact(alloc(words), alloc(1)), alloc(words, "uint32")
-    backing = dp(2 * lp.N * lp.N)
+    # The direct solver touches only a prefix of the worst-case LP workspace.
+    backing = gpu.empty(lp.workspace_words(nv, row_bound), dtype="float64", sparse=row_bound >= 1 << 18)
+    buffers.append(backing)
     full = lp.Input(owners, values, rhs, packed, live, i32(n), precise, None)
-    subset = lp.Input(subset_owners, subset_values, subset_rhs, packed, selected, i32(n), precise, subset_mask)
     direct = full._replace(caps=source)
     common = work, mapping, x, compact, masks, backing
-    streams = [gpu.Stream() for _ in range(9)]
-    route = bind(dat_dispatch_entry, direct, source[n+9:], unit, status, state, 256 if n <= 4096 else 1,
+    # Sibling conditionals close before the next capture begins.
+    # Only nested bodies require distinct streams.
+    outer, retry = gpu.Stream(), gpu.Stream()
+    route = bind(dat_dispatch_entry, direct, source[nv:], unit, status, state, 256,
                  i32(capacity), tol, conditional=True)
-    gates = {tag: bind(state_gate, state, i32(int(tag)), blocks=1, threads=1, conditional=True) for tag in Admission}
-    screen = bind(dat_screen_and_certify_batch, live, owners, values, rhs, source,
-                  source[n+9:], packed, alloc(n), alloc(n), alloc(n, "uint64"), fp(n),
-                  unit, state, i32(n), i32(256), tol, 0 < n <= 1024)
-    prepare = bind(dat_prepare_batch, full, *common, i64(values.numel()), cache, pricing, i32(256), state)
 
-    def bind_solve(q, basis, result, flags, counters, index):
+    def bind_gate(tag):
+        return bind(state_gate, state, i32(int(tag)), blocks=1, threads=1, conditional=True)
+
+    def bind_core(q, basis, flags, counters):
         size = i64(q.soft.numel())
-        # Only the direct route is bounded by the dispatcher's row cutoff.
-        # Keep the full grid for working sets, retries and full preparation.
-        front_blocks = Groups // 4 if q is direct else Groups
-        front = bind(lp.subset_front, q, *common, unit, flags, counters, tol,
-                     result, basis, pricing, blocks=front_blocks, threads=Width, cooperative=True, conditional=True)
-        finish = bind(full_prepare, q, *common, size, basis, pricing,
-                      blocks=Groups, threads=Width, cooperative=True)
         components = bind(lp.dat_solve_prepared, q, *common, size, basis, pricing, unit, flags, counters, tol)
 
         def price(blocks):
             return bind(lp.price_grid, q, work, compact, x, mapping, masks, backing, basis, i32(blocks))
 
         pricing_pass = gpu.by_contact_count(compact.kept, price, Groups // 2 if basis is None else Groups)
+        return components, pricing_pass
+
+    def bind_solve(q, basis, result, flags, counters, stream):
+        size = i64(q.soft.numel())
+        components, pricing_pass = bind_core(q, basis, flags, counters)
+        front = bind(lp.subset_front, q, *common, unit, flags, counters, tol,
+                     result, basis, pricing, blocks=Groups, threads=Width, cooperative=True, conditional=True)
+        finish = bind(full_prepare, q, *common, size, basis, pricing,
+                      blocks=Groups, threads=Width, cooperative=True)
         publish = bind(lp.certify_and_publish, q, work, x, unit, flags, counters, tol)
 
         def solve():
@@ -980,44 +994,87 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
             publish()
 
         def run():
-            with gpu.conditional(gpu.ConditionalMode.IF, streams[index], front):
+            with gpu.conditional(gpu.ConditionalMode.IF, stream, front):
                 finish()
                 solve()
         return run, solve
 
-    full_solve, prepared = bind_solve(full, cache, None, status, stats, 6)
-    subset_solve, _ = bind_solve(subset, cache._replace(original_rows=ids), seed, temporary,
-                                 gpu.zeros(6, dtype="int32"), 7)
-    direct_solve, _ = bind_solve(direct, None, None, status, stats, 8)
-    inverse, sigma, dual, degree, grad, prediction, lookahead = (fp(k) for k in (cap, cap, cap, n, n, n, n))
-    scale, endpoint = dp(cap), dp(cap)
-    predict = bind(predict_face, owners, values, rhs, live, packed, packed[n+9:], degree, grad,
-                   prediction, lookahead, pattern, scale, endpoint, inverse, sigma, dual, i32(n), 16)
-    select = bind(live_select, owners, values, rhs, unit, packed, precise, live, step, error,
-                  keep, pattern, scale, endpoint, dual, prediction, alloc(n, "uint64"), alloc(cap, "uint64"),
-                  missing, ids, selected, pairs, subset_owners, subset_values, subset_rhs, subset_mask,
-                  seed, alloc(512), i32(n), i32(small), i32(64), tol, component_width(n))
-    check = [bind(live_gate, live, i32(cap), error, step, missing, temporary[2:], selected,
-                  i32(small), gate_stats, op, conditional=True) for op in range(3)]
+    full_solve, prepared = bind_solve(full, lp.COLD_BASIS, None, status, stats, retry)
 
-    def start():
-        step.fill_(1)
-        epoch.zero_()
-        wide.zero_()
+    def bind_large():
+        phase, gate, nested = gpu.Stream(), gpu.Stream(), gpu.Stream()
+        screen_rows = bind_gate(Admission.SCREEN_ROWS)
+        measure_groups = bind_gate(Admission.MEASURE_GROUPS)
+        full_batch = bind_gate(Admission.FULL_BATCH)
+        working_set = bind_gate(Admission.WORKING_SET)
+        temporary = gpu.zeros(3, dtype="int32")
+        screen = bind(dat_screen_and_certify_batch, live, owners, values, rhs, source,
+                      source[nv:], packed, alloc(n), alloc(n), alloc(n, "uint64"), fp(n),
+                      unit, state, i32(n), i32(256), tol, 0 < n <= 1024)
+        prepare = bind(dat_prepare_batch, full, *common, i64(values.numel()), lp.COLD_BASIS, pricing, i32(256), state)
 
-    def enqueue():
-        branch = gpu.ConditionalMode.IF
-        with gpu.conditional(branch, streams[0], route):
+        # input_gate admits the iterative working set only up to cap rows.
+        # Beyond that prefix its scratch can borrow coefficient storage. The
+        # full and direct solves never access these tensors, even on fallback.
+        # Keep the common workspace and all gate operands independent.
+        offset = lp.TERMS * cap
+
+        def scratch(count, dtype="int32"):
+            nonlocal offset
+            # Round to a whole number of FP64 words and preserve alignment.
+            words = (count * np.dtype(dtype).itemsize + 255) // 256 * 32
+            if offset + words > values.numel():
+                return alloc(count, dtype)
+            start = offset
+            offset += words
+            return values[start:offset].view(dtype)[:count]
+
+        selected, missing, step, error, gate_stats = (alloc(k) for k in (1, 1, 1, 1, 3))
+        gate_stats.zero_()
+        keep, ids = scratch(cap, "uint8"), scratch(cap)
+        subset_owners = scratch(2 * small)
+        subset_values, subset_rhs = scratch(lp.TERMS * small, "float64"), scratch(small, "float64")
+        pattern, subset_mask = scratch(cap, "uint32"), scratch(small, "uint32")
+        seed, epoch, wide = scratch(n + 10), scratch(nv), scratch(15 * nv)
+        position = alloc(cap)
+        position.fill_(-1)
+        cache = lp.BasisCache(epoch, *(scratch(nv) for _ in range(4)),
+                              *(scratch(k * nv, "float64") for k in (1, 1, 64)),
+                              step, ids, gpu.zeros(6, dtype="int32"), wide, scratch(256 * nv, "float64"), position)
+        subset = lp.Input(subset_owners, subset_values, subset_rhs, packed, selected, i32(n), precise, subset_mask)
+        subset_solve, _ = bind_solve(subset, cache, seed, temporary,
+                                     gpu.zeros(6, dtype="int32"), nested)
+        # The PDHG weights die before nomination, which consumes the keys
+        # before pair construction. All three phases share two words per row.
+        keys = scratch(cap, "uint64")
+        pairs = keys.view("int32")
+        weights = keys.view("float32")
+        inverse, sigma = weights[:cap], weights[cap:]
+        dual, degree, grad, prediction, lookahead = (scratch(k, "float32") for k in (cap, n, n, n, n))
+        scale, endpoint = scratch(cap, "float64"), scratch(cap, "float64")
+        predict = bind(predict_face, owners, values, rhs, live, packed, packed[nv:], degree, grad,
+                       prediction, lookahead, pattern, scale, endpoint, inverse, sigma, dual, i32(n), 16)
+        select = bind(live_select, owners, values, rhs, unit, packed, precise, live, step, error,
+                      keep, pattern, scale, endpoint, dual, prediction, scratch(n, "uint64"), keys,
+                      missing, ids, selected, pairs, subset_owners, subset_values, subset_rhs, subset_mask,
+                      seed, scratch(512), i32(n), i32(small), i32(64), tol, component_width(n))
+        admit, repeat, fallback = (
+            bind(live_gate, live, i32(cap), error, step, missing, temporary[2:], selected,
+                 i32(small), gate_stats, op, conditional=True)
+            for op in range(3)
+        )
+
+        def enqueue_large():
+            branch = gpu.ConditionalMode.IF
             packed.copy_(source)
-            with gpu.conditional(branch, streams[1], gates[Admission.SCREEN_ROWS]):
+            with gpu.conditional(branch, phase, screen_rows):
                 screen()
-            with gpu.conditional(branch, streams[1], gates[Admission.MEASURE_GROUPS]):
-                start()
+            with gpu.conditional(branch, phase, measure_groups):
                 prepare()
-            with gpu.conditional(branch, streams[1], gates[Admission.FULL_BATCH]):
+            with gpu.conditional(branch, phase, full_batch):
                 prepared()
-            with gpu.conditional(branch, streams[1], gates[Admission.WORKING_SET]):
-                with gpu.conditional(branch, streams[2], check[0]):
+            with gpu.conditional(branch, phase, working_set):
+                with gpu.conditional(branch, gate, admit):
                     epoch.zero_()
                     wide.zero_()
                     keep.zero_()
@@ -1025,27 +1082,34 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
                     temporary.zero_()
                     predict()
                     select()
-                    with gpu.conditional(gpu.ConditionalMode.WHILE, streams[3], check[1]) as handle:
+                    with gpu.conditional(gpu.ConditionalMode.WHILE, retry, repeat) as handle:
                         subset_solve()
                         select()
-                        check[1](handle)
-                with gpu.conditional(branch, streams[4], check[2]):
-                    start()
+                        repeat(handle)
+                with gpu.conditional(branch, gate, fallback):
                     full_solve()
-        with gpu.conditional(branch, streams[5], gates[Admission.NATIVE_DIRECT]):
-            direct_solve()
+        return enqueue_large
 
-    graph = gpu.Graph()
-    with graph.capture():
-        enqueue()
-    graph.admission_state = state
-    graph.enqueue_admission = enqueue
-    graph.buffers = buffers
-    graph.stats = stats
+    after_screen = bind_large() if large else full_solve
+    direct_counts = gpu.zeros(5, dtype="int32")
+    if can_direct:
+        native_direct = bind_gate(Admission.NATIVE_DIRECT)
+        direct_components, direct_price = bind_core(direct, None, status, stats)
+        direct_prepare = bind(lp.direct_prepare, direct, work, mapping, x, masks, state,
+                              blocks=Groups, threads=Width, cooperative=True)
+        direct_finish = bind(lp.direct_finish, direct, work, mapping, x, masks, unit, status,
+                             stats, tol, state, direct_counts, blocks=Groups, threads=Width,
+                             cooperative=True, conditional=True)
 
-    def solve():
-        if gpu.is_current_stream_capturing():
-            enqueue()
-        else:
-            graph.replay()
-    return graph, solve
+    def enqueue():
+        with gpu.conditional(gpu.ConditionalMode.IF, outer, route):
+            after_screen()
+        if can_direct:
+            with gpu.conditional(gpu.ConditionalMode.WHILE, outer, native_direct) as handle:
+                direct_prepare()
+                direct_components()
+                direct_price()
+                direct_finish(handle)
+
+    graph = AdmissionGraph(enqueue, state, stats, direct_counts, buffers)
+    return graph, graph.solve

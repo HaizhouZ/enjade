@@ -471,7 +471,7 @@ def _propagate_caps(caps, frozen, previous, w, lane, nq, nnz, positives, pos, ne
 
 
 @cute.jit
-def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, points_only: cutlass.Constexpr):
+def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, points_only: cutlass.Constexpr, cache=None, initial=None):
     block, w = cute.arch.block_idx()[0:2]
     enabled = cutlass.Int32(running[w]) != 0 and integration_status[w, 2] == 0
     if block == 0 and cute.arch.thread_idx()[0] == 0:
@@ -483,8 +483,11 @@ def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Sof
             caps = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64,)))
             frozen = smem.allocate_tensor(cutlass.Float32, cute.make_layout((64,)))
             reject = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1,)))
-            keys = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1 if points_only else BLOCK_THREADS,)))
-            heads = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1 if points_only else 256,)))
+            if cutlass.const_expr(cache is None):
+                keys = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1 if points_only else BLOCK_THREADS,)))
+                heads = smem.allocate_tensor(cutlass.Int32, cute.make_layout((1 if points_only else 256,)))
+            else:
+                records, limits, keys, heads = cache
             if lane < nq:
                 caps[lane] = 1.0
             if lane == 0:
@@ -499,17 +502,32 @@ def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Sof
                 up = cute.math.RoundingMode.UP
                 if lane < Rows[w]:
                     rhs = Budget[w, lane]
-                    for j in cutlass.range(nq):
-                        c = cutlass.Float32(Local[w, j, lane])
-                        if c > 0:
-                            if positives == 1:
-                                neg, b = pos, a
-                            positives += 1
-                            pos, a = j, c
-                        if c < 0:
-                            neg, b = j, -c
-                        if c != 0:
-                            nnz += 1
+                classify = cutlass.Boolean(True)
+                if cutlass.const_expr(cache is not None):
+                    classify = initial
+                if classify:
+                    if lane < Rows[w]:
+                        for j in cutlass.range(nq):
+                            c = cutlass.Float32(Local[w, j, lane])
+                            if c > 0:
+                                if positives == 1:
+                                    neg, b = pos, a
+                                positives += 1
+                                pos, a = j, c
+                            if c < 0:
+                                neg, b = j, -c
+                            if c != 0:
+                                nnz += 1
+                    if cutlass.const_expr(cache is not None):
+                        records[0] = pos | (neg << 6) | (nnz << 12) | (positives << 19)
+                        records[1] = a.bitcast(cutlass.Int32)
+                        records[2] = b.bitcast(cutlass.Int32)
+                else:
+                    if cutlass.const_expr(cache is not None):
+                        code = records[0]
+                        pos, neg = code & 63, (code >> 6) & 63
+                        nnz, positives = (code >> 12) & 127, code >> 19
+                        a, b = records[1].bitcast(cutlass.Float32), records[2].bitcast(cutlass.Float32)
                 if cutlass.const_expr(not points_only):
                     # Match reverse implications by ordered column pair. Products
                     # of the FP32 coefficients are exact in FP64.
@@ -517,31 +535,50 @@ def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Sof
                     shared = nnz == 2 and positives == 2
                     # Group both orientations by unordered column pair.
                     # Hash collisions are filtered by the full directed key.
-                    if lane < 256:
-                        heads[lane] = -1
                     lo, hi = min(pos, neg), max(pos, neg)
                     bucket = (hi * 67 + lo) & 255
                     shared_key = nq * nq + hi * nq + lo
-                    cute.arch.sync_threads()
-                    if paired or shared:
-                        key = pos * nq + neg if paired else shared_key
-                        prev = cute.arch.atomic_exch(heads.iterator + bucket, lane)
-                        # 1024 rows plus the end marker fit in eleven bits.
-                        keys[lane] = (key << 11) | (prev + 1)
-                    cute.arch.sync_threads()
+                    build = cutlass.Boolean(True)
+                    if cutlass.const_expr(cache is not None):
+                        build = initial
+                    if build:
+                        if lane < 256:
+                            heads[lane] = -1
+                        cute.arch.sync_threads()
+                        if paired or shared:
+                            key = pos * nq + neg if paired else shared_key
+                            prev = cute.arch.atomic_exch(heads.iterator + bucket, lane)
+                            # 1024 rows plus the end marker fit in eleven bits.
+                            keys[lane] = (key << 11) | (prev + 1)
+                        cute.arch.sync_threads()
                     if paired:
+                        reuse = cutlass.Boolean(False)
+                        fixed = cutlass.Boolean(False)
                         limit = cutlass.Float64(1)
-                        other = cutlass.Int32(heads[bucket])
-                        while other >= 0:
-                            entry = keys[other]
-                            match = entry >> 11
-                            if match == neg * nq + pos or match == shared_key:
-                                c = cutlass.Float64(Local[w, neg, other])
-                                d = -cutlass.Float64(Local[w, pos, other])
-                                limit = min(limit, eliminate_pair(
-                                    cutlass.Float64(a), cutlass.Float64(b), cutlass.Float64(rhs),
-                                    c, d, cutlass.Float64(Budget[w, other]), True))
-                            other = (entry & 2047) - 1
+                        if cutlass.const_expr(cache is not None):
+                            # After the first commit the RHS of joint-only rows
+                            # is exactly Bound * Scale. Mixed rows always refresh.
+                            if not initial:
+                                limit = cutlass.Float64(limits[0])
+                                reuse = limit >= 0
+                                fixed = Soft[w, lane, 0] == 0 and Soft[w, lane, 1] == 0
+                        if not reuse:
+                            limit = cutlass.Float64(1)
+                            other = cutlass.Int32(heads[bucket])
+                            while other >= 0:
+                                entry = keys[other]
+                                match = entry >> 11
+                                if match == neg * nq + pos or match == shared_key:
+                                    if cutlass.const_expr(cache is not None):
+                                        fixed = fixed and Soft[w, other, 0] == 0 and Soft[w, other, 1] == 0
+                                    c = cutlass.Float64(Local[w, neg, other])
+                                    d = -cutlass.Float64(Local[w, pos, other])
+                                    limit = min(limit, eliminate_pair(
+                                        cutlass.Float64(a), cutlass.Float64(b), cutlass.Float64(rhs),
+                                        c, d, cutlass.Float64(Budget[w, other]), True))
+                                other = (entry & 2047) - 1
+                            if cutlass.const_expr(cache is not None):
+                                limits[0] = cutlass.Float32(limit) if fixed and limit >= 0 else cutlass.Float32(-1)
                         if limit < 1:
                             cute.arch.atomic_fmin(caps.iterator + pos, max(JointPrevious[w, pos], cutlass.Float32(limit)))
                     cute.arch.sync_threads()
@@ -1545,8 +1582,98 @@ def primal_propagate(
     _primal_propagate(Basis, BasisBudget, BasisInverse, Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, save_basis, jobs, handle).launch(grid=[jobs + 1, cute.size(Local, mode=[0]), 1], block=[1024, 1, 1], stream=stream)
 
 
+@cute.kernel
+def _resident(
+    Bound: cute.Tensor,
+    Budget: cute.Tensor,
+    JointNext: cute.Tensor,
+    JointPrevious: cute.Tensor,
+    Local: cute.Tensor,
+    Raw: cute.Tensor,
+    Rows: cute.Tensor,
+    Scale: cute.Tensor,
+    Soft: cute.Tensor,
+    SoftId: cute.Tensor,
+    Work: cute.Tensor,
+    candidates_Active: cute.Tensor,
+    candidates_ActiveCount: cute.Tensor,
+    candidates_Coefficients: cute.Tensor,
+    candidates_I: cute.Tensor,
+    integration_scalars: cute.Tensor,
+    integration_status: cute.Tensor,
+    running: cute.Tensor,
+    next_running: cute.Tensor,
+    accepted_soft: cute.Tensor,
+    factors: cute.Tensor,
+    nq: cutlass.Int32,
+    jobs: cutlass.Int32,
+    integration_factors: cute.Tensor,
+    iteration_Caps: cute.Tensor,
+    passes: cutlass.Int32,
+):
+    from enjade.solver.pcg import _grid_sync
+
+    # Single-world cooperative grid. The original offer and commit arithmetic
+    # is retained, including the alternating conservative point caps.
+    mem = SmemAllocator()
+    # Classification and fixed pair limits are private to their row lane.
+    # Only the reverse index is queried by other threads.
+    records = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Int32)
+    limits = cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Float32)
+    keys = mem.allocate_tensor(cutlass.Int32, cute.make_layout((BLOCK_THREADS,)))
+    heads = mem.allocate_tensor(cutlass.Int32, cute.make_layout((256,)))
+    step = cutlass.Int32(0)
+    while step < passes and running[0] != 0 and integration_status[0, 2] == 0:
+        for phase in cutlass.range_constexpr(2):
+            old = running if phase == 0 else next_running
+            new = next_running if phase == 0 else running
+            src = accepted_soft if phase == 0 else factors
+            dst = factors if phase == 0 else accepted_soft
+            _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, old, new, src, dst, nq, jobs, False, (records, limits, keys, heads), step + phase == 0)
+            _grid_sync()
+            _commit(Bound, Budget, JointNext, JointPrevious, Raw, Rows, Scale, Soft, SoftId, Work, candidates_I, integration_factors, integration_scalars, integration_status, iteration_Caps, old, new, src, dst, nq, jobs + 1, BLOCK_THREADS)
+            _grid_sync()
+        step += 2
+
+
+@variants(())
+@cute.jit
+def resident(
+    Bound: cute.Tensor,
+    Budget: cute.Tensor,
+    JointNext: cute.Tensor,
+    JointPrevious: cute.Tensor,
+    Local: cute.Tensor,
+    Raw: cute.Tensor,
+    Rows: cute.Tensor,
+    Scale: cute.Tensor,
+    Soft: cute.Tensor,
+    SoftId: cute.Tensor,
+    Work: cute.Tensor,
+    candidates_Active: cute.Tensor,
+    candidates_ActiveCount: cute.Tensor,
+    candidates_Coefficients: cute.Tensor,
+    candidates_I: cute.Tensor,
+    integration_scalars: cute.Tensor,
+    integration_status: cute.Tensor,
+    running: cute.Tensor,
+    next_running: cute.Tensor,
+    accepted_soft: cute.Tensor,
+    factors: cute.Tensor,
+    nq: cutlass.Int32,
+    jobs: cutlass.Int32,
+    integration_factors: cute.Tensor,
+    iteration_Caps: cute.Tensor,
+    passes: cutlass.Int32,
+    stream: cuda.CUstream,
+):
+    _resident(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, integration_factors, iteration_Caps, passes).launch(
+        grid=[jobs + 1, 1, 1], block=[BLOCK_THREADS, 1, 1], cooperative=True,
+        min_blocks_per_mp=1, stream=stream)
+
+
 def aot_exports():
-    for function in (publish, maximal_path, rows, primitive, coverage, propagate, finish, primal_propagate):
+    for function in (publish, maximal_path, rows, primitive, coverage, propagate, finish, resident, primal_propagate):
         yield function, (), "model_joint_block_" + function.__name__
 
 def aot_arguments(function, choices):
@@ -1557,6 +1684,7 @@ def aot_arguments(function, choices):
         rows: (2, 2, 2, 2, 3, 4, 3, 1, 3, 3, 3, 2, 3, 3, 2, 3, 3, 2, 2, 2, 3, 3, 1, 1, 2, 2),
         primitive: (2, 2, 2, 2, 3, 4, 3, 1, 3, 3, 3, 2, 2, 2, 2, 2, 3, 3, 1, 1),
         coverage: (4, 3, 2, 3, 3, 3),
+        resident: (2, 2, 2, 2, 3, 3, 1, 3, 3, 3, 2, 2, 1, 3, 2, 2, 2, 1, 1, 2, 2, 2, 2),
         propagate: (2, 2, 2, 2, 3, 3, 1, 3, 3, 3, 2, 2, 1, 3, 2, 2, 2, 1, 1, 2, 2),
         primal_propagate: (2, 2, 3, 2, 2, 2, 2, 3, 3, 1, 3, 3, 3, 2, 2, 1, 3, 2, 2, 2, 1, 1, 2, 2),
         finish: (2, 2, 2, 2, 3, 1, 3, 3, 3, 2, 2, 2, 2, 2, 2, 1, 1, 2, 2),

@@ -48,6 +48,25 @@ int vertex_graph_launch(void *opaque, int64_t handle) {
   auto *g = static_cast<Graph *>(opaque);
   return int(g && g->executable ? cudaGraphLaunch(g->executable, stream(handle)) : cudaErrorInvalidValue);
 }
+// Capture two independent branches in the same graph, including WHILE
+// bodies. The caller forks only after a single predecessor and joins
+// before leaving the current capture scope. No replay-time events.
+int vertex_capture_tail(int64_t handle, cudaGraphNode_t *tail) {
+  cudaStreamCaptureStatus status;
+  const cudaGraphNode_t *deps = nullptr;
+  size_t count = 0;
+  auto error = cudaStreamGetCaptureInfo(stream(handle), &status, nullptr, nullptr,
+                                        &deps, nullptr, &count);
+  if (error != cudaSuccess) return int(error);
+  *tail = (status == cudaStreamCaptureStatusActive && count == 1) ? deps[0] : nullptr;
+  return 0;
+}
+
+int vertex_capture_depend(int64_t handle, cudaGraphNode_t dependency, int join) {
+  unsigned flags = join ? cudaStreamAddCaptureDependencies : cudaStreamSetCaptureDependencies;
+  return int(cudaStreamUpdateCaptureDependencies(stream(handle), &dependency, nullptr, 1, flags));
+}
+
 int vertex_conditional_handle(int64_t parent, uint64_t *out) {
   cudaStreamCaptureStatus status; cudaGraph_t graph;
   auto error = cudaStreamGetCaptureInfo(stream(parent), &status, nullptr, &graph, nullptr, nullptr, nullptr);

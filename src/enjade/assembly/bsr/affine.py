@@ -86,9 +86,9 @@ def _invert_body(owner, world, warp, lane, factor, scratch, diagnostic: cute.Ten
         cute.arch.sync_warp()
     if lane < 12:
         solution = cute.make_rmem_tensor(cute.make_ordered_layout((12,), order=(0,)), cutlass.Float32)
-        for row in cutlass.range(12):
+        for row in cutlass.range_constexpr(12):
             value = cutlass.Float32(cutlass.Float32(row == lane))
-            for k in cutlass.range(row):
+            for k in cutlass.range_constexpr(row):
                 value -= factor[warp, row, k] * solution[k]
             solution[row] = value / factor[warp, row, row]
             scratch[warp, row, lane] = solution[row]
@@ -311,18 +311,19 @@ def _complete(mode_tensor: cute.Tensor, basis_out: cute.Tensor, rhs: cute.Tensor
     model_bodies = cute.size(basis_out, mode=[1])
     block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
-    warp, lane = thread // 32, thread % 32
-    body = 4 * block + warp
-    basis = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((4, 12, 12), order=(2, 1, 0)))
-    external = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((4, 12, 12), order=(2, 1, 0)))
-    product = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((4, 12, 12), order=(2, 1, 0)))
-    force = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((4, 12), order=(1, 0)))
-    factor = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((4, 12, 12), order=(2, 1, 0)))
+    # One CTA owns the body. Reuse one shared basis and factor across all channels.
+    warp, lane = 0, thread % 32
+    body = block
+    basis = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((1, 12, 12), order=(2, 1, 0)))
+    external = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((1, 12, 12), order=(2, 1, 0)))
+    product = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((1, 12, 12), order=(2, 1, 0)))
+    force = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((1, 12), order=(1, 0)))
+    factor = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((1, 12, 12), order=(2, 1, 0)))
     if body < worlds * model_bodies:
         owner, world = body % model_bodies, body // model_bodies
         if cutlass.Int32(mode_tensor[owner]) == 0:
-            for tile in cutlass.range(5):
-                entry = 32 * tile + lane
+            for tile in cutlass.range_constexpr(1):
+                entry = thread
                 if entry < 144:
                     row, column = entry // 12, entry % 12
                     external[warp, row, column] = _accumulate_partial(
@@ -330,25 +331,25 @@ def _complete(mode_tensor: cute.Tensor, basis_out: cute.Tensor, rhs: cute.Tensor
                         ranges, partial, None, None, None
                     )
                     basis[warp, row, column] = cutlass.Float32(basis_out[world, owner, row, column])
-            if lane < 12:
+            if thread < 12:
                 force[warp, lane] = _accumulate_partial(owner, world, lane, False, True, ranges, partial, None, None, None)
-            cute.arch.sync_warp()
-            for tile in cutlass.range(5):
-                entry = 32 * tile + lane
+            cute.arch.sync_threads()
+            for tile in cutlass.range_constexpr(1):
+                entry = thread
                 if entry < 144:
                     row, column = entry // 12, entry % 12
                     value = cutlass.Float32(0.0)
                     for k in cutlass.range_constexpr(12):
                         value += external[warp, row, k] * basis[warp, k, column]
                     product[warp, row, column] = value
-            cute.arch.sync_warp()
-            if lane < 12:
+            cute.arch.sync_threads()
+            if thread < 12:
                 value = cutlass.Float32(rhs[world, owner, lane])
                 for k in cutlass.range_constexpr(12):
                     value += basis[warp, k, lane] * force[warp, k]
                 rhs[world, owner, lane] = value
-            for tile in cutlass.range(5):
-                entry = 32 * tile + lane
+            for tile in cutlass.range_constexpr(1):
+                entry = thread
                 if entry < 144:
                     row, column = entry // 12, entry % 12
                     value = cutlass.Float32(diagonal[
@@ -360,8 +361,9 @@ def _complete(mode_tensor: cute.Tensor, basis_out: cute.Tensor, rhs: cute.Tensor
                         world, owner, row // 3, column // 3, row % 3, column % 3
                     ] = value
                     factor[warp, row, column] = value
-            cute.arch.sync_warp()
-            _invert_body(owner, world, warp, lane, factor, basis, diagnostic, inverse)
+            cute.arch.sync_threads()
+            if thread < 32:
+                _invert_body(owner, world, warp, lane, factor, basis, diagnostic, inverse)
 
 
 @variants((False,), (True,))
@@ -431,7 +433,7 @@ def complete(
     stream: cuda.CUstream,
 ):
     if cute.size(basis_out, mode=[0]) > 0 and cute.size(basis_out, mode=[1]) > 0:
-        _complete(mode_tensor, basis_out, rhs, diagonal, inverse, ranges, partial, diagnostic).launch(grid=[cute.ceil_div(cute.size(basis_out, mode=[0]) * cute.size(basis_out, mode=[1]), 4), 1, 1], block=[128, 1, 1], stream=stream)
+        _complete(mode_tensor, basis_out, rhs, diagonal, inverse, ranges, partial, diagnostic).launch(grid=[cute.size(basis_out, mode=[0]) * cute.size(basis_out, mode=[1]), 1, 1], block=[160, 1, 1], stream=stream)
 
 def aot_exports():
     for function in (assemble, bulk, complete):

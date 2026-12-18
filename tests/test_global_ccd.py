@@ -7,7 +7,6 @@ from cutlass import cute
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
-from enjade.common import runtime as rt
 from enjade.common.fields import Field
 from enjade.contact.global_ccd import bind_sweeps
 
@@ -205,25 +204,25 @@ def test_separating_plane():
     F = np.r_[
         data["positions"].ravel(), np.zeros(n, np.float32), np.float32(0.85), np.float32(1), np.float32(1e-6)
     ].astype(np.float32)
-    integers, scalars = rt.tensor(I[None]), rt.tensor(F[None])
-    positions = rt.tensor(data["positions"][None])
-    anchor = rt.zeros((1, n, 12))
-    curve = rt.zeros((1, n, 5))
-    motion = rt.zeros((1, n, 12))
-    displacement = rt.zeros((1, n, 3))
-    factors = rt.ones((1, n))
-    keys = rt.zeros((1, count, 2), dtype="int32")
-    settings = rt.zeros((1, 2))
+    integers, scalars = gpu.tensor(I[None]), gpu.tensor(F[None])
+    positions = gpu.tensor(data["positions"][None])
+    anchor = gpu.zeros((1, n, 12))
+    curve = gpu.zeros((1, n, 5))
+    motion = gpu.zeros((1, n, 12))
+    displacement = gpu.zeros((1, n, 3))
+    factors = gpu.ones((1, n))
+    keys = gpu.zeros((1, count, 2), dtype="int32")
+    settings = gpu.zeros((1, 2))
     settings[:, 1] = 1e3
-    geometry = rt.zeros((1, count, 10))
-    coefficients = rt.zeros((1, count, 8))
-    status = rt.zeros((1, 3), dtype="int32")
-    active = rt.zeros((1, count), dtype="int32")
-    active_count = rt.zeros((1,), dtype="int32")
-    previous, next_ = rt.zeros((1, 2 * n)), rt.ones((1, 2 * n))
-    queue = rt.zeros((1, 1, 2), dtype="int32")
-    sizes = rt.zeros((1, 2), dtype="int32")
-    search_motion = rt.zeros((1, n))
+    geometry = gpu.zeros((1, count, 10))
+    coefficients = gpu.zeros((1, count, 8))
+    status = gpu.zeros((1, 3), dtype="int32")
+    active = gpu.zeros((1, count), dtype="int32")
+    active_count = gpu.zeros((1,), dtype="int32")
+    previous, next_ = gpu.zeros((1, 2 * n)), gpu.ones((1, 2 * n))
+    queue = gpu.zeros((1, 1, 2), dtype="int32")
+    sizes = gpu.zeros((1, 2), dtype="int32")
+    search_motion = gpu.zeros((1, n))
     scan = programs().contact.dat_refine.scan_geometry
     for kind, left, right in queue_items:
         sizes.zero_()
@@ -252,7 +251,7 @@ def test_separating_plane():
             cute.runtime.from_dlpack(search_motion).mark_layout_dynamic(leading_dim=search_motion.ndim - 1),
             0,
             1,
-            cuda.CUstream(rt.current_stream().cuda_stream),
+            cuda.CUstream(gpu.current_stream().cuda_stream),
         )
     assert not status.numpy()[:, 2].any(), status.numpy()
     assert status.numpy()[0, 0] == count
@@ -276,3 +275,101 @@ def test_separating_plane():
     new = gap(geom[:, :3].astype(float))
     assert np.sum(old < -1e-7) > 0
     assert np.all(new[geom[:, 9] == 0] >= 0), new.min()
+
+
+def test_global_ccd_interleaved_queues():
+    # Each queue has a hit past the first grid stride. VT grows forward,
+    # EE backward. The two worlds have opposite limiting primitive types.
+    count = 1024 * 64 + 1
+    header = max(v for v in vars(Field).values() if type(v) is int) + 1
+    layout = np.zeros((2, header + 11), np.int32)
+    layout[:, Field.surface_tri_indices] = header
+    layout[:, Field.surface_edge_indices] = header + 3
+    layout[:, header:] = [1, 2, 3, 0, 0, 4, 5, 0, 0, 6, 7]
+    pos = np.tile(np.array([
+        [0, 0, 1], [-1, -1, 0], [1, -1, 0], [0, 1, 0],
+        [-1, 0, 1], [1, 0, 1], [0, -1, 0], [0, 1, 0],
+    ], np.float32), (2, 1, 1))
+    delta = np.zeros_like(pos)
+    delta[:, 0, 2] = [-4, -2]
+    delta[:, 4:6, 2] = [[-2], [-4]]
+    queue = np.zeros((2, 2 * count, 2), np.int32)
+    queue[:, :count, 0] = 1  # Shared vertex, excluded.
+    queue[:, count - 1] = [0, 0]
+    queue[:, count] = [0, 1]
+    sizes = np.full((2, 2), count, np.int32)
+    args = [gpu.tensor(a) for a in (layout, np.zeros((2, 8), np.float32), pos, delta, queue, sizes)]
+    alpha, factors, bodies = gpu.ones((2, 3)), gpu.ones((2, 8)), gpu.ones((2, 1))
+    counters = gpu.zeros((2, 8), dtype="int64")
+    sweep = bind_sweeps(*args, gpu.zeros((2, 0, 8)), alpha, factors, bodies, counters, 0.0005)
+    sweep()
+    np.testing.assert_allclose(alpha.numpy(), [[0.24975, 0.4995, 1], [0.4995, 0.24975, 1]], atol=2e-7)
+    np.testing.assert_allclose(factors.numpy(), 0.24975, atol=2e-7)
+    np.testing.assert_array_equal(counters.numpy()[:, 3:6], [[1, 0, 0], [0, 1, 0]])
+
+
+def test_global_ccd_captured_mesh_search(tmp_path, monkeypatch):
+    from enjade import Simulation, SimulationCfg, SolverSettings
+    from enjade.model.scene import cloth
+    from enjade.solver.runtime import SolverComparison
+    from enjade.aot.dispatch import artifact_directory, runtime_library
+    from enjade.contact.global_ccd import _accd_entry
+
+    # Only the native ACCD entry is installed here. The two CuTe kernels
+    # must use the same selected library as the rest of the solver.
+    support = tmp_path / "artifacts"
+    support.mkdir()
+    (support / "libuipc_accd.so").symlink_to(artifact_directory().resolve() / "libuipc_accd.so")
+    (tmp_path / "pcg_artifacts").symlink_to(artifact_directory("pcg_artifacts").resolve())
+    monkeypatch.setenv("VERTEX_KERNEL_LIBRARY", str(runtime_library().directory))
+    monkeypatch.setenv("VERTEX_NATIVE_DIR", str(tmp_path))
+    _accd_entry.cache_clear()
+    model = cloth(9, size=0.4, height=0.1)
+    model.contact.capacity = 4096
+    solver = SolverSettings(inner=10, linesearch=True, hybrid_dat_coordinates=None,
+                            comparison=SolverComparison(global_ccd=True),
+                            record_dat_stats=True, audit_contact_queues=True)
+    sim = Simulation(model, num_envs=2, cache_capacity=8192, cache_slack=0.001,
+                     cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=solver))
+    run = sim.capture_run(record=4)
+    run.launch([2, 0]).result()
+    result = run.launch([2, 4]).result()
+    assert not result["error"]
+    for i, info in enumerate(sim.execution_report()):
+        assert info["anchor"]["checks"] == 4
+        assert "terminal" not in info
+        assert sim.dat_report(i)["counts"][0]["calls"] == 20
+    sim.reset()
+    assert _accd_entry.cache_info().misses == 1
+
+
+def test_accd_linear_motion_grid_search():
+    from enjade import Simulation, SimulationCfg, SolverSettings
+    from enjade.model.mesh import grid
+    from enjade.model.scene import Model
+    from enjade.solver.runtime import SolverComparison
+
+    # Move a small patch across a stationary sheet. The grid reads packed
+    # (dx, dy, dz, bend) while native traversal uses the declared strides.
+    a, fa = grid((-0.16, -0.16, 0.2), 33, 0.32, alternating=False)
+    b, fb = grid((-0.014, -0.014, 0.2016), 4, 0.03, alternating=False)
+    q = np.vstack((a.numpy(), b.numpy()))
+    model = Model.mesh(q, np.vstack((fa.numpy(), fb.numpy() + len(a))), collision_thickness=0.0005)
+    model.contact.capacity = 65536
+    solver = SolverSettings(inner=10, linesearch=True, hybrid_dat_coordinates=None,
+                            comparison=SolverComparison(global_ccd=True), audit_contact_queues=True)
+    sim = Simulation(model, cache_capacity=65536, cache_slack=0.0002,
+                     cfg=SimulationCfg(dt=1 / 120, sweeps=5, gravity=(0, 0, 0), solver=solver))
+    sim.enable_graph()
+    v = np.zeros_like(q)
+    v[len(a):, 0] = 0.1
+    v[len(a):, 2] = -0.04
+    sim.world.set_kinematics(q, v)
+    sim.step()
+    (info,) = sim.execution_report()
+    assert info["route"] == "guarded-grid"
+    for key in ("anchor_keys", "incremental_keys"):
+        assert all(n == ref > 0 and errors == 0 for n, ref, errors in info[key])
+    motion = sim.world.contact_schedule.stages["anchor"].d.search_delta.numpy()
+    assert motion.shape == (1, len(q), 4)
+    np.testing.assert_array_equal(motion[..., 3], 0.0)

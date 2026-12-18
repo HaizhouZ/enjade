@@ -7,7 +7,7 @@ import cuda.bindings.driver as cuda
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 from enjade.contact.views import element_ptr
-from enjade.aot.backend import warp_bitor
+from enjade.aot.backend import set_conditional, warp_bitor
 from enjade.aot.declarations import batched_kernel, kernel_launcher, kernel_exports, tensor_arguments, variants
 from enjade.common.device import warp_increment
 from enjade.common.math import dot
@@ -23,10 +23,11 @@ from enjade.common.fields import Field
 def _retain_row(w, e, primary, *, arg_integration_status: cute.Tensor, arg_pages_Canonical: cute.Tensor, arg_pages_Counts: cute.Tensor, arg_pages_Queue: cute.Tensor, arg_pages_Raw: cute.Tensor, arg_pages_control: cute.Tensor):
     _cap = cute.size(arg_pages_Raw, mode=[1])
     counters = leading_slice(arg_pages_control, w)
-    group_counts = leading_slice(arg_pages_Counts, w)
     row = warp_increment(counters, 1)
-    ordinal = warp_increment(group_counts, primary)
     if row < _cap:
+        # Only published rows own ordinals. On overflow, counting a discarded
+        # row creates a live canonical slot that scatter never initializes.
+        ordinal = cute.arch.atomic_add(element_ptr(arg_pages_Counts, w, primary), cutlass.Int32(1))
         for k in cutlass.range_constexpr(4):
             arg_pages_Raw[w, row, k] = cutlass.Int32(arg_pages_Canonical[w, e, k])
         arg_pages_Queue[w, row, 0] = primary
@@ -75,7 +76,7 @@ def _separated(kind, values, axis, scale, radius, slack):
 
 
 @cute.jit
-def _filter(world, kind: cutlass.Constexpr, left, right, analytic: cutlass.Constexpr, slack: cutlass.Float32, triangles: cutlass.Int32, predict: cutlass.Int32, *, arg_data_Counts: cute.Tensor, arg_data_Queue: cute.Tensor, arg_data_Raw: cute.Tensor, arg_data_cache_motion: cute.Tensor, arg_data_control: cute.Tensor, arg_data_rest: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor):
+def _filter(world, kind: cutlass.Constexpr, left, right, analytic: cutlass.Constexpr, slack: cutlass.Float32, triangles: cutlass.Int32, predict: cutlass.Int32, motion, *, arg_data_Counts: cute.Tensor, arg_data_Queue: cute.Tensor, arg_data_Raw: cute.Tensor, arg_data_cache_motion: cute.Tensor, arg_data_control: cute.Tensor, arg_data_rest: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor):
     integers = leading_slice(arg_integration_integers, world)
     scalars = leading_slice(arg_integration_scalars, world)
     positions = leading_slice(arg_integration_positions, world)
@@ -93,6 +94,8 @@ def _filter(world, kind: cutlass.Constexpr, left, right, analytic: cutlass.Const
     weights, = local_arrays(1, (4,))
     axis, = local_arrays(1)
     distance, = local_arrays(1, (1,))
+    values, = local_arrays(1, (4,))
+    scale = cutlass.Float32(1)
     eps = scalars[integers[Field.dat_eps]]
     if valid != 0 and ownership[1] != 0 and settings[8] > 0:
         for h in cutlass.range_constexpr(4):
@@ -117,8 +120,6 @@ def _filter(world, kind: cutlass.Constexpr, left, right, analytic: cutlass.Const
             pair_geometry(kind, x, weights, axis, distance, eps)
         for k in cutlass.range_constexpr(3):
             axis[k] = axis[k] if cute.math.isfinite(axis[k]) else 0.0
-        values, = local_arrays(1, (4,))
-        scale = cutlass.Float32(1)
         for h in cutlass.range_constexpr(4):
             values[h] = 0.0
             for k in cutlass.range_constexpr(3):
@@ -129,12 +130,23 @@ def _filter(world, kind: cutlass.Constexpr, left, right, analytic: cutlass.Const
     if valid != 0:
         row = warp_increment(leading_slice(arg_data_control, world), 1)
         if row < cute.size(arg_data_Raw, mode=[1]):
-            primary = (right if kind == 0 else triangles + left)
-            arg_data_Raw[world, row, 3] = (left if kind == 0 else right)
-            arg_data_Queue[world, row, 0] = primary
-            arg_data_Queue[world, row, 1] = cute.arch.atomic_add(element_ptr(arg_data_Counts, world, primary), cutlass.Int32(1))
-            for k in cutlass.range_constexpr(3):
-                arg_data_Raw[world, row, k] = (cutlass.Float32(axis[k])).bitcast(cutlass.Int32)
+            if cutlass.const_expr(motion is not None):
+                # Terminal Hybrid DAT consumes this queue once. Test both radii
+                # against the same separating axis without materializing pages.
+                live = local_pair_radius(kind, left, right, integers, motion, world,
+                                         cutlass.Float32(settings[1]), analytic=analytic)
+                if not _separated(kind, values, axis, scale, live, 0.0):
+                    off = warp_increment(leading_slice(arg_data_Counts, world), kind)
+                    dest = off if kind == 0 else cute.size(arg_data_Raw, mode=[1]) - 1 - off
+                    arg_data_Queue[world, dest, 0] = left
+                    arg_data_Queue[world, dest, 1] = right
+            else:
+                primary = (right if kind == 0 else triangles + left)
+                arg_data_Raw[world, row, 3] = (left if kind == 0 else right)
+                arg_data_Queue[world, row, 0] = primary
+                arg_data_Queue[world, row, 1] = cute.arch.atomic_add(element_ptr(arg_data_Counts, world, primary), cutlass.Int32(1))
+                for k in cutlass.range_constexpr(3):
+                    arg_data_Raw[world, row, k] = (cutlass.Float32(axis[k])).bitcast(cutlass.Int32)
         else:
             cute.arch.atomic_or(element_ptr(count, 2), cutlass.Int32(5))
 
@@ -413,72 +425,46 @@ def _group_filter(tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_inte
     w = cute.arch.block_idx()[1]
     I = leading_slice(arg_integration_integers, w)
     counter = leading_slice(arg_pages_Sizes, w)
-    points = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((tile // 16, 3, 3), order=(2, 1, 0)))
     t = cute.arch.thread_idx()[0]
     if bx == 0 and t == 0:
         arg_pages_control[w, 1] = arg_pages_State[w, 2]
     pages = arg_pages_State[w, 1]
-    for base in cutlass.range(bx * (tile // 16), pages, jobs * (tile // 16)):
-        page = base + t
-        if t < tile // 16 and page < pages:
-            if arg_pages_Pages[w, page, 2] > 0:
-                p = arg_pages_Pages[w, page, 1]
-                for h in cutlass.range_constexpr(3):
-                    if p < triangles or h < 2:
-                        v = _primary_vertex(I, p, triangles, h)
-                        for k in cutlass.range_constexpr(3):
-                            points[t, h, k] = Q[w, v, k]
-        cute.arch.sync_threads()
-        g = t // 16
-        page = base + g
-        if page < pages:
-            if t % 16 < arg_pages_Pages[w, page, 2]:
-                p = arg_pages_Pages[w, page, 1]
-                e = page * 16 + t % 16
-                secondary = arg_pages_Canonical[w, e, 3]
-                kind, left, right = _page_pair(p, secondary, triangles)
-                axis, = local_arrays(1, (3,), cutlass.Float32)
-                values, = local_arrays(1, (4,), cutlass.Float32)
-                scale = cutlass.Float32(1.0)
+    # Each half warp traverses one 16-row page. Common primary
+    # coordinates are broadcast by the warp loads, without a CTA barrier.
+    for page in cutlass.range(bx * (tile // 16) + t // 16, pages, jobs * (tile // 16)):
+        if t % 16 < arg_pages_Pages[w, page, 2]:
+            p = arg_pages_Pages[w, page, 1]
+            e = page * 16 + t % 16
+            secondary = arg_pages_Canonical[w, e, 3]
+            kind, left, right = _page_pair(p, secondary, triangles)
+            axis, = local_arrays(1, (3,), cutlass.Float32)
+            values, = local_arrays(1, (4,), cutlass.Float32)
+            scale = cutlass.Float32(1.0)
+            for k in cutlass.range_constexpr(3):
+                raw_axis = (arg_pages_Canonical[w, e, k]).bitcast(cutlass.Float32)
+                axis[k] = (raw_axis if abs(raw_axis) < cutlass.Float32(float("inf")) else 0.0)
+            ids, = local_arrays(1, (4,), cutlass.Int32)
+            mesh_ids(I, kind, left, right, ids)
+            for h in cutlass.range_constexpr(4):
+                values[h] = 0.0
                 for k in cutlass.range_constexpr(3):
-                    raw_axis = (arg_pages_Canonical[w, e, k]).bitcast(cutlass.Float32)
-                    axis[k] = (raw_axis if abs(raw_axis) < cutlass.Float32(float("inf")) else 0.0)
-                for h in cutlass.range_constexpr(4):
-                    values[h] = 0.0
-                    for k in cutlass.range_constexpr(3):
-                        coord = cutlass.Float32(0.0)
-                        if kind == 0:
-                            if h == 0:
-                                coord = cutlass.Float32(Q[w, secondary, k])
-                            else:
-                                coord = points[g, h - 1, k]
-                        else:
-                            if h < 2:
-                                coord = points[g, h, k]
-                            else:
-                                secondary_vertex = cutlass.Int32(I[
-                                    cutlass.Int32(I[Field.surface_edge_indices])
-                                    + 4 * secondary
-                                    + h
-                                ])
-                                coord = cutlass.Float32(Q[w, secondary_vertex, k])
-                        values[h] += coord * cutlass.Float32(axis[k])
-                        scale = max(scale, abs(coord))
-                radius = local_pair_radius(kind, left, right, I, arg_pages_search_motion, w,
-                                           arg_integration_settings[w, 1], analytic=analytic)
-                if predict != 0 or not _separated(kind, values, axis, scale, radius, 0.0):
-                    index = warp_increment(counter, kind)
-                    target = (index if kind == 0 else _cap - 1 - index)
-                    arg_pages_Queue[w, target, 0] = left
-                    arg_pages_Queue[w, target, 1] = right
+                    coord = cutlass.Float32(Q[w, ids[h], k])
+                    values[h] += coord * cutlass.Float32(axis[k])
+                    scale = max(scale, abs(coord))
+            radius = local_pair_radius(kind, left, right, I, arg_pages_search_motion, w,
+                                       arg_integration_settings[w, 1], analytic=analytic)
+            if predict != 0 or not _separated(kind, values, axis, scale, radius, 0.0):
+                index = warp_increment(counter, kind)
+                target = (index if kind == 0 else _cap - 1 - index)
+                arg_pages_Queue[w, target, 0] = left
+                arg_pages_Queue[w, target, 1] = right
 
-        cute.arch.sync_threads()
 
 
 group_filter = batched_kernel(_group_filter, "arg_pages_control", (128, False), (128, True), jobs="jobs", guard=True)
 
 @cute.kernel
-def _coverage_publish(arg_data_Counts: cute.Tensor, arg_data_DependencyMask: cute.Tensor, arg_data_control: cute.Tensor, arg_data_guard_partial: cute.Tensor, arg_data_saved_settings: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_history_control: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, force: cutlass.Int32, prepared: cutlass.Int32):
+def _coverage_publish(arg_data_Counts: cute.Tensor, arg_data_DependencyMask: cute.Tensor, arg_data_control: cute.Tensor, arg_data_guard_partial: cute.Tensor, arg_data_saved_settings: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_history_control: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, force: cutlass.Int32, prepared: cutlass.Int32, arg_data_query_sizes: cute.Tensor | None, arg_data_rebuild_stats: cute.Tensor | None, arg_data_State: cute.Tensor | None, arg_data_Sizes: cute.Tensor | None, page_limit: cutlass.Int32, handle: cutlass.Int64):
     world = cute.arch.block_idx()[0]
     tid = cute.arch.thread_idx()[0]
     changed = cutlass.Boolean(False)
@@ -489,6 +475,23 @@ def _coverage_publish(arg_data_Counts: cute.Tensor, arg_data_DependencyMask: cut
     if tid < 14 and forced != 0:
         arg_data_saved_settings[world, tid] = arg_integration_settings[world, tid]
     if tid == 0:
+        if cutlass.const_expr(arg_data_rebuild_stats is not None):
+            assert arg_data_query_sizes is not None
+            if any_changed == 0:
+                arg_data_query_sizes[world] = 0
+            arg_data_rebuild_stats[world, any_changed] += 1
+            # Ordinary IF for broad-only consumers. The combined mesh
+            # queue uses the same decision for rebuild and cached workloads.
+            route = any_changed
+            if page_limit > 0 and any_changed == 0:
+                assert arg_data_Sizes is not None and arg_data_State is not None
+                # Without scatter the two output queue heads still need clearing.
+                arg_data_Sizes[world, 0] = 0
+                arg_data_Sizes[world, 1] = 0
+                if arg_data_State[world, 1] > page_limit:
+                    route = cutlass.Int32(2)
+                    arg_data_rebuild_stats[world, 2] += 1
+            set_conditional(cutlass.Uint64(handle), cutlass.Uint32(route))
         arg_data_control[world, 0] = any_changed
         arg_data_control[world, 5] = forced
         if any_changed != 0:
@@ -521,7 +524,23 @@ def _coverage_publish(arg_data_Counts: cute.Tensor, arg_data_DependencyMask: cut
         arg_integration_integers[world, Field.dat_vertex_count] = 0
 
 
-coverage_publish = batched_kernel(_coverage_publish, "arg_integration_integers", tile=None, guard=True)
+@variants(())
+@kernel_launcher(_coverage_publish, omit=("arg_data_query_sizes", "arg_data_rebuild_stats", "arg_data_State", "arg_data_Sizes", "page_limit", "handle"))
+@cute.jit
+def coverage_publish(*args):
+    a = coverage_publish.arguments(*args)
+    _coverage_publish(*args[:-1], None, None, None, None, cutlass.Int32(0), cutlass.Int64(0)).launch(
+        grid=(cute.size(a.arg_integration_integers, mode=[0]), 1, 1), block=(128, 1, 1), stream=a.stream)
+
+
+@variants(())
+@kernel_launcher(_coverage_publish, omit=("force", "prepared"))
+@cute.jit
+def publish_incremental(*args):
+    a = publish_incremental.arguments(*args)
+    _coverage_publish(*args[:-7], cutlass.Int32(0), cutlass.Int32(0), *args[-7:-1]).launch(
+        grid=(1, 1, 1), block=(128, 1, 1), stream=a.stream)
+
 
 @cute.kernel
 def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_motion: cute.Tensor, arg_data_anchor: cute.Tensor, arg_data_cache_motion: cute.Tensor, arg_data_control: cute.Tensor, arg_data_coverage: cute.Tensor, arg_data_guard_partial: cute.Tensor, arg_data_saved_settings: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_search_motion: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, slack: cutlass.Float32, force: cutlass.Int32, dynamic_radius: cutlass.Int32):
@@ -741,10 +760,13 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
 
 
 @cute.kernel
-def _group_pair_filter(kind: cutlass.Constexpr, tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Tree: cute.Tensor, arg_data_Counts: cute.Tensor, arg_data_Queue: cute.Tensor, arg_data_Raw: cute.Tensor, arg_data_cache_motion: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_rest: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, jobs: cutlass.Int32, slack: cutlass.Float32, triangles: cutlass.Int32, predict: cutlass.Int32):
+def _group_pair_filter(kind: cutlass.Constexpr, tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Tree: cute.Tensor, arg_data_Counts: cute.Tensor, arg_data_Queue: cute.Tensor, arg_data_Raw: cute.Tensor, arg_data_cache_motion: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_rest: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_data_search_motion: cute.Tensor | None, arg_data_Sizes: cute.Tensor | None, jobs: cutlass.Int32, slack: cutlass.Float32, triangles: cutlass.Int32, predict: cutlass.Int32):
     bx, world, _ = cute.arch.block_idx()
     I = leading_slice(arg_integration_integers, world)
     Tree = leading_slice(arg_Tree, world)
+    # Page insertion reserves an ordinal per primitive. The disposable
+    # terminal queue has only two counters, one per feature kind.
+    counters = arg_data_Counts if cutlass.const_expr(arg_data_Sizes is None) else arg_data_Sizes
     count = min(arg_data_query_sizes[world], cute.size(arg_data_query_rows, mode=[1]))
     for row in cutlass.range(bx * tile + cute.arch.thread_idx()[0], count, jobs * tile):
         left, right = arg_data_query_rows[world, row, 0], arg_data_query_rows[world, row, 1]
@@ -760,13 +782,31 @@ def _group_pair_filter(kind: cutlass.Constexpr, tile: cutlass.Constexpr, analyti
                 accepted = accepted or hit
             left, right = min(left, right), max(left, right)
         if accepted:
-            _filter(world, kind, left, right, analytic, slack=slack, triangles=triangles, predict=predict, arg_data_Counts=arg_data_Counts, arg_data_Queue=arg_data_Queue, arg_data_Raw=arg_data_Raw, arg_data_cache_motion=arg_data_cache_motion, arg_data_control=arg_data_control, arg_data_rest=arg_data_rest, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
+            _filter(world, kind, left, right, analytic, motion=arg_data_search_motion, slack=slack, triangles=triangles, predict=predict, arg_data_Counts=counters, arg_data_Queue=arg_data_Queue, arg_data_Raw=arg_data_Raw, arg_data_cache_motion=arg_data_cache_motion, arg_data_control=arg_data_control, arg_data_rest=arg_data_rest, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)
 
 
-group_pair_filter = batched_kernel(_group_pair_filter, "arg_integration_integers", (0, 128, False), (1, 128, False), (0, 128, True), (1, 128, True), jobs="jobs", guard=True)
+@variants((0, 128, False), (1, 128, False), (0, 128, True), (1, 128, True))
+@kernel_launcher(_group_pair_filter, omit=("arg_data_search_motion", "arg_data_Sizes"))
+@cute.jit
+def group_pair_filter(*args):
+    a = group_pair_filter.arguments(*args)
+    _group_pair_filter(*args[:-5], None, None, *args[-5:-1]).launch(
+        grid=(a.jobs, cute.size(a.arg_integration_integers, mode=[0]), 1),
+        block=(a.tile, 1, 1), stream=a.stream)
+
+
+@variants((0, 128, False), (1, 128, False))
+@kernel_launcher(_group_pair_filter)
+@cute.jit
+def terminal_filter(*args):
+    a = terminal_filter.arguments(*args)
+    _group_pair_filter(*args[:-1]).launch(
+        grid=(a.jobs, cute.size(a.arg_integration_integers, mode=[0]), 1),
+        block=(a.tile, 1, 1), stream=a.stream)
+
 
 @cute.kernel
-def _query_grow_warp(kind: cutlass.Constexpr, tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Leaf: cute.Tensor, arg_Parents: cute.Tensor, arg_Tree: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, node_offset: cutlass.Int32, slack: cutlass.Float32):
+def _query_grow_warp(kind: cutlass.Constexpr, tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Leaf: cute.Tensor, arg_Parents: cute.Tensor, arg_Tree: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, node_offset: cutlass.Int32, slack: cutlass.Float32, leaves_only: cutlass.Constexpr):
     bx, world, _ = cute.arch.block_idx()
     _leaves = cute.size(arg_Leaf, mode=[1])
     bounds = leading_slice(arg_Bounds, world)
@@ -786,34 +826,44 @@ def _query_grow_warp(kind: cutlass.Constexpr, tile: cutlass.Constexpr, curved: c
             outside = _grow_leaf_geometry(bounds_state, node, kind, primitive, lo, hi, slack,
                                           False, bounds, arg_Dop, arg_integration_positions)
             arg_data_node_dirty[world, node_offset + node] = 1
-            node = cutlass.Int32(arg_Parents[world, node])
-            while node >= 0:
-                dirty = cute.crd2idx((world, node_offset + node), arg_data_node_dirty.layout)
-                cute.arch.atomic_or(arg_data_node_dirty.iterator + dirty, cutlass.Int32(1))
-                if outside != 0:
-                    for k in cutlass.range_constexpr(3):
-                        # Negative IEEE floats are ordered by reversed unsigned bits.
-                        a = cute.crd2idx((node, 0, k), bounds.layout)
-                        b = cute.crd2idx((node, 1, k), bounds.layout)
-                        low, high = lo[k].bitcast(cutlass.Int32), hi[k].bitcast(cutlass.Int32)
-                        if low >= 0:
-                            cute.arch.atomic_min(signed.iterator + a, low)
-                        else:
-                            cute.arch.atomic_max(unsigned.iterator + a, low.bitcast(cutlass.Uint32))
-                        if high >= 0:
-                            cute.arch.atomic_max(signed.iterator + b, high)
-                        else:
-                            cute.arch.atomic_min(unsigned.iterator + b, high.bitcast(cutlass.Uint32))
+            if cutlass.const_expr(not leaves_only):
                 node = cutlass.Int32(arg_Parents[world, node])
+                while node >= 0:
+                    dirty = cute.crd2idx((world, node_offset + node), arg_data_node_dirty.layout)
+                    cute.arch.atomic_or(arg_data_node_dirty.iterator + dirty, cutlass.Int32(1))
+                    if outside != 0:
+                        for k in cutlass.range_constexpr(3):
+                            # Negative IEEE floats are ordered by reversed unsigned bits.
+                            a = cute.crd2idx((node, 0, k), bounds.layout)
+                            b = cute.crd2idx((node, 1, k), bounds.layout)
+                            low, high = lo[k].bitcast(cutlass.Int32), hi[k].bitcast(cutlass.Int32)
+                            if low >= 0:
+                                cute.arch.atomic_min(signed.iterator + a, low)
+                            else:
+                                cute.arch.atomic_max(unsigned.iterator + a, low.bitcast(cutlass.Uint32))
+                            if high >= 0:
+                                cute.arch.atomic_max(signed.iterator + b, high)
+                            else:
+                                cute.arch.atomic_min(unsigned.iterator + b, high.bitcast(cutlass.Uint32))
+                    node = cutlass.Int32(arg_Parents[world, node])
 
 
 @variants((0, 128, False, False), (0, 128, True, False), (0, 128, True, True), (1, 128, False, False), (1, 128, True, False), (1, 128, True, True))
-@kernel_launcher(_query_grow_warp)
+@kernel_launcher(_query_grow_warp, omit=("leaves_only",))
 @cute.jit
 def query_grow_warp(*args):
     a = query_grow_warp.arguments(*args)
     if cute.size(a.arg_Leaf, mode=[0]) > 0:
-        _query_grow_warp(*args[:-1]).launch(
+        _query_grow_warp(*args[:-1], False).launch(
+            grid=[max(1, cute.ceil_div(cute.size(a.arg_Leaf, mode=[1]), a.tile)), cute.size(a.arg_Leaf, mode=[0]), 1], block=[a.tile, 1, 1], stream=a.stream)
+
+@variants((0, 128, False, False), (0, 128, True, False), (0, 128, True, True), (1, 128, False, False), (1, 128, True, False), (1, 128, True, True))
+@kernel_launcher(_query_grow_warp, omit=("leaves_only",))
+@cute.jit
+def query_grow_leaves(*args):
+    a = query_grow_leaves.arguments(*args)
+    if cute.size(a.arg_Leaf, mode=[0]) > 0:
+        _query_grow_warp(*args[:-1], True).launch(
             grid=[max(1, cute.ceil_div(cute.size(a.arg_Leaf, mode=[1]), a.tile)), cute.size(a.arg_Leaf, mode=[0]), 1], block=[a.tile, 1, 1], stream=a.stream)
 
 @cute.kernel
@@ -947,8 +997,10 @@ refit, group_query, query_grow_small = search_launchers(body_box=False)
 
 
 def aot_exports():
-    return kernel_exports("contact_dat_search", group_commit, group_prefix_tiles, group_prefix_offsets, group_scatter, group_filter, coverage_publish, dat_guard_tiles, parents, group_query, group_pair_filter, query_grow_warp, query_grow_small, refit, refit_top)
+    return kernel_exports("contact_dat_search", group_commit, group_prefix_tiles, group_prefix_offsets, group_scatter, group_filter, coverage_publish, dat_guard_tiles, parents, group_query, group_pair_filter, terminal_filter, publish_incremental, query_grow_warp, query_grow_leaves, query_grow_small, refit, refit_top)
 
 
 def aot_arguments(function, selected):
-    return tensor_arguments(function, selected, search_layout)
+    def layout(name):
+        return (2, "i") if name in ("arg_data_rebuild_stats", "arg_data_Sizes", "arg_data_State") else search_layout(name)
+    return tensor_arguments(function, selected, layout, enabled=lambda name: True)

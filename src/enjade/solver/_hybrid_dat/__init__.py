@@ -3,9 +3,7 @@
 
 import numpy as np
 
-from enjade.common import runtime as gpu
 from .rows import joint_tables
-from .spatial import bind_final_dual
 
 
 def model_metadata(model):
@@ -16,6 +14,7 @@ def model_metadata(model):
 def bind_local_jacobi(j, model):
     import cutlass
     from enjade.aot.dispatch import programs
+    from enjade.common import runtime as gpu
 
     desc, frames, _ = joint_tables(model_metadata(model))
     j.local_desc = gpu.tensor(np.asarray(desc, dtype=np.int32).reshape(-1))
@@ -47,13 +46,15 @@ def bind_local_jacobi(j, model):
     return launches
 
 
-def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False, cloth_final_lp="scalar"):
+def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False, cloth_final_lp="scalar", motion_bounds=False):
     if model.analytic_collision:
         if joint_solver == "primal_simplex_jacobi":
             raise ValueError("Primal joint baseline requires mesh contacts")
         if coordinates != "unit" or final_ubt or jacobi_sweeps:
             raise ValueError("Analytic rigid Hybrid DAT supports unit weights and dat_max_passes")
-        return _bind_analytic(solver, model, joint_solver, scalar_final, record_stats)
+        return _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, motion_bounds)
+    if motion_bounds:
+        raise ValueError("Primitive motion bounds require analytic collisions")
     if scalar_final:
         raise ValueError("Scalar final LP requires analytic contacts")
     if any(j.parent < 0 for j in model.joints):
@@ -69,6 +70,8 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
             raise ValueError("Jacobi sweeps exceed the configured DAT budget")
         j.rounds = jacobi_sweeps
     from enjade.contact.dat_joint import bind_program
+    from .bounded_admission import Admission, direct_passes
+    from .spatial import bind_final_dual
 
     dual = bind_final_dual(solver, model, metadata, bind_program, cloth_final_lp=cloth_final_lp,
                            ratio_probe=3 if coordinates == "unit" else 0,
@@ -90,8 +93,8 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
             result.update(dat_solver="point DAT, final spatial dual", hybrid_joint_solver=None,
                           intermediate_inequality_elimination=False, local_upper_bound_pass=False)
         if record_stats:
-            from .bounded_admission import Admission
-            result["final_dual"] = dual.device.stats.numpy().tolist()
+            result["final_direct_passes"] = direct_passes(dual.admission)
+            result["final_dual"] = dual.admission.stats.numpy().tolist()
             state = dual.admission.admission_state.numpy()
             result["final_route"] = Admission(int(state[0])).name
             result["final_rows"] = int(dual.packed_rows[0].numpy()[0])
@@ -101,22 +104,34 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
 
 def _bind_intermediate(solver, model, mode):
     from copy import copy
+    from enjade.common import runtime as gpu
 
     local = solver.joint_acceptance = copy(solver.joint_acceptance)
     width = local.Local.shape[1]
     if width > (31 if mode == "primal_simplex_jacobi" else 64):
         raise ValueError("Joint block exceeds the local solver capacity")
-    local.initialize_propagation(local.rounds, primal=mode == "primal_simplex_jacobi")
+    # Each grid owns one world. Paired rounds preserve ping-pong parity.
+    props = gpu.device_properties()
+    resident = (
+        mode == "maximal_jacobi" and local.soft_count and local.Local.shape[0] == 1
+        and local.rounds > 0 and local.rounds % 2 == 0
+        and props.max_threads_per_block >= 1024 and props.multi_processor_count > 1
+    )
+    local.initialize_propagation(local.rounds, defer_binding=resident, primal=mode == "primal_simplex_jacobi")
+    if resident:
+        local.bind_resident(min(8, props.multi_processor_count - 1))
     bind_local_jacobi(local, model)
     return width
 
 
-def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats):
+def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, motion_bounds):
     """Reuse the primitive and joint inequalities for the last coupled solve."""
     from copy import copy
+    from enjade.common import runtime as gpu
     import cutlass
     from enjade.contact.dat_joint import bind_program, pack_rigid_rows
     from enjade.contact.dat_rows import bind_admission
+    from .bounded_admission import direct_passes
 
     j = solver.joint_acceptance
     worlds, n, capacity = j.Local.shape
@@ -125,9 +140,11 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats):
     if (not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
             and all(b.mode == "dynamic" for b in model.bodies)):
         from .analytic import bind_spatial
-        report = bind_spatial(solver, model, record_stats)
+        report = bind_spatial(solver, model, record_stats, motion_bounds=motion_bounds)
         width = _bind_intermediate(solver, model, joint_solver)
         return lambda: dict(report(), hybrid_joint_solver=joint_solver, joint_columns=width)
+    if motion_bounds:
+        raise ValueError("Primitive motion bounds require a floating tree on a horizontal ground plane")
     append, = bind_local_jacobi(j, model)
     bind_kernel = bind_program
     owners = gpu.empty(2 * capacity, dtype="int32")
@@ -157,6 +174,7 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats):
                       intermediate_block_jacobi_sweeps=j.rounds, lp_coordinates="unit",
                       final_columns=n)
         if record_stats:
-            result.update(final_rows=int(j.Rows.numpy()[0]), final_dual=device.stats.numpy().tolist())
+            result.update(final_rows=int(j.Rows.numpy()[0]), final_dual=device.stats.numpy().tolist(),
+                          final_direct_passes=direct_passes(device))
         return result
     return report

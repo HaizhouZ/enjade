@@ -10,12 +10,11 @@ import logging
 import time
 import warnings
 import weakref
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field as dataclass_field, replace
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 
 import numpy as np
-import cuda.bindings.driver as cuda
 import numpy.typing as npt
 from cutlass import cute
 
@@ -74,6 +73,7 @@ class RuntimeBatch:
 
 
 if TYPE_CHECKING:
+    from ._schedule.search import MeshSearch
     from enjade.common.viewer import Viewer
     from enjade.model.modeling import SceneCfg
     from enjade.assembly.plan import CompactMaterialData
@@ -87,12 +87,11 @@ if TYPE_CHECKING:
     from enjade.solver.dual_state_step import DualStateSolve
 
 
-class DeviceRunAlgo:
-    simulation: Simulation
+class _FrameLoop:
+    """One device clock, error latch, controller and set of recorded worlds."""
+
     advance: Callable[[], object]
     batches: tuple[RuntimeBatch, ...]
-    revisions: tuple[int, ...]
-    settings: tuple[float, int, int, str]
     state: gpu.Tensor
     request: gpu.Tensor
     controller: tuple[Callable[[], object], ...]
@@ -102,70 +101,41 @@ class DeviceRunAlgo:
     call_latch: Callable[..., object]
     records: list[RunRecordingAlgo]
     stream: gpu.Stream
-    graph: gpu.Graph
-    previous_stream: gpu.Stream
 
-    def __init__(self, simulation, *, controller=None, record=0, advance=None):
-        if simulation.failed or simulation.time != 0:
-            raise ValueError("Prepare device execution before advancing the simulation")
-        if simulation.device_run is not None:
-            raise ValueError("A device run already owns this simulation; reset first")
-        if not isinstance(record, int) or not 0 <= record < 2**31 - 1:
-            raise ValueError("Record capacity must be a nonnegative int32")
-        self.simulation = simulation
-        self.advance = simulation._advance if advance is None else advance
-        self.batches = tuple(simulation.runtime_batches)
-        self.revisions = tuple(w.material_revision for w in simulation.worlds)
-        self.settings = self._settings()
-        self.state = gpu.zeros(4, dtype=gpu.int32)
-        self.request = gpu.ones(1, dtype=gpu.int32)
-        self.controller = (
-            controller.bind(simulation, self.state) if controller is not None else ()
-        )
-        self.capacity = record
+    def __init__(self, *, state, request, capacity, batches, advance, controller):
+        self.state = state
+        self.request = request
+        self.capacity = capacity
+        self.batches = batches
+        self.advance = advance
+        self.controller = controller
         kernels = programs().solver.run
         self.call_begin = kernels.begin
         self.call_finish = kernels.finish
         self.call_latch = kernels.latch
         self.records = []
-        if record:
-            for world in simulation.worlds:
-                batch = next(b for b in self.batches if world in b.worlds)
+        if self.capacity:
+            for batch in self.batches:
                 if batch.size != 1:
                     raise ValueError(
                         "Device recording requires independent PCGAlgo worlds"
                     )
-                recording = RunRecordingAlgo(batch, self)
-                self.records.append(recording)
-                recording.call_record = kernels.record(
-                    bool(recording.poses.shape[1]), bool(recording.controls.shape[1])
-                )
-                recording.call_summary = kernels.summary
+                self.records.append(RunRecordingAlgo(batch, self))
         self.stream = gpu.Stream()
-        # Continuation launches already have the previous frame recorded.
-        self._initial_pending = bool(self.records)
-        if self._initial_pending:
-            self._initial_graph = gpu.Graph()
-            with self._initial_graph.capture():
-                self._record(1)
-        self._capture_frames()
-        self.previous_stream = gpu.current_stream()
-        simulation.device_run = self
 
-    def _capture_frames(self):
-        graph = gpu.Graph()
-        with graph.capture():
-            with gpu.conditional(
-                gpu.ConditionalMode.WHILE, self.stream, lambda handle: self.call_begin(
-                    self.state.cute_pointer,
-                    self.request.cute_pointer,
-                    self.state.strides[0], self.request.strides[0], handle, self.capacity,
-                    cuda.CUstream(gpu.current_stream().cuda_stream))
-            ) as handle:
-                self._frame()
-                self.call_finish(self.state.cute_pointer,
-                    self.state.strides[0], handle, cuda.CUstream(gpu.current_stream().cuda_stream))
-        self.graph = graph
+    def _begin(self, handle):
+        self.call_begin(
+            self.state.cute_pointer, self.request.cute_pointer,
+            self.state.strides[0], self.request.strides[0], handle, self.capacity,
+            gpu.current_stream().native_handle,
+        )
+
+    def _capture_loop(self):
+        with gpu.conditional(gpu.ConditionalMode.WHILE, self.stream, self._begin) as handle:
+            self._frame()
+            self.call_finish(
+                self.state.cute_pointer, self.state.strides[0], handle, gpu.current_stream().native_handle,
+            )
 
     def _frame(self):
         for batch in self.batches:
@@ -176,31 +146,86 @@ class DeviceRunAlgo:
         self.advance()
         for batch in self.batches:
             status = batch.integration.status
-            self.call_latch(self.state.cute_pointer,
-                status.cute_pointer, *status.shape,
-                self.state.strides[0], *status.strides, cuda.CUstream(gpu.current_stream().cuda_stream))
-        self._record(0)
-
-    def _record(self, initial):
+            self.call_latch(
+                self.state.cute_pointer, status.cute_pointer, *status.shape,
+                self.state.strides[0], *status.strides, gpu.current_stream().native_handle,
+            )
         for record in self.records:
-            pose = record.pose if record.pose is not None else record.poses
-            joint = record.joint
-            control = joint.control if joint is not None else record.controls
-            values = joint.values if joint is not None else record.joint_states
-            error = joint.error if joint is not None else record.joint_errors
-            tensors = (record.integration.positions, record.positions, pose, record.poses,
-                       control, record.controls, values, record.joint_states, error,
-                       record.joint_errors, record.run_state)
-            operands = tuple(tensor.as_cute(tensor.ndim - 1) for tensor in tensors)
-            stream = cuda.CUstream(gpu.current_stream().cuda_stream)
-            record.call_record(*operands, initial, stream)
-            tensors = (record.integration.integers, record.history.ids, record.history.weights,
-                       record.history.state, record.history.rows, record.history.control,
-                       record.plane.state, record.plane.active, record.plane.table,
-                       record.run_state, record.body_loads, record.body_forces,
-                       record.body_contacts, record.plane_load, record.reactions)
-            operands = tuple(tensor.as_cute(tensor.ndim - 1) for tensor in tensors)
-            record.call_summary(*operands, initial, stream)
+            record._record(0)
+
+
+class DeviceRunAlgo:
+    simulation: Simulation
+    revisions: tuple[int, ...]
+    settings: tuple[float, int, str]
+    graph: gpu.Graph
+    previous_stream: gpu.Stream
+
+    def __init__(self, simulation, *, controller=None, record=0):
+        if simulation.failed or simulation.time != 0:
+            raise ValueError("Prepare device execution before advancing the simulation")
+        if simulation.device_run is not None:
+            raise ValueError("A device run already owns this simulation; reset first")
+        if isinstance(record, bool) or not isinstance(record, int) or not 0 <= record < 2**31 - 1:
+            raise ValueError("Record capacity must be a nonnegative int32")
+        bind_world = getattr(controller, "bind_world", None)
+        bind = getattr(controller, "bind", None)
+        if controller is not None and not callable(bind_world) and not callable(bind):
+            raise TypeError("A controller must implement bind_world or bind")
+        self.simulation = simulation
+        self.batches = tuple(simulation.runtime_batches)
+        self.revisions = tuple(w.material_revision for w in simulation.worlds)
+        self.settings = self._settings()
+        self.capacity = record
+        self.controller = controller
+        # A bind-only controller consumes one common clock. Never separate
+        # worlds behind a cross-world dependency or an explicit serial request.
+        self.independent = (len(self.batches) > 1 and simulation.batch_execution == "concurrent"
+                            and (controller is None or callable(bind_world)))
+        count = len(self.batches) if self.independent else 1
+        self.state = gpu.zeros((count, 4), dtype=gpu.int32)
+        self.request = gpu.ones(count, dtype=gpu.int32)
+        self.loops, self.records = [], []
+        for index in range(count):
+            clock = self.state[index]
+            if self.independent:
+                batches = (self.batches[index],)
+
+                def advance(owner=simulation._solvers[index]):
+                    owner.advance(simulation.sweeps)
+
+            else:
+                batches = self.batches
+                advance = simulation._advance
+            if controller is None:
+                controls = ()
+            elif callable(bind_world):
+                indices = (index,) if self.independent else range(len(self.batches))
+                controls = tuple(call for i in indices for call in bind_world(simulation, i, clock))
+            else:
+                controls = tuple(bind(simulation, clock))
+            loop = _FrameLoop(
+                state=clock, request=self.request[index:index + 1], capacity=record,
+                batches=batches, advance=advance, controller=controls,
+            )
+            self.loops.append(loop)
+            self.records.extend(loop.records)
+        simulation._execution.prepare()
+        self._initial_pending = bool(self.records)
+        if self._initial_pending:
+            self._initial_graph = gpu.Graph()
+            with self._initial_graph.capture():
+                for recording in self.records:
+                    recording._record(1)
+        self._capture_frames()
+        self.previous_stream = gpu.current_stream()
+        simulation.device_run = self
+
+    def _capture_frames(self):
+        graph = gpu.Graph()
+        with graph.capture():
+            self.simulation._dispatch(tuple(loop._capture_loop for loop in self.loops))
+        self.graph = graph
 
     def _settings(self):
         sim = self.simulation
@@ -222,6 +247,8 @@ class DeviceRunAlgo:
         sim = self.simulation
         if enabled == sim._using_ccd:
             return
+        if (sim.pcg_options.outer_speed or sim.pcg_options.inner_rtol or sim.pcg_options.audit_contact_queues):
+            raise ValueError("Live global CCD switching requires fixed budgets and no mesh queue audit")
         if sim.failed or sim.pcg_options.refinement:
             raise ValueError("Live truncation requires a healthy, non-refinement solver")
         self.previous_stream.synchronize()
@@ -267,10 +294,10 @@ class DeviceRunAlgo:
         pcgs = [owner.pcg for owner in sim._solvers]
         previous_calls = [pcg._submit_solve for pcg in pcgs]
         sim.sweeps = int(outer)
-        for pcg in pcgs:
-            pcg.inner = int(inner)
-            pcg._submit_solve = None
         try:
+            for pcg in pcgs:
+                pcg.inner = int(inner)
+                pcg._submit_solve = None
             self._capture_frames()
         except Exception:
             sim.sweeps = outer_before
@@ -283,39 +310,67 @@ class DeviceRunAlgo:
         self.settings = self._settings()
 
     def launch(self, steps):
-        """Enqueue a run and return immediately; no status or state is read."""
+        """Enqueue one common window or one nonnegative length per world."""
         self._check_current()
-        if not isinstance(steps, int) or not 0 < steps < 2**31:
-            raise ValueError("Steps must be a positive int32")
+        if isinstance(steps, (int, np.integer)) and not isinstance(steps, (bool, np.bool_)):
+            if not 0 < steps < 2**31:
+                raise ValueError("Steps must be a positive int32")
+            return self._enqueue(int(steps))
+        if not self.independent:
+            raise ValueError("A shared clock requires one positive int32 step count")
+        if isinstance(steps, gpu.Tensor):
+            # The device begin kernel rejects a negative count for just that world.
+            if (steps.shape != self.request.shape or steps.device != self.request.device
+                    or steps.dtype != gpu.int32 or not steps.is_contiguous()):
+                raise ValueError("Expected a contiguous CUDA int32 window vector")
+            return self._enqueue(steps)
+        if not isinstance(steps, (tuple, list, np.ndarray)) or (
+            isinstance(steps, np.ndarray) and steps.ndim != 1
+        ) or len(steps) != len(self.loops) or any(
+            isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer))
+            or not 0 <= int(n) < 2**31 for n in steps
+        ):
+            raise ValueError("Expected one nonnegative int32 step count per world")
+        return self._enqueue(tuple(map(int, steps)))
+
+    def _enqueue(self, steps):
         current = gpu.current_stream()
         current.wait_stream(self.previous_stream)
         if self._initial_pending:
             self._initial_graph.replay()
             self._initial_pending = False
-        self.request.fill_(steps)
+        if isinstance(steps, gpu.Tensor):
+            self.request.copy_(steps)
+        elif isinstance(steps, int):
+            self.request.fill_(steps)
+        else:
+            for index, count in enumerate(steps):
+                self.request[index:index + 1].fill_(count)
         self.graph.replay()
         self.previous_stream = current
         return self
 
     def result(self):
-        """Explicit synchronization/export boundary after a device run."""
+        """Return each world's clock and first error. Time is the common prefix."""
         self._check_current()
-        self.previous_stream.synchronize()
-        remaining, completed, error, failed_frame = self.state.numpy().tolist()
-        self.simulation.time = completed * self.simulation.dt
-        for world in self.simulation.worlds:
-            mpm = world.model.mpm
-            if mpm is not None:
-                mpm.steps = completed
-        self.simulation.failed = bool(error)
-        if not error and self.simulation._warning_interval:
-            self.simulation._check_confinement(completed)
-        return dict(
-            completed=completed,
-            remaining=remaining,
-            error=error,
-            failed_frame=failed_frame,
-        )
+        self.simulation._wait_for_device_run()
+        states = self.state.numpy()
+        completed = int(states[:, 1].min())
+        error = int(np.bitwise_or.reduce(states[:, 2]))
+        sim = self.simulation
+        sim.time = completed * sim.dt
+        sim.failed = bool(error)
+        for i, world in enumerate(sim.worlds):
+            if world.model.mpm is not None:
+                world.model.mpm.steps = int(states[i, 1]) if self.independent else completed
+        if not error and sim._warning_interval and np.all(states[:, 1] == completed):
+            sim._check_confinement(completed)
+        fields = ("remaining", "completed", "error", "failed_frame")
+        clocks = [dict(zip(fields, row.tolist())) for row in states]
+        if not self.independent:
+            return clocks[0]
+        return dict(completed=completed, error=error, worlds=clocks)
+
 
 class RunRecordingAlgo:
     integration: IntegrationData[gpu.Tensor]
@@ -360,6 +415,29 @@ class RunRecordingAlgo:
         self.body_contacts = gpu.empty((frames, bodies), dtype=gpu.int32)
         self.reactions = gpu.empty((frames, bodies, 5))
         self.plane_load = gpu.empty((frames, 1))
+        kernels = programs().solver.run
+        self.call_record = kernels.record(bool(bodies), bool(joints))
+        self.call_summary = kernels.summary
+
+    def _record(self, initial):
+        stream = gpu.current_stream().native_handle
+        joint = self.joint
+        motion = (
+            self.integration.positions, self.positions,
+            self.pose if self.pose is not None else self.poses, self.poses,
+            joint.control if joint is not None else self.controls, self.controls,
+            joint.values if joint is not None else self.joint_states, self.joint_states,
+            joint.error if joint is not None else self.joint_errors, self.joint_errors,
+            self.run_state,
+        )
+        self.call_record(*(t.as_cute(t.ndim - 1) for t in motion), initial, stream)
+        summary = (
+            self.integration.integers, self.history.ids, self.history.weights,
+            self.history.state, self.history.rows, self.history.control,
+            self.plane.state, self.plane.active, self.plane.table, self.run_state,
+            self.body_loads, self.body_forces, self.body_contacts, self.plane_load, self.reactions,
+        )
+        self.call_summary(*(t.as_cute(t.ndim - 1) for t in summary), initial, stream)
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,10 +450,16 @@ class SolverComparison:
     analytic_scalar_final: bool = False
     hybrid_joint_solver: Literal["maximal_jacobi", "primal_simplex_jacobi"] = "maximal_jacobi"
 
+    analytic_motion_bounds: bool = False
+
     def validate(self, settings):
         hybrid = settings.hybrid_dat_coordinates in ("unit", "mm")
         if type(self.analytic_scalar_final) is not bool or (self.analytic_scalar_final and not hybrid):
             raise ValueError("Scalar final LP requires analytic Hybrid DAT")
+        if type(self.analytic_motion_bounds) is not bool or (
+            self.analytic_motion_bounds and (not hybrid or self.analytic_scalar_final)
+        ):
+            raise ValueError("Primitive motion bounds require the analytic spatial Hybrid DAT solve")
         if self.hybrid_joint_solver not in ("maximal_jacobi", "primal_simplex_jacobi"):
             raise ValueError("Unknown hybrid joint solver")
         if self.hybrid_joint_solver == "primal_simplex_jacobi" and (
@@ -436,6 +520,12 @@ class SolverSettings(_SettingsBinding):
     #: Mesh contact work evaluation when line search is enabled.
     linesearch_method: Literal["endpoint", "integral"] = "endpoint"
 
+    #: Optional mesh and analytic rigid Hybrid DAT exits. None preserves each configured iteration budget.
+    outer_speed: float | None = None
+    inner_rtol: float | None = None
+    #: Check forced and incremental VT/EE queues against on-device reference results.
+    audit_contact_queues: bool = False
+
     def __setattr__(self, name, value):
         # During construction __post_init__ validates all fields together.
         if hasattr(self, name):
@@ -467,9 +557,16 @@ class SolverSettings(_SettingsBinding):
             raise TypeError("comparison must be SolverComparison")
         for name in ("residual_forwarding", "joint_dat", "linesearch", "affine_bodies",
                      "point_dat", "pd_cloth", "pdas", "record_dat_stats", "cloth_only_fb_offset",
-                     "refinement"):
+                     "refinement", "audit_contact_queues"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a boolean")
+        for name in ("outer_speed", "inner_rtol"):
+            v = getattr(self, name)
+            if v is not None and (isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.number))
+                                  or not np.isrealobj(v) or not np.isfinite(v) or v <= 0):
+                raise ValueError(f"{name} must be a positive finite tolerance")
+        if self.inner_rtol is not None and self.inner_rtol >= 1:
+            raise ValueError("inner_rtol must be below one")
         if self.linesearch_method not in ("endpoint", "integral"):
             raise ValueError("linesearch_method must be endpoint or integral")
         self.comparison.validate(self)
@@ -534,6 +631,8 @@ class World(Generic[WorldTensor]):
     cursor: gpu.Tensor
     trees: list[tuple]
     tree_specs: list[tuple]
+    contact_grid: int | None = None
+    contact_schedule: MeshSearch | None = None
     contact_history: ContactHistoryData[gpu.Tensor] | None
     plane_history: PlaneHistoryData | None
     plane_table: gpu.Tensor
@@ -566,11 +665,11 @@ class World(Generic[WorldTensor]):
         features = gpu.empty(3 + 3 * len(triangles), dtype=gpu.int32)
         error = gpu.zeros(1, dtype=gpu.int32)
         if len(edges):
-            programs().model.preparation.topology_keys(edges.as_cute(1), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
+            programs().model.preparation.topology_keys(edges.as_cute(1), keys.as_cute(1), gpu.current_stream().native_handle)
         ordering = device.order(keys)
         programs().model.preparation.topology_features(
             triangles.as_cute(1), keys.as_cute(1), ordering.as_cute(0), features.as_cute(0), error.as_cute(0), n,
-            cuda.CUstream(gpu.current_stream().cuda_stream),
+            gpu.current_stream().native_handle,
         )
         status = int(error.numpy()[0])
         if status & 1:
@@ -597,7 +696,7 @@ class World(Generic[WorldTensor]):
             metadata = gpu.empty(4, dtype=gpu.int32)
             kernels = programs().model.preparation
             prefix = device.scan(mask)
-            kernels.pack_vertices(mask.as_cute(0), prefix.as_cute(0), vertices.as_cute(0), metadata.as_cute(0), 0, cuda.CUstream(gpu.current_stream().cuda_stream))
+            kernels.pack_vertices(mask.as_cute(0), prefix.as_cute(0), vertices.as_cute(0), metadata.as_cute(0), 0, gpu.current_stream().native_handle)
         if model.contact.reference_area > 0:
             area, component, tri_offsets, tri_inc = model.contact_areas()
         else:
@@ -660,12 +759,12 @@ class World(Generic[WorldTensor]):
                     ],
                     gpu.int32,
                 )
-                programs().model.preparation.collision_filter(ids.as_cute(1), body_filter.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
+                programs().model.preparation.collision_filter(ids.as_cute(1), body_filter.as_cute(1), gpu.current_stream().native_handle)
             if exclusions is not None and len(exclusions):
                 pairs = tensor(exclusions, gpu.int32)
                 disabled = gpu.zeros((len(pairs), 3), dtype=gpu.int32)
                 disabled[:, :2].copy_(pairs)
-                programs().model.preparation.collision_filter(disabled.as_cute(1), body_filter.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
+                programs().model.preparation.collision_filter(disabled.as_cute(1), body_filter.as_cute(1), gpu.current_stream().native_handle)
             header[Field.body_collision_filter] = ni
             integers.append(body_filter.view(-1))
             ni += body_filter.numel()
@@ -751,7 +850,7 @@ class World(Generic[WorldTensor]):
                 ni += len(value)
             radii = gpu.empty(len(shapes))
             programs().model.preparation.shape_radii(
-                shapes.as_cute(1), shape_data.as_cute(1), vertices.as_cute(1), radii.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+                shapes.as_cute(1), shape_data.as_cute(1), vertices.as_cute(1), radii.as_cute(0), gpu.current_stream().native_handle,
             )
             for field, value in (
                 (S.data, shape_data),
@@ -772,11 +871,11 @@ class World(Generic[WorldTensor]):
             origins = tensor([body.translation for body in model.bodies], gpu.float32)
             if len(surface_triangles):
                 programs().model.preparation.shape_tags_native(
-                    surface_triangles.as_cute(1), tags.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+                    surface_triangles.as_cute(1), tags.as_cute(1), gpu.current_stream().native_handle,
                 )
             rest_tensor = tensor(model.rest, gpu.float32)
             programs().model.preparation.shape_tags_proxy(
-                shapes.as_cute(1), proxies.as_cute(0), radii.as_cute(0), origins.as_cute(1), rest_tensor.as_cute(1), tags.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
+                shapes.as_cute(1), proxies.as_cute(0), radii.as_cute(0), origins.as_cute(1), rest_tensor.as_cute(1), tags.as_cute(1), gpu.current_stream().native_handle,
             )
             header[Field.shape_geometry] = geometry_offset
             header[Field.vertex_shape] = ni
@@ -844,8 +943,12 @@ class World(Generic[WorldTensor]):
         )
         if q_public.shape != (self.n, 3) or v_public.shape != q_public.shape:
             raise ValueError("Invalid initial state")
-        validate_array(q_public)
-        validate_array(v_public)
+        # Model.validate already checked the rest pose. Only caller-provided
+        # initial conditions can introduce nonfinite values here.
+        if positions is not None:
+            validate_array(q_public)
+        if velocities is not None:
+            validate_array(v_public)
         if model.bodies and (
             (
                 positions is not None
@@ -1290,19 +1393,19 @@ class World(Generic[WorldTensor]):
                     programs().model.preparation.scale_columns(
                         x.as_cute(1), 2,
                         stiffness_scale,
-                        cuda.CUstream(gpu.current_stream().cuda_stream),
+                        gpu.current_stream().native_handle,
                     )
                 elif field == Field.edge_bending_properties:
                     programs().model.preparation.scale_columns(
                         x.as_cute(1), 1,
                         stiffness_scale,
-                        cuda.CUstream(gpu.current_stream().cuda_stream),
+                        gpu.current_stream().native_handle,
                     )
             validate_array(x, lower=float("-inf") if signed else 0.0)
             if matrix and len(x):
                 error = gpu.zeros(1, dtype=gpu.int32)
                 programs().model.preparation.validate_matrices(
-                    x.as_cute(2), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+                    x.as_cute(2), error.as_cute(0), gpu.current_stream().native_handle,
                 )
                 if int(error.numpy()[0]):
                     raise ValueError(
@@ -1367,7 +1470,7 @@ class SimulationCfg:
     #: Gravity in model length units per second squared. None uses Earth gravity.
     gravity: tuple[float, float, float] | None = None
     #: Solver settings shared by all environments in this simulation.
-    solver: SolverSettings = field(default_factory=SolverSettings)
+    solver: SolverSettings = dataclass_field(default_factory=SolverSettings)
     #: Emit a startup summary through the "enjade" Python logger.
     log_startup: bool = False
     #: Start a local Viser server when creating the simulation.
@@ -1672,6 +1775,12 @@ class Simulation:
     @staticmethod
     def _validate_solver_configuration(models, options):
         models = tuple(models)
+        if options.cloth_only_fb_offset:
+            for model in models:
+                if model.contact.normal_form == "minmap":
+                    raise ValueError("Cloth-only FB offset requires FB contact")
+                if abs(model.contact.radius - 0.0005) >= 1e-10:
+                    raise ValueError("Cloth-only FB offset requires a 0.5 mm contact radius")
         if options.refinement:
             for model in models:
                 if (model.mpm is not None or model.analytic_collision or model.joints or options.joint_dat
@@ -1698,6 +1807,8 @@ class Simulation:
             raise RuntimeError("Missing solver settings")
         self._validate_solver_configuration((w.model for w in self.worlds), options)
         self.device_run = None
+        from ._schedule.execution import Execution
+        self._execution = Execution(self, options)
         local_algorithms, plane_algorithms, contact_algorithms = self._group()
         self._solvers: list[DualStateSolve] = []
         self._dat_reports = []
@@ -1707,6 +1818,12 @@ class Simulation:
         # Rebind to the new buffers on reset and reuse matching programs.
         from enjade.model.rigid import AffineBodiesAlgo
         from enjade.model.rigid import RigidBody6DAlgo
+
+        fb_kernels = None
+        if options.cloth_only_fb_offset:
+            from enjade.solver._hybrid_dat.force_gap import cloth_fb_kernels
+
+            fb_kernels = cloth_fb_kernels()
 
         body_type = AffineBodiesAlgo if options.affine_bodies else RigidBody6DAlgo
         for batch, local, plane, contact in zip(
@@ -1763,13 +1880,6 @@ class Simulation:
                 if mpm is None
                 else False,
             )
-            if mpm is None:
-                programs().assembly.bsr.runtime.work_plan(
-                    assembly.data.bounds.as_cute(0),
-                    assembly.data.unit_start.as_cute(0),
-                    assembly.data.unit_size.as_cute(0),
-                    assembly.data.body_dofs, assembly.data.solver_soft,
-                    cuda.CUstream(gpu.current_stream().cuda_stream))
             if options.coarse_modes:
                 from enjade.solver.galerkin_step import ClothGalerkin
                 pcg.coarse = ClothGalerkin(pcg, batch.worlds[0], options.coarse_modes, local.data, options.pd_cloth)
@@ -1796,7 +1906,7 @@ class Simulation:
                 dat_max_passes=options.dat_max_passes,
                 joint_dat=options.joint_dat, point_dat=options.point_dat,
                 hybrid_dat=options.hybrid_dat_coordinates is not None,
-                cloth_only_fb_offset=options.cloth_only_fb_offset,
+                fb_kernels=fb_kernels,
             )
             if options.refinement:
                 from enjade.solver.refinement import Refinement
@@ -1812,15 +1922,6 @@ class Simulation:
                     integral=options.linesearch_method == "integral",
                 )
             if options.hybrid_dat_coordinates or options.comparison.global_ccd:
-                if options.cloth_only_fb_offset:
-                    from enjade.solver._hybrid_dat.force_gap import cloth_fb_gap
-                    from enjade.aot.dispatch import artifact_directory, runtime_library
-                    from enjade.aot.cloth_fb_inventory import verify_cloth_fb_inventory
-                    if w.model.contact.normal_form == "minmap":
-                        raise ValueError("Cloth-only FB offset requires FB contact")
-                    directory = artifact_directory("hybrid_dat")
-                    verify_cloth_fb_inventory(directory, runtime_library().manifest["architecture"])
-                    owner._fb_resources = cloth_fb_gap(owner, directory)
                 if options.comparison.global_ccd:
                     from enjade.contact.global_ccd import bind as bind_ccd
                     self._saved_dat[0].append((owner.accept, owner.final_accept))
@@ -1832,8 +1933,10 @@ class Simulation:
                         jacobi_sweeps=options.comparison.hybrid_ubt_jacobi_sweeps,
                         final_ubt=options.comparison.hybrid_final_ubt, joint_solver=options.comparison.hybrid_joint_solver,
                         scalar_final=options.comparison.analytic_scalar_final,
+                        motion_bounds=options.comparison.analytic_motion_bounds,
                         cloth_final_lp=options.cloth_final_lp,
                     ))
+            self._execution.bind(owner, w)
             self._solvers.append(owner)
         self.preparation.finish()
         return self
@@ -1875,7 +1978,12 @@ class Simulation:
         local_algorithms = []
         plane_algorithms = []
         contact_algorithms = []
-        for world in self.worlds:
+        # All solvers retain their own status row. A synchronous step reads
+        # the whole batch once, including after replacing just one world.
+        self._status = (gpu.stack([w.count for w in self.worlds]) if len(self.worlds) > 1
+                        else self.worlds[0].count.view(1, 3))
+        for index, world in enumerate(self.worlds):
+            world.count = self._status[index]
             group = [world]
             batch = RuntimeBatch(group)
             batch.rigid_geometry_cache = self.rigid_geometry_cache
@@ -1906,26 +2014,23 @@ class Simulation:
         return local_algorithms, plane_algorithms, contact_algorithms
 
     def _advance(self):
-        if self.batch_execution == "serial" or len(self.runtime_batches) == 1:
-            for solver in self._solvers:
-                solver.advance(self.sweeps)
-        else:
-            with gpu.concurrent_worlds():
-                self._advance_concurrent()
+        self._dispatch(tuple(lambda s=solver: s.advance(self.sweeps) for solver in self._solvers))
 
-    def _advance_concurrent(self):
-        caller = gpu.current_stream()
-        # Join only after every independent chain has been enqueued. Each
-        # chain owns its state, reductions and internal material streams.
-        for solver, stream in zip(self._solvers, self._batch_streams):
-            stream.wait_stream(caller)
-            with gpu.stream(stream):
-                solver.advance(self.sweeps)
-        # Keep one independent chain on the caller to avoid a redundant
-        # fork and join in the captured frame.
-        self._solvers[-1].advance(self.sweeps)
-        for stream in self._batch_streams:
-            caller.wait_stream(stream)
+    def _dispatch(self, jobs):
+        """Fork independent jobs once. The caller owns the last job and the join."""
+        if self.batch_execution == "serial" or len(jobs) == 1:
+            for job in jobs:
+                job()
+            return
+        with gpu.concurrent_worlds():
+            caller = gpu.current_stream()
+            for job, stream in zip(jobs[:-1], self._batch_streams, strict=True):
+                stream.wait_stream(caller)
+                with gpu.stream(stream):
+                    job()
+            jobs[-1]()
+            for stream in self._batch_streams:
+                caller.wait_stream(stream)
 
     def view(self, *, port=None, graph=True):
         """Run the local viewer until Ctrl+C, reusing an existing server if enabled."""
@@ -1970,22 +2075,20 @@ class Simulation:
             )
         ):
             raise RuntimeError("Reset the simulation after material changes")
+        if self.graph is None and self.pcg_options.outer_speed is not None:
+            self.enable_graph()
         captured = getattr(self, "_graph_settings", None)
         if (captured is not None and captured[0] is self.graph
                 and captured[1:] != (self.sweeps, self.batch_execution)):
             raise RuntimeError("Call enable_graph() again after changing the step budget or batch execution")
         begin = time.perf_counter()
-        for batch in self.runtime_batches:
-            batch.integration.status[:, 2:].zero_()
+        self._status[:, 2:].zero_()
         if self.graph is None:
             self._advance()
         else:
             self.graph.replay()
-        gpu.current_stream().synchronize()
+        statuses = self._status.numpy()[:, 2]
         elapsed = time.perf_counter() - begin
-        statuses = np.concatenate(
-            [batch.integration.status.numpy()[:, 2] for batch in self.runtime_batches]
-        )
         for status in statuses:
             if status:
                 for mask, error, message in (
@@ -2033,14 +2136,24 @@ class Simulation:
         }
 
     def capture_run(self, *, controller=None, record=0):
-        """Prepare an asynchronous device-owned multi-step graph."""
+        """Capture the device loop with the clock required by the controller.
 
+        Concurrent worlds with no controller or bind_world use independent
+        clocks. launch accepts a common count or a vector of window lengths.
+        Serial execution and bind-only controllers share one frame clock.
+        """
         return DeviceRunAlgo(self, controller=controller, record=record)
+
+    def execution_report(self):
+        """Read optional scheduling counters after a completed launch."""
+        self._wait_for_device_run()
+        return self._execution.report()
 
     def enable_graph(self):
         """Capture complete fixed steps without changing persistent state."""
         if self.device_run is not None:
             raise RuntimeError("Device graph already owns this simulation")
+        self._execution.prepare()
         graph = gpu.Graph()
         with graph.capture():
             self._advance()

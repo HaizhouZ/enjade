@@ -44,7 +44,6 @@ class AssemblyData(Generic[StateTensor]):
     factors: StateTensor = field(init=False)
     forces: StateTensor = field(init=False)
     active: StateTensor = field(init=False)
-    destinations: StateTensor = field(init=False)
     contact_ends: StateTensor = field(init=False)
     contact_sources: StateTensor = field(init=False)
     reserve: StateTensor = field(init=False)

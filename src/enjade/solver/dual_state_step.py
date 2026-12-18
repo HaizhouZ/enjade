@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from enjade.solver.data import AssemblyData, IntegrationData
     from enjade.contact.data import ContactHistoryData
     from enjade.model.joint_state import JointData
-    from enjade.model.scene import Model
     from enjade.solver.pcg_step import PCGAlgo
 
 
@@ -298,7 +297,7 @@ class VertexCompleteAlgo:
     anchor_complete: Callable[[], None]
     call_health: Callable[[], None]
 
-    def __init__(self, integration, local, plane, body, degrees, cursor, swept_prediction):
+    def __init__(self, integration, local, plane, body, degrees, cursor, swept_prediction, fb_kernels=None):
         self.integration = integration
         self.plane = plane.data
         self.local = local
@@ -332,8 +331,19 @@ class VertexCompleteAlgo:
             self.body.data.velocity.as_cute(2) if self.body is not None else None,
         )
 
+        if fb_kernels is None:
+            predict = stages.predict_planes(256, mode)
+            prediction = stages.vertex_complete(True, 128, analytic, mode)
+            outer = stages.vertex_complete(False, 128, analytic, mode)
+        else:
+            if mode != 12 or analytic or self.plane.table.shape[1] != 1:
+                raise ValueError("Cloth-only FB kernels require affine mesh bodies and one plane")
+            predict = fb_kernels.predict_planes
+            prediction = fb_kernels.prediction
+            outer = fb_kernels.outer
+
         def predict_planes():
-            return gpu.BoundLaunch(stages.predict_planes(256, mode),
+            return gpu.BoundLaunch(predict,
                 *body_args,
                 self.integration.displacement.as_cute(2),
                 self.integration.factors.as_cute(1),
@@ -374,8 +384,8 @@ class VertexCompleteAlgo:
             self.plane.state.as_cute(3),
             self.plane.table.as_cute(2),
         )
-        self.prediction_complete = gpu.BoundLaunch(stages.vertex_complete(True, 128, analytic, mode), *vertex_args)
-        self.anchor_complete = gpu.BoundLaunch(stages.vertex_complete(False, 128, analytic, mode), *vertex_args)
+        self.prediction_complete = gpu.BoundLaunch(prediction, *vertex_args)
+        self.anchor_complete = gpu.BoundLaunch(outer, *vertex_args)
 
 
 class DualStateSolve:
@@ -397,6 +407,7 @@ class DualStateSolve:
     dat: DATRefinementAlgo
     joint_acceptance: JointBlockStep | None
     linesearch: TrialLineSearchAlgo | None
+    parallel_prepare: bool = False
     outer_finish_call: Callable[[], object] | None
     states: dict[TransitionPhase, tuple[Callable[[], object], ...]]
     transitions: dict[TransitionPhase, tuple[Callable[[], object], ...]]
@@ -420,7 +431,7 @@ class DualStateSolve:
         dat_max_passes,
         point_dat=False,
         hybrid_dat=False,
-        cloth_only_fb_offset=False,
+        fb_kernels=None,
     ):
         if assembly is None or local is None or plane is None or contact is None:
             raise ValueError("DualStateSolve requires assembly, local, plane and contact state")
@@ -429,6 +440,11 @@ class DualStateSolve:
         self.plane_table = plane.data.table
         self.plane_count = plane.planes
         self.refinement = None
+        self.parallel_prepare = bool(
+            hybrid_dat and joint_dat and joint is not None and body is not None
+            and body.body_dofs == 12 and len(body.data.chunks) and not assembly.data.is_mpm
+            and contact.search_pages.world.contact_schedule is not None
+        )
         self.body_transition = body
         self.pcg = pcg
         self.assembly = assembly
@@ -577,25 +593,34 @@ class DualStateSolve:
         self.complete = VertexCompleteAlgo(
             self.integration, local.data, plane, body,
             self.assembly.vertex_degrees, self.assembly.cursor,
-            w.model.contact.swept_prediction,
+            w.model.contact.swept_prediction, fb_kernels,
         )
+        if fb_kernels is not None:
+            from ._hybrid_dat.force_gap import bind_cloth_plane
+
+            build, predict = self.complete.prediction
+            use_surface = bind_cloth_plane(assembly, plane.data.table)
+            self.complete.prediction = build, use_surface, predict
 
         contact.assembly_data = self.assembly.data
         if body is not None:
             contact.body = body.data
         self.dat = DATRefinementAlgo(contact, passes=dat_max_passes,
                                      joint=joint_dat, point_dat=point_dat, spatial_points=spatial_points)
-        contact.bind(self.assembly.call_retire)
+        contact.bind(self.assembly.call_retire, fb_kernels)
         from enjade.contact.runtime import ContactRecoveryAlgo
-        self.contact_recovery = ContactRecoveryAlgo(contact, self.assembly.data, contact.body)
+        self.contact_recovery = ContactRecoveryAlgo(contact, self.assembly.data, contact.body, fb_kernels)
         self.contact_trial_pose = contact.trial_pose
 
         self.outer_finish_call = None
         threads = 1 << (max(32, w.n) - 1).bit_length()
         device = gpu.device_properties(self.integration.positions.device)
         if (
-            not cloth_only_fb_offset  # Cloth-specific plane completion runs separately.
-            and threads <= device.max_threads_per_block
+            fb_kernels is None  # Cloth-specific plane completion runs separately.
+            # This fused kernel can exceed the block register budget at
+            # 1024 threads even on devices advertising that block size.
+            # The split finish uses the same recovery and state updates.
+            and threads <= min(512, device.max_threads_per_block)
             and 4 * (threads + 1) + 12 * w.n <= device.shared_memory_per_block
         ):
             analytic = bool(local.data.layout[Field.shape_geometry])
@@ -664,7 +689,8 @@ class DualStateSolve:
                 bind_local_jacobi(self.joint_acceptance, w.model)
         self.point_calls = ()
         if point_dat:
-            self.point_calls = self.dat.bind_point_motion(w.model)
+            scratch = self.joint_acceptance.row_storage if self.joint_acceptance is not None else None
+            self.point_calls = self.dat.bind_point_motion(w.model, row_storage=scratch)
         self.linesearch = None
 
         self.refresh_calls = tuple(
@@ -713,19 +739,34 @@ class DualStateSolve:
         self.refresh_outer(first)
         self.assemble_outer(first)
 
-    def refresh_outer(self, first):
+    def _prepare_affine(self):
+        self.joint.prepare()
+        self.body_transition.call_bulk()
+
+    def _refresh_contacts(self, first):
         for stage in self.refresh_calls[first]:
             stage()
 
+    def refresh_outer(self, first):
+        if self.parallel_prepare and self.refinement is None:
+            # Joint preparation reads the rigid trial pose. Refresh reads
+            # the accepted contact geometry and builds the live incidence.
+            self.pcg.initialize()
+            gpu.independent(self._prepare_affine, lambda: self._refresh_contacts(first))
+        else:
+            self._refresh_contacts(first)
+
     def assemble_outer(self, first):
-        self.pcg.initialize()
-        if self.joint is not None:
-            self.joint.prepare()
+        parallel = self.parallel_prepare and self.refinement is None
+        if not parallel:
+            self.pcg.initialize()
+            if self.joint is not None:
+                self.joint.prepare()
         if self.refinement is not None:
             self.refinement.bulk()
         else:
             self.assembly.prepare_bulk()
-            if self.body_transition is not None:
+            if self.body_transition is not None and not parallel:
                 self.body_transition.call_bulk()
                 if self.assembly.data.is_mpm:
                     from enjade.model.mpm_step import MPMAssemblyAlgo
@@ -733,9 +774,12 @@ class DualStateSolve:
                     self.assembly.compact_body_bulk()
         for response in self.contact.response_calls[first]:
             response()
-        if self.body_transition is not None:
-            self.body_transition.initialize()
-        self.assembly()
+        if parallel:
+            self.assembly(parallel_body=self.body_transition)
+        else:
+            if self.body_transition is not None:
+                self.body_transition.initialize()
+            self.assembly()
 
     def _reset_predictor(self, first):
         if self.contact.predictor_flags is not None:
@@ -814,7 +858,11 @@ class DualStateSolve:
         if search:
             self.bind_anchor_search(True)
 
+    outer_exit = None
+
     def advance(self, sweeps):
+        if self.outer_exit and sweeps > 2:
+            return self.outer_exit(self, sweeps)
         self.begin_frame()
         repeated = sweeps if self.final_accept is None else sweeps - 1
         if self.refinement is not None:

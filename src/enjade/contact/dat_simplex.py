@@ -40,7 +40,7 @@ class Compact(NamedTuple):
 
 
 class Work(NamedTuple):
-    # n, steps, stop, status, tight
+    # n, steps, stop, status, closure marker (-1 for restricted direct rows)
     header: cute.Tensor
     variable: cute.Tensor
     candidate: cute.Tensor
@@ -536,6 +536,11 @@ class BasisCache(NamedTuple):
     position: cute.Tensor
 
 
+# Full batch solves use the partitioned solver, without any warm-start
+# tensors. None in place of the entire tuple selects the direct solver.
+COLD_BASIS = BasisCache(*([None] * len(BasisCache._fields)))
+
+
 @cute.jit
 def _original_row(cache, row):
     if cutlass.const_expr(cache.original_rows is None):
@@ -632,7 +637,7 @@ def component_ranks(r, n, groups, index, widths, ng, warps: cutlass.Constexpr):
         g = ng
         if j < n:
             g = cutlass.Int32(groups[j])
-        peers = cute.arch.match_sync(cute.arch.activemask(), g, kind="any")
+        peers = cute.arch.match_sync(cutlass.Uint32(0xffffffff), g, kind="any")
         leader, prior = _first_lane(peers), cutlass.Int32(0)
         if g < ng and lane == leader:
             prior = cutlass.Int32(widths[warps * g + warp])
@@ -659,10 +664,12 @@ def component_ranks(r, n, groups, index, widths, ng, warps: cutlass.Constexpr):
 
 @cute.jit
 def _row_peers(r, i, end, ng):
+    # Every lane participates, including the sentinel lanes of a partial tile.
+    # A transient active mask can elect multiple writers for the same offset.
     group = ng
     if i < end:
         group = r.group[cutlass.Int32(r.cols[i])]
-    return group, cute.arch.match_sync(cute.arch.activemask(), group, kind="any")
+    return group, cute.arch.match_sync(cutlass.Uint32(0xffffffff), group, kind="any")
 
 
 @cute.jit
@@ -683,6 +690,7 @@ def scatter_component_rows(r, n, m, ng, cache):
         g, peers = _row_peers(r, i, end, ng)
         if g < ng and lane == _first_lane(peers):
             r.offsets[g * segments + segment] += cutlass.Int32(cute.arch.popc(peers))
+        cute.arch.sync_warp()
     _grid_sync()
     for g in cutlass.range(segment, ng, segments):
         total = cutlass.Int32(0)
@@ -718,11 +726,15 @@ def scatter_component_rows(r, n, m, ng, cache):
         if i < end:
             position = base + _before_lane(peers, lane)
             r.order[position] = i
-            if cutlass.const_expr(cache is not None):
+            # Only a working set can be revisited in a later round.
+            if cutlass.const_expr(cache is not None and cache.original_rows is not None):
                 cache.position[_original_row(cache, r.raw[i])] = position
             for k in cutlass.range(r.count[i]):
                 col = k * r.pitch + i
                 r.cols[col] = cutlass.Uint16(r.index[cutlass.Int32(r.cols[col])])
+        cute.arch.sync_warp()
+
+
 # All tensors are flat views over the native backing allocation.  The caller
 # builds these views with the native byte offsets and supplies inverse_words.
 class SpatialGroups(NamedTuple):
@@ -755,16 +767,38 @@ class SpatialRows(NamedTuple):
     inverse_words: cutlass.Int64
 
 
+def _table_words(n, pitch):
+    return (pitch * (TERMS * (8 + 2) + 2 * 8 + 3 * 4)
+            + n * (Groups * (Width // 32) * 4) + 7) // 8
+
+
+def _header_words(n, wide):
+    return (20 + n * (9 + wide) * 4 + 7) // 8
+
+
+def workspace_words(columns, rows):
+    """Bound both simplex banks plus a full row table for small problems.
+
+    The component solver needs at most sum(d_i**2) <= columns**2
+    inverse words. The unpartitioned solver uses two banks, with a
+    pricing tail no larger than the row table. Keep the existing spill
+    policy when the bound reaches the native arena limit.
+    """
+    if columns > N:
+        return 2 * N * N
+    table = _table_words(columns, (rows + 31) & -32)
+    return min(2 * N * N, 2 * columns**2 + _header_words(columns, 0) + table)
+
+
 @cute.jit
 def spatial_table_words(n, m):
     pitch = (cutlass.Int64(m) + 31) & cutlass.Int64(-32)
-    return (pitch * (TERMS * (8 + 2) + 2 * 8 + 3 * 4)
-            + cutlass.Int64(Groups * (Width // 32)) * n * 4 + 7) // 8
+    return _table_words(cutlass.Int64(n), pitch)
 
 
 @cute.jit
 def spatial_header_words(n):
-    return (20 + cutlass.Int64(n) * (9 + cutlass.Int32(n > N)) * 4 + 7) // 8
+    return _header_words(cutlass.Int64(n), cutlass.Int32(n > N))
 
 
 @cute.jit
@@ -782,7 +816,7 @@ def _vectors(ptr, length, count):
 @cute.jit
 def spatial_rows_view(backing, n, m, spill, external=None):
     """The packed rows occupy the tail of the workspace unless spilled."""
-    words = cutlass.Int64(2 * N * N)
+    words = cutlass.Int64(cute.size(backing))
     header_words = spatial_header_words(n)
     wide_words = cutlass.Int64(5) * n if n > N else cutlass.Int64(0)
     pitch = (m + 31) & -32
@@ -889,7 +923,7 @@ def partition_spatial(q, w, mapping, c, masks, s, r, external, cache, pricing,
         if s.header[1] != 0:
             scatter_component_rows(r, n, m, s.header[0], cache)
             cold = True
-            if cutlass.const_expr(cache is not None):
+            if cutlass.const_expr(cache is not None and cache.original_rows is not None):
                 cold = cache.round[0] <= 1
             prepare_prices(pricing, r, s.header[0], cold)
 
@@ -1112,8 +1146,9 @@ def spatial_first_pivot(q, w, mapping, x, masks):
                     at = k * q.mixed_count[0] + first[1]
                     j = _column(q, first[1], k)
                     v = q.soft[at] * inv
-                    if mapping[j] >= 0 and v > 1.e-10:
-                        leave = choose(leave, (_cost(q, j) / v, j, k), True)
+                    if v > 1.e-10:
+                        if mapping[j] >= 0:
+                            leave = choose(leave, (_cost(q, j) / v, j, k), True)
                 column = leave[1]
                 if column != INT_MAX:
                     pivot = 1. / (q.soft[leave[2] * q.mixed_count[0] + first[1]] * inv)
@@ -1418,7 +1453,7 @@ def _component_table(q, w, c, backing, coefficient_words):
     spill = (not spatial_rows_fit(n, m) and n <= 65535
              and spatial_header_words(n) + wide <= 2 * N * N
              and coefficient_words >= live + required)
-    ptr = backing.iterator + (cutlass.Int64(2 * N * N) - required)
+    ptr = backing.iterator + (cutlass.Int64(cute.size(backing)) - required)
     if spill:
         ptr = q.soft.iterator + (coefficient_words - required)
     external = cute.make_tensor(ptr, cute.make_layout((required,)))
@@ -1431,9 +1466,22 @@ def _partition(q, w, mapping, x, c, masks, backing, coefficient_words, cache, pr
     if cute.arch.block_idx()[0] == 0:
         scan_masks(q, w, masks, c)
     _grid_sync()
-    if not spatial_first_pivot(q, w, mapping, x, masks):
+    single = cutlass.Boolean(False)
+    if cutlass.const_expr(cache is None):
+        # One warp of columns and at most one row per thread. The entire
+        # restricted LP fits the local basis. Avoid union/find and scatter.
+        single = w.header[4] < 0 and w.header[0] > 0 and w.header[0] <= 32 and c.kept[0] <= Width
+    solved = cutlass.Boolean(False)
+    # For direct solves, skip the speculative one-pivot pass once the
+    # free set exceeds one row's support. The component solve is exact.
+    if not single and (cache is not None or w.header[0] <= TERMS):
+        solved = spatial_first_pivot(q, w, mapping, x, masks)
+    if not solved:
         groups, rows, spill = _component_table(q, w, c, backing, coefficient_words)
-        partition_spatial(q, w, mapping, c, masks, groups, rows, spill, cache, pricing, cache is not None)
+        if single:
+            pack_subset(q, w, mapping, c, masks, groups.header, rows, cutlass.Boolean(True))
+        else:
+            partition_spatial(q, w, mapping, c, masks, groups, rows, spill, cache, pricing, cache is not None)
         if cutlass.const_expr(cache is None):
             _grid_sync()
             if groups.header[1] != 0:
@@ -1458,6 +1506,162 @@ def full_prepare(q: Input, w: Work, mapping: cute.Tensor, x: cute.Tensor, c: Com
         if cutlass.const_expr(cache is not None):
             _grid_sync()
             _partition(q, w, mapping, x, c, masks, backing, coefficient_words, cache, pricing)
+
+
+# The direct branch reuses the admission scratch and the original row masks.
+# state = route, pass, missed rows, initial selected rows, initial free columns.
+# A retry preserves original row IDs. It never publishes a partial solution.
+DIRECT_FIRST = 0
+DIRECT_SUBSET = 1
+DIRECT_EXPAND = 2
+DIRECT_FALLBACK = 3
+DIRECT_FULL = 4
+
+
+@cute.jit
+def _mark_direct(q, mapping, masks, state, initial):
+    """Seed the movable columns and mark violated rows in original order."""
+    t, stride = grid_stride()
+    m = q.mixed_count[0]
+    lane = t % 32
+    for i in cutlass.range(t, ((m + 31) // 32) * 32, stride):
+        keep = cutlass.Boolean(False)
+        if i < m:
+            if not initial:
+                keep = (masks[i // 32] & (cutlass.Uint32(1) << lane)) != 0
+            if not keep:
+                touched = cutlass.Boolean(False)
+                excess, scale = -q.bound[i], cutlass.Float64(0)
+                for k in cutlass.range_constexpr(TERMS):
+                    a = q.soft[k * m + i]
+                    if a != 0.:
+                        j = _column(q, i, k)
+                        # Bound the rise in this row if new columns retreat.
+                        omit = cutlass.Boolean(False)
+                        if not initial and a < 0.:
+                            omit = (_read_relaxed(mapping, j) & 1) != 0
+                            touched = touched or omit
+                        if not omit:
+                            excess = cute.math.fma(a, _cap(q, j), excess)
+                        scale = max(scale, abs(a))
+                keep = (initial or touched) and excess > 1.e-10 * scale
+            if keep:
+                for k in cutlass.range_constexpr(TERMS):
+                    if q.soft[k * m + i] > 0.:
+                        j = _column(q, i, k)
+                        if _cap(q, j) > 0.:
+                            old = cute.arch.atomic_or(mapping.iterator + j, cutlass.Int32(2))
+                            if initial and old == 0:
+                                cute.arch.atomic_add(state.iterator + 4, cutlass.Int32(1))
+        bits = cute.arch.vote_ballot_sync(keep)
+        if lane == 0:
+            masks[i // 32] = bits
+            if initial and bits != 0:
+                cute.arch.atomic_add(state.iterator + 3, cutlass.Int32(cute.arch.popc(bits)))
+
+
+@cute.kernel
+def direct_prepare(q: Input, w: Work, mapping: cute.Tensor, x: cute.Tensor,
+                   masks: cute.Tensor, state: cute.Tensor):
+    t, stride = grid_stride()
+    mode = state[1]
+    if t < 5:
+        w.header[t] = 0
+    for j in cutlass.range(t, q.points + 9, stride):
+        flag = cutlass.Int32(0)
+        if mode == DIRECT_EXPAND:
+            # Bit zero is immutable during expansion. Bit one is ORed
+            # by any row that needs the column in the reduced LP.
+            flag = cutlass.Int32(mapping[j] == INT_MAX)
+        mapping[j] = flag
+    _grid_sync()
+    if mode != DIRECT_FALLBACK:
+        _mark_direct(q, mapping, masks, state, mode == DIRECT_FIRST)
+        _grid_sync()
+        if mode == DIRECT_FIRST:
+            # Amortize certification and retry with at least a fourfold
+            # row reduction. Prefer the full resident basis unless a tiny
+            # LP can fit the warp shortcut or the basis would overflow.
+            cols, kept = state[4], state[3]
+            small = cols <= 32 and q.mixed_count[0] <= 1024
+            restrict = kept * 4 < q.mixed_count[0] and (small or cols > ResidentColumns)
+            mode = cutlass.Int32(DIRECT_SUBSET if restrict else DIRECT_FULL)
+            if t == 0:
+                state[1] = mode
+    complete = mode == DIRECT_FULL or mode == DIRECT_FALLBACK
+    if complete:
+        close_impl(q, w, mapping)
+        _grid_sync()
+    elif t == 0:
+        w.header[4] = -1
+    number_relaxed_columns(q, w, mapping, x)
+    if complete:
+        _grid_sync()
+        select_impl(q, w, mapping, masks)
+
+
+@cute.kernel
+def direct_finish(q: Input, w: Work, mapping: cute.Tensor, x: cute.Tensor, masks: cute.Tensor,
+                  soft: cute.Tensor, status: cute.Tensor, stats: cute.Tensor,
+                  tolerance: cutlass.Float64, state: cute.Tensor, counts: cute.Tensor,
+                  handle: cutlass.Uint64):
+    """Check all original rows before publishing. Only unfinished attempts repeat."""
+    t, stride = grid_stride()
+    mode = state[1]
+    trial = mode == DIRECT_SUBSET or mode == DIRECT_EXPAND
+    lane = t % 32
+    m = q.mixed_count[0]
+    for i in cutlass.range(t, ((m + 31) // 32) * 32, stride):
+        missing = cutlass.Boolean(False)
+        if i < m:
+            absent = trial and (masks[i // 32] & (cutlass.Uint32(1) << lane)) == 0
+            d, exact = -q.bound[i], -q.bound[i]
+            scale = cutlass.Float64(0)
+            for k in cutlass.range_constexpr(TERMS):
+                a = q.soft[k * m + i]
+                if a != 0.:
+                    j = _column(q, i, k)
+                    if j < q.points + 9:
+                        d += a * cutlass.Float64(x[j])
+                        if absent:
+                            exact += a * q.precise[j]
+                            scale = max(scale, abs(a))
+                    else:
+                        cute.arch.atomic_cas(w.header.iterator + 3, cmp=cutlass.Int32(0), val=cutlass.Int32(4))
+            invalid = not cute.math.isfinite(d) or d > tolerance
+            missing = absent and (invalid or not cute.math.isfinite(exact) or exact > 1.e-10 * scale)
+            if missing and mode == DIRECT_SUBSET:
+                # Only positive terms can retreat to repair a missing row.
+                # The solve no longer reads mapping. Mark their columns for
+                # a one-hop expansion on the next pass.
+                for h in cutlass.range_constexpr(TERMS):
+                    if q.soft[h * m + i] > 0.:
+                        cute.arch.atomic_exch(mapping.iterator + _column(q, i, h), cutlass.Int32(INT_MAX))
+            if invalid and not absent:
+                cute.arch.atomic_cas(w.header.iterator + 3, cmp=cutlass.Int32(0), val=cutlass.Int32(4))
+        bits = cute.arch.vote_ballot_sync(missing)
+        if lane == 0 and bits != 0:
+            masks[i // 32] |= bits
+            cute.arch.atomic_add(state.iterator + 2, cutlass.Int32(cute.arch.popc(bits)))
+    for j in cutlass.range(t, q.points + 9, stride):
+        if not (x[j] >= 0. and x[j] <= _cap(q, j)):
+            cute.arch.atomic_cas(w.header.iterator + 3, cmp=cutlass.Int32(0), val=cutlass.Int32(5))
+    _grid_sync()
+    missed = state[2]
+    bad = w.header[3] != 0
+    again = trial and (bad or missed != 0) and status[2] == 0
+    _grid_sync()
+    if t == 0:
+        counts[mode] += 1
+        if again:
+            # Never re-solve an unchanged or failed subset. After one
+            # expansion the only remaining route is the original full LP.
+            expand = mode == DIRECT_SUBSET and not bad and (missed + state[3]) * 2 < m
+            state[1] = DIRECT_EXPAND if expand else DIRECT_FALLBACK
+            state[2] = 0
+        set_conditional(handle, cutlass.Uint32(again))
+    if not again:
+        publish_result(q, w, x, soft, status, stats)
 
 
 @cute.kernel
@@ -1547,7 +1751,7 @@ def simplex(q, w, c, x: cute.Tensor, mapping: cute.Tensor, masks: cute.Tensor,
             loss[i], rank[i], slot[i], changed[i] = 0.0, cutlass.Int16(-1), cutlass.Int16(-1), cutlass.Uint8(0)
         first, stride = block * Width + t, cute.arch.grid_dim()[0] * Width
         warps = (q.mixed_count[0] + 31) // 32
-        available = 2 * (N * N - n * n)
+        available = cutlass.Int32(cute.size(backing)) - 2 * n * n
         cached_tail = min(available, max(0, m - CacheSlots * stride))
         pitch = (min(m, CacheSlots * stride) + 31) & ~31
         packed = TERMS * pitch * 10 <= (available - cached_tail) * 8
@@ -1972,7 +2176,7 @@ def component_simplex(q, w, mapping, x, c, s, rows, cache, pricing, SaveLoss: cu
             for i in cutlass.range(t, d * d, Width):
                 inv[(i // d) * pitch + i % d] = cutlass.Float64(i // d == i % d)
         nv = q.points + 9
-        if cutlass.const_expr(cache is not None and not SaveLoss):
+        if cutlass.const_expr(cache is not None and cache.original_rows is not None and not SaveLoss):
             if local and cache.round[0] > 1:
                 bad = False
                 saved_row = 0
@@ -2093,7 +2297,7 @@ def component_simplex(q, w, mapping, x, c, s, rows, cache, pricing, SaveLoss: cu
                             root = leader[j]
                             active = dir[j] != 0. and cw[5 * nv + variable[col[j]]] != 0
                         match_key = root if active else -1
-                        peers = cute.arch.match_sync(cute.arch.activemask(), match_key, kind="any")
+                        peers = cute.arch.match_sync(cutlass.Uint32(0xffffffff), match_key, kind="any")
                         later = peers & (cutlass.Uint32(0xfffffffe) << t)
                         tail = first[root] if active else -1
                         cute.arch.sync_warp()
@@ -2173,7 +2377,7 @@ def component_simplex(q, w, mapping, x, c, s, rows, cache, pricing, SaveLoss: cu
         iter = cutlass.Int32(0)
         reconstruction_passes = cutlass.Int32(0)
         first_price = blocks > 1
-        if cutlass.const_expr(cache is not None):
+        if cutlass.const_expr(cache is not None and cache.original_rows is not None):
             first_price = first_price and cache.round[0] <= 1
         pricing_epoch = cutlass.Int32(0)
         refill, eligible = cutlass.Boolean(True), cutlass.Boolean(True)
@@ -2181,17 +2385,21 @@ def component_simplex(q, w, mapping, x, c, s, rows, cache, pricing, SaveLoss: cu
         cached_count = cutlass.Int32(0)
         # Keep short rows resident. Longer rows retain their packed tail in
         # native coefficient order, including every articulated contribution.
-        cached_terms = 2 if SaveLoss else TERMS
+        # Direct LPs have no retained basis. Hold a short prefix of each
+        # candidate and broadcast the chosen row once per pivot.
+        short_rows = SaveLoss or cache is None
+        cached_terms = 2 if short_rows else TERMS
         columns = cute.make_rmem_tensor(cute.make_layout((cached_terms,)), cutlass.Int32)
         values = cute.make_rmem_tensor(cute.make_layout((cached_terms,)), cutlass.Float64)
         unit_cap, cached_rhs, cached_scale = cutlass.Float64(0), cutlass.Float64(0), cutlass.Float64(0)
         if cutlass.const_expr(SaveLoss):
             if t < d:
                 unit_cap = _cap(q, variable[t])
-        one_row = SaveLoss and m <= Width
+        one_row = short_rows and m <= Width
         if one_row and t < m:
-            cached, cached_id = t, rows.raw[t]
-            cached_count, cached_rhs, cached_scale = _load_price_row(rows, t, columns, values)
+            cached = t if SaveLoss else order[t]
+            cached_id = rows.raw[cached]
+            cached_count, cached_rhs, cached_scale = _load_price_row(rows, cached, columns, values)
         second = _window(storage, entries - 256, 256)
         pivot_limit = max(1024, 2 * d)
         running = cutlass.Boolean(True)
@@ -2215,7 +2423,7 @@ def component_simplex(q, w, mapping, x, c, s, rows, cache, pricing, SaveLoss: cu
                 for h in cutlass.range_constexpr(cached_terms):
                     if h < cached_count:
                         v -= values[h] * loss[columns[h]]
-                if cutlass.const_expr(SaveLoss):
+                if cutlass.const_expr(short_rows):
                     for h in cutlass.range(cached_terms, cached_count):
                         at = h * rows.pitch + cached
                         v -= rows.values[at] * loss[cutlass.Int32(rows.cols[at])]
@@ -2265,7 +2473,7 @@ def component_simplex(q, w, mapping, x, c, s, rows, cache, pricing, SaveLoss: cu
                         third = candidate
             else:
                 pick = group_best(pick, nominees, False)
-            if cutlass.const_expr(SaveLoss):
+            if cutlass.const_expr(short_rows):
                 if cached >= 0 and cached == pick[2]:
                     chosen_count[0], chosen_scale[0] = cached_count, cached_scale
                     for h in cutlass.range_constexpr(cached_terms):
@@ -2495,7 +2703,7 @@ def component_simplex(q, w, mapping, x, c, s, rows, cache, pricing, SaveLoss: cu
                         if i < 0:
                             entry = subset_read(sub, a, -1 - i) if implicit else inv[a * pitch - 1 - i]
                             v = (cutlass.Float64(-1) if pick[1] >= q.mixed_count[0] + n else cutlass.Float64(1)) * entry
-                        elif cutlass.const_expr(SaveLoss):
+                        elif cutlass.const_expr(short_rows):
                             for h in cutlass.range(chosen_count[0]):
                                 entry = subset_read(sub, a, chosen_cols[h]) if implicit else inv[a * pitch + chosen_cols[h]]
                                 v += entry * chosen_values[h]
@@ -2645,7 +2853,8 @@ def component_simplex(q, w, mapping, x, c, s, rows, cache, pricing, SaveLoss: cu
             cute.arch.atomic_add(s.header.iterator + 3, iter)
             if iter == pivot_limit:
                 cute.arch.atomic_cas(s.header.iterator + 2, cmp=cutlass.Int32(0), val=cutlass.Int32(3))
-        if cutlass.const_expr(cache is not None):
+        # The full solve always starts cold and never feeds a retry.
+        if cutlass.const_expr(cache is not None and cache.original_rows is not None):
             if wide:
                 saved = cache
                 wide_data = saved.wide

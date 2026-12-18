@@ -1,17 +1,13 @@
 """Runtime assembly data and scheduling."""
+
 from __future__ import annotations
 
-import cuda.bindings.driver as cuda
-
-from typing import TYPE_CHECKING
-
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
-from enjade.common.fields import Field
 from enjade.solver.data import AssemblyData
-
 
 if TYPE_CHECKING:
     from enjade.assembly.data import PlaneStateData
@@ -47,7 +43,8 @@ class AssemblyAlgo:
     call_order: Callable[..., None]
     call_prefix: Callable[..., None]
     call_columns: Callable[..., None]
-    call_destinations: Callable[..., None]
+    pattern: gpu.Tensor
+    pair_rows: gpu.Tensor
     call_references: Callable[..., None]
     call_factors: Callable[..., None]
     call_bulk: Callable[..., None]
@@ -55,11 +52,6 @@ class AssemblyAlgo:
     call_publish: Callable[..., None]
     refresh: tuple[Callable[..., None], ...]
     indices_only: bool
-    numeric_enabled: bool
-    tasks_enabled: bool
-    factors_enabled: bool
-    contact_enabled: bool
-    body_enabled: bool
 
     def __init__(
         self,
@@ -114,9 +106,7 @@ class AssemblyAlgo:
             joints = JointData.empty_topology(self.data.bodies, rows, plan.rows)
             if body is not None:
                 joints.cross = gpu.zeros((1, rows, self.data.body_dofs, self.data.body_dofs))
-                joints.partial = gpu.zeros(
-                    (1, rows, self.data.body_dofs * (self.data.body_dofs + 3) // 2)
-                )
+                joints.partial = gpu.zeros((1, rows, self.data.body_dofs * (self.data.body_dofs + 3) // 2))
         self.joints = joints
         if body is not None and self.data.body_dofs == 12:
             self.data.body_basis = body.basis
@@ -130,33 +120,30 @@ class AssemblyAlgo:
         self.data.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32, device="cuda")
         if world.model.mpm is None:
             self.data.solution = self.data.displacement
-            self._initialize_matrix(world)
+            self._initialize_matrix(world, nodes)
 
-    def _initialize_matrix(self, world):
+    def _initialize_matrix(self, world, nodes):
         local = self.local
         soft, nt, cap, geometry_n = self.data.soft, self.data.nt, local.cap, local.n
         body_parts = self.data.body_dofs // 3
-        nodes = soft + body_parts * self.data.bodies
         n = nodes * 3
-        if nodes == 0:
-            raise ValueError("PCGAlgo requires at least one solver node")
         plan = self.material
         self.data.contact_pool = 1 << ((8 * cap).bit_length() - 1)
         reserve = self.data.contact_pool // (2 * geometry_n) if geometry_n else 0
         reserve = 1 << (reserve.bit_length() - 1) if reserve >= 8 else 0
-        # An all-to-all bound is finite and covers every legal current contact.
-        # The tighter contact bound counts up to eight generalized corner nodes.
+        # A mesh contact touches at most four corners. Each soft corner
+        # contributes a single 3-vector, regardless of the rigid launch ABI.
+        # Keep the full generalized bound for mixed and rigid scenes.
+        contact_nodes = 4 * (body_parts if self.data.bodies or self.data.is_mpm else 1)
         capacity = min(
             nodes * nodes,
-            len(plan.columns)
-            + (4 * body_parts) ** 2 * cap
-            + (body_parts * self.data.bodies) ** 2,
+            len(plan.columns) + contact_nodes**2 * cap + (body_parts * self.data.bodies) ** 2,
         )
         if capacity < nodes * nodes:
             static = plan.static_capacity
             required = (
                 static
-                + 2 * (4 * body_parts) ** 2 * cap
+                + 2 * contact_nodes**2 * cap
                 + body_parts
                 * self.data.bodies
                 * (1 << (max(8, body_parts * self.data.bodies) - 1).bit_length())
@@ -170,44 +157,47 @@ class AssemblyAlgo:
         # large matrices, without reducing the addressable row capacity.
         sparse_arena = capacity >= 1 << 20
         self.data.metadata = gpu.empty((capacity, 2), dtype=gpu.int32, sparse=sparse_arena)
-        self.data.destinations = gpu.empty((4, (self.data.tasks + 31) & ~31), dtype=gpu.int32, device="cuda")[:, :self.data.tasks]
         self.data.active = gpu.empty((soft + 1,), dtype=gpu.int32, device="cuda")
-        self.data.contact_sources = gpu.empty((1, 8 * cap), dtype=gpu.int32, device="cuda")
+        self.data.contact_sources = gpu.empty((1, 8 * cap), dtype=gpu.int32, sparse=cap >= 1 << 18)
         self.data.reserve = gpu.empty((4 * geometry_n,), dtype=gpu.int32, device="cuda")
         self.data.contact_ends = gpu.empty((1, geometry_n), dtype=gpu.int32, device="cuda")
-        support = programs().assembly.bsr.runtime
+        native = programs().assembly.bsr.runtime
+        stream = gpu.current_stream().native_handle
         bits = self.data.bits.as_cute(1)
-        support.support_bits(body_parts)(
+        self.pair_rows = gpu.empty((soft + 1,), dtype=gpu.int32)
+        native.support_bits(body_parts)(
             bits,
+            self.material.pairs.as_cute(1),
+            self.pair_rows.as_cute(0),
             self.material.rows.as_cute(0),
             self.material.columns.as_cute(0),
             self.joints.offsets.as_cute(0),
             self.joints.entries.as_cute(0),
             self.joints.ids.as_cute(1),
-            cuda.CUstream(gpu.current_stream().cuda_stream))
-        support.support_degrees(
-            bits, self.data.degrees.as_cute(0),
-            cuda.CUstream(gpu.current_stream().cuda_stream))
-        self.data.row_pool = (
-            capacity if capacity == nodes * nodes else 1 << (capacity.bit_length() - 1)
+            stream,
         )
-        self.data.arena = gpu.empty(
-            (2 * self.data.contact_pool // 8,), dtype=gpu.int8, device="cuda"
-        )
+        # Joint connectivity is fixed for the lifetime of this assembly.
+        self.pattern = self.data.bits[soft:].clone()
+        native.support_degrees(bits, self.data.degrees.as_cute(0), stream)
+        self.data.row_pool = capacity if capacity == nodes * nodes else 1 << (capacity.bit_length() - 1)
+        self.data.arena = gpu.empty((2 * self.data.contact_pool // 8,), dtype=gpu.int8, device="cuda")
         unit = min(8, self.data.row_pool)
         arena_size = 2 if capacity == nodes * nodes else 2 * self.data.row_pool // unit
         self.data.row_arena = gpu.empty((arena_size,), dtype=gpu.int8, device="cuda")
-        preparation = programs().assembly.bsr.runtime
-        preparation.arena(self.data.arena.as_cute(0), False, geometry_n * reserve, self.data.contact_pool, cuda.CUstream(gpu.current_stream().cuda_stream))
-        preparation.arena(self.data.row_arena.as_cute(0), True, 0, self.data.row_pool, cuda.CUstream(gpu.current_stream().cuda_stream))
-        preparation.intervals(self.data.rows.as_cute(0), self.data.contact_ends.as_cute(1), self.data.reserve.as_cute(0), self.local.contact_offsets.as_cute(1), reserve, int(capacity == nodes * nodes), cuda.CUstream(gpu.current_stream().cuda_stream))
-        coefficient_count = 6 * capacity + (
-            (9 * (self.data.tasks + nodes * (nodes - soft)) + 1) & ~1
+        native.arena(self.data.arena.as_cute(0), False, geometry_n * reserve, self.data.contact_pool, stream)
+        native.arena(self.data.row_arena.as_cute(0), True, 0, self.data.row_pool, stream)
+        native.intervals(
+            self.data.rows.as_cute(0),
+            self.data.contact_ends.as_cute(1),
+            self.data.reserve.as_cute(0),
+            self.local.contact_offsets.as_cute(1),
+            reserve,
+            int(capacity == nodes * nodes),
+            stream,
         )
+        coefficient_count = 6 * capacity + ((9 * (self.data.tasks + nodes * (nodes - soft)) + 1) & ~1)
         if coefficient_count > (1 << 29):
-            raise ValueError(
-                "BSR coefficient addresses exceed the encoded reference range"
-            )
+            raise ValueError("BSR coefficient addresses exceed the encoded reference range")
         self.data.coefficients = gpu.empty((coefficient_count,), sparse=sparse_arena)
         self.data.inverse = gpu.empty((n, self.data.body_dofs), device="cuda")
         self.data.bulk_diagonal = gpu.empty((1, n), device="cuda")
@@ -234,16 +224,12 @@ class AssemblyAlgo:
         if cursor is None or vertex_degrees is None:
             raise ValueError("Assembly binding requires cursor and vertex degrees")
         self.indices_only = indices_only
-        self.numeric_enabled = not indices_only
-        self.tasks_enabled = self.numeric_enabled and bool(self.data.tasks)
-        self.factors_enabled = self.numeric_enabled and bool(self.data.nt)
-        self.contact_enabled = self.numeric_enabled and bool(self.data.soft)
-        self.body_enabled = self.numeric_enabled and bool(self.data.bodies)
         native = programs().assembly.bsr.runtime
         history = self.contact_history
         plane = self.plane
         assert history is not None and plane is not None
-        self.call_retire = gpu.BoundLaunch(native.retire,
+        self.call_retire = gpu.BoundLaunch(
+            native.retire,
             self.data.contact_sources.as_cute(1),
             self.integration.status.as_cute(1),
             history.control.as_cute(1),
@@ -254,7 +240,8 @@ class AssemblyAlgo:
             history.free_count.as_cute(0),
             history.ids.as_cute(2),
         )
-        self.call_counts = gpu.BoundLaunch(native.counts,
+        self.call_counts = gpu.BoundLaunch(
+            native.counts,
             self.integration.integers.as_cute(1),
             self.integration.status.as_cute(1),
             self.data.contact_ends.as_cute(1),
@@ -268,77 +255,22 @@ class AssemblyAlgo:
             vertex_degrees.as_cute(1),
             self.local.contact_offsets.as_cute(1),
         )
-        numeric = not indices_only
-        self.call_reset = gpu.BoundLaunch(native.reset(indices_only, self.data.body_dofs // 3 if not indices_only else 2),
+        # The index-only AOT variant always uses two parts and no support bits.
+        body_parts = 2 if indices_only else self.data.body_dofs // 3
+        bits = None if indices_only else self.data.bits.as_cute(1)
+        self.call_reset = gpu.BoundLaunch(
+            native.reset(indices_only, body_parts),
             history.control.as_cute(1),
             history.order_offsets.as_cute(1),
             self.data.contact_ends.as_cute(1),
             self.local.contact_offsets.as_cute(1),
             self.integration.integers.as_cute(1),
             cursor.as_cute(1),
-            self.data.bits.as_cute(1) if numeric else None,
-            self.joints.offsets.as_cute(0) if numeric else None,
-            self.joints.entries.as_cute(0) if numeric else None,
-            self.joints.ids.as_cute(1) if numeric else None,
+            bits,
+            None if indices_only else self.pattern.as_cute(1),
         )
-        if not indices_only:
-            self.call_destinations = gpu.BoundLaunch(native.destinations,
-                self.data.rows.as_cute(0),
-                self.data.metadata.as_cute(1),
-                self.data.destinations.as_cute(1),
-                self.data.diagnostic.as_cute(1),
-                history.control.as_cute(1),
-                self.material.pairs.as_cute(1),
-            )
-            self.call_references = gpu.BoundLaunch(native.references,
-                self.data.contact_ends.as_cute(1),
-                self.data.metadata.as_cute(1),
-                self.data.coefficients.as_cute(0),
-                history.control.as_cute(1),
-                history.numeric_counts.as_cute(1),
-                history.order_work.as_cute(1),
-                history.order_rank.as_cute(1),
-                self.data.reserve.as_cute(0),
-                self.data.rows.as_cute(0),
-                self.data.diagnostic.as_cute(1),
-                self.integration.integers.as_cute(1),
-                cursor.as_cute(1),
-                self.local.births.as_cute(1),
-                self.local.contact_offsets.as_cute(1),
-            )
-        if not indices_only:
-            self.call_prefix = gpu.BoundLaunch(
-                native.prefix(self.data.body_dofs // 3),
-                self.data.rows.as_cute(0),
-                self.data.degrees.as_cute(0),
-                self.data.row_arena.as_cute(0),
-                self.data.active.as_cute(0),
-                self.data.bounds.as_cute(0),
-                self.data.partition_prefix.as_cute(0),
-                self.data.diagnostic.as_cute(1),
-                self.integration.status.as_cute(1),
-                self.integration.integers.as_cute(1),
-                history.control.as_cute(1),
-                self.data.row_pool,
-            )
-            self.call_columns = gpu.BoundLaunch(
-                native.columns,
-                self.data.rows.as_cute(0),
-                self.data.metadata.as_cute(1),
-                self.data.reserve.as_cute(0),
-                self.data.bits.as_cute(1),
-                self.data.diagnostic.as_cute(1),
-                history.control.as_cute(1),
-                history.ids.as_cute(2),
-                history.weights.as_cute(2),
-                history.numeric_slots.as_cute(1),
-                history.numeric_counts.as_cute(1),
-                self.integration.integers.as_cute(1),
-                self.local.births.as_cute(1),
-                cursor.as_cute(1),
-                self.data.body_dofs // 3, self.data.tasks,
-            )
-        emit_args = (native.emit(indices_only, self.data.body_dofs // 3 if not indices_only else 2),
+        emit_args = (
+            native.emit(indices_only, body_parts),
             self.integration.status.as_cute(1),
             self.integration.integers.as_cute(1),
             history.control.as_cute(1),
@@ -348,11 +280,16 @@ class AssemblyAlgo:
             self.data.reserve.as_cute(0),
             cursor.as_cute(1),
             self.local.births.as_cute(1),
-            self.data.bits.as_cute(1) if not indices_only else None,
+            bits,
         )
-        self.call_emit = gpu.by_contact_count(self.integration.status,
-            lambda jobs: gpu.BoundLaunch(*emit_args, jobs), 128)
-        self.call_order = gpu.BoundLaunch(native.order(indices_only, self.data.body_dofs // 3 if not indices_only else 2),
+        self.call_emit = gpu.by_contact_count(
+            self.integration.status,
+            lambda jobs: gpu.BoundLaunch(*emit_args, jobs),
+            128,
+            grid=self.world.contact_grid,
+        )
+        self.call_order = gpu.BoundLaunch(
+            native.order(indices_only, body_parts),
             self.integration.status.as_cute(1),
             self.integration.integers.as_cute(1),
             history.control.as_cute(1),
@@ -367,12 +304,73 @@ class AssemblyAlgo:
             cursor.as_cute(1),
             self.local.contact_offsets.as_cute(1),
             self.local.births.as_cute(1),
-            self.material.rows.as_cute(0) if not indices_only else None,
-            self.material.columns.as_cute(0) if not indices_only else None,
-            self.data.bits.as_cute(1) if not indices_only else None,
-            self.data.degrees.as_cute(0) if not indices_only else None,
+            None if indices_only else self.material.rows.as_cute(0),
+            None if indices_only else self.material.columns.as_cute(0),
+            bits,
+            None if indices_only else self.data.degrees.as_cute(0),
         )
-        if self.factors_enabled:
+        self.refresh = (
+            self.call_reset,
+            self.call_counts,
+            self.call_emit,
+            self.call_order,
+        )
+        if not indices_only:
+            self._bind_numeric(native, history, plane, cursor, bits, body_parts)
+
+    def _bind_numeric(self, native, history, plane, cursor, bits, body_parts):
+        self.call_prefix = gpu.BoundLaunch(
+            native.prefix(body_parts),
+            self.data.rows.as_cute(0),
+            self.data.degrees.as_cute(0),
+            self.data.row_arena.as_cute(0),
+            self.data.active.as_cute(0),
+            self.data.bounds.as_cute(0),
+            self.data.partition_prefix.as_cute(0),
+            self.data.diagnostic.as_cute(1),
+            self.integration.status.as_cute(1),
+            self.integration.integers.as_cute(1),
+            history.control.as_cute(1),
+            self.data.row_pool,
+        )
+        self.call_columns = gpu.BoundLaunch(
+            native.columns,
+            self.data.rows.as_cute(0),
+            self.data.metadata.as_cute(1),
+            self.data.reserve.as_cute(0),
+            bits,
+            self.data.diagnostic.as_cute(1),
+            history.control.as_cute(1),
+            history.ids.as_cute(2),
+            history.weights.as_cute(2),
+            history.numeric_slots.as_cute(1),
+            history.numeric_counts.as_cute(1),
+            self.integration.integers.as_cute(1),
+            self.local.births.as_cute(1),
+            cursor.as_cute(1),
+            self.material.pairs.as_cute(1),
+            self.pair_rows.as_cute(0),
+            body_parts,
+            self.data.tasks,
+        )
+        self.call_references = gpu.BoundLaunch(
+            native.references,
+            self.data.contact_ends.as_cute(1),
+            self.data.metadata.as_cute(1),
+            self.data.coefficients.as_cute(0),
+            history.control.as_cute(1),
+            history.numeric_counts.as_cute(1),
+            history.order_work.as_cute(1),
+            history.order_rank.as_cute(1),
+            self.data.reserve.as_cute(0),
+            self.data.rows.as_cute(0),
+            self.data.diagnostic.as_cute(1),
+            self.integration.integers.as_cute(1),
+            cursor.as_cute(1),
+            self.local.births.as_cute(1),
+            self.local.contact_offsets.as_cute(1),
+        )
+        if self.data.nt:
             self.call_factors = gpu.BoundLaunch(
                 native.factors,
                 self.data.factors.as_cute(1),
@@ -383,13 +381,14 @@ class AssemblyAlgo:
                 self.local.prior1.as_cute(2),
                 self.integration.integers.as_cute(1),
                 self.integration.scalars.as_cute(1),
-                self.local.plan.tri_count, self.tetrahedral,
+                self.local.plan.tri_count,
+                self.tetrahedral,
             )
-        if self.tasks_enabled:
+        if self.data.tasks:
             self.call_material = gpu.BoundLaunch(
                 native.material(self.tetrahedral),
                 self.data.diagnostic.as_cute(1),
-                self.data.destinations.as_cute(1),
+                self.material.tiles.as_cute(1),
                 self.data.factors.as_cute(1),
                 self.data.contact_ends.as_cute(1),
                 self.data.active.as_cute(0),
@@ -411,30 +410,26 @@ class AssemblyAlgo:
                 plane.depth.as_cute(2),
                 plane.tangent_compliance.as_cute(3) if plane.tangent_compliance is not None else None,
                 plane.compliance.as_cute(2) if plane.compliance is not None else None,
-                self.local.plan.tri_count, self.initial_dt,
+                self.local.plan.tri_count,
+                self.initial_dt,
             )
-        if not indices_only:
-            self.call_publish = gpu.BoundLaunch(native.publish,
-                self.data.inverse.as_cute(1),
-                self.data.diagnostic.as_cute(1),
-                self.data.residual.as_cute(2),
-                self.data.rhs.as_cute(0),
-                self.integration.integers.as_cute(1),
-                self.integration.scalars.as_cute(1),
-                self.data.rows.as_cute(0),
-                self.data.metadata.as_cute(1),
-                self.data.coefficients.as_cute(0),
-            )
-        self._contact_kernel = native.contact(self.data.body_dofs)
-        self._body_kernel = native.body(self.data.body_dofs)
-        self._body_calls: dict[bool, Callable[[], None]] = {}
-        self.refresh = (
-            self.call_reset,
-            self.call_counts,
-            self.call_emit,
-            self.call_order,
+        self.call_publish = gpu.BoundLaunch(
+            native.publish,
+            self.data.inverse.as_cute(1),
+            self.data.diagnostic.as_cute(1),
+            self.data.residual.as_cute(2),
+            self.data.rhs.as_cute(0),
+            self.integration.integers.as_cute(1),
+            self.integration.scalars.as_cute(1),
+            self.data.rows.as_cute(0),
+            self.data.metadata.as_cute(1),
+            self.data.coefficients.as_cute(0),
         )
+        if self.data.bodies:
+            self._body_kernel = native.body(self.data.body_dofs)
+            self._body_calls: dict[bool, Callable[[], None]] = {}
         if self.data.soft:
+            self._contact_kernel = native.contact(self.data.body_dofs)
             self.call_bulk = gpu.BoundLaunch(
                 native.soft_bulk(self.tetrahedral),
                 self.integration.integers.as_cute(1),
@@ -447,7 +442,7 @@ class AssemblyAlgo:
                 self.local.plan.tri_count,
             )
 
-    def _call_contact(self, analytic, initial_dt):
+    def call_contact(self, analytic, initial_dt):
         data = self.data
         integration = self.integration
         history = self.contact_history
@@ -486,9 +481,10 @@ class AssemblyAlgo:
             plane.depth.as_cute(2),
             plane.tangent_compliance.as_cute(3) if plane.tangent_compliance is not None else None,
             plane.compliance.as_cute(2) if plane.compliance is not None else None,
-            analytic, initial_dt, cuda.CUstream(gpu.current_stream().cuda_stream))
-
-    call_contact: Callable[..., None] = _call_contact
+            analytic,
+            initial_dt,
+            gpu.current_stream().native_handle,
+        )
 
     def call_body(self, analytic):
         if analytic not in self._body_calls:
@@ -547,14 +543,21 @@ class AssemblyAlgo:
         if self.data.soft:
             self.call_bulk()
 
-    def __call__(self):
-        if self.indices_only:
-            return
+    def _layout(self):
         self.call_prefix()
         self.call_columns()
-        if self.data.tasks:
-            self.call_destinations()
         self.call_references()
+
+    def __call__(self, parallel_body=None):
+        if self.indices_only:
+            return
+        if parallel_body is None:
+            self._layout()
+        else:
+            # Both branches read the current contacts. The rigid reduction
+            # and all coefficient writers wait for both branches.
+            gpu.independent(parallel_body.assemble_contact, self._layout)
+            parallel_body.reduce()
         if self.data.tasks:
             self.call_material()
         if self.data.soft:

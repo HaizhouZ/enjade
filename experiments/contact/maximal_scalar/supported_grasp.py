@@ -36,19 +36,25 @@ class TiltedGrasp:
         self.opening = None
 
     def fk(self, angles):
+        angles = np.asarray(angles)
         R, t = self.base
+        if angles.ndim > 1:
+            R = np.broadcast_to(R, (*angles.shape[:-1], 3, 3))
         origins, axes = [], []
-        vectors = np.zeros((len(self.arm), 3))
-        vectors[:, 2] = angles
-        rotations = Rotation.from_rotvec(vectors).as_matrix()
-        for rotation,(parent,child,p,c) in zip(rotations,self.arm):
+        # Independent poses share arm geometry. Leading axes index poses.
+        vectors = np.zeros((*angles.shape, 3))
+        vectors[..., 2] = angles
+        rotations = Rotation.from_rotvec(vectors.reshape(-1, 3)).as_matrix().reshape(*angles.shape, 3, 3)
+        for rotation,(parent,child,p,c) in zip(np.moveaxis(rotations, -3, 0), self.arm):
             t = t+R@p
             joint = R@parent
             origins.append(t)
-            axes.append(joint[:,2])
+            axes.append(joint[..., :, 2])
             R = joint@rotation@child
             t = t-R@c
-        jac = np.column_stack((np.cross(axes,t-origins),axes)).T
+        origins = np.stack(origins, axis=-2)
+        axes = np.stack(axes, axis=-2)
+        jac = np.concatenate((np.cross(axes, t[..., None, :] - origins), axes), axis=-1).swapaxes(-1, -2)
         return R,t,jac
 
     def ik(self, nominal, desired_R, desired, initial=None):
@@ -63,6 +69,43 @@ class TiltedGrasp:
                 return commanded
             angles += np.linalg.lstsq(J,error,rcond=None)[0]
         raise ValueError('Hand IK failed to reach the requested pose')
+
+    @staticmethod
+    def flush_ik(pending):
+        """Solve one feedback frame for independent worlds of the same arm."""
+        if not pending:
+            return
+        arms, frames, commands, goals, targets, initial = zip(*pending)
+        angles = np.stack(commands)[:, :7].astype(float)
+        target = np.stack(targets)
+        goal = np.stack(goals)
+        current = np.arange(len(pending))
+        for iteration in range(8):
+            if iteration == 0:
+                R, t, J = map(np.stack, zip(*initial))
+            else:
+                R, t, J = arms[0].fk(angles[current])
+            rotation = Rotation.from_matrix(goal[current] @ R.swapaxes(-1, -2)).as_rotvec()
+            error = np.concatenate((target[current] - t, rotation), axis=1)
+            active = np.max(np.abs(error), axis=1) >= 1e-9
+            if not np.isfinite(error).all():
+                raise ValueError('Nonfinite hand IK residual')
+            if not active.any():
+                break
+            current = current[active]
+            # Batched SVD, matching the scalar least-squares rank cutoff.
+            rcond = np.finfo(float).eps * max(J.shape[-2:])
+            angles[current] += (np.linalg.pinv(J[active], rcond=rcond) @ error[active, :, None])[..., 0]
+        else:
+            raise ValueError('Hand IK failed to reach the requested pose')
+        results = angles.astype(np.float32)
+        _, reached, _ = arms[0].fk(results)
+        errors = np.linalg.norm(target - reached, axis=1)
+        for arm, frame, cmd, q, err in zip(arms, frames, commands, results, errors, strict=True):
+            arm.max_command_error = max(arm.max_command_error, float(err))
+            cmd[:7] = q
+            arm.ctrl.targets[frame].copy_(cmd.astype(np.float32))
+        pending.clear()
 
     def supports(self):
         contact = self.sim.worlds[self.world].contact_snapshot(forces_only=True)
@@ -85,12 +128,7 @@ class TiltedGrasp:
         reaction = (share[:, None] * contact["lam"]).sum(axis=0)
         return total, table, reaction
 
-    def segment(self, run, reference, fold, end):
-        for count in self.commands(run, reference, fold, end):
-            run.launch(count)
-        return run.result()
-
-    def commands(self, run, reference, fold, end, *, nominal_cache=None, read_status=None, rate_scale=1):
+    def commands(self, run, reference, fold, end, *, nominal_cache=None, read_status=None, rate_scale=1, pending_ik=None):
         if read_status is None:
             read_status = run.result
         schedule = (89, 96, 144, 180) if fold == 1 else (735, 744, 804, 840)
@@ -175,11 +213,15 @@ class TiltedGrasp:
             if shared_policy and self.feedback is not None:
                 R, t = self.feedback.correct(frame, R, t, nominal[7:], self.reactions, dt)
             command = nominal.copy()
-            command[:7] = self.ik(nominal[:7].astype(float), R, t+blend*np.r_[trim,0.], initial=poses[frame])
+            desired = t + blend*np.r_[trim,0.]
             if frame <= lift and not shared_policy:
                 fraction = (reference[phase, 7:]-reference[closed, 7:])/(reference[close, 7:]-reference[closed, 7:])
                 command[7:] = reference[closed, 7:] + fraction*(pregrasp-reference[closed, 7:])
-            self.ctrl.targets[frame].copy_(command.astype(np.float32))
+            if pending_ik is None:
+                command[:7] = self.ik(nominal[:7].astype(float), R, desired, initial=poses[frame])
+                self.ctrl.targets[frame].copy_(command.astype(np.float32))
+            else:
+                pending_ik.append((self, frame, command, R, desired, poses[frame]))
             yield 1
             status = read_status()
             if status['error']:

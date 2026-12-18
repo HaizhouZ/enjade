@@ -97,8 +97,16 @@ class _Allocation:
         else:
             _cuda(cudart.cudaSetDevice, device.index)
             if sparse and _device_attribute(device, cudart.cudaDeviceAttr.cudaDevAttrConcurrentManagedAccess):
-                # Sparse scratch touches only live prefixes. Leave unused pages unbacked.
+                # Fault in a short working prefix before graph replay. The tail
+                # remains demand-paged even for worst-case contact capacities.
                 self.address = int(_cuda(cudart.cudaMallocManaged, max(nbytes, 1), 1))
+                stream = _active.get()
+                if nbytes and (stream is None or stream.device.index == device.index):
+                    location = cudart.cudaMemLocation()
+                    location.type = cudart.cudaMemLocationType.cudaMemLocationTypeDevice
+                    location.id = device.index
+                    _cuda(cudart.cudaMemPrefetchAsync, self.address, min(nbytes, 128 << 10),
+                          location, 0, stream.cuda_stream if stream else 0)
             else:
                 self.address = int(_cuda(cudart.cudaMalloc, max(nbytes, 1)))
 
@@ -269,21 +277,16 @@ class Tensor:
             if not self.numel():
                 return self
             if self.is_contiguous() and source.is_contiguous():
-                if self.device.kind == "cpu" and source.device.kind == "cpu":
-                    ctypes.memmove(self.data_ptr(), source.data_ptr(), self.numel() * self.element_size())
+                size = self.numel() * self.element_size()
+                if self.device.kind == source.device.kind == "cpu":
+                    ctypes.memmove(self.data_ptr(), source.data_ptr(), size)
                 else:
-                    _cuda(cudart.cudaMemcpyAsync, self.data_ptr(), source.data_ptr(), self.numel() * self.element_size(), cudart.cudaMemcpyKind.cudaMemcpyDefault, current_stream().cuda_stream)
-                if (
-                    source.device.dlpack_device_type() == 1
-                    or self.device.dlpack_device_type() == 1
-                ):
-                    current_stream().synchronize()
-            elif (
-                self.ndim <= 2
-                and self.device.dlpack_device_type() != 1
-                and source.device.dlpack_device_type() != 1
-                and self.numel()
-            ):
+                    owner = current_stream()
+                    _cuda(cudart.cudaMemcpyAsync, self.data_ptr(), source.data_ptr(), size,
+                          cudart.cudaMemcpyKind.cudaMemcpyDefault, owner.cuda_stream)
+                    if self.device.kind == "cpu" or source.device.kind == "cpu":
+                        owner.synchronize()
+            elif self.ndim <= 2 and self.device.kind == source.device.kind == "cuda":
                 source_matrix = source._storage_matrix()
                 target_matrix = self._storage_matrix()
                 _storage_kernels()[np.dtype(self.dtype)][0](
@@ -294,7 +297,7 @@ class Tensor:
                     target_matrix.strides[0], target_matrix.strides[1],
                     cuda.CUstream(current_stream().cuda_stream),
                 )
-            elif self.numel():
+            else:
                 for i in range(self.shape[0]):
                     self[i].copy_(source[i])
         else:
@@ -305,12 +308,18 @@ class Tensor:
                 return self
             if self.is_contiguous():
                 values = np.ascontiguousarray(values)
-                current_stream().synchronize()
                 if self.device.kind == "cpu":
                     ctypes.memmove(self.data_ptr(), values.ctypes.data, values.nbytes)
                 else:
-                    _cuda(cudart.cudaMemcpy, self.data_ptr(), values.ctypes.data, values.nbytes, cudart.cudaMemcpyKind.cudaMemcpyHostToDevice)
-            elif self.numel():
+                    # A pageable H2D cudaMemcpy can return after staging on
+                    # the default stream. Nonblocking consumers need the DMA
+                    # ordered on their stream. Retain the host array until done.
+                    owner = current_stream()
+                    _cuda(cudart.cudaMemcpyAsync, self.data_ptr(), values.ctypes.data,
+                          values.nbytes, cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                          owner.cuda_stream)
+                    owner.synchronize()
+            else:
                 for i in range(self.shape[0]):
                     self[i].copy_(values[i])
         return self
@@ -381,8 +390,10 @@ class Tensor:
         if source.device.kind == "cpu":
             ctypes.memmove(values.ctypes.data, source.data_ptr(), values.nbytes)
         else:
-            current_stream().synchronize()
-            _cuda(cudart.cudaMemcpy, values.ctypes.data, source.data_ptr(), values.nbytes, cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost)
+            owner = current_stream()
+            _cuda(cudart.cudaMemcpyAsync, values.ctypes.data, source.data_ptr(), values.nbytes,
+                  cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost, owner.cuda_stream)
+            owner.synchronize()
         return values
 
     def __dlpack_device__(self):
@@ -749,6 +760,8 @@ def _graph_library():
     lib.vertex_graph_begin.argtypes = [ctypes.c_void_p, ctypes.c_int64]
     lib.vertex_graph_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.vertex_graph_launch.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+    lib.vertex_capture_tail.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_void_p)]
+    lib.vertex_capture_depend.argtypes = [ctypes.c_int64, ctypes.c_void_p, ctypes.c_int]
     lib.vertex_conditional_handle.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_uint64)]
     lib.vertex_conditional_begin.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
                                              ctypes.c_uint64, ctypes.POINTER(ctypes.c_int64)]
@@ -760,6 +773,26 @@ def _graph_library():
 def _graph_check(error):
     if error:
         raise RuntimeError(f"CUDA graph operation failed: {error}")
+
+
+def independent(left, right):
+    """Record independent work under one predecessor, then join both tails."""
+    if not is_current_stream_capturing():
+        left()
+        right()
+        return
+    lib = _graph_library()
+    stream_id = current_stream().cuda_stream
+    start, tail = ctypes.c_void_p(), ctypes.c_void_p()
+    _graph_check(lib.vertex_capture_tail(stream_id, start))
+    left()
+    _graph_check(lib.vertex_capture_tail(stream_id, tail))
+    if not start.value or not tail.value or tail.value == start.value:
+        right()
+        return
+    _graph_check(lib.vertex_capture_depend(stream_id, start, 0))
+    right()
+    _graph_check(lib.vertex_capture_depend(stream_id, tail, 1))
 
 
 _capture_gc_lock = Lock()
@@ -827,27 +860,52 @@ class ConditionalMode(Enum):
     WHILE = 1
 
 
+# runtime.cc encodes IF and WHILE as 0 and 1. A SWITCH uses its branch
+# count, with at most ten branches (nine thresholds in solver.run._row_gate).
+_MAX_SWITCH_BRANCHES = 10
+
+
 @contextmanager
-def conditional(kind: ConditionalMode, capture_stream, prepare=None):
-    """Append a device-controlled CUDA conditional body."""
+def _capture_conditional(kind, capture_stream, prepare):
     library = _graph_library()
     parent = current_stream().cuda_stream
+    child = capture_stream.cuda_stream
     handle = ctypes.c_uint64()
     _graph_check(library.vertex_conditional_handle(parent, ctypes.byref(handle)))
     if prepare is not None:
         prepare(handle.value)
-    node = ctypes.c_int64()
-    _graph_check(library.vertex_conditional_begin(kind.value, parent, capture_stream.cuda_stream,
-                                                  handle.value, ctypes.byref(node)))
+    # Slot zero holds the parent node. Remaining slots are SWITCH branch graphs.
+    nodes = (ctypes.c_int64 * max(1, kind))()
+    _graph_check(library.vertex_conditional_begin(kind, parent, child, handle.value, nodes))
     success = False
     try:
         with stream(capture_stream):
-            yield handle.value
+            yield handle.value, nodes
         success = True
     finally:
-        error = library.vertex_conditional_end(parent, capture_stream.cuda_stream, node.value, int(success))
+        error = library.vertex_conditional_end(parent, child, nodes[0], int(success))
         if success:
             _graph_check(error)
+
+
+@contextmanager
+def conditional(kind: ConditionalMode, capture_stream, prepare=None):
+    """Append a device-controlled CUDA conditional body."""
+    with _capture_conditional(kind.value, capture_stream, prepare) as (handle, _):
+        yield handle
+
+
+def graph_switch(branch, prepare, calls):
+    """Append a SWITCH. prepare writes one zero-based branch index on the parent stream."""
+    count = len(calls)
+    if not 2 <= count <= _MAX_SWITCH_BRANCHES:
+        raise ValueError(f"A graph switch requires 2 to {_MAX_SWITCH_BRANCHES} branches")
+    with _capture_conditional(count, branch, prepare) as (_, nodes):
+        library = _graph_library()
+        for i, call in enumerate(calls):
+            if i:
+                _graph_check(library.vertex_conditional_next(branch.cuda_stream, nodes[i]))
+            call()
 
 
 _concurrent = ContextVar("concurrent_worlds", default=False)
@@ -862,41 +920,35 @@ def concurrent_worlds():
         _concurrent.reset(token)
 
 
-def by_contact_count(status, bind, maximum, *, rows_per_block=128, other=None):
-    """Capture one SWITCH node. Choose the smallest grid covering the live rows."""
+def by_contact_count(status, bind, maximum, *, rows_per_block=128, other=None, grid=None):
+    """Bind the mesh grid for grid-stride work or dispatch by live row count."""
+    if grid:
+        # Only callers with grid-stride loops opt in. LP and reductions stay native.
+        return bind(min(maximum, max(1, grid * 128 // rows_per_block)))
     if maximum <= 1 or status.shape[0] != 1:
         return bind(maximum)
     count = status[0, 1:2] if status.ndim == 2 else status
     second = count if other is None else other
+    # Reserve the final branch for the full grid, even above 512 blocks.
     sizes = [1]
-    while sizes[-1] < maximum:
-        sizes.append(min(maximum, sizes[-1] * 2))
+    while 2 * sizes[-1] < maximum and len(sizes) < _MAX_SWITCH_BRANCHES - 1:
+        sizes.append(2 * sizes[-1])
+    sizes.append(maximum)
     calls = tuple(map(bind, sizes))
     branch = Stream()
+
+    def prepare(handle):
+        from enjade.aot.dispatch import programs
+
+        programs().solver.run.row_gate(
+            count.cute_pointer, second.cute_pointer, rows_per_block,
+            len(calls) - 1, handle, current_stream().native_handle,
+        )
 
     def launch():
         # A lone stream cannot hide a graph branch when no other world can use the freed SMs.
         if not _concurrent.get() or not is_current_stream_capturing():
             return calls[-1]()
-        from enjade.aot.dispatch import programs
-        lib = _graph_library()
-        parent, child = current_stream().cuda_stream, branch.cuda_stream
-        handle = ctypes.c_uint64()
-        _graph_check(lib.vertex_conditional_handle(parent, ctypes.byref(handle)))
-        programs().solver.run.row_gate(count.cute_pointer, second.cute_pointer, rows_per_block, len(calls) - 1,
-                                       handle.value, current_stream().native_handle)
-        node = (ctypes.c_int64 * len(calls))()
-        _graph_check(lib.vertex_conditional_begin(len(calls), parent, child, handle.value, node))
-        success = False
-        try:
-            with stream(branch):
-                for i, call in enumerate(calls):
-                    if i:
-                        _graph_check(lib.vertex_conditional_next(child, node[i]))
-                    call()
-            success = True
-        finally:
-            error = lib.vertex_conditional_end(parent, child, node[0], int(success))
-            if success:
-                _graph_check(error)
+        graph_switch(branch, prepare, calls)
+
     return launch

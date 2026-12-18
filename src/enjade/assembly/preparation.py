@@ -571,13 +571,72 @@ def capacity(
         _capacity(rows, flags, metadata).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream)
 
 
+@cute.jit
+def _row_start(pairs: cute.Tensor, row):
+    lo, hi = cutlass.Int32(0), cutlass.Int32(cute.size(pairs, mode=[0]))
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        if cutlass.Int32(pairs[mid, 0]) < row:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@cute.kernel
+def _tile_counts(pairs: cute.Tensor, counts: cute.Tensor):
+    row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if row < cute.size(counts, mode=[0]):
+        first = _row_start(pairs, row)
+        stop = _row_start(pairs, row + 1)
+        counts[row] = (stop - first + 7) // 8
+
+
+@variants(())
+@cute.jit
+def tile_counts(pairs: cute.Tensor, counts: cute.Tensor, stream: cuda.CUstream):
+    _tile_counts(pairs, counts).launch(
+        grid=(cute.ceil_div(cute.size(counts, mode=[0]), 128), 1, 1),
+        block=(128, 1, 1), stream=stream,
+    )
+
+
+@cute.kernel
+def _row_tiles(pairs: cute.Tensor, ends: cute.Tensor, tiles: cute.Tensor):
+    row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if row < cute.size(ends, mode=[0]):
+        first = _row_start(pairs, row)
+        stop = _row_start(pairs, row + 1)
+        segment = cutlass.Int32(0)
+        if row > 0:
+            segment = cutlass.Int32(ends[row - 1])
+        # Preserve the original source IDs. Each warp visits four 8-block
+        # segments interleaved by column position, including partial rows.
+        for task in range(first, stop):
+            group = segment + (task - first) // 8
+            lane = (group // 4) * 32 + ((task - first) % 8) * 4 + group % 4
+            tiles[0, lane] = task
+            tiles[1, lane] = row if pairs[task, 1] == row else cutlass.Int32(-1)
+
+
+@variants(())
+@cute.jit
+def row_tiles(pairs: cute.Tensor, ends: cute.Tensor, tiles: cute.Tensor, stream: cuda.CUstream):
+    _row_tiles(pairs, ends, tiles).launch(
+        grid=(cute.ceil_div(cute.size(ends, mode=[0]), 128), 1, 1),
+        block=(128, 1, 1), stream=stream,
+    )
+
+
 def aot_exports():
-    for function in (scales, triangle_elements, edge_inputs, edge_elements, tetrahedron_elements, topology_keys, pair_source_flags, pair_source_publish, capacity,):
+    for function in (scales, triangle_elements, edge_inputs, edge_elements, tetrahedron_elements, topology_keys, pair_source_flags, pair_source_publish, capacity, tile_counts, row_tiles):
         yield function, (), "assembly_preparation_" + function.__name__
 
 
 def aot_arguments(function, choices):
     layouts = {
+        tile_counts: ((cutlass.Int32, 2), (cutlass.Int32, 1)),
+        row_tiles: ((cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2)),
         scales: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), cutlass.Int32, cutlass.Int32,),
         triangle_elements: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Float32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), cutlass.Int32,),
         edge_inputs: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Float32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1),),

@@ -1,19 +1,16 @@
 """Runtime material storage and preparation scheduling."""
+
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Generic, TypeVar
-
 from dataclasses import dataclass, field
+from typing import Generic, TypeVar
 
 from cutlass import cute
-import cuda.bindings.driver as cuda
+
 from enjade.aot.dispatch import programs
 from enjade.common import prepare as device
 from enjade.common import runtime as gpu
 
-
-if TYPE_CHECKING:
-    from enjade.solver.data import IntegrationData
 
 TensorT = TypeVar("TensorT", gpu.Tensor, cute.Tensor)
 SizeT = TypeVar("SizeT", int, cute.SymInt)
@@ -31,11 +28,28 @@ class MaterialTopologyData(Generic[TensorT, SizeT]):
     tri_count: SizeT
 
 
+def material_row_tiles(pairs: gpu.Tensor, soft: int) -> gpu.Tensor:
+    """Build the immutable lane map once per shared topology, outside graph capture."""
+    if not len(pairs):
+        return gpu.empty((2, 0), dtype=gpu.int32)
+    kernels = programs().assembly.preparation
+    stream = gpu.current_stream().native_handle
+    ends = gpu.empty(soft, dtype=gpu.int32)
+    kernels.tile_counts(pairs.as_cute(1), ends.as_cute(0), stream)
+    device.scan(ends, inplace=True)
+    segments = int(ends[soft - 1 : soft].numpy()[0])
+    tiles = gpu.empty((2, ((segments + 3) // 4) * 32), dtype=gpu.int32)
+    tiles.fill_(-1)
+    kernels.row_tiles(pairs.as_cute(1), ends.as_cute(0), tiles.as_cute(1), stream)
+    return tiles
+
+
 @dataclass(eq=False)
 class MaterialConnectivityData(Generic[TensorT]):
     offsets: TensorT = field(init=False)
     incidence: TensorT = field(init=False)
     pairs: TensorT = field(init=False)
+    tiles: TensorT = field(init=False)
     contributions: TensorT = field(init=False)
     sources: TensorT = field(init=False)
     rows: TensorT = field(init=False)
@@ -49,102 +63,94 @@ class CompactMaterialData(MaterialReferenceData[TensorT], MaterialTopologyData[T
 
 class CompactMaterialPlanAlgo:
     data: CompactMaterialData[gpu.Tensor, int]
-    edge_count: int
-    valid_edge_count: int
-    tetrahedra_count: int
-    edge_flags: gpu.Tensor | None
-    integration: IntegrationData[gpu.Tensor] | None
 
     def __init__(self, batch=None):
         if batch is None:
             raise ValueError("batch is required")
-        self.data = CompactMaterialData.__new__(CompactMaterialData)
-        kernels = programs().assembly.preparation
+        data = self.data = CompactMaterialData.__new__(CompactMaterialData)
         model = batch.worlds[0].model
-        self.integration = batch.integration
-        self.data.tri_count = len(model.data.tri_indices)
-        self.edge_count = len(model.data.edge_indices)
-        self.valid_edge_count = model.valid_edge_count
-        self.tetrahedra_count = len(model.data.tet_indices)
-        active = self.data.tri_count or self.edge_count
-        if active:
-            self.data.material_error = gpu.zeros(1, dtype=gpu.int32)
-            self.data.scales = gpu.empty(16)
-        self.data.edge_angles = gpu.empty((self.edge_count, len(batch.worlds)))
-        self.data.elements = gpu.empty(
-            (self.data.tri_count + self.valid_edge_count + self.tetrahedra_count, 17),
-            dtype=gpu.uint32,
-        )
-        self.edge_flags = None
-        if active:
-            kernels.scales(batch.integration.integers.as_cute(1), batch.integration.scalars.as_cute(1), self.data.scales.as_cute(0), self.data.tri_count, self.edge_count, cuda.CUstream(gpu.current_stream().cuda_stream))
-        if self.data.tri_count:
-            kernels.triangle_elements(batch.integration.integers.as_cute(1), batch.integration.scalars.as_cute(1), self.data.scales.as_cute(0), self.data.edge_angles.as_cute(1), self.data.material_error.as_cute(0), self.data.elements.as_cute(1), self.data.tri_count, cuda.CUstream(gpu.current_stream().cuda_stream))
-        if self.edge_count:
-            self.edge_flags = gpu.empty(self.edge_count, dtype=gpu.int32)
-            kernels.edge_inputs(batch.integration.integers.as_cute(1), batch.integration.scalars.as_cute(1), self.data.scales.as_cute(0), self.data.edge_angles.as_cute(1), self.data.material_error.as_cute(0), self.edge_flags.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
-            if self.valid_edge_count:
-                device.scan(self.edge_flags, inplace=True)
-                kernels.edge_elements(batch.integration.integers.as_cute(1), batch.integration.scalars.as_cute(1), self.data.scales.as_cute(0), self.data.elements.as_cute(1), self.edge_flags.as_cute(0), self.data.tri_count, cuda.CUstream(gpu.current_stream().cuda_stream))
-            self.edge_flags = None
-        if self.tetrahedra_count:
-            kernels.tetrahedron_elements(batch.integration.integers.as_cute(1), self.data.elements.as_cute(1), self.data.tri_count, self.valid_edge_count, self.tetrahedra_count, cuda.CUstream(gpu.current_stream().cuda_stream))
-        self.integration = None
+        data.tri_count = len(model.data.tri_indices)
+        edge_count = len(model.data.edge_indices)
+        valid_edges = model.valid_edge_count
+        tetrahedra = len(model.data.tet_indices)
+        data.edge_angles = gpu.empty((edge_count, len(batch.worlds)))
+        data.elements = gpu.empty((data.tri_count + valid_edges + tetrahedra, 17), dtype=gpu.uint32)
+
+        kernels = programs().assembly.preparation
+        stream = gpu.current_stream().native_handle
+        integers = batch.integration.integers.as_cute(1)
+        elements = data.elements.as_cute(1)
+        if data.tri_count or edge_count:
+            data.material_error = gpu.zeros(1, dtype=gpu.int32)
+            data.scales = gpu.empty(16)
+            material = (integers, batch.integration.scalars.as_cute(1), data.scales.as_cute(0))
+            reference = (data.edge_angles.as_cute(1), data.material_error.as_cute(0))
+            kernels.scales(*material, data.tri_count, edge_count, stream)
+            if data.tri_count:
+                kernels.triangle_elements(*material, *reference, elements, data.tri_count, stream)
+            if edge_count:
+                flags = gpu.empty(edge_count, dtype=gpu.int32)
+                kernels.edge_inputs(*material, *reference, flags.as_cute(0), stream)
+                if valid_edges:
+                    device.scan(flags, inplace=True)
+                    kernels.edge_elements(*material, elements, flags.as_cute(0), data.tri_count, stream)
+        if tetrahedra:
+            kernels.tetrahedron_elements(integers, elements, data.tri_count, valid_edges, tetrahedra, stream)
 
 
 class MaterialPlanAlgo:
     data: MaterialConnectivityData[gpu.Tensor]
-    material: MaterialTopologyData[gpu.Tensor, int] | None
-    keys: gpu.Tensor | cute.Tensor | None
-    order: gpu.Tensor | cute.Tensor | None
-    flags: gpu.Tensor | cute.Tensor | None
-    metadata: gpu.Tensor | cute.Tensor | None
-    source_storage: gpu.Tensor | cute.Tensor | None
 
     def __init__(self, local=None, world=None):
         if local is None or world is None:
             raise ValueError("local and world are required")
-        self.data = MaterialConnectivityData()
+        data = self.data = MaterialConnectivityData()
         kernels = programs().assembly.preparation
+        stream = gpu.current_stream().native_handle
         soft = world.model.soft_vertex_count
-        self.material = local.plan
         membranes = local.plan.tri_count
         total = len(local.plan.elements)
         four_corner = total - membranes
         corner_count = 3 * membranes + 4 * four_corner
         source_count = 6 * membranes + 10 * four_corner
-        self.keys = gpu.empty((source_count + soft, 2), dtype=gpu.uint32)
-        self.source_storage = gpu.empty(corner_count + source_count, dtype=gpu.int32)
-        self.data.incidence = self.source_storage[:corner_count]
-        self.data.sources = self.source_storage[corner_count:]
+        keys = gpu.empty((source_count + soft, 2), dtype=gpu.uint32)
+        sources = gpu.empty(corner_count + source_count, dtype=gpu.int32)
+        data.incidence = sources[:corner_count]
+        data.sources = sources[corner_count:]
         row_storage = gpu.empty(2 * soft + 3 if total else soft + 2, dtype=gpu.int32)
-        self.data.rows = row_storage[: soft + 2]
-        self.data.offsets = row_storage[soft + 2 :] if total else self.data.rows[: soft + 1]
-        kernels.topology_keys(self.keys.as_cute(1), self.data.rows.as_cute(0), local.plan.elements.as_cute(1), membranes, cuda.CUstream(gpu.current_stream().cuda_stream))
+        rows = row_storage[: soft + 2]
+        data.rows = rows[: soft + 1]
+        elements = local.plan.elements.as_cute(1)
+        kernels.topology_keys(keys.as_cute(1), rows.as_cute(0), elements, membranes, stream)
         if total:
-            self.order = device.order(self.keys)
-            self.flags = gpu.empty((2, len(self.keys)), dtype=gpu.int32)
-            kernels.pair_source_flags(self.keys.as_cute(1), self.order.as_cute(0), self.flags.as_cute(1), self.data.rows.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
-            device.scan(self.flags, inplace=True)
-            self.metadata = self.data.incidence[:3]
-            kernels.capacity(self.data.rows.as_cute(0), self.flags.as_cute(1), self.metadata.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream))
-            device.scan(self.data.rows, inplace=True)
-            pair_count, cols_count, self.data.static_capacity = (
-                self.metadata.numpy().tolist()
+            data.offsets = row_storage[soft + 2 :]
+            order = device.order(keys)
+            flags = gpu.empty((2, len(keys)), dtype=gpu.int32)
+            topology = (keys.as_cute(1), order.as_cute(0), flags.as_cute(1), rows.as_cute(0))
+            kernels.pair_source_flags(*topology, stream)
+            device.scan(flags, inplace=True)
+            # The incidence list is populated only after reading these three sizes.
+            metadata = data.incidence[:3]
+            kernels.capacity(rows.as_cute(0), flags.as_cute(1), metadata.as_cute(0), stream)
+            device.scan(rows, inplace=True)
+            pair_count, cols_count, data.static_capacity = metadata.numpy().tolist()
+            data.pairs = gpu.empty((pair_count, 2), dtype=gpu.int32)
+            data.contributions = gpu.empty(pair_count + 1, dtype=gpu.int32)
+            data.columns = gpu.empty(cols_count, dtype=gpu.int32)
+            kernels.pair_source_publish(
+                *topology,
+                elements,
+                sources.as_cute(0),
+                data.offsets.as_cute(0),
+                data.contributions.as_cute(0),
+                data.pairs.as_cute(1),
+                data.columns.as_cute(0),
+                membranes,
+                stream,
             )
-            self.data.pairs = gpu.empty((pair_count, 2), dtype=gpu.int32)
-            self.data.contributions = gpu.empty(pair_count + 1, dtype=gpu.int32)
-            self.data.columns = gpu.empty(cols_count, dtype=gpu.int32)
-            kernels.pair_source_publish(self.keys.as_cute(1), self.order.as_cute(0), self.flags.as_cute(1), self.data.rows.as_cute(0), local.plan.elements.as_cute(1), self.source_storage.as_cute(0), self.data.offsets.as_cute(0), self.data.contributions.as_cute(0), self.data.pairs.as_cute(1), self.data.columns.as_cute(0), membranes, cuda.CUstream(gpu.current_stream().cuda_stream))
-            self.data.rows = self.data.rows[: soft + 1]
         else:
-            self.data.pairs = self.keys.view(gpu.int32)
-            self.data.contributions = self.data.offsets
-            self.data.rows = self.data.offsets
-            self.data.columns = self.data.incidence
-            self.data.static_capacity = 8 * soft
-        self.keys = self.order = self.flags = self.metadata = None
-        self.source_storage = None
-        self.material = None
-
-
+            data.pairs = keys.view(gpu.int32)
+            data.contributions = data.offsets = data.rows
+            data.columns = data.incidence
+            data.static_capacity = 8 * soft
+        data.tiles = material_row_tiles(data.pairs, soft)

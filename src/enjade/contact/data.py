@@ -41,11 +41,14 @@ class DATRefinementData(Generic[TensorValue]):
     def allocate_refinement_storage(self: DATRefinementData[Tensor], allocate):
         worlds, capacity = self.candidates.Active.shape
         extent = self.iteration.Next.shape[1]
-        self.Owners = allocate((worlds, capacity, 4), dtype="int32")
-        self.Kind = allocate((worlds, capacity), dtype="int32")
-        self.Values = allocate((worlds, capacity, 8), dtype="float32")
-        self.Bounds = allocate((worlds, capacity, 4), dtype="float32")
-        self.Entries = allocate((worlds, 4 * capacity), dtype="int32")
+        # The active prefix, not the reserved VT/EE capacity, determines
+        # which refinement rows and incidence entries are touched.
+        sparse = capacity >= 1 << 18
+        self.Owners = allocate((worlds, capacity, 4), dtype="int32", sparse=sparse)
+        self.Kind = allocate((worlds, capacity), dtype="int32", sparse=sparse)
+        self.Values = allocate((worlds, capacity, 8), dtype="float32", sparse=sparse)
+        self.Bounds = allocate((worlds, capacity, 4), dtype="float32", sparse=sparse)
+        self.Entries = allocate((worlds, 4 * capacity), dtype="int32", sparse=sparse)
         self.Counts = allocate((worlds, extent), dtype="int32")
         self.Offsets = allocate((worlds, extent + 1), dtype="int32")
         self.Cursor = allocate((worlds, extent), dtype="int32")
@@ -80,6 +83,7 @@ class SearchData(Generic[TensorValue]):
     node_dirty: TensorValue
     search_motion: TensorValue
     cache_motion: TensorValue
+    rebuild_stats: TensorValue
     search_delta: TensorValue
     rest: TensorValue
     query_sizes: TensorValue
@@ -93,12 +97,15 @@ class SearchData(Generic[TensorValue]):
     slack: float | cutlass.Float32
 
     def allocate_pages(self: SearchData[Tensor], allocate, worlds, capacity, groups, pages):
-        self.Raw = allocate((worlds, capacity, 4), dtype="int32")
-        self.Queue = allocate((worlds, capacity, 2), dtype="int32")
+        # Only live rows and allocated pages need backing. Keep the masks
+        # and free list dense because a new generation initializes them all.
+        sparse = capacity >= 1 << 18
+        self.Raw = allocate((worlds, capacity, 4), dtype="int32", sparse=sparse)
+        self.Queue = allocate((worlds, capacity, 2), dtype="int32", sparse=sparse)
         self.Counts = allocate((worlds, groups), dtype="int32")
         self.Sizes = allocate((worlds, 2), dtype="int32")
         self.DependencyMask = allocate((worlds, 32), dtype="int32")
-        self.Canonical = allocate((worlds, pages * 16, 4), dtype="int32")
+        self.Canonical = allocate((worlds, pages * 16, 4), dtype="int32", sparse=sparse)
         self.Heads = allocate((worlds, groups), dtype="int32")
         self.Lengths = allocate((worlds, groups), dtype="int32")
         self.Mask = allocate((worlds, groups, 32), dtype="int32")
@@ -133,7 +140,7 @@ class ContactCandidatesData(Generic[TensorValue]):
             packed,
             gpu.empty((worlds, capacity, 10), sparse=sparse),
             gpu.empty((worlds, capacity, 8), sparse=sparse),
-            gpu.empty((worlds, capacity), dtype="int32"),
+            gpu.empty((worlds, capacity), dtype="int32", sparse=sparse),
             gpu.zeros((worlds,), dtype="int32"),
         )
 
@@ -179,7 +186,9 @@ class ContactHistoryData(Generic[TensorValue]):
             previous=integers(capacity), control=integers(4), rows=integers(capacity),
             births=integers(capacity), order_rank=integers(4 * capacity),
             numeric_slots=integers(capacity + 1), numeric_counts=integers(vertices + 1),
-            order_work=integers(8 * capacity), order_offsets=integers(2 * vertices),
+            # Sorting writes every temporary entry before its merge pass.
+            order_work=gpu.empty(8 * capacity, dtype="int32", sparse=capacity >= 1 << 18),
+            order_offsets=integers(2 * vertices),
             response_heads=integers(4 * capacity + 2),
             response_geometry=gpu.zeros((capacity, outputs), dtype="float32"),
         )

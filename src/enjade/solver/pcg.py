@@ -13,7 +13,7 @@ import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_launcher, variants
 from enjade.common.views import local_arrays, view
 from enjade.common.math import packed_read
 
@@ -183,7 +183,7 @@ def row_precondition(state, residuals, result):
 
 
 @cute.kernel
-def _pcg(precondition_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, assembly_rhs: cute.Tensor, history_data: cute.Tensor, assembly_solution: cute.Tensor, workspace_residual: cute.Tensor, workspace_work: cute.Tensor, assembly_diagnostic: cute.Tensor, assembly_cache_control: cute.Tensor, assembly_rows: cute.Tensor, assembly_unit_start: cute.Tensor, assembly_unit_size: cute.Tensor, assembly_metadata: cute.Tensor, assembly_coefficients: cute.Tensor, assembly_inverse: cute.Tensor, workspace_exchange: cute.Tensor, soft_result: cute.Tensor, assembly_body_basis: Optional[cute.Tensor], assembly_body_direction: Optional[cute.Tensor], inner: cutlass.Int32, residual_forwarding: cutlass.Boolean, solver_soft: cutlass.Int32, cache_blocks: cutlass.Int32):
+def _pcg(precondition_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, assembly_rhs: cute.Tensor, history_data: cute.Tensor, assembly_solution: cute.Tensor, workspace_residual: cute.Tensor, workspace_work: cute.Tensor, assembly_diagnostic: cute.Tensor, assembly_cache_control: cute.Tensor, assembly_rows: cute.Tensor, assembly_unit_start: cute.Tensor, assembly_unit_size: cute.Tensor, assembly_metadata: cute.Tensor, assembly_coefficients: cute.Tensor, assembly_inverse: cute.Tensor, workspace_exchange: cute.Tensor, soft_result: cute.Tensor, assembly_body_basis: Optional[cute.Tensor], assembly_body_direction: Optional[cute.Tensor], inner: cutlass.Int32, residual_forwarding: cutlass.Boolean, solver_soft: cutlass.Int32, cache_blocks: cutlass.Int32, record: Optional[cute.Tensor], tolerance2: cutlass.Float32):
     scalar = assembly_rhs.element_type
     blocks = cute.size(assembly_bounds, mode=[0]) - 1
     dofs = cute.size(assembly_rhs, mode=[0])
@@ -223,6 +223,16 @@ def _pcg(precondition_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, as
                         cutlass.Int32(assembly_rows[4 * vertex + 1])
                         - cutlass.Int32(assembly_rows[4 * vertex])
                     )
+                    # Prescribed soft vertices have a zero inverse block. Omit
+                    # their output rows from both the cache and every SpMV.
+                    # Keep the assembled rows intact for other consumers.
+                    if vertex < solver_soft:
+                        if (
+                            assembly_inverse[3 * vertex, 0] == 0
+                            and assembly_inverse[3 * vertex + 1, 1] == 0
+                            and assembly_inverse[3 * vertex + 2, 2] == 0
+                        ):
+                            count = cutlass.Int32(0)
                 total = cutlass.Int32(count)
                 for level in cutlass.range_constexpr(5):
                     other = cute.arch.shuffle_sync_up(total, 1 << level, mask_and_clamp=0)
@@ -351,7 +361,14 @@ def _pcg(precondition_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, as
             residual * origz,
         )
         reduction.generation[0] = 0
-        sums(reduction, 4, terms)
+        target = scalar(0)
+        norm2 = scalar(0)
+        if cutlass.const_expr(record is not None):
+            terms[4] = residual * residual
+            sums(reduction, 5, terms)
+            target = scalar(scalar(reduction.output[4]) * tolerance2)
+        else:
+            sums(reduction, 4, terms)
         h = scalar(reduction.output[1])
         valid = cutlass.Boolean(cute.math.isfinite(scalar(reduction.output[0]))
             and cute.math.isfinite(h)
@@ -379,7 +396,12 @@ def _pcg(precondition_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, as
         if active:
             workspace_exchange[row] = z
         terms[0], terms[1] = residual * z, scalar(image[0]) * z
-        sums(reduction, 2, terms)
+        if cutlass.const_expr(record is not None):
+            terms[2] = residual * residual
+            sums(reduction, 3, terms)
+            norm2 = scalar(reduction.output[2])
+        else:
+            sums(reduction, 2, terms)
         rho = scalar((scalar(0) if scalar(reduction.output[0]) <= threshold else scalar(reduction.output[0])))
         if (
             not cute.math.isfinite(scalar(reduction.output[0]))
@@ -393,7 +415,13 @@ def _pcg(precondition_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, as
         previous_action = scalar(0)
         beta_image = scalar(0)
         zero_direction = cutlass.Boolean(False)
-        for iteration in range(iterations):
+        iteration = cutlass.Int32(0)
+        budget = iterations
+        if cutlass.const_expr(record is not None):
+            if cute.math.isfinite(norm2) and cute.math.isfinite(target) and norm2 <= target:
+                budget = cutlass.Int32(0)
+        while iteration < budget:
+            iteration += 1
             row_action(row_state, workspace_exchange, action)
             action[0] = (scalar(0) if zero_direction or not free_dof else scalar(action[0]) + beta_image * previous_action - gamma * scalar(image[0]))
             previous_action = scalar(action[0])
@@ -421,7 +449,14 @@ def _pcg(precondition_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, as
                 scalar(image[0]) * z,
                 scalar(image[0]) * direction,
             )
-            sums(reduction, 3, terms)
+            if cutlass.const_expr(record is not None):
+                terms[3] = residual * residual
+                sums(reduction, 4, terms)
+                norm2 = scalar(reduction.output[3])
+                if cute.math.isfinite(norm2) and cute.math.isfinite(target) and norm2 <= target:
+                    budget = iteration
+            else:
+                sums(reduction, 3, terms)
             newrho = (scalar(0) if scalar(reduction.output[0]) <= threshold else scalar(reduction.output[0]))
             beta = ratio(newrho, rho, rho > 0 and curvature > 0, scalar)
             numerator = (scalar(reduction.output[1]) + beta * scalar(reduction.output[2]) if curvature > 0 and valid else scalar(0))
@@ -438,6 +473,12 @@ def _pcg(precondition_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, as
             if newrho <= 0:
                 direction = scalar(0)
             rho, beta_image, zero_direction = newrho, beta, newrho <= 0
+        if cutlass.const_expr(record is not None):
+            if block == 0 and thread == 0:
+                record[0] += 1
+                record[1] += iteration
+                if iteration < iterations:
+                    record[2] += 1
         if active:
             solution_buffer[row] = solution
             history_buffer[row] = (direction * cute.math.rsqrt(rho) if rho > 0 else direction)
@@ -463,51 +504,47 @@ def _pcg(precondition_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, as
 
 
 @variants((6,), (12,), (9,))
+@kernel_launcher(_pcg, omit=("record", "tolerance2"))
 @cute.jit
-def pcg(
-    precondition_width: cutlass.Constexpr,
-    assembly_bounds: cute.Tensor,
-    assembly_rhs: cute.Tensor,
-    history: cute.Tensor,
-    assembly_solution: cute.Tensor,
-    workspace_residual: cute.Tensor,
-    workspace_work: cute.Tensor,
-    assembly_diagnostic: cute.Tensor,
-    assembly_cache_control: cute.Tensor,
-    assembly_rows: cute.Tensor,
-    assembly_unit_start: cute.Tensor,
-    assembly_unit_size: cute.Tensor,
-    assembly_metadata: cute.Tensor,
-    assembly_coefficients: cute.Tensor,
-    assembly_inverse: cute.Tensor,
-    workspace_exchange: cute.Tensor,
-    soft_result: cute.Tensor,
-    assembly_body_basis: Optional[cute.Tensor],
-    assembly_body_direction: Optional[cute.Tensor],
-    inner: cutlass.Int32,
-    residual_forwarding: cutlass.Boolean,
-    solver_soft: cutlass.Int32,
-    cache_blocks: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    scalar_bytes = assembly_rhs.element_type.width // 8
-    _pcg(precondition_width, assembly_bounds, assembly_rhs, history, assembly_solution, workspace_residual, workspace_work, assembly_diagnostic, assembly_cache_control, assembly_rows, assembly_unit_start, assembly_unit_size, assembly_metadata, assembly_coefficients, assembly_inverse, workspace_exchange, soft_result, assembly_body_basis, assembly_body_direction, inner, residual_forwarding, solver_soft, cache_blocks).launch(
-        grid=(cute.size(assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
-        smem=512 * scalar_bytes + (9 * scalar_bytes + 4) * cache_blocks, cooperative=True, stream=stream,
+def pcg(*args):
+    a = pcg.arguments(*args)
+    scalar_bytes = a.assembly_rhs.element_type.width // 8
+    _pcg(*args[:-1], None, cutlass.Float32(0)).launch(
+        grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
+        smem=512 * scalar_bytes + (9 * scalar_bytes + 4) * a.cache_blocks, cooperative=True, stream=a.stream,
     )
 
+
+@variants((6,), (12,))
+@kernel_launcher(_pcg)
+@cute.jit
+def adaptive(*args):
+    a = adaptive.arguments(*args)
+    scalar_bytes = a.assembly_rhs.element_type.width // 8
+    _pcg(*args[:-1]).launch(
+        grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
+        smem=512 * scalar_bytes + (9 * scalar_bytes + 4) * a.cache_blocks, cooperative=True, stream=a.stream,
+    )
+
+
 def aot_exports():
-    for choices in pcg.aot_choices:
-        yield pcg, choices, "solver_pcg_pcg_" + str(choices[0])
+    for function in (pcg, adaptive):
+        for choices in function.aot_choices:
+            yield function, choices, f"solver_pcg_{function.__name__}_{choices[0]}"
+
 
 def aot_arguments(function, choices):
     import inspect
     from typing import get_args
+    if function is adaptive:
+        args = aot_arguments(pcg, choices)
+        counts = cute.runtime.make_fake_tensor(cutlass.Int32, (cute.sym_int32(),), (1,))
+        return (*args[:-1], counts, cutlass.Float32(0), args[-1])
     integer_fields = {'assembly_metadata', 'assembly_diagnostic', 'assembly_unit_start', 'assembly_cache_control', 'assembly_unit_size', 'assembly_bounds', 'assembly_rows'}
     ranks = {
         "assembly_bounds": 1,
         "assembly_rhs": 1,
-        "history": 3,
+        "history_data": 3,
         "assembly_solution": 3,
         "workspace_residual": 3,
         "workspace_work": 3,

@@ -1,10 +1,7 @@
-"""Production Franka replay: frozen inputs, ABD, joint DAT, line search, 5x10.
-
-Restored from the native production branch in the 178 source snapshot.
-Retired candidate adapters and parameter interventions are intentionally absent.
-"""
+"""Replay the frozen Franka model with GPU joint control and contact solving."""
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import asdict
 import json
 import os
@@ -45,7 +42,7 @@ HASHES = {
 }
 
 
-def setup_joint_dat_workspace(max_frames=1260, *, diagnostic_hz=None, worlds=1, execution="serial", point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None,
+def setup_joint_dat_workspace(max_frames=1260, *, audit_contact_queues=False, outer_speed=None, inner_rtol=None, diagnostic_hz=None, worlds=1, execution="serial", point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None,
                               hybrid_dat_coordinates=None, record_dat_stats=False, cloth_only_fb_offset=False,
                               joint_solver="maximal_jacobi", jacobi_sweeps=0, final_ubt=False, global_ccd=False, match_ccd_scene=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False, contact_form="fb", freeze_friction_limit=None, linesearch_method="endpoint", soft_contact_width=None):
     for name, checksum in HASHES.items():
@@ -120,7 +117,8 @@ def setup_joint_dat_workspace(max_frames=1260, *, diagnostic_hz=None, worlds=1, 
     meta["cache_capacity"] = 524288
     comparison = SolverComparison(global_ccd=global_ccd, hybrid_joint_solver=joint_solver,
                                   hybrid_ubt_jacobi_sweeps=jacobi_sweeps, hybrid_final_ubt=final_ubt)
-    options = dict(inner=inner, linesearch_method=linesearch_method, coarse_modes=coarse_modes, pd_cloth=pd_cloth,
+    options = dict(inner=inner, audit_contact_queues=audit_contact_queues,
+                   outer_speed=outer_speed, inner_rtol=inner_rtol, linesearch_method=linesearch_method, coarse_modes=coarse_modes, pd_cloth=pd_cloth,
                    record_dat_stats=record_dat_stats, cloth_only_fb_offset=cloth_only_fb_offset,
                    comparison=comparison)
     if hybrid_dat_coordinates:
@@ -133,7 +131,8 @@ def setup_joint_dat_workspace(max_frames=1260, *, diagnostic_hz=None, worlds=1, 
     sim = Simulation(
         model, num_envs=worlds, batch_execution=execution,
         cfg=SimulationCfg(dt=meta["dt"], sweeps=5, solver=settings),
-    cache_capacity=meta["cache_capacity"], )
+        cache_capacity=meta["cache_capacity"],
+    )
     if hybrid_dat_coordinates or global_ccd:
         meta.update(sim.dat_report())
     clock = gpu.zeros((4,), dtype="int32")
@@ -281,6 +280,35 @@ def apply_finger_preload(targets, model, preload_n):
             opening -= closed_fraction * (preload_n / joint.kp)
 
 
+def _run_windows(run, counts, *, timed):
+    """Time GPU work separately from control updates and read events after the final result."""
+    cu = gpu.cudart
+    pending = []
+    with ExitStack() as cleanup:
+        def event():
+            handle = gpu._cuda(cu.cudaEventCreate)
+            cleanup.callback(gpu._cuda, cu.cudaEventDestroy, handle)
+            return handle
+
+        start = time.perf_counter()
+        for count in counts:
+            if timed:
+                stream = gpu.current_stream().cuda_stream
+                begin, end = event(), event()
+                gpu._cuda(cu.cudaEventRecord, begin, stream)
+            run.launch(count)
+            if timed:
+                gpu._cuda(cu.cudaEventRecord, end, stream)
+                pending.append((count, begin, end))
+        status = run.result()
+        wall = time.perf_counter() - start
+        segments = [
+            dict(frames=count, gpu_ms=float(gpu._cuda(cu.cudaEventElapsedTime, begin, end)))
+            for count, begin, end in pending
+        ]
+    return status, wall, segments
+
+
 def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n=0.0, frame_timing=False, grasp_controller=None, fixed_motion=None, feedforward_preload=False, prefix_frames=None, prefix_trace=None):
     rate_scale = (1 / sim.dt) / 120 if "reference_dt" in meta else 1
     split = round(600 * rate_scale)
@@ -338,51 +366,21 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
     from experiments.robot.fold_transport import check
 
     run = sim.capture_run(controller=trajectory, record=frames)
-    if frame_timing and grasp_controller is not None:
-        from cuda.bindings import runtime as cu
-        pending = []
-        launch = run.launch
-        def checked(result):
-            if int(result[0]):
-                raise RuntimeError(result)
-            return result[1] if len(result) > 1 else None
-        def timed_launch(count):
-            stream = gpu.current_stream().cuda_stream
-            begin, end = checked(cu.cudaEventCreate()), checked(cu.cudaEventCreate())
-            checked(cu.cudaEventRecord(begin, stream))
-            launch(count)
-            checked(cu.cudaEventRecord(end, stream))
-            pending.append((count, begin, end))
-        run.launch = timed_launch
-    def segment(count):
-        if not frame_timing or grasp_controller is not None:
-            run.launch(count)
-            return run.result()
-        from cuda.bindings import runtime as cu
-        def call(result):
-            if int(result[0]):raise RuntimeError(result)
-            return result[1] if len(result)>1 else None
-        stream=gpu.current_stream().cuda_stream
-        begin=call(cu.cudaEventCreate()); end=call(cu.cudaEventCreate())
-        call(cu.cudaEventRecord(begin,stream))
-        if fixed_motion is None and not feedforward_preload:
-            run.launch(count)
-        else:
-            for offset in range(0,count,20):
-                run.launch(min(20,count-offset))
-                status=run.result()
-                print(f"Committed {status['completed']} frames, device status {status['error']}",flush=True)
-                if status['error']:
-                    break
-        call(cu.cudaEventRecord(end,stream))
-        status=run.result()
-        elapsed=float(call(cu.cudaEventElapsedTime(begin,end)))
-        call(cu.cudaEventDestroy(begin));call(cu.cudaEventDestroy(end))
-        segments.append(dict(requested=count,gpu_ms=elapsed,status=status))
-        (out/'frame-timing.json').write_text(json.dumps(segments,indent=2))
+    segments = []
+
+    def segment(counts):
+        status, _, windows = _run_windows(run, counts, timed=frame_timing)
+        if frame_timing:
+            if grasp_controller is None:
+                (window,) = windows
+                segments.append(dict(requested=window["frames"], gpu_ms=window["gpu_ms"], status=status))
+                (out / "frame-timing.json").write_text(json.dumps(segments, indent=2))
+            else:
+                segments.extend(windows)
         return status
-    segments=[]
-    status = segment(split) if grasp_controller is None else grasp_controller.segment(run, reference, 1, split)
+
+    first = (split,) if grasp_controller is None else grasp_controller.commands(run, reference, 1, split)
+    status = segment(first)
     if status["error"] == 0 and status["completed"] == split and frames > split:
         if fixed_motion is None:
             with np.load(SOURCE / "motion.npz") as motion:
@@ -397,13 +395,8 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
             (out / "run.json").write_text(json.dumps(meta, indent=2))
             shutil.copyfile(SOURCE / "motion.npz", out / "source-motion.npz")
             np.savez_compressed(out / "motion.npz", joint_targets=reference, hand_targets=hand_targets)
-        status = segment(frames - split)
+        status = segment((frames - split,))
     if frame_timing and grasp_controller is not None:
-        segments = []
-        for count, begin, end in pending:
-            segments.append(dict(frames=count, gpu_ms=float(checked(cu.cudaEventElapsedTime(begin, end)))))
-            checked(cu.cudaEventDestroy(begin))
-            checked(cu.cudaEventDestroy(end))
         (out / "frame-timing.json").write_text(json.dumps(dict(segments=segments, dat=sim.dat_report())))
     completed = status["completed"]
     if grasp_controller is not None and fixed_motion is None and completed > split:
@@ -427,9 +420,8 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
         (out / "report.json").write_text(json.dumps(report, indent=2))
 
 
-def benchmark_fold(out, worlds, execution, joint_solver):
+def benchmark_fold(out, worlds, execution, joint_solver, *, audit_contact_queues=False, outer_speed=None, inner_rtol=None):
     from functools import lru_cache
-    from cuda.bindings import runtime as cu
     from maximal_scalar.supported_grasp import TiltedGrasp
     from enjade.model.trajectory import IndependentJointTrajectories
     from experiments.robot.fold_transport import check
@@ -437,13 +429,15 @@ def benchmark_fold(out, worlds, execution, joint_solver):
     out.mkdir(parents=True, exist_ok=False)
     model, meta, targets, sim, _, _, first = setup_joint_dat_workspace(
         worlds=worlds, execution=execution, joint_solver=joint_solver, point_dat=True, hybrid_dat_coordinates="unit",
+        audit_contact_queues=audit_contact_queues, outer_speed=outer_speed, inner_rtol=inner_rtol,
         cloth_only_fb_offset=True, record_dat_stats=True)
     meta.update(folds=1, frames=600, start_frame=0, duration=600 * sim.dt,
                 outer=sim.sweeps, inner=sim.pcg_options.inner,
                 finger_preload_n=2., worlds=worlds, execution=execution,
                 controller_mode="timed_tilted_grasp")
-    meta["aot_manifests"] = {str(path): digest(path) for path in
-                             sorted(artifact_directory().glob("*manifest.json"))}
+    meta["aot_manifests"] = {str(path): digest(path) for kind in ("artifacts", "pcg_artifacts", "hybrid_dat")
+                             for path in sorted(artifact_directory(kind).glob("*manifest.json"))}
+    meta["solver"] = asdict(sim.pcg_options)
     model.save(out/"model.npz")
     (out/"run.json").write_text(json.dumps(meta, indent=2))
     controls = [first] + [RecordedJointTrajectory(targets, gravity_compensation=True)
@@ -455,6 +449,7 @@ def benchmark_fold(out, worlds, execution, joint_solver):
     # All controllers observe the same completed launch and device error.
     read_status = lru_cache(maxsize=1)(run.result)
     generators = []
+    pending_ik = [] if worlds > 1 else None
     nominal_cache = {}  # Shared reference only. Each world computes its own feedback and IK.
     for i, control in enumerate(controls):
         path = out/str(i)
@@ -463,38 +458,23 @@ def benchmark_fold(out, worlds, execution, joint_solver):
             os.link(out/name, path/name)
         grasp = TiltedGrasp(model, sim, control, path, world=i)
         generators.append(grasp.commands(run, targets[:601], 1, 600, nominal_cache=nominal_cache,
-                                         read_status=read_status))
+                                         read_status=read_status, pending_ik=pending_ik))
 
-    def checked(result):
-        if int(result[0]):
-            raise RuntimeError(result)
-        return result[1] if len(result)>1 else None
+    def windows():
+        for counts in zip(*generators, strict=True):
+            if len(set(counts)) != 1:
+                raise RuntimeError(counts)
+            TiltedGrasp.flush_ik(pending_ik)
+            yield counts[0]
+            read_status.cache_clear()
 
-    stream = gpu.current_stream().cuda_stream
-    events = []
-    start = time.perf_counter()
-    for counts in zip(*generators, strict=True):
-        if len(set(counts)) != 1:
-            raise RuntimeError(counts)
-        count = counts[0]
-        a, b = (checked(cu.cudaEventCreate()) for _ in range(2))
-        checked(cu.cudaEventRecord(a, stream))
-        run.launch(count)
-        checked(cu.cudaEventRecord(b, stream))
-        events.append((count, a, b))
-        read_status.cache_clear()
-    status = run.result()
-    wall = time.perf_counter()-start
-    segments = []
-    for count, a, b in events:
-        segments.append(dict(frames=count, gpu_ms=checked(cu.cudaEventElapsedTime(a,b))))
-        checked(cu.cudaEventDestroy(a))
-        checked(cu.cudaEventDestroy(b))
+    status, wall, segments = _run_windows(run, windows(), timed=True)
     total = sum(s["gpu_ms"] for s in segments)
     report = dict(status=status, solver=asdict(sim.pcg_options), segments=segments,
                   outer=sim.sweeps, dt=sim.dt,
                   worlds=worlds, execution=execution, wall_s=wall, gpu_ms=total,
                   dat=[sim.dat_report(i) for i in range(worlds)])
+    report.update(execution_report=sim.execution_report(), independent_clocks=run.independent)
     result = out/"report.json"
     result.write_text(json.dumps(report,indent=2))
     if status["error"] or status["completed"] != 600:
@@ -552,7 +532,12 @@ def main():
     parser.add_argument("--tilted-fold", action="store_true", help="Production 2 N tilted fold; optionally stop after the first grasp")
     parser.add_argument('--frame-timing',action='store_true',help='Time complete captured frame loops with GPU events')
     parser.add_argument("--native-fb-hz", type=int, choices=(120, 240, 300, 480))
+    parser.add_argument("--audit-queues", action="store_true", help="Verify forced and incremental VT/EE queues. Exclude from timing.")
+    parser.add_argument("--outer-speed", type=float, help="Newton direction tolerance in model units per second")
+    parser.add_argument("--inner-rtol", type=float, help="RF-PCG relative recursive residual tolerance")
     args = parser.parse_args()
+    if args.worlds is None and (args.audit_queues or args.outer_speed is not None or args.inner_rtol is not None):
+        parser.error("Budget and audit controls require the timed --worlds experiment")
     if args.native_fb_hz:
         if args.output is None or args != parser.parse_args([
             "--tilted-fold", "--first-grasp-only", "--native-fb-hz", str(args.native_fb_hz), "--output", str(args.output)
@@ -589,9 +574,14 @@ def main():
     if args.worlds is not None:
         if args.worlds < 1 or args.output is None or args != parser.parse_args([
             "--tilted-fold", "--first-fold-only", "--frame-timing", "--output", str(args.output),
-            "--worlds", str(args.worlds), "--execution", args.execution, "--joint-solver", args.joint_solver]):
-            parser.error("World benchmarks require the default timed first fold")
-        return benchmark_fold(args.output, args.worlds, args.execution, args.joint_solver)
+            "--worlds", str(args.worlds), "--execution", args.execution, "--joint-solver", args.joint_solver,
+            *(["--audit-queues"] if args.audit_queues else []),
+            *(["--outer-speed", str(args.outer_speed)] if args.outer_speed is not None else []),
+            *(["--inner-rtol", str(args.inner_rtol)] if args.inner_rtol is not None else [])]):
+            parser.error("World benchmarks require the timed first fold")
+        return benchmark_fold(args.output, args.worlds, args.execution, args.joint_solver,
+                              audit_contact_queues=args.audit_queues, outer_speed=args.outer_speed,
+                              inner_rtol=args.inner_rtol)
     if args.tilted_fold:
         flags = ["--first-grasp-only"] if args.first_grasp_only else []
         flags.extend(["--joint-solver", args.joint_solver])
