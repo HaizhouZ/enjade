@@ -1,0 +1,115 @@
+# Mesh Hybrid DAT and global CCD execution
+
+Simulation binds the mesh scheduler for Hybrid DAT and global CCD. Pure cloth and dynamic affine bodies use the same implementation. Simulation owns the world streams and device clocks. SolverSettings owns numerical budgets and diagnostics. Selection never reads a previous run, scene name, robot type or benchmark result.
+
+## Building and running
+
+Rebuild the native runtime, CuTe and PCG exports together in the configured checkout. The normal install includes all three components.
+
+```sh
+cmake --build build/cmake --target cute_kernels runtime_support hybrid_dat_kernels -j 3
+```
+
+Use [device windows](refill.md) for repeated steps. For synchronous callers, enable_graph() captures one frame and step() replays it. Uncaptured step() supports probes, uses the same mesh bindings and traverses the BVH directly where a device branch needs a graph. The outer speed test automatically enables graph capture for step().
+
+The default keeps both iteration budgets. A fixed-budget first fold can be measured with the supported controller.
+
+```sh
+python experiments/contact/run_franka_gpu.py --tilted-fold --first-fold-only \
+  --frame-timing --worlds 8 --execution concurrent --output NEW
+```
+
+Use a fresh directory per run. Record the solver, input and loaded build. Check the completed frame count, errors, lift and relative drift. Report world steps per second separately from wall time. For a single world use one world and serial execution. Follow the contact test order in the [experiment guide](../../experiments/contact/README.md).
+
+## Global ACCD comparison
+
+The optional global CCD solver uses the same mesh anchor search and incremental coverage checks as Hybrid DAT. It consumes the VT and EE queues after each correction. It has no terminal spatial LP or terminal search. The early-exit options for Hybrid DAT remain unavailable with this solver. With audit_contact_queues enabled, check anchor_keys and incremental_keys in execution_report(). Exclude these runs from throughput measurements.
+
+Build the optional libuipc module and the CuTe inventory in the same checkout. See [the supported contact commands](../../experiments/contact/README.md) for the controller and validation settings.
+
+```sh
+cmake --build build/cmake --target enjade_libuipc_accd cute_kernels hybrid_dat_kernels -j 3
+```
+
+The narrow phase interleaves whole 64-thread VT and EE blocks in one launch. The two queues retain separate positive FP32 minima per world. Each candidate reads its own queue's incumbent atomically. A later decrease by another block only makes the old cutoff less selective. The libuipc step accumulator is monotone outside its tiny-step backtracking range. The cutoff stays above that range, and the first candidate still uses 1.1. The reported minimum is rounded down exactly as before. Plane sweeps use a grid sized to the vertex count and are skipped when there are no planes.
+
+## Scheduling rules
+
+* Bound contact work by mesh incidence (vertices, three entries per face, two per edge) and the device resident thread budget divided among concurrent worlds. Grid-stride kernels cover the full queue. Reduction launch sizes retain the original numerical ordering.
+* Capture builds a conservative candidate table for identical topology, masks, capacity and slack. The shared table is limited by the size of one world's query and tree buffers. When the shared table exceeds that budget, eligible grids bind directly to live leaves. Smaller trees fall back to traversal. Empty tables, unsupported tree layouts and zero slack use traversal. All mutable caches, queues, controller state and failure words belong to individual worlds.
+* Each forced search checks the actual envelope and live padding on device. A hit still refits bounds and filters candidates. On a miss, the bound schedule searches current leaf groups, repairs local query rows or traverses the BVH. The next forced pass starts with the last failing tile of 256 vertices. A miss there immediately selects the live route. A hit requires the entire circular scan, including the wrapped prefix, to pass. Each phase in each world has its own cursor. The first_tile_rejects counter measures early rejections on multi-tile inputs. All routes consider vertex–triangle and edge–edge pairs. The anchor allocates pages. Intermediate rounds refresh invalidated coverage. The terminal spatial solve writes its own queue sizes and never publishes a replacement anchor page table.
+* Analytic collision, MPM and refinement use separate paths. Global CCD shares the anchor and incremental searches and does not run the terminal LP. Running out of a live contact or cache buffer remains an error.
+
+## Grouped leaf search
+
+Grid routes require both query sets to fit the world capacity and have at least four queries per SM. The guarded-grid route checks the shared table. The live-grid route handles a shared table overflow by skipping that table for both primitive types. Each pass refits the live leaves. Where a table cannot be used, compact frontiers use Morton-ordered groups of 32 leaves. Larger frontiers use spatial bins and retain the groups for coverage. Each target goes into a single center bin or a spill group. A bin holds 64 entries. Oversized targets and entries that do not fit go into the spill groups. A narrow query visits the intersecting bins expanded by half a cell and the spill groups. A wide query scans the complete groups exactly once. Leaf tests, collision exclusions and queue limits still apply.
+
+The grid_queries report gives bin count, cell width and warps per query for vertex–triangle and edge–edge tests. Zero bins selects grouped traversal and ignores cell width. MeshBudget computes the per-world launch budget from device thread limits and concurrency. The query grid selects one, two, four or eight warps per query by rounding the available warps per query down to a power of two within those limits. Compact sparse frontiers use one warp and sparse hash searches use at most two. Sparse here means at most one page of shared pairs per query on average.
+
+Cell sizing evaluates the median, 75th percentile, 95th percentile and maximum Cartesian span plus four times the cache slack. At capture, the host hashes actual centers from one pose in Morton order with the device hash and slot cap. The estimate counts spill groups plus the minimum eight neighboring cells times the size-biased mean occupied bucket length. It ignores future deformation, swept motion and query correlations. Both sizing and warp choices are performance heuristics. The actual live search rebuilds spill groups on each pass. The template owns the immutable order. Serial passes share scratch within each world. A hash bin has 64 slots. Its zero-based leaf indices use 16 bits through 65,536 leaves and 32 bits above that. Counts and BVH node IDs stay full width. Four lanes visit each bin and loop until all occupied slots have been tested. Excess entries remain in the overflow groups.
+
+Each query distributes whole Morton groups across its warps before loading their bounds. For forced EE searches, an eligible target must have a greater BVH node ID than the query. The packed edge item uses the unused third vertex field for the first group whose prefix maximum can exceed that ID. This skip applies only to the complete ordered list. Overflow groups have no guaranteed order. The final candidate test uses the original leaf bounds and paired lower and upper DOP values.
+
+In incremental grid searches, growth marks every edge incident to a changed vertex. Only marked edges issue EE queries. When both edges are marked the lower node owns the pair. When only one is marked it searches in both directions, including earlier Morton groups. The kernel restores lower-node-first order before ownership filters, floating-point interval tests and queue writes. For VT queries the grid builder records up to 32 changed Morton groups and a mask of changed triangles in each. Unchanged vertices search only this list when it fits. The 33rd group forces a complete grid search with the original dirty checks. Changed vertices always do a complete search. The list adds 256 bytes per world in the shared grid workspace.
+
+## Large working sets
+
+Search queues, contact inputs, temporary sort and assembly storage, and simplex scratch retain their declared capacities. Large buffers with sparse access use managed memory where concurrent managed access is supported. The runtime prefetches at most 128 KiB per allocation before replay. The device can still back every page under high load. Size for the worst case when choosing concurrency. Unsupported devices keep the ordinary CUDA allocations.
+
+A pure soft mesh has at most four 3-vector nodes per contact. Its sparse matrix bound accounts for their full 4 by 4 block product, row growth and static material support. Rigid and MPM scenes keep their generalized bound. The encoded coefficient limit is checked after sizing.
+
+## Assembly and intermediate acceptance
+
+Intermediate mesh DAT uses the per-world contact grid for page commits, scatter and filtering. Each 128-thread block corresponds to four single-warp geometry scan blocks, subject to the geometry kernel's row limit. All passes retain grid-stride loops. A half warp processes the occupied entries of one 16-row page, loading primary coordinates directly. This lets half warps finish without waiting for the entire block at each page.
+
+For concurrent mesh worlds the combined incremental queue reuses the coverage decision in the graph. A rebuild commits and scatters with the original grid. On reuse the GPU resets both output heads, skips scatter and filters all cached pages. Up to one page per primary on average uses half the topology block estimate rounded up. A denser cache uses the full estimate. Both are capped by the same per-world thread budget. When both sizes reach this limit the scheduler keeps a single grid and the ordinary coverage branch. The cutoff and the two grid sizes are empirical. The page_grids report gives the two block counts and dense_reuse counts the full-size reuse decisions. The difference between cache[0] and dense_reuse gives light reuse on this combined path. Broad-only, serial and uncaptured paths retain their normal launches. Worlds run independently without cross-stream load sampling.
+
+Refinement scans incidence counts in vertex order. One 512-thread block per world processes tiles of 2,048 owners. Each warp scans four contiguous 32-owner strips and exchanges one sum through shared memory. The carry advances only after all 16 warp sums have been read. Partial tiles contribute zeros beyond the owner count.
+
+Contact incidence counts and PCG partition weights use the same ordered strip scan. The scan reads four 32-item strips per warp and exchanges one total per warp. Contact counting handles 4,096 vertices per tile. Partitioning handles 1,024 units per tile. For an all-soft system the raw partition boundaries are monotone. Subtracting 96 times the partition index reduces the upper step limit to a prefix minimum, with a constant lower limit in the shifted coordinates. Mixed systems keep their whole-body alignment checks.
+
+Publication assigns eight lanes to the first sixteen entries of each prescribed row. The entire block shares remaining entries. The lower endpoint clears a fixed/fixed pair and the prescribed endpoint clears a mixed pair. This keeps one writer per packed block.
+
+Material rows and joint support use fixed topology. The solver refreshes dynamic contact support and numerical coefficients at each assembly. For articulated mesh solvers with 12-DOF affine bodies, independent preparation tasks use parallel graph branches with explicit joins before the dependent work. The fused outer finish is limited to blocks of 512 threads or fewer. Larger meshes use split recovery and state updates.
+
+For maximal Jacobi with soft points, a single-world binding, an even positive sweep budget and a compatible device, a cooperative grid handles intermediate joint propagation. One block handles joint bounds and up to eight handle contact work. Concurrent graphs choose a grid from the live active pair count and the appended joint row count. The smallest grid covers the soft points in one wave when the device budget permits. Larger grids double the number of workers up to the budget. Single-world replay uses the full grid without a graph branch. Grid-stride loops always cover the remaining work. Paired sweeps preserve the alternating buffers and the existing stop decision. Each row lane keeps its classification and fixed pair limit in registers. All lanes share the reverse index. Other configurations use the split launches.
+
+Point projection follows the last refinement gather or joint commit. Its incidence links reuse the completed refinement entries or joint row workspace, and only clipped points need links. Every projection clears its heads and rebuilds reachable links. The next solve rewrites the live workspace before reading it. Large active and refinement buffers use the same demand-paged allocation policy as candidate geometry. The final spatial LP retains its own admission, solve and certification.
+
+## Final Hybrid DAT spatial LP
+
+The direct solver uses one CUDA Graph loop per world. Subset and full passes share the same parallel component solve, pricing kernels, row numbering and scratch storage. A pass runs once per attempt. A world never races a speculative solution against a full solve. The small upper-corner screen and the large working-set policy keep their own admission rules.
+
+* An empty LP returns its upper bounds after checking finite nonnegative costs and bounds. For up to 1,024 rows and 4,096 points the existing upper-corner test still runs before the working-set path. At 4,096 or more rows the existing batch screen, component measurement and large working set remain available.
+* For other inputs below 4,096 rows the GPU evaluates every original row at the actual upper bounds. It counts violated rows and distinct positive columns with room to retreat. A subset requires fewer than one quarter of the rows and either at most 32 such columns with at most 1,024 rows, or more than the 64 columns of a resident basis. Other cases start with full closure. These cutoffs are performance heuristics. The feasibility test is independent of them.
+* With a nonnegative objective, any column that occurs only with nonpositive coefficients in the retained rows can stay at its upper bound. Increasing it never hurts feasibility or objective. Dropping rows gives an upper bound on the original optimum, so a subset optimum that passes all original constraints is also optimal up to solver tolerances.
+* Each attempt checks the actual FP32 candidate against all original inequalities and bounds. Omitted rows also get a normalized FP64 check. On a miss the solver adds violating rows and considers constraints that can tighten when their positive columns retreat. This expansion runs once at most, only when the selected and missed rows together are fewer than half the input. A solver error, a dense retry or another miss goes to full closure from a clean workspace. Full-solve failures propagate through the normal error flag. Only a certified solution updates the output.
+* With record_dat_stats enabled, final_direct_passes reports cumulative per-world attempts. The keys subset and full count initial decisions, expand counts enlarged subsets and fallback counts full retries. The latter two overlap with subset. Screened corners and large working sets do not contribute to these counters.
+
+### LP workspace lifetime
+
+The graph binds only routes reachable under the row and column capacities. A world that captures admission as part of its step creates a standalone LP executable only on explicit standalone replay. Sibling conditional nodes reuse streams. Simultaneously open bodies and independent worlds own separate streams.
+
+The iterative working set can start only for 4,096 to 100,000 live rows. Its basis, prediction and selection buffers may use coefficient storage past the maximum live prefix for this route. The original row index map needs only 100,000 entries at most. PDHG weights, nomination keys and pair indices use the same storage in successive kernels. Full and direct solves do not bind the working-set cache. This lets a large full solve or fallback reclaim the entire coefficient buffer for its own live rows and spill area. Never keep working-set data across a fallback or a new admission.
+
+For small capacities the arena reserves two square simplex banks and a row table sized by the maximum input dimensions. The native limit and spill behavior remain in force for larger problems. Rebuild both hybrid_dat_kernels and cute_kernels together when changing the workspace layout or the AOT argument schema.
+
+## Local broad-phase reuse
+
+On the local BVH route each world maintains a list of potential leaf pairs per query vertex or edge. The anchor and terminal passes run in sequence and can reuse the same rows. They always refit the current bounds and run their own intersection tests, filters and queue publication. No solver state or contact force is cached in these rows. Intermediate DAT iterations use separate rows because their swept bounds grow between refits. They retain the original dirty-vertex and page updates. Both the cached and rebuilt paths test current geometry before emitting a pair, and emit only when the query or target is dirty. Rebuilds store eligible pairs even when both sides are clean so a later change on either side can find them.
+
+Let s denote the physical cache slack. When building a row the search expands the live broad-phase padding by 3s. Each endpoint of a query bounding interval may move by s from the build position. Each target endpoint can move between opposite sides of its reference interval, for a total of 2s. These bounds apply to swept boxes, so changes in both the start and end positions count. The geometric tolerance of the live test stays unchanged.
+
+A row is rebuilt when the query leaves its interval or the current padding exceeds the stored padding. When a target leaves its interval, the GPU recenters its reference and invalidates queries that overlap the new reference with the stored padding plus 2s. That extra margin covers future motion of both sides until the next invalidation. Bounding the changed targets in contiguous groups may invalidate additional rows. The old location cannot create new pairs and every candidate is retested against live geometry. The local list holds up to 64 pairs for intermediate edge queries and 32 for all other queries. The world's queue capacity divided by query count also limits each list. A traversal that exceeds this limit still emits all passing pairs and marks only that row uncached. The usual global queue capacity checks still apply.
+
+The `anchor_local` and `terminal_local` reports list VT and EE counts in that order. Each counts reused and rebuilt rows on shared-table misses only. The separate `incremental_local` counters cover the intermediate queries. Overflow counts are included in rebuilt rows. The separate `cache` counters record intermediate rounds with no changes and rounds with at least one change. A change does not imply a full-tree rebuild.
+
+## Diagnostics and numerical options
+
+Call sim.execution_report() after run.result(). Each world reports its grid, capture route, incremental cache counts and, when a candidate table exists, checks and misses by phase. Counters accumulate during the solver lifetime. With SolverSettings(audit_contact_queues=True), each forced search also traverses the same state and compares both sets of pair keys, including duplicates. For cached intermediate queries, `incremental_keys` compares raw leaf pairs against the original dirty traversal before the narrow phase. Read the report to raise on mismatches. The Franka flag is --audit-queues. Exclude audit runs from timings.
+
+The following settings change the solve and are disabled by default.
+
+* inner_rtol compares the residual norm with a fraction of the initial norm in resident RF-PCG. Its update count excludes the history seed.
+* outer_speed enables a test after at least two solves when the budget exceeds two. The maximum raw soft component and an affine displacement bound must be below outer_speed times dt. The affine bound uses twice the larger of the maximum translation component and the largest linear component times the maximum rest-point L1 radius. The selected direction still goes through terminal acceptance, multiplier recovery and the final spatial solve once. The test does not certify force equilibrium.
+* For an explicit early-exit comparison use --inner-rtol 1e-4 --outer-speed .01. Compare trajectories at identical settings. Keep the fixed-budget reference separate.

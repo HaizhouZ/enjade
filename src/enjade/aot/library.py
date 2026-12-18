@@ -12,8 +12,8 @@ from cutlass.runtime import load_module
 from enjade.aot.install import ARTIFACT_ABI, artifact_path
 
 
-@lru_cache(maxsize=None)
-def load_runtime(directory=None):
+@lru_cache(maxsize=1)
+def load_runtime():
     from enjade.aot.dispatch import artifact_directory
 
     support = artifact_directory("pcg_artifacts")
@@ -55,7 +55,7 @@ class Library:
             from enjade.aot.hybrid_inventory import verify_hybrid_inventory
 
             verify_hybrid_inventory(self.directory, self.manifest, arch)
-        self.runtime_libraries = load_runtime(self.directory)
+        self.runtime_libraries = load_runtime()
         self.modules = []
         self.kernels = []
         loaded = {}

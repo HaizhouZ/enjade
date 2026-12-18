@@ -47,6 +47,22 @@ def _check_pinned_pcg(modes):
             ix = np.ix_(free, free)
             expected, _ = reference(A[ix], M[ix], b[free], history[free].astype(float), 9, False)
             np.testing.assert_allclose(x[free], expected, atol=2e-7, rtol=2e-4)
+            # Pinned rows in the middle of the partition must not shift
+            # subsequent rows' metadata when the shared cache runs out.
+            cache = pcg.assembly.cache_control
+            saved_cache = cache.numpy()
+            saved_history = pcg.history.numpy()
+            saved_residual = pcg.assembly.residual.numpy()
+            try:
+                for limit in (0, 17):
+                    cache.fill_(limit)
+                    pcg.history.copy_(history.reshape(pcg.history.shape))
+                    solve()
+                    np.testing.assert_array_equal(pcg.soft_result.numpy().ravel(), x)
+                    np.testing.assert_array_equal(pcg.history.numpy(), saved_history)
+                    np.testing.assert_array_equal(pcg.assembly.residual.numpy(), saved_residual)
+            finally:
+                cache.copy_(saved_cache)
         calls.append(1)
 
     pcg.solve = probe
@@ -227,3 +243,37 @@ def test_cloth_galerkin():
     for pd in (False, True):
         for affine in (False, True):
             _check_cloth_galerkin(pd, affine)
+
+
+def test_mesh_work_plan_keeps_units_intact():
+    from enjade.common import runtime as gpu
+    from enjade.solver.data import AssemblyData
+    from enjade.solver.pcg_step import PCGAlgo
+
+    # Cross a full block at both ends of the soft/rigid interface. Extra
+    # static work can request more partitions than the scalar minimum.
+    for width in (6, 9, 12):
+        for soft, bodies in ((97, 0), (0, 49), (95, 1), (1, 49), (288, 33), (1025, 15)):
+            n = 3 * soft + width * bodies
+            for work in (0, 16384):
+                data = AssemblyData(
+                    soft=soft,
+                    solver_soft=soft,
+                    bodies=bodies,
+                    body_dofs=width,
+                    static_work=work,
+                    support_bound=n,
+                )
+                data.rhs = gpu.empty(n)
+                data.residual = gpu.empty((n // 3, 3, 1))
+                data.soft_result = gpu.empty((soft, 3))
+                pcg = PCGAlgo(data, concurrent_batches=2)
+                bounds = data.bounds.numpy()
+                assert len(bounds) == pcg.blocks + 1
+                assert bounds[0] == 0 and bounds[-1] == n
+                spans = np.diff(bounds)
+                assert np.all((0 < spans) & (spans <= 288))
+                starts = data.unit_start.numpy()
+                np.testing.assert_array_equal(starts[bounds[:-1]], bounds[:-1])
+                expected = np.where(np.arange(n) < 3 * soft, 3, width)
+                np.testing.assert_array_equal(data.unit_size.numpy(), expected)

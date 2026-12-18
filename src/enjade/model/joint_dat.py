@@ -222,6 +222,23 @@ class JointBlockStep:
             self.dispatch = gpu.by_contact_count(
                 self.candidates.ActiveCount, bind, self.jobs, rows_per_block=1024)
 
+    def bind_resident(self, jobs):
+        width = self.Local.shape[1]
+        # Keep at least one wave of point workers. A folded mesh can have
+        # many more active pairs than vertices, even with very few joint rows.
+        minimum = min(jobs, max(1, (self.soft_count + 1023) // 1024))
+
+        def bind(waves):
+            args = self._propagate_arguments(
+                self.running0, self.running1, self.soft0, self.soft1, width, min(jobs, minimum * waves))
+            return gpu.BoundLaunch(
+                programs().model.joint_block.resident, *args,
+                self.integration.factors.as_cute(1), self.iteration.Caps.as_cute(1), self.rounds)
+
+        self.dispatch = gpu.by_contact_count(
+            self.candidates.ActiveCount, bind, (jobs + minimum - 1) // minimum,
+            rows_per_block=1024 * minimum, other=self.Rows)
+
     def solve(self):
         self.dispatch()
 

@@ -20,6 +20,7 @@ from enjade import (
 from enjade.aot.dispatch import artifact_directory
 from enjade.model.body_model import BodyModel
 from enjade.model.joints import JointModel
+from enjade.model.trajectory import RecordedJointTrajectory
 from enjade.solver.runtime import SolverComparison
 
 
@@ -136,20 +137,23 @@ def run(hz, method, output):
         )
     cfg = SimulationCfg(dt=1 / hz, sweeps=5, solver=solver)
     sim = Simulation(model, cfg=cfg, cache_capacity=1048576)
-    initial = sim.world.positions().copy()
+    initial = sim.world.positions()
     initial[: len(folded)] = folded
     sim.world.set_kinematics(initial, np.zeros_like(initial))
-    sim.enable_graph()
     # Settle for 0.5 s, slide 60 mm in 0.75 s, then hold until 1.5 s.
     targets = 0.06 * np.clip(
         (np.arange(1, 3 * hz // 2 + 1) * (120 // hz) - 60) / 90, 0, 1
     )
-    states = []
-    for target in targets:
-        sim.world.set_joint_control(0, target=target)
-        sim.step()
-        states.append(sim.world.positions().copy())
-    positions = np.asarray(states)
+    # Both commands are known up front. Keep the original zero velocity
+    # targets and skip the initial sample in the exported frame sequence.
+    commands = np.zeros((len(targets) + 1, 2), dtype=np.float32)
+    commands[1:, 0] = targets
+    motion = RecordedJointTrajectory(commands, update_velocity=False)
+    run = sim.capture_run(controller=motion, record=len(targets))
+    status = run.launch(len(targets)).result()
+    if status["error"] or status["completed"] != len(targets):
+        raise RuntimeError(f"Folded cloth run failed at {hz} Hz: {status}")
+    positions = run.records[0].positions[1:].numpy()
     travel = (positions[-1, :, 0] - positions[hz // 2 - 1, :, 0]) * 1000
     result = dict(
         method=method,

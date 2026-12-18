@@ -1,4 +1,4 @@
-"""Runtime contact data and scheduling, independent of TileLang compilation."""
+"""Runtime contact data and scheduling for native AOT kernels."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def tensor_views(*tensors):
     return tuple(t.as_cute(len(t.shape) - 1) for t in tensors)
 
 
-def _bind_fields(owner, module, kernels, name, options, scalars, refresh=True, *, disabled=()):
+def _bind_fields(owner, module, kernels, name, options, scalars, refresh=True, *, disabled=(), settings_field=None):
     """Resolve the AOT tensor order once, retaining live buffer lookups for graph rebinding."""
     kernel = getattr(kernels, name)
     if options:
@@ -41,6 +41,8 @@ def _bind_fields(owner, module, kernels, name, options, scalars, refresh=True, *
                     field = group + "." + field[len(group) + 1:]
                     break
             paths.append(field)
+    if settings_field is not None:
+        paths[paths.index("integration.settings")] = settings_field
     omitted = [i for i, path in enumerate(paths) if path in disabled]
     buffers = attrgetter(*(path for path in paths if path not in disabled))
 
@@ -56,7 +58,7 @@ def _bind_fields(owner, module, kernels, name, options, scalars, refresh=True, *
 
 
 class ContactRecoveryAlgo:
-    def __init__(self, contact, assembly, body):
+    def __init__(self, contact, assembly, body, fb_kernels=None):
         self.body, self.assembly, self.inputs = body, assembly, contact.inputs
         state, history, plane = contact.integration, contact.history, contact.plane_data
         dofs = assembly.body_dofs if assembly.bodies else 0
@@ -91,7 +93,8 @@ class ContactRecoveryAlgo:
         if contact.mesh_contacts:
             calls.append(gpu.BoundLaunch.from_arguments(native.mesh(dofs, analytic), mesh_args))
         if contact.plane_count:
-            calls.append(gpu.BoundLaunch.from_arguments(native.planes(dofs, analytic), plane_args))
+            planes = native.planes(dofs, analytic) if fb_kernels is None else fb_kernels.planes
+            calls.append(gpu.BoundLaunch.from_arguments(planes, plane_args))
         self.calls = tuple(calls)
 
 
@@ -160,7 +163,7 @@ class ContactAlgo:
         self.predictor = gpu.empty((len(worlds), 8, w.cap) if pdas and self.mesh_contacts else (1, 1, 1))
         self.predictor_flags = self.predictor[:, 7, :] if self.predictor.shape[1] == 8 else None
         self.plane_flags = plane_data.state[:, :, 11, 0] if pdas and self.plane_count else None
-        self.inputs = gpu.empty((self.search_pages.worlds, w.cap, 20), device="cuda")
+        self.inputs = gpu.empty((self.search_pages.worlds, w.cap, 20), sparse=w.cap >= 1 << 18)
         self.compliance = gpu.zeros((self.search_pages.worlds, w.cap), device="cuda")
         self.tangent_compliance = gpu.zeros((self.search_pages.worlds, w.cap, 2), device="cuda")
 
@@ -181,7 +184,7 @@ class ContactAlgo:
                     return tensor(vertices)
         return gpu.empty((0,), dtype=gpu.int32)
 
-    def bind(self, retire):
+    def bind(self, retire, fb_kernels=None):
         w, worlds = self.search_pages.world, self.search_pages.worlds
         from enjade.contact import contact_area, mpm_response
 
@@ -201,6 +204,21 @@ class ContactAlgo:
             kernels = getattr(programs().contact, module.__name__.split(".")[-1])
             return _bind_fields(self, module, kernels, name, options, scalars, disabled=disabled)
 
+        # Only these two geometry stages use the physical gap. Admission,
+        # search and DAT keep the original settings tensor.
+        if fb_kernels is None:
+            publish = bind
+        else:
+            self.fb_kernels = fb_kernels
+            settings = self.integration.settings
+            self.force_settings = settings.clone()
+            self.force_settings[:, 0:1].zero_()
+
+            def publish(name, *scalars):
+                return _bind_fields(self, contact_area, fb_kernels, name, (), scalars,
+                                    disabled=disabled, settings_field="force_settings")
+
+        grid = w.contact_grid
         self.area_enabled = bool(w.header[Field.contact_area_enabled])
         self.area_weight = gpu.ones((1, 1))
         if self.area_enabled:
@@ -215,14 +233,23 @@ class ContactAlgo:
         self.jobs_limit = max(1, 128 // worlds)
         self.history_jobs = max(1, min((w.cap + 127) // 128, 128 // worlds))
         self.publish_jobs = min((w.cap + 127) // 128, max(1, 128 // worlds))
-        clear = bind("clear_reset", self.jobs, options=())
+        if grid:
+            # Contact work is organized by four vertex contributions per
+            # VT or EE row. Vertex clears have exactly n entries.
+            rows = (grid + 3) // 4
+            self.jobs = min(rows, self.jobs)
+            self.birth_jobs = min(rows, self.birth_jobs)
+            self.publish_jobs = min(rows, self.publish_jobs)
+            self.jobs_limit = min(grid, self.jobs_limit)
+        clear_jobs = min(grid, (w.n + 127) // 128) if grid else self.jobs
+        clear = bind("clear_reset", clear_jobs, options=())
         self.finish = bind("finish", self.jobs)
         if self.plane_data.compliance is None or self.plane_data.tangent_compliance is None:
             raise ValueError("Plane response requires compliance buffers")
         if assembly.is_mpm:
-            grid = assembly.mpm_grid
-            self.mpm_mapped, self.mpm_weights = grid.mapped, assembly.mpm_weights
-            self.mpm_grid_ids, self.mpm_layout = grid.grid_ids, grid.layout
+            mpm_grid = assembly.mpm_grid
+            self.mpm_mapped, self.mpm_weights = mpm_grid.mapped, assembly.mpm_weights
+            self.mpm_grid_ids, self.mpm_layout = mpm_grid.grid_ids, mpm_grid.layout
         response = mpm_response if assembly.is_mpm else contact_area
         calls = ()
         if self.plane_count:
@@ -230,13 +257,13 @@ class ContactAlgo:
         if self.mesh_contacts:
             def mesh(jobs):
                 return bind("evaluate_mesh", jobs, options=(dofs, analytic), module=response)
-            calls += (gpu.by_contact_count(self.integration.status, mesh, 128),)
+            calls += (gpu.by_contact_count(self.integration.status, mesh, 128, grid=grid),)
         self.response_calls = [calls, calls]
         self.refresh_calls = [
-            (clear, gpu.by_contact_count(self.history.control, lambda jobs: bind("persistent_geometry", jobs, first), self.history_jobs),
+            (clear, gpu.by_contact_count(self.history.control, lambda jobs: bind("persistent_geometry", jobs, first), self.history_jobs, grid=grid),
              bind("response_geometry", self.jobs_limit, first),
-             bind("response_publish_fused", self.publish_jobs, first), retire,
-             bind("response_birth", self.birth_jobs, first))
+             publish("response_publish_fused", self.publish_jobs, first), retire,
+             publish("response_birth", self.birth_jobs, first))
             for first in (0, 1)
         ]
 
@@ -258,7 +285,7 @@ class TreeBuildAlgo:
         self.Tree = gpu.full((nodes, 4), -1, dtype=gpu.int32)
         level_map = gpu.empty(nodes, dtype=gpu.int32)
         queue = gpu.full(((1 << height + 1) - 1, 3), -1, dtype=gpu.int32)
-        queue[0].copy_(gpu.tensor([0, leaves, 0], dtype=gpu.int32))
+        queue[0].copy_([0, leaves, 0])
         centers = gpu.empty((leaves, 3))
         kernels = programs().contact.preparation
         stream = cuda.CUstream(gpu.current_stream().cuda_stream)

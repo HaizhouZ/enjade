@@ -653,27 +653,50 @@ index = batched_kernel(_index, "arg_iteration_Next", jobs="jobs")
 @cute.kernel
 def _prefix(arg_Counts: cute.Tensor, arg_Offsets: cute.Tensor, arg_iteration_Next: cute.Tensor):
 
-    w, lane = cute.arch.block_idx()[0], cute.arch.thread_idx()[0]
+    w, thread = cute.arch.block_idx()[0], cute.arch.thread_idx()[0]
     count = cute.size(arg_iteration_Next, mode=[1])
-    values = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout((128,)))
+    lane, warp = thread % 32, thread // 32
+    # One warp scans four coalesced strips. Exchange their sums once
+    # per 2048 owners, keeping the offsets in vertex order on replay.
+    totals = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_layout((16,)))
+    partial, = local_arrays(1, (4,), cutlass.Int32)
     carry = cutlass.Int32(0)
-    for start in cutlass.range(0, count, 128):
-        i = start + lane
-        values[lane] = arg_Counts[w, i] if i < count else cutlass.Int32(0)
+    for start in cutlass.range(0, count, 2048):
+        base = start + warp * 128 + lane
+        for j in cutlass.range_constexpr(4):
+            value = cutlass.Int32(0)
+            if base + 32 * j < count:
+                value = arg_Counts[w, base + 32 * j]
+            for level in cutlass.range_constexpr(5):
+                prior = cute.arch.shuffle_sync_up(value, 1 << level, mask_and_clamp=0)
+                if lane >= 1 << level:
+                    value += prior
+            partial[j] = value
+        total = cutlass.Int32(0)
+        for j in cutlass.range_constexpr(4):
+            partial[j] += total
+            total = cute.arch.shuffle_sync(partial[j], 31)
+        if lane == 31:
+            totals[warp] = total
         cute.arch.sync_threads()
-        for step in cutlass.range_constexpr(7):
-            shift = 1 << step
-            previous = values[lane - shift] if lane >= shift else cutlass.Int32(0)
-            cute.arch.sync_threads()
-            values[lane] += previous
-            cute.arch.sync_threads()
-        if i < count:
-            arg_Offsets[w, i + 1] = carry + values[lane]
-        carry += values[127]
+        # Each warp scans the same sixteen totals. Reading them before
+        # the next tile writes shared memory also protects the carry.
+        value = cutlass.Int32(0)
+        if lane < 16:
+            value = totals[lane]
         cute.arch.sync_threads()
+        for level in cutlass.range_constexpr(4):
+            prior = cute.arch.shuffle_sync_up(value, 1 << level, mask_and_clamp=0)
+            if lane >= 1 << level:
+                value += prior
+        offset = carry + (cute.arch.shuffle_sync(value, warp) - total)
+        carry += cute.arch.shuffle_sync(value, 15)
+        for j in cutlass.range_constexpr(4):
+            if base + 32 * j < count:
+                arg_Offsets[w, base + 32 * j + 1] = offset + partial[j]
 
 
-prefix = batched_kernel(_prefix, "arg_iteration_Next", tile=None)
+prefix = batched_kernel(_prefix, "arg_iteration_Next", tile=None, threads=512)
 
 @cute.kernel
 def _bounds(arg_Bounds: cute.Tensor, arg_Cursor: cute.Tensor, arg_Dirty: cute.Tensor, arg_Entries: cute.Tensor, arg_Kind: cute.Tensor, arg_Offsets: cute.Tensor, arg_Owners: cute.Tensor, arg_Values: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, first: cutlass.Boolean, jobs: cutlass.Int32):

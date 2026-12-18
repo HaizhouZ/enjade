@@ -46,9 +46,15 @@ def production_impact(args):
         assert (len(model.bodies), len(model.joints)) == expected
         if mesh_ball:
             assert len(model.data.tet_indices) and not model.analytic_collision
-    options = SolverSettings(inner=args.inner, linesearch=not args.impact_no_linesearch, affine_bodies=True,
+    if args.g1_primitive_motion and not g1:
+        raise ValueError("--g1-primitive-motion requires the G1 scene")
+    if not g1 and (args.inner_rtol is not None or args.outer_speed is not None):
+        raise ValueError("Adaptive impact timing is configured for the G1 scene")
+    options = SolverSettings(inner=args.inner, inner_rtol=args.inner_rtol, outer_speed=args.outer_speed,
+                                linesearch=not args.impact_no_linesearch, affine_bodies=True,
                                 linesearch_method=args.linesearch_method, joint_dat=g1 or wuji, comparison=SolverComparison(
                                     global_ccd=args.global_ccd,
+                                    analytic_motion_bounds=args.g1_primitive_motion,
                                     hybrid_joint_solver=args.g1_joint_solver, analytic_scalar_final=args.g1_scalar_final),
                                 dat_max_passes=args.g1_passes, coarse_modes=args.coarse_modes,
                                 hybrid_dat_coordinates="unit" if g1 else None, record_dat_stats=g1)
@@ -92,6 +98,8 @@ def production_impact(args):
     (out / "timing.json").write_text(json.dumps(timing, indent=2))
     print(timing)
     (out / "status.json").write_text(json.dumps(status, indent=2))
+    if g1:
+        (out / "execution.json").write_text(json.dumps(sim.execution_report(), indent=2))
     if status["error"] or status["completed"] != frames:
         for index, rec in enumerate(run.records):
             end = status["completed"] + 1
@@ -113,6 +121,8 @@ def production_impact(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--inner", type=int, default=10, help="PCG iterations per dynamics correction")
+    parser.add_argument("--inner-rtol", type=float, help="G1 RF-PCG relative residual tolerance")
+    parser.add_argument("--outer-speed", type=float, help="G1 affine correction speed tolerance")
     parser.add_argument("--outer", type=int, default=20)
     parser.add_argument("--contact-form", choices=CONTACT_FORMS)
     parser.add_argument("--global-ccd", action="store_true", help="Replace sandwich DAT with ACCD")
@@ -125,7 +135,10 @@ if __name__ == "__main__":
     parser.add_argument("--profile-impact", action="store_true", help="Bracket the production graph replay for Nsight Systems")
     parser.add_argument("--worlds", type=int, help="Measure concurrent whole-frame sandwich throughput")
     parser.add_argument("--coarse-modes", type=int, default=0, help="Cloth Galerkin modes for production impact")
-    parser.add_argument("--g1-scalar-final", action="store_true")
+    geometry = parser.add_mutually_exclusive_group()
+    geometry.add_argument("--g1-scalar-final", action="store_true")
+    geometry.add_argument("--g1-primitive-motion", action="store_true",
+                          help="Use whole sphere/capsule bounds for final G1 motion constraints")
     parser.add_argument("--g1-passes", type=int, default=8)
     parser.add_argument("--g1-joint-solver", choices=("maximal_jacobi",), default="maximal_jacobi")
     parser.add_argument("--impact-no-linesearch", action="store_true", help="Match the G1 no-line-search reference")

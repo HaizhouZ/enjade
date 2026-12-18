@@ -38,7 +38,9 @@ def row_gate(status: cute.Pointer, other: cute.Pointer, width: cutlass.Int32, la
 def _begin(state: cute.Tensor, request: cute.Tensor, handle: cutlass.Int64, capacity: cutlass.Int32):
     if cute.arch.thread_idx()[0] == 0:
         state[0] = cutlass.Int32(request[0])
-        if cutlass.Int32(state[0]) <= 0 or (
+        # A refill window may leave this world idle. Set the loop condition to
+        # false without touching its persistent clock, errors or simulation.
+        if cutlass.Int32(state[0]) < 0 or (
             capacity > 0 and cutlass.Int32(state[0]) > capacity - cutlass.Int32(state[1])
         ):
             state[2] = cutlass.Int32(state[2]) | 64

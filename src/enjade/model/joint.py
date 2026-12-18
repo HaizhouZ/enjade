@@ -1,6 +1,8 @@
 """Joint GPU constraint operators."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import cuda.bindings.driver as cuda
 from cutlass.runtime import make_fake_stream
 
@@ -13,7 +15,20 @@ from enjade.common.math import sym_index
 from enjade.common.views import leading_slice, local_arrays
 from enjade.model.body_math import inverse_frame, quaternion_matrix
 from enjade.model.data import JointPhase
-from enjade.model.joint_state import JointData as JointData
+
+if TYPE_CHECKING:
+    from enjade.model.joint_state import JointData as JointData
+
+
+# Preserve the runtime re-export without pulling host state into AOT dependencies.
+def __getattr__(name):
+    if name != "JointData":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from enjade.model.joint_state import JointData
+
+    globals()[name] = JointData
+    return JointData
+
 
 @cute.jit
 def affine_joint_geometry(

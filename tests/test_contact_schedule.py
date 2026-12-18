@@ -24,7 +24,7 @@ def _check_contact_schedule(bodies):
     assembly.analytic_collision = True
     assembly.initial_dt = 0.02
     assembly.data = SimpleNamespace(is_mpm=False, nt=1, tasks=1, soft=4, bodies=int(bodies))
-    for name in ("prefix", "columns", "destinations", "references", "factors", "material", "publish", "bulk"):
+    for name in ("prefix", "columns", "references", "factors", "material", "publish", "bulk"):
         setattr(assembly, "call_" + name, stage(name))
     assembly.call_contact = stage("contact", True, 0.02)
     assembly.call_body = stage("body", True)
@@ -50,7 +50,11 @@ def _check_contact_schedule(bodies):
         < events.index("bulk")
         < events.index("planes")
         < events.index("mesh")
+        < events.index("prefix")
         < events.index("columns")
+        < events.index("references")
+        < events.index("material")
+        < events.index("contact")
     )
     if bodies:
         assert events.index("body_bulk") < events.index("planes")

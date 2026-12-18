@@ -9,8 +9,70 @@ from enjade.contact.dat_joint import motion
 F = cutlass.Float64
 
 
+ROWS_PER_AXIS = 6
+ROWS_PER_SHAPE = 3 * ROWS_PER_AXIS
+
+
+@cute.jit
+def support_row(q, u, modes, shape, axis, row, v):
+    """Bound accepted and remaining displacement on a segment plus a radius ball.
+
+    Test the sign with the combined motion, including cancellation. For
+    nonnegative scales x, split off min(x) of the combined linear motion.
+    Its support is smaller than the sum of the separate supports by gain.
+    The three linear bounds below implement that minimum, also for 1-x.
+    """
+    first = 3 + (axis + 1) % 3
+    second = 3 + (axis + 2) % 3
+    translation = F(u[axis]) - F(q[axis])
+    center = translation
+    axial, mag = F(0), F(0)
+    for j in cutlass.range_constexpr(3):
+        z = F(u[3 + 3 * j + axis]) - F(q[3 + 3 * j + axis])
+        center += z * shape[j]
+        axial += z * shape[4 + j]
+        mag += z * z
+    extent = abs(axial) + shape[3] * cute.math.sqrt(mag)
+    h = F(0)
+    if abs(center) >= extent:
+        sign = F(1 if center >= 0 else -1)
+        gain = -extent
+        for k in cutlass.range_constexpr(7):
+            v[k] = sign * motion(q, u, modes, shape, axis, k, True)
+            if k >= 3:
+                axial, mag = F(0), F(0)
+                for j in cutlass.range_constexpr(3):
+                    z = modes[9 * (k - 3) + 3 * axis + j]
+                    axial += z * shape[4 + j]
+                    mag += z * z
+                radius = abs(axial) + shape[3] * cute.math.sqrt(mag)
+                gain += radius
+                v[k] -= radius
+        # The rotation about this coordinate has identically zero contribution.
+        selected = first if row < 2 else (second if row < 4 else 6)
+        for k in cutlass.range_constexpr(7):
+            if k == selected:
+                v[k] += max(F(0), gain)
+            if row % 2 == 0:
+                v[k] = -v[k]
+        if row % 2 == 1:
+            h = abs(center) - extent
+    else:
+        # A sign change inside the solid requires both affine fields to
+        # vanish on the same plane. A cycle ties the participating scales.
+        if row < 4:
+            left = axis if row == 0 else (first if row == 1 else (second if row == 2 else 6))
+            right = first if row == 0 else (second if row == 1 else (6 if row == 2 else axis))
+            if translation == 0:
+                left = first if row == 0 else left
+                right = first if row == 3 else right
+            for k in cutlass.range_constexpr(7):
+                v[k] = F(k == left) - F(k == right)
+    return h
+
+
 @cute.kernel
-def pack(a, t, m, points, body, cols, jv, jh, owners, vals, bounds, nj, nf, n):
+def pack_spatial(a, t, m, points, body, cols, jv, jh, owners, vals, bounds, nj, nf, n, shapes, shape_body, nm):
     i = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     if i < n:
         v = cute.make_rmem_tensor(cute.make_layout((14,)), F)
@@ -23,12 +85,20 @@ def pack(a, t, m, points, body, cols, jv, jh, owners, vals, bounds, nj, nf, n):
             h = jh[i]
             for k in cutlass.range_constexpr(14):
                 v[k] = jv[14 * i + k]
+        elif i < nj + nm:
+            shape_id = (i - nj) // ROWS_PER_SHAPE
+            b = shape_body[shape_id]
+            owners[2 * i] = 7 * b
+            owners[2 * i + 1] = 7 * b
+            h = support_row(view(a, (12,), offset=12 * b), view(t, (12,), offset=12 * b),
+                            view(m, (36,), offset=36 * b), view(shapes, (7,), offset=7 * shape_id),
+                            (i - nj) // ROWS_PER_AXIS % 3, (i - nj) % ROWS_PER_AXIS, v)
         else:
-            floor = i >= nj + nf
-            r = (i - nj) // 6
-            axis = (i - nj) // 2 % 3
+            floor = i >= nj + nm + nf
+            r = (i - nj - nm) // 6
+            axis = (i - nj - nm) // 2 % 3
             if floor:
-                r = nf // 6 + i - nj - nf
+                r = nf // 6 + i - nj - nm - nf
                 axis = 2
             b = body[r]
             owners[2 * i] = 7 * b
@@ -77,10 +147,43 @@ def pack(a, t, m, points, body, cols, jv, jh, owners, vals, bounds, nj, nf, n):
             vals[k * n + i] = v[k] / scale if top > h else F(0)
 
 
-def bind_spatial(solver, model, record_stats):
+def _motion_shapes(model):
+    """Validate that the analytic solids contain all old motion witnesses."""
+    from enjade.model.primitive import PrimitiveKind
+
+    shapes, owners = [], []
+    for i, body in enumerate(model.bodies):
+        if body.convex_parts or len(body.collision_surface):
+            raise ValueError("Primitive motion bounds require sphere/capsule collision geometry only")
+        points = np.asarray(body.points, dtype=np.float64)
+        covered = np.zeros(len(points), dtype=bool)
+        for shape in body.primitives:
+            if shape.kind not in (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE):
+                raise ValueError("Expected sphere or capsule motion geometry")
+            axis = np.zeros(3)
+            if shape.kind == PrimitiveKind.CAPSULE:
+                axis = shape.rotation[:, 2].astype(float) * shape.size[1]
+            center = shape.translation.astype(float)
+            delta = points - center
+            length2 = axis @ axis
+            if length2:
+                delta -= np.clip(delta @ axis / length2, -1, 1)[:, None] * axis
+            radius = float(shape.size[0])
+            # Input geometry is stored as FP32, including independently rounded surface points.
+            scale = np.linalg.norm(center) + np.sqrt(length2) + radius
+            covered |= np.linalg.norm(delta, axis=1) <= radius + 4 * np.finfo(np.float32).eps * scale
+            shapes.append([*center, radius, *axis])
+            owners.append(i)
+        if not covered.all():
+            raise ValueError(f"Body {i} has motion points outside its sphere/capsule geometry")
+    return shapes, owners
+
+
+def bind_spatial(solver, model, record_stats, *, motion_bounds=False):
     from enjade.solver._hybrid_dat import joint_tables, model_metadata
     from enjade.contact import dat_joint as dk
     from enjade.contact.dat_rows import bind_admission
+    from .bounded_admission import direct_passes
     from enjade.common import runtime as gpu
     from copy import copy
 
@@ -88,10 +191,14 @@ def bind_spatial(solver, model, record_stats):
     desc, frames, cols = joint_tables(model_metadata(model))
     ps = []
     bs = []
-    for i, b in enumerate(model.bodies):
-        for x in b.points:
-            ps.append([*x, 0.0])
-            bs.append(i)
+    shapes, shape_body = [], []
+    if motion_bounds:
+        shapes, shape_body = _motion_shapes(model)
+    else:
+        for i, b in enumerate(model.bodies):
+            for x in b.points:
+                ps.append([*x, 0.0])
+                bs.append(i)
     nf = len(ps) * 6
     for i, b in enumerate(model.bodies):
         for shape in b.primitives:
@@ -101,7 +208,8 @@ def bind_spatial(solver, model, record_stats):
                 ps.append([*(c + s * sz[-1] * shape.rotation[:, 2]), sz[0]])
                 bs.append(i)
     nj = len(cols)
-    n = nj + nf + len(ps) - nf // 6
+    nm = ROWS_PER_SHAPE * len(shapes)
+    n = nj + nm + nf + len(ps) - nf // 6
     nb = len(model.bodies)
 
     def arr(x, d="d"):
@@ -138,7 +246,7 @@ def bind_spatial(solver, model, record_stats):
             blocks=len(desc),
         ),
         bind(
-            pack,
+            pack_spatial,
             a,
             t,
             m,
@@ -153,6 +261,7 @@ def bind_spatial(solver, model, record_stats):
             I(nj),
             I(nf),
             I(n),
+            arr(shapes or [[0.] * 7]), arr(shape_body or [0], "i"), I(nm),
             blocks=(n + 127) // 128,
         ),
         solve,
@@ -189,6 +298,8 @@ def bind_spatial(solver, model, record_stats):
         result = dict(final_columns=nb * 7, intermediate_block_jacobi_sweeps=j.rounds,
                       lp_coordinates="unit")
         if record_stats:
-            result.update(final_rows=n, final_dual=device.stats.numpy().tolist())
+            result.update(final_rows=n, final_dual=device.stats.numpy().tolist(),
+                          final_direct_passes=direct_passes(device),
+                          motion_rows=nf + nm, joint_rows=nj, plane_rows=n - nj - nf - nm)
         return result
     return report

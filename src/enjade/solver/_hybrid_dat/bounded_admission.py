@@ -1,4 +1,8 @@
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import IntEnum
+
+from enjade.common import runtime as gpu
 
 
 class Admission(IntEnum):
@@ -8,3 +12,36 @@ class Admission(IntEnum):
     MEASURE_GROUPS = 3
     NATIVE_DIRECT = 4
     SCREEN_ROWS = 5
+
+
+@dataclass(slots=True, eq=False)
+class AdmissionGraph:
+    """Own the LP bindings and allocate a standalone graph only on demand."""
+
+    enqueue_admission: Callable[[], None]
+    admission_state: gpu.Tensor
+    stats: gpu.Tensor
+    direct_counts: gpu.Tensor
+    buffers: list[gpu.Tensor]
+    _graph: gpu.Graph | None = field(default=None, init=False)
+
+    @property
+    def ready(self):
+        return self._graph is not None
+
+    def solve(self):
+        if gpu.is_current_stream_capturing():
+            self.enqueue_admission()
+            return
+        if self._graph is None:
+            graph = gpu.Graph()
+            with graph.capture():
+                self.enqueue_admission()
+            self._graph = graph
+        self._graph.replay()
+
+
+def direct_passes(admission):
+    """Cumulative solve attempts by mode, read only for explicit diagnostics."""
+    _, subset, expand, fallback, full = admission.direct_counts.numpy().tolist()
+    return dict(subset=subset, expand=expand, fallback=fallback, full=full)

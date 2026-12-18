@@ -749,6 +749,57 @@ def _evaluate_planes(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_m
                     cute.arch.atomic_or(element_ptr(arg_assembly_data_diagnostic, world, 0), cutlass.Int32(2))
 
 
+@cute.jit
+def _mesh_axes(world, ids, weights, normal, material, bulk, basis, integers, soft, result):
+    """Use each affine Jacobian for the three axes, merging coincident DOFs first."""
+    frame, = local_arrays(1, (3, 3))
+    contact_frame(normal, frame)
+    bases, = local_arrays(1, (4,), cutlass.Int32)
+    result.fill(0.)
+    for t in cutlass.range_constexpr(4):
+        bases[t] = -1
+        if ids[t] >= 0:
+            bases[t] = 3 * ids[t]
+            if ids[t] >= soft:
+                body = cutlass.Int32(integers[world, integers[world, Field.vertex_body] + ids[t]])
+                bases[t] = 3 * soft + 12 * body
+    for t in cutlass.range_constexpr(4):
+        unique = cutlass.Boolean(bases[t] >= 0)
+        for k in cutlass.range_constexpr(t):
+            if bases[t] == bases[k]:
+                unique = False
+        if unique:
+            if ids[t] < soft:
+                for j in cutlass.range_constexpr(3):
+                    d = bulk[world, bases[t] + j]
+                    if d > 0:
+                        for axis in cutlass.range_constexpr(3):
+                            z = cutlass.Float32(0.)
+                            for c in cutlass.range_constexpr(t, 4):
+                                if bases[c] == bases[t]:
+                                    z += cute.math.mul(weights[c], frame[axis, j], rounding=cute.math.RoundingMode.NEAREST_EVEN)
+                            result[axis] += z * z / d
+            else:
+                body = (bases[t] - 3 * soft) // 12
+                for j in cutlass.range(12, unroll=2):
+                    d = bulk[world, bases[t] + j]
+                    if d > 0:
+                        z, = local_arrays(1, (3,))
+                        z.fill(0.)
+                        for c in cutlass.range_constexpr(t, 4):
+                            if bases[c] == bases[t]:
+                                coeff, = local_arrays(1, (3,))
+                                coeff.fill(0.)
+                                for k in cutlass.range_constexpr(3):
+                                    v = affine_point_jacobian(basis, world, body, leading_slice(material, c), k, j)
+                                    for axis in cutlass.range_constexpr(3):
+                                        coeff[axis] += frame[axis, k] * v
+                                for axis in cutlass.range_constexpr(3):
+                                    z[axis] += cute.math.mul(weights[c], coeff[axis], rounding=cute.math.RoundingMode.NEAREST_EVEN)
+                        for axis in cutlass.range_constexpr(3):
+                            result[axis] += z[axis] * z[axis] / d
+
+
 @cute.kernel
 def _evaluate_mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_area_weight: cute.Tensor, arg_mpm_mapped: Optional[cute.Tensor], arg_mpm_weights: Optional[cute.Tensor], arg_mpm_grid_ids: Optional[cute.Tensor], arg_mpm_layout: Optional[cute.Tensor], arg_assembly_data_bulk_diagonal: cute.Tensor, arg_assembly_data_diagnostic: cute.Tensor, arg_body_basis: Optional[cute.Tensor], arg_body_points: Optional[cute.Tensor], arg_body_trial: Optional[cute.Tensor], arg_compliance: cute.Tensor, arg_history_data: cute.Tensor, arg_history_ids: cute.Tensor, arg_history_numeric_slots: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_state: cute.Tensor, arg_history_weights: cute.Tensor, arg_inputs: cute.Tensor, arg_predictor: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_tangent_compliance: cute.Tensor, jobs_limit: cutlass.Int32):
     if cutlass.const_expr(dofs != 0):
@@ -790,12 +841,24 @@ def _evaluate_mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_are
             inputs = (points, material, dofs, arg_assembly_data_bulk_diagonal, arg_body_basis,
                       arg_body_trial, arg_integration_integers, arg_integration_trial,
                       arg_mpm_mapped, arg_mpm_weights, arg_mpm_grid_ids, arg_mpm_layout)
-            compliance = _axis_compliance(world, ids, weights, normal, *inputs)
+            if cutlass.const_expr(dofs == 12 and not analytic and arg_mpm_mapped is None):
+                axes, = local_arrays(1, (3,))
+                _mesh_axes(world, ids, weights, normal, material, arg_assembly_data_bulk_diagonal,
+                           arg_body_basis, arg_integration_integers, soft, axes)
+                compliance = axes[0]
+            else:
+                compliance = _axis_compliance(world, ids, weights, normal, *inputs)
             arg_compliance[world, slot] = area * compliance
             response.fill(0.)
             if compliance > 0 and area > 0 and cute.math.isfinite(compliance):
                 st, = local_arrays(1, (2,))
-                _tangent_compliance(world, ids, weights, normal, inputs, area, arg_assembly_data_diagnostic, st)
+                if cutlass.const_expr(dofs == 12 and not analytic and arg_mpm_mapped is None):
+                    for j in cutlass.range_constexpr(2):
+                        st[j] = area * axes[j+1]
+                        if not cute.math.isfinite(st[j]) or st[j] < 0:
+                            cute.arch.atomic_or(element_ptr(arg_assembly_data_diagnostic, world, 0), cutlass.Int32(2))
+                else:
+                    _tangent_compliance(world, ids, weights, normal, inputs, area, arg_assembly_data_diagnostic, st)
                 for j in cutlass.range_constexpr(2):
                     arg_tangent_compliance[world, slot, j] = st[j]
                 raw, = local_arrays(1, (4,))

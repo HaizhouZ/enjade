@@ -11,7 +11,7 @@ from enjade.common import runtime as gpu
 from enjade.common.fields import Field
 from enjade.model.materials import ShellMaterial
 from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
-from enjade.model.scene import Model
+from enjade.model.scene import Model, cloth
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
@@ -246,6 +246,36 @@ def test_assembly_preparation_native():
     check_order_support()
 
 
+def test_material_pair_addresses():
+    # Cross warp and block boundaries with an incomplete final vertex group.
+    sim = Simulation(cloth(13, pinned=True, ground=False), cfg=SimulationCfg(sweeps=3))
+    sim.step()
+    assembly = sim._solvers[0].assembly
+    data = assembly.data
+    pairs = assembly.material.pairs.numpy()
+    task, vertex = assembly.material.tiles.numpy()
+    assert len(task) % 32 == 0
+    np.testing.assert_array_equal(np.sort(task[task >= 0]), np.arange(len(pairs)))
+    diagonal = pairs[task[vertex >= 0]]
+    np.testing.assert_array_equal(np.sort(diagonal[:, 0]), np.arange(data.soft))
+    np.testing.assert_array_equal(diagonal[:, 0], diagonal[:, 1])
+    np.testing.assert_array_equal(diagonal[:, 0], vertex[vertex >= 0])
+    assert np.all(vertex[task < 0] == -1)
+
+    # Both directions must address the same nine coefficients. Only the
+    # lower-triangle reference carries the transpose flag.
+    rows = data.rows.numpy()
+    metadata = data.metadata[:int(rows[1 : 4 * data.soft : 4].max())].numpy()
+    for k in task[(task >= 0) & (vertex < 0)]:
+        i, j = pairs[k]
+        assert i < j
+        for row, col, transpose in ((i, j, 0), (j, i, 1)):
+            begin, end = rows[4 * row : 4 * row + 2]
+            entries = metadata[begin:end]
+            refs = entries[entries[:, 0] == col, 1]
+            np.testing.assert_array_equal(refs, [(9 * k << 2) | transpose])
+
+
 def _check_bulk_diagonal(with_fem):
     cfg = MPMSettings(nodes=8, spacing=0.1, gravity=(0, 0, 0), sweeps=2, boundary=1)
     mpm = MPMAlgo(
@@ -328,3 +358,161 @@ def _check_empty_support():
 
 def test_empty_support():
     _check_empty_support()
+
+def test_sparse_row_growth_and_partition():
+    # More partitions than one CTA has threads, with skewed rows in front.
+    n, blocks = 18000, 288
+    degrees = np.full(n, 8, np.int32)
+    degrees[:300] = 96
+    original = np.arange(blocks + 1, dtype=np.int32) * n // blocks
+    layout = np.zeros((1, 64), np.int32)
+    layout[0, Field.soft_vertex_count] = n
+    rows = gpu.zeros((4*n + 1,), dtype="int32")
+    counts = gpu.tensor(~degrees)
+    bounds = gpu.tensor(3 * original)
+    diag = gpu.zeros((1, 3), dtype="int32")
+    pool = 1 << 20
+    tensors = (
+        rows, counts, gpu.zeros((2 * pool // 8,), dtype="int8"),
+        gpu.zeros((n+1,), dtype="int32"), bounds,
+        gpu.zeros((n+1,), dtype="int32"), diag,
+        gpu.zeros((1, 3), dtype="int32"), gpu.tensor(layout),
+        gpu.tensor(np.array([[2, 0, 0, 1]], np.int32)),
+    )
+    args = [t.as_cute(t.ndim - 1) for t in tensors]
+    launch = gpu.BoundLaunch(programs().assembly.bsr.runtime.prefix(2), *args, pool)
+
+    def check():
+        launch()
+        assert not diag.numpy().any()
+        table = rows.numpy()[:-1].reshape(n, 4)
+        np.testing.assert_array_equal(table[:, 1] - table[:, 0], degrees)
+        assert np.all(table[:, 2] >= degrees)
+        order = np.argsort(table[:, 0])
+        ends = table[order, 0] + table[order, 2]
+        assert np.all(ends[:-1] <= table[order[1:], 0])
+        assert ends[-1] <= pool
+        offsets = bounds.numpy()
+        assert offsets[0] == 0 and offsets[-1] == 3*n
+        assert np.all(offsets % 3 == 0)
+        assert np.all((np.diff(offsets) >= 0) & (np.diff(offsets) <= 288))
+        return table
+
+    first = check()
+    prefix = np.r_[0, np.cumsum(degrees + 1)]
+    expected = [0]
+    for i in range(1, blocks):
+        raw = np.searchsorted(prefix, prefix[-1] * i // blocks)
+        expected.append(max(expected[-1], n - 96*(blocks-i), min(raw, expected[-1]+96)))
+    expected.append(n)
+    np.testing.assert_array_equal(bounds.numpy(), 3*np.asarray(expected))
+    # Grow an isolated row without moving the others.
+    degrees[301] = 48
+    counts.copy_(~degrees)
+    second = check()
+    np.testing.assert_array_equal(first[302:, 0], second[302:, 0])
+    # The requested slack no longer fits, but the exact pattern does.
+    degrees[:] = 40
+    counts.copy_(~degrees)
+    check()
+    degrees[:] = 70
+    counts.copy_(~degrees)
+    launch()
+    assert diag.numpy()[0, 0] != 0
+
+def test_material_tiles_irregular_rows():
+    from enjade.assembly.plan import material_row_tiles
+
+    for sizes in ([], [1], [8, 9, 33, 17, 1], [2, 64, 3, 128, 1, 35, 7]):
+        pairs = np.array([(i, i + j) for i, n in enumerate(sizes) for j in range(n)],
+                         dtype=np.int32).reshape(-1, 2)
+        tasks, vertices = material_row_tiles(gpu.tensor(pairs), len(sizes)).numpy()
+        assert len(tasks) % 32 == 0
+        np.testing.assert_array_equal(np.sort(tasks[tasks >= 0]), np.arange(len(pairs)))
+        np.testing.assert_array_equal(np.sort(vertices[vertices >= 0]), np.arange(len(sizes)))
+        for segment in tasks.reshape(-1, 8, 4).transpose(0, 2, 1).reshape(-1, 8):
+            valid = segment[segment >= 0]
+            assert len(set(pairs[valid, 0])) <= 1
+            assert np.all(np.diff(valid) == 1)
+
+
+def test_contact_count_strips():
+    # Include full tiles, multiple partial strips and zero-length ranges.
+    native = programs().assembly.bsr.runtime
+    for n in (31, 129, 1023, 1024, 1025, 4095, 4096, 4097, 15953):
+        cap = n
+        degrees = gpu.zeros((1, n + 1), dtype=gpu.int32)
+        offsets = gpu.tensor((np.arange(n + 1, dtype=np.int32) * 4)[None, :])
+        ends = gpu.zeros((1, n), dtype=gpu.int32)
+        reserve = gpu.zeros(4 * n, dtype=gpu.int32)
+        reserve[:n].fill_(4)
+        status = gpu.zeros((1, 4), dtype=gpu.int32)
+        tensors = (
+            gpu.zeros((1, 4), dtype=gpu.int32), status, ends, reserve,
+            gpu.zeros(16, dtype=gpu.int8), gpu.tensor(np.array([[2, 0, 0, 1]], np.int32)),
+            gpu.zeros((1, 4, cap), dtype=gpu.int32), gpu.zeros((1, 8 * cap), dtype=gpu.int32),
+            gpu.zeros(1, dtype=gpu.int32), gpu.zeros((1, n), dtype=gpu.int32), degrees, offsets,
+        )
+        launch = gpu.BoundLaunch(native.counts, *(v.as_cute(v.ndim - 1) for v in tensors))
+        graph = gpu.Graph()
+        with graph.capture():
+            launch()
+        for shift in (0, 2):
+            counts = (np.arange(n, dtype=np.int32) + shift) % 5
+            degrees.copy_(np.r_[np.int32(0), counts][None, :])
+            graph.replay()
+            assert status.numpy()[0, 2] == 0
+            np.testing.assert_array_equal(ends.numpy()[0], 4 * np.arange(n) + counts)
+            np.testing.assert_array_equal(reserve.numpy()[3 * n:], np.r_[0, np.cumsum(counts[:-1])])
+            assert offsets.numpy()[0, n] == counts.sum()
+
+
+def test_publish_long_prescribed_rows():
+    # Two tails in one CTA and a third in the partial final CTA.
+    n = 531
+    pinned = np.zeros(n, bool)
+    pinned[[2, 5, n - 1]] = True
+    layout = np.zeros((1, 64 + n), np.int32)
+    layout[0, Field.soft_vertex_count] = n
+    layout[0, Field.particle_flags] = 64
+    layout[0, Field.particle_mass] = 0
+    layout[0, 64:] = ~pinned
+    adj = [[] for _ in range(n)]
+    expected = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            if not (pinned[i] or pinned[j] or j == i + 1):
+                continue
+            packed = (i + j) % 2
+            ref = (len(expected) << 2) | (packed << 1)
+            adj[i].append((j, ref))
+            adj[j].append((i, ref | 1))
+            expected.extend([0.0 if pinned[i] or pinned[j] else 1.0] * (6 if packed else 9))
+    offsets = np.r_[0, np.cumsum(list(map(len, adj)))]
+    rows = np.zeros(4 * n + 1, np.int32)
+    rows[0:-1:4], rows[1::4] = offsets[:-1], offsets[1:]
+    metadata = np.array([entry for row in adj for entry in row], np.int32)
+    for width in (6, 12):
+        inverse = gpu.ones((3 * n, width))
+        residual = gpu.zeros((n, 3, 1))
+        diag = gpu.zeros((1, 3), dtype=gpu.int32)
+        coefficients = gpu.ones(len(expected))
+        tensors = (inverse, diag, residual, gpu.ones(3 * n), gpu.tensor(layout), gpu.ones((1, n)),
+                   gpu.tensor(rows), gpu.tensor(metadata), coefficients)
+        launch = gpu.BoundLaunch(
+            programs().assembly.bsr.runtime.publish, *(v.as_cute(v.ndim - 1) for v in tensors)
+        )
+        launch()
+        assert not diag.numpy().any()
+        np.testing.assert_array_equal(coefficients.numpy(), expected)
+        np.testing.assert_array_equal(residual.numpy().reshape(-1), np.repeat(~pinned, 3))
+        np.testing.assert_array_equal(inverse.numpy().reshape(-1), np.repeat(~pinned, 3 * width))
+        # Check the unrolled and additional columns on a free vertex.
+        for column in (0, width - 1):
+            bad = inverse.numpy().copy()
+            bad[0, column] = np.nan
+            inverse.copy_(bad)
+            diag.zero_()
+            launch()
+            assert diag.numpy()[0, 0] > 0
+            inverse.fill_(1)

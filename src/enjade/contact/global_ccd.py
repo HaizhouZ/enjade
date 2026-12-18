@@ -1,15 +1,13 @@
 """Global conservative advancement for linear FEM and affine-body trajectories."""
 
 import ctypes
+from functools import lru_cache
 
 import cuda.bindings.driver as cuda
 import cutlass
 from cutlass import cute
 
-from cutlass.cute.runtime import load_module
 from enjade.aot.declarations import tensor_arguments, variants
-from enjade.aot.dispatch import artifact_directory
-from enjade.common import runtime as gpu
 from enjade.common.fields import Field
 from enjade.common.views import leading_slice
 from enjade.model.data import TransitionPhase
@@ -30,7 +28,7 @@ def _sweep(
     F = leading_slice(scalars, w)
     best = cutlass.Float32(1)
     n = cute.size(pos, mode=[1])
-    for v in cutlass.range(lane, n, 128 * 128):
+    for v in cutlass.range(lane, n, 128 * cute.arch.grid_dim()[0]):
         if (
             layout[Field.collision_vertex_mask] == 0
             or layout[layout[Field.collision_vertex_mask] + v] != 0
@@ -103,9 +101,11 @@ def sweep(
     counters: cute.Tensor,
     stream: cuda.CUstream,
 ):
-    _sweep(ints, scalars, pos, delta, planes, alpha).launch(
-        grid=[128, cute.size(pos, mode=[0]), 1], block=[128, 1, 1], stream=stream
-    )
+    if cute.size(planes, mode=[1]) > 0:
+        blocks = max(1, min(128, cute.ceil_div(cute.size(pos, mode=[1]), 128)))
+        _sweep(ints, scalars, pos, delta, planes, alpha).launch(
+            grid=[blocks, cute.size(pos, mode=[0]), 1], block=[128, 1, 1], stream=stream
+        )
     _broadcast(alpha, factors, bodies, counters).launch(
         grid=[
             cute.ceil_div(
@@ -136,7 +136,18 @@ class MeshInput(ctypes.Structure):
     ]
 
 
+@lru_cache(maxsize=1)
+def _accd_entry(path):
+    native = ctypes.CDLL(str(path)).enjade_accd
+    native.argtypes = [MeshInput, ctypes.c_void_p]
+    native.restype = ctypes.c_int
+    return native
+
+
 def bind_sweeps(ints, scalars, pos, delta, queue, sizes, planes, alpha, factors, bodies, counters, radius):
+    from enjade.aot.dispatch import artifact_directory, programs
+    from enjade.common import runtime as gpu
+
     arrays = (ints, queue, sizes, scalars, pos, delta, alpha)
     if not all(t.is_contiguous() for t in arrays) or sizes.shape[1] != 2 or queue.shape[2] != 2:
         raise ValueError("Unexpected ACCD storage layout")
@@ -145,17 +156,11 @@ def bind_sweeps(ints, scalars, pos, delta, queue, sizes, planes, alpha, factors,
         Field.surface_tri_indices, Field.surface_edge_indices, Field.collision_vertex_mask,
         Field.body_count, Field.vertex_body, Field.body_collision_filter, Field.collision_thickness, radius,
     )
-    native = ctypes.CDLL(str(artifact_directory() / "libuipc_accd.so")).enjade_accd
-    native.argtypes = [MeshInput, ctypes.c_void_p]
-    native.restype = ctypes.c_int
-    module = load_module(str(artifact_directory() / "contact_global_ccd.so"))
-    start = (
-        gpu.BoundLaunch(module["global_ccd_begin"], counters.as_cute(1))
-        if counters.shape[1]
-        else None
-    )
+    native = _accd_entry((artifact_directory() / "libuipc_accd.so").resolve())
+    kernels = programs().contact.global_ccd
+    start = gpu.BoundLaunch(kernels.begin, counters.as_cute(1)) if counters.shape[1] else None
     tensors = (ints, scalars, pos, delta, planes, alpha, factors, bodies, counters)
-    finish = gpu.BoundLaunch(module["global_ccd_sweep"], *(t.as_cute(t.ndim - 1) for t in tensors))
+    finish = gpu.BoundLaunch(kernels.sweep, *(t.as_cute(t.ndim - 1) for t in tensors))
 
     def launch():
         if start:
@@ -169,6 +174,8 @@ def bind_sweeps(ints, scalars, pos, delta, queue, sizes, planes, alpha, factors,
 
 
 def bind(owner, model, record_stats=False):
+    from enjade.common import runtime as gpu
+
     if (
         model.analytic_collision
         or model.mpm is not None

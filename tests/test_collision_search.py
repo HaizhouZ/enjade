@@ -5,7 +5,6 @@ from pathlib import Path
 import numpy as np
 
 from enjade.common import runtime as gpu
-from enjade.common import runtime as rt
 from enjade.common.fields import Field
 from enjade.contact.data import ContactHistoryData, SearchData
 from enjade.contact.runtime_dat import (
@@ -40,7 +39,7 @@ def test_cache_dependency_mask():
         integration.status = gpu.zeros((worlds, 3), dtype="int32")
         integration.settings = gpu.zeros((worlds, 14))
         owner = SearchCoverageAlgo(data, integration=integration, history=history)
-        publish = owner._bind_search("coverage_publish", owner.force, owner.prepared)
+        publish = owner._bind_search("coverage_publish", 0, owner.prepared)
         graph = gpu.Graph()
         with graph.capture():
             publish()
@@ -225,7 +224,7 @@ def test_collision_options():
 def test_small_tree_grow():
     rng = np.random.default_rng(83)
     n, ni, nn = 9, 512, 7
-    tree = rt.tensor(
+    tree = gpu.tensor(
         [
             [1, 4, 7, -1],
             [2, 3, 4, -1],
@@ -235,46 +234,46 @@ def test_small_tree_grow():
             [-1, -1, 6, 2],
             [-1, -1, 7, 3],
         ],
-        dtype=rt.int32,
+        dtype=gpu.int32,
         device="cuda",
     )
     for worlds in (1, 8):
-        integer = rt.zeros((worlds, ni), dtype=rt.int32, device="cuda")
+        integer = gpu.zeros((worlds, ni), dtype=gpu.int32, device="cuda")
         integer[:, Field.surface_tri_indices] = 300
         integer[:, Field.surface_edge_indices] = 350
         integer[:, 300:312] = np.arange(12, dtype=np.int32)[None] % n
         edges = np.zeros((4, 4), np.int32)
         edges[:, 2:] = np.arange(8, dtype=np.int32).reshape(4, 2)
         integer[:, 350:366] = edges.ravel()[None]
-        nodes = rt.tensor(np.tile(tree.numpy(), (worlds, 1)))
-        leaf = rt.tensor(np.tile(np.array([2, 3, 5, 6], np.int32), worlds))
-        parent = rt.tensor(np.tile(np.array([-1, 0, 1, 1, 0, 4, 4], np.int32), (worlds, 1)))
+        nodes = gpu.tensor(np.tile(tree.numpy(), (worlds, 1)))
+        leaf = gpu.tensor(np.tile(np.array([2, 3, 5, 6], np.int32), worlds))
+        parent = gpu.tensor(np.tile(np.array([-1, 0, 1, 1, 0, 4, 4], np.int32), (worlds, 1)))
         levels = np.tile([2, 1, 0, 0, 1, 0, 0], (worlds, 1))
         for kind in (0, 1):
             for curved in (False, True):
-                order = rt.tensor(np.argsort(levels, axis=1, kind="stable").astype(np.int32))
-                bounds = rt.empty((worlds * nn, 2, 3), device="cuda")
+                order = gpu.tensor(np.argsort(levels, axis=1, kind="stable").astype(np.int32))
+                bounds = gpu.empty((worlds * nn, 2, 3), device="cuda")
                 bounds[:, 0] = float("inf")
                 bounds[:, 1] = -float("inf")
-                q = rt.tensor(rng.standard_normal(size=(worlds * n, 3)).astype(np.float32))
+                q = gpu.tensor(rng.standard_normal(size=(worlds * n, 3)).astype(np.float32))
                 for step in range(8):
                     delta_host = (rng.standard_normal((worlds, n, 4 if curved else 3)) * 0.05).astype(
                         np.float32
                     )
                     if curved:
                         delta_host[:, :, 3] = np.abs(delta_host[:, :, 3])
-                    delta = rt.tensor(delta_host)
-                    dirty = rt.tensor((rng.random((worlds, n)) > 0.5).astype(np.int32))
+                    delta = gpu.tensor(delta_host)
+                    dirty = gpu.tensor((rng.random((worlds, n)) > 0.5).astype(np.int32))
                     if step == 0:
                         dirty.fill_(1)
-                    control = rt.ones((worlds, 6), dtype=rt.int32, device="cuda")
+                    control = gpu.ones((worlds, 6), dtype=gpu.int32, device="cuda")
                     if step == 7:
                         control[:, 0] = 0
-                    flags = rt.zeros((worlds, nn + 2), dtype=rt.int32, device="cuda")
+                    flags = gpu.zeros((worlds, nn + 2), dtype=gpu.int32, device="cuda")
                     flags[:, :2] = 31
-                    sizes = rt.ones(worlds, dtype=rt.int32, device="cuda")
+                    sizes = gpu.ones(worlds, dtype=gpu.int32, device="cuda")
                     b2, f2, s2 = bounds.clone(), flags.clone(), sizes.clone()
-                    dop = rt.zeros((worlds, 4, 6, 2))
+                    dop = gpu.zeros((worlds, 4, 6, 2))
                     dop2 = dop.clone()
                     for small, target_bounds, target_flags, target_sizes, target_dop in (
                         (False, bounds, flags, sizes, dop),
@@ -299,7 +298,7 @@ def test_small_tree_grow():
                         owner.integration.positions = q.view(worlds, n, 3)
                         if small:
                             owner.Levels = order
-                            owner.LevelRanges = rt.tensor([[4, 0], [2, 4], [1, 6]], dtype="int32")
+                            owner.LevelRanges = gpu.tensor([[4, 0], [2, 4], [1, 6]], dtype="int32")
                             call = owner._bind_search(
                                 "query_grow_small", kind, curved, False, owner.node_offset, owner.data.slack
                             )
@@ -334,30 +333,41 @@ def test_small_tree_grow():
 
 def test_hybrid_anchor_initializes_incremental_leaf_bounds():
     """Final spatial binding must not redirect the next frame's anchor refit."""
-    from unittest.mock import patch
-
     from enjade.model.scene import cloth
 
     model = cloth(9, pinned=False, ground=False)
     model.contact.self_contact = True
-    trees = []
-    init = SearchTreeAlgo.__init__
-
-    def record(tree, *args, **kwargs):
-        init(tree, *args, **kwargs)
-        if kwargs.get("tree_kernels") is None:
-            trees.append(tree)
-
-    with patch.object(SearchTreeAlgo, "__init__", record):
-        sim = Simulation(model, cfg=SimulationCfg(dt=1 / 60, sweeps=2), cache_capacity=8192)
+    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 60, sweeps=2), cache_capacity=8192)
     owner = sim._solvers[0]
+    stages = sim.world.contact_schedule.stages
+    trees = stages["anchor"].trees
     assert owner.final_accept is not None and len(trees) == 2
+    for anchor, terminal in zip(trees, stages["terminal"].trees, strict=True):
+        assert anchor.Dop.data_ptr() != terminal.Dop.data_ptr()
+        assert not hasattr(terminal, "Parents") and not hasattr(terminal, "Levels")
     # Unchanged VT and EE leaves retain their frame-start projections on grow.
     for tree in trees:
         tree.Dop.fill_(float("nan"))
-    owner.integration.anchor.copy_(owner.integration.positions)
-    owner.bind_anchor_search(True)
+    owner.begin_frame()
     for tree in trees:
         bounds = tree.Dop.numpy()
         assert np.isfinite(bounds).all()
         assert (bounds[..., 0] <= bounds[..., 1]).all()
+
+
+def test_hybrid_terminal_reuses_selected_kernel_library(tmp_path, monkeypatch):
+    from enjade.aot.dispatch import artifact_directory, runtime_library
+    from enjade.model.scene import cloth
+
+    # Simulate an installation with the PCG runtime and CuTe kernels in separate roots.
+    (tmp_path / "pcg_artifacts").symlink_to(
+        artifact_directory("pcg_artifacts").resolve(), target_is_directory=True
+    )
+    monkeypatch.setenv("VERTEX_KERNEL_LIBRARY", str(runtime_library().directory))
+    monkeypatch.setenv("VERTEX_NATIVE_DIR", str(tmp_path))
+    model = cloth(9, pinned=False, ground=False)
+    model.contact.self_contact = True
+    sim = Simulation(model, num_envs=2, cfg=SimulationCfg(dt=1 / 60, sweeps=2), cache_capacity=8192)
+    assert all(owner.final_accept is not None for owner in sim._solvers)
+    result = sim.capture_run().launch(2).result()
+    assert result["completed"] == 2 and result["error"] == 0

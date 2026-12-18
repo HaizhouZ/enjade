@@ -21,7 +21,8 @@ def _clear(heads: cute.Tensor):
 
 
 @cute.kernel
-def _incidence(header: cute.Tensor, heads: cute.Tensor, links: cute.Tensor, status: cute.Tensor):
+def _incidence(header: cute.Tensor, heads: cute.Tensor, links: cute.Tensor,
+               factors: cute.Tensor, caps: cute.Tensor, status: cute.Tensor):
     block, w = cute.arch.block_idx()[:2]
     lane = cute.arch.thread_idx()[0]
     count = header[w, Field.candidate_count]
@@ -32,8 +33,10 @@ def _incidence(header: cute.Tensor, heads: cute.Tensor, links: cute.Tensor, stat
         for h in cutlass.range_constexpr(4):
             v = header[w, header[w, Field.dat_candidates] + 5 * pair + 1 + h]
             if v >= 0 and v < cute.size(heads, mode=[1]):
-                links[w, pair, h] = cute.arch.atomic_exch(
-                    heads.iterator + w * heads.stride[0] + v, cutlass.Int32(4 * pair + h))
+                # Only clipped points traverse their lists in _project.
+                if min(factors[w, v], caps[w, v]) < 1:
+                    links[w, pair, h] = cute.arch.atomic_exch(
+                        heads.iterator + w * heads.stride[0] + v, cutlass.Int32(4 * pair + h))
 
 
 @cute.jit
@@ -136,7 +139,7 @@ def project(header: cute.Tensor, geometry: cute.Tensor, table: cute.Tensor, head
     points = [cute.ceil_div(cute.size(heads, mode=[1]), 128), worlds, 1]
     pairs = [min(128, max(1, cute.ceil_div(cute.size(links, mode=[1]), 128))), worlds, 1]
     _clear(heads).launch(grid=points, block=[128, 1, 1], stream=stream)
-    _incidence(header, heads, links, status).launch(grid=pairs, block=[128, 1, 1], stream=stream)
+    _incidence(header, heads, links, factors, caps, status).launch(grid=pairs, block=[128, 1, 1], stream=stream)
     _project(header, geometry, table, heads, links, delta, factors, caps, status, tolerance).launch(
         grid=points, block=[128, 1, 1], stream=stream)
 

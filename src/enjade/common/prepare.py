@@ -139,6 +139,7 @@ class InitializationAlgo:
     wide_trees: dict[tuple[tuple[int, ...], int], gpu.Tensor]
     material_plans: dict[tuple[object, int, int], MaterialConnectivityData]
     compact_plans: dict[tuple, CompactMaterialData]
+    spatial_surfaces: dict[tuple, tuple[gpu.Tensor, gpu.Tensor]]
     serial: int
     statistics: Counter[str]
 
@@ -148,8 +149,10 @@ class InitializationAlgo:
         self.trees = {}
         self.query_plans = {}
         self.wide_trees = {}
+        self.refit_levels = {}
         self.material_plans = {}
         self.compact_plans = {}
+        self.spatial_surfaces = {}
         self.cloth_bases = WeakKeyDictionary()
         self.serial = 0
         self.statistics = Counter()
@@ -199,19 +202,27 @@ class InitializationAlgo:
                 else:
                     shapes.append(tuple(len(face) for face in shape.faces))
                     values.extend((shape.vertices, *shape.faces))
-        typed = []
+        # Upload adjacent host fields in one block, retaining the original
+        # order and float32/int32 bit patterns used for exact comparisons.
+        typed, host, schema = [], [], []
         for value in values:
-            dtype = (
-                np.dtype(value.dtype)
-                if isinstance(value, (np.ndarray, np.generic, gpu.Tensor))
-                else np.asarray(value).dtype
-            )
-            value = tensor(value, "int32" if dtype.kind in "iu" else "float32")
-            typed.append(value.contiguous().view("int32").view(-1))
-        schema = tuple((tuple(value.shape), np.dtype(value.dtype)) for value in values)
+            if not isinstance(value, gpu.Tensor):
+                value = np.asarray(value)
+            dtype = np.dtype(value.dtype)
+            schema.append((tuple(value.shape), dtype))
+            packed = "int32" if dtype.kind in "iu" else "float32"
+            if isinstance(value, gpu.Tensor):
+                if host:
+                    typed.append(gpu.tensor(np.concatenate(host)))
+                    host.clear()
+                typed.append(tensor(value, packed).contiguous().view("int32").view(-1))
+            else:
+                host.append(np.ascontiguousarray(value, dtype=packed).reshape(-1).view(np.int32))
+        if host:
+            typed.append(gpu.tensor(np.concatenate(host)))
         contact = model.contact
         key = (
-            schema,
+            tuple(schema),
             present,
             tuple(shapes),
             dt,
@@ -326,4 +337,6 @@ class InitializationAlgo:
         self.trees.clear()
         self.query_plans.clear()
         self.wide_trees.clear()
+        self.refit_levels.clear()
         self.material_plans.clear()
+        self.spatial_surfaces.clear()

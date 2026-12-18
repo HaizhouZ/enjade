@@ -39,7 +39,7 @@ def inventory():
     yield Launch(joint.restore_ratios, tuple("fdiI"), 128)
     yield Launch(joint.accept_spatial_motion, tuple("fdffdfIIifffi"), 128)
     yield Launch(joint.pack_rigid_rows, tuple("ffiiddII"), 128)
-    yield Launch(analytic.pack, tuple("ffddiiddiddIII"), 128)
+    yield Launch(analytic.pack_spatial, tuple("ffddiiddiddIIIdiI"), 128)
     yield Launch(rows.state_gate, tuple("iIH"), 1)
     yield Launch(rows.predict_face, (*"iddiffffffuddfffI", 16))
     for op in range(3):
@@ -51,14 +51,19 @@ def inventory():
     for path in ("full", "subset", "direct"):
         subset = path == "subset"
         q = lp.Input(*"iddfiId", "u" if subset else None)
-        cache = None if path == "direct" else lp.BasisCache(*"iiiiidddi", "i" if subset else None, *"iidi")
+        cache = lp.COLD_BASIS if path == "full" else None
+        if subset:
+            cache = lp.BasisCache(*"iiiiidddiiiidi")
         common = (q, *_COMMON)
         if path == "full":
-            for threads in (1, 256):
-                yield Launch(rows.dat_dispatch_entry, (q, *"ffii", threads, *"IDH"))
+            yield Launch(rows.dat_dispatch_entry, (q, *"ffii", 256, *"IDH"))
             yield Launch(rows.dat_prepare_batch, (*common, "L", cache, _PRICING, "I", "i"))
-        yield Launch(lp.subset_front, (*common, *"fiiD", "i" if subset else None, cache, _PRICING, "H"), lp.Width, True)
-        yield Launch(lp.full_prepare, (*common, "L", cache, _PRICING), lp.Width, True)
+        if path == "direct":
+            yield Launch(lp.direct_prepare, (q, _WORK, *"ifui"), lp.Width, True)
+            yield Launch(lp.direct_finish, (q, _WORK, *"ifufiiDiiH"), lp.Width, True)
+        else:
+            yield Launch(lp.subset_front, (*common, *"fiiD", "i" if subset else None, cache, _PRICING, "H"), lp.Width, True)
+            yield Launch(lp.full_prepare, (*common, "L", cache, _PRICING), lp.Width, True)
         yield Launch(lp.dat_solve_prepared, (*common, "L", cache, _PRICING, *"fiiD"))
         yield Launch(lp.price_grid, (q, _WORK, lp.Compact("i", "i"), *"fiud", cache, "I"))
         if path != "direct":

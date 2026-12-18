@@ -79,13 +79,14 @@ __device__ bool separates_after_roundoff(const Vector3 (&x)[4], const Vector3 (&
   return true;
 }
 
-template <bool vt> __global__ void mesh_accd(MeshInput q) {
+template <bool vt> __device__ __forceinline__ void sweep_pairs(MeshInput q) {
   const int w = blockIdx.y, kind = vt ? 0 : 1;
   const int *layout = q.layout + w * q.layout_stride;
   const float *params = q.parameters + w * q.parameter_stride;
   const int count = q.sizes[2 * w + kind];
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
-       i += gridDim.x * blockDim.x) {
+  auto *result = reinterpret_cast<unsigned *>(q.alpha + 3 * w + kind);
+  for (int i = (blockIdx.x / 2) * blockDim.x + threadIdx.x; i < count;
+       i += (gridDim.x / 2) * blockDim.x) {
     const int slot = w * q.capacity + (vt ? i : q.capacity - 1 - i);
     int left = q.queue[2 * slot], right = q.queue[2 * slot + 1], ids[4];
     if constexpr (vt) {
@@ -144,12 +145,17 @@ template <bool vt> __global__ void mesh_accd(MeshInput q) {
       Vector3 axis = Vector3::Zero();
       if (supporting_axis<vt>(x, axis) <= thickness) {
         if (!separates_after_roundoff<vt>(x, dx, 0.0))
-          atomicMin(reinterpret_cast<unsigned *>(q.alpha + 3 * w + kind), 0u);
+          atomicMin(result, 0u);
         continue;
       }
     }
     double window = thickness + q.radius;
-    double toi = 1.1;
+    // ACCD advances monotonically. The current minimum of this kind is
+    // an upper cutoff, even when a different block lowers it later.
+    // Keep the cutoff above libuipc's tiny-step backtracking range (1e-8).
+    const float best = __uint_as_float(atomicAdd(result, 0u));
+    if (best == 0.0f) continue;
+    double toi = best < 1.0f ? fmax(1.e-7, double(best)) : 1.1;
     bool hit = false;
     if constexpr (vt) {
       if (uc::distance::point_triangle_ccd_broadphase(
@@ -167,13 +173,22 @@ template <bool vt> __global__ void mesh_accd(MeshInput q) {
     if (hit && toi <= 0 && separates_after_roundoff<vt>(x, dx, thickness))
       continue;
     if (hit && !(toi >= 1.0))
-      atomicMin(reinterpret_cast<unsigned *>(q.alpha + 3 * w + kind),
-                __float_as_uint(__double2float_rd(fmax(0.0, toi))));
+      atomicMin(result, __float_as_uint(__double2float_rd(fmax(0.0, toi))));
   }
 }
+
+// Interleave whole VT and EE blocks. A long-running pair in one queue
+// no longer holds up the start of the other queue.
+__global__ void mesh_accd(MeshInput q) {
+  if (blockIdx.x & 1)
+    sweep_pairs<false>(q);
+  else
+    sweep_pairs<true>(q);
+}
+
 extern "C" cudaError_t enjade_accd(MeshInput q, cudaStream_t stream) {
-  dim3 grid(128, q.worlds);
-  mesh_accd<true><<<grid, 128, 0, stream>>>(q);
-  mesh_accd<false><<<grid, 128, 0, stream>>>(q);
+  constexpr int threads = 64;
+  const int blocks = max(1, min(1024, (q.capacity + threads - 1) / threads));
+  mesh_accd<<<dim3(2 * blocks, q.worlds), threads, 0, stream>>>(q);
   return cudaPeekAtLastError();
 }

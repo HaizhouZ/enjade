@@ -136,7 +136,7 @@ function(vertex_cute_module module)
     list(APPEND headers "${directory}/${symbol}.h")
   endforeach()
   set(module_generated_deps)
-  if(module STREQUAL "solver.pcg" OR module STREQUAL "solver._hybrid_dat.programs")
+  if(module STREQUAL "solver.pcg" OR module STREQUAL "solver._hybrid_dat.programs" OR module STREQUAL "model.joint_block")
     list(APPEND module_generated_deps "${VERTEX_GRID_SYNC_BC}")
   endif()
   add_custom_command(OUTPUT "${directory}/codegen.stamp" ${objects} BYPRODUCTS ${headers}
@@ -198,7 +198,8 @@ add_library(vertex_galerkin MODULE "${SOURCE_ROOT}/solver/galerkin.cc")
 target_link_libraries(vertex_galerkin PRIVATE CUDA::cublas CUDA::cusolver CUDA::cudart)
 set_target_properties(vertex_galerkin PROPERTIES PREFIX "" OUTPUT_NAME galerkin
   LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/pcg_artifacts")
-add_library(vertex_runtime MODULE "${SOURCE_ROOT}/common/runtime.cc")
+add_library(vertex_runtime MODULE "${SOURCE_ROOT}/common/runtime.cc"
+  "${SOURCE_ROOT}/solver/_schedule/schedule.cu")
 target_link_libraries(vertex_runtime PRIVATE CUDA::cudart_static ${CMAKE_DL_LIBS})
 set_target_properties(vertex_runtime PROPERTIES PREFIX "" OUTPUT_NAME runtime
   LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/pcg_artifacts")
