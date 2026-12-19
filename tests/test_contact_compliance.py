@@ -64,7 +64,7 @@ def test_contact_compliance():
         "history.rows": gpu.tensor(np.array([[3, 1, 0, 2]], "int32")),
         "history.state": gpu.tensor(state),
         "history.data": gpu.tensor(data),
-        "history.numeric_slots": gpu.zeros((1, cap + 1), dtype=gpu.int32),
+        "history.corner_masks": gpu.zeros((1, cap), dtype=gpu.int32),
         "area_weight": gpu.tensor(area),
         "inputs": gpu.empty((1, cap, 20)),
         "predictor": gpu.zeros((1, 1, 1)),
@@ -74,7 +74,7 @@ def test_contact_compliance():
     for form in (1, 2):
         header[0, Field.contact_normal_form] = form
         args["integration.integers"].copy_(header)
-        args["history.numeric_slots"].zero_()
+        args["history.corner_masks"].zero_()
         native.contact_area.evaluate_mesh(0, False)(
             *[
                 cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
@@ -89,7 +89,7 @@ def test_contact_compliance():
                     "compliance",
                     "history.data",
                     "history.ids",
-                    "history.numeric_slots",
+                    "history.corner_masks",
                     "history.rows",
                     "history.state",
                     "history.weights",
@@ -122,8 +122,9 @@ def test_contact_compliance():
             np.testing.assert_array_equal(actual[i, 17:20], 0)
             if force != 0 or kn != 0:
                 loaded.append(i)
-        slots = args["history.numeric_slots"].numpy()[0]
-        np.testing.assert_array_equal(np.sort(slots[: slots[-1]]), loaded)
+        masks = np.zeros(cap, np.int32)
+        masks[loaded] = 3  # both soft corners have nonzero weight
+        np.testing.assert_array_equal(args["history.corner_masks"].numpy()[0], masks)
         np.testing.assert_array_equal(args["history.state"].numpy(), state)
         np.testing.assert_array_equal(args["assembly_data.diagnostic"].numpy(), 0)
 
@@ -138,7 +139,7 @@ def test_contact_compliance():
     for form in (1, 2):
         header[0, Field.contact_normal_form] = form
         args["integration.integers"].copy_(header)
-        args["history.numeric_slots"].zero_()
+        args["history.corner_masks"].zero_()
         native.contact_area.evaluate_mesh(0, False)(
             *[
                 cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
@@ -153,7 +154,7 @@ def test_contact_compliance():
                     "compliance",
                     "history.data",
                     "history.ids",
-                    "history.numeric_slots",
+                    "history.corner_masks",
                     "history.rows",
                     "history.state",
                     "history.weights",
@@ -189,6 +190,7 @@ def test_contact_compliance():
             None,
             None,
             None,
+            1,  # A single block must cover every live row.
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
         recovered = args["inputs"].numpy()[0, :, 17:20]
@@ -202,7 +204,7 @@ def test_contact_compliance():
         np.testing.assert_array_equal(args["history.state"].numpy(), state)
     frozen = args["inputs"].numpy().copy()
     args["first"] = 1
-    args["history.numeric_slots"].zero_()
+    args["history.corner_masks"].zero_()
     native.contact_area.evaluate_mesh(0, False)(
         *[
             cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
@@ -217,7 +219,7 @@ def test_contact_compliance():
                 "compliance",
                 "history.data",
                 "history.ids",
-                "history.numeric_slots",
+                "history.corner_masks",
                 "history.rows",
                 "history.state",
                 "history.weights",

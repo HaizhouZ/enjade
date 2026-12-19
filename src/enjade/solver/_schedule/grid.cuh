@@ -128,21 +128,22 @@ __device__ bool overlaps(Record a, Record b) {
 
 template<bool EE, bool Box>
 __device__ __forceinline__ void visit(const Cache& c, Map m, Query a, Item item, int id,
-                                      Record window, bool dirty, const int* nodes) {
+                                      Record window, bool dirty, const int* nodes, const Bounds& box) {
   Record b = m.leaves[id];
   if (!overlaps(window, b)) return;
+  const float leaf[6] = {b.x, b.y, b.z, b.a, b.b, b.c};
   if constexpr (EE) {
+    // Both exact boxes have already been loaded. Keep the directed
+    // rounding tests in the same order for incremental reverse ownership.
+    const float query[6] = {box.lo[0], box.lo[1], box.lo[2], box.hi[0], box.hi[1], box.hi[2]};
     if (b.base <= a.own) {
-      // Only the higher leaf changed. Restore native pair order before
-      // eligibility, directional rounding checks, and queue publication.
       if (nodes && !nodes[b.base] && local_bvh::eligible<true>(c, c.items[b.bits], item))
-        inspect_pair<true, false>(*c.scene, {int(b.bits), b.base, a.id, a.own}, c.cap, c.slack);
-      return;
+        inspect_pair<true, false>(*c.scene, {int(b.bits), b.base, a.id, a.own}, c.cap, c.slack, query, leaf);
+    } else if (local_bvh::eligible<true>(c, item, c.items[b.bits])) {
+      inspect_pair<true, false>(*c.scene, {a.id, a.own, int(b.bits), b.base}, c.cap, c.slack, leaf, query);
     }
-  } else if (!dirty && !nodes[b.base]) return;
-  if (local_bvh::eligible<EE>(c, item, c.items[b.bits])) {
-    const float leaf[6] = {b.x, b.y, b.z, b.a, b.b, b.c};
-    inspect_pair<EE, Box>(*c.scene, {a.id, a.own, int(b.bits), b.base}, c.cap, c.slack, leaf);
+  } else if ((dirty || nodes[b.base]) && local_bvh::eligible<false>(c, item, c.items[b.bits])) {
+    inspect_pair<false, Box>(*c.scene, {a.id, a.own, int(b.bits), b.base}, c.cap, c.slack, leaf);
   }
 }
 
@@ -196,15 +197,28 @@ __global__ void search(Cache c, Map m, const int* vertices, const int* nodes) {
     }
     if (!wide) {
       float rx = __frcp_rn(float(dim[0])), ry = __frcp_rn(float(dim[1]));
-      // Four lanes per bin examine eight distinct cells per warp.
-      for (int i = lane/4 + part*8; i < dim[0]*dim[1]*dim[2]; i += Warps*8) {
-        int yz = int((i+.25f)*rx), z = int((yz+.25f)*ry);
-        int bin = key(lo[0]+i-yz*dim[0], lo[1]+yz-z*dim[1], lo[2]+z, m.bins-1);
-        int count = min(width, m.counts[bin]);
-        for (int k = lane%4; k < count; k += 4) {
-          int offset = bin * width + k;
-          int id = c.nl <= compact_limit ? int(reinterpret_cast<const uint16_t*>(m.slots)[offset]) : m.slots[offset];
-          visit<EE,Box>(c, m, a, item, id, win, dirty, nodes);
+      // Probe a stripe of cells in parallel. Only occupied bins need a
+      // warp traversal. Their leaf indices are contiguous within a bin.
+      int cells = dim[0]*dim[1]*dim[2];
+      for (int base = part; base < cells; base += 32*Warps) {
+        int i = base + lane*Warps;
+        int bin = 0, count = 0;
+        if (i < cells) {
+          int yz = int((i+.25f)*rx), z = int((yz+.25f)*ry);
+          bin = key(lo[0]+i-yz*dim[0], lo[1]+yz-z*dim[1], lo[2]+z, m.bins-1);
+          count = min(width, m.counts[bin]);
+        }
+        unsigned occupied = __ballot_sync(~0u, count != 0);
+        while (occupied) {
+          int owner = __ffs(occupied)-1;
+          occupied &= occupied-1;
+          int start = __shfl_sync(~0u, bin, owner) * width;
+          int size = __shfl_sync(~0u, count, owner);
+          for (int k = lane; k < size; k += 32) {
+            int index = start + k;
+            int id = c.nl <= compact_limit ? int(reinterpret_cast<const uint16_t*>(m.slots)[index]) : m.slots[index];
+            visit<EE,Box>(c, m, a, item, id, win, dirty, nodes, b);
+          }
         }
       }
     }
@@ -232,7 +246,7 @@ __global__ void search(Cache c, Map m, const int* vertices, const int* nodes) {
       bits &= bits-1;
       int base = __shfl_sync(~0u, g.base, j);
       unsigned live = __shfl_sync(~0u, g.bits, j);
-      if (live & (1u << lane)) visit<EE,Box>(c, m, a, item, base+lane, win, dirty, nodes);
+      if (live & (1u << lane)) visit<EE,Box>(c, m, a, item, base+lane, win, dirty, nodes, b);
     }
   }
 }

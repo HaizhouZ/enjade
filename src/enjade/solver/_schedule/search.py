@@ -23,6 +23,7 @@ def _metadata(t, layout):
         offset = layout[key]
         return layout[offset : offset + count]
 
+    prescribed = (part(Field.particle_flags, nv) & 2) != 0
     masked = (
         part(Field.collision_vertex_mask, nv) != 0
         if layout[Field.collision_vertex_mask]
@@ -56,7 +57,7 @@ def _metadata(t, layout):
     )
 
     def items(v):
-        f = masked[v].all(1).astype("i")
+        f = masked[v].all(1).astype("i") + 2 * prescribed[v].all(1)
         return np.column_stack((np.pad(v, ((0, 0), (0, 3 - v.shape[1]))), f))
 
     m = items(ids)
@@ -378,8 +379,9 @@ def _local_counts(rows):
 class MeshSearch:
     """One frame owns an anchor page generation and a disposable terminal queue."""
 
-    def __init__(self, audit, budget, counters):
+    def __init__(self, audit, budget, counters, contact_grid):
         self.budget = budget
+        self.response_grid = budget.response_grid(contact_grid)
         self.page_grids = None
         self.audit = audit
         self.stages = {}

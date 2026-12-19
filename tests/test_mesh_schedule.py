@@ -217,14 +217,14 @@ def test_grid_edge_prefix_and_slot_width():
         assert _grid_words(count, 64) - _grid_words(count, 0) == 64 * (1 + words)
 
 
-def _override_grid_cell(monkeypatch, cell):
+def _override_grid_cell(monkeypatch, cell, *, query_warps=None):
     from enjade.solver._schedule import search
 
     original = search.grid_plan
 
     def plan(*args):
         items, queries, order, _, _, warps = original(*args)
-        return items, queries, order, 64, cell, warps
+        return items, queries, order, 64, cell, query_warps or warps
 
     monkeypatch.setattr(search, "grid_plan", plan)
 
@@ -272,10 +272,12 @@ def test_grid_independent_envelopes():
             assert all(a[0] > b[0] for a, b in zip(reports[0]["anchor_keys"], reports[1]["anchor_keys"]))
 
 
-@pytest.mark.parametrize("cell", [1.0, 1e-4])
-def test_grid_overflow_and_wide_queries(monkeypatch, cell):
-    # A single large bin overflows. Tiny cells require complete group traversal.
-    _override_grid_cell(monkeypatch, cell)
+@pytest.mark.parametrize(
+    "cell,warps", [(1.0, None), (1e-4, None), *((0.014, w) for w in (1, 2, 4, 8))]
+)
+def test_grid_bin_coverage(monkeypatch, cell, warps):
+    # Cover overflow, wide queries and striped probes of partially filled bins.
+    _override_grid_cell(monkeypatch, cell, query_warps=warps)
     model, q, split = _grid_layers()
     solver = SolverSettings(inner=10, hybrid_dat_coordinates="auto", audit_contact_queues=True)
     sim = Simulation(
@@ -366,6 +368,23 @@ def test_mesh_budget_tracks_device_and_query_pressure():
     assert many.supports_grid(512, 512)
     assert not many.supports_grid(511, 512)
     assert not many.supports_grid(513, 512)
+
+
+def test_response_grid_tracks_topology_and_device_share():
+    from types import SimpleNamespace
+
+    from enjade.solver._schedule.policy import MeshBudget
+
+    small = SimpleNamespace(n=17, tree_specs=[])
+    large = SimpleNamespace(n=300000, tree_specs=[])
+    for sms in (24, 128, 188):
+        for concurrent in (1, 2, 8, 64, 4096):
+            budget = MeshBudget(sms, 1536, concurrent)
+            assert budget.response_grid(budget.contact_grid(small)) == 1
+            grid = budget.contact_grid(large)
+            assert budget.response_grid(grid) == min(2 * sms, budget.share)
+    budget = MeshBudget(188, 1536, 1)
+    assert budget.response_grid(256) == 256
 
 
 def test_guard_rechecks_wrapped_tiles_and_recovers():

@@ -37,6 +37,7 @@ def runtime():
         f32,
         ptr,
         ptr,
+        ptr,
         i32,
         f32,
         handle,
@@ -125,7 +126,7 @@ class Execution:
                 self.stats[w] = _counter_views(self.counters[index])
             if mesh:
                 w.contact_grid = budget.contact_grid(w)
-                w.contact_schedule = MeshSearch(options.audit_contact_queues, budget, self.stats[w])
+                w.contact_schedule = MeshSearch(options.audit_contact_queues, budget, self.stats[w], w.contact_grid)
 
     def bind(self, owner, w):
         if w.contact_schedule:
@@ -169,6 +170,7 @@ class OuterExit:
     def __init__(self, stats, eps, radius):
         self.stats, self.eps, self.radius = stats, eps, radius
         self.count = gpu.zeros(2, dtype=gpu.int32)
+        self.maxima = gpu.empty(256, dtype=gpu.float32)
         self.check = runtime().vertex_schedule_exit_test
 
     def __call__(self, o, budget):
@@ -197,6 +199,7 @@ class OuterExit:
                     a.body_direction.data_ptr() if a.bodies else None,
                     a.bodies,
                     self.radius,
+                    self.maxima.data_ptr(),
                     self.count.data_ptr(),
                     self.stats.data_ptr(),
                     budget,

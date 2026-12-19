@@ -277,3 +277,126 @@ def test_mesh_work_plan_keeps_units_intact():
                 np.testing.assert_array_equal(starts[bounds[:-1]], bounds[:-1])
                 expected = np.where(np.arange(n) < 3 * soft, 3, width)
                 np.testing.assert_array_equal(data.unit_size.numpy(), expected)
+
+
+def test_fixed_pcg_preserves_forwarded_residual_orthogonality():
+    """A long FP32 solve must not undo convergence along the history vector."""
+    from enjade.common import runtime as gpu
+    from enjade.solver.data import AssemblyData
+    from enjade.solver.pcg_step import PCGAlgo
+
+    # SPD with spectrum in [0.5, 1.5]. A nonzero history removes one
+    # dimension from the Krylov search, but roundoff can repopulate it.
+    n = 32
+    a = AssemblyData(soft=n, solver_soft=n, body_dofs=6, geometry_n=n,
+                     static_work=2 * n, support_bound=2 * n)
+    diag = np.eye(3, dtype=np.float32)
+    off = np.eye(n, k=1) + np.eye(n, k=-1)
+    src, dst = np.nonzero(off)
+    rows = np.zeros((n, 4), dtype=np.int32)
+    rows[:, 2] = np.bincount(src)
+    rows[:, 1] = np.cumsum(rows[:, 2])
+    rows[1:, 0] = rows[:-1, 1]
+    a.rows = gpu.tensor(rows.ravel())
+    a.metadata = gpu.tensor(np.column_stack((dst, np.zeros_like(dst))).astype(np.int32))
+    a.coefficients = gpu.tensor((-0.25 * diag).ravel())
+    a.inverse = gpu.tensor(np.tile(np.hstack([diag, diag]), (n, 1)))
+    rng = np.random.default_rng(42)
+    b, history = rng.standard_normal((2, 3 * n)).astype(np.float32)
+    a.rhs = gpu.tensor(b)
+    a.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32)
+    a.solution = gpu.empty((n, 3, 1))
+    a.residual = gpu.empty_like(a.solution)
+    a.soft_result = gpu.empty((n, 3))
+    solver = PCGAlgo(a, inner=50)
+    solver.history.copy_(history.reshape(n, 3, 1))
+    solver.solve()
+
+    assert not a.diagnostic.numpy().any()
+    x = a.solution.numpy().reshape(n, 3).astype(np.float64)
+    residual = b.reshape(n, 3) - (np.eye(n) - 0.25 * off) @ x
+    assert np.linalg.norm(residual) < 1e-6 * np.linalg.norm(b)
+    assert np.linalg.norm(a.residual.numpy()) < 1e-6 * np.linalg.norm(b)
+
+
+def test_adaptive_three_resident_blocks():
+    """Cross the two-block cooperative grid limit for both preconditioners."""
+    from enjade.common import runtime as gpu
+    from enjade.solver.data import AssemblyData
+    from enjade.solver.pcg_step import PCGAlgo
+
+    sms = gpu.device_properties().multi_processor_count
+    n = 2 * sms * 96 + 1
+    a = AssemblyData(soft=n, solver_soft=n, geometry_n=n, support_bound=512)
+    a.rhs = gpu.ones(n * 3)
+    a.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32)
+    a.residual = gpu.empty((n, 3, 1))
+    a.solution = gpu.empty_like(a.residual)
+    a.soft_result = gpu.empty((n, 3))
+    a.rows = gpu.zeros(4 * n + 1, dtype=gpu.int32)
+    a.metadata = gpu.zeros((1, 2), dtype=gpu.int32)
+    a.coefficients = gpu.zeros(9)
+    identity = np.eye(3, dtype=np.float32)
+    a.inverse = gpu.tensor(np.tile(np.hstack((identity, identity)), (n, 1)))
+    for radius in (0, 3):
+        pcg = PCGAlgo(a, inner=5, pcg_radius=radius)
+        assert pcg.blocks == 2 * sms + 1
+        counts = gpu.zeros(3, dtype=gpu.int32)
+        pcg.configure_exit(1e-4, counts)
+        pcg.solve()
+        np.testing.assert_allclose(a.solution.numpy(), 1.0, atol=1e-6)
+        assert not a.diagnostic.numpy().any()
+        np.testing.assert_array_equal(counts.numpy(), [1, 1, 1])
+        if radius:
+            assert pcg.multihop.index.numpy()[0] == 0
+
+
+def test_multihop_two_block_cache_matches_streaming():
+    """Star centers exceed the five cached transpose entries on a two-block grid."""
+    from enjade.aot.dispatch import programs
+    from enjade.common import runtime as gpu
+    from enjade.solver.data import AssemblyData
+    from enjade.solver.multihop_step import PAIRED_FACTOR_SLOTS
+    from enjade.solver.pcg_step import PCGAlgo
+
+    sms = gpu.device_properties().multi_processor_count
+    n = 96 * sms + 16
+    a = AssemblyData(soft=n, solver_soft=n, geometry_n=n, support_bound=1024)
+    a.rhs = gpu.tensor(np.linspace(-1, 2, 3 * n, dtype=np.float32))
+    a.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32)
+    a.residual = gpu.empty((n, 3, 1))
+    a.solution = gpu.empty_like(a.residual)
+    a.soft_result = gpu.empty((n, 3))
+    eye = np.eye(3, dtype=np.float32)
+    a.inverse = gpu.tensor(np.tile(np.hstack((eye, eye)), (n, 1)))
+    a.coefficients = gpu.tensor((-0.04 * eye).ravel())
+    centers = np.arange(0, n, 16, dtype=np.int32)
+    edges = centers[:, None] + np.r_[1:16, np.zeros(15, dtype=np.int32)].astype(np.int32)
+    cols = edges.ravel()
+    a.metadata = gpu.tensor(np.column_stack((cols, np.zeros_like(cols))))
+    rows = np.zeros((n, 4), dtype=np.int32)
+    rows[:, 2] = 1
+    rows[centers, 2] = 15
+    rows[:, 1] = np.cumsum(rows[:, 2])
+    rows[:, 0] = rows[:, 1] - rows[:, 2]
+    a.rows = gpu.tensor(rows.ravel())
+
+    for adaptive in (False, True):
+        pcg = PCGAlgo(a, inner=4, pcg_radius=3)
+        assert pcg.blocks == sms + 1
+        assert pcg.multihop.cache_slots(pcg.blocks, sms) == PAIRED_FACTOR_SLOTS
+        counters = gpu.zeros(3, dtype=gpu.int32)
+        if adaptive:
+            pcg.configure_exit(1e-4, counters)
+        pcg.solve()
+        index = pcg.multihop.index.numpy()
+        assert index[0] == 0 and index[2] == 16
+        expected = a.solution.numpy(), pcg.history.numpy(), counters.numpy()
+        pcg.history.zero_()
+        counters.zero_()
+        kernels = programs().solver.pcg
+        stream = (kernels.adaptive_hop if adaptive else kernels.multihop)(6, 0, 7)
+        gpu.BoundLaunch.from_arguments(stream, pcg._solve_arguments)()
+        for x, y in zip(expected, (a.solution, pcg.history, counters), strict=True):
+            np.testing.assert_array_equal(x, y.numpy())
+        assert not a.diagnostic.numpy().any()

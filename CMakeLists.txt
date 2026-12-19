@@ -199,6 +199,7 @@ target_link_libraries(vertex_galerkin PRIVATE CUDA::cublas CUDA::cusolver CUDA::
 set_target_properties(vertex_galerkin PROPERTIES PREFIX "" OUTPUT_NAME galerkin
   LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/pcg_artifacts")
 add_library(vertex_runtime MODULE "${SOURCE_ROOT}/common/runtime.cc"
+  "${SOURCE_ROOT}/solver/multihop.cu"
   "${SOURCE_ROOT}/solver/_schedule/schedule.cu")
 target_link_libraries(vertex_runtime PRIVATE CUDA::cudart_static ${CMAKE_DL_LIBS})
 set_target_properties(vertex_runtime PROPERTIES PREFIX "" OUTPUT_NAME runtime

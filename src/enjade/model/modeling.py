@@ -72,6 +72,9 @@ class ClothCfg:
     material: ShellMaterial = field(default_factory=ShellMaterial)
     position: tuple[float, float, float] = (0, 0, 0)
     pin_where: Callable[[np.ndarray, np.ndarray, np.ndarray], ArrayLike] | None = None
+    omit_nonmanifold_hinges: bool = False
+    #: Skip contact pairs entirely within prescribed deforming colliders.
+    prescribed_collider: bool = False
 
     def _make_model(self, name):
         position = np.asarray(self.position, dtype=np.float32)
@@ -99,9 +102,15 @@ class ClothCfg:
             pins = np.flatnonzero(mask)
             if not len(pins):
                 raise ValueError(f"{name}: pin_where selected no vertices")
-        return self.material.create_model(
-            translate(vertices, position), faces, pinned_vertices=pins, name=name
+        if self.prescribed_collider and len(pins) != len(vertices):
+            raise ValueError(f"{name}: a prescribed collider requires every vertex to be pinned")
+        model = self.material.create_model(
+            translate(vertices, position), faces, pinned_vertices=pins, name=name,
+            omit_nonmanifold_hinges=self.omit_nonmanifold_hinges,
         )
+        if self.prescribed_collider:
+            model.data.particle_flags.fill_(2)
+        return model
 
 
 @dataclass(kw_only=True)

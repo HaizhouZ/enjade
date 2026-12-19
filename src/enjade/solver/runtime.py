@@ -525,6 +525,12 @@ class SolverSettings(_SettingsBinding):
     inner_rtol: float | None = None
     #: Check forced and incremental VT/EE queues against on-device reference results.
     audit_contact_queues: bool = False
+    #: Search radius for a single sparse inverse factor on mesh PCG.
+    #: Zero selects block Jacobi, one uses direct neighbors, two and three expand along strong paths.
+    pcg_radius: int = 0
+    #: Maximum off-diagonal blocks per row of the optional sparse inverse.
+    #: Radius three with six neighbors ranks edges by trace and diagonal strength.
+    pcg_neighbors: int = 6
 
     def __setattr__(self, name, value):
         # During construction __post_init__ validates all fields together.
@@ -553,6 +559,14 @@ class SolverSettings(_SettingsBinding):
                    **options)
 
     def __post_init__(self):
+        if type(self.pcg_radius) is not int or not 0 <= self.pcg_radius <= 3:
+            raise ValueError("pcg_radius must be an integer from 0 to 3")
+        if type(self.pcg_neighbors) is not int or self.pcg_neighbors not in (6, 9):
+            raise ValueError("pcg_neighbors must be 6 or 9")
+        if not self.pcg_radius and self.pcg_neighbors != 6:
+            raise ValueError("Set a positive pcg_radius to enable the wider sparse inverse")
+        if self.pcg_radius and self.coarse_modes:
+            raise ValueError("Multihop cannot be combined with coarse correction")
         if not isinstance(self.comparison, SolverComparison):
             raise TypeError("comparison must be SolverComparison")
         for name in ("residual_forwarding", "joint_dat", "linesearch", "affine_bodies",
@@ -1872,10 +1886,13 @@ class Simulation:
             if mpm is not None:
                 assembly.world = batch.worlds[0]
                 assembly.__init__(mpm)
+            concurrent_batches = len(self.runtime_batches) if self.batch_execution == "concurrent" else 1
             pcg = PCGAlgo(
                 assembly.data,
                 options.inner,
-                concurrent_batches=len(self.runtime_batches) if self.batch_execution == "concurrent" else 1,
+                pcg_radius=options.pcg_radius,
+                pcg_neighbors=options.pcg_neighbors,
+                concurrent_batches=concurrent_batches,
                 residual_forwarding=options.residual_forwarding
                 if mpm is None
                 else False,
@@ -1920,6 +1937,7 @@ class Simulation:
                     contact_tangent_compliance=contact.tangent_compliance,
                     contact_area_weight=contact.area_weight,
                     integral=options.linesearch_method == "integral",
+                    concurrent_batches=concurrent_batches,
                 )
             if options.hybrid_dat_coordinates or options.comparison.global_ccd:
                 if options.comparison.global_ccd:

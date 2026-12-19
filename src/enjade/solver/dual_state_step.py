@@ -73,7 +73,7 @@ class TrialLineSearchAlgo:
 
     def __init__(self, model, assembly, direction, mesh_contacts=False,
                  integration=None, history=None, inputs=None, plane=None, body=None,
-                 joints=None, local=None, dt=None, contact_compliance=None, contact_tangent_compliance=None, contact_area_weight=None, integral=False):
+                 joints=None, local=None, dt=None, contact_compliance=None, contact_tangent_compliance=None, contact_area_weight=None, integral=False, concurrent_batches=1):
         if integration is None:
             raise ValueError("TrialLineSearchAlgo requires integration positions")
         if plane is None:
@@ -118,11 +118,11 @@ class TrialLineSearchAlgo:
         )
         self.stats = gpu.zeros((self.integration.positions.shape[0], 8), dtype=self.dtype)
         if model.soft_vertex_count or self.affine or pure_rigid_mesh:
-            self._local(model, local, dt, pure_rigid_mesh, integral)
+            self._local(model, local, dt, pure_rigid_mesh, integral, concurrent_batches)
         else:
             self._rigid()
 
-    def _local(self, model, local, dt, pure_rigid_mesh, integral):
+    def _local(self, model, local, dt, pure_rigid_mesh, integral, concurrent_batches):
         if (self.history is None or self.inputs is None
                 or self.contact_compliance is None or self.contact_tangent_compliance is None
                 or self.contact_area_weight is None or local is None):
@@ -136,7 +136,14 @@ class TrialLineSearchAlgo:
             if self.affine
             else nodes
         )
-        blocks = (vector_tasks + 127) // 128 + (planes * n + 31) // 32 + 128
+        from ._schedule.policy import MeshBudget
+
+        contact_blocks = 128
+        blocks = (vector_tasks + 127) // 128 + (planes * n + 31) // 32 + contact_blocks
+        # Share the device with concurrent worlds. Splitting trades repeated
+        # row loads for more parallel evaluation of independent trial lengths.
+        budget = MeshBudget.device(gpu.device_properties(self.direction.device), concurrent_batches)
+        split = not mixed and not integral and 3 * contact_blocks <= budget.share
         self.work = gpu.empty((blocks, 19 if integral else 10), dtype=self.dtype)
         if integral:
             self.quadrature = gpu.tensor(GAUSS, dtype="float32")
@@ -152,7 +159,7 @@ class TrialLineSearchAlgo:
         assert self.contact_tangent_compliance is not None
         assert self.plane.compliance is not None and self.plane.tangent_compliance is not None
         terms = (
-            native.terms(mixed, dofs, has_joints, pure_rigid_mesh, integral),
+            native.terms(mixed, dofs, has_joints, pure_rigid_mesh, integral, split),
             self.assembly.displacement.as_cute(2) if mixed else None,
             self.assembly.residual.as_cute(2),
             self.assembly.rhs.as_cute(0),
@@ -204,7 +211,7 @@ class TrialLineSearchAlgo:
         self.call_terms = None
         # Preserve the original quadrature reduction order.
         self.call_finish = bind(self.work) if integral else gpu.by_contact_count(self.integration.status,
-            lambda jobs: bind(self.work[:blocks - 128 + jobs]), 128, rows_per_block=16)
+            lambda jobs: bind(self.work[:blocks - contact_blocks + jobs]), contact_blocks, rows_per_block=16)
 
     def _validate_rigid(self, model, mesh_contacts):
         count = len(model.bodies)
@@ -800,7 +807,7 @@ class DualStateSolve:
         else:
             self.finish_outer(accept)
 
-    def bind_anchor_search(self, reset):
+    def bind_anchor_search(self, reset, *, paged_only=False):
         """Search from the accepted anchor without advancing it to the inertial trial."""
         for stage in self.transitions[TransitionPhase.ANCHOR_BIND]:
             stage()
@@ -810,10 +817,19 @@ class DualStateSolve:
         self.dat.search_data.Sizes.zero_()
         self.integration.status[:, :2].zero_()
         if self.dat.search_builder is not None:
-            for stage in self.dat.search_builder.broad_phase[reset]:
+            builder = self.dat.search_builder
+            phases = builder.scatter_phase if paged_only else builder.broad_phase
+            for stage in phases[reset]:
                 stage()
 
     def begin_frame(self):
+        self._prepare_frame()
+        if self.final_accept is None:
+            self.accept(True)
+        else:
+            self.bind_anchor_search(True)
+
+    def _prepare_frame(self):
         self._reset_predictor(True)
         if self.assembly.data.is_mpm:
             from enjade.model.mpm_step import MPMAssemblyAlgo
@@ -838,9 +854,15 @@ class DualStateSolve:
         if self.integration.positions.numel():
             self.complete.prediction_complete()
         self.integration.trial.copy_(self.integration.positions)
-        if self.final_accept is None:
-            self.accept(True)
-        else:
+
+    def begin_cloth_training_frame(self, *, search=True):
+        """Initialize the cloth frame, optionally building VT/EE coverage."""
+        if (self.assembly.data.is_mpm or self.body_transition is not None
+                or self.joint is not None or self.refinement is not None
+                or self.final_accept is not None or self.linesearch is not None):
+            raise ValueError("Direct cloth training requires the cloth-only solver with line search disabled")
+        self._prepare_frame()
+        if search:
             self.bind_anchor_search(True)
 
     outer_exit = None

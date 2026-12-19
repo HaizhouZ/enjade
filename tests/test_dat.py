@@ -316,6 +316,7 @@ def test_dat_guard_coverage():
         "partial": np.full((worlds, blocks, 2), -1, np.int32),
         "saved": np.zeros((worlds, 14), np.float32),
         "delta": np.zeros((worlds, n, 10), np.float32),
+        "point_motion": np.zeros((worlds, n, 4), np.float32),
         "motion": np.full((worlds, n), 8, np.float32),
         "dirty": np.full((worlds, n), 9, np.int32),
         "displacement": np.zeros((worlds, n, 3), np.float32),
@@ -374,6 +375,8 @@ def test_dat_guard_coverage():
         expected["history"][w, 2:4] = 0
         expected["integers"][w, Field.dat_vertex_count] = 0
 
+    expected["point_motion"][:, :, :3] = arrays["positions"]
+    expected["point_motion"][:, :, 3] = expected["motion"]
     guard_names = (
         "body_anchor",
         "body_motion",
@@ -385,6 +388,7 @@ def test_dat_guard_coverage():
         "saved",
         "delta",
         "motion",
+        "point_motion",
         "dirty",
         "displacement",
         "integers",
@@ -392,7 +396,7 @@ def test_dat_guard_coverage():
         "scalars",
         "settings",
     )
-    guard_dims = (2, 2, 2, 1, 1, 2, 2, 1, 2, 1, 1, 2, 1, 2, 1, 1)
+    guard_dims = (2, 2, 2, 1, 1, 2, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 1)
     publish_names = (
         "counts",
         "mask",
@@ -416,6 +420,7 @@ def test_dat_guard_coverage():
         "saved",
         "delta",
         "motion",
+        "point_motion",
         "dirty",
         "integers",
         "counts",

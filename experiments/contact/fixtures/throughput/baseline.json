@@ -1,0 +1,169 @@
+{
+  "cases": [
+    {
+      "id": "p",
+      "scene": "press4",
+      "worlds": 1,
+      "early": false,
+      "repeats": 3,
+      "fps_dec17": 171.39526719471593,
+      "position_sha256": "23045b60329d5167a46f4605bedf3b0b641ee86de12d3855241e692ad6734e50"
+    },
+    {
+      "id": "pe",
+      "scene": "press4",
+      "worlds": 1,
+      "early": true,
+      "repeats": 2,
+      "fps_dec17": 559.8327065954081,
+      "position_sha256": "164b1a2ef1e747a8aaf86b3803cf6bb15ccf4cad9fcd8b9866297859535fbeca"
+    },
+    {
+      "id": "st",
+      "scene": "rebuild",
+      "worlds": 2,
+      "early": false,
+      "repeats": 2,
+      "fps_dec17": 205.95310109331473,
+      "position_sha256": "a1294b6bf5b7bb98fff442fbada57ea7aa3849173cbcab30d55fd9e01de3c85a"
+    },
+    {
+      "id": "m",
+      "scene": "press1",
+      "worlds": 64,
+      "early": false,
+      "repeats": 1,
+      "fps_dec17": 2343.2709838139517,
+      "position_sha256": "42b6afbf8acbe821d77599c12ba771b48bc084db4c64bd6129cfeeeb8158b3d9"
+    },
+    {
+      "id": "me",
+      "scene": "press1",
+      "worlds": 64,
+      "early": true,
+      "repeats": 2,
+      "fps_dec17": 15372.214548002996,
+      "position_sha256": "135a104b9e54eb7dd733022839c712532445a5e582f7b9bb157c8fbbd455f889"
+    },
+    {
+      "id": "f605",
+      "scene": "ball605",
+      "worlds": 1,
+      "early": false,
+      "repeats": 2,
+      "fps_dec17": 90.11348396096085,
+      "position_sha256": "d57f0ad619bd40fd22e658a41865847bd890d1513e68862f4cf5ab3094b19ec4"
+    },
+    {
+      "id": "e605",
+      "scene": "ball605",
+      "worlds": 1,
+      "early": true,
+      "repeats": 2,
+      "fps_dec17": 140.23564070557057,
+      "position_sha256": "000ad7b92405cb0da2b002bef72c20553f67af2e6674b57acd42ba475eefbe9d"
+    },
+    {
+      "id": "f805",
+      "scene": "ball805",
+      "worlds": 1,
+      "early": false,
+      "repeats": 2,
+      "fps_dec17": 64.86575394482651,
+      "position_sha256": "82a104c5230795e533a2e285101497ac08eabab3a99228a67f9a1f9bfb8ed309"
+    },
+    {
+      "id": "e805",
+      "scene": "ball805",
+      "worlds": 1,
+      "early": true,
+      "repeats": 2,
+      "fps_dec17": 64.20551762665112,
+      "position_sha256": "12bd569796c8ee75645de7148066765d9c3767470fa522450af8c59c53c9c20c"
+    },
+    {
+      "id": "f1005",
+      "scene": "ball1005",
+      "worlds": 1,
+      "early": false,
+      "repeats": 2,
+      "fps_dec17": 76.77183060464652,
+      "position_sha256": "d34a630f97a221f348a7ebbb222bc1af9556dc675596bdac0c1614611a703f5f"
+    },
+    {
+      "id": "e1005",
+      "scene": "ball1005",
+      "worlds": 1,
+      "early": true,
+      "repeats": 2,
+      "fps_dec17": 82.60033793779516,
+      "position_sha256": "4e824f26d79546570af7a4b172fd580151355f9e080559abf6ef4d014d134adb"
+    },
+    {
+      "id": "1",
+      "scene": "franka",
+      "worlds": 1,
+      "early": false,
+      "repeats": 1,
+      "fps_dec17": 317.09306407624416,
+      "position_sha256": "374e2e569c1781a1c8d4528c5313c7f7f796dcedf2a0afacf06318bf4b4df33e"
+    },
+    {
+      "id": "2",
+      "scene": "franka",
+      "worlds": 2,
+      "early": false,
+      "repeats": 1,
+      "fps_dec17": 591.1203258586199,
+      "position_sha256": "59379db734b0d31f8c8ae986d3fb8f316d220534c7d96d83987f5407a5dd4889"
+    },
+    {
+      "id": "4",
+      "scene": "franka",
+      "worlds": 4,
+      "early": false,
+      "repeats": 1,
+      "fps_dec17": 1093.9030235703633,
+      "position_sha256": "b9d41df0e1ce030dfd85fab3410169ed933a94c372bef546484d7f9a3b372105"
+    },
+    {
+      "id": "8",
+      "scene": "franka",
+      "worlds": 8,
+      "early": false,
+      "repeats": 1,
+      "fps_dec17": 1925.1415875888226,
+      "position_sha256": "7a244e4af465b9bff7041c903745aca04c06e006e3cff18d1b1eb3e54d0ae388"
+    },
+    {
+      "id": "1e",
+      "scene": "franka",
+      "worlds": 1,
+      "early": true,
+      "repeats": 1,
+      "fps_dec17": 316.25091897022844,
+      "position_sha256": "23b6daad8df973955cf4b956c79d4782b99886b421a2298baa30fc4aa6cda015"
+    },
+    {
+      "id": "8e",
+      "scene": "franka",
+      "worlds": 8,
+      "early": true,
+      "repeats": 1,
+      "fps_dec17": 1919.9302415482648,
+      "position_sha256": "3d6081a917cdff013271a014e409c5555741da124fd8191c07ddaaa39a2097fa"
+    }
+  ],
+  "sha256": {
+    "ball1005.npz": "5783c43b2ec43ca0eabd042387546489f2f13a25efb6ff7d86311daad0ad260b",
+    "ball605.npz": "cc4cc3eebab85fed70bd4930577acbb205c9a221a2b5fa2bb1ee41624a9dba66",
+    "ball805.npz": "eb2193af7522d4096a9a4353a4b3e61ecb62509701483260033683cb135017bb",
+    "ball_geometry.npz": "f4a04af8e0a3653bf781f04704787a88c2d52a9a50cd5ab12d6096f4507a6c3e",
+    "press1.npz": "9cd94798eeb6efa29c2e9dc1693a35a39a34273721f06880e1678b518b005030",
+    "press1_geometry.npz": "22cface8583adf20c1ea580ae133889a3eb617644892c3ffbc76b39f6c6b3bc0",
+    "press4.npz": "fcf6554fa7ee9ba936502b97bc03344c20decec128c5f83c091de355a4941475",
+    "press4_geometry.npz": "8f86c2658b364a898d8bc39488607c11105cf267c9a53b86b7fe16c498f9a0d8",
+    "rebuild.npz": "4e8dae9ffd4bbb7e30c5c40c642900a4f0392841aa91d91e1242d4e2bf3881ec"
+  },
+  "source": "2026-12-17 production_7lQIFQ, RTX PRO 6000 Blackwell Workstation Edition"
+}

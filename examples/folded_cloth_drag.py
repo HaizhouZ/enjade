@@ -80,7 +80,7 @@ def box(height, *, fixed=False, plate=False):
     )
 
 
-def run(hz, method, output):
+def run(hz, method, output, *, pcg_radius=0, pcg_neighbors=6):
     rest, folded, triangles, top = folded_sheet()
     material = ShellMaterial(
         young=1e5,
@@ -125,10 +125,14 @@ def run(hz, method, output):
         [box(0.22, fixed=True), box(0.13), box(height, plate=True)]
     )
     model = model.with_joints([slide, press])
-    solver = SolverSettings.mesh_hybrid(inner=10, record_dat_stats=True)
+    solver = SolverSettings.mesh_hybrid(
+        inner=10, record_dat_stats=True, pcg_radius=pcg_radius, pcg_neighbors=pcg_neighbors
+    )
     if method == "ccd":
         solver = SolverSettings(
             inner=10,
+            pcg_radius=pcg_radius,
+            pcg_neighbors=pcg_neighbors,
             affine_bodies=True,
             linesearch=True,
             hybrid_dat_coordinates=None,
@@ -189,6 +193,9 @@ def run(hz, method, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hz", type=int, choices=(30, 60, 120), default=30)
+    parser.add_argument("--pcg-radius", type=int, choices=(0, 1, 2, 3), default=0,
+                        help="Block Jacobi (0) or sparse inverse search radius (1 to 3)")
+    parser.add_argument("--pcg-neighbors", type=int, choices=(6, 9), default=6)
     parser.add_argument("--method", choices=("dat", "ccd", "both"), default="both")
     parser.add_argument(
         "--output", type=Path, help="Save trajectories and settings in a new directory"
@@ -204,4 +211,4 @@ if __name__ == "__main__":
     if args.output:
         args.output.mkdir(parents=True, exist_ok=False)
     for method in ("dat", "ccd") if args.method == "both" else (args.method,):
-        run(args.hz, method, args.output)
+        run(args.hz, method, args.output, pcg_radius=args.pcg_radius, pcg_neighbors=args.pcg_neighbors)

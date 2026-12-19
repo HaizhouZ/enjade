@@ -150,7 +150,8 @@ class AssemblyAlgo:
             )
             capacity = min(nodes * nodes, 1 << (required - 1).bit_length())
         words = (nodes + 31) // 32
-        self.data.bits = gpu.empty((nodes, words), dtype=gpu.uint32, device="cuda")
+        # For rows with 2-32 warp tiles, append one occupancy mask.
+        self.data.bits = gpu.empty((nodes, words + int(32 < words <= 1024)), dtype=gpu.uint32, device="cuda")
         self.data.degrees = gpu.empty((nodes,), dtype=gpu.int32, device="cuda")
         self.data.rows = gpu.empty((4 * nodes + 1,), dtype=gpu.int32, device="cuda")
         # The arena reserves worst-case fill. Back only touched pages for
@@ -282,10 +283,11 @@ class AssemblyAlgo:
             self.local.births.as_cute(1),
             bits,
         )
+        schedule = self.world.contact_schedule
         self.call_emit = gpu.by_contact_count(
             self.integration.status,
             lambda jobs: gpu.BoundLaunch(*emit_args, jobs),
-            128,
+            schedule.response_grid if schedule else 128,
             grid=self.world.contact_grid,
         )
         self.call_order = gpu.BoundLaunch(
@@ -337,17 +339,10 @@ class AssemblyAlgo:
             native.columns,
             self.data.rows.as_cute(0),
             self.data.metadata.as_cute(1),
-            self.data.reserve.as_cute(0),
             bits,
             self.data.diagnostic.as_cute(1),
             history.control.as_cute(1),
-            history.ids.as_cute(2),
-            history.weights.as_cute(2),
-            history.numeric_slots.as_cute(1),
-            history.numeric_counts.as_cute(1),
             self.integration.integers.as_cute(1),
-            self.local.births.as_cute(1),
-            cursor.as_cute(1),
             self.material.pairs.as_cute(1),
             self.pair_rows.as_cute(0),
             body_parts,
@@ -360,8 +355,8 @@ class AssemblyAlgo:
             self.data.coefficients.as_cute(0),
             history.control.as_cute(1),
             history.numeric_counts.as_cute(1),
-            history.order_work.as_cute(1),
-            history.order_rank.as_cute(1),
+            self.data.contact_sources.as_cute(1),
+            history.corner_masks.as_cute(1),
             self.data.reserve.as_cute(0),
             self.data.rows.as_cute(0),
             self.data.diagnostic.as_cute(1),

@@ -22,7 +22,7 @@ class Refinement:
                 a.cursor,
                 a.data.degrees,
                 h.numeric_counts,
-                h.numeric_slots,
+                h.corner_masks,
                 h.rows,
                 h.control,
                 a.vertex_degrees,

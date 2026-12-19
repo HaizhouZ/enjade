@@ -75,7 +75,7 @@ class PCGAlgo:
     residual_forwarding: bool
     blocks: int
 
-    def __init__(self, assembly, inner=0, *, residual_forwarding=True, concurrent_batches=1):
+    def __init__(self, assembly, inner=0, *, residual_forwarding=True, concurrent_batches=1, pcg_radius=0, pcg_neighbors=6):
         data = self.assembly = assembly
         self.inner = int(inner)
         self._exit = None
@@ -104,6 +104,11 @@ class PCGAlgo:
             work=gpu.empty((2, 5, self.blocks), dtype=data.rhs.dtype),
             residual=residual,
         )
+        self.multihop = None
+        if pcg_radius:
+            from enjade.solver.multihop_step import Multihop
+
+            self.multihop = Multihop(self, pcg_radius, pcg_neighbors)
         self.solve = self._solve
 
     def _prepare_mesh(self):
@@ -131,8 +136,22 @@ class PCGAlgo:
     def _solve(self):
         if self._submit_solve is None:
             kernels = programs().solver.pcg
-            solve = kernels.pcg if self._exit is None else kernels.adaptive
-            self._submit_solve = gpu.BoundLaunch.from_arguments(solve(self._width), self._solve_arguments)
+            sms = gpu.device_properties(self.workspace.residual.device).multi_processor_count
+            large = self.blocks > 2 * sms
+            if self.multihop is not None:
+                slots = self.multihop.cache_slots(self.blocks, sms)
+                solve = kernels.multihop
+                if self._exit is not None:
+                    solve = kernels.adaptive_hop_large if large else kernels.adaptive_hop
+                kernel = solve(self._width, slots, self.multihop.width)
+            else:
+                solve = kernels.pcg
+                if self._exit is not None:
+                    solve = kernels.adaptive_large if large else kernels.adaptive
+                kernel = solve(self._width)
+            self._submit_solve = gpu.BoundLaunch.from_arguments(kernel, self._solve_arguments)
+        if self.multihop is not None:
+            self.multihop.build()
         self._submit_solve()
 
     def _solve_arguments(self):
@@ -163,6 +182,8 @@ class PCGAlgo:
             self.cache_blocks,
         )
 
+        if self.multihop is not None:
+            args = (*args, self.multihop.index.as_cute(0), self.multihop.values.as_cute(0))
         if self._exit is None:
             return args
         counters, tolerance = self._exit

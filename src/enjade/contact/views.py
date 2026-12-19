@@ -31,14 +31,14 @@ _FIELDS = {
         assembly_data_contact_ends assembly_data_contact_sources assembly_data_diagnostic
         candidates_Active candidates_I cursor data_Counts data_DependencyMask data_control
         data_node_dirty data_vertex_dirty degrees header heads history_births history_control
-        history_free history_numeric_counts history_numeric_slots history_previous
+        history_free history_numeric_counts history_corner_masks history_previous
         history_response_heads history_rows history_seen integers integration_integers
         integration_status mpm_mapped pages_Changed pages_Counts pages_DependencyMask pages_Free
         pages_Heads pages_Lengths pages_Sizes pages_State pages_control pages_node_dirty
         pages_vertex_dirty search_data_Sizes search_pages_Sizes status
     """,
     (3, "f"): """
-        Bounds Values body_anchor body_curve body_motion body_points body_prior body_trial bounds
+        data_point_motion pages_point_motion Bounds Values body_anchor body_curve body_motion body_points body_prior body_trial bounds
         candidates_Coefficients candidates_Geometry data_anchor data_coverage data_rest
         data_search_delta delta displacement geometry history_data history_response_geometry
         history_state history_weights predictor inputs integration_anchor integration_displacement

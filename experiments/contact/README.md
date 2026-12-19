@@ -8,6 +8,46 @@
 - `tests/test_mesh_hybrid.py` 验证两连杆与布料的网格绑定。该检查仅验证执行路径。
 - Franka 冻结输入存放在 `experiments/contact/fixtures/franka-combined-thickness`，不依赖历史构建目录。默认倾斜控制器和 `--verify-setup` 都使用 unit 坐标、布料 FB 偏置和 5×10 预算。
 
+### 固定吞吐基准
+
+`experiments/contact/throughput.py` 固定 2026-12-17 的 17 项生产测试。输入和历史数值保存在 [baseline.json](fixtures/throughput/baseline.json) 与同目录的网格、位置、速度、驱动文件中。原表将 Franka 8 环境同一次测量列了两次，这里只计一次。后续性能改动使用同一个入口，在同一台机器、相近外部负载下各测一次。新建输出目录，保留旧结果。
+
+在仓库根目录，用有 CUDA PyTorch 的 EnJade 运行环境和当前 `build/native` 预编译库执行。PyTorch 用于按 GPU 时钟回放规定的运动边界。Franka 使用原有冻结模型及反馈控制器。
+
+```sh
+python -su experiments/contact/throughput.py --output results/timing-before
+# 完成改动和当前内核重建后
+python -su experiments/contact/throughput.py --output results/timing-after --compare results/timing-before
+# 同样的固定预算和双早停阈值，改用三跳六邻居
+python -su experiments/contact/throughput.py --pcg-radius 3 --output results/timing-hop3 --compare results/timing-after
+```
+
+默认 `--pcg-radius 0` 使用块 Jacobi。半径 1 至 3 使用稀疏近似逆，各工况均保留原预算。三跳六邻居按非对角块的范数、负迹和邻居对角强度选边，沿间接路径首次扩展时给两倍权重。只有排序分数使用舍入，局部求解读取原矩阵。短行按 32 个槽扫描，遇到长行重新按 128 个槽完整选边。超过构建或反向引用容量、局部求解失败时整次回退到块 Jacobi。切换算法前应一起重建 `solver_pcg`、`runtime_support` 和 AOT 清单。
+
+多跳因子的缓存按协作网格需要的每个流式多处理器驻留块数选择。单块缓存 24 个矩阵块。双块且刚体自由度布局为 6、邻居上限为 6 时，缓存 7 个正向块和 5 个转置块。其余情况流式读取。转置行超出缓存时继续读取全部尾项。调度不会修改邻居、迭代预算或退出阈值。更新后需要重建 `solver_pcg` 和预编译清单。
+
+| 工况 | 并发环境数 | 预算 | 计时 |
+| --- | ---: | --- | --- |
+| 单层整面夹压 31×31 | 64 | 15×20，固定及早停 | 300 Hz，预热 8 帧后计 32 帧墙钟 |
+| 四层夹压 25×25 | 1 | 15×20，固定及早停 | 同上 |
+| 四层夹压，缓存余量 1 μm | 2 | 15×20，固定 | 同上 |
+| 五层旋转球，从 605、805、1005 帧开始 | 1 | 15×20，固定及早停 | 同上 |
+| Franka 倾斜抓取首折 | 1、2、4、8 | 5×10 固定，1 和 8 另测早停 | 120 Hz，600 帧，CUDA 事件 |
+
+- 各项均保留完整 VT/EE、Hybrid DAT 和线搜索。旋转球为 MinMap，其余为 FB。双早停使用 `outer_speed=0.01` 和 `inner_rtol=1e-4`。PCG 预算含历史种子，`pcg_updates` 只计之后的平均递推次数。
+- `--cloth-only` 运行前 11 项。完整运行先验证夹压与旋转球，再验证 Franka 所有环境的首折搬运。每个环境都要完成全部帧，错误会终止本次运行。
+- `summary.csv` 的 `fps` 是环境总帧数除以总计时。重复次数沿用原表。布料含窗口末同步。Franka 的 `wall_fps` 另计反馈控制在内的墙钟吞吐。两种计时不合并排名。每项的 `timing.json` 保留各次时长，`manifest.json` 保留输入与内核清单哈希。
+- `change_pct` 对照 12 月 17 日历史成绩，`vs_reference_pct` 对照本次指定的参考目录。`positions_match` 比较每个环境首轮回放的完整位置序列与原存档的 SHA-256。数值算法调整可能影响轨迹，需同时检查早停统计、抓取抬升和漂移。该标记只表示逐位复现情况。
+
+### 固定外轮、不同 PCG 预算的对照
+
+使用 `--fixed-inner N` 运行 10 个固定外轮工况，布料保持 15 轮，Franka 保持 5 轮。所有场景的 PCG 预算统一为 N，含一次历史投影，不启用内外层早停。省略此选项仍执行原始 17 项。跨预算比较应使用同卡对应的 `fps` 和轨迹，`change_pct`、`positions_match` 仍指向 12 月 17 日旧预算的固定存档。不同预算的运行不使用 `--compare`。
+
+```sh
+python -su experiments/contact/throughput.py --fixed-inner 10 --pcg-radius 3 --output results/hop3-inner10
+python -su experiments/contact/throughput.py --fixed-inner 20 --pcg-radius 0 --output results/jacobi-inner20
+```
+
 ## Franka 常用回归
 
 网格 Hybrid DAT 统一通过 `Simulation.capture_run()` 执行。多环境首折可加 `--first-fold-only --frame-timing --worlds 8 --execution concurrent`。默认固定预算。多环境首折在每个反馈帧批量计算机械臂逆运动学，各环境按自己的位姿、误差和收敛状态独立更新。单独核验 VT/EE 队列可加 `--audit-queues`，核验耗时不用于性能比较。早停参数会改变求解结果，详见[调度说明](../../docs/records/throughput.md)。

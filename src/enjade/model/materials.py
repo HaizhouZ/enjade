@@ -159,6 +159,7 @@ class ShellMaterial:
         planes=(),
         contact=None,
         name="cloth",
+        omit_nonmanifold_hinges=False,
     ):
         """Build a native metre-unit Model from stress-free 3D geometry."""
         q = tensor(vertices, "float32")
@@ -193,6 +194,7 @@ class ShellMaterial:
             planes=planes,
             contact=copy.deepcopy(contact),
             name=name,
+            omit_nonmanifold_hinges=omit_nonmanifold_hinges,
         )
         result.plate_bending(bending, self.bending_damping_time)
         result.validate()

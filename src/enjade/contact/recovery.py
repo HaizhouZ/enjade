@@ -43,11 +43,11 @@ def _point_step(w, v, point, material, dofs: cutlass.Constexpr, out, integers: c
 
 
 @cute.kernel
-def _mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute.Tensor, trial: cute.Tensor, displacement: cute.Tensor, status: cute.Tensor, history_rows: cute.Tensor, history_state: cute.Tensor, history_data: cute.Tensor, inputs: cute.Tensor, predictor: cute.Tensor, area_weight: cute.Tensor, body_mode: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_basis: Optional[cute.Tensor]):
+def _mesh(dofs: cutlass.Constexpr, analytic: cutlass.Constexpr, integers: cute.Tensor, trial: cute.Tensor, displacement: cute.Tensor, status: cute.Tensor, history_rows: cute.Tensor, history_state: cute.Tensor, history_data: cute.Tensor, inputs: cute.Tensor, predictor: cute.Tensor, area_weight: cute.Tensor, body_mode: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_basis: Optional[cute.Tensor], jobs: cutlass.Int32):
     block, w = cute.arch.block_idx()[:2]
     soft = integers[w, Field.soft_vertex_count] if cutlass.const_expr(dofs != 0) else cute.size(trial, mode=[1])
     count = min(status[w, 1], cute.size(history_rows, mode=[1]))
-    for row in cutlass.range(block * 128 + cute.arch.thread_idx()[0], count, cute.arch.grid_dim()[0] * 128):
+    for row in cutlass.range(block * 128 + cute.arch.thread_idx()[0], count, jobs * 128):
         slot = cutlass.Int32(history_rows[w, row])
         if slot >= 0:
             delta, force, normal, point, material, step = local_arrays(6)
@@ -145,7 +145,7 @@ def mesh(*args):
     a = mesh.arguments(*args)
     if cute.size(a.status, mode=[0]) > 0 and cute.size(a.history_rows, mode=[1]) > 0:
         _mesh(*args[:-1]).launch(
-            grid=[min(cute.ceil_div(cute.size(a.history_rows, mode=[1]), 128), max(8, 128 // cute.size(a.status, mode=[0]))), cute.size(a.status, mode=[0]), 1], block=[128, 1, 1], stream=a.stream)
+            grid=[a.jobs, cute.size(a.status, mode=[0]), 1], block=[128, 1, 1], stream=a.stream)
 
 @variants(*CONFIGS)
 @kernel_launcher(_planes)

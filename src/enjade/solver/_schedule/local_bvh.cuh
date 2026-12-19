@@ -98,7 +98,7 @@ __global__ void changed_targets(Cache c) {
 }
 template <bool EE>
 __device__ __forceinline__ bool eligible(const Cache& c, Item x, Item y) {
-  if (!x.enabled || !y.enabled) return false;
+  if (!(x.flags & y.flags & 1) || (x.flags & y.flags & 2)) return false;
   if (c.bodies) {
     int owner = c.owners[x.a], other = c.owners[EE ? y.b : y.c];
     if (owner >= 0 && other >= 0) {

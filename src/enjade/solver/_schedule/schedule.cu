@@ -15,7 +15,7 @@ struct Node {
   int node, prim, end, skip;
 };
 struct Item {
-  int a, b, c, enabled;
+  int a, b, c, flags;
 };
 struct Query {
   int id, own;
@@ -68,7 +68,7 @@ extern "C" int vertex_schedule_prepare(const Node* nodes, const Item* items, con
   for (int q = 0; q < nq; q++) {
     auto a = query[q];
     auto x = items[ee ? a.id : nl + a.id];
-    if (!x.enabled) continue;
+    if (!(x.flags & 1)) continue;
     const float* z = ee ? tree[a.own].data() : limits + a.id * 6;
     for (int i = 0; i < nf;) {
       auto b = nodes[i];
@@ -82,7 +82,7 @@ extern "C" int vertex_schedule_prepare(const Node* nodes, const Item* items, con
       i = hit ? i + 1 : b.skip;
       if (!hit || b.prim < 0) continue;
       auto y = items[b.prim];
-      if (!y.enabled || x.a == y.a || x.a == y.b) continue;
+      if (!(y.flags & 1) || (x.flags & y.flags & 2) || x.a == y.a || x.a == y.b) continue;
       if (ee ? (x.b == y.a || x.b == y.b) : (x.a == y.c)) continue;
       if (np >= capacity) return -1;
       pairs[np++] = {a.id, a.own, b.prim, b.node};
@@ -133,8 +133,9 @@ __global__ void guard(const Scene* env, const float* limits, int nv, int* outcom
 }
 template <bool EE, bool Box>
 __device__ __forceinline__ void inspect_pair(const Scene& s, Pair a, int cap, float slack,
-                                             const float* leaf = nullptr) {
+                                             const float* leaf = nullptr, const float* source = nullptr) {
   if (!leaf) leaf = s.box + 6 * a.node;
+  if (EE && !source) source = s.box + 6 * a.own;
   float pad = s.settings[1] + 2 * slack;
   float pos[3], d[3], bend = 0;
   if (!EE) bend = s.step[4 * a.left + 3];
@@ -143,8 +144,8 @@ __device__ __forceinline__ void inspect_pair(const Scene& s, Pair a, int cap, fl
   for (int k = 0; k < 3; k++) {
     float lo, hi;
     if (EE) {
-      lo = s.box[6 * a.own + k];
-      hi = s.box[6 * a.own + 3 + k];
+      lo = source[k];
+      hi = source[3 + k];
     } else {
       pos[k] = s.x[3 * a.left + k];
       d[k] = s.step[4 * a.left + k];
@@ -223,6 +224,31 @@ extern "C" int vertex_schedule_query(const Scene* env, const Pair* pairs, int n,
 #include "pages.cuh"
 // Check the raw Newton direction before the terminal line search. For affine
 // maps, entries 3..11 turn into lengths using a conservative L1 rest radius.
+// Both stages use the same absolute component bound. Only the final
+// block updates the graph handles and per-world iteration counters.
+__device__ __forceinline__ float block_max(float value) {
+  int lane = threadIdx.x;
+  __shared__ float s[8];
+  for (int j = 16; j; j /= 2) value = fmaxf(value, __shfl_down_sync(~0u, value, j));
+  if (lane % 32 == 0) s[lane / 32] = value;
+  __syncthreads();
+  if (lane < 32) {
+    value = lane < 8 ? s[lane] : 0;
+    for (int j = 16; j; j /= 2) value = fmaxf(value, __shfl_down_sync(~0u, value, j));
+  }
+  return value;
+}
+
+__global__ void soft_maxima(const float* v, int n, float* maxima) {
+  float value = 0;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+    float x = fabsf(v[i]);
+    value = isfinite(x) ? fmaxf(value, x) : INFINITY;
+  }
+  value = block_max(value);
+  if (!threadIdx.x) maxima[blockIdx.x] = value;
+}
+
 __global__ void decide(const float* v, int n, const float* body, int nb, float radius, int* counter,
                        int* stats, int budget, float eps, cudaGraphConditionalHandle repeat,
                        cudaGraphConditionalHandle middle) {
@@ -236,30 +262,32 @@ __global__ void decide(const float* v, int n, const float* body, int nb, float r
     float x = fabsf(body[i]) * (i % 12 < 3 ? 1.f : radius);
     value = isfinite(x) ? fmaxf(value, 2 * x) : INFINITY;
   }
-  __shared__ float s[8];
-  for (int j = 16; j; j /= 2) value = fmaxf(value, __shfl_down_sync(~0u, value, j));
-  if (lane % 32 == 0) s[lane / 32] = value;
-  __syncthreads();
-  if (lane < 32) {
-    value = lane < 8 ? s[lane] : 0;
-    for (int j = 16; j; j /= 2) value = fmaxf(value, __shfl_down_sync(~0u, value, j));
-    if (!lane) {
-      int k = budget - counter[0] + 1;
-      bool go = k < budget && !(value < eps);
-      if (!go) {
-        ++stats[0];
-        stats[1] += k;
-        stats[2] += (k < budget);
-      }
-      --counter[0];
-      cudaGraphSetConditional(repeat, go);
-      cudaGraphSetConditional(middle, go);
+  value = block_max(value);
+  if (!lane) {
+    int k = budget - counter[0] + 1;
+    bool go = k < budget && !(value < eps);
+    if (!go) {
+      ++stats[0];
+      stats[1] += k;
+      stats[2] += (k < budget);
     }
+    --counter[0];
+    cudaGraphSetConditional(repeat, go);
+    cudaGraphSetConditional(middle, go);
   }
 }
-extern "C" int vertex_schedule_exit_test(const float* v, int n, const float* body, int nb, float radius, int* counter,
+
+extern "C" int vertex_schedule_exit_test(const float* v, int n, const float* body, int nb, float radius, float* maxima, int* counter,
                          int* stats, int budget, float eps, cudaGraphConditionalHandle repeat,
                          cudaGraphConditionalHandle middle, cudaStream_t st) {
+  if (n > 1024) {
+    int blocks = std::min(256, (n + 255) / 256);
+    soft_maxima<<<blocks, 256, 0, st>>>(v, n, maxima);
+    auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    v = maxima;
+    n = blocks;
+  }
   decide<<<1, 256, 0, st>>>(v, n, body, nb, radius, counter, stats, budget, eps, repeat, middle);
   return cudaGetLastError();
 }

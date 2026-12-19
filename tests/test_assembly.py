@@ -359,8 +359,105 @@ def _check_empty_support():
 def test_empty_support():
     _check_empty_support()
 
+def test_masked_columns_ignore_retired_tiles():
+    # The middle tile is stale. The last tile contains only a partial word.
+    n = 2051
+    words = (n + 31) // 32
+    bits = np.zeros((n, words + 1), np.uint32)
+    bits[0, [0, 32, 64, words]] = [2, 1, 4, 0b101]
+    bits[1, 0] = 1  # Empty mask after the last neighbor left this row.
+    rows = np.zeros(4*n + 1, np.int32)
+    rows[3] = rows[7] = 1
+    rows[4] = rows[5] = rows[1] = 2
+    layout = np.zeros((1, 64), np.int32)
+    layout[0, Field.soft_vertex_count] = n
+    metadata = gpu.tensor(np.full((8, 2), -1, np.int32))
+    tensors = (
+        gpu.tensor(rows), metadata, gpu.tensor(bits),
+        gpu.zeros((1, 3), dtype=gpu.int32), gpu.zeros((1, 4), dtype=gpu.int32), gpu.tensor(layout),
+        gpu.zeros((1, 2), dtype=gpu.int32), gpu.zeros(n+1, dtype=gpu.int32),
+    )
+    launch = gpu.BoundLaunch(
+        programs().assembly.bsr.runtime.columns, *(v.as_cute(v.ndim - 1) for v in tensors), 2, 0
+    )
+    launch()
+    np.testing.assert_array_equal(metadata.numpy()[:, 0], [1, 2050, -1, -1, -1, -1, -1, -1])
+
+
+def test_contact_key_merge_with_retired_entries():
+    native = programs().assembly.bsr.runtime.order(True, 2)
+    rng = np.random.default_rng(21)
+    # Rows can be overwritten in place while a contact is retired or born.
+    for old, fresh in [(0, 1), (12, 0), (16, 16), (31, 2), (34, 40)]:
+        cap = old + fresh
+        slots = rng.permutation(cap).astype(np.int32)
+        keys = np.stack([slots // 5, slots % 5])[None]
+        codes = (4*np.arange(cap) + np.arange(cap) % 4).astype(np.int32)
+        retained = codes[:old][np.argsort(slots[:old])]
+        retained[::4] = -1
+        expected = np.r_[retained[retained >= 0], codes[old:]]
+        expected = expected[np.argsort(slots[expected // 4])]
+        sources = np.full((1, 8*cap), -1, np.int32)
+        sources[0, :old] = retained
+        births = np.zeros((1, 4*cap), np.int32)
+        births[0, :fresh] = codes[old:]
+        data = [
+            np.zeros((1, 3), np.int32), np.zeros((1, 64), np.int32),
+            np.array([[2, 0, 0, 1]], np.int32), np.zeros((1, 4, cap), np.int32),
+            np.full((1, 4*cap), -1, np.int32), keys, np.zeros((1, 8*cap), np.int32),
+            np.array([[0, old]], np.int32), np.array([[len(expected)]], np.int32),
+            np.zeros(4, np.int32), sources, np.array([[fresh]], np.int32),
+            np.zeros((1, 2), np.int32), births,
+        ]
+        tensors = [gpu.tensor(a) for a in data]
+        args = [x.as_cute(x.ndim - 1) for x in tensors]
+        native(*args, None, None, None, None, cuda.CUstream(gpu.current_stream().cuda_stream))
+        np.testing.assert_array_equal(tensors[10].numpy()[0, :len(expected)], expected)
+        np.testing.assert_array_equal(tensors[4].numpy()[0, expected], np.arange(len(expected)))
+
+
+def test_contact_reference_compaction_across_warp_boundary():
+    sizes = np.array([0, 1, 2, 7, 16, 31, 32, 33, 50, 65], dtype=np.int32)
+    n = len(sizes)
+    offsets = np.r_[0, sizes.cumsum()].astype(np.int32)
+    m = int(offsets[-1])
+    rng = np.random.default_rng(83)
+    # The row is already in contact-key order. Numeric selection must retain
+    # that order, including the partial last warp and rows that become empty.
+    codes = rng.permutation(m).astype(np.int32)
+    masks = rng.integers(0, 16, size=(m + 3) // 4, dtype=np.int32)
+    layout = np.zeros((1, 64), np.int32)
+    layout[0, Field.soft_vertex_count] = n
+    reserve = np.zeros(4 * n, np.int32)
+    reserve[3*n:] = offsets[:-1]
+    births = gpu.full((1, m), -1, dtype=gpu.int32)
+    counts = gpu.zeros((1, n+1), dtype=gpu.int32)
+    selection = gpu.tensor(masks[None, :])
+    tensors = (
+        gpu.tensor(offsets[None, 1:]), gpu.zeros((1, 2), dtype=gpu.int32), gpu.zeros(1),
+        gpu.zeros((1, 4), dtype=gpu.int32), counts, gpu.tensor(codes[None, :]), selection,
+        gpu.tensor(reserve), gpu.zeros(4*n+1, dtype=gpu.int32), gpu.zeros((1, 3), dtype=gpu.int32),
+        gpu.tensor(layout), gpu.zeros((1, n), dtype=gpu.int32), births, gpu.tensor(offsets[None, :]),
+    )
+    launch = gpu.BoundLaunch(
+        programs().assembly.bsr.runtime.references, *(v.as_cute(v.ndim - 1) for v in tensors)
+    )
+    graph = gpu.Graph()
+    with graph.capture():
+        launch()
+    for selected in (masks, np.zeros_like(masks), np.full_like(masks, 15)):
+        selection.copy_(selected[None, :])
+        graph.replay()
+        actual, lengths = births.numpy()[0], counts.numpy()[0, 1:]
+        for i, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:])):
+            row = codes[start:stop]
+            expected = row[(selected[row // 4] & (1 << (row % 4))) != 0]
+            assert lengths[i] == len(expected)
+            np.testing.assert_array_equal(actual[start:start+lengths[i]], expected)
+
+
 def test_sparse_row_growth_and_partition():
-    # More partitions than one CTA has threads, with skewed rows in front.
+    # Skew the first 300 rows across multiple scan strips.
     n, blocks = 18000, 288
     degrees = np.full(n, 8, np.int32)
     degrees[:300] = 96

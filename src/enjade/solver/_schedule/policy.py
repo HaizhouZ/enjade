@@ -31,6 +31,12 @@ class MeshBudget:
     def contact_grid(self, world):
         return min(self.share, self.topology_blocks(world))
 
+    def response_grid(self, contact_grid):
+        """Bound grid-stride contact rows by topology, fair share and latency hiding."""
+        # Two 128-thread blocks per SM cover the independent response rows.
+        # contact_grid already accounts for concurrency and mesh incidence.
+        return min(contact_grid, 2 * self.sms)
+
     def filter_grid(self, default):
         # Empirical floor for stacked meshes, where one vertex can
         # generate many pairs. The filter kernel caps its grid at 512.
@@ -64,6 +70,6 @@ class MeshBudget:
             return 0, 1
         if dense and leaves <= 16 * self.sms and warps == 8:
             return 0, warps
-        # A warp covers eight cells. Inexpensive rows don't need more
-        # than two warps to visit the usual 2x2x2 neighborhood and spill.
+        # One warp probes up to 32 cells per stripe. Two warps cover
+        # even a 4x4x4 window in one probe round for inexpensive rows.
         return max(64, 1 << (leaves - 1).bit_length()), warps if dense else min(warps, 2)

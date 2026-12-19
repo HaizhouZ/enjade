@@ -50,7 +50,7 @@ def _edge_direction(ids, direction, own_node, node, world, slack: cutlass.Float3
         v = cutlass.Int32(ids[2 * direction + h])
         dirty = max(dirty, cutlass.Int32(arg_data_vertex_dirty[world, v]))
     accepted = dirty != 0
-    for k in cutlass.range(3):
+    for k in cutlass.range_constexpr(3):
         lower = cutlass.Float32(cutlass.Float32(float("inf")))
         upper = cutlass.Float32(-cutlass.Float32(float("inf")))
         for h in cutlass.range_constexpr(2):
@@ -418,9 +418,9 @@ def _group_scatter(tile: cutlass.Constexpr, arg_integration_integers: cute.Tenso
 group_scatter = batched_kernel(_group_scatter, "arg_pages_control", (128,), jobs="jobs", guard=True)
 
 @cute.kernel
-def _group_filter(tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_settings: cute.Tensor, arg_pages_Canonical: cute.Tensor, arg_pages_Pages: cute.Tensor, arg_pages_Queue: cute.Tensor, arg_pages_Raw: cute.Tensor, arg_pages_Sizes: cute.Tensor, arg_pages_State: cute.Tensor, arg_pages_control: cute.Tensor, arg_pages_search_motion: cute.Tensor, jobs: cutlass.Int32, triangles: cutlass.Int32, predict: cutlass.Int32):
+def _group_filter(tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_integration_integers: cute.Tensor, arg_pages_point_motion: cute.Tensor, arg_integration_settings: cute.Tensor, arg_pages_Canonical: cute.Tensor, arg_pages_Pages: cute.Tensor, arg_pages_Queue: cute.Tensor, arg_pages_Raw: cute.Tensor, arg_pages_Sizes: cute.Tensor, arg_pages_State: cute.Tensor, arg_pages_control: cute.Tensor, arg_pages_search_motion: cute.Tensor, jobs: cutlass.Int32, triangles: cutlass.Int32, predict: cutlass.Int32):
     _cap = cute.size(arg_pages_Raw, mode=[1])
-    Q = arg_integration_positions
+    points = arg_pages_point_motion
     bx = cute.arch.block_idx()[0]
     w = cute.arch.block_idx()[1]
     I = leading_slice(arg_integration_integers, w)
@@ -448,11 +448,21 @@ def _group_filter(tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_inte
             for h in cutlass.range_constexpr(4):
                 values[h] = 0.0
                 for k in cutlass.range_constexpr(3):
-                    coord = cutlass.Float32(Q[w, ids[h], k])
+                    coord = cutlass.Float32(points[w, ids[h], k])
                     values[h] += coord * cutlass.Float32(axis[k])
                     scale = max(scale, abs(coord))
-            radius = local_pair_radius(kind, left, right, I, arg_pages_search_motion, w,
-                                       arg_integration_settings[w, 1], analytic=analytic)
+            margin = arg_integration_settings[w, 1]
+            if cutlass.const_expr(analytic):
+                radius = local_pair_radius(kind, left, right, I, arg_pages_search_motion, w, margin, analytic=True)
+            else:
+                # The same four vertices supply both the projection and the motion bound.
+                a = points[w, ids[0], 3]
+                b = points[w, ids[1], 3]
+                c = points[w, ids[2], 3]
+                d = points[w, ids[3], 3]
+                high = max(max(0.0, c), d)
+                radius = (margin + a + max(b, high) if kind == 0
+                          else margin + max(max(0.0, a), b) + high)
             if predict != 0 or not _separated(kind, values, axis, scale, radius, 0.0):
                 index = warp_increment(counter, kind)
                 target = (index if kind == 0 else _cap - 1 - index)
@@ -543,7 +553,7 @@ def publish_incremental(*args):
 
 
 @cute.kernel
-def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_motion: cute.Tensor, arg_data_anchor: cute.Tensor, arg_data_cache_motion: cute.Tensor, arg_data_control: cute.Tensor, arg_data_coverage: cute.Tensor, arg_data_guard_partial: cute.Tensor, arg_data_saved_settings: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_search_motion: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, slack: cutlass.Float32, force: cutlass.Int32, dynamic_radius: cutlass.Int32):
+def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_motion: cute.Tensor, arg_data_anchor: cute.Tensor, arg_data_cache_motion: cute.Tensor, arg_data_control: cute.Tensor, arg_data_coverage: cute.Tensor, arg_data_guard_partial: cute.Tensor, arg_data_saved_settings: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_search_motion: cute.Tensor, arg_data_point_motion: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, slack: cutlass.Float32, force: cutlass.Int32, dynamic_radius: cutlass.Int32):
     block, world, _ = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
     _n = cute.size(arg_integration_positions, mode=[1])
@@ -604,6 +614,10 @@ def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analyti
                 for k in cutlass.range_constexpr(3):
                     anchor[v, k] = Q[v, k]
                     cached[v, k] = (D[v, k] if dynamic_radius != 0 else 0.0)
+        if v < _n:
+            for k in cutlass.range_constexpr(3):
+                arg_data_point_motion[world, v, k] = Q[v, k]
+            arg_data_point_motion[world, v, 3] = arg_data_search_motion[world, v]
         thread_changed = max(thread_changed, vertex_changed)
     any_changed = cutlass.Int32(block_any(thread_changed != 0))
     if tid == 0:
@@ -778,8 +792,10 @@ def _group_pair_filter(kind: cutlass.Constexpr, tile: cutlass.Constexpr, analyti
             mesh_ids(I, kind, left, right, ids)
             accepted = cutlass.Boolean(False)
             for direction in cutlass.range_constexpr(2):
-                hit = _edge_direction(ids, direction, own_node, node, world, slack, predict, arg_Bounds=arg_Bounds, arg_Tree=arg_Tree, arg_data_node_dirty=arg_data_node_dirty, arg_data_search_delta=arg_data_search_delta, arg_data_vertex_dirty=arg_data_vertex_dirty, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings)
-                accepted = accepted or hit
+                # Either orientation suffices. Keep the reverse test for
+                # ownership and rounding cases rejected in the first one.
+                if not accepted:
+                    accepted = _edge_direction(ids, direction, own_node, node, world, slack, predict, arg_Bounds=arg_Bounds, arg_Tree=arg_Tree, arg_data_node_dirty=arg_data_node_dirty, arg_data_search_delta=arg_data_search_delta, arg_data_vertex_dirty=arg_data_vertex_dirty, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings)
             left, right = min(left, right), max(left, right)
         if accepted:
             _filter(world, kind, left, right, analytic, motion=arg_data_search_motion, slack=slack, triangles=triangles, predict=predict, arg_data_Counts=counters, arg_data_Queue=arg_data_Queue, arg_data_Raw=arg_data_Raw, arg_data_cache_motion=arg_data_cache_motion, arg_data_control=arg_data_control, arg_data_rest=arg_data_rest, arg_integration_integers=arg_integration_integers, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status)

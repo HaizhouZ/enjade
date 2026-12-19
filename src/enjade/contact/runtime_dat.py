@@ -225,6 +225,8 @@ class SearchPagesAlgo(_SearchKernels):
         self.pages.search_delta = gpu.zeros(
             (worlds, w.n, 10 if w.model.analytic_collision else 4 if packed else 3)
         )
+        # Keep the four values needed by each page-filter gather contiguous.
+        self.pages.point_motion = gpu.zeros((worlds, w.n, 4))
         self.pages.search_motion = gpu.zeros((worlds, w.n))
         self.pages.cache_motion = gpu.zeros_like(self.pages.search_motion)
         data.bounds = [gpu.empty((worlds, nodes, 2, 3)) for _, nodes, _ in w.tree_specs]
@@ -285,6 +287,12 @@ class SearchPagesAlgo(_SearchKernels):
             self._bind_search("group_prefix_offsets", 256, int(self.pages.capacity), int(self.pages.triangles)),
         )
 
+        def bind_scatter(blocks):
+            # The prefix pass has published the retained and new pair counts.
+            # Scatter and page filtering use 128 lanes, scans use one warp.
+            jobs = max(1, (blocks + 3) // 4)
+            return self._bind_search("group_scatter", 128, jobs, int(self.pages.triangles))
+
         def geometry_scans(blocks):
             return tuple(
                 detection._bind(
@@ -295,7 +303,7 @@ class SearchPagesAlgo(_SearchKernels):
 
         def bind_queue(blocks, *, scan, cached=False):
             jobs = max(1, (blocks + 3) // 4)
-            scatter = None if cached else self._bind_search("group_scatter", 128, jobs, int(self.pages.triangles))
+            scatter = None if cached else bind_scatter(blocks)
             select = self._bind_search(
                 "group_filter", 128, w.model.analytic_collision, jobs, int(self.pages.triangles), self.predict
             )
@@ -343,6 +351,9 @@ class SearchPagesAlgo(_SearchKernels):
 
         broad = queue(scan=False)
         combined = queue(scan=True)
+        scatter = gpu.by_contact_count(self.pages.State[:, 2], bind_scatter,
+                                       queue_blocks, rows_per_block=32,
+                                       other=self.pages.control[:, 1], grid=w.contact_grid)
         if schedule is not None:
             forced = schedule.forced(passes, rebuild(True), broad, spatial=False)
             initial = (guard_tiles(True), publish(True))
@@ -350,7 +361,10 @@ class SearchPagesAlgo(_SearchKernels):
             refresh = rebuild(False)
             incremental = (check, schedule.incremental(guard, refresh))
             # Global CCD consumes the broad queue without the DAT geometry scan.
+            # The paged consumer stops before selection in both generations.
             self.broad_phase = {True: (*initial, *forced), False: (*incremental, broad)}
+            self.scatter_phase = {True: (*initial, schedule.stages["anchor"], scatter),
+                                  False: (*incremental, scatter)}
             schedule.page_grids = schedule.budget.page_grids(w)
             if schedule.page_grids is None:
                 update = (*incremental, combined)
@@ -363,10 +377,11 @@ class SearchPagesAlgo(_SearchKernels):
 
         # General DAT and analytic contacts can request arbitrary reset/scan
         # combinations. Mesh Hybrid DAT above has a fixed phase order.
-        self.broad_phase, calls = {}, {}
+        self.broad_phase, self.scatter_phase, calls = {}, {}, {}
         for force in (False, True):
             prefix = (guard_tiles(force), publish(force), *rebuild(force))
             self.broad_phase[force] = (*prefix, broad)
+            self.scatter_phase[force] = (*prefix, scatter)
             calls[force] = (*prefix, combined)
         return calls
 

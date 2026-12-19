@@ -149,3 +149,26 @@ def test_linesearch_multiworld():
     check_choices("integral")
     check_motion(False)
     check_motion(True)
+
+
+def test_endpoint_work_groups():
+    """Check every trial, including the ones after the accepted step."""
+    from unittest.mock import patch
+
+    from enjade.solver._schedule.policy import MeshBudget
+
+    def evaluate(share):
+        model = cloth(5, height=0.001, pinned=False)
+        model.contact.capacity = 256
+        cfg = SimulationCfg(dt=1 / 120, sweeps=1, solver=SolverSettings(inner=5, linesearch=True))
+        with patch.object(MeshBudget, "share", share):
+            sim = Simulation(model, cfg=cfg)
+            sim.step()
+        search = sim._solvers[0].linesearch
+        # One vector block followed by one ground-plane block for 25 vertices.
+        work = search.work.numpy()[:2]
+        assert np.isfinite(work).all()
+        assert np.any(work[1, :9] != 0) and work[1, 9] == 0
+        return work
+
+    np.testing.assert_array_equal(evaluate(128), evaluate(512))

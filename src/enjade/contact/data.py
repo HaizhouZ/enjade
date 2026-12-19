@@ -81,6 +81,7 @@ class SearchData(Generic[TensorValue]):
     control: TensorValue
     vertex_dirty: TensorValue
     node_dirty: TensorValue
+    point_motion: TensorValue
     search_motion: TensorValue
     cache_motion: TensorValue
     rebuild_stats: TensorValue
@@ -160,7 +161,7 @@ class ContactHistoryData(Generic[TensorValue]):
     rows: TensorValue
     births: TensorValue
     order_rank: TensorValue
-    numeric_slots: TensorValue
+    corner_masks: TensorValue
     numeric_counts: TensorValue
     order_work: TensorValue
     order_offsets: TensorValue
@@ -185,7 +186,7 @@ class ContactHistoryData(Generic[TensorValue]):
             seen=integers(capacity), free=integers(capacity), free_count=integers(),
             previous=integers(capacity), control=integers(4), rows=integers(capacity),
             births=integers(capacity), order_rank=integers(4 * capacity),
-            numeric_slots=integers(capacity + 1), numeric_counts=integers(vertices + 1),
+            corner_masks=integers(capacity), numeric_counts=integers(vertices + 1),
             # Sorting writes every temporary entry before its merge pass.
             order_work=gpu.empty(8 * capacity, dtype="int32", sparse=capacity >= 1 << 18),
             order_offsets=integers(2 * vertices),

@@ -77,7 +77,8 @@ class ContactRecoveryAlgo:
         def mesh_args():
             return (state.integers.as_cute(1), state.trial.as_cute(2), assembly.displacement.as_cute(2),
                     state.status.as_cute(1), history.rows.as_cute(1), history.state.as_cute(2),
-                    history.data.as_cute(2), contact.inputs.as_cute(2), contact.predictor.as_cute(2), contact.area_weight.as_cute(1), *body_args())
+                    history.data.as_cute(2), contact.inputs.as_cute(2), contact.predictor.as_cute(2), contact.area_weight.as_cute(1),
+                    *body_args(), recovery_jobs)
 
         def plane_args():
             assert plane.compliance is not None and plane.tangent_compliance is not None
@@ -91,6 +92,9 @@ class ContactRecoveryAlgo:
 
         calls = []
         if contact.mesh_contacts:
+            schedule = contact.search_pages.world.contact_schedule
+            limit = schedule.response_grid if schedule else max(8, 128 // state.status.shape[0])
+            recovery_jobs = min((history.rows.shape[1] + 127) // 128, limit)
             calls.append(gpu.BoundLaunch.from_arguments(native.mesh(dofs, analytic), mesh_args))
         if contact.plane_count:
             planes = native.planes(dofs, analytic) if fb_kernels is None else fb_kernels.planes
@@ -228,22 +232,20 @@ class ContactAlgo:
             self.area_jobs = max(1, min((w.cap + 127) // 128, (w.n + 127) // 128))
             self.area_call = bind("contact_area", self.area_jobs, options=())
         self.trial_pose = self.body.trial if w.model.bodies else self.body.anchor
-        self.birth_jobs = max((w.n + 127) // 128, min((w.cap + 127) // 128, max(1, 128 // worlds)))
-        self.jobs = max(1, self.birth_jobs)
-        self.jobs_limit = max(1, 128 // worlds)
-        self.history_jobs = max(1, min((w.cap + 127) // 128, 128 // worlds))
-        self.publish_jobs = min((w.cap + 127) // 128, max(1, 128 // worlds))
+        # Mesh worlds share a device budget. Other solvers still launch one
+        # batch across the world dimension and split their original grid.
+        limit = w.contact_schedule.response_grid if w.contact_schedule else max(1, 128 // worlds)
+        history_jobs = max(1, min((w.cap + 127) // 128, limit))
+        vertex_jobs = (w.n + 127) // 128
         if grid:
-            # Contact work is organized by four vertex contributions per
-            # VT or EE row. Vertex clears have exactly n entries.
-            rows = (grid + 3) // 4
-            self.jobs = min(rows, self.jobs)
-            self.birth_jobs = min(rows, self.birth_jobs)
-            self.publish_jobs = min(rows, self.publish_jobs)
-            self.jobs_limit = min(grid, self.jobs_limit)
-        clear_jobs = min(grid, (w.n + 127) // 128) if grid else self.jobs
+            # Four vertex contributions per contact. Clearing touches vertices.
+            publish_jobs = birth_jobs = min((grid + 3) // 4, history_jobs)
+            clear_jobs = min(grid, vertex_jobs)
+        else:
+            publish_jobs = history_jobs
+            clear_jobs = birth_jobs = max(vertex_jobs, history_jobs)
         clear = bind("clear_reset", clear_jobs, options=())
-        self.finish = bind("finish", self.jobs)
+        self.finish = bind("finish", birth_jobs)
         if self.plane_data.compliance is None or self.plane_data.tangent_compliance is None:
             raise ValueError("Plane response requires compliance buffers")
         if assembly.is_mpm:
@@ -257,13 +259,13 @@ class ContactAlgo:
         if self.mesh_contacts:
             def mesh(jobs):
                 return bind("evaluate_mesh", jobs, options=(dofs, analytic), module=response)
-            calls += (gpu.by_contact_count(self.integration.status, mesh, 128, grid=grid),)
+            calls += (gpu.by_contact_count(self.integration.status, mesh, limit, grid=grid),)
         self.response_calls = [calls, calls]
         self.refresh_calls = [
-            (clear, gpu.by_contact_count(self.history.control, lambda jobs: bind("persistent_geometry", jobs, first), self.history_jobs, grid=grid),
-             bind("response_geometry", self.jobs_limit, first),
-             publish("response_publish_fused", self.publish_jobs, first), retire,
-             publish("response_birth", self.birth_jobs, first))
+            (clear, gpu.by_contact_count(self.history.control, lambda jobs: bind("persistent_geometry", jobs, first), history_jobs, grid=grid),
+             bind("response_geometry", limit, first),
+             publish("response_publish_fused", publish_jobs, first), retire,
+             publish("response_birth", birth_jobs, first))
             for first in (0, 1)
         ]
 

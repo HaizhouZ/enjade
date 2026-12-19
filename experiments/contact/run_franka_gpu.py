@@ -42,7 +42,7 @@ HASHES = {
 }
 
 
-def setup_joint_dat_workspace(max_frames=1260, *, audit_contact_queues=False, outer_speed=None, inner_rtol=None, diagnostic_hz=None, worlds=1, execution="serial", point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None,
+def setup_joint_dat_workspace(max_frames=1260, *, pcg_radius=0, audit_contact_queues=False, outer_speed=None, inner_rtol=None, diagnostic_hz=None, worlds=1, execution="serial", point_dat=False, coarse_modes=0, pd_cloth=False, clearance_case=None,
                               hybrid_dat_coordinates=None, record_dat_stats=False, cloth_only_fb_offset=False,
                               joint_solver="maximal_jacobi", jacobi_sweeps=0, final_ubt=False, global_ccd=False, match_ccd_scene=False, inner=10, libuipc_grasp=False, along_hem=False, cross_hem=False, load_feedback=False, soft_pad=False, contact_form="fb", freeze_friction_limit=None, linesearch_method="endpoint", soft_contact_width=None):
     for name, checksum in HASHES.items():
@@ -117,7 +117,7 @@ def setup_joint_dat_workspace(max_frames=1260, *, audit_contact_queues=False, ou
     meta["cache_capacity"] = 524288
     comparison = SolverComparison(global_ccd=global_ccd, hybrid_joint_solver=joint_solver,
                                   hybrid_ubt_jacobi_sweeps=jacobi_sweeps, hybrid_final_ubt=final_ubt)
-    options = dict(inner=inner, audit_contact_queues=audit_contact_queues,
+    options = dict(inner=inner, pcg_radius=pcg_radius, audit_contact_queues=audit_contact_queues,
                    outer_speed=outer_speed, inner_rtol=inner_rtol, linesearch_method=linesearch_method, coarse_modes=coarse_modes, pd_cloth=pd_cloth,
                    record_dat_stats=record_dat_stats, cloth_only_fb_offset=cloth_only_fb_offset,
                    comparison=comparison)
@@ -420,7 +420,7 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
         (out / "report.json").write_text(json.dumps(report, indent=2))
 
 
-def benchmark_fold(out, worlds, execution, joint_solver, *, audit_contact_queues=False, outer_speed=None, inner_rtol=None):
+def benchmark_fold(out, worlds, execution, joint_solver, *, inner=10, audit_contact_queues=False, outer_speed=None, inner_rtol=None, pcg_radius=0):
     from functools import lru_cache
     from maximal_scalar.supported_grasp import TiltedGrasp
     from enjade.model.trajectory import IndependentJointTrajectories
@@ -429,7 +429,7 @@ def benchmark_fold(out, worlds, execution, joint_solver, *, audit_contact_queues
     out.mkdir(parents=True, exist_ok=False)
     model, meta, targets, sim, _, _, first = setup_joint_dat_workspace(
         worlds=worlds, execution=execution, joint_solver=joint_solver, point_dat=True, hybrid_dat_coordinates="unit",
-        audit_contact_queues=audit_contact_queues, outer_speed=outer_speed, inner_rtol=inner_rtol,
+        inner=inner, pcg_radius=pcg_radius, audit_contact_queues=audit_contact_queues, outer_speed=outer_speed, inner_rtol=inner_rtol,
         cloth_only_fb_offset=True, record_dat_stats=True)
     meta.update(folds=1, frames=600, start_frame=0, duration=600 * sim.dt,
                 outer=sim.sweeps, inner=sim.pcg_options.inner,
