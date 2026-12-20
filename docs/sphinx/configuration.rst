@@ -54,10 +54,37 @@ after switching between rigid and affine coordinates.
   fraction, preserving its direction. Set ``cloth_final_lp="component"`` in
   ``SolverSettings`` to scale X, Y and Z independently. This choice affects
   only the final cloth update and works with both unit and mm coordinates.
-  Check the selected method with ``sim.dat_report()`` after a step.
+  Automatic selection runs separately for each world. Check
+  ``sim.effective_pcg_options[i].hybrid_dat_coordinates`` for world ``i``.
+  Use ``sim.dat_report(i)`` for Hybrid DAT or global CCD diagnostics.
+  Local DAT has no such report.
   For a robot with body-to-body joints interacting with a deformable
   mesh, see :py:meth:`enjade.SolverSettings.mesh_hybrid`.
 
+
+Use ``sim.replace_world(i, model, positions, velocities)`` to replace a single
+environment. Pass ``None`` for both state arrays to start from the model's
+initial state. Other environments keep their current trajectories. A successful
+replacement invalidates the old graph. After advancing time, use ``sim.step()``
+to continue and ``sim.enable_graph()`` to recapture single steps. A failed
+replacement leaves the previous run usable.
+
+Replacement collects any pending device result. When worlds have advanced by
+different numbers of frames, use the current run to advance the lagging worlds
+to the same frame before replacing one. A failed step requires ``reset()``.
+Call ``reset()`` after ``world.update_material(...)`` to rebuild material
+data before stepping or recording a new graph.
+
+A world retains its joint commands, rigid external forces and kinematic
+targets when solver settings change. Supply each goal through
+``world.set_body_target()`` as a translation and a scalar-first quaternion.
+Switching rigid coordinates converts the goal to the new solver layout.
+Resetting or replacing that world restores its initial commands.
+
+An online contact edit must satisfy the same contact-width constraints
+as a new model. Global CCD records the radius by value. Change the
+radius through world replacement or switch back to DAT before editing it.
+The cloth-only FB variant requires a radius of 0.5 mm.
 
 Use ``log_startup=True`` in ``SimulationCfg`` to log the environment count,
 time step and solver budgets. See :doc:`viewer` to start Viser from the
@@ -82,6 +109,9 @@ Both are off by default.
 * ``coarse_modes`` adds a global correction before each PCG solve. Choose at
   most as many modes as there are free cloth vertices. With 64 modes the
   correction solves a dense 192-by-192 system per environment and iteration.
+  ``sim.set_coarse_correction(False)`` suspends the correction across world
+  replacements and budget edits. Changing the number of modes or resetting
+  the simulation restores the configured setting.
 
 Choose a contact law
 --------------------

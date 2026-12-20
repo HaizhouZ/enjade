@@ -12,6 +12,7 @@ import numpy as np
 import cuda.bindings.driver as cuda
 
 
+from enjade.common.state import Lifetime
 from enjade.aot.dispatch import programs
 from enjade.common.runtime import Tensor, host_array
 from enjade.model.body_model import BodyModel
@@ -210,7 +211,7 @@ class ContactSettings:
 ModelTensor = TypeVar("ModelTensor")
 
 
-class ModelData(MeshGeometryData[ModelTensor], Generic[ModelTensor]):
+class ModelData(MeshGeometryData[ModelTensor], Generic[ModelTensor], lifetime=Lifetime.WORLD):
     collision_thickness: np.ndarray | Tensor
     particle_mass: np.ndarray | Tensor
     particle_flags: np.ndarray | Tensor
@@ -931,6 +932,13 @@ class Model:
             memo[id(self.mpm)] = self.mpm
         return copy.deepcopy(self, memo)
 
+    def validate_contact(self, contact: ContactSettings):
+        """Validate a candidate against the same bodies used to pack device inputs."""
+        contact.validate()
+        radius = np.float32(contact.radius)
+        if any(np.float32(b.soft_contact_width) > radius for b in self.bodies):
+            raise ValueError("soft_contact_width exceeds the contact radius")
+
     def validate(self):
         from enjade.common import runtime as gpu
         from enjade.model.mesh import (
@@ -943,7 +951,7 @@ class Model:
         n = len(self.rest)
         if not n and not self.bodies:
             raise ValueError("Expected at least one vertex or body")
-        self.contact.validate()
+        self.validate_contact(self.contact)
         _ = self.units_per_meter
         for body in self.bodies:
             body.validate()

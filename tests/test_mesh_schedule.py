@@ -95,6 +95,36 @@ def test_adaptive_combined_and_budget_rebind(joint):
     np.testing.assert_array_equal(run_steps(True), run_steps(False))
 
 
+@pytest.mark.parametrize("joint", [False, True])
+def test_short_budgets_keep_one_terminal_search(joint):
+    sim = make(n=1, joint=joint, inner_rtol=1e-4, outer_speed=0.01, audit_contact_queues=True)
+    run = sim.capture_run(record=6)
+    for frames, sweeps in enumerate((1, 2, 5), start=1):
+        run.set_iteration_budget(outer=sweeps, inner=10)
+        assert not run.launch(2).result()["error"]
+        (report,) = sim.execution_report()
+        assert report["terminal"]["checks"] == report["anchor"]["checks"] == 2 * frames
+        if sweeps <= 2:
+            assert report["outer"]["calls"] == 0
+            assert report["inner"]["calls"] == (2 if sweeps == 1 else 6)
+        else:
+            assert report["outer"]["calls"] == 2
+            assert 10 <= report["inner"]["calls"] <= 16
+
+
+def test_acceptance_rebind_keeps_assembly_plan():
+    sim = make(n=1)
+    run = sim.capture_run(record=3)
+    (owner,) = sim._solvers
+    plan = owner.assembly_plan
+    original = owner.final_accept
+    for ccd in (False, True, False):
+        run.set_global_ccd(ccd)
+        assert (owner.final_accept is original) == (not ccd)
+        assert owner.assembly_plan is plan
+        assert not run.launch(1).result()["error"]
+
+
 def test_single_step_uses_the_same_graph_and_reacquires_coverage():
     sim = make(n=1, audit_contact_queues=True)
     sim.enable_graph()
@@ -637,3 +667,377 @@ def test_step_reads_all_status_rows_and_rejects_failure(monkeypatch):
         sim.step()
     assert reads == [(3, 3)]
     assert sim.failed and sim.time == sim.dt
+
+
+@pytest.mark.parametrize("kind", ["dynamic", "no_self_contact"])
+@pytest.mark.parametrize("index", [0, 1])
+def test_mixed_auto_matches_single_world(kind, index):
+    from solver_helpers import box
+
+    sheet = cloth(5)
+    other = sheet.with_bodies([box()]) if kind == "dynamic" else sheet.clone()
+    if kind == "no_self_contact":
+        other.contact.self_contact = False
+    sheet.contact.capacity = other.contact.capacity = 512
+
+    def replay_positions(sim):
+        run = sim.capture_run(record=3)
+        assert not run.launch(3).result()["error"]
+        return [r.positions.numpy() for r in run.records]
+
+    sim = Simulation(sheet, num_envs=2, cache_capacity=1024)
+    sim.replace_world(index, other, None, None)
+    options = sim.effective_pcg_options
+    assert options[index].hybrid_dat_coordinates is None
+    assert options[1 - index].hybrid_dat_coordinates == "unit"
+    assert sim.dat_report(1 - index)
+    with pytest.raises(ValueError, match="hybrid DAT"):
+        sim.dat_report(index)
+    actual = replay_positions(sim)
+    for i, model in ((index, other), (1 - index, sheet)):
+        expected, = replay_positions(Simulation(model, cache_capacity=1024))
+        np.testing.assert_array_equal(actual[i], expected)
+
+
+def test_failed_world_rebuild_preserves_replay(monkeypatch):
+    from enjade.solver._schedule.execution import Execution
+
+    sim = make()
+    run = sim.capture_run(record=4)
+    assert not run.launch(2).result()["error"]
+    worlds, solvers, batches = tuple(sim.worlds), tuple(sim._solvers), tuple(sim.runtime_batches)
+    stats = sim.preparation.statistics.copy()
+    bind = Execution.bind
+
+    def fail_after_binding(self, owner, world):
+        bind(self, owner, world)
+        if world not in worlds:
+            raise RuntimeError("injected late failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Execution, "bind", fail_after_binding)
+        with pytest.raises(RuntimeError, match="injected late failure"):
+            sim.replace_world(0, cloth(6), None, None)
+    assert tuple(sim.worlds) == worlds
+    assert tuple(sim._solvers) == solvers
+    assert tuple(sim.runtime_batches) == batches
+    assert sim.preparation.statistics == stats
+    assert not run.launch(2).result()["error"]
+    reference = make().capture_run(record=4)
+    assert not reference.launch(4).result()["error"]
+    for actual, expected in zip(run.records, reference.records, strict=True):
+        np.testing.assert_array_equal(actual.positions.numpy(), expected.positions.numpy())
+    # The run already advanced time. Continue through the step API after replacement.
+    sim.replace_world(0, cloth(6), None, None)
+    assert sim.worlds[0].n == 36 and sim.worlds[1] is worlds[1]
+    sim.enable_graph()
+    sim.step()
+
+
+@pytest.mark.parametrize("sweeps", [3, 4, 5])
+def test_first_response_runs_once_in_fixed_graph(sweeps):
+    from enjade.common import runtime as gpu
+
+    sim = make(n=1)
+    sim.sweeps = sweeps
+    contact = sim._solvers[0].contact
+    seen = gpu.zeros(3, dtype=gpu.int32)
+
+    def first():
+        seen[1:2].copy_(seen[:1])
+        seen[:1].fill_(1)
+
+    def regular():
+        seen[2:].copy_(seen[:1])
+
+    for i, marker in enumerate((regular, first)):
+        contact.response_calls[i] += (marker,)
+    sim.enable_graph()
+    sim.step()
+    np.testing.assert_array_equal(seen.numpy(), [1, 0, 1])
+
+
+def test_mixed_auto_keeps_world_indices_on_recapture():
+    other = cloth(5)
+    other.contact.self_contact = False
+    sim = make()
+    sim.replace_world(0, other, None, None)
+    run = sim.capture_run(record=3)
+    assert not run.launch(1).result()["error"]
+    run.set_global_ccd(True)
+    assert all("CCD" in sim.dat_report(i)["dat_solver"] for i in range(2))
+    assert not run.launch(1).result()["error"]
+    run.set_global_ccd(False)
+    run.set_iteration_budget(outer=4, inner=7)
+    with pytest.raises(ValueError, match="hybrid DAT"):
+        sim.dat_report(0)
+    assert sim.dat_report(1)["cloth_final_lp"] == "scalar"
+    options = sim.effective_pcg_options
+    assert [(o.hybrid_dat_coordinates, o.inner) for o in options] == [(None, 7), ("unit", 7)]
+    assert not run.launch(1).result()["error"]
+
+
+def test_failed_mpm_replacement_preserves_embedding(monkeypatch):
+    from enjade import Model
+    from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+    from enjade.solver._schedule.execution import Execution
+
+    settings = MPMSettings(nodes=8, spacing=0.1, gravity=(0, 0, 0), sweeps=2, boundary=1)
+    particles = MPMAlgo([[0.35, 0.35, 0.35]], [0.001], material=MPMLiquid(), settings=settings)
+    model = Model.mesh([], mpm=particles)
+    cfg = SimulationCfg(dt=settings.dt, gravity=settings.gravity, sweeps=settings.sweeps,
+                        solver=SolverSettings(residual_forwarding=False))
+    sim = Simulation(model, cfg=cfg)
+    original = particles.embedding_state.positions
+
+    def fail(*args):
+        raise RuntimeError("injected MPM failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Execution, "bind", fail)
+        with pytest.raises(RuntimeError, match="injected MPM failure"):
+            sim.replace_world(0, model, None, None)
+    assert particles.embedding_state.positions is original
+    sim.step()
+
+
+@pytest.mark.parametrize("affine", [False, True])
+def test_replacement_preserves_other_rigid_world(affine):
+    from solver_helpers import box
+
+    def setup():
+        sheet = cloth(5)
+        model = _articulated(sheet) if affine else sheet.with_bodies([box(angular=(0.1, 0.2, 0))])
+        model.contact.capacity = 1024
+        options = SolverSettings.mesh_hybrid() if affine else SolverSettings()
+        return Simulation(model, num_envs=2, cfg=SimulationCfg(sweeps=4, solver=options))
+
+    sim = setup()
+    peer = sim.worlds[1]
+    retained = sim._solvers[1]
+    for _ in range(2):
+        sim.step()
+    fields = ["body_pose", "body_velocity", "body_force", "body_target"]
+    if affine:
+        fields += ["joint_control", "joint_state", "joint_multiplier", "joint_error"]
+    else:
+        fields += ["body_rotation_rate"]
+    saved = {name: getattr(peer, name).numpy().copy() for name in fields}
+    sim.replace_world(0, sim.worlds[0].model, None, None)
+    assert sim.worlds[1] is peer
+    assert sim._solvers[1] is retained
+    for name in fields:
+        np.testing.assert_array_equal(getattr(peer, name).numpy(), saved[name], err_msg=name)
+    sim.step()
+    reference = setup()
+    for _ in range(3):
+        reference.step()
+    np.testing.assert_array_equal(peer.body_pose.numpy(), reference.worlds[1].body_pose.numpy())
+    np.testing.assert_array_equal(peer.positions(), reference.worlds[1].positions())
+
+
+def test_replacement_releases_unused_material_plans():
+    sim = make()
+    kept = sim.runtime_batches[0].local_data.plan
+    for n in (4, 5, 6):
+        sim.replace_world(1, cloth(n), None, None)
+        assert sim.runtime_batches[0].local_data.plan is kept
+        assert len(sim.preparation.compact_plans) == 2
+
+
+def test_replace_preserves_live_adaptive_counters():
+    sim = make(inner_rtol=1e-4, outer_speed=0.01, audit_contact_queues=True)
+    sim.enable_graph()
+    sim.step()
+    sim.step()
+    before = sim.execution_report()
+    peer = sim._solvers[0]
+    sim.replace_world(1, cloth(5), None, None)
+    after = sim.execution_report()
+    assert sim._solvers[0] is peer
+    assert after[0] == before[0]
+    assert after[1]["outer"]["calls"] == 0
+    sim.step()
+    first, second = sim.execution_report()
+    assert first["outer"]["calls"] == 3 and second["outer"]["calls"] == 1
+    _assert_candidates(first)
+    _assert_candidates(second)
+
+
+def test_replace_preserves_ccd_switch_and_restore():
+    sim = make()
+    run = sim.capture_run()
+    run.set_global_ccd(True)
+    sim.replace_world(1, cloth(5), None, None)
+    with pytest.raises(RuntimeError, match="invalidated"):
+        run.launch(1)
+    assert all("CCD" in sim.dat_report(i)["dat_solver"] for i in range(2))
+    next_run = sim.capture_run()
+    next_run.set_global_ccd(False)
+    assert all(sim.dat_report(i)["cloth_final_lp"] == "scalar" for i in range(2))
+    assert not next_run.launch(2).result()["error"]
+
+
+def test_failed_ccd_rebind_keeps_each_world_report_and_capture():
+    from solver_helpers import box
+
+    sim = make()
+    sim.replace_world(1, cloth(5).with_bodies([box()]), None, None)
+    run = sim.capture_run()
+    previous = [(s.accept, s.final_accept) for s in sim._solvers]
+    with pytest.raises(ValueError, match="maximal-coordinate"):
+        run.set_global_ccd(True)
+    assert not sim._using_ccd
+    assert [(s.accept, s.final_accept) for s in sim._solvers] == previous
+    assert sim.dat_report(0)["cloth_final_lp"] == "scalar"
+    with pytest.raises(ValueError, match="hybrid DAT"):
+        sim.dat_report(1)
+    assert not run.launch(2).result()["error"]
+
+
+def test_replacement_retains_unmodified_material_templates():
+    sim = make(pd_cloth=True)
+    sim.replace_world(1, cloth(6), None, None)
+    for batch in sim.runtime_batches:
+        assert np.any(batch.local_data.plan.elements.numpy()[:, 6] & 4)
+    sim.solver_options.pd_cloth = False
+    assert sim.preparation.statistics["compact-plan"] == 2
+    for batch in sim.runtime_batches:
+        assert not np.any(batch.local_data.plan.elements.numpy()[:, 6] & 4)
+
+
+def test_material_changes_require_rebuild_on_every_execution_path():
+    sim = make()
+    peer = sim.worlds[1]
+    peer.update_material(tri_materials=peer.model.data.tri_materials, stiffness_scale=8)
+    sim.replace_world(0, cloth(6), None, None)
+    for attempt in (sim.step, sim.capture_run, sim.enable_graph):
+        with pytest.raises(RuntimeError, match="material"):
+            attempt()
+    assert sim.device_run is sim.graph is None
+    sim.reset()
+    assert not sim.capture_run().launch(1).result()["error"]
+
+
+def test_replacement_keeps_coarse_switch_consistent(monkeypatch):
+    sim = make(coarse_modes=5)
+    run = sim.capture_run()
+    sim.set_coarse_correction(False)
+    with monkeypatch.context() as patch:
+        def fail():
+            raise RuntimeError("injected capture failure")
+
+        patch.setattr(run, "_capture_frames", fail)
+        with pytest.raises(RuntimeError, match="injected"):
+            sim.set_coarse_correction(True)
+    assert all(s.pcg.solve == s.pcg._solve for s in sim._solvers)
+    assert not run.launch(1).result()["error"]
+    sim.replace_world(1, cloth(6), None, None)
+    assert all(s.pcg.solve == s.pcg._solve for s in sim._solvers)
+    sim.set_coarse_correction(True)
+    assert all(s.pcg.solve == s.pcg.coarse.solve for s in sim._solvers)
+    sim.step()
+
+
+def test_failed_reset_preserves_active_run(monkeypatch):
+    from enjade.solver._schedule.execution import Execution
+
+    sim = make()
+    run = sim.capture_run(record=3)
+    run.launch(2)
+    old = tuple(sim.worlds)
+
+    def fail(*args):
+        raise RuntimeError("injected reset failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Execution, "bind", fail)
+        with pytest.raises(RuntimeError, match="injected reset failure"):
+            sim.reset()
+    assert sim.device_run is run
+    assert tuple(sim.worlds) == old
+    assert run.launch(1).result()["completed"] == 3
+    reference = make().capture_run(record=3)
+    assert not reference.launch(3).result()["error"]
+    for actual, expected in zip(run.records, reference.records, strict=True):
+        np.testing.assert_array_equal(actual.positions.numpy(), expected.positions.numpy())
+
+
+def test_live_graph_configuration_and_stream_handoff():
+    from enjade.common import runtime as gpu
+
+    sim = make(coarse_modes=5)
+    sim.set_coarse_correction(False)
+    sim.solver_options.inner = 9
+    assert all(s.pcg.solve == s.pcg._solve for s in sim._solvers)
+    sim.enable_graph()
+    run = sim.capture_run()
+    assert sim.graph is None
+    for toggle in (sim.set_coarse_correction, run.set_global_ccd):
+        with pytest.raises(ValueError, match="boolean"):
+            toggle("False")
+    producer = gpu.Stream()
+    with gpu.stream(producer):
+        sim.set_coarse_correction(True)
+        run.set_iteration_budget(outer=4, inner=6)
+        run.set_global_ccd(True)
+    assert run.previous_stream is producer
+    assert all(opt.inner == 6 for opt in sim._execution.settings.values())
+    assert not run.launch(2).result()["error"]
+
+
+def test_rebind_failure_keeps_original_budget_and_stream(monkeypatch):
+    from enjade.common import runtime as gpu
+
+    sim = make()
+    run = sim.capture_run()
+    previous = run.previous_stream
+
+    def fail():
+        raise RuntimeError("injected budget failure")
+
+    with monkeypatch.context() as patch, gpu.stream(gpu.Stream()):
+        patch.setattr(run, "_capture_frames", fail)
+        with pytest.raises(RuntimeError, match="injected"):
+            run.set_iteration_budget(outer=4, inner=6)
+    assert run.previous_stream is previous
+    assert (sim.sweeps, sim.solver_options.inner) == (5, 10)
+    assert all(s.pcg.inner == 10 for s in sim._solvers)
+    assert not run.launch(1).result()["error"]
+
+
+def test_masked_reset_rebuilds_live_mesh_contacts_and_keeps_peer():
+    model, q, split = _grid_layers()
+    sim = _audited_grid(model, cache_slack=0.001)
+    run = sim.capture_run()
+    sheet, peer = sim.worlds
+    moved = q.copy()
+    moved[split:, 2] = 0.2011
+    closing = np.zeros_like(q)
+    closing[split:, 2] = -0.04
+    for world in sim.worlds:
+        world.set_kinematics(moved, closing)
+    assert not run.launch(1).result()["error"]
+    expected = sheet.positions()
+    count = len(sheet.contact_snapshot()["ids"])
+    assert count > 0
+    other_positions = peer.positions()
+    other_contacts = peer.contact_snapshot()
+    done = run.reset_mask
+    done.copy_([True, False])
+    for _ in range(2):
+        status = run.reset(mask=done).result()
+        assert [w["completed"] for w in status["worlds"]] == [0, 1]
+        assert not sheet.contact_history.control.numpy().any()
+        assert sheet.contact_history.free_count.item() == sheet.cap
+        assert not len(sheet.contact_snapshot()["ids"])
+        np.testing.assert_array_equal(sheet.positions(), q)
+        sheet.set_kinematics(moved, closing)
+        assert not run.launch([1, 0]).result()["error"]
+        assert len(sheet.contact_snapshot()["ids"]) == count
+        np.testing.assert_allclose(sheet.positions(), expected, atol=1e-6, rtol=0)
+        np.testing.assert_array_equal(peer.positions(), other_positions)
+        for name, values in peer.contact_snapshot().items():
+            np.testing.assert_array_equal(values, other_contacts[name])
+        for report in sim.execution_report():
+            _assert_candidates(report)

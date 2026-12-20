@@ -92,12 +92,11 @@ class SolverBudgetTests(unittest.TestCase):
     def test_mpm_effective_settings(self):
         def make_sim(mpm_flags):
             sim = Simulation.__new__(Simulation)
-            sim.graph, sim.time, sim.pcg_options, sim.device_run = None, 0, None, None
+            sim.time, sim.pcg_options, sim._capture = 0, None, None
             sim.worlds = [
-                SimpleNamespace(model=SimpleNamespace(mpm=object() if flag else None)) for flag in mpm_flags
+                SimpleNamespace(model=SimpleNamespace(mpm=object() if flag else None, soft_vertex_count=0)) for flag in mpm_flags
             ]
             sim.runtime_batches = []
-            sim._wait_for_device_run = lambda: None
 
             def rebuild():
                 sim._solvers = [
@@ -130,8 +129,7 @@ def simulation(models, options):
     sim = Simulation.__new__(Simulation)
     sim.worlds = [SimpleNamespace(model=m) for m in models]
     sim.pcg_options = options
-    sim.device_run = object()
-    sim.graph = None
+    sim._capture = object()
     sim.time = 0
     sim.length_unit = "m"
     sim.runtime_batches = []

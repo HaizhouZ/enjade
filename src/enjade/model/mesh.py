@@ -9,6 +9,7 @@ import numpy as np
 import cuda.bindings.driver as cuda
 
 
+from enjade.common.state import Lifetime, StateRecord
 from enjade.aot.dispatch import programs
 from enjade.common import prepare as device
 from enjade.common import runtime as gpu
@@ -38,7 +39,7 @@ class SurfaceTopologyAlgo:
 MeshTensor = TypeVar("MeshTensor")
 
 
-class MeshGeometryData(Generic[MeshTensor]):
+class MeshGeometryData(StateRecord, Generic[MeshTensor], lifetime=Lifetime.WORLD):
     tri_indices: MeshTensor
     tet_indices: MeshTensor
     tri_poses: MeshTensor

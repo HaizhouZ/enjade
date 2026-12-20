@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
+from enjade.common.state import BindingOwner
 from enjade.solver.data import PcgWorkspaceData
-
 
 if TYPE_CHECKING:
     from enjade.solver.data import AssemblyData
@@ -77,7 +77,7 @@ def _mesh_launch(data, nodes, concurrent_batches):
     return blocks, cache_size(resident, limit), packed
 
 
-class PCGAlgo:
+class PCGAlgo(BindingOwner):
     coarse: ClothGalerkin
     assembly: AssemblyData[gpu.Tensor]
     solve: Callable[[], None]
@@ -91,6 +91,10 @@ class PCGAlgo:
     inner: int
     residual_forwarding: bool
     blocks: int
+
+    def validate_bindings(self) -> None:
+        if self.inner < 1 or not callable(self.solve):
+            raise RuntimeError("Invalid PCG binding")
 
     def __init__(self, assembly, inner=0, *, residual_forwarding=True, concurrent_batches=1, pcg_radius=0, pcg_neighbors=6):
         data = self.assembly = assembly
@@ -158,19 +162,18 @@ class PCGAlgo:
             kernels = programs().solver.pcg
             sms = gpu.device_properties(self.workspace.residual.device).multi_processor_count
             large = self.blocks > 2 * sms
+            kernel: Callable[..., None]
             if self.multihop is not None:
                 slots = self.multihop.cache_slots(self.blocks, sms)
-                solve = kernels.multihop
-                if self._exit is not None:
-                    solve = kernels.adaptive_hop_large if large else kernels.adaptive_hop
-                kernel = solve(self._width, slots, self.multihop.width)
+                hop = (kernels.multihop if self._exit is None else
+                       kernels.adaptive_hop_large if large else kernels.adaptive_hop)
+                kernel = hop(self._width, slots, self.multihop.width)
             elif self._packed_cache:
-                solve = kernels.adaptive_packed if self._exit is not None else kernels.packed
-                kernel = solve(self._width, self.blocks)
+                packed = kernels.adaptive_packed if self._exit is not None else kernels.packed
+                kernel = packed(self._width, self.blocks)
             else:
-                solve = kernels.pcg
-                if self._exit is not None:
-                    solve = kernels.adaptive_large if large else kernels.adaptive
+                solve = (kernels.pcg if self._exit is None else
+                         kernels.adaptive_large if large else kernels.adaptive)
                 kernel = solve(self._width)
             self._submit_solve = gpu.BoundLaunch.from_arguments(kernel, self._solve_arguments)
         if self.multihop is not None:
@@ -180,7 +183,7 @@ class PCGAlgo:
     def _solve_arguments(self):
         basis = self.assembly.body_basis if self._width == 12 else None
         direction = self.assembly.body_direction if self._width == 12 else None
-        args = (
+        args: tuple = (
             self.assembly.bounds.as_cute(0),
             self.assembly.rhs.as_cute(0),
             self.history.as_cute(2),

@@ -188,3 +188,17 @@ def test_rigid_geometry_cache():
     bodies = [solver.body_transition.data for solver in changed.solvers]
     assert bodies[0].points is not bodies[1].points
     np.testing.assert_array_equal(bodies[1].points.numpy()[:, :, 0], changed.worlds[1].model.bodies[0].points)
+
+
+def test_rigid_cache_only_keeps_live_geometry():
+    sim = Simulation(model(), num_envs=2)
+    peer = sim.runtime_batches[0].rigid_data.points
+    for i in range(5):
+        sim.replace_world(1, model(1.05 + 0.01 * i), None, None)
+        assert sim.runtime_batches[0].rigid_data.points is peer
+        cached = {id(p) for entries in sim.rigid_geometry_cache.values() for _, p, _ in entries}
+        assert cached == {id(batch.rigid_data.points) for batch in sim.runtime_batches}
+        assert all(b.rigid_geometry_cache is sim.rigid_geometry_cache for b in sim.runtime_batches)
+    sim.replace_world(1, cloth(5), None, None)
+    assert sum(map(len, sim.rigid_geometry_cache.values())) == 1
+    sim.step()

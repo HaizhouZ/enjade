@@ -38,7 +38,8 @@ class RigidBodySystemAlgo:
         self.data.mode = gpu.tensor(
             [mode_ids[body.mode] for body in model.bodies], dtype=gpu.int32
         )
-        self.data.force = gpu.zeros((self.worlds, self.count, 3), dtype="float32")
+        self.data.force = (batch.worlds[0].body_force.view(1, self.count, 3)
+                           if self.worlds == 1 else gpu.stack([w.body_force for w in batch.worlds]))
         self.allocate_surface()
         del self.rigid_geometry_cache
 
@@ -113,7 +114,7 @@ class RigidBodySystemAlgo:
         for index, world in enumerate(self.world_models):
             world.body_dofs = self.body_dofs
             world.body_pose = self.data.committed[index]
-            world.body_target = self.data.target[index]
+            world._bind_body_target(self.data.target[index])
             world.body_trial = self.data.trial[index]
             world.body_anchor = self.data.anchor[index]
             world.body_force = self.data.force[index]

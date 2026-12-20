@@ -8,10 +8,11 @@ from functools import lru_cache
 
 import numpy as np
 
-from enjade.aot.dispatch import programs
 from enjade.aot.library import load_runtime
 from enjade.common import runtime as gpu
+from enjade.common.state import BindingOwner
 
+from ..settings import world_settings
 from .policy import MeshBudget
 
 
@@ -75,65 +76,77 @@ _COUNTERS = np.dtype(
 
 def _counter_views(row):
     fields = {}
-    for name, (field, offset) in _COUNTERS.fields.items():
+    assert _COUNTERS.fields is not None
+    for name, definition in _COUNTERS.fields.items():
+        field, offset = definition[:2]
+        assert field.subdtype is not None
         dtype, shape = field.subdtype
         fields[name] = row[offset : offset + field.itemsize].view(dtype.name).view(shape)
     return fields
 
 
-class Execution:
-    def __init__(self, simulation, options):
+def _mesh_schedule(world, options):
+    """Check search and early-exit eligibility against this world's resolved route."""
+    model = world.model
+    hybrid = options.hybrid_dat_coordinates is not None
+    ccd = options.comparison.global_ccd
+    eligible = not options.refinement and model.mpm is None
+    mesh = (eligible and (hybrid or ccd) and not model.analytic_collision
+            and world.has_mesh_contact_pairs())
+    if options.audit_contact_queues and not mesh:
+        raise ValueError("Queue audits require mesh Hybrid DAT or global CCD")
+    if options.inner_rtol or options.outer_speed:
+        analytic = (eligible and options.hybrid_dat_coordinates == "unit" and options.joint_dat
+                    and model.analytic_collision and not model.soft_vertex_count)
+        if (ccd or not (mesh or analytic) or options.coarse_modes or not options.residual_forwarding
+                or (model.bodies and not options.affine_bodies)):
+            raise ValueError(
+                "Adaptive exits require mesh or analytic rigid Hybrid DAT, RF-PCG and affine or soft DOFs"
+            )
+    return mesh
+
+
+class Execution(BindingOwner):
+    def validate_bindings(self) -> None:
+        if tuple(self.settings) != self.worlds or len(self.counters) != len(self.worlds):
+            raise RuntimeError("Execution settings and counters must follow world order")
+
+    def __init__(self, simulation, common, previous=None):
         from .search import MeshSearch
 
-        self.options = options
-        self.worlds = simulation.worlds
-        self.ready = False
-        self.counters = gpu.zeros((len(self.worlds), _COUNTERS.itemsize), dtype=gpu.int8)
+        self.worlds = tuple(simulation.worlds)
+        self.settings = {w: world_settings(w.model, common) for w in self.worlds}
+        self.pending = set()
+        self.counters = (previous.counters if previous is not None else
+                         gpu.zeros((len(self.worlds), _COUNTERS.itemsize), dtype=gpu.int8))
         self.stats = {}
         self.dt = simulation.dt
-        width = len(self.worlds) if simulation.batch_execution == "concurrent" else 1
-        budget = MeshBudget.device(gpu.device_properties(), width)
+        self.width = len(self.worlds) if simulation.batch_execution == "concurrent" else 1
+        budget = MeshBudget.device(gpu.device_properties(), self.width)
         for index, w in enumerate(self.worlds):
+            if previous is not None and w in previous.settings:
+                if w in previous.stats:
+                    self.stats[w] = previous.stats[w]
+                if w.contact_schedule and w in previous.pending:
+                    self.pending.add(w)
+                continue
+            options = self.settings[w]
             w.contact_grid = w.contact_schedule = None
-            mesh = (
-                (options.hybrid_dat_coordinates or options.comparison.global_ccd)
-                and not options.refinement
-                and not w.model.analytic_collision
-                and w.model.mpm is None
-                and w.has_mesh_contact_pairs()
-            )
-            if options.audit_contact_queues and not mesh:
-                raise ValueError("Queue audits require mesh Hybrid DAT or global CCD")
-            analytic = (
-                options.hybrid_dat_coordinates == "unit"
-                and options.joint_dat
-                and w.model.analytic_collision
-                and not options.refinement
-                and not options.comparison.global_ccd
-                and not w.model.soft_vertex_count
-                and w.model.mpm is None
-            )
-            if (options.inner_rtol or options.outer_speed) and (
-                not ((mesh and not options.comparison.global_ccd) or analytic)
-                or options.coarse_modes
-                or not options.residual_forwarding
-                or (w.model.bodies and not options.affine_bodies)
-            ):
-                raise ValueError(
-                    "Adaptive exits require mesh or analytic rigid Hybrid DAT, RF-PCG and affine or soft DOFs"
-                )
+            mesh = _mesh_schedule(w, options)
             if mesh or options.inner_rtol or options.outer_speed:
                 self.stats[w] = _counter_views(self.counters[index])
             if mesh:
+                self.pending.add(w)
                 w.contact_grid = budget.contact_grid(w)
                 w.contact_schedule = MeshSearch(options.audit_contact_queues, budget, self.stats[w], w.contact_grid)
 
     def bind(self, owner, w):
+        options = self.settings[w]
         if w.contact_schedule:
-            w.contact_schedule.validate(global_ccd=self.options.comparison.global_ccd)
-        if self.options.inner_rtol:
-            owner.pcg.configure_exit(self.options.inner_rtol, self.stats[w]["inner"])
-        if self.options.outer_speed:
+            w.contact_schedule.validate(global_ccd=options.comparison.global_ccd)
+        if options.inner_rtol:
+            owner.pcg.configure_exit(options.inner_rtol, self.stats[w]["inner"])
+        if options.outer_speed:
             record = self.stats[w]["outer"]
             radius = 0.0
             if w.model.bodies:
@@ -142,24 +155,27 @@ class Execution:
                     float(np.abs(np.asarray(body.points, dtype=np.float32)).sum(1).max(initial=0))
                     for body in w.model.bodies
                 )
-            owner.outer_exit = OuterExit(record, self.options.outer_speed * self.dt, radius)
+            owner.iterations.exit_test = OuterExit(record, options.outer_speed * self.dt, radius)
 
     def prepare(self):
-        if not self.ready:
+        if self.pending:
             from .search import prepare_tables
 
-            prepare_tables([w.contact_schedule for w in self.worlds if w.contact_schedule])
-            self.ready = True
+            prepare_tables([w.contact_schedule for w in self.worlds if w in self.pending])
+            self.pending.clear()
 
     def report(self):
         reports = []
         snapshot = self.counters.numpy().view(_COUNTERS).reshape(-1) if self.stats else None
         for index, w in enumerate(self.worlds):
+            options = self.settings[w]
             info = dict(grid=w.contact_grid)
             if w.contact_schedule:
+                assert snapshot is not None
                 info.update(w.contact_schedule.report(snapshot[index]))
-            for key, enabled in (("inner", self.options.inner_rtol), ("outer", self.options.outer_speed)):
+            for key, enabled in (("inner", options.inner_rtol), ("outer", options.outer_speed)):
                 if enabled:
+                    assert snapshot is not None
                     calls, updates, early = snapshot[index][key].tolist()
                     info[key] = dict(calls=calls, updates=updates, early=early)
             reports.append(info)
@@ -173,43 +189,20 @@ class OuterExit:
         self.maxima = gpu.empty(256, dtype=gpu.float32)
         self.check = runtime().vertex_schedule_exit_test
 
-    def __call__(self, o, budget):
-        if not gpu.is_current_stream_capturing():
-            raise RuntimeError("Outer exit needs enable_graph or capture_run")
-        o.begin_frame()
-        o.prepare_outer(1)
-        o.solve_outer()
-
-        def start(h):
-            programs().solver.run.fixed_sweeps(
-                self.count.cute_pointer, budget - 1, h, 0, gpu.current_stream().native_handle
-            )
-
-        with gpu.conditional(gpu.ConditionalMode.WHILE, o._sweep_stream, start) as repeat:
-            o.prepare_outer(0)
-            o._reset_predictor(False)
-            o.pcg.solve()
-            a = o.pcg.assembly
-
-            def decide(middle):
-                submit(
-                    self.check,
-                    o.pcg.soft_result.data_ptr(),
-                    3 * a.solver_soft,
-                    a.body_direction.data_ptr() if a.bodies else None,
-                    a.bodies,
-                    self.radius,
-                    self.maxima.data_ptr(),
-                    self.count.data_ptr(),
-                    self.stats.data_ptr(),
-                    budget,
-                    self.eps,
-                    repeat,
-                    middle,
-                )
-
-            with gpu.conditional(gpu.ConditionalMode.IF, o._prepare_stream, decide):
-                o.finish_outer()
-        # Exactly one terminal trial, multiplier recovery and combined spatial solve.
-        o.finish_outer(o.final_accept)
-        o.commit_frame()
+    def decide(self, pcg, budget, repeat, middle):
+        a = pcg.assembly
+        submit(
+            self.check,
+            pcg.soft_result.data_ptr(),
+            3 * a.solver_soft,
+            a.body_direction.data_ptr() if a.bodies else None,
+            a.bodies,
+            self.radius,
+            self.maxima.data_ptr(),
+            self.count.data_ptr(),
+            self.stats.data_ptr(),
+            budget,
+            self.eps,
+            repeat,
+            middle,
+        )

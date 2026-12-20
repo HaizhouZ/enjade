@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Bind contact, material and body dependencies once per solver."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+
+from enjade.common import runtime as gpu
+from enjade.model.data import TransitionPhase
+
+Stages = tuple[Callable[[], object], ...]
+
+
+def _run(stages):
+    for call in stages:
+        call()
+
+
+def _parallel(left: Stages, right: Stages) -> Stages:
+    if not left or not right:
+        return left + right
+    return (partial(gpu.independent, partial(_run, left), partial(_run, right)),)
+
+
+def _contacts(solver, first, overlap):
+    contact = solver.contact
+    if solver.dat.empty_refresh is not None:
+        geometry, publish = (solver.dat.empty_refresh,), ()
+    else:
+        geometry = contact.geometry_calls[first]
+        publish = contact.publication_calls[first]
+    if not overlap:
+        geometry += publish
+        publish = ()
+    geometry += solver.states[TransitionPhase.TRIAL_BIND]
+    if contact.mesh_contacts:
+        publish += solver.assembly.refresh
+    if contact.area_enabled:
+        publish += (contact.area_call,)
+    return geometry, publish
+
+
+def _responses(contact, first):
+    _run(contact.response_calls[first])
+
+
+def _matrix(assembly, parallel_body, responses):
+    # Prefix uses contact counts. References need the response corner masks.
+    prefix = (assembly.call_prefix,)
+    references = (assembly.call_columns, assembly.call_references) if assembly.dynamic_pattern else ()
+    stages = ()
+    if responses:
+        stages = _parallel(prefix, responses)
+        prefix = ()
+    if parallel_body is None:
+        stages += prefix
+        pending = references
+    else:
+        stages += _parallel((parallel_body.assemble_contact,), prefix + references)
+        pending = (parallel_body.reduce,)
+    material = (assembly.call_material,) if assembly.data.tasks else ()
+    stages += _parallel(pending, material)
+
+    # Soft and rigid kernels own disjoint rows. Publish after both writers.
+    soft = rigid = ()
+    if assembly.data.soft:
+        soft = (partial(assembly.call_contact, assembly.analytic_collision, assembly.initial_dt),)
+    if assembly.data.bodies:
+        rigid = (partial(assembly.call_body, assembly.analytic_collision),)
+    return stages + _parallel(soft, rigid) + (assembly.call_publish,)
+
+
+def _prepare(solver, contacts, parallel_body, overlap):
+    """Separate refresh work from loads that must run on every refinement."""
+    geometry, index = contacts
+    initialize = (solver.pcg.initialize,)
+    if parallel_body is not None:
+        affine = (solver.joint.prepare, parallel_body.call_bulk)
+        geometry = initialize + _parallel(affine, geometry)
+        initialize = ()
+    elif solver.joint is not None:
+        initialize += (solver.joint.prepare,)
+
+    if solver.refinement is not None:
+        return geometry + index, initialize + (solver.refinement.bulk,)
+    bulk = (solver.assembly.prepare_bulk,)
+    if overlap:
+        # Publication reads accepted geometry while material reads the trial.
+        return geometry + initialize + _parallel(index, bulk), ()
+    return geometry, initialize + index + bulk
+
+
+def _numeric(solver, serial_body, parallel_body, overlap):
+    """Bind serial body loads once and share the matrix tail across passes."""
+    assembly = solver.assembly
+    responses = tuple(partial(_responses, solver.contact, first) for first in (0, 1))
+    if overlap and serial_body is None:
+        return tuple(_matrix(assembly, parallel_body, (response,)) for response in responses)
+
+    before = after = ()
+    if serial_body is not None:
+        if solver.refinement is None:
+            before = (serial_body.call_bulk,)
+            if solver._mpm is not None:
+                before += (solver._mpm.compact_body_bulk,)
+        after = (serial_body.initialize,)
+    after += (assembly,) if assembly.data.is_mpm else _matrix(assembly, parallel_body, ())
+    return tuple(before + (response,) + after for response in responses)
+
+
+@dataclass(frozen=True, slots=True)
+class AssemblyPlan:
+    refresh: tuple[Stages, Stages]
+    numeric: tuple[Stages, Stages]
+    parallel_prepare: bool
+    overlap_bulk: bool
+    first_differs: bool
+
+    @classmethod
+    def bind(cls, solver, *, hybrid_dat, joint_dat):
+        body, contact, data = solver.body_transition, solver.contact, solver.assembly.data
+        parallel = bool(
+            hybrid_dat and joint_dat and solver.refinement is None
+            and solver.joint is not None and body is not None
+            and body.body_dofs == 12 and len(body.data.chunks) and not data.is_mpm
+            and contact.search_pages.world.contact_schedule is not None
+        )
+        overlap = bool(contact.mesh_contacts and data.soft and not data.is_mpm)
+        serial_body, parallel_body = (None, body) if parallel else (body, None)
+        regular = _contacts(solver, 0, overlap)
+        initial = _contacts(solver, 1, overlap)
+        refresh, loads = _prepare(solver, regular, parallel_body, overlap)
+        if initial == regular:
+            first_refresh, first_loads = refresh, loads
+        else:
+            first_refresh, first_loads = _prepare(solver, initial, parallel_body, overlap)
+        numeric, first_numeric = _numeric(solver, serial_body, parallel_body, overlap)
+        return cls(
+            refresh=(refresh, first_refresh),
+            numeric=(loads + numeric, first_loads + first_numeric),
+            parallel_prepare=parallel,
+            overlap_bulk=overlap,
+            first_differs=regular != initial,
+        )

@@ -197,9 +197,7 @@ class ContactAlgo:
             publish = bind
         else:
             self.fb_kernels = fb_kernels
-            settings = self.integration.settings
-            self.force_settings = settings.clone()
-            self.force_settings[:, 0:1].zero_()
+            self.force_settings = w._surface_settings().view(1, -1)
 
             def publish(name, *scalars):
                 return _bind_fields(self, contact_area, fb_kernels, name, (), scalars,

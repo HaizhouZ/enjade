@@ -368,15 +368,18 @@ def multiworld_reuse():
             "query-plan": 2,
             "wide-children": 2,
         }
-        # Replacing one world rebuilds the batch with two distinct materials.
+        # The two untouched worlds keep their plans and their live BSR matrices.
+        original = tuple(sim._solvers)
         sim.replace_world(2, changed, None, None)
+        assert tuple(sim._solvers[:2]) == original[:2]
+        assert sim._solvers[2] is not original[2]
     assert sim.preparation.statistics == {
         "inputs": 2,
         "bvh": 4,
         "compact-plan": 2,
-        "material-plan": 3,
-        "query-plan": 6,
-        "wide-children": 6,
+        "material-plan": 2,
+        "query-plan": 4,
+        "wide-children": 4,
     }, sim.preparation.statistics
     assert not sim.preparation.inputs and not sim.preparation.material_plans
     a, b, c = [batch.local_data for batch in sim.runtime_batches]

@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Generic, TypeVar
 import numpy as np
 import cuda.bindings.driver as cuda
+from enjade.common.state import Lifetime, StateRecord
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.model.data import JointPhase
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
 
 JointTensor = TypeVar("JointTensor")
 
-class JointData(Generic[JointTensor]):
+class JointData(StateRecord, Generic[JointTensor], lifetime=Lifetime.SOLVER):
     count: int
     ids: JointTensor
     frames: JointTensor
@@ -52,7 +53,6 @@ class JointAlgo:
     assembly: AssemblyData[gpu.Tensor]
     body_count: int
     body_dofs: int
-    diagnostic: gpu.Tensor | None
 
 
     def __init__(
@@ -102,16 +102,8 @@ class JointAlgo:
             ],
             dtype=gpu.float32,
         )
-        self.data.control = gpu.tensor(
-            [
-                [
-                    [j.target, j.target_velocity, j.effort, j.kp, j.kd]
-                    for j in world.model.joints
-                ]
-                for world in model_worlds
-            ],
-            dtype=gpu.float32,
-        )
+        self.data.control = (model_worlds[0].joint_control.view(1, count, 5)
+                             if W == 1 else gpu.stack([w.joint_control for w in model_worlds]))
         self.data.values = gpu.empty((W, count, 3))
         if affine:
             self.data.offsets, self.data.entries = incidence(
@@ -127,11 +119,10 @@ class JointAlgo:
             (W, 2 * count, dofs * (dofs + 3) // 2), device="cuda"
         )
         if affine:
-            self.diagnostic = diagnostic = gpu.zeros((W, 3), dtype="int32")
+            diagnostic = gpu.zeros((W, 3), dtype="int32")
             self._call_state(JointPhase.INITIALIZE, diagnostic)
             if diagnostic.numpy().any():
                 raise ValueError("Singular affine joint frame")
-            self.diagnostic = None
         for wi, w in enumerate(model_worlds):
             w.joint_control = self.data.control[wi]
             w.joint_state = self.data.values[wi]

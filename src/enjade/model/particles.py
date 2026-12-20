@@ -7,6 +7,7 @@ from math import isfinite
 from typing import Callable
 import cuda.bindings.driver as cuda
 from cutlass import cute
+from enjade.common.state import Lifetime, StateRecord
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 
@@ -123,7 +124,7 @@ def refine_surface(vertices, triangles, spacing, nodes):
         vertices, triangles = fields.output_positions, fields.output_triangles
 
 
-class MPMEmbeddingAlgo:
+class MPMEmbeddingAlgo(StateRecord, lifetime=Lifetime.WORLD):
     """Persistent surface-to-grid interpolation data."""
 
     settings: MPMSettings
@@ -143,7 +144,7 @@ class MPMEmbeddingAlgo:
         self.status = status
 
 
-class MPMAlgo:
+class MPMAlgo(StateRecord, lifetime=Lifetime.WORLD, conditional="plastic_volume initial_plastic_volume"):
     """Particles in SI units; no standalone grid integrator.
 
     The joint BSR solver owns integration and contact. Device execution encloses

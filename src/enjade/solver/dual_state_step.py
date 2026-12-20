@@ -1,35 +1,44 @@
 """Runtime solver state and scheduling."""
 from __future__ import annotations
 
-import cuda.bindings.driver as cuda
-
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+
+import cuda.bindings.driver as cuda
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
+from enjade.common.state import BindingOwner
 from enjade.contact.runtime_dat import DATRefinementAlgo
-from enjade.model.data import TransitionPhase
 from enjade.model.body_model import BodyMode
+from enjade.model.data import TransitionPhase
 from enjade.model.joints import JointKind
 from enjade.model.primitive import PrimitiveKind
-
+from enjade.solver._schedule.assembly import AssemblyPlan
+from enjade.solver._schedule.outer import OuterSchedule
+from enjade.solver.refinement import Refinement
 
 if TYPE_CHECKING:
-    from enjade.assembly.plan import CompactMaterialData
+    from cutlass.cute import Tensor as Argument
+
     from enjade.assembly.bsr.step import AssemblyAlgo
-    from enjade.model.mpm_step import MPMAssemblyAlgo
-    from enjade.assembly.local_step import CompactLocalAlgo, CompactLocalData, PlaneStoreAlgo
     from enjade.assembly.data import PlaneStateData
+    from enjade.assembly.local_step import (
+        CompactLocalAlgo,
+        CompactLocalData,
+        PlaneStoreAlgo,
+    )
+    from enjade.assembly.plan import CompactMaterialData
+    from enjade.contact.data import ContactHistoryData
     from enjade.contact.runtime import ContactAlgo
     from enjade.model.joint_dat import JointBlockStep
-    from enjade.model.joint_state import JointAlgo
+    from enjade.model.joint_state import JointAlgo, JointData
+    from enjade.model.mpm_step import MPMAssemblyAlgo
     from enjade.model.rigid import RigidBodySystemAlgo
     from enjade.model.rigid_data import RigidBodyStateData
     from enjade.solver.data import AssemblyData, IntegrationData
-    from enjade.contact.data import ContactHistoryData
-    from enjade.model.joint_state import JointData
+    from enjade.solver.episode import InitialMotion
     from enjade.solver.pcg_step import PCGAlgo
 
 
@@ -120,7 +129,10 @@ class TrialLineSearchAlgo:
         else:
             self._rigid()
 
-    def _joint_plane_arguments(self, has_joints):
+    def _joint_plane_arguments(self, has_joints: bool) -> tuple[
+        Argument | None, Argument | None, Argument | None, Argument | None, Argument | None,
+        Argument, Argument, Argument, Argument, Argument, Argument,
+    ]:
         joint = self.joint_data if has_joints else None
         plane = self.plane
         assert plane.compliance is not None and plane.tangent_compliance is not None
@@ -372,7 +384,8 @@ class VertexCompleteAlgo:
         self.anchor_complete = gpu.BoundLaunch(outer, *vertex_args)
 
 
-class DualStateSolve:
+class DualStateSolve(BindingOwner):
+    initial_motion: InitialMotion
     integration: IntegrationData[gpu.Tensor]
     plane_table: gpu.Tensor
     plane_count: int
@@ -391,17 +404,18 @@ class DualStateSolve:
     dat: DATRefinementAlgo
     joint_acceptance: JointBlockStep | None
     linesearch: TrialLineSearchAlgo | None
-    parallel_prepare: bool = False
-    overlap_bulk: bool = False
     outer_finish_call: Callable[[], object] | None
     states: dict[TransitionPhase, tuple[Callable[[], object], ...]]
     transitions: dict[TransitionPhase, tuple[Callable[[], object], ...]]
-    incidence_calls: tuple[Callable[[], object], ...]
-    refresh_calls: list[tuple[Callable[[], object], ...]]
-    publication: list[tuple[Callable[[], object], ...]]
     before_outer: tuple[Callable[[], object], ...]
     dual_calls: tuple[Callable[[], object], ...]
     finalizers: tuple[Callable[[], object], ...]
+
+    def validate_bindings(self) -> None:
+        if self.pcg.assembly is not self.assembly.data or self.contact.integration is not self.integration:
+            raise RuntimeError("Solver stages do not share their bound data")
+        if not callable(self.accept) or (self.final_accept is not None and not callable(self.final_accept)):
+            raise RuntimeError("Invalid acceptance callback")
 
     def __init__(
         self,
@@ -418,6 +432,7 @@ class DualStateSolve:
         dat_max_passes,
         point_dat=False,
         hybrid_dat=False,
+        refinement=False,
         fb_kernels=None,
     ):
         if assembly is None or local is None or plane is None or contact is None:
@@ -426,12 +441,6 @@ class DualStateSolve:
         self.integration = integration
         self.plane_table = plane.data.table
         self.plane_count = plane.planes
-        self.refinement = None
-        self.parallel_prepare = bool(
-            hybrid_dat and joint_dat and joint is not None and body is not None
-            and body.body_dofs == 12 and len(body.data.chunks) and not assembly.data.is_mpm
-            and contact.search_pages.world.contact_schedule is not None
-        )
         self.body_transition = body
         self.pcg = pcg
         self.assembly = assembly
@@ -447,11 +456,21 @@ class DualStateSolve:
         self.contact = contact
         self.diagnostic = diagnostic
         self.rigid_data = body.data if body is not None else None
-        self._sweep_counter = gpu.empty(1, dtype=gpu.int32)
-        self._sweep_stream = gpu.Stream()
-        self._prepare_stream = gpu.Stream()
+        self.iterations = OuterSchedule()
 
-        w = contact.search_pages.world
+        world = contact.search_pages.world
+        spatial_points = hybrid_dat and not joint_dat
+        self._bind_transitions(world, point_dat or spatial_points, joint_dat)
+        self._bind_contact(world, dat_max_passes, joint_dat, point_dat, spatial_points, fb_kernels)
+        self._bind_finish(world, fb_kernels)
+        self._bind_dat_constraints(world, dat_max_passes, joint_dat, point_dat, hybrid_dat)
+        self.linesearch = None
+        self._ccd_accept: Callable[[bool], None] | None = None
+        self.final_accept: Callable[[bool], None] | None = None
+        self.refinement = Refinement(self) if refinement else None
+        self.assembly_plan = AssemblyPlan.bind(self, hybrid_dat=hybrid_dat, joint_dat=joint_dat)
+
+    def _bind_transitions(self, w, project_points, joint_dat):
         self.integration.trial = self.integration.positions.clone()
         self.integration.anchor = self.integration.positions.clone()
         native = programs().solver.dual_state_local_pcg
@@ -476,9 +495,8 @@ class DualStateSolve:
             else ()
             for phase in TransitionPhase
         }
-        self.point_publish = ()
-        spatial_points = hybrid_dat and not joint_dat
-        if point_dat or spatial_points:
+        self.point_publish: tuple[gpu.BoundLaunch, ...] = ()
+        if project_points:
             moving = any(b.mode != "static" for b in w.model.bodies)
             if not w.model.soft_vertex_count or w.model.mpm is not None or (moving and not joint_dat):
                 raise ValueError("Point DAT requires mesh points with independent motion or articulated affine bodies")
@@ -490,97 +508,105 @@ class DualStateSolve:
                 *state_args[:-1], self.plane_table[:, :0].as_cute(2)),)
         self.transitions = dict(self.states)
         if self.body_transition is not None:
-            bodies = self.body_transition
-            bodies.bind_surfaces()
-            threads = 1 << (
-                (max(32, (w.n + 31) // 32 * 32 + bodies.count) - 1).bit_length()
-            )
-            inline_surface = (
-                bodies.body_dofs == 6
-                and threads
-                <= gpu.device_properties(
-                    self.integration.positions.device
-                ).max_threads_per_block
-            )
-            plane_table = self.plane_table
+            self._bind_body_transitions(w, native)
 
-            def transition_args(inline, threads=threads):
-                assert bodies.data.prior is not None
-                state = (
-                    diagnostic.as_cute(1),
-                    integration.aligned.as_cute(2),
-                    integration.anchor.as_cute(2),
-                    integration.displacement.as_cute(2),
-                    integration.factors.as_cute(1),
-                    integration.gravity.as_cute(1),
-                    integration.integers.as_cute(1),
-                    integration.positions.as_cute(2),
-                    integration.scalars.as_cute(1),
-                    integration.status.as_cute(1),
-                    integration.target.as_cute(2),
-                    integration.trial.as_cute(2),
-                    integration.velocity.as_cute(2),
-                    plane_table.as_cute(2),
+    def _bind_body_transitions(self, w, native):
+        integration, diagnostic = self.integration, self.diagnostic
+        bodies = self.body_transition
+        assert bodies is not None
+        bodies.bind_surfaces()
+        threads = 1 << (
+            (max(32, (w.n + 31) // 32 * 32 + bodies.count) - 1).bit_length()
+        )
+        inline_surface = (
+            bodies.body_dofs == 6
+            and threads
+            <= gpu.device_properties(
+                self.integration.positions.device
+            ).max_threads_per_block
+        )
+        plane_table = self.plane_table
+
+        def transition_args(inline, threads=threads):
+            assert bodies.data.prior is not None
+            state = (
+                diagnostic.as_cute(1),
+                integration.aligned.as_cute(2),
+                integration.anchor.as_cute(2),
+                integration.displacement.as_cute(2),
+                integration.factors.as_cute(1),
+                integration.gravity.as_cute(1),
+                integration.integers.as_cute(1),
+                integration.positions.as_cute(2),
+                integration.scalars.as_cute(1),
+                integration.status.as_cute(1),
+                integration.target.as_cute(2),
+                integration.trial.as_cute(2),
+                integration.velocity.as_cute(2),
+                plane_table.as_cute(2),
+            )
+            if inline:
+                assert bodies.data.points is not None
+                return (
+                    bodies.assembly.displacement.as_cute(2),
+                    bodies.data.anchor.as_cute(2),
+                    bodies.data.committed.as_cute(2),
+                    bodies.data.curve.as_cute(2),
+                    bodies.data.factor.as_cute(1),
+                    bodies.data.force.as_cute(2),
+                    bodies.data.inertia.as_cute(2),
+                    bodies.data.mode.as_cute(0),
+                    bodies.data.motion.as_cute(2),
+                    bodies.data.params.as_cute(2),
+                    bodies.data.points.as_cute(2),
+                    bodies.data.prior.as_cute(2),
+                    bodies.data.rdot.as_cute(3),
+                    bodies.data.target.as_cute(2),
+                    bodies.data.trial.as_cute(2),
+                    bodies.data.velocity.as_cute(2),
+                    *state, threads,
                 )
-                if inline:
-                    assert bodies.data.points is not None
-                    return (
-                        bodies.assembly.displacement.as_cute(2),
-                        bodies.data.anchor.as_cute(2),
-                        bodies.data.committed.as_cute(2),
-                        bodies.data.curve.as_cute(2),
-                        bodies.data.factor.as_cute(1),
-                        bodies.data.force.as_cute(2),
-                        bodies.data.inertia.as_cute(2),
-                        bodies.data.mode.as_cute(0),
-                        bodies.data.motion.as_cute(2),
-                        bodies.data.params.as_cute(2),
-                        bodies.data.points.as_cute(2),
-                        bodies.data.prior.as_cute(2),
-                        bodies.data.rdot.as_cute(3),
-                        bodies.data.target.as_cute(2),
-                        bodies.data.trial.as_cute(2),
-                        bodies.data.velocity.as_cute(2),
-                        *state, threads,
-                    )
-                else:
-                    return (
-                        bodies.assembly.displacement.as_cute(2),
-                        bodies.data.anchor.as_cute(2),
-                        bodies.data.basis.as_cute(3) if bodies.body_dofs == 12 else None,
-                        bodies.data.committed.as_cute(2),
-                        bodies.data.factor.as_cute(1),
-                        bodies.data.force.as_cute(2),
-                        bodies.data.inertia.as_cute(2),
-                        bodies.data.mode.as_cute(0),
-                        bodies.data.motion.as_cute(2),
-                        bodies.data.parameters.as_cute(2) if bodies.body_dofs == 12 else None,
-                        bodies.data.params.as_cute(2) if bodies.body_dofs == 6 else None,
-                        bodies.data.prior.as_cute(2),
-                        bodies.data.rdot.as_cute(3) if bodies.body_dofs == 6 else None,
-                        bodies.data.target.as_cute(2),
-                        bodies.data.trial.as_cute(2),
-                        bodies.data.velocity.as_cute(2),
-                        *state,
-                    )
+            else:
+                return (
+                    bodies.assembly.displacement.as_cute(2),
+                    bodies.data.anchor.as_cute(2),
+                    bodies.data.basis.as_cute(3) if bodies.body_dofs == 12 else None,
+                    bodies.data.committed.as_cute(2),
+                    bodies.data.factor.as_cute(1),
+                    bodies.data.force.as_cute(2),
+                    bodies.data.inertia.as_cute(2),
+                    bodies.data.mode.as_cute(0),
+                    bodies.data.motion.as_cute(2),
+                    bodies.data.parameters.as_cute(2) if bodies.body_dofs == 12 else None,
+                    bodies.data.params.as_cute(2) if bodies.body_dofs == 6 else None,
+                    bodies.data.prior.as_cute(2),
+                    bodies.data.rdot.as_cute(3) if bodies.body_dofs == 6 else None,
+                    bodies.data.target.as_cute(2),
+                    bodies.data.trial.as_cute(2),
+                    bodies.data.velocity.as_cute(2),
+                    *state,
+                )
 
-            for mode, surface_calls in (
-                (TransitionPhase.TRIAL, bodies.trial_calls),
-                (TransitionPhase.ANCHOR_BIND, bodies.curve_calls),
-                (TransitionPhase.ANCHOR_ACCEPT, bodies.anchor_calls),
-                (TransitionPhase.COMMIT, ()),
-            ):
-                if not self.integration.positions.numel():
-                    self.transitions[mode] = (bodies.states[mode.value],)
-                    continue
-                # The 6D commit kernel exceeds the register limit above 512 threads.
-                inline = inline_surface and (mode != TransitionPhase.COMMIT or threads <= 512)
-                kernel = native.dual_transition(mode.value) if inline else native.parallel_transition(mode.value, bodies.body_dofs)
-                calls = (gpu.BoundLaunch.from_arguments(kernel, lambda inline=inline: transition_args(inline)),)
-                if not inline_surface and mode != TransitionPhase.COMMIT:
-                    calls += surface_calls
-                self.transitions[mode] = calls
+        for mode, surface_calls in (
+            (TransitionPhase.TRIAL, bodies.trial_calls),
+            (TransitionPhase.ANCHOR_BIND, bodies.curve_calls),
+            (TransitionPhase.ANCHOR_ACCEPT, bodies.anchor_calls),
+            (TransitionPhase.COMMIT, ()),
+        ):
+            if not self.integration.positions.numel():
+                self.transitions[mode] = (bodies.states[mode.value],)
+                continue
+            # The 6D commit kernel exceeds the register limit above 512 threads.
+            inline = inline_surface and (mode != TransitionPhase.COMMIT or threads <= 512)
+            kernel = native.dual_transition(mode.value) if inline else native.parallel_transition(mode.value, bodies.body_dofs)
+            calls = (gpu.BoundLaunch.from_arguments(kernel, lambda inline=inline: transition_args(inline)),)
+            if not inline_surface and mode != TransitionPhase.COMMIT:
+                calls += surface_calls
+            self.transitions[mode] = calls
 
+    def _bind_contact(self, w, dat_max_passes, joint_dat, point_dat, spatial_points, fb_kernels):
+        local, plane, body = self.local, self.plane, self.body_transition
+        assembly, contact = self.assembly, self.contact
         self.complete = VertexCompleteAlgo(
             self.integration, local.data, plane, body,
             self.assembly.vertex_degrees, self.assembly.cursor,
@@ -603,6 +629,10 @@ class DualStateSolve:
         self.contact_recovery = ContactRecoveryAlgo(contact, self.assembly.data, contact.body, fb_kernels)
         self.contact_trial_pose = contact.trial_pose
 
+    def _bind_finish(self, w, fb_kernels):
+        native = programs().solver.dual_state_local_pcg
+        integration, assembly, contact = self.integration, self.assembly, self.contact
+        local, body = self.local, self.body_transition
         self.outer_finish_call = None
         threads = 1 << (max(32, w.n) - 1).bit_length()
         device = gpu.device_properties(self.integration.positions.device)
@@ -652,6 +682,21 @@ class DualStateSolve:
 
             self.outer_finish_call = gpu.BoundLaunch.from_arguments(kernel, outer_finish_args)
 
+        if self.outer_finish_call is not None:
+            self.before_outer = self.transitions[TransitionPhase.ANCHOR_BIND]
+            self.dual_calls = (self.outer_finish_call,)
+        else:
+            self.before_outer = body.curve_calls if body is not None else ()
+            self.dual_calls = (self.plane.data.counts.zero_, self.complete.anchor_complete, contact.finish)
+
+        self.finalizers = ((self.complete.call_health,) if self.integration.positions.numel() else ()) + (
+            (self.plane.call_plane_count,)
+            if self.plane.planes
+            else ()
+        )
+
+    def _bind_dat_constraints(self, w, dat_max_passes, joint_dat, point_dat, hybrid_dat):
+        body, plane, contact = self.body_transition, self.plane, self.contact
         self.joint_acceptance = None
         if joint_dat:
             from enjade.model.joint_dat import JointBlockStep
@@ -682,129 +727,44 @@ class DualStateSolve:
         if point_dat:
             scratch = self.joint_acceptance.row_storage if self.joint_acceptance is not None else None
             self.point_calls = self.dat.bind_point_motion(w.model, row_storage=scratch)
-        self.linesearch = None
 
-        # The contact list belongs to the accepted geometry. Incidence
-        # uses its published IDs while material uses the aligned trial.
-        self.incidence_calls = (self.assembly.refresh if contact.mesh_contacts else ()) + (
-            (self.contact.area_call,) if self.contact.area_enabled else ()
-        )
-        self.overlap_bulk = bool(
-            contact.mesh_contacts
-            and self.assembly.data.soft and not self.assembly.data.is_mpm
-        )
-        self.refresh_calls = []
-        self.publication = []
-        for first in (0, 1):
-            publish = ()
-            if self.dat.empty_refresh is not None:
-                stages = (self.dat.empty_refresh,)
-            else:
-                stages = contact.geometry_calls[first]
-                publish = contact.publication_calls[first]
-                if not self.overlap_bulk:
-                    stages += publish
-                    publish = ()
-            self.refresh_calls.append(stages + self.states[TransitionPhase.TRIAL_BIND])
-            self.publication.append(publish)
-        self.final_accept = None
-        self._first_outer_differs = any(
-            calls[0] != calls[1] for calls in (self.refresh_calls, self.publication, contact.response_calls)
-        )
-        self.before_outer = (
-            self.transitions[TransitionPhase.ANCHOR_BIND]
-            if self.outer_finish_call is not None
-            else self.body_transition.curve_calls
-            if self.body_transition is not None
-            else ()
-        )
-        self.dual_calls = (
-            (self.outer_finish_call,)
-            if self.outer_finish_call is not None
-            else (
-                self.plane.data.counts.zero_,
-                self.complete.anchor_complete,
-                self.contact.finish,
-            )
-        )
+    def bind_acceptance(self, dat_report, *, use_ccd, record_stats):
+        """Keep callbacks and diagnostics on the solver that owns their buffers."""
+        self.record_dat_stats = record_stats
+        self._dat_binding = self.final_accept, dat_report
+        self.report = dat_report
+        if use_ccd:
+            self.select_ccd(True)
 
-        self.finalizers = ((self.complete.call_health,) if self.integration.positions.numel() else ()) + (
-            (self.plane.call_plane_count,)
-            if self.plane.planes
-            else ()
-        )
+    def select_ccd(self, enabled):
+        if enabled:
+            from enjade.contact.global_ccd import bind
+
+            self._ccd_accept, self.report = bind(self, self.contact.search_pages.world.model, self.record_dat_stats)
+            self.final_accept = self._ccd_accept
+        else:
+            self._ccd_accept = None
+            self.final_accept, self.report = self._dat_binding
+
+    @property
+    def overlap_bulk(self):
+        return self.assembly_plan.overlap_bulk
+
+    @property
+    def parallel_prepare(self):
+        return self.assembly_plan.parallel_prepare
 
     def prepare_outer(self, first):
         self.refresh_outer(first)
         self.assemble_outer(first)
 
-    def _prepare_affine(self):
-        self.joint.prepare()
-        self.body_transition.call_bulk()
-
-    def _refresh_contacts(self, first):
-        for stage in self.refresh_calls[first]:
-            stage()
-
-    def _publish_and_index(self, first):
-        if self.overlap_bulk:
-            for stage in self.publication[first]:
-                stage()
-        for stage in self.incidence_calls:
-            stage()
-
-    def _initialize_solve(self):
-        self.pcg.initialize()
-        if self.joint is not None:
-            self.joint.prepare()
-
     def refresh_outer(self, first):
-        if self.refinement is not None:
-            # Snapshot the complete topology before reusing it.
-            self._refresh_contacts(first)
-            self._publish_and_index(first)
-            return
-        if self.parallel_prepare:
-            self.pcg.initialize()
-            gpu.independent(self._prepare_affine, lambda: self._refresh_contacts(first))
-        else:
-            self._refresh_contacts(first)
-
-        if self.overlap_bulk:
-            if not self.parallel_prepare:
-                self._initialize_solve()
-            # Publication uses the old frame and cached witnesses. Material
-            # terms read the trial. Finish both under the same sweep index.
-            gpu.independent(lambda: self._publish_and_index(first), self.assembly.prepare_bulk)
+        for call in self.assembly_plan.refresh[first]:
+            call()
 
     def assemble_outer(self, first):
-        parallel = self.parallel_prepare and self.refinement is None
-        if self.refinement is not None:
-            self._initialize_solve()
-            self.refinement.bulk()
-        else:
-            if not self.overlap_bulk:
-                if not parallel:
-                    self._initialize_solve()
-                self._publish_and_index(first)
-                self.assembly.prepare_bulk()
-            if self.body_transition is not None and not parallel:
-                self.body_transition.call_bulk()
-                if self._mpm is not None:
-                    self._mpm.compact_body_bulk()
-
-        responses = self.contact.response_calls[first]
-        if self.overlap_bulk and (self.body_transition is None or parallel):
-            self.assembly(parallel_body=self.body_transition, response_calls=responses)
-            return
-        for response in responses:
-            response()
-        if parallel:
-            self.assembly(parallel_body=self.body_transition)
-        else:
-            if self.body_transition is not None:
-                self.body_transition.initialize()
-            self.assembly()
+        for call in self.assembly_plan.numeric[first]:
+            call()
 
     def _reset_predictor(self, first):
         if self.contact.predictor_flags is not None:
@@ -812,11 +772,14 @@ class DualStateSolve:
         if first and self.contact.plane_flags is not None:
             self.contact.plane_flags.zero_()
 
-    def solve_outer(self, accept=None):
+    def solve_direction(self):
         self._reset_predictor(False)
         self.pcg.solve()
         if self._mpm is not None:
             self._mpm.finish_solve()
+
+    def solve_outer(self, accept=None):
+        self.solve_direction()
         self.finish_outer(accept)
 
     def bind_anchor_search(self, reset, *, paged_only=False):
@@ -874,52 +837,8 @@ class DualStateSolve:
         if search:
             self.bind_anchor_search(True)
 
-    outer_exit = None
-
     def advance(self, sweeps):
-        if self.outer_exit and sweeps > 2:
-            return self.outer_exit(self, sweeps)
-        self.begin_frame()
-        repeated = sweeps if self.final_accept is None else sweeps - 1
-        if self.refinement is not None:
-            for outer in range(repeated):
-                self.refinement.prepare(outer, int(outer == 0))
-                self.solve_outer()
-        elif repeated > 2 and gpu.is_current_stream_capturing():
-            separate_first = self._first_outer_differs
-            # Refresh before the first solve and only between subsequent solves.
-            if separate_first:
-                self.refresh_outer(1)
-            counter = self._sweep_counter.cute_pointer
-            fixed_sweeps = programs().solver.run.fixed_sweeps
-
-            def control(count, handle, next_prepare=0):
-                fixed_sweeps(counter, count, handle, next_prepare, gpu.current_stream().native_handle)
-
-            with gpu.conditional(
-                gpu.ConditionalMode.WHILE, self._sweep_stream,
-                lambda handle: control(repeated, handle),
-            ) as handle:
-                if not separate_first:
-                    self.refresh_outer(0)
-                self.assemble_outer(0)
-                self.solve_outer()
-                if separate_first:
-                    with gpu.conditional(
-                        gpu.ConditionalMode.IF, self._prepare_stream,
-                        lambda following: control(0, handle, following),
-                    ):
-                        self.refresh_outer(0)
-                else:
-                    control(0, handle)
-        else:
-            for outer in range(repeated):
-                self.prepare_outer(int(outer == 0))
-                self.solve_outer()
-        if self.final_accept is not None:
-            self.prepare_outer(int(repeated == 0))
-            self.solve_outer(self.final_accept)
-        self.commit_frame()
+        self.iterations.run(self, sweeps)
 
     def commit_frame(self):
         for stage in self.transitions[TransitionPhase.COMMIT]:
@@ -943,6 +862,10 @@ class DualStateSolve:
             stage()
 
     def accept(self, reset):
+        # Hybrid DAT copies the solver before binding its terminal search.
+        # Resolve this method on the receiving instance, never on the source.
+        if self._ccd_accept is not None:
+            return self._ccd_accept(reset)
         if self.joint_acceptance is not None:
             joint = self.joint_acceptance
             for stage in self.states[TransitionPhase.ANCHOR_BIND]:

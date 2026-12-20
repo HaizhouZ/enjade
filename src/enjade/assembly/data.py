@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
+from enjade.common.state import Lifetime, StateRecord
 from enjade.common.runtime import Tensor
 
 from cutlass import cute
@@ -13,7 +14,7 @@ TensorT = TypeVar("TensorT", Tensor, cute.Tensor)
 
 
 @dataclass
-class PlaneHistoryData(Generic[TensorT]):
+class PlaneHistoryData(StateRecord, Generic[TensorT], lifetime=Lifetime.WORLD):
     state: TensorT = field(init=False)
     active: TensorT = field(init=False)
     depth: TensorT = field(init=False)
@@ -22,7 +23,7 @@ class PlaneHistoryData(Generic[TensorT]):
 
 
 @dataclass
-class PlaneStateData(PlaneHistoryData[TensorT]):
+class PlaneStateData(PlaneHistoryData[TensorT], lifetime=Lifetime.SOLVER):
     recovered: TensorT = field(init=False)
     compliance: TensorT | None = None
     tangent_compliance: TensorT | None = None

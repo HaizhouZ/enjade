@@ -7,6 +7,7 @@ from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING
 from weakref import proxy
 
+from enjade.common.state import Lifetime
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.contact.runtime import _bind_fields, tensor_views
@@ -19,7 +20,15 @@ if TYPE_CHECKING:
     from enjade.solver.data import AssemblyData, IntegrationData
 
 
-class DATRefinementAlgo(DATRefinementData[gpu.Tensor]):
+class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER, conditional="assembly_data history local_capacity local_n"):
+    jobs: int
+    initializers: tuple
+    scalar_initializers: tuple
+    search_builder: SearchPagesAlgo | None
+    search: dict
+    refinement_rounds: int
+    propagation: tuple
+    empty_refresh: object
     predict: int = 0
     integration: IntegrationData[gpu.Tensor]
     search_data: SearchData[gpu.Tensor]

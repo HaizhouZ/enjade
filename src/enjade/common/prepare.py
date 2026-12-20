@@ -158,6 +158,17 @@ class InitializationAlgo:
         self.serial = 0
         self.statistics = Counter()
 
+    def fork(self):
+        """Start a rebuild with private cache indices and shared immutable data."""
+        pending = InitializationAlgo()
+        pending.serial = self.serial
+        pending.statistics = self.statistics.copy()
+        pending.compact_plans = self.compact_plans.copy()
+        pending.cloth_bases = self.cloth_bases.copy()
+        # A material edit may have interned a key since the last finish().
+        pending.inputs = {k: v.copy() for k, v in self.inputs.items()}
+        return pending
+
     def identify(self, model, q, dt, capacity):
         import numpy as np
 
@@ -289,13 +300,17 @@ class InitializationAlgo:
             self.statistics["material-plan"] += 1
         return self.material_plans[key]
 
-    def compact_plan(self, batch):
-        from enjade.assembly.plan import CompactMaterialPlanAlgo
-
-        key = (
+    @staticmethod
+    def _compact_key(batch):
+        return (
             tuple(world.input_key for world in batch.worlds),
             tuple(world.material_revision for world in batch.worlds),
         )
+
+    def compact_plan(self, batch):
+        from enjade.assembly.plan import CompactMaterialPlanAlgo
+
+        key = self._compact_key(batch)
         if key not in self.compact_plans:
             self.compact_plans[key] = CompactMaterialPlanAlgo(batch).data
             self.statistics["compact-plan"] += 1
@@ -332,7 +347,11 @@ class InitializationAlgo:
         self.inputs[key].append((words, token))
         return token
 
-    def finish(self):
+    def finish(self, batches):
+        # Prune by key. A solver may have replaced its local plan with a
+        # transformed copy (PD), which must never enter the base cache.
+        active = {self._compact_key(batch) for batch in batches}
+        self.compact_plans = {k: plan for k, plan in self.compact_plans.items() if k in active}
         self.inputs.clear()
         self.input_templates.clear()
         self.trees.clear()

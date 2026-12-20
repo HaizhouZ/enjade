@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Callable, Generic, TypeVar
 
+from enjade.common.state import Lifetime, StateRecord
 from enjade.aot.dispatch import programs
 from enjade.assembly.bsr.step import AssemblyAlgo
 from enjade.common import prepare as device
@@ -16,7 +17,7 @@ import cuda.bindings.driver as cuda
 GridTensor = TypeVar("GridTensor")
 
 @dataclass
-class MPMGridData(Generic[GridTensor]):
+class MPMGridData(StateRecord, Generic[GridTensor], lifetime=Lifetime.SOLVER):
     full_positions: GridTensor
     full_displacement: GridTensor
     flags: GridTensor
@@ -31,6 +32,7 @@ class MPMGridData(Generic[GridTensor]):
 
 
 class MPMAssemblyAlgo(AssemblyAlgo):
+    call_grid_contact: Callable[[], None]
     call_grid_status: Callable[[], None]
     call_grid_state: Callable[..., None]
     call_grid_flags: Callable[[], None]
@@ -40,16 +42,12 @@ class MPMAssemblyAlgo(AssemblyAlgo):
     call_grid_lift: Callable[[], None]
     call_scale_step: Callable[[], None]
 
-    def __init__(self, mpm=None):
-        if mpm is None:
-            from enjade.solver.data import AssemblyData
-
-            self.data = AssemblyData()
-            return
-
+    def __init__(self, integration, *, world, **kwargs):
+        super().__init__(integration, world=world, **kwargs)
+        mpm = world.model.mpm
         self.mpm = mpm
         w, m = self.world, mpm
-        m.embedding_state.positions = w.position_data[m.nodes : m.nodes + m.surface]
+        self.surface_positions = w.position_data[m.nodes : m.nodes + m.surface]
         if len(w.model.data.tet_indices):
             raise ValueError("MPM coupling with tetrahedral FEM is not supported")
         cfg = m.settings
@@ -220,7 +218,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
                 self.mpm.embedding_state.weights.as_cute(1),
                 self.mpm.status.as_cute(0),
                 w.model.analytic_collision, self.data.soft, cuda.CUstream(gpu.current_stream().cuda_stream))
-        self.call_contact = contact
+        self.call_grid_contact = contact
         self.call_plane_blocks = None
         if self.plane is not None and self.plane.table.shape[1]:
             plane = self.plane
@@ -458,7 +456,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         self.row_scan()
         self.call_columns()
         self.call_numeric()
-        self.call_contact()
+        self.call_grid_contact()
         if self.call_plane_blocks is not None:
             self.call_plane_blocks()
         self.call_finish()

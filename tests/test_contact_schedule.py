@@ -4,12 +4,14 @@ import numpy as np
 
 from enjade.assembly.bsr.step import AssemblyAlgo
 from enjade.common.fields import Field
+from enjade.model.data import TransitionPhase
 from enjade.model.scene import Model
+from enjade.solver._schedule.assembly import AssemblyPlan
 from enjade.solver.dual_state_step import DualStateSolve
 from enjade.solver.runtime import Simulation, SimulationCfg
 
 
-def _check_contact_schedule(bodies):
+def _check_contact_schedule(bodies, mesh):
     events = []
 
     def stage(name, *expected):
@@ -20,7 +22,7 @@ def _check_contact_schedule(bodies):
         return call
 
     assembly = AssemblyAlgo.__new__(AssemblyAlgo)
-    assembly.indices_only = False
+    assembly.dynamic_pattern = mesh
     assembly.analytic_collision = True
     assembly.initial_dt = 0.02
     assembly.data = SimpleNamespace(is_mpm=False, nt=1, tasks=1, soft=4, bodies=int(bodies))
@@ -31,44 +33,58 @@ def _check_contact_schedule(bodies):
     solve = DualStateSolve.__new__(DualStateSolve)
     solve.assembly = assembly
     solve.refinement = None
-    refresh = (stage("geometry"), stage("trial_bind"))
-    solve.incidence_calls = (stage("support"), stage("area"))
-    solve.refresh_calls = (refresh, refresh)
+    solve.dat = SimpleNamespace(empty_refresh=None)
+    solve.states = {TransitionPhase.TRIAL_BIND: (stage("trial_bind"),)}
+    assembly.refresh = (stage("support"),)
     solve.pcg = SimpleNamespace(initialize=stage("pcg_initialize"))
     solve.joint = SimpleNamespace(prepare=stage("joint_prepare"))
     solve.body_transition = (
         SimpleNamespace(call_bulk=stage("body_bulk"), initialize=stage("body_complete")) if bodies else None
     )
     solve.contact = SimpleNamespace(
+        geometry_calls=((stage("geometry"),),) * 2,
+        publication_calls=((stage("ids"),),) * 2 if mesh else ((), ()),
+        mesh_contacts=mesh,
+        area_enabled=True,
+        area_call=stage("area"),
         response_calls=((stage("outer_planes"), stage("outer_mesh")), (stage("planes"), stage("mesh")))
     )
+    solve.assembly_plan = AssemblyPlan.bind(solve, hybrid_dat=False, joint_dat=False)
     solve.prepare_outer(1)
-    assert events[:6] == ["geometry", "trial_bind", "pcg_initialize", "joint_prepare", "support", "area"]
-    assert events.count("factors") == 1
-    assert events[-1] == "publish"
-    assert (
-        events.index("factors")
-        < events.index("bulk")
-        < events.index("planes")
-        < events.index("mesh")
-        < events.index("prefix")
-        < events.index("columns")
-        < events.index("references")
-        < events.index("material")
-        < events.index("contact")
-    )
+    expected = ["geometry", "trial_bind", "pcg_initialize", "joint_prepare"]
+    if mesh:
+        expected += ["ids", "support"]
+    expected += ["area", "factors", "bulk"]
     if bodies:
-        assert events.index("body_bulk") < events.index("planes")
-        assert events.index("mesh") < events.index("body_complete") < events.index("body")
+        expected.append("body_bulk")
+    if mesh and not bodies:
+        expected.append("prefix")
+    expected += ["planes", "mesh"]
+    if bodies:
+        expected.append("body_complete")
+    if bodies or not mesh:
+        expected.append("prefix")
+    if mesh:
+        expected += ["columns", "references"]
+    expected += ["material", "contact"]
+    if bodies:
+        expected.append("body")
+    assert events == expected + ["publish"]
+
     events.clear()
     solve.prepare_outer(0)
     assert "outer_planes" in events
     assert not {"planes", "mesh"}.intersection(events)
+    events.clear()
+    solve.contact.response_calls = ((), (stage("rebound"),))
+    solve.prepare_outer(1)
+    assert "rebound" in events and "planes" not in events
 
 
 def test_prepare_outer():
     for bodies in (False, True):
-        _check_contact_schedule(bodies)
+        for mesh in (False, True):
+            _check_contact_schedule(bodies, mesh)
 
 
 def test_finish_outer():
@@ -81,7 +97,6 @@ def test_finish_outer():
     solve.linesearch = stage("search")
     solve.contact_recovery = SimpleNamespace(calls=(stage("recovery"),))
     solve.contact = SimpleNamespace()
-    from enjade.model.data import TransitionPhase
 
     solve.transitions = {TransitionPhase.TRIAL: (stage("trial"),)}
     solve.joint = None

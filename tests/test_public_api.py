@@ -225,3 +225,15 @@ def test_friction_limit_stages(normal_form, tmp_path):
     model.contact.freeze_friction_limit = "invalid"
     with pytest.raises(ValueError, match="freeze_friction_limit"):
         model.validate()
+
+
+def test_step_settings_validate_edits_before_assignment():
+    sim = Simulation(cloth(5), cfg=SimulationCfg(sweeps=3))
+    sim.enable_graph()
+    for value in (True, 1.9, 0, -1, 2**31, float("nan")):
+        with pytest.raises(ValueError):
+            sim.sweeps = value
+    with pytest.raises(ValueError):
+        sim.batch_execution = "typo"
+    assert (sim.sweeps, sim.batch_execution) == (3, "serial")
+    sim.step()

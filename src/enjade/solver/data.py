@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from typing import TYPE_CHECKING, Generic, TypeVar
 
+from enjade.common.state import Lifetime, StateRecord
 from enjade.common.runtime import Tensor
 
 if TYPE_CHECKING:
@@ -18,7 +19,13 @@ StateTensor = TypeVar("StateTensor", Tensor, cute.Tensor)
 
 
 @dataclass
-class AssemblyData(Generic[StateTensor]):
+class AssemblyData(
+    StateRecord, Generic[StateTensor], lifetime=Lifetime.SOLVER,
+    conditional=(
+        "mpm_grid mpm_weights body_basis body_direction active bits degrees partition_prefix "
+        "row_arena soft_result"
+    ),
+):
     mpm_grid: MPMGridData[StateTensor] = field(init=False, repr=False)
     mpm_weights: StateTensor = field(init=False, repr=False)
     solver_soft: int = 0
@@ -69,7 +76,7 @@ class AssemblyData(Generic[StateTensor]):
 
 
 @dataclass
-class PcgWorkspaceData(Generic[StateTensor]):
+class PcgWorkspaceData(StateRecord, Generic[StateTensor], lifetime=Lifetime.SOLVER):
     exchange: StateTensor
     work: StateTensor
     residual: StateTensor
@@ -78,7 +85,7 @@ class PcgWorkspaceData(Generic[StateTensor]):
 
 
 @dataclass(eq=False)
-class DualStateData(Generic[StateTensor]):
+class DualStateData(StateRecord, Generic[StateTensor], lifetime=Lifetime.SOLVER):
     trial: StateTensor = field(init=False)
     anchor: StateTensor = field(init=False)
     target: StateTensor = field(init=False)
@@ -86,7 +93,7 @@ class DualStateData(Generic[StateTensor]):
 
 
 @dataclass(kw_only=True)
-class IntegrationData(DualStateData[StateTensor], Generic[StateTensor]):
+class IntegrationData(DualStateData[StateTensor], Generic[StateTensor], lifetime=Lifetime.SOLVER):
     integers: StateTensor = field(init=False)
     scalars: StateTensor = field(init=False)
     positions: StateTensor = field(init=False)

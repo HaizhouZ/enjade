@@ -158,3 +158,81 @@ def test_contact_grid_switch_covers_the_full_request(maximum):
         other.fill_(count)
         graph.replay()
         assert int(grid.numpy()[0]) == expected
+
+
+@pytest.mark.parametrize("execution", ["serial", "concurrent"])
+def test_replace_commits_pending_frames_across_streams(execution):
+    sim = make_sim(execution=execution)
+    run = sim.capture_run()
+    with gpu.stream(gpu.Stream()):
+        run.launch(2)
+        run.launch(1)
+    sim.replace_world(0, cloth(6), None, None)
+    assert sim.time == 3 * sim.dt
+    with pytest.raises(RuntimeError, match="invalidated"):
+        run.result()
+    sim.step()
+    assert sim.time == pytest.approx(4 * sim.dt)
+    ref = make_sim(execution=execution)
+    assert not ref.capture_run().launch(4).result()["error"]
+    for i in (1, 2):
+        np.testing.assert_array_equal(sim.worlds[i].positions(), ref.worlds[i].positions())
+
+
+def test_replace_requires_aligned_device_clocks():
+    sim = make_sim()
+    run = sim.capture_run()
+    run.launch([0, 2, 1])
+    with pytest.raises(RuntimeError, match="clocks"):
+        sim.replace_world(0, cloth(6), None, None)
+    assert run.launch([2, 0, 1]).result()["completed"] == 2
+    sim.replace_world(0, cloth(6), None, None)
+    assert sim.time == 2 * sim.dt
+
+
+def test_replace_cannot_discard_pending_failure():
+    sim = make_sim()
+    run = sim.capture_run()
+    run.launch(gpu.tensor([-1, 1, 1], dtype=gpu.int32))
+    with pytest.raises(RuntimeError, match="reset"):
+        sim.replace_world(1, cloth(6), None, None)
+    assert sim.failed and run.result()["worlds"][0]["error"] == 64
+    sim.reset()
+    sim.step()
+
+
+@pytest.mark.parametrize("edit", ["budget", "ccd", "coarse"])
+def test_live_edits_reject_unread_failure(edit):
+    sim = make_sim()
+    sim.solver_options.coarse_modes = 5
+    run = sim.capture_run()
+    run.launch(gpu.tensor([1, -1, 0], dtype=gpu.int32))
+    with pytest.raises(ValueError, match="failed"):
+        if edit == "budget":
+            run.set_iteration_budget(outer=3, inner=7)
+        elif edit == "ccd":
+            run.set_global_ccd(True)
+        else:
+            sim.set_coarse_correction(False)
+    assert sim.failed and run.result()["error"] == 64
+    assert (sim.sweeps, sim.solver_options.inner) == (4, 12)
+    assert not sim._using_ccd and sim._coarse_enabled
+
+
+@pytest.mark.parametrize("edit", ["material", "budget"])
+def test_readback_survives_replay_invalidation(edit):
+    sim = make_sim()
+    run = sim.capture_run()
+    run.launch(2)
+    if edit == "material":
+        world = sim.worlds[0]
+        world.update_material(tri_materials=world.model.data.tri_materials, stiffness_scale=2)
+    else:
+        sim.sweeps += 1
+    with pytest.raises(RuntimeError, match="invalidated"):
+        run.launch(1)
+    assert run.result()["completed"] == 2
+    assert sim.time == 2 * sim.dt
+    sim.reset()
+    with pytest.raises(RuntimeError, match="invalidated"):
+        run.result()

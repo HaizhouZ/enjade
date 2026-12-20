@@ -25,7 +25,59 @@ concurrent execution by default for these copies.
 
 The launch is asynchronous. Reading the result waits for completion.
 Four worlds advancing ten steps each produce forty environment steps.
-Reset invalidates the captured run. Capture again to start a new rollout.
+Use ``run.reset()`` to restart all episodes in place and reuse this graph.
+The no-argument ``sim.reset()`` rebuilds all worlds and invalidates the run.
+
+Restart selected episodes
+-------------------------
+
+Select environments by zero-based ID or by a mask with one entry per world.
+The following example continues from the captured ten-step run above.
+
+.. code-block:: python
+
+   run.reset(env_ids=[1, 3]).launch(1)
+   status = run.result()
+   print([w["completed"] for w in status["worlds"]])  # [11, 1, 11, 1]
+   sim.reset(mask=[False, True, False, True])  # same run, no recapture
+
+A selected world recovers its initial positions, velocities, rigid and joint
+state, control targets and particles. The reset clears applied forces, contact
+history, solver history and errors. It keeps the model, materials, device
+addresses and graph. Reset any private policy or controller memory separately.
+A recording is valid through that world's ``completed`` frame. Later slots are
+overwritten as the new episode advances.
+
+For reinforcement learning, obtain the CUDA mask once before the loop.
+PyTorch can write the termination flags into this shared buffer directly.
+
+.. code-block:: python
+
+   import torch
+
+   mask = run.reset_mask
+   done = torch.from_dlpack(mask)
+
+   def restart_done(terminated, truncated):
+       torch.logical_or(terminated, truncated, out=done)
+       run.reset(mask=mask)
+
+The reset runs on the current EnJade stream. Use the same CUDA stream for
+writing and consuming the mask, or explicitly order the streams. Write the
+whole mask on every call. The mask is left unchanged. An existing contiguous
+EnJade CUDA boolean, uint8 or int32 vector also works with ``mask=``.
+Nonzero entries select a world. Device masks avoid copying IDs to the host.
+Read ``run.result()`` when the host needs clocks and errors. Its common
+``completed`` count is the minimum over all worlds.
+
+Partial captured resets require concurrent worlds with independent clocks.
+A serial batch or a controller with only ``bind`` shares one clock and resets
+as a group with ``run.reset()``. Use ``bind_world`` for per-world control.
+With synchronous ``sim.step()``, ``sim.reset(env_ids=[1, 3])`` preserves the
+global simulation time. Track episode lengths separately in that mode.
+
+Synchronous control
+-------------------
 
 For host control every frame, use the synchronous interface instead.
 
@@ -55,7 +107,16 @@ object. Use ``device="cuda"`` to keep the result on the GPU.
 The returned tensor supports DLPack and can be passed to libraries
 such as PyTorch. For closed-loop host control, use ``enable_graph()``
 and ``step()`` as above. A run created with ``capture_run()`` owns the
-simulation until reset.
+simulation until a full rebuild or successful world replacement. Changing a step
+budget or material directly invalidates replay. You can still read the
+last result before resetting. To change budgets while keeping the run,
+call ``run.set_iteration_budget(outer=5, inner=10)`` on a supported mesh solver.
+
+Simulation and world snapshot methods, including ``dat_report()``, wait
+on the last stream using the shared buffers. A snapshot on a new stream
+also orders the next launch after that copy. Use ``run.result()`` to
+collect the clock and error status. Raw tensor operations require explicit
+stream ordering by the caller.
 
 Run the complete example
 ------------------------

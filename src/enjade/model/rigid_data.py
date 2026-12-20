@@ -3,12 +3,19 @@ from __future__ import annotations
 
 from typing import Generic, TypeVar
 from cutlass import cute
+from enjade.common.state import Lifetime
 from enjade.common import runtime as gpu
 from enjade.solver.data import DualStateData
 
 RigidTensor = TypeVar("RigidTensor", gpu.Tensor, cute.Tensor)
 
-class RigidBodyStateData(DualStateData[RigidTensor], Generic[RigidTensor]):
+class RigidBodyStateData(
+    DualStateData[RigidTensor], Generic[RigidTensor], lifetime=Lifetime.SOLVER,
+    conditional=(
+        "initial_pose initial_twist mass_matrix params rdot basis diagonal direction "
+        "parameters rhs"
+    ),
+):
     points: RigidTensor
     curve: RigidTensor
     committed: RigidTensor

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from cutlass import cute
 import cuda.bindings.driver as cuda
 
+from enjade.common.state import Lifetime, StateRecord
 from enjade.aot.dispatch import programs
 from enjade.assembly.data import PlaneHistoryData, PlaneStateData
 from enjade.common import runtime as gpu
@@ -20,10 +21,10 @@ if TYPE_CHECKING:
 
 TensorT = TypeVar("TensorT", gpu.Tensor, cute.Tensor)
 SizeT = TypeVar("SizeT", int, cute.SymInt)
-PlanT = TypeVar("PlanT", "MaterialReferenceData", "MaterialTopologyData", "CompactMaterialData")
+PlanT = TypeVar("PlanT", bound="MaterialReferenceData | MaterialTopologyData")
 
 
-class CompactLocalData(Generic[TensorT, SizeT, PlanT]):
+class CompactLocalData(StateRecord, Generic[TensorT, SizeT, PlanT], lifetime=Lifetime.SOLVER):
     prior0: TensorT
     prior1: TensorT
     integration: IntegrationData[TensorT]

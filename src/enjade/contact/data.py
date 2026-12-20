@@ -8,6 +8,7 @@ from cutlass import cute
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Generic, TypeVar
 
+from enjade.common.state import Lifetime, StateRecord
 from enjade.common.runtime import Tensor
 
 if TYPE_CHECKING:
@@ -18,7 +19,7 @@ TensorValue = TypeVar("TensorValue", Tensor, cute.Tensor)
 
 
 @dataclass(frozen=True)
-class ContactSites:
+class ContactSites(StateRecord, lifetime=Lifetime.WORLD):
     """Immutable work list shared by all replicas of a geometry template."""
     vertices: Tensor
     slots: Tensor
@@ -54,7 +55,7 @@ class ContactSites:
         return sites if all(w.contact_sites is sites for w in worlds) else None
 
 
-class DATIterationData(Generic[TensorValue]):
+class DATIterationData(StateRecord, Generic[TensorValue], lifetime=Lifetime.SOLVER):
     """The shared Jacobi iterates and per-owner admissible caps."""
 
     Previous: TensorValue
@@ -62,7 +63,12 @@ class DATIterationData(Generic[TensorValue]):
     Caps: TensorValue
 
 
-class DATRefinementData(Generic[TensorValue]):
+class DATRefinementData(
+    StateRecord, Generic[TensorValue], lifetime=Lifetime.SOLVER,
+    conditional=(
+        "Owners Kind Values Bounds Entries Counts Offsets Cursor Dirty"
+    ),
+):
     candidates: ContactCandidatesData[TensorValue]
     iteration: DATIterationData[TensorValue]
     Owners: TensorValue
@@ -92,7 +98,15 @@ class DATRefinementData(Generic[TensorValue]):
         self.Dirty = allocate((worlds, extent), dtype="int32")
 
 
-class SearchData(Generic[TensorValue]):
+class SearchData(
+    StateRecord, Generic[TensorValue], lifetime=Lifetime.SOLVER,
+    conditional=(
+        "Canonical Changed Counts DependencyMask Free Heads Lengths Mask Pages Raw State "
+        "anchor cache_motion control guard_partial node_dirty point_motion query_rows "
+        "query_sizes rebuild_stats saved_settings search_delta search_motion triangles "
+        "vertex_dirty"
+    ),
+):
     """Persistent search state and grouped pages, allocated once per search."""
 
     Raw: TensorValue
@@ -154,7 +168,7 @@ class SearchData(Generic[TensorValue]):
 
 
 @dataclass(eq=False)
-class ContactCandidatesData(Generic[TensorValue]):
+class ContactCandidatesData(StateRecord, Generic[TensorValue], lifetime=Lifetime.SOLVER):
     """Candidate geometry produced by detection and consumed by DAT."""
 
     I: TensorValue
@@ -184,7 +198,7 @@ class ContactCandidatesData(Generic[TensorValue]):
 
 
 @dataclass
-class ContactHistoryData(Generic[TensorValue]):
+class ContactHistoryData(StateRecord, Generic[TensorValue], lifetime=Lifetime.WORLD):
     keys: TensorValue
     ids: TensorValue
     weights: TensorValue

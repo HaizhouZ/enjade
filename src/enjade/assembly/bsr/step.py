@@ -51,7 +51,6 @@ class AssemblyAlgo:
     call_material: Callable[..., None]
     call_publish: Callable[..., None]
     refresh: tuple[Callable[..., None], ...]
-    indices_only: bool
     dynamic_pattern: bool = True
 
     def __init__(
@@ -96,7 +95,7 @@ class AssemblyAlgo:
         if body is None:
             from enjade.model.rigid_data import RigidBodyStateData
 
-            self.body = RigidBodyStateData.__new__(RigidBodyStateData)
+            self.body = RigidBodyStateData()
             self.body.trial = gpu.empty((1, 0, 7), dtype="float32", device="cuda")
         else:
             self.body = body
@@ -225,7 +224,6 @@ class AssemblyAlgo:
         cursor, vertex_degrees = self.cursor, self.vertex_degrees
         if cursor is None or vertex_degrees is None:
             raise ValueError("Assembly binding requires cursor and vertex degrees")
-        self.indices_only = indices_only
         native = programs().assembly.bsr.runtime
         history = self.contact_history
         plane = self.plane
@@ -547,56 +545,3 @@ class AssemblyAlgo:
             self.call_factors()
         if self.data.soft:
             self.call_bulk()
-
-    def _references(self):
-        self.call_columns()
-        self.call_references()
-
-    def _layout(self):
-        self.call_prefix()
-        if self.dynamic_pattern:
-            self._references()
-
-    def __call__(self, parallel_body=None, response_calls=()):
-        if self.indices_only:
-            return
-        # Allocation reads degrees and contact count. The subsequent
-        # reference pass needs the corner masks written by the response.
-        if response_calls:
-            def evaluate():
-                for response in response_calls:
-                    response()
-            gpu.independent(self.call_prefix, evaluate)
-        elif parallel_body is None:
-            self.call_prefix()
-
-        if parallel_body is None:
-            pending = self._references if self.dynamic_pattern else None
-        else:
-            if not response_calls:
-                gpu.independent(parallel_body.assemble_contact, self._layout)
-            elif self.dynamic_pattern:
-                gpu.independent(parallel_body.assemble_contact, self._references)
-            else:
-                parallel_body.assemble_contact()
-            pending = parallel_body.reduce
-        if pending is None:
-            if self.data.tasks:
-                self.call_material()
-        elif self.data.tasks:
-            gpu.independent(pending, self.call_material)
-        else:
-            pending()
-
-        # Each kernel owns the upper triangle of its rows. The soft rows
-        # include the cross terms. Publication must wait for both writers.
-        if self.data.soft and self.data.bodies:
-            gpu.independent(
-                lambda: self.call_contact(self.analytic_collision, self.initial_dt),
-                lambda: self.call_body(self.analytic_collision),
-            )
-        elif self.data.soft:
-            self.call_contact(self.analytic_collision, self.initial_dt)
-        elif self.data.bodies:
-            self.call_body(self.analytic_collision)
-        self.call_publish()

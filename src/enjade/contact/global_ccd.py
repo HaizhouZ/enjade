@@ -210,7 +210,6 @@ def bind(owner, model, record_stats=False):
     if owner.body_transition is not None:
         body = owner.body_transition
         publish += [body.states[phase.value], *body.anchor_calls]
-    owner.accept = owner.final_accept = accept
 
     def report():
         rows = counters.numpy() if record_stats else []
@@ -224,7 +223,7 @@ def bind(owner, model, record_stats=False):
             toi_and_reduce_us=[float(row[7]) / max(1, int(row[0])) / 1000 for row in rows],
         )
 
-    return report
+    return accept, report
 
 
 def aot_exports():

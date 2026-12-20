@@ -1,0 +1,213 @@
+"""Fixed-topology episode resets under step(), graph replay and device clocks."""
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from enjade import Model, SceneCfg, Simulation, SimulationCfg, SolverSettings, URDFCfg
+from enjade.common import runtime as gpu
+from enjade.model.scene import cloth
+from solver_helpers import joint_scene
+
+
+def batch(n=3, **kwargs):
+    sheet = cloth(7, height=0.006, pinned=False)
+    sheet.contact.capacity = 512
+    return Simulation(sheet, num_envs=n, cfg=SimulationCfg(
+        dt=1/300, sweeps=4, solver=SolverSettings(inner=12, linesearch=True)), **kwargs)
+
+
+def clocks(run):
+    result = run.result()
+    assert result["error"] == 0
+    return [w["completed"] for w in result["worlds"]]
+
+
+@pytest.mark.parametrize("graph", [True, False])
+def test_host_subset_matches_fresh_and_continuing_world(graph):
+    sim, ref = batch(), batch()
+    if graph:
+        sim.enable_graph()
+        ref.enable_graph()
+    old_graph, solvers = sim.graph, tuple(sim._solvers)
+    for _ in range(14):
+        sim.step()
+        ref.step()
+    assert sim.worlds[0].plane_history.active.numpy().any()
+    sim.worlds[2].force.fill_(1)
+    sim.reset(env_ids=[2, 0, 2])
+    assert sim.graph is old_graph and tuple(sim._solvers) == solvers
+    assert sim.time == ref.time
+    assert not sim.worlds[0].plane_history.active.numpy().any()
+    assert not sim.worlds[2].force.numpy().any()
+    fresh = batch()
+    if graph:
+        fresh.enable_graph()
+    for _ in range(16):
+        for instance in sim, fresh, ref:
+            instance.step()
+        for i, expected in enumerate((fresh, ref, fresh)):
+            np.testing.assert_array_equal(sim.worlds[i].positions(), expected.worlds[i].positions())
+            np.testing.assert_array_equal(sim.worlds[i].velocities(), expected.worlds[i].velocities())
+
+
+def test_device_reset_selective_error_and_recording():
+    sim = batch()
+    run = sim.capture_run(record=8)
+    graph = run.graph
+    control = batch().capture_run(record=8)
+    control.launch(8)
+    run.launch([2, 3, 4])
+    report = run.launch([0, 6, 0]).result()
+    assert report["worlds"][1]["error"] == 64
+    run.reset([False, False, True])
+    assert run.result()["worlds"][1]["error"] == 64
+    with gpu.stream(gpu.Stream()):
+        sim.reset(mask=gpu.tensor([0, 1, 0], dtype=gpu.int32))
+        assert clocks(run) == [2, 0, 0]
+        assert clocks(run.launch([6, 8, 8])) == [8, 8, 8]
+    assert clocks(control) == [8, 8, 8]
+    for expected, actual in zip(control.records, run.records, strict=True):
+        np.testing.assert_array_equal(actual.positions.numpy(), expected.positions.numpy())
+        np.testing.assert_array_equal(actual.plane_load.numpy(), expected.plane_load.numpy())
+    assert run.graph is graph and not sim.failed
+    assert clocks(run.reset()) == [0, 0, 0]
+
+
+def test_affine_articulated_restarts_match_motion_and_controls():
+    sim, _ = joint_scene(worlds=2)
+    ref, _ = joint_scene(worlds=2)
+    run, control = sim.capture_run(record=16), ref.capture_run(record=16)
+    w = sim.worlds[0]
+    w.joint_control[0, 2] = 0.01
+    w.body_force[1, 2] = 0.01
+    run.launch(8)
+    run.reset([0])
+    assert clocks(run.launch(8)) == [8, 16]
+    assert clocks(control.launch(16)) == [16, 16]
+    for i, end in enumerate((9, 17)):
+        for name in ("positions", "poses", "controls", "joint_states", "joint_errors"):
+            data = getattr(run.records[i], name)[:end].numpy()
+            expected = getattr(control.records[i], name)[:end].numpy()
+            np.testing.assert_allclose(data, expected, atol=1e-6, err_msg=name)
+
+
+def test_robot_controls_and_poses_reset_only_for_requested_ids():
+    path = Path(__file__).resolve().parents[1] / "experiments/robot/fixtures/arm.urdf"
+    sim = Simulation(SceneCfg(robot=URDFCfg(path=path)), num_envs=2)
+    initial = sim.worlds[0].joint_snapshot()
+    poses = sim.worlds[0].body_snapshot()
+    sim.set_joint_control("shoulder", target=[-0.3, 0.3], kp=20, kd=1)
+    sim.enable_graph()
+    sim.step()
+    other = sim.worlds[1].joint_snapshot()
+    sim.reset(mask=[True, False])
+    for world, expected in zip(sim.worlds, (initial, other), strict=True):
+        for name in ("state", "control", "multiplier", "error"):
+            np.testing.assert_array_equal(world.joint_snapshot()[name], expected[name])
+    for name, value in poses.items():
+        np.testing.assert_array_equal(sim.worlds[0].body_snapshot()[name], value)
+    sim.step()
+
+
+def test_reset_validation_and_invalidation():
+    sim = batch()
+    run = sim.capture_run()
+    run.launch(3)
+    for invalid in ([1, -1], [0, 3], [1.0], [True, 0], [True], [[1]]):
+        with pytest.raises((ValueError, IndexError)):
+            sim.reset(invalid)
+    with pytest.raises(ValueError):
+        run.reset([0], mask=[1, 0, 0])
+    for bad in (gpu.zeros(3), gpu.zeros(2, dtype=gpu.int32), gpu.zeros(6, dtype=gpu.int32)[::2]):
+        with pytest.raises(ValueError):
+            run.reset(mask=bad)
+    sim.reset([])
+    assert clocks(run) == [3, 3, 3]
+    run.reset([0, 1, 2])
+    sim.reset()
+    with pytest.raises(RuntimeError, match="invalidated"):
+        run.reset([0])
+    current = sim.capture_run()
+    assert clocks(current.launch(2).reset([0])) == [0, 2, 2]
+
+
+def test_shared_clock_cannot_restart_a_subset():
+    sim = batch(batch_execution="serial")
+    run = sim.capture_run()
+    run.launch(3)
+    with pytest.raises(ValueError, match="shared clock"):
+        run.reset([0])
+    assert run.result()["completed"] == 3
+    assert run.reset().launch(1).result()["completed"] == 1
+
+
+def test_particle_reset():
+    from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+
+    cfg = MPMSettings(nodes=8, spacing=0.1, gravity=(0, 0, 0), sweeps=2, boundary=1)
+    part = MPMAlgo([[0.35, 0.35, 0.35]], [0.001], velocities=[[0.2, 0, 0]],
+                   material=MPMLiquid(), settings=cfg)
+    sim = Simulation(Model.mesh([], mpm=part), num_envs=2, cfg=SimulationCfg(
+        dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps, solver=SolverSettings(residual_forwarding=False)))
+    run = sim.capture_run()
+    a, b = (w.model.mpm for w in sim.worlds)
+    run.launch(3)
+    assert clocks(run) == [3, 3]
+    prev = b.x.numpy()
+    assert clocks(run.reset([0])) == [0, 3]
+    np.testing.assert_array_equal(a.x.numpy(), a.initial_x.numpy())
+    np.testing.assert_array_equal(b.x.numpy(), prev)
+    assert clocks(run.launch([3, 0])) == [3, 3]
+    np.testing.assert_array_equal(a.x.numpy(), prev)
+
+
+def test_warm_gpu_reset_and_replay_need_no_copy_or_sync(monkeypatch):
+    run = batch().capture_run()
+    done = run.reset_mask
+    done.copy_([False, True, False])
+    run.launch(4)
+    rt, submit = gpu.cudart, gpu._cuda
+
+    def trace(fn, *args):
+        assert fn not in (rt.cudaMemcpy, rt.cudaMemcpyAsync, rt.cudaStreamSynchronize, rt.cudaDeviceSynchronize)
+        return submit(fn, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gpu, "_cuda", trace)
+        run.reset(mask=done).launch(2)
+        run.reset(mask=done).launch(1)
+    assert clocks(run) == [7, 1, 7]
+    run.reset([0])
+    assert run.reset_mask is done
+    np.testing.assert_array_equal(done.numpy(), [False, True, False])
+
+
+def test_reset_after_world_replacement_uses_new_initial_state():
+    sim = batch()
+    sim.reset([1])
+    new = cloth(5, height=0.8, pinned=False)
+    initial = new.rest.numpy()
+    velocity = np.full_like(initial, 0.02)
+    sim.replace_world(1, new, initial, velocity)
+    sim.step()
+    peer = sim.worlds[0].positions()
+    sim.reset(mask=gpu.tensor([0, 1, 0], dtype=gpu.int32))
+    np.testing.assert_array_equal(sim.worlds[0].positions(), peer)
+    np.testing.assert_array_equal(sim.worlds[1].positions(), initial)
+    np.testing.assert_array_equal(sim.worlds[1].velocities(), velocity)
+
+
+def test_sync_reset_must_include_all_failed_worlds(monkeypatch):
+    sim = batch()
+    sim.enable_graph()
+    with monkeypatch.context() as patch:
+        patch.setattr(sim.graph, "replay", lambda: sim.worlds[1].count[2:].fill_(16))
+        with pytest.raises(RuntimeError, match="diagnostic"):
+            sim.step()
+    with pytest.raises(RuntimeError, match="failed worlds"):
+        sim.reset([0])
+    assert sim.failed
+    sim.reset(mask=gpu.tensor([0, 1, 0], dtype=gpu.uint8))
+    assert not sim.failed
+    sim.step()

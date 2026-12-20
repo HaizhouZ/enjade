@@ -7,6 +7,7 @@ from typing import Generic, TypeVar
 
 from cutlass import cute
 
+from enjade.common.state import Lifetime, StateRecord
 from enjade.aot.dispatch import programs
 from enjade.common import prepare as device
 from enjade.common import runtime as gpu
@@ -17,13 +18,13 @@ SizeT = TypeVar("SizeT", int, cute.SymInt)
 
 
 @dataclass(eq=False)
-class MaterialReferenceData(Generic[TensorT]):
+class MaterialReferenceData(StateRecord, Generic[TensorT], lifetime=Lifetime.SOLVER, conditional="scales"):
     scales: TensorT = field(init=False)
     edge_angles: TensorT
 
 
 @dataclass(eq=False)
-class MaterialTopologyData(Generic[TensorT, SizeT]):
+class MaterialTopologyData(StateRecord, Generic[TensorT, SizeT], lifetime=Lifetime.SOLVER):
     elements: TensorT
     tri_count: SizeT
 
@@ -45,7 +46,7 @@ def material_row_tiles(pairs: gpu.Tensor, soft: int) -> gpu.Tensor:
 
 
 @dataclass(eq=False)
-class MaterialConnectivityData(Generic[TensorT]):
+class MaterialConnectivityData(StateRecord, Generic[TensorT], lifetime=Lifetime.SOLVER):
     offsets: TensorT = field(init=False)
     incidence: TensorT = field(init=False)
     pairs: TensorT = field(init=False)
@@ -57,8 +58,14 @@ class MaterialConnectivityData(Generic[TensorT]):
     static_capacity: int = 0
 
 
-class CompactMaterialData(MaterialReferenceData[TensorT], MaterialTopologyData[TensorT, SizeT]):
-    material_error: TensorT
+@dataclass(eq=False)
+class CompactMaterialData(
+    MaterialReferenceData[TensorT], MaterialTopologyData[TensorT, SizeT], lifetime=Lifetime.SOLVER,
+    conditional=(
+        "material_error"
+    ),
+):
+    material_error: TensorT = field(init=False)
 
 
 class CompactMaterialPlanAlgo:
@@ -67,14 +74,16 @@ class CompactMaterialPlanAlgo:
     def __init__(self, batch=None):
         if batch is None:
             raise ValueError("batch is required")
-        data = self.data = CompactMaterialData.__new__(CompactMaterialData)
         model = batch.worlds[0].model
-        data.tri_count = len(model.data.tri_indices)
+        tri_count = len(model.data.tri_indices)
         edge_count = len(model.data.edge_indices)
         valid_edges = model.valid_edge_count
         tetrahedra = len(model.data.tet_indices)
-        data.edge_angles = gpu.empty((edge_count, len(batch.worlds)))
-        data.elements = gpu.empty((data.tri_count + valid_edges + tetrahedra, 17), dtype=gpu.uint32)
+        data = self.data = CompactMaterialData(
+            tri_count=tri_count,
+            edge_angles=gpu.empty((edge_count, len(batch.worlds))),
+            elements=gpu.empty((tri_count + valid_edges + tetrahedra, 17), dtype=gpu.uint32),
+        )
 
         kernels = programs().assembly.preparation
         stream = gpu.current_stream().native_handle
