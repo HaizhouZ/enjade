@@ -113,7 +113,7 @@ def _bind_intermediate(solver, model, mode):
     # Each grid owns one world. Paired rounds preserve ping-pong parity.
     props = gpu.device_properties()
     resident = (
-        mode == "maximal_jacobi" and local.soft_count and local.Local.shape[0] == 1
+        mode == "maximal_jacobi" and local.Local.shape[0] == 1
         and local.rounds > 0 and local.rounds % 2 == 0
         and props.max_threads_per_block >= 1024 and props.multi_processor_count > 1
     )
@@ -135,27 +135,32 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
 
     j = solver.joint_acceptance
     worlds, n, capacity = j.Local.shape
-    if worlds != 1 or n < 7 or j.soft_count:
-        raise ValueError("Analytic hybrid requires one rigid world with at least seven moving bodies")
+    if worlds != 1 or j.soft_count:
+        raise ValueError("Analytic hybrid requires one rigid world")
     if (not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
-            and all(b.mode == "dynamic" for b in model.bodies)):
+            and all(b.mode == "dynamic" for b in model.bodies)
+            and all(edge.parent >= 0 for edge in model.joints)):
         from .analytic import bind_spatial
         report = bind_spatial(solver, model, record_stats, motion_bounds=motion_bounds)
         width = _bind_intermediate(solver, model, joint_solver)
         return lambda: dict(report(), hybrid_joint_solver=joint_solver, joint_columns=width)
     if motion_bounds:
-        raise ValueError("Primitive motion bounds require a floating tree on a horizontal ground plane")
+        raise ValueError("Primitive motion bounds require floating bodies on a horizontal ground plane")
     append, = bind_local_jacobi(j, model)
     bind_kernel = bind_program
     owners = gpu.empty(2 * capacity, dtype="int32")
     values = gpu.empty(14 * capacity, dtype="float64")
     rhs = gpu.empty(capacity, dtype="float64")
-    source = gpu.zeros(2 * n + 9)
+    # Each LP row references two seven-wide spans. Pad short vectors with
+    # zero upper bounds and zero objective weights, never extra motion.
+    padded = max(7, n)
+    source = gpu.zeros(2 * padded + 9)
     source[:n].fill_(1.)
-    source[n + 9:].fill_(1.)
+    source[padded + 9:padded + 9 + n].fill_(1.)
+    unit = j.JointPrevious.view(-1) if n == padded else gpu.zeros(padded)
     pack = bind_kernel(pack_rigid_rows, j.Local, j.Budget, j.Rows, owners, values, rhs,
                        cutlass.Int32(n), cutlass.Int32(capacity), blocks=(capacity + 127) // 128)
-    device, solve = bind_admission(owners, values, rhs, j.Rows, source, j.JointPrevious.view(-1),
+    device, solve = bind_admission(owners, values, rhs, j.Rows, source, unit,
                                    j.integration.status, 8e-7, bind_kernel)
     final = copy(solver)
     final.joint_acceptance = copy(j)
@@ -164,6 +169,8 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
         append()
         pack()
         solve()
+        if n < unit.numel():
+            j.JointPrevious.view(-1).copy_(unit[:n])
 
     final.joint_acceptance.solve = coupled
     solver.final_accept = final.accept

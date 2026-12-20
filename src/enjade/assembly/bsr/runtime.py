@@ -954,10 +954,11 @@ def support_word(offsets, entries, ids, body, word, soft, body_parts=2):
 
 @cute.jit
 def order_sources(births, order_work, keys, begin, end, thread):
+    # Each warp sorts a different number of incoming contacts.
     width = cutlass.Int32(1)
     parity = cutlass.Int32(0)
     while width < end - begin:
-        for at in range(begin + thread, end, cute.arch.block_dim()[0]):
+        for at in range(begin + thread, end, 32):
             relative = at - begin
             base = relative // (2 * width) * (2 * width)
             right = relative - base >= width
@@ -978,13 +979,13 @@ def order_sources(births, order_work, keys, begin, end, thread):
                 order_work[0, destination] = value
             else:
                 births[0, destination] = value
-        cute.arch.sync_threads()
+        cute.arch.sync_warp()
         width *= 2
         parity = 1 - parity
     if parity != 0:
-        for at in range(begin + thread, end, cute.arch.block_dim()[0]):
+        for at in range(begin + thread, end, 32):
             births[0, at] = cutlass.Int32(order_work[0, at])
-    cute.arch.sync_threads()
+    cute.arch.sync_warp()
 
 
 @cute.jit
@@ -1209,13 +1210,15 @@ def plane_diagonal(integers, scalars, positions, plane_table, plane_active, plan
 @cute.jit
 def finish_vertex(integers, scalars, positions, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, material_offsets, incidence, forces, rhs, inverse, vertex, h, initial_dt: cutlass.Float32):
     plane_force = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32)
+    total = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
     for axis in cutlass.range_constexpr(3):
-        force = cutlass.Float32(0)
-        for at in range(
-            cutlass.Int32(material_offsets[vertex]), cutlass.Int32(material_offsets[vertex + 1])
-        ):
-            code = cutlass.Int32(incidence[at])
-            force += cutlass.Float32(forces[(code % 4) * 3 + axis, code // 4])
+        total[axis] = cutlass.Float32(0)
+    for at in range(cutlass.Int32(material_offsets[vertex]), cutlass.Int32(material_offsets[vertex + 1])):
+        code = cutlass.Int32(incidence[at])
+        for axis in cutlass.range_constexpr(3):
+            total[axis] += cutlass.Float32(forces[(code % 4) * 3 + axis, code // 4])
+    for axis in cutlass.range_constexpr(3):
+        force = cutlass.Float32(total[axis])
         plane_diagonal(integers, scalars, positions, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, vertex, axis, h, plane_force, initial_dt)
         force += plane_force[0]
         rhs[vertex * 3 + axis] = force
@@ -1527,20 +1530,34 @@ def prescribed_vertex(integers, scalars, vertex):
     )
 
 
+CONTACT_WARPS = 4
+
+
+@cute.jit
+def warp_tile(warp, dtype: cutlass.Constexpr, rows: cutlass.Constexpr):
+    storage = SmemAllocator().allocate_tensor(
+        dtype, cute.make_ordered_layout((CONTACT_WARPS, rows, 32), order=(2, 1, 0)))
+    return storage[warp, None, None]
+
+
 @cute.kernel
 def _contact(diagnostic: cute.Tensor, active_rows: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, forces: cute.Tensor, reserve: cute.Tensor, rhs: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, numeric_counts: cute.Tensor, history_data: cute.Tensor, contact_inputs: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, births: cute.Tensor, body_basis: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], body_dofs: cutlass.Constexpr, analytic: cutlass.Boolean, initial_dt: cutlass.Float32):
-    task = cute.arch.block_idx()[0]
-    thread = cute.arch.thread_idx()[0]
+    warp = cute.arch.thread_idx()[0] // 32
+    task = cute.arch.block_idx()[0] * CONTACT_WARPS + warp
+    thread = cute.arch.thread_idx()[0] % 32
+    # The row owner uses its own packet tile until it writes the inverse.
     tile = ContactTileData(
-        ids=SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((4, 32), order=(1, 0))),
-        weights=SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((4, 32), order=(1, 0))),
-        response=SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((3, 32), order=(1, 0))),
-        stiffness=SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((6, 32), order=(1, 0))),
-        wa=SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((32,), order=(0,))),
-        slots=SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((32,), order=(0,))),
-        masks=SmemAllocator().allocate_tensor(cutlass.Uint32, cute.make_layout((32,))),
+        ids=warp_tile(warp, cutlass.Int32, 4),
+        weights=warp_tile(warp, cutlass.Float32, 4),
+        response=warp_tile(warp, cutlass.Float32, 3),
+        stiffness=warp_tile(warp, cutlass.Float32, 6),
+        wa=warp_tile(warp, cutlass.Float32, 1)[0, None],
+        slots=warp_tile(warp, cutlass.Int32, 1)[0, None],
+        masks=warp_tile(warp, cutlass.Uint32, 1)[0, None],
     )
-    diagonal = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((3, 3), order=(1, 0)))
+    blocks = SmemAllocator().allocate_tensor(
+        cutlass.Float32, cute.make_ordered_layout((CONTACT_WARPS, 3, 3), order=(2, 1, 0)))
+    diagonal = blocks[warp, None, None]
     h = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
     force = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32)
     row_diagonal = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
@@ -1594,7 +1611,7 @@ def _contact(diagnostic: cute.Tensor, active_rows: cute.Tensor, inverse: cute.Te
                 for j in cutlass.range_constexpr(3):
                     diagonal[thread, j] = row_diagonal[j]
                     inverse[vertex * 3 + thread, 3 + j] = row_diagonal[j]
-            cute.arch.sync_threads()
+            cute.arch.sync_warp()
             if thread < 3:
                 inverse_row(diagonal, inverse, vertex, thread)
 
@@ -1604,7 +1621,7 @@ def _contact(diagnostic: cute.Tensor, active_rows: cute.Tensor, inverse: cute.Te
 def contact(body_dofs: cutlass.Constexpr, diagnostic: cute.Tensor, active_rows: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, forces: cute.Tensor, reserve: cute.Tensor, rhs: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, numeric_counts: cute.Tensor, history_data: cute.Tensor, contact_inputs: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, births: cute.Tensor, body_basis: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], analytic: cutlass.Boolean, initial_dt: cutlass.Float32, stream: cuda.CUstream):
     count = cute.size(active_rows, mode=[0]) - 1
     if count > 0:
-        _contact(diagnostic, active_rows, inverse, rows, metadata, coefficients, forces, reserve, rhs, integers, scalars, positions, numeric_counts, history_data, contact_inputs, material_offsets, incidence, births, body_basis, body_points, body_trial, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, body_dofs, analytic, initial_dt).launch(grid=(count, 1, 1), block=(32, 1, 1), smem=3072, stream=stream)
+        _contact(diagnostic, active_rows, inverse, rows, metadata, coefficients, forces, reserve, rhs, integers, scalars, positions, numeric_counts, history_data, contact_inputs, material_offsets, incidence, births, body_basis, body_points, body_trial, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, body_dofs, analytic, initial_dt).launch(grid=(cute.ceil_div(count, CONTACT_WARPS), 1, 1), block=(32 * CONTACT_WARPS, 1, 1), smem=3072 * CONTACT_WARPS, stream=stream)
 
 
 @cute.kernel
@@ -1617,30 +1634,34 @@ def _body(diagnostic: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, meta
     peers = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32) + 1024, cute.make_layout(cute.size(body_mode, mode=[0])))
     result = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32)
     if diagnostic[0, 0] == 0:
-        for j in range(thread, cute.size(body_mode, mode=[0]), threads):
-            peers[j] = 0
-        cute.arch.sync_threads()
-        for vertex in range(
-            soft + cutlass.Int32(body_ranges[body]) + thread // 32,
-            soft + cutlass.Int32(body_ranges[body + 1]),
-             threads // 32,
-        ):
-            for at in range(
-                cutlass.Int32(contact_offsets[0, vertex]) + thread % 32,
-                cutlass.Int32(contact_ends[0, vertex]),
-                 32,
+        # _counts stores the sum of incidence lengths in the terminal
+        # offset. Interior offsets are arena addresses, not a prefix sum.
+        entries = cutlass.Int32(contact_offsets[0, cute.size(contact_ends, mode=[1])])
+        if entries > 0:
+            for j in range(thread, cute.size(body_mode, mode=[0]), threads):
+                peers[j] = 0
+            cute.arch.sync_threads()
+            for vertex in range(
+                soft + cutlass.Int32(body_ranges[body]) + thread // 32,
+                soft + cutlass.Int32(body_ranges[body + 1]),
+                 threads // 32,
             ):
-                slot = cutlass.Int32(contact_sources[0, at]) // 4
-                for corner in cutlass.range_constexpr(4):
-                    u = cutlass.Int32(history_ids[0, corner, slot])
-                    if u >= 0:
-                        peer = cutlass.Int32(integers[
-                            0,
-                            cutlass.Int32(integers[0, Field.vertex_body]) + u,
-                        ])
-                        if peer > body:
-                            cute.arch.atomic_or(peers.iterator + (peer) * 1, cutlass.Int32(1))
-        cute.arch.sync_threads()
+                for at in range(
+                    cutlass.Int32(contact_offsets[0, vertex]) + thread % 32,
+                    cutlass.Int32(contact_ends[0, vertex]),
+                     32,
+                ):
+                    slot = cutlass.Int32(contact_sources[0, at]) // 4
+                    for corner in cutlass.range_constexpr(4):
+                        u = cutlass.Int32(history_ids[0, corner, slot])
+                        if u >= 0:
+                            peer = cutlass.Int32(integers[
+                                0,
+                                cutlass.Int32(integers[0, Field.vertex_body]) + u,
+                            ])
+                            if peer > body:
+                                cute.arch.atomic_or(peers.iterator + (peer) * 1, cutlass.Int32(1))
+            cute.arch.sync_threads()
         for part in cutlass.range_constexpr(body_dofs // 3):
             node = soft + body * (body_dofs // 3) + part
             for j in range(
@@ -1686,7 +1707,7 @@ def _body(diagnostic: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, meta
             joint_affine_cross(rows, metadata, coefficients, integers, body_mode, body_basis, joint_offsets, joint_entries, joint_ids, joint_cross, body, thread)
         records = SmemAllocator().allocate_tensor(cutlass.Float32, cute.make_ordered_layout((14, 32), order=(1, 0)))
         valid = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((32,), order=(0,)))
-        if cutlass.Int32(body_mode[body]) == 0:
+        if entries > 0 and cutlass.Int32(body_mode[body]) == 0:
             for peer in range(body + 1, cute.size(body_mode, mode=[0])):
                 if peers[peer] != 0:
                     body_cross_contacts(rows, metadata, coefficients, contact_ends, contact_sources, integers, positions, history_data, history_ids, history_weights, contact_inputs, contact_offsets, body_ranges, body_basis, body_points, body_trial,
@@ -1959,15 +1980,20 @@ def factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tensor
 
 @cute.kernel
 def _order(status: cute.Tensor, integers: cute.Tensor, control: cute.Tensor, contact_ids: cute.Tensor, order_rank: cute.Tensor, keys: cute.Tensor, order_work: cute.Tensor, order_offsets: cute.Tensor, contact_ends: cute.Tensor, reserve: cute.Tensor, contact_sources: cute.Tensor, cursor: cute.Tensor, contact_offsets: cute.Tensor, births: cute.Tensor, material_rows: Optional[cute.Tensor], material_columns: Optional[cute.Tensor], support_bits: Optional[cute.Tensor], degrees: Optional[cute.Tensor], indices_only: cutlass.Constexpr, body_parts: cutlass.Constexpr):
-    block = cute.arch.block_idx()[0]
-    thread = cute.arch.thread_idx()[0]
-    # A warp owns a row. Long rows are processed in 32-entry tiles.
-    bits = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Uint32), cute.make_layout(max(1, cute.ceil_div((cutlass.Int32(0) if indices_only else cutlass.Int32(integers[0, Field.soft_vertex_count]) + body_parts * cutlass.Int32(integers[0, Field.body_count])), 32))))
+    warp = cute.arch.thread_idx()[0] // 32
+    row = cute.arch.block_idx()[0] * (cute.arch.block_dim()[0] // 32) + warp
+    thread = cute.arch.thread_idx()[0] % 32
+    # One private bitset per warp, including an incomplete final group.
+    nodes = cutlass.Int32(0)
+    if cutlass.const_expr(not indices_only):
+        assert support_bits is not None
+        nodes = cute.size(support_bits, mode=[0])
+    pitch = max(1, cute.ceil_div(nodes, 32))
+    bits = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Uint32) + warp * pitch, cute.make_layout(pitch))
     if (
         cutlass.Int32(control[0, 3]) != 0
         or cutlass.Int32(control[0, 0]) == 1
     ) and cutlass.Int32(status[0, 2]) == 0:
-        row = block
         changed = cutlass.Boolean(False)
         if row < cute.size(cursor, mode=[1]):
             changed = (
@@ -2142,8 +2168,10 @@ def order(indices_only: cutlass.Constexpr, body_parts: cutlass.Constexpr, status
         nodes = cute.size(support_bits, mode=[0])
     count = max(cute.size(cursor, mode=[1]), nodes)
     shared = cute.ceil_div(max(1, cute.ceil_div(nodes, 32)) * 4, 16) * 16
+    # Keep one row per warp inside the portable 48 KiB shared budget.
+    warps = max(1, min(4, (48 * 1024) // shared))
     if count > 0:
-        _order(status, integers, control, contact_ids, order_rank, keys, order_work, order_offsets, contact_ends, reserve, contact_sources, cursor, contact_offsets, births, material_rows, material_columns, support_bits, degrees, indices_only, body_parts).launch(grid=(count, 1, 1), block=(32, 1, 1), smem=shared, stream=stream)
+        _order(status, integers, control, contact_ids, order_rank, keys, order_work, order_offsets, contact_ends, reserve, contact_sources, cursor, contact_offsets, births, material_rows, material_columns, support_bits, degrees, indices_only, body_parts).launch(grid=(cute.ceil_div(count, warps), 1, 1), block=(32 * warps, 1, 1), smem=warps * shared, stream=stream)
 
 
 @cute.kernel

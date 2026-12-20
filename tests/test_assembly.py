@@ -416,6 +416,35 @@ def test_contact_key_merge_with_retired_entries():
         np.testing.assert_array_equal(tensors[4].numpy()[0, expected], np.arange(len(expected)))
 
 
+def test_independent_contact_row_sorts():
+    # Four different merge depths in one block and an incomplete final block.
+    counts = np.array([1, 33, 0, 71, 65, 4, 7], np.int32)
+    n = len(counts)
+    cap = int(counts.sum())
+    starts = np.r_[np.int32(0), np.cumsum(counts[:-1], dtype=np.int32)]
+    ends = starts + counts
+    keys = np.random.default_rng(24).permutation(cap).astype(np.int32)
+    codes = 4 * np.arange(cap, dtype=np.int32)
+    reserve = np.zeros(4 * n, np.int32)
+    reserve[3*n:] = starts
+    births = np.zeros((1, 4*cap), np.int32)
+    births[0, :cap] = codes
+    data = [
+        np.zeros((1, 3), np.int32), np.zeros((1, 64), np.int32),
+        np.array([[1, 0, 0, 1]], np.int32), np.zeros((1, 4, cap), np.int32),
+        np.full((1, 4*cap), -1, np.int32), np.stack([keys // 5, keys % 5])[None],
+        np.zeros((1, 8*cap), np.int32), np.zeros((1, 2*n), np.int32), ends[None], reserve,
+        np.full((1, 8*cap), -1, np.int32), counts[None], np.r_[starts, np.int32(cap)][None], births,
+    ]
+    tensors = [gpu.tensor(a) for a in data]
+    args = [x.as_cute(x.ndim - 1) for x in tensors]
+    native = programs().assembly.bsr.runtime.order(True, 2)
+    native(*args, None, None, None, None, cuda.CUstream(gpu.current_stream().cuda_stream))
+    expected = np.concatenate([codes[a:b][np.argsort(keys[a:b])] for a, b in zip(starts, ends)])
+    np.testing.assert_array_equal(tensors[10].numpy()[0, :cap], expected)
+    np.testing.assert_array_equal(tensors[4].numpy()[0, expected], np.arange(cap))
+
+
 def test_contact_reference_compaction_across_warp_boundary():
     sizes = np.array([0, 1, 2, 7, 16, 31, 32, 33, 50, 65], dtype=np.int32)
     n = len(sizes)

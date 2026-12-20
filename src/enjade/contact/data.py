@@ -17,6 +17,43 @@ if TYPE_CHECKING:
 TensorValue = TypeVar("TensorValue", Tensor, cute.Tensor)
 
 
+@dataclass(frozen=True)
+class ContactSites:
+    """Immutable work list shared by all replicas of a geometry template."""
+    vertices: Tensor
+    slots: Tensor
+    ranges: Tensor
+
+    @classmethod
+    def build(cls, model, plane_map, mask):
+        import numpy as np
+        from enjade.aot.dispatch import programs
+        from enjade.common import prepare, runtime as gpu
+
+        soft = model.soft_vertex_count
+        if len(mask) == soft:
+            return None
+        kernels = programs().model.preparation
+        stream = gpu.current_stream().native_handle
+        flags = gpu.empty_like(mask)
+        kernels.contact_flags(plane_map.as_cute(1), mask.as_cute(0), flags.as_cute(0), stream)
+        prefix = prepare.scan(flags)
+        count = int(prefix[-1:].numpy()[0])
+        if count == len(mask):
+            return None
+        vertices = gpu.empty(count, dtype=gpu.int32)
+        slots = gpu.empty(count - soft, dtype=gpu.int32)
+        ranges = gpu.tensor(np.cumsum([0, *(len(b.points) for b in model.bodies)], dtype=np.int32))
+        kernels.contact_sites(prefix.as_cute(0), vertices.as_cute(0), slots.as_cute(0),
+                              ranges.as_cute(0), soft, stream)
+        return cls(vertices, slots, ranges)
+
+    @staticmethod
+    def shared(worlds):
+        sites = worlds[0].contact_sites
+        return sites if all(w.contact_sites is sites for w in worlds) else None
+
+
 class DATIterationData(Generic[TensorValue]):
     """The shared Jacobi iterates and per-owner admissible caps."""
 

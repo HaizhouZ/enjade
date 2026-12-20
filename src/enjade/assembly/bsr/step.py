@@ -52,6 +52,7 @@ class AssemblyAlgo:
     call_publish: Callable[..., None]
     refresh: tuple[Callable[..., None], ...]
     indices_only: bool
+    dynamic_pattern: bool = True
 
     def __init__(
         self,
@@ -220,7 +221,7 @@ class AssemblyAlgo:
         assert self.integration.displacement is not None
         self.data.soft_result = self.integration.displacement.view(geometry_n, 3)
 
-    def bind(self, indices_only=False):
+    def bind(self, indices_only=False, *, dynamic_pattern=True):
         cursor, vertex_degrees = self.cursor, self.vertex_degrees
         if cursor is None or vertex_degrees is None:
             raise ValueError("Assembly binding requires cursor and vertex degrees")
@@ -319,6 +320,14 @@ class AssemblyAlgo:
         )
         if not indices_only:
             self._bind_numeric(native, history, plane, cursor, bits, body_parts)
+            self.dynamic_pattern = dynamic_pattern
+            if not dynamic_pattern:
+                # With no incidence updates, every solve has the same
+                # columns and transpose references. Retain the per-outer
+                # status check and active-list reset in call_prefix.
+                self.call_prefix()
+                self.call_columns()
+                self.call_references()
 
     def _bind_numeric(self, native, history, plane, cursor, bits, body_parts):
         self.call_prefix = gpu.BoundLaunch(
@@ -538,25 +547,55 @@ class AssemblyAlgo:
         if self.data.soft:
             self.call_bulk()
 
-    def _layout(self):
-        self.call_prefix()
+    def _references(self):
         self.call_columns()
         self.call_references()
 
-    def __call__(self, parallel_body=None):
+    def _layout(self):
+        self.call_prefix()
+        if self.dynamic_pattern:
+            self._references()
+
+    def __call__(self, parallel_body=None, response_calls=()):
         if self.indices_only:
             return
+        # Allocation reads degrees and contact count. The subsequent
+        # reference pass needs the corner masks written by the response.
+        if response_calls:
+            def evaluate():
+                for response in response_calls:
+                    response()
+            gpu.independent(self.call_prefix, evaluate)
+        elif parallel_body is None:
+            self.call_prefix()
+
         if parallel_body is None:
-            self._layout()
+            pending = self._references if self.dynamic_pattern else None
         else:
-            # Both branches read the current contacts. The rigid reduction
-            # and all coefficient writers wait for both branches.
-            gpu.independent(parallel_body.assemble_contact, self._layout)
-            parallel_body.reduce()
-        if self.data.tasks:
-            self.call_material()
-        if self.data.soft:
+            if not response_calls:
+                gpu.independent(parallel_body.assemble_contact, self._layout)
+            elif self.dynamic_pattern:
+                gpu.independent(parallel_body.assemble_contact, self._references)
+            else:
+                parallel_body.assemble_contact()
+            pending = parallel_body.reduce
+        if pending is None:
+            if self.data.tasks:
+                self.call_material()
+        elif self.data.tasks:
+            gpu.independent(pending, self.call_material)
+        else:
+            pending()
+
+        # Each kernel owns the upper triangle of its rows. The soft rows
+        # include the cross terms. Publication must wait for both writers.
+        if self.data.soft and self.data.bodies:
+            gpu.independent(
+                lambda: self.call_contact(self.analytic_collision, self.initial_dt),
+                lambda: self.call_body(self.analytic_collision),
+            )
+        elif self.data.soft:
             self.call_contact(self.analytic_collision, self.initial_dt)
-        if self.data.bodies:
+        elif self.data.bodies:
             self.call_body(self.analytic_collision)
         self.call_publish()

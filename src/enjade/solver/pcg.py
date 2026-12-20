@@ -16,6 +16,7 @@ from cutlass.utils import SmemAllocator
 from enjade.aot.declarations import kernel_launcher, variants
 from enjade.common.views import local_arrays, view
 from enjade.common.math import packed_read
+from enjade.solver.pcg_step import LOCAL_WORDS, PACKED_COUNTS, PACKED_WORDS, PARTITION_THREADS
 from enjade.solver.multihop_step import FULL_FACTOR_SLOTS, PAIRED_FACTOR_SLOTS, PAIRED_LAYOUT
 
 
@@ -68,7 +69,7 @@ class MatrixRowData:
 
 
 @cute.jit
-def sums(state, count, values):
+def sums(state, count, values, packed: cutlass.Constexpr):
     scalar = state.output.element_type
     lane, warp = state.thread % 32, state.thread // 32
     bank = state.generation[0] % 2
@@ -90,7 +91,10 @@ def sums(state, count, values):
             else:
                 state.work[bank, warp, state.block] = value
     if state.blocks > 1:
-        _grid_sync()
+        if cutlass.const_expr(packed):
+            cute.arch.sync_threads()
+        else:
+            _grid_sync()
         if warp < count:
             value = scalar(0)
             for j in range(cute.ceil_div(state.blocks, 32)):
@@ -288,7 +292,7 @@ def apply_factor(state, residual, result, exchange, scratch, index, values, fact
 
 
 @cute.kernel
-def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr, factor_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, assembly_rhs: cute.Tensor, history_data: cute.Tensor, assembly_solution: cute.Tensor, workspace_residual: cute.Tensor, workspace_work: cute.Tensor, assembly_diagnostic: cute.Tensor, assembly_cache_control: cute.Tensor, assembly_rows: cute.Tensor, assembly_unit_start: cute.Tensor, assembly_unit_size: cute.Tensor, assembly_metadata: cute.Tensor, assembly_coefficients: cute.Tensor, assembly_inverse: cute.Tensor, workspace_exchange: cute.Tensor, soft_result: cute.Tensor, assembly_body_basis: Optional[cute.Tensor], assembly_body_direction: Optional[cute.Tensor], inner: cutlass.Int32, residual_forwarding: cutlass.Boolean, solver_soft: cutlass.Int32, cache_blocks: cutlass.Int32, hop_index: Optional[cute.Tensor], hop_values: Optional[cute.Tensor], record: Optional[cute.Tensor], tolerance2: cutlass.Float32):
+def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor_slots: cutlass.Constexpr, factor_width: cutlass.Constexpr, assembly_bounds: cute.Tensor, assembly_rhs: cute.Tensor, history_data: cute.Tensor, assembly_solution: cute.Tensor, workspace_residual: cute.Tensor, workspace_work: cute.Tensor, assembly_diagnostic: cute.Tensor, assembly_cache_control: cute.Tensor, assembly_rows: cute.Tensor, assembly_unit_start: cute.Tensor, assembly_unit_size: cute.Tensor, assembly_metadata: cute.Tensor, assembly_coefficients: cute.Tensor, assembly_inverse: cute.Tensor, workspace_exchange: cute.Tensor, soft_result: cute.Tensor, assembly_body_basis: Optional[cute.Tensor], assembly_body_direction: Optional[cute.Tensor], inner: cutlass.Int32, residual_forwarding: cutlass.Boolean, solver_soft: cutlass.Int32, cache_blocks: cutlass.Int32, hop_index: Optional[cute.Tensor], hop_values: Optional[cute.Tensor], record: Optional[cute.Tensor], tolerance2: cutlass.Float32):
     scalar = assembly_rhs.element_type
     blocks = cute.size(assembly_bounds, mode=[0]) - 1
     dofs = cute.size(assembly_rhs, mode=[0])
@@ -296,17 +300,36 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
     history_buffer = view(history_data, (dofs,))
     solution_buffer = view(assembly_solution, (dofs,))
     residual_buffer = view(workspace_residual, (dofs,))
-    block = cute.arch.block_idx()[0]
-
-    thread = cute.arch.thread_idx()[0]
-    offsets = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((97,), order=(0,)))
-    residuals = SmemAllocator().allocate_tensor(scalar, cute.make_ordered_layout((288,), order=(0,)))
+    # Keep the general 288-thread partitions and both reduction levels.
+    # Co-resident partitions communicate through the same CTA.
+    if cutlass.const_expr(tiles > 0):
+        thread = cute.arch.thread_idx()[0] % PARTITION_THREADS
+        block = cute.arch.thread_idx()[0] // PARTITION_THREADS
+        words = cute.arch.get_dyn_smem(scalar)
+        tile_base = LOCAL_WORDS * block
+        offsets = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32) + tile_base, cute.make_layout((97,)))
+        residuals = cute.make_tensor(words + tile_base + 97, cute.make_layout((288,)))
+        scratch = cute.make_tensor(words + tile_base + 385, cute.make_layout((5, 9), stride=(9, 1)))
+        output = cute.make_tensor(words + tile_base + 430, cute.make_layout((5,)))
+        work = cute.make_tensor(words + LOCAL_WORDS * tiles, cute.make_layout((2, 5, tiles), stride=(5 * tiles, tiles, 1)))
+        exchange = cute.make_tensor(words + (LOCAL_WORDS + 16) * tiles, cute.make_layout((PARTITION_THREADS * tiles,)))
+        cache_base = PACKED_WORDS * tiles + 10 * block * cache_blocks
+    else:
+        block = cute.arch.block_idx()[0]
+        thread = cute.arch.thread_idx()[0]
+        offsets = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((97,), order=(0,)))
+        residuals = SmemAllocator().allocate_tensor(scalar, cute.make_ordered_layout((288,), order=(0,)))
+        scratch = SmemAllocator().allocate_tensor(scalar, cute.make_ordered_layout((5, 9), order=(1, 0)))
+        output = SmemAllocator().allocate_tensor(scalar, cute.make_ordered_layout((5,), order=(0,)))
+        work = workspace_work
+        exchange = workspace_exchange
+        cache_base = 512
     terms = cute.make_rmem_tensor(cute.make_layout((5,)), scalar)
     image, action, conditioned = local_arrays(3, (1,), dtype=scalar)
     reduction = ReductionData(
-        scratch=SmemAllocator().allocate_tensor(scalar, cute.make_ordered_layout((5, 9), order=(1, 0))),
-        work=workspace_work,
-        output=SmemAllocator().allocate_tensor(scalar, cute.make_ordered_layout((5,), order=(0,))),
+        scratch=scratch,
+        work=work,
+        output=output,
         generation=cute.make_rmem_tensor(cute.make_layout((1,)), cutlass.Int32),
         block=block,
         blocks=blocks,
@@ -317,6 +340,8 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
         row, extent = lo + thread, hi - lo
         active = row < hi
         cached_entries = cutlass.Int32(assembly_cache_control[0])
+        if cutlass.const_expr(tiles > 0):
+            cached_entries = min(cache_blocks, cached_entries)
         if thread < 32:
             carry = cutlass.Int32(0)
             for chunk in range(cute.ceil_div(extent // 3, 32)):
@@ -363,8 +388,8 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
         row_state = MatrixRowData(
             metadata=assembly_metadata,
             coefficients=assembly_coefficients,
-            cached=cute.make_tensor(cute.arch.get_dyn_smem(scalar) + 512, cute.make_layout((cache_blocks, 9), stride=(9, 1))),
-            columns=cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32) + (512 + 9 * cache_blocks) * (scalar.width // 32), cute.make_layout((cache_blocks,))),
+            cached=cute.make_tensor(cute.arch.get_dyn_smem(scalar) + cache_base, cute.make_layout((cache_blocks, 9), stride=(9, 1))),
+            columns=cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32) + (cache_base + 9 * cache_blocks) * (scalar.width // 32), cute.make_layout((cache_blocks,))),
             cache_size=cached_entries,
             begin=begin,
             end=end,
@@ -477,10 +502,10 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
         norm2 = scalar(0)
         if cutlass.const_expr(record is not None):
             terms[4] = residual * residual
-            sums(reduction, 5, terms)
+            sums(reduction, 5, terms, tiles > 0)
             target = scalar(scalar(reduction.output[4]) * tolerance2)
         else:
-            sums(reduction, 4, terms)
+            sums(reduction, 4, terms, tiles > 0)
         h = scalar(reduction.output[1])
         valid = cutlass.Boolean(cute.math.isfinite(scalar(reduction.output[0]))
             and cute.math.isfinite(h)
@@ -512,14 +537,14 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
             native_condition(row_state, residual, residuals, thread, conditioned)
         z = scalar(conditioned[0])
         if active:
-            workspace_exchange[row] = z
+            exchange[row] = z
         terms[0], terms[1] = residual * z, scalar(image[0]) * z
         if cutlass.const_expr(record is not None):
             terms[2] = residual * residual
-            sums(reduction, 3, terms)
+            sums(reduction, 3, terms, tiles > 0)
             norm2 = scalar(reduction.output[2])
         else:
-            sums(reduction, 2, terms)
+            sums(reduction, 2, terms, tiles > 0)
         rho = scalar((scalar(0) if scalar(reduction.output[0]) <= threshold else scalar(reduction.output[0])))
         if (
             not cute.math.isfinite(scalar(reduction.output[0]))
@@ -540,7 +565,7 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
                 budget = cutlass.Int32(0)
         while iteration < budget:
             iteration += 1
-            row_action(row_state, workspace_exchange, action)
+            row_action(row_state, exchange, action)
             action[0] = (scalar(0) if zero_direction or not free_dof else scalar(action[0]) + beta_image * previous_action - gamma * scalar(image[0]))
             previous_action = scalar(action[0])
             terms[0] = direction * scalar(action[0])
@@ -554,9 +579,9 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
             # can dominate the residual late in a solve, even with Jacobi.
             if cutlass.const_expr(hop_index is not None or precondition_width == 6):
                 terms[1], terms[2] = history * residual, history * scalar(action[0])
-                sums(reduction, 3, terms)
+                sums(reduction, 3, terms, tiles > 0)
             else:
-                sums(reduction, 1, terms)
+                sums(reduction, 1, terms, tiles > 0)
             curvature = scalar(reduction.output[0])
             if (
                 not cute.math.isfinite(curvature)
@@ -589,7 +614,7 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
                 native_condition(row_state, residual, residuals, thread, conditioned)
             z = scalar(conditioned[0])
             if active:
-                workspace_exchange[row] = z
+                exchange[row] = z
             terms[0], terms[1], terms[2] = (
                 residual * z,
                 scalar(image[0]) * z,
@@ -597,12 +622,12 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
             )
             if cutlass.const_expr(record is not None):
                 terms[3] = residual * residual
-                sums(reduction, 4, terms)
+                sums(reduction, 4, terms, tiles > 0)
                 norm2 = scalar(reduction.output[3])
                 if cute.math.isfinite(norm2) and cute.math.isfinite(target) and norm2 <= target:
                     budget = iteration
             else:
-                sums(reduction, 3, terms)
+                sums(reduction, 3, terms, tiles > 0)
             newrho = (scalar(0) if scalar(reduction.output[0]) <= threshold else scalar(reduction.output[0]))
             beta = ratio(newrho, rho, rho > 0 and curvature > 0, scalar)
             numerator = (scalar(reduction.output[1]) + beta * scalar(reduction.output[2]) if curvature > 0 and valid else scalar(0))
@@ -650,36 +675,36 @@ def _pcg(precondition_width: cutlass.Constexpr, factor_slots: cutlass.Constexpr,
 
 
 @variants((6,), (12,), (9,))
-@kernel_launcher(_pcg, omit=("factor_slots", "factor_width", "hop_index", "hop_values", "record", "tolerance2"))
+@kernel_launcher(_pcg, omit=("tiles", "factor_slots", "factor_width", "hop_index", "hop_values", "record", "tolerance2"))
 @cute.jit
 def pcg(*args):
     a = pcg.arguments(*args)
     scalar_bytes = a.assembly_rhs.element_type.width // 8
-    _pcg(args[0], 0, 0, *args[1:-1], None, None, None, cutlass.Float32(0)).launch(
+    _pcg(args[0], 0, 0, 0, *args[1:-1], None, None, None, cutlass.Float32(0)).launch(
         grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
         smem=512 * scalar_bytes + (9 * scalar_bytes + 4) * a.cache_blocks, cooperative=True, stream=a.stream,
     )
 
 
 @variants((6,), (12,))
-@kernel_launcher(_pcg, omit=("factor_slots", "factor_width", "hop_index", "hop_values"))
+@kernel_launcher(_pcg, omit=("tiles", "factor_slots", "factor_width", "hop_index", "hop_values"))
 @cute.jit
 def adaptive(*args):
     a = adaptive.arguments(*args)
     scalar_bytes = a.assembly_rhs.element_type.width // 8
-    _pcg(args[0], 0, 0, *args[1:-3], None, None, *args[-3:-1]).launch(
+    _pcg(args[0], 0, 0, 0, *args[1:-3], None, None, *args[-3:-1]).launch(
         grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
         smem=512 * scalar_bytes + (9 * scalar_bytes + 4) * a.cache_blocks, cooperative=True, stream=a.stream,
     )
 
 
 @variants(*_FACTOR_VARIANTS)
-@kernel_launcher(_pcg, omit=("record", "tolerance2"))
+@kernel_launcher(_pcg, omit=("tiles", "record", "tolerance2"))
 @cute.jit
 def multihop(*args):
     a = multihop.arguments(*args)
     paired = cutlass.const_expr(a.factor_slots == PAIRED_FACTOR_SLOTS)
-    _pcg(*args[:-1], None, cutlass.Float32(0)).launch(
+    _pcg(args[0], 0, *args[1:-1], None, cutlass.Float32(0)).launch(
         grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
         smem=2048 + 40 * a.cache_blocks, cooperative=True,
         min_blocks_per_mp=2 if paired else 0,
@@ -688,12 +713,12 @@ def multihop(*args):
 
 
 @variants(*_FACTOR_VARIANTS)
-@kernel_launcher(_pcg)
+@kernel_launcher(_pcg, omit=("tiles",))
 @cute.jit
 def adaptive_hop(*args):
     a = adaptive_hop.arguments(*args)
     paired = cutlass.const_expr(a.factor_slots == PAIRED_FACTOR_SLOTS)
-    _pcg(*args[:-1]).launch(
+    _pcg(args[0], 0, *args[1:-1]).launch(
         grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
         smem=2048 + 40 * a.cache_blocks, cooperative=True,
         min_blocks_per_mp=2 if paired else 0,
@@ -706,11 +731,11 @@ def adaptive_hop(*args):
 # CuTe cannot infer the carveout from its runtime size. Smaller grids keep
 # their higher-register kernels.
 @variants((6,), (12,))
-@kernel_launcher(_pcg, omit=("factor_slots", "factor_width", "hop_index", "hop_values"))
+@kernel_launcher(_pcg, omit=("tiles", "factor_slots", "factor_width", "hop_index", "hop_values"))
 @cute.jit
 def adaptive_large(*args):
     a = adaptive_large.arguments(*args)
-    _pcg(args[0], 0, 0, *args[1:-3], None, None, *args[-3:-1]).launch(
+    _pcg(args[0], 0, 0, 0, *args[1:-3], None, None, *args[-3:-1]).launch(
         grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
         smem=2048 + 40 * a.cache_blocks, cooperative=True,
         min_blocks_per_mp=3, preferred_smem_carveout=100, stream=a.stream,
@@ -718,19 +743,44 @@ def adaptive_large(*args):
 
 
 @variants(*((dofs, 0, width) for dofs in (6, 12) for width in (7, 10)))
-@kernel_launcher(_pcg)
+@kernel_launcher(_pcg, omit=("tiles",))
 @cute.jit
 def adaptive_hop_large(*args):
     a = adaptive_hop_large.arguments(*args)
-    _pcg(*args[:-1]).launch(
+    _pcg(args[0], 0, *args[1:-1]).launch(
         grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
         smem=2048 + 40 * a.cache_blocks, cooperative=True,
         min_blocks_per_mp=3, preferred_smem_carveout=100, stream=a.stream,
     )
 
 
+_PACKED_VARIANTS = tuple((width, tiles) for width in (6, 12) for tiles in PACKED_COUNTS)
+
+
+@variants(*_PACKED_VARIANTS)
+@kernel_launcher(_pcg, omit=("factor_slots", "factor_width", "hop_index", "hop_values", "record", "tolerance2"))
+@cute.jit
+def packed(*args):
+    a = packed.arguments(*args)
+    _pcg(args[0], args[1], 0, 0, *args[2:-1], None, None, None, cutlass.Float32(0)).launch(
+        grid=(1, 1, 1), block=(PARTITION_THREADS * a.tiles, 1, 1),
+        smem=a.tiles * (PACKED_WORDS * 4 + 40 * a.cache_blocks), min_blocks_per_mp=1, stream=a.stream,
+    )
+
+
+@variants(*_PACKED_VARIANTS)
+@kernel_launcher(_pcg, omit=("factor_slots", "factor_width", "hop_index", "hop_values"))
+@cute.jit
+def adaptive_packed(*args):
+    a = adaptive_packed.arguments(*args)
+    _pcg(args[0], args[1], 0, 0, *args[2:-3], None, None, *args[-3:-1]).launch(
+        grid=(1, 1, 1), block=(PARTITION_THREADS * a.tiles, 1, 1),
+        smem=a.tiles * (PACKED_WORDS * 4 + 40 * a.cache_blocks), min_blocks_per_mp=1, stream=a.stream,
+    )
+
+
 def aot_exports():
-    for function in (pcg, adaptive, multihop, adaptive_hop, adaptive_large, adaptive_hop_large):
+    for function in (pcg, adaptive, multihop, adaptive_hop, adaptive_large, adaptive_hop_large, packed, adaptive_packed):
         for choices in function.aot_choices:
             suffix = "_".join(map(str, choices))
             yield function, choices, f"solver_pcg_{function.__name__}_{suffix}"
@@ -739,6 +789,10 @@ def aot_exports():
 def aot_arguments(function, choices):
     import inspect
     from typing import get_args
+    if function is packed:
+        return (*choices, *aot_arguments(pcg, choices[:1])[1:])
+    if function is adaptive_packed:
+        return (*choices, *aot_arguments(adaptive, choices[:1])[1:])
     if function is multihop:
         args = aot_arguments(pcg, choices[:1])
         index = cute.runtime.make_fake_tensor(cutlass.Int32, (cute.sym_int32(),), (1,))

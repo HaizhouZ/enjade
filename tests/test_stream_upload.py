@@ -61,3 +61,26 @@ def test_cpu_copy_does_not_synchronize_cuda(monkeypatch):
     dst = gpu.empty_like(src)
     dst.copy_(src)
     np.testing.assert_array_equal(dst.numpy(), src.numpy())
+
+
+def test_successive_graph_forks_keep_both_predecessors():
+    # The second fork reads both outputs of the first, with different
+    # values on each branch. Changing the inputs detects stale data on replay.
+    n = 65536
+    source = gpu.zeros((2, n), dtype=gpu.int32)
+    root, work, left, right, result = (gpu.empty_like(source) for _ in range(5))
+    graph = gpu.Graph()
+    with graph.capture():
+        root.copy_(source)
+        gpu.independent(lambda: work[0].copy_(root[0]), lambda: work[1].copy_(root[1]))
+        gpu.independent(lambda: left.copy_(work), lambda: right.copy_(work))
+        result[0].copy_(left[1])
+        result[1].copy_(right[0])
+
+    for i in (1, 2, 3):
+        data = np.arange(2 * n, dtype=np.int32).reshape(2, n) * i
+        source.copy_(data)
+        graph.replay()
+        np.testing.assert_array_equal(result.numpy(), data[::-1])
+        np.testing.assert_array_equal(left.numpy(), data)
+        np.testing.assert_array_equal(right.numpy(), data)

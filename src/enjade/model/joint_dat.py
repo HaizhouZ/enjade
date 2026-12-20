@@ -32,6 +32,7 @@ class JointBlockStep:
         kernels.publish(
             self.JointPrevious.as_cute(1),
             self.Path.as_cute(3),
+            self._body_columns.as_cute(0),
             self.integration.status.as_cute(1),
             self.rigid.anchor.as_cute(2),
             cuda.CUstream(gpu.current_stream().cuda_stream),
@@ -224,9 +225,9 @@ class JointBlockStep:
 
     def bind_resident(self, jobs):
         width = self.Local.shape[1]
-        # Keep at least one wave of point workers. A folded mesh can have
-        # many more active pairs than vertices, even with very few joint rows.
-        minimum = min(jobs, max(1, (self.soft_count + 1023) // 1024))
+        # Size the first wave by point count. Folded meshes can need more
+        # workers for active pairs even when very few joint rows are present.
+        minimum = min(jobs, (self.soft_count + 1023) // 1024)
 
         def bind(waves):
             args = self._propagate_arguments(
@@ -235,6 +236,10 @@ class JointBlockStep:
                 programs().model.joint_block.resident, *args,
                 self.integration.factors.as_cute(1), self.iteration.Caps.as_cute(1), self.rounds)
 
+        # A work list of length zero needs only the propagation block.
+        if minimum == 0:
+            self.dispatch = bind(0)
+            return
         self.dispatch = gpu.by_contact_count(
             self.candidates.ActiveCount, bind, (jobs + minimum - 1) // minimum,
             rows_per_block=1024 * minimum, other=self.Rows)
@@ -304,39 +309,19 @@ class JointBlockStep:
             raise ValueError("Joint block DAT does not support dependent MPM surfaces")
         bodies = rigid
         count = len(model.bodies)
-        world_root = any(j.parent == -1 and j.child == 0 for j in model.joints)
+        # The state and motion columns belong to bodies. Constraints are
+        # indexed by edges and may share either endpoint, including a cycle.
         if (
-            bodies is None
-            or not 2 <= count <= 30
-            or len(model.joints) != count - 1 + int(world_root)
+            not 2 <= count <= 30
             or not model.contact.rigid_dat
-            or any(b.mode != "dynamic" for b in model.bodies[1:])
-            or (model.bodies[0].mode not in ("static", "dynamic"))
-            or (world_root and model.bodies[0].mode != "dynamic")
-            or any(
-                j.kind not in ("revolute", "prismatic")
-                or (j.parent < 0 and not (j.parent == -1 and j.child == 0))
-                for j in model.joints
-            )
+            or any(b.mode not in ("static", "dynamic") for b in model.bodies)
+            or not any(b.mode == "dynamic" for b in model.bodies)
+            or any(j.kind not in ("revolute", "prismatic") for j in model.joints)
         ):
             raise ValueError(
-                "Joint DAT requires one 2–30-body revolute/prismatic tree, a static or dynamic root, dynamic children and rigid DAT enabled"
+                "Joint DAT requires a 2–30-body system with static or dynamic bodies, "
+                "at least one dynamic body, revolute or prismatic joints and rigid DAT enabled"
             )
-        parents = [-1] * count
-        joints = [-1] * count
-        for i, joint in enumerate(model.joints):
-            if joints[joint.child] >= 0:
-                raise ValueError("Joint DAT requires a tree")
-            parents[joint.child] = joint.parent
-            joints[joint.child] = i
-        if parents[0] != -1 or any(p < 0 for p in parents[1:]):
-            raise ValueError("Joint DAT requires one root at body 0")
-        order = [0]
-        while len(order) < count:
-            ready = [b for b in range(count) if b not in order and parents[b] in order]
-            if not ready:
-                raise ValueError("Joint DAT does not support closed loops")
-            order.extend(ready)
         if bodies.anchor.shape[2] != 12:
             raise ValueError(
                 "Joint block DAT requires affine_bodies=True; the 6D rigid LP was removed"

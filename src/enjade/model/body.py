@@ -358,8 +358,10 @@ def _body_chunks(analytic: cutlass.Constexpr, body_dofs: cutlass.Constexpr, ids:
                     ]
                 )
     else:
+        # Six-DOF and MPM coefficient readers share geometry indexing.
+        slot = vertex - cutlass.Int32(I[Field.soft_vertex_count])
         for i in cutlass.range(cute.arch.thread_idx()[0], channels, cute.arch.block_dim()[0]):
-            partial[w, chunk, i] = reduced[i]
+            partial[w, slot, i] = reduced[i]
 
 
 @variants((False, 6), (True, 6), (False, 12), (True, 12))

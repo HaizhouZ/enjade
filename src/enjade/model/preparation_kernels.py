@@ -337,6 +337,48 @@ def _membership_explicit(
 
 
 @cute.kernel
+def _contact_flags(plane, mask, flags):
+    i = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if i < cute.size(mask, mode=[0]):
+        # -2 is a spare point with no plane sample. Keep all mesh members.
+        flags[i] = cutlass.Int32(plane[i, 0] != -2 or mask[i] != 0)
+
+
+@variants(())
+@cute.jit
+def contact_flags(plane: cute.Tensor, mask: cute.Tensor, flags: cute.Tensor, stream: cuda.CUstream):
+    _contact_flags(plane, mask, flags).launch(
+        grid=(cute.ceil_div(cute.size(mask, mode=[0]), 128), 1, 1), block=(128, 1, 1), stream=stream)
+
+
+@cute.kernel
+def _contact_sites(prefix, vertices, slots, ranges, soft):
+    i = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if i < cute.size(prefix, mode=[0]):
+        count = prefix[i]
+        before = cutlass.Int32(0)
+        if i > 0:
+            before = prefix[i - 1]
+        if count != before:
+            vertices[count - 1] = i
+            if i >= soft:
+                slots[count - 1 - soft] = i - soft
+    if i < cute.size(ranges, mode=[0]):
+        end = cutlass.Int32(ranges[i])
+        if end > 0:
+            ranges[i] = prefix[soft + end - 1] - soft
+
+
+@variants(())
+@cute.jit
+def contact_sites(prefix: cute.Tensor, vertices: cute.Tensor, slots: cute.Tensor, ranges: cute.Tensor,
+                  soft: cutlass.Int32, stream: cuda.CUstream):
+    n = max(cute.size(prefix, mode=[0]), cute.size(ranges, mode=[0]))
+    _contact_sites(prefix, vertices, slots, ranges, soft).launch(
+        grid=(cute.ceil_div(n, 128), 1, 1), block=(128, 1, 1), stream=stream)
+
+
+@cute.kernel
 def _pack_vertices(
     Mask: cute.Tensor,
     Prefix: cute.Tensor,
@@ -1674,6 +1716,8 @@ _AOT_ENTRIES = (
     (rigid_edges, (("uint32", 2), ("int32", 1), ("int32", 2), cutlass.Int32)),
     (shell_mass, (("float32", 2), ("int32", 2), ("int32", 1), ("int32", 1), ("float32", 1), cutlass.Float32)),
     (equal, (("variant", 1), ("variant", 1), ("int32", 1))),
+    (contact_flags, (("int32", 2), ("int32", 1), ("int32", 1))),
+    (contact_sites, (("int32", 1), ("int32", 1), ("int32", 1), ("int32", 1), cutlass.Int32)),
     (membership_initialize_geometry, (("int32", 1), cutlass.Int32)),
     (membership_tetrahedra, (("int32", 2), ("int32", 1))),
     (membership_geometry_surface, (("int32", 2), ("int32", 2), ("int32", 1))),

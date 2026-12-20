@@ -13,6 +13,7 @@ from enjade.common import runtime as gpu
 
 if TYPE_CHECKING:
     import numpy as np
+    from enjade.contact.data import ContactSites
     from enjade.assembly.plan import CompactMaterialData, MaterialConnectivityData
 
 class OrderAlgo:
@@ -133,7 +134,7 @@ class InitializationAlgo:
     """One preparation transaction; immutable results shared, live state never shared."""
 
     inputs: dict[tuple, list[tuple[gpu.Tensor, int]]]
-    input_templates: dict[int, tuple[gpu.Tensor, gpu.Tensor, np.ndarray]]
+    input_templates: dict[int, tuple[gpu.Tensor, gpu.Tensor, np.ndarray, ContactSites | None]]
     trees: dict[int, tuple[gpu.Tensor, list[gpu.Tensor]]]
     query_plans: dict[tuple[tuple[int, ...], int], gpu.Tensor]
     wide_trees: dict[tuple[tuple[int, ...], int], gpu.Tensor]

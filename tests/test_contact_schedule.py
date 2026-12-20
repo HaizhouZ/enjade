@@ -31,7 +31,8 @@ def _check_contact_schedule(bodies):
     solve = DualStateSolve.__new__(DualStateSolve)
     solve.assembly = assembly
     solve.refinement = None
-    refresh = tuple(stage(name) for name in ("geometry", "support", "area", "trial_bind"))
+    refresh = (stage("geometry"), stage("trial_bind"))
+    solve.incidence_calls = (stage("support"), stage("area"))
     solve.refresh_calls = (refresh, refresh)
     solve.pcg = SimpleNamespace(initialize=stage("pcg_initialize"))
     solve.joint = SimpleNamespace(prepare=stage("joint_prepare"))
@@ -42,7 +43,7 @@ def _check_contact_schedule(bodies):
         response_calls=((stage("outer_planes"), stage("outer_mesh")), (stage("planes"), stage("mesh")))
     )
     solve.prepare_outer(1)
-    assert events[:6] == ["geometry", "support", "area", "trial_bind", "pcg_initialize", "joint_prepare"]
+    assert events[:6] == ["geometry", "trial_bind", "pcg_initialize", "joint_prepare", "support", "area"]
     assert events.count("factors") == 1
     assert events[-1] == "publish"
     assert (

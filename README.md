@@ -50,6 +50,14 @@ positions = sim.worlds[0].positions()
 
 Each world advances ten steps. The host waits at `result()`. Reset invalidates the captured run.
 
+## GPU benchmarks
+
+With the [local CUDA build](docs/build.md) and CUDA PyTorch ready, run `./benchmark`.
+It runs 17 cloth and Franka cases followed by 8 G1 workloads. The command prints the
+new results directory. Use `./benchmark --compare <previous-directory>` to check
+throughput, trajectories and solver diagnostics. See the [benchmark guide](experiments/contact/README.md#固定吞吐基准)
+for timing windows and individual suites.
+
 ## Guides
 
 - [Configure a scene](docs/sphinx/modeling.rst)

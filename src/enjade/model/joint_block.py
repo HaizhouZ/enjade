@@ -1,4 +1,4 @@
-"""Native joint-tree block kernels and explicit pointer launch ABI."""
+"""Native joint block kernels and explicit pointer launch ABI."""
 from __future__ import annotations
 
 import cutlass
@@ -83,19 +83,19 @@ def _initialize_rows(JointNext: cute.Tensor, JointPrevious: cute.Tensor, Work: c
 
 
 @cute.kernel
-def _publish(JointPrevious: cute.Tensor, Path: cute.Tensor, integration_status: cute.Tensor, rigid_anchor: cute.Tensor):
+def _publish(JointPrevious: cute.Tensor, Path: cute.Tensor, columns: cute.Tensor,
+             integration_status: cute.Tensor, rigid_anchor: cute.Tensor):
     block, w = cute.arch.block_idx()[0:2]
     at = block * 128 + cute.arch.thread_idx()[0]
     body, a = at // 12, at % 12
     if body < cute.size(Path, mode=[1]) and cutlass.Int32(integration_status[w, 2]) == 0:
-        value = cutlass.Float32(rigid_anchor[w, body, a])
-        for column in cutlass.range(cute.size(Path, mode=[2])):
-            value = cute.math.fma(
+        column = columns[body]
+        if column >= 0:
+            rigid_anchor[w, body, a] = cute.math.fma(
                 cutlass.Float32(Path[w, body, column, a]),
                 cutlass.Float32(JointPrevious[w, column]),
-                value,
+                cutlass.Float32(rigid_anchor[w, body, a]),
             )
-        rigid_anchor[w, body, a] = value
 
 
 
@@ -104,23 +104,22 @@ def _maximal_path(Path: cute.Tensor, Rows: cute.Tensor, columns: cute.Tensor,
                   anchor: cute.Tensor, trial: cute.Tensor):
     at = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     world = cute.arch.block_idx()[1]
-    width = cute.size(Path, mode=[2])
-    body = at // (width * 12)
     if at == 0:
         Rows[world] = 0
+    # Path is zero-initialized. Only the column owned by this body can
+    # ever be written, and the body-to-column mapping is fixed at binding.
+    body, axis = at // 12, at % 12
     if body < cute.size(Path, mode=[1]):
-        column, axis = (at // 12) % width, at % 12
-        value = cutlass.Float32(0)
-        if column == columns[body]:
-            value = trial[world, body, axis] - anchor[world, body, axis]
-        Path[world, body, column, axis] = value
+        column = columns[body]
+        if column >= 0:
+            Path[world, body, column, axis] = trial[world, body, axis] - anchor[world, body, axis]
 
 
 @variants(())
 @cute.jit
 def maximal_path(Path: cute.Tensor, Rows: cute.Tensor, columns: cute.Tensor,
                  anchor: cute.Tensor, trial: cute.Tensor, stream: cuda.CUstream):
-    entries = cute.size(Path, mode=[1]) * cute.size(Path, mode=[2]) * 12
+    entries = cute.size(Path, mode=[1]) * 12
     _maximal_path(Path, Rows, columns, anchor, trial).launch(
         grid=[(entries + 127) // 128, cute.size(Path, mode=[0]), 1], block=[128, 1, 1], stream=stream)
 
@@ -330,7 +329,7 @@ def _primitive(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, 
                 8e-7 * cutlass.Float32(integration_scalars[w, integers[Field.length_scale]])
             )
             norm_v = cute.math.sqrt(dot(v, v))
-            # Floating roots can bring a tree above one warp of columns.
+            # Handle a second warp of motion columns.
             tail, = local_arrays(1)
             for j in cutlass.range_constexpr(3):
                 tail[j] = 0.0
@@ -882,11 +881,12 @@ def _commit(Bound, Budget, JointNext, JointPrevious, Raw, Rows, Scale, Soft, Sof
 def publish(
     JointPrevious: cute.Tensor,
     Path: cute.Tensor,
+    columns: cute.Tensor,
     integration_status: cute.Tensor,
     rigid_anchor: cute.Tensor,
     stream: cuda.CUstream,
 ):
-    _publish(JointPrevious, Path, integration_status, rigid_anchor).launch(grid=[cute.ceil_div(cute.size(Path, mode=[1]) * 12, 128), cute.size(Path, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+    _publish(JointPrevious, Path, columns, integration_status, rigid_anchor).launch(grid=[cute.ceil_div(cute.size(Path, mode=[1]) * 12, 128), cute.size(Path, mode=[0]), 1], block=[128, 1, 1], stream=stream)
 
 
 @variants(())
@@ -1680,7 +1680,7 @@ def aot_arguments(function, choices):
     import inspect
     ranks = iter({
         maximal_path: (4, 1, 1, 3, 3),
-        publish: (2, 4, 2, 3),
+        publish: (2, 4, 1, 2, 3),
         rows: (2, 2, 2, 2, 3, 4, 3, 1, 3, 3, 3, 2, 3, 3, 2, 3, 3, 2, 2, 2, 3, 3, 1, 1, 2, 2),
         primitive: (2, 2, 2, 2, 3, 4, 3, 1, 3, 3, 3, 2, 2, 2, 2, 2, 3, 3, 1, 1),
         coverage: (4, 3, 2, 3, 3, 3),

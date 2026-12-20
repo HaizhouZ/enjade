@@ -7,9 +7,10 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
+from enjade.contact.data import ContactSites
 from enjade.model.data import BodyPhase, SurfacePhase
 from enjade.model.body_model import BodyMode
-from enjade.model.mesh import tensor
+from enjade.model.mesh import gather, tensor
 from enjade.model.rigid_data import RigidBodyStateData
 
 if TYPE_CHECKING:
@@ -84,9 +85,6 @@ class RigidBodySystemAlgo:
         chunks = self.geometry_n - self.soft_n
         self.data.chunks = gpu.empty((chunks, 3), dtype="int32")
         allocate = gpu.zeros if self.body_dofs == 6 else gpu.empty
-        self.data.partial = allocate(
-            (self.worlds, chunks, self.body_dofs * (self.body_dofs + 3) // 2)
-        )
         # Body kernels only write rigid vertices; soft vertices need zero curvature.
         self.data.curve = gpu.zeros((self.worlds, self.geometry_n, 5))
         self.data.plane_tangent = gpu.zeros(
@@ -101,6 +99,16 @@ class RigidBodySystemAlgo:
         )
 
     def attach(self):
+        sites = ContactSites.shared(self.world_models)
+        if sites is not None:
+            self.data.chunks = gather(self.data.chunks, sites.slots)
+        # Affine systems reduce directly by contact slot. The six-DOF
+        # matrix assembly reads partials by the original geometry index.
+        if self.body_dofs == 12:
+            self.contact_ranges = self.data.ranges if sites is None else sites.ranges
+            self.data.partial = gpu.empty((self.worlds, len(self.data.chunks), 90))
+        else:
+            self.data.partial = gpu.zeros((self.worlds, self.geometry_n - self.soft_n, 27))
         self.joint_data = None
         for index, world in enumerate(self.world_models):
             world.body_dofs = self.body_dofs
@@ -419,7 +427,7 @@ class AffineBodiesAlgo(RigidBodySystemAlgo):
         def complete_args():
             return (
                 data.mode.as_cute(0), data.basis.as_cute(3), data.rhs.as_cute(2),
-                data.diagonal.as_cute(5), data.inverse.as_cute(3), data.ranges.as_cute(0),
+                data.diagonal.as_cute(5), data.inverse.as_cute(3), self.contact_ranges.as_cute(0),
                 data.partial.as_cute(2), assembly.diagnostic.as_cute(1),
             )
 
@@ -427,7 +435,7 @@ class AffineBodiesAlgo(RigidBodySystemAlgo):
             return (
                 data.trial.as_cute(2), data.parameters.as_cute(2), data.inertia.as_cute(2),
                 data.mode.as_cute(0), data.basis.as_cute(3), data.rhs.as_cute(2),
-                data.diagonal.as_cute(5), data.inverse.as_cute(3), data.ranges.as_cute(0),
+                data.diagonal.as_cute(5), data.inverse.as_cute(3), self.contact_ranges.as_cute(0),
                 data.partial.as_cute(2), integration.integers.as_cute(1), integration.scalars.as_cute(1),
                 assembly.diagnostic.as_cute(1), assembly.displacement.as_cute(2),
                 joint_data.offsets.as_cute(0) if joint_data is not None else None,

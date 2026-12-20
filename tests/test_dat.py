@@ -1,4 +1,5 @@
 from functools import partial
+from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda
 import numpy as np
@@ -252,8 +253,57 @@ def test_dat_prefix_multiworld_replay():
             np.testing.assert_array_equal(offsets.numpy(), expected)
 
 
+def test_dat_empty_refinement_replay():
+    # Reuse one graph across both transitions. Only the second world has
+    # a limiting pair on the first active replay. Both have a plane cap.
+    worlds, n = 2, 133
+    state = DATRefinementAlgo.__new__(DATRefinementAlgo)
+    state.search_data = SimpleNamespace(world=SimpleNamespace(contact_grid=1))
+    state.jobs, state.refinement_rounds = 1, 7
+    state.integration = IntegrationData()
+    state.integration.status = gpu.zeros((worlds, 3), dtype=gpu.int32)
+    state.integration.status[:, 0] = 1
+    state.integration.scalars = gpu.ones((worlds, 1))
+    state.integration.factors = gpu.ones((worlds, n))
+    integers = gpu.zeros((worlds, 512), dtype=gpu.int32)
+    integers[:, Field.vertex_count] = n
+    state.candidates = ContactCandidatesData.allocate(worlds, integers, 1)
+    state.candidates.I[:, 512:].copy_(np.tile(np.array([0, 0, 1, 2, 3], np.int32), (worlds, 1)))
+    state.candidates.Active.zero_()
+    pair = np.array([0.25, 0.25, 0.25, 0, -1, 0, 0, 0], np.float32)
+    state.candidates.Coefficients.copy_(np.tile(pair, (worlds, 1, 1)))
+    state.iteration = DATIterationData()
+    state.iteration.Next = gpu.ones((worlds, n))
+    state.iteration.Previous = gpu.zeros((worlds, n))
+    state.iteration.Caps = gpu.ones((worlds, n))
+    state.allocate_refinement_storage(gpu.empty)
+    graph = gpu.Graph()
+    with graph.capture():
+        state._refine()
+    initial = np.ones((worlds, n), np.float32)
+    initial[:, -1] = 0.375
+    state.iteration.Caps.copy_(initial)
+    for counts in ([0, 0], [0, 1], [1, 1], [0, 0]):
+        active = np.array(counts, np.int32)
+        state.candidates.ActiveCount.copy_(active)
+        expected = initial.copy()
+        expected[active > 0, 0] = 0.25
+        offsets = np.zeros((worlds, n + 1), np.int32)
+        offsets[:, 1:] = active[:, None]
+        for run in (state._refine, graph.replay):
+            state.candidates.I[:, Field.candidate_count] = -1
+            state.Offsets.fill_(-1)
+            state.iteration.Next.copy_(initial)
+            state.iteration.Previous.zero_()
+            run()
+            np.testing.assert_array_equal(state.candidates.I.numpy()[:, Field.candidate_count], 1)
+            np.testing.assert_array_equal(state.Offsets.numpy(), offsets)
+            np.testing.assert_array_equal(state.iteration.Next.numpy(), expected)
+            np.testing.assert_array_equal(state.iteration.Previous.numpy(), expected)
+
+
 def test_dat_gather():
-    worlds, owners = 3, 13  # 13 leaves a partially occupied four-warp block.
+    worlds, owners = 3, 13  # The last tile includes unused subgroups.
     counts_row = np.array([0, 1, 31, 32, 33, 65, 0, 1, 31, 32, 33, 65, 1], dtype=np.int32)
     counts = np.tile(counts_row, (worlds, 1))
     offsets = np.tile(np.r_[0, np.cumsum(counts_row[:-1])].astype(np.int32), (worlds, 1))

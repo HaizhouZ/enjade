@@ -23,6 +23,7 @@ from enjade.solver.data import IntegrationData
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
+from enjade.contact.data import ContactSites
 from enjade.model.mesh import (
     equal,
     tensor,
@@ -624,6 +625,7 @@ class World(Generic[WorldTensor]):
     material_revision: int
     preparation: InitializationAlgo
     input_key: int
+    contact_sites: ContactSites | None
     header: np.ndarray
     integers: WorldTensor
     scalars: WorldTensor
@@ -828,6 +830,7 @@ class World(Generic[WorldTensor]):
             header[field] = nf
             floats.append(values)
             nf += len(values)
+        contact_sites = None
         if model.analytic_collision:
             geometry_offset = ni
             ni += S.size
@@ -840,6 +843,7 @@ class World(Generic[WorldTensor]):
                 shape_data
             )
             proxies, plane = model.geometry_routes()
+            contact_sites = ContactSites.build(model, plane, mask)
             meta[S.count], meta[S.vertices] = len(shapes), len(vertices)
             collision_triangles = model.collision_surfaces()[0]
             meta[S.triangles] = len(collision_triangles) - len(shapes)
@@ -907,7 +911,7 @@ class World(Generic[WorldTensor]):
                 metadata[:1]
             )
         floats = concatenate(floats)
-        return ints, floats, header
+        return ints, floats, header, contact_sites
 
     def __init__(
         self: World[gpu.Tensor],
@@ -981,7 +985,7 @@ class World(Generic[WorldTensor]):
         if self.input_key not in templates:
             templates[self.input_key] = self.prepare_inputs()
             self.preparation.statistics["inputs"] += 1
-        template_i, template_f, header = templates[self.input_key]
+        template_i, template_f, header, self.contact_sites = templates[self.input_key]
         ints, floats = template_i.clone(), template_f.clone()
         self.header = header.copy()
         self.ni, self.nf = (len(ints), len(floats))
@@ -1906,7 +1910,7 @@ class Simulation:
             if body is not None:
                 body.bind_assembly(assembly.data)
             if mpm is None:
-                assembly.bind()
+                assembly.bind(dynamic_pattern=contact.mesh_contacts)
             w = batch.worlds[0]
             contact.search_pages.query_plans = [
                 w.preparation.query_plan(batch, i, contact.search_pages)
@@ -2015,7 +2019,6 @@ class Simulation:
                 pdas=self.pcg_options.pdas,
                 cache_slack=self.cache_slack,
                 cache_capacity=self.cache_capacity,
-                compact_planes=self.num_envs > 1 and self.batch_execution == "concurrent",
             )
             batch.contact_history = contact.history
             batch.contact_inputs = contact.inputs

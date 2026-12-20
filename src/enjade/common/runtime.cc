@@ -48,18 +48,26 @@ int vertex_graph_launch(void *opaque, int64_t handle) {
   auto *g = static_cast<Graph *>(opaque);
   return int(g && g->executable ? cudaGraphLaunch(g->executable, stream(handle)) : cudaErrorInvalidValue);
 }
-// Capture two independent branches in the same graph, including WHILE
-// bodies. The caller forks only after a single predecessor and joins
-// before leaving the current capture scope. No replay-time events.
+// A second fork immediately following a join must inherit every dependency.
+// An empty node records that join without scheduling a device kernel.
 int vertex_capture_tail(int64_t handle, cudaGraphNode_t *tail) {
   cudaStreamCaptureStatus status;
+  cudaGraph_t graph;
   const cudaGraphNode_t *deps = nullptr;
   size_t count = 0;
-  auto error = cudaStreamGetCaptureInfo(stream(handle), &status, nullptr, nullptr,
+  auto error = cudaStreamGetCaptureInfo(stream(handle), &status, nullptr, &graph,
                                         &deps, nullptr, &count);
   if (error != cudaSuccess) return int(error);
-  *tail = (status == cudaStreamCaptureStatusActive && count == 1) ? deps[0] : nullptr;
-  return 0;
+  *tail = nullptr;
+  if (status != cudaStreamCaptureStatusActive || !count) return 0;
+  if (count == 1) {
+    *tail = deps[0];
+    return 0;
+  }
+  error = cudaGraphAddEmptyNode(tail, graph, deps, count);
+  if (error != cudaSuccess) return int(error);
+  return int(cudaStreamUpdateCaptureDependencies(stream(handle), tail, nullptr, 1,
+                                                 cudaStreamSetCaptureDependencies));
 }
 
 int vertex_capture_depend(int64_t handle, cudaGraphNode_t dependency, int join) {

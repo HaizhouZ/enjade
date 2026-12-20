@@ -149,12 +149,8 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor]):
             state.factors.as_cute(1), self.iteration.Caps.as_cute(1), state.status.as_cute(1),
             8e-7 * model.units_per_meter),)
 
-    def _refine(self):
-        for call in self._refinement_calls:
-            call()
-
     @cached_property
-    def _refinement_calls(self):
+    def _refine(self):
         rounds = self.refinement_rounds
         # As with search and publication, buffers are fixed for the lifetime of the graph.
         bind = self._bind
@@ -177,7 +173,20 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor]):
             return sweep
 
         dispatch = gpu.by_contact_count(self.candidates.ActiveCount, schedule, self.jobs, grid=self.search_data.world.contact_grid)
-        return bind("initialize_refinement"), dispatch
+        initialize = bind("initialize_refinement", (), 0)
+        branch = gpu.Stream()
+
+        def refine():
+            # Only limiting pairs feed the incidence scan and Jacobi passes.
+            # Candidate publication and final motion always execute.
+            if gpu.is_current_stream_capturing():
+                with gpu.conditional(gpu.ConditionalMode.IF, branch, initialize.with_handle):
+                    dispatch()
+            else:
+                initialize()
+                dispatch()
+
+        return refine
 
     def advance(self, reset):
         for stage in self.initializers:

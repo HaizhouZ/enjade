@@ -8,7 +8,31 @@
 - `tests/test_mesh_hybrid.py` 验证两连杆与布料的网格绑定。该检查仅验证执行路径。
 - Franka 冻结输入存放在 `experiments/contact/fixtures/franka-combined-thickness`，不依赖历史构建目录。默认倾斜控制器和 `--verify-setup` 都使用 unit 坐标、布料 FB 偏置和 5×10 预算。
 
+- `tests/test_closed_chain.py` 验证浮动闭环、固定基座和带布料的四连杆。在相同初态去掉闭合边，检查开链确实会超出原关节误差界。
+- `tests/test_contact_sites.py` 比较压缩和完整接触点列表的轨迹与支撑力，验证固定稀疏结构与每轮重建一致。
+- `tests/test_pcg_packed.py` 在纯布和混合系统中逐项对比块内打包与协同网格的解、残差、历史和退出计数。
+
 ### 固定吞吐基准
+
+在仓库根目录执行 `./benchmark`。默认先跑夹压、旋转球和 Franka 的 17 项固定测试，再跑 G1 的 8 项测试。需要[本地预编译库](../../docs/build.md)和含 CUDA PyTorch 的运行环境。可用 `ENJADE_PYTHON=/path/to/python` 指定解释器。每次新建结果目录。
+
+```sh
+./benchmark
+./benchmark --build --output results/before
+./benchmark --compare results/before --max-regression 3
+./benchmark --suite mesh
+./benchmark --suite g1
+```
+
+`--build` 在已配置的 `build/cmake` 上先增量编译。默认输出在 `results/benchmark-时间-随机后缀`。总表 `summary.csv` 含总环境帧率、计时口径、轨迹和诊断摘要。对照时 `change_pct` 以指定目录为基准，`matches` 检查所有轨迹数组和求解记录。发现差异后会保留结果，列出变化项并以非零状态退出。默认列出全部吞吐下降项，按降幅排序。`--max-regression 3` 会在任意一项吞吐下降超过 3% 时返回非零状态。阈值由调用者指定，单次超限应同卡复测。原始 17 项的历史对照在 `mesh/summary.csv`。`--suite mesh --compare` 也接受原 `throughput.py` 生成的完整目录。比较时保持同一张卡和相近的外部负载。
+
+G1 使用[固定自由跌落模型](fixtures/throughput/g1.npz)。每步 20 毫秒，FB、Hybrid DAT、解析运动界限，5×10 双早停，关闭线搜索。CUDA 事件计时包含记录，不含场景构建、图捕获和主机校验。逐环境检查初态及 100 帧的顶点位置、刚体姿态和迭代计数与单环境一致，只存第一份轨迹。末轮 DAT 记录取第一个环境。
+
+| G1 窗口 | 环境数 | 计时区间 |
+| --- | ---: | --- |
+| same | 1、16、64、128、256、512 | 同相推进 100 步 |
+| mixed | 128 | 按固定排列预推进 0 至 63 步，再同步推进 37 次单步，记录第 95 百分位耗时。计时后补齐 100 步 |
+| stagger | 128 | 两段各环境不等长请求，总计每环境 100 步。第一段步数取环境编号乘 29 对 83 的余数 |
 
 `experiments/contact/throughput.py` 固定 2026-12-17 的 17 项生产测试。输入和历史数值保存在 [baseline.json](fixtures/throughput/baseline.json) 与同目录的网格、位置、速度、驱动文件中。原表将 Franka 8 环境同一次测量列了两次，这里只计一次。后续性能改动使用同一个入口，在同一台机器、相近外部负载下各测一次。新建输出目录，保留旧结果。
 
@@ -52,7 +76,7 @@ python -su experiments/contact/throughput.py --fixed-inner 20 --pcg-radius 0 --o
 
 网格 Hybrid DAT 统一通过 `Simulation.capture_run()` 执行。多环境首折可加 `--first-fold-only --frame-timing --worlds 8 --execution concurrent`。默认固定预算。多环境首折在每个反馈帧批量计算机械臂逆运动学，各环境按自己的位姿、误差和收敛状态独立更新。单独核验 VT/EE 队列可加 `--audit-queues`，核验耗时不用于性能比较。早停参数会改变求解结果，详见[调度说明](../../docs/records/throughput.md)。
 
-生产双折用 `.venv/bin/python experiments/contact/run_franka_gpu.py --tilted-fold --output NEW`。双折、中央抓持和 `run_franka_gpu.setup` 的默认 hybrid 使用同一个绑定入口。帧初保留上一帧的 anchor，惯性预测只初始化 trial。中间轮默认使用 maximal_jacobi，每个动态刚体一个比例，关节不等式参与配对消元。布点独立更新。中间轮随后执行点 DAT。Franka 仅末轮联合求解刚体和布点。G1 所用的全动态球体/胶囊树在单个 z=0 地面上，末轮按每个刚体七分量联合求解，关节仍受误差界约束。记录中的 `lp_objective` 表示目标，`lp_coordinates` 单独标明变量尺度。`--from-start-grasp jacobi-mm` 也进入同一个生产首抓入口。其他目标对照与 `--compare-grasp-slip` 单独用于诊断。
+生产双折用 `.venv/bin/python experiments/contact/run_franka_gpu.py --tilted-fold --output NEW`。双折、中央抓持和 `run_franka_gpu.setup` 的默认 hybrid 使用同一个绑定入口。帧初保留上一帧的 anchor，惯性预测只初始化 trial。中间轮默认使用 maximal_jacobi，每个动态刚体一个比例，关节不等式参与配对消元。布点独立更新。中间轮随后执行点 DAT。Franka 仅末轮联合求解刚体和布点。G1 使用全动态球体和胶囊，地面位于 z=0，末轮按每个刚体七分量联合求解，关节仍受误差界约束。记录中的 `lp_objective` 表示目标，`lp_coordinates` 单独标明变量尺度。`--from-start-grasp jacobi-mm` 也进入同一个生产首抓入口。其他目标对照与 `--compare-grasp-slip` 单独用于诊断。
 
 可选对照在上述倾斜控制器入口增加 `--joint-solver primal_simplex_jacobi`，对应 `SolverSettings.mesh_hybrid(comparison=SolverComparison(hybrid_joint_solver="primal_simplex_jacobi"))`。仅替换中间轮的关节求解，点 DAT、末轮 LP 和默认最大坐标 Jacobi 不变。
 

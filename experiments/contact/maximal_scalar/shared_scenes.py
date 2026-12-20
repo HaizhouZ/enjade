@@ -46,6 +46,8 @@ def production_impact(args):
         assert (len(model.bodies), len(model.joints)) == expected
         if mesh_ball:
             assert len(model.data.tet_indices) and not model.analytic_collision
+    if (args.g1_window != "same" or args.check_replicas) and not g1:
+        raise ValueError("Window and replica checks require G1")
     if args.g1_primitive_motion and not g1:
         raise ValueError("--g1-primitive-motion requires the G1 scene")
     if not g1 and (args.inner_rtol is not None or args.outer_speed is not None):
@@ -82,21 +84,47 @@ def production_impact(args):
         return result[1] if len(result) > 1 else None
 
     stream = gpu.current_stream().cuda_stream
-    begin, end = (checked(cu.cudaEventCreate()) for _ in range(2))
-    if args.profile_impact:
-        checked(cu.cudaProfilerStart())
-    checked(cu.cudaEventRecord(begin, stream))
-    run.launch(frames)
-    checked(cu.cudaEventRecord(end, stream))
-    status = run.result()
-    if args.profile_impact:
-        checked(cu.cudaProfilerStop())
-    elapsed = checked(cu.cudaEventElapsedTime(begin, end))
-    for event in (begin, end):
-        checked(cu.cudaEventDestroy(event))
-    timing = dict(gpu_ms=elapsed, world_steps_s=worlds * frames * 1000 / elapsed)
+    mixed = args.g1_window == "mixed"
+    stagger = args.g1_window == "stagger"
+    measured = 37 if mixed else frames
+    if (mixed or stagger) and not run.independent:
+        raise ValueError("Independent GPU clocks are required for unequal requests")
+    events = [checked(cu.cudaEventCreate()) for _ in range(measured + 1 if mixed else 2)]
+    try:
+        if args.profile_impact:
+            checked(cu.cudaProfilerStart())
+        if mixed:
+            offsets = np.random.default_rng(724).permutation(np.arange(worlds) % 64)
+            run.launch(offsets)
+        checked(cu.cudaEventRecord(events[0], stream))
+        if mixed:
+            for mark in events[1:]:
+                run.launch(1)
+                checked(cu.cudaEventRecord(mark, stream))
+            run.launch(frames - measured - offsets)
+        else:
+            if stagger:
+                offsets = (29 * np.arange(worlds)) % 83
+                run.launch(offsets)
+                run.launch(frames - offsets)
+            else:
+                run.launch(frames)
+            checked(cu.cudaEventRecord(events[-1], stream))
+        status = run.result()
+        if args.profile_impact:
+            checked(cu.cudaProfilerStop())
+        elapsed = checked(cu.cudaEventElapsedTime(events[0], events[-1]))
+        timing = dict(gpu_ms=elapsed, world_steps_s=worlds * measured * 1000 / elapsed)
+        if mixed:
+            timing["step_ms"] = [checked(cu.cudaEventElapsedTime(a, b)) for a, b in zip(events, events[1:])]
+            timing["p95_ms"] = float(np.percentile(timing["step_ms"], 95))
+        if mixed or stagger:
+            timing.update(window=args.g1_window, offsets=offsets.tolist(), measured=measured)
+    finally:
+        for event in events:
+            checked(cu.cudaEventDestroy(event))
     (out / "timing.json").write_text(json.dumps(timing, indent=2))
-    print(timing)
+    print({k: v for k, v in timing.items() if k not in ("step_ms", "offsets")})
     (out / "status.json").write_text(json.dumps(status, indent=2))
     if g1:
         (out / "execution.json").write_text(json.dumps(sim.execution_report(), indent=2))
@@ -109,13 +137,18 @@ def production_impact(args):
     for index, rec in enumerate(run.records):
         q, pose = rec.positions.numpy(), rec.poses.numpy()
         name = f"trajectory-{index}.npz" if index else "trajectory.npz"
-        np.savez(out / name, q=q, pose=pose)
+        if args.check_replicas and index:
+            if not np.array_equal(q, reference_q) or not np.array_equal(pose, reference_pose):
+                raise RuntimeError(f"World {index} diverged from the first trajectory")
+        else:
+            np.savez(out / name, q=q, pose=pose)
+            reference_q, reference_pose = q, pose
         assert np.isfinite(q).all() and np.isfinite(pose).all()
     if mesh_ball:
         np.save(out / "body-contacts.npy", run.records[0].body_contacts.numpy())
     if g1:
         (out / "dat.json").write_text(json.dumps(sim.dat_report(0)))
-    print(args.scene, status, q.shape, pose.shape)
+    print(args.scene, status["completed"], "completed frames", q.shape, pose.shape)
 
 
 if __name__ == "__main__":
@@ -139,6 +172,9 @@ if __name__ == "__main__":
     geometry.add_argument("--g1-scalar-final", action="store_true")
     geometry.add_argument("--g1-primitive-motion", action="store_true",
                           help="Use whole sphere/capsule bounds for final G1 motion constraints")
+    parser.add_argument("--g1-window", choices=("same", "mixed", "stagger"), default="same")
+    parser.add_argument("--check-replicas", action="store_true",
+                        help="Check every G1 position and pose against world zero and save one copy")
     parser.add_argument("--g1-passes", type=int, default=8)
     parser.add_argument("--g1-joint-solver", choices=("maximal_jacobi",), default="maximal_jacobi")
     parser.add_argument("--impact-no-linesearch", action="store_true", help="Match the G1 no-line-search reference")

@@ -16,7 +16,13 @@ if TYPE_CHECKING:
 
 
 # The cooperative kernel assigns one scalar DOF to each thread.
-_THREADS = 288
+PARTITION_THREADS = 288
+# Per-partition shared FP32 storage: 97 prefix offsets, 288 residuals,
+# 45 partial sums and 5 outputs aligned to 448 words, then two banks of
+# five grid sums aligned to 16 words and a full exchange vector.
+LOCAL_WORDS = 448
+PACKED_WORDS = LOCAL_WORDS + 16 + PARTITION_THREADS
+PACKED_COUNTS = (2, 3)
 _MAX_CACHE = 2048
 
 
@@ -24,7 +30,7 @@ def _mesh_launch(data, nodes, concurrent_batches):
     """Choose a resident grid and the per-block BSR cache before allocating scratch."""
     device = gpu.device_properties(data.residual.device)
     sms = device.multi_processor_count
-    resident_limit = min(3, device.max_threads_per_sm // _THREADS)
+    resident_limit = min(3, device.max_threads_per_sm // PARTITION_THREADS)
     if not resident_limit:
         raise ValueError("PCGAlgo partition exceeds the compiled cooperative residency")
     scalar_bytes = data.rhs.element_size()
@@ -46,7 +52,7 @@ def _mesh_launch(data, nodes, concurrent_batches):
     # the rigid tail hits that reserve. Otherwise even all-rigid blocks fit.
     # Both the soft and rigid widths divide 288, so no unit needs splitting.
     blocks = max(
-        (dofs + _THREADS - 1) // _THREADS,
+        (dofs + PARTITION_THREADS - 1) // PARTITION_THREADS,
         min(sms, units, (data.static_work + target - 1) // target),
     )
     if blocks > sms * resident_limit:
@@ -56,8 +62,19 @@ def _mesh_launch(data, nodes, concurrent_batches):
         resident = max(resident, min(2, resident_limit))
     if min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident) < base:
         raise ValueError("Insufficient shared memory for cooperative PCGAlgo")
-    limit = min(_MAX_CACHE, min(_THREADS // 3, nodes) * nodes, data.support_bound)
-    return blocks, cache_size(resident, limit)
+    limit = min(_MAX_CACHE, min(PARTITION_THREADS // 3, nodes) * nodes, data.support_bound)
+    # Packing must accommodate even the largest possible partition
+    # (including after balancing). Keep the grid when the support bound
+    # exceeds the original aggregate residency budget.
+    packed = 0
+    if (blocks in PACKED_COUNTS and scalar_bytes == 4 and data.body_dofs in (6, 12)
+            and blocks * PARTITION_THREADS <= device.max_threads_per_block
+            and data.support_bound <= blocks * target):
+        budget = device.shared_memory_per_block_optin // blocks - PACKED_WORDS * scalar_bytes
+        slots = budget // entry // 32 * 32
+        if slots >= target:
+            packed = min(limit, slots)
+    return blocks, cache_size(resident, limit), packed
 
 
 class PCGAlgo:
@@ -79,6 +96,7 @@ class PCGAlgo:
         data = self.assembly = assembly
         self.inner = int(inner)
         self._exit = None
+        self._packed_cache = 0
         self.residual_forwarding = bool(residual_forwarding)
         self.geometry_n = data.geometry_n
         self.nodes = data.soft + (data.body_dofs // 3) * data.bodies
@@ -93,7 +111,9 @@ class PCGAlgo:
             self.soft_result = gpu.empty((nodes, 3))
         else:
             nodes = self.nodes
-            self.blocks, self.cache_blocks = _mesh_launch(data, nodes, concurrent_batches)
+            self.blocks, self.cache_blocks, packed = _mesh_launch(data, nodes, concurrent_batches)
+            if not pcg_radius:
+                self._packed_cache = packed
             self._prepare_mesh()
             residual = data.residual
             self.soft_result = data.soft_result
@@ -144,6 +164,9 @@ class PCGAlgo:
                 if self._exit is not None:
                     solve = kernels.adaptive_hop_large if large else kernels.adaptive_hop
                 kernel = solve(self._width, slots, self.multihop.width)
+            elif self._packed_cache:
+                solve = kernels.adaptive_packed if self._exit is not None else kernels.packed
+                kernel = solve(self._width, self.blocks)
             else:
                 solve = kernels.pcg
                 if self._exit is not None:
@@ -179,7 +202,7 @@ class PCGAlgo:
             self.inner,
             self.residual_forwarding,
             self.assembly.solver_soft,
-            self.cache_blocks,
+            self._packed_cache or self.cache_blocks,
         )
 
         if self.multihop is not None:

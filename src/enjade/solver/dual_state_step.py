@@ -217,7 +217,7 @@ class TrialLineSearchAlgo:
         count = len(model.bodies)
         if (
             not 2 <= count <= 32
-            or len(model.joints) != count - 1
+            or not model.joints
             or len(model.rest) > 64
             or count + len(model.joints) + 3 * len(model.rest) > 256
             or model.soft_vertex_count
@@ -240,13 +240,8 @@ class TrialLineSearchAlgo:
             )
         ):
             raise ValueError(
-                "Rigid line search requires a floating revolute tree, at most 32 bodies/64 analytic plane routes, and no soft, mesh or self contact"
+                "Rigid line search requires floating bodies with revolute joints, at most 32 bodies/64 analytic plane routes, and no soft, mesh or self contact"
             )
-        reached = {0}
-        for _ in range(count):
-            reached.update(j.child for j in model.joints if j.parent in reached)
-        if len(reached) != count or len({j.child for j in model.joints}) != count - 1:
-            raise ValueError("Rigid line search requires one tree rooted at body 0")
 
     def _rigid(self):
         self.quadrature = gpu.tensor(GAUSS, dtype="float32")
@@ -415,10 +410,13 @@ class DualStateSolve:
     joint_acceptance: JointBlockStep | None
     linesearch: TrialLineSearchAlgo | None
     parallel_prepare: bool = False
+    overlap_bulk: bool = False
     outer_finish_call: Callable[[], object] | None
     states: dict[TransitionPhase, tuple[Callable[[], object], ...]]
     transitions: dict[TransitionPhase, tuple[Callable[[], object], ...]]
-    refresh_calls: tuple[tuple[Callable[[], object], ...], ...]
+    incidence_calls: tuple[Callable[[], object], ...]
+    refresh_calls: list[tuple[Callable[[], object], ...]]
+    publication: list[tuple[Callable[[], object], ...]]
     before_outer: tuple[Callable[[], object], ...]
     dual_calls: tuple[Callable[[], object], ...]
     finalizers: tuple[Callable[[], object], ...]
@@ -497,7 +495,7 @@ class DualStateSolve:
         if point_dat or spatial_points:
             moving = any(b.mode != "static" for b in w.model.bodies)
             if not w.model.soft_vertex_count or w.model.mpm is not None or (moving and not joint_dat):
-                raise ValueError("Point DAT requires mesh points with independent motion or an ABD joint tree")
+                raise ValueError("Point DAT requires mesh points with independent motion or articulated affine bodies")
             if w.model.analytic_collision or w.model.data.dat_group is not None:
                 raise ValueError("Point DAT requires ungrouped mesh points")
             # Point projection and the final spatial LP both apply the plane cap.
@@ -700,24 +698,32 @@ class DualStateSolve:
             self.point_calls = self.dat.bind_point_motion(w.model, row_storage=scratch)
         self.linesearch = None
 
-        self.refresh_calls = tuple(
-            (
-                (self.dat.empty_refresh,)
-                if self.dat.empty_refresh is not None
-                else self.contact.refresh_calls[first]
-            )
-            + (self.assembly.refresh if contact.mesh_contacts else ())
-            + (
-                (self.contact.area_call,)
-                if self.contact.area_enabled
-                else ()
-            )
-            + self.states[TransitionPhase.TRIAL_BIND]
-            for first in (0, 1)
+        # The contact list belongs to the accepted geometry. Incidence
+        # uses its published IDs while material uses the aligned trial.
+        self.incidence_calls = (self.assembly.refresh if contact.mesh_contacts else ()) + (
+            (self.contact.area_call,) if self.contact.area_enabled else ()
         )
+        self.overlap_bulk = bool(
+            self.dat.empty_refresh is None and contact.mesh_contacts
+            and self.assembly.data.soft and not self.assembly.data.is_mpm
+        )
+        self.refresh_calls = []
+        self.publication = []
+        for first in (0, 1):
+            publish = ()
+            if self.dat.empty_refresh is not None:
+                stages = (self.dat.empty_refresh,)
+            else:
+                stages = contact.geometry_calls[first]
+                publish = contact.publication_calls[first]
+                if not self.overlap_bulk:
+                    stages += publish
+                    publish = ()
+            self.refresh_calls.append(stages + self.states[TransitionPhase.TRIAL_BIND])
+            self.publication.append(publish)
         self.final_accept = None
-        self._first_outer_differs = self.refresh_calls[0] != self.refresh_calls[1] or (
-            self.contact.response_calls[0] != self.contact.response_calls[1]
+        self._first_outer_differs = any(
+            calls[0] != calls[1] for calls in (self.refresh_calls, self.publication, contact.response_calls)
         )
         self.before_outer = (
             self.transitions[TransitionPhase.ANCHOR_BIND]
@@ -754,32 +760,60 @@ class DualStateSolve:
         for stage in self.refresh_calls[first]:
             stage()
 
+    def _publish_and_index(self, first):
+        if self.overlap_bulk:
+            for stage in self.publication[first]:
+                stage()
+        for stage in self.incidence_calls:
+            stage()
+
+    def _initialize_solve(self):
+        self.pcg.initialize()
+        if self.joint is not None:
+            self.joint.prepare()
+
     def refresh_outer(self, first):
-        if self.parallel_prepare and self.refinement is None:
-            # Joint preparation reads the rigid trial pose. Refresh reads
-            # the accepted contact geometry and builds the live incidence.
+        if self.refinement is not None:
+            # Snapshot the complete topology before reusing it.
+            self._refresh_contacts(first)
+            self._publish_and_index(first)
+            return
+        if self.parallel_prepare:
             self.pcg.initialize()
             gpu.independent(self._prepare_affine, lambda: self._refresh_contacts(first))
         else:
             self._refresh_contacts(first)
 
+        if self.overlap_bulk:
+            if not self.parallel_prepare:
+                self._initialize_solve()
+            # Publication uses the old frame and cached witnesses. Material
+            # terms read the trial. Finish both under the same sweep index.
+            gpu.independent(lambda: self._publish_and_index(first), self.assembly.prepare_bulk)
+
     def assemble_outer(self, first):
         parallel = self.parallel_prepare and self.refinement is None
-        if not parallel:
-            self.pcg.initialize()
-            if self.joint is not None:
-                self.joint.prepare()
         if self.refinement is not None:
+            self._initialize_solve()
             self.refinement.bulk()
         else:
-            self.assembly.prepare_bulk()
+            if not self.overlap_bulk:
+                if not parallel:
+                    self._initialize_solve()
+                self._publish_and_index(first)
+                self.assembly.prepare_bulk()
             if self.body_transition is not None and not parallel:
                 self.body_transition.call_bulk()
                 if self.assembly.data.is_mpm:
                     from enjade.model.mpm_step import MPMAssemblyAlgo
                     assert isinstance(self.assembly, MPMAssemblyAlgo)
                     self.assembly.compact_body_bulk()
-        for response in self.contact.response_calls[first]:
+
+        responses = self.contact.response_calls[first]
+        if self.overlap_bulk and (self.body_transition is None or parallel):
+            self.assembly(parallel_body=self.body_transition, response_calls=responses)
+            return
+        for response in responses:
             response()
         if parallel:
             self.assembly(parallel_body=self.body_transition)

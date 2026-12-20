@@ -607,12 +607,29 @@ def _initialize_dat(arg_candidates_ActiveCount: cute.Tensor, arg_integration_int
 initialize_dat = batched_kernel(_initialize_dat, "arg_iteration_Next")
 
 @cute.kernel
-def _initialize_refinement(arg_Counts: cute.Tensor, arg_Cursor: cute.Tensor, arg_Dirty: cute.Tensor, arg_Offsets: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor):
+def _initialize_refinement(
+    arg_Counts: cute.Tensor, arg_Cursor: cute.Tensor, arg_Dirty: cute.Tensor,
+    arg_Offsets: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_I: cute.Tensor,
+    arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor,
+    arg_iteration_Previous: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor,
+    handle: cutlass.Int64,
+):
+    from enjade.aot.backend import set_conditional
 
     block = cute.arch.block_idx()[0]
     w = cute.arch.block_idx()[1]
     i = block * 128 + cute.arch.thread_idx()[0]
+    if handle != 0 and w == 0 and i == 0:
+        active = cutlass.Boolean(False)
+        for world in cutlass.range(cute.size(arg_candidates_ActiveCount, mode=[0])):
+            active = active or arg_candidates_ActiveCount[world] != 0
+        set_conditional(cutlass.Uint64(handle), cutlass.Uint32(active))
     if i < cute.size(arg_iteration_Next, mode=[1]):
+        # An empty reduction leaves Next at its initial cap. Match the
+        # offset scan and the last gather even when the body is skipped.
+        if arg_candidates_ActiveCount[w] == 0:
+            arg_Offsets[w, i + 1] = 0
+            arg_iteration_Previous[w, i] = arg_iteration_Next[w, i]
         arg_Counts[w, i], arg_Cursor[w, i], arg_Dirty[w, i] = (0, 0, 0)
     if i == 0:
         arg_candidates_I[w, Field.candidate_count] = min(
@@ -737,30 +754,34 @@ bounds = batched_kernel(_bounds, "arg_iteration_Next", jobs="jobs")
 @cute.kernel
 def _gather(arg_Bounds: cute.Tensor, arg_Counts: cute.Tensor, arg_Dirty: cute.Tensor, arg_Entries: cute.Tensor, arg_Offsets: cute.Tensor, arg_iteration_Caps: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor):
 
-    block = cute.arch.block_idx()[0]
-    w = cute.arch.block_idx()[1]
+    # One subgroup per owner. All lanes participate in the reduction
+    # even for clean owners and the last partial tile.
+    block, w = cute.arch.block_idx()[:2]
     thread = cute.arch.thread_idx()[0]
-    warp, lane = thread // 32, thread % 32
-    owner = block * 4 + warp
+    owner = block * 16 + thread // 8
+    lane = thread % 8
+    valid = owner < cute.size(arg_iteration_Next, mode=[1])
+    dirty = cutlass.Boolean(False)
     minimum = cutlass.Float32(1.0)
-    if owner < cute.size(arg_iteration_Next, mode=[1]):
-        if cutlass.Int32(arg_Dirty[w, owner]) != 0:
+    if valid:
+        dirty = cutlass.Int32(arg_Dirty[w, owner]) != 0
+        if dirty:
             minimum = cutlass.Float32(arg_iteration_Caps[w, owner])
             count = cutlass.Int32(arg_Counts[w, owner])
             offset = cutlass.Int32(arg_Offsets[w, owner])
-            for i in cutlass.range(lane, count, 32):
+            for i in cutlass.range(lane, count, 8):
                 entry = arg_Entries[w, offset + i]
                 minimum = min(minimum, arg_Bounds[w, entry // 4, entry % 4])
-    for level in cutlass.range_constexpr(5):
-        minimum = min(minimum, cute.arch.shuffle_sync_down(minimum, 16 >> level))
-    if lane == 0 and owner < cute.size(arg_iteration_Next, mode=[1]):
+    for level in cutlass.range_constexpr(3):
+        minimum = min(minimum, cute.arch.shuffle_sync_down(minimum, 4 >> level, mask_and_clamp=0x181f))
+    if lane == 0 and valid:
         arg_iteration_Previous[w, owner] = arg_iteration_Next[w, owner]
-        if cutlass.Int32(arg_Dirty[w, owner]) != 0:
+        if dirty:
             arg_iteration_Next[w, owner] = minimum
-        arg_Dirty[w, owner] = 0
+            arg_Dirty[w, owner] = 0
 
 
-gather = batched_kernel(_gather, "arg_iteration_Next", tile=4)
+gather = batched_kernel(_gather, "arg_iteration_Next", tile=16)
 
 @cute.kernel
 def _empty_refresh(arg_assembly_data_contact_ends: cute.Tensor, arg_history_control: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_status: cute.Tensor, arg_plane_data_counts: cute.Tensor, local_n: cutlass.Int32, local_capacity: cutlass.Int32):

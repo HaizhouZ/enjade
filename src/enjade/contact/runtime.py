@@ -7,12 +7,11 @@ from operator import attrgetter
 from typing import TYPE_CHECKING
 
 import cuda.bindings.driver as cuda
-import numpy as np
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
-from enjade.common.fields import Field, ShapeField
-from enjade.contact.data import ContactHistoryData, SearchData
-from enjade.model.mesh import arange, gather, tensor
+from enjade.common.fields import Field
+from enjade.contact.data import ContactHistoryData, ContactSites, SearchData
+from enjade.model.mesh import arange, gather
 
 if TYPE_CHECKING:
     from enjade.solver.runtime import World
@@ -113,14 +112,15 @@ class ContactAlgo:
     mesh_contacts: bool
     area_enabled: bool
     finish: Callable[..., object]
-    refresh_calls: list[tuple[Callable[..., object], ...]]
+    geometry_calls: list[tuple[Callable[..., object], ...]]
+    publication_calls: list[tuple[Callable[..., object], ...]]
     area_call: Callable[..., object]
     compliance: gpu.Tensor
     tangent_compliance: gpu.Tensor
     response_calls: list[tuple[Callable[..., object], ...]]
 
     def __init__(
-        self, worlds, integration, plane_data, *, pdas=False, cache_slack=0.001, cache_capacity=0, compact_planes=False
+        self, worlds, integration, plane_data, *, pdas=False, cache_slack=0.001, cache_capacity=0
     ):
         self.integration = integration
         from enjade.contact.data import SearchData
@@ -137,7 +137,6 @@ class ContactAlgo:
         self.mesh_contacts = any(world.has_mesh_contact_pairs() for world in worlds)
         self.plane_data = plane_data
         self.plane_count = plane_data.table.shape[1]
-        self.compact_planes = compact_planes
         self.local_n, self.local_capacity = w.n, w.cap
         self.degrees = w.degrees.view(1, w.n + 1)
         self.cursor = w.cursor.view(1, w.n)
@@ -171,29 +170,13 @@ class ContactAlgo:
         self.compliance = gpu.zeros((self.search_pages.worlds, w.cap), device="cuda")
         self.tangent_compliance = gpu.zeros((self.search_pages.worlds, w.cap, 2), device="cuda")
 
-    def _plane_vertex_list(self, n):
-        if self.compact_planes and self.plane_count and self.search_pages.world.model.analytic_collision:
-            eligible = np.zeros(n, dtype=bool)
-            for packed in self.integration.integers.numpy():
-                mask = packed[Field.collision_vertex_mask]
-                if not mask:
-                    break
-                geometry = packed[Field.shape_geometry]
-                samples = packed[geometry + ShapeField.plane_map]
-                eligible |= packed[mask:mask + n] != 0
-                eligible |= packed[samples:samples + 2 * n:2] >= 0
-            else:
-                vertices = np.flatnonzero(eligible).astype(np.int32)
-                if 0 < (len(vertices) + 127) // 128 < (n + 127) // 128:
-                    return tensor(vertices)
-        return gpu.empty((0,), dtype=gpu.int32)
-
     def bind(self, retire, fb_kernels=None):
         w, worlds = self.search_pages.world, self.search_pages.worlds
         from enjade.contact import contact_area, mpm_response
 
         analytic = w.model.analytic_collision
-        self.plane_vertices = self._plane_vertex_list(w.n)
+        sites = ContactSites.shared(self.world_group)
+        self.plane_vertices = sites.vertices if sites is not None else gpu.empty((0,), dtype=gpu.int32)
         assembly = self.assembly_data
         dofs = assembly.body_dofs if w.model.bodies else 0
         disabled = set()
@@ -261,10 +244,13 @@ class ContactAlgo:
                 return bind("evaluate_mesh", jobs, options=(dofs, analytic), module=response)
             calls += (gpu.by_contact_count(self.integration.status, mesh, limit, grid=grid),)
         self.response_calls = [calls, calls]
-        self.refresh_calls = [
+        self.geometry_calls = [
             (clear, gpu.by_contact_count(self.history.control, lambda jobs: bind("persistent_geometry", jobs, first), history_jobs, grid=grid),
-             bind("response_geometry", limit, first),
-             publish("response_publish_fused", publish_jobs, first), retire,
+             bind("response_geometry", limit, first))
+            for first in (0, 1)
+        ]
+        self.publication_calls = [
+            (publish("response_publish_fused", publish_jobs, first), retire,
              publish("response_birth", birth_jobs, first))
             for first in (0, 1)
         ]

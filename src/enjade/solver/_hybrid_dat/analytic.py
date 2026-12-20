@@ -1,4 +1,4 @@
-"""Seven-mode final DAT for floating sphere/capsule trees on a horizontal ground plane."""
+"""Seven-mode final DAT for floating spheres and capsules on a horizontal ground plane."""
 
 import cutlass
 from cutlass import cute
@@ -34,6 +34,7 @@ def support_row(q, u, modes, shape, axis, row, v):
         mag += z * z
     extent = abs(axial) + shape[3] * cute.math.sqrt(mag)
     h = F(0)
+    tied = cutlass.Int32(0)
     if abs(center) >= extent:
         sign = F(1 if center >= 0 else -1)
         gain = -extent
@@ -60,6 +61,12 @@ def support_row(q, u, modes, shape, axis, row, v):
     else:
         # A sign change inside the solid requires both affine fields to
         # vanish on the same plane. A cycle ties the participating scales.
+        if row == 0:
+            # All cycles share the residual mode (6), including cycles from
+            # different shapes of this body. Only nonzero translations join.
+            tied = (1 << first) | (1 << second)
+            if translation != 0:
+                tied |= 1 << axis
         if row < 4:
             left = axis if row == 0 else (first if row == 1 else (second if row == 2 else 6))
             right = first if row == 0 else (second if row == 1 else (6 if row == 2 else axis))
@@ -68,11 +75,11 @@ def support_row(q, u, modes, shape, axis, row, v):
                 right = first if row == 3 else right
             for k in cutlass.range_constexpr(7):
                 v[k] = F(k == left) - F(k == right)
-    return h
+    return h, tied
 
 
 @cute.kernel
-def pack_spatial(a, t, m, points, body, cols, jv, jh, owners, vals, bounds, nj, nf, n, shapes, shape_body, nm):
+def pack_spatial(a, t, m, points, body, cols, jv, jh, owners, vals, bounds, nj, nf, n, shapes, shape_body, nm, ties):
     i = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     if i < n:
         v = cute.make_rmem_tensor(cute.make_layout((14,)), F)
@@ -90,9 +97,13 @@ def pack_spatial(a, t, m, points, body, cols, jv, jh, owners, vals, bounds, nj, 
             b = shape_body[shape_id]
             owners[2 * i] = 7 * b
             owners[2 * i + 1] = 7 * b
-            h = support_row(view(a, (12,), offset=12 * b), view(t, (12,), offset=12 * b),
-                            view(m, (36,), offset=36 * b), view(shapes, (7,), offset=7 * shape_id),
-                            (i - nj) // ROWS_PER_AXIS % 3, (i - nj) % ROWS_PER_AXIS, v)
+            h, tied = support_row(
+                view(a, (12,), offset=12 * b), view(t, (12,), offset=12 * b),
+                view(m, (36,), offset=36 * b), view(shapes, (7,), offset=7 * shape_id),
+                (i - nj) // ROWS_PER_AXIS % 3, (i - nj) % ROWS_PER_AXIS, v,
+            )
+            if tied != 0:
+                cute.arch.atomic_or(ties.iterator + b, tied)
         else:
             floor = i >= nj + nm + nf
             r = (i - nj - nm) // 6
@@ -145,6 +156,90 @@ def pack_spatial(a, t, m, points, body, cols, jv, jh, owners, vals, bounds, nj, 
         bounds[i] = h / scale if top > h else F(0)
         for k in cutlass.range_constexpr(14):
             vals[k * n + i] = v[k] / scale if top > h else F(0)
+
+
+@cute.kernel
+def fold_modes(owners, original, reduced, ties, cost, rows, points):
+    """Substitute each tied variable by mode 6 in every incident row."""
+    i = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if i < points:
+        mask = ties[i // 7]
+        weight = cutlass.Int32(1)
+        if i % 7 == 6:
+            weight += cutlass.Int32(cute.arch.popc(cutlass.Uint32(mask)))
+        elif mask & (1 << (i % 7)):
+            weight = cutlass.Int32(0)
+        cost[points + 9 + i] = cutlass.Float32(weight)
+    if i < 2 * rows:
+        row = i % rows
+        side = i // rows
+        mask = ties[owners[2 * row + side] // 7]
+        total = F(0)
+        for k in cutlass.range_constexpr(6):
+            pos = (7 * side + k) * rows + row
+            value = original[pos]
+            if mask & (1 << k):
+                total += value
+                value = F(0)
+            reduced[pos] = value
+        last = (7 * side + 6) * rows + row
+        reduced[last] = original[last] + total
+
+
+@cute.kernel
+def check_modes(owners, original, rhs, ties, candidate, result, rows, points, error, tolerance):
+    """Recover the seven scales and certify the original FP64 inequalities."""
+    i = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if i < points:
+        mode = i % 7
+        result[i] = candidate[i + 6 - mode] if ties[i // 7] & (1 << mode) else candidate[i]
+    if i < rows:
+        excess = -rhs[i]
+        for side in cutlass.range_constexpr(2):
+            base = owners[2 * i + side]
+            mask = ties[base // 7]
+            for k in cutlass.range_constexpr(7):
+                value = candidate[base + 6] if mask & (1 << k) else candidate[base + k]
+                excess += original[(side * 7 + k) * rows + i] * F(value)
+        if not (excess <= tolerance):
+            cute.arch.atomic_or(error.iterator + 2, cutlass.Int32(32))
+
+
+def _bind_folded(owners, values, rhs, count, source, x, status, tol, bind, ties):
+    """Keep the reduction and its errors private until the original rows pass."""
+    from enjade.common import runtime as gpu
+    from enjade.contact.dat_rows import _simplex_bank, bind_admission, state_gate
+    from .bounded_admission import AdmissionGraph
+
+    rows, points = rhs.numel(), x.numel()
+    compact = gpu.empty_like(values)
+    candidate = gpu.zeros_like(x)
+    cost = source.clone()
+    error = gpu.zeros_like(status)
+    dims = cutlass.Int32(rows), cutlass.Int32(points)
+    fold = bind(fold_modes, owners, values, compact, ties, cost, *dims,
+                blocks=(max(2 * rows, points) + 127) // 128)
+    check = bind(check_modes, owners, values, rhs, ties, candidate, x, *dims, error, F(tol),
+                 blocks=(max(rows, points) + 127) // 128)
+    # Both admissions have identical dimensions and run in sequence. A
+    # fallback starts cold and never needs the reduced inverse or row table.
+    bank = _simplex_bank(points, rows)
+    reduced, solve = bind_admission(owners, compact, rhs, count, cost, candidate, error, tol, bind, bank=bank)
+    cold, fallback = bind_admission(owners, values, rhs, count, source, x, status, tol, bind, bank=bank)
+    retry = gpu.Stream()
+    failed = bind(state_gate, error[2:], cutlass.Int32(32), blocks=1, threads=1, conditional=True)
+
+    def enqueue():
+        error.zero_()
+        fold()
+        solve()
+        check()
+        with gpu.conditional(gpu.ConditionalMode.IF, retry, failed):
+            fallback()
+
+    graph = AdmissionGraph(enqueue, reduced.admission_state, reduced.stats,
+                           reduced.direct_counts, reduced.buffers)
+    return graph, graph.solve, cold
 
 
 def _motion_shapes(model):
@@ -230,7 +325,12 @@ def bind_spatial(solver, model, record_stats, *, motion_bounds=False):
     source[7 * nb + 9 :].fill_(1.0)
     x = gpu.zeros(7 * nb)
     caps = arr(np.ones(7 * nb))
-    device, solve = bind_admission(owners, vals, rhs, count, source, x, st, 8e-7, bind)
+    ties = gpu.zeros(nb, dtype="int32")
+    inputs = owners, vals, rhs, count, source, x, st, 8e-7, bind
+    if motion_bounds:
+        device, solve, cold = _bind_folded(*inputs, ties)
+    else:
+        device, solve = bind_admission(*inputs)
     steps = [
         bind(dk.decompose_velocity, a, t, I(nb), m, st, blocks=(nb + 3) // 4),
         bind(
@@ -245,6 +345,7 @@ def bind_spatial(solver, model, record_stats, *, motion_bounds=False):
             jh,
             blocks=len(desc),
         ),
+        *([ties.zero_] if motion_bounds else []),
         bind(
             pack_spatial,
             a,
@@ -261,7 +362,7 @@ def bind_spatial(solver, model, record_stats, *, motion_bounds=False):
             I(nj),
             I(nf),
             I(n),
-            arr(shapes or [[0.] * 7]), arr(shape_body or [0], "i"), I(nm),
+            arr(shapes or [[0.] * 7]), arr(shape_body or [0], "i"), I(nm), ties,
             blocks=(n + 127) // 128,
         ),
         solve,
@@ -298,6 +399,8 @@ def bind_spatial(solver, model, record_stats, *, motion_bounds=False):
         result = dict(final_columns=nb * 7, intermediate_block_jacobi_sweeps=j.rounds,
                       lp_coordinates="unit")
         if record_stats:
+            if motion_bounds:
+                result["unfolded_retry_stats"] = cold.stats.numpy().tolist()
             result.update(final_rows=n, final_dual=device.stats.numpy().tolist(),
                           final_direct_passes=direct_passes(device),
                           motion_rows=nf + nm, joint_rows=nj, plane_rows=n - nj - nf - nm)

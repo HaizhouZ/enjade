@@ -915,7 +915,16 @@ def component_width(n):
     return 0
 
 
-def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, bind):
+def _simplex_bank(points, capacity):
+    """The direct solver touches only a prefix of the worst-case LP workspace."""
+    from enjade.common import runtime as gpu
+    from . import dat_simplex as lp
+
+    bound = max(capacity, 2 * points) if capacity >= 4096 else capacity
+    return gpu.empty(lp.workspace_words(points + 9, bound), dtype="float64", sparse=bound >= 1 << 18)
+
+
+def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, bind, *, bank=None):
     """Bind full, restricted and direct solves to the same device-side admission graph."""
     import numpy as np
 
@@ -954,8 +963,9 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
     row_bound = max(capacity, small) if large else capacity
     words = (row_bound + 31) // 32
     compact, masks = lp.Compact(alloc(words), alloc(1)), alloc(words, "uint32")
-    # The direct solver touches only a prefix of the worst-case LP workspace.
-    backing = gpu.empty(lp.workspace_words(nv, row_bound), dtype="float64", sparse=row_bound >= 1 << 18)
+    backing = _simplex_bank(n, capacity) if bank is None else bank
+    if backing.numel() < lp.workspace_words(nv, row_bound):
+        raise ValueError("Insufficient simplex workspace")
     buffers.append(backing)
     full = lp.Input(owners, values, rhs, packed, live, i32(n), precise, None)
     direct = full._replace(caps=source)

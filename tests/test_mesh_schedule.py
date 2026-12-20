@@ -327,6 +327,32 @@ def test_live_grid_dirty_edge_ownership(monkeypatch, cell):
             _assert_candidates(report, require_pairs=True)
 
 
+@pytest.mark.parametrize("joint,mode", [
+    (False, "fixed"), (False, "adaptive"), (False, "refinement"),
+    (True, "fixed"), (True, "adaptive"),
+])
+def test_mesh_assembly_overlap_matches_serial(monkeypatch, joint, mode):
+    from enjade.common import runtime as gpu
+
+    options = dict(inner_rtol=1e-4, outer_speed=.01) if mode == "adaptive" else {}
+
+    def run():
+        sim = make(joint=joint, refinement=mode == "refinement", **options)
+        assert all(s.overlap_bulk for s in sim._solvers)
+        trajectory = replay(sim, True)
+        return trajectory, sim.execution_report()
+
+    def serial(left, right):
+        left()
+        right()
+
+    trajectory, counters = run()
+    monkeypatch.setattr(gpu, "independent", serial)
+    expected, reference = run()
+    np.testing.assert_array_equal(trajectory, expected)
+    assert counters == reference
+
+
 def test_resident_joint_sweeps_match_split(monkeypatch):
     from enjade.model.joint_dat import JointBlockStep
 
