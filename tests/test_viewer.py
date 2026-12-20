@@ -101,6 +101,16 @@ class ViewerTests(unittest.TestCase):
             self.assertFalse(view.paused)
             self.assertEqual(view.run.label, "Pause")
 
+    def _step_async(self, view, sim):
+        view.step_once()
+        view.update(publish=False)
+        deadline = time.monotonic() + 5
+        while view._pending:
+            self.assertLess(time.monotonic(), deadline)
+            view.update(publish=False)
+            time.sleep(0.001)
+        self.assertFalse(sim.failed)
+
     def test_async_drag_retains_and_releases_force(self):
         sim = Simulation(SceneCfg(cloth={"sheet": ClothCfg(position=(0, 0, 0.15))}))
         with Viewer(sim, port=18767, asynchronous=True) as view:
@@ -108,13 +118,7 @@ class ViewerTests(unittest.TestCase):
             view.set_drag(True)
             view.set_target(view.drag_target + np.array([0.02, 0, 0]))
             original = sim.world.force[60].numpy()
-            view.step_once()
-            view.update(publish=False)
-            deadline = time.monotonic() + 5
-            while view._pending:
-                self.assertLess(time.monotonic(), deadline)
-                view.update(publish=False)
-                time.sleep(0.001)
+            self._step_async(view, sim)
             self.assertGreater(sim.world.force[60].numpy()[0], original[0])
             view.set_drag(False)
             np.testing.assert_array_equal(sim.world.force[60].numpy(), original)
@@ -123,16 +127,6 @@ class ViewerTests(unittest.TestCase):
         sim = Simulation(SceneCfg(cloth={"sheet": ClothCfg(position=(0, 0, 0.15))}))
         with Viewer(sim, port=18768, asynchronous=True, kinematic_cloth_drag=True) as view:
 
-            def step():
-                view.step_once()
-                view.update(publish=False)
-                deadline = time.monotonic() + 5
-                while view._pending:
-                    self.assertLess(time.monotonic(), deadline)
-                    view.update(publish=False)
-                    time.sleep(0.001)
-                self.assertFalse(sim.failed)
-
             vertex = 60
             initial = sim.world.positions()
             target = initial[vertex] + np.array([0, 0, 0.01])
@@ -140,19 +134,19 @@ class ViewerTests(unittest.TestCase):
             view.select_vertex(vertex)
             view.set_drag(True)
             view.set_target(target)
-            step()
+            self._step_async(view, sim)
             self.assertGreater(sim.world.positions()[vertex, 2], initial[vertex, 2])
             self.assertLess(sim.world.positions()[vertex, 2], target[2])
             for _ in range(12):
-                step()
+                self._step_async(view, sim)
             for _ in range(4):
-                step()
+                self._step_async(view, sim)
                 np.testing.assert_allclose(sim.world.positions()[vertex], target, atol=1e-6, rtol=0)
             self.assertLess(sim.world.positions()[0, 2], initial[0, 2])
 
             view.set_drag(False)
             np.testing.assert_array_equal(sim.world.target[vertex].numpy(), original_target)
-            step()
+            self._step_async(view, sim)
             self.assertLess(sim.world.positions()[vertex, 2], target[2] - 1e-5)
 
     def test_contact_overlays_and_fps_plot(self):

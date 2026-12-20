@@ -45,8 +45,8 @@ def gather_along_hem(ctrl, nominal, pad_frames, stiffness):
 
 def build_policy(model, meta, cmd, tilt_scale=1.0, layer_height=0.0012, adaptive_tilt=False, along_hem=False, cross_hem=False):
     def rr(q): return R.from_quat(np.roll(q,-1))
-    X=model["rest"][:1681]
-    joints=meta['joints'];kp=np.array([j['kp'] for j in joints]); kd=np.array([j['kd'] for j in joints]); patch=(abs(X[:,0]-.22)<.016)&(abs(X[:,1]+.17525)<.02)
+    joints = meta['joints']
+    kp = np.array([j['kp'] for j in joints])
     # Same tilted position policy and live wrist-error correction as the first fold.
     sys.path.insert(0,str(Path('experiments/contact/maximal_scalar').resolve()))
     from supported_grasp import TiltedGrasp
@@ -62,7 +62,7 @@ def build_policy(model, meta, cmd, tilt_scale=1.0, layer_height=0.0012, adaptive
      P=rr(j['parent_quaternion']).as_matrix();C=rr(j['child_quaternion']).as_matrix()
      pad_frames.append((j['parent_position']+P@C.T@(p-j['child_position']),P[:,2]))
      pads.append(j['parent_position']+P@C.T@(p-j['child_position'])+P[:,2]*pre[i-8])
-    nom=cmd.copy();trim=np.zeros(2);layer=layer_height
+    nom=cmd.copy();layer=layer_height
     for f in range(25,197):
      mix=min(np.clip((f-25)/32,0,1),np.clip((196-f)/16,0,1)); mix=mix*mix*(3-2*mix)
      rot,pos,_=ctrl.fk(nom[f,:7]);axis=np.cross(rot@(pads[1]-pads[0]),[0,0,1]);span=np.linalg.norm(axis)

@@ -23,7 +23,7 @@ def _check_pinned_pcg(modes):
     pins = [59, 60, 61]
     locked = np.repeat(np.isin(np.arange(121), pins), 3)
     flags = [w.integers[w.header[Field.particle_flags] + j] for j in pins]
-    old = [v.numpy().copy() for v in flags]
+    old = [v.numpy() for v in flags]
     sim.step()
     for j, flag, value in zip(pins, flags, old):
         flag.copy_(np.asarray(int(value) & ~1, np.int32))

@@ -23,9 +23,7 @@ def sha256(path):
 
 
 def array_hash(value):
-    value = np.ascontiguousarray(
-        value.numpy() if isinstance(value, gpu.Tensor) else value
-    )
+    value = np.ascontiguousarray(gpu.host_array(value))
     h = hashlib.sha256(str((value.dtype.str, value.shape)).encode())
     h.update(value.tobytes())
     return h.hexdigest()
@@ -94,12 +92,7 @@ def effective_parameters(model, motion):
         contact_model_units=contact,
         contact_SI=asdict(model.to_length_unit("m").contact),
         material_values={
-            k: np.unique(
-                vars(model.data)[k].numpy()
-                if isinstance(vars(model.data)[k], gpu.Tensor)
-                else vars(model.data)[k],
-                axis=0,
-            ).tolist()
+            k: np.unique(gpu.host_array(arrays[k]), axis=0).tolist()
             for k in ("tri_materials", "tet_materials", "edge_bending_properties")
         },
         array_sha256=hashes,

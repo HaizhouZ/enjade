@@ -4,14 +4,12 @@ from __future__ import annotations
 from dataclasses import InitVar, dataclass
 from functools import partial
 from math import isfinite
-from typing import TYPE_CHECKING, Callable
+from typing import Callable
 import cuda.bindings.driver as cuda
 from cutlass import cute
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 
-if TYPE_CHECKING:
-    pass
 
 @dataclass(frozen=True)
 class MPMMaterial:

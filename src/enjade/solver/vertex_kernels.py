@@ -6,7 +6,7 @@ from cutlass import cute
 from cutlass.utils import SmemAllocator
 from cutlass.runtime import make_fake_stream
 import cuda.bindings.driver as cuda
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, variants
 from enjade.common.fields import Field
 from enjade.common.fields import ShapeField as S
 from enjade.common.math import dot, nextafter
@@ -522,10 +522,7 @@ def predict_planes(
     _predict_planes(tile, with_bodies, arg_body_assembly_diagnostic, arg_body_assembly_displacement, arg_body_data_anchor, arg_body_data_basis, arg_body_data_committed, arg_body_data_factor, arg_body_data_force, arg_body_data_inertia, arg_body_data_mode, arg_body_data_motion, arg_body_data_parameters, arg_body_data_params, arg_body_data_prior, arg_body_data_rdot, arg_body_data_target, arg_body_data_trial, arg_body_data_velocity, arg_integration_displacement, arg_integration_factors, arg_integration_force, arg_integration_gravity, arg_integration_integers, arg_integration_positions, arg_integration_scalars, arg_integration_status, arg_integration_target, arg_integration_velocity, arg_plane_counts, arg_plane_table, swept).launch(grid=[cute.ceil_div(cute.size(arg_integration_positions, mode=[1]), tile) + (cute.ceil_div(cute.size(arg_body_data_trial, mode=[1]), 128) if cutlass.const_expr(with_bodies != 0) else 0), cute.size(arg_integration_positions, mode=[0]), 1], block=[tile, 1, 1], stream=stream)
 
 def aot_exports():
-    for function in (health, vertex_complete, predict_planes):
-        for choices in function.aot_choices:
-            suffix = "_".join(str(choice).lower() for choice in choices)
-            yield function, choices, "solver_vertex_" + function.__name__ + "_" + suffix
+    return kernel_exports("solver_vertex", health, vertex_complete, predict_planes)
 
 
 def aot_arguments(function, choices):

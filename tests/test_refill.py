@@ -32,7 +32,7 @@ def test_refill_matches_run_with_idle_and_split_windows():
     assert ref.launch(8).result()["error"] == 0
     sim = make_sim()
     run = sim.capture_run(record=8)
-    initial = sim.worlds[1].position_data.numpy().copy()
+    initial = sim.worlds[1].position_data.numpy()
     report = run.launch([6, 0, 4]).result()
     assert [r["completed"] for r in report["worlds"]] == [6, 0, 4]
     np.testing.assert_array_equal(initial, sim.worlds[1].position_data.numpy())

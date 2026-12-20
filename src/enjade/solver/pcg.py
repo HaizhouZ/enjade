@@ -13,7 +13,7 @@ import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import kernel_launcher, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, variants
 from enjade.common.views import local_arrays, view
 from enjade.common.math import packed_read
 from enjade.solver.pcg_step import LOCAL_WORDS, PACKED_COUNTS, PACKED_WORDS, PARTITION_THREADS
@@ -780,10 +780,7 @@ def adaptive_packed(*args):
 
 
 def aot_exports():
-    for function in (pcg, adaptive, multihop, adaptive_hop, adaptive_large, adaptive_hop_large, packed, adaptive_packed):
-        for choices in function.aot_choices:
-            suffix = "_".join(map(str, choices))
-            yield function, choices, f"solver_pcg_{function.__name__}_{suffix}"
+    return kernel_exports("solver_pcg", pcg, adaptive, multihop, adaptive_hop, adaptive_large, adaptive_hop_large, packed, adaptive_packed)
 
 
 def aot_arguments(function, choices):

@@ -8,6 +8,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
+from enjade.common.runtime import Tensor  # noqa: E402
 from enjade.model.scene import Model  # noqa: E402
 
 p = argparse.ArgumentParser()
@@ -38,12 +39,12 @@ surface = np.zeros(len(m.rest), bool)
 normal = np.zeros_like(m.rest, dtype=float)
 audit = []
 for side in [1, 2]:
-    faces = m.data["tri_indices"][(g[m.data["tri_indices"]] == side).all(1)]
+    faces = m.data.tri_indices[(g[m.data.tri_indices] == side).all(1)]
     surf = np.unique(faces)
     surface[surf] = True
     vv = np.flatnonzero(g == side)
     inside = np.setdiff1d(vv, surf)
-    root = vv[(m.data["particle_flags"][vv] & 1) == 0]
+    root = vv[(m.data.particle_flags[vv] & 1) == 0]
     core[inside] = True
     core[root] = True
     x = m.rest.astype(float)
@@ -72,9 +73,10 @@ if a.coat_mm or a.inner_mm:
     x = m.rest.astype(float) + delta
     rebuilt = Model.mesh(
         x,
-        triangles=m.data["tri_indices"],
-        tets=m.data["tet_indices"],
-        mass=m.data["particle_mass"],
+        triangles=m.data.tri_indices,
+        tets=m.data.tet_indices,
+        mass=m.data.particle_mass,
+        collision_thickness=m.data.collision_thickness,
         pinned=np.flatnonzero(core),
         solid=(a.young_mpa * 1e4, a.poisson, 0.1),
         planes=m.planes,
@@ -82,30 +84,35 @@ if a.coat_mm or a.inner_mm:
         name=name,
     )
     rebuilt.length_unit = "cm"
-    for key in ["tri_indices", "tet_indices", "edge_indices"]:
-        np.testing.assert_array_equal(rebuilt.data[key], m.data[key])
-    rebuilt.data["tri_materials"] = m.data["tri_materials"].copy()
-    rebuilt.data["edge_bending_properties"] = m.data["edge_bending_properties"].copy()
-    rebuilt.data["particle_flags"][g == 0] = m.data["particle_flags"][g == 0]
-    # Preserve original cloth rest quantities bitwise, including its material arrays.
-    for key in ["tri_poses", "tri_areas"]:
-        mask = (g[m.data["tri_indices"]] == 0).all(1)
-        rebuilt.data[key][mask] = m.data[key][mask]
-    for key in ["edge_rest_angle", "edge_rest_length"]:
-        mask = (g[np.maximum(m.data["edge_indices"], 0)] == 0).all(1)
-        rebuilt.data[key][mask] = m.data[key][mask]
+    # The mesh builder returns device tensors. Edit the saved model on the host.
+    rebuilt.rest = rebuilt.rest.numpy()
+    for key, value in vars(rebuilt.data).items():
+        if isinstance(value, Tensor):
+            setattr(rebuilt.data, key, value.numpy())
+    for key in ("tri_indices", "tet_indices", "edge_indices"):
+        np.testing.assert_array_equal(getattr(rebuilt.data, key), getattr(m.data, key))
+    rebuilt.data.tri_materials = m.data.tri_materials.copy()
+    rebuilt.data.edge_bending_properties = m.data.edge_bending_properties.copy()
+    rebuilt.data.particle_flags[g == 0] = m.data.particle_flags[g == 0]
+    # Preserve original cloth rest quantities bitwise.
+    cloth_faces = (g[m.data.tri_indices] == 0).all(1)
+    cloth_edges = (g[np.maximum(m.data.edge_indices, 0)] == 0).all(1)
+    for mask, fields in ((cloth_faces, ("tri_poses", "tri_areas")),
+                         (cloth_edges, ("edge_rest_angle", "edge_rest_length"))):
+        for key in fields:
+            getattr(rebuilt.data, key)[mask] = getattr(m.data, key)[mask]
     m = rebuilt
 else:
-    m.data["particle_flags"][core] = 0
+    m.data.particle_flags[core] = 0
     mu = a.young_mpa * 1e4 / (2 * (1 + a.poisson))
     lam = a.young_mpa * 1e4 * a.poisson / ((1 + a.poisson) * (1 - 2 * a.poisson))
-    m.data["tet_materials"][:] = [mu, lam, 0.1]
+    m.data.tet_materials[:] = [mu, lam, 0.1]
 m.name = name
 m.validate()
 m.save(scene / "model.npz")
 np.testing.assert_array_equal(m.rest[g == 0], original.rest[g == 0])
 np.testing.assert_array_equal(m.rest[core], original.rest[core])
-np.testing.assert_array_equal(m.data["particle_mass"], original.data["particle_mass"])
+np.testing.assert_array_equal(m.data.particle_mass, original.data.particle_mass)
 np.savez_compressed(
     scene / "structure.npz", core=core, surface=surface, original_rest=original.rest
 )

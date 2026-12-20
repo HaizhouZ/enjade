@@ -30,7 +30,7 @@ def test_packed_solve(edge, adaptive, mixed):
         pcg.configure_exit(1e-4, counters)
     if not pcg._packed_cache:
         pytest.skip("This device uses the cooperative grid")
-    initial = pcg.history.numpy().copy()
+    initial = pcg.history.numpy()
 
     def solve():
         pcg.history.copy_(gpu.tensor(initial))

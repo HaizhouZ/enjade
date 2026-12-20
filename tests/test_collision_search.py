@@ -46,7 +46,7 @@ def test_cache_dependency_mask():
         for epoch in range(4):
             if epoch == 2:
                 previous = data.DependencyMask
-                previous_bits = previous.numpy().copy()
+                previous_bits = previous.numpy()
                 data.DependencyMask = gpu.zeros_like(previous)
                 graph = gpu.Graph()
                 with graph.capture():

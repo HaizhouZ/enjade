@@ -1,4 +1,4 @@
-"""Run an independent continuous TileLang scene, headless or with viser."""
+"""Run an independent continuous EnJade scene, headless or with viser."""
 
 import argparse
 import json
@@ -10,6 +10,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from enjade import Model, Simulation, SimulationCfg, tetrahedron
 from enjade.model.scene import cloth
+from enjade.common.runtime import host_array
 
 
 def main():
@@ -28,17 +29,16 @@ def main():
     p.add_argument("--no-graph", action="store_true")
     p.add_argument("--output", type=Path)
     args = p.parse_args()
-    model = (
-        tetrahedron()
-        if args.scene == "tet"
-        else cloth(args.resolution, pinned=args.scene == "cloth")
-    )
-    if args.model:
-        model = Model.load(args.model)
-    model = model.to_length_unit(args.length_unit)
-    model.contact.capacity = args.capacity
     if args.steps < 1 or args.worlds < 1:
         p.error("steps and worlds must be positive")
+    if args.model:
+        model = Model.load(args.model)
+    elif args.scene == "tet":
+        model = tetrahedron()
+    else:
+        model = cloth(args.resolution, pinned=args.scene == "cloth")
+    model = model.to_length_unit(args.length_unit)
+    model.contact.capacity = args.capacity
     begin = time.perf_counter()
     sim = Simulation(
         model, cfg=SimulationCfg(dt=args.dt, sweeps=args.sweeps), num_envs=args.worlds,
@@ -51,20 +51,22 @@ def main():
         return
     if args.output:
         args.output.mkdir(parents=True, exist_ok=False)
-    states = [[w.positions() for w in sim.worlds]]
-    times = []
-    # First step is separate: lazy module loading is not steady-state throughput.
-    first = sim.step()
-    states.append([w.positions() for w in sim.worlds])
-    for _ in range(args.steps - 1):
-        times.append(sim.step())
-        states.append([w.positions() for w in sim.worlds])
-    seconds = [r["complete_seconds"] for r in times]
+    states = [sim.positions()] if args.output else None
+    seconds = []
+    for step in range(args.steps):
+        timing = sim.step()
+        if step == 0:
+            first = timing  # Exclude lazy loading from steady-state timing.
+        else:
+            seconds.append(timing["complete_seconds"])
+        if states is not None:
+            states.append(sim.positions())
+    final = states[-1] if states is not None else sim.positions()
     report = dict(
         scene=args.scene,
         length_unit=model.length_unit,
         worlds=args.worlds,
-        pipeline=sim.pipeline,
+        pipeline="cuda_graph" if sim.graph is not None else "eager",
         vertices=len(model.rest),
         dt=args.dt,
         sweeps=args.sweeps,
@@ -78,9 +80,9 @@ def main():
         if seconds
         else None,
         final_min_z_m=[
-            float(w.positions()[:, 2].min() / model.units_per_meter) for w in sim.worlds
+            float(q[:, 2].min() / model.units_per_meter) for q in final
         ],
-        scope="Continuous dynamics including TileLang collision/contact refresh, physics, host submission and status readback. Excludes trajectory export and rendering. Not historical grasp validation.",
+        scope="Continuous dynamics including collision/contact refresh, physics, host submission and status readback. Excludes trajectory export and rendering. Not historical grasp validation.",
     )
     if args.output:
         (args.output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -89,7 +91,7 @@ def main():
             q=np.asarray(states),
             units_per_meter=model.units_per_meter,
             length_unit=model.length_unit,
-            tri=model.data["tri_indices"],
+            tri=host_array(model.data.tri_indices),
             dt=args.dt,
         )
     print(json.dumps(report, indent=2))

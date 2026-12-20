@@ -13,7 +13,7 @@ import numpy as np
 from PIL import ImageDraw
 from enjade.model.scene import Model
 import render_grasp_iterations as renderer
-from render_depth import render as render_depth
+from render_depth import fixed_camera, render as render_depth
 
 
 def main():
@@ -41,7 +41,7 @@ def main():
         np.zeros(m.soft_vertex_count, int),
         *[np.full(len(b.points), i + 1, int) for i, b in enumerate(m.bodies)],
     ]
-    renderer.COLORS = np.array(
+    colors = np.array(
         [
             [63, 151, 194],
             [190, 121, 72],
@@ -53,31 +53,22 @@ def main():
         ],
         float,
     )
-    renderer.COLORS = np.vstack(
-        [renderer.COLORS[0], [renderer.COLORS[1 + i % 6] for i in range(len(m.bodies))]]
+    colors = np.vstack(
+        [colors[0], [colors[1 + i % 6] for i in range(len(m.bodies))]]
     )
     if meta["case"] in ("franka_cloth", "franka_cloth_fold"):
-        renderer.COLORS[1:] = np.array([215.0, 220.0, 225.0])
+        colors[1:] = np.array([215.0, 220.0, 225.0])
         for i, body in enumerate(m.bodies):
             if "finger" in body.name or body.name in ("panda_link5", "panda_link7"):
-                renderer.COLORS[i + 1] = [72.0, 80.0, 89.0]
+                colors[i + 1] = [72.0, 80.0, 89.0]
     lo = q.min((0, 1))
     hi = q.max((0, 1))
     center = (lo + hi) / 2
     span = max(float((hi - lo).max()) * 1.35, 0.07)
     eye = np.array([0.8, -1.5, 0.9])
-    eye /= np.linalg.norm(eye)
-    right = np.cross([0, 0, 1], eye)
-    right /= np.linalg.norm(right)
-    up = np.cross(eye, right)
-
-    def project(points, unused_center, unused_span, w, h, zoom):
-        local = points - center
-        return np.c_[
-            w / 2 + local @ right * h / span, h / 2 - local @ up * h / span
-        ], local @ eye
-
-    renderer.project = project
+    project = fixed_camera(center, span, eye)
+    if a.detail:
+        detail_project = fixed_camera(np.array(a.detail[:3]), a.detail[3], eye)
     triangles = m.surface_triangles
     if meta["case"] in ("franka_cloth", "franka_cloth_fold"):
         # Render the existing z=0 analytic support as a bounded tabletop.
@@ -88,8 +79,8 @@ def main():
         start = q.shape[1]
         q = np.concatenate([q, np.broadcast_to(ground, (len(q), 4, 3))], axis=1)
         triangles = np.vstack([triangles, np.array([[0, 1, 2], [0, 2, 3]]) + start])
-        group = np.r_[group, np.full(4, len(renderer.COLORS))]
-        renderer.COLORS = np.vstack([renderer.COLORS, [172.0, 157.0, 137.0]])
+        group = np.r_[group, np.full(4, len(colors))]
+        colors = np.vstack([colors, [172.0, 157.0, 137.0]])
     solver_label = f"{meta['outer']}x{meta['inner']}" + (
         " RF" if meta.get("rf", True) else ""
     )
@@ -143,24 +134,15 @@ def main():
         )
         indices = np.unique(np.r_[indices, len(q) - 1])
         for f in indices:
-            im = render_depth(case, f, project, renderer.COLORS, 960, height)
+            im = render_depth(case, f, project, colors, 960, height)
             if a.detail:
                 from PIL import Image
 
                 view = im
                 im = Image.new("RGB", (width, height))
                 im.paste(view, (0, 0))
-                detail_center = np.array(a.detail[:3])
-
-                def detail_project(points, unused_center, unused_span, w, h, zoom):
-                    local = points - detail_center
-                    return np.c_[
-                        w / 2 + local @ right * h / a.detail[3],
-                        h / 2 - local @ up * h / a.detail[3],
-                    ], local @ eye
-
                 im.paste(
-                    render_depth(case, f, detail_project, renderer.COLORS, 480, height),
+                    render_depth(case, f, detail_project, colors, 480, height),
                     (960, 0),
                 )
             d = ImageDraw.Draw(im)

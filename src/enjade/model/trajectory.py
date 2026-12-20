@@ -239,7 +239,6 @@ class JointControlAlgo(ControlAlgo):
     keys: gpu.Tensor
     targets: gpu.Tensor
     descendants: gpu.Tensor
-    scratch: gpu.Tensor
     masses: gpu.Tensor
     gravity: gpu.Tensor
     committed: gpu.Tensor
@@ -279,135 +278,41 @@ class JointControlAlgo(ControlAlgo):
             if masses is None or gravity is None:
                 raise ValueError("Gravity compensation requires masses and gravity")
             self.descendants = gpu.empty((joint_count, body_count + 1), dtype=gpu.int32)
-            self.scratch = gpu.empty((joint_count, body_count), dtype=gpu.int32)
+            scratch = gpu.empty((joint_count, body_count), dtype=gpu.int32)
             self.masses = masses
             self.gravity = gravity
             native.build_descendants(
                 self.joint_ids.as_cute(1),
-                self.scratch.as_cute(1),
+                scratch.as_cute(1),
                 self.descendants.as_cute(1),
                 cuda.CUstream(gpu.current_stream().cuda_stream),
             )
-        if body_dofs == 6:
-            if trajectory.gravity_compensation:
-                if trajectory.sampled:
-                    self.call = lambda: native.joint_drive(True, True, 6)(
-                        self.committed.as_cute(2),
-                        self.joint_ids.as_cute(1),
-                        self.joint_frames.as_cute(3),
-                        self.joint_control.as_cute(2),
-                        self.status.as_cute(1),
-                        self.clock.cute_pointer, self.clock.shape[0], self.clock.strides[0],
-                        None, None, None,
-                        self.targets.cute_pointer, self.targets.shape[0], self.targets.shape[1], self.targets.strides[0], self.targets.strides[1],
-                        self.descendants.as_cute(1),
-                        self.masses.as_cute(1),
-                        self.gravity.as_cute(1),
-                        trajectory.update_velocity, dt, cuda.CUstream(gpu.current_stream().cuda_stream),
-                    )
-                else:
-                    self.call = lambda: native.joint_drive(True, False, 6)(
-                        self.committed.as_cute(2),
-                        self.joint_ids.as_cute(1),
-                        self.joint_frames.as_cute(3),
-                        self.joint_control.as_cute(2),
-                        self.status.as_cute(1),
-                        self.clock.cute_pointer, self.clock.shape[0], self.clock.strides[0],
-                        self.keys.cute_pointer, self.keys.shape[0], self.keys.strides[0],
-                        self.targets.cute_pointer, self.targets.shape[0], self.targets.shape[1], self.targets.strides[0], self.targets.strides[1],
-                        self.descendants.as_cute(1),
-                        self.masses.as_cute(1),
-                        self.gravity.as_cute(1),
-                        trajectory.update_velocity, dt, cuda.CUstream(gpu.current_stream().cuda_stream),
-                    )
-            else:
-                if trajectory.sampled:
-                    self.call = lambda: native.joint_drive(False, True, 6)(
-                        self.committed.as_cute(2),
-                        self.joint_ids.as_cute(1),
-                        self.joint_frames.as_cute(3),
-                        self.joint_control.as_cute(2),
-                        self.status.as_cute(1),
-                        self.clock.cute_pointer, self.clock.shape[0], self.clock.strides[0],
-                        None, None, None,
-                        self.targets.cute_pointer, self.targets.shape[0], self.targets.shape[1], self.targets.strides[0], self.targets.strides[1],
-                        None, None, None,
-                        trajectory.update_velocity, dt, cuda.CUstream(gpu.current_stream().cuda_stream),
-                    )
-                else:
-                    self.call = lambda: native.joint_drive(False, False, 6)(
-                        self.committed.as_cute(2),
-                        self.joint_ids.as_cute(1),
-                        self.joint_frames.as_cute(3),
-                        self.joint_control.as_cute(2),
-                        self.status.as_cute(1),
-                        self.clock.cute_pointer, self.clock.shape[0], self.clock.strides[0],
-                        self.keys.cute_pointer, self.keys.shape[0], self.keys.strides[0],
-                        self.targets.cute_pointer, self.targets.shape[0], self.targets.shape[1], self.targets.strides[0], self.targets.strides[1],
-                        None, None, None,
-                        trajectory.update_velocity, dt, cuda.CUstream(gpu.current_stream().cuda_stream),
-                    )
-        else:
-            if trajectory.gravity_compensation:
-                if trajectory.sampled:
-                    self.call = lambda: native.joint_drive(True, True, 12)(
-                        self.committed.as_cute(2),
-                        self.joint_ids.as_cute(1),
-                        self.joint_frames.as_cute(3),
-                        self.joint_control.as_cute(2),
-                        self.status.as_cute(1),
-                        self.clock.cute_pointer, self.clock.shape[0], self.clock.strides[0],
-                        None, None, None,
-                        self.targets.cute_pointer, self.targets.shape[0], self.targets.shape[1], self.targets.strides[0], self.targets.strides[1],
-                        self.descendants.as_cute(1),
-                        self.masses.as_cute(1),
-                        self.gravity.as_cute(1),
-                        trajectory.update_velocity, dt, cuda.CUstream(gpu.current_stream().cuda_stream),
-                    )
-                else:
-                    self.call = lambda: native.joint_drive(True, False, 12)(
-                        self.committed.as_cute(2),
-                        self.joint_ids.as_cute(1),
-                        self.joint_frames.as_cute(3),
-                        self.joint_control.as_cute(2),
-                        self.status.as_cute(1),
-                        self.clock.cute_pointer, self.clock.shape[0], self.clock.strides[0],
-                        self.keys.cute_pointer, self.keys.shape[0], self.keys.strides[0],
-                        self.targets.cute_pointer, self.targets.shape[0], self.targets.shape[1], self.targets.strides[0], self.targets.strides[1],
-                        self.descendants.as_cute(1),
-                        self.masses.as_cute(1),
-                        self.gravity.as_cute(1),
-                        trajectory.update_velocity, dt, cuda.CUstream(gpu.current_stream().cuda_stream),
-                    )
-            else:
-                if trajectory.sampled:
-                    self.call = lambda: native.joint_drive(False, True, 12)(
-                        self.committed.as_cute(2),
-                        self.joint_ids.as_cute(1),
-                        self.joint_frames.as_cute(3),
-                        self.joint_control.as_cute(2),
-                        self.status.as_cute(1),
-                        self.clock.cute_pointer, self.clock.shape[0], self.clock.strides[0],
-                        None, None, None,
-                        self.targets.cute_pointer, self.targets.shape[0], self.targets.shape[1], self.targets.strides[0], self.targets.strides[1],
-                        None, None, None,
-                        trajectory.update_velocity, dt, cuda.CUstream(gpu.current_stream().cuda_stream),
-                    )
-                else:
-                    self.call = lambda: native.joint_drive(False, False, 12)(
-                        self.committed.as_cute(2),
-                        self.joint_ids.as_cute(1),
-                        self.joint_frames.as_cute(3),
-                        self.joint_control.as_cute(2),
-                        self.status.as_cute(1),
-                        self.clock.cute_pointer, self.clock.shape[0], self.clock.strides[0],
-                        self.keys.cute_pointer, self.keys.shape[0], self.keys.strides[0],
-                        self.targets.cute_pointer, self.targets.shape[0], self.targets.shape[1], self.targets.strides[0], self.targets.strides[1],
-                        None, None, None,
-                        trajectory.update_velocity, dt, cuda.CUstream(gpu.current_stream().cuda_stream),
-                    )
-        if trajectory.gravity_compensation:
-            del self.scratch
+
+        sampled = trajectory.sampled
+        compensate = trajectory.gravity_compensation
+        drive = native.joint_drive(compensate, sampled, body_dofs)
+
+        def call():
+            keys = (None, None, None) if sampled else (
+                self.keys.cute_pointer, self.keys.shape[0], self.keys.strides[0],
+            )
+            gravity_args = (
+                self.descendants.as_cute(1), self.masses.as_cute(1), self.gravity.as_cute(1),
+            ) if compensate else (None, None, None)
+            drive(
+                self.committed.as_cute(2),
+                self.joint_ids.as_cute(1),
+                self.joint_frames.as_cute(3),
+                self.joint_control.as_cute(2),
+                self.status.as_cute(1),
+                self.clock.cute_pointer, self.clock.shape[0], self.clock.strides[0],
+                *keys,
+                self.targets.cute_pointer, *self.targets.shape, *self.targets.strides,
+                *gravity_args,
+                trajectory.update_velocity, dt, gpu.current_stream().native_handle,
+            )
+
+        self.call = call
 
 
 class KinematicControlAlgo(ControlAlgo):

@@ -1,6 +1,5 @@
 import numpy as np
 from cuda.bindings import driver as cuda
-from cutlass import cute
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
@@ -107,7 +106,7 @@ def _check_plane_blocks(form):
     inverse = gpu.zeros((3 * nodes, 6))
     rhs = gpu.zeros(3 * nodes)
     diagnostic = gpu.zeros((1, 1), dtype="int32")
-    args = [a.as_cute(a.ndim - 1) for a in (*inputs, coefficients, inverse, rhs, diagnostic)]
+    args = [a.as_cute() for a in (*inputs, coefficients, inverse, rhs, diagnostic)]
     programs().model.mpm_solver.plane_blocks(*args, count, cuda.CUstream(gpu.current_stream().cuda_stream))
     np.testing.assert_array_equal(diagnostic.numpy(), 0)
 
@@ -221,16 +220,16 @@ def _check_plane_dat(worlds, bodies, planes, rigid_disabled=False, thickness=0.0
     body_motion = gpu.zeros((worlds, bodies, 6))
     factors_data = gpu.ones((worlds, n))
     programs().contact.dat_refine.planes(False)(
-        cute.runtime.from_dlpack(body_anchor).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(curve_data).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(body_motion).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(integers).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(displacement).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(factors_data).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(scalars).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(caps).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(next_).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(plane_data).mark_layout_dynamic(leading_dim=2),
+        body_anchor.as_cute(2),
+        curve_data.as_cute(2),
+        body_motion.as_cute(2),
+        integers.as_cute(1),
+        displacement.as_cute(2),
+        factors_data.as_cute(1),
+        scalars.as_cute(1),
+        caps.as_cute(1),
+        next_.as_cute(1),
+        plane_data.as_cute(2),
         planes,
         bodies,
         cuda.CUstream(gpu.current_stream().cuda_stream),
@@ -259,19 +258,19 @@ def _check_plane_dat(worlds, bodies, planes, rigid_disabled=False, thickness=0.0
     velocity = gpu.zeros((worlds, n, 3))
     diagnostic = gpu.zeros((worlds, 3), dtype=gpu.int32)
     programs().solver.dual_state_local_pcg.dual_state(TransitionPhase.ANCHOR_ACCEPT.value, 128)(
-        cute.runtime.from_dlpack(diagnostic).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(aligned).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(anchor).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(displacement).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(trial_factors).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(integers).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(positions).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(scalars).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(target).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(trial).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(velocity).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(plane_data).mark_layout_dynamic(leading_dim=2),
+        diagnostic.as_cute(1),
+        aligned.as_cute(2),
+        anchor.as_cute(2),
+        displacement.as_cute(2),
+        trial_factors.as_cute(1),
+        integers.as_cute(1),
+        positions.as_cute(2),
+        scalars.as_cute(1),
+        status.as_cute(1),
+        target.as_cute(2),
+        trial.as_cute(2),
+        velocity.as_cute(2),
+        plane_data.as_cute(2),
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     np.testing.assert_allclose(anchor.numpy(), expected_anchor, atol=8e-7, rtol=3e-6)

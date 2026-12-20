@@ -97,7 +97,7 @@ def test_multihop_failed_setup_uses_native():
     def bad_setup():
         # Only change the copy seen during setup. PCG sees the same SPD system.
         inverse = pcg.assembly.inverse
-        modified = inverse.numpy().copy()
+        modified = inverse.numpy()
         modified[0, 3] = -1e15
         pcg.assembly.inverse = inverse.clone().copy_(modified)
         try:
@@ -109,7 +109,7 @@ def test_multihop_failed_setup_uses_native():
         history = pcg.history.clone()
         solve()
         assert hop.index.numpy()[0] & 2
-        x = pcg.assembly.solution.numpy().copy()
+        x = pcg.assembly.solution.numpy()
         pcg.history.copy_(history)
         previous = pcg._submit_solve
         pcg.multihop = pcg._submit_solve = None
@@ -164,7 +164,7 @@ def test_multihop_transpose_tail(nodes, neighbors, radius):
     width = neighbors + 1
     refs = index[width + 3:width + 3 + nodes]
     np.testing.assert_array_equal(refs // width, np.arange(nodes))
-    cached = a.solution.numpy().copy()
+    cached = a.solution.numpy()
     pcg.history.zero_()
     stream = programs().solver.pcg.multihop(6, 0, width)
     gpu.BoundLaunch.from_arguments(stream, pcg._solve_arguments)()

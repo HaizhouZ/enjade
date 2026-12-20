@@ -12,6 +12,25 @@ import bpy
 from mathutils import Vector
 
 
+def create_optix_scene(samples):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    prefs.compute_device_type = "OPTIX"
+    prefs.get_devices()
+    for dev in prefs.devices:
+        dev.use = dev.type == "OPTIX"
+    if not any(d.use for d in prefs.devices):
+        raise RuntimeError("OptiX render device unavailable")
+    print("Render devices:", [(d.name, d.use) for d in prefs.devices], flush=True)
+    scene.cycles.device = "GPU"
+    scene.cycles.samples = samples
+    scene.cycles.use_denoising = True
+    scene.cycles.denoiser = "OPTIX"
+    return scene
+
+
 def material(name, color, *, roughness=0.3, metallic=0, transmission=0, ior=1.45):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
@@ -111,21 +130,7 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     data = np.load(args.trajectory / "trajectory.npz")
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    scene = bpy.context.scene
-    scene.render.engine = "CYCLES"
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    prefs.compute_device_type = "OPTIX"
-    prefs.get_devices()
-    for dev in prefs.devices:
-        dev.use = dev.type == "OPTIX"
-    if not any(d.use for d in prefs.devices):
-        raise RuntimeError("OptiX render device unavailable")
-    print("Render devices:", [(d.name, d.use) for d in prefs.devices], flush=True)
-    scene.cycles.device = "GPU"
-    scene.cycles.samples = args.samples
-    scene.cycles.use_denoising = True
-    scene.cycles.denoiser = "OPTIX"
+    scene = create_optix_scene(args.samples)
     scene.cycles.max_bounces = 12
     scene.cycles.transmission_bounces = 10
     scene.cycles.transparent_max_bounces = 12

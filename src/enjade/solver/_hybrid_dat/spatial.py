@@ -125,10 +125,8 @@ class MeshSpatial:
         # reconstructs it from Canonical and the new query results.
         ids = dat.search_data.Raw.view(4 * capacity)
         self.live_count = c.I[0,Field.candidate_count:Field.candidate_count+1]
-        self.pair_capacity = capacity
         plane = dat.iteration.Caps
         self.selected_count = prefix[-1:]
-        self.endpoint_ids = ids
         mask_offset = int(header[Field.collision_vertex_mask])
         rows = faces.shape[0] + nj + ids.shape[0]
         cols = empty((2 * rows,), "int32", sparse=rows >= 1 << 20)
@@ -153,7 +151,6 @@ class MeshSpatial:
         masks = empty((words,), "uint32")
         totals = empty((512,), "int32")
         upper, flip = empty((n,), "float64"), empty((n,), "int32")
-        self.price_flips = flip
         chord_threads = ((ns + nb + 31) // 32) * 32 + 12 * (nv - ns)
         self.stages = []
         if nb:
@@ -188,9 +185,7 @@ class MeshSpatial:
             j._call_rows = lambda: None
             j.solve = self.solve
             j.call_publish = lambda: None
-        self.unit, self.caps, self.costs = unit, caps, packed[n+9:]
-        self.packed_rows = (count,cols,vals,bounds,faces.shape[0],nj)
-        self.capacity_bytes = sum(v.numel()*v.element_size() for v in self.buffers + self.admission.buffers)
+        self.row_count = count
 
     def solve(self):
         for launch in self.stages:

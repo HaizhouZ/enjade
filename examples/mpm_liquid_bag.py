@@ -127,7 +127,8 @@ def main():
         [(rim[0], rim[k], rim[k + 1]) for k in range(1, len(rim) - 1)], np.int32
     )
     closed = np.concatenate([bag_faces, cap])
-    initial_volume = float(sim.volume.cpu().numpy().sum())
+    rest_volumes = sim.volume.numpy()
+    initial_volume = float(rest_volumes.sum())
     start = time.monotonic()
     error = None
     try:
@@ -136,8 +137,8 @@ def main():
                 for _ in range(4):
                     bridge.simulation.step()
             state = sim.snapshot()
-            bag = bridge.fem_positions.cpu().numpy().copy()
-            surface = bridge.surface_positions.cpu().numpy().copy()
+            bag = bridge.fem_positions.numpy()
+            surface = bridge.surface_positions.numpy()
             np.testing.assert_allclose(surface, state["x"], atol=2e-6, rtol=0)
             J = np.linalg.det(state["F"])
             container = trimesh.Trimesh(bag, closed, process=False)
@@ -149,7 +150,7 @@ def main():
                 min_J=float(J.min()),
                 max_J=float(J.max()),
                 volume_ratio=float(
-                    np.dot(J, sim.volume.cpu().numpy()) / initial_volume
+                    np.dot(J, rest_volumes) / initial_volume
                 ),
                 liquid_com=state["x"].mean(0).tolist(),
                 max_speed_m_s=float(np.linalg.norm(state["v"], axis=1).max()),

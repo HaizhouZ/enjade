@@ -42,7 +42,7 @@ def assess(path):
     inverted = max((r["negative_tets"] for r in report["rows"]), default=0)
     roots = max((r["max_root_error_m"] for r in report["rows"]), default=0)
     # Rest-edge stretch is descriptive, not a substitute for collision checks.
-    tri = model.data["tri_indices"]
+    tri = model.data.tri_indices
     tri = tri[(group[tri] == 0).all(1)]
     edges = np.unique(
         np.sort(

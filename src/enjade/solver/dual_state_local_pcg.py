@@ -1,34 +1,28 @@
-from __future__ import annotations
-
-
-import cutlass
-from typing import Optional
-import cuda.bindings.driver as cuda
-from cutlass import cute
-
-from enjade.aot.declarations import variants
-from enjade.model.body_math import curve_fraction
-from enjade.contact.contact_area import _finish_point
-from enjade.solver.vertex_kernels import _complete_plane
-from enjade.model.body import _update_point, _surface_point
-from enjade.model.affine import _update_affine
-
-from enjade.model.data import SurfacePhase
-
 """Dual trial/anchor lifecycle around the PCG local solver."""
 
+from __future__ import annotations
+
+from typing import Optional
+
+import cuda.bindings.driver as cuda
+import cutlass
+from cutlass import cute
+from cutlass.runtime import make_fake_stream
+
+from enjade.aot.declarations import kernel_exports, variants
 from enjade.common.fields import Field
 from enjade.common.views import view
-from enjade.model.data import TransitionPhase
-
-
-from cutlass.runtime import make_fake_stream
+from enjade.contact.contact_area import _finish_point
+from enjade.model.affine import _update_affine
+from enjade.model.body import _surface_point, _update_point
+from enjade.model.body_math import curve_fraction
+from enjade.model.data import SurfacePhase, TransitionPhase
+from enjade.solver.vertex_kernels import _complete_plane
 
 
 @cute.jit
 def update_point(mode: cutlass.Constexpr, v, w, diagnostic: cute.Tensor, integration_aligned: cute.Tensor, integration_anchor: cute.Tensor, integration_displacement: cute.Tensor, integration_factors: cute.Tensor, integration_integers: cute.Tensor, integration_positions: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, integration_target: cute.Tensor, integration_trial: cute.Tensor, integration_velocity: cute.Tensor, plane_table: cute.Tensor):
     planes = cute.size(plane_table, mode=[1])
-    plane_table = plane_table
     layout = view(integration_integers, (cute.size(integration_integers, mode=[1]),), dtype=cutlass.Int32)
     valid = cutlass.Boolean(cutlass.Int32(integration_status[w, 2]) == 0)
     if mode == TransitionPhase.ANCHOR_ACCEPT.value:
@@ -71,7 +65,6 @@ def update_point(mode: cutlass.Constexpr, v, w, diagnostic: cute.Tensor, integra
                 )
                 integration_factors[w, v] = min(cutlass.Float32(integration_factors[w, v]), cutlass.Float32(fraction[0]))
     if mode == TransitionPhase.TRIAL.value:
-        diagnostic = diagnostic
         # Every block sees the same completed PCG diagnostics.
         # Do not rely on one block's status write to gate others.
         valid = (
@@ -282,7 +275,6 @@ def _outer_finish(analytic: cutlass.Constexpr, has_bodies: cutlass.Constexpr, ar
                 arg_history_state=arg_contact_history_state,
                 arg_history_weights=arg_contact_history_weights,
                 arg_inputs=arg_contact_inputs,
-                arg_integration_integers=arg_integration_integers,
                 arg_integration_settings=arg_integration_settings,
                 arg_integration_status=arg_integration_status,
                 arg_integration_trial=arg_integration_positions,
@@ -335,10 +327,7 @@ def outer_finish(
 
 
 def aot_exports():
-    for function in (dual_state, dual_transition, parallel_transition, outer_finish):
-        for choices in function.aot_choices:
-            suffix = "_".join(str(value).lower() for value in choices)
-            yield function, choices, "solver_dual_state_" + function.__name__ + "_" + suffix
+    return kernel_exports("solver_dual_state", dual_state, dual_transition, parallel_transition, outer_finish)
 
 
 def aot_arguments(function, choices):

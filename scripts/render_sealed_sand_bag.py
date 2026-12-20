@@ -7,7 +7,7 @@ import numpy as np
 import bpy
 from mathutils import Vector
 from PIL import Image, ImageDraw, ImageFont
-from render_bag_studio import material, mesh_object, area, curve
+from render_bag_studio import create_optix_scene, material, mesh_object, area, curve
 
 
 def main():
@@ -43,19 +43,7 @@ def main():
         anchor="mm",
     )
     im.save(out / "sack-print.png")
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    scene = bpy.context.scene
-    scene.render.engine = "CYCLES"
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    prefs.compute_device_type = "OPTIX"
-    prefs.get_devices()
-    for dev in prefs.devices:
-        dev.use = dev.type == "OPTIX"
-    assert any(dev.use for dev in prefs.devices)
-    scene.cycles.device = "GPU"
-    scene.cycles.samples = a.samples
-    scene.cycles.use_denoising = True
-    scene.cycles.denoiser = "OPTIX"
+    scene = create_optix_scene(a.samples)
     scene.render.resolution_x = 1440
     scene.render.resolution_y = 960
     scene.render.resolution_percentage = 100

@@ -75,6 +75,7 @@ def main():
     print("Captured complete unload/FEM-contact/load step", flush=True)
     positions, meshes, body_positions, rows = [], [], [], []
     start = time.monotonic()
+    world = simulation.worlds[0]
     error = None
     for frame in range(args.frames + 1):
         try:
@@ -82,23 +83,15 @@ def main():
                 for _ in range(4):
                     simulation.step()
                     # Check every physical step, not only rendered frames.
-                    pz = float(sim.x.cpu().numpy()[:, 2].min())
-                    top = float(
-                        simulation.worlds[0].position_data[simulation.worlds[0].model.soft_vertex_count :, 2]
-                        .cpu()
-                        .numpy()
-                        .max()
-                    )
+                    pz = float(sim.x[:, 2].numpy().min())
+                    top = float(world.position_data[world.model.soft_vertex_count :, 2].numpy().max())
                     if pz < top - 5e-5:
                         raise RuntimeError(
                             f"Particle/slab penetration: {top - pz:.6g} m"
                         )
             state = sim.snapshot()
-            surf = sim.embedding_state.positions.cpu().numpy().copy()
-            rigid = (
-                simulation.worlds[0].position_data[simulation.worlds[0].model.soft_vertex_count :].cpu().numpy().copy()
-            )
-            pose = simulation.worlds[0].body_snapshot()
+            surf = sim.embedding_state.positions.numpy()
+            rigid = world.position_data[world.model.soft_vertex_count :].numpy()
             rows.append(
                 dict(
                     frame=frame,
@@ -107,8 +100,8 @@ def main():
                     min_particle_z=float(state["x"][:, 2].min()),
                     min_surface_z=float(surf[:, 2].min()),
                     slab_top=float(rigid[:, 2].max()),
-                    contacts=int(simulation.worlds[0].contact_history.control[1].item()),
-                    body_velocity=pose["velocity"][0].tolist(),
+                    contacts=int(world.contact_history.control[1].item()),
+                    body_velocity=world.body_velocity[0].tolist(),
                 )
             )
             positions.append(state["x"])

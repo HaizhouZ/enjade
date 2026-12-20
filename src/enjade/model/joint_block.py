@@ -1,13 +1,13 @@
 """Native joint block kernels and explicit pointer launch ABI."""
 from __future__ import annotations
 
+import cuda.bindings.driver as cuda
 import cutlass
 from cutlass import cute
-from cutlass.runtime import make_fake_stream
 from cutlass.utils import SmemAllocator
-import cuda.bindings.driver as cuda
-from enjade.aot.declarations import variants
+
 from enjade.aot.backend import set_conditional
+from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
 from enjade.common.fields import Field, ShapeField
 from enjade.common.math import dot, nextafter
 from enjade.common.views import leading_slice, local_arrays, view
@@ -435,11 +435,9 @@ def _coverage(Path: cute.Tensor, integration_displacement: cute.Tensor, integrat
         search_data_coverage[w, vertex, 4] = radius_bound
 
 
-
-@cute.kernel
-def _propagate(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, JointPrevious: cute.Tensor, Local: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, Work: cute.Tensor, candidates_Active: cute.Tensor, candidates_ActiveCount: cute.Tensor, candidates_Coefficients: cute.Tensor, candidates_I: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, running: cute.Tensor, next_running: cute.Tensor, accepted_soft: cute.Tensor, factors: cute.Tensor, nq: cutlass.Int32, jobs: cutlass.Int32, handle: cutlass.Int64 = cutlass.Int64(0)):
-    block, w = cute.arch.block_idx()[0:2]
-    if (handle) != 0 and block == 0 and w == 0 and cute.arch.thread_idx()[0] == 0:
+@cute.jit
+def _set_propagation_active(handle, running, integration_status, block, w):
+    if handle != 0 and block == 0 and w == 0 and cute.arch.thread_idx()[0] == 0:
         active = cutlass.Boolean(False)
         for world in cutlass.range(cute.size(running, mode=[0])):
             active = active or (
@@ -447,7 +445,13 @@ def _propagate(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, 
                 and integration_status[world, 2] == 0
             )
         set_conditional(cutlass.Uint64(handle), cutlass.Uint32(active))
-    _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, False)
+
+
+@cute.kernel
+def _propagate(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, JointPrevious: cute.Tensor, Local: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, Work: cute.Tensor, candidates_Active: cute.Tensor, candidates_ActiveCount: cute.Tensor, candidates_Coefficients: cute.Tensor, candidates_I: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, running: cute.Tensor, next_running: cute.Tensor, accepted_soft: cute.Tensor, factors: cute.Tensor, nq: cutlass.Int32, jobs: cutlass.Int32, handle: cutlass.Int64 = cutlass.Int64(0)):
+    block, w = cute.arch.block_idx()[0:2]
+    _set_propagation_active(handle, running, integration_status, block, w)
+    _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, False)
 
 
 @cute.jit
@@ -470,7 +474,7 @@ def _propagate_caps(caps, frozen, previous, w, lane, nq, nnz, positives, pos, ne
 
 
 @cute.jit
-def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, points_only: cutlass.Constexpr, cache=None, initial=None):
+def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, points_only: cutlass.Constexpr, cache=None, initial=None):
     block, w = cute.arch.block_idx()[0:2]
     enabled = cutlass.Int32(running[w]) != 0 and integration_status[w, 2] == 0
     if block == 0 and cute.arch.thread_idx()[0] == 0:
@@ -1482,14 +1486,7 @@ def _solve_joint_block(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInvers
 @cute.kernel
 def _primal_propagate(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInverse: cute.Tensor, Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, JointPrevious: cute.Tensor, Local: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, Work: cute.Tensor, candidates_Active: cute.Tensor, candidates_ActiveCount: cute.Tensor, candidates_Coefficients: cute.Tensor, candidates_I: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, running: cute.Tensor, next_running: cute.Tensor, accepted_soft: cute.Tensor, factors: cute.Tensor, nq: cutlass.Int32, save_basis: cutlass.Boolean, jobs: cutlass.Int32, handle: cutlass.Int64 = cutlass.Int64(0)):
     block, w = cute.arch.block_idx()[0:2]
-    if (handle) != 0 and block == 0 and w == 0 and cute.arch.thread_idx()[0] == 0:
-        active = cutlass.Boolean(False)
-        for world in cutlass.range(cute.size(running, mode=[0])):
-            active = active or (
-                cutlass.Int32(running[world]) != 0
-                and integration_status[world, 2] == 0
-            )
-        set_conditional(cutlass.Uint64(handle), cutlass.Uint32(active))
+    _set_propagation_active(handle, running, integration_status, block, w)
     enabled = cutlass.Int32(running[w]) != 0 and integration_status[w, 2] == 0
     if block == 0 and cute.arch.thread_idx()[0] == 0:
         next_running[w] = 0
@@ -1543,7 +1540,7 @@ def _primal_propagate(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInverse
             for j in cutlass.range(cute.arch.thread_idx()[0], 4, cute.arch.block_dim()[0]):
                 Work[w, j] = counts[j]
         else:
-            _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, True)
+            _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, True)
 
 
 @variants(())
@@ -1629,7 +1626,7 @@ def _resident(
             new = next_running if phase == 0 else running
             src = accepted_soft if phase == 0 else factors
             dst = factors if phase == 0 else accepted_soft
-            _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, old, new, src, dst, nq, jobs, False, (records, limits, keys, heads), step + phase == 0)
+            _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, old, new, src, dst, nq, jobs, False, (records, limits, keys, heads), step + phase == 0)
             _grid_sync()
             _commit(Bound, Budget, JointNext, JointPrevious, Raw, Rows, Scale, Soft, SoftId, Work, candidates_I, integration_factors, integration_scalars, integration_status, iteration_Caps, old, new, src, dst, nq, jobs + 1, BLOCK_THREADS)
             _grid_sync()
@@ -1673,11 +1670,10 @@ def resident(
 
 
 def aot_exports():
-    for function in (publish, maximal_path, rows, primitive, coverage, propagate, finish, resident, primal_propagate):
-        yield function, (), "model_joint_block_" + function.__name__
+    return kernel_exports("model_joint_block", publish, maximal_path, rows, primitive, coverage, propagate, finish, resident, primal_propagate)
+
 
 def aot_arguments(function, choices):
-    import inspect
     ranks = iter({
         maximal_path: (4, 1, 1, 3, 3),
         publish: (2, 4, 1, 2, 3),
@@ -1690,17 +1686,8 @@ def aot_arguments(function, choices):
         finish: (2, 2, 2, 2, 3, 1, 3, 3, 3, 2, 2, 2, 2, 2, 2, 1, 1, 2, 2),
     }[function])
     integers = {'Basis', 'columns', 'Work', 'running0', 'candidates_Active', 'running', 'next_running', 'integration_integers', 'SoftId', 'candidates_I', 'running1', 'candidates_ActiveCount', 'integration_status', 'Rows'}
-    values = list(choices)
-    for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
-        if parameter.annotation is cute.Tensor:
-            rank = next(ranks)
-            values.append(cute.runtime.make_fake_tensor(
-                cutlass.Int32 if name in integers else cutlass.Float32,
-                tuple(cute.sym_int32() for _ in range(rank)),
-                (*[cute.sym_int64() for _ in range(rank - 1)], 1),
-            ))
-        elif parameter.annotation is cuda.CUstream:
-            values.append(make_fake_stream())
-        else:
-            values.append(parameter.annotation(0))
-    return tuple(values)
+
+    def layout(name):
+        return next(ranks), "i" if name in integers else "f"
+
+    return tensor_arguments(function, choices, layout)

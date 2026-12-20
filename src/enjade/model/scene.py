@@ -13,7 +13,7 @@ import cuda.bindings.driver as cuda
 
 
 from enjade.aot.dispatch import programs
-from enjade.common.runtime import Tensor
+from enjade.common.runtime import Tensor, host_array
 from enjade.model.body_model import BodyModel
 from enjade.model.joints import JointModel
 from enjade.model.mesh import MeshGeometryAlgo, MeshGeometryData
@@ -1086,10 +1086,8 @@ class Model:
         np.savez_compressed(
             path,
             allow_pickle=True,
-            rest=self.rest.numpy() if isinstance(self.rest, Tensor) else self.rest,
-            planes=self.planes.numpy()
-            if isinstance(self.planes, Tensor)
-            else self.planes,
+            rest=host_array(self.rest),
+            planes=host_array(self.planes),
             metadata=np.array(
                 json.dumps(
                     dict(
@@ -1104,7 +1102,7 @@ class Model:
                 )
             ),
             **{
-                k: v.numpy() if isinstance(v, Tensor) else v
+                k: host_array(v)
                 for k, v in vars(self.data).items()
                 if v is not None
             },

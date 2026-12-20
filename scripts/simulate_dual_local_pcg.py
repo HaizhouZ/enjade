@@ -1,6 +1,8 @@
 """Fresh grasp using fast local PCG with separate trial and DAT anchor states."""
 
 import argparse
+from contextlib import ExitStack
+from functools import partial
 import json
 from pathlib import Path
 import sys
@@ -9,7 +11,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from enjade.solver.runtime import Simulation, SolverSettings, SimulationCfg
-from simulate_grasp import metrics, volumes
+from simulate_grasp import metrics, set_grasp_targets, trace_outer, volumes
 from grasp_input import DEFAULT_PROFILE, load_input, save_run_config, sha256
 from assess_dual_state_grasp import assess
 
@@ -78,45 +80,50 @@ def main():
     )
     sim = Simulation(
         model, num_envs=args.worlds,
-        cfg=SimulationCfg(dt=args.dt, sweeps=args.outer, solver=SolverSettings(inner=args.inner, residual_forwarding=args.residual_forwarding)),
-    cache_capacity=args.cache_capacity,
-        )
+        cfg=SimulationCfg(
+            dt=args.dt, sweeps=args.outer,
+            solver=SolverSettings(inner=args.inner, residual_forwarding=args.residual_forwarding),
+        ),
+        cache_capacity=args.cache_capacity,
+    )
     if not args.no_graph:
         sim.enable_graph()
     w = sim.worlds[0]
-    p = sim.solvers[0]
-    q, trial = [w.positions()], [w.positions()]
+    p = sim._solvers[0]
+    q = [w.positions()]
+    trial = [q[0]]
     rows, status = [], "complete"
     rest_volume = volumes(model.rest, motion["tet"])
+
+    def check_transition(solver, stage):
+        flags = solver.integration.status.tolist()
+        if any(row[2] for row in flags):
+            raise RuntimeError(f"First failed transition {stage}: {flags}")
+
     try:
         for frame in range(1, args.frames + 1):
+            set_grasp_targets(sim, model.rest, motion, frame)
             if frame == args.audit_frame:
-                sim.graph = None
-                state = p.state
-
-                def audit_state(mode):
-                    state(mode)
-                    flags = p.batch.storage["count"].cpu().tolist()
-                    if any(row[2] for row in flags):
-                        raise RuntimeError(f"First failed transition {mode}: {flags}")
-
-                p.state = audit_state
-            target = model.rest.copy()
-            for side in (1, 2):
-                target[motion["group"] == side] += (
-                    motion["targets"][frame, side - 1] - motion["targets"][0, side - 1]
-                )
-            for world in sim.worlds:
-                world.set_targets(target)
-            sim.step()
+                graph, sim.graph = sim.graph, None
+                try:
+                    with ExitStack() as stack:
+                        for solver in sim._solvers:
+                            stack.enter_context(trace_outer(solver, partial(check_transition, solver)))
+                        sim.step()
+                finally:
+                    sim.graph = graph
+            else:
+                sim.step()
             q.append(w.positions())
-            trial.append(p.integration.trial.numpy()[0].copy())
-            row = metrics(w, motion, rest_volume, frame)
-            row["gap_max_mm_per_world"] = (
-                np.linalg.norm(p.integration.trial.numpy() - p.integration.anchor.numpy(), axis=-1).max(axis=1)
-                * 1000
-                / model.units_per_meter
-            ).tolist()
+            row = metrics(w, motion, rest_volume, frame, q=q[-1])
+            gaps = []
+            for i, solver in enumerate(sim._solvers):
+                x = solver.integration.trial[0].numpy()
+                if i == 0:
+                    trial.append(x)
+                gap = np.linalg.norm(x - solver.integration.anchor[0].numpy(), axis=-1)
+                gaps.append(float(gap.max() * 1000 / model.units_per_meter))
+            row["gap_max_mm_per_world"] = gaps
             row["trial_negative_tets"] = int(
                 (volumes(trial[-1], motion["tet"]) / rest_volume <= 0).sum()
             )
@@ -125,14 +132,16 @@ def main():
                 print(json.dumps(row), flush=True)
     except Exception as exc:
         status = repr(exc)
-        np.savez_compressed(
-            args.output / "failure.npz",
-            trial=p.integration.trial.numpy(),
-            anchor=p.integration.anchor.numpy(),
-            status=p.batch.storage["count"].numpy(),
-            pcg_diagnostic=p.batch.compact_local.pcg.diagnostic.numpy(),
-            radius_control=p.retained_dat.search_cache.control.numpy(),
-        )
+        for i, solver in enumerate(sim._solvers):
+            search = solver.dat.search_data
+            np.savez_compressed(
+                args.output / ("failure.npz" if i == 0 else f"failure-{i}.npz"),
+                trial=solver.integration.trial.numpy(),
+                anchor=solver.integration.anchor.numpy(),
+                status=solver.integration.status.numpy(),
+                pcg_diagnostic=solver.diagnostic.numpy(),
+                radius_control=search.control.numpy() if hasattr(search, "control") else np.empty(0, np.int32),
+            )
     finally:
         np.savez_compressed(
             args.output / "trajectory.npz",
@@ -152,7 +161,7 @@ def main():
             coarse=False,
             persistent_trial=False,
             dat="radius",
-            cache_capacity=sim.runtime_batches[0].search_cache.capacity,
+            cache_capacity=p.dat.search_data.capacity,
             length_unit=model.length_unit,
             timing="No manual GPU timing; use Nsight",
             profile_id=identity["profile_id"],

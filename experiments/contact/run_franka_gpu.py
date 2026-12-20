@@ -135,10 +135,9 @@ def setup_joint_dat_workspace(max_frames=1260, *, pcg_radius=0, audit_contact_qu
     )
     if hybrid_dat_coordinates or global_ccd:
         meta.update(sim.dat_report())
-    clock = gpu.zeros((4,), dtype="int32")
+    # capture_run binds the controller to the actual device clock.
     controller = RecordedJointTrajectory(reference, gravity_compensation=True)
-    controls = controller.bind(sim, clock)
-    return model, meta, reference, sim, clock, controls, controller
+    return model, meta, reference, sim, controller
 
 
 def setup(max_frames=1260, *, coarse_modes=0, pd_cloth=False,
@@ -161,7 +160,7 @@ def run_tilted_fold(out, *, joint_solver="maximal_jacobi", original_tilt=False, 
     if global_ccd:
         inputs.extend(artifact_directory() / name for name in ("contact_global_ccd.so", "libuipc_accd.so"))
     with ExperimentRecord(out, inputs) as record:
-        model, meta, targets, sim, _, _, trajectory = setup_joint_dat_workspace(
+        model, meta, targets, sim, trajectory = setup_joint_dat_workspace(
             diagnostic_hz=diagnostic_hz,
             linesearch_method=linesearch_method, soft_contact_width=soft_contact_width,
             contact_form=contact_form, freeze_friction_limit=freeze_friction_limit, joint_solver=joint_solver, match_ccd_scene=original_tilt, libuipc_grasp=libuipc_grasp, along_hem=along_hem, cross_hem=cross_hem, load_feedback=load_feedback, soft_pad=soft_pad, inner=inner, point_dat=not global_ccd, global_ccd=global_ccd, hybrid_dat_coordinates=None if global_ccd else "unit", cloth_only_fb_offset=not libuipc_grasp, jacobi_sweeps=jacobi_sweeps, final_ubt=final_ubt, record_dat_stats=timing)
@@ -207,7 +206,7 @@ def run(out, frames, contact_trace=False, trace_window=(240, 370),
         inputs.extend([ROOT / 'examples/franka_fold_plan.py', ROOT / 'experiments/robot/fold_transport.py'])
     inputs.extend((artifact_directory("hybrid_dat") / name for name in ("any.so", "recovery.so")))
     with ExperimentRecord(out, inputs=inputs) as record:
-        model, meta, reference, sim, clock, controls, trajectory = setup(frames, coarse_modes=coarse_modes, pd_cloth=pd_cloth)
+        model, meta, reference, sim, trajectory = setup(frames, coarse_modes=coarse_modes, pd_cloth=pd_cloth)
         assert frames < len(reference)
         # Preserve the frozen input separately from the actual FB/no-decay model.
         shutil.copyfile(SOURCE / "model.npz", out / "source-model.npz")
@@ -427,7 +426,7 @@ def benchmark_fold(out, worlds, execution, joint_solver, *, inner=10, audit_cont
     from experiments.robot.fold_transport import check
 
     out.mkdir(parents=True, exist_ok=False)
-    model, meta, targets, sim, _, _, first = setup_joint_dat_workspace(
+    model, meta, targets, sim, first = setup_joint_dat_workspace(
         worlds=worlds, execution=execution, joint_solver=joint_solver, point_dat=True, hybrid_dat_coordinates="unit",
         inner=inner, pcg_radius=pcg_radius, audit_contact_queues=audit_contact_queues, outer_speed=outer_speed, inner_rtol=inner_rtol,
         cloth_only_fb_offset=True, record_dat_stats=True)
@@ -633,10 +632,12 @@ def main():
     if not 1 <= args.contact_trace_window[0] <= args.contact_trace_window[1] <= 1260:
         parser.error("Invalid contact observation window")
     if args.verify_setup:
-        model, meta, reference, sim, _, _, controller = setup(coarse_modes=args.coarse_modes, pd_cloth=args.pd_cloth, hybrid_dat_coordinates=args.verify_hybrid_coordinates)
+        model, meta, reference, sim, controller = setup(coarse_modes=args.coarse_modes, pd_cloth=args.pd_cloth, hybrid_dat_coordinates=args.verify_hybrid_coordinates)
         assert sim.pcg_options is not None
         if args.verify_capture:
             sim.capture_run(controller=controller, record=0)
+        else:
+            controller.bind(sim, gpu.zeros((4,), dtype="int32"))
         native_root = artifact_directory().parent.resolve()
         mapped = set()
         for line in Path("/proc/self/maps").read_text().splitlines():

@@ -2,7 +2,6 @@ from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda
 import numpy as np
-from cutlass import cute
 from solver_helpers import box
 
 from enjade.aot.dispatch import programs
@@ -61,7 +60,7 @@ def check_planes():
     status = gpu.zeros((3, 4), dtype="int32")
     stream = cuda.CUstream(gpu.current_stream().cuda_stream)
     operands = tuple(
-        cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
+        value.as_cute()
         for value in (inputs, options, floats, old, table, counts)
     )
 
@@ -91,8 +90,8 @@ def check_planes():
     np.testing.assert_allclose(table.numpy(), expected, rtol=1e-6)
     counts.copy_(np.array([3, 7, 11], np.int32))
     native.plane_count(
-        cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(counts).mark_layout_dynamic(leading_dim=0),
+        status.as_cute(1),
+        counts.as_cute(0),
         stream,
     )
     np.testing.assert_array_equal(status.numpy()[:, 1], [3, 7, 11])
@@ -118,7 +117,7 @@ def check_counts_capacity():
     cursor = gpu.zeros((1, vertices), dtype="int32")
     vertex_degrees, contact_offsets = gpu.tensor(degrees), gpu.tensor(offsets)
     operands = tuple(
-        cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
+        value.as_cute()
         for value in (
             integers,
             status,
@@ -217,7 +216,7 @@ def check_order_support():
             np.zeros(nodes, np.int32),
         ]
         tensors = [gpu.tensor(a) for a in arrays]
-        operands = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim - 1) for t in tensors]
+        operands = [t.as_cute() for t in tensors]
 
         def order():
             native(*operands, cuda.CUstream(gpu.current_stream().cuda_stream))
@@ -378,7 +377,7 @@ def test_masked_columns_ignore_retired_tiles():
         gpu.zeros((1, 2), dtype=gpu.int32), gpu.zeros(n+1, dtype=gpu.int32),
     )
     launch = gpu.BoundLaunch(
-        programs().assembly.bsr.runtime.columns, *(v.as_cute(v.ndim - 1) for v in tensors), 2, 0
+        programs().assembly.bsr.runtime.columns, *(v.as_cute() for v in tensors), 2, 0
     )
     launch()
     np.testing.assert_array_equal(metadata.numpy()[:, 0], [1, 2050, -1, -1, -1, -1, -1, -1])
@@ -410,7 +409,7 @@ def test_contact_key_merge_with_retired_entries():
             np.zeros((1, 2), np.int32), births,
         ]
         tensors = [gpu.tensor(a) for a in data]
-        args = [x.as_cute(x.ndim - 1) for x in tensors]
+        args = [x.as_cute() for x in tensors]
         native(*args, None, None, None, None, cuda.CUstream(gpu.current_stream().cuda_stream))
         np.testing.assert_array_equal(tensors[10].numpy()[0, :len(expected)], expected)
         np.testing.assert_array_equal(tensors[4].numpy()[0, expected], np.arange(len(expected)))
@@ -437,7 +436,7 @@ def test_independent_contact_row_sorts():
         np.full((1, 8*cap), -1, np.int32), counts[None], np.r_[starts, np.int32(cap)][None], births,
     ]
     tensors = [gpu.tensor(a) for a in data]
-    args = [x.as_cute(x.ndim - 1) for x in tensors]
+    args = [x.as_cute() for x in tensors]
     native = programs().assembly.bsr.runtime.order(True, 2)
     native(*args, None, None, None, None, cuda.CUstream(gpu.current_stream().cuda_stream))
     expected = np.concatenate([codes[a:b][np.argsort(keys[a:b])] for a, b in zip(starts, ends)])
@@ -469,7 +468,7 @@ def test_contact_reference_compaction_across_warp_boundary():
         gpu.tensor(layout), gpu.zeros((1, n), dtype=gpu.int32), births, gpu.tensor(offsets[None, :]),
     )
     launch = gpu.BoundLaunch(
-        programs().assembly.bsr.runtime.references, *(v.as_cute(v.ndim - 1) for v in tensors)
+        programs().assembly.bsr.runtime.references, *(v.as_cute() for v in tensors)
     )
     graph = gpu.Graph()
     with graph.capture():
@@ -505,7 +504,7 @@ def test_sparse_row_growth_and_partition():
         gpu.zeros((1, 3), dtype="int32"), gpu.tensor(layout),
         gpu.tensor(np.array([[2, 0, 0, 1]], np.int32)),
     )
-    args = [t.as_cute(t.ndim - 1) for t in tensors]
+    args = [t.as_cute() for t in tensors]
     launch = gpu.BoundLaunch(programs().assembly.bsr.runtime.prefix(2), *args, pool)
 
     def check():
@@ -579,7 +578,7 @@ def test_contact_count_strips():
             gpu.zeros((1, 4, cap), dtype=gpu.int32), gpu.zeros((1, 8 * cap), dtype=gpu.int32),
             gpu.zeros(1, dtype=gpu.int32), gpu.zeros((1, n), dtype=gpu.int32), degrees, offsets,
         )
-        launch = gpu.BoundLaunch(native.counts, *(v.as_cute(v.ndim - 1) for v in tensors))
+        launch = gpu.BoundLaunch(native.counts, *(v.as_cute() for v in tensors))
         graph = gpu.Graph()
         with graph.capture():
             launch()
@@ -626,7 +625,7 @@ def test_publish_long_prescribed_rows():
         tensors = (inverse, diag, residual, gpu.ones(3 * n), gpu.tensor(layout), gpu.ones((1, n)),
                    gpu.tensor(rows), gpu.tensor(metadata), coefficients)
         launch = gpu.BoundLaunch(
-            programs().assembly.bsr.runtime.publish, *(v.as_cute(v.ndim - 1) for v in tensors)
+            programs().assembly.bsr.runtime.publish, *(v.as_cute() for v in tensors)
         )
         launch()
         assert not diag.numpy().any()
@@ -635,7 +634,7 @@ def test_publish_long_prescribed_rows():
         np.testing.assert_array_equal(inverse.numpy().reshape(-1), np.repeat(~pinned, 3 * width))
         # Check the unrolled and additional columns on a free vertex.
         for column in (0, width - 1):
-            bad = inverse.numpy().copy()
+            bad = inverse.numpy()
             bad[0, column] = np.nan
             inverse.copy_(bad)
             diag.zero_()

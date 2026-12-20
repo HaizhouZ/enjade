@@ -12,7 +12,7 @@ from cutlass import cute
 import cuda.bindings.driver as cuda
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, variants
 from enjade.contact.response import plane_width, plane_predictor, projected_force
 from enjade.common.fields import Field
 from enjade.common.math import (
@@ -237,7 +237,7 @@ def nh_membrane_projection(deformation, ratio, projected, diagnostic):
 
 
 @cute.jit
-def membrane_factors(factors_out, forces, elements, aligned, prior0, prior1, integers, scalars, element, dt):
+def membrane_factors(factors_out, forces, elements, aligned, prior0, element, dt):
     positions = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
     rest = cute.make_rmem_tensor(cute.make_ordered_layout((4,), order=(0,)), cutlass.Float32)
     coefficients = cute.make_rmem_tensor(cute.make_ordered_layout((5,), order=(0,)), cutlass.Float32)
@@ -349,7 +349,7 @@ def membrane_factors(factors_out, forces, elements, aligned, prior0, prior1, int
 
 
 @cute.jit
-def bending_factors(factors_out, forces, elements, aligned, prior0, prior1, integers, scalars, element, dt, length_scale, tetrahedral=False):
+def bending_factors(factors_out, forces, elements, aligned, prior1, element, dt, length_scale, tetrahedral=False):
     factors_out[31, element] = 1.0
     x = cute.make_rmem_tensor(cute.make_ordered_layout((4, 3), order=(1, 0)), cutlass.Float32)
     ids = cute.make_rmem_tensor(cute.make_ordered_layout((4, 1), order=(1, 0)), cutlass.Int32)
@@ -450,7 +450,7 @@ def bending_factors(factors_out, forces, elements, aligned, prior0, prior1, inte
 
 
 @cute.jit
-def tetrahedron_factors(factors_out, forces, elements, aligned, prior0, prior1, integers, scalars, element, dt):
+def tetrahedron_factors(factors_out, forces, elements, aligned, integers, scalars, element, dt):
     prior = cutlass.Int32(elements[element, 5])
     pose = cutlass.Int32(integers[0, Field.tet_poses]) + 9 * prior
     properties = cutlass.Int32(integers[0, Field.tet_materials]) + 3 * prior
@@ -1021,7 +1021,8 @@ def scan_strips(values, scratch, thread, carry, levels: cutlass.Constexpr):
 
 @cute.jit
 def balance_partitions(partition_prefix, bounds, degrees, integers, body_parts, thread):
-    soft, nodes, body_parts = cutlass.Int32(integers[0, Field.soft_vertex_count]), (cutlass.Int32(0) if False else cutlass.Int32(integers[0, Field.soft_vertex_count]) + body_parts * cutlass.Int32(integers[0, Field.body_count])), body_parts
+    soft = cutlass.Int32(integers[0, Field.soft_vertex_count])
+    nodes = soft + body_parts * cutlass.Int32(integers[0, Field.body_count])
     units = cute.size(partition_prefix, mode=[0]) - 1
     blocks = cute.size(bounds, mode=[0]) - 1
     scan = SmemAllocator().allocate_tensor(cutlass.Int32, cute.make_ordered_layout((32,), order=(0,)))
@@ -1190,7 +1191,7 @@ def plane_axis_response(integers, scalars, positions, plane_table, plane_active,
 
 
 @cute.jit
-def plane_diagonal(integers, scalars, positions, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, vertex, axis, diagonal, force, initial_dt: cutlass.Float32):
+def plane_diagonal(integers, scalars, positions, plane_table, plane_active, plane_state, plane_tangent, plane_compliance, vertex, axis, diagonal, force, initial_dt: cutlass.Float32):
     plane_axis_response(integers, scalars, positions, plane_table, plane_active, plane_state, plane_tangent, plane_compliance, vertex, axis, diagonal, force)
     dt = initial_dt
     mass = cutlass.Float32(scalars[0, cutlass.Int32(integers[0, Field.particle_mass]) + vertex]) / (
@@ -1208,7 +1209,7 @@ def plane_diagonal(integers, scalars, positions, plane_table, plane_active, plan
     )
 
 @cute.jit
-def finish_vertex(integers, scalars, positions, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, material_offsets, incidence, forces, rhs, inverse, vertex, h, initial_dt: cutlass.Float32):
+def finish_vertex(integers, scalars, positions, plane_table, plane_active, plane_state, plane_tangent, plane_compliance, material_offsets, incidence, forces, rhs, inverse, vertex, h, initial_dt: cutlass.Float32):
     plane_force = cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32)
     total = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
     for axis in cutlass.range_constexpr(3):
@@ -1219,7 +1220,7 @@ def finish_vertex(integers, scalars, positions, plane_table, plane_active, plane
             total[axis] += cutlass.Float32(forces[(code % 4) * 3 + axis, code // 4])
     for axis in cutlass.range_constexpr(3):
         force = cutlass.Float32(total[axis])
-        plane_diagonal(integers, scalars, positions, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, vertex, axis, h, plane_force, initial_dt)
+        plane_diagonal(integers, scalars, positions, plane_table, plane_active, plane_state, plane_tangent, plane_compliance, vertex, axis, h, plane_force, initial_dt)
         force += plane_force[0]
         rhs[vertex * 3 + axis] = force
     for axis in cutlass.range_constexpr(3):
@@ -1603,7 +1604,7 @@ def _contact(diagnostic: cute.Tensor, active_rows: cute.Tensor, inverse: cute.Te
                 r += force[0]
                 for j in cutlass.range_constexpr(3):
                     row_diagonal[j] = diagonal[thread, j]
-                plane_diagonal(integers, scalars, positions, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, vertex, thread, row_diagonal, plane_force, initial_dt)
+                plane_diagonal(integers, scalars, positions, plane_table, plane_active, plane_state, plane_tangent, plane_compliance, vertex, thread, row_diagonal, plane_force, initial_dt)
                 r += plane_force[0]
                 rhs[vertex * 3 + thread] = r
                 for j in range(6, cute.size(inverse, mode=[1])):
@@ -1853,7 +1854,7 @@ def _material(diagnostic: cute.Tensor, tiles: cute.Tensor, factors_out: cute.Ten
                 cutlass.Int32(contact_offsets[0, vertex])
                 == cutlass.Int32(contact_ends[0, vertex])
             ):
-                finish_vertex(integers, scalars, positions, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, material_offsets, incidence, forces, rhs, inverse, vertex, h, initial_dt)
+                finish_vertex(integers, scalars, positions, plane_table, plane_active, plane_state, plane_tangent, plane_compliance, material_offsets, incidence, forces, rhs, inverse, vertex, h, initial_dt)
                 direct = True
             else:
                 at = cute.arch.atomic_add(active.iterator, cutlass.Int32(1))
@@ -1927,7 +1928,7 @@ def element_factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cut
     if element < cute.size(elements, mode=[0]):
         dt = cutlass.Float32(scalars[0, cutlass.Int32(integers[0, Field.dt])])
         if element < tri_count:
-            membrane_factors(factors_out, forces, elements, aligned, prior0, prior1, integers, scalars, element, dt)
+            membrane_factors(factors_out, forces, elements, aligned, prior0, element, dt)
         elif not tetrahedral or elements[element, 4] == 1:
             if cutlass.Uint32(elements[element, 6]) & 4:
                 origin = cutlass.Int32(elements[element, 0])
@@ -1959,14 +1960,14 @@ def element_factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cut
                 factors_out[31, element] = 3.0
             else:
                 bending_factors(
-                    factors_out, forces, elements, aligned, prior0, prior1, integers, scalars,
+                    factors_out, forces, elements, aligned, prior1,
                     element,
                     dt,
                     cutlass.Float32(scalars[0, cutlass.Int32(integers[0, Field.length_scale])]),
                     tetrahedral,
                 )
         else:
-            tetrahedron_factors(factors_out, forces, elements, aligned, prior0, prior1, integers, scalars, element, dt)
+            tetrahedron_factors(factors_out, forces, elements, aligned, integers, scalars, element, dt)
 
 
 
@@ -2347,7 +2348,8 @@ def _prefix(rows: cute.Tensor, degrees: cute.Tensor, row_arena: cute.Tensor, act
     ):
         grow = cutlass.Boolean(False)
         changed = cutlass.Boolean(False)
-        for row in range(thread, (cutlass.Int32(0) if False else cutlass.Int32(integers[0, Field.soft_vertex_count]) + body_parts * cutlass.Int32(integers[0, Field.body_count])), 1024):
+        row_count = cutlass.Int32(integers[0, Field.soft_vertex_count]) + body_parts * cutlass.Int32(integers[0, Field.body_count])
+        for row in range(thread, row_count, 1024):
             dirty = (
                 cutlass.Int32(degrees[row]) < 0 or cutlass.Int32(control[0, 0]) <= 1
             )
@@ -2892,10 +2894,7 @@ _AOT_ENTRIES = (
 
 
 def aot_exports():
-    for function, _ in _AOT_ENTRIES:
-        for choices in function.aot_choices:
-            suffix = "_".join(str(choice).lower() for choice in choices)
-            yield function, choices, "assembly_bsr_runtime_" + function.__name__ + ("_" + suffix if suffix else "")
+    return kernel_exports("assembly_bsr_runtime", *(function for function, _ in _AOT_ENTRIES))
 
 
 def aot_arguments(function, choices):

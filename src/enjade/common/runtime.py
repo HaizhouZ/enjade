@@ -157,8 +157,10 @@ class Tensor:
     def data_ptr(self):
         return self._allocation.address + self._offset
 
-    def as_cute(self, leading_dim: int) -> cute.Tensor:
-        """Reuse the native descriptor for this immutable storage view."""
+    def as_cute(self, leading_dim: int | None = None) -> cute.Tensor:
+        """Cache descriptors per layout. Row-major tensors default to their last axis."""
+        if leading_dim is None:
+            leading_dim = self.ndim - 1
         if leading_dim not in self._cute_views:
             self._cute_views[leading_dim] = cute.runtime.from_dlpack(self).mark_layout_dynamic(
                 leading_dim=leading_dim
@@ -527,6 +529,13 @@ def empty(shape, *, dtype=float32, device="cuda", sparse=False):
     target = _device(device)
     shape = tuple(map(int, shape))
     return Tensor(_Allocation(math.prod(shape) * np.dtype(dtype).itemsize, target, sparse=sparse), shape, dtype)
+
+
+def host_array(values, dtype=None):
+    """Read model data on the host, reusing NumPy storage when possible."""
+    if isinstance(values, Tensor):
+        values = values.numpy()
+    return np.asarray(values, dtype=dtype)
 
 
 def tensor(values, *, dtype=None, device="cuda"):

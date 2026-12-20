@@ -457,8 +457,7 @@ def scales(
     tri_count: cutlass.Int32,
     edge_count: cutlass.Int32,
     stream: cuda.CUstream):
-    if True:
-        _scales(integers, scalars, scales_data, tri_count, edge_count).launch(grid=(16, 1, 1), block=(128, 1, 1), stream=stream)
+    _scales(integers, scalars, scales_data, tri_count, edge_count).launch(grid=(16, 1, 1), block=(128, 1, 1), stream=stream)
 
 
 @variants(())
@@ -567,8 +566,7 @@ def capacity(
     flags: cute.Tensor,
     metadata: cute.Tensor,
     stream: cuda.CUstream):
-    if True:
-        _capacity(rows, flags, metadata).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream)
+    _capacity(rows, flags, metadata).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream)
 
 
 @cute.jit

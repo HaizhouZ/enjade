@@ -20,7 +20,7 @@ from sealed_sand_bag import make_contents
 from enjade.model.robot import load_urdf
 from enjade.model.body_model import BodyModel, rotation
 from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
-from mpm_scene import make_mpm_scene
+from mpm_scene import make_mpm_scene, save_scene_inputs
 
 
 def trajectory(t, side):
@@ -160,7 +160,7 @@ def main():
     print("Planned", info, flush=True)
     if a.plan_only:
         return
-    bag, faces, seam, top, mesh, contact, shell, fem, q, volumes, dx = make_contents()
+    bag, faces, seam, top, _, contact, shell, fem, q, volumes, _ = make_contents()
     bodies = []
     joints = []
     for robot in robots:
@@ -223,12 +223,7 @@ def main():
         control="Dynamic joint PD plus gravity feedforward; lower fingers support the sealed sack; upper fingers clamp its edges; no attachments",
         plan=info,
     )
-    (a.output / "run.json").write_text(json.dumps(meta, indent=2))
-    np.savez_compressed(
-        a.output / "geometry.npz",
-        **{f"vertices_{i}": b.points for i, b in enumerate(bodies)},
-        **{f"faces_{i}": b.triangles for i, b in enumerate(bodies)},
-    )
+    save_scene_inputs(a.output, meta, bodies)
     print("Built", meta, flush=True)
     bridge.simulation.enable_graph()
     print("Graph captured", flush=True)
@@ -242,7 +237,7 @@ def main():
         for frame in range(a.frames + 1):
             if frame:
                 effort = fixture.gravity_efforts(
-                    bridge.world.model, bridge.world.body_pose.cpu().numpy()
+                    bridge.world.model, bridge.world.body_pose.numpy()
                 )
                 for sub in range(4):
                     ref = refs[frame - 1] + (sub + 1) / 4 * (
@@ -275,8 +270,8 @@ def main():
                         )
                     bridge.simulation.step()
             s = sim.snapshot()
-            x = bridge.fem_positions.cpu().numpy().copy()
-            pose = bridge.world.body_pose.cpu().numpy().copy()
+            x = bridge.fem_positions.numpy()
+            pose = bridge.world.body_pose.numpy()
             m = trimesh.Trimesh(x, faces, process=False)
             outside = int((~m.contains(s["x"])).sum())
             joint = float(

@@ -7,45 +7,18 @@ import subprocess
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from render_depth import rasterize_triangle
+
 
 def triangles(pixels, zbuffer, vertices, faces, color, project):
-    height, width = zbuffer.shape
     for ids in faces:
         face = vertices[ids]
         screen, depth = project(face)
-        lo = np.maximum(np.floor(screen.min(0)).astype(int), [0, 0])
-        hi = np.minimum(np.ceil(screen.max(0)).astype(int), [width - 1, height - 1])
-        if np.any(hi < lo):
-            continue
-        yy, xx = np.mgrid[lo[1] : hi[1] + 1, lo[0] : hi[0] + 1]
-        a, b, c = screen
-        den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
-        if abs(den) < 1e-10:
-            continue
-        wa = (
-            (b[1] - c[1]) * (xx + 0.5 - c[0]) + (c[0] - b[0]) * (yy + 0.5 - c[1])
-        ) / den
-        wb = (
-            (c[1] - a[1]) * (xx + 0.5 - c[0]) + (a[0] - c[0]) * (yy + 0.5 - c[1])
-        ) / den
-        wc = 1 - wa - wb
-        zz = wa * depth[0] + wb * depth[1] + wc * depth[2]
-        old = zbuffer[lo[1] : hi[1] + 1, lo[0] : hi[0] + 1]
-        mask = (wa >= 0) & (wb >= 0) & (wc >= 0) & (zz > old)
-        old[mask] = zz[mask]
         normal = np.cross(face[1] - face[0], face[2] - face[0])
         normal /= max(np.linalg.norm(normal), 1e-20)
         shade = 0.62 + 0.38 * abs(normal @ np.array([0.3, -0.5, 0.8124]))
-        patch = pixels[lo[1] : hi[1] + 1, lo[0] : hi[0] + 1]
-        patch[mask] = np.uint8(np.array(color) * shade)
-        distance = np.minimum(
-            np.minimum(
-                wa * abs(den) / max(np.linalg.norm(b - c), 1e-10),
-                wb * abs(den) / max(np.linalg.norm(c - a), 1e-10),
-            ),
-            wc * abs(den) / max(np.linalg.norm(a - b), 1e-10),
-        )
-        patch[mask & (distance < 0.45)] = np.uint8(np.array(color) * shade * 0.8)
+        shaded = np.array(color) * shade
+        rasterize_triangle(pixels, zbuffer, screen, depth, np.uint8(shaded), np.uint8(shaded * 0.8), 0.45)
 
 
 def main():

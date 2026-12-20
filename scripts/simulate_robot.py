@@ -8,8 +8,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import numpy as np
 from enjade.model.robot import load_urdf
-from enjade.solver.runtime import Simulation, SimulationCfg
-from enjade.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
 def main():
@@ -64,15 +63,18 @@ def main():
         )
         + "\n"
     )
-    sim = Simulation(model, num_envs=a.worlds, cfg=SimulationCfg(dt=a.dt, sweeps=a.outer))
-    install_dual_state_local_pcg(sim, a.inner, residual_forwarding=True)
+    cfg = SimulationCfg(
+        dt=a.dt, sweeps=a.outer,
+        solver=SolverSettings(inner=a.inner, residual_forwarding=True),
+    )
+    sim = Simulation(model, num_envs=a.worlds, cfg=cfg)
     sim.enable_graph()
     poses = []
     coordinates = []
     residuals = []
     for f in range(a.frames):
         sim.step()
-        poses.append([w.body_pose.cpu().numpy() for w in sim.worlds])
+        poses.append([w.body_pose.numpy() for w in sim.worlds])
         snap = [w.joint_snapshot() for w in sim.worlds]
         coordinates.append([s.get("state", np.empty((0, 3))) for s in snap])
         residuals.append([s.get("anchor_residual", np.empty((0, 12))) for s in snap])

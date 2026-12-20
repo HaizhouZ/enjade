@@ -9,7 +9,7 @@ def snapshot(sim, *, host=False):
         tensors.extend(v for v in vars(w).values() if isinstance(v, gpu.Tensor))
         if w.plane_history is not None:
             tensors.extend(v for v in vars(w.plane_history).values() if isinstance(v, gpu.Tensor))
-    for b, solver in zip(sim.runtime_batches, sim.solvers, strict=True):
+    for b, solver in zip(sim.runtime_batches, sim._solvers, strict=True):
         if b.contact_history is not None:
             tensors.extend(b.contact_history.buffers())
         for owner in (
@@ -35,7 +35,7 @@ def snapshot(sim, *, host=False):
     for tensor in tensors:
         if not isinstance(tensor, gpu.Tensor):
             continue
-        key = (tensor.device, tensor.data_ptr(), tuple(tensor.shape), str(tensor.dtype))
+        key = (tensor.device, tensor.data_ptr(), tensor.shape, tensor.strides, tensor.dtype)
         if tensor.numel() and key not in unique:
             unique[key] = tensor
     required = sum(t.numel() * t.element_size() for t in unique.values())
@@ -44,7 +44,7 @@ def snapshot(sim, *, host=False):
         raise RuntimeError(
             f"Refusing snapshot of {required} bytes with {free} GPU bytes free"
         )
-    return [(t, t.cpu().clone() if host else t.clone()) for t in unique.values()]
+    return [(t, gpu.tensor(t, device="cpu") if host else t.clone()) for t in unique.values()]
 
 
 def restore(sim, saved):

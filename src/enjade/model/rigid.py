@@ -273,83 +273,36 @@ class RigidBody6DAlgo(RigidBodySystemAlgo):
         native = programs().model.body
         data = self.data
         integration = self.integration
-        joint_data = self.joint_data
-        def reduce():
-            joint = joint_data
-            if joint is not None:
-                native.body_reduce(True)(
-                    integration.scalars.as_cute(1),
-                    integration.integers.as_cute(1),
-                    data.trial.as_cute(2),
-                    data.params.as_cute(2),
-                    data.mass_matrix.as_cute(2),
-                    data.inertia.as_cute(2),
-                    data.ranges.as_cute(0),
-                    data.partial.as_cute(2),
-                    joint.offsets.as_cute(0),
-                    joint.partial.as_cute(2),
-                    joint.entries.as_cute(0),
-                    assembly.displacement.as_cute(2),
-                    data.mode.as_cute(0),
-                    assembly.diagnostic.as_cute(1),
-                    data.inverse.as_cute(3),
-                    assembly.residual.as_cute(2),
-                    cuda.CUstream(gpu.current_stream().cuda_stream),
-                )
-            else:
-                native.body_reduce(False)(
-                    integration.scalars.as_cute(1),
-                    integration.integers.as_cute(1),
-                    data.trial.as_cute(2),
-                    data.params.as_cute(2),
-                    data.mass_matrix.as_cute(2),
-                    data.inertia.as_cute(2),
-                    data.ranges.as_cute(0),
-                    data.partial.as_cute(2),
-                    None, None, None,
-                    assembly.displacement.as_cute(2),
-                    data.mode.as_cute(0),
-                    assembly.diagnostic.as_cute(1),
-                    data.inverse.as_cute(3),
-                    assembly.residual.as_cute(2),
-                    cuda.CUstream(gpu.current_stream().cuda_stream),
-                )
-        self.reduce = reduce
-        def bulk():
-            joint = joint_data
-            if joint is not None:
-                native.body_bulk(True)(
-                    data.mode.as_cute(0),
-                    integration.scalars.as_cute(1),
-                    integration.integers.as_cute(1),
-                    data.trial.as_cute(2),
-                    data.params.as_cute(2),
-                    data.mass_matrix.as_cute(2),
-                    data.inertia.as_cute(2),
-                    joint.offsets.as_cute(0),
-                    joint.partial.as_cute(2),
-                    joint.entries.as_cute(0),
-                    assembly.diagnostic.as_cute(1),
-                    assembly.bulk_diagonal.as_cute(1),
-                    assembly.displacement.as_cute(2),
-                    cuda.CUstream(gpu.current_stream().cuda_stream),
-                )
-            else:
-                native.body_bulk(False)(
-                    data.mode.as_cute(0),
-                    integration.scalars.as_cute(1),
-                    integration.integers.as_cute(1),
-                    data.trial.as_cute(2),
-                    data.params.as_cute(2),
-                    data.mass_matrix.as_cute(2),
-                    data.inertia.as_cute(2),
-                    None, None, None,
-                    assembly.diagnostic.as_cute(1),
-                    assembly.bulk_diagonal.as_cute(1),
-                    assembly.displacement.as_cute(2),
-                    cuda.CUstream(gpu.current_stream().cuda_stream),
-                )
-        self.call_bulk = bulk
+        joint = self.joint_data
+
+        def inertia_args():
+            return (
+                integration.scalars.as_cute(1), integration.integers.as_cute(1),
+                data.trial.as_cute(2), data.params.as_cute(2),
+                data.mass_matrix.as_cute(2), data.inertia.as_cute(2),
+            )
+
+        def joint_args():
+            if joint is None:
+                return None, None, None
+            return joint.offsets.as_cute(0), joint.partial.as_cute(2), joint.entries.as_cute(0)
+
+        def reduce_args():
+            return (
+                *inertia_args(), data.ranges.as_cute(0), data.partial.as_cute(2),
+                *joint_args(), assembly.displacement.as_cute(2), data.mode.as_cute(0),
+                assembly.diagnostic.as_cute(1), data.inverse.as_cute(3), assembly.residual.as_cute(2),
+            )
+
+        def bulk_args():
+            return (
+                data.mode.as_cute(0), *inertia_args(), *joint_args(),
+                assembly.diagnostic.as_cute(1), assembly.bulk_diagonal.as_cute(1),
+                assembly.displacement.as_cute(2),
+            )
+
+        self.reduce = gpu.BoundLaunch.from_arguments(native.body_reduce(joint is not None), reduce_args)
+        self.call_bulk = gpu.BoundLaunch.from_arguments(native.body_bulk(joint is not None), bulk_args)
 
 
 class AffineBodiesAlgo(RigidBodySystemAlgo):

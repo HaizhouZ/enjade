@@ -23,7 +23,6 @@ from enjade.common import runtime as gpu
 from enjade.common.fields import Field
 from enjade.common.viewer_controls import contact_overlays, display_controls, force_segments
 from enjade.common.viewer_video import ViewerVideo
-from enjade.model.mesh import tensor
 
 if TYPE_CHECKING:
     from enjade.solver.runtime import Simulation
@@ -140,8 +139,8 @@ class Viewer:
         self._drag_sample = None
         self._next_drag_update = 0.0
         self._last_plot_time = 0.0
-        flags = tensor(simulation.worlds[0].model.data.particle_flags, gpu.int32)
-        selected = np.flatnonzero(flags.numpy() & 1)
+        flags = gpu.host_array(simulation.worlds[0].model.data.particle_flags, np.int32)
+        selected = np.flatnonzero(flags & 1)
         self.selected_vertex: int = int(selected[0]) if len(selected) else 0
         self.force_gain: float = 2.0
         self.drag_target: np.ndarray = np.zeros(3)
@@ -160,7 +159,7 @@ class Viewer:
         self._cloth_meshes: list[viser.MeshHandle | None] = []
         self._cloth_geometry = []
         for i, w in enumerate(simulation.worlds):
-            faces = tensor(w.model.surface_triangles, gpu.int32).numpy()
+            faces = gpu.host_array(w.model.surface_triangles, np.int32)
             soft_count = w.model.soft_vertex_count
             cloth_mesh = None
             cloth_geometry = None
@@ -200,7 +199,7 @@ class Viewer:
             body_ids = world.model.data.vertex_body
             self._vertex_bodies.append(
                 np.full(world.n, -1, dtype=np.int32) if body_ids is None
-                else tensor(body_ids, gpu.int32).numpy()
+                else gpu.host_array(body_ids, np.int32)
             )
             self._bind_pointer_drag(mesh, i)
         self._visuals = [[] for _ in simulation.worlds]
@@ -536,8 +535,8 @@ class Viewer:
         if enabled and self.selected_body is not None:
             enabled = world.model.bodies[self.selected_body].mode == "dynamic"
         elif enabled:
-            flags = tensor(world.model.data.particle_flags, gpu.int32)
-            enabled = bool(flags[self.selected_vertex].item() & 1)
+            flags = world.model.data.particle_flags
+            enabled = bool(int(flags[self.selected_vertex]) & 1)
         self.drag = enabled
         self._cloth_drag_weights = None
         if enabled:
@@ -545,10 +544,10 @@ class Viewer:
         if (enabled and self.selected_body is None and self._kinematic_cloth_drag
                 and world.model.mpm is None and self.selected_vertex < world.model.soft_vertex_count):
             vertex = self.selected_vertex
-            faces = tensor(world.model.surface_triangles, gpu.int32).numpy()
+            faces = gpu.host_array(world.model.surface_triangles, np.int32)
             neighbors = np.unique(faces[(faces == vertex).any(axis=1)])
             neighbors = neighbors[neighbors != vertex]
-            rest = tensor(world.model.rest, gpu.float32).numpy()
+            rest = gpu.host_array(world.model.rest, np.float32)
             edge_lengths = np.linalg.norm(rest[neighbors] - rest[vertex], axis=1)
             positive = edge_lengths[edge_lengths > 0]
             self._pin_step_limit = 0.2 * positive.min() if len(positive) else 0.001 * self.units_per_meter
@@ -561,11 +560,11 @@ class Viewer:
             flag.copy_(np.asarray(int(original) & ~1, dtype=np.int32))
         elif enabled and self.selected_body is None and self._cloth_drag_radius > 0:
             count = world.model.soft_vertex_count
-            rest = tensor(world.model.rest, gpu.float32)[:count].numpy()
+            rest = gpu.host_array(world.model.rest[:count], np.float32)
             distance = np.linalg.norm(rest - rest[self.selected_vertex], axis=1)
             radius = self._cloth_drag_radius * self.units_per_meter
             weights = np.maximum(1 - distance / radius, 0)
-            weights *= (tensor(world.model.data.particle_flags, gpu.int32)[:count].numpy() & 1)
+            weights *= (gpu.host_array(world.model.data.particle_flags[:count], np.int32) & 1)
             self._cloth_drag_weights = (weights / weights.sum())[:, None]
         if not enabled:
             self._drag_client = None

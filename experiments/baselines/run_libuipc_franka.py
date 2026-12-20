@@ -3,7 +3,6 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
-import os
 from pathlib import Path
 import time
 
@@ -177,7 +176,7 @@ def main():
         view(cloth_slot.geometry().vertices().find('velocity'))[:] = seed_velocity.reshape(-1,3,1)
     if args.contact_probe:
         import ctypes
-        probe_library = ctypes.CDLL(str(args.contact_probe.resolve()), mode=ctypes.RTLD_GLOBAL)
+        _probe_library = ctypes.CDLL(str(args.contact_probe.resolve()), mode=ctypes.RTLD_GLOBAL)
     engine = Engine('cuda', str(out))
     world = World(engine)
     runtime_root = Path(uipc.__file__).parent
@@ -232,6 +231,7 @@ def main():
     if seed_cloth is not None:
         assert np.array_equal(cloth_states[0], seed_cloth), 'Initial crease changed at init'
         np.savez(out/'initial-state.npz', cloth=seed_cloth, cloth_velocity=seed_velocity, transforms=transforms, transform_velocity=seed_transform_velocity, previous_command=previous, trim=trim)
+    reactions = None
     for frame in range(start_frame+1,args.frames+1):
         target = nominal[frame].copy()
         if 89<=frame<=196:
@@ -240,6 +240,8 @@ def main():
                 trim=np.clip(trim+dt*np.clip(5*(ctrl.fk(nominal[frame-1,:7])[1][:2]-T[7,:2,3]),-.03,.03),-.018,.018)
             v=np.clip((frame-180)/16,0,1)
             if args.load_feedback:
+                if reactions is None:
+                    raise RuntimeError("Load feedback requires reactions from the previous frame")
                 rot,pos=feedback.correct(frame, rot, pos, target[7:], reactions, dt)
             target[:7]=ctrl.ik(target[:7].astype(float),rot,pos+(1-v*v*(3-2*v))*np.r_[trim,0.])
         velocity=(target-previous)/dt

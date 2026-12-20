@@ -1,7 +1,6 @@
 import hashlib
 import json
 import re
-import tempfile
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +19,7 @@ class BuildContract(unittest.TestCase):
         self.manifest = json.loads((NATIVE / "artifacts/manifest.json").read_text())
 
     def test_old_abi_rejected_before_loading(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with TemporaryDirectory() as temporary:
             root = Path(temporary)
             for version in range(2, ARTIFACT_ABI):
                 (root / "manifest.json").write_text(json.dumps(self.manifest | {"abi_version": version}))
@@ -49,36 +48,29 @@ class BuildContract(unittest.TestCase):
         self.assertEqual(len(library.kernels), len(entries))
         self.assertTrue(all(callable(kernel) for kernel in library.kernels))
 
-    def test_partial_inventory_cannot_be_packaged(self):
-        with tempfile.TemporaryDirectory() as temporary:
+    def _check_missing_kernel(self, group, name, error):
+        with TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "hybrid_dat").symlink_to(NATIVE / "hybrid_dat", target_is_directory=True)
             for kind in ("artifacts", "pcg_artifacts"):
                 (root / kind).mkdir()
                 manifest = json.loads((NATIVE / kind / "manifest.json").read_text())
-                if kind == "artifacts":
-                    manifest["kernels"].pop(next(iter(manifest["kernels"])))
-                (root / kind / "manifest.json").write_text(json.dumps(manifest))
-            with self.assertRaisesRegex(RuntimeError, "Incomplete"):
-                install(root, root / "destination")
-
-    def test_runtime_libraries_are_required_before_installation(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / "hybrid_dat").symlink_to(NATIVE / "hybrid_dat", target_is_directory=True)
-            for kind in ("artifacts", "pcg_artifacts"):
-                (root / kind).mkdir()
-                manifest = json.loads((NATIVE / kind / "manifest.json").read_text())
-                if kind == "pcg_artifacts":
-                    manifest["kernels"].pop("runtime")
+                if kind == group:
+                    manifest["kernels"].pop(name)
                 (root / kind / "manifest.json").write_text(json.dumps(manifest))
             destination = root / "destination"
-            with self.assertRaisesRegex(RuntimeError, "native runtime library"):
+            with self.assertRaisesRegex(RuntimeError, error):
                 install(root, destination)
             self.assertFalse(destination.exists())
 
+    def test_partial_inventory_cannot_be_packaged(self):
+        self._check_missing_kernel("artifacts", next(iter(self.manifest["kernels"])), "Incomplete")
+
+    def test_runtime_libraries_are_required_before_installation(self):
+        self._check_missing_kernel("pcg_artifacts", "runtime", "native runtime library")
+
     def test_install_removes_stale_files_but_keeps_runtime(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with TemporaryDirectory() as temporary:
             destination = Path(temporary)
             (destination / "artifacts").mkdir()
             stale = destination / "artifacts/obsolete.so"

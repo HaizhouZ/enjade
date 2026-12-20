@@ -9,7 +9,7 @@ import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, variants
 from enjade.common.fields import Field
 from enjade.common.math import dot, sym_index
 from enjade.common.views import local_arrays, view
@@ -1104,10 +1104,7 @@ def rigid_linesearch(arg_assembly_displacement: cute.Tensor, arg_assembly_rhs: c
 
 
 def aot_exports():
-    for function in (terms, finish, rigid_linesearch):
-        for choices in function.aot_choices:
-            suffix = "_".join(str(value).lower() for value in choices)
-            yield function, choices, "solver_soft_linesearch_" + function.__name__ + ("_" + suffix if suffix else "")
+    return kernel_exports("solver_soft_linesearch", terms, finish, rigid_linesearch)
 
 
 def aot_arguments(function, choices):

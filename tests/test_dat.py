@@ -3,7 +3,6 @@ from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda
 import numpy as np
-from cutlass import cute
 
 from enjade.aot.dispatch import programs
 from enjade.assembly.data import PlaneStateData
@@ -64,127 +63,57 @@ def _check_dat_prepare(worlds):
     kernels = programs().contact.dat_refine
     initialize = partial(
         kernels.initialize_dat,
-        cute.runtime.from_dlpack(state.candidates.ActiveCount).mark_layout_dynamic(
-            leading_dim=state.candidates.ActiveCount.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.integers).mark_layout_dynamic(
-            leading_dim=state.integration.integers.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.status).mark_layout_dynamic(
-            leading_dim=state.integration.status.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.iteration.Caps).mark_layout_dynamic(
-            leading_dim=state.iteration.Caps.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.iteration.Next).mark_layout_dynamic(
-            leading_dim=state.iteration.Next.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.iteration.Previous).mark_layout_dynamic(
-            leading_dim=state.iteration.Previous.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.search_data.Sizes).mark_layout_dynamic(
-            leading_dim=state.search_data.Sizes.ndim - 1
-        ),
+        state.candidates.ActiveCount.as_cute(),
+        state.integration.integers.as_cute(),
+        state.integration.status.as_cute(),
+        state.iteration.Caps.as_cute(),
+        state.iteration.Next.as_cute(),
+        state.iteration.Previous.as_cute(),
+        state.search_data.Sizes.as_cute(),
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     planes = partial(
         kernels.planes(False),
-        cute.runtime.from_dlpack(state.body.anchor).mark_layout_dynamic(
-            leading_dim=state.body.anchor.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.body.curve).mark_layout_dynamic(leading_dim=state.body.curve.ndim - 1),
-        cute.runtime.from_dlpack(state.body.motion).mark_layout_dynamic(
-            leading_dim=state.body.motion.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.candidates.I).mark_layout_dynamic(
-            leading_dim=state.candidates.I.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.displacement).mark_layout_dynamic(
-            leading_dim=state.integration.displacement.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.factors).mark_layout_dynamic(
-            leading_dim=state.integration.factors.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.scalars).mark_layout_dynamic(
-            leading_dim=state.integration.scalars.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.iteration.Caps).mark_layout_dynamic(
-            leading_dim=state.iteration.Caps.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.iteration.Next).mark_layout_dynamic(
-            leading_dim=state.iteration.Next.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.plane_data.table).mark_layout_dynamic(
-            leading_dim=state.plane_data.table.ndim - 1
-        ),
+        state.body.anchor.as_cute(),
+        state.body.curve.as_cute(),
+        state.body.motion.as_cute(),
+        state.candidates.I.as_cute(),
+        state.integration.displacement.as_cute(),
+        state.integration.factors.as_cute(),
+        state.integration.scalars.as_cute(),
+        state.iteration.Caps.as_cute(),
+        state.iteration.Next.as_cute(),
+        state.plane_data.table.as_cute(),
         state.plane_count,
         bodies,
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     publish = partial(
         kernels.publish,
-        cute.runtime.from_dlpack(state.body.factor).mark_layout_dynamic(
-            leading_dim=state.body.factor.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.candidates.I).mark_layout_dynamic(
-            leading_dim=state.candidates.I.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.factors).mark_layout_dynamic(
-            leading_dim=state.integration.factors.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.iteration.Next).mark_layout_dynamic(
-            leading_dim=state.iteration.Next.ndim - 1
-        ),
+        state.body.factor.as_cute(),
+        state.candidates.I.as_cute(),
+        state.integration.factors.as_cute(),
+        state.iteration.Next.as_cute(),
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     prepare = partial(
         kernels.prepare(False),
-        cute.runtime.from_dlpack(state.body.anchor).mark_layout_dynamic(
-            leading_dim=state.body.anchor.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.body.curve).mark_layout_dynamic(leading_dim=state.body.curve.ndim - 1),
-        cute.runtime.from_dlpack(state.body.factor).mark_layout_dynamic(
-            leading_dim=state.body.factor.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.body.motion).mark_layout_dynamic(
-            leading_dim=state.body.motion.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.candidates.ActiveCount).mark_layout_dynamic(
-            leading_dim=state.candidates.ActiveCount.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.candidates.I).mark_layout_dynamic(
-            leading_dim=state.candidates.I.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.displacement).mark_layout_dynamic(
-            leading_dim=state.integration.displacement.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.factors).mark_layout_dynamic(
-            leading_dim=state.integration.factors.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.integers).mark_layout_dynamic(
-            leading_dim=state.integration.integers.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.scalars).mark_layout_dynamic(
-            leading_dim=state.integration.scalars.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.integration.status).mark_layout_dynamic(
-            leading_dim=state.integration.status.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.iteration.Caps).mark_layout_dynamic(
-            leading_dim=state.iteration.Caps.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.iteration.Next).mark_layout_dynamic(
-            leading_dim=state.iteration.Next.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.iteration.Previous).mark_layout_dynamic(
-            leading_dim=state.iteration.Previous.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.plane_data.table).mark_layout_dynamic(
-            leading_dim=state.plane_data.table.ndim - 1
-        ),
-        cute.runtime.from_dlpack(state.search_data.Sizes).mark_layout_dynamic(
-            leading_dim=state.search_data.Sizes.ndim - 1
-        ),
+        state.body.anchor.as_cute(),
+        state.body.curve.as_cute(),
+        state.body.factor.as_cute(),
+        state.body.motion.as_cute(),
+        state.candidates.ActiveCount.as_cute(),
+        state.candidates.I.as_cute(),
+        state.integration.displacement.as_cute(),
+        state.integration.factors.as_cute(),
+        state.integration.integers.as_cute(),
+        state.integration.scalars.as_cute(),
+        state.integration.status.as_cute(),
+        state.iteration.Caps.as_cute(),
+        state.iteration.Next.as_cute(),
+        state.iteration.Previous.as_cute(),
+        state.plane_data.table.as_cute(),
+        state.search_data.Sizes.as_cute(),
         32,
         True,
         state.plane_count,

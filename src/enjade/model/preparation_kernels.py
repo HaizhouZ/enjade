@@ -5,14 +5,11 @@ from cutlass import cute
 from cutlass.utils import SmemAllocator
 import cuda.bindings.driver as cuda
 
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, variants
 from enjade.common.device import key_lower_bound
-from enjade.common.fields import Field
 from enjade.common.math import nextafter
 from enjade.common.views import local_arrays
 from enjade.model.body_math import quaternion_matrix
-
-
 
 
 @cute.kernel
@@ -1751,10 +1748,7 @@ _AOT_ENTRIES = (
 
 
 def aot_exports():
-    for function, _ in _AOT_ENTRIES:
-        for choices in function.aot_choices:
-            suffix = "_" + "_".join(str(choice).lower() for choice in choices) if choices else ""
-            yield function, choices, "model_preparation_" + function.__name__ + suffix
+    return kernel_exports("model_preparation", *(function for function, _ in _AOT_ENTRIES))
 
 
 def aot_arguments(function, choices):

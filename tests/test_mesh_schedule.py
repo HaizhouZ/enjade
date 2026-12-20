@@ -241,17 +241,21 @@ def _grid_layers():
     return model, q, len(a)
 
 
-def test_grid_independent_envelopes():
-    model, q, split = _grid_layers()
+def _audited_grid(model, *, cache_slack):
     settings = SolverSettings(inner=10, hybrid_dat_coordinates="auto", audit_contact_queues=True)
-    sim = Simulation(
+    return Simulation(
         model,
         num_envs=2,
         batch_execution="concurrent",
         cfg=SimulationCfg(dt=1 / 120, sweeps=5, gravity=(0, 0, 0), solver=settings),
         cache_capacity=65536,
-        cache_slack=0.001,
+        cache_slack=cache_slack,
     )
+
+
+def test_grid_independent_envelopes():
+    model, q, split = _grid_layers()
+    sim = _audited_grid(model, cache_slack=0.001)
     sim.enable_graph()
     moved = q.copy()
     moved[:, 0] += 0.2
@@ -302,15 +306,7 @@ def test_live_grid_dirty_edge_ownership(monkeypatch, cell):
         _override_grid_cell(monkeypatch, cell)
     model, q, split = _grid_layers()
     q[split:, 2] = 0.2014
-    settings = SolverSettings(inner=10, hybrid_dat_coordinates="auto", audit_contact_queues=True)
-    sim = Simulation(
-        model,
-        num_envs=2,
-        batch_execution="concurrent",
-        cfg=SimulationCfg(dt=1 / 120, sweeps=5, gravity=(0, 0, 0), solver=settings),
-        cache_capacity=65536,
-        cache_slack=0.0002,
-    )
+    sim = _audited_grid(model, cache_slack=0.0002)
     poses = [q, q + np.array([1.0, 1.0, 0.0], dtype=np.float32)]
     for world, x in zip(sim.worlds, poses, strict=True):
         world.set_kinematics(x, np.zeros_like(x))

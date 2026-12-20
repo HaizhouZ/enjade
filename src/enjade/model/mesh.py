@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Generic, TypeVar
+from typing import Generic, TypeVar
 
 import numpy as np
 import cuda.bindings.driver as cuda
@@ -12,11 +12,6 @@ import cuda.bindings.driver as cuda
 from enjade.aot.dispatch import programs
 from enjade.common import prepare as device
 from enjade.common import runtime as gpu
-
-
-if TYPE_CHECKING:
-    pass
-
 
 
 class SurfaceTopologyAlgo:
@@ -38,10 +33,6 @@ class SurfaceTopologyAlgo:
                 raise ValueError("Surface topology requires triangles, keys and metadata")
             self.positions, self.triangles = positions, triangles
             self.keys, self.metadata, self.spacing = keys, metadata, spacing
-
-
-
-
 
 
 MeshTensor = TypeVar("MeshTensor")
@@ -68,7 +59,6 @@ class MeshGeometryAlgo(Generic[MeshTensor]):
 
     def __init__(self, data=None):
         self.data = MeshGeometryData() if data is None else data
-
 
 
     def prepare(self: MeshGeometryAlgo[np.ndarray | gpu.Tensor], q, *, omit_nonmanifold_hinges=False):

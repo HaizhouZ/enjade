@@ -114,7 +114,7 @@ def test_curve():
         owner.states[BodyPhase.MOTION.value]()
         for stage in owner.curve_calls:
             stage()
-        curve = rigid.curve[0, w.model.soft_vertex_count : w.model.soft_vertex_count + 8].cpu().numpy()
+        curve = rigid.curve[0, w.model.soft_vertex_count : w.model.soft_vertex_count + 8].numpy()
         n = rng.normal(size=3)
         n /= np.linalg.norm(n)
         offset = np.min((points + origin) @ n) - rng.uniform(0.0, 0.01)

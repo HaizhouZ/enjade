@@ -22,7 +22,7 @@ from enjade.model.body_model import BodyModel
 from enjade.model.materials import ShellMaterial
 from enjade.model.scene import ContactSettings
 from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
-from mpm_scene import make_mpm_scene
+from mpm_scene import make_mpm_scene, save_scene_inputs
 
 
 def motion(t):
@@ -192,12 +192,7 @@ def main():
     a = ap.parse_args()
     a.output.mkdir(parents=True, exist_ok=False)
     sim, bridge, bodies, fem, rim, refs, meta = make_scene(a.frames)
-    (a.output / "run.json").write_text(json.dumps(meta, indent=2))
-    np.savez_compressed(
-        a.output / "geometry.npz",
-        **{f"vertices_{i}": b.points for i, b in enumerate(bodies)},
-        **{f"faces_{i}": b.triangles for i, b in enumerate(bodies)},
-    )
+    save_scene_inputs(a.output, meta, bodies)
     print("Built", meta, flush=True)
     bridge.simulation.enable_graph()
     print("Graph captured", flush=True)
@@ -213,7 +208,7 @@ def main():
         for frame in range(a.frames + 1):
             if frame:
                 efforts = fixture.gravity_efforts(
-                    bridge.world.model, bridge.world.body_pose.cpu().numpy()
+                    bridge.world.model, bridge.world.body_pose.numpy()
                 )
                 for sub in range(4):
                     t = (frame - 1 + (sub + 1) / 4) / 60
@@ -238,7 +233,7 @@ def main():
                         )
                     bridge.simulation.step()
             s = sim.snapshot()
-            bag = bridge.fem_positions.cpu().numpy().copy()
+            bag = bridge.fem_positions.numpy()
             contains = trimesh.Trimesh(bag, closed, process=False).contains(s["x"])
             joint_error = float(
                 np.abs(bridge.world.joint_snapshot()["anchor_residual"]).max()
@@ -258,7 +253,7 @@ def main():
             rows.append(row)
             qs.append(s["x"])
             bags.append(bag)
-            poses.append(bridge.world.body_pose.cpu().numpy().copy())
+            poses.append(bridge.world.body_pose.numpy())
             if frame % 30 == 0:
                 print(row, flush=True)
             if joint_error > 0.01:

@@ -257,6 +257,6 @@ def aot_arguments(function, choices):
         dtype, tuple(cute.sym_int32() for _ in range(rank)),
         (*[cute.sym_int64() for _ in range(rank - 1)], 1),
     ) for dtype, rank in layouts[function])
-    args = ((*tensors, cutlass.Int32(0), make_fake_stream()) if function is plane_table
-            else (*tensors, make_fake_stream()))
-    return args
+    if function is plane_table:
+        return (*tensors, cutlass.Int32(0), make_fake_stream())
+    return (*tensors, make_fake_stream())

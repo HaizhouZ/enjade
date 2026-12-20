@@ -2,13 +2,12 @@
 
 from typing import Optional
 import cuda.bindings.driver as cuda
-from cutlass.runtime import make_fake_stream
 
 import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
 from enjade.common.fields import Field
 from enjade.common.math import sym_index
 
@@ -436,39 +435,14 @@ def complete(
         _complete(mode_tensor, basis_out, rhs, diagonal, inverse, ranges, partial, diagnostic).launch(grid=[cute.size(basis_out, mode=[0]) * cute.size(basis_out, mode=[1]), 1, 1], block=[160, 1, 1], stream=stream)
 
 def aot_exports():
-    for function in (assemble, bulk, complete):
-        for choices in function.aot_choices:
-            suffix = "_".join(str(choice).lower() for choice in choices)
-            yield function, choices, "assembly_bsr_affine_" + function.__name__ + ("_" + suffix if suffix else "")
+    return kernel_exports("assembly_bsr_affine", assemble, bulk, complete)
 
 
 def aot_arguments(function, choices):
-    import inspect
-    from typing import get_args
     int_names = {"mode_tensor", "ranges", "integers", "diagnostic", "joint_offsets", "joint_entries"}
     ranks = {'trial': 3, 'parameters': 3, 'inertia': 3, 'mode_tensor': 1, 'basis_out': 4, 'rhs': 3, 'diagonal': 6, 'inverse': 4, 'ranges': 1, 'partial': 3, 'integers': 2, 'scalars': 2, 'diagnostic': 2, 'displacement': 3, 'joint_offsets': 1, 'joint_entries': 1, 'joint_partial': 3, 'bulk_diagonal': 2}
-    values = list(choices)
-    for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
-        annotation = parameter.annotation
-        members = get_args(annotation)
-        if type(None) in members:
-            if not choices[0]:
-                values.append(None)
-                continue
-            annotation, = (member for member in members if member is not type(None))
-        if annotation is cute.Tensor:
-            rank = ranks[name]
-            values.append(cute.runtime.make_fake_tensor(
-                cutlass.Int32 if name in int_names else cutlass.Float32,
-                tuple(cute.sym_int32() for _ in range(rank)),
-                (*[cute.sym_int64() for _ in range(rank - 1)], 1),
-            ))
-        elif annotation is cutlass.Int32:
-            values.append(cutlass.Int32(0))
-        elif annotation is cutlass.Int64:
-            values.append(cutlass.Int64(0))
-        elif annotation is cuda.CUstream:
-            values.append(make_fake_stream())
-        else:
-            raise TypeError(f"Unsupported affine assembly argument: {function.__name__}.{name}")
-    return tuple(values)
+
+    def layout(name):
+        return ranks[name], "i" if name in int_names else "f"
+
+    return tensor_arguments(function, choices, layout, enabled=lambda _: choices[0])

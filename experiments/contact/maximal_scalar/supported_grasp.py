@@ -64,7 +64,7 @@ class TiltedGrasp:
             error = np.r_[desired-t,Rotation.from_matrix(desired_R@R.T).as_rotvec()]
             if np.max(np.abs(error))<1e-9:
                 commanded = angles.astype(np.float32)
-                Rc,tc,_=self.fk(commanded)
+                _, tc, _ = self.fk(commanded)
                 self.max_command_error=max(self.max_command_error,float(np.linalg.norm(desired-tc)))
                 return commanded
             angles += np.linalg.lstsq(J,error,rcond=None)[0]

@@ -160,10 +160,10 @@ def main():
         failed_frame = status.get("failed_frame") or status["completed"] + 1
     record = run.records[0]
     completed = status["completed"]
-    positions = record.positions.numpy()[:completed + 1]
-    poses = record.poses.numpy()[:completed + 1]
-    controls = record.controls.numpy()[1:completed + 1]
-    joint_errors = record.joint_errors.numpy()[:completed + 1]
+    positions = record.positions[:completed + 1].numpy()
+    poses = record.poses[:completed + 1].numpy()
+    controls = record.controls[1:completed + 1].numpy()
+    joint_errors = record.joint_errors[:completed + 1].numpy()
     rows = []
     for frame in range(1, completed + 1):
         q, pose = positions[frame], poses[frame]

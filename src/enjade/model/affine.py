@@ -7,9 +7,8 @@ never project an accepted affine state onto a rigid pose.
 import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
-from cutlass.runtime import make_fake_stream
 
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
 from enjade.common.views import local_arrays
 from enjade.common.fields import Field
 from enjade.model.data import BodyPhase
@@ -458,37 +457,18 @@ def state(
         _state(mode, committed, prior, anchor, trial, target, velocity, inertia, force, parameters, mode_tensor, basis, factor, motion, integers, scalars, status, gravity, displacement, diagnostic).launch(grid=[cute.ceil_div(cute.size(trial, mode=[0]) * cute.size(trial, mode=[1]), 32), 1, 1], block=[32, 1, 1], stream=stream)
 
 def aot_exports():
-    for function in (energy, initialize_affine, state):
-        for choices in function.aot_choices:
-            suffix = "_".join(str(choice).lower() for choice in choices)
-            yield function, choices, "model_affine_" + function.__name__ + ("_" + suffix if suffix else "")
+    return kernel_exports("model_affine", energy, initialize_affine, state)
 
 
 def aot_arguments(function, choices):
-    import inspect
     integers = {"ranges", "chunks", "integers", "mode_tensor", "status", "diagnostic"}
     ranks = iter({
         "energy": (2, 2, 2, 1, 2, 3, 3),
         "initialize_affine": (3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 2, 1, 2, 2),
         "state": (3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 4, 2, 3, 2, 2, 2, 2, 3, 2),
     }[function.__name__])
-    values = list(choices)
-    for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
-        if parameter.annotation is cute.Tensor:
-            rank = next(ranks)
-            values.append(cute.runtime.make_fake_tensor(
-                cutlass.Int32 if name in integers else cutlass.Float32,
-                tuple(cute.sym_int32() for _ in range(rank)),
-                (*[cute.sym_int64() for _ in range(rank - 1)], 1),
-            ))
-        elif parameter.annotation is cutlass.Int32:
-            values.append(cutlass.Int32(0))
-        elif parameter.annotation is cutlass.Int64:
-            values.append(cutlass.Int64(0))
-        elif parameter.annotation is cutlass.Float32:
-            values.append(cutlass.Float32(0.0))
-        elif parameter.annotation is cuda.CUstream:
-            values.append(make_fake_stream())
-        else:
-            raise TypeError(f"Unsupported affine AOT argument: {function.__name__}.{name}")
-    return tuple(values)
+
+    def layout(name):
+        return next(ranks), "i" if name in integers else "f"
+
+    return tensor_arguments(function, choices, layout)

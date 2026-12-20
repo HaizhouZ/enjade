@@ -5,7 +5,7 @@ if [[ -n "${ENJADE_PYTHON:-}" ]]; then
     python_bin=$ENJADE_PYTHON
 else
     python_bin=python3
-    for candidate in "$root"/{.venv,build/nedo-runtime,.run-env}/bin/python; do
+    for candidate in "$root"/{.venv,.run-env}/bin/python; do
         if [[ -x "$candidate" ]]; then
             python_bin=$candidate
             break

@@ -131,6 +131,6 @@ def test_crossing_motion_does_not_constrain_zero_translation():
     modes = np.zeros((4, 3, 3))
     modes[2, 0, 1] = -1
     modes[2, 1, 0] = 1
-    A, h, tied = motion_inequalities(0.0, modes, [0, 0.25, 0])
+    A, _, tied = motion_inequalities(0.0, modes, [0, 0.25, 0])
     assert not A[:, :3].any()
     assert tied == (1 << 3) | (1 << 4) | (1 << 5)

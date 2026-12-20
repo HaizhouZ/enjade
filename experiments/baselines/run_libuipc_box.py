@@ -1,5 +1,5 @@
 """Native AL-IPC import of the paper box-impact fixture; no archived code."""
-import argparse,hashlib,json,os,time
+import argparse,hashlib,json,time
 from pathlib import Path
 import numpy as np
 import trimesh

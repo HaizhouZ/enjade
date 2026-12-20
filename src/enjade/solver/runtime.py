@@ -431,14 +431,14 @@ class RunRecordingAlgo:
             joint.error if joint is not None else self.joint_errors, self.joint_errors,
             self.run_state,
         )
-        self.call_record(*(t.as_cute(t.ndim - 1) for t in motion), initial, stream)
+        self.call_record(*(t.as_cute() for t in motion), initial, stream)
         summary = (
             self.integration.integers, self.history.ids, self.history.weights,
             self.history.state, self.history.rows, self.history.control,
             self.plane.state, self.plane.active, self.plane.table, self.run_state,
             self.body_loads, self.body_forces, self.body_contacts, self.plane_load, self.reactions,
         )
-        self.call_summary(*(t.as_cute(t.ndim - 1) for t in summary), initial, stream)
+        self.call_summary(*(t.as_cute() for t in summary), initial, stream)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1100,7 +1100,8 @@ class World(Generic[WorldTensor]):
             return {}
         if not self.joints_attached:
             raise RuntimeError("Joint state requires a simulation with active joints")
-        poses = self.body_snapshot()
+        if not self.body_attached:
+            raise RuntimeError("Body state requires a simulation with active rigid bodies")
         affine = self.body_dofs == 12
         result = dict(
             state=self.joint_state.numpy(),
@@ -1108,12 +1109,13 @@ class World(Generic[WorldTensor]):
             multiplier=self.joint_multiplier.numpy(),
             error=self.joint_error.numpy(),
         )
-        for state in ("trial", "anchor"):
+        for state, pose_data in (("trial", self.body_trial), ("anchor", self.body_anchor)):
+            poses = pose_data.numpy()
             result[state + "_residual"] = np.array(
                 [
-                    j.affine_joint_residual(poses[state])
+                    j.affine_joint_residual(poses)
                     if affine
-                    else j.joint_geometry(poses[state])[0]
+                    else j.joint_geometry(poses)[0]
                     for j in self.model.joints
                 ]
             )
@@ -1164,7 +1166,7 @@ class World(Generic[WorldTensor]):
                 slots = history.rows[:count].numpy().astype(np.int64)
                 slots = slots[slots >= 0]
                 count = len(slots)
-                state = history.state.numpy()[slots].copy()
+                state = history.state.numpy()[slots]
                 contact_ids = history.ids.numpy()[:, slots].T.astype(np.int32, copy=True)
                 out.update(
                     keys=history.keys.numpy()[:, slots].T.copy(),
@@ -1272,7 +1274,7 @@ class World(Generic[WorldTensor]):
         index = self.model.joint_id(name)
         if self.model.joints[index].kind not in ("revolute", "prismatic"):
             raise ValueError(f"Joint {name!r} has no scalar coordinate")
-        return float(self.joint_state[index].numpy()[0])
+        return float(self.joint_state[index, 0])
 
     def body_pose_by_name(self, name: str):
         """Read the owning body's pose, including for a merged URDF link.
@@ -1464,12 +1466,9 @@ class World(Generic[WorldTensor]):
             if joint.parent >= 0 and not joint.collide_connected
         }
         pairs = model.data.excluded_body_pairs
-        if pairs is None:
-            pairs = ()
-        if len(pairs):
+        if pairs is not None and len(pairs):
             # Input topology metadata, never read during graph execution.
-            pairs = pairs.numpy() if isinstance(pairs, gpu.Tensor) else pairs
-            excluded.update(tuple(sorted(map(int, pair))) for pair in pairs)
+            excluded.update(tuple(sorted(map(int, pair))) for pair in gpu.host_array(pairs))
         return any(
             (a, b) not in excluded
             for a in range(len(model.bodies))
@@ -1684,6 +1683,8 @@ class Simulation:
         if any(array.shape != shape for array in arrays):
             raise ValueError("Batch readings require matching shapes. Read each world separately.")
         self._wait_for_device_run()
+        if device == "cpu" and len(arrays) == 1:
+            return arrays[0].numpy()[None]
         data = gpu.stack(arrays)
         return data.numpy() if device == "cpu" else data
 

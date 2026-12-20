@@ -5,7 +5,7 @@ from pathlib import Path
 
 import cuda.bindings.driver as cuda
 import numpy as np
-from cutlass import cute
+import pytest
 from solver_helpers import box, make_scene
 
 from enjade.aot.dispatch import programs, runtime_library
@@ -14,7 +14,7 @@ from enjade.common import runtime as gpu
 from enjade.model.body_model import rotation
 from enjade.model.materials import AffineMaterial
 from enjade.model.scene import Model, cloth
-from enjade.model.trajectory import JointControlAlgo
+from enjade.model.trajectory import JointControlAlgo, JointTrajectory, RecordedJointTrajectory
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
@@ -75,12 +75,11 @@ def test_affine():
     ]
     inputs = [gpu.tensor(q), gpu.tensor(target), gpu.tensor(parameters)]
     arguments = tuple(
-        cute.runtime.from_dlpack(value).mark_layout_dynamic(leading_dim=value.ndim - 1)
+        value.as_cute()
         for value in (*inputs, *output)
     )
     kernel(*arguments, float(dt), cuda.CUstream(gpu.current_stream().cuda_stream))
     energy, gradient, hessian, positive = [a.numpy() for a in output]
-    errors = np.zeros(4)
     smallest = np.inf
     for b in range(count):
         x, y, p = (
@@ -100,11 +99,7 @@ def test_affine():
                 for i in range(12)
             ]
         )
-        for i, (actual, expected) in enumerate(
-            zip((energy[b], gradient[b], hessian[b], positive[b]), (E, g, H, GN))
-        ):
-            error = np.max(np.abs(actual - expected)) / max(1.0, np.max(np.abs(expected)))
-            errors[i] = max(errors[i], error)
+        for actual, expected in zip((energy[b], gradient[b], hessian[b], positive[b]), (E, g, H, GN), strict=True):
             np.testing.assert_allclose(actual, expected, atol=0.003, rtol=3e-5)
         smallest = min(smallest, np.linalg.eigvalsh(positive[b])[0])
         # Physical mass check: affine kinetic energy is the integral of |v+Adot X|².
@@ -192,7 +187,7 @@ def test_affine_runtime():
     )
     owner = sim.solvers[0]
     body, pcg = owner.rigid_data, owner.pcg
-    initial = body.committed.numpy().copy()
+    initial = body.committed.numpy()
     sim.enable_graph()
     for _ in range(120):
         sim.step()
@@ -208,6 +203,43 @@ def test_affine_runtime():
     np.testing.assert_allclose(drop, expected_drop, atol=2e-4, rtol=2e-5)
 
 
+@pytest.mark.parametrize("body_dofs", (6, 12))
+@pytest.mark.parametrize("sampled", (False, True))
+@pytest.mark.parametrize("compensate", (False, True))
+def test_joint_drive_variants(body_dofs, sampled, compensate):
+    # A vertical prismatic joint supports only the second body.
+    targets = np.array([[0.0], [1.0]], np.float32)
+    if sampled:
+        trajectory = RecordedJointTrajectory(targets, gravity_compensation=compensate)
+    else:
+        trajectory = JointTrajectory([0.0, 1.0], targets, gravity_compensation=compensate)
+    pose = np.zeros((1, 2, 12 if body_dofs == 12 else 7), np.float32)
+    if body_dofs == 12:
+        pose[:, :, 3:] = np.eye(3).ravel()
+    else:
+        pose[:, :, 3] = 1
+    frames = np.zeros((1, 1, 2, 7), np.float32)
+    frames[..., 3] = 1
+    status = gpu.zeros((1, 3), dtype=gpu.int32)
+    control = gpu.zeros((1, 1, 5))
+    drive = JointControlAlgo(
+        trajectory, status, gpu.tensor([[0, 1, 2]], dtype=gpu.int32), gpu.tensor(frames),
+        control, gpu.tensor(pose), body_count=2, body_dofs=body_dofs, dt=0.5,
+        clock=gpu.zeros(4, dtype=gpu.int32),
+        masses=gpu.tensor([[1., 2.]], dtype=gpu.float32) if compensate else None,
+        gravity=gpu.tensor([[0., 0., -10.]], dtype=gpu.float32) if compensate else None,
+    )
+    graph = gpu.Graph()
+    with graph.capture():
+        drive.call()
+    graph.replay()
+    position = 1.0 if sampled else 0.5
+    np.testing.assert_array_equal(status.numpy(), 0)
+    np.testing.assert_array_equal(
+        control.numpy()[0, 0, :3], [position, 2 * position, 20.0 if compensate else 0.0],
+    )
+
+
 def test_affine_control():
     rng = np.random.default_rng(65)
     count = 32
@@ -218,63 +250,19 @@ def test_affine_control():
     frames[..., 3:] /= np.linalg.norm(frames[..., 3:], axis=-1, keepdims=True)
     masses = rng.uniform(0.1, 3, (count, 2)).astype(np.float32)
     gravity = np.tile([0, 0, -9.81], (count, 1)).astype(np.float32)
-    errors = []
+    trajectory = JointTrajectory([0, 1, 2], [[0], [0.4], [0.1]], gravity_compensation=True)
     for kind in (1, 2):
-        values = dict(
-            Keys=gpu.tensor(np.array([0, 1, 2], np.float32)),
-            Targets=gpu.tensor(np.array([[0], [0.4], [0.1]], np.float32)),
-            Descendants=gpu.tensor(np.array([[1, 0, 1]], np.int32)),
-            Masses=gpu.tensor(masses),
-            Gravity=gpu.tensor(gravity),
-            Clock=gpu.tensor(np.array([1, 29, 0, 0], np.int32)),
-            Pose=gpu.tensor(state),
-            Ids=gpu.tensor(np.array([[0, 1, kind]], np.int32)),
-            Frames=gpu.tensor(frames),
-            Control=gpu.zeros((count, 1, 5)),
-            Status=gpu.zeros((count, 3), dtype="int32"),
-            dt=0.01,
+        status = gpu.zeros((count, 3), dtype=gpu.int32)
+        control = gpu.zeros((count, 1, 5))
+        drive = JointControlAlgo(
+            trajectory, status, gpu.tensor([[0, 1, kind]], dtype=gpu.int32),
+            gpu.tensor(frames), control, gpu.tensor(state), body_count=2, body_dofs=12,
+            dt=0.01, clock=gpu.tensor([1, 29, 0, 0], dtype=gpu.int32),
+            masses=gpu.tensor(masses), gravity=gpu.tensor(gravity),
         )
-        control = JointControlAlgo()
-        control.keys = values["Keys"]
-        control.targets = values["Targets"]
-        control.descendants = values["Descendants"]
-        control.masses = values["Masses"]
-        control.gravity = values["Gravity"]
-        control.clock = values["Clock"]
-        control.committed = values["Pose"]
-        control.joint_ids = values["Ids"]
-        control.joint_frames = values["Frames"]
-        control.joint_control = values["Control"]
-        control.status = values["Status"]
-        control.dt = values["dt"]
-
-        def descriptor(t):
-            return t.as_cute(t.ndim - 1)
-
-        def pointer(t):
-            return (t.cute_pointer, *t.shape, *t.strides)
-
-        programs().model.control.joint_drive(True, False, 12)(
-            *map(
-                descriptor,
-                (
-                    control.committed,
-                    control.joint_ids,
-                    control.joint_frames,
-                    control.joint_control,
-                    control.status,
-                ),
-            ),
-            *pointer(control.clock),
-            *pointer(control.keys),
-            *pointer(control.targets),
-            *map(descriptor, (control.descendants, control.masses, control.gravity)),
-            True,
-            control.dt,
-            cuda.CUstream(gpu.current_stream().cuda_stream),
-        )
-        output = values["Control"].numpy()[:, 0]
-        assert not values["Status"].numpy().any()
+        drive.call()
+        output = control.numpy()[:, 0]
+        assert not status.numpy().any()
 
         def target(t):
             return 0.4 * t * t * (3 - 2 * t)
@@ -302,5 +290,4 @@ def test_affine_control():
                 else:
                     points.append(state[w, 1, :3] + sign * epsilon * F[:, 2])
             expected = -float(masses[w, 1] * gravity[w] @ (points[0] - points[1]) / (2 * epsilon))
-            errors.append(abs(output[w, 2] - expected))
             np.testing.assert_allclose(output[w, 2], expected, atol=1e-5, rtol=2e-6)

@@ -169,10 +169,11 @@ class ClothGalerkin:
             triangles.as_cute(1), flags.as_cute(0), offsets.as_cute(0), stream
         )
         scan(offsets, inplace=True)
-        free = int(offsets[n : n + 1].item())
+        host_offsets = offsets.numpy()
+        free = int(host_offsets[-1])
         if modes > free:
             raise ValueError("coarse_modes exceeds the number of free cloth vertices")
-        selected = np.diff(offsets.numpy()).astype(bool)
+        selected = np.diff(host_offsets).astype(bool)
         masses = mass.numpy()[selected].astype(float)
         if not np.all(np.isfinite(masses) & (masses > 0)):
             raise ValueError("Free cloth vertices require positive finite mass")

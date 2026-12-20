@@ -150,7 +150,7 @@ def main():
                 for _ in range(4):
                     bridge.simulation.step()
             state = sim.snapshot()
-            x = bridge.fem_positions.cpu().numpy().copy()
+            x = bridge.fem_positions.numpy()
             m = trimesh.Trimesh(x, faces, process=False)
             outside = int((~m.contains(state["x"])).sum())
             row = dict(

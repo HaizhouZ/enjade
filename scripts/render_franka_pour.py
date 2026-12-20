@@ -7,7 +7,7 @@ import time
 import numpy as np
 import bpy
 from mathutils import Vector
-from render_bag_studio import material, mesh_object, area
+from render_bag_studio import create_optix_scene, material, mesh_object, area
 
 
 def grain_surface(vertices, faces, materials, unit_vertices, unit_faces):
@@ -67,20 +67,7 @@ def main():
     geo = np.load(a.directory / "geometry.npz")
     out = a.directory / "studio"
     out.mkdir(exist_ok=True)
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    scene = bpy.context.scene
-    scene.render.engine = "CYCLES"
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    prefs.compute_device_type = "OPTIX"
-    prefs.get_devices()
-    for device in prefs.devices:
-        device.use = device.type == "OPTIX"
-    if not any(d.use for d in prefs.devices):
-        raise RuntimeError("OptiX unavailable")
-    scene.cycles.device = "GPU"
-    scene.cycles.samples = a.samples
-    scene.cycles.use_denoising = True
-    scene.cycles.denoiser = "OPTIX"
+    scene = create_optix_scene(a.samples)
     scene.cycles.max_bounces = 12
     scene.cycles.transmission_bounces = 10
     scene.render.resolution_x = a.width

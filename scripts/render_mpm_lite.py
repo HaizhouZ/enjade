@@ -7,6 +7,8 @@ import subprocess
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from render_depth import rasterize_triangle
+
 
 def main():
     p = argparse.ArgumentParser(__doc__)
@@ -91,7 +93,8 @@ def main():
             xy, _ = project(np.array([[0.08, y, floor], [0.9, y, floor]]))
             d.line([tuple(p) for p in xy], fill=(181, 192, 194), width=1)
         if coupled:
-            polygons = []
+            pixels = np.array(im)
+            zbuffer = np.full((height, width), -np.inf, np.float32)
             for vertices, triangles, color in (
                 (data["surface"][frame], data["triangles"], np.array([44, 151, 202])),
                 (data["body"][frame], data["body_triangles"], np.array([190, 145, 95])),
@@ -102,47 +105,9 @@ def main():
                     normal = np.cross(face[1] - face[0], face[2] - face[0])
                     normal /= max(np.linalg.norm(normal), 1e-20)
                     shade = 0.6 + 0.4 * abs(np.dot(normal, np.array([0.3, -0.5, 0.81])))
-                    polygons.append((depth, screen, tuple(np.uint8(color * shade))))
-            pixels = np.array(im)
-            zbuffer = np.full((height, width), -np.inf, np.float32)
-            for depth, screen, color in polygons:
-                lo = np.maximum(np.floor(screen.min(0)).astype(int), [0, 0])
-                hi = np.minimum(
-                    np.ceil(screen.max(0)).astype(int), [width - 1, height - 1]
-                )
-                if np.any(hi < lo):
-                    continue
-                yy, xx = np.mgrid[lo[1] : hi[1] + 1, lo[0] : hi[0] + 1]
-                a, b, c = screen
-                den = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
-                if abs(den) < 1e-10:
-                    continue
-                wa = (
-                    (b[1] - c[1]) * (xx + 0.5 - c[0])
-                    + (c[0] - b[0]) * (yy + 0.5 - c[1])
-                ) / den
-                wb = (
-                    (c[1] - a[1]) * (xx + 0.5 - c[0])
-                    + (a[0] - c[0]) * (yy + 0.5 - c[1])
-                ) / den
-                wc = 1 - wa - wb
-                zz = wa * depth[0] + wb * depth[1] + wc * depth[2]
-                oldz = zbuffer[lo[1] : hi[1] + 1, lo[0] : hi[0] + 1]
-                visible = (wa >= 0) & (wb >= 0) & (wc >= 0) & (zz > oldz)
-                oldz[visible] = zz[visible]
-                patch = pixels[lo[1] : hi[1] + 1, lo[0] : hi[0] + 1]
-                patch[visible] = color
-                edge = (
-                    np.minimum(
-                        np.minimum(
-                            wa * abs(den) / max(np.linalg.norm(b - c), 1e-10),
-                            wb * abs(den) / max(np.linalg.norm(c - a), 1e-10),
-                        ),
-                        wc * abs(den) / max(np.linalg.norm(a - b), 1e-10),
-                    )
-                    < 0.65
-                )
-                patch[visible & edge] = tuple(int(v * 0.75) for v in color)
+                    shaded = np.uint8(color * shade)
+                    edge = np.uint8(shaded * 0.75)
+                    rasterize_triangle(pixels, zbuffer, screen, depth, shaded, edge, 0.65)
             im = Image.fromarray(pixels)
             d = ImageDraw.Draw(im)
         else:

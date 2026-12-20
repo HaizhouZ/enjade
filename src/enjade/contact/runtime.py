@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 def tensor_views(*tensors):
     """Bind row-major contact buffers along their innermost dimension."""
-    return tuple(t.as_cute(len(t.shape) - 1) for t in tensors)
+    return tuple(t.as_cute() for t in tensors)
 
 
 def _bind_fields(owner, module, kernels, name, options, scalars, refresh=True, *, disabled=(), settings_field=None):
@@ -207,13 +207,14 @@ class ContactAlgo:
 
         grid = w.contact_grid
         self.area_enabled = bool(w.header[Field.contact_area_enabled])
-        self.area_weight = gpu.ones((1, 1))
         if self.area_enabled:
             self.area_weight = gpu.ones((worlds, w.cap), device="cuda")
             for index, world in enumerate(self.world_group):
                 world.contact_slot_area_weight = self.area_weight[index]
             self.area_jobs = max(1, min((w.cap + 127) // 128, (w.n + 127) // 128))
             self.area_call = bind("contact_area", self.area_jobs, options=())
+        else:
+            self.area_weight = gpu.ones((1, 1))
         self.trial_pose = self.body.trial if w.model.bodies else self.body.anchor
         # Mesh worlds share a device budget. Other solvers still launch one
         # batch across the world dimension and split their original grid.
@@ -227,7 +228,8 @@ class ContactAlgo:
         else:
             publish_jobs = history_jobs
             clear_jobs = birth_jobs = max(vertex_jobs, history_jobs)
-        clear = bind("clear_reset", clear_jobs, options=())
+        if self.mesh_contacts:
+            clear = bind("clear_reset", clear_jobs, options=())
         self.finish = bind("finish", birth_jobs)
         if self.plane_data.compliance is None or self.plane_data.tangent_compliance is None:
             raise ValueError("Plane response requires compliance buffers")
@@ -243,9 +245,15 @@ class ContactAlgo:
             def mesh(jobs):
                 return bind("evaluate_mesh", jobs, options=(dofs, analytic), module=response)
             calls += (gpu.by_contact_count(self.integration.status, mesh, limit, grid=grid),)
+        # Keep per-phase lookup for callers that replace the first response.
         self.response_calls = [calls, calls]
+        if not self.mesh_contacts:
+            self.geometry_calls = [(), ()]
+            self.publication_calls = [(), ()]
+            return
+
         self.geometry_calls = [
-            (clear, gpu.by_contact_count(self.history.control, lambda jobs: bind("persistent_geometry", jobs, first), history_jobs, grid=grid),
+            (clear, gpu.by_contact_count(self.history.control, lambda jobs, first=first: bind("persistent_geometry", jobs, first), history_jobs, grid=grid),
              bind("response_geometry", limit, first))
             for first in (0, 1)
         ]

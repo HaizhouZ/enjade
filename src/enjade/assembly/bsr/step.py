@@ -408,12 +408,7 @@ class AssemblyAlgo:
                 self.integration.integers.as_cute(1),
                 self.integration.scalars.as_cute(1),
                 self.integration.positions.as_cute(2),
-                plane.table.as_cute(2),
-                plane.active.as_cute(2),
-                plane.state.as_cute(3),
-                plane.depth.as_cute(2),
-                plane.tangent_compliance.as_cute(3) if plane.tangent_compliance is not None else None,
-                plane.compliance.as_cute(2) if plane.compliance is not None else None,
+                *self._plane_arguments(plane),
                 self.local.plan.tri_count,
                 self.initial_dt,
             )
@@ -445,6 +440,17 @@ class AssemblyAlgo:
                 self.data.bulk_diagonal.as_cute(1),
                 self.local.plan.tri_count,
             )
+
+    @staticmethod
+    def _plane_arguments(plane):
+        return (
+            plane.table.as_cute(2),
+            plane.active.as_cute(2),
+            plane.state.as_cute(3),
+            plane.depth.as_cute(2),
+            plane.tangent_compliance.as_cute(3) if plane.tangent_compliance is not None else None,
+            plane.compliance.as_cute(2) if plane.compliance is not None else None,
+        )
 
     def call_contact(self, analytic, initial_dt):
         data = self.data
@@ -479,12 +485,7 @@ class AssemblyAlgo:
             rigid.basis.as_cute(3) if data.body_dofs == 12 else None,
             rigid.points.as_cute(2) if data.body_dofs == 12 else None,
             rigid.trial.as_cute(2) if data.body_dofs == 6 else None,
-            plane.table.as_cute(2),
-            plane.active.as_cute(2),
-            plane.state.as_cute(3),
-            plane.depth.as_cute(2),
-            plane.tangent_compliance.as_cute(3) if plane.tangent_compliance is not None else None,
-            plane.compliance.as_cute(2) if plane.compliance is not None else None,
+            *self._plane_arguments(plane),
             analytic,
             initial_dt,
             gpu.current_stream().native_handle,

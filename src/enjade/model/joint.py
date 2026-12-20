@@ -4,12 +4,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import cuda.bindings.driver as cuda
-from cutlass.runtime import make_fake_stream
 
 import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
 from enjade.common.fields import Field
 from enjade.common.math import sym_index
 from enjade.common.views import leading_slice, local_arrays
@@ -492,39 +491,17 @@ def joint_state(
         _joint_state(mode, body_dofs, pose, diagnostic, ids, joint_frames, params, values, integers, scalars, status, error, multiplier, control, response, partial, cross).launch(grid=[cute.size(ids, mode=[0]), cute.size(pose, mode=[0]), 1], block=[128, 1, 1], stream=stream)
 
 def aot_exports():
-    for function in (initialize_6d, joint_state):
-        for choices in function.aot_choices:
-            suffix = "_".join(str(choice).lower() for choice in choices)
-            yield function, choices, "model_joint_" + function.__name__ + ("_" + suffix if suffix else "")
+    return kernel_exports("model_joint", initialize_6d, joint_state)
 
 
 def aot_arguments(function, choices):
-    import inspect
     integers = {"diagnostic", "ids", "integers", "status"}
     ranks = {
         "initialize_6d": {'pose': 3, 'frames': 4, 'error': 1, 'ids': 2, 'values': 3},
         "joint_state": {'pose': 3, 'diagnostic': 2, 'ids': 2, 'joint_frames': 4, 'params': 3, 'values': 3, 'integers': 2, 'scalars': 2, 'status': 2, 'error': 3, 'multiplier': 3, 'control': 3, 'response': 3, 'partial': 3, 'cross': 4},
     }
-    values = list(choices)
-    for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
-        annotation = parameter.annotation
-        if annotation is cute.Tensor:
-            rank = ranks[function.__name__][name]
-            dtype = cutlass.Int32 if name in integers or (function is initialize_6d and name == "error") else cutlass.Float32
-            values.append(cute.runtime.make_fake_tensor(
-                dtype, tuple(cute.sym_int32() for _ in range(rank)),
-                tuple(cute.sym_int64() if i < rank - 1 else 1 for i in range(rank)),
-            ))
-        elif annotation is cutlass.Boolean:
-            values.append(cutlass.Boolean(False))
-        elif annotation is cutlass.Int32:
-            values.append(cutlass.Int32(0))
-        elif annotation is cutlass.Int64:
-            values.append(cutlass.Int64(0))
-        elif annotation is cutlass.Float32:
-            values.append(cutlass.Float32(0))
-        elif annotation is cuda.CUstream:
-            values.append(make_fake_stream())
-        else:
-            raise TypeError(f"Unsupported AOT argument: {function.__name__}.{name}")
-    return tuple(values)
+
+    def layout(name):
+        return ranks[function.__name__][name], "i" if name in integers or (function is initialize_6d and name == "error") else "f"
+
+    return tensor_arguments(function, choices, layout)

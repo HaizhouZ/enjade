@@ -1,4 +1,5 @@
 """Shared scene setup for the MPM examples."""
+import json
 from types import SimpleNamespace
 import numpy as np
 from enjade.model.scene import Model
@@ -21,4 +22,13 @@ def make_mpm_scene(mpm, *, fem=None, bodies=(), joints=(), contact=None, inner=5
         surface_positions=mpm.embedding_state.positions,
         fem_positions=world.position_data[mpm.fem_offset:mpm.fem_offset + mpm.fem_count],
         surface_triangles=np.empty((0, 3), dtype=np.int32),
+    )
+
+
+def save_scene_inputs(output, meta, bodies):
+    (output / "run.json").write_text(json.dumps(meta, indent=2))
+    np.savez_compressed(
+        output / "geometry.npz",
+        **{f"vertices_{i}": b.points for i, b in enumerate(bodies)},
+        **{f"faces_{i}": b.triangles for i, b in enumerate(bodies)},
     )

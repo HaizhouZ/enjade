@@ -342,7 +342,7 @@ def diagonal_compliance(world, bulk, bases, widths, jac, count: cutlass.Constexp
 
 
 @cute.jit
-def _mpm_compliance(world, ids, weights, normal, points, dofs, mapped, embedding_weights, grid_ids, layout, arg_assembly_data_bulk_diagonal: cute.Tensor, arg_body_trial: Optional[cute.Tensor], arg_integration_integers: cute.Tensor, arg_integration_trial: cute.Tensor):
+def _mpm_compliance(world, ids, weights, normal, points, dofs, mapped, embedding_weights, grid_ids, layout, arg_assembly_data_bulk_diagonal: cute.Tensor, arg_body_trial: Optional[cute.Tensor], arg_integration_integers: cute.Tensor):
     soft = cutlass.Int32(arg_integration_integers[world, Field.soft_vertex_count])
     bases = cute.make_rmem_tensor(cute.make_layout((16,)), cutlass.Int32)
     jac = cute.make_rmem_tensor(cute.make_layout((16, 6)), cutlass.Float32)

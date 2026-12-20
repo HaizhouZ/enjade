@@ -1,6 +1,7 @@
 """Continuous original soft-finger motion, with explicit full-step timing scope."""
 
 import argparse
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sys
@@ -9,7 +10,47 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from enjade.model.scene import Model
+from enjade.model.data import TransitionPhase
 from enjade.solver.runtime import Simulation, SimulationCfg
+
+
+def set_grasp_targets(sim, rest, motion, frame):
+    goal = rest.copy()
+    for side in (1, 2):
+        goal[motion["group"] == side] += (
+            motion["targets"][frame, side - 1] - motion["targets"][0, side - 1]
+        )
+    for world in sim.worlds:
+        world.set_targets(goal)
+
+
+@contextmanager
+def trace_outer(solver, observe):
+    """Observe one world's eager solves without changing the captured graph."""
+    prepare, finish = solver.prepare_outer, solver.finish_outer
+    trial = solver.transitions[TransitionPhase.TRIAL]
+
+    def prepared(first):
+        prepare(first)
+        observe("refresh")
+
+    def accepted(accept=None):
+        finish(accept)
+        observe("anchor_accept")
+
+    original = {k: vars(solver)[k] for k in ("prepare_outer", "finish_outer") if k in vars(solver)}
+    solver.prepare_outer = prepared
+    solver.finish_outer = accepted
+    solver.transitions[TransitionPhase.TRIAL] = (*trial, lambda: observe("trial_step"))
+    try:
+        yield
+    finally:
+        solver.transitions[TransitionPhase.TRIAL] = trial
+        for name in ("prepare_outer", "finish_outer"):
+            if name in original:
+                setattr(solver, name, original[name])
+            else:
+                delattr(solver, name)
 
 
 def volumes(q, tet):
@@ -24,11 +65,12 @@ def volumes(q, tet):
     )
 
 
-def metrics(w, motion, rest_volume, frame):
+def metrics(w, motion, rest_volume, frame, *, q=None):
     scale = w.model.units_per_meter
-    q = w.positions()
+    if q is None:
+        q = w.positions()
     group = motion["group"]
-    contacts = w.contact_snapshot()
+    contacts = w.contact_snapshot(forces_only=True)
     count = len(contacts["keys"])
     ids = contacts["ids"]
     weight, normal = contacts["weights"], contacts["normals"]
@@ -102,7 +144,8 @@ def run(args):
     )
     sim.enable_graph()
     startup = time.perf_counter() - begin
-    rest_volume = volumes(model.rest, motion["tet"])
+    rest = model.rest.numpy()
+    rest_volume = volumes(rest, motion["tet"])
     q = [sim.worlds[0].positions()]
     rows = []
     times = []
@@ -111,20 +154,14 @@ def run(args):
     try:
         for frame in range(1, args.frames + 1):
             begin = time.perf_counter()
-            goal = model.rest.copy()
-            for side in (1, 2):
-                goal[motion["group"] == side] += (
-                    motion["targets"][frame, side - 1] - motion["targets"][0, side - 1]
-                )
-            for w in sim.worlds:
-                w.set_targets(goal)
-                w.state("drive")
+            set_grasp_targets(sim, rest, motion, frame)
             step_times.append(sim.step()["complete_seconds"])
             times.append(time.perf_counter() - begin)
-            row = metrics(sim.worlds[0], motion, rest_volume, frame)
+            positions = sim.worlds[0].positions()
+            row = metrics(sim.worlds[0], motion, rest_volume, frame, q=positions)
             row["wall_ms"] = times[-1] * 1000
             rows.append(row)
-            q.append(sim.worlds[0].positions())
+            q.append(positions)
             if not np.isfinite(row["max_root_error_m"]):
                 raise AssertionError("Nonfinite root target error")
             if row["max_abs_xy_m"] >= 10:
@@ -134,12 +171,13 @@ def run(args):
     except Exception as e:
         status = repr(e)
         print(status, flush=True)
-        for index, batch in enumerate(sim.runtime_batches):
+        for index, solver in enumerate(sim._solvers):
+            search = solver.dat.search_data
             np.savez_compressed(
                 args.output / f"dat-failure-{index}.npz",
-                status=batch.storage["count"].cpu().numpy(),
-                control=batch.search_cache.control.cpu().numpy(),
-                q=batch.args[2].cpu().numpy(),
+                status=solver.integration.status.numpy(),
+                control=search.control.numpy() if hasattr(search, "control") else np.empty(0, np.int32),
+                q=solver.integration.positions.numpy(),
                 frame=frame,
             )
     seconds = times[1:]
@@ -156,14 +194,14 @@ def run(args):
         dt=sim.dt,
         sweeps=args.sweeps,
         startup_seconds=startup,
-        world_counts=[w.count.cpu().tolist() for w in sim.worlds],
+        world_counts=[w.count.tolist() for w in sim.worlds],
         search_caches=[
             dict(
-                control=b.search_cache.control.cpu().tolist(),
-                capacity=b.search_cache.capacity,
+                control=search.control.tolist(),
+                capacity=search.capacity,
             )
-            for b in sim.runtime_batches
-            if b.search_cache is not None
+            for search in (solver.dat.search_data for solver in sim._solvers)
+            if hasattr(search, "control")
         ],
         frame_ms_p50=float(np.median(seconds) * 1000) if seconds else None,
         frame_ms_p95=float(np.percentile(seconds, 95) * 1000) if seconds else None,
@@ -185,11 +223,11 @@ def run(args):
             (r["max_contact_depth_mm"] for r in rows), default=None
         ),
         final=rows[-1] if rows else None,
-        scope="Full evolving physics with BVH refit/query, history hash, all preparation, selected per-color solver and completion checks. Frame timing includes root target construction/upload/assignment. Diagnostics, saving and rendering excluded. Running/capture completion is not grasp success.",
+        scope="Full evolving physics with BVH refit/query, history hash, all preparation, dual-state PCG and completion checks. Frame timing includes root target construction/upload/assignment. Diagnostics, saving and rendering excluded. Running/capture completion is not grasp success.",
     )
     if rows:
         report["world_position_difference_m"] = max(
-            float(abs(w.positions() - sim.worlds[0].positions()).max() / scale)
+            float(abs(w.positions() - q[-1]).max() / scale)
             for w in sim.worlds
         )
     (args.output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -199,7 +237,7 @@ def run(args):
         q=np.array(q),
         length_unit=np.array(model.length_unit),
         units_per_meter=np.array(scale),
-        tri=model.data["tri_indices"],
+        tri=model.data.tri_indices,
         group=motion["group"],
         dt=1 / 120,
     )

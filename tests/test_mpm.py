@@ -1,6 +1,5 @@
 import numpy as np
 from cuda.bindings import driver as cuda
-from cutlass import cute
 from scipy.spatial.transform import Rotation
 
 from enjade.aot.dispatch import programs
@@ -19,7 +18,7 @@ def _check_liquid():
     sim.F.copy_(gpu.tensor(F.reshape(1, 9), device="cuda"))
     for call in sim.unload:
         call()
-    np.testing.assert_allclose(sim.centers[:, 14:].cpu(), 0, atol=1e-8)
+    np.testing.assert_allclose(sim.centers[:, 14:].numpy(), 0, atol=1e-8)
     J = 0.94
     sim.F.copy_(gpu.tensor((F * J ** (1 / 3)).reshape(1, 9), device="cuda"))
     for call in sim.unload:
@@ -50,10 +49,10 @@ def check_step_bound():
     c[:, 1] = 0.001
     alpha = gpu.ones(1, device="cuda")
     programs().model.mpm_solver.hex_step_bound(
-        cute.runtime.from_dlpack(c).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(q).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(d).mark_layout_dynamic(leading_dim=1),
-        cute.runtime.from_dlpack(alpha).mark_layout_dynamic(leading_dim=0),
+        c.as_cute(1),
+        q.as_cute(1),
+        d.as_cute(1),
+        alpha.as_cute(0),
         nn,
         h,
         cuda.CUstream(gpu.current_stream().cuda_stream),
@@ -66,13 +65,14 @@ def check_step_bound():
     before = d.clone()
     displacement = d.view(n, 3, 1)
     programs().model.mpm_solver.scale_step(
-        cute.runtime.from_dlpack(joint).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(displacement).mark_layout_dynamic(leading_dim=2),
-        cute.runtime.from_dlpack(alpha).mark_layout_dynamic(leading_dim=0),
+        joint.as_cute(2),
+        displacement.as_cute(2),
+        alpha.as_cute(0),
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
-    np.testing.assert_allclose(d.cpu(), before.numpy() * alpha.item(), atol=1e-7)
-    np.testing.assert_allclose(joint.cpu(), alpha.item(), atol=1e-7)
+    factor = alpha.item()
+    np.testing.assert_allclose(d.numpy(), before.numpy() * factor, atol=1e-7)
+    np.testing.assert_allclose(joint.numpy(), factor, atol=1e-7)
 
 
 def check_contact_loading():
@@ -96,13 +96,13 @@ def check_contact_loading():
 
         def run():
             programs().model.mpm_lite.load_particles(True)(
-                cute.runtime.from_dlpack(x).mark_layout_dynamic(leading_dim=1),
-                cute.runtime.from_dlpack(v).mark_layout_dynamic(leading_dim=1),
-                cute.runtime.from_dlpack(f).mark_layout_dynamic(leading_dim=1),
-                cute.runtime.from_dlpack(g).mark_layout_dynamic(leading_dim=1),
-                cute.runtime.from_dlpack(centers).mark_layout_dynamic(leading_dim=1),
-                cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=0),
-                cute.runtime.from_dlpack(target).mark_layout_dynamic(leading_dim=1),
+                x.as_cute(1),
+                v.as_cute(1),
+                f.as_cute(1),
+                g.as_cute(1),
+                centers.as_cute(1),
+                status.as_cute(0),
+                target.as_cute(1),
                 volume_only,
                 nn,
                 h,
@@ -203,13 +203,13 @@ def test_constitutive():
 
     def evaluate():
         programs().model.mpm_solver.hex_tangent(
-            cute.runtime.from_dlpack(parameters).mark_layout_dynamic(leading_dim=0),
-            cute.runtime.from_dlpack(centers).mark_layout_dynamic(leading_dim=1),
-            cute.runtime.from_dlpack(q).mark_layout_dynamic(leading_dim=1),
-            cute.runtime.from_dlpack(displacement).mark_layout_dynamic(leading_dim=1),
-            cute.runtime.from_dlpack(stretch).mark_layout_dynamic(leading_dim=1),
-            cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=0),
-            cute.runtime.from_dlpack(cache).mark_layout_dynamic(leading_dim=1),
+            parameters.as_cute(0),
+            centers.as_cute(1),
+            q.as_cute(1),
+            displacement.as_cute(1),
+            stretch.as_cute(1),
+            status.as_cute(0),
+            cache.as_cute(1),
             nn,
             h,
             cuda.CUstream(gpu.current_stream().cuda_stream),

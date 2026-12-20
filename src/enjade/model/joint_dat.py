@@ -27,7 +27,7 @@ class JointBlockStep:
                                          self.Path.as_cute(3), self.Rows.as_cute(0), self._body_columns.as_cute(0),
                                          self.rigid.anchor.as_cute(2), self.rigid.trial.as_cute(2))
 
-    def _call_publish(self):
+    def call_publish(self):
         kernels = programs().model.joint_block
         kernels.publish(
             self.JointPrevious.as_cute(1),
@@ -38,22 +38,37 @@ class JointBlockStep:
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
-    def _call_rows(self):
-        assert self.rigid.points is not None
-        kernels = programs().model.joint_block
-        kernels.rows(
+    def _bounds_arguments(self):
+        return (
             self.Bound.as_cute(1),
             self.Budget.as_cute(1),
             self.JointNext.as_cute(1),
             self.JointPrevious.as_cute(1),
-            self.Local.as_cute(2),
-            self.Path.as_cute(3),
+        )
+
+    def _constraint_arguments(self):
+        return (
             self.Raw.as_cute(2),
             self.Rows.as_cute(0),
             self.Scale.as_cute(2),
             self.Soft.as_cute(2),
             self.SoftId.as_cute(2),
             self.Work.as_cute(1),
+        )
+
+    def _row_arguments(self):
+        return (
+            *self._bounds_arguments(),
+            self.Local.as_cute(2),
+            self.Path.as_cute(3),
+            *self._constraint_arguments(),
+        )
+
+    def _call_rows(self):
+        assert self.rigid.points is not None
+        kernels = programs().model.joint_block
+        kernels.rows(
+            *self._row_arguments(),
             self.candidates.Coefficients.as_cute(2),
             self.candidates.Geometry.as_cute(2),
             self.candidates.I.as_cute(1),
@@ -74,18 +89,7 @@ class JointBlockStep:
     def _call_primitive(self):
         kernels = programs().model.joint_block
         kernels.primitive(
-            self.Bound.as_cute(1),
-            self.Budget.as_cute(1),
-            self.JointNext.as_cute(1),
-            self.JointPrevious.as_cute(1),
-            self.Local.as_cute(2),
-            self.Path.as_cute(3),
-            self.Raw.as_cute(2),
-            self.Rows.as_cute(0),
-            self.Scale.as_cute(2),
-            self.Soft.as_cute(2),
-            self.SoftId.as_cute(2),
-            self.Work.as_cute(1),
+            *self._row_arguments(),
             self.candidates.I.as_cute(1),
             self.integration.integers.as_cute(1),
             self.integration.scalars.as_cute(1),
@@ -98,7 +102,7 @@ class JointBlockStep:
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
-    def _call_coverage(self):
+    def coverage_kernel(self):
         assert self.rigid.points is not None
         assert self.search_data is not None
         kernels = programs().model.joint_block
@@ -114,17 +118,9 @@ class JointBlockStep:
 
     def _propagate_arguments(self, running, next_running, accepted_soft, factors, nq, jobs):
         return (
-            self.Bound.as_cute(1),
-            self.Budget.as_cute(1),
-            self.JointNext.as_cute(1),
-            self.JointPrevious.as_cute(1),
+            *self._bounds_arguments(),
             self.Local.as_cute(2),
-            self.Raw.as_cute(2),
-            self.Rows.as_cute(0),
-            self.Scale.as_cute(2),
-            self.Soft.as_cute(2),
-            self.SoftId.as_cute(2),
-            self.Work.as_cute(1),
+            *self._constraint_arguments(),
             self.candidates.Active.as_cute(1),
             self.candidates.ActiveCount.as_cute(0),
             self.candidates.Coefficients.as_cute(2),
@@ -141,16 +137,8 @@ class JointBlockStep:
 
     def _finish_arguments(self, running, next_running, accepted_soft, factors, nq, jobs, caps):
         return (
-            self.Bound.as_cute(1),
-            self.Budget.as_cute(1),
-            self.JointNext.as_cute(1),
-            self.JointPrevious.as_cute(1),
-            self.Raw.as_cute(2),
-            self.Rows.as_cute(0),
-            self.Scale.as_cute(2),
-            self.Soft.as_cute(2),
-            self.SoftId.as_cute(2),
-            self.Work.as_cute(1),
+            *self._bounds_arguments(),
+            *self._constraint_arguments(),
             self.candidates.I.as_cute(1),
             self.integration.factors.as_cute(1),
             self.integration.scalars.as_cute(1),
@@ -163,9 +151,6 @@ class JointBlockStep:
             nq,
             jobs,
         )
-
-    call_publish = _call_publish
-    coverage_kernel = _call_coverage
 
     @property
     def rows_kernel(self):
@@ -334,11 +319,7 @@ class JointBlockStep:
             plane_table,
         )
         self.soft_count = model.soft_vertex_count
-        worlds, count, n = (
-            integration.positions.shape[0],
-            count,
-            integration.positions.shape[1],
-        )
+        worlds, n = integration.positions.shape[:2]
         nq = sum(body.mode != "static" for body in model.bodies)
         self.PrimitiveCount = sum(len(body.primitives) for body in model.bodies)
         if analytic:

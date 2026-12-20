@@ -10,7 +10,7 @@ import cuda.bindings.driver as cuda
 from cutlass.utils import SmemAllocator
 
 from enjade.aot.backend import set_conditional
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, variants
 from enjade.common.fields import Field
 
 
@@ -306,10 +306,7 @@ def summary(
 
 
 def aot_exports():
-    for function in (begin, finish, fixed_sweeps, row_gate, latch, record, summary):
-        for choices in function.aot_choices:
-            suffix = "_" + "_".join(str(choice).lower() for choice in choices) if choices else ""
-            yield function, choices, "run_" + function.__name__ + suffix
+    return kernel_exports("run", begin, finish, fixed_sweeps, row_gate, latch, record, summary)
 
 
 def aot_arguments(function, choices):

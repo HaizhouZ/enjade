@@ -13,9 +13,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts"), str(ROOT / "experiments/grasp")]
 from grasp_input import load_input
 from state_snapshot import snapshot, restore
-from enjade.solver.runtime import Simulation, SimulationCfg
-from enjade.common.fields import Field
-from enjade.solver.dual_state_local_pcg import install_dual_state_local_pcg
+from simulate_grasp import set_grasp_targets, trace_outer
+from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
+
+
+def incidence_order(solver, keys):
+    """Read occupied row intervals only. Reserved capacity contains stale slots."""
+    assembly = solver.assembly.data
+    ends = assembly.contact_ends[0].numpy()
+    starts = solver.local.data.contact_offsets[0, :len(ends)].numpy()
+    sources = assembly.contact_sources[0, :int(ends.max(initial=0))].numpy()
+    occupied = [sources[a:b] for a, b in zip(starts, ends, strict=True) if b > a]
+    codes = np.concatenate(occupied) if occupied else np.empty(0, np.int32)
+    return np.column_stack((keys[:, codes // 4].T, codes % 4))
 
 
 def main():
@@ -31,136 +41,83 @@ def main():
     model, motion, _ = load_input()
     sim = Simulation(
         model, num_envs=args.worlds,
-        cfg=SimulationCfg(dt=1 / 120, sweeps=args.outer),
+        cfg=SimulationCfg(
+            dt=1 / 120, sweeps=args.outer,
+            solver=SolverSettings(inner=5, residual_forwarding=args.rf),
+        ),
         cache_capacity=1048576,
     )
-    install_dual_state_local_pcg(sim, 5, residual_forwarding=args.rf)
     sim.enable_graph()
     graph = sim.graph
-    w, b = sim.worlds[0], sim.runtime_batches[0]
-    owner = b.nonlocal_step
-
-    def target(frame):
-        q = model.rest.copy()
-        for side in (1, 2):
-            q[motion["group"] == side] += (
-                motion["targets"][frame, side - 1] - motion["targets"][0, side - 1]
-            )
-        for world in sim.worlds:
-            world.set_targets(q)
-
-    for frame in range(1, args.frame):
-        target(frame)
-        sim.step()
-    target(args.frame)
+    solver = sim._solvers[0]
+    for frame in range(1, args.frame + 1):
+        set_grasp_targets(sim, model.rest, motion, frame)
+        if frame < args.frame:
+            sim.step()
     saved, entry_time = snapshot(sim), sim.time
     all_rows, arrays = [], {}
 
-    def collect(stage, run, index):
-        s = b.contact_slots.tensors
-        count = (
-            int(b.args[0].view(1, -1)[0, Field.contact_count].item())
-            if stage in ("refresh", "trial_step")
-            else int(s["control"][0, 1].item())
-        )
-        slots = s["rows"][0, :count].numpy().astype(np.int64)
-        keys = s["keys"].numpy()[0][:, slots].T
-        order = np.lexsort(keys.T[::-1]) if len(keys) else np.empty(0, dtype=int)
-        data = dict(
-            anchor=(owner.anchor).numpy().copy(),
-            velocity=b.velocity.numpy().copy(),
-            keys=keys[order],
-        )
-        data["trial"] = owner.trial.numpy().copy()
-        if stage == "final":
-            for wi, world in enumerate(sim.worlds):
-                for field, value in world.contact_snapshot().items():
-                    data[f"export_w{wi}_{field}"] = value
-        for field in ("weights", "data", "state"):
-            data[field] = s[field].numpy()[0][:, slots].T[order]
-        for wi in range(1, b.size):
-            current_count = (
-                int(b.args[0].view(b.size, -1)[wi, Field.contact_count].item())
-                if stage in ("refresh", "trial_step")
-                else int(s["control"][wi, 1].item())
-            )
-            current_slots = s["rows"][wi, :current_count].numpy().astype(np.int64)
-            current_keys = s["keys"].numpy()[wi][:, current_slots].T
-            current_order = (
-                np.lexsort(current_keys.T[::-1])
-                if len(current_keys)
-                else np.empty(0, dtype=int)
-            )
-            data[f"keys_w{wi}"] = current_keys[current_order]
-            for field in ("weights", "data", "state"):
-                data[f"{field}_w{wi}"] = (
-                    s[field].numpy()[wi][:, current_slots].T[current_order]
-                )
-        if stage == "refresh":
-            local = b.compact_local
-            ints = b.args[0].view(1, -1)
-            start = local.layout[Field.contact_offsets]
-            end = int(ints[0, start + w.n].item())
-            start = local.layout[Field.contact_inc]
-            inc = ints[0, start : start + end].numpy().astype(np.int64)
-            identity = s["keys"].numpy()[0][:, inc // 4].T
-            data["incidence_order"] = np.concatenate(
-                (identity, (inc % 4)[:, None]), axis=1
-            )
-        row = dict(
-            run=run,
-            stage=stage,
-            index=index,
-            contacts=count,
-            duplicate_keys=count - len(np.unique(keys, axis=0)),
-        )
-        for name, value in data.items():
-            row[name] = hashlib.sha256(value.tobytes()).hexdigest()
-        arrays[run, index] = data
-        all_rows.append(row)
+    def replay(mode, run):
+        restore(sim, saved)
+        sim.time = entry_time
+        sim.graph = graph if mode == "graph" else None
+        index = 0
+
+        def collect(stage):
+            nonlocal index
+            data = {}
+            # Each world has independent scratch. Only compare intermediate
+            # stages in the observed world, and compare all completed worlds.
+            worlds = sim.worlds if stage == "final" else sim.worlds[:1]
+            for wi, world in enumerate(worlds):
+                state = sim._solvers[wi].integration
+                suffix = f"_w{wi}" if wi else ""
+                for name in ("anchor", "velocity", "trial"):
+                    data[name + suffix] = getattr(state, name)[0].numpy()
+                history = world.contact_history
+                slots = history.rows[:int(history.control[1])].numpy()
+                slots = slots[slots >= 0]
+                keys = history.keys.numpy()
+                active = keys[:, slots].T
+                order = np.lexsort(active.T[::-1])
+                slots = slots[order]
+                data["keys" + suffix] = active[order]
+                data["state" + suffix] = history.state.numpy()[slots]
+                for name in ("data", "weights"):
+                    data[name + suffix] = getattr(history, name).numpy()[:, slots].T
+                if stage == "final":
+                    for name, values in world.contact_snapshot().items():
+                        data[f"export_w{wi}_{name}"] = values
+                if stage == "refresh":
+                    data["incidence_order"] = incidence_order(solver, keys)
+            keys = data["keys"]
+            row = dict(run=run, stage=stage, index=index, contacts=len(keys),
+                       duplicate_keys=len(keys) - len(np.unique(keys, axis=0)))
+            for name, value in data.items():
+                row[name] = hashlib.sha256(value.tobytes()).hexdigest()
+            arrays[run, index] = data
+            all_rows.append(row)
+            index += 1
+
+        if mode == "eager":
+            with trace_outer(solver, collect):
+                sim.step()
+        else:
+            sim.step()
+        collect("final")
+        print("REPLAY", run, flush=True)
 
     modes = ("graph", "eager")
     for mode in modes:
         for repeat in range(args.repeats):
-            run = f"{mode}-{repeat}"
-            restore(sim, saved)
-            sim.time = entry_time
-            sim.graph = graph if mode == "graph" else None
-            index = 0
-            original_refresh, original_state = (
-                getattr(owner, "refresh", None),
-                getattr(owner, "state", None),
-            )
-
-            def refresh(*a, **kw):
-                nonlocal index
-                original_refresh(*a, **kw)
-                collect("refresh", run, index)
-                index += 1
-
-            def state(mode):
-                nonlocal index
-                original_state(mode)
-                if mode in ("trial_step", "anchor_accept"):
-                    collect(mode, run, index)
-                    index += 1
-
-            if mode == "eager":
-                owner.refresh, owner.state = refresh, state
-            try:
-                sim.step()
-                collect("final", run, index)
-            finally:
-                if mode == "eager":
-                    owner.refresh, owner.state = original_refresh, original_state
-            print("REPLAY", run, flush=True)
+            replay(mode, f"{mode}-{repeat}")
     differences = []
     for mode in modes:
         reference = [r for r in all_rows if r["run"] == mode + "-0"]
         for repeat in range(1, args.repeats):
             other = [r for r in all_rows if r["run"] == f"{mode}-{repeat}"]
-            for left, right in zip(reference, other):
-                changed = [k for k in left if k not in ("run",) and left[k] != right[k]]
+            for left, right in zip(reference, other, strict=True):
+                changed = [k for k in left if k != "run" and left[k] != right[k]]
                 if changed:
                     delta = {}
                     for key in changed:

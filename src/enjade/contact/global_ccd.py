@@ -160,7 +160,7 @@ def bind_sweeps(ints, scalars, pos, delta, queue, sizes, planes, alpha, factors,
     kernels = programs().contact.global_ccd
     start = gpu.BoundLaunch(kernels.begin, counters.as_cute(1)) if counters.shape[1] else None
     tensors = (ints, scalars, pos, delta, planes, alpha, factors, bodies, counters)
-    finish = gpu.BoundLaunch(kernels.sweep, *(t.as_cute(t.ndim - 1) for t in tensors))
+    finish = gpu.BoundLaunch(kernels.sweep, *(t.as_cute() for t in tensors))
 
     def launch():
         if start:

@@ -97,7 +97,7 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
             result["final_dual"] = dual.admission.stats.numpy().tolist()
             state = dual.admission.admission_state.numpy()
             result["final_route"] = Admission(int(state[0])).name
-            result["final_rows"] = int(dual.packed_rows[0].numpy()[0])
+            result["final_rows"] = int(dual.row_count.numpy()[0])
             result["selected_endpoints"] = int(dual.selected_count.numpy()[0])
         return result
     return report

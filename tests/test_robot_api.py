@@ -4,6 +4,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from configure_grasp_cloth import configure
@@ -15,6 +16,7 @@ from grasp_input import (
     verify_saved_input,
 )
 from simulate_dual_local_pcg import parse_args
+from simulate_grasp import trace_outer
 
 from enjade import (
     ClothCfg,
@@ -95,6 +97,45 @@ class RobotTests(unittest.TestCase):
         sim.step()
         a, b = sim.joint_positions("shoulder")
         self.assertLess(a, b)
+
+    def test_joint_diagnostics_only_read_requested_poses(self):
+        scene = SceneCfg(robot=URDFCfg(path=ROOT / "experiments/robot/fixtures/arm.urdf"))
+        for affine in (False, True):
+            with self.subTest(affine=affine):
+                cfg = SimulationCfg()
+                cfg.solver.affine_bodies = affine
+                sim = Simulation(scene, cfg=cfg)
+                world = sim.world
+                sim.step()
+                poses = world.body_snapshot()
+                with patch.object(type(world), "body_snapshot", side_effect=AssertionError):
+                    joints = world.joint_snapshot()
+                for phase in ("trial", "anchor"):
+                    expected = [
+                        j.affine_joint_residual(poses[phase]) if affine else j.joint_geometry(poses[phase])[0]
+                        for j in world.model.joints
+                    ]
+                    np.testing.assert_array_equal(joints[phase + "_residual"], expected)
+                position = sim.joint_positions("shoulder")
+                self.assertEqual(position.shape, (1,))
+                expected = world.joint_position("shoulder")
+                self.assertEqual(position[0], expected)
+                position[:] = 77
+                self.assertEqual(world.joint_position("shoulder"), expected)
+
+    def test_eager_trace_is_scoped(self):
+        sim = Simulation(cloth(4), cfg=SimulationCfg(sweeps=2))
+        solver = sim._solvers[0]
+        stages = []
+        with trace_outer(solver, stages.append):
+            sim.step()
+        with self.assertRaisesRegex(RuntimeError, "trace failure"):
+            with trace_outer(solver, stages.append):
+                raise RuntimeError("trace failure")
+        self.assertNotIn("prepare_outer", vars(solver))
+        self.assertNotIn("finish_outer", vars(solver))
+        sim.step()
+        self.assertEqual(stages, ["refresh", "trial_step", "anchor_accept"] * 2)
 
     def test_named_access(self):
         scene = SceneCfg(

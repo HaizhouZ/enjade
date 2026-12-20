@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "src")]
 from enjade.model.scene import Model  # noqa: E402
 import render_grasp_iterations as renderer  # noqa: E402
+from render_depth import fixed_camera  # noqa: E402
 from grasp_input import verify_saved_input  # noqa: E402
 
 
@@ -26,7 +27,7 @@ def main():
     verify_saved_input(path, summary)
     rows = {r["frame"]: r for r in summary["rows"]}
     model = Model.load(path / "model.npz")
-    tri = model.data["tri_indices"]
+    tri = model.data.tri_indices
     with np.load(path / "motion.npz") as motion:
         group = motion["group"].copy()
     with np.load(path / "trajectory.npz") as data:
@@ -53,6 +54,7 @@ def main():
             "手指与布料",
         ),
     ]
+    views = [(fixed_camera(center, span, eye), label) for center, span, eye, label in views]
     video = path / "grasp-full-204.mp4"
     command = [
         "ffmpeg",
@@ -84,19 +86,7 @@ def main():
     try:
         for index, frame in enumerate(frames):
             canvas = Image.new("RGB", (width * 2, height))
-            for col, (center, span, eye, label) in enumerate(views):
-                eye = eye / np.linalg.norm(eye)
-                right = np.cross([0.0, 0.0, 1.0], eye)
-                right /= np.linalg.norm(right)
-                up = np.cross(eye, right)
-
-                def project(points, unused_center, unused_span, w, h, zoom):
-                    local = points - center
-                    return np.c_[
-                        w / 2 + local @ right * h / span, h / 2 - local @ up * h / span
-                    ], local @ eye
-
-                renderer.project = project
+            for col, (project, label) in enumerate(views):
                 case = dict(
                     q=q[index : index + 1],
                     tri=tri,
@@ -105,7 +95,7 @@ def main():
                     sweeps=0,
                     summary={},
                 )
-                im = renderer.render(case, 0, width, height, True)
+                im = renderer.render(case, 0, width, height, True, project=project)
                 draw = ImageDraw.Draw(im)
                 draw.rectangle((0, 0, width, 70), fill="#152433")
                 draw.text(

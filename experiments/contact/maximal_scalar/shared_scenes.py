@@ -131,19 +131,23 @@ def production_impact(args):
     if status["error"] or status["completed"] != frames:
         for index, rec in enumerate(run.records):
             end = status["completed"] + 1
-            np.savez(out / f"partial-{index}.npz", q=rec.positions.numpy()[:end], pose=rec.poses.numpy()[:end])
+            np.savez(out / f"partial-{index}.npz", q=rec.positions[:end].numpy(), pose=rec.poses[:end].numpy())
         raise RuntimeError(status)
-    assert len(run.records) == worlds
+    if len(run.records) != worlds:
+        raise RuntimeError(f"Expected {worlds} world records, got {len(run.records)}")
+    reference = None
     for index, rec in enumerate(run.records):
         q, pose = rec.positions.numpy(), rec.poses.numpy()
+        if not np.isfinite(q).all() or not np.isfinite(pose).all():
+            raise RuntimeError(f"World {index} has nonfinite trajectory data")
+        if args.check_replicas:
+            if reference is not None:
+                if not np.array_equal(q, reference[0]) or not np.array_equal(pose, reference[1]):
+                    raise RuntimeError(f"World {index} diverged from the first trajectory")
+                continue
+            reference = q, pose
         name = f"trajectory-{index}.npz" if index else "trajectory.npz"
-        if args.check_replicas and index:
-            if not np.array_equal(q, reference_q) or not np.array_equal(pose, reference_pose):
-                raise RuntimeError(f"World {index} diverged from the first trajectory")
-        else:
-            np.savez(out / name, q=q, pose=pose)
-            reference_q, reference_pose = q, pose
-        assert np.isfinite(q).all() and np.isfinite(pose).all()
+        np.savez(out / name, q=q, pose=pose)
     if mesh_ball:
         np.save(out / "body-contacts.npy", run.records[0].body_contacts.numpy())
     if g1:

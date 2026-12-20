@@ -3,7 +3,6 @@ from pathlib import Path
 
 import cuda.bindings.driver as cuda
 import numpy as np
-from cutlass import cute
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
@@ -229,26 +228,26 @@ def test_separating_plane():
         sizes[:, kind] = 1
         queue[:, 0, :] = np.array([[left, right]], np.int32)
         scan(kind, False)(
-            cute.runtime.from_dlpack(anchor).mark_layout_dynamic(leading_dim=anchor.ndim - 1),
-            cute.runtime.from_dlpack(curve).mark_layout_dynamic(leading_dim=curve.ndim - 1),
-            cute.runtime.from_dlpack(motion).mark_layout_dynamic(leading_dim=motion.ndim - 1),
-            cute.runtime.from_dlpack(active).mark_layout_dynamic(leading_dim=active.ndim - 1),
-            cute.runtime.from_dlpack(active_count).mark_layout_dynamic(leading_dim=active_count.ndim - 1),
-            cute.runtime.from_dlpack(coefficients).mark_layout_dynamic(leading_dim=coefficients.ndim - 1),
-            cute.runtime.from_dlpack(geometry).mark_layout_dynamic(leading_dim=geometry.ndim - 1),
-            cute.runtime.from_dlpack(integers).mark_layout_dynamic(leading_dim=integers.ndim - 1),
-            cute.runtime.from_dlpack(displacement).mark_layout_dynamic(leading_dim=displacement.ndim - 1),
-            cute.runtime.from_dlpack(factors).mark_layout_dynamic(leading_dim=factors.ndim - 1),
-            cute.runtime.from_dlpack(keys).mark_layout_dynamic(leading_dim=keys.ndim - 1),
-            cute.runtime.from_dlpack(positions).mark_layout_dynamic(leading_dim=positions.ndim - 1),
-            cute.runtime.from_dlpack(scalars).mark_layout_dynamic(leading_dim=scalars.ndim - 1),
-            cute.runtime.from_dlpack(settings).mark_layout_dynamic(leading_dim=settings.ndim - 1),
-            cute.runtime.from_dlpack(status).mark_layout_dynamic(leading_dim=status.ndim - 1),
-            cute.runtime.from_dlpack(next_).mark_layout_dynamic(leading_dim=next_.ndim - 1),
-            cute.runtime.from_dlpack(previous).mark_layout_dynamic(leading_dim=previous.ndim - 1),
-            cute.runtime.from_dlpack(queue).mark_layout_dynamic(leading_dim=queue.ndim - 1),
-            cute.runtime.from_dlpack(sizes).mark_layout_dynamic(leading_dim=sizes.ndim - 1),
-            cute.runtime.from_dlpack(search_motion).mark_layout_dynamic(leading_dim=search_motion.ndim - 1),
+            anchor.as_cute(),
+            curve.as_cute(),
+            motion.as_cute(),
+            active.as_cute(),
+            active_count.as_cute(),
+            coefficients.as_cute(),
+            geometry.as_cute(),
+            integers.as_cute(),
+            displacement.as_cute(),
+            factors.as_cute(),
+            keys.as_cute(),
+            positions.as_cute(),
+            scalars.as_cute(),
+            settings.as_cute(),
+            status.as_cute(),
+            next_.as_cute(),
+            previous.as_cute(),
+            queue.as_cute(),
+            sizes.as_cute(),
+            search_motion.as_cute(),
             0,
             1,
             cuda.CUstream(gpu.current_stream().cuda_stream),

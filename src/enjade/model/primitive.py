@@ -62,7 +62,7 @@ class Primitive:
         }[self.kind]
         if self.size.shape != (count,) or not np.isfinite(self.size).all():
             raise ValueError("Invalid primitive dimensions")
-            # A zero-length capsule is a sphere. A zero-height cylinder is not a solid.
+        # A zero-length capsule is a sphere. A cylinder needs positive height.
         if np.any(self.size <= 0):
             if not (
                 self.kind == PrimitiveKind.CAPSULE
@@ -146,7 +146,7 @@ class Primitive:
             radius = np.linalg.norm([t[0], t[1], abs(t[2]) + size[1]]) + size[0]
         else:
             radius = np.hypot(np.linalg.norm(t[:2]) + size[0], abs(t[2]) + size[1])
-            # Stored transforms are FP32 near-rotations rather than exact SO(3).
+        # Allow for rounding in the stored FP32 rotation.
         radius *= 1 + 8 * np.finfo(np.float32).eps
         return np.nextafter(np.float32(radius), np.float32(np.inf))
 

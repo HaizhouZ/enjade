@@ -1,6 +1,7 @@
+"""Rigid component layouts, used by kernels and their runtime owners."""
+
 from enum import IntEnum
 
-"""Rigid component layouts, used by kernels and their runtime owners."""
 
 
 class SurfacePhase(IntEnum):

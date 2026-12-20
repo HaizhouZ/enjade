@@ -19,7 +19,7 @@ from enjade.model.joints import JointModel
 from enjade.model.robot import load_urdf
 from enjade.model.scene import ContactSettings
 from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
-from mpm_scene import make_mpm_scene
+from mpm_scene import make_mpm_scene, save_scene_inputs
 from enjade.model.trajectory import KinematicJointTrajectory
 
 
@@ -233,14 +233,9 @@ def main():
     sim, bridge, bodies, refs, meta = make_scene(
         args.frames, args.steps_per_frame, args.motion
     )
-    (args.output / "run.json").write_text(json.dumps(meta, indent=2))
-    np.savez_compressed(
-        args.output / "geometry.npz",
-        **{f"vertices_{i}": b.points for i, b in enumerate(bodies)},
-        **{f"faces_{i}": b.triangles for i, b in enumerate(bodies)},
-    )
+    save_scene_inputs(args.output, meta, bodies)
     print("Built", meta, flush=True)
-    before = bridge.world.body_pose.cpu().numpy().copy()
+    before = bridge.world.body_pose.numpy()
     run = None
     if args.motion == "kinematic":
         run = bridge.simulation.capture_run(
@@ -250,7 +245,7 @@ def main():
         )
     else:
         bridge.simulation.enable_graph()
-    after = bridge.world.body_pose.cpu().numpy()
+    after = bridge.world.body_pose.numpy()
     assert np.max(abs(before - after)) < 1e-7, "Graph capture changed body state"
     print("Graph captured", flush=True)
     rows, positions, poses = [], [], []
@@ -265,7 +260,7 @@ def main():
                     if status["error"]:
                         raise RuntimeError(f"Device MPM run failed: {status}")
                 else:
-                    pose = bridge.world.body_pose.cpu().numpy()
+                    pose = bridge.world.body_pose.numpy()
                     efforts = (
                         fixture.gravity_efforts(bridge.world.model, pose)
                         if args.motion == "dynamic"
@@ -286,7 +281,7 @@ def main():
                             )
                         bridge.simulation.step()
             state = sim.snapshot()
-            pose = bridge.world.body_pose.cpu().numpy().copy()
+            pose = bridge.world.body_pose.numpy()
             snap = bridge.world.joint_snapshot()
             q = state["x"]
 

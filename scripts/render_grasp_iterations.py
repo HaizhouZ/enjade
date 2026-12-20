@@ -31,7 +31,7 @@ def project(q, center, span, width, height, zoom):
     return xy, local @ eye
 
 
-def render(case, frame, width=620, height=440, zoom=False):
+def render(case, frame, width=620, height=440, zoom=False, *, project=project):
     actual = min(frame, len(case["q"]) - 1)
     q, tri, group = case["q"][actual], case["tri"], case["group"]
     center = np.array([0.375, -0.002, 0.14] if not zoom else [0.22, -0.175, 0.17])

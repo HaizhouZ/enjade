@@ -4,7 +4,7 @@ import cutlass
 from cutlass import cute
 from cutlass.runtime import make_fake_stream
 import cuda.bindings.driver as cuda
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import kernel_exports, variants
 from enjade.common.math import determinant as determinant3, nextafter
 from enjade.common.views import local_arrays
 
@@ -687,10 +687,7 @@ def initialize_material(raw_material: cute.Tensor, parameters: cute.Tensor,
 
 
 def aot_exports():
-    for function in (embedding, relax_material, unload_particles, update_centers, update_nodes, load_grid_centers, load_particles, update_particles, initialize_material):
-        for choices in function.aot_choices:
-            suffix = "_" + "_".join(str(choice).lower() for choice in choices) if choices else ""
-            yield function, choices, "model_mpm_lite_" + function.__name__ + suffix
+    return kernel_exports("model_mpm_lite", embedding, relax_material, unload_particles, update_centers, update_nodes, load_grid_centers, load_particles, update_particles, initialize_material)
 
 
 def aot_arguments(function, choices):

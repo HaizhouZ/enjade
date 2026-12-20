@@ -1,6 +1,5 @@
 import cuda.bindings.driver as cuda
 import numpy as np
-from cutlass import cute
 from solver_helpers import probe_library
 
 from enjade.aot.dispatch import programs
@@ -53,7 +52,6 @@ def test_contact_compliance():
     area = np.array([[0.2, 3, 1, 0]], "float32")
     bulk = np.full((1, 3 * n), 4000, "float32")
     args = {
-        "first": 0,
         "integration.integers": gpu.tensor(header),
         "integration.trial": gpu.tensor(points),
         "integration.status": gpu.tensor(np.array([[0, cap, 0]], "int32")),
@@ -71,39 +69,34 @@ def test_contact_compliance():
         "compliance": gpu.empty((1, cap)),
         "tangent_compliance": gpu.empty((1, cap, 2)),
     }
+
+    def evaluate_contacts():
+        args["history.corner_masks"].zero_()
+        native.contact_area.evaluate_mesh(0, False)(
+            args["area_weight"].as_cute(1),
+            args["assembly_data.bulk_diagonal"].as_cute(1),
+            args["assembly_data.diagnostic"].as_cute(1),
+            None, None, None,
+            args["compliance"].as_cute(1),
+            args["history.data"].as_cute(2),
+            args["history.ids"].as_cute(2),
+            args["history.corner_masks"].as_cute(1),
+            args["history.rows"].as_cute(1),
+            args["history.state"].as_cute(2),
+            args["history.weights"].as_cute(2),
+            args["inputs"].as_cute(2),
+            args["predictor"].as_cute(2),
+            args["integration.integers"].as_cute(1),
+            args["integration.status"].as_cute(1),
+            args["integration.trial"].as_cute(2),
+            args["tangent_compliance"].as_cute(2),
+            128, gpu.current_stream().native_handle,
+        )
+
     for form in (1, 2):
         header[0, Field.contact_normal_form] = form
         args["integration.integers"].copy_(header)
-        args["history.corner_masks"].zero_()
-        native.contact_area.evaluate_mesh(0, False)(
-            *[
-                cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
-                for name in ("area_weight", "assembly_data.bulk_diagonal", "assembly_data.diagnostic")
-            ],
-            None,
-            None,
-            None,
-            *[
-                cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
-                for name in (
-                    "compliance",
-                    "history.data",
-                    "history.ids",
-                    "history.corner_masks",
-                    "history.rows",
-                    "history.state",
-                    "history.weights",
-                    "inputs",
-                    "predictor",
-                    "integration.integers",
-                    "integration.status",
-                    "integration.trial",
-                    "tangent_compliance",
-                )
-            ],
-            128,
-            cuda.CUstream(gpu.current_stream().cuda_stream),
-        )
+        evaluate_contacts()
         actual = args["inputs"].numpy()[0]
         loaded = []
         for i in range(cap):
@@ -139,40 +132,11 @@ def test_contact_compliance():
     for form in (1, 2):
         header[0, Field.contact_normal_form] = form
         args["integration.integers"].copy_(header)
-        args["history.corner_masks"].zero_()
-        native.contact_area.evaluate_mesh(0, False)(
-            *[
-                cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
-                for name in ("area_weight", "assembly_data.bulk_diagonal", "assembly_data.diagnostic")
-            ],
-            None,
-            None,
-            None,
-            *[
-                cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
-                for name in (
-                    "compliance",
-                    "history.data",
-                    "history.ids",
-                    "history.corner_masks",
-                    "history.rows",
-                    "history.state",
-                    "history.weights",
-                    "inputs",
-                    "predictor",
-                    "integration.integers",
-                    "integration.status",
-                    "integration.trial",
-                    "tangent_compliance",
-                )
-            ],
-            128,
-            cuda.CUstream(gpu.current_stream().cuda_stream),
-        )
-        frozen = args["inputs"].numpy().copy()
+        evaluate_contacts()
+        frozen = args["inputs"].numpy()
         native.recovery.mesh(0, False)(
             *[
-                cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
+                args[name].as_cute()
                 for name in (
                     "integration.integers",
                     "integration.trial",
@@ -202,41 +166,10 @@ def test_contact_compliance():
                 ) / float(area[0, i])
             np.testing.assert_allclose(recovered[i], [0, 0, force], rtol=3e-5, atol=2e-5)
         np.testing.assert_array_equal(args["history.state"].numpy(), state)
-    frozen = args["inputs"].numpy().copy()
-    args["first"] = 1
-    args["history.corner_masks"].zero_()
-    native.contact_area.evaluate_mesh(0, False)(
-        *[
-            cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
-            for name in ("area_weight", "assembly_data.bulk_diagonal", "assembly_data.diagnostic")
-        ],
-        None,
-        None,
-        None,
-        *[
-            cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
-            for name in (
-                "compliance",
-                "history.data",
-                "history.ids",
-                "history.corner_masks",
-                "history.rows",
-                "history.state",
-                "history.weights",
-                "inputs",
-                "predictor",
-                "integration.integers",
-                "integration.status",
-                "integration.trial",
-                "tangent_compliance",
-            )
-        ],
-        128,
-        cuda.CUstream(gpu.current_stream().cuda_stream),
-    )
+    frozen = args["inputs"].numpy()
+    evaluate_contacts()
     np.testing.assert_array_equal(args["inputs"].numpy()[:, :, :17], frozen[:, :, :17])
     np.testing.assert_array_equal(args["history.state"].numpy(), state)
-    args["first"] = 0
 
     expected_variants = {(0, False), (6, False), (6, True), (12, False), (12, True)}
     for factory, exported in ((mesh, native.recovery.mesh), (planes, native.recovery.planes)):
@@ -272,14 +205,14 @@ def test_contact_compliance():
     args["plane_data.state"].copy_(plane_state)
     native.contact_area.evaluate_planes(0, False)(
         *[
-            cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
+            args[name].as_cute()
             for name in ("assembly_data.bulk_diagonal", "assembly_data.diagnostic")
         ],
         None,
         None,
         None,
         *[
-            cute.runtime.from_dlpack(args[name]).mark_layout_dynamic(leading_dim=args[name].ndim - 1)
+            args[name].as_cute()
             for name in (
                 "integration.integers",
                 "integration.trial",
@@ -356,7 +289,7 @@ def _check_compliance_probe(dofs):
     out = gpu.zeros((2, count))
     fields = [gpu.tensor(a) for a in (layout, bulk, pose, basis)]
     fields += [gpu.zeros((2, 12, 3)), gpu.tensor(ids), gpu.tensor(x), out]
-    tensors = [cute.runtime.from_dlpack(t).mark_layout_dynamic(leading_dim=t.ndim - 1) for t in fields]
+    tensors = [t.as_cute() for t in fields]
     stream = cuda.CUstream(gpu.current_stream().cuda_stream)
     module = probe_library()
     kernel = module[f"probe_{dofs}"]

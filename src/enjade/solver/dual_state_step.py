@@ -64,11 +64,9 @@ class TrialLineSearchAlgo:
     affine: bool
     dtype: str
     stats: gpu.Tensor
-    old_q_offset: int
     dt: float
     work: gpu.Tensor
     quadrature: gpu.Tensor
-    call_terms: Callable[[], None] | None
     call_finish: Callable[..., None]
 
     def __init__(self, model, assembly, direction, mesh_contacts=False,
@@ -122,6 +120,20 @@ class TrialLineSearchAlgo:
         else:
             self._rigid()
 
+    def _joint_plane_arguments(self, has_joints):
+        joint = self.joint_data if has_joints else None
+        plane = self.plane
+        assert plane.compliance is not None and plane.tangent_compliance is not None
+        return (
+            joint.control.as_cute(2) if joint is not None else None,
+            joint.frames.as_cute(3) if joint is not None else None,
+            joint.ids.as_cute(1) if joint is not None else None,
+            joint.params.as_cute(2) if joint is not None else None,
+            joint.response.as_cute(2) if joint is not None else None,
+            plane.active.as_cute(2), plane.compliance.as_cute(2), plane.depth.as_cute(2),
+            plane.state.as_cute(3), plane.table.as_cute(2), plane.tangent_compliance.as_cute(3),
+        )
+
     def _local(self, model, local, dt, pure_rigid_mesh, integral, concurrent_batches):
         if (self.history is None or self.inputs is None
                 or self.contact_compliance is None or self.contact_tangent_compliance is None
@@ -147,17 +159,12 @@ class TrialLineSearchAlgo:
         self.work = gpu.empty((blocks, 19 if integral else 10), dtype=self.dtype)
         if integral:
             self.quadrature = gpu.tensor(GAUSS, dtype="float32")
-        self.old_q_offset = int(local.layout[Field.old_q])
         has_joints = bool(self.affine and model.joints)
         if dt is None:
             raise ValueError("Local line search requires the initial time step")
         self.dt = float(dt)
         native = programs().solver.soft_linesearch
         dofs = self.assembly.body_dofs if mixed else 6
-        assert self.history is not None and self.inputs is not None
-        assert self.contact_area_weight is not None and self.contact_compliance is not None
-        assert self.contact_tangent_compliance is not None
-        assert self.plane.compliance is not None and self.plane.tangent_compliance is not None
         terms = (
             native.terms(mixed, dofs, has_joints, pure_rigid_mesh, integral, split),
             self.assembly.displacement.as_cute(2) if mixed else None,
@@ -181,17 +188,7 @@ class TrialLineSearchAlgo:
             self.integration.scalars.as_cute(1),
             self.integration.status.as_cute(1),
             self.integration.trial.as_cute(2),
-            self.joint_data.control.as_cute(2) if has_joints and self.joint_data is not None else None,
-            self.joint_data.frames.as_cute(3) if has_joints and self.joint_data is not None else None,
-            self.joint_data.ids.as_cute(1) if has_joints and self.joint_data is not None else None,
-            self.joint_data.params.as_cute(2) if has_joints and self.joint_data is not None else None,
-            self.joint_data.response.as_cute(2) if has_joints and self.joint_data is not None else None,
-            self.plane.active.as_cute(2),
-            self.plane.compliance.as_cute(2),
-            self.plane.depth.as_cute(2),
-            self.plane.state.as_cute(3),
-            self.plane.table.as_cute(2),
-            self.plane.tangent_compliance.as_cute(3),
+            *self._joint_plane_arguments(has_joints),
             self.quadrature.as_cute(1) if integral else None,
         )
 
@@ -208,7 +205,6 @@ class TrialLineSearchAlgo:
                 finish()
             return search
 
-        self.call_terms = None
         # Preserve the original quadrature reduction order.
         self.call_finish = bind(self.work) if integral else gpu.by_contact_count(self.integration.status,
             lambda jobs: bind(self.work[:blocks - contact_blocks + jobs]), contact_blocks, rows_per_block=16)
@@ -245,7 +241,6 @@ class TrialLineSearchAlgo:
 
     def _rigid(self):
         self.quadrature = gpu.tensor(GAUSS, dtype="float32")
-        self.call_terms = None
         if self.body is None or self.joint_data is None:
             raise ValueError("Rigid line search requires body and joint state")
         native = programs().solver.soft_linesearch
@@ -253,7 +248,6 @@ class TrialLineSearchAlgo:
         def finish():
             assert self.body is not None and self.joint_data is not None
             assert self.body.prior is not None
-            assert self.plane.compliance is not None and self.plane.tangent_compliance is not None
             native.rigid_linesearch(
                 self.assembly.displacement.as_cute(2),
                 self.assembly.rhs.as_cute(0),
@@ -263,17 +257,7 @@ class TrialLineSearchAlgo:
                 self.body.trial.as_cute(2),
                 self.integration.integers.as_cute(1),
                 self.integration.scalars.as_cute(1),
-                self.joint_data.control.as_cute(2),
-                self.joint_data.frames.as_cute(3),
-                self.joint_data.ids.as_cute(1),
-                self.joint_data.params.as_cute(2),
-                self.joint_data.response.as_cute(2),
-                self.plane.active.as_cute(2),
-                self.plane.compliance.as_cute(2),
-                self.plane.depth.as_cute(2),
-                self.plane.state.as_cute(3),
-                self.plane.table.as_cute(2),
-                self.plane.tangent_compliance.as_cute(3),
+                *self._joint_plane_arguments(True),
                 self.quadrature.as_cute(1),
                 self.stats.as_cute(1),
                 cuda.CUstream(gpu.current_stream().cuda_stream),
@@ -282,8 +266,6 @@ class TrialLineSearchAlgo:
         self.call_finish = finish
 
     def __call__(self):
-        if self.call_terms is not None:
-            self.call_terms()
         self.call_finish()
 
 
@@ -397,6 +379,7 @@ class DualStateSolve:
     body_transition: RigidBodySystemAlgo | None
     pcg: PCGAlgo
     assembly: AssemblyAlgo | MPMAssemblyAlgo
+    _mpm: MPMAssemblyAlgo | None = None
     local: CompactLocalAlgo
     plane: PlaneStoreAlgo
     contact: ContactAlgo
@@ -404,7 +387,6 @@ class DualStateSolve:
     joint: JointAlgo | None
     complete: VertexCompleteAlgo
     rigid_data: RigidBodyStateData | None
-    assembly_body: RigidBodyStateData
     diagnostic: gpu.Tensor
     dat: DATRefinementAlgo
     joint_acceptance: JointBlockStep | None
@@ -453,18 +435,22 @@ class DualStateSolve:
         self.body_transition = body
         self.pcg = pcg
         self.assembly = assembly
+        if assembly.data.is_mpm:
+            from enjade.model.mpm_step import MPMAssemblyAlgo
+
+            if not isinstance(assembly, MPMAssemblyAlgo):
+                raise RuntimeError("MPM solve requires MPM assembly")
+            self._mpm = assembly
         self.joint = joint
         self.local = local
         self.plane = plane
         self.contact = contact
-        self.assembly_body = self.assembly.body
         self.diagnostic = diagnostic
         self.rigid_data = body.data if body is not None else None
         self._sweep_counter = gpu.empty(1, dtype=gpu.int32)
         self._sweep_stream = gpu.Stream()
         self._prepare_stream = gpu.Stream()
 
-        local = self.local
         w = contact.search_pages.world
         self.integration.trial = self.integration.positions.clone()
         self.integration.anchor = self.integration.positions.clone()
@@ -704,7 +690,7 @@ class DualStateSolve:
             (self.contact.area_call,) if self.contact.area_enabled else ()
         )
         self.overlap_bulk = bool(
-            self.dat.empty_refresh is None and contact.mesh_contacts
+            contact.mesh_contacts
             and self.assembly.data.soft and not self.assembly.data.is_mpm
         )
         self.refresh_calls = []
@@ -804,10 +790,8 @@ class DualStateSolve:
                 self.assembly.prepare_bulk()
             if self.body_transition is not None and not parallel:
                 self.body_transition.call_bulk()
-                if self.assembly.data.is_mpm:
-                    from enjade.model.mpm_step import MPMAssemblyAlgo
-                    assert isinstance(self.assembly, MPMAssemblyAlgo)
-                    self.assembly.compact_body_bulk()
+                if self._mpm is not None:
+                    self._mpm.compact_body_bulk()
 
         responses = self.contact.response_calls[first]
         if self.overlap_bulk and (self.body_transition is None or parallel):
@@ -831,15 +815,9 @@ class DualStateSolve:
     def solve_outer(self, accept=None):
         self._reset_predictor(False)
         self.pcg.solve()
-        if self.assembly.data.is_mpm:
-            from enjade.model.mpm_step import MPMAssemblyAlgo
-            if not isinstance(self.assembly, MPMAssemblyAlgo):
-                raise RuntimeError("MPM solve requires MPM assembly")
-            self.assembly.finish_solve()
-        if accept is None:
-            self.finish_outer()
-        else:
-            self.finish_outer(accept)
+        if self._mpm is not None:
+            self._mpm.finish_solve()
+        self.finish_outer(accept)
 
     def bind_anchor_search(self, reset, *, paged_only=False):
         """Search from the accepted anchor without advancing it to the inertial trial."""
@@ -865,11 +843,8 @@ class DualStateSolve:
 
     def _prepare_frame(self):
         self._reset_predictor(True)
-        if self.assembly.data.is_mpm:
-            from enjade.model.mpm_step import MPMAssemblyAlgo
-            if not isinstance(self.assembly, MPMAssemblyAlgo):
-                raise RuntimeError("MPM transfer requires MPM assembly")
-            for stage in self.assembly.transfer_in:
+        if self._mpm is not None:
+            for stage in self._mpm.transfer_in:
                 stage()
         self.pcg.history.zero_()
         self.integration.anchor.copy_(self.integration.positions)
@@ -953,12 +928,19 @@ class DualStateSolve:
             self.joint.commit()
         for stage in self.finalizers:
             stage()
-        if self.assembly.data.is_mpm:
-            from enjade.model.mpm_step import MPMAssemblyAlgo
-            if not isinstance(self.assembly, MPMAssemblyAlgo):
-                raise RuntimeError("MPM transfer requires MPM assembly")
-            for stage in self.assembly.transfer_out:
+        if self._mpm is not None:
+            for stage in self._mpm.transfer_out:
                 stage()
+
+    def _publish_motion(self, reset, transitions):
+        if self.point_calls and not reset:
+            for stage in self.point_calls:
+                stage()
+            publish = self.point_publish
+        else:
+            publish = transitions[TransitionPhase.ANCHOR_ACCEPT]
+        for stage in publish:
+            stage()
 
     def accept(self, reset):
         if self.joint_acceptance is not None:
@@ -972,13 +954,7 @@ class DualStateSolve:
             joint.rows_kernel()
             joint.solve()
             if joint.has_coverage:
-                publish = self.states[TransitionPhase.ANCHOR_ACCEPT]
-                if self.point_calls and not reset:
-                    for stage in self.point_calls:
-                        stage()
-                    publish = self.point_publish
-                for stage in publish:
-                    stage()
+                self._publish_motion(reset, self.states)
             joint.call_publish()
             if self.body_transition is None:
                 raise RuntimeError("Joint acceptance requires body state")
@@ -995,13 +971,7 @@ class DualStateSolve:
         for stage in before:
             stage()
         self.dat.advance(reset)
-        publish = self.transitions[TransitionPhase.ANCHOR_ACCEPT]
-        if self.point_calls and not reset:
-            for stage in self.point_calls:
-                stage()
-            publish = self.point_publish
-        for stage in publish:
-            stage()
+        self._publish_motion(reset, self.transitions)
         if self.refinement is not None:
             self.refinement.restart_trial()
 
