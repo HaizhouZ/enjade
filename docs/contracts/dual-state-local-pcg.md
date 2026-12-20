@@ -68,7 +68,13 @@ geometry. Replacement collects pending clocks and errors before handing
 off to synchronous stepping. Independent clocks must agree at handoff.
 A rejected handoff keeps the run available to finish shorter windows.
 
-A failed build during replacement or reset preserves the prior world
+A selected episode reset keeps the solver generation and capture. The
+[reset plan](../../src/enjade/solver/episode.py) describes per-world
+device writes. It clears the selected history, counters and independent
+clocks without changing the other worlds. A no-argument `sim.reset()`
+rebuilds all worlds and invalidates the capture.
+
+A failed build during replacement or full reset preserves the prior world
 handles, solver bindings and capture. The particle system receives its new
 surface view after all requested bindings succeed.
 
@@ -88,7 +94,7 @@ particle embedding views bind after all worlds have built successfully.
 
 | Lifetime | Owner | Rebinding rule |
 |---|---|---|
-| World | World inputs and persistent history | Retain controls across settings edits. Reset or replace creates fresh inputs. |
+| World | World inputs and persistent history | Retain controls across settings edits. A full rebuild or replacement creates fresh inputs. Episode resets restore values in place. |
 | Solver | Per-world solver and its views | Rebuild for new settings or geometry. Keep untouched peers on partial replacement. |
 | Capture | Frame loops and recording buffers | Recapture after a supported live edit. Replacing the solver generation invalidates replay. |
 

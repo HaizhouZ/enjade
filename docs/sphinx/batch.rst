@@ -28,6 +28,8 @@ Four worlds advancing ten steps each produce forty environment steps.
 Use ``run.reset()`` to restart all episodes in place and reuse this graph.
 The no-argument ``sim.reset()`` rebuilds all worlds and invalidates the run.
 
+.. _episode-resets:
+
 Restart selected episodes
 -------------------------
 
@@ -75,6 +77,10 @@ A serial batch or a controller with only ``bind`` shares one clock and resets
 as a group with ``run.reset()``. Use ``bind_world`` for per-world control.
 With synchronous ``sim.step()``, ``sim.reset(env_ids=[1, 3])`` preserves the
 global simulation time. Track episode lengths separately in that mode.
+
+To measure throughput across resets, sum completed steps before
+clearing each clock. See :doc:`math/solver-cost-model` for the G1
+comparison with the same number of steps at each episode age.
 
 Synchronous control
 -------------------

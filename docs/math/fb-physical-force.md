@@ -1,66 +1,125 @@
-# Physical-force FB block
+# Fischer–Burmeister and minimum-map response
 
-Both normal and tangent unknowns are physical forces in N. Gap/displacement g
-is in m, compliance s in m/N. No weighted solve multiplier or force/dt² state.
-The normal gap $g_n$ is the current signed separation along the contact normal, measured from the collision surface including its thickness. At a trial displacement the normal residual uses the geometric gap at that trial.
-The physical history is f=(fn,ft). The normal scale and tangent mean compliance
-come from the existing bulk diagonal, not a new tuned coefficient.
+This page derives the intercept and curvature of one
+[contact row](contact-complementarity.md). In the notation below $g$ is
+the signed gap from force onset, $\lambda$ is the incoming normal load,
+$s>0$ is the normal compliance and $w$ is the effective compliant width.
+The implementation returns zero normal response for zero compliance.
 
-Normal residual: phi=sqrt(gn²+(sn*fn)²)-gn-sn*fn.
-At nonzero root radius r, w=1-gn/r and c=sn*(1-sn*fn/r).
-The differential is dphi=-w*dgn-c*dfn. The origin uses w=0,c=sn,
-retaining the prior inactive generalized-derivative choice.
+The scene width defaults to 0.1 mm and is capped separately at the
+mesh and plane onset radii. On mixed deformable–rigid mesh rows, a
+positive body width overrides the mesh width. The largest such width
+among participating rigid corners wins. A zero body width leaves the
+scene setting in effect.
 
-For minmap use $\phi=-\min(g_n,s_nf_n)$, with $(w,c)=(1,0)$ when $g_n\le s_nf_n$ and $(0,s_n)$ otherwise. Both forms use the same regularizer and physical variables.
+## Normal residual
 
-Keep the existing numerical regularizer evaluated in these physical variables:
-dn=1.01*c+.01*w²*sn. The frozen equation is
-w*Jn*dx+dn*dfn=phi. Therefore
-Fn=fn+phi/dn, Kn=w/dn, fn_new=Fn-Kn*Jn*dx.
-There is no outside multiplication by w. At gn=0,fn>0, phi=0, so dx=0
-preserves fn exactly. At gn>0,fn=0, phi=w=0 and Fn=Kn=0.
-This is a new physical-variable block, not an algebraic relabeling of the old
-weighted block Kn=w²/dn. The old normal history inverse is not used.
+Evaluate the residual at $x=g+m$, $m=\min(w,\rho\lambda)$,
+$\rho=0.01s$, and $y=s\lambda$. First hold $m$ fixed and define
+$d\phi=-a\,dx-b\,d\lambda$.
 
-For the radial tangential FB approximation, use R=mu*max(fn,0) by default,
-where fn is the incoming load in the current contact frame. With assembly
-freezing disabled, use the affine intercept Fn in its place. The radial approximation
-requires a tangent evaluation point inside this disk. For R>0, use
-ft_eval=ft when |ft|<=R, otherwise ft_eval=R*ft/|ft|. This is a local
-evaluation copy; the persistent physical history ft is unchanged. The ft symbol
-in the tangent equations below denotes ft_eval. At a projected boundary use
-ell=R exactly, avoiding a negative b from roundoff. This repairs the previously
-unguarded outside-disk input; it is not algebraically equivalent to that invalid
-negative-denominator branch. Freeze this radius and scalar coefficient during one solve.
-Force-work search recomputes Fn at each sampled position. The default radius
-stays fixed across samples, as do history and compliance. Let a=|gt|, ell=|ft|,
-sbar=(s1+s2)/2, b=sbar*(R-ell), h=sqrt(a²+b²)-b.
-e=sbar*h/(a+sbar*R-sqrt(a²+b²)).
-For minmap the same radial construction uses $P=\min(a,b)$, $h=a-P$, and $e=\bar{s}h/(\bar{s}\ell+P)$. For FB, $P=a+b-\sqrt{a^2+b^2}$. Both laws use the same frozen tangent equation and disk.
-In the admissible cone b>=0 use h=a²/(sqrt(a²+b²)+b) and denominator
-sbar*ell+a-h to avoid cancellation. For a=ell=0, R>0 the continuous limit is
-e=0, not the old unit-dependent 1/dt fallback. A zero radius has
-zero tangent force/curvature. Inputs are projected physical force histories.
+For `normal_form="fb"`, let $r=\sqrt{x^2+y^2}$.
 
-The retained frozen tangent equation is
-(gt+e*ft)+(diag(1.01*e+.01*st))*dft+Jt*dx=0.
-Consequently Ft=ft-(gt+e*ft)/dtangent and Kt=1/dtangent componentwise.
-The residual gt+e*ft encodes the radial FB magnitude and opposing direction;
-it is not an elastic constitutive law. At static admissible gt=0, e=0 and
-Ft=ft. At sliding gt=-a*ft/ell and ell=R, e=a/R, so Ft=ft too.
-This retains the existing frozen radial approximation; it is not the exact
-Jacobian of the complete coupled normal/friction residual. No new full-Jacobian
-solver or copied normal derivative is introduced.
+$$
+\phi=r-x-y,\qquad a=1-x/r,\qquad b=s(1-y/r).
+$$
 
-Combine bulk balance and the frozen force response F-K*J*dx to obtain
-(B+J^T*K*J)dx = bulk_rhs+J^T*F, accounting for the adapter's existing subtraction
-of native contact contributions. K is diagonal and nonnegative for admissible
-inputs, so the original primal PCG remains applicable when B is SPD.
-The existing episode factor multiplies the assembled F/K. Recover from these
-same F/K and accepted dx. By default project the tangential force onto the
-disk with radius mu*max(Fn-Kn*dx_n,0). Freezing recovery instead uses
-mu*max(fn,0). Save the projected force directly. History transport/episode policy is otherwise unchanged.
+At $r=0$ the kernel uses $(a,b)=(0,s)$. For `normal_form="minmap"`,
 
-## Finite compliant layer
+$$
+\phi=-\min(x,y),\qquad
+(a,b)=\begin{cases}(1,0)&x\le y,\\(0,s)&x>y.\end{cases}
+$$
 
-For configured width $w$, signed gap $g$ from the outer contact surface and row normal compliance $c$, evaluate complementarity on $g+\min(w,\rho F_n)$ with $\rho=0.01c$. In loaded equilibrium the compression is $-g=\min(w,\rho F_n)$. Linearize about the transported force and solve the two affine branches at their common force $w/\rho$. The soft branch adds $a\rho$ to the regularized denominator, where $a$ is the normal gap derivative weight.
+Both forms use the same regularized coefficient
+$D=1.01b+0.01a^2s$. At zero width the frozen equation for a gap change
+$\delta g=J_n d$ gives
+
+$$
+a\,\delta g+D\,\delta\lambda=\phi,\qquad
+F_n=\lambda+\phi/D,\qquad K_n=a/D.
+$$
+
+The recovered normal candidate is $F_n-K_n\delta g$. For $w=0$, $g=0$
+and $\lambda>0$, both laws give $F_n=\lambda$ and $K_n=100/s$.
+For $g>0$ and $\lambda=0$ both give $F_n=K_n=0$.
+
+## Finite compliant width
+
+For $w>0$, keep the change in the bounded shift explicitly. At zero
+displacement the new intercept solves the piecewise affine equation
+
+$$
+D(F_n-\lambda)+a[\min(w,\rho F_n)-m]=\phi.
+$$
+
+At the crossover $\lambda_*=w/\rho$ the residual left to resolve is
+$L=\phi-D(\lambda_*-\lambda)-a(w-m)$. Select the branch **at assembly**.
+
+$$
+(D_*,\phi_*)=
+\begin{cases}
+(D+a\rho,\ \phi+a(m-\rho\lambda)) & L<0,\\
+(D,\ \phi-a(w-m)) & L\ge0.
+\end{cases}
+$$
+
+Then $F_n=\lambda+\phi_*/D_*$ and $K_n=a/D_*$. The slope stays fixed
+during this solve. Both branches agree on the intercept at $L=0$. The
+hard branch supplies the slope there. The numerical coefficient $D$
+controls the update, while $w$ bounds the compression at equilibrium.
+
+## Tangential response
+
+Let $R=\mu\max(\lambda_{\rm disk},0)$. The default assembly uses the
+incoming normal load. A zero radius gives zero tangent force and curvature.
+Otherwise project a local copy $t$ of the incoming tangential history onto
+the disk. Set
+
+$$
+a_t=\|u_t\|,\quad \ell=\|t\|,\quad
+\bar s=(s_1+s_2)/2,\quad b_t=\bar s(R-\ell).
+$$
+
+For Fischer–Burmeister take $P=a_t+b_t-\sqrt{a_t^2+b_t^2}$.
+For the minimum map take $P=\min(a_t,b_t)$. The optional sliding
+predictor (`pdas`) can set $b_t=0$ for a predicted sliding row.
+The frozen radial coefficient is
+
+$$
+e=\frac{\bar s(a_t-P)}{\bar s\ell+P}.
+$$
+
+For each tangent direction $j$, solve the frozen equation
+$u_j+e t_j+(1.01e+0.01s_j)\delta t_j+J_jd=0$.
+
+$$
+K_j=\frac{1}{1.01e+0.01s_j},\qquad F_j=t_j-K_j(u_j+e t_j).
+$$
+
+At rest $e=0$, including the zero-over-zero case. During ideal sliding
+$\ell=R$ and $u_t=-a_t t/R$, so $e=a_t/R$ and $F_t=t$.
+The kernel uses rationalized expressions and evaluates the reciprocal
+when $e$ would be large. Freezing $e$ and the radius gives a symmetric
+response with nonnegative curvature in each axis. Derivatives of a
+changing radius or sliding direction are omitted from this local model.
+
+## Which load sets the friction limit?
+
+`ContactSettings.freeze_friction_limit` selects the normal load separately
+for assembly (including line search) and the final disk projection.
+
+| Setting | Assembly | Recovery |
+| --- | --- | --- |
+| `"assembly"` (default) | Incoming | Recovered |
+| `"neither"` | Predicted intercept | Recovered |
+| `"recovery"` | Predicted intercept | Incoming |
+| `"both"` | Incoming | Incoming |
+
+The predicted intercept is reevaluated at a line-search sample. Recovery
+uses the actual chosen trial increment. When the load decreases, a
+projection based on the incoming load can exceed the disk for the new load.
+
+**Implementation.** See `normal_complementarity`, `normal_response`,
+`tangent_from_frame` and `project_recovered_force` in `contact/response.py`.
+The corresponding numerical checks are in `tests/test_contact_compliance.py`.

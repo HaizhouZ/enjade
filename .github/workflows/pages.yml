@@ -29,7 +29,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: |
-          pip install 'sphinx>=8,<9' sphinx-multiversion==0.2.4 sphinx-sitemap==2.9.1 numpy
+          pip install 'sphinx>=8,<9' 'myst-parser>=4,<5' sphinx-multiversion==0.2.4 sphinx-sitemap==2.9.1 numpy
           base=https://haizhouz.github.io/enjade
           ENJADE_MULTIVERSION=1 sphinx-multiversion docs/sphinx site -W -D "html_baseurl=$base/\${name}/"
           test -s site/main/sitemap.xml

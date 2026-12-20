@@ -21,8 +21,8 @@ the simulation. This costs more per step and leaves contact compliance unchanged
 >>> cfg.solver.linesearch_method
 'integral'
 
-Both methods require ``linesearch=True``. The analytic rigid-body solver
-already uses quadrature and does not use this mesh setting.
+Both methods require ``linesearch=True``. The dedicated rigid-body search uses
+quadrature. See :doc:`math/runtime` for the candidate selection rules.
 
 .. code-block:: python
 
@@ -31,8 +31,10 @@ already uses quadrature and does not use this mesh setting.
 Each simulation copies the settings. Changes to ``cfg`` affect future
 runs. If you already created a simulation, you can edit its solver before
 the first step or graph capture. Each edit may rebuild the solver.
-Joint drive settings survive the rebuild. Set kinematic body targets
-after switching between rigid and affine coordinates.
+The rebuild preserves joint commands, external body forces and
+kinematic targets across changes of rigid coordinates. See the
+:doc:`mathematical reference <mathematics>` for the equations behind
+each stage.
 
 .. code-block:: python
 
@@ -75,11 +77,9 @@ to the same frame before replacing one. A failed step requires ``reset()``.
 Call ``reset()`` after ``world.update_material(...)`` to rebuild material
 data before stepping or recording a new graph.
 
-A world retains its joint commands, rigid external forces and kinematic
-targets when solver settings change. Supply each goal through
-``world.set_body_target()`` as a translation and a scalar-first quaternion.
-Switching rigid coordinates converts the goal to the new solver layout.
-Resetting or replacing that world restores its initial commands.
+Supply kinematic goals through ``world.set_body_target()`` as a
+translation and a scalar-first quaternion. Resetting or replacing that
+world restores its initial commands.
 
 An online contact edit must satisfy the same contact-width constraints
 as a new model. Global CCD records the radius by value. Change the
@@ -89,6 +89,20 @@ The cloth-only FB variant requires a radius of 0.5 mm.
 Use ``log_startup=True`` in ``SimulationCfg`` to log the environment count,
 time step and solver budgets. See :doc:`viewer` to start Viser from the
 same configuration.
+
+Iteration budgets and early exits
+---------------------------------
+
+The default solver forwards a search direction between outer iterations
+within one physical step. With ``inner=10``, the seed uses one slot and
+up to nine ordinary conjugate-gradient updates remain. Disabling
+``residual_forwarding`` allows ten ordinary updates.
+
+On supported scenes, ``inner_rtol`` tests the linear residual relative to
+the original right-hand side. ``outer_speed`` tests the raw direction
+before line search. Both default to ``None``. See
+:doc:`math/residual-forwarding-experiment` for the tests and
+:doc:`math/solver-cost-model` for interpreting the counters.
 
 Cloth sliding and long-range motion
 -------------------------------------
@@ -110,8 +124,8 @@ Both are off by default.
   most as many modes as there are free cloth vertices. With 64 modes the
   correction solves a dense 192-by-192 system per environment and iteration.
   ``sim.set_coarse_correction(False)`` suspends the correction across world
-  replacements and budget edits. Changing the number of modes or resetting
-  the simulation restores the configured setting.
+  replacements and budget edits. Changing the number of modes or calling
+  ``sim.reset()`` without selectors restores the configured setting.
 
 Choose a contact law
 --------------------
@@ -124,7 +138,8 @@ Set the contact law on the scene before creating the simulation.
    sim = Simulation(scene, cfg=cfg)
 
 The default **fb** and the alternative **minmap** use scalar normal and
-radial friction equations.
+radial friction equations. See :doc:`math/contact-complementarity` for the
+gap convention and :doc:`math/fb-physical-force` for the force update.
 
 By default, friction uses the normal load at the start of each outer
 iteration when assembling the system and evaluating the line search.
@@ -153,8 +168,10 @@ Contact distances and warnings
 
 In a metre-based scene, contact starts 0.5 mm outside the physical surfaces.
 The first 0.1 mm of the normal response is compliant. Set
-``scene.contact.soft_contact_width = 0.0`` for a hard response throughout.
-The width cannot extend beyond the configured contact offset.
+``scene.contact.soft_contact_width = 0.0`` for a hard response on rows that inherit the scene width.
+The effective scene width is capped at the corresponding contact radius.
+A positive rigid-body width can override it on mixed mesh rows. See
+:doc:`math/fb-physical-force` for the crossover between the two branches.
 
 Leave ``scene.contact.margin`` at ``None`` for a 1 mm candidate range including
 thickness. EnJade widens it when needed to cover contact onset. An explicit
@@ -170,7 +187,8 @@ reported once.
 
 The check reads back GPU data and runs a sparse linear program on the host.
 It is off by default, including in the viewer.
-Device runs check the final state when you collect results.
+Device runs check on result collection when clocks agree and no error
+was reported. The interval still applies.
 
 Compare cloth motion with DAT and CCD
 -------------------------------------

@@ -3,6 +3,12 @@
 使用入口：[用户手册](sphinx/index.rst)、[构建](build.md)、[发布状态](release.md)、[布料材料](material-usage.md)、
 [机器人](robot-usage.md)、[MPM Lite](mpm-lite-usage.md)、[发布验收表](release-checklist.md)。
 
+## 数学手册
+
+[Sphinx 数学拓展](sphinx/mathematics.rst) 从[一个隐式时间步](math/runtime.md)开始，依次介绍[接触力](math/contact-complementarity.md)、[线性求解](math/residual-forwarding-experiment.md)和[几何接受](math/dual-state-dat.md)。另有[材料点法](math/mpm-lite.md)和[吞吐量计量](math/solver-cost-model.md)。
+
+公式正文统一维护在 `docs/math/`。同名的 `docs/sphinx/math/` 页面通过 MyST 的 `include` 指令引用正文。添加章节时同步更新 [Sphinx 目录](sphinx/mathematics.rst)。
+
 ## 当前生产规范
 
 | 范围 | 规范 | 数学参考 |

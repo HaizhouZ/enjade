@@ -1,15 +1,14 @@
 # Native contact complementarity
 
-User-authorized physical-force integration, 2026-11-10.
+See [gap and force conventions](../math/contact-complementarity.md) for the variables used below.
 
-1. Read transported physical normal and tangent force as the sole history.
-   There is no solve-multiplier field, inverse, frame-entry mapping or zero/re-add.
+1. Use the transported physical normal and tangent components as force history.
 2. Freeze geometry and contact-free bulk diagonal. Reduce compliance separately
    along the normal and the two deterministic tangent axes.
 3. Evaluate both minmap and FB at the current signed geometric gap including collision thickness. Use this gap for assembly, penalty growth and every force-work sample. Each law publishes zero previous-depth offset for both mesh and plane contact.
    For both laws use the physical normal and radial tangent equations in
    [mathematics](../math/fb-physical-force.md). Normal and tangent coefficients
-   are derived independently; neither copies the other's derivative.
+   are derived independently.
    Use the incoming normal load for the tangent Coulomb radius by default.
    When assembly freezing is disabled, use the nonnegative normal affine intercept. If the tangent history
    lies outside this new disk, project a local evaluation copy onto the disk
@@ -37,9 +36,7 @@ Physical force transport retains identity/normal validity, Coulomb transport,
 new-contact zero initialization and existing episode/area ownership. Disabling
 loaded decay preserves both components. No secondary multiplier is transported.
 Signed affine normal intercepts and zero-force/nonzero-curvature rows are retained
-until physical recovery. This is the069 variable replacement, not an equivalence
-claim for the older weighted block. Component checks do not establish scene
-acceptance; sandwich precedes Franka acceptance.
+until physical recovery.
 
 ## Bulk diagonal interface
 
@@ -94,7 +91,7 @@ Within the existing geometric detection scope, retain a candidate and its physic
 
 ## Compliant finger–cloth contact
 
-A rigid body can opt into a finite compliant layer against deformable mesh vertices using its `soft_contact_width` in scene length units. Zero selects the ordinary contact response. Set the two finger bodies to 0.0001 in a metre scene with a 0.0005 contact radius to reproduce the tested layer. The existing row owns normal response, friction, work search and recovery. Pair admission and DAT keep their existing boundaries.
+A rigid body can opt into a finite compliant layer against deformable mesh vertices using its `soft_contact_width` in scene length units. Zero inherits the scene width. A positive override replaces that width on mixed rows. Set the two finger bodies to 0.0001 in a metre scene with a 0.0005 contact radius to reproduce the tested layer. The existing row owns normal response, friction, work search and recovery. Pair admission and DAT keep their existing boundaries.
 
 Production contact laws are FB and min-map. Both default to the incoming normal load for tangent assembly and the recovered normal load for final projection.
 

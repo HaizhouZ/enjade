@@ -1,28 +1,97 @@
-# 跨 outer 未完成方向的复用（实验定义）
+# Preconditioned conjugate gradients and residual forwarding
 
-这份定义属于 residual-forwarding 独立实验，不修改生产物理模型。
+The [trial update](runtime.md) solves $Hd=f$ with a symmetric block sparse
+matrix assembled at the current outer iteration. On the free subspace,
+assume $H$ is positive definite. Then solving this system is equivalent
+to minimizing $Q(d)=\tfrac12 d^\top Hd-f^\top d$.
 
-## 残差与新方程
+## What crosses an outer iteration?
 
-旧切线为 $H_k$、力为 $f_k$，已应用的近似增量为 $d_k$，旧线性残差为
-$r_k=f_k-H_kd_k$。下一 outer 在新位置、更新后的接触与 AL 状态重新求值得到 $f_{k+1}$，恒有
+Suppose the previous linear solve produced $d_k$ with residual
+$r_k=f_k-H_kd_k$ and the full step was applied. Then
 
-$$f_{k+1}=r_k+\big(f_{k+1}-f_k+H_kd_k\big).$$
+$$
+f_{k+1}=r_k+(f_{k+1}-f_k+H_kd_k).
+$$
 
-括号内包含非线性、切线近似以及 AL/接触变化的影响。固定精确二次模型时括号为零。因此直接在 $f_{k+1}$ 上再次加 $r_k$ 会重复计入未解误差；也不能把旧残差直接当成新系统的真实残差。
+For an unchanged quadratic the parenthesis vanishes. Adding $r_k$ again
+would double the remaining error. EnJade carries the **next search
+direction** $e$ and evaluates it against the new matrix. The history
+buffer is cleared at the beginning of each physical time step.
 
-## 当前切线下的方向复用
+## Seed and projected recurrence
 
-令当前 $H$ 与局部块对角 $D$ 正定，$B=D^{-1/2}HD^{-1/2}$、$g=D^{-1/2}f$，待解为 $By=g$，物理增量为 $d=D^{-1/2}y$。原预条件 $M^{-1}=I+UU^T$ 正定。跨 outer 保存上一轮尚未执行的搜索方向的物理表示 $e$，在当前缩放下取 $c=D^{1/2}e$。
+For $e\ne0$, compute $w=He$ and $\eta=e^\top w$. Minimization along
+$e$ gives
 
-对非零 $c$，计算 $w=Bc$、$h=c^Tw>0$。当前模型沿此方向的极小点为
+$$
+d_0=e\frac{e^\top f}{\eta},\qquad
+r_0=f-Hd_0,\qquad e^\top r_0=0.
+$$
 
-$$y_0=c\frac{c^Tg}{h},\qquad r_0=g-By_0,\qquad c^Tr_0=0.$$
+The quadratic decreases by $(e^\top f)^2/(2\eta)$ from its value at zero.
+Use the projector $P=I-ew^\top/\eta$. Since $e^\top HP=0$, a subsequent
+step along $Pv$ keeps the residual orthogonal to $e$. With zero history,
+take $d_0=0$ and $P=I$.
 
-该初值相对零初值的二次模型下降为 $(c^Tg)^2/(2h)$；不保证欧氏残差范数下降。随后取
+Let $z_i=M^{-1}r_i$, $\rho_i=r_i^\top z_i$ and $p_0=Pz_0$. For a
+nonzero search direction, the recurrence in exact arithmetic is
 
-$$P=I-c\frac{w^T}{h},\qquad z=M^{-1}r,\qquad \widehat z=Pz.$$
+$$
+\begin{aligned}
+\alpha_i &= \rho_i/(p_i^\top H p_i),\\
+d_{i+1} &= d_i+\alpha_i p_i,\\
+r_{i+1} &= r_i-\alpha_i H p_i,\\
+\beta_i &= \rho_{i+1}/\rho_i,\\
+p_{i+1} &= P(z_{i+1}+\beta_i p_i).
+\end{aligned}
+$$
 
-$c^TB\widehat z=0$。只沿这个 $B$ 正交补空间更新，精确算术下始终有 $c^Tr=0$，故 $r^T\widehat z=r^Tz$。在此子空间使用 PCG，当前 $B$ 与 $M$ 在内层固定；每个新 outer 重新形成 $c,w,h$，不用旧曲率或旧共轭系数。零 $c$ 时定义 $y_0=0,P=I$。内层停止依据 $\|r\|\leq\mathrm{rtol}\|g\|$，不能改用 $\|r_0\|$ 作为本轮原 RHS 大小。
+The numerator uses $r_i^\top P z_i=r_i^\top z_i$. Eligible kernels also
+remove roundoff drift by adding $e(e^\top r)/\eta$ to $d$ and updating
+$r$ consistently. When $\rho>0$, the next solve receives $p/\sqrt{\rho}$.
+The seed displacement is invariant to any nonzero rescaling of $e$.
 
-这只改变如何近似求解当前线性系统，不改变 DAT 的接受集合、anchor 运动或 AL 力律；线性收敛改善不推出几何接受后的形变或抓取改善。
+## Preconditioner and budget
+
+- The default block Jacobi preconditioner inverts a $3\times3$ block
+  per free soft vertex and a $6\times6$ or $12\times12$ block per dynamic
+  body, according to its coordinates.
+- On supported meshes, `pcg_radius` from 1 to 3 selects neighborhoods for
+  a sparse inverse factor $G$. Its application is $G^\top(Gr)$. The radius
+  controls the search for entries, not the number of matrix applications.
+  `pcg_neighbors` limits the off-diagonal blocks to 6 or 9. If the factor
+  is disabled for a solve, the kernel uses the native block preconditioner.
+- With `residual_forwarding=True` one slot in `inner` pays for the seed,
+  even on the first outer iteration. A budget of 10 allows nine ordinary
+  updates. With forwarding off, all ten updates are available. Material
+  point worlds disable forwarding.
+
+## Two stopping tests
+
+The tolerance $\varepsilon_{\rm in}$ set by `inner_rtol` tests the linear residual after seeding and after updates.
+The reference is the original right-hand side, so the comparison is
+$\|r_i\|_2^2\le \varepsilon_{\rm in}^2\|f\|_2^2$. For systems with body
+coordinates the kernel also masks $\rho$ at or below $2^{-40}$ times
+the initial block-preconditioned product $f^\top M_{\rm block}^{-1}f$.
+
+`outer_speed` tests the **raw direction** before line search and contact
+recovery. For a soft increment $d_s$ and affine increments $(\Delta p,\Delta A)$,
+the maximum over the world is
+
+$$
+v_*=\frac1h\max\left\{\|d_s\|_\infty,\,
+ 2\max_b\|\Delta p_b\|_\infty,\,
+ 2R\max_b\|\operatorname{vec}(\Delta A_b)\|_\infty\right\}.
+$$
+
+Here $R$ is the largest rest-point one-norm among the bodies. Omit absent
+terms. With an eligible adaptive schedule and more than two outer iterations
+available, a direction below the threshold triggers the terminal update.
+The first outer iteration precedes this decision. The final direction
+still goes through recovery and acceptance.
+
+**Implementation.** See `solver/pcg.py` (`_pcg`, `apply_factor`),
+`solver/multihop.cu`, `solver/_schedule/outer.py` and
+`solver/_schedule/schedule.cu` (`decide`). `Simulation.execution_report()`
+reports the recorded update counts when early exits are enabled.

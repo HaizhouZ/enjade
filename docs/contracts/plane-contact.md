@@ -28,15 +28,15 @@ Area conversion matches mesh rows. Inactive/prescribed-only rows publish zero,
 and no plane contact contribution participates in its own bulk scale.
 
 Each plane/vertex history owns only the physical force vector and existing
-geometry/penalty metadata. Both complementarity forms consume that vector directly. The tangent radius uses the
-nonnegative current normal affine intercept, just as mesh/analytic contacts do;
-it does not replace the tangent history.
+geometry/penalty metadata. Both complementarity forms consume that vector directly.
+By default the tangent disk uses the incoming normal load at assembly and
+the recovered load at projection. See the [stage settings](../math/fb-physical-force.md).
 Directional compliance is transient and rebuilt from the current bulk diagonal;
 it is not a force history. Recovery publishes physical force without conversion.
 
 Use the existing geometric plane detection scope and the selected complementarity law; do not add a trial-gap history reset or post-DAT force clearing.
 
-2026-11-12 activation: evaluate the current accepted anchor witness against the
+For activation, evaluate the current accepted anchor witness against the
 plane surface offset plus plane contact radius and vertex half-thickness. Search
 margin and the optional old-position sampling policy do not enlarge this physical
 activation range. Assembly, search and recovery share this frozen active set.

@@ -95,6 +95,7 @@ class ContactSettings:
     # Inward joint-DAT row offset in metres, scaled to the scene length unit.
     dat_bound_push: float = 8e-7
     swept_prediction: bool = True
+    #: Reference patch area in squared model units. Zero disables shell area weighting.
     reference_area: float = 0.0
     force_decay: bool = False
     #: Contact residual: fb or minmap.

@@ -85,7 +85,7 @@ Read simulation FPS
 Read ``sim.fps`` or ``viewer.fps`` after a synchronous step. The number
 shown in Viser is the reciprocal of the last completed step's time.
 Each step advances all environments once. FPS excludes viewer publishing
-and playback delays. It is zero before the first step or after reset.
+and playback delays. It is zero before the first step or after a full rebuild.
 Reading it adds no GPU timers, synchronization or readback.
 
 Asynchronous realtime simulation

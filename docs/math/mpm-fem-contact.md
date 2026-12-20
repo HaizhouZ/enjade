@@ -1,26 +1,84 @@
-# Hexahedral FEM/contact coupling
+# Grid elasticity and contact coupling
 
-The MPM grid remains a one-point Q1 hexahedral mesh. With grid displacement u, cell F=(I+sum_i u_i g_i^T)S and bulk energy sum_c V_c psi(F_c). Multiplying the velocity objective by dt^-2 gives inertia sum_i m_i/(2dt²)||u_i-dt v_i*||² plus this elastic energy. This is the position-space convention of the existing FEM solve.
+Each occupied cell contributes one hexahedral quadrature point.
+Let $u_i$ denote nodal displacement, $g_i$ the center shape gradient
+and $S_c$ the [reconstructed stretch](mpm-lite.md). The cell deformation
+and grid objective are
 
-For a collision sample s at reference y_s, choose the closest Cartesian grid plane among the three axes (ties prefer x, then y, then z); together with the containing cell in the two remaining axes this identifies one grid face. Let the tangential cell coordinates be a,b in [0,1]. Its four corners have weights B_s=((1-a)(1-b),(1-a)b,a(1-b),ab). Define y_s(u)=y_s+B_s u, retaining the reference normal offset from the grid face. The map reproduces translations and tangential affine variation; it does not reproduce general affine normal variation at an off-face sample. Face selection and weights remain fixed within a physical step.
+$$
+\begin{aligned}
+L_c &= I+\sum_i u_i g_i^\top,\qquad F_c=L_c S_c,\\
+E(u)&=\sum_i\frac{m_i}{2h^2}\|u_i-hv_i^*\|^2+
+\sum_c V_c\psi(F_c).
+\end{aligned}
+$$
 
-Surface vertices carry neither independent inertia nor elasticity. For contact force f_s, the grid force is B^T f_s; the grid contact tangent is B^T H_ss B, the grid/body cross block B^T H_sb and its transpose. Virtual work d_u^T B^T f_s=(B d_u)^T f_s and symmetry are required. This is a four-corner contact discretization, not a truncation of the former27 weights. In particle-contact mode, x_new is the accepted four-corner sample and v_new=(x_new-x_old)/dt. The Lite center gradient still supplies G and F history; it is not redefined as a face-tangential derivative. This kinematic consistency does not establish equivalence to Lite center velocity transfer or momentum conservation for the changed contact discretization.
+$v_i^*$ includes the external acceleration. Independent finite element
+and body coordinates join this system with their own inertia and forces.
 
-For the compressible neo-Hookean energy, with A=F^-T and a=mu-lambda logJ:
-P=mu F-a A,
-H_ij,kl=mu delta_ik delta_jl+lambda A_ij A_kl+a A_il A_kj.
-Project this symmetric9x9 constitutive tangent onto PSD for PCG while retaining the exact gradient. Condense to nodes with b_i=S^T g_i. Fixed grid nodes have zero search direction. The node diagonal preconditioner includes the bulk diagonal and sum_s B_si² H_ss (the latter is a block-Jacobi approximation if contacts couple multiple surface vertices).
+## Eliminate dependent samples
 
-For fixed B during one physical step, if both trial and anchor satisfy the surface embedding, a common accepted fraction a for all grid nodes and surface vertices preserves it: y_anchor+a(y_trial-y_anchor)=y_s+B[u_anchor+a(u_trial-u_anchor)]. DAT must solve its existing inequalities with this shared scalar ownership, including rigid-body motion; post-hoc taking a minimum of independently solved factors is not generally safe when opening motion pays for another object's closing motion.
+Choose the nearest grid plane to each collision sample. Ties prefer the
+first axis in $x,y,z$ order. The two remaining coordinates select a face.
+For face fractions $a,b$, the four corner weights are
 
-Each sample references exactly four distinct coplanar grid corners with nonnegative weights summing to one. The dependent surface has exactly zero independent inertia. Evaluating each contact with this composed Jacobian gives the corresponding reduced gradient and tangent without introducing auxiliary inertial terms.
+$$
+B_s=((1-a)(1-b),(1-a)b,a(1-b),ab).
+$$
 
-The same PSD projection can be evaluated in the singular-vector basis F=U diag(s) Vᵀ.
-The three diagonal modes U_i V_iᵀ have symmetric coupling
-D_ij=mu delta_ij+lambda/(s_i s_j)+a delta_ij/s_i².
-Each off-diagonal pair has orthonormal modes (U_i V_jᵀ ± U_j V_iᵀ)/sqrt(2),
-with eigenvalues mu ± a/(s_i s_j). Clamp the eigenvalues of D and these six scalars
-at zero, then rotate back. This is the identical nine-dimensional spectral projection,
-not a changed constitutive approximation. A one-sided three-column Jacobi SVD avoids
-forming FᵀF and losing small singular values by subtraction. Validate against an
-independent dense eigendecomposition, including rotated, repeated and anisotropic stretches.
+Hold the face and its weights fixed during the step. The sample position
+is $y_s^0+B_s u$ with the same interpolation in each component. Weights
+sum to one, so the map preserves translation and affine variation along
+the face. It retains the initial offset normal to the face.
+
+A sample has no independent inertia. For a contact force $f_s$,
+virtual work gives $\delta u^\top B^\top f_s=(B\delta u)^\top f_s$.
+For independent coordinates $q_f$, set $T=\operatorname{diag}(B,I_f)$.
+Contact contributes $T^\top f$ and $T^\top H T$, including the cross
+blocks between grid and independent coordinates. The shared motion
+fraction in DAT preserves the embedding by linearity.
+
+## Project the constitutive tangent
+
+Write $A=F^{-\top}$ and $a=\mu-\lambda\log J$ for the elastic model.
+The first derivative and its exact derivative are
+
+$$
+\begin{aligned}
+P&=\mu F-aA,\\
+H_{ij,kl}&=\mu\delta_{ik}\delta_{jl}
++\lambda A_{ij}A_{kl}+a A_{il}A_{kj}.
+\end{aligned}
+$$
+
+For $F=U\operatorname{diag}(\sigma_i)V^\top$, the three diagonal modes
+$U_i V_i^\top$ couple through
+
+$$
+D_{ij}=\mu\delta_{ij}+\frac{\lambda}{\sigma_i\sigma_j}
++\frac{a\delta_{ij}}{\sigma_i^2}.
+$$
+
+The symmetric and antisymmetric pairs
+$(U_i V_j^\top\pm U_j V_i^\top)/\sqrt2$ have eigenvalues
+$\mu\pm a/(\sigma_i\sigma_j)$. Clamp these six values and the three
+eigenvalues of $D$ at zero. Use the resulting positive semidefinite
+tangent with nodal gradients $S_c^\top g_i$. The stress still uses $P$.
+
+## Preserve the cell domain
+
+For a proposed increment $\Delta L_c$, take
+$A_c=L_c^{-1}\Delta L_c$. The cell bound limits the fraction to
+
+$$
+\alpha=\min\left(1,\frac{0.9}{\max_c\|A_c\|_F}\right)
+$$
+
+with a full step for zero change. Along the resulting segment,
+$\|t\alpha A_c\|_2\le0.9$ for $0\le t\le1$. Thus $I+t\alpha A_c$
+stays nonsingular, preserving the sign of the determinant. Particle
+determinants and domain bounds are checked separately.
+
+**Implementation.** See `model/mpm_lite.py` (`_embedding`),
+`model/mpm_solver.py` (`constitutive_psd` and `_hex_step_bound`)
+and `model/mpm_step.py`. Numerical checks are in `tests/test_mpm.py`.

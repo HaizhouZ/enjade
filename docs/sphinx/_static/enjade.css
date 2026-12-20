@@ -111,3 +111,6 @@ div.body section:target { background: transparent; scroll-margin-top: 24px; }
     overflow-y: auto;
   }
 }
+
+/* Keep long displayed equations within the reading column on small screens. */
+div.body div.math { overflow-x: auto; padding: .15rem 0; }

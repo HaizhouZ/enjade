@@ -20,7 +20,8 @@ position.
 
 Follow the first four chapters in order. Each picks up where the previous
 one ends. The remaining guides show how to add a robot, watch a simulation
-and run several environments together.
+and run several environments together. For the equations behind a time
+step, follow the :doc:`mathematics` from prediction to accepted motion.
 
 .. toctree::
    :maxdepth: 2
@@ -33,4 +34,5 @@ and run several environments together.
    robots
    viewer
    batch
+   mathematics
    api

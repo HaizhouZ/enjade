@@ -1,26 +1,85 @@
-# 最大坐标关节与驱动
+# Joint constraints and drives
 
-用户授权增加关节动力学（不加限位），2026-10-02。沿用刚体世界左乘旋转增量与惯性能量；增加如下约束项，不修改接触AVBD。
+Each joint connects two frames. Write $p_p,p_c$ for their world origins,
+$U_p,U_c$ for their world axes and $d=p_c-p_p$. A frame attached to a body
+has origin $p+Ar$ and axes $AU_{\rm local}$. With rigid coordinates $A$
+is a rotation. A fixed world endpoint has no solve columns.
 
-端点世界框架位置p=t+Rr、方向列a_k=R U_k。世界端点的t=0,R=I，不含未知量。令d=p_c-p_p，尺度ell>0。所有等式残差用模型长度单位：
+## Relative coordinates
 
-- ball：C=d（三行）。
-- revolute：C=(d,ell(a_c,z-a_p,z))（六行，轴约束秩二）。
-- fixed：C=(d,ell vec(R_c U_c-R_p U_p))（十二行，朝向约束秩三）。
-- prismatic：C=(a_p,x·d,a_p,y·d,ell vec(R_c U_c-R_p U_p))（十一行）。
+The parent-frame coordinates of the displacement and the child's first
+axis are $u=U_p^{-1}d$ and $v=U_p^{-1}U_c e_x$. For rigid frames the inverse
+equals the transpose. The [affine solver](affine-body-dynamics.md) uses the
+inverse even when the frame is slightly strained. For $u$ its derivative is
 
-未使用的行恒为零。平移行用点Jacobian[I,-[Rr]x]；方向列微分da=-[a]x dtheta。移动关节横向残差a·d的父端Jacobian为(-a,a×d-r_p×a)，子端为(a,r_c×a)，这里r表示旋转后的力臂。
+$$
+\delta u=U_p^{-1}(\delta d-\delta U_p\,u).
+$$
 
-AL能量lambda^T C + k/2 C^T C，RHS=-J^T(lambda+k C)，切线采用k J^T J（Gauss–Newton），对角块为k J_b^T J_b，完整action保留J_p^T J_c交叉块。更新trial后lambda←lambda+k C；物理步入口lambda←warmstart*lambda。k>0，0<=warmstart<=1。不把冗余方向行的lambda分量当独立物理关节自由度。
+The same identity applies to $v$ with $\delta d$ replaced by
+$\delta U_c e_x$. With length scale $\ell$ and $D=U_c-U_p$, the active
+residual rows are
 
-旋转关节标量坐标theta=atan2(a_p,y·a_c,x,a_p,x·a_c,x)，按上一物理步坐标展开到最近2pi分支。记x=a_p,x·a_c,x，y=a_p,y·a_c,x，则子端角Jacobian为g=(x(a_c,x×a_p,y)-y(a_c,x×a_p,x))/(x²+y²)，父端为-g。正常轴对齐时g即公共z轴。x²+y²接近零是关节框架奇异状态，报告失败，不能暗换坐标或夹紧输出。每个物理步真实转角必须小于pi，展开不修复超出采样范围的运动。
+| Joint | Equality residual $C$ | Driven coordinate |
+| --- | --- | --- |
+| Ball | $d$ | None |
+| Revolute | $(d,\ell D e_z)$ | $\operatorname{atan2}(v_y,v_x)$ |
+| Fixed | $(d,\ell\operatorname{vec}D)$ | None |
+| Prismatic | $(u_x,u_y,\ell\operatorname{vec}D)$ | $u_z$ |
 
-移动关节坐标s=a_p,z·d，其Jacobian同上述a·d公式。驱动能量及功为
+Unused entries in the twelve-row buffer are zero. The revolute angle
+uses the nearest continuous branch relative to the previous physical
+step. Its local differential is
+$(v_x\,\delta v_y-v_y\,\delta v_x)/(v_x^2+v_y^2)$ away from singularity.
+The branch convention assumes rotation of less than $\pi$ per step.
 
-E_drive=kp/2(q-q_target)² + kd/(2h)(q-q_prior-h v_target)² - effort*q。
+## Equality forces
 
-RHS增加g^T[effort-kp(q-q_target)-kd((q-q_prior)/h-v_target)]，正半定切线增加(kp+kd/h)g^T g。kp=0为速度驱动，kp=kd=0为纯effort，均为0且effort=0即被动关节。角驱动effort为力矩、移动驱动为力。kp、kd非负，任何位置/速度/effort目标有限。
+With stiffness $k$, multiplier $\lambda$ and Jacobian $J=\partial C/\partial q$,
+the augmented term is $\lambda^\top C+\tfrac12 k\|C\|^2$. It contributes
 
-m→cm比例s=100时位置、ell、移动坐标/速度/目标、lambda及移动effort乘s；k（kg/s²）不变；旋转kp/kd/effort乘s²，移动kp/kd不变。几何旋转、角度不变；惯量按既有s²变换。
+$$
+b_{\rm joint}=-J^\top(\lambda+kC),\qquad
+H_{\rm joint}=kJ^\top J.
+$$
 
-最大坐标与有限AL预算并不保证关节等式严格成立，DAT的独立body接受也可能改变anchor上的等式残差。本方案不在碰撞接受后投影关节，避免破坏已接受几何；因此完整场景必须报告accepted-anchor残差，不能宣称任意约束/碰撞下精确关节运动。限制小步及非奇异框架是坐标有效性前提，不是关节限位。
+The parent–child block $kJ_p^\top J_c$ couples both bodies. At frame
+entry multiply $\lambda$ by the warm-start factor. After a valid trial
+update the code adds $kC(q_{\rm trial})$ to $\lambda$. The committed
+coordinate and equality error are evaluated at the accepted pose.
+They can differ from the trial values when DAT truncates the motion.
+
+## Scalar drives
+
+For scalar coordinate $s$, previous coordinate $s^n$, targets $s_*,v_*$,
+gains $k_p,k_d$ and effort $\tau$, the drive term is
+
+$$
+E_{\rm drive}=\tfrac12 k_p(s-s_*)^2
++\frac{k_d}{2h}(s-s^n-hv_*)^2-\tau s.
+$$
+
+With $j=\partial s/\partial q$, the right-hand side gains
+$j^\top[\tau-k_p(s-s_*)-k_d((s-s^n)/h-v_*)]$ and the tangent gains
+$(k_p+k_d/h)j^\top j$. Effort denotes torque for revolute joints and
+force for sliders. Setting both gains to zero gives direct effort control.
+
+## Correction to the joint work
+
+For a scalar constraint or drive, let $f_0$ denote the frozen reaction
+and $k_*$ its tangent weight. At step length $\alpha$, write $u$ for
+the actual change of its coordinate and $v=\alpha Jd$ for the linear
+prediction. The integral-search correction to the quadratic model is
+
+$$
+(u-v)\left[-f_0+\tfrac12 k_*(u+v)\right].
+$$
+
+It vanishes for a coordinate linear in the body state. The endpoint
+search instead uses the difference of directional derivatives at the
+candidate. Both use $k_*=k_p+k_d/h$ for a drive.
+
+**Implementation.** `model/joint.py` defines `affine_joint_geometry` and
+`_joint_state`. `model/joints.py` contains host geometry and unit conversion.
+`model/affine.py` implements `joint_work_correction`.
+The [trial update](runtime.md) and contact recovery share this outer loop.

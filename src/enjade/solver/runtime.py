@@ -54,9 +54,9 @@ class Simulation(BindingOwner):
     cache_capacity: int
     preparation: InitializationAlgo
     rigid_geometry_cache: dict
-    #: World handles in environment order. Reacquire after reset.
+    #: World handles in environment order. Reacquire after a full rebuild or replacement.
     worlds: list[World]
-    #: Elapsed simulation time in seconds at the last synchronization.
+    #: Time after step() or the minimum episode time at the last run.result().
     time: float
     #: Viser server enabled through SimulationCfg, or None.
     viewer: Viewer | None
@@ -206,7 +206,7 @@ class Simulation(BindingOwner):
     def fps(self) -> float:
         """Batch steps per second from the last successful synchronous step.
 
-        Zero before stepping or after reset. Reading adds no GPU work or
+        Zero before stepping or after a full rebuild. Reading adds no GPU work or
         synchronization. The rate excludes viewer publication and pacing.
         """
         return 1.0 / self._step_seconds if self._step_seconds > 0 else 0.0
@@ -583,7 +583,11 @@ class Simulation(BindingOwner):
         self.graph = graph
 
     def replace_world(self, index, model, positions, velocities):
-        """Explicit topology/material replacement; history cold-starts in that world."""
+        """Replace one world and invalidate the capture on success.
+
+        Pass None for both arrays to use the model's initial state. Independent
+        clocks must agree. Other worlds keep their current state and history.
+        """
         if model.length_unit != self.length_unit:
             raise ValueError("Replacement model must preserve Simulation length unit")
         models = [world.model for world in self.worlds]

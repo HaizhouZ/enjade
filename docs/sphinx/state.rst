@@ -42,3 +42,6 @@ the simulation again after resetting.
    sim.view()
 
 Click **Run** in the :doc:`viewer` to watch the scene move.
+For a batch, :ref:`episode-resets` describes how to restart individual
+worlds in place. The :doc:`math/runtime` chapter explains which state
+is committed after a step.

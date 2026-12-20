@@ -4,7 +4,8 @@ import sys
 
 project = "EnJade"
 language = "en"
-extensions = ["sphinx.ext.autodoc", "sphinx.ext.doctest"]
+extensions = ["sphinx.ext.autodoc", "sphinx.ext.doctest", "myst_parser"]
+myst_enable_extensions = ["dollarmath"]
 autodoc_typehints = "none"
 html_static_path = ["_static"]
 html_css_files = ["enjade.css"]

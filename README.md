@@ -48,7 +48,8 @@ assert status["error"] == 0, status
 positions = sim.worlds[0].positions()
 ```
 
-Each world advances ten steps. The host waits at `result()`. Reset invalidates the captured run.
+Each world advances ten steps. The host waits at `result()`. Use `run.reset(env_ids=[1, 3])` to restart selected worlds in place.
+Calling `sim.reset()` without arguments rebuilds all worlds and invalidates the run.
 
 ## GPU benchmarks
 
@@ -68,13 +69,14 @@ for timing windows and individual suites.
 - [Robots and URDF](docs/sphinx/robots.rst)
 - [Viser controls](docs/sphinx/viewer.rst)
 - [Parallel environments](docs/sphinx/batch.rst)
+- [Mathematical reference](docs/sphinx/mathematics.rst) · [Equations of motion](docs/math/runtime.md) · [Contact](docs/math/contact-complementarity.md) · [Linear solve](docs/math/residual-forwarding-experiment.md)
 - [API reference](docs/sphinx/api.rst)
 - [Unit tests](tests) and [simulation experiments](experiments/contact/README.md)
 
 Generate the English manual from the repository root in an environment with EnJade's Python dependencies.
 
 ```bash
-python -m pip install 'sphinx>=8,<9'
+python -m pip install 'sphinx>=8,<9' 'myst-parser>=4,<5'
 python -m sphinx -W -b html docs/sphinx build/docs/html
 python -m sphinx -W -b doctest docs/sphinx build/docs/doctest
 ```

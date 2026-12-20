@@ -1,9 +1,43 @@
-# 长度单位
+# Units and scaling
 
-以 kg、s 为固定质量和时间单位。令 $s$ 为新单位中一米的数值（cm 时为100），从 m 制转换时 $x'=sx$、$v'=sv$、$g'=sg$、$f'=sf$。时间、质量、角度、泊松比、摩擦、alpha/gamma 和无量纲形变梯度不变。局部力 $f'=sf$，局部 Hessian $H'=H$，所以位移更新 $\Delta x'=s\Delta x$。
+EnJade fixes mass in kilograms and time in seconds. `Model.to_length_unit`
+accepts `"m"` and `"cm"`. Let $s$ be the ratio of the new to the old number
+of length units per metre. Converting metres to centimetres gives $s=100$.
 
-逆参考边矩阵除以 $s$，面积乘 $s^2$，体积乘 $s^3$。体材料 Lamé 系数及应变率阻尼除以 $s$；面材料系数不变；弯曲能系数（乘参考边长和角度平方）及其阻尼乘 $s$。接触 stiffness/damping 不变，乘子乘 $s$，beta 除以 $s$，因为 $k\leftarrow k+\beta\max(d,0)$。半径、margin、rest exclusion、平面偏移和搜索余量乘 $s$。
+| Quantity | Multiply by |
+| --- | --- |
+| Position, linear velocity, gravity, linear force | $s$ |
+| Area, moment of inertia, energy, torque | $s^2$ |
+| Volume | $s^3$ |
+| Inverse rest edge matrix, volumetric Lamé coefficients | $1/s$ |
+| Membrane coefficients, mass, time, angles, friction | $1$ |
+| Edge bending coefficient and its damping coefficient | $s$ |
+| Collision half-thickness, contact radius, compliant width, explicit margin | $s$ |
+| Reference contact area | $s^2$ |
+| Revolute drive gains and effort | $s^2$ |
+| Prismatic targets, target speed and effort | $s$ |
 
-长度阈值乘 $s$，平方长度阈值乘 $s^2$，无量纲阈值不变。DAT 运动分母阈值是长度；最近边退化阈值比较边长平方，二者即使米制采用同一个原始数值，换算后仍须分别处理。弯曲法向长度阈值属于面积。局部 Hessian 行列式阈值不变。
+A translational force changes as $f'=sf$. Its derivative with respect to
+position is unchanged, so $H\Delta x=f$ gives $\Delta x'=s\Delta x$.
+For mixed coordinates, write $q'=Tq$, with unit entries for angles and
+affine matrix components. Since $E'=s^2E$,
 
-单位转换不改变相对条件数，且一般不保持 FP16 舍入误差；十进制缩放也不保证轨迹逐位一致。验证应区分精确方程的尺度关系、FP32 误差及绝对位置 FP16 量化。
+$$
+f'=s^2 T^{-\top}f,\qquad H'=s^2 T^{-\top}H T^{-1}.
+$$
+
+A change of units can therefore affect the numerical conditioning of a
+mixed system. The physical equivalence of the equations does not imply
+bitwise agreement of trajectories.
+
+Model conversion rescales stored model inputs. Supply external commands,
+custom gravity and absolute speed tolerances in the new units. A relative
+linear tolerance is dimensionless. An attached material point system has
+its own grid and particle state, which `Model.clone` shares.
+
+**Implementation.** See `model/scene.py` (`to_length_unit` and
+`ContactSettings.packed`), `model/joints.py` (`rescale`) and
+`model/body_model.py`. The stored contact parameter `beta` scales by
+$1/s$. The [normal response](fb-physical-force.md) derives its local
+compliance from the assembled diagonal. The legacy `stiffness`
+field does not set the Fischer–Burmeister curvature.

@@ -1,30 +1,52 @@
-# Area-weighted shell contact
+# Area weighting for shell contact
 
-For fixed reference area $A_*$, let stored multiplier $\ell_e$ and penalty $k_e$ retain the existing AL units. Pressure and pressure penalty are $p_e=\ell_e/A_*$ and $\kappa_e=k_e/A_*$. The physical row force is $f_e=(A_e/A_*)\ell_e$. The same dimensionless weight multiplies its force Jacobian, damping and friction response. The friction coefficient is unchanged, so $\|f_t\|\le\mu f_n$ follows from the existing projected law.
+Set `ContactSettings.reference_area` to a positive area $A_*$ to apportion
+shell response across contact rows. The default zero disables weighting.
+A vertex $i$ owns one third of the rest area of each incident triangle,
+$A_i=\sum_{T\ni i}A_T/3$.
 
-A shell vertex owns lumped rest area $A_i=\sum_{T\ni i}A_T/3$. Let $b_{ei}=|w_{ei}|$ be its interpolation participation. Partition incident live rows by opposing connected surface and the sign of their reaction normal against a fixed incident face's current normal. Within group $G_i(e)$, define
+## Partition a vertex's area
 
-$$A_e=\sum_{i\in e,\;i\;\mathrm{soft}} c_e A_i\frac{b_{ei}}{\sum_{g\in G_i(e)}b_{gi}},$$
+For row $e$, let $b_{ei}=|w_{ei}|$. Group the live rows at $i$ by opposing
+surface and by the side of the sheet receiving the reaction. The side test
+uses the current normal of the first incident triangle. For nonzero
+participation, let $G_i(e)$ denote the group containing $e$.
 
-where $c_e=1$ for soft-rigid and $1/2$ for soft-soft. Contributions with $b_{ei}=0$ vanish. Each group conserves its allocated vertex area (with the stated symmetric half factor), including subdivision into identical rows. Separate opposing surfaces/sides each have their own area budget. Plane rows use $A_e=A_i$. Pure rigid interactions retain their preceding discrete formulation.
+$$
+A_e=c_e\sum_{i\in e,\ {\rm soft}}
+ A_i\frac{b_{ei}}{\sum_{j\in G_i(e)} b_{ji}}.
+$$
 
-Areas/groups are frozen during an outer linear solve. No derivative of this discrete partition is included. Warmstart and AL update continue in pressure-equivalent units, so a change of row area changes integrated force without reinterpreting the stored traction. Multiplying only the gradient, only the normal stiffness, or only new multipliers would be inconsistent. The DAT feasible set does not use these weights.
+$c_e=1$ for soft against rigid and $1/2$ when both sides contribute soft
+vertices. A soft plane row uses $A_i$. Pure rigid rows keep unit weight.
+Within a group the fractions for one vertex sum to one. Two identical
+rows split that vertex's share equally. A retained row with zero force
+still participates in the sum.
 
-This is not a proof of continuum contact convergence: changing sampling can change the contacted vertex domain, local side groups and multiplier field. Persistent unloaded rows still share area. A crease or tangential contact can change the discrete side. Equal fixed iteration budgets need not yield equal nonlinear errors. These limitations require scenario evidence and must not be replaced by a claim of exact mesh independence.
+## Apply the weight once
 
-## Saturated friction response
+Let $\omega_e=A_e/A_*$. With stored force $\lambda_e$, the integrated
+force is $\omega_e\lambda_e$. This changes the compliance expressed in
+stored units. For a physical compliance $s_j$ the same displacement is
 
-Let $z=\ell_t-k s_t$, $R=\mu f_n$ and $P=I-nn^T$. The force remains
-$f=f_n n+\Pi_{\|t\|\le R}(z)$. Define $a=0$ if $R=0$, otherwise
-$a=\min(1,R/\|z\|)$, with $a=1$ at $z=0$.
-The frozen response is
-$H=k a P+(k_n+k_d)nn^T$ on a loaded row, zero on an unloaded row.
-Equivalently its stored coefficients are $\alpha=ka$ and
-$\beta=k_n+k_d-\alpha$, so normal stiffness does not shrink with tangential
-saturation. Area and episode multiply both force and matrix.
-For the Huber potential $h_R(z)$ (quadratic inside the disk, linear in its
-radius outside),
-$h_R(z)=\min_{0<a\le1}[a\|z\|^2/2+R^2(1/a-1)/2]$.
-Freezing its minimizing $a$ gives a tangent quadratic upper bound of the same
-potential, not its exact saturated Hessian. The same frozen matrix is used in
-$f-H\Delta x$ recovery.
+$$
+s_j(\omega_e\lambda_{ej})=(\omega_e s_j)\lambda_{ej}.
+$$
+
+1. Evaluate the [normal and tangential laws](fb-physical-force.md) with
+   directional compliances $\omega_e s_j$ and the stored history.
+2. Multiply the resulting intercept and curvature by $\omega_e$ when
+   publishing the physical response. The friction coefficient stays fixed.
+3. Recover and project in physical force units. Convert the recovered
+   force back to stored units for the next update.
+
+The weights are fixed for a linear solve. Repartitioning can change the
+integrated load at the next assembly. The weights do not enter the
+geometric inequalities in [DAT](dual-state-dat.md).
+
+The current trial line search rejects reference-area contact on soft
+meshes. Keep `linesearch=False` with this option.
+
+**Implementation.** `contact/contact_area.py` partitions live rows and
+publishes the weighted response. `contact/recovery.py` converts forces back
+to storage units. `World.contact_snapshot` exports physical loads.

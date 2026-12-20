@@ -912,6 +912,7 @@ class World(
         tri_areas=None,
         stiffness_scale=1.0,
     ):
+        """Edit material inputs. Rebuild with sim.reset() before stepping again."""
         data = self.model.data
         updates = (
             (data.tri_materials, tri_materials, Field.tri_materials, False, False),
