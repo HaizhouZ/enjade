@@ -76,6 +76,10 @@ def production_impact(args):
     world = sim.worlds[0]
     np.savez(out / "initial.npz", q=world.positions(), v=world.velocities())
     run = sim.capture_run(controller=controller, record=frames)
+    if args.g1_window in ("reset", "phase"):
+        from g1_reset import measure_resets
+
+        return measure_resets(sim, run, frames, out, phase=args.g1_window == "phase")
     from cuda.bindings import runtime as cu
 
     def checked(result):
@@ -176,7 +180,7 @@ if __name__ == "__main__":
     geometry.add_argument("--g1-scalar-final", action="store_true")
     geometry.add_argument("--g1-primitive-motion", action="store_true",
                           help="Use whole sphere/capsule bounds for final G1 motion constraints")
-    parser.add_argument("--g1-window", choices=("same", "mixed", "stagger"), default="same")
+    parser.add_argument("--g1-window", choices=("same", "mixed", "stagger", "reset", "phase"), default="same")
     parser.add_argument("--check-replicas", action="store_true",
                         help="Check every G1 position and pose against world zero and save one copy")
     parser.add_argument("--g1-passes", type=int, default=8)

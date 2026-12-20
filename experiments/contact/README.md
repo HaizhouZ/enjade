@@ -34,6 +34,23 @@ G1 使用[固定自由跌落模型](fixtures/throughput/g1.npz)。每步 20 毫�
 | mixed | 128 | 按固定排列预推进 0 至 63 步，再同步推进 37 次单步，记录第 95 百分位耗时。计时后补齐 100 步 |
 | stagger | 128 | 两段各环境不等长请求，总计每环境 100 步。第一段步数取环境编号乘 29 对 83 的余数 |
 
+G1 向量化重置测试沿用上述固定模型和求解预算，单独运行，默认基准不变。用已设置好本地预编译库的环境执行。
+
+```sh
+for mode in reset phase; do
+    PYTHONPATH=src:. python -su experiments/contact/maximal_scalar/shared_scenes.py g1 \
+        --production-impact experiments/contact/fixtures/throughput/g1.npz \
+        --impact-no-linesearch --outer 5 --inner 10 --worlds 512 \
+        --inner-rtol 1e-4 --outer-speed .01 --g1-primitive-motion \
+        --g1-window "$mode" --output "results/g1-$mode-$(date +%s)"
+done
+```
+
+- `reset` 比较整段回放、逐步回放、空掩码和每步随机重置约 1%、5%、10%、25% 的环境。每步独立抽样，步内无放回。掩码提前放入显存。每步重置开销以 CUDA 事件计时。随机重置会改变落地前各帧的占比。
+- `phase` 对比同时重置和随机打散各环境的初始帧。周期分别为 100 和 20 步，每个环境在计时段内经过相同的物理帧且重置次数一致。预推进不计时。
+
+每组使用种子 724、725、726。检查每次重置前的全部设备时钟和错误码，核对各环境保留的轨迹与原生对照逐位一致。`timing.json` 保存各次测量，逐步数据、掩码和时钟保存在对应的 `.npz` 中。
+
 `experiments/contact/throughput.py` 固定 2026-12-17 的 17 项生产测试。输入和历史数值保存在 [baseline.json](fixtures/throughput/baseline.json) 与同目录的网格、位置、速度、驱动文件中。原表将 Franka 8 环境同一次测量列了两次，这里只计一次。后续性能改动使用同一个入口，在同一台机器、相近外部负载下各测一次。新建输出目录，保留旧结果。
 
 在仓库根目录，用有 CUDA PyTorch 的 EnJade 运行环境和当前 `build/native` 预编译库执行。PyTorch 用于按 GPU 时钟回放规定的运动边界。Franka 使用原有冻结模型及反馈控制器。
