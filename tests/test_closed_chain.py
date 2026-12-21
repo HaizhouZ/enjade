@@ -10,7 +10,7 @@ from enjade.model.scene import Model, cloth
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverComparison, SolverSettings
 
 
-def mechanism(fixed, mesh):
+def mechanism(fixed, mesh, *, corner_spheres=False):
     centers = np.array([[-.06, -.06, .18], [.06, -.06, .18], [.06, .06, .18], [-.06, .06, .18]])
     bodies = [box(center=x) for x in centers]
     if fixed:
@@ -21,7 +21,8 @@ def mechanism(fixed, mesh):
     else:
         for b in bodies:
             b.collision_faces = np.empty(0, np.int32)
-            b.primitives = (Primitive.sphere(.04),)
+            b.primitives = (tuple(Primitive.sphere(.005, translation=x) for x in b.points)
+                            if corner_spheres else (Primitive.sphere(.04),))
         model = Model.mesh([], bodies=bodies)
         model.planes = np.array([[0, 0, 1, 0]], np.float32)
         model.contact.self_contact = False
@@ -78,9 +79,7 @@ def test_closed_chain(fixed, mesh):
 
 def test_rigid_linesearch_cycle():
     """The six-DOF line search accounts for every edge of a dynamic loop."""
-    model = mechanism(False, False)
-    for b in model.bodies:
-        b.primitives = tuple(Primitive.sphere(.005, translation=x) for x in b.points)
+    model = mechanism(False, False, corner_spheres=True)
     cfg = SimulationCfg(dt=1/300, sweeps=5, solver=SolverSettings(inner=10, linesearch=True))
     sim = Simulation(model, cfg=cfg, cache_capacity=8192)
     run = sim.capture_run(record=12)

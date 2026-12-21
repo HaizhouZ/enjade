@@ -137,3 +137,92 @@ root.
    python examples/cloth_batch.py --envs 4 --steps 10
 
 Add ``--viewer`` to open the same scene in Viser.
+
+Contiguous joint buffers
+------------------------
+
+Use ``sim.capture_run(joint_io="position")`` or ``joint_io="effort"`` for
+worlds with the same named moving joints. The default ``joint_io=None``
+preserves the original controller API. Set gains before capture. Effort
+control requires zero gains if no PD term is desired.
+
+The solver retains its per-joint storage. PREPARE reads the shared action,
+and COMMIT publishes positions and velocities. Bind each contiguous
+float32 array once through DLPack. Only the action is writable. For a
+fresh robot simulation with configured gains, on the default CUDA stream:
+
+.. code-block:: python
+
+   import torch
+
+   run = sim.capture_run(joint_io="position")
+   qpos = torch.from_dlpack(run.joint_io.qpos)
+   qvel = torch.from_dlpack(run.joint_io.qvel)
+   action = torch.from_dlpack(run.joint_io.action)
+   action.zero_()
+   status = run.launch(4).result()
+   assert status["error"] == 0
+
+Each array has shape ``(num_envs, num_joints)`` in model order. Use the
+same CUDA stream for access and launch, or order streams explicitly.
+Selected resets restore initial state and captured controls in place.
+Reacquire all views after a simulation rebuild. With independent recorded
+position trajectories, the controller writes the action each frame.
+Other controller types require the original capture API.
+
+Articulation reset and contact readout
+--------------------------------------
+
+For matching six-DOF rigid bodies with joint I/O, no recording, controllers
+or particles, use :code:`stage = run.bind_articulation_reset()`. Set the
+full boolean mask and fill every selected row before calling stage.commit()
+on the same stream. Supply consistent COM pose (xyz, wxyz), linear velocity
+and rotation matrix derivative in pose, velocity and rdot, and world-space
+rigid vertex positions and speeds in model order. Also set qpos, qvel, gains
+(kp then kd), gravity and absolute body mass. These raw arrays do not validate
+kinematics. Selected cloth, controls and contact history reset to their
+captured defaults. A plain run reset restores initial mass and gravity too.
+URDF models store link origins and orientations in COM coordinates as
+model.link_frames[name] (xyz, wxyz), including merged fixed links.
+
+For uncompressed mesh and plane contacts without reference-area scaling,
+:code:`query = run.bind_contact_wrench(assignment)` takes one destination
+body index per rigid body, with -1 for exclusion. Fill query.origins with
+world-space moment origins before query.refresh(). Read query.wrench
+(world force then torque), query.count and query.position (mean contact
+midpoint, zero for no contacts) after stream completion. Rebind after
+rebuilding the simulation.
+
+When the inputs are joint positions and velocities, call stage.commit_joints()
+instead of stage.commit(). Set the same mask, gains, mass and gravity. For
+each free root, set the COM pose, linear velocity and angular velocity in
+stage.pose, stage.velocity and stage.angular, all in world coordinates.
+This scalar joint tree path shares the trajectory driver's joint transform
+and fills the dependent body and surface state on the GPU. Reading committed
+body state or committing complete maximal coordinates needs no tree traversal.
+
+Borrowing contact buffers
+-------------------------
+
+The default world.contact_snapshot() returns a sorted, independent NumPy
+snapshot. The CUDA option returns unsorted, live EnJade tensors with DLPack
+and CuTe descriptors. Bind after a completed run and order streams before
+replaying the solver. Treat all views as read-only and reacquire after rebuild.
+
+.. code-block:: python
+
+   import torch
+
+   raw = world.contact_snapshot(device="cuda", forces_only=True)
+   force = torch.from_dlpack(raw["lam"])
+   slots = torch.from_dlpack(raw["rows"])
+   count = torch.from_dlpack(raw["control"])[1]
+   state = raw["state"].as_cute()
+
+For each row index below the device count, skip negative slots. Mesh keys,
+ids and weights use slot as the last index. Force, stiffness and normals
+use slot as the first index. Plane contacts use plane_active and plane_state
+indexed by plane and vertex. These are raw solver values. Apply area_weight
+or plane_area when reference-area scaling is enabled. The CUDA path omits
+host-derived params and slip. With forces_only disabled it also exposes
+mesh data and plane_depth.

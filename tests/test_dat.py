@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import cuda.bindings.driver as cuda
 import numpy as np
+import pytest
 
 from enjade.aot.dispatch import programs
 from enjade.assembly.data import PlaneStateData
@@ -281,7 +282,8 @@ def test_dat_gather():
         np.testing.assert_array_equal(direct, graph_result)
 
 
-def test_dat_guard_coverage():
+@pytest.mark.parametrize("analytic", [False, True])
+def test_dat_guard_coverage(analytic):
     worlds, n, groups = 4, 273, 259
     blocks, slack = (n + 255) // 256, 0.25
     header = max(v for v in vars(Field).values() if isinstance(v, int)) + 1
@@ -299,7 +301,7 @@ def test_dat_guard_coverage():
         "motion": np.full((worlds, n), 8, np.float32),
         "dirty": np.full((worlds, n), 9, np.int32),
         "displacement": np.zeros((worlds, n, 3), np.float32),
-        "integers": np.zeros((worlds, header + n), np.int32),
+        "integers": np.zeros((worlds, header + 2 * n), np.int32),
         "positions": np.zeros((worlds, n, 3), np.float32),
         "scalars": np.zeros((worlds, 8), np.float32),
         "settings": np.zeros((worlds, 14), np.float32),
@@ -314,6 +316,13 @@ def test_dat_guard_coverage():
     arrays["integers"][3, header : header + n : 2] = 1
     arrays["positions"][3, :, 1] = 0.5
     arrays["integers"][:, Field.dat_vertex_count] = 9
+    order = np.tile(np.arange(n), (worlds, 1))
+    if analytic:
+        order[3] = np.r_[np.arange(0, n, 2), np.arange(1, n, 2)[::-1]]
+        arrays["integers"][:, Field.collision_vertices] = header + n
+        arrays["integers"][:, Field.collision_vertex_count] = n
+        arrays["integers"][3, Field.collision_vertex_count] = (n + 1) // 2
+        arrays["integers"][:, header + n:] = order
     expected = {key: value.copy() for key, value in arrays.items()}
     for w in range(worlds):
         forced = int(not np.array_equal(arrays["settings"][w], arrays["saved"][w]))
@@ -328,7 +337,7 @@ def test_dat_guard_coverage():
                     expected["anchor"][w, v] = arrays["positions"][w, v]
         for block in range(blocks):
             expected["partial"][w, block] = [
-                expected["dirty"][w, block * 256 : (block + 1) * 256].max(initial=0),
+                expected["dirty"][w, order[w, block * 256 : (block + 1) * 256]].max(initial=0),
                 forced,
             ]
         changed = int(expected["partial"][w, :, 0].max())
@@ -412,7 +421,7 @@ def test_dat_guard_coverage():
 
         def calls():
             stream = cuda.CUstream(gpu.current_stream().cuda_stream)
-            kernels.dat_guard_tiles(256, False, False)(
+            kernels.dat_guard_tiles(256, analytic, analytic)(
                 *(tensors[k].as_cute(d) for k, d in zip(guard_names, guard_dims)), slack, 0, 0, stream
             )
             kernels.coverage_publish(

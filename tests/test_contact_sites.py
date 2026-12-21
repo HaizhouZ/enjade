@@ -10,23 +10,22 @@ from test_rigid_geometry import scene_model
 
 @pytest.mark.parametrize("affine", [False, True])
 def test_contact_sites_match_full_replay(monkeypatch, affine):
-    model = scene_model()
     # Exercise both ordinary collision vertices and a shape proxy.
-    model.bodies[1].collision_faces = np.array([0], np.int32)
-    model.collision_geometry = None
+    model = scene_model(mixed=True)
     cfg = SimulationCfg(dt=.01, sweeps=5, solver=SolverSettings(
         affine_bodies=affine, joint_dat=False, inner=10, dat_max_passes=8))
 
     def simulate(sparse):
         sim = Simulation(model, num_envs=2, cfg=cfg)
         first, other = sim.worlds
+        assert first.contact_grid is None  # Mixed mesh and analytic surface.
         assert first.contact_sites is other.contact_sites
         if sparse:
             sites = first.contact_sites
             assert sites is not None
             assert 0 < len(sites.slots) < len(model.rest)
             np.testing.assert_array_equal(sites.ranges.numpy(), [0, 1, 6, 8])
-            assert set((8 + model.bodies[1].triangles[0]).tolist()) <= set(sites.vertices.numpy())
+            assert set((model.bodies[0].slot_count + model.bodies[1].triangles[0]).tolist()) <= set(sites.vertices.numpy())
         run = sim.capture_run(record=80)
         status = run.launch(80).result()
         assert not status["error"] and status["completed"] == 80

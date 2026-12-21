@@ -7,6 +7,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from enjade.aot.dispatch import programs
 from enjade.aot.library import load_runtime
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
@@ -147,7 +148,7 @@ class _Segments:
                       pages.point_motion, pages.search_motion, pages.cache_motion,
                       pages.node_dirty, pages.vertex_dirty, pages.query_sizes)
 
-    def motion(self, w, batch, solver):
+    def motion(self, w, batch, solver, io=None):
         position, velocity = w.initial
         x = batch.integration
         for dest in (x.positions, x.trial, x.anchor, x.target):
@@ -175,7 +176,12 @@ class _Segments:
         joint = batch.joint_data
         if joint is not None:
             self.write(joint.values, start.joint)
-            self.write(joint.control, w.initial_control)
+            if io is None:
+                self.write(joint.control, w.initial_control)
+            else:
+                self.write(joint.control, io.controls[self.world])
+                for field in range(3):
+                    self.write(io.planes[field, self.world], io.initial[field, self.world])
             self.zero(joint.multiplier, joint.error, joint.response)
         mpm = w.model.mpm
         if mpm is not None:
@@ -187,14 +193,14 @@ class _Segments:
                 self.write(mpm.plastic_volume, mpm.initial_plastic_volume)
             self.zero(mpm.centers, mpm.status)
 
-    def recording(self, w, start, record):
+    def recording(self, w, start, record, io=None):
         # Only the prefix through the device clock is valid. Row zero starts
         # the new episode, subsequent launches overwrite the old suffix.
         self.write(record.positions[0], w.initial[0])
         if start.pose is not None:
             self.write(record.poses[0], start.pose)
         if start.joint is not None:
-            self.write(record.controls[0], w.initial_control)
+            self.write(record.controls[0], w.initial_control if io is None else io.controls[self.world])
             self.write(record.joint_states[0], start.joint)
         self.zero(record.joint_errors[0], record.body_loads[0], record.body_forces[0],
                   record.body_contacts[0], record.reactions[0], record.plane_load[0])
@@ -207,14 +213,14 @@ class EpisodeReset:
         plan = _Segments()
         for i, (w, batch, solver) in enumerate(zip(sim.worlds, sim.runtime_batches, sim._solvers, strict=True)):
             plan.world = i
-            plan.motion(w, batch, solver)
+            plan.motion(w, batch, solver, run.joint_io if run is not None else None)
             plan.contacts(w, solver)
             plan.zero(sim._execution.counters[i])
             if run is not None:
                 if run.independent or i == 0:
                     plan.zero(run.state[i])
                 if run.records:
-                    plan.recording(w, solver.initial_motion, run.records[i])
+                    plan.recording(w, solver.initial_motion, run.records[i], run.joint_io)
         self.table = gpu.tensor(np.asarray(plan.rows, dtype=np.int64))
         self._host_mask = gpu.empty(sim.num_envs, dtype="uint8")
         self.done = gpu.zeros(sim.num_envs, dtype="bool")
@@ -229,3 +235,137 @@ class EpisodeReset:
                            mask.element_size(), gpu.current_stream().cuda_stream)
         if code:
             raise RuntimeError(f"CUDA episode reset failed ({code})")
+        return mask
+
+
+class ArticulationReset:
+    """Scatter staged rigid poses, rates and surface samples after an episode reset.
+
+    Callers provide mutually consistent full-width tables in model order. Only
+    selected rows are consumed. The immutable model, solver graph and initial
+    cloth configuration survive writes. No CPU copies or pointer rebinding.
+    """
+
+    def __init__(self, run):
+        sim = run.simulation
+        if run.joint_io is None or run.records or run.controller is not None:
+            raise ValueError("Articulation reset requires joint_io without recording or controllers")
+        first = sim.worlds[0]
+        if any(w.body_dofs != 6 or w.model.mpm is not None or w.n != first.n or
+               w.model.body_names != first.model.body_names or
+               w.model.soft_vertex_count != first.model.soft_vertex_count for w in sim.worlds):
+            raise ValueError("Expected matching 6D articulations without particles")
+        self.run = run
+        n, b, j = sim.num_envs, len(first.model.bodies), len(first.model.joints)
+        soft = first.model.soft_vertex_count
+        self.pose = gpu.empty((n, b, 7))
+        self.velocity = gpu.empty((n, b, 3))
+        self.rdot = gpu.empty((n, b, 3, 3))
+        self.positions = gpu.empty((n, first.n - soft, 3))
+        self.speeds = gpu.empty((n, first.n - soft, 3))
+        self.qpos = gpu.empty((n, j))
+        self.qvel = gpu.empty((n, j))
+        self.gains = gpu.empty((n, 2, j))
+        self.gravity = gpu.empty((n, 3))
+        self.mass = gpu.empty((n, b))
+        self._gravity0 = gpu.empty_like(self.gravity)
+        self._mass0 = gpu.empty_like(self.mass)
+        plan, defaults = _Segments(), _Segments()
+        for i, (w, batch) in enumerate(zip(sim.worlds, sim.runtime_batches, strict=True)):
+            plan.world = defaults.world = i
+            body = batch.rigid_data
+            x = batch.integration
+            self.pose[i].copy_(body.committed[0])
+            self.velocity[i].zero_()
+            for dest in (body.committed, body.prior, body.anchor, body.trial, body.target):
+                plan.write(dest, self.pose[i])
+            plan.write(body.velocity, self.velocity[i])
+            plan.write(body.rdot, self.rdot[i])
+            for dest in (x.positions, x.trial, x.anchor, x.target):
+                plan.write(dest[0, soft:], self.positions[i])
+            plan.write(x.velocity[0, soft:], self.speeds[i])
+            for field in (Field.old_q, Field.inertia, Field.reference):
+                start = int(w.header[field]) + 3 * soft
+                plan.write(w.scalars[start:start + self.positions[i].numel()], self.positions[i])
+            for k, src in enumerate((self.qpos[i], self.qpos[i], self.qvel[i])):
+                plan.write(w.joint_state[:, k], src)
+            plan.write(run.joint_io.qpos[i], self.qpos[i])
+            plan.write(run.joint_io.qvel[i], self.qvel[i])
+            for k in range(2):
+                plan.write(w.joint_control[:, 3 + k], self.gains[i, k])
+            self._gravity0[i].copy_(w.gravity)
+            self._mass0[i].copy_(body.params[0, :, 0])
+            defaults.write(w.gravity, self._gravity0[i])
+            defaults.write(body.params[0, :, 0], self._mass0[i])
+            plan.write(w.gravity, self.gravity[i])
+            plan.write(body.params[0, :, 0], self.mass[i])
+        self.table = gpu.tensor(np.asarray(plan.rows, dtype=np.int64))
+        self.defaults = gpu.tensor(np.asarray(defaults.rows, dtype=np.int64))
+        self.mask = run.reset_mask
+        self.angular = gpu.zeros((n, b, 3))
+        self._projection = None
+
+    def _bind_projection(self):
+        """Bind the native joint frames and surface point tables of each world."""
+        kernels = programs().model.control
+        self._orders = []
+        calls = []
+        for i, batch in enumerate(self.run.simulation.runtime_batches):
+            model = batch.worlds[0].model
+            joints = model.joints
+            if (len(joints) != self.qpos.shape[1]
+                    or any(j.kind not in ("revolute", "prismatic") for j in joints)
+                    or len({j.child for j in joints}) != len(joints)):
+                raise ValueError("Expected a tree of scalar joints")
+            pending = set(range(len(joints)))
+            ready = {-1} | (set(range(len(model.bodies))) - {j.child for j in joints})
+            order = []
+            while pending:
+                level = sorted(k for k in pending if joints[k].parent in ready)
+                if not level:
+                    raise ValueError("Cyclic joint tree")
+                order.extend(level)
+                ready.update(joints[k].child for k in level)
+                pending.difference_update(level)
+            self._orders.append(gpu.tensor(np.asarray(order, dtype=np.int32)))
+            jd = batch.joint_data
+            row = slice(i, i + 1)
+            args = (self.pose[row], jd.ids, jd.frames, self._orders[-1], self.qpos[row],
+                    self.qvel[row], self.velocity[row], self.angular[row], self.rdot[row])
+            calls.append(gpu.BoundLaunch(kernels.reset_joints, *(x.as_cute() for x in args)))
+            if self.positions.shape[1]:
+                # Model.load may leave vertex_body on the host. The world already
+                # owns its device copy for the lifetime of this captured graph.
+                world = batch.worlds[0]
+                start = int(world.header[Field.vertex_body]) + model.soft_vertex_count
+                owners = world.integers[start:start + self.positions.shape[1]]
+                args = (self.pose[row], self.velocity[row], self.rdot[row], batch.rigid_data.points,
+                        owners, self.positions[row], self.speeds[row])
+                calls.append(gpu.BoundLaunch(kernels.reset_surface, *(x.as_cute() for x in args)))
+        graph = gpu.Graph()
+        with graph.capture():
+            for call in calls:
+                call()
+        self._projection = graph
+
+    def commit_joints(self):
+        """Expand staged joint coordinates and root COM pose/world twist before commit."""
+        self.run._check_current()
+        if self._projection is None:
+            self._bind_projection()
+        self._projection.replay()
+        self.commit()
+
+    def _apply(self, table, mask):
+        code = _kernel()(table.data_ptr(), len(table), mask.data_ptr(),
+                         mask.element_size(), gpu.current_stream().cuda_stream)
+        if code:
+            raise RuntimeError(f"CUDA articulation reset failed ({code})")
+
+    def restore_defaults(self, mask):
+        self._apply(self.defaults, mask)
+
+    def commit(self):
+        """Submit the staged state on the current stream using the full boolean mask."""
+        self.run.reset(mask=self.mask)
+        self._apply(self.table, self.mask)

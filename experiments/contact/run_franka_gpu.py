@@ -419,7 +419,7 @@ def run_replanned(out, model, meta, reference, sim, trajectory, finger_preload_n
         (out / "report.json").write_text(json.dumps(report, indent=2))
 
 
-def benchmark_fold(out, worlds, execution, joint_solver, *, inner=10, audit_contact_queues=False, outer_speed=None, inner_rtol=None, pcg_radius=0):
+def benchmark_fold(out, worlds, execution, joint_solver, *, inner=10, audit_contact_queues=False, outer_speed=None, inner_rtol=None, pcg_radius=0, joint_io=False):
     from functools import lru_cache
     from maximal_scalar.supported_grasp import TiltedGrasp
     from enjade.model.trajectory import IndependentJointTrajectories
@@ -430,7 +430,7 @@ def benchmark_fold(out, worlds, execution, joint_solver, *, inner=10, audit_cont
         worlds=worlds, execution=execution, joint_solver=joint_solver, point_dat=True, hybrid_dat_coordinates="unit",
         inner=inner, pcg_radius=pcg_radius, audit_contact_queues=audit_contact_queues, outer_speed=outer_speed, inner_rtol=inner_rtol,
         cloth_only_fb_offset=True, record_dat_stats=True)
-    meta.update(folds=1, frames=600, start_frame=0, duration=600 * sim.dt,
+    meta.update(joint_io=joint_io, folds=1, frames=600, start_frame=0, duration=600 * sim.dt,
                 outer=sim.sweeps, inner=sim.pcg_options.inner,
                 finger_preload_n=2., worlds=worlds, execution=execution,
                 controller_mode="timed_tilted_grasp")
@@ -444,7 +444,8 @@ def benchmark_fold(out, worlds, execution, joint_solver, *, inner=10, audit_cont
     fingers = [meta["joint_names"].index(f"panda_finger_joint{i}") for i in (1, 2)]
     for control in controls:
         control.set_joint_preload(fingers, .025, .0003, -2.)
-    run = sim.capture_run(controller=IndependentJointTrajectories(controls), record=600)
+    run = sim.capture_run(controller=IndependentJointTrajectories(controls), record=600,
+                          joint_io="position" if joint_io else None)
     # All controllers observe the same completed launch and device error.
     read_status = lru_cache(maxsize=1)(run.result)
     generators = []
@@ -478,6 +479,16 @@ def benchmark_fold(out, worlds, execution, joint_solver, *, inner=10, audit_cont
     result.write_text(json.dumps(report,indent=2))
     if status["error"] or status["completed"] != 600:
         raise RuntimeError(status)
+    if joint_io:
+        io = run.joint_io
+        if io is None:
+            raise RuntimeError("Requested hybrid joint buffers were not captured")
+        for i, w in enumerate(sim.worlds):
+            state = w.joint_state.numpy()
+            np.testing.assert_array_equal(io.qpos[i].numpy(), state[:, 0])
+            np.testing.assert_array_equal(io.qvel[i].numpy(), state[:, 2])
+            np.testing.assert_array_equal(io.action[i].numpy(), w.joint_control.numpy()[:, 0])
+        (out / "joint_io.json").write_text(json.dumps(dict(mode="position", shape=io.action.shape)))
     transport = []
     for i, record in enumerate(run.records):
         path = out/str(i)

@@ -9,7 +9,7 @@ import cutlass
 from cutlass import cute
 from cutlass.runtime import make_fake_stream
 
-from enjade.aot.declarations import kernel_exports, variants
+from enjade.aot.declarations import batched_kernel, kernel_exports, variants
 from enjade.common.fields import Field
 from enjade.common.views import view
 from enjade.contact.contact_area import _finish_point
@@ -65,18 +65,16 @@ def update_point(mode: cutlass.Constexpr, v, w, diagnostic: cute.Tensor, integra
                 )
                 integration_factors[w, v] = min(cutlass.Float32(integration_factors[w, v]), cutlass.Float32(fraction[0]))
     if mode == TransitionPhase.TRIAL.value:
-        # Every block sees the same completed PCG diagnostics.
-        # Do not rely on one block's status write to gate others.
-        valid = (
-            valid
-            and cutlass.Int32(diagnostic[w, 0]) == 0
-            and cutlass.Int32(diagnostic[w, 1]) == 0
-            and cutlass.Int32(diagnostic[w, 2]) == 0
+        # BSR prefix marks the diagnostic on an already rejected step to
+        # suppress the solve. Do not report that guard as a second PCG failure.
+        failed = (
+            cutlass.Int32(diagnostic[w, 0]) != 0
+            or cutlass.Int32(diagnostic[w, 1]) != 0
+            or cutlass.Int32(diagnostic[w, 2]) != 0
         )
-        if v == 0 and (
-            cutlass.Int32(diagnostic[w, 0]) != 0 or cutlass.Int32(diagnostic[w, 1]) != 0 or cutlass.Int32(diagnostic[w, 2]) != 0
-        ):
+        if v == 0 and valid and failed:
             cute.arch.atomic_or(integration_status.iterator + (w) * cute.get(integration_status.stride, mode=[0]) + (2) * cute.get(integration_status.stride, mode=[1]), cutlass.Int32(16))
+        valid = valid and not failed
     packed = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
     for k in cutlass.range_constexpr(3):
         value = cutlass.Float32(integration_positions[w, v, k])
@@ -326,8 +324,72 @@ def outer_finish(
     )
 
 
+@cute.kernel
+def _analytic_refresh(
+    cached: cutlass.Constexpr,
+    diagnostic: cute.Tensor,
+    integration_aligned: cute.Tensor,
+    integration_anchor: cute.Tensor,
+    integration_displacement: cute.Tensor,
+    integration_factors: cute.Tensor,
+    integration_integers: cute.Tensor,
+    integration_positions: cute.Tensor,
+    integration_scalars: cute.Tensor,
+    integration_status: cute.Tensor,
+    integration_target: cute.Tensor,
+    integration_trial: cute.Tensor,
+    integration_velocity: cute.Tensor,
+    plane_table: cute.Tensor,
+    active: cute.Tensor,
+    arg_assembly_data_contact_ends: cute.Tensor,
+    arg_history_control: cute.Tensor,
+    arg_plane_data_counts: cute.Tensor,
+    arg_search_data_control: Optional[cute.Tensor],
+    local_n: cutlass.Int32, local_capacity: cutlass.Int32, handle: cutlass.Int64,
+):
+    from enjade.aot.backend import set_conditional
+    from enjade.contact.dat_refine import _clear_contact_slot
+
+    # One independent graph per world. Decide before any lane resets the
+    # history. A reset needs initial columns and old contacts need retirement.
+    w = cute.arch.block_idx()[0]
+    lane = cute.arch.thread_idx()[0]
+    full = cutlass.Boolean(False)
+    if cutlass.const_expr(cached):
+        full = integration_status[w, 0] != 0 or arg_history_control[w, 0] == 0 or arg_history_control[w, 1] != 0
+        cute.arch.sync_threads()
+    if not full:
+        for v in cutlass.range(lane, local_n + 1, 128):
+            _clear_contact_slot(w, v, arg_assembly_data_contact_ends, arg_history_control, integration_integers, integration_status, arg_plane_data_counts, local_n, local_capacity)
+            if v < local_n:
+                update_point(
+                    TransitionPhase.TRIAL_BIND.value, v, w, diagnostic, integration_aligned,
+                    integration_anchor, integration_displacement, integration_factors,
+                    integration_integers, integration_positions, integration_scalars,
+                    integration_status, integration_target, integration_trial,
+                    integration_velocity, plane_table,
+                )
+        # This branch owns the normal PCG diagnostic reset. History
+        # initialization still depends on the residual forwarding option.
+        # Stable BSR rows need only the prefix's active-list reset and
+        # error guard. Later rigid loads report errors into diagnostic.
+        cute.arch.sync_threads()
+        if lane < 3:
+            diagnostic[w, lane] = cutlass.Int32(lane == 0 and integration_status[w, 2] != 0)
+        if lane == 0:
+            active[0] = 0
+    if cutlass.const_expr(cached):
+        assert arg_search_data_control is not None
+        if lane == 0:
+            route = cutlass.Int32(full) * (1 + arg_search_data_control[w, 6])
+            set_conditional(cutlass.Uint64(handle), cutlass.Uint32(route))
+
+
+analytic_refresh = batched_kernel(_analytic_refresh, "integration_integers", (False,), (True,), tile=None, threads=128)
+
+
 def aot_exports():
-    return kernel_exports("solver_dual_state", dual_state, dual_transition, parallel_transition, outer_finish)
+    return kernel_exports("solver_dual_state", dual_state, dual_transition, parallel_transition, outer_finish, analytic_refresh)
 
 
 def aot_arguments(function, choices):
@@ -335,11 +397,17 @@ def aot_arguments(function, choices):
     from typing import get_args
 
     layouts = {'diagnostic': (2, 'i'), 'integration_aligned': (3, 'f'), 'integration_anchor': (3, 'f'), 'integration_displacement': (3, 'f'), 'integration_factors': (2, 'f'), 'integration_integers': (2, 'i'), 'integration_positions': (3, 'f'), 'integration_scalars': (2, 'f'), 'integration_status': (2, 'i'), 'integration_target': (3, 'f'), 'integration_trial': (3, 'f'), 'integration_velocity': (3, 'f'), 'plane_table': (3, 'f'), 'body_transition_assembly_displacement': (3, 'f'), 'body_transition_data_anchor': (3, 'f'), 'body_transition_data_committed': (3, 'f'), 'body_transition_data_curve': (3, 'f'), 'body_transition_data_factor': (2, 'f'), 'body_transition_data_force': (3, 'f'), 'body_transition_data_inertia': (3, 'f'), 'body_transition_data_mode': (1, 'i'), 'body_transition_data_motion': (3, 'f'), 'body_transition_data_params': (3, 'f'), 'body_transition_data_points': (3, 'f'), 'body_transition_data_prior': (3, 'f'), 'body_transition_data_rdot': (4, 'f'), 'body_transition_data_target': (3, 'f'), 'body_transition_data_trial': (3, 'f'), 'body_transition_data_velocity': (3, 'f'), 'integration_gravity': (2, 'f'), 'body_transition_data_basis': (4, 'f'), 'body_transition_data_parameters': (3, 'f'), 'arg_complete_cursor': (2, 'i'), 'arg_complete_degrees': (2, 'i'), 'arg_complete_local_error': (1, 'i'), 'arg_complete_plane_active': (3, 'i'), 'arg_complete_plane_counts': (1, 'i'), 'arg_complete_plane_depth': (3, 'f'), 'arg_complete_plane_previous_normals': (3, 'f'), 'arg_complete_plane_recovered': (4, 'f'), 'arg_complete_plane_state': (4, 'f'), 'arg_complete_plane_table': (3, 'f'), 'arg_contact_history_control': (2, 'i'), 'arg_contact_history_data': (3, 'f'), 'arg_contact_history_ids': (3, 'i'), 'arg_contact_history_previous': (2, 'i'), 'arg_contact_history_rows': (2, 'i'), 'arg_contact_history_state': (3, 'f'), 'arg_contact_history_weights': (3, 'f'), 'arg_contact_inputs': (3, 'f'), 'arg_integration_displacement': (3, 'f'), 'arg_integration_factors': (2, 'f'), 'arg_integration_integers': (2, 'i'), 'arg_integration_positions': (3, 'f'), 'arg_integration_scalars': (2, 'f'), 'arg_integration_settings': (2, 'f'), 'arg_integration_status': (2, 'i'), 'arg_body_pose': (3, 'f'), 'arg_body_prior': (3, 'f')}
+    if function is analytic_refresh:
+        from enjade.contact.views import contact_layout
+        layouts["active"] = (1, "i")
+        for name in function.arguments._fields:
+            if name.startswith("arg_"):
+                layouts[name] = contact_layout(name)
     values = list(choices)
     for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
         annotation = parameter.annotation
         if type(None) in get_args(annotation):
-            if function is outer_finish:
+            if function in (outer_finish, analytic_refresh):
                 needed = choices[0]
             else:
                 needed = choices[1] == (12 if name in ("body_transition_data_parameters", "body_transition_data_basis") else 6)
@@ -356,6 +424,8 @@ def aot_arguments(function, choices):
             ))
         elif annotation is cuda.CUstream:
             values.append(make_fake_stream())
+        elif annotation is cutlass.Int64:
+            values.append(cutlass.Int64(0))
         elif annotation is cutlass.Int32:
             values.append(cutlass.Int32(0))
         else:

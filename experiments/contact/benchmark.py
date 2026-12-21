@@ -63,15 +63,17 @@ def signature(path, row):
     return digest.hexdigest(), hashlib.sha256(json.dumps(stats, sort_keys=True).encode()).hexdigest()
 
 
-def mesh_cases(out, reference_dir):
+def mesh_cases(out, reference_dir, joint_io):
     args = ["--compare", reference_dir] if reference_dir else []
+    if joint_io:
+        args.append("--joint-io")
     replay("throughput.py", out / "mesh", *args)
     with (out / "mesh/summary.csv").open() as f:
         for row in csv.DictReader(f):
             yield out / "mesh" / row["id"], row
 
 
-def g1_cases(out, previous):
+def g1_cases(out, previous, joint_io):
     if hashlib.sha256(G1.read_bytes()).hexdigest() != G1_SHA:
         raise ValueError(f"Changed G1 input: {G1}")
     for window, n in G1_WINDOWS:
@@ -81,7 +83,7 @@ def g1_cases(out, previous):
         replay("maximal_scalar/shared_scenes.py", path, "g1", "--production-impact", G1,
                "--impact-no-linesearch", "--outer", "5", "--inner", "10", "--worlds", str(n),
                "--inner-rtol", "1e-4", "--outer-speed", ".01", "--g1-primitive-motion",
-               "--g1-window", window, "--check-replicas")
+               "--g1-window", window, "--check-replicas", *(["--joint-io"] if joint_io else []))
         execution = read(path / "execution.json")
         status = read(path / "status.json")
         clocks = status.get("worlds", [status])
@@ -134,6 +136,8 @@ def check_results(summary, expected, max_regression):
 
 def main():
     parser = argparse.ArgumentParser(prog="./benchmark", description=__doc__)
+    parser.add_argument("--joint-io", action=argparse.BooleanOptionalAction, default=True,
+                        help="Use hybrid joint buffers on articulated cases (default on)")
     parser.add_argument("--suite", choices=("all", "mesh", "g1"), default="all",
                         help="17 cloth/Franka cases, 8 G1 cases or both (default)")
     parser.add_argument("--output", type=Path, help="New directory (default results/benchmark-<time>-<id>)")
@@ -185,7 +189,7 @@ def main():
         out = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("benchmark-%Y%m%d-%H%M%S-"),
                                     dir=ROOT / "results"))
     print(f"Results: {out}")
-    info = dict(suite=args.suite, python=sys.executable, max_regression=args.max_regression,
+    info = dict(suite=args.suite, joint_io=args.joint_io, python=sys.executable, max_regression=args.max_regression,
                 compare=str(previous) if previous else None,
                 started=datetime.now().astimezone().isoformat())
     (out / "run.json").write_text(json.dumps(info, indent=2) + "\n")
@@ -193,9 +197,9 @@ def main():
     checks = ["trajectory", "diagnostics"]
     suites = []
     if args.suite != "g1":
-        suites.append(mesh_cases(out, mesh_reference))
+        suites.append(mesh_cases(out, mesh_reference, args.joint_io))
     if args.suite != "mesh":
-        suites.append(g1_cases(out, previous))
+        suites.append(g1_cases(out, previous, args.joint_io))
     with (out / "summary.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fields + ["reference_fps", "change_pct", "matches"] + checks)
         writer.writeheader()

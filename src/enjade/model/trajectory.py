@@ -63,7 +63,7 @@ class JointTrajectory:
     def bind(self, simulation, clock):
         return self._bind_batches(simulation, clock, simulation.runtime_batches)
 
-    def _bind_batches(self, simulation, clock, batches):
+    def _bind_batches(self, simulation, clock, batches, *, action=None):
         self.stages = []
         for batch in batches:
             body = batch.rigid_data
@@ -100,6 +100,7 @@ class JointTrajectory:
                     clock,
                     masses,
                     gravity,
+                    action=action,
                 )
             )
 
@@ -123,8 +124,8 @@ class RecordedJointTrajectory(JointTrajectory):
             raise ValueError("Preload requires finite parameters and distinct start and end targets")
         self._preload = (gpu.tensor(indices.astype(np.int32)), gpu.tensor(ramps), bool(shared_opening))
 
-    def _bind_batches(self, simulation, clock, batches):
-        stages = super()._bind_batches(simulation, clock, batches)
+    def _bind_batches(self, simulation, clock, batches, *, action=None):
+        stages = super()._bind_batches(simulation, clock, batches, action=action)
         preload = getattr(self, "_preload", None)
         if preload is None:
             return stages
@@ -141,11 +142,15 @@ class IndependentJointTrajectories:
     def __init__(self, trajectories):
         self.trajectories = tuple(trajectories)
 
-    def bind_world(self, simulation, index, clock):
+    def bind_world(self, simulation, index, clock, *, action=None):
         batches = simulation.runtime_batches
         if len(batches) != len(self.trajectories) or batches[index].size != 1:
             raise ValueError("Expected one joint trajectory per independent world")
-        return self.trajectories[index]._bind_batches(simulation, clock, (batches[index],))
+        if action is None:
+            return self.trajectories[index]._bind_batches(simulation, clock, (batches[index],))
+        if not isinstance(self.trajectories[index], RecordedJointTrajectory):
+            raise ValueError("joint_io requires recorded joint trajectories")
+        return self.trajectories[index]._bind_batches(simulation, clock, (batches[index],), action=action)
 
     def bind(self, simulation, clock):
         batches = simulation.runtime_batches
@@ -257,6 +262,7 @@ class JointControlAlgo(ControlAlgo):
         clock=None,
         masses=None,
         gravity=None,
+        action=None,
     ):
         if trajectory is None:
             return
@@ -290,6 +296,25 @@ class JointControlAlgo(ControlAlgo):
 
         sampled = trajectory.sampled
         compensate = trajectory.gravity_compensation
+        if action is not None:
+            if not sampled:
+                raise ValueError("joint_io requires sampled trajectories")
+            publish = native.recorded_drive_io(compensate, body_dofs)
+
+            def publish_call():
+                gravity_args = (
+                    self.descendants.as_cute(1), self.masses.as_cute(1), self.gravity.as_cute(1),
+                ) if compensate else (None, None, None)
+                publish(
+                    self.committed.as_cute(2), self.joint_ids.as_cute(1),
+                    self.joint_frames.as_cute(3), self.joint_control.as_cute(2),
+                    self.status.as_cute(1), self.clock.as_cute(0), self.targets.as_cute(1),
+                    *gravity_args, action.as_cute(1), trajectory.update_velocity, dt,
+                    gpu.current_stream().native_handle,
+                )
+
+            self.call = publish_call
+            return
         drive = native.joint_drive(compensate, sampled, body_dofs)
 
         def call():

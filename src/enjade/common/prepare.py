@@ -207,6 +207,9 @@ class InitializationAlgo:
             values.extend(
                 (body.points, body.triangles, body.collision_surface, body.translation)
             )
+            if body.primitives and model.contact.self_contact:
+                # Initial primitive validation depends on orientation as well as position.
+                values.append(body.quaternion)
             for shape in (*body.primitives, *body.convex_parts):
                 if isinstance(shape, Primitive):
                     shapes.append(shape.kind)

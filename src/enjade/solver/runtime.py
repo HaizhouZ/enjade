@@ -556,14 +556,17 @@ class Simulation(BindingOwner):
             "physical_time": self.time,
         }
 
-    def capture_run(self, *, controller=None, record=0):
+    def capture_run(self, *, controller=None, record=0, joint_io=None):
         """Capture the device loop with the clock required by the controller.
 
         Concurrent worlds with no controller or bind_world use independent
         clocks. launch accepts a common count or a vector of window lengths.
         Serial execution and bind-only controllers share one frame clock.
+        For homogeneous robots, joint_io="position" or "effort" exposes contiguous
+        run.joint_io.qpos, qvel and writable action via DLPack. Configure gains
+        before capture. Reset restores captured controls. Rebind after rebuilding.
         """
-        return DeviceRunAlgo(self, controller=controller, record=record)
+        return DeviceRunAlgo(self, controller=controller, record=record, joint_io=joint_io)
 
     @ordered
     def execution_report(self):

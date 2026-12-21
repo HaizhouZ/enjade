@@ -211,3 +211,59 @@ def test_sync_reset_must_include_all_failed_worlds(monkeypatch):
     sim.reset(mask=gpu.tensor([0, 1, 0], dtype=gpu.uint8))
     assert not sim.failed
     sim.step()
+
+
+@pytest.mark.parametrize("mode,column", [("position", 0), ("effort", 2)])
+def test_joint_buffers_match_aos_and_survive_mask_reset(mode, column):
+    path = Path(__file__).resolve().parents[1] / "experiments/robot/fixtures/arm.urdf"
+    scene = SceneCfg(robot=URDFCfg(path=path))
+    a, c = (Simulation(scene, num_envs=2) for _ in range(2))
+    for sim in (a, c):
+        sim.set_joint_control("shoulder", kp=20 if column == 0 else 0, kd=1 if column == 0 else 0)
+    ref = a.capture_run()
+    run = c.capture_run(joint_io=mode)
+    buf = run.joint_io
+    outputs = (buf.qpos, buf.qvel, buf.action)
+    pointers = [t.data_ptr() for t in outputs]
+    assert all(t.is_contiguous() and t.shape == (2, 2) for t in outputs)
+    before = buf.planes.numpy()
+    for scale in (1., -1., .5):
+        commands = np.array([[-.1, .02], [.1, -.02]], np.float32) * scale
+        buf.action.copy_(commands)
+        for i, w in enumerate(a.worlds):
+            w.joint_control[:, column].copy_(gpu.tensor(commands[i]))
+        assert ref.launch(4).result()["error"] == run.launch(4).result()["error"] == 0
+        for i, (wa, wc) in enumerate(zip(a.worlds, c.worlds, strict=True)):
+            np.testing.assert_array_equal(wa.joint_state.numpy(), wc.joint_state.numpy())
+            np.testing.assert_array_equal(wa.body_pose.numpy(), wc.body_pose.numpy())
+            np.testing.assert_array_equal(wa.joint_control.numpy(), wc.joint_control.numpy())
+            np.testing.assert_array_equal(buf.qpos[i].numpy(), wa.joint_state.numpy()[:, 0])
+            np.testing.assert_array_equal(buf.qvel[i].numpy(), wa.joint_state.numpy()[:, 2])
+    after = buf.planes.numpy()
+    run.reset_mask.copy_(np.array([True, False]))
+    assert clocks(run.reset(mask=run.reset_mask)) == [0, 12]
+    assert pointers == [t.data_ptr() for t in outputs]
+    np.testing.assert_array_equal(buf.planes.numpy()[:, 0], before[:, 0])
+    np.testing.assert_array_equal(buf.planes.numpy()[:, 1], after[:, 1])
+    assert run.launch(1).result()["error"] == 0
+
+
+def test_recorded_controller_publishes_action_and_resets_capture_defaults():
+    from enjade.model.trajectory import IndependentJointTrajectories, RecordedJointTrajectory
+
+    path = Path(__file__).resolve().parents[1] / "experiments/robot/fixtures/arm.urdf"
+    sim = Simulation(SceneCfg(robot=URDFCfg(path=path)), num_envs=2)
+    sim.set_joint_control("shoulder", target=.05, kp=20., kd=1.)
+    targets = np.array([[0., 0.], [.2, .01], [.3, .02]], dtype=np.float32)
+    controller = IndependentJointTrajectories(
+        [RecordedJointTrajectory(targets), RecordedJointTrajectory(-targets)]
+    )
+    run = sim.capture_run(controller=controller, record=2, joint_io="position")
+    assert clocks(run.launch(2)) == [2, 2]
+    np.testing.assert_array_equal(run.joint_io.action.numpy(), [targets[2], -targets[2]])
+    for i, rec in enumerate(run.records):
+        np.testing.assert_array_equal(rec.controls.numpy()[1:, :, 0], (1 - 2 * i) * targets[1:])
+    assert clocks(run.reset([0])) == [0, 2]
+    np.testing.assert_array_equal(run.joint_io.action.numpy()[0], np.array([.05, 0.], dtype=np.float32))
+    np.testing.assert_array_equal(run.records[0].controls[0].numpy(), sim.worlds[0].joint_control.numpy())
+    np.testing.assert_array_equal(run.joint_io.action.numpy()[1], -targets[2])

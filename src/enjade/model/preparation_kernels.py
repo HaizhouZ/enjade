@@ -385,8 +385,13 @@ def _pack_vertices(
 ):
     index = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     if index < cute.size(Mask, mode=[0]):
+        # Keep the active prefix in query order. Fill the unused tail from
+        # the back so the guard can visit every vertex exactly once.
+        active = cutlass.Int32(Prefix[index])
         if cutlass.Int32(Mask[index]) != 0:
-            Vertices[cutlass.Int32(Prefix[index]) - 1] = index
+            Vertices[active - 1] = index
+        else:
+            Vertices[cute.size(Mask, mode=[0]) - 1 - index + active] = index
         if index == cute.size(Mask, mode=[0]) - 1:
             Meta[slot] = cutlass.Int32(Prefix[index])
 

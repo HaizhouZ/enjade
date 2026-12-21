@@ -333,6 +333,7 @@ class Model:
         self.name = name
         self.length_unit = length_unit
         self._body_aliases = {}
+        self.link_frames: dict[str, tuple[float, ...]] = {}
         self._object_ranges = {}
         self.bodies = [] if bodies is None else bodies
         self.joints = [] if joints is None else joints
@@ -407,7 +408,7 @@ class Model:
     @property
     def soft_vertex_count(self):
         """Number of vertices excluding rigid surfaces."""
-        return len(self.rest) - sum(len(b.points) for b in self.bodies)
+        return len(self.rest) - sum(b.slot_count for b in self.bodies)
 
     @property
     def surface_triangles(self):
@@ -586,7 +587,13 @@ class Model:
                         (shape_id, sample) for sample in range(shape.plane_samples())
                     )
                     shape_id += 1
-                n = len(body.points)
+                n = body.slot_count
+                if body.analytic_only:
+                    # Dense analytic slots already have primitive/sample order.
+                    plane[start : start + n].copy_(tensor(samples, gpu.int32))
+                    proxies.append(tensor(np.asarray(first, np.int32) + start, gpu.int32))
+                    start += n
+                    continue
                 mask = gpu.ones(n, dtype=gpu.int32)
                 tri = tensor(body.collision_surface, gpu.int32)
                 routes = gpu.empty(len(samples), dtype=gpu.int32)
@@ -602,7 +609,7 @@ class Model:
                     cuda.CUstream(gpu.current_stream().cuda_stream),
                 )
                 proxies.append(gather(routes, tensor(first, gpu.int32)))
-            start += len(body.points)
+            start += body.slot_count
         return (
             concatenate(proxies) if proxies else gpu.empty(0, dtype=gpu.int32)
         ), plane
@@ -630,7 +637,7 @@ class Model:
         start = soft
         for body in self.bodies:
             pieces.append(offset_indices(body.collision_surface, start))
-            start += len(body.points)
+            start += body.slot_count
         proxies, _ = self.geometry_routes()
         proxy_faces = gpu.empty((len(proxies), 3), dtype=gpu.int32)
         programs().model.preparation.proxy_faces(proxies.as_cute(0), proxy_faces.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream))
@@ -835,33 +842,11 @@ class Model:
             if joints is not None:
                 result.validate()
             return result
-        offset = len(self.rest)
         from enjade.common import runtime as gpu
-        from enjade.model.mesh import (
-            concatenate,
-            offset_indices,
-            rigid_edges,
-            tensor,
-        )
+        from enjade.model.mesh import concatenate, tensor
 
-        points = [tensor(self.rest, gpu.float32)]
-        triangles = [self.data.tri_indices]
-        edges = [self.data.edge_indices]
-        owners = [gpu.full(offset, -1, dtype=gpu.int32)]
-        for body_id, body in enumerate(result.bodies):
-            if body.primitives or body.convex_parts:
-                body.prepare_geometry()
-            body.validate()
-            points.append(body.device_points())
-            triangles.append(offset_indices(body.triangles, offset))
-            edges.append(rigid_edges(body.triangles, offset))
-            owners.append(gpu.full(len(body.points), body_id, dtype=gpu.int32))
-            offset += len(body.points)
-        result.rest = concatenate(points)
-        result.data.surface_tri_indices = concatenate(triangles)
-        result.data.surface_edge_indices = concatenate(edges)
-        result.data.vertex_body = concatenate(owners)
-        count = offset - len(self.rest)
+        result._pack_body_geometry(len(self.rest))
+        count = len(result.rest) - len(self.rest)
         result.data.collision_thickness = concatenate([tensor(result.data.collision_thickness), gpu.zeros(count)])
         result.data.particle_mass = concatenate(
             [tensor(result.data.particle_mass), gpu.zeros(count, dtype=gpu.float32)]
@@ -871,6 +856,34 @@ class Model:
         )
         result.validate()
         return result
+
+    def _pack_body_geometry(self, soft):
+        offset = soft
+        from enjade.common import runtime as gpu
+        from enjade.model.mesh import (
+            concatenate,
+            offset_indices,
+            rigid_edges,
+            tensor,
+        )
+
+        points = [tensor(self.rest[:soft], gpu.float32)]
+        triangles = [self.data.tri_indices]
+        edges = [self.data.edge_indices]
+        owners = [gpu.full(offset, -1, dtype=gpu.int32)]
+        for body_id, body in enumerate(self.bodies):
+            if body.primitives or body.convex_parts:
+                body.prepare_geometry()
+            body.validate()
+            points.append(body.device_points())
+            triangles.append(offset_indices(body.triangles, offset))
+            edges.append(rigid_edges(body.triangles, offset))
+            owners.append(gpu.full(body.slot_count, body_id, dtype=gpu.int32))
+            offset += body.slot_count
+        self.rest = concatenate(points)
+        self.data.surface_tri_indices = concatenate(triangles)
+        self.data.surface_edge_indices = concatenate(edges)
+        self.data.vertex_body = concatenate(owners)
 
     def with_joints(self, joints):
         """Attach joints to the existing body list without changing geometry."""
@@ -891,6 +904,10 @@ class Model:
         result = self.clone()
         result.length_unit = unit
         scale = result.units_per_meter / self.units_per_meter
+        result.link_frames = {
+            name: tuple(v * scale for v in frame[:3]) + frame[3:]
+            for name, frame in self.link_frames.items()
+        }
         from enjade.model.mesh import scale as scale_array
         from enjade.model.mesh import scale_planes
 
@@ -1042,7 +1059,7 @@ class Model:
             raise ValueError("Invalid particle_flags shape")
         ranges = [self.soft_vertex_count]
         for body in self.bodies:
-            ranges.append(ranges[-1] + len(body.points))
+            ranges.append(ranges[-1] + body.slot_count)
         expected = tensor(self.rest, gpu.float32)
         if self.bodies:
             expected = concatenate(
@@ -1102,7 +1119,7 @@ class Model:
                     dict(
                         name=self.name,
                         contact=asdict(self.contact),
-                        body_aliases=self._body_aliases,
+                        body_aliases=self._body_aliases, link_frames=self.link_frames,
                         object_ranges=self._object_ranges,
                         length_unit=self.length_unit,
                         bodies=[body.to_dict() for body in self.bodies],
@@ -1116,6 +1133,25 @@ class Model:
                 if v is not None
             },
         )
+
+    def _compact_legacy_surfaces(self):
+        data = self.data
+        soft = len(self.rest) - sum(len(b.points) for b in self.bodies)
+        if soft < 0:
+            raise ValueError("Invalid legacy rigid surface ranges")
+        keep = list(range(soft))
+        start = soft
+        for body in self.bodies:
+            if body.slot_count > len(body.points):
+                raise ValueError("Missing legacy contact slots")
+            keep.extend(range(start, start + body.slot_count))
+            start += len(body.points)
+        self._pack_body_geometry(soft)
+        for name in ("particle_mass", "particle_flags", "collision_thickness",
+                     "collision_vertex_mask", "dat_group"):
+            value = getattr(data, name)
+            if value is not None:
+                setattr(data, name, value[keep])
 
     @classmethod
     def load(cls, path):
@@ -1168,7 +1204,13 @@ class Model:
                 if "joints" in meta
                 else [],
             )
+        # Legacy rigid snapshots stored a tessellation even when every
+        # contact used a primitive. The old route allocator took the first
+        # plane_samples slots of each such body, in primitive order.
+        if any(b.analytic_only and len(b.points) for b in model.bodies):
+            model._compact_legacy_surfaces()
         model._body_aliases = meta.get("body_aliases", {})
+        model.link_frames = {k: tuple(v) for k, v in meta.get("link_frames", {}).items()}
         model._object_ranges = meta.get("object_ranges", {})
         model.validate()
         return model

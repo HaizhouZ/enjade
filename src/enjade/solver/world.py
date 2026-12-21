@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from enjade.model.rigid_data import RigidBodyStateData
     from enjade.model.scene import Model
 
-    from ._schedule.search import MeshSearch
+    from ._schedule.search import MeshSearch, PageCache
     from .runtime import Simulation
 
 
@@ -148,7 +148,9 @@ class World(
     cursor: gpu.Tensor
     trees: list[tuple]
     tree_specs: list[tuple]
+    analytic_refresh: bool = False
     contact_grid: int | None = None
+    contact_cache: PageCache | None = None
     contact_schedule: MeshSearch | None = None
     contact_history: ContactHistoryData[gpu.Tensor] | None
     plane_history: PlaneHistoryData | None
@@ -245,7 +247,47 @@ class World(
                 metadata[:1]
             )
         floats = concatenate(floats)
+        if model.contact.self_contact and model.analytic_collision:
+            self._validate_initial_overlaps(ints, floats)
         return ints, floats, header, contact_sites
+
+    def _validate_initial_overlaps(self, integers, scalars):
+        """Run once per shared input template, before capturing any solver work."""
+        from enjade.model.primitive import PrimitiveKind
+
+        bodies = self.model.bodies
+        kinds = (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE)
+        if sum(any(p.kind in kinds for p in b.primitives) for b in bodies) < 2:
+            return
+        # Shape IDs include convex parts even though this check only uses round shapes.
+        owners = [(i, j) for i, b in enumerate(bodies)
+                  for j in range(len(b.primitives) + len(b.convex_parts))]
+        poses = gpu.tensor([[np.r_[b.translation, b.quaternion] for b in bodies]], dtype=gpu.float32)
+        # Row zero counts all hits. Limit host readback to 16 examples.
+        hits = gpu.zeros((17, 3), dtype=gpu.int32)
+        programs().contact.preparation.initial_overlaps(
+            len(owners), integers.as_cute(), scalars.as_cute(), poses.as_cute(), hits.as_cute(),
+            gpu.current_stream().native_handle,
+        )
+        rows = hits.numpy()
+        count = int(rows[0, 0])
+        if not count:
+            return
+
+        def label(shape):
+            body, local = owners[shape]
+            return f"{bodies[body].name or 'body'}[{body}] primitive {local}"
+
+        details = []
+        for a, b, bits in sorted(rows[1:count + 1].tolist()):
+            depth = float(np.int32(bits).view(np.float32)) * 1000 / self.model.units_per_meter
+            details.append(f"{label(a)} vs {label(b)}: {depth:.6g} mm")
+        if count > len(details):
+            details.append(f"and {count - len(details)} more")
+        raise ValueError(
+            f"Initial sphere/capsule penetration in {count} pair(s): " + "; ".join(details)
+            + ". Separate the shapes or set model.data.excluded_body_pairs for intentional overlaps."
+        )
 
     def _pack_topology(self, header, integers, tri, edge, tri_offsets, tri_inc, component, mask, vertices):
         model = self.model
@@ -664,8 +706,38 @@ class World(
         return result
 
     @ordered
-    def contact_snapshot(self: World[gpu.Tensor], *, forces_only=False):
-        """Export live rows. Forces-only snapshots omit params and slip."""
+    def contact_snapshot(self: World[gpu.Tensor], *, forces_only=False, device="cpu"):
+        """Sorted NumPy snapshot on CPU, or borrowed native slot views on CUDA.
+
+        CUDA tensors implement DLPack and as_cute(). Use rows[:control[1]]
+        with nonnegative slot IDs for mesh contacts, plane_active for planes.
+        State stores unscaled force xyz, stiffness and (mesh only) normal xyz.
+        Views change on replay and must be rebound after a rebuild.
+        """
+        if device == "cuda":
+            views = {}
+            history = self.contact_history
+            if history is not None:
+                views.update(rows=history.rows, control=history.control, keys=history.keys,
+                             ids=history.ids, weights=history.weights, state=history.state,
+                             lam=history.state[:, :3], stiffness=history.state[:, 3],
+                             normals=history.state[:, 4:7])
+                if not forces_only:
+                    views["data"] = history.data
+                if self.model.contact.reference_area > 0:
+                    views["area_weight"] = self.contact_slot_area_weight
+            plane = self.plane_history
+            if plane is not None:
+                views.update(plane_active=plane.active, plane_state=plane.state,
+                             planes=self.plane_table)
+                if not forces_only:
+                    views["plane_depth"] = plane.depth
+                if self.model.contact.reference_area > 0:
+                    start = self.header[Field.contact_area]
+                    views["plane_area"] = self.scalars[start:start + self.n]
+            return views
+        if device != "cpu":
+            raise ValueError("contact_snapshot device must be cpu or cuda")
         out: dict[str, npt.NDArray[np.number]] = {
             name: np.empty((0, width), dtype=dtype)
             for name, width, dtype in (

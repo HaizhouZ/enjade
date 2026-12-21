@@ -164,7 +164,41 @@ class BodyModel:
             np.float32
         )
 
+    @property
+    def analytic_only(self):
+        return bool(self.primitives) and not self.convex_parts and not len(self.collision_surface)
+
+    @property
+    def slot_count(self):
+        if self.analytic_only:
+            return sum(shape.plane_samples() for shape in self.primitives)
+        return len(self.points)
+
+    @property
+    def solver_coordinates(self):
+        """Local coordinates in the solver's shared plane/contact index space."""
+        from enjade.model.primitive import PrimitiveKind
+
+        if not self.analytic_only:
+            return self.points
+        # Contact locations are computed from the pose and support map. For
+        # motion bounds use the sphere center or the capsule's axis endpoints.
+        rows = []
+        for shape in self.primitives:
+            center = shape.translation
+            if shape.kind == PrimitiveKind.CAPSULE:
+                axis = shape.rotation[:, 2] * shape.size[1]
+                rows.extend((center - axis, center + axis))
+            else:
+                rows.extend([center] * shape.plane_samples())
+        return np.asarray(rows, dtype=np.float32)
+
     def prepare_geometry(self):
+        if self.analytic_only:
+            self.points = np.empty((0, 3), np.float32)
+            self.triangles = np.empty((0, 3), np.int32)
+            return
+
         from enjade.aot.dispatch import programs
         from enjade.common import prepare as device
         from enjade.common import runtime as gpu
@@ -188,7 +222,7 @@ class BodyModel:
         from enjade.common import runtime as gpu
         from enjade.model.mesh import tensor
 
-        points = tensor(self.points, gpu.float32)
+        points = tensor(self.solver_coordinates, gpu.float32)
         result = gpu.empty_like(points)
         if not len(points):
             return result

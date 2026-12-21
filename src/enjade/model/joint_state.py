@@ -47,6 +47,8 @@ class JointData(StateRecord, Generic[JointTensor], lifetime=Lifetime.SOLVER):
 
 
 class JointAlgo:
+    # Set only while capturing a run. The captured graph owns the argument addresses.
+    public_io: tuple[int, gpu.Tensor] | None = None
     data: JointData[gpu.Tensor]
     rigid: RigidBodyStateData[gpu.Tensor]
     integration: IntegrationData[gpu.Tensor]
@@ -157,12 +159,20 @@ class JointAlgo:
         else:
             pose = self.rigid.anchor
         data, state = self.data, self.integration
-        programs().model.joint.joint_state(phase.value, self.body_dofs)(
+        kernels = programs().model.joint
+        extra = ()
+        if self.public_io is not None and phase in (JointPhase.PREPARE, JointPhase.COMMIT):
+            column, row = self.public_io
+            launch = kernels.joint_state_io(column, phase.value, self.body_dofs)
+            extra = (row.as_cute(2),)
+        else:
+            launch = kernels.joint_state(phase.value, self.body_dofs)
+        launch(
             pose.as_cute(2), diagnostic.as_cute(1), data.ids.as_cute(1), data.frames.as_cute(3),
             data.params.as_cute(2), data.values.as_cute(2), state.integers.as_cute(1),
             state.scalars.as_cute(1), state.status.as_cute(1), data.error.as_cute(2),
             data.multiplier.as_cute(2), data.control.as_cute(2), data.response.as_cute(2),
-            data.partial.as_cute(2), data.cross.as_cute(3),
+            data.partial.as_cute(2), data.cross.as_cute(3), *extra,
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 

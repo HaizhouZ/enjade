@@ -35,6 +35,98 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RobotTests(unittest.TestCase):
+    def test_link_frames_and_native_views(self):
+        scene = SceneCfg(robot=URDFCfg(path=ROOT / "experiments/robot/fixtures/arm.urdf"))
+        model = scene.to_model()
+        np.testing.assert_allclose(model.link_frames["upper"], [-.1, 0, 0, 1, 0, 0, 0], atol=1e-12)
+        self.assertIn("tool", model.link_frames)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "arm.npz"
+            model.save(path)
+            restored = Model.load(path)
+        self.assertEqual(model.link_frames, restored.link_frames)
+        self.assertAlmostEqual(restored.to_length_unit("cm").link_frames["upper"][0], -10)
+        sim = Simulation(scene, cfg=SimulationCfg(dt=1 / 120, sweeps=5), num_envs=2)
+        run = sim.capture_run(joint_io="position")
+        stage = run.bind_articulation_reset()
+        self.assertIs(stage, run.bind_articulation_reset())
+        self.assertEqual(tuple(stage.pose.shape), (2, 2, 7))
+        with self.assertRaises(ValueError):
+            run.bind_contact_wrench([0, 2])
+        query = run.bind_contact_wrench([0, 1])
+        query.origins.zero_()
+        query.refresh()
+        np.testing.assert_array_equal(query.wrench.numpy(), 0)
+        np.testing.assert_array_equal(query.count.numpy(), 0)
+
+    def test_joint_projection_matches_urdf_and_velocity(self):
+        path = ROOT / "experiments/robot/fixtures/arm.urdf"
+        self._check_joint_projection(path, SceneCfg(robot=URDFCfg(path=path)))
+
+    def test_joint_projection_from_saved_model(self):
+        path = ROOT / "experiments/robot/fixtures/arm.urdf"
+        scene = SceneCfg(robot=URDFCfg(path=path))
+        with tempfile.TemporaryDirectory() as d:
+            compiled = Path(d) / "arm.npz"
+            scene.to_model().save(compiled)
+            model = Model.load(compiled)
+        self._check_joint_projection(path, model)
+
+    def _check_joint_projection(self, path, source):
+        sim = Simulation(source, cfg=SimulationCfg(dt=1 / 120, sweeps=5), num_envs=2)
+        run = sim.capture_run(joint_io="position")
+        stage = run.bind_articulation_reset()
+        q = np.array([0.5, -0.2], np.float32)
+        v = np.array([0.7, 0.3], np.float32)
+        stage.mask.copy_(np.array([True, False]))
+        stage.qpos.copy_(np.stack([q, q]))
+        stage.qvel.copy_(np.stack([v, v]))
+        stage.gravity.zero_()
+        stage.mass.fill_(1.0)
+        stage.gains.zero_()
+        other = sim.worlds[1].body_pose.numpy()
+        stage.commit_joints()
+
+        def centers(values):
+            angles = dict(zip(("shoulder", "elbow"), values, strict=True))
+            model = SceneCfg(robot=URDFCfg(path=path, joint_positions=angles)).to_model()
+            return np.array([body.translation for body in model.bodies])
+
+        w = sim.worlds[0]
+        np.testing.assert_allclose(w.body_pose.numpy()[:, :3], centers(q), atol=1e-6)
+        expected = (centers(q + v * 0.001) - centers(q - v * 0.001)) / 0.002
+        np.testing.assert_allclose(w.body_velocity.numpy(), expected, atol=5e-5)
+        np.testing.assert_array_equal(sim.worlds[1].body_pose.numpy(), other)
+
+        # The existing trajectory driver and a joint reset must produce identical poses.
+        from enjade.common import runtime as gpu
+        from enjade.model.trajectory import KinematicControlAlgo, KinematicJointTrajectory
+
+        batch = sim.runtime_batches[0]
+        jd = batch.joint_data
+        target = batch.rigid_data.target.clone()
+        drive = KinematicControlAlgo(
+            KinematicJointTrajectory(np.stack((q, q))), batch.integration.status,
+            jd.ids, jd.frames, jd.control, target, sim.dt, gpu.zeros((2,), dtype=gpu.int32),
+        )
+        drive.call()
+        np.testing.assert_allclose(target.numpy()[0], w.body_pose.numpy(), atol=1e-6)
+
+    def test_cuda_contact_slots_are_borrowed(self):
+        scene = SceneCfg(robot=URDFCfg(path=ROOT / "experiments/robot/fixtures/arm.urdf"))
+        sim = Simulation(scene, cfg=SimulationCfg(dt=1 / 120, sweeps=5), num_envs=1)
+        w = sim.world
+        with patch.object(type(w.contact_history.state), "numpy", side_effect=AssertionError):
+            raw = w.contact_snapshot(device="cuda", forces_only=True)
+            self.assertIs(raw["state"], w.contact_history.state)
+            self.assertEqual(raw["lam"].data_ptr(), raw["state"].data_ptr())
+            self.assertIsNotNone(raw["weights"].as_cute())
+            self.assertNotIn("data", raw)
+            self.assertIn("data", w.contact_snapshot(device="cuda"))
+        with self.assertRaises(ValueError):
+            w.contact_snapshot(device="other")
+        self.assertIsInstance(w.contact_snapshot()["lam"], np.ndarray)
+
     def test_scene_and_batch_controls(self):
         scene = SceneCfg(robot=URDFCfg(path=ROOT / "experiments/robot/fixtures/arm.urdf"))
         cfg = SimulationCfg(dt=1 / 120, sweeps=5)

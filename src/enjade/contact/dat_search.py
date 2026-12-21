@@ -14,8 +14,9 @@ from enjade.common.math import dot
 from enjade.common.views import leading_slice, local_arrays
 from enjade.contact.geometry import mesh_ids, pair_geometry, projected_gap, local_pair_radius, search_bound, shape_pair_eligible, swept_shape_bounds, vertex_shape
 from enjade.contact.views import block_any
-from enjade.contact.bvh import diagonal_bounds, leaf_vertex, update_leaf_dop, body_box_bound
-from enjade.contact.views import MotionBoundsData
+from enjade.contact.bvh import SegmentBounds, diagonal_bounds, leaf_vertex, update_leaf_dop, body_box_bound
+from enjade.contact.views import MotionBoundsData, ShapeStateData
+from enjade.contact.geometry import _shape_segment, segment_witness
 from enjade.contact.views import mesh_eligible, search_layout
 from enjade.common.fields import Field
 
@@ -73,6 +74,25 @@ def _separated(kind, values, axis, scale, radius, slack):
     one_norm = abs(axis[0]) + abs(axis[1]) + abs(axis[2])
     limit = radius * length + 2 * slack * one_norm + 1e-6 * scale * max(1.0, one_norm)
     return projected_gap(kind, values) > limit
+
+
+@cute.jit
+def _segment_separated(delta, a, b, margin, slack):
+    # Use the existing EE projection test on the two capsule axes. The
+    # witness proposes an axis only. Both complete segments must separate.
+    p, q, r, s, left, right, axis = local_arrays(7)
+    scale = cutlass.Float32(1)
+    for k in cutlass.range_constexpr(3):
+        p[k], q[k] = delta[a, SegmentBounds.start + k], delta[a, SegmentBounds.end + k]
+        r[k], s[k] = delta[b, SegmentBounds.start + k], delta[b, SegmentBounds.end + k]
+        scale = max(scale, abs(p[k]), abs(q[k]), abs(r[k]), abs(s[k]))
+    segment_witness(p, q, r, s, left, right)
+    for k in cutlass.range_constexpr(3):
+        axis[k] = left[k] - right[k]
+    values, = local_arrays(1, (4,))
+    values[0], values[1] = dot(p, axis), dot(q, axis)
+    values[2], values[3] = dot(r, axis), dot(s, axis)
+    return _separated(1, values, axis, scale, delta[a, SegmentBounds.radius] + delta[b, SegmentBounds.radius] + margin, slack)
 
 
 @cute.jit
@@ -185,11 +205,13 @@ def _vertex_interval(state, v, k, Q, F, predict, body_box: cutlass.Constexpr):
 
 @cute.jit
 def _leaf_interval(state, kind: cutlass.Constexpr, primitive, k, Q, F, predict, body_box: cutlass.Constexpr):
-    lo, hi = cutlass.Float32(float("inf")), cutlass.Float32(-float("inf"))
-    for h in cutlass.range_constexpr(3 if kind == 0 else 2):
+    first = leaf_vertex(state.integers, kind, primitive, 0)
+    lo, hi = _vertex_interval(state, first, k, Q, F, predict, body_box)
+    for h in cutlass.range_constexpr(1, 3 if kind == 0 else 2):
         v = leaf_vertex(state.integers, kind, primitive, h)
-        lower, upper = _vertex_interval(state, v, k, Q, F, predict, body_box)
-        lo, hi = min(lo, lower), max(hi, upper)
+        if not state.analytic or v != first:
+            lower, upper = _vertex_interval(state, v, k, Q, F, predict, body_box)
+            lo, hi = min(lo, lower), max(hi, upper)
     return lo, hi
 
 
@@ -251,16 +273,22 @@ def _group_commit(tile: cutlass.Constexpr, arg_integration_integers: cute.Tensor
         cute.arch.sync_threads()
         for x in cutlass.range(bx * tile + t, _nodes, jobs * tile):
             arg_pages_node_dirty[w, x] = 0
-        if reset:
+        lazy = cute.size(arg_pages_control, mode=[1]) > 7
+        if reset and not lazy:
             for page in cutlass.range(bx * tile + t, _pages, jobs * tile):
                 arg_pages_Free[w, page] = _pages - 1 - page
                 arg_pages_Pages[w, page, 0] = -1
                 arg_pages_Pages[w, page, 1] = -1
                 arg_pages_Pages[w, page, 2] = 0
-            if bx == 0 and t == 0:
+        if bx == 0 and t == 0:
+            if reset:
                 arg_pages_State[w, 0] = _pages
                 arg_pages_State[w, 1] = 0
                 arg_pages_State[w, 2] = 0
+            if lazy:
+                # Snapshot the virgin/free boundary before concurrent pops
+                # advance the high-water mark in group_prefix_offsets.
+                arg_pages_control[w, 7] = arg_pages_State[w, 1]
         I = leading_slice(arg_integration_integers, w)
         for primary in cutlass.range(bx * (tile // 32) + warp, _groups, jobs * (tile // 32)):
             dirty = (arg_pages_Mask[w, primary, lane] & dirty_mask[lane]) != 0
@@ -352,7 +380,13 @@ def _group_prefix_offsets(tile: cutlass.Constexpr, arg_integration_integers: cut
                     arg_pages_Lengths[w, primary] = count
                     previous = cutlass.Int32(-1)
                     for j in cutlass.range(needed):
-                        page = cutlass.Int32(arg_pages_Free[w, end - 1 - j])
+                        # The untouched bottom of the stack is the implicit
+                        # reversed sequence. Only recycled slots need a read.
+                        page = cute.size(arg_pages_Pages, mode=[1]) - end + j
+                        if cute.size(arg_pages_control, mode=[1]) <= 7:
+                            page = cutlass.Int32(arg_pages_Free[w, end - 1 - j])
+                        elif page < arg_pages_control[w, 7]:
+                            page = cutlass.Int32(arg_pages_Free[w, end - 1 - j])
                         if j == 0:
                             arg_pages_Heads[w, primary] = page
                         else:
@@ -482,6 +516,27 @@ def _coverage_publish(arg_data_Counts: cute.Tensor, arg_data_DependencyMask: cut
         changed |= arg_data_guard_partial[world, part, 0] != 0
     any_changed = cutlass.Int32(block_any(changed))
     forced = arg_data_guard_partial[world, 0, 1]
+    _publish_coverage(world, tid, any_changed, forced,
+        arg_data_Counts, arg_data_DependencyMask, arg_data_control,
+        arg_data_saved_settings, arg_data_vertex_dirty, arg_history_control,
+        arg_integration_integers, arg_integration_settings, arg_integration_status,
+        force, prepared, arg_data_query_sizes,
+        arg_data_rebuild_stats, arg_data_State, arg_data_Sizes,
+        page_limit, handle)
+
+
+@cute.jit
+def _publish_coverage(world, tid, any_changed, forced,
+    arg_data_Counts: cute.Tensor, arg_data_DependencyMask: cute.Tensor,
+    arg_data_control: cute.Tensor, arg_data_saved_settings: cute.Tensor,
+    arg_data_vertex_dirty: cute.Tensor, arg_history_control: cute.Tensor,
+    arg_integration_integers: cute.Tensor, arg_integration_settings: cute.Tensor,
+    arg_integration_status: cute.Tensor, force: cutlass.Int32,
+    prepared: cutlass.Int32, arg_data_query_sizes: cute.Tensor | None,
+    arg_data_rebuild_stats: cute.Tensor | None, arg_data_State: cute.Tensor | None,
+    arg_data_Sizes: cute.Tensor | None, page_limit: cutlass.Int32,
+    handle: cutlass.Int64, segments: cutlass.Constexpr = False,
+):
     if tid < 14 and forced != 0:
         arg_data_saved_settings[world, tid] = arg_integration_settings[world, tid]
     if tid == 0:
@@ -492,17 +547,25 @@ def _coverage_publish(arg_data_Counts: cute.Tensor, arg_data_DependencyMask: cut
             arg_data_rebuild_stats[world, any_changed] += 1
             # Ordinary IF for broad-only consumers. The combined mesh
             # queue uses the same decision for rebuild and cached workloads.
+            if cutlass.const_expr(segments):
+                # The following assembly needs the phase even on a cache hit.
+                arg_data_control[world, 6] = force
             route = any_changed
-            if page_limit > 0 and any_changed == 0:
+            if (segments or page_limit > 0) and any_changed == 0:
                 assert arg_data_Sizes is not None and arg_data_State is not None
                 # Without scatter the two output queue heads still need clearing.
                 arg_data_Sizes[world, 0] = 0
                 arg_data_Sizes[world, 1] = 0
-                if arg_data_State[world, 1] > page_limit:
+                # Slot 1 is the page high-water mark. Slot 2 counts live pairs.
+                live = arg_data_State[world, 2 if segments else 1]
+                if live > page_limit:
                     route = cutlass.Int32(2)
                     arg_data_rebuild_stats[world, 2] += 1
-            set_conditional(cutlass.Uint64(handle), cutlass.Uint32(route))
+            if handle != 0:
+                set_conditional(cutlass.Uint64(handle), cutlass.Uint32(route))
         arg_data_control[world, 0] = any_changed
+        if segments and force != 0 and any_changed != 0:
+            forced = cutlass.Int32(1)
         arg_data_control[world, 5] = forced
         if any_changed != 0:
             arg_data_control[world, 4] = (0 if forced != 0 else cutlass.Int32(arg_data_control[world, 1]))
@@ -511,16 +574,15 @@ def _coverage_publish(arg_data_Counts: cute.Tensor, arg_data_DependencyMask: cut
             arg_data_control[world, 3] = 1 if force != 0 else arg_data_control[world, 3] + 1
     if any_changed != 0:
         vertices = cute.size(arg_data_vertex_dirty, mode=[1])
-        for stripe in cutlass.range(8):
-            bucket = stripe * 128 + tid
+        for bucket in cutlass.range(tid, 1024, cute.arch.block_dim()[0]):
             dirty = cutlass.Int32(0)
             for v in cutlass.range(cute.ceil_div(bucket * vertices, 1024),
                                    cute.ceil_div((bucket + 1) * vertices, 1024)):
                 dirty |= arg_data_vertex_dirty[world, v]
             bits = cutlass.Uint32(cute.arch.vote_ballot_sync(dirty != 0))
             if tid % 32 == 0:
-                arg_data_DependencyMask[world, stripe * 4 + tid // 32] = (cutlass.Int32(bits))
-        for g in cutlass.range(tid, cute.size(arg_data_Counts, mode=[1]), 128):
+                arg_data_DependencyMask[world, bucket // 32] = (cutlass.Int32(bits))
+        for g in cutlass.range(tid, cute.size(arg_data_Counts, mode=[1]), cute.arch.block_dim()[0]):
             arg_data_Counts[world, g] = 0
     if tid == 0 and prepared != 0:
         arg_integration_status[world, 0] = 0
@@ -553,6 +615,158 @@ def publish_incremental(*args):
 
 
 @cute.kernel
+def _segment_coverage(
+    arg_body_anchor: cute.Tensor, arg_body_motion: cute.Tensor,
+    arg_data_anchor: cute.Tensor, arg_data_cache_motion: cute.Tensor,
+    arg_data_search_delta: cute.Tensor, arg_data_search_motion: cute.Tensor,
+    arg_data_point_motion: cute.Tensor, arg_integration_displacement: cute.Tensor,
+    arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor,
+    arg_data_Counts: cute.Tensor, arg_data_DependencyMask: cute.Tensor,
+    arg_data_control: cute.Tensor, arg_data_saved_settings: cute.Tensor,
+    arg_data_vertex_dirty: cute.Tensor, arg_history_control: cute.Tensor,
+    arg_integration_integers: cute.Tensor, arg_integration_settings: cute.Tensor,
+    arg_integration_status: cute.Tensor,
+    arg_data_query_sizes: cute.Tensor,
+    arg_data_rebuild_stats: cute.Tensor, arg_data_State: cute.Tensor,
+    arg_body_factor: cute.Tensor, arg_body_curve: cute.Tensor,
+    arg_candidates_ActiveCount: cute.Tensor, arg_plane_data_table: cute.Tensor,
+    arg_integration_factors: cute.Tensor, arg_iteration_Caps: cute.Tensor,
+    arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor,
+    arg_data_Sizes: cute.Tensor, plane_count: cutlass.Int32, slack: cutlass.Float32, force: cutlass.Int32,
+    handle: cutlass.Int64,
+):
+    """Check packed proxy coverage and publish the normal page-cache decision."""
+    from enjade.contact.dat_refine import _initialize_vertex, _plane_accept_point, _publish_factors
+
+    world = cute.arch.block_idx()[0]
+    tid, stride = cute.arch.thread_idx()[0], cute.arch.block_dim()[0]
+    I = leading_slice(arg_integration_integers, world)
+    Q = leading_slice(arg_integration_positions, world)
+    D = leading_slice(arg_integration_displacement, world)
+    anchor = leading_slice(arg_data_anchor, world)
+    cached = leading_slice(arg_data_search_delta, world)
+    size = cute.size(arg_iteration_Next, mode=[1])
+    # _unknown maps every proxy to an owner after the vertex slots.
+    # The rigid-only solver never limits the vertex slots themselves.
+    start = cute.size(arg_integration_factors, mode=[1])
+    for index in cutlass.range(tid, 2 + size - start, stride):
+        v = index if index < 2 else start + index - 2
+        _initialize_vertex(
+            world, v,
+            arg_candidates_ActiveCount=arg_candidates_ActiveCount, arg_integration_integers=arg_integration_integers,
+            arg_integration_status=arg_integration_status, arg_iteration_Caps=arg_iteration_Caps,
+            arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous,
+            arg_search_data_Sizes=arg_data_Sizes,
+        )
+    # block_any below also synchronizes the DAT initialization.
+    settings_changed = arg_data_control[world, 2] == 0
+    if tid < 14:
+        settings_changed |= arg_integration_settings[world, tid] != arg_data_saved_settings[world, tid]
+    forced = cutlass.Int32(block_any(settings_changed))
+    changed = cutlass.Boolean(False)
+    half = stride // 2
+    count = I[Field.collision_vertex_count]
+    # Plane DAT and proxy coverage read the same anchor independently.
+    # Assign disjoint warps and join once when publishing the factors.
+    for j in cutlass.range(tid if tid < half else count, count, half):
+        v = I[I[Field.collision_vertices] + j]
+        _plane_accept_point(
+            world, v,
+            True, plane_count,
+            I[Field.body_count], arg_body_anchor=arg_body_anchor,
+            arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion,
+            arg_candidates_I=arg_integration_integers, arg_integration_displacement=arg_integration_displacement,
+            arg_integration_factors=arg_integration_factors, arg_integration_scalars=arg_integration_scalars,
+            arg_iteration_Caps=arg_iteration_Caps, arg_iteration_Next=arg_iteration_Next,
+            arg_plane_data_table=arg_plane_data_table,
+        )
+    for j in cutlass.range(tid - half if tid >= half else count, count, half):
+        v = I[I[Field.collision_vertices] + j]
+        vertex_changed = forced
+        # A sphere is a zero-length capsule. Cache its two endpoint
+        # supports alongside the existing swept box in search_delta.
+        F = leading_slice(arg_integration_scalars, world)
+        state = ShapeStateData.from_packed(I, F, arg_body_anchor, motion=arg_body_motion)
+        shape = vertex_shape(I, v)
+        body = state.shapes[shape, 1]
+        origin, center, axis, p, q, linear, angular = local_arrays(7)
+        scale = max(cutlass.Float32(1), F[I[Field.length_scale]])
+        for k in cutlass.range_constexpr(3):
+            # Express every proxy in the same translated frame. Only
+            # the anchor is shifted, never the proposed body motion.
+            origin[k] = arg_body_anchor[world, 0, k]
+            linear[k], angular[k] = arg_body_motion[world, body, k], arg_body_motion[world, body, k+3]
+            scale = max(scale, abs(origin[k]), abs(arg_body_anchor[world, body, k]))
+        _shape_segment(state, world, shape, origin, center, axis, p, q)
+        # Bound shape_direction for any projection, including the
+        # second-order remainder and independently capped bodies.
+        theta = cute.math.sqrt(dot(angular, angular))
+        rotation = state.radii[shape] * theta * (1 + 0.5 * theta)
+        length = cute.math.sqrt(dot(linear, linear)) + rotation
+        pad = 256 * 2**-23 * (scale + state.radii[shape] + length)
+        radius = state.data[shape, 12] + F[I[Field.collision_thickness] + v]
+        gamma = F[I[Field.dat_gamma]]
+        # Only the closing side moves outward under translation. Rotation
+        # about k cannot move a point along k. Keep the quadratic remainder.
+        lo, hi = local_arrays(2)
+        for k in cutlass.range_constexpr(3):
+            u, v_angle = angular[(k+1)%3], angular[(k+2)%3]
+            sweep = state.radii[shape] * (cute.math.sqrt(u*u + v_angle*v_angle) + 0.5 * theta * theta)
+            extent = radius + (sweep + pad) / gamma
+            lo[k] = min(p[k], q[k]) - extent + min(0.0, linear[k]) / gamma
+            hi[k] = max(p[k], q[k]) + extent + max(0.0, linear[k]) / gamma
+            if lo[k] < cached[v, 4+k] - slack or hi[k] > cached[v, 7+k] + slack:
+                vertex_changed = 1
+        radius += (length + pad) / gamma
+        # The same per-coordinate slack covers the BVH box and
+        # arbitrary cached projections in _separated.
+        # When a correction shrinks the radius its unused part
+        # also covers Euclidean endpoint drift outside the slack box.
+        extra = max(0.0, radius - cached[v, SegmentBounds.radius])
+        spare = max(0.0, cached[v, SegmentBounds.radius] - radius)
+        dp, dq = local_arrays(2)
+        for k in cutlass.range_constexpr(3):
+            dp[k] = max(0.0, abs(p[k] - cached[v, SegmentBounds.start + k]) - slack + extra)
+            dq[k] = max(0.0, abs(q[k] - cached[v, SegmentBounds.end + k]) - slack + extra)
+        if not (max(dot(dp, dp), dot(dq, dq)) <= spare * spare):
+            vertex_changed = 1
+        if vertex_changed != 0:
+            arg_data_cache_motion[world, v] = length
+            cached[v, SegmentBounds.radius] = radius
+            for k in cutlass.range_constexpr(3):
+                cached[v, SegmentBounds.start + k], cached[v, SegmentBounds.end + k] = p[k], q[k]
+                cached[v, 4+k], cached[v, 7+k] = lo[k], hi[k]
+                anchor[v, k], cached[v, k] = Q[v, k], D[v, k]
+        arg_data_search_motion[world, v] = length
+        arg_data_vertex_dirty[world, v] = vertex_changed
+        for k in cutlass.range_constexpr(3):
+            arg_data_point_motion[world, v, k] = Q[v, k]
+        arg_data_point_motion[world, v, 3] = length
+        changed |= vertex_changed != 0
+    any_changed = cutlass.Int32(block_any(changed))
+    # Publish the plane-only factors before traversal, including cache
+    # misses. A nonempty page pass overwrites them after pair refinement.
+    if arg_data_State[world, 2] == 0 or any_changed:
+        for v in cutlass.range(start + tid, size, stride):
+            _publish_factors(
+                world, v,
+                arg_body_factor=arg_body_factor, arg_candidates_I=arg_integration_integers,
+                arg_integration_factors=arg_integration_factors, arg_iteration_Next=arg_iteration_Next,
+            )
+    page_limit, prepared = cutlass.Int32(0), cutlass.Int32(0)
+    _publish_coverage(world, tid, any_changed, forced,
+        arg_data_Counts, arg_data_DependencyMask, arg_data_control,
+        arg_data_saved_settings, arg_data_vertex_dirty, arg_history_control,
+        arg_integration_integers, arg_integration_settings, arg_integration_status,
+        force, prepared, arg_data_query_sizes,
+        arg_data_rebuild_stats, arg_data_State, arg_data_Sizes,
+        page_limit, handle, True)
+
+
+segment_coverage = batched_kernel(_segment_coverage, "arg_integration_integers", tile=None, threads=128)
+
+
+@cute.kernel
 def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_motion: cute.Tensor, arg_data_anchor: cute.Tensor, arg_data_cache_motion: cute.Tensor, arg_data_control: cute.Tensor, arg_data_coverage: cute.Tensor, arg_data_guard_partial: cute.Tensor, arg_data_saved_settings: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_search_motion: cute.Tensor, arg_data_point_motion: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, slack: cutlass.Float32, force: cutlass.Int32, dynamic_radius: cutlass.Int32):
     block, world, _ = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
@@ -566,6 +780,13 @@ def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analyti
     thread_changed = cutlass.Int32(0)
     for j in cutlass.range(cute.arch.thread_idx()[0], tile, cute.arch.block_dim()[0]):
         v = block * tile + j
+        # Analytic proxies can be sparse among the display vertices. Iterate
+        # the same packed membership list as query_plan. Keep vertex indices
+        # for all writes so the dependency mask and per-leaf lookups agree.
+        if cutlass.const_expr(analytic):
+            packed = arg_integration_integers[world, Field.collision_vertices]
+            if packed != 0 and v < _n:
+                v = arg_integration_integers[world, packed + v]
         vertex_changed = cutlass.Int32(0)
         enabled = cutlass.Boolean(False)
         if v < _n:
@@ -662,7 +883,7 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
         left = cutlass.Int32(arg_QueryPlan[world, query, 0])
         own = cutlass.Int32(arg_QueryPlan[world, query, 1]) - 1 if kind == 1 else -1
         if cutlass.const_expr(kind == 0):
-            dirty = arg_data_vertex_dirty[world, left]
+            dirty = max(arg_data_vertex_dirty[world, left], arg_data_control[world, 5])
         else:
             dirty = _dirty_leaf(motion, kind, left, arg_data_vertex_dirty=arg_data_vertex_dirty)
             dirty = max(dirty, arg_data_node_dirty[world, node_offset + own])
@@ -730,6 +951,11 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
                         if (Projection[group, axis, 0] > arg_Dop[world, right, axis, 1]
                                 or Projection[group, axis, 1] < arg_Dop[world, right, axis, 0]):
                             valid = False
+                if cutlass.const_expr(kind == 0 and analytic):
+                    if valid and predict == 0 and cute.size(arg_data_search_delta, mode=[2]) == SegmentBounds.width:
+                        margin = max(arg_integration_settings[world, 0], arg_integration_settings[world, 1])
+                        valid = not _segment_separated(
+                            leading_slice(arg_data_search_delta, world), ids[0], ids[1], margin, slack)
             bits = (
                 cute.arch.vote_ballot_sync(cutlass.Boolean(valid), mask) >> ((tid % 32 // 8) * 8)
             ) & cutlass.Uint32(255)
@@ -1013,7 +1239,7 @@ refit, group_query, query_grow_small = search_launchers(body_box=False)
 
 
 def aot_exports():
-    return kernel_exports("contact_dat_search", group_commit, group_prefix_tiles, group_prefix_offsets, group_scatter, group_filter, coverage_publish, dat_guard_tiles, parents, group_query, group_pair_filter, terminal_filter, publish_incremental, query_grow_warp, query_grow_leaves, query_grow_small, refit, refit_top)
+    return kernel_exports("contact_dat_search", group_commit, group_prefix_tiles, group_prefix_offsets, group_scatter, group_filter, coverage_publish, segment_coverage, dat_guard_tiles, parents, group_query, group_pair_filter, terminal_filter, publish_incremental, query_grow_warp, query_grow_leaves, query_grow_small, refit, refit_top)
 
 
 def aot_arguments(function, selected):

@@ -98,6 +98,28 @@ class _FrameLoop(StateRecord, lifetime=Lifetime.CAPTURE):
             record._record(0)
 
 
+class JointBuffers:
+    """One captured generation. All three planes have contiguous [world, joint] layout."""
+
+    def __init__(self, worlds, mode):
+        if mode not in ("position", "effort"):
+            raise ValueError("joint_io must be position or effort")
+        self.column = 0 if mode == "position" else 2
+        names = worlds[0].model.joint_names
+        if not names or any(w.model.joint_names != names or len(w.model.joints) != len(names)
+                            for w in worlds):
+            raise ValueError("joint_io requires matching named joints in all worlds")
+        self.planes = gpu.empty((3, len(worlds), len(names)))
+        self.qpos, self.qvel, self.action = (self.planes[i] for i in range(3))
+        self.controls = []
+        for i, world in enumerate(worlds):
+            self.qpos[i].copy_(world.joint_state[:, 0])
+            self.qvel[i].copy_(world.joint_state[:, 2])
+            self.action[i].copy_(world.joint_control[:, self.column])
+            self.controls.append(world.joint_control.clone())
+        self.initial = self.planes.clone()
+
+
 class DeviceRunAlgo(BindingOwner):
     simulation: Simulation
     key: CaptureKey
@@ -112,7 +134,7 @@ class DeviceRunAlgo(BindingOwner):
         if len(self.loops) != len(self.state) or len(self.request) != len(self.loops):
             raise RuntimeError("Capture clocks and request buffers disagree")
 
-    def __init__(self, simulation, *, controller=None, record=0):
+    def __init__(self, simulation, *, controller=None, record=0, joint_io=None):
         if simulation.failed or simulation.time != 0:
             raise ValueError("Prepare device execution before advancing the simulation")
         if simulation.device_run is not None:
@@ -125,12 +147,18 @@ class DeviceRunAlgo(BindingOwner):
             raise TypeError("A controller must implement bind_world or bind")
         simulation._check_ready()
         simulation._access.acquire()
+        if joint_io is not None and controller is not None:
+            from enjade.model.trajectory import IndependentJointTrajectories
+            if joint_io != "position" or not isinstance(controller, IndependentJointTrajectories):
+                raise ValueError("joint_io controllers require independent position trajectories")
+        self.joint_io = JointBuffers(simulation.worlds, joint_io) if joint_io is not None else None
         self.simulation = simulation
         # None means the last window has not yet been read back.
         self._clocks_aligned: bool | None = True
         self.batches = tuple(simulation.runtime_batches)
         self.capacity = record
         self._episode_reset: EpisodeReset | None = None
+        self._articulation_reset = None
         self.controller = controller
         # A bind-only controller consumes one common clock. Never separate
         # worlds behind a cross-world dependency or an explicit serial request.
@@ -155,7 +183,11 @@ class DeviceRunAlgo(BindingOwner):
                 controls = ()
             elif callable(bind_world):
                 indices = (index,) if self.independent else range(len(self.batches))
-                controls = tuple(call for i in indices for call in bind_world(simulation, i, clock))
+                if self.joint_io is None:
+                    controls = tuple(call for i in indices for call in bind_world(simulation, i, clock))
+                else:
+                    controls = tuple(call for i in indices for call in bind_world(
+                        simulation, i, clock, action=self.joint_io.action[i:i + 1]))
             else:
                 assert callable(bind)
                 controls = tuple(bind(simulation, clock))
@@ -181,8 +213,17 @@ class DeviceRunAlgo(BindingOwner):
 
     def _capture_frames(self):
         graph = gpu.Graph()
-        with graph.capture():
-            self.simulation._dispatch(tuple(loop._capture_loop for loop in self.loops))
+        io = self.joint_io
+        try:
+            if io is not None:
+                for i, solver in enumerate(self.simulation._solvers):
+                    solver.joint.public_io = (io.column, io.planes[:, i:i + 1, :])
+            with graph.capture():
+                self.simulation._dispatch(tuple(loop._capture_loop for loop in self.loops))
+        finally:
+            if io is not None:
+                for solver in self.simulation._solvers:
+                    solver.joint.public_io = None
         self.key = CaptureKey.record(self.simulation)
         self.graph = graph
         self.simulation._access.stream = gpu.current_stream()
@@ -247,6 +288,20 @@ class DeviceRunAlgo(BindingOwner):
                 pcg._submit_solve = None
         object.__setattr__(sim.solver_options, "inner", inner)
 
+    def bind_contact_wrench(self, assignment):
+        """Bind the latest mesh and plane contact resultant per assigned rigid body."""
+        from .contact_wrench import ContactWrench
+        self._check_current()
+        return ContactWrench(self, assignment)
+
+    def bind_articulation_reset(self):
+        """Bind writable DLPack staging buffers for a homogeneous 6D robot batch."""
+        from .episode import ArticulationReset
+        self._check_current()
+        if self._articulation_reset is None:
+            self._articulation_reset = ArticulationReset(self)
+        return self._articulation_reset
+
     def _reset_plan(self) -> EpisodeReset:
         if self._episode_reset is None:
             self._episode_reset = EpisodeReset(self.simulation, self)
@@ -276,7 +331,9 @@ class DeviceRunAlgo(BindingOwner):
         if not self.independent and sim.num_envs > 1:
             if isinstance(selected, gpu.Tensor) or not selected.all():
                 raise ValueError("A shared clock requires resetting all worlds together")
-        self._reset_plan().launch(selected)
+        applied = self._reset_plan().launch(selected)
+        if self._articulation_reset is not None:
+            self._articulation_reset.restore_defaults(applied)
         self._clocks_aligned = None
         return self
 

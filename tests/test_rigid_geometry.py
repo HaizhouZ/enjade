@@ -1,4 +1,7 @@
+from pathlib import Path
+
 import numpy as np
+import pytest
 from scipy.spatial.transform import Rotation
 from solver_helpers import box, make_scene
 
@@ -10,7 +13,7 @@ from enjade.model.scene import Model, cloth
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
-def scene_model():
+def scene_model(*, mixed=False):
     bodies = [box(center=(0.2 * i, 0, 0.3)) for i in range(3)]
     for i, body in enumerate(bodies):
         body.collision_faces = np.empty(0, np.int32)
@@ -25,6 +28,8 @@ def scene_model():
             )
         )
         body.primitives = (shape,)
+    if mixed:
+        bodies[1].collision_faces = np.array([0], np.int32)
     joints = [
         JointModel(
             i,
@@ -202,3 +207,86 @@ def test_rigid_cache_only_keeps_live_geometry():
     sim.replace_world(1, cloth(5), None, None)
     assert sum(map(len, sim.rigid_geometry_cache.values())) == 1
     sim.step()
+
+
+def _round_pair(distance):
+    bodies = [box(center=(x, 0, 0.5)) for x in (0, distance)]
+    for body, name, shape in zip(
+        bodies, ("base", "tool"), (Primitive.sphere(.0625), Primitive.capsule(.0625, .125)),
+        strict=True,
+    ):
+        body.name = name
+        body.primitives = (shape,)
+        body.collision_faces = np.empty(0, np.int32)
+    return Model.mesh([], bodies=bodies)
+
+
+def test_initial_penetration_filters_and_units():
+    model = _round_pair(.1)
+    for unit in ("m", "cm"):
+        with pytest.raises(ValueError, match=r"Initial .*base.*tool.*25 mm"):
+            Simulation(model.to_length_unit(unit), num_envs=2)
+    # Exactly touching is admissible, including an interior capsule witness.
+    Simulation(_round_pair(.125))
+    joint = JointModel(0, 1, parent_position=(.1, 0, 0))
+    Simulation(model.with_joints([joint]))
+    joint.collide_connected = True
+    with pytest.raises(ValueError, match="penetration"):
+        Simulation(model.with_joints([joint]))
+    model.data.excluded_body_pairs = np.array([[1, 0]], np.int32)
+    Simulation(model)
+    model.data.excluded_body_pairs = None
+    model.contact.self_contact = False
+    Simulation(model)
+
+
+def test_initial_penetration_g1():
+    fixture = Path(__file__).resolve().parents[1] / "experiments/contact/fixtures/throughput/g1.npz"
+    model = Model.load(fixture)
+    model.contact.self_contact = True
+    cfg = SimulationCfg(dt=1/240, sweeps=5)
+    cfg.solver.inner = 10
+    with pytest.raises(ValueError, match="penetration in 4") as caught:
+        Simulation(model, cfg=cfg)
+    pairs = []
+    for side in ("left", "right"):
+        for a, b, depth in (
+            ("pelvis", side + "_hip_roll_link", "1.869"),
+            (side + "_elbow_link", side + "_wrist_pitch_link", "21.96"),
+        ):
+            assert any(a in row and b in row and depth in row for row in str(caught.value).split(";"))
+            pairs.append((model.body_id(a), model.body_id(b)))
+    model.data.excluded_body_pairs = np.array(pairs, dtype=np.int32)
+    sim = Simulation(model, cfg=cfg)
+    result = sim.capture_run(joint_io="position").launch(24).result()
+    assert result["error"] == 0 and result["completed"] == 24
+
+
+def test_dat_rejection_does_not_add_pcg_error():
+    from enjade.model.data import TransitionPhase
+
+    sim = Simulation(scene_model(), cfg=SimulationCfg(sweeps=5))
+    solver = sim._solvers[0]
+    solver.begin_frame()
+    status = solver.integration.status
+    diagnostic = solver.assembly.data.diagnostic
+    for prior, expected in ((32, 32), (0, 16)):
+        status[:, 2].fill_(prior)
+        diagnostic[:, 0].fill_(1)
+        for call in solver.transitions[TransitionPhase.TRIAL]:
+            call()
+        assert status[0, 2].item() == expected
+
+
+def test_runtime_penetration_only_rejects_affected_world():
+    sim = Simulation(_round_pair(.25), num_envs=2, cfg=SimulationCfg(dt=1/240, sweeps=5))
+    run = sim.capture_run()
+    with pytest.raises(ValueError, match="penetration"):
+        sim.replace_world(1, _round_pair(.1), None, None)
+    # Inject an overlap after initialization, so this exercises the device
+    # path and the real assembly guard independently of input validation.
+    sim.worlds[1].body_pose[1, 0].fill_(.1)
+    first, second = run.launch(1).result()["worlds"]
+    assert first["completed"] == 1 and first["error"] == 0
+    assert second["completed"] == 0 and second["failed_frame"] == 1
+    assert second["error"] == 32

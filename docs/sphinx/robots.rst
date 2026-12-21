@@ -60,3 +60,24 @@ Import conventions
 * The example arm has a joint attached directly to the world. Use the
   standard solver here. Mesh Hybrid DAT requires body-to-body joints and
   its point update requires independent deformable vertices.
+
+Initial sphere and capsule overlaps
+-------------------------------------
+
+With self-contact enabled, constructing a Simulation or replacing a world
+checks enabled sphere and capsule pairs on different rigid bodies. The
+check runs once per shared input template. Exact tangency is allowed.
+A negative gap raises ValueError before stepping, with the pair count,
+body names and IDs, local primitive indices and penetration depths in
+millimetres for up to 16 pairs. This check does not cover mesh contacts,
+planes or other primitive types.
+
+Separate the bodies or adjust their collision geometry. If two parts are
+designed to overlap, add their sorted body IDs to the compiled model's
+``data.excluded_body_pairs`` table (int32, two columns) before constructing
+the simulation. This excludes all contacts between those two bodies.
+Existing exclusions and joints with ``collide_connected=False`` are respected.
+
+A DAT rejection during stepping still sets status bit 32. Skipping the
+linear solve after that rejection no longer adds bit 16. A separate PCG
+diagnostic failure on an otherwise valid step still sets bit 16.

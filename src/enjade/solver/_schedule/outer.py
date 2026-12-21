@@ -61,16 +61,20 @@ class OuterSchedule:
         counter = self.counter if exit_test is None else exit_test.count
         start = partial(_control, counter, count - int(solve_first))
         with gpu.conditional(gpu.ConditionalMode.WHILE, self.loop_stream, start) as repeat:
-            if not refresh_ahead:
-                solver.refresh_outer(0)
-            solver.assemble_outer(0)
-            solver.solve_direction()
+            capture_solve = solver.assembly_plan.capture_solve
+            if capture_solve is not None:
+                capture_solve(solver)
+            else:
+                if not refresh_ahead:
+                    solver.refresh_outer(0)
+                solver.assemble_outer(0)
+                solver.solve_direction()
             if exit_test is not None:
                 decide = partial(exit_test.decide, solver.pcg, count, repeat)
                 with gpu.conditional(gpu.ConditionalMode.IF, self.branch_stream, decide):
                     solver.finish_outer()
             else:
-                solver.finish_outer()
+                solver.finish_outer(mesh_recovered=capture_solve is not None)
                 if refresh_ahead:
                     # Refresh only if the countdown requests another sweep.
                     follow = partial(_control, counter, 0, repeat)

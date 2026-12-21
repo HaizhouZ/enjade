@@ -95,10 +95,12 @@ class ContactRecoveryAlgo:
             limit = schedule.response_grid if schedule else max(8, 128 // state.status.shape[0])
             recovery_jobs = min((history.rows.shape[1] + 127) // 128, limit)
             calls.append(gpu.BoundLaunch.from_arguments(native.mesh(dofs, analytic), mesh_args))
+        self.mesh_calls = tuple(calls)
         if contact.plane_count:
             planes = native.planes(dofs, analytic) if fb_kernels is None else fb_kernels.planes
             calls.append(gpu.BoundLaunch.from_arguments(planes, plane_args))
         self.calls = tuple(calls)
+        self.plane_calls = self.calls[len(self.mesh_calls):]
 
 
 class ContactAlgo:
@@ -118,6 +120,7 @@ class ContactAlgo:
     compliance: gpu.Tensor
     tangent_compliance: gpu.Tensor
     response_calls: list[tuple[Callable[..., object], ...]]
+    plane_calls: tuple[Callable[..., object], ...]
 
     def __init__(
         self, worlds, integration, plane_data, *, pdas=False, cache_slack=0.001, cache_capacity=0
@@ -239,6 +242,7 @@ class ContactAlgo:
         calls = ()
         if self.plane_count:
             calls += (bind("evaluate_planes", options=(dofs, analytic), module=response),)
+        self.plane_calls = calls
         if self.mesh_contacts:
             def mesh(jobs):
                 return bind("evaluate_mesh", jobs, options=(dofs, analytic), module=response)

@@ -106,13 +106,32 @@ def _mesh_schedule(world, options):
     return mesh
 
 
+def _round_rigid(world, options):
+    """Eligibility for shared rigid preparation, independent of self-contact."""
+    from enjade.model.primitive import PrimitiveKind
+
+    model = world.model
+    return (
+        model.analytic_collision and not model.soft_vertex_count
+        and model.mpm is None and not options.joint_dat and not options.affine_bodies
+        and not options.hybrid_dat_coordinates and not options.comparison.global_ccd
+        and not options.refinement and not options.pdas and not options.point_dat
+        and not options.linesearch and not model.contact.reference_area
+        and all(not b.convex_parts and not len(b.collision_surface) for b in model.bodies)
+        and all(
+            p.kind in (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE)
+            for b in model.bodies for p in b.primitives
+        )
+    )
+
+
 class Execution(BindingOwner):
     def validate_bindings(self) -> None:
         if tuple(self.settings) != self.worlds or len(self.counters) != len(self.worlds):
             raise RuntimeError("Execution settings and counters must follow world order")
 
     def __init__(self, simulation, common, previous=None):
-        from .search import MeshSearch
+        from .search import MeshSearch, PageCache
 
         self.worlds = tuple(simulation.worlds)
         self.settings = {w: world_settings(w.model, common) for w in self.worlds}
@@ -131,7 +150,8 @@ class Execution(BindingOwner):
                     self.pending.add(w)
                 continue
             options = self.settings[w]
-            w.contact_grid = w.contact_schedule = None
+            w.contact_grid = w.contact_schedule = w.contact_cache = None
+            w.analytic_refresh = _round_rigid(w, options)
             mesh = _mesh_schedule(w, options)
             if mesh or options.inner_rtol or options.outer_speed:
                 self.stats[w] = _counter_views(self.counters[index])
@@ -139,6 +159,10 @@ class Execution(BindingOwner):
                 self.pending.add(w)
                 w.contact_grid = budget.contact_grid(w)
                 w.contact_schedule = MeshSearch(options.audit_contact_queues, budget, self.stats[w], w.contact_grid)
+            elif self.width > 1 and w.analytic_refresh and w.model.contact.self_contact and w.has_mesh_contact_pairs():
+                self.stats[w] = _counter_views(self.counters[index])
+                w.contact_cache = PageCache(budget, self.stats[w])
+                w.contact_grid = budget.contact_grid(w)
 
     def bind(self, owner, w):
         options = self.settings[w]
@@ -150,9 +174,10 @@ class Execution(BindingOwner):
             record = self.stats[w]["outer"]
             radius = 0.0
             if w.model.bodies:
-                # These are the host inputs to the float32 rigid surface upload.
+                # Plane slots only locate axes. Bound rotation over the whole solid.
                 radius = max(
-                    float(np.abs(np.asarray(body.points, dtype=np.float32)).sum(1).max(initial=0))
+                    max(float(np.abs(body.points).sum(1).max(initial=0)),
+                        max((float(s.radius_from_body_origin()) for s in body.primitives), default=0.0))
                     for body in w.model.bodies
                 )
             owner.iterations.exit_test = OuterExit(record, options.outer_speed * self.dt, radius)
@@ -173,6 +198,9 @@ class Execution(BindingOwner):
             if w.contact_schedule:
                 assert snapshot is not None
                 info.update(w.contact_schedule.report(snapshot[index]))
+            elif w.contact_cache is not None:
+                assert snapshot is not None
+                info["cache"] = snapshot[index]["cache"][0, :2].tolist()
             for key, enabled in (("inner", options.inner_rtol), ("outer", options.outer_speed)):
                 if enabled:
                     assert snapshot is not None

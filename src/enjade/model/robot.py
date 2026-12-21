@@ -6,7 +6,7 @@ Requires the optional `robot` dependency for collision mesh loading/tessellation
 from __future__ import annotations
 
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +32,8 @@ class RobotModel:
     name: str
     #: Enable collision tests between eligible robot links.
     self_collision: bool = True
+    # Link origins in the merged body's COM frame (xyz, wxyz).
+    link_frames: dict[str, tuple[float, ...]] = field(default_factory=dict)
 
     def to_model(self, soft=None):
         """Attach to a soft scene; all outputs own independent model inputs."""
@@ -44,6 +46,7 @@ class RobotModel:
                 )
             model = soft.with_bodies(self.bodies, joints=self.joints)
         model._body_aliases = {name: i for name, i in self.body_ids.items() if i >= 0}
+        model.link_frames = self.link_frames.copy()
         if not self.self_collision:
             from itertools import combinations
 
@@ -207,6 +210,7 @@ def load_urdf(
         raise ValueError("Disconnected/cyclic URDF")
     bodies = []
     body_ids = {}
+    link_frames = {}
     body_t = []
     for leader, members in grouped.items():
         meshes = []
@@ -233,25 +237,28 @@ def load_urdf(
                 primitive = None
                 if g.box is not None:
                     size = positive(g.box.size)
-                    mesh = trimesh.creation.box(extents=size)
                     if analytic:
                         primitive = Primitive.box(size * 0.5)
+                    else:
+                        mesh = trimesh.creation.box(extents=size)
                 elif g.sphere is not None or g.cylinder is not None:
                     shape = g.sphere if g.sphere is not None else g.cylinder
                     assert shape is not None
                     radius = positive(float(shape.radius))
                     if g.sphere is not None:
-                        mesh = trimesh.creation.icosphere(subdivisions=2, radius=radius)
                         if analytic:
                             primitive = Primitive.sphere(radius)
+                        else:
+                            mesh = trimesh.creation.icosphere(subdivisions=2, radius=radius)
                     else:
                         assert g.cylinder is not None
                         height = positive(float(g.cylinder.length))
-                        mesh = trimesh.creation.cylinder(
-                            radius=radius, height=height, sections=16
-                        )
                         if analytic:
                             primitive = Primitive.cylinder(radius, height * 0.5)
+                        else:
+                            mesh = trimesh.creation.cylinder(
+                                radius=radius, height=height, sections=16
+                            )
                 elif g.mesh is not None:
                     filename = g.mesh.filename
                     if filename.startswith("package://"):
@@ -276,7 +283,8 @@ def load_urdf(
                     primitives.append(
                         primitive.transformed(transform[:3, :3], transform[:3, 3])
                     )
-                elif analytic:
+                    continue
+                if analytic:
                     collision_faces.extend(
                         range(face_offset, face_offset + len(mesh.faces))
                     )
@@ -284,7 +292,7 @@ def load_urdf(
                 mesh.apply_transform(transform)
                 meshes.append(mesh)
         static = fixed_base and leader == base
-        if not meshes and static:
+        if not meshes and not primitives and static:
             for name in members:
                 body_ids[name] = -1
             continue
@@ -338,6 +346,9 @@ def load_urdf(
         body_t.append(center)
         for name in members:
             body_ids[name] = bi
+            frame = transforms[name]
+            local = R.T @ (frame[:3, 3] - center)
+            link_frames[name] = tuple(map(float, np.r_[local, quat(R.T @ frame[:3, :3])]))
     joints = []
     joint_ids = {}
     for name, s in specs.items():
@@ -379,4 +390,5 @@ def load_urdf(
         joint_ids,
         root.name if root.name is not None else path.stem,
         self_collision,
+        link_frames,
     )

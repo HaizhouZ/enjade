@@ -44,7 +44,7 @@ class ContactSites(StateRecord, lifetime=Lifetime.WORLD):
             return None
         vertices = gpu.empty(count, dtype=gpu.int32)
         slots = gpu.empty(count - soft, dtype=gpu.int32)
-        ranges = gpu.tensor(np.cumsum([0, *(len(b.points) for b in model.bodies)], dtype=np.int32))
+        ranges = gpu.tensor(np.cumsum([0, *(b.slot_count for b in model.bodies)], dtype=np.int32))
         kernels.contact_sites(prefix.as_cute(0), vertices.as_cute(0), slots.as_cute(0),
                               ranges.as_cute(0), soft, stream)
         return cls(vertices, slots, ranges)

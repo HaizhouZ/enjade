@@ -24,7 +24,7 @@ def _parallel(left: Stages, right: Stages) -> Stages:
 
 def _contacts(solver, first, overlap):
     contact = solver.contact
-    if solver.dat.empty_refresh is not None:
+    if solver.dat.empty_refresh is not None and not contact.mesh_contacts:
         geometry, publish = (solver.dat.empty_refresh,), ()
     else:
         geometry = contact.geometry_calls[first]
@@ -44,10 +44,10 @@ def _responses(contact, first):
     _run(contact.response_calls[first])
 
 
-def _matrix(assembly, parallel_body, responses):
+def _matrix(assembly, parallel_body, responses, *, stable=False):
     # Prefix uses contact counts. References need the response corner masks.
-    prefix = (assembly.call_prefix,)
-    references = (assembly.call_columns, assembly.call_references) if assembly.dynamic_pattern else ()
+    prefix = () if stable else (assembly.call_prefix,)
+    references = (assembly.call_columns, assembly.call_references) if assembly.dynamic_pattern and not stable else ()
     stages = ()
     if responses:
         stages = _parallel(prefix, responses)
@@ -70,10 +70,12 @@ def _matrix(assembly, parallel_body, responses):
     return stages + _parallel(soft, rigid) + (assembly.call_publish,)
 
 
-def _prepare(solver, contacts, parallel_body, overlap):
+def _prepare(solver, contacts, parallel_body, overlap, *, reset_diagnostic=True):
     """Separate refresh work from loads that must run on every refinement."""
     geometry, index = contacts
     initialize = (solver.pcg.initialize,)
+    if not reset_diagnostic:
+        initialize = () if solver.pcg.residual_forwarding else (solver.pcg.history.zero_,)
     if parallel_body is not None:
         affine = (solver.joint.prepare, parallel_body.call_bulk)
         geometry = initialize + _parallel(affine, geometry)
@@ -90,10 +92,12 @@ def _prepare(solver, contacts, parallel_body, overlap):
     return geometry, initialize + index + bulk
 
 
-def _numeric(solver, serial_body, parallel_body, overlap):
+def _numeric(solver, serial_body, parallel_body, overlap, *, stable=False):
     """Bind serial body loads once and share the matrix tail across passes."""
     assembly = solver.assembly
     responses = tuple(partial(_responses, solver.contact, first) for first in (0, 1))
+    if stable:
+        responses = (partial(_run, solver.contact.plane_calls),)
     if overlap and serial_body is None:
         return tuple(_matrix(assembly, parallel_body, (response,)) for response in responses)
 
@@ -104,7 +108,7 @@ def _numeric(solver, serial_body, parallel_body, overlap):
             if solver._mpm is not None:
                 before += (solver._mpm.compact_body_bulk,)
         after = (serial_body.initialize,)
-    after += (assembly,) if assembly.data.is_mpm else _matrix(assembly, parallel_body, ())
+    after += (assembly,) if assembly.data.is_mpm else _matrix(assembly, parallel_body, (), stable=stable)
     return tuple(before + (response,) + after for response in responses)
 
 
@@ -115,6 +119,7 @@ class AssemblyPlan:
     parallel_prepare: bool
     overlap_bulk: bool
     first_differs: bool
+    capture_solve: Callable | None = None
 
     @classmethod
     def bind(cls, solver, *, hybrid_dat, joint_dat):
@@ -135,6 +140,50 @@ class AssemblyPlan:
         else:
             first_refresh, first_loads = _prepare(solver, initial, parallel_body, overlap)
         numeric, first_numeric = _numeric(solver, serial_body, parallel_body, overlap)
+        if (body is not None and not data.soft and contact.search_pages.world.analytic_refresh
+                and (not contact.mesh_contacts or contact.search_pages.world.contact_cache is not None)):
+            # Empty history and a certified empty search leave the sparsity
+            # pattern unchanged. Plane contacts and all body loads stay live.
+            choose = solver.bind_analytic_refresh()
+            refresh_free, loads_free = _prepare(
+                solver, ((), ()), parallel_body, overlap, reset_diagnostic=False,
+            )
+            numeric_free, = _numeric(solver, serial_body, parallel_body, overlap, stable=True)
+            empty = refresh_free + loads_free + numeric_free
+            if not contact.mesh_contacts:
+                # Static BSR columns are built at bind time. Share the same
+                # empty assembly without any device-side branch or BVH.
+                fixed = (choose, *empty)
+                return cls(refresh=(fixed, fixed), numeric=((), ()), parallel_prepare=parallel,
+                           overlap_bulk=overlap, first_differs=False)
+
+            stream = gpu.Stream()
+            calls = (
+                partial(_run, empty),
+                partial(_run, refresh + loads + numeric),
+                partial(_run, first_refresh + first_loads + first_numeric),
+            )
+
+            def dispatch(first):
+                if gpu.is_current_stream_capturing():
+                    gpu.graph_switch(stream, choose.with_handle, calls)
+                else:
+                    calls[1 + first]()
+
+            def capture_solve(owner):
+                # Keep recovery under the same decision as assembly. Stable
+                # empty rows need no mesh force writeback after PCG.
+                def solve(index):
+                    calls[index]()
+                    owner.solve_direction()
+                    if index:
+                        _run(owner.contact_recovery.mesh_calls)
+
+                gpu.graph_switch(stream, choose.with_handle, tuple(partial(solve, i) for i in range(3)))
+
+            return cls(refresh=((partial(dispatch, 0),), (partial(dispatch, 1),)),
+                       numeric=((), ()), parallel_prepare=parallel, overlap_bulk=overlap,
+                       first_differs=False, capture_solve=capture_solve)
         return cls(
             refresh=(refresh, first_refresh),
             numeric=(loads + numeric, first_loads + first_numeric),

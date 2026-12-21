@@ -227,7 +227,7 @@ def metrics(case, path):
     return result
 
 
-def run_case(case, out, pcg_radius=0, *, fixed_inner=None):
+def run_case(case, out, pcg_radius=0, *, fixed_inner=None, joint_io=False):
     n = case["worlds"]
     path = out / case["id"]
     if case["scene"] == "franka":
@@ -237,7 +237,7 @@ def run_case(case, out, pcg_radius=0, *, fixed_inner=None):
             "serial" if n == 1 else "concurrent",
             "maximal_jacobi",
             inner=10 if fixed_inner is None else fixed_inner,
-            pcg_radius=pcg_radius,
+            pcg_radius=pcg_radius, joint_io=joint_io,
             **(EARLY if case["early"] else {}),
         )
         report = json.loads((path / "report.json").read_text())
@@ -261,6 +261,7 @@ def run_case(case, out, pcg_radius=0, *, fixed_inner=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--joint-io", action="store_true", help="Enable hybrid joint buffers on articulated cases")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--cloth-only", action="store_true")
     parser.add_argument("--pcg-radius", type=int, choices=range(4), default=0, help="0 for block Jacobi, 1–3 for the sparse inverse")
@@ -304,7 +305,7 @@ def main():
         for case in data["cases"]:
             if args.cloth_only and case["scene"] == "franka":
                 continue
-            row = run_case(case, args.output, args.pcg_radius, fixed_inner=args.fixed_inner)
+            row = run_case(case, args.output, args.pcg_radius, fixed_inner=args.fixed_inner, joint_io=args.joint_io)
             if previous:
                 reference = previous[case["id"]]
                 row.update(reference_fps=reference, vs_reference_pct=100 * (row["fps"] / reference - 1))

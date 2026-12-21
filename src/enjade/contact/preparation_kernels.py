@@ -13,6 +13,44 @@ from enjade.common.fields import Field
 from enjade.common.preparation import block_sort
 
 @cute.kernel
+def _initial_overlaps(count: cutlass.Int32, I: cute.Tensor, F: cute.Tensor, Pose: cute.Tensor, Hits: cute.Tensor):
+    """Check enabled sphere/capsule pairs once, using the solver's packed geometry."""
+    from enjade.common.fields import ShapeField as S
+    from enjade.common.views import local_arrays
+    from enjade.contact.geometry import _shape_segment, segment_witness
+    from enjade.contact.views import ShapeStateData, mesh_eligible
+
+    a = cute.arch.block_idx()[0]
+    state = ShapeStateData.from_packed(I, F, Pose)
+    shapes, data = state.shapes, state.data
+    proxies = I[I[Field.shape_geometry] + S.proxies]
+    if shapes[a, 0] == 0 or shapes[a, 0] == 2:
+        origin, center, axis, p0, p1, q0, q1, left, right = local_arrays(9)
+        ids, = local_arrays(1, (4,), cutlass.Int32)
+        ownership, = local_arrays(1, (2,), cutlass.Int32)
+        ids[0] = I[proxies + a]
+        for k in cutlass.range_constexpr(3):
+            origin[k] = Pose[0, shapes[a, 1], k]
+        _shape_segment(state, 0, a, origin, center, axis, p0, p1)
+        for b in range(a + 1 + cute.arch.thread_idx()[0], count, 128):
+            if shapes[b, 0] == 0 or shapes[b, 0] == 2:
+                for h in cutlass.range_constexpr(1, 4):
+                    ids[h] = I[proxies + b]
+                if mesh_eligible(I, 0, ids, ownership):
+                    _shape_segment(state, 0, b, origin, center, axis, q0, q1)
+                    segment_witness(p0, p1, q0, q1, left, right, centered=True)
+                    square = cutlass.Float32(0)
+                    for k in cutlass.range_constexpr(3):
+                        square += (left[k] - right[k]) * (left[k] - right[k])
+                    gap = cute.math.sqrt(square) - data[a, 12] - data[b, 12]
+                    if gap < 0:
+                        row = cute.arch.atomic_add(Hits.iterator, cutlass.Int32(1)) + 1
+                        if row < cute.size(Hits, mode=[0]):
+                            Hits[row, 0], Hits[row, 1] = a, b
+                            Hits[row, 2] = (-gap).bitcast(cutlass.Int32)
+
+
+@cute.kernel
 def _centers(Rest: cute.Tensor, Primitives: cute.Tensor, Centers: cute.Tensor):
     _block = cute.arch.block_idx()[0]
     for _lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
@@ -209,6 +247,7 @@ def _tiles(tensor, extra=0):
     return cute.ceil_div(cute.size(tensor, mode=[0]) + extra, 128)
 
 
+initial_overlaps = _launch(_initial_overlaps, lambda a: a.count)
 centers = _launch(_centers, lambda a: _tiles(a.Primitives))
 bvh_level = _launch(_bvh_level, lambda a: 1 << a.level)
 leaf_ranks = _launch(_leaf_ranks, lambda a: _tiles(a.Leaves))
@@ -218,13 +257,15 @@ query_plan = _launch(_query_plan, lambda a: _tiles(a.Order, 8 if a.kind == 0 els
 
 
 def aot_exports():
-    return kernel_exports("contact_preparation", centers, bvh_level, leaf_ranks, query_extent, query_keys, query_plan)
+    return kernel_exports("contact_preparation", centers, bvh_level, leaf_ranks, query_extent, query_keys, query_plan, initial_overlaps)
 
 
 def aot_arguments(function, choices):
     def layout(name):
-        rank = 2 if name in {"Rest", "Primitives", "Centers", "Queue", "Tree", "Keys", "Plan"} else 1
-        kind = "f" if name in {"Rest", "Centers", "Extent"} else "u" if name == "Keys" else "i"
+        if name == "Pose":
+            return 3, "f"
+        rank = 2 if name in {"Rest", "Primitives", "Centers", "Queue", "Tree", "Keys", "Plan", "Hits"} else 1
+        kind = "f" if name in {"Rest", "Centers", "Extent", "F"} else "u" if name == "Keys" else "i"
         return rank, kind
 
     return tensor_arguments(function, choices, layout)

@@ -3,6 +3,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
@@ -66,7 +67,8 @@ def test_cache_dependency_mask():
             np.testing.assert_array_equal(actual, expected)
 
 
-def test_cache_publication():
+@pytest.mark.parametrize("recycled", [None, 0, 2])
+def test_cache_publication(recycled):
     worlds, vertices, groups, pages, capacity = 3, 4097, 4, 8, 32
     triangles = np.array([[0, 1, 4096], [1024, 1025, 1026]], np.int32)
     edges = np.array([[0, 0, 64, 65], [0, 0, 2048, 2049]], np.int32)
@@ -98,7 +100,13 @@ def test_cache_publication():
         for row, (primary, ordinal, secondary) in enumerate(rows):
             queue[w, row] = primary, ordinal
             raw[w, row] = primary, ordinal, row, secondary
-    control = np.zeros((worlds, 6), np.int32)
+    control = np.zeros((worlds, 6 if recycled is None else 8), np.int32)
+    free = np.tile(np.arange(pages, dtype=np.int32), (worlds, 1))
+    if recycled is not None:
+        control[:, 7] = recycled
+        free.fill(-1)
+        if recycled:
+            free[:, -recycled:] = np.arange(recycled, dtype=np.int32)
     control[:, 0] = 1
     control[:, 1] = counts.sum(1)
     changed = np.ones((worlds, groups), np.int32)
@@ -114,8 +122,8 @@ def test_cache_publication():
         Changed=gpu.tensor(changed),
         Mask=gpu.full((worlds, groups, 32), -1, dtype="int32"),
         Pages=gpu.zeros((worlds, pages, 3), dtype="int32"),
-        Free=gpu.tensor(np.tile(np.arange(pages, dtype=np.int32), (worlds, 1))),
-        State=gpu.tensor(np.tile(np.array([pages, 0, 0], np.int32), (worlds, 1))),
+        Free=gpu.tensor(free),
+        State=gpu.tensor(np.tile(np.array([pages, recycled or 0, 0], np.int32), (worlds, 1))),
         Failure=gpu.zeros((worlds, 3), dtype="int32"),
         Raw=gpu.tensor(raw),
         Queue=gpu.tensor(queue),
@@ -371,3 +379,240 @@ def test_hybrid_terminal_reuses_selected_kernel_library(tmp_path, monkeypatch):
     assert all(owner.final_accept is not None for owner in sim._solvers)
     result = sim.capture_run().launch(2).result()
     assert result["completed"] == 2 and result["error"] == 0
+
+
+def test_packed_collision_vertices_are_a_permutation():
+    from enjade.aot.dispatch import programs
+    from enjade.common import prepare
+
+    for n in (1, 129, 1138):
+        for mask in (np.ones(n), np.zeros(n), np.arange(n) % 13 == 0):
+            flags = gpu.tensor(mask.astype(np.int32))
+            prefix = prepare.scan(flags)
+            order = gpu.full(n, -1, dtype=gpu.int32)
+            count = gpu.zeros(4, dtype=gpu.int32)
+            programs().model.preparation.pack_vertices(
+                flags.as_cute(0), prefix.as_cute(0), order.as_cute(0),
+                count.as_cute(0), 0, gpu.current_stream().native_handle,
+            )
+            ids = order.numpy()
+            assert count[0].item() == int(mask.sum())
+            np.testing.assert_array_equal(ids[:int(mask.sum())], np.flatnonzero(mask))
+            np.testing.assert_array_equal(np.sort(ids), np.arange(n))
+
+
+@pytest.mark.parametrize("sweeps", [1, 2, 5])
+def test_analytic_grid_contacts_and_subset_reset(sweeps):
+    from enjade.model.primitive import Primitive
+    from solver_helpers import box
+
+    # Separate groups of near-touching shapes with one excluded pair.
+    bodies = []
+    for i in range(8):
+        for j in range(2):
+            b = box(center=(0.0402 * j, 0.2 * i, 0.5))
+            b.primitives = (Primitive.capsule(.02, .01) if j else Primitive.sphere(.02),)
+            bodies.append(b)
+    model = Model.mesh([], bodies=bodies)
+    model.data.excluded_body_pairs = np.array([[0, 1]], np.int32)
+    cfg = SimulationCfg(dt=1/240, sweeps=sweeps)
+    sim = Simulation(model, num_envs=2, cfg=cfg)
+    ref = Simulation(model, cfg=cfg)
+    assert ref.world.contact_grid is None
+    for solver in sim.solvers:
+        assert solver.dat.search_data.capacity == 128  # All 120 unordered pairs fit.
+    for world in sim.worlds:
+        assert world.contact_grid and world.contact_schedule is None
+    run, baseline = sim.capture_run(record=6), ref.capture_run(record=6)
+
+    def snapshot(w):
+        data = w.contact_snapshot(forces_only=True)
+        return {name: data[name] for name in ("keys", "ids", "normals", "lam")}
+
+    expected = []
+    for _ in range(6):
+        assert baseline.launch(1).result()["error"] == 0
+        expected.append(snapshot(ref.world))
+    assert len(expected[0]["keys"]) == 7
+    assert np.any(expected[0]["lam"])
+    for step in range(6):
+        if step == 3:
+            run.reset([0])
+        assert run.launch(1).result()["error"] == 0
+        for index, w in enumerate(sim.worlds):
+            frame = step % 3 if index == 0 else step
+            for key, value in snapshot(w).items():
+                np.testing.assert_array_equal(value, expected[frame][key])
+    for i, length in enumerate((4, 7)):
+        np.testing.assert_array_equal(
+            run.records[i].poses[:length].numpy(), baseline.records[0].poses[:length].numpy()
+        )
+
+
+@pytest.mark.parametrize("rotating", [False, True])
+@pytest.mark.parametrize("passes,forwarding", [(8, True), (1, False)])
+def test_round_shapes_contact_transitions(rotating, passes, forwarding):
+    from enjade.solver.runtime import SolverSettings
+    from enjade.model.primitive import Primitive
+    from solver_helpers import box
+
+    a = box(center=(-.05, 0., .5))
+    b = box(center=(.05, 0., .5))
+    a.primitives = (Primitive.sphere(.02),)
+    b.primitives = (Primitive.capsule(.02, .03),)
+    a.velocity[0], b.velocity[0] = 1.5, -1.5
+    bodies = [a, b]
+    if rotating:
+        b.angular_velocity[1] = 4.0
+        far = box(center=(2., 0., .5))
+        # Cover multiple proxy warps and a second tile of contact slots.
+        far.primitives = tuple(Primitive.sphere(.02, translation=(0., .06 * i, 0.)) for i in range(128))
+        bodies.insert(0, far)
+    model = Model.mesh([], bodies=bodies)
+    cfg = SimulationCfg(
+        dt=1 / 240, sweeps=5, gravity=(0., 0., 0.),
+        solver=SolverSettings(dat_max_passes=passes, residual_forwarding=forwarding),
+    )
+    sim = Simulation(model, num_envs=2, cfg=cfg)
+    reference = Simulation(model, cfg=cfg)
+    run = sim.capture_run(record=16)
+    native = reference.capture_run(record=16)
+    seen = []
+    for _ in range(16):
+        assert native.launch(1).result()["error"] == 0
+        assert run.launch(1).result()["error"] == 0
+        expected = reference.world.contact_snapshot(forces_only=True)
+        seen.append(len(expected["keys"]))
+        for world in sim.worlds:
+            actual = world.contact_snapshot(forces_only=True)
+            for k in ("keys", "normals", "lam"):
+                np.testing.assert_array_equal(actual[k], expected[k])
+    for record in run.records:
+        np.testing.assert_array_equal(record.poses.numpy(), native.records[0].poses.numpy())
+        np.testing.assert_array_equal(record.positions.numpy(), native.records[0].positions.numpy())
+    assert seen[0] == 0 and max(seen)
+    # Rotation sustains contact through frame 16. The translating pair separates.
+    assert bool(seen[-1]) == rotating
+    for report in sim.execution_report():
+        reused, rebuilt = report["cache"]
+        assert reused + rebuilt == 16 * (cfg.sweeps + 1)
+        assert reused > 0
+
+
+def test_cached_capsule_projection_rejects_overlapping_boxes():
+    from enjade.model.primitive import Primitive
+    from solver_helpers import box
+
+    c = np.sqrt(.5)
+    rotation = ((c, 0., c), (0., 1., 0.), (-c, 0., c))
+    bodies = []
+    for x in (0., .07):
+        b = box(center=(x, 0., .5))
+        b.primitives = (Primitive.capsule(.02, .09, rotation=rotation),)
+        bodies.append(b)
+    model = Model.mesh([], bodies=bodies)
+    cfg = SimulationCfg(dt=1 / 240, sweeps=5, gravity=(0., 0., 0.))
+    sim = Simulation(model, num_envs=2, cfg=cfg)
+    ref = Simulation(model, cfg=cfg)
+    for run in (ref, sim):
+        assert run.capture_run().launch(2).result()["error"] == 0
+    assert ref.solvers[0].dat.search_data.Sizes.numpy()[0, 0] > 0
+    for solver in sim.solvers:
+        assert solver.dat.search_data.State.numpy()[0, 2] == 0
+        assert not solver.dat.search_data.Sizes.numpy().any()
+    for report in sim.execution_report():
+        assert report["cache"] == [11, 1]
+
+
+@pytest.mark.parametrize("slack", [0., .001])
+def test_partial_bvh_update_retains_other_contacts(slack):
+    from enjade.model.primitive import Primitive
+    from solver_helpers import box
+
+    # The first two bodies stay in contact while the last one crosses the
+    # entire initial gap in a single proposal. Only its subtree moves.
+    bodies = []
+    for x, y in ((0., 0.), (.0402, 0.), (0., .3), (.1, .3)):
+        body = box(center=(x, y, .5))
+        body.primitives = (Primitive.sphere(.02),)
+        bodies.append(body)
+    bodies[-1].velocity[0] = -18.
+    model = Model.mesh([], bodies=bodies)
+    cfg = SimulationCfg(dt=1 / 240, sweeps=5, gravity=(0., 0., 0.))
+    sim = Simulation(model, num_envs=2, cfg=cfg, cache_slack=slack)
+    ref = Simulation(model, cfg=cfg, cache_slack=slack)
+    run, baseline = sim.capture_run(record=6), ref.capture_run(record=6)
+    peak = 0
+    for _ in range(6):
+        assert baseline.launch(1).result()["error"] == 0
+        assert run.launch(1).result()["error"] == 0
+        expected = ref.world.contact_snapshot(forces_only=True)
+        peak = max(peak, len(expected["keys"]))
+        for world in sim.worlds:
+            actual = world.contact_snapshot(forces_only=True)
+            for key in ("keys", "normals", "lam"):
+                np.testing.assert_array_equal(actual[key], expected[key])
+    assert peak == 2
+    for record in run.records:
+        np.testing.assert_array_equal(record.poses.numpy(), baseline.records[0].poses.numpy())
+
+
+def test_analytic_urdf_without_tessellation(monkeypatch):
+    import trimesh
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("analytic collision geometry must not be tessellated")
+
+    monkeypatch.setattr(trimesh.creation, "box", unexpected)
+    robot = load_urdf("experiments/robot/fixtures/arm.urdf", analytic=True)
+    model = robot.to_model()
+    assert all(b.primitives and not len(b.points) for b in model.bodies)
+    assert len(model.surface_triangles) == len(model.surface_edges) == 0
+
+
+def test_legacy_analytic_routes(tmp_path):
+    model = Model.load("experiments/contact/fixtures/throughput/g1.npz")
+    path = tmp_path / "compact.npz"
+    model.save(path)
+    for scene in (model, Model.load(path)):
+        assert not any(len(b.points) or len(b.triangles) for b in scene.bodies)
+        assert len(scene.surface_triangles) == len(scene.surface_edges) == 0
+        assert scene.soft_vertex_count == 0
+        proxies, plane = scene.geometry_routes()
+        assert len(proxies) == 33
+        assert len(scene.rest) == len(plane) == 64
+        routes = plane.numpy()
+        np.testing.assert_array_equal(routes[proxies.numpy(), 0], np.arange(33))
+        assert np.all(routes[:, 0] >= 0)
+
+
+@pytest.mark.parametrize("forwarding", [False, True])
+def test_empty_analytic_assembly_matches_disabled_after_reset(forwarding):
+    from enjade.model.primitive import Primitive
+    from enjade.solver.runtime import SolverSettings
+    from solver_helpers import box
+
+    bodies = [box(center=(x, 0., .021)) for x in (-.2, .2)]
+    for b in bodies:
+        b.primitives = (Primitive.sphere(.02),)
+    model = Model.mesh([], bodies=bodies)
+    model.planes = np.array([[0., 0., 1., 0.]], np.float32)
+    cfg = SimulationCfg(dt=1/240, sweeps=5, solver=SolverSettings(residual_forwarding=forwarding))
+    runs = []
+    for enabled in (False, True):
+        scene = model.clone()
+        scene.contact.self_contact = enabled
+        sim = Simulation(scene, num_envs=2, cfg=cfg)
+        assert all(w.analytic_refresh and (w.contact_cache is not None) == enabled for w in sim.worlds)
+        run = sim.capture_run(record=20)
+        assert not run.launch(10).result()["error"]
+        run.reset([0])
+        assert not run.launch(10).result()["error"]
+        runs.append(run)
+
+    for index, frames in enumerate((11, 21)):
+        a, b = (run.records[index] for run in runs)
+        for field in ("poses", "positions", "reactions", "body_contacts"):
+            expected, actual = (getattr(record, field)[:frames].numpy() for record in (a, b))
+            np.testing.assert_array_equal(actual, expected)
+        assert np.any(a.reactions[:frames].numpy()[..., 4] > 0)

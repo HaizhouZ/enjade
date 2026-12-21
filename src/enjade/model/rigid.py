@@ -52,7 +52,7 @@ class RigidBodySystemAlgo:
 
     def allocate_surface(self):
         model = self.world_models[0].model
-        points = tuple(body.points for body in model.bodies)
+        points = tuple(body.solver_coordinates for body in model.bodies)
         key = self.world_models[0].input_key
         cached = None
         if self.worlds == 1 and key in self.rigid_geometry_cache:
@@ -66,14 +66,14 @@ class RigidBodySystemAlgo:
         if cached is None:
             device_points = gpu.tensor(
                 np.stack(
-                    [np.concatenate([b.points for b in w.model.bodies]) for w in self.world_models],
+                    [np.concatenate([b.solver_coordinates for b in w.model.bodies]) for w in self.world_models],
                     axis=-1,
                 ),
                 dtype="float32",
             )
             ranges = [0]
             for body in model.bodies:
-                ranges.append(ranges[-1] + len(body.points))
+                ranges.append(ranges[-1] + body.slot_count)
             device_ranges = gpu.tensor(ranges, dtype="int32")
             cached = device_points, device_ranges
             if self.worlds == 1:

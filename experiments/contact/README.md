@@ -14,7 +14,7 @@
 
 ### 固定吞吐基准
 
-在仓库根目录执行 `./benchmark`。默认先跑夹压、旋转球和 Franka 的 17 项固定测试，再跑 G1 的 8 项测试。需要[本地预编译库](../../docs/build.md)和含 CUDA PyTorch 的运行环境。可用 `ENJADE_PYTHON=/path/to/python` 指定解释器。每次新建结果目录。
+在仓库根目录执行 `./benchmark`。Franka 和 G1 默认启用混合关节缓冲区（C 方案），保留求解器内部 AoS 布局。使用 `./benchmark --no-joint-io` 运行原始基线。无关节场景不受此开关影响。默认先跑夹压、旋转球和 Franka 的 17 项固定测试，再跑 G1 的 8 项测试。需要[本地预编译库](../../docs/build.md)和含 CUDA PyTorch 的运行环境。可用 `ENJADE_PYTHON=/path/to/python` 指定解释器。每次新建结果目录。
 
 ```sh
 ./benchmark
@@ -33,6 +33,45 @@ G1 使用[固定自由跌落模型](fixtures/throughput/g1.npz)。每步 20 毫�
 | same | 1、16、64、128、256、512 | 同相推进 100 步 |
 | mixed | 128 | 按固定排列预推进 0 至 63 步，再同步推进 37 次单步，记录第 95 百分位耗时。计时后补齐 100 步 |
 | stagger | 128 | 两段各环境不等长请求，总计每环境 100 步。第一段步数取环境编号乘 29 对 83 的余数 |
+
+### G1 6D 解析自碰撞对照
+
+`--g1-rigid6` 在同一个回放入口使用 6D 刚体、240 Hz、24 帧、位置目标 0、kp=20、kd=1 和固定迭代次数。沿用输入模型的碰撞排除、关节过滤和初态。该选项只适用于 `same` 窗口，要求关闭线搜索，不使用 12D Joint DAT 的终轮投影或早停。仿真记录、关节缓冲区与各环境一致性检查沿用原接口。运行前按[构建说明](../../docs/build.md)一起重建模型预处理和碰撞搜索 AOT。
+
+以下示例只对冻结 G1 排除四对初始穿透。其他模型应按实际几何检查。原始 fixture 已关闭自碰撞，作为对照组。两个文件均不修改原有相邻关节规则。
+
+```sh
+export PYTHONPATH=src:.
+out=$(mktemp -d results/g1-rigid6-XXXXXXXX)
+python - "$out" <<'PY'
+from dataclasses import replace
+from pathlib import Path
+import sys
+import numpy as np
+from enjade import Model
+
+model = Model.load("experiments/contact/fixtures/throughput/g1.npz")
+assert not model.contact.self_contact and model.data.excluded_body_pairs is None
+pairs = [("pelvis", side+"_hip_roll_link") for side in ("left", "right")]
+pairs += [(side+"_elbow_link", side+"_wrist_pitch_link") for side in ("left", "right")]
+model.data.excluded_body_pairs = np.array([
+    sorted((model.body_id(a), model.body_id(b))) for a, b in pairs
+], dtype=np.int32)
+model.contact = replace(model.contact, self_contact=True)
+model.save(Path(sys.argv[1]) / "filtered.npz")
+PY
+for mode in off on; do
+    input=experiments/contact/fixtures/throughput/g1.npz
+    if [ "$mode" = on ]; then input="$out/filtered.npz"; fi
+    python -su experiments/contact/maximal_scalar/shared_scenes.py g1 \
+        --production-impact "$input" --g1-rigid6 --impact-no-linesearch \
+        --outer 5 --inner 10 --worlds 16 --check-replicas --joint-io --output "$out/$mode"
+done
+```
+
+检查 `status.json` 的每个环境和 `trajectory.npz`，再对照 `timing.json`。调度使用的线程块数见 `execution.json` 的 `grid`。这组短窗口主要测量候选搜索开销。含真实接触和选择性重置的回归见 `tests/test_collision_search.py`。
+
+### G1 向量化重置
 
 G1 向量化重置测试沿用上述固定模型和求解预算，单独运行，默认基准不变。用已设置好本地预编译库的环境执行。
 

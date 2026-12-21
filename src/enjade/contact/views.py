@@ -35,7 +35,7 @@ _FIELDS = {
         history_response_heads history_rows history_seen integers integration_integers
         integration_status mpm_mapped pages_Changed pages_Counts pages_DependencyMask pages_Free
         pages_Heads pages_Lengths pages_Sizes pages_State pages_control pages_node_dirty
-        pages_vertex_dirty search_data_Sizes search_pages_Sizes status
+        pages_vertex_dirty search_data_control search_data_Sizes search_pages_Sizes status
     """,
     (3, "f"): """
         data_point_motion pages_point_motion Bounds Values body_anchor body_curve body_motion body_points body_prior body_trial bounds

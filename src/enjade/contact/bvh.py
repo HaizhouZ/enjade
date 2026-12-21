@@ -11,6 +11,14 @@ from enjade.common.fields import Field
 from enjade.contact.geometry import vertex_shape
 
 
+class SegmentBounds:
+    """Extra columns following the analytic swept box in search_delta."""
+    start = 10
+    end = 13
+    radius = 16
+    width = 17
+
+
 @cute.kernel
 def _wide_children(Tree: cute.Tensor, Children: cute.Tensor):
     block = cute.arch.block_idx()[0]
@@ -103,6 +111,14 @@ def diagonal_bounds(motion, Q, F, vertex, axis, predict, result, body_box: cutla
         for side in cutlass.range_constexpr(2):
             other = side if sign > 0 else 1 - side
             result[side] = delta[w, vertex, 4 + 3 * side + a] + sign * delta[w, vertex, 4 + 3 * other + b]
+        if cute.size(delta, mode=[2]) == SegmentBounds.width:
+            # Intersect the box projection with the capsule projection.
+            # Diagonals are unnormalised, so the radial support is sqrt(2) r.
+            p = delta[w, vertex, SegmentBounds.start + a] + sign * delta[w, vertex, SegmentBounds.start + b]
+            q = delta[w, vertex, SegmentBounds.end + a] + sign * delta[w, vertex, SegmentBounds.end + b]
+            extent = 1.414214 * delta[w, vertex, SegmentBounds.radius]
+            result[0] = max(result[0], min(p, q) - extent)
+            result[1] = min(result[1], max(p, q) + extent)
     elif cutlass.const_expr(body_box):
         for side in cutlass.range_constexpr(2):
             result[side] = body_box_bound(motion, vertex, a, b, sign, side, start, end)
@@ -127,15 +143,19 @@ def leaf_vertex(I, kind: cutlass.Constexpr, primitive, h):
 @cute.jit
 def update_leaf_dop(kind, primitive, motion, Q, F, predict, Dop, reset, slack, body_box: cutlass.Constexpr = False):
     I, world = motion.integers, motion.world
+    # Analytic proxies use one index repeated three times. Accumulate
+    # the first projection once, then only visit distinct mesh corners.
+    first = leaf_vertex(I, kind, primitive, 0)
     for axis in cutlass.range_constexpr(6):
-        lo = cutlass.Float32(cutlass.Float32(float("inf")))
-        hi = cutlass.Float32(-cutlass.Float32(float("inf")))
-        for h in cutlass.range_constexpr(3 if kind == 0 else 2):
+        extent = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
+        diagonal_bounds(motion, Q, F, first, axis, predict, extent, body_box)
+        lo, hi = extent[0], extent[1]
+        for h in cutlass.range_constexpr(1, 3 if kind == 0 else 2):
             vertex = leaf_vertex(I, kind, primitive, h)
-            extent = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
-            diagonal_bounds(motion, Q, F, vertex, axis, predict, extent, body_box)
-            lo = min(lo, extent[0])
-            hi = max(hi, extent[1])
+            if not motion.analytic or vertex != first:
+                diagonal_bounds(motion, Q, F, vertex, axis, predict, extent, body_box)
+                lo = min(lo, extent[0])
+                hi = max(hi, extent[1])
         if reset:
             Dop[world, primitive, axis, 0] = lo
             Dop[world, primitive, axis, 1] = hi

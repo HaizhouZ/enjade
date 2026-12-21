@@ -1,7 +1,7 @@
 """Joint GPU constraint operators."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import cuda.bindings.driver as cuda
 
@@ -198,7 +198,7 @@ def initialize_6d(
         _initialize_6d(pose, frames, error, ids, values).launch(grid=[cute.ceil_div(cute.size(ids, mode=[0]), 32), cute.size(pose, mode=[0]), 1], block=[32, 1, 1], stream=stream)
 
 @cute.kernel
-def _joint_state(mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, pose: cute.Tensor, diagnostic: cute.Tensor, ids: cute.Tensor, joint_frames: cute.Tensor, params: cute.Tensor, values: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, status: cute.Tensor, error: cute.Tensor, multiplier: cute.Tensor, control: cute.Tensor, response: cute.Tensor, partial: cute.Tensor, cross: cute.Tensor):
+def _joint_state(column: cutlass.Constexpr, public: Optional[cute.Tensor], mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, pose: cute.Tensor, diagnostic: cute.Tensor, ids: cute.Tensor, joint_frames: cute.Tensor, params: cute.Tensor, values: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, status: cute.Tensor, error: cute.Tensor, multiplier: cute.Tensor, control: cute.Tensor, response: cute.Tensor, partial: cute.Tensor, cross: cute.Tensor):
     columns = 2 * body_dofs
     joint, w = cute.arch.block_idx()[0:2]
     thread = cute.arch.thread_idx()[0]
@@ -389,9 +389,15 @@ def _joint_state(mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, pose: cu
                 cutlass.Float32(control[w, joint, 4]),
             )
             weights[12] = kp + kd / dt
+            target = cutlass.Float32(control[w, joint, 0])
+            effort = cutlass.Float32(control[w, joint, 2])
+            if cutlass.const_expr(column == 0):
+                target = cutlass.Float32(public[2, w, joint])
+            if cutlass.const_expr(column == 2):
+                effort = cutlass.Float32(public[2, w, joint])
             forces[12] = (
-                cutlass.Float32(control[w, joint, 2])
-                - kp * (angle - cutlass.Float32(control[w, joint, 0]))
+                effort
+                - kp * (angle - target)
                 - kd
                 * (
                     (angle - cutlass.Float32(values[w, joint, 1])) / dt
@@ -416,9 +422,14 @@ def _joint_state(mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, pose: cu
         elif cutlass.const_expr(mode == JointPhase.COMMIT.value):
             if cutlass.Int32(status[w, 2]) == 0:
                 values[w, joint, 0] = angle
-                values[w, joint, 2] = (
+                speed = (
                     angle - cutlass.Float32(values[w, joint, 1])
                 ) / dt
+                values[w, joint, 2] = speed
+                if cutlass.const_expr(column >= 0):
+                    public[0, w, joint] = angle
+                    public[1, w, joint] = speed
+                    control[w, joint, column] = public[2, w, joint]
                 for r in cutlass.range_constexpr(12):
                     error[w, joint, r] = C[r]
     if cutlass.const_expr(mode == JointPhase.PREPARE.value):
@@ -488,10 +499,38 @@ def joint_state(
     stream: cuda.CUstream,
 ):
     if cute.size(ids, mode=[0]) > 0 and cute.size(pose, mode=[0]) > 0:
-        _joint_state(mode, body_dofs, pose, diagnostic, ids, joint_frames, params, values, integers, scalars, status, error, multiplier, control, response, partial, cross).launch(grid=[cute.size(ids, mode=[0]), cute.size(pose, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+        _joint_state(-1, None, mode, body_dofs, pose, diagnostic, ids, joint_frames, params, values, integers, scalars, status, error, multiplier, control, response, partial, cross).launch(grid=[cute.size(ids, mode=[0]), cute.size(pose, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+
+
+@variants(*[(col, phase, dofs) for col in (0, 2) for phase in (2, 4) for dofs in (6, 12)])
+@cute.jit
+def joint_state_io(
+    column: cutlass.Constexpr,
+    mode: cutlass.Constexpr,
+    body_dofs: cutlass.Constexpr,
+    pose: cute.Tensor,
+    diagnostic: cute.Tensor,
+    ids: cute.Tensor,
+    joint_frames: cute.Tensor,
+    params: cute.Tensor,
+    values: cute.Tensor,
+    integers: cute.Tensor,
+    scalars: cute.Tensor,
+    status: cute.Tensor,
+    error: cute.Tensor,
+    multiplier: cute.Tensor,
+    control: cute.Tensor,
+    response: cute.Tensor,
+    partial: cute.Tensor,
+    cross: cute.Tensor,
+    public: cute.Tensor,
+    stream: cuda.CUstream,
+):
+    if cute.size(ids, mode=[0]) > 0 and cute.size(pose, mode=[0]) > 0:
+        _joint_state(column, public, mode, body_dofs, pose, diagnostic, ids, joint_frames, params, values, integers, scalars, status, error, multiplier, control, response, partial, cross).launch(grid=[cute.size(ids, mode=[0]), cute.size(pose, mode=[0]), 1], block=[128, 1, 1], stream=stream)
 
 def aot_exports():
-    return kernel_exports("model_joint", initialize_6d, joint_state)
+    return kernel_exports("model_joint", initialize_6d, joint_state, joint_state_io)
 
 
 def aot_arguments(function, choices):
@@ -500,6 +539,8 @@ def aot_arguments(function, choices):
         "initialize_6d": {'pose': 3, 'frames': 4, 'error': 1, 'ids': 2, 'values': 3},
         "joint_state": {'pose': 3, 'diagnostic': 2, 'ids': 2, 'joint_frames': 4, 'params': 3, 'values': 3, 'integers': 2, 'scalars': 2, 'status': 2, 'error': 3, 'multiplier': 3, 'control': 3, 'response': 3, 'partial': 3, 'cross': 4},
     }
+
+    ranks["joint_state_io"] = dict(ranks["joint_state"], public=3)
 
     def layout(name):
         return ranks[function.__name__][name], "i" if name in integers or (function is initialize_6d and name == "error") else "f"

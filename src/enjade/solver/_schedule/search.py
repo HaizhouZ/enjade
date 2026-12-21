@@ -376,20 +376,61 @@ def _local_counts(rows):
     return result
 
 
-class MeshSearch:
+class PageCache:
+    """Schedule incremental BVH and page work after the anchor generation."""
+
+    def __init__(self, budget, counters):
+        self.budget = budget
+        self.cache = counters["cache"]
+        self.page_grids = None
+
+    def incremental(self, guard, stages, *, queues=None, publish=None):
+        """Use the same coverage publication logic inside and outside graphs."""
+        stream = gpu.Stream()
+        guard.data.rebuild_stats = self.cache
+        limit = 0
+        if queues is not None:
+            # Above one page per primary on average use the full share.
+            limit = guard.data.Counts.shape[1]
+            small, large, combined = queues
+
+        def rebuild():
+            for stage in stages:
+                stage()
+            if queues is not None:
+                combined()
+
+        if publish is None:
+            publish = guard._bind_search("publish_incremental", limit, 0, refresh=False)
+            eager_publish = guard._bind_search("coverage_publish", 0, guard.prepared)
+        else:
+            eager_publish = publish
+
+        def dispatch():
+            if not gpu.is_current_stream_capturing():
+                eager_publish()
+                rebuild()
+            elif queues is not None:
+                gpu.graph_switch(stream, publish.with_handle, (small, rebuild, large))
+            else:
+                with gpu.conditional(gpu.ConditionalMode.IF, stream, publish.with_handle):
+                    rebuild()
+
+        return dispatch
+
+
+class MeshSearch(PageCache):
     """One frame owns an anchor page generation and a disposable terminal queue."""
 
     def __init__(self, audit, budget, counters, contact_grid):
-        self.budget = budget
+        super().__init__(budget, counters)
         self.response_grid = budget.response_grid(contact_grid)
-        self.page_grids = None
         self.audit = audit
         self.stages = {}
         self.reason = "uncaptured"
         self.incremental_audit = set()
         self.incremental_rows = None
         self.counters = counters
-        self.cache = counters["cache"]
 
     @property
     def anchor_grid(self):
@@ -469,37 +510,6 @@ class MeshSearch:
                 check(1)
 
         return launch
-
-    def incremental(self, guard, stages, *, queues=None):
-        """Use the same coverage publication logic inside and outside graphs."""
-        stream = gpu.Stream()
-        guard.data.rebuild_stats = self.cache
-        limit = 0
-        if queues is not None:
-            # Above one page per primary on average use the full share.
-            limit = guard.data.Counts.shape[1]
-            small, large, combined = queues
-
-        def rebuild():
-            for stage in stages:
-                stage()
-            if queues is not None:
-                combined()
-
-        publish = guard._bind_search("publish_incremental", limit, 0, refresh=False)
-        eager_publish = guard._bind_search("coverage_publish", 0, guard.prepared)
-
-        def dispatch():
-            if not gpu.is_current_stream_capturing():
-                eager_publish()
-                rebuild()
-            elif queues is not None:
-                gpu.graph_switch(stream, publish.with_handle, (small, rebuild, large))
-            else:
-                with gpu.conditional(gpu.ConditionalMode.IF, stream, publish.with_handle):
-                    rebuild()
-
-        return dispatch
 
     def report(self, counters):
         clean, dirty, dense = counters["cache"][0].tolist()

@@ -52,30 +52,51 @@ def production_impact(args):
         raise ValueError("--g1-primitive-motion requires the G1 scene")
     if not g1 and (args.inner_rtol is not None or args.outer_speed is not None):
         raise ValueError("Adaptive impact timing is configured for the G1 scene")
-    options = SolverSettings(inner=args.inner, inner_rtol=args.inner_rtol, outer_speed=args.outer_speed,
-                                linesearch=not args.impact_no_linesearch, affine_bodies=True,
-                                linesearch_method=args.linesearch_method, joint_dat=g1 or wuji, comparison=SolverComparison(
-                                    global_ccd=args.global_ccd,
-                                    analytic_motion_bounds=args.g1_primitive_motion,
-                                    hybrid_joint_solver=args.g1_joint_solver, analytic_scalar_final=args.g1_scalar_final),
-                                dat_max_passes=args.g1_passes, coarse_modes=args.coarse_modes,
-                                hybrid_dat_coordinates="unit" if g1 else None, record_dat_stats=g1)
+    if args.g1_rigid6:
+        if (not g1 or args.g1_window != "same" or args.g1_primitive_motion or args.g1_scalar_final
+                or args.inner_rtol is not None or args.outer_speed is not None
+                or args.coarse_modes or not args.impact_no_linesearch):
+            raise ValueError("Rigid 6D requires the fixed-budget G1 same window without line search")
+        frames, dt = 24, 1 / 240
+        options = SolverSettings(inner=args.inner, dat_max_passes=args.g1_passes)
+        for joint in model.joints:
+            joint.kp, joint.kd, joint.target = 20., 1., 0.
+    else:
+        options = SolverSettings(
+            inner=args.inner, inner_rtol=args.inner_rtol, outer_speed=args.outer_speed,
+            linesearch=not args.impact_no_linesearch, affine_bodies=True,
+            linesearch_method=args.linesearch_method, joint_dat=g1 or wuji,
+            comparison=SolverComparison(
+                global_ccd=args.global_ccd, analytic_motion_bounds=args.g1_primitive_motion,
+                hybrid_joint_solver=args.g1_joint_solver, analytic_scalar_final=args.g1_scalar_final,
+            ),
+            dat_max_passes=args.g1_passes, coarse_modes=args.coarse_modes,
+            hybrid_dat_coordinates="unit" if g1 else None, record_dat_stats=g1,
+        )
     worlds = 1 if args.worlds is None else args.worlds
     if worlds < 1:
         raise ValueError("worlds must be positive")
-    sim = Simulation(model, num_envs=worlds,
-                        batch_execution="concurrent", cfg=SimulationCfg(dt=dt, sweeps=args.outer, gravity=(0, 0, -9.81), solver=options), cache_capacity=4096 if g1 else 32768 if (wuji or mesh_ball) else 262144, )
+    cache = 4096 if g1 else 32768 if (wuji or mesh_ball) else 262144
+    sim = Simulation(
+        model, num_envs=worlds, batch_execution="concurrent",
+        cfg=SimulationCfg(dt=dt, sweeps=args.outer, gravity=(0, 0, -9.81), solver=options),
+        cache_capacity=0 if args.g1_rigid6 else cache,
+    )
     files = [args.production_impact, artifact_directory() / "manifest.json",
              artifact_directory("pcg_artifacts") / "manifest.json"]
     if wuji:
         files.append(commands)
         model.save(out / "servo.npz")
-    info = dict(freeze_friction_limit=model.contact.freeze_friction_limit, contact_form=model.contact.normal_form, worlds=worlds, execution="concurrent", scene=args.scene, frames=frames, dt=dt, outer=args.outer, settings=asdict(options),
+    info = dict(joint_io=args.joint_io, freeze_friction_limit=model.contact.freeze_friction_limit, contact_form=model.contact.normal_form, worlds=worlds, execution="concurrent", scene=args.scene, frames=frames, dt=dt, outer=args.outer, settings=asdict(options),
                 hashes={str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
+    if args.g1_rigid6:
+        info.update(kp=20., kd=1., target=0., self_contact=model.contact.self_contact,
+                    cache_capacity=sim.cache_capacity)
     (out / "run.json").write_text(json.dumps(info, indent=2))
     world = sim.worlds[0]
     np.savez(out / "initial.npz", q=world.positions(), v=world.velocities())
-    run = sim.capture_run(controller=controller, record=frames)
+    run = sim.capture_run(controller=controller, record=frames,
+                          joint_io="position" if args.joint_io else None)
     if args.g1_window in ("reset", "phase"):
         from g1_reset import measure_resets
 
@@ -139,6 +160,16 @@ def production_impact(args):
         raise RuntimeError(status)
     if len(run.records) != worlds:
         raise RuntimeError(f"Expected {worlds} world records, got {len(run.records)}")
+    if args.joint_io:
+        io = run.joint_io
+        if io is None:
+            raise RuntimeError("Requested hybrid joint buffers were not captured")
+        for i, w in enumerate(sim.worlds):
+            state = w.joint_state.numpy()
+            np.testing.assert_array_equal(io.qpos[i].numpy(), state[:, 0])
+            np.testing.assert_array_equal(io.qvel[i].numpy(), state[:, 2])
+            np.testing.assert_array_equal(io.action[i].numpy(), w.joint_control.numpy()[:, 0])
+        (out / "joint_io.json").write_text(json.dumps(dict(mode="position", shape=io.action.shape)))
     reference = None
     for index, rec in enumerate(run.records):
         q, pose = rec.positions.numpy(), rec.poses.numpy()
@@ -154,13 +185,14 @@ def production_impact(args):
         np.savez(out / name, q=q, pose=pose)
     if mesh_ball:
         np.save(out / "body-contacts.npy", run.records[0].body_contacts.numpy())
-    if g1:
+    if g1 and not args.g1_rigid6:
         (out / "dat.json").write_text(json.dumps(sim.dat_report(0)))
     print(args.scene, status["completed"], "completed frames", q.shape, pose.shape)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(__doc__)
+    parser.add_argument("--joint-io", action="store_true", help="Enable hybrid joint buffers on articulated cases")
     parser.add_argument("--inner", type=int, default=10, help="PCG iterations per dynamics correction")
     parser.add_argument("--inner-rtol", type=float, help="G1 RF-PCG relative residual tolerance")
     parser.add_argument("--outer-speed", type=float, help="G1 affine correction speed tolerance")
@@ -187,5 +219,7 @@ if __name__ == "__main__":
     parser.add_argument("--g1-joint-solver", choices=("maximal_jacobi",), default="maximal_jacobi")
     parser.add_argument("--impact-no-linesearch", action="store_true", help="Match the G1 no-line-search reference")
     parser.add_argument("--production-impact", required=True, type=Path, help="Frozen model for public ABD impact replay")
+    parser.add_argument("--g1-rigid6", action="store_true",
+                        help="Fixed-budget G1 rigid self-contact window, 24 steps at 240 Hz")
     args = parser.parse_args()
     production_impact(args)

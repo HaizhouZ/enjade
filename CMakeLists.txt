@@ -54,7 +54,7 @@ set(VERTEX_CUTE_MODULES
   model.joint_block assembly.bsr.affine model.mpm_lite
   common.storage_kernels solver.refinement_kernels assembly.preparation model.control model.affine
   contact.preparation_kernels solver.pcg solver.galerkin common.preparation solver.run
-  model.preparation assembly.local contact.bvh contact.point_dat contact.global_ccd
+  model.preparation assembly.local contact.bvh contact.point_dat contact.global_ccd contact.wrench
 )
 set(HYBRID_DAT_MODULES local_jacobi search programs)
 set(HYBRID_DAT_TARGETS)

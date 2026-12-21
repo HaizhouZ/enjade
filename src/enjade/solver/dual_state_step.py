@@ -237,7 +237,7 @@ class TrialLineSearchAlgo:
             or any(
                 len(b.collision_surface)
                 or b.convex_parts
-                or len(b.points) != sum(s.plane_samples() for s in b.primitives)
+                or b.slot_count != sum(s.plane_samples() for s in b.primitives)
                 for b in model.bodies
             )
             or any(j.kind != JointKind.REVOLUTE or j.parent < 0 for j in model.joints)
@@ -470,11 +470,8 @@ class DualStateSolve(BindingOwner):
         self.refinement = Refinement(self) if refinement else None
         self.assembly_plan = AssemblyPlan.bind(self, hybrid_dat=hybrid_dat, joint_dat=joint_dat)
 
-    def _bind_transitions(self, w, project_points, joint_dat):
-        self.integration.trial = self.integration.positions.clone()
-        self.integration.anchor = self.integration.positions.clone()
-        native = programs().solver.dual_state_local_pcg
-        state_args = (
+    def _state_args(self):
+        return (
             self.diagnostic.as_cute(1),
             self.integration.aligned.as_cute(2),
             self.integration.anchor.as_cute(2),
@@ -489,6 +486,26 @@ class DualStateSolve(BindingOwner):
             self.integration.velocity.as_cute(2),
             self.plane_table.as_cute(2),
         )
+
+    def bind_analytic_refresh(self):
+        contact = self.contact
+        cached = contact.search_pages.world.contact_cache is not None
+        return gpu.BoundLaunch(
+            programs().solver.dual_state_local_pcg.analytic_refresh(cached),
+            *self._state_args(),
+            self.assembly.data.active.as_cute(0),
+            self.assembly.data.contact_ends.as_cute(1),
+            contact.history.control.as_cute(1),
+            contact.plane_data.counts.as_cute(0),
+            contact.search_pages.control.as_cute(1) if cached else None,
+            contact.local_n, contact.local_capacity, 0,
+        )
+
+    def _bind_transitions(self, w, project_points, joint_dat):
+        self.integration.trial = self.integration.positions.clone()
+        self.integration.anchor = self.integration.positions.clone()
+        native = programs().solver.dual_state_local_pcg
+        state_args = self._state_args()
         self.states = {
             phase: (gpu.BoundLaunch(native.dual_state(phase.value, 128), *state_args),)
             if self.integration.positions.numel()
@@ -898,10 +915,11 @@ class DualStateSolve(BindingOwner):
         if self.refinement is not None:
             self.refinement.restart_trial()
 
-    def finish_outer(self, accept=None):
+    def finish_outer(self, accept=None, *, mesh_recovered=False):
         if self.linesearch is not None:
             self.linesearch()
-        for recover in self.contact_recovery.calls:
+        recovery = self.contact_recovery
+        for recover in recovery.plane_calls if mesh_recovered else recovery.calls:
             recover()
         for stage in self.transitions[TransitionPhase.TRIAL]:
             stage()

@@ -9,9 +9,9 @@ from cutlass import cute
 from cutlass.runtime import make_fake_stream
 import cuda.bindings.driver as cuda
 
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import batched_kernel, variants
 from enjade.common.views import local_arrays
-from enjade.model.body_math import inverse_frame, quaternion_matrix, quaternion_multiply
+from enjade.model.body_math import inverse_frame, pose_matrix, quaternion_matrix, quaternion_multiply
 
 
 @cute.jit
@@ -61,7 +61,7 @@ def _build_descendants(joint_ids: cute.Tensor, scratch: cute.Tensor, descendants
 
 
 @cute.kernel
-def _joint_drive(gravity_compensation: cutlass.Constexpr, sampled: cutlass.Constexpr, body_dofs: cutlass.Constexpr, committed: cute.Tensor, joint_ids: cute.Tensor, joint_frames: cute.Tensor, joint_control: cute.Tensor, status: cute.Tensor, clock: cute.Tensor, keys: Optional[cute.Tensor], targets: cute.Tensor, descendants: Optional[cute.Tensor], masses: Optional[cute.Tensor], gravity: Optional[cute.Tensor], update_velocity: cutlass.Boolean, dt: cutlass.Float32):
+def _joint_drive(action: Optional[cute.Tensor], gravity_compensation: cutlass.Constexpr, sampled: cutlass.Constexpr, body_dofs: cutlass.Constexpr, committed: cute.Tensor, joint_ids: cute.Tensor, joint_frames: cute.Tensor, joint_control: cute.Tensor, status: cute.Tensor, clock: cute.Tensor, keys: Optional[cute.Tensor], targets: cute.Tensor, descendants: Optional[cute.Tensor], masses: Optional[cute.Tensor], gravity: Optional[cute.Tensor], update_velocity: cutlass.Boolean, dt: cutlass.Float32):
     affine = body_dofs == 12
     scalar = cutlass.Float32
     joint = cute.arch.block_idx()[0]
@@ -99,6 +99,8 @@ def _joint_drive(gravity_compensation: cutlass.Constexpr, sampled: cutlass.Const
                 _position(keys, targets, joint, time, target)
                 _position(keys, targets, joint, previous, old_target)
             (joint_control)[w, joint, 0] = cutlass.Float32(target[0])
+            if cutlass.const_expr(action is not None):
+                action[w, joint] = cutlass.Float32(target[0])
             if update_velocity:
                 (joint_control)[w, joint, 1] = cutlass.Float32(
                     (target[0] - old_target[0]) / dt
@@ -178,6 +180,56 @@ def _joint_drive(gravity_compensation: cutlass.Constexpr, sampled: cutlass.Const
                 )
 
 
+@cute.jit
+def _joint_transform(target, joint_frames, w, joint, parent, child, kind, angle,
+                     parent_r, frame_r, child_r):
+    # The world anchor is the identity for a joint with no rigid parent.
+    parent_q, frame_q, turn, inverse, child_q, temporary = local_arrays(
+        6, (4,), cutlass.Float32
+    )
+    for k in cutlass.range_constexpr(4):
+        parent_q[k] = cutlass.Float32(k == 0)
+        if parent >= 0:
+            parent_q[k] = target[w, parent, 3 + k]
+        temporary[k] = cutlass.Float32(
+            (joint_frames)[w, joint, 0, 3 + k]
+        )
+        inverse[k] = cutlass.Float32(
+            (joint_frames)[w, joint, 1, 3 + k]
+        ) * (1 if k == 0 else -1)
+        turn[k] = cutlass.Float32(k == 0)
+    quaternion_matrix(parent_q, parent_r)
+    quaternion_multiply(parent_q, temporary, frame_q)
+    quaternion_matrix(frame_q, frame_r)
+    if kind == 1:
+        turn[0], turn[3] = cute.math.cos(angle / 2), cute.math.sin(angle / 2)
+    quaternion_multiply(frame_q, turn, temporary)
+    quaternion_multiply(temporary, inverse, child_q)
+    norm = cute.math.sqrt(
+        child_q[0] * child_q[0]
+        + child_q[1] * child_q[1]
+        + child_q[2] * child_q[2]
+        + child_q[3] * child_q[3]
+    )
+    for k in cutlass.range_constexpr(4):
+        child_q[k] /= norm
+        target[w, child, 3 + k] = cutlass.Float32(child_q[k])
+    quaternion_matrix(child_q, child_r)
+    for k in cutlass.range_constexpr(3):
+        value = cutlass.Float32(0)
+        if parent >= 0:
+            value = target[w, parent, k]
+        for axis in cutlass.range_constexpr(3):
+            value += parent_r[k, axis] * cutlass.Float32(
+                (joint_frames)[w, joint, 0, axis]
+            ) - child_r[k, axis] * cutlass.Float32(
+                (joint_frames)[w, joint, 1, axis]
+            )
+        if kind == 2:
+            value += frame_r[k, 2] * angle
+        target[w, child, k] = cutlass.Float32(value)
+
+
 @cute.kernel
 def _kinematic_drive(target: cute.Tensor, joint_ids: cute.Tensor, joint_frames: cute.Tensor, joint_control: cute.Tensor, status: cute.Tensor, targets: cute.Tensor, clock: cute.Tensor, dt: cutlass.Float32, steps_per_key: cutlass.Int32):
     w = cute.arch.block_idx()[0]
@@ -192,9 +244,6 @@ def _kinematic_drive(target: cute.Tensor, joint_ids: cute.Tensor, joint_frames: 
             cute.arch.atomic_or(status.iterator + w * cute.get(status.stride, mode=[0]) + 2 * cute.get(status.stride, mode=[1]), cutlass.Int32(2))
         else:
             column = cutlass.Int32(0)
-            parent_q, frame_q, turn, inverse, child_q, temporary = local_arrays(
-                6, (4,), cutlass.Float32
-            )
             parent_r, frame_r, child_r = local_arrays(3, (3, 3), cutlass.Float32)
             for joint in range(cute.size(joint_ids, mode=[0])):
                 parent, child, kind = (
@@ -215,44 +264,76 @@ def _kinematic_drive(target: cute.Tensor, joint_ids: cute.Tensor, joint_frames: 
                         / (steps_per_key * dt)
                     )
                     column += 1
-                for k in cutlass.range_constexpr(4):
-                    parent_q[k] = cutlass.Float32(target[w, parent, 3 + k])
-                    temporary[k] = cutlass.Float32(
-                        (joint_frames)[w, joint, 0, 3 + k]
-                    )
-                    inverse[k] = cutlass.Float32(
-                        (joint_frames)[w, joint, 1, 3 + k]
-                    ) * (1 if k == 0 else -1)
-                    turn[k] = cutlass.Float32(k == 0)
-                quaternion_matrix(parent_q, parent_r)
-                quaternion_multiply(parent_q, temporary, frame_q)
-                quaternion_matrix(frame_q, frame_r)
-                if kind == 1:
-                    turn[0], turn[3] = cute.math.cos(angle / 2), cute.math.sin(angle / 2)
-                quaternion_multiply(frame_q, turn, temporary)
-                quaternion_multiply(temporary, inverse, child_q)
-                norm = cute.math.sqrt(
-                    child_q[0] * child_q[0]
-                    + child_q[1] * child_q[1]
-                    + child_q[2] * child_q[2]
-                    + child_q[3] * child_q[3]
-                )
-                for k in cutlass.range_constexpr(4):
-                    child_q[k] /= norm
-                    target[w, child, 3 + k] = cutlass.Float32(child_q[k])
-                quaternion_matrix(child_q, child_r)
-                for k in cutlass.range_constexpr(3):
-                    value = cutlass.Float32(cutlass.Float32(target[w, parent, k]),
-                    )
-                    for axis in cutlass.range_constexpr(3):
-                        value += parent_r[k, axis] * cutlass.Float32(
-                            (joint_frames)[w, joint, 0, axis]
-                        ) - child_r[k, axis] * cutlass.Float32(
-                            (joint_frames)[w, joint, 1, axis]
-                        )
-                    if kind == 2:
-                        value += frame_r[k, 2] * angle
-                    target[w, child, k] = cutlass.Float32(value)
+                _joint_transform(target, joint_frames, w, joint, parent, child, kind, angle,
+                                 parent_r, frame_r, child_r)
+
+
+@cute.kernel
+def _reset_joints(target: cute.Tensor, joint_ids: cute.Tensor, joint_frames: cute.Tensor,
+                  order: cute.Tensor, qpos: cute.Tensor, qvel: cute.Tensor,
+                  velocity: cute.Tensor, angular: cute.Tensor, rdot: cute.Tensor):
+    w = cute.arch.block_idx()[0]
+    parent_r, frame_r, child_r = local_arrays(3, (3, 3))
+    # Differentiate the same transform used by kinematic_drive. Root COM
+    # position, orientation and world twist are supplied in maximal coordinates.
+    for index in range(cute.size(order, mode=[0])):
+        joint = order[index]
+        parent, child, kind = joint_ids[joint, 0], joint_ids[joint, 1], joint_ids[joint, 2]
+        angle, speed = qpos[w, joint], qvel[w, joint]
+        _joint_transform(target, joint_frames, w, joint, parent, child, kind, angle,
+                         parent_r, frame_r, child_r)
+        for i in cutlass.range_constexpr(3):
+            angular[w, child, i] = 0.0
+            velocity[w, child, i] = 0.0
+            if parent >= 0:
+                angular[w, child, i] = angular[w, parent, i]
+                velocity[w, child, i] = velocity[w, parent, i]
+            if kind == 1:
+                angular[w, child, i] += frame_r[i, 2] * speed
+            if kind == 2:
+                velocity[w, child, i] += frame_r[i, 2] * speed
+        # v_child = v_parent + omega_parent x (x_child - x_parent)
+        #           - (omega_child - omega_parent) x R_child r_child + slide rate.
+        for i in cutlass.range_constexpr(3):
+            j, k = (i + 1) % 3, (i + 2) % 3
+            if parent >= 0:
+                velocity[w, child, i] += (
+                    angular[w, parent, j] * (target[w, child, k] - target[w, parent, k])
+                    - angular[w, parent, k] * (target[w, child, j] - target[w, parent, j]))
+            if kind == 1:
+                for a in cutlass.range_constexpr(3):
+                    velocity[w, child, i] -= speed * joint_frames[w, joint, 1, a] * (
+                        frame_r[j, 2] * child_r[k, a] - frame_r[k, 2] * child_r[j, a])
+    for body in range(cute.size(target, mode=[1])):
+        pose_matrix(target, w, body, child_r)
+        for i in cutlass.range_constexpr(3):
+            j, k = (i + 1) % 3, (i + 2) % 3
+            for a in cutlass.range_constexpr(3):
+                rdot[w, body, i, a] = (angular[w, body, j] * child_r[k, a]
+                                       - angular[w, body, k] * child_r[j, a])
+
+
+@cute.kernel
+def _reset_surface(target: cute.Tensor, velocity: cute.Tensor, rdot: cute.Tensor,
+                   points: cute.Tensor, owners: cute.Tensor, positions: cute.Tensor,
+                   speeds: cute.Tensor):
+    w = cute.arch.block_idx()[1]
+    p = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if p < cute.size(positions, mode=[1]):
+        body = owners[p]
+        rotation, = local_arrays(1, (3, 3))
+        pose_matrix(target, w, body, rotation)
+        for i in cutlass.range_constexpr(3):
+            x, v = target[w, body, i], velocity[w, body, i]
+            for a in cutlass.range_constexpr(3):
+                x += rotation[i, a] * points[p, a, w]
+                v += rdot[w, body, i, a] * points[p, a, w]
+            positions[w, p, i] = x
+            speeds[w, p, i] = v
+
+
+reset_joints = batched_kernel(_reset_joints, "target", tile=None, threads=1)
+reset_surface = batched_kernel(_reset_surface, "positions", guard=True)
 
 
 @variants(())
@@ -306,9 +387,28 @@ def joint_drive(
     clock_tensor = cute.make_tensor(clock, cute.make_layout((clock_d0,), stride=(clock_s0,)))
     targets_tensor = cute.make_tensor(targets, cute.make_layout((targets_d0, targets_d1), stride=(targets_s0, targets_s1)))
     if cute.size(joint_ids, mode=[0]) > 0 and cute.size(committed, mode=[0]) > 0:
-        _joint_drive(gravity_compensation, sampled, body_dofs, committed, joint_ids, joint_frames, joint_control, status, clock_tensor, keys_tensor, targets_tensor, descendants, masses, gravity, update_velocity, dt).launch(
+        _joint_drive(None, gravity_compensation, sampled, body_dofs, committed, joint_ids, joint_frames, joint_control, status, clock_tensor, keys_tensor, targets_tensor, descendants, masses, gravity, update_velocity, dt).launch(
             grid=[cute.size(joint_ids, mode=[0]), cute.size(committed, mode=[0]), 1], block=[1, 1, 1], stream=stream,
         )
+
+
+@variants((False, 6), (False, 12), (True, 6), (True, 12))
+@cute.jit
+def recorded_drive_io(
+    gravity_compensation: cutlass.Constexpr,
+    body_dofs: cutlass.Constexpr,
+    committed: cute.Tensor, joint_ids: cute.Tensor, joint_frames: cute.Tensor,
+    joint_control: cute.Tensor, status: cute.Tensor, clock: cute.Tensor, targets: cute.Tensor,
+    descendants: Optional[cute.Tensor], masses: Optional[cute.Tensor], gravity: Optional[cute.Tensor],
+    action: cute.Tensor, update_velocity: cutlass.Boolean, dt: cutlass.Float32,
+    stream: cuda.CUstream,
+):
+    _joint_drive(action, gravity_compensation, True, body_dofs, committed, joint_ids, joint_frames,
+                 joint_control, status, clock, None, targets, descendants, masses, gravity,
+                 update_velocity, dt).launch(
+        grid=[cute.size(joint_ids, mode=[0]), cute.size(committed, mode=[0]), 1],
+        block=[1, 1, 1], stream=stream,
+    )
 
 
 @variants(())
@@ -370,19 +470,28 @@ def aot_exports():
             f"model_control_joint_drive_{str(gravity_compensation).lower()}_"
             f"{str(sampled).lower()}_{body_dofs}"
         )
+    for compensate, dofs in recorded_drive_io.aot_choices:
+        yield recorded_drive_io, (compensate, dofs), f"model_control_recorded_drive_io_{int(compensate)}_{dofs}"
+    yield reset_joints, (), "model_control_reset_joints"
+    yield reset_surface, (), "model_control_reset_surface"
     yield kinematic_drive, (), "model_control_kinematic_drive"
 
 
 def aot_arguments(function, choices):
     import inspect
     from typing import get_args
-    integers = {"joints", "joint_ids", "scratch", "descendants", "status", "clock"}
+    integers = {"order", "owners", "joints", "joint_ids", "scratch", "descendants", "status", "clock"}
     ranks = {
+        "reset_joints": dict(target=3, joint_ids=2, joint_frames=4, order=1, qpos=2,
+                             qvel=2, velocity=3, angular=3, rdot=4),
+        "reset_surface": dict(target=3, velocity=3, rdot=4, points=3, owners=1,
+                              positions=3, speeds=3),
         "joint_preload": {"control": 3, "joints": 1, "ramps": 2},
         "build_descendants": {'joint_ids': 2, 'scratch': 2, 'descendants': 2},
         "joint_drive": {'keys': 1, 'descendants': 2, 'masses': 2, 'gravity': 2, 'committed': 3, 'joint_ids': 2, 'joint_frames': 4, 'joint_control': 3, 'status': 2, 'clock': 1, 'targets': 2},
         "kinematic_drive": {'target': 3, 'joint_ids': 2, 'joint_frames': 4, 'joint_control': 3, 'status': 2, 'targets': 2, 'clock': 1},
     }
+    ranks["recorded_drive_io"] = dict(ranks["joint_drive"], action=2)
     values = list(choices)
     for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
         annotation = parameter.annotation

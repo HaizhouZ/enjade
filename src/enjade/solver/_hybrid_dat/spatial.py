@@ -30,7 +30,7 @@ def _box_rows(soft, counts):
 def _rigid_surface(world, rigid, soft):
     from enjade.model.mesh import tensor
 
-    counts = tuple(len(body.points) for body in world.model.bodies)
+    counts = tuple(body.slot_count for body in world.model.bodies)
     # The rigid surface allocator shares points only after checking their exact
     # layout and values. Box rows also depend on the soft vertex prefix.
     key = (rigid.points, soft, counts)
