@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import cached_property, lru_cache
+from functools import cached_property
 from typing import TYPE_CHECKING
 from weakref import proxy
 
@@ -11,7 +11,7 @@ from enjade.common.state import Lifetime
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.contact.bvh import SegmentBounds
-from enjade.contact.runtime import _bind_fields, tensor_views
+from enjade.contact.runtime import _bind_fields
 from enjade.contact.data import ContactCandidatesData, DATIterationData, DATRefinementData
 
 if TYPE_CHECKING:
@@ -498,14 +498,12 @@ class SearchTreeAlgo(_SearchKernels):
         """Return the full refit and the optional incremental pass in launch order."""
         data = self.data
         w, worlds = data.world, data.worlds
-        refits = data.trees[self.index][1]
-        lengths = w.tree_specs[self.index][2]
         schedule = w.contact_schedule
         analytic = w.model.analytic_collision
         # The spatial LP uses box support for leaf bounds and queries only.
         # Internal nodes and pair filters retain the common DAT kernels.
         geometry = programs().solver._hybrid_dat.search if terminal else self.kernels
-        refit = self._bind_full_refit(refits, lengths, curved, analytic, geometry)
+        refit, grow = self._bind_updates(curved, analytic, geometry, terminal)
         query_count = w.n if self.kind == 0 else len(w.model.collision_surfaces()[1])
         if w.contact_cache is not None and self.kind == 0:
             # Each analytic proxy contributes one query and one degenerate triangle.
@@ -542,38 +540,82 @@ class SearchTreeAlgo(_SearchKernels):
         # The terminal spatial pass always refits, including the audit reference.
         if terminal:
             return forced, ()
-        grow = self._bind_growth(refits, lengths, curved, analytic)
         if queries and schedule is not None:
             queries = (schedule.incremental_query(self, queries[0]),)
         return forced, (grow, *queries, select)
 
-    def _bind_growth(self, refits, lengths, curved, analytic):
-        worlds, nodes = self.Tree.shape[:2]
-        schedule = self.data.world.contact_schedule
-        small = (1 << (nodes - 1).bit_length()) * 28 <= gpu.device_properties(
-            self.integration.positions.device
-        ).shared_memory_per_block
-        use_leaves = schedule is not None and not schedule.audit
-        # Both warp launchers take a parent table. Only full growth walks it.
-        if not small or use_leaves:
-            self.Parents = gpu.full((worlds, nodes), -1, dtype=gpu.int32)
-            self.kernels.parents(
-                self.Parents.as_cute(1), self.Tree.as_cute(2), gpu.current_stream().native_handle
+    def _bind_updates(self, curved, analytic, geometry, terminal):
+        mode = (self.kind, curved, analytic)
+        data = self.data
+        self.refit_leaves = self._bind_search("refit_leaves", *mode, self.predict, kernels=geometry)
+        if self.Tree.shape[1] == 1:
+            grow = None if terminal else self._bind_search("grow_leaves", *mode, self.node_offset, data.slack)
+            return self.refit_leaves, grow
+
+        counts = data.world.tree_specs[self.index][2][1:]
+        self.Levels, self.LevelRanges = self._pack_levels(data.trees[self.index][1][1:], counts)
+        self.shared = self._fits_shared()
+        if self.shared:
+            refit = self._bind_search(
+                "refit_wide", *mode, True, self.node_offset, data.slack, self.predict, kernels=geometry
             )
-        tail = (curved, analytic, self.node_offset, self.data.slack)
-        if small:
-            self.Levels, self.LevelRanges = self._pack_levels(refits, lengths)
-            full = self._bind_search("query_grow_small", self.kind, *tail)
         else:
-            full = self._bind_search("query_grow_warp", self.kind, 128, *tail)
-        if not use_leaves:
-            return full
-        leaves = self._bind_search("query_grow_leaves", self.kind, 128, *tail)
+            refit = self._bind_global_refit(counts)
+        if terminal:
+            return refit, None
 
-        def grow():
-            (leaves if schedule.anchor_grid else full)()
+        self.growth_mode = mode
+        schedule = data.world.contact_schedule
+        if schedule is None or schedule.audit:
+            return refit, self._bind_growth(grid=False)
 
-        return grow
+        # Mesh grid selection needs all trees. Bind before capture once the
+        # route is known, or on the first eager step if there is no graph.
+        self.grow = None
+
+        def incremental():
+            if self.grow is None:
+                self.grow = self._bind_growth(grid=False)
+            self.grow()
+
+        return refit, incremental
+
+    def _bind_growth(self, grid):
+        mode = self.growth_mode
+        tail = (self.node_offset, self.data.slack)
+        if grid:
+            return self._bind_search("grow_leaves", *mode, *tail)
+        if self.shared:
+            return self._bind_search("refit_wide", *mode, False, *tail, self.predict)
+        self.Parents = gpu.full(self.Tree.shape[:2], -1, dtype=gpu.int32)
+        self._bind_search("wide_parents", refresh=False)()
+        return self._bind_search("grow_ancestors", *mode, *tail)
+
+    def prepare_growth(self, grid):
+        if self.Tree.shape[1] > 1 and (grid or self.grow is None):
+            self.grow = self._bind_growth(grid)
+
+    def _fits_shared(self):
+        # Six FP32 bounds and one dirty bit stored as int32 per preorder slot.
+        props = gpu.device_properties(self.integration.positions.device)
+        return self.Tree.shape[1] * 28 <= props.shared_memory_per_block
+
+    def _bind_global_refit(self, counts):
+        # A block contains sixteen eight-lane groups. Consecutive levels can
+        # share a launch only when no other block produces their children.
+        calls = [self.refit_leaves]
+        for level, count in enumerate(counts):
+            jobs = (count + 15) // 16
+            end = len(counts) if max(counts[level:]) <= 16 else level + 1
+            calls.append(self._bind_search("refit_levels", level, end, jobs))
+            if end == len(counts):
+                break
+
+        def refit():
+            for call in calls:
+                call()
+
+        return refit
 
     def _pack_levels(self, refits, lengths):
         # Refit orders are immutable. The same BVH backs anchor, terminal
@@ -590,55 +632,3 @@ class SearchTreeAlgo(_SearchKernels):
             offset += count
         cache[key] = levels, gpu.tensor(ranges, dtype=gpu.int32)
         return cache[key]
-
-    def _bind_full_refit(self, refits, lengths, curved, analytic, geometry):
-        # Only the contiguous suffix of narrow parent levels fits one CTA.
-        split = len(lengths)
-        while split > 1 and lengths[split - 1] <= 128:
-            split -= 1
-        top = None
-        if len(lengths) - split >= 2:
-            top = self._pack_levels(refits[split:], lengths[split:])
-        else:
-            split = len(lengths)
-        levels = [
-            (
-                (geometry if level == 0 else self.kernels).refit(self.kind, level == 0, 128, curved, analytic),
-                ids.view(self.data.worlds, lengths[level]).as_cute(1),
-            )
-            for level, ids in enumerate(refits[:split])
-        ]
-        if self.data.world.contact_schedule is not None:
-            self.refit_leaves = self._bind_refits(levels[:1])
-        return self._bind_refits(levels, top)
-
-    def _bind_refits(self, levels, top=None):
-        @lru_cache(maxsize=1)
-        def bind(*buffers):
-            shared = tensor_views(*buffers)
-            calls = tuple(gpu.BoundLaunch(kernel, level, *shared, self.predict) for kernel, level in levels)
-            if top is not None:
-                calls += (
-                    gpu.BoundLaunch(self.kernels.refit_top, *tensor_views(self.Bounds, self.Tree, *top)),
-                )
-            return calls
-
-        def launches():
-            return bind(
-                self.Bounds,
-                self.Dop,
-                self.Tree,
-                self.data.query_sizes,
-                self.data.search_delta,
-                self.integration.integers,
-                self.integration.positions,
-                self.integration.scalars,
-            )
-
-        launches()
-
-        def refit():
-            for launch in launches():
-                launch()
-
-        return refit

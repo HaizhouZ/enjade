@@ -283,6 +283,18 @@ def _audited_grid(model, *, cache_slack):
     )
 
 
+def test_grid_capture_needs_no_bvh_parents():
+    model, _, _ = _grid_layers()
+    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 120, sweeps=5),
+                     cache_capacity=65536, cache_slack=0.001)
+    sim.enable_graph()
+    schedule = sim.world.contact_schedule
+    assert schedule.anchor_grid
+    for stage in schedule.stages.values():
+        assert all(not hasattr(tree, "Parents") for tree in stage.trees)
+    sim.step()
+
+
 def test_grid_independent_envelopes():
     model, q, split = _grid_layers()
     sim = _audited_grid(model, cache_slack=0.001)

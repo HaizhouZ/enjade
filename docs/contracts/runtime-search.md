@@ -39,7 +39,7 @@ cross-launch immutability or stale-cache assumption is permitted.
 2026-10-09 user-authorized ancestor-update integration: for the large-tree
 schedule, each leaf has one writer which unions the swept primitive bound into
 its cached bound only when it escapes coverage. Every dirty leaf marks all its
-ancestors. Ancestors receive monotone atomic extrema without consuming returned
+BVH8 ancestors. Ancestors receive monotone atomic extrema without consuming returned
 values; no early termination, additional read or cross-lane propagation owner.
 Leaf and parent addressing remains world-indexed, with existing
 traversal-ordered leaf maps. Queries begin after completion of the update launch.
@@ -53,9 +53,9 @@ the original FP32 bound storage. This is IEEE bit-order selection, not numeric
 quantization or a persistent transformed representation. Positive operands use
 signed min/max and negative operands use reversed unsigned extrema; select by
 sign bit, including signed zero. Preserve finite extrema and initial infinities.
-No additional buffer or conversion pass is permitted. The historical AOT symbol
-`query_grow_warp_program` remains an ABI name; its current default implementation
-has independent ancestor walks, not same-node warp aggregation.
+No additional buffer or conversion pass is permitted. Rebuild the preparation,
+contact search and Hybrid DAT search artifacts together when changing the
+packed level map or search launch signatures.
 
 QueryPlan supplies immutable primitive ordering and the EE preorder leaf-node
 index. Its prepared subtree-range suffix is not consumed by wide traversal.
@@ -126,12 +126,27 @@ Each eight-thread subgroup queries one primitive; siblings share its projections
 and a bounded shared traversal stack. Start from the root; reject clean-clean
 subtrees before geometry. No traversal-front cache or new candidate identity.
 
+VT, EE, analytic proxies and Hybrid DAT share one BVH8 update topology.
+Preparation emits all leaves, including shallow leaves, followed by internal
+nodes at binary depths divisible by three in bottom-up order. Other binary
+nodes retain their preorder IDs but have no current bounds. Each eight-lane
+group unions child boxes. Missing slots contribute an empty box and a clear
+dirty bit. Monotone leaf growth keeps the union monotone between forced refits.
+
+Small trees fuse leaf updates and reductions in shared memory. Incremental
+reductions OR child dirty bits. Large trees refit leaves in parallel, then
+reduce each wide level with a launch boundary until a single block can finish
+the remaining levels. Incremental updates walk only the wide ancestors of
+dirty leaves. A single leaf and a grid-only search need no internal update.
+Grid audits also run the full BVH8 reference. Terminal spatial searches
+always reset using coordinate-box support and have no incremental binding.
+
 Internal bounds remain Cartesian AABBs. Leaf bounds additionally cache min/max
 supports on six face diagonals. Forced refit resets them; dirty leaf updates union
 new swept support into stored support in the existing update launch. Unchanged
 leaves retain support. These arrays participate in snapshots/reset. Internal
-AABB updates continue to reuse existing dirty ancestor processing; no diagonal
-internal propagation. All geometry uses FP32 with outward error margins.
+nodes propagate only the Cartesian bounds and dirty bits. All geometry uses
+FP32 with outward error margins.
 
 Projection includes both motion endpoints and the curvature envelope. Analytic
 shape proxies project their already conservative swept Cartesian bounds. Query

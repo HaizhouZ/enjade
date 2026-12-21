@@ -229,7 +229,7 @@ def test_collision_options():
         assert np.isfinite(world.body_pose.numpy()).all()
 
 
-def test_small_tree_grow():
+def test_bvh8_grow_shared_and_sparse():
     rng = np.random.default_rng(83)
     n, ni, nn = 9, 512, 7
     tree = gpu.tensor(
@@ -255,11 +255,13 @@ def test_small_tree_grow():
         integer[:, 350:366] = edges.ravel()[None]
         nodes = gpu.tensor(np.tile(tree.numpy(), (worlds, 1)))
         leaf = gpu.tensor(np.tile(np.array([2, 3, 5, 6], np.int32), worlds))
-        parent = gpu.tensor(np.tile(np.array([-1, 0, 1, 1, 0, 4, 4], np.int32), (worlds, 1)))
-        levels = np.tile([2, 1, 0, 0, 1, 0, 0], (worlds, 1))
+        wide = np.full((worlds, nn, 2, 8), -1, np.int32)
+        wide[:, 0, 0, ::2] = [2, 3, 5, 6]
+        wide = gpu.tensor(wide)
+        parent = gpu.tensor(np.tile([-1, -1, 0, 0, -1, 0, 0], (worlds, 1)).astype(np.int32))
+        levels = gpu.zeros((worlds, 1), dtype="int32")
         for kind in (0, 1):
             for curved in (False, True):
-                order = gpu.tensor(np.argsort(levels, axis=1, kind="stable").astype(np.int32))
                 bounds = gpu.empty((worlds * nn, 2, 3), device="cuda")
                 bounds[:, 0] = float("inf")
                 bounds[:, 1] = -float("inf")
@@ -305,20 +307,16 @@ def test_small_tree_grow():
                         owner.integration.integers = integer
                         owner.integration.positions = q.view(worlds, n, 3)
                         if small:
-                            owner.Levels = order
-                            owner.LevelRanges = gpu.tensor([[4, 0], [2, 4], [1, 6]], dtype="int32")
+                            owner.Wide = wide
+                            owner.Levels = levels
+                            owner.LevelRanges = gpu.tensor([[1, 0]], dtype="int32")
+                            owner.integration.scalars = gpu.zeros((worlds, 1))
                             call = owner._bind_search(
-                                "query_grow_small", kind, curved, False, owner.node_offset, owner.data.slack
+                                "refit_wide", kind, curved, False, False, owner.node_offset, owner.data.slack, 0
                             )
                         else:
                             call = owner._bind_search(
-                                "query_grow_warp",
-                                kind,
-                                128,
-                                curved,
-                                False,
-                                owner.node_offset,
-                                owner.data.slack,
+                                "grow_ancestors", kind, curved, False, owner.node_offset, owner.data.slack
                             )
                         call()
                     assert np.array_equal(bounds.numpy(), b2.numpy()), (
@@ -335,8 +333,23 @@ def test_small_tree_grow():
                         step,
                         "dirty",
                     )
-                    assert np.array_equal(sizes.numpy(), s2.numpy())
+                    np.testing.assert_array_equal(dop.numpy(), dop2.numpy())
+                    np.testing.assert_array_equal(sizes.numpy(), s2.numpy())
+                    assert not s2.numpy().any()
+                    if step == 7:
+                        np.testing.assert_array_equal(f2.numpy()[:, 2:], 0)
+                        np.testing.assert_array_equal(dop2.numpy(), 0)
                     q.copy_(q.numpy() + delta.numpy()[:, :, :3].reshape(-1, 3))
+
+
+def test_single_triangle_has_no_internal_refit_levels():
+    points = np.array([[0., 0., .2], [.1, 0., .2], [0., .1, .2]], np.float32)
+    model = Model.mesh(points, np.array([[0, 1, 2]], np.int32), collision_thickness=0.0005)
+    model.contact.self_contact = True
+    sim = Simulation(model, cfg=SimulationCfg(dt=1 / 120, sweeps=2))
+    assert sim.world.tree_specs[0] == (0, 1, (1,))
+    run = sim.capture_run()
+    assert run.launch(2).result()["error"] == 0
 
 
 def test_hybrid_anchor_initializes_incremental_leaf_bounds():
@@ -352,7 +365,8 @@ def test_hybrid_anchor_initializes_incremental_leaf_bounds():
     assert owner.final_accept is not None and len(trees) == 2
     for anchor, terminal in zip(trees, stages["terminal"].trees, strict=True):
         assert anchor.Dop.data_ptr() != terminal.Dop.data_ptr()
-        assert not hasattr(terminal, "Parents") and not hasattr(terminal, "Levels")
+        assert not hasattr(terminal, "Parents")
+        assert terminal.Levels.data_ptr() == anchor.Levels.data_ptr()
     # Unchanged VT and EE leaves retain their frame-start projections on grow.
     for tree in trees:
         tree.Dop.fill_(float("nan"))
@@ -399,6 +413,102 @@ def test_packed_collision_vertices_are_a_permutation():
             assert count[0].item() == int(mask.sum())
             np.testing.assert_array_equal(ids[:int(mask.sum())], np.flatnonzero(mask))
             np.testing.assert_array_equal(np.sort(ids), np.arange(n))
+
+
+@pytest.mark.parametrize("count", [2, 7, 8, 9, 33, 65, 129, 257])
+def test_bvh8_refit_matches_binary_union(count, monkeypatch):
+    from enjade.contact.bvh import SegmentBounds
+    from enjade.model.primitive import Primitive
+    from solver_helpers import box
+
+    bodies = [box(center=(x, 0., .5)) for x in (-.0201, .0201)]
+    for i, body in enumerate(bodies):
+        body.primitives = tuple(Primitive.sphere(.02, translation=(0., .07 * j, 0.))
+                                for j in range((count + i) // 2))
+    sim = Simulation(Model.mesh([], bodies=bodies), num_envs=2, cfg=SimulationCfg(dt=1/240, sweeps=5))
+    dat = sim.solvers[0].dat
+    data = dat.search_data
+    shared = SearchTreeAlgo(data, 0, 0, integration=dat.integration)
+    global_tree = SearchTreeAlgo(data, 0, 0, integration=dat.integration)
+    global_tree.Bounds = shared.Bounds.clone()
+    assert shared._fits_shared()
+    shared_reset, shared_grow = shared.bind(True, terminal=False)
+    monkeypatch.setattr(global_tree, "_fits_shared", lambda: False)
+    global_reset, global_grow = global_tree.bind(True, terminal=False)
+
+    # Walk the original topology independently of the packed refit levels.
+    nodes = shared.Tree.numpy()[0]
+    visited = []
+    pending = [(0, 0)]
+    while pending:
+        node, depth = pending.pop()
+        if nodes[node, 3] >= 0 or depth % 3 == 0:
+            visited.append(node)
+        if nodes[node, 3] < 0:
+            pending.extend((child, depth + 1) for child in nodes[node, :2])
+    if count == 33:
+        assert len(visited) == 33 + 8 + 1
+    assert shared.Levels.shape[1] == len(visited) - count
+    leaves = shared.Leaf.numpy()[0]
+    parents = global_tree.Parents.numpy()[0]
+    assert parents[0] == -1
+    assert set(np.flatnonzero(parents >= 0)) == set(visited) - {0}
+    assert set(parents[parents >= 0]) == set(visited) - set(leaves)
+
+    def snapshot(tree, stages):
+        data.node_dirty.zero_()
+        data.query_sizes.fill_(9)
+        refit, query, _ = stages
+        refit()
+        assert not data.query_sizes.numpy().any()
+        query()
+        size = int(data.query_sizes.numpy()[0])
+        pairs = sorted(data.query_rows.numpy()[0, :size].tolist())
+        return (tree.Bounds.numpy()[0, visited], tree.Dop.numpy(),
+                data.node_dirty.numpy()[0, visited], pairs)
+
+    rng = np.random.default_rng(2026)
+    positions = dat.integration.positions.numpy()
+    delta = np.zeros_like(data.search_delta.numpy())
+    data.control.zero_()
+    data.control[:, 0] = 1
+    for step in range(5):
+        reset = step in (0, 4)
+        dirty = np.zeros((1, count), np.int32)
+        if step == 1:
+            dirty[0, -1] = 1
+        elif step == 2:
+            dirty[0] = rng.integers(0, 2, count)
+        if reset:
+            q = positions.copy()
+        else:
+            q += dirty[..., None] * rng.uniform(-.01, .01, q.shape)
+        delta[:, :, 4:7], delta[:, :, 7:10] = q - .02, q + .02
+        delta[:, :, SegmentBounds.start:SegmentBounds.end] = q
+        delta[:, :, SegmentBounds.end:SegmentBounds.radius] = q
+        delta[:, :, SegmentBounds.radius] = .02
+        data.search_delta.copy_(delta)
+        data.vertex_dirty.copy_(dirty)
+        data.control[:, 5] = int(reset)
+        expected = snapshot(global_tree, global_reset if reset else global_grow)
+        observed = snapshot(shared, shared_reset if reset else shared_grow)
+        # Use the binary preorder, independent of both eight-way reduction
+        # and sparse propagation. The leaf ID equals the sphere index here.
+        boxes = global_tree.Bounds.numpy()[0]
+        flags = np.zeros(len(nodes), np.int32)
+        flags[leaves] = dirty[0, nodes[leaves, 3]]
+        for node in reversed(range(len(nodes))):
+            a, b, _, primitive = nodes[node]
+            if primitive < 0:
+                boxes[node, 0] = np.minimum(boxes[a, 0], boxes[b, 0])
+                boxes[node, 1] = np.maximum(boxes[a, 1], boxes[b, 1])
+                flags[node] = flags[a] | flags[b]
+        np.testing.assert_array_equal(observed[0], boxes[visited])
+        np.testing.assert_array_equal(observed[2], flags[visited])
+        if reset:
+            assert expected[-1]
+        for a, b in zip(observed, expected, strict=True):
+            np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize("sweeps", [1, 2, 5])

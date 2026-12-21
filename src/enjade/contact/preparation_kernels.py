@@ -114,8 +114,9 @@ def _bvh_level(Primitives: cute.Tensor, Centers: cute.Tensor, Current: cute.Tens
                 Tree[node, 3] = cutlass.Int32(Current[first])
                 LevelMap[first] = node
             else:
-                rank = (first - job if level == last_internal else job)
-                LevelMap[internal_offset + rank] = node
+                if internal_offset >= 0:
+                    rank = (first - job if level == last_internal else job)
+                    LevelMap[internal_offset + rank] = node
                 middle = first + size // 2
                 Tree[node, 0], Tree[node, 1] = (node + 1, node + 2 * (size // 2))
                 (

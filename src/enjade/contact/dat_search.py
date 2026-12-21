@@ -236,20 +236,6 @@ def _grow_leaf_geometry(state, node, kind: cutlass.Constexpr, primitive, lo, hi,
 
 
 @cute.jit
-def _grow_level(box, flags, world, level, ranges, levels, tree):
-    count, start = ranges[level, 0], ranges[level, 1]
-    for entry in cutlass.range(cute.arch.thread_idx()[0], count, cute.arch.block_dim()[0]):
-        node = levels[world, start + entry]
-        if node < cute.size(tree, mode=[1]):
-            a, b = tree[world, node, 0], tree[world, node, 1]
-            for k in cutlass.range_constexpr(3):
-                box[node, 0, k] = min(box[node, 0, k], min(box[a, 0, k], box[b, 0, k]))
-                box[node, 1, k] = max(box[node, 1, k], max(box[a, 1, k], box[b, 1, k]))
-            flags[node] = flags[node] | flags[a] | flags[b]
-    cute.arch.sync_threads()
-
-
-@cute.jit
 def _page_pair(primary, secondary, triangles):
     edge = primary >= triangles
     return cutlass.Int32(edge), primary - triangles if edge else secondary, secondary if edge else primary
@@ -849,18 +835,20 @@ def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analyti
 dat_guard_tiles = batched_kernel(_dat_guard_tiles, "arg_integration_positions", (256, False, False), (256, True, False), (256, True, True), tile=256, guard=True)
 
 @cute.kernel
-def _parents(arg_Parents: cute.Tensor, arg_Tree: cute.Tensor):
+def _wide_parents(arg_Parents: cute.Tensor, arg_Levels: cute.Tensor, arg_Wide: cute.Tensor):
+    """Only reachable internal nodes own children in the collapsed topology."""
     block, w, _ = cute.arch.block_idx()
-    node = block * 128 + cute.arch.thread_idx()[0]
-    if node < cute.size(arg_Tree, mode=[1]):
-        if arg_Tree[w, node, 3] < 0:
-            for side in cutlass.range_constexpr(2):
-                child = arg_Tree[w, node, side]
-                if child >= 0:
-                    arg_Parents[w, child] = node
+    index = block * 128 + cute.arch.thread_idx()[0]
+    if index < cute.size(arg_Levels, mode=[1]):
+        node = arg_Levels[w, index]
+        for lane in cutlass.range_constexpr(8):
+            child = arg_Wide[w, node, 0, lane]
+            if child >= 0:
+                arg_Parents[w, child] = node
 
 
-parents = batched_kernel(_parents, "arg_Tree", guard=True)
+wide_parents = batched_kernel(_wide_parents, "arg_Levels", guard=True)
+
 
 @cute.kernel
 def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_QueryPlan: cute.Tensor, arg_Wide: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, jobs: cutlass.Int32, node_offset: cutlass.Int32, slack: cutlass.Float32, predict: cutlass.Int32):
@@ -1048,13 +1036,23 @@ def terminal_filter(*args):
 
 
 @cute.kernel
-def _query_grow_warp(kind: cutlass.Constexpr, tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Leaf: cute.Tensor, arg_Parents: cute.Tensor, arg_Tree: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, node_offset: cutlass.Int32, slack: cutlass.Float32, leaves_only: cutlass.Constexpr):
+def _grow_ancestors(
+    kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr,
+    arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Leaf: cute.Tensor,
+    arg_Tree: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor,
+    arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor,
+    arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor,
+    arg_integration_positions: cute.Tensor, arg_Parents: cute.Tensor | None,
+    node_offset: cutlass.Int32, slack: cutlass.Float32,
+):
+    """Grid uses leaves alone. Large BVHs propagate changes via eight-way parents."""
+    tile = cute.arch.block_dim()[0]
     bx, world, _ = cute.arch.block_idx()
     _leaves = cute.size(arg_Leaf, mode=[1])
     bounds = leading_slice(arg_Bounds, world)
     signed = cute.recast_tensor(bounds, cutlass.Int32)
     unsigned = cute.recast_tensor(bounds, cutlass.Uint32)
-    if bx == 0:
+    if bx == 0 and cute.arch.thread_idx()[0] == 0:
         arg_data_query_sizes[world] = 0
     I = leading_slice(arg_integration_integers, world)
     bounds_state = MotionBoundsData(I, (arg_data_search_delta), world, curved, analytic)
@@ -1068,7 +1066,7 @@ def _query_grow_warp(kind: cutlass.Constexpr, tile: cutlass.Constexpr, curved: c
             outside = _grow_leaf_geometry(bounds_state, node, kind, primitive, lo, hi, slack,
                                           False, bounds, arg_Dop, arg_integration_positions)
             arg_data_node_dirty[world, node_offset + node] = 1
-            if cutlass.const_expr(not leaves_only):
+            if cutlass.const_expr(arg_Parents is not None):
                 node = cutlass.Int32(arg_Parents[world, node])
                 while node >= 0:
                     dirty = cute.crd2idx((world, node_offset + node), arg_data_node_dirty.layout)
@@ -1090,126 +1088,177 @@ def _query_grow_warp(kind: cutlass.Constexpr, tile: cutlass.Constexpr, curved: c
                     node = cutlass.Int32(arg_Parents[world, node])
 
 
-@variants((0, 128, False, False), (0, 128, True, False), (0, 128, True, True), (1, 128, False, False), (1, 128, True, False), (1, 128, True, True))
-@kernel_launcher(_query_grow_warp, omit=("leaves_only",))
-@cute.jit
-def query_grow_warp(*args):
-    a = query_grow_warp.arguments(*args)
-    if cute.size(a.arg_Leaf, mode=[0]) > 0:
-        _query_grow_warp(*args[:-1], False).launch(
-            grid=[max(1, cute.ceil_div(cute.size(a.arg_Leaf, mode=[1]), a.tile)), cute.size(a.arg_Leaf, mode=[0]), 1], block=[a.tile, 1, 1], stream=a.stream)
 
-@variants((0, 128, False, False), (0, 128, True, False), (0, 128, True, True), (1, 128, False, False), (1, 128, True, False), (1, 128, True, True))
-@kernel_launcher(_query_grow_warp, omit=("leaves_only",))
-@cute.jit
-def query_grow_leaves(*args):
-    a = query_grow_leaves.arguments(*args)
-    if cute.size(a.arg_Leaf, mode=[0]) > 0:
-        _query_grow_warp(*args[:-1], True).launch(
-            grid=[max(1, cute.ceil_div(cute.size(a.arg_Leaf, mode=[1]), a.tile)), cute.size(a.arg_Leaf, mode=[0]), 1], block=[a.tile, 1, 1], stream=a.stream)
+_MODES = tuple((k, curved, analytic) for k in (0, 1)
+               for curved, analytic in ((False, False), (True, False), (True, True)))
+grow_ancestors = batched_kernel(_grow_ancestors, "arg_Leaf", *_MODES)
 
-@cute.kernel
-def _query_grow_small(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Leaf: cute.Tensor, arg_LevelRanges: cute.Tensor, arg_Levels: cute.Tensor, arg_Tree: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, node_offset: cutlass.Int32, slack: cutlass.Float32):
-    _nn = cute.size(arg_Tree, mode=[1])
-    _leaves = cute.size(arg_Leaf, mode=[1])
-    _depth = cute.size(arg_LevelRanges, mode=[0])
-    world = cute.arch.block_idx()[0]
-    padded = cute.ceil_div(_nn, 32) * 32
-    Box = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Float32), cute.make_layout((padded, 2, 3), stride=(6, 3, 1)))
-    Flags = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32) + 6 * padded, cute.make_layout((padded,)))
-    t, stride = cute.arch.thread_idx()[0], cute.arch.block_dim()[0]
-    if t == 0:
-        arg_data_query_sizes[world] = 0
-    if arg_data_control[world, 0] != 0:
-        for i in cutlass.range(t, _nn * 6, stride):
-            node, side, k = i // 6, i // 3 % 2, i % 3
-            Box[node, side, k] = arg_Bounds[world, node, side, k]
-        for node in cutlass.range(t, _nn, stride):
-            Flags[node] = arg_data_node_dirty[world, node_offset + node]
-        cute.arch.sync_threads()
-        I = leading_slice(arg_integration_integers, world)
-        state = MotionBoundsData(I, arg_data_search_delta, world, curved, analytic)
-        for item in cutlass.range(t, _leaves, stride):
-            node = arg_Leaf[world, item]
-            primitive = arg_Tree[world, node, 3]
-            if _dirty_leaf(state, kind, primitive, arg_data_vertex_dirty=arg_data_vertex_dirty) != 0:
-                lo, hi = local_arrays(2)
-                _grow_leaf_geometry(state, node, kind, primitive, lo, hi, slack,
-                                    body_box, Box, arg_Dop, arg_integration_positions)
-                Flags[node] = 1
-        cute.arch.sync_threads()
-        for level in cutlass.range(1, _depth):
-            _grow_level(Box, Flags, world, level, arg_LevelRanges, arg_Levels, arg_Tree)
-        for i in cutlass.range(t, _nn * 6, stride):
-            node, side, k = i // 6, i // 3 % 2, i % 3
-            arg_Bounds[world, node, side, k] = Box[node, side, k]
-        for node in cutlass.range(t, _nn, stride):
-            arg_data_node_dirty[world, node_offset + node] = Flags[node]
+
+@variants(*_MODES)
+@kernel_launcher(_grow_ancestors, omit=("arg_Parents",))
+@cute.jit
+def grow_leaves(*args):
+    a = grow_leaves.arguments(*args)
+    _grow_ancestors(*args[:-3], None, *args[-3:-1]).launch(
+        grid=[cute.ceil_div(cute.size(a.arg_Leaf, mode=[1]), 128), cute.size(a.arg_Leaf, mode=[0]), 1],
+        block=[128, 1, 1], stream=a.stream)
 
 
 @cute.jit
-def refit_parent(bounds, tree, node):
-    a, b = tree[node, 0], tree[node, 1]
+def _refit_leaf(state, node, kind: cutlass.Constexpr, primitive, box, dop, Q, F, predict,
+                body_box: cutlass.Constexpr):
+    update_leaf_dop(kind, primitive, state, Q, F, predict, dop, True, 0.0, body_box)
     for k in cutlass.range_constexpr(3):
-        bounds[node, 0, k] = min(bounds[a, 0, k], bounds[b, 0, k])
-        bounds[node, 1, k] = max(bounds[a, 1, k], bounds[b, 1, k])
+        box[node, 0, k], box[node, 1, k] = _leaf_interval(state, kind, primitive, k, Q, F, predict, body_box)
+
+
+@cute.jit
+def _wide_parent(box, flags, wide, node, bounds, dirty_nodes, node_offset, shared: cutlass.Constexpr):
+    """Reduce one BVH8 node in an eight-lane group. Missing slots have empty bounds."""
+    tid = cute.arch.thread_idx()[0]
+    lane = tid % 8
+    mask = cutlass.Uint32(255) << (tid % 32 - lane)
+    child = wide[node, 0, lane]
+    if cutlass.const_expr(flags is not None):
+        dirty = cutlass.Int32(0)
+        if child >= 0:
+            dirty = flags[child]
+        bits = cute.arch.vote_ballot_sync(dirty != 0, mask)
+        if lane == 0:
+            dirty = cutlass.Int32((bits & mask) != 0)
+            flags[node] = dirty
+            dirty_nodes[node_offset + node] = dirty
+    for k in cutlass.range_constexpr(3):
+        lower, upper = cutlass.Float32(float("inf")), cutlass.Float32(-float("inf"))
+        if child >= 0:
+            lower, upper = box[child, 0, k], box[child, 1, k]
+        for step in cutlass.range_constexpr(3):
+            lower = min(lower, cute.arch.shuffle_sync_down(lower, 4 >> step, mask=mask, mask_and_clamp=0x181f))
+            upper = max(upper, cute.arch.shuffle_sync_down(upper, 4 >> step, mask=mask, mask_and_clamp=0x181f))
+        if lane == 0:
+            # Monotone leaf growth makes the union monotone between resets.
+            if cutlass.const_expr(shared):
+                box[node, 0, k], box[node, 1, k] = lower, upper
+            bounds[node, 0, k], bounds[node, 1, k] = lower, upper
 
 
 @cute.kernel
-def _refit_top(arg_Bounds: cute.Tensor, arg_Tree: cute.Tensor,
-               arg_Levels: cute.Tensor, arg_LevelRanges: cute.Tensor):
-    world = cute.arch.block_idx()[0]
-    lane = cute.arch.thread_idx()[0]
-    bounds = leading_slice(arg_Bounds, world)
-    tree = leading_slice(arg_Tree, world)
-    for level in cutlass.range(cute.size(arg_LevelRanges, mode=[0])):
-        if lane < arg_LevelRanges[level, 0]:
-            refit_parent(bounds, tree, arg_Levels[world, arg_LevelRanges[level, 1] + lane])
+def _refit_wide(
+    kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr,
+    reset: cutlass.Constexpr, body_box: cutlass.Constexpr,
+    arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Leaf: cute.Tensor,
+    arg_LevelRanges: cute.Tensor, arg_Levels: cute.Tensor, arg_Tree: cute.Tensor,
+    arg_Wide: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor,
+    arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor,
+    arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor,
+    arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor,
+    node_offset: cutlass.Int32, slack: cutlass.Float32, predict: cutlass.Int32,
+):
+    """Fuse leaf geometry and all BVH8 levels when one block can hold the tree."""
+    w = cute.arch.block_idx()[0]
+    tid = cute.arch.thread_idx()[0]
+    threads = cute.arch.block_dim()[0]
+    nodes = cute.size(arg_Tree, mode=[1])
+    base = cute.arch.get_dyn_smem(cutlass.Float32)
+    box = cute.make_tensor(base, cute.make_layout((nodes, 2, 3), stride=(6, 3, 1)))
+    flags = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32) + 6 * nodes, cute.make_layout((nodes,)))
+    bounds = leading_slice(arg_Bounds, w)
+    dirty_nodes = leading_slice(arg_data_node_dirty, w)
+    wide = leading_slice(arg_Wide, w)
+    I = leading_slice(arg_integration_integers, w)
+    Q = leading_slice(arg_integration_positions, w)
+    F = leading_slice(arg_integration_scalars, w)
+    state = MotionBoundsData(I, arg_data_search_delta, w, curved, analytic)
+    if tid == 0:
+        arg_data_query_sizes[w] = 0
+    if reset or arg_data_control[w, 0] != 0:
+        for item in cutlass.range(tid, cute.size(arg_Leaf, mode=[1]), threads):
+            node = arg_Leaf[w, item]
+            primitive = arg_Tree[w, node, 3]
+            dirty = cutlass.Int32(0)
+            if cutlass.const_expr(reset):
+                _refit_leaf(state, node, kind, primitive, box, arg_Dop, Q, F, predict, body_box)
+            else:
+                for k in cutlass.range_constexpr(3):
+                    box[node, 0, k] = bounds[node, 0, k]
+                    box[node, 1, k] = bounds[node, 1, k]
+                dirty = _dirty_leaf(state, kind, primitive, arg_data_vertex_dirty=arg_data_vertex_dirty)
+                if dirty != 0:
+                    lo, hi = local_arrays(2)
+                    _grow_leaf_geometry(state, node, kind, primitive, lo, hi, slack,
+                                        body_box, box, arg_Dop, arg_integration_positions)
+                    dirty_nodes[node_offset + node] = dirty
+                flags[node] = dirty
+            if reset or dirty != 0:
+                for k in cutlass.range_constexpr(3):
+                    bounds[node, 0, k] = box[node, 0, k]
+                    bounds[node, 1, k] = box[node, 1, k]
+
+        for level in cutlass.range(cute.size(arg_LevelRanges, mode=[0])):
+            cute.arch.sync_threads()
+            count, start = arg_LevelRanges[level, 0], arg_LevelRanges[level, 1]
+            for group in cutlass.range(tid // 8, count, threads // 8):
+                node = arg_Levels[w, start + group]
+                _wide_parent(box, None if reset else flags, wide, node, bounds, dirty_nodes, node_offset, True)
+
+
+@cute.kernel
+def _refit_leaves(
+    kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr,
+    body_box: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor,
+    arg_Leaf: cute.Tensor, arg_Tree: cute.Tensor, arg_data_query_sizes: cute.Tensor,
+    arg_data_search_delta: cute.Tensor, arg_integration_integers: cute.Tensor,
+    arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, predict: cutlass.Int32,
+):
+    bx, w, _ = cute.arch.block_idx()
+    tid = cute.arch.thread_idx()[0]
+    if bx == 0 and tid == 0:
+        arg_data_query_sizes[w] = 0
+    item = bx * cute.arch.block_dim()[0] + tid
+    if item < cute.size(arg_Leaf, mode=[1]):
+        node = arg_Leaf[w, item]
+        state = MotionBoundsData(leading_slice(arg_integration_integers, w), arg_data_search_delta, w, curved, analytic)
+        _refit_leaf(state, node, kind, arg_Tree[w, node, 3], leading_slice(arg_Bounds, w), arg_Dop,
+                    leading_slice(arg_integration_positions, w), leading_slice(arg_integration_scalars, w),
+                    predict, body_box)
+
+
+@cute.kernel
+def _refit_levels(arg_Bounds: cute.Tensor, arg_Wide: cute.Tensor, arg_Levels: cute.Tensor,
+                  arg_LevelRanges: cute.Tensor, first: cutlass.Int32, end: cutlass.Int32, jobs: cutlass.Int32):
+    """One global level per launch until the remaining levels fit a single block."""
+    bx, w, _ = cute.arch.block_idx()
+    groups = cute.arch.block_dim()[0] // 8
+    item = bx * groups + cute.arch.thread_idx()[0] // 8
+    bounds = leading_slice(arg_Bounds, w)
+    wide = leading_slice(arg_Wide, w)
+    for level in cutlass.range(first, end):
+        count, start = arg_LevelRanges[level, 0], arg_LevelRanges[level, 1]
+        for i in cutlass.range(item, count, jobs * groups):
+            _wide_parent(bounds, None, wide, arg_Levels[w, start + i], bounds, None, 0, False)
         cute.arch.sync_threads()
 
 
-@variants(())
-@cute.jit
-def refit_top(arg_Bounds: cute.Tensor, arg_Tree: cute.Tensor, arg_Levels: cute.Tensor,
-              arg_LevelRanges: cute.Tensor, stream: cuda.CUstream):
-    _refit_top(arg_Bounds, arg_Tree, arg_Levels, arg_LevelRanges).launch(
-        grid=[cute.size(arg_Bounds, mode=[0]), 1, 1], block=[128, 1, 1], stream=stream)
-
-
-@cute.kernel
-def _refit(kind: cutlass.Constexpr, leaf: cutlass.Constexpr, tile: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_ArgAllLevel: cute.Tensor, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_Tree: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, predict: cutlass.Int32):
-    bx, world, _ = cute.arch.block_idx()
-    if bx == 0:
-        arg_data_query_sizes[world] = 0
-    I = leading_slice(arg_integration_integers, world)
-    F = leading_slice(arg_integration_scalars, world)
-    Q = leading_slice(arg_integration_positions, world)
-    Tree = leading_slice(arg_Tree, world)
-    Level = leading_slice(arg_ArgAllLevel, world)
-    Bounds = leading_slice(arg_Bounds, world)
-    state = MotionBoundsData(I, arg_data_search_delta, world, curved, analytic)
-    index = bx * tile + cute.arch.thread_idx()[0]
-    if index < cute.size(Level):
-        node = Level[index]
-        if leaf:
-            primitive = Tree[node, 3]
-            update_leaf_dop(kind, primitive, state, Q, F, predict, arg_Dop, True, 0.0, body_box)
-            for k in cutlass.range_constexpr(3):
-                lo, hi = _leaf_interval(state, kind, primitive, k, Q, F, predict, body_box)
-                Bounds[node, 0, k], Bounds[node, 1, k] = lo, hi
-        else:
-            refit_parent(Bounds, Tree, node)
+refit_levels = batched_kernel(_refit_levels, "arg_Bounds", jobs="jobs")
 
 
 def search_launchers(*, body_box):
-    """Keep identical launch geometry for chord and coordinate-box support."""
-    @kernel_launcher(_refit, omit=("body_box",))
+    """Share the BVH8 schedule between chord and coordinate-box support."""
+    @kernel_launcher(_refit_leaves, omit=("body_box",))
     @cute.jit
-    def refit(*args):
-        a = refit.arguments(*args)
-        if cute.size(a.arg_ArgAllLevel, mode=[0]) > 0:
-            _refit(*args[:5], body_box, *args[5:-1]).launch(
-                grid=[max(1, cute.ceil_div(cute.size(a.arg_ArgAllLevel, mode=[1]), a.tile)), cute.size(a.arg_ArgAllLevel, mode=[0]), 1], block=[a.tile, 1, 1], stream=a.stream)
+    def refit_leaves(*args):
+        a = refit_leaves.arguments(*args)
+        _refit_leaves(*args[:3], body_box, *args[3:-1]).launch(
+            grid=[cute.ceil_div(cute.size(a.arg_Leaf, mode=[1]), 128), cute.size(a.arg_Leaf, mode=[0]), 1],
+            block=[128, 1, 1], stream=a.stream)
+
+    @kernel_launcher(_refit_wide, omit=("body_box",))
+    @cute.jit
+    def refit_wide(*args):
+        a = refit_wide.arguments(*args)
+        _refit_wide(*args[:4], body_box, *args[4:-1]).launch(
+            grid=[cute.size(a.arg_Tree, mode=[0]), 1, 1], block=[128, 1, 1],
+            smem=cute.size(a.arg_Tree, mode=[1]) * 28, stream=a.stream)
 
     @kernel_launcher(_group_query, omit=("body_box",))
     @cute.jit
@@ -1219,27 +1268,22 @@ def search_launchers(*, body_box):
             _group_query(*args[:3], body_box, *args[3:-1]).launch(
                 grid=[cute.ceil_div(a.jobs, 16), cute.size(a.arg_integration_integers, mode=[0]), 1], block=[128, 1, 1], stream=a.stream)
 
-    @kernel_launcher(_query_grow_small, omit=("body_box",))
-    @cute.jit
-    def query_grow_small(*args):
-        a = query_grow_small.arguments(*args)
-        if cute.size(a.arg_Tree, mode=[0]) > 0:
-            _query_grow_small(*args[:3], body_box, *args[3:-1]).launch(
-                grid=[cute.size(a.arg_Tree, mode=[0]), 1, 1], block=[128, 1, 1], smem=cute.ceil_div(cute.size(a.arg_Tree, mode=[1]), 32) * 32 * 28, stream=a.stream)
-
-    modes = ((True, False),) if body_box else ((False, False), (True, False), (True, True))
-    leaves = (True,) if body_box else (False, True)
-    refits = ((k, leaf, 128, *mode) for k in (0, 1) for leaf in leaves for mode in modes)
-    queries = ((k, *mode) for k in (0, 1) for mode in modes)
-    growth = ((k, *mode) for mode in sorted(modes, key=lambda m: not m[0]) for k in (0, 1))
-    return variants(*refits)(refit), variants(*queries)(group_query), variants(*growth)(query_grow_small)
+    modes = ((0, True, False), (1, True, False)) if body_box else _MODES
+    resets = (True,) if body_box else (True, False)
+    updates = ((*mode, reset) for mode in modes for reset in resets)
+    return variants(*modes)(refit_leaves), variants(*updates)(refit_wide), variants(*modes)(group_query)
 
 
-refit, group_query, query_grow_small = search_launchers(body_box=False)
+refit_leaves, refit_wide, group_query = search_launchers(body_box=False)
 
 
 def aot_exports():
-    return kernel_exports("contact_dat_search", group_commit, group_prefix_tiles, group_prefix_offsets, group_scatter, group_filter, coverage_publish, segment_coverage, dat_guard_tiles, parents, group_query, group_pair_filter, terminal_filter, publish_incremental, query_grow_warp, query_grow_leaves, query_grow_small, refit, refit_top)
+    return kernel_exports(
+        "contact_dat_search", group_commit, group_prefix_tiles, group_prefix_offsets, group_scatter,
+        group_filter, coverage_publish, segment_coverage, dat_guard_tiles, group_query, group_pair_filter,
+        terminal_filter, publish_incremental, wide_parents, grow_ancestors, grow_leaves,
+        refit_leaves, refit_levels, refit_wide,
+    )
 
 
 def aot_arguments(function, selected):

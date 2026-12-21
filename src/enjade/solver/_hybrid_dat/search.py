@@ -2,12 +2,12 @@
 from enjade.aot.declarations import kernel_exports
 from enjade.contact import dat_search
 
-refit, group_query, query_grow_small = dat_search.search_launchers(body_box=True)
-refit.__module__ = group_query.__module__ = query_grow_small.__module__ = __name__
+refit_leaves, refit_wide, group_query = dat_search.search_launchers(body_box=True)
+refit_leaves.__module__ = refit_wide.__module__ = group_query.__module__ = __name__
 
 
 def aot_exports():
-    return kernel_exports("solver_hybrid_dat_search", refit, group_query, query_grow_small)
+    return kernel_exports("solver_hybrid_dat_search", refit_leaves, refit_wide, group_query)
 
 
 def aot_arguments(function, choices):

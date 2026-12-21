@@ -565,6 +565,10 @@ def prepare_tables(schedules):
         reason = _bind_group(group)
         for schedule in group:
             schedule.reason = reason
+    for schedule in schedules:
+        if not schedule.audit:
+            for tree in schedule.stages["anchor"].trees:
+                tree.prepare_growth(bool(schedule.anchor_grid))
 
 
 def _capture_envelope(group):

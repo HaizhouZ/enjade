@@ -281,7 +281,6 @@ class TreeBuildAlgo:
         height = (leaves - 1).bit_length()
         nodes = 2 * leaves - 1
         self.Tree = gpu.full((nodes, 4), -1, dtype=gpu.int32)
-        level_map = gpu.empty(nodes, dtype=gpu.int32)
         queue = gpu.full(((1 << height + 1) - 1, 3), -1, dtype=gpu.int32)
         queue[0].copy_([0, leaves, 0])
         centers = gpu.empty((leaves, 3))
@@ -290,10 +289,13 @@ class TreeBuildAlgo:
         kernels.centers(*tensor_views(rest, primitives, centers), stream)
         current = arange(leaves)
         keys = gpu.empty((leaves, 2), dtype=gpu.uint32)
+        # Keep the binary preorder for splitting and escape indices. Only
+        # the leaves and every third internal depth participate in BVH8 refit.
         shapes = [(-1, leaves)] + [
             (d, leaves - (1 << d) if d == height - 1 else 1 << d)
-            for d in reversed(range(height))
+            for d in reversed(range(0, height, 3))
         ]
+        level_map = gpu.empty(sum(count for _, count in shapes), dtype=gpu.int32)
         self.levels, offsets, cursor = ([], {}, 0)
         for level, count in shapes:
             self.levels.append(level_map[cursor : cursor + count])
@@ -303,7 +305,7 @@ class TreeBuildAlgo:
             local = leaves <= 128 * (1 << level)
             kernels.bvh_level(
                 *tensor_views(primitives, centers, current, queue, self.Tree, level_map, keys),
-                level, int(local), offsets.get(level, 0), height - 1, stream,
+                level, int(local), offsets.get(level, -1), height - 1, stream,
             )
             if not local:
                 current = gather(current, order(keys))
