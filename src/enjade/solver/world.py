@@ -715,7 +715,7 @@ class World(
         Views change on replay and must be rebound after a rebuild.
         """
         if device == "cuda":
-            views = {}
+            views: dict[str, gpu.Tensor] = {}
             history = self.contact_history
             if history is not None:
                 views.update(rows=history.rows, control=history.control, keys=history.keys,

@@ -303,9 +303,9 @@ class ArticulationReset:
         self.defaults = gpu.tensor(np.asarray(defaults.rows, dtype=np.int64))
         self.mask = run.reset_mask
         self.angular = gpu.zeros((n, b, 3))
-        self._projection = None
+        self._projection: gpu.Graph | None = None
 
-    def _bind_projection(self):
+    def _bind_projection(self) -> gpu.Graph:
         """Bind the native joint frames and surface point tables of each world."""
         kernels = programs().model.control
         self._orders = []
@@ -330,29 +330,33 @@ class ArticulationReset:
             self._orders.append(gpu.tensor(np.asarray(order, dtype=np.int32)))
             jd = batch.joint_data
             row = slice(i, i + 1)
-            args = (self.pose[row], jd.ids, jd.frames, self._orders[-1], self.qpos[row],
-                    self.qvel[row], self.velocity[row], self.angular[row], self.rdot[row])
-            calls.append(gpu.BoundLaunch(kernels.reset_joints, *(x.as_cute() for x in args)))
+            joint_args = (
+                self.pose[row], jd.ids, jd.frames, self._orders[-1], self.qpos[row],
+                self.qvel[row], self.velocity[row], self.angular[row], self.rdot[row],
+            )
+            calls.append(gpu.BoundLaunch(kernels.reset_joints, *(x.as_cute() for x in joint_args)))
             if self.positions.shape[1]:
                 # Model.load may leave vertex_body on the host. The world already
                 # owns its device copy for the lifetime of this captured graph.
                 world = batch.worlds[0]
                 start = int(world.header[Field.vertex_body]) + model.soft_vertex_count
                 owners = world.integers[start:start + self.positions.shape[1]]
-                args = (self.pose[row], self.velocity[row], self.rdot[row], batch.rigid_data.points,
-                        owners, self.positions[row], self.speeds[row])
-                calls.append(gpu.BoundLaunch(kernels.reset_surface, *(x.as_cute() for x in args)))
+                surface_args = (
+                    self.pose[row], self.velocity[row], self.rdot[row], batch.rigid_data.points,
+                    owners, self.positions[row], self.speeds[row],
+                )
+                calls.append(gpu.BoundLaunch(kernels.reset_surface, *(x.as_cute() for x in surface_args)))
         graph = gpu.Graph()
         with graph.capture():
             for call in calls:
                 call()
-        self._projection = graph
+        return graph
 
     def commit_joints(self):
         """Expand staged joint coordinates and root COM pose/world twist before commit."""
         self.run._check_current()
         if self._projection is None:
-            self._bind_projection()
+            self._projection = self._bind_projection()
         self._projection.replay()
         self.commit()
 

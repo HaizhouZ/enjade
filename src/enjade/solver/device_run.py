@@ -214,16 +214,20 @@ class DeviceRunAlgo(BindingOwner):
     def _capture_frames(self):
         graph = gpu.Graph()
         io = self.joint_io
+        bound_joints = []
         try:
             if io is not None:
                 for i, solver in enumerate(self.simulation._solvers):
-                    solver.joint.public_io = (io.column, io.planes[:, i:i + 1, :])
+                    joint = solver.joint
+                    if joint is None:
+                        raise ValueError("joint_io requires a joint solver in every world")
+                    joint.public_io = (io.column, io.planes[:, i:i + 1, :])
+                    bound_joints.append(joint)
             with graph.capture():
                 self.simulation._dispatch(tuple(loop._capture_loop for loop in self.loops))
         finally:
-            if io is not None:
-                for solver in self.simulation._solvers:
-                    solver.joint.public_io = None
+            for joint in bound_joints:
+                joint.public_io = None
         self.key = CaptureKey.record(self.simulation)
         self.graph = graph
         self.simulation._access.stream = gpu.current_stream()
