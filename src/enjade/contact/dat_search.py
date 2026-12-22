@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # ruff: noqa: E741
 """Search-cache ownership and fixed native call sequences."""
 from __future__ import annotations

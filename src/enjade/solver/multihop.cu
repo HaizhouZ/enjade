@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Sparse factored approximate inverse on the assembled mesh graph.
 // Setup only. The cooperative PCG kernel consumes the factors directly.
 #include <cmath>

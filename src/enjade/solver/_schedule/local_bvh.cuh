@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 #include <math_constants.h>
 // Per-world broad-phase rows. The native filter still decides
 // eligibility, proximity and motion bounds for every emitted pair.

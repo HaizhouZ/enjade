@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Frame boundaries and device control flow for the Newton iterations."""
 
 from functools import partial

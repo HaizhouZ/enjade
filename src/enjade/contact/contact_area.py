@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # ruff: noqa: E741
 """ContactAlgo ownership, identity, geometry, slots and response publication."""
 from __future__ import annotations

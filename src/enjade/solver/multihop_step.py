@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Experimental graph-capturable factor setup for the resident mesh solver."""
 import ctypes as ct
 

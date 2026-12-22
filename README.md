@@ -1,5 +1,8 @@
 # EnJade
 
+[![Docs](https://img.shields.io/badge/Docs-GitHub%20Pages-059669.svg)](https://haizhouz.github.io/enjade/)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 EnJade simulates contact between deformable objects and articulated robots on NVIDIA GPUs. It combines a coupled dynamics solve with displacement truncation (DAT). You can step one scene interactively or run independent worlds on concurrent GPU streams.
 
 ## Install
@@ -86,3 +89,7 @@ Open `build/docs/html/index.html`. The API reference reads the checkout directly
 ## Repository
 
 The Python package lives in `src/enjade`. Its model, contact, assembly and solver modules share the runtime in common. The aot module builds and validates native libraries. The [engineering index](docs/README.md) links implementation notes and historical experiments. Examples such as [Franka folding](examples/franka_fold.py) require checkout assets and the robot, test and render extras.
+
+## License
+
+EnJade is released under the **MIT + NO CLAUDE License (MITNC-1.0)** — see [LICENSE](LICENSE) for full terms. Third-party components retain their respective licenses as documented in [THIRD_PARTY.md](THIRD_PARTY.md).

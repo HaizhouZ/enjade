@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Per-world search bindings. Only immutable topology and conservative candidate lists are shared."""
 
 import ctypes as ct

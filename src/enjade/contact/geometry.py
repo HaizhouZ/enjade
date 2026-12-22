@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # ruff: noqa: E741
 """Shared mesh and primitive contact geometry and conservative bounds."""
 

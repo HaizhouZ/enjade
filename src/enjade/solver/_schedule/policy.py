@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Launch budgets for mesh work. These limits never truncate a queue."""
 
 from dataclasses import dataclass

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // A segment describes one disjoint region of an environment's live state.
 // Initial values come from an immutable device buffer or an integer progression.
 #include <cuda_runtime.h>

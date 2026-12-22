@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """MPM bindings for the shared contact response kernels."""
 from enjade.aot.declarations import kernel_exports
 from enjade.contact.contact_area import aot_arguments as aot_arguments, response_launchers

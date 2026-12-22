@@ -15,5 +15,6 @@ the project CUDA runtime bridge. CUTLASS DSL and CUDA Python bindings are
 separate dependencies with their own license files. CUDA runtime redistribution
 review remains a public-release item. The historical TileLang license is retained
 in `licenses/TileLang-MIT.txt`; TileLang and TVM libraries are no longer bundled.
-Project source is licensed under Apache-2.0 (see `LICENSE`). Third-party
-components retain their respective licenses and attribution requirements.
+Project source is licensed under the MIT + NO CLAUDE License (MITNC-1.0, see
+`LICENSE`). Third-party components retain their respective licenses and
+attribution requirements.

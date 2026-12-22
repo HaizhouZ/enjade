@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Bind the per-world mesh schedule to the existing Hybrid DAT solver lifetime."""
 
 from __future__ import annotations

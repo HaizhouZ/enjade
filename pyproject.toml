@@ -7,7 +7,7 @@ name = "enjade"
 version = "0.1.0"
 description = "Precompiled GPU BSR+PCG simulator with dual-state DAT"
 readme = "README.md"
-license = "Apache-2.0"
+license = "LicenseRef-MITNC-1.0"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.23.5", "nvidia-cutlass-dsl==4.6.1", "cuda-bindings>=13,<14"]
 

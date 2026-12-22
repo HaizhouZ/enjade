@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Per-pass spatial hash with a second level of Morton-ordered bounding volumes.
 // A primitive lives either in one center bin or in one overflow group, never both.
 namespace grid {
