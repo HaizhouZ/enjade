@@ -158,6 +158,7 @@ class Simulation(BindingOwner):
         )
         self._dt, self.sweeps = float(dt), sweeps
         self._gravity = gravity
+        gpu.acquire_gpu_process_lock()
         from enjade.common.prepare import InitializationAlgo
 
         self._access = StreamOrder()

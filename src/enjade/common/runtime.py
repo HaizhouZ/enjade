@@ -5,9 +5,14 @@ Compilation and tensor arithmetic do not occur here.
 """
 
 import ctypes
+import errno
 import gc
 import math
+import os
+import re
+import socket
 import sys
+import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -71,6 +76,101 @@ class Device:
 
     def __str__(self):
         return self.kind if self.kind == "cpu" else f"cuda:{self.index}"
+
+
+_gpu_lock_mutex = Lock()
+_gpu_process_locks: dict[str, object] = {}
+
+
+def gpu_pci_bus_id(device: str | Device | None = None) -> str:
+    """Return the physical PCI bus ID (e.g. '0000:01:00.0') for a CUDA device."""
+    index = int(_cuda(cudart.cudaGetDevice)) if device is None else _device(device).index
+    raw = _cuda(cudart.cudaDeviceGetPCIBusId, 32, index)
+    if isinstance(raw, bytes):
+        return raw.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip().lower()
+    return str(raw).split("\x00", 1)[0].strip().lower()
+
+
+def _release_lock_handle(handle) -> None:
+    if isinstance(handle, int):
+        os.close(handle)
+    else:
+        handle.close()
+
+
+def _acquire_file_lock(bus_id: str) -> int:
+    safe_id = re.sub(r"[^0-9a-zA-Z_.-]", "_", bus_id)
+    path = os.path.join(tempfile.gettempdir(), f"enjade-gpu-{safe_id}.lock")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            raise BlockingIOError(exc.errno, exc.strerror) from None
+        raise
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        pass
+    return fd
+
+
+def acquire_gpu_process_lock(device: str | Device | None = None) -> str | None:
+    """Enforce single EnJade process ownership per physical GPU (cross-platform).
+
+    Prevents concurrent multi-process CUDA Graph execution on the same GPU,
+    which triggers an NVIDIA R580 + Ada cross-process GPCCLIENT_GCC Xid 31 fault.
+    Set ENJADE_ALLOW_MULTI_PROCESS=1 to bypass for driver verification.
+    """
+    if os.environ.get("ENJADE_ALLOW_MULTI_PROCESS", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    bus_id = gpu_pci_bus_id(device)
+    with _gpu_lock_mutex:
+        if bus_id in _gpu_process_locks:
+            return bus_id
+        handle: object
+        try:
+            handle = _acquire_file_lock(bus_id)
+        except BlockingIOError:
+            raise RuntimeError(
+                f"GPU {bus_id} is already in use by another EnJade process. "
+                "Running multiple EnJade CUDA processes concurrently on the same GPU is disabled "
+                "(NVIDIA R580 driver cross-process CUDA Graph Xid 31 / CUDA 700 fault). "
+                "Use a single process with larger num_envs, assign a separate GPU via "
+                "CUDA_VISIBLE_DEVICES, or set ENJADE_ALLOW_MULTI_PROCESS=1 to override."
+            ) from None
+        except PermissionError:
+            # Multi-user Linux /tmp with fs.protected_regular: fall back to abstract socket.
+            if sys.platform != "linux":
+                raise
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            try:
+                sock.bind(f"\0enjade-gpu-{bus_id}")
+            except OSError as exc:
+                sock.close()
+                if exc.errno == errno.EADDRINUSE:
+                    raise RuntimeError(
+                        f"GPU {bus_id} is already in use by another EnJade process. "
+                        "Running multiple EnJade CUDA processes concurrently on the same GPU is disabled "
+                        "(NVIDIA R580 driver cross-process CUDA Graph Xid 31 / CUDA 700 fault). "
+                        "Use a single process with larger num_envs, assign a separate GPU via "
+                        "CUDA_VISIBLE_DEVICES, or set ENJADE_ALLOW_MULTI_PROCESS=1 to override."
+                    ) from None
+                raise
+            handle = sock
+        _gpu_process_locks[bus_id] = handle
+        return bus_id
 
 
 def _device(value: str | Device = "cuda") -> Device:

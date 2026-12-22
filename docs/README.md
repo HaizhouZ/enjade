@@ -1,6 +1,6 @@
 # EnJade 文档索引
 
-使用入口：[用户手册](sphinx/index.rst)、[构建](build.md)、[发布状态](release.md)、[布料材料](material-usage.md)、
+使用入口：[用户手册](sphinx/index.rst)、[已知问题](sphinx/known_issues.rst)、[构建](build.md)、[发布状态](release.md)、[布料材料](material-usage.md)、
 [机器人](robot-usage.md)、[MPM Lite](mpm-lite-usage.md)、[发布验收表](release-checklist.md)。
 
 ## 数学手册

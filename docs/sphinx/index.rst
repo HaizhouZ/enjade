@@ -36,3 +36,4 @@ step, follow the :doc:`mathematics` from prediction to accepted motion.
    batch
    mathematics
    api
+   known_issues
