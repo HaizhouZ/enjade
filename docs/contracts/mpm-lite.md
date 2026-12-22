@@ -1,17 +1,9 @@
-# MPM 模型与粒网传输
+# MPM Models and Particle-Grid Transfers
 
-2026-10-14 用户要求删除 MPM 的网格 VBD。独立逐色网格积分器不再提供构建或运行入口，不以别的积分器兜底。
+The standalone grid VBD integrator has been removed and is no longer built or exposed as a fallback.
 
-保留材料定义、粒子状态、质量/动量/应力传输以及材料历史更新，不平均形变梯度，保持中心传输及域/行列式检查。接触表面与粒子接触模式的规范位置由 mpm-fem-contact 的四角面映射和 DAT 接受结果定义；粒子速度等于本步接受位移除以 dt，中心梯度继续更新材料历史。域检查针对实际发布位置。
+Material definitions, particle states, mass/momentum/stress transfers, and material history updates are retained without averaging deformation gradients, preserving central transfers and domain/determinant checks. Canonical positions for collision surfaces and particle-contact mode are defined by the four-corner face interpolation and DAT acceptance in `mpm-fem-contact.md`; particle velocity equals accepted displacement divided by `dt`, while central gradients update material history.
 
-MPM 使用 mpm-fem-contact 合同规定的直接网格 BSR 装配和唯一 PCG 推进。已有沙袋、倒水视频仍是历史结果；当前实现以本轮独立矩阵和完整轨迹测试验收，不能用历史视频替代。
+MPM advances exclusively through direct grid BSR assembly and the unified PCG solver specified in [MPM-FEM Contact](mpm-fem-contact.md). Math references: [MPM Lite](../math/mpm-lite.md), [Liquid](../math/mpm-liquid.md), [Sand](../math/mpm-sand.md).
 
-数学参考：[粒网传输](../math/mpm-lite.md)、[液体](../math/mpm-liquid.md)、[砂材料](../math/mpm-sand.md)。
-
-
-2026-10-15 用户再次明确要求 MPM Lite 的内容也迁移 GPU。除原始输入与基本检查、
-资源／容量配置和显式诊断导出外，粒子初态派生、质量、Lamé 系数、砂材料锥角系数、
-dependent surface 临时质量和诊断行列式均在设备生成。材料常数留在 GPU，消费者直接
-读取，不回读成主机标量再传回。图运行包围完整 unload、耦合 solve、load 及砂历史更新；
-GPU 持有步计数和失败锁存，主机只提交运行长度并发射。显式 snapshot 先在设备生成
-所需物理量并检查有限性，然后导出；不得在 CPU 计算物理派生数组。
+All MPM Lite derived quantities—initial particle state, masses, Lamé parameters, sand cone parameters, dependent-surface temporary masses, and diagnostic determinants—are computed on GPU. Material constants stay on GPU with no host round-trips. CUDA graph runs wrap unload, coupled solve, load, and sand history updates; GPU tracks step counts and failure latches while explicit snapshots compute and validate finiteness on device before export.

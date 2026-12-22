@@ -8,7 +8,7 @@ Volume-interior exclusion follows [contact storage](contact-storage.md). Interio
 DOFs keep their physical predictor/material solve but neither analytic-plane
 force activation nor plane DAT bounds apply to them.
 
-刚体平面装配只组织一套点/力/切线准备、切线发布和广义投影流程。解析接触按平面取见证点，网格接触保持先累加平面再投影；二者在编译期选择，保持6D/ABD原数值累加顺序与零力规则。
+Rigid plane assembly uses a single point/force/tangent preparation, tangent publication, and generalized projection flow. Analytic contacts evaluate per-plane witnesses while mesh contacts accumulate across planes before projection; the branch is selected at compile time, preserving exact 6D/ABD accumulation order and zero-force rules.
 
 Explicit vertex collision half-thickness is subtracted from plane clearance,
 including DAT, activation, force evaluation and line-search work.

@@ -8,6 +8,7 @@ The simulator uses precompiled GPU kernels. Build for the target CUDA
 architecture. Installing a wheel does not compile the kernels on the target
 machine, and the wheel filename does not encode the GPU architecture.
 
-Runtime tests, physical validation and throughput measurements are separate
-checks. Dated release measurements and known limitations are available in
-the [historical validation record](records/release-acceptance-20261028.md).
+Runtime tests, physical validation, and throughput measurements are separate
+checks. See [known issues](sphinx/known_issues.rst) for active runtime
+limitations and [throughput](records/throughput.md) for current benchmark
+methodology.

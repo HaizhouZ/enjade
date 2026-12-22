@@ -1,145 +1,32 @@
-# Trial 线搜索生产接口
+# Trial Line Search Production Interface
 
-## 当前终点做功线搜索
+Enabled via `Simulation(..., cfg=SimulationCfg(solver=SolverSettings(linesearch=True)))` (off by default). Unified `TrialLineSearch` runs after PCG and before publishing trial or contact history, scaling the PCG displacement once after selection without modifying force laws, DAT, RF history, or iteration budgets.
 
-在 PCG 后、发布 trial 与历史之前，冻结接触几何、柔度和历史。局部路径每条接触只准备一次，复用到 1 至 1/256 的九个二分步长。纯刚体有限旋转专用路径保留原功积分。
+## Current Endpoint-Work Line Search
 
-以 $d$ 为 PCG 方向、$b$ 为右端、$r=b-Ad$。比较除以正步长后的功。二次模型为 $-d^Tb+\alpha d^T(b-r)/2$。扣除已装配接触模型，改用候选终点法向、摩擦及阻尼力与相对位移的负内积。ABD 正交势和关节使用冻结模型的能量差修正。接触做功是近似，不保证真实势能下降。
+Contact geometry, compliance, and history are frozen per outer. The local path prepares each contact once (reading corner IDs and weights directly from the current response assembly packet and skipping zero-weight corners) and reuses it across nine halving step sizes from `1` down to `1/256`.
 
-起点斜率 $-d^Tb$ 必须有限且为负。选满足 Armijo 条件（系数 1e-4）的最大有限步长，否则取零。统计前五项为步长、起点斜率、接受功、整步功、候选数，后三项为调用、缩步及非零斜率拒步次数。
+Let $d$ be the PCG direction, $b$ the right-hand side, and $r = b - Ad$. Work values divided by positive step size are compared. The quadratic model is $-d^T b + \alpha d^T (b - r) / 2$. The assembled contact quadratic model (using the actual assembled full relative-direction Gram, including zero-intercept non-zero-curvature rows in FB/min-map) is subtracted and replaced by the negative inner product of candidate-endpoint normal, friction, and damping forces with the relative displacement. ABD orthogonality potentials add quadratic-to-quartic differences, and joints/drives add actual residual-change differences relative to the Gauss-Newton quadratic model (see [Affine Body Dynamics Math](../math/affine-body-dynamics.md)). Contact work is path-dependent and does not guarantee decrease of a global potential energy.
 
-## 当前积分选项
+The initial slope $-d^T b$ must be finite and negative. Select the largest finite step size satisfying the Armijo condition (coefficient `1e-4`), or zero if none passes. The first five statistics entries record step size, initial slope, accepted work, full-step work, and candidate count; the last three record call count, backtrack count, and non-zero-slope rejection count.
 
-网格路径设置 `linesearch=True, linesearch_method="integral"` 时，对相同的九个候选步长做高斯积分。通过误差检查和 Armijo 条件的候选中，选估计功最小者。没有候选通过则返回零。完整判据见[时间步与线搜索](../math/runtime.md)，实现见 `solver/soft_linesearch.py` 中的 `accepts_work` 和 `_finish`。
+## Integral Option
 
-## 旧版积分路径设计记录
+On mesh paths with `linesearch=True, linesearch_method="integral"`, 4/8-point Gauss quadrature is evaluated over the same nine candidate step sizes. Among candidates passing both the quadrature error check and the Armijo condition, the one with minimum estimated work is selected; if none passes, zero is returned. When historical normal force is zero and depth is non-positive across the entire trial segment, FB and min-map projected forces are zero (skipping the work integral while retaining assembled linear/quadratic terms). For full criteria, see [Timestep and Line Search](../math/runtime.md); implementation is in `accepts_work` and `_finish` in `solver/soft_linesearch.py`.
 
-以下为此前实现和测试要求。生产设置及选步规则以上文和当前实现为准。
+## Hybrid Rigid-Soft & ABD Scope
 
+Dynamic rigid-soft hybrids, pure 6D rigid mesh scenes, and ABD scenes share the frozen local directional model: all soft and rigid DOFs use a single common step size, with `J d` computed directly from the trial pose/affine increment and local contact points without publishing per-candidate geometry. ABD evaluates along the actual affine increment rather than the 6D exponential rotation path. Reference-area and dependent mesh surfaces are explicitly rejected.
 
-2026-10-21用户授权合并布料与G1线搜索并争取相近开销。默认关闭；
-不修改力律、零力曲率规则、DAT、接触力历史、RF历史和迭代预算。
+## Dedicated 6D Finite-Rotation Rigid Path
 
-## 顺序与范围
+For single-world floating revolute-joint trees rooted at body 0 (2–32 dynamic rigid bodies, up to 64 sphere/capsule plane routes, `num_bodies + num_joints + 3 * num_routes <= 256`, single plane, no soft bodies/mesh/self-contact/area-normalization/PD/effort), a single GPU block evaluates up to 16 halving step sizes along the world left-multiplied exponential rotation path:
 
-2026-10-31 用户要求纯6D刚体网格接触也支持线搜索。无软体、无关节的
-动态刚体网格场景复用刚柔混合的冻结局部方向模型，整体系数与接触响应
-共同选择步长，使用FP32计算；DAT和物理力律保持不变。既有G1专用途径保留。
-须验证三盒与零接触场景，且不能声称冻结模型是有限旋转精确能量。
+- Inertial terms compute the stable energy difference directly.
+- Joint terms reuse assembled `response = -lambda - k * C0` and compute `deltaC * (-response + 0.5 * k * deltaC)`.
+- Plane contacts use 4/8-point Gauss quadrature with error estimate `e`, requiring `W8 + e <= 1e-4 * a * W'(0)` and `e <= 0.01 * max(-W8, 1e-14)`.
+- Encountering non-zero `effort`/`kp`/`kd` sets a solver diagnostic and rejects the displacement.
 
-PCG返回后、trial 与接触历史更新前调用统一入口。读取冻结的本轮方向、原RHS、残差
-和接触响应；只在选择完成后缩放一次PCG位移。候选阶段不得发布物理状态。
-软体沿线性方向评价原接触响应，材料仍使用已装配局部二次模型；刚体沿原
-指数旋转路径计算惯性、关节增量和接触做功，保留已有G1验收范围。
-二者共用有限值、下降、求积误差及零方向的接受定义。软体比较预定候选，
-刚体仍按已有回溯顺序；不同几何评价不是不同物理力律。
-刚柔混合使用下文定义的局部耦合模型，共同选择步长，不独立缩放两侧。
+## Multi-World Execution
 
-## 复用与加速
-
-软体矩阵二次项使用PCG残差恒等式 Ad=b-r，消除第二次BSR遍历。
-浮点递推残差误差必须与原BSR作用及独立FP64冻结评价核对，不能直接宣称精确。
-接触沿线几何和历史仅加载一次构造标量系数，复用到候选评价；可简化向量运算
-和解析积分连续分段的法向/阻尼项。摩擦必须保留法向相关Coulomb截断。
-允许离线特化、block内归约及有限kernel边界，不加入主机同步/候选重装配。
-FP32局部计算与FP64归约的误差须用旧高精度响应核验；失败不能静默接受。
-
-## 验收
-
-1. 独立力/功积分、分支边界、零力重新激活和固定点验证，审计副作用与单次缩放。
-2. 相同输入下残差复用和原BSR方向模型的绝对误差、候选选择差异。
-3. 布料180–600边界抬起及原1157–1260释放窗口，同初态比较旧搜索/新搜索；
-   报告地面释放、膜能和运动，不以降低动能替代正确性。
-4. G1原50ms/100帧及20ms/250帧场景，报告关节误差、穿透、速度及拒绝。
-5. 固定输入warm微基准和完整GPU图时间分开报告；比较搜索kernel成本、寄存器、
-   shared/spill和新增流量。目标接近原G1约14us/outer，未达到则明确差额。
-6. 统一显式选择的生产入口；未支持的接触模型明确报错，不自动替换判据。
-
-## 软体分段解析做功（本次追加）
-
-冻结法向后，切向试探力为 a+t b，且 b=-k d_t。在法向激活、Coulomb
-滑动分支不变的区间 [u,v]，令 r(t)=|a+t b|、f_n(t)=f_mid-k(n·d)(t-mid)。
-摩擦负做功可写为
-
-    μ/k [f_mid (r(v)-r(u)) - k(n·d) ((v-u)(r(u)+r(v))/2 - ∫_u^v r(t)dt)].
-
-∫r 使用平方根二次式的原函数（平方根＋对数），r(v)-r(u)通过平方差有理化，
-避免相近两根直接相减。零切向方向/零刚度另取常量极限。法向及法向阻尼在
-已切分区间内为仿射，黏着分支的切向力也为仿射，均精确积分。
-先切分深度、投影力零点、法向阻尼零点、Coulomb交点，再按候选范围积分；
-不能把滑动Gram当作真实导数。严格黏着且全段分支不变时，已装配Gram与
-真实仿射力一致，修正项为零，可以直接跳过。全部采用原力律，未新增阻尼。
-这是冻结几何模型的解析积分，仍有FP32误差，不是实际材料总能量的全局证书。
-独立FP64力积分必须包含斜法向、近零位移、跨分支、零力重新激活。
-
-
-## 实际接入范围与调用
-
-`Simulation(..., cfg=SimulationCfg(solver=SolverSettings(linesearch=True)))` 是唯一开关，默认False；
-原实验 `rigid_linesearch` 开关由它替代。统一 `TrialLineSearch` 在 PCG 后、trial
-发布前运行。软体用两个GPU核（并行评价、选择并缩放），G1沿用一个GPU核。
-生产运行直接使用预编译内核。
-
-当前支持多world纯软体和动态刚柔混合（网格或解析几何；不含reference-area
-或依赖网格表面），以及原G1的浮动revolute树、sphere/capsule与单平面范围。
-完整Franka两折可直接通过原生入口，不使用隔离适配器。G1明确要求无PD/effort；
-混合局部模型则复用包含关节/控制项的整体BSR方向模型。
-
-## 混合局部模型
-
-用户要求将已测试的搜索接入真实生产场景并复用PCG数据。完整刚柔混合的
-搜索扩展沿用软体的冻结局部模型：整体系数的方向二次项仍为d·(b-r)，
-在冻结接触Jacobian下用Jd构造接触分支功，替换其中已经计入的接触二次项。
-所有软体和刚体自由度使用同一个候选步长。刚体几何点不增加自由度，Jd直接
-从当前trial姿态、已有局部接触点和六维位移计算，不发布逐候选几何。
-这保证的是冻结局部方向模型的下降；实际有限旋转和关节由原状态更新及DAT
-处理，不声称该混合模型等同于G1有限SE(3)做功或全物理能量线搜索。
-原G1有限旋转路径保留已验证定义。两种评价共用接受规则及状态所有权。
-
-混合项必须按实际装配曲率扣除：非零响应使用完整相对方向；零响应时
-软体与刚体均无接触曲率，不能扣除不存在的Gram。面积归一化及依赖网格表面
-暂不扩展，明确拒绝。
-受支持输入须在分配/注册搜索状态前验证；失败安装不得留下半个组件。
-
-验收增加混合矩阵/残差恒等式、接触几何Jacobian参考、所有自由度共同缩放、
-状态与RF历史不变、完整Franka两折及G1同时启用搜索和新DAT的真实图执行。
-在全程性能与抓取回归完成前不得改变默认开关或宣称完成。
-
-地面接触评价每个工作块处理32个点，避免一个块串行评价128个点；网格接触
-以 128 个工作块处理；每块取足以覆盖当轮行数的 16 行整组，最多 64 行，超过该覆盖范围时恢复原 128 行批次。超过单趟容量后按网格步幅继续。候选步长、接触系数与积分定义不变，不新增kernel或同步阶段。
-已有的部分和数组按块数分配：每个平面从ceil(n/128)行增加到ceil(n/32)行，
-当前每行保存九个候选功、初始斜率和九个积分误差，沿用该求解路径的累加精度。部分和存储及最终归约成本计入全程性能验收。
-
-接触方向构造只访问非零权重角点；零权重角点不读取位置、刚体归属或姿态，
-不参与方向及相对点累加。对非零角点复用已读的刚体归属，避免重复查询。
-积分区间、候选、累加次序和精度不改变；全部有效角点仍按原顺序计算。
-角点ID/权重直接读取本轮响应发布的既有装配包，与力及Gram共用同一个包，
-不再访问历史索引/权重数组副本。发布者保证这些字段同源且完整（包括零响应）；
-线搜索不改变包内容，不增加打包或身份维护阶段。
-
-运行时绑定只传入评价实际使用的字段。角点身份与权重既然来自装配包，
-评价接口不再接收历史Ids/Weights副本；容量由已有响应行张量声明。
-
-## ABD方向功
-
-ABD沿实际仿射增量评价，不使用旧6D指数旋转路径。基底冻结，PCG二次功由RHS与残差复用；接触项扣除已装配的二次贡献后加入冻结几何分支功。正交势加入二至四次差额，关节/驱动加入实际残差变化相对Gauss–Newton二次模型的差额，定义见[仿射动力学数学](../math/affine-body-dynamics.md)。材料其余部分仍用原局部二次模型，不宣称完整非线性物理能量下降。
-
-当前ABD评价1、1/2直到1/256共九个候选，以初始方向斜率为负且满足系数1e-4的Armijo条件为接受要求，再选merit最小者；全部拒绝时步长为零。接触几何、柔度和历史在候选间冻结，最终只缩放和发布一次。摩擦使用沿指定方向的功，不能当作任意路径无关的全局势能。
-
-## Multiworld执行
-
-2026-10-29用户要求支持multiworld。Simulation的BSR准备保持每world独立连续batch，各batch拥有自己的merit部分和、步长与统计，禁止跨world取最小步长或共享可变工作区。沿现有`batch_execution="concurrent"`在独立GPU流推进各world，图内仅在已有帧边界汇合，不增加CPU回读、打包、额外求解或跨world归约。串行调度仍计算相同独立算法，用于对照；单batch的内核接口不被误称为限制Simulation世界数。
-
-验证要求不同world产生不同步长、单独运行与并发运行一致、图捕获和reset隔离。关节块数量超出既定2–30body范围必须明确抛异常，不扩展算法容量。其他已声明支持边界按用户决定不列作本轮待修问题。
-
-
-新minmap/FB消费实际发布的力和曲率：仿射力截距为零不表示曲率为零。
-扣除局部二次项时必须使用实际已装配的完整相对方向Gram，不得沿用旧AL的
-“零力则清曲率”推断。该规则只修复冻结装配与功评价的一致性，不改变候选、
-力律、接受条件或位移更新。
-
-分块覆盖全部接触行、九个候选及原积分和误差门限。以逐轮接受步长和同起点轨迹核对调度改动。
-
-接触功评价仅缓存实际使用的系数，块内共享给各候选。分块与驻留布局可调，保留原始 4/8 点积分、分段、全部九个步长和误差检验。
-
-若历史法向力为零且整个试探段深度非正，FB 与 min-map 的投影力均为零，该段的接触功积分为零。仍计入装配的一次和二次功；仅当两者同为零时可跳过整条功评价。
+Each world runs as an independent contiguous BSR batch with its own merit partial sums, step size, and statistics; cross-world step-size reduction or shared mutable workspaces are forbidden. Under `batch_execution="concurrent"`, worlds advance on independent GPU streams and synchronize only at frame boundaries inside captured graphs.

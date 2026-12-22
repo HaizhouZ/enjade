@@ -1,81 +1,63 @@
-# 机器人关节与驱动
+# Robot Articulation and Actuation
 
-2026-10-02用户授权实现，明确不加关节限位。此组件扩展已有多刚体；没有joint的模型不新增执行阶段。支持固定/浮动基座、固定/旋转/移动/球关节，以及旋转/移动关节的位置、速度与effort驱动。不是逆运动学或轨迹规划器。
+User-authorized on 2026-10-02, explicitly without joint limits. This component extends existing multi-rigid-body dynamics; models without joints add no execution stages. It supports fixed and floating bases, fixed/revolute/prismatic/spherical joints, and position, velocity, and effort drives on revolute/prismatic joints. It is not an inverse-kinematics solver or trajectory planner.
 
-## 生命周期
+## Lifecycle
 
-1. 模型提供两个端点owner、质心局部关节框架、关节类型、约束参数和驱动初值。parent=-1表示世界；child必须是body。静态/运动学端点不增加未知量，规定运动仍进入约束。
-2. 物理步从已提交状态保存关节坐标prior，对约束乘子仅执行一次显式warmstart缩放。驱动目标由调用者设置，捕获后仍可修改。
-3. 每个outer在trial计算关节残差、Jacobian、驱动力和正半定切线，贡献到原body块预条件及统一PCG/RF系统。inner冻结这些量，保留父子交叉块，不先求关节再解接触。软体、自由刚体和有关节刚体的状态更新在同次发射中并行执行。
-4. trial更新后，在该trial更新等式约束AL乘子一次，然后由既有DAT推进anchor。DAT不更改trial，关节不在DAT后另做投影。
-5. 提交anchor后导出已接受的关节坐标/速度和约束误差；连续旋转坐标按物理步prior展开。重置重新安装，所有可变关节状态纳入graph快照。
+1. The model provides two endpoint owners, center-of-mass local joint frames, joint type, constraint parameters, and initial drive values. `parent = -1` denotes the world; `child` must be a body. Static/kinematic endpoints add no unknowns, while prescribed motion still enters constraints.
+2. Each physics step saves joint-coordinate priors from the committed state and applies one explicit warmstart scaling to constraint multipliers. Drive targets are set by the caller and remain modifiable after graph capture.
+3. Each outer computes joint residuals, Jacobians, drive forces, and PSD tangents at trial, contributing to the existing body-block preconditioner and unified PCG/RF system. Inner iterations freeze these quantities and retain parent-child cross blocks rather than solving joints before contacts. State updates for soft bodies, free rigid bodies, and articulated rigid bodies execute in parallel within the same launch.
+4. After the trial update, equality-constraint AL multipliers update once at trial, and existing DAT advances the anchor. DAT does not modify trial, and joints perform no separate post-DAT projection.
+5. After committing the anchor, accepted joint coordinates, velocities, and constraint errors are exported; continuous rotational coordinates unwrap relative to the physics-step prior. Reset reinstalls initial state, and all mutable joint state participates in graph snapshots.
 
-采用最大坐标的AL关节，不声称有限预算下等式精确满足。必须分别检查trial和anchor的平移/轴线/朝向误差；DAT截断造成的额外误差也计入场景验收，不能只报告trial收敛。无隐式关节恢复、约束硬投影、预算扩展或软体路径回退。异常遵守原world失败策略。
+Maximal-coordinate AL joints do not claim exact equality satisfaction under finite budgets. Translation, axis, and orientation errors must be checked separately for trial and anchor; extra error introduced by DAT truncation counts toward scene acceptance, and reporting trial convergence alone is insufficient. There is no implicit joint recovery, hard constraint projection, budget expansion, or soft-body fallback. Exceptions follow existing world failure policy.
 
-## 数据和接口所有权
+## Data and Interface Ownership
 
-JointModel拥有parent/child、kind、parent/child局部position/quaternion（关节z轴为自由轴）、length_scale、stiffness、warmstart、drive目标与系数、collide_connected。模型保存全部输入并按物理单位转换。joint拓扑决定分组兼容性，实例参数与状态独立。允许多个机器人及独立body共享场景。
+`JointModel` owns `parent`/`child`, `kind`, parent/child local `position`/`quaternion` (joint `z`-axis is the free axis), `length_scale`, `stiffness`, `warmstart`, drive targets and gains, and `collide_connected`. The model stores all inputs and converts them according to physical units. Joint topology determines group compatibility, while instance parameters and state remain independent. Multiple robots and independent bodies may share a scene.
 
-JointState拥有乘子、物理步prior坐标、已提交坐标/速度、当前响应、两端装配块及诊断。World提供set_joint_control和joint_snapshot；控制只对旋转/移动关节开放，明确拒绝给fixed/ball标量控制。effort可与位置/速度驱动叠加；无力矩饱和、无关节限位。角度rad、速度rad/s；移动坐标用model长度单位。系数单位见数学文档。
+`JointState` owns multipliers, physics-step prior coordinates, committed coordinates/velocities, current responses, endpoint assembly blocks, and diagnostics. `World` provides `set_joint_control` and `joint_snapshot`; scalar control is exposed only for revolute and prismatic joints and explicitly rejected for fixed/ball joints. `effort` may be combined with position/velocity drives; there is no torque saturation or joint limit. Angles are in `rad`, angular velocities in `rad/s`, and prismatic coordinates in model length units. Gain units are defined in the math documentation.
 
-相邻碰撞默认由关节collide_connected=False排除该body对；非邻接连杆仍正常自碰撞。world-parent不生成过滤。过滤在原search/contact/DAT共同pair归属入口生效，不添加另一套搜索器。
+Adjacent collisions are excluded by default via `collide_connected=False` for that body pair; non-adjacent links still self-collide normally. World-parent joints generate no filter. Filtering takes effect at the shared pair-ownership entry point for search, contact, and DAT without adding a separate search engine.
 
-## 求解数据路径
+## Solve Data Path
 
-每个outer在关节block内计算一次Jacobian与权重，shared内复用后直接生成两端6维RHS、对称对角块和父子交叉块。Jacobian/权重不写全局缓存，不另行发射关节贡献kernel。body按固定邻接顺序把这些块与惯性、接触共同装入BSR；PCG只消费完整BSR，不再计算关节拉回。接触/惯性/关节共享同一6x6块预条件和PCG/RF标量。生产内无主机回读、numpy求解或按机器人Python循环。
+Each outer computes Jacobians and weights once inside the joint block, reusing them in shared memory to emit both endpoints' 6D RHS vectors, symmetric diagonal blocks, and parent-child cross blocks directly. Jacobians and weights are not written to global cache, and no separate joint-contribution kernel is launched. Bodies assemble these blocks together with inertia and contact into BSR in fixed adjacency order; PCG consumes only the complete BSR and performs no separate joint pullback. Contact, inertia, and joints share the same 6x6 block preconditioner and PCG/RF scalars. Production runs contain no host readbacks, NumPy solves, or per-robot Python loops.
 
-## URDF输入
+## URDF Input
 
-加载常见tree URDF的link质量/惯量、碰撞几何与局部变换，fixed/revolute/continuous/prismatic关节；floating base由入口参数指定。URDF长度m、惯量kg m²，加载后可整体转cm。使用collision而非visual网格求接触。固定link先做刚性合并与平行轴惯量合并，不引入多余fixed未知量；程序接口仍支持fixed约束。无几何的固定world根可映射为世界，每个动态合并组需显式提供有效质量/惯量；允许没有collision几何，仍参与惯性、关节与驱动，表面数组为空，不创建替代碰撞点或虚假三角形。场景可以仅包含这种刚体而没有几何顶点。静态合并组无惯量时使用不进入未知方程的正定存储占位值。URDF limit按照用户要求不作为限制执行；不将其effort/velocity字段当隐含饱和。mimic/transmission等未实现扩展须拒绝而不是静默删除。关节驱动由调用者显式设置。资源路径必须解析到实际文件，package路径由明确映射给出，缺失即报错。
+Loads standard tree URDFs including link mass/inertia, collision geometry, local transforms, and `fixed`/`revolute`/`continuous`/`prismatic` joints; floating base is selected by entry-point argument. URDF lengths are in `m` and inertias in `kg·m²`, with optional whole-model conversion to `cm` after loading. Contact uses collision meshes rather than visual meshes. Fixed links are rigidly merged with parallel-axis inertia aggregation so no redundant fixed unknowns are introduced; the programmatic API still supports fixed constraints. A geometry-free fixed world root may map to the world; every dynamic merged group must explicitly provide valid mass and inertia. Links without collision geometry are allowed and still participate in inertia, joints, and drives with empty surface arrays, without fabricating placeholder collision points or dummy triangles. A scene may consist solely of such bodies with zero geometric vertices. Static merged groups without inertia use positive-definite storage placeholders that never enter the unknown equations. URDF `limit` tags are not enforced as limits, and their `effort`/`velocity` fields are not treated as implicit saturation. Unimplemented extensions such as `mimic` or `transmission` must be rejected rather than silently dropped. Joint drives are set explicitly by the caller. Resource paths must resolve to real files, with `package://` paths resolved through explicit mappings and missing paths raising errors.
 
-## 验收
+## Acceptance
 
-独立差分检查约束Jacobian及驱动力梯度，显式矩阵核对GPU RHS、对角块、Ap、对称性和父子交叉项。检查静态/运动学端点、自由轴、作用反作用、米/厘米和连续转角。验证关节链重力/驱动、带接触的双指夹持、固定及浮动base、多world独立性、graph/reset逐位重放。无joint旧路径必须不增加dispatch并通过回归。记录误差与预算；关节碰撞场景失败不得以无碰撞自由运动测试替代。
+Check constraint Jacobians and drive-force gradients via independent finite differences, and verify GPU RHS, diagonal blocks, `Ap`, symmetry, and parent-child cross terms against explicit matrices. Verify static/kinematic endpoints, free axes, action-reaction, meter/centimeter scaling, and continuous angles. Verify gravity/actuated chains, two-finger grasping with contact, fixed and floating bases, multi-world independence, and bitwise replay across graph capture and reset. Joint-free legacy paths must add zero dispatches and pass regressions. Record errors and budgets; failing contact-articulation scenes must not be substituted with collision-free motion tests.
 
-## 设备控制（2026-10-15）
+## Device Control (2026-10-15)
 
-已保存的逐帧关节参考可直接作为设备输入：第 f 帧读取第 f 行目标，用同一帧时长计算相邻行有限差分速度，重力前馈仍从当前已提交姿态计算。准备时验证整表有限性；每帧只读取相邻两行，不重新插值或扫描整表。超出参考行数显式失败。此接口用于全场景基线重放，不在运行中导出状态做 CPU 控制，不将保存的刚体/布轨迹覆写到物理状态。
+Saved per-frame joint references may be supplied directly as device input: frame `f` reads row `f` as the target, computes finite-difference target velocity from adjacent rows over the same frame duration, and still computes gravity feedforward from the current committed pose. Preparation validates finiteness across the entire table; each frame reads only two adjacent rows without re-interpolating or scanning the table. Exceeding the reference row count fails explicitly. This interface is for full-scene baseline replay; it does not export state for CPU control during execution and does not overwrite physical state with saved rigid/cloth trajectories.
 
-初始关节坐标及 body-joint incidence 在 GPU 从输入框架和姿态生成，保留原 FP64 初态计算与 joint/side 次序；CPU 仅加载输入与分配存储。刚体初始旋转速率在 GPU 从角速度和输入四元数生成，沿用原计算精度，不在模型准备中下载物理表。
+Initial joint coordinates and body-joint incidence are generated on GPU from input frames and poses, preserving the original FP64 initial-state calculation and joint/side ordering; the CPU only loads inputs and allocates storage. Initial rigid rotational rates are generated on GPU from angular velocities and input quaternions at the same precision without downloading physics tables during model preparation.
 
-HPC 控制使用设备步计数和用户输入的关节关键帧，按既有 smoothstep 轨迹计算目标及一步有限差分目标速度。当前状态相关的树重力前馈在 GPU 读取已提交刚体姿态，按原子树遍历次序求和，直接写既有关节控制存储；不在每帧导出姿态后计算并重新上传。关键帧、初始关节增益和质量为用户输入；GPU 准备关节后代次序。前馈是应用控制，不修改物理重力、关节 AL、驱动能量或接触。控制在每个物理帧的推进前执行，子步预算保持原义。无有效树或非法关键帧显式失败，不引入姿态反馈替身或默认控制器。
+HPC control uses the device step counter and user-supplied joint keyframes to compute targets and one-step finite-difference target velocities along the existing smoothstep trajectory. State-dependent tree gravity feedforward reads committed rigid poses on GPU, sums in the original subtree traversal order, and writes directly to existing joint-control storage without exporting poses to CPU and re-uploading every frame. Keyframes, initial joint gains, and masses are user inputs; the GPU prepares joint descendant order. Feedforward is an applied control and does not alter physical gravity, joint AL, drive energy, or contact. Control runs before advancing each physics frame while keeping substep budgets unchanged. Invalid trees or malformed keyframes fail explicitly without introducing pose-feedback stand-ins or default controllers.
 
-## 设备运动学轨迹
+## Device Kinematic Trajectories
 
-输入预先给定的标量关节参考序列；按物理步在相邻参考之间线性插值，GPU 按已验证
-父先于子的树顺序完成 FK，写现有 BodyTarget 与 JointControl。固定关节不消耗参考
-列。根位姿保持输入值，子体使用原 parent frame × axis rotation × inverse child frame，
-prismatic 沿 parent frame 的 z 轴平移。图内无 Python FK、参考回读或逐关节主机写入。
+Accepts a pre-specified scalar joint reference sequence; linearly interpolates between adjacent references per physics step, executes FK on GPU in verified parent-before-child tree order, and writes existing `BodyTarget` and `JointControl`. Fixed joints consume no reference columns. Root pose keeps its input value, child bodies use `parent_frame * axis_rotation * inv(child_frame)`, and prismatic joints translate along the parent frame's `z`-axis. Graphs contain no Python FK, reference readbacks, or per-joint host writes.
 
-刚体状态声明与更新辅助函数由既有刚体生命周期组件统一拥有；只传递消费者使用的
-字段。删除主机端无效转发及不可达完成分支不改变设备阶段、同步和物理状态顺序。
+Rigid state declarations and update helpers are owned centrally by the existing rigid lifecycle component, passing only fields consumed by callers. Removing dead host forwarding and unreachable completion branches does not alter device stages, synchronization, or physical state order.
 
-`load_urdf(..., self_collision=False)` disables pairs within that robot instance;
-contact with soft bodies and external objects remains enabled. The resulting
-model carries explicit excluded body pairs through cloning and save/load. This
-uses the same exclusion mechanism as non-colliding connected joints.
+`load_urdf(..., self_collision=False)` disables pairs within that robot instance; contact with soft bodies and external objects remains enabled. The resulting model carries explicit excluded body pairs through cloning and save/load. This uses the same exclusion mechanism as non-colliding connected joints.
 
-`ContactSettings.rigid_dat=False` disables DAT acceptance constraints involving
-any rigid body, including rigid/plane constraints. Soft/soft and soft/plane DAT
-remain active. Detection, normal/friction response and joints are unchanged.
-This setting deliberately relinquishes continuous nonpenetration for interactions
-involving a rigid body; it does not claim that a soft endpoint remains certified
-against an untruncated rigid endpoint. Default is enabled.
+`ContactSettings.rigid_dat=False` disables DAT acceptance constraints involving any rigid body, including rigid/plane constraints. Soft/soft and soft/plane DAT remain active. Detection, normal/friction response, and joints are unchanged. This setting deliberately relinquishes continuous non-penetration for interactions involving a rigid body; it does not claim that a soft endpoint remains certified against an untruncated rigid endpoint. Default is enabled.
 
-## G1 无碰撞对照条件
+## G1 Collision-Free Comparison Conditions
 
-同URDF不等于已验证的同动力学输入。参考端保留原始固定link，逐固定连接组
-独立汇总质量、质心和完整惯量，与加载结果比较；初速应在同一个合并质心处
-用Jacobian求得。输入不等价须在计时前拒绝，不以质量相等替代完整核验。
-GPU Euler实现作为性能对照；高速精度另用细分RK4参考，并核对步长细化误差。
+Using the same URDF does not guarantee verified identical dynamics inputs. The reference side retains original fixed links and independently aggregates mass, center of mass, and full inertia per fixed-connected group to compare against loaded results; initial velocities must be computed via Jacobian at the same merged center of mass. Non-equivalent inputs must be rejected before timing, never treating mass equality as full verification. GPU Euler serves as the performance reference; high-speed accuracy is checked against a subdivided RK4 reference together with timestep-refinement error.
 
-G1基准默认1ms、20 outer×10 PCG、关节罚刚度1e7、warmstart=0.95。
-罚刚度是本基准的显式数值设置，不是物理材料参数；命令行保留1e5等值的复现能力。
-不修改通用JointModel默认值，不据此宣称任意机器人或步长下AL稳定。
-分别报告关节连接残差与相对参考的运动误差，前者小不代表后者已合格。
+The G1 benchmark defaults to `1 ms`, `20 outer x 10 PCG`, joint penalty stiffness `1e7`, and `warmstart = 0.95`. Penalty stiffness is an explicit numerical setting for this benchmark, not a physical material parameter; CLI options retain reproducibility for values such as `1e5`. Do not modify general `JointModel` defaults or claim AL stability for arbitrary robots or timesteps from this benchmark. Report joint attachment residuals and motion errors relative to reference separately; small residuals alone do not mean motion error is acceptable.
 
-### 多世界轨迹
+### Multi-World Trajectories
 
-独立轨迹按世界顺序绑定各自的目标和预载，使用同一物理帧计数。闭环控制只读取本世界的观测。各世界均准备好下一段后共同推进，帧末独立记录状态。
+Independent trajectories bind their own targets and preloads in world order while sharing the physics frame counter. Closed-loop control reads observations only from its own world. Worlds advance together once all worlds have prepared their next segment, recording state independently at frame end.
 
-接触观测只回读所需的物理状态和参数区间，不传输搜索暂存区。保持原有接触标识、排序和力单位。
+Contact observations read back only the required physical state and parameter slices without transferring search scratch buffers, preserving contact identities, ordering, and force units.

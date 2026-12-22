@@ -12,7 +12,7 @@ The same order applies to eager and captured stepping.
    ordinary DAT path also accepts an initial portion of the inertial trial.
 3. Refresh contact geometry at the anchor and assemble material, joint and
    contact response terms for the trial. Warm-start contact response on the
-   first outer iteration. The [PCG solve](local-only-pcg.md) advances the trial,
+   first outer iteration. The [PCG solve](pcg.md) advances the trial,
    using the [line search](trial-linesearch.md) when enabled.
 4. Recover the contact force from the frozen linear response evaluated with the
    applied displacement. Project the recovered normal and tangential forces

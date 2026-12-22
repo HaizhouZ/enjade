@@ -3,26 +3,49 @@
 The dynamics step assembles the current symmetric system in block sparse row
 (BSR) form. The precompiled CuTe kernels consume the assembled operator,
 right-hand side, and block-Jacobi inverse. See the [step lifecycle](dual-state-local-pcg.md)
-for the trial and anchor inputs and [residual forwarding](local-pcg-residual-forwarding.md)
-for the inner iteration budget.
+for the trial and anchor inputs. There is no legacy matrix-free PCG or VBD fallback.
 
 1. Prepare material incidence and static block support from the model.
 2. Publish current contact support from the live contact slots. Reuse reserved
-   row intervals when their active lengths fit. Keep explicit identity and
-   capacity checks for row updates.
+   row intervals when their active lengths fit; otherwise grow via a bounded
+   buddy arena (with power-of-two row padding and explicit capacity failure on
+   exhaustion). Keep explicit identity and capacity checks for row updates.
 3. Assemble numeric material, inertia, joint, and contact contributions. Fixed
-   coordinates are eliminated from the correction. Loads on free coordinates
-   still include the influence of prescribed positions.
-4. Solve for the trial correction. The diagonal inverse uses three coordinates
-   per soft vertex and six or twelve per dynamic rigid body, according to its
-   coordinate representation. The cooperative solve traverses the active row
-   entries. Nonfinite or invalid linear solves report a device status.
+   and massless coordinates are eliminated from the correction (exact zero
+   direction and displacement). Loads on free coordinates still include the
+   influence of prescribed positions.
+4. Solve for the trial correction. The diagonal inverse uses 3x3 blocks per
+   soft vertex and 6x6 or 12x12 per dynamic rigid body, according to its
+   coordinate representation. The cooperative solve gathers only valid entries
+   into its block cache, preserving ascending column order and never walking
+   reserved holes. Single-block reductions publish directly in shared memory.
+   For independent concurrent batches, the shared matrix cache budgets for at
+   least two CTAs per SM when device thread limits permit. Nonfinite or invalid
+   linear solves report a device status and prevent state acceptance.
 5. Apply the correction through the trial update. Line search and force
    recovery are downstream of this solve.
 
 The triangle shell and tetrahedral mesh terms use the same BSR assembly
 interface. [MPM coupling](mpm-fem-contact.md) contributes through its grid
-assembly interface. The batch owns its mutable solver state and graph workspace.
+assembly interface. The batch owns its mutable solver state and graph workspace
+(one world per contiguous BSR batch, preserving serial/concurrent execution).
+
+## Residual Forwarding (RF)
+
+The [projected recurrence](../math/residual-forwarding-experiment.md) runs
+inside the preconditioned conjugate gradient kernel:
+
+- Each physical step resets RF history to zero.
+- Each outer evaluates $Ae$ from the current BSR, seeds with
+  $e (e^\top f) / (e^\top A e)$ (zero when history is zero), and runs
+  `inner - 1` projected PCG updates. For positive $\rho$, save the next
+  unfinished direction divided by $\sqrt{\rho}$.
+- With RF disabled, the same PCG consumes zero history and runs `inner`
+  standard PCG updates.
+- Retains FP32 arithmetic, the $2^{-40}$ body residual mask against the
+  original preconditioned RHS norm (not applied to soft-only worlds), and full
+  rigid block inverses. All RF history, residual, and workspace buffers
+  participate in graph capture and reset.
 
 ## Optional cloth corrections
 

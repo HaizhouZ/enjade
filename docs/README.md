@@ -1,31 +1,53 @@
-# EnJade 文档索引
+# EnJade Documentation
 
-使用入口：[用户手册](sphinx/index.rst)、[已知问题](sphinx/known_issues.rst)、[构建](build.md)、[发布状态](release.md)、[布料材料](material-usage.md)、
-[机器人](robot-usage.md)、[MPM Lite](mpm-lite-usage.md)、[发布验收表](release-checklist.md)。
+This directory holds the engineering specifications, math definitions, and usage
+guides for EnJade. Sphinx user documentation lives in [sphinx/index.rst](sphinx/index.rst).
 
-## 数学手册
+## Build, Usage & Release
 
-[Sphinx 数学拓展](sphinx/mathematics.rst) 从[一个隐式时间步](math/runtime.md)开始，依次介绍[接触力](math/contact-complementarity.md)、[线性求解](math/residual-forwarding-experiment.md)和[几何接受](math/dual-state-dat.md)。另有[材料点法](math/mpm-lite.md)和[吞吐量计量](math/solver-cost-model.md)。
+- [Build & AOT Kernels](build.md) — native CUDA/CuTe AOT build, wheel packaging, and artifact verification
+- [Material & Model Usage](material-usage.md) — cloth, tetrahedral FEM, and ABD rigid materials
+- [Robot Modeling & URDF](robot-usage.md) — programmatic bodies/joints and Franka cloth example
+- [MPM Lite Usage](mpm-lite-usage.md) — sand/liquid MPM models and FEM coupling
+- [Release Status](release.md) and [Release Checklist](release-checklist.md)
+- [Known Issues](sphinx/known_issues.rst)
 
-公式正文统一维护在 `docs/math/`。同名的 `docs/sphinx/math/` 页面通过 MyST 的 `include` 指令引用正文。添加章节时同步更新 [Sphinx 目录](sphinx/mathematics.rst)。
+## Operational Guides (`records/`)
 
-## 当前生产规范
+- [Contact Vibration Handoff & Production Defaults](records/contact-vibration-handoff.md)
+- [Mesh Scheduler, Hybrid DAT & Global CCD Throughput](records/throughput.md)
+- [CUDA Graph Capture & Device Windows (`capture_run`)](records/refill.md)
 
-| 范围 | 规范 | 数学参考 |
-| --- | --- | --- |
-| 双状态与DAT | [双状态](contracts/dual-state-local-pcg.md)、[动态半径](contracts/dynamic-radius-dat.md)、[接受](contracts/dual-state-dat-acceptance.md) | [DAT](math/dual-state-dat.md) |
-| 关节块DAT | [关节 DAT](contracts/joint-block-dat.md)、[不等式消元](contracts/joint-pair-ubt.md) | [仿射运动](math/affine-body-dynamics.md) |
-| BSR+PCG/RF | [PCG](contracts/pcg.md)、[RF](contracts/local-pcg-residual-forwarding.md) | [RF](math/residual-forwarding-experiment.md) |
-| 线搜索 | [统一入口](contracts/trial-linesearch.md)、[刚体评价](contracts/rigid-trial-linesearch.md) | 按组件规范引用的模型 |
-| 接触与搜索 | [搜索](contracts/runtime-search.md)、[历史与身份](contracts/contact-storage.md)、[平面](contracts/plane-contact.md) | [接触面积](math/contact-area.md) |
-| 关节物理约束 | [robot-articulation](contracts/robot-articulation.md) | [关节](math/robot-articulation.md) |
-| 材料 | [膜切线](contracts/membrane-tangent.md) | [膜切线](math/membrane-tangent.md) |
+## Production Contracts (`contracts/`)
 
-单位见[单位约定](math/units.md)。
-`contracts/` 收录生产规范，`math/` 定义数学，`records/` 保存有复查价值的实测和未解决问题。退役实验见[历史索引](records/historical-investigations.md)。
+- [Dual-State Step Lifecycle & Scheduling](contracts/dual-state-local-pcg.md)
+- [PCG Assembly, BSR Solve & Residual Forwarding](contracts/pcg.md)
+- [Contact Complementarity](contracts/contact-complementarity.md)
+- [Contact Area Weighting](contracts/contact-area.md)
+- [Contact Identity, History & Publication](contracts/contact-storage.md)
+- [Plane Contact](contracts/plane-contact.md)
+- [Primitive Analytic Geometry](contracts/primitive-geometry.md)
+- [Baseline Search & BVH8](contracts/runtime-search.md)
+- [Dual-State DAT Acceptance & Point DAT](contracts/dual-state-dat-acceptance.md)
+- [Dynamic-Radius DAT](contracts/dynamic-radius-dat.md)
+- [Articulated Joint DAT](contracts/joint-block-dat.md)
+- [Trial Line Search](contracts/trial-linesearch.md)
+- [Membrane Tangent](contracts/membrane-tangent.md)
+- [Affine Body Dynamics (ABD)](contracts/affine-body-dynamics.md)
+- [Robot Articulation & Actuation](contracts/robot-articulation.md)
+- [MPM Lite](contracts/mpm-lite.md) and [MPM-FEM Contact](contracts/mpm-fem-contact.md)
 
-## 接触与中央抓持
+## Mathematics (`math/`)
 
-默认接触方程为 FB，也可选择 minmap。两者共享接触准入与物理力更新规则。[组件契约](contracts/contact-complementarity.md) · [数学定义](math/fb-physical-force.md)
-
-历史验收中的 Franka 中央预褶抓持使用最大坐标 ABD PCG 和 hybrid 毫米 DAT，通过十秒保持。64 模态低频修正把布相对手掌的净位移从 10.75–11.16 mm 降至 2.03 mm。[配置与复现命令](records/contact-vibration-handoff.md) · [测试入口](../experiments/contact/README.md)
+- [Runtime & Timestep](math/runtime.md)
+- [Units](math/units.md)
+- [Contact Complementarity](math/contact-complementarity.md)
+- [FB Physical Force](math/fb-physical-force.md)
+- [Contact Area](math/contact-area.md)
+- [Dual-State DAT](math/dual-state-dat.md)
+- [Residual Forwarding](math/residual-forwarding-experiment.md)
+- [Solver Cost Model](math/solver-cost-model.md)
+- [Membrane Tangent](math/membrane-tangent.md)
+- [Affine Body Dynamics](math/affine-body-dynamics.md)
+- [Robot Articulation](math/robot-articulation.md)
+- [MPM Lite](math/mpm-lite.md), [MPM Sand](math/mpm-sand.md), [MPM Liquid](math/mpm-liquid.md), [MPM-FEM Contact](math/mpm-fem-contact.md)

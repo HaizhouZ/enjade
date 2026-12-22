@@ -1,9 +1,21 @@
-# Current workspace constraints
+# Workspace Rules & Reusable Workflows
 
-Read `docs/records/contact-vibration-handoff.md` before contact-vibration work.
-Existing uncommitted edits span multiple tasks: do not reset or clean them.
+Existing uncommitted edits may span multiple tasks: do not reset or clean them.
 
-## Test and AOT selection
+## Reusable Guides & Architecture References
+
+Consult these maintained documents instead of re-deriving conventions or workflows:
+
+- **Engineering index**: `docs/README.md` (links all production contracts in `docs/contracts/` and math definitions in `docs/math/`)
+- **Build & AOT kernels**: `docs/build.md` (native CUDA/CuTe AOT build, wheel packaging, and artifact verification)
+- **Contact investigation & production defaults**: `docs/records/contact-vibration-handoff.md` (read before contact-vibration or solver-tuning work)
+- **Scheduler, Hybrid DAT & global CCD**: `docs/records/throughput.md` (mesh scheduler execution, early-stop semantics, and throughput measurement)
+- **CUDA graph capture & device windows**: `docs/records/refill.md` (`sim.capture_run()`, refill windows, and concurrent execution)
+- **Benchmark allowlist**: `experiments/contact/README.md` (canonical `./benchmark` and contact-investigation entry points)
+- **Modeling & usage guides**: `docs/material-usage.md` (cloth & ABD materials), `docs/robot-usage.md` (URDF & joint control), `docs/mpm-lite-usage.md` (MPM Lite)
+- **Release & known issues**: `docs/release.md`, `docs/release-checklist.md`, `docs/sphinx/known_issues.rst`
+
+## Test and AOT Selection
 
 - Current contact-investigation executable allowlist is in `experiments/contact/README.md`.
   Only its listed entry points may be used for that investigation. Do not execute

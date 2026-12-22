@@ -1,48 +1,37 @@
-# 完整仿射刚体动力学
+# Full Affine Body Dynamics (ABD)
 
-2026-10-28用户授权接入完整ABD；2026-10-29用户明确保留6D刚体。
+`affine_bodies=True` selects the full 12-DOF affine body model while retaining 6D rigid bodies as the default. Both share the runtime lifecycle, BSR+PCG solver, and dual-state pipeline, while defining their own state, inertia, and material terms. Resets and CUDA graph capture preserve the model choice without manual owner swapping. Joint-block DAT serves ABD only; disabling `joint_dat` falls back to ordinary multi-pass DAT.
 
-`affine_bodies=True`选择完整仿射模型；默认6D刚体仍保留。两者共享运行时生命周期、BSR+PCG和双状态流程，分别定义自身状态、惯性与材料项。reset和graph重建保留模型选项，不通过手工替换owner切换路径。关节块DAT仅服务ABD；关闭`joint_dat`后使用普通多轮DAT。
+## Workflow
 
-## 工作流
+1. The model provides mass, center-of-mass inertia, initial affine state and velocity, motion mode, and orthogonality energy coefficient. Pose inputs are converted only at the loading boundary; the affine state is the sole physical state.
+2. Each step builds inertial targets from the committed affine state while keeping trial and anchor separate.
+3. Constant affine inertia, orthogonality potential, contacts, and joints assemble on the trial state alongside deformable materials in the unified BSR+PCG solve, without projecting back to 6D rigid motion.
+4. The existing line search accepts trial increments on the actual state and shared energy; joint AL state remains owned by the existing lifecycle.
+5. DAT keeps fixed half-planes and the multi-pass Jacobi framework. Joint blocks use maximal-coordinate Jacobi and output true affine increments; material points move linearly with no rotational curvature term and no post-publication SO(3) or FK override.
+6. Velocities and surfaces commit from the actual affine anchor; visualization poses are derived outputs only and never overwrite physical state.
+7. Reset and graph snapshots cover all affine states, velocities, and histories. Online compute runs in FP32 on GPU with no host solve.
 
-1. 模型提供质量、质心惯量、仿射初态、初速、运动模式与正交能系数。姿态输入仅在加载边界转换，仿射状态是唯一物理状态。
-2. 每步从已提交仿射状态建立惯性目标，保留独立trial与anchor。
-3. 在trial上装配恒定仿射惯性、正交势、接触和关节；软体沿用原材料和BSR框架。统一PCG求解所有增量，不投影回六维刚体。
-4. 原线搜索在实际状态和同一能量上接受trial增量；关节AL仍由原生命周期拥有。
-5. DAT保持固定半平面、多轮Jacobi框架。关节块用最大坐标 Jacobi，输出真实仿射增量；固定材料点沿该增量线性运动，不添加旋转曲率项，不在发布后做SO(3)或FK覆盖。
-6. 从实际仿射anchor提交速度和表面；可视化姿态仅为派生输出，不能反向覆盖物理状态。
-7. 重置和graph快照覆盖全部仿射状态、速度和历史。在线运算FP32 GPU，无主机求解。
+## Interface Boundaries
 
-## 接口边界
+- Each body's 12 unknowns form four 3D BSR nodes; contacts pull back via constant material-coordinate Jacobians.
+- Orthogonality gradients use the exact energy; PCG tangents use an explicit Gauss–Newton PSD approximation without hiding deformation DOFs.
+- Prismatic joints under moving parents are bilinear constraints; dynamics use exact affine residuals/derivatives. First-order acceptance is not exact for nonlinear constraints and must be verified independently.
+- Spheres and capsules use affine-image geometry and support points rather than fixed-radius rigid distance formulas.
+- Sphere/capsule-to-plane LP rows use conservative linear upper bounds on the full support function, independently checked against actual affine support points in tests.
+- `orthogonality_energy` defaults to `1e5 kg·length²/s²` in model length units (representing $c$ directly) and scales with length squared on unit conversion.
+- Joint blocks tighten upper bounds on normalized inequalities and check original rows across passes, without adding standalone endpoint checks or global fallbacks.
 
-- 每体12个未知量组成四个三维BSR节点，接触通过常量材料坐标Jacobian拉回。不得建立独立软体求解器或增加完整装配复制。
-- 正交势的梯度使用真实能量，PCG切线使用明确的Gauss–Newton正半定近似，不隐去形变自由度。
-- 移动关节在运动父体下是双线性约束，动力学使用实际仿射残差/导数。其一阶接受条件不是非线性精确约束，必须单独验收误差，不能借点关节线性性质冒充。
-- 球/胶囊使用仿射像的几何和支持点；不使用保持半径不变的刚性距离公式。
-- 球/胶囊对平面使用完整支持函数的保守线性上界构造LP，测试中独立检查实际仿射支持点。该上界区别于材料点的严格线性半平面；不能把冻结支持点当成整个曲面的证书。曲面之间及曲面与动态网格的接入须独立验证。
-- 模型正交能系数是物理输入，单位为能量；不通过随dt或失败自动增大系数调参。
-- `orthogonality_energy`默认为模型长度单位下的`1e5 kg·length²/s²`，直接表示$c$，不冒充从未知体积推算的材料模量。模型长度缩放时该系数随长度平方缩放；场景验收必须记录实际系数。
-- 关节块对归一化不等式收紧上界，并在多轮传播中检查原始行。只替换仿射状态、行系数与发布映射；不增加独立端点检查kernel或整体回退。零力曲率规则、原材料、控制输入、广相保持不变。
+## Reduction & Acceptance
 
-## 降维与验收
+Establish a full 12D reference before any Schur-complement reduction; elimination must preserve contact/joint cross terms and match recovered increments. Acceptance covers mass/energy/derivatives, force/torque pullback, mixed BSR action, affine trajectories, primitive support, joint residuals, multi-world, graph/reset, and Franka/G1 benchmarks.
 
-先建立完整12维正确基准。形变变量的Schur消元须保留接触与关节交叉项，完整系统等价、恢复后的增量与原求解一致，再比较总成本；不得提前删除六个形变方向。
+## Performance Constraints
 
-验收覆盖质量/能量/导数、力与力矩拉回、混合BSR作用、仿射轨迹、primitive支持、关节残差、多world、graph/reset、Franka固定5×10/8DAT完整双折重复、G1原20/50ms及形变和各阶段耗时。单步通过不能替代场景验收，失败不回退旧6维或改控制器。
+Accepted rows process only constraints containing affine material points; pure deformable rows remain handled by scalar DAT. Motion columns are read-only during single-row construction and may be cached per block without altering row coefficients, filtering, ordering, or candidate coverage.
 
-候选覆盖使用独立运动系数盒的包络；它是搜索输入，不能进入固定半平面的曲率项。网格约束复用已有DAT缓存间隙；地面约束沿用旧LP的非负间隙预算。实际发布的几何、关节残差及重复抓取由独立测试验收；失败记录原始输入并定位原因，不添加隐式回退。2026-10-28用户明确要求撤销此前新增的严格发布证书与26次回退，恢复旧LP共用实现。
+## Material Creation API
 
-## 性能实现约束（2026-10-28用户授权）
+`AffineMaterial(orthogonality_energy=1e5)` provides an immutable, serializable configuration matching `ShellMaterial`; `create_body(points, triangles, mass=..., inertia=..., **body_options)` returns a `BodyModel` with local COM-centered SI geometry. `AffineMaterial.from_stiffness(stiffness=..., volume=...)` converts Pa stiffness and m³ reference volume into $c$ (both finite and positive; not Young's modulus, no inferred volume/density).
 
-保持上述能量、LP、预算和发布规则不变。接受行只处理包含仿射材料点的约束；纯软体行继续由原标量DAT负责，不在仿射行构造中重复读取浮点几何。单次行构造期间运动列只读，允许按block缓存复用；缓存不改变行系数、行筛选、顺序语义或候选覆盖。优化必须同时比较实际GPU成本与完整场景结果，不能通过减少物理轮数或修改控制输入获得加速。
-
-## 创建参数接口（2026-10-28用户授权）
-
-`AffineMaterial(orthogonality_energy=1e5)`提供与shell材料对象一致的不可变、可序列化配置；`create_body(points, triangles, mass=..., inertia=..., **body_options)`返回现有BodyModel，材料系数是唯一来源，不接受body_options重复覆盖。物体几何以质心为原点，输入按SI解释，质量、惯量、姿态、初速、碰撞几何和运动模式沿用BodyModel语义。
-
-`AffineMaterial.from_stiffness(stiffness=..., volume=...)`用明确提供的Pa刚度与m³参考体积生成同一个能量系数c；两者必须有限且正。不将此刚度冒充杨氏模量，不推断网格体积或密度，不新增本构、阻尼或自动调参。直接构造的系数也必须有限且正，并能被运行时FP32正常表示。
-
-`create_body`仅在创建边界传递配置，不新增在线访存、kernel或运行时材料对象。通过已有Model.with_bodies、保存/加载和整模长度换算流转；Simulation仍显式选用现有affine_bodies选项，本次不切换默认求解器。材料对象以SI保存，单位转换只作用于生成的模型。
-
-2026-10-29：按用户要求删除6D关节LP。关节块仅允许完整ABD；普通6D独立刚体动力学和标量DAT不在本次删除范围。IPM仅保留隔离实验，不作为回退。
+Legacy 6D joint LP has been removed; joint blocks require full ABD (independent 6D rigid bodies and scalar DAT remain supported).
