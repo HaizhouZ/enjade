@@ -2,6 +2,7 @@ EnJade
 ======
 
 EnJade simulates deformable objects and articulated robots on NVIDIA GPUs.
+Source code and issue tracking live on `GitHub <https://github.com/HaizhouZ/enjade>`_.
 After :doc:`installation <install>`, try dropping a sheet of cloth.
 This example advances the sheet by one frame and prints its first vertex's
 position.

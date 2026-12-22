@@ -11,6 +11,12 @@ html_static_path = ["_static"]
 html_css_files = ["enjade.css"]
 html_title = "EnJade"
 html_js_files = ["navigation.js"]
+html_theme_options = {
+    "github_user": "HaizhouZ",
+    "github_repo": "enjade",
+    "github_button": True,
+    "github_type": "star",
+}
 
 templates_path = ["_templates"]
 html_sidebars = {"**": ["about.html", "versions.html", "searchfield.html", "navigation.html", "relations.html"]}
