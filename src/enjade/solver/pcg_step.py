@@ -25,6 +25,7 @@ LOCAL_WORDS = 448
 PACKED_WORDS = LOCAL_WORDS + 16 + PARTITION_THREADS
 PACKED_COUNTS = (2, 3)
 _MAX_CACHE = 2048
+_MAX_TET_CACHE = 2432
 
 
 def _mesh_launch(data, nodes, concurrent_batches):
@@ -35,17 +36,28 @@ def _mesh_launch(data, nodes, concurrent_batches):
     if not resident_limit:
         raise ValueError("PCGAlgo partition exceeds the compiled cooperative residency")
     scalar_bytes = data.rhs.element_size()
+    # Dynamic smem starts with 512 scalars, and _pcg also allocates ~350 scalars + 97 ints
+    # of static smem; reserve 2 * base total so cooperative launch always fits the target wave.
     base = 512 * scalar_bytes
+    static_reserve = 512 * scalar_bytes
     entry = 9 * scalar_bytes + 4
 
-    def cache_size(resident, limit):
+    def cache_size(resident, limit, required):
         shared = min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident)
-        while limit and base + entry * limit > shared:
+        if data.tetrahedral:
+            slots = max(0, shared - base - static_reserve) // entry
+            return min(limit, slots // 32 * 32)
+        # Preserve surface and rigid reduction boundaries, including the
+        # switch from cached to streamed entries. Batch concurrency requests
+        # extra residency, but only the cooperative grid requires it.
+        hard_limit = min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // required)
+        budget = min(shared, hard_limit - static_reserve)
+        while limit and base + entry * limit > budget:
             limit //= 2
         return limit
 
-    # Size the grid at maximum residency, then recover cache space for smaller grids.
-    target = max(1, cache_size(resident_limit, _MAX_CACHE))
+    maximum = _MAX_TET_CACHE if data.tetrahedral else _MAX_CACHE
+    target = max(1, cache_size(resident_limit, maximum, resident_limit))
     units = data.soft + data.bodies
     dofs = 3 * nodes
     # work_plan evenly divides units, then reserves 288 DOFs per remaining block.
@@ -58,18 +70,22 @@ def _mesh_launch(data, nodes, concurrent_batches):
     )
     if blocks > sms * resident_limit:
         raise ValueError("PCGAlgo partition exceeds the compiled cooperative residency")
-    resident = (blocks + sms - 1) // sms
+    required = (blocks + sms - 1) // sms
+    resident = required
     if concurrent_batches > 1:
         resident = max(resident, min(2, resident_limit))
-    if min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident) < base:
+    if min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident) < base + static_reserve:
         raise ValueError("Insufficient shared memory for cooperative PCGAlgo")
-    limit = min(_MAX_CACHE, min(PARTITION_THREADS // 3, nodes) * nodes, data.support_bound)
-    # Rigid contacts reserve a dense arena even when very few pairs touch.
-    # Size admission by fixed work. The SpMV reads any uncached suffix
-    # directly, in the same order, including after partition balancing.
-    # Keep the wider grid for individual solves and once the unpacked
-    # batch can fill the device. Packing trades row parallelism for fewer
-    # grid barriers, and can reduce the per-partition cache.
+    limit = min(maximum, min(PARTITION_THREADS // 3, nodes) * nodes, data.support_bound)
+    per_block = cache_size(resident, limit, required)
+    # If static BSR blocks spill past the per-block shared cache, fill unused SMs
+    # in the same residency wave (resident * sms) so cache hit rate improves at zero
+    # occupancy cost.
+    if data.tetrahedral and per_block > 0 and data.static_work > blocks * per_block:
+        needed = (data.static_work + per_block - 1) // per_block
+        blocks = max(blocks, min(resident * sms, units, needed))
+    # Evaluate packing on the final grid. Rigid batches can stream an
+    # uncached suffix in order, but the cache limit still uses full support.
     work = packing_work(data, blocks, concurrent_batches, sms)
     packed = 0
     if (blocks in PACKED_COUNTS and scalar_bytes == 4 and data.body_dofs in (6, 12)
@@ -79,7 +95,7 @@ def _mesh_launch(data, nodes, concurrent_batches):
         slots = budget // entry // 32 * 32
         if slots >= target:
             packed = min(limit, slots)
-    return blocks, cache_size(resident, limit), packed
+    return blocks, per_block, packed
 
 
 class PCGAlgo(BindingOwner):

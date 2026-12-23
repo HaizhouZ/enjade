@@ -659,3 +659,27 @@ def test_publish_long_prescribed_rows():
             launch()
             assert diag.numpy()[0, 0] > 0
             inverse.fill_(1)
+
+
+def test_refinement_matches_surface_and_volume_element_forces():
+    # The force-only kernel uses one scratch row per thread, independent
+    # of the assembled factor storage and global element number.
+    points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]], np.float32)
+    volume = Model.mesh(points, tets=[[0, 1, 2, 3], [1, 2, 3, 4]], pinned=[0], mass=1.0)
+    for model in (cloth(9, pinned=True, ground=False), volume):
+        cfg = SimulationCfg(sweeps=3, solver=SolverSettings(refinement=True))
+        sim = Simulation(model, cfg=cfg)
+        sim.step()
+        solver = sim._solvers[0]
+        assembly = solver.assembly
+        data = assembly.data
+        assert data.tetrahedral == (model is volume)
+        assert not data.diagnostic.numpy().any()
+        data.forces.zero_()
+        assembly.call_factors()
+        full = data.forces.numpy().copy()
+        data.forces.zero_()
+        solver.refinement.force()
+        actual = data.forces.numpy()
+        assert np.isfinite(actual).all() and np.any(actual)
+        np.testing.assert_allclose(actual, full, rtol=1e-5, atol=1e-6)

@@ -95,7 +95,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         self.data.contact_ends = gpu.empty((1, n), dtype=gpu.int32)
         self.data.reserve = gpu.empty(4 * n, dtype=gpu.int32)
         self.data.arena = gpu.empty(2 * self.data.contact_pool // 8, dtype=gpu.int8)
-        self.data.factors = gpu.empty((32, self.data.nt))
+        self.data.factors = gpu.empty((self.data.nt, 32))
         self.data.forces = gpu.empty((12, self.data.nt))
         preparation = programs().assembly.bsr.runtime
         preparation.arena(self.data.arena.as_cute(0), False, n * reserve, self.data.contact_pool, cuda.CUstream(gpu.current_stream().cuda_stream))

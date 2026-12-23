@@ -65,6 +65,7 @@ class AssemblyData(
     bodies: int = 0
     body_dofs: int = 6
     capacity: int = 0
+    tetrahedral: bool = False
     static_work: int = 0
     support_bound: int = 0
     geometry_n: int = 0

@@ -268,6 +268,25 @@ When mesh contacts cannot add matrix entries, binding constructs the sparse colu
 
 ### Resident PCG partitions
 
+The material topology selects the cache policy. Surface and rigid systems
+keep the same partition boundaries and cache cutoffs to preserve FP32
+reduction order. Tetrahedral systems size the cache in warp multiples
+after reserving static shared memory. They may add partitions within the
+same resident wave to cover static BSR entries. Packing is evaluated
+after that expansion.
+
+Surface assembly writes contiguous components across elements and sums
+each vertex in incidence order. Volume assembly writes contiguous fields
+within each element and splits high-valence diagonal rows across eight
+lanes. Both expose the same logical element and field indices. Force-only
+refinement uses one local row per thread.
+
+Packed PCG and the six-column specialization store block indices in the
+cache and convert them to scalar offsets on read. Wider cooperative solves
+store scalar offsets directly and omit zero-inverse rigid rows. All
+widths omit zero-inverse prescribed vertices. These choices are fixed
+at compile time and do not depend on the robot or task.
+
 The FP32 block-Jacobi solver can place two or three logical 288-thread
 partitions in one CUDA block. It keeps the partition boundaries, reduction
 order, history and iteration budget. A block barrier and shared memory then

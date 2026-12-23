@@ -24,7 +24,7 @@ def _forces(
     element = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     # Reuse the material law. Tangent-only expressions have no global output.
     scratch = cute.make_rmem_tensor(
-        cute.make_layout((32, 1), stride=(1, 0)), cutlass.Float32
+        cute.make_layout((1, 32), stride=(0, 1)), cutlass.Float32
     )
     element_factors(
         scratch,
@@ -38,6 +38,7 @@ def _forces(
         tri_count,
         tetrahedral,
         element,
+        factor_row=0,
     )
 
 

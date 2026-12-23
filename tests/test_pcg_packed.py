@@ -127,3 +127,43 @@ def test_rigid_contact_packing_matches_grid(adaptive):
         for x, y in zip(solve(packed), solve(0), strict=True):
             assert np.isfinite(x).all()
             np.testing.assert_array_equal(x, y)
+
+
+def test_packing_uses_expanded_resident_grid(monkeypatch):
+    from types import SimpleNamespace
+
+    from enjade.solver.pcg_step import _mesh_launch
+
+    # Two SMs, two resident blocks per SM for a concurrent batch.
+    device = SimpleNamespace(multi_processor_count=2, max_threads_per_sm=1536,
+                             max_threads_per_block=1024, shared_memory_per_sm=98304,
+                             shared_memory_per_block_optin=98304)
+    monkeypatch.setattr(gpu, "device_properties", lambda _: device)
+    data = SimpleNamespace(soft=160, tetrahedral=True, bodies=0, body_dofs=12, static_work=2500,
+                           support_bound=3000, rhs=SimpleNamespace(element_size=lambda: 4),
+                           residual=SimpleNamespace(device=None))
+    # A two-block grid overflows the cache. A third block fits in the same
+    # wave, but packing would leave too little room for the full support.
+    blocks, cache, packed = _mesh_launch(data, 160, 2)
+    assert blocks == 3 and 2 * cache < data.static_work <= blocks * cache
+    assert packed == 0
+
+
+def test_surface_partition_boundaries_do_not_follow_volume_cache(monkeypatch):
+    from types import SimpleNamespace
+
+    from enjade.solver.data import AssemblyData
+    from enjade.solver.pcg_step import _mesh_launch
+
+    device = SimpleNamespace(multi_processor_count=128, max_threads_per_sm=1536,
+                             max_threads_per_block=1024, shared_memory_per_sm=102400,
+                             shared_memory_per_block_optin=101376)
+    monkeypatch.setattr(gpu, "device_properties", lambda _: device)
+    data = AssemblyData(soft=160, solver_soft=160, static_work=1200, support_bound=3000)
+    data.rhs = SimpleNamespace(element_size=lambda: 4)
+    data.residual = SimpleNamespace(device=None)
+    # At maximum residency, 512 entries per partition require three
+    # partitions. Volumetric rows fit in two larger partitions.
+    assert _mesh_launch(data, 160, 2) == (3, 1024, 0)
+    data.tetrahedral = True
+    assert _mesh_launch(data, 160, 2) == (2, 1152, 0)

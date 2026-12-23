@@ -137,8 +137,9 @@ def ratio(numerator, denominator, valid, scalar: cutlass.Constexpr):
 
 
 @cute.jit
-def row_action(state, vector, output):
+def row_action(state, vector, output, prescaled: cutlass.Constexpr):
     first, count = state.first, state.count
+    scale = 1 if cutlass.const_expr(prescaled) else 3
     output[0] = 0.0
     if state.active:
         j = cutlass.Int32(state.begin)
@@ -149,7 +150,7 @@ def row_action(state, vector, output):
                 for axis in cutlass.range_constexpr(3):
                     output[0] += (
                         state.cached[j + b, (state.row % 3) * 3 + axis]
-                        * vector[3 * state.columns[j + b] + axis]
+                        * vector[scale * state.columns[j + b] + axis]
                     )
             j += 4
         while j < state.end:
@@ -157,7 +158,7 @@ def row_action(state, vector, output):
                 for axis in cutlass.range_constexpr(3):
                     output[0] += (
                         state.cached[j, (state.row % 3) * 3 + axis]
-                        * vector[3 * state.columns[j] + axis]
+                        * vector[scale * state.columns[j] + axis]
                     )
             else:
                 address = state.base + j - state.begin
@@ -302,6 +303,9 @@ def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor
     residual_buffer = view(workspace_residual, (dofs,))
     # Keep the general 288-thread partitions and both reduction levels.
     # Co-resident partitions communicate through the same CTA.
+    # Packed tiles share one block and favor the compact cache-fill path.
+    # Cooperative wide solves amortize pre-scaled offsets and rigid row filtering.
+    prescaled = cutlass.const_expr(tiles == 0 and precondition_width != 6)
     if cutlass.const_expr(tiles > 0):
         thread = cute.arch.thread_idx()[0] % PARTITION_THREADS
         block = cute.arch.thread_idx()[0] // PARTITION_THREADS
@@ -353,14 +357,21 @@ def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor
                         cutlass.Int32(assembly_rows[4 * vertex + 1])
                         - cutlass.Int32(assembly_rows[4 * vertex])
                     )
-                    # Prescribed soft vertices have a zero inverse block. Omit
-                    # their output rows from both the cache and every SpMV.
-                    # Keep the assembled rows intact for other consumers.
+                    # Soft rows always start at column zero. Avoid a dependent
+                    # global load for every vertex in a surface partition.
                     if vertex < solver_soft:
                         if (
                             assembly_inverse[3 * vertex, 0] == 0
                             and assembly_inverse[3 * vertex + 1, 1] == 0
                             and assembly_inverse[3 * vertex + 2, 2] == 0
+                        ):
+                            count = cutlass.Int32(0)
+                    elif cutlass.const_expr(prescaled):
+                        diag_col = 3 * vertex - cutlass.Int32(assembly_unit_start[3 * vertex])
+                        if (
+                            assembly_inverse[3 * vertex, diag_col] == 0
+                            and assembly_inverse[3 * vertex + 1, diag_col + 1] == 0
+                            and assembly_inverse[3 * vertex + 2, diag_col + 2] == 0
                         ):
                             count = cutlass.Int32(0)
                 total = cutlass.Int32(count)
@@ -416,7 +427,8 @@ def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor
                     reference = cutlass.Int32(assembly_metadata[
                         address + j - cache_first, 1
                     ])
-                    row_state.columns[j] = cutlass.Int32(assembly_metadata[
+                    scale = 3 if cutlass.const_expr(prescaled) else 1
+                    row_state.columns[j] = scale * cutlass.Int32(assembly_metadata[
                         address + j - cache_first, 0
                     ])
                 reference = cute.arch.shuffle_sync(reference, 0, mask_and_clamp=0x1c1f)
@@ -481,7 +493,7 @@ def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor
             history = scalar(0)
         row_precondition(row_state, residuals, conditioned)
         origz = scalar(conditioned[0])
-        row_action(row_state, history_buffer, image)
+        row_action(row_state, history_buffer, image, prescaled)
         if not free_dof:
             image[0] = scalar(0)
         terms[0], terms[1], terms[2], terms[3] = (
@@ -565,7 +577,7 @@ def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor
                 budget = cutlass.Int32(0)
         while iteration < budget:
             iteration += 1
-            row_action(row_state, exchange, action)
+            row_action(row_state, exchange, action, prescaled)
             action[0] = (scalar(0) if zero_direction or not free_dof else scalar(action[0]) + beta_image * previous_action - gamma * scalar(image[0]))
             previous_action = scalar(action[0])
             terms[0] = direction * scalar(action[0])

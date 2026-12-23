@@ -89,6 +89,7 @@ class AssemblyAlgo:
         self.data.body_dofs = body_dofs
         self.data.soft = world.model.soft_vertex_count
         self.data.solver_soft = self.data.soft
+        self.data.tetrahedral = self.tetrahedral
         self.data.nt = len(local.plan.elements)
         self.material = plan = world.preparation.material_plan(local, world)
         self.data.tasks = len(plan.pairs)
@@ -206,7 +207,7 @@ class AssemblyAlgo:
         self.data.inverse = gpu.empty((n, self.data.body_dofs), device="cuda")
         self.data.bulk_diagonal = gpu.empty((1, n), device="cuda")
         self.data.rhs = gpu.empty((n,), device="cuda")
-        self.data.factors = gpu.empty((32, nt), device="cuda")
+        self.data.factors = gpu.empty((nt, 32), device="cuda")
         self.data.forces = gpu.empty((12, nt), device="cuda")
         self.data.capacity = capacity
         self.data.static_work = min(
