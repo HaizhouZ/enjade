@@ -34,6 +34,62 @@ def update_support(centers, matrices, radius, half, mesh, b_id, normal, best, be
 
 
 @cute.jit
+def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
+                      best_normal, best_lower, tolerance):
+    from enjade.contact.geometry import segment_witness
+
+    # Split each affine ball support into a spherical part and a correction.
+    # The latter shifts the segment used for the next normal estimate.
+    offsets = cute.make_rmem_tensor(cute.make_layout((2, 3)), cutlass.Float32)
+    offsets.fill(0.0)
+    start, end = local_arrays(2, (2, 3))
+    left, right, normal, radial, delta = local_arrays(5)
+    upper = cutlass.Float32(0)
+    done = cutlass.Boolean(False)
+    step = cutlass.Int32(0)
+    while step < 16 and not done:
+        for side in cutlass.range_constexpr(2):
+            for i in cutlass.range_constexpr(3):
+                center = centers[side, i] + offsets[side, i]
+                span = half[side] * matrices[side, i, 2]
+                start[side, i], end[side, i] = center - span, center + span
+        segment_witness(leading_slice(start, 0), leading_slice(end, 0),
+                        leading_slice(start, 1), leading_slice(end, 1), left, right)
+        for i in cutlass.range_constexpr(3):
+            delta[i] = left[i] - right[i]
+        length = cute.math.sqrt(dot(delta, delta))
+        for i in cutlass.range_constexpr(3):
+            normal[i] = delta[i] / max(length, 1e-30)
+        if length > 0:
+            best_lower = update_support(centers, matrices, radius, half, mesh, b_id,
+                                        normal, best_lower, best_normal)
+        for side in cutlass.range_constexpr(2):
+            axial, axis2 = cutlass.Float32(0), cutlass.Float32(0)
+            for k in cutlass.range_constexpr(3):
+                a = matrices[side, k, 2]
+                axial += a * ((left[k] if side == 0 else right[k]) - centers[side, k] - offsets[side, k])
+                axis2 += a * a
+                radial[k] = 0.0
+                for i in cutlass.range_constexpr(3):
+                    radial[k] += matrices[side, i, k] * normal[i]
+            axial = min(half[side], max(-half[side], axial / max(axis2, 1e-30)))
+            signed = (2 * side - 1) * radius[side]
+            factor = signed / max(cute.math.sqrt(dot(radial, radial)), 1e-30)
+            for i in cutlass.range_constexpr(3):
+                shift = cutlass.Float32(0)
+                for k in cutlass.range_constexpr(3):
+                    shift += matrices[side, i, k] * (factor * radial[k])
+                offsets[side, i] = shift - signed * normal[i]
+                endpoints[side, i] = centers[side, i] + axial * matrices[side, i, 2] + shift
+        for i in cutlass.range_constexpr(3):
+            delta[i] = endpoints[0, i] - endpoints[1, i]
+        upper = cute.math.sqrt(dot(delta, delta))
+        done = upper <= tolerance or (best_lower >= 0 and upper - best_lower <= tolerance)
+        step += 1
+    return upper, best_lower, done
+
+
+@cute.jit
 def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                   feature=None, canonical=None):
     from enjade.contact.geometry import closest_triangle, segment_witness, segment_triangle, mesh_simplex, canonical_edge_weights, canonical_mesh_feature
@@ -167,6 +223,15 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
         upper = cutlass.Float32(0)
         iteration = cutlass.Int32(0)
         done = cutlass.Boolean(False)
+        if b_id >= 0:
+            # Try a tighter certificate on full affine supports first. Leave
+            # overlaps and ambiguous separations to the full convex solve.
+            trial_upper, trial_lower, certified = _axis_certificate(
+                centers, matrices, radius, half, mesh, b_id, endpoints,
+                best_normal, best_lower, 0.25 * tolerance,
+            )
+            if certified and trial_lower > tolerance:
+                upper, best_lower, done = trial_upper, trial_lower, cutlass.Boolean(True)
         while iteration < 256 and not done:
             for i in cutlass.range_constexpr(3):
                 delta[i] = centers[0, i] - centers[1, i]
@@ -218,6 +283,14 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
             y.store(x.load() + (x.load() - old.load()) * ((momentum - 1) / next_momentum))
             momentum = next_momentum
             iteration += 1
+        if not done and b_id >= 0:
+            # Near contact the point difference can lose most of its significant
+            # bits. Estimate the normal from the separated axes instead. Only
+            # the original support gap test can certify a new witness.
+            upper, best_lower, done = _axis_certificate(
+                centers, matrices, radius, half, mesh, b_id, endpoints,
+                best_normal, best_lower, tolerance,
+            )
         if done:
             separated = upper > tolerance
             Result[w, row, 0] = (upper if separated else 0.0)

@@ -17,7 +17,7 @@ from enjade.model.body_model import BodyModel
 from enjade.model.robot import load_urdf
 from enjade.model.scene import Model
 from enjade.solver.data import IntegrationData
-from enjade.solver.runtime import Simulation, SimulationCfg
+from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
 
 def test_cache_dependency_mask():
@@ -512,7 +512,8 @@ def test_bvh8_refit_matches_binary_union(count, monkeypatch):
 
 
 @pytest.mark.parametrize("sweeps", [1, 2, 5])
-def test_analytic_grid_contacts_and_subset_reset(sweeps):
+@pytest.mark.parametrize("affine", [False, True])
+def test_analytic_grid_contacts_and_subset_reset(affine, sweeps):
     from enjade.model.primitive import Primitive
     from solver_helpers import box
 
@@ -525,7 +526,7 @@ def test_analytic_grid_contacts_and_subset_reset(sweeps):
             bodies.append(b)
     model = Model.mesh([], bodies=bodies)
     model.data.excluded_body_pairs = np.array([[0, 1]], np.int32)
-    cfg = SimulationCfg(dt=1/240, sweeps=sweeps)
+    cfg = SimulationCfg(dt=1/240, sweeps=sweeps, solver=SolverSettings(affine_bodies=affine))
     sim = Simulation(model, num_envs=2, cfg=cfg)
     ref = Simulation(model, cfg=cfg)
     assert ref.world.contact_grid is None
@@ -561,8 +562,8 @@ def test_analytic_grid_contacts_and_subset_reset(sweeps):
 
 @pytest.mark.parametrize("rotating", [False, True])
 @pytest.mark.parametrize("passes,forwarding", [(8, True), (1, False)])
-def test_round_shapes_contact_transitions(rotating, passes, forwarding):
-    from enjade.solver.runtime import SolverSettings
+@pytest.mark.parametrize("affine", [False, True])
+def test_round_shapes_contact_transitions(affine, rotating, passes, forwarding):
     from enjade.model.primitive import Primitive
     from solver_helpers import box
 
@@ -581,7 +582,7 @@ def test_round_shapes_contact_transitions(rotating, passes, forwarding):
     model = Model.mesh([], bodies=bodies)
     cfg = SimulationCfg(
         dt=1 / 240, sweeps=5, gravity=(0., 0., 0.),
-        solver=SolverSettings(dat_max_passes=passes, residual_forwarding=forwarding),
+        solver=SolverSettings(affine_bodies=affine, dat_max_passes=passes, residual_forwarding=forwarding),
     )
     sim = Simulation(model, num_envs=2, cfg=cfg)
     reference = Simulation(model, cfg=cfg)
@@ -601,15 +602,46 @@ def test_round_shapes_contact_transitions(rotating, passes, forwarding):
         np.testing.assert_array_equal(record.poses.numpy(), native.records[0].poses.numpy())
         np.testing.assert_array_equal(record.positions.numpy(), native.records[0].positions.numpy())
     assert seen[0] == 0 and max(seen)
-    # Rotation sustains contact through frame 16. The translating pair separates.
-    assert bool(seen[-1]) == rotating
+    # In 6D rotation sustains contact. The deformable affine pair rebounds.
+    assert bool(seen[-1]) == (rotating and not affine)
     for report in sim.execution_report():
         reused, rebuilt = report["cache"]
         assert reused + rebuilt == 16 * (cfg.sweeps + 1)
         assert reused > 0
 
 
-def test_cached_capsule_projection_rejects_overlapping_boxes():
+@pytest.mark.parametrize("affine", [False, True])
+def test_cached_rigid_response_strides_past_one_block(affine):
+    from enjade.model.primitive import Primitive
+    from solver_helpers import box
+
+    # Each sphere has twelve near neighbours on the opposite body.
+    # All 144 pairs fit in the buffer but exceed a single 128-thread block.
+    bodies = [box(center=(x, 0., .5)) for x in (0., .0402)]
+    for body in bodies:
+        body.primitives = tuple(
+            Primitive.sphere(.02, translation=(0., i * 2e-5, 0.)) for i in range(12)
+        )
+    model = Model.mesh([], bodies=bodies)
+    cfg = SimulationCfg(dt=1/240, sweeps=2, gravity=(0., 0., 0.),
+                        solver=SolverSettings(affine_bodies=affine))
+    sim = Simulation(model, num_envs=2, cfg=cfg)
+    ref = Simulation(model, cfg=cfg)
+    assert all(w.contact_cache.response_grid == 1 for w in sim.worlds)
+    for scene in (ref, sim):
+        assert scene.capture_run().launch(1).result()["error"] == 0
+    expected = ref.world.contact_snapshot(forces_only=True)
+    assert len(expected["keys"]) == 144
+    assert np.any(expected["lam"])
+    for world in sim.worlds:
+        actual = world.contact_snapshot(forces_only=True)
+        for key in ("keys", "normals", "lam"):
+            np.testing.assert_array_equal(actual[key], expected[key])
+
+
+@pytest.mark.parametrize("affine", [False, True])
+@pytest.mark.parametrize("slack", [0., .01])
+def test_cached_capsule_projection_rejects_overlapping_boxes(affine, slack):
     from enjade.model.primitive import Primitive
     from solver_helpers import box
 
@@ -621,21 +653,25 @@ def test_cached_capsule_projection_rejects_overlapping_boxes():
         b.primitives = (Primitive.capsule(.02, .09, rotation=rotation),)
         bodies.append(b)
     model = Model.mesh([], bodies=bodies)
-    cfg = SimulationCfg(dt=1 / 240, sweeps=5, gravity=(0., 0., 0.))
-    sim = Simulation(model, num_envs=2, cfg=cfg)
+    cfg = SimulationCfg(dt=1 / 240, sweeps=5, gravity=(0., 0., 0.),
+                        solver=SolverSettings(affine_bodies=affine))
+    sim = Simulation(model, num_envs=2, cfg=cfg, cache_slack=slack)
     ref = Simulation(model, cfg=cfg)
     for run in (ref, sim):
         assert run.capture_run().launch(2).result()["error"] == 0
     assert ref.solvers[0].dat.search_data.Sizes.numpy()[0, 0] > 0
     for solver in sim.solvers:
-        assert solver.dat.search_data.State.numpy()[0, 2] == 0
+        # Slack can keep a separated pair in the reusable pages. The
+        # current capsule axes must still reject it before narrow phase.
+        assert solver.dat.search_data.State.numpy()[0, 2] == int(slack > 0)
         assert not solver.dat.search_data.Sizes.numpy().any()
     for report in sim.execution_report():
         assert report["cache"] == [11, 1]
 
 
-@pytest.mark.parametrize("slack", [0., .001])
-def test_partial_bvh_update_retains_other_contacts(slack):
+@pytest.mark.parametrize("affine", [False, True])
+@pytest.mark.parametrize("slack", [0., .001, .01])
+def test_partial_bvh_update_retains_other_contacts(slack, affine):
     from enjade.model.primitive import Primitive
     from solver_helpers import box
 
@@ -648,7 +684,8 @@ def test_partial_bvh_update_retains_other_contacts(slack):
         bodies.append(body)
     bodies[-1].velocity[0] = -18.
     model = Model.mesh([], bodies=bodies)
-    cfg = SimulationCfg(dt=1 / 240, sweeps=5, gravity=(0., 0., 0.))
+    cfg = SimulationCfg(dt=1 / 240, sweeps=5, gravity=(0., 0., 0.),
+                        solver=SolverSettings(affine_bodies=affine))
     sim = Simulation(model, num_envs=2, cfg=cfg, cache_slack=slack)
     ref = Simulation(model, cfg=cfg, cache_slack=slack)
     run, baseline = sim.capture_run(record=6), ref.capture_run(record=6)
@@ -697,9 +734,9 @@ def test_legacy_analytic_routes(tmp_path):
 
 
 @pytest.mark.parametrize("forwarding", [False, True])
-def test_empty_analytic_assembly_matches_disabled_after_reset(forwarding):
+@pytest.mark.parametrize("affine", [False, True])
+def test_empty_analytic_assembly_matches_disabled_after_reset(affine, forwarding):
     from enjade.model.primitive import Primitive
-    from enjade.solver.runtime import SolverSettings
     from solver_helpers import box
 
     bodies = [box(center=(x, 0., .021)) for x in (-.2, .2)]
@@ -707,7 +744,7 @@ def test_empty_analytic_assembly_matches_disabled_after_reset(forwarding):
         b.primitives = (Primitive.sphere(.02),)
     model = Model.mesh([], bodies=bodies)
     model.planes = np.array([[0., 0., 1., 0.]], np.float32)
-    cfg = SimulationCfg(dt=1/240, sweeps=5, solver=SolverSettings(residual_forwarding=forwarding))
+    cfg = SimulationCfg(dt=1/240, sweeps=5, solver=SolverSettings(affine_bodies=affine, residual_forwarding=forwarding))
     runs = []
     for enabled in (False, True):
         scene = model.clone()

@@ -28,6 +28,10 @@ def production_impact(args):
     mesh_ball = args.scene == "mesh-ball"
     controller = None
     frames, dt = {"g1": (100, 0.02), "mesh-ball": (200, 0.005)}.get(args.scene, (200, 0.01))
+    if args.g1_steps is not None:
+        frames = args.g1_steps
+    if args.g1_hz is not None:
+        dt = 1 / args.g1_hz
     if wuji:
         from enjade.model.trajectory import RecordedJointTrajectory
         assert (len(model.bodies), len(model.joints), model.soft_vertex_count) == (21, 21, 158)
@@ -89,9 +93,16 @@ def production_impact(args):
         model.save(out / "servo.npz")
     info = dict(joint_io=args.joint_io, freeze_friction_limit=model.contact.freeze_friction_limit, contact_form=model.contact.normal_form, worlds=worlds, execution="concurrent", scene=args.scene, frames=frames, dt=dt, outer=args.outer, settings=asdict(options),
                 hashes={str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
+    if g1:
+        info["self_contact"] = model.contact.self_contact
     if args.g1_rigid6:
-        info.update(kp=20., kd=1., target=0., self_contact=model.contact.self_contact,
+        info.update(kp=20., kd=1., target=0.,
                     cache_capacity=sim.cache_capacity)
+    if g1:
+        pcg = sim._solvers[0].pcg
+        info["pcg"] = dict(blocks=pcg.blocks, cache=pcg.cache_blocks,
+                           packed=pcg._packed_cache, static_work=pcg.assembly.static_work,
+                           support_bound=pcg.assembly.support_bound)
     (out / "run.json").write_text(json.dumps(info, indent=2))
     world = sim.worlds[0]
     np.savez(out / "initial.npz", q=world.positions(), v=world.velocities())
@@ -185,6 +196,14 @@ def production_impact(args):
         np.savez(out / name, q=q, pose=pose)
     if mesh_ball:
         np.save(out / "body-contacts.npy", run.records[0].body_contacts.numpy())
+    if g1:
+        bounds = pcg.assembly.bounds.numpy() // 3
+        rows = pcg.assembly.rows.numpy()
+        counts = rows[1:4*pcg.nodes:4] - rows[:4*pcg.nodes:4]
+        info["pcg"]["last_partition_entries"] = [
+            int(counts[a:b].sum()) for a, b in zip(bounds[:-1], bounds[1:], strict=True)
+        ]
+        (out / "run.json").write_text(json.dumps(info, indent=2))
     if g1 and not args.g1_rigid6:
         (out / "dat.json").write_text(json.dumps(sim.dat_report(0)))
     print(args.scene, status["completed"], "completed frames", q.shape, pose.shape)
@@ -221,5 +240,12 @@ if __name__ == "__main__":
     parser.add_argument("--production-impact", required=True, type=Path, help="Frozen model for public ABD impact replay")
     parser.add_argument("--g1-rigid6", action="store_true",
                         help="Fixed-budget G1 rigid self-contact window, 24 steps at 240 Hz")
+    parser.add_argument("--g1-steps", type=int, help="Frames in an ABD same-window G1 replay")
+    parser.add_argument("--g1-hz", type=int, help="Physics frequency for an ABD same-window G1 replay")
     args = parser.parse_args()
+    if args.g1_steps is not None or args.g1_hz is not None:
+        if args.scene != "g1" or args.g1_window != "same" or args.g1_rigid6:
+            parser.error("--g1-steps and --g1-hz require the ABD G1 same window")
+        if any(x is not None and x < 1 for x in (args.g1_steps, args.g1_hz)):
+            parser.error("G1 frame count and frequency must be positive")
     production_impact(args)

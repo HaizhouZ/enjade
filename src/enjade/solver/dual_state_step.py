@@ -384,7 +384,13 @@ class VertexCompleteAlgo:
         self.anchor_complete = gpu.BoundLaunch(outer, *vertex_args)
 
 
+def _compact_affine(model, threads):
+    """Limit single-block affine updates to compact, rigid-only proxy sets."""
+    return model.analytic_collision and not model.soft_vertex_count and threads <= 256
+
+
 class DualStateSolve(BindingOwner):
+    _fused_anchor: bool = False
     initial_motion: InitialMotion
     integration: IntegrationData[gpu.Tensor]
     plane_table: gpu.Tensor
@@ -535,12 +541,11 @@ class DualStateSolve(BindingOwner):
         threads = 1 << (
             (max(32, (w.n + 31) // 32 * 32 + bodies.count) - 1).bit_length()
         )
+        # Keep large and mixed affine scenes on the multi-block path.
+        self._fused_anchor = bodies.body_dofs == 12 and _compact_affine(w.model, threads)
         inline_surface = (
-            bodies.body_dofs == 6
-            and threads
-            <= gpu.device_properties(
-                self.integration.positions.device
-            ).max_threads_per_block
+            (bodies.body_dofs == 6 or self._fused_anchor)
+            and threads <= gpu.device_properties(self.integration.positions.device).max_threads_per_block
         )
         plane_table = self.plane_table
 
@@ -562,47 +567,29 @@ class DualStateSolve(BindingOwner):
                 integration.velocity.as_cute(2),
                 plane_table.as_cute(2),
             )
+            surface = ()
             if inline:
                 assert bodies.data.points is not None
-                return (
-                    bodies.assembly.displacement.as_cute(2),
-                    bodies.data.anchor.as_cute(2),
-                    bodies.data.committed.as_cute(2),
-                    bodies.data.curve.as_cute(2),
-                    bodies.data.factor.as_cute(1),
-                    bodies.data.force.as_cute(2),
-                    bodies.data.inertia.as_cute(2),
-                    bodies.data.mode.as_cute(0),
-                    bodies.data.motion.as_cute(2),
-                    bodies.data.params.as_cute(2),
-                    bodies.data.points.as_cute(2),
-                    bodies.data.prior.as_cute(2),
-                    bodies.data.rdot.as_cute(3),
-                    bodies.data.target.as_cute(2),
-                    bodies.data.trial.as_cute(2),
-                    bodies.data.velocity.as_cute(2),
-                    *state, threads,
-                )
-            else:
-                return (
-                    bodies.assembly.displacement.as_cute(2),
-                    bodies.data.anchor.as_cute(2),
-                    bodies.data.basis.as_cute(3) if bodies.body_dofs == 12 else None,
-                    bodies.data.committed.as_cute(2),
-                    bodies.data.factor.as_cute(1),
-                    bodies.data.force.as_cute(2),
-                    bodies.data.inertia.as_cute(2),
-                    bodies.data.mode.as_cute(0),
-                    bodies.data.motion.as_cute(2),
-                    bodies.data.parameters.as_cute(2) if bodies.body_dofs == 12 else None,
-                    bodies.data.params.as_cute(2) if bodies.body_dofs == 6 else None,
-                    bodies.data.prior.as_cute(2),
-                    bodies.data.rdot.as_cute(3) if bodies.body_dofs == 6 else None,
-                    bodies.data.target.as_cute(2),
-                    bodies.data.trial.as_cute(2),
-                    bodies.data.velocity.as_cute(2),
-                    *state,
-                )
+                surface = (bodies.data.curve.as_cute(2), bodies.data.points.as_cute(2), threads)
+            return (
+                bodies.assembly.displacement.as_cute(2),
+                bodies.data.anchor.as_cute(2),
+                bodies.data.basis.as_cute(3) if bodies.body_dofs == 12 else None,
+                bodies.data.committed.as_cute(2),
+                bodies.data.factor.as_cute(1),
+                bodies.data.force.as_cute(2),
+                bodies.data.inertia.as_cute(2),
+                bodies.data.mode.as_cute(0),
+                bodies.data.motion.as_cute(2),
+                bodies.data.parameters.as_cute(2) if bodies.body_dofs == 12 else None,
+                bodies.data.params.as_cute(2) if bodies.body_dofs == 6 else None,
+                bodies.data.prior.as_cute(2),
+                bodies.data.rdot.as_cute(3) if bodies.body_dofs == 6 else None,
+                bodies.data.target.as_cute(2),
+                bodies.data.trial.as_cute(2),
+                bodies.data.velocity.as_cute(2),
+                *state, *surface,
+            )
 
         for mode, surface_calls in (
             (TransitionPhase.TRIAL, bodies.trial_calls),
@@ -613,11 +600,14 @@ class DualStateSolve(BindingOwner):
             if not self.integration.positions.numel():
                 self.transitions[mode] = (bodies.states[mode.value],)
                 continue
-            # The 6D commit kernel exceeds the register limit above 512 threads.
-            inline = inline_surface and (mode != TransitionPhase.COMMIT or threads <= 512)
-            kernel = native.dual_transition(mode.value) if inline else native.parallel_transition(mode.value, bodies.body_dofs)
+            # Commit has no surface pass. Keep the original 6D register limit.
+            inline = inline_surface and (
+                mode != TransitionPhase.COMMIT or (bodies.body_dofs == 6 and threads <= 512)
+            )
+            transition = native.dual_transition if inline else native.parallel_transition
+            kernel = transition(mode.value, bodies.body_dofs)
             calls = (gpu.BoundLaunch.from_arguments(kernel, lambda inline=inline: transition_args(inline)),)
-            if not inline_surface and mode != TransitionPhase.COMMIT:
+            if not inline and mode != TransitionPhase.COMMIT:
                 calls += surface_calls
             self.transitions[mode] = calls
 
@@ -641,7 +631,7 @@ class DualStateSolve(BindingOwner):
             contact.body = body.data
         self.dat = DATRefinementAlgo(contact, passes=dat_max_passes,
                                      joint=joint_dat, point_dat=point_dat, spatial_points=spatial_points)
-        contact.bind(self.assembly.call_retire, fb_kernels)
+        contact.bind(self.assembly.call_retire, fb_kernels, rigid_schedule=self.dat.schedule)
         from enjade.contact.runtime import ContactRecoveryAlgo
         self.contact_recovery = ContactRecoveryAlgo(contact, self.assembly.data, contact.body, fb_kernels)
         self.contact_trial_pose = contact.trial_pose
@@ -735,7 +725,7 @@ class DualStateSolve(BindingOwner):
                 plane.data.table,
                 contact.mesh_contacts,
                 dat_max_passes,
-                final_rows=final_rows,
+                final_rows=final_rows, defer_binding=hybrid_dat,
             )
             if not hybrid_dat:
                 from ._hybrid_dat import bind_local_jacobi
@@ -806,6 +796,11 @@ class DualStateSolve(BindingOwner):
         if self.body_transition is not None:
             start = self.dat.search_data.world.model.soft_vertex_count
             self.integration.displacement[:, start:].copy_(self.dat.body.curve[:, start:, :3])
+        if self.joint_acceptance is not None and self.dat.search_data.world.contact_cache is not None:
+            # Initialize segment coverage before the first incremental sweep.
+            # Do not advance the anchor to the inertial trial.
+            self.dat.advance(reset)
+            return
         self.dat.search_data.Sizes.zero_()
         self.integration.status[:, :2].zero_()
         if self.dat.search_builder is not None:
@@ -878,6 +873,18 @@ class DualStateSolve(BindingOwner):
         for stage in publish:
             stage()
 
+    def _joint_anchor(self, joint, publish):
+        # The final and intermediate solvers own different fractions.
+        rigid = joint.rigid
+        assert rigid.points is not None
+        programs().solver.dual_state_local_pcg.joint_anchor(publish)(
+            joint.Rows.as_cute(0), rigid.trial.as_cute(2), rigid.factor.as_cute(1),
+            joint.JointPrevious.as_cute(1), joint.Path.as_cute(3),
+            joint._body_columns.as_cute(0), rigid.anchor.as_cute(2),
+            rigid.points.as_cute(2), rigid.motion.as_cute(2), rigid.curve.as_cute(2),
+            *self._state_args(), gpu.current_stream().native_handle,
+        )
+
     def accept(self, reset):
         # Hybrid DAT copies the solver before binding its terminal search.
         # Resolve this method on the receiving instance, never on the source.
@@ -885,16 +892,25 @@ class DualStateSolve(BindingOwner):
             return self._ccd_accept(reset)
         if self.joint_acceptance is not None:
             joint = self.joint_acceptance
-            for stage in self.states[TransitionPhase.ANCHOR_BIND]:
-                stage()
-            joint.call_path()
+            fused = joint.round_pairs and self._fused_anchor
+            if fused:
+                self._joint_anchor(joint, False)
+            else:
+                bind = self.transitions if joint.round_pairs else self.states
+                for stage in bind[TransitionPhase.ANCHOR_BIND]:
+                    stage()
+                joint.call_path()
             if joint.has_coverage:
                 joint.coverage_kernel()
+            if joint.has_coverage or joint.round_pairs:
                 self.dat.advance(reset)
             joint.rows_kernel()
             joint.solve()
             if joint.has_coverage:
                 self._publish_motion(reset, self.states)
+            if fused:
+                self._joint_anchor(joint, True)
+                return
             joint.call_publish()
             if self.body_transition is None:
                 raise RuntimeError("Joint acceptance requires body state")

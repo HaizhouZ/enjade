@@ -128,7 +128,7 @@ class AssemblyPlan:
             hybrid_dat and joint_dat and solver.refinement is None
             and solver.joint is not None and body is not None
             and body.body_dofs == 12 and len(body.data.chunks) and not data.is_mpm
-            and contact.search_pages.world.contact_schedule is not None
+            and (contact.search_pages.world.contact_schedule is not None or solver.dat.schedule.parallel)
         )
         overlap = bool(contact.mesh_contacts and data.soft and not data.is_mpm)
         serial_body, parallel_body = (None, body) if parallel else (body, None)
@@ -140,7 +140,10 @@ class AssemblyPlan:
         else:
             first_refresh, first_loads = _prepare(solver, initial, parallel_body, overlap)
         numeric, first_numeric = _numeric(solver, serial_body, parallel_body, overlap)
-        if (body is not None and not data.soft and contact.search_pages.world.analytic_refresh
+        # For a compact pair list the cost of testing the empty path
+        # on every sweep exceeds the saved work in a busy batch.
+        if (not (joint_dat and solver.dat.schedule.flat_pairs) and body is not None and not data.soft
+                and contact.search_pages.world.analytic_refresh
                 and (not contact.mesh_contacts or contact.search_pages.world.contact_cache is not None)):
             # Empty history and a certified empty search leave the sparsity
             # pattern unchanged. Plane contacts and all body loads stay live.
@@ -157,7 +160,7 @@ class AssemblyPlan:
                 return cls(refresh=(fixed, fixed), numeric=((), ()), parallel_prepare=parallel,
                            overlap_bulk=overlap, first_differs=False)
 
-            stream = gpu.Stream()
+            stream = gpu.conditional_stream()
             calls = (
                 partial(_run, empty),
                 partial(_run, refresh + loads + numeric),

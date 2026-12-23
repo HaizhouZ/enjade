@@ -924,7 +924,7 @@ def _simplex_bank(points, capacity):
     return gpu.empty(lp.workspace_words(points + 9, bound), dtype="float64", sparse=bound >= 1 << 18)
 
 
-def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, bind, *, bank=None):
+def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, bind, *, bank=None, ordered_rigid=False):
     """Bind full, restricted and direct solves to the same device-side admission graph."""
     import numpy as np
 
@@ -953,6 +953,10 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
     # 4096 rows. In that case the full solver reads the source directly.
     large = capacity >= 4096
     can_direct = n > 4096 or capacity > 1024
+    # Below the large working-set threshold, enter() sends more than
+    # 1024 live rows to Direct. The full branch therefore stays small
+    # even if spare capacity makes both routes reachable in one graph.
+    compact_rigid = ordered_rigid and nv <= lp.CompactColumns and not large
     # enqueue_large refreshes the entire packed buffer before its first use.
     packed = gpu.empty_like(source) if large else source
     precise = dp(nv)
@@ -972,7 +976,7 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
     common = work, mapping, x, compact, masks, backing
     # Sibling conditionals close before the next capture begins.
     # Only nested bodies require distinct streams.
-    outer, retry = gpu.Stream(), gpu.Stream()
+    outer, retry = gpu.conditional_stream(), gpu.conditional_stream()
     route = bind(dat_dispatch_entry, direct, source[nv:], unit, status, state, 256,
                  i32(capacity), tol, conditional=True)
 
@@ -986,14 +990,23 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
         def price(blocks):
             return bind(lp.price_grid, q, work, compact, x, mapping, masks, backing, basis, i32(blocks))
 
-        pricing_pass = gpu.by_contact_count(compact.kept, price, Groups // 2 if basis is None else Groups)
+        if compact_rigid and basis is not None:
+            # A single CTA can keep both inverse banks in shared memory.
+            # Retain the cooperative solve for larger row sets.
+            def rigid_price(blocks):
+                if blocks == 1:
+                    return bind(lp.price_rigid, q, work, compact, x, mapping, masks, backing)
+                return price(blocks)
+
+            pricing_pass = gpu.by_contact_count(compact.kept, rigid_price, 2, rows_per_block=2 * lp.Width)
+        else:
+            maximum = Groups // 2 if basis is None else Groups
+            pricing_pass = gpu.by_contact_count(compact.kept, price, maximum)
         return components, pricing_pass
 
     def bind_solve(q, basis, result, flags, counters, stream):
         size = i64(q.soft.numel())
         components, pricing_pass = bind_core(q, basis, flags, counters)
-        front = bind(lp.subset_front, q, *common, unit, flags, counters, tol,
-                     result, basis, pricing, blocks=Groups, threads=Width, cooperative=True, conditional=True)
         finish = bind(full_prepare, q, *common, size, basis, pricing,
                       blocks=Groups, threads=Width, cooperative=True)
         publish = bind(lp.certify_and_publish, q, work, x, unit, flags, counters, tol)
@@ -1002,6 +1015,20 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
             components()
             pricing_pass()
             publish()
+
+        if compact_rigid:
+            # Coupled joint rows usually force the subset solver to restart.
+            # Start from the full row set and retain the final certificate.
+            initialize = bind(initialize_batch, work.header, mapping, i32(nv), blocks=1)
+
+            def complete():
+                initialize()
+                finish()
+                solve()
+            return complete, solve
+
+        front = bind(lp.subset_front, q, *common, unit, flags, counters, tol,
+                     result, basis, pricing, blocks=Groups, threads=Width, cooperative=True, conditional=True)
 
         def run():
             with gpu.conditional(gpu.ConditionalMode.IF, stream, front):
@@ -1012,7 +1039,7 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
     full_solve, prepared = bind_solve(full, lp.COLD_BASIS, None, status, stats, retry)
 
     def bind_large():
-        phase, gate, nested = gpu.Stream(), gpu.Stream(), gpu.Stream()
+        phase, gate, nested = (gpu.conditional_stream() for _ in range(3))
         screen_rows = bind_gate(Admission.SCREEN_ROWS)
         measure_groups = bind_gate(Admission.MEASURE_GROUPS)
         full_batch = bind_gate(Admission.FULL_BATCH)

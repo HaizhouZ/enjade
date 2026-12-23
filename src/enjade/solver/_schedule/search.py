@@ -273,7 +273,7 @@ class ForcedSearch:
 
     def bind_table(self, tables, limits, pad, count):
         # Uncached traversal never needs a guard stream or rejection counters.
-        self.branch = gpu.Stream()
+        self.branch = gpu.conditional_stream()
         self.count = count  # hits, misses, first tile, early rejects
         self.table, self.limits, self.pad = tables, limits, pad
 
@@ -379,14 +379,15 @@ def _local_counts(rows):
 class PageCache:
     """Schedule incremental BVH and page work after the anchor generation."""
 
-    def __init__(self, budget, counters):
+    def __init__(self, budget, counters, contact_grid):
         self.budget = budget
+        self.response_grid = budget.response_grid(contact_grid)
         self.cache = counters["cache"]
         self.page_grids = None
 
     def incremental(self, guard, stages, *, queues=None, publish=None):
         """Use the same coverage publication logic inside and outside graphs."""
-        stream = gpu.Stream()
+        stream = gpu.conditional_stream()
         guard.data.rebuild_stats = self.cache
         limit = 0
         if queues is not None:
@@ -423,8 +424,7 @@ class MeshSearch(PageCache):
     """One frame owns an anchor page generation and a disposable terminal queue."""
 
     def __init__(self, audit, budget, counters, contact_grid):
-        super().__init__(budget, counters)
-        self.response_grid = budget.response_grid(contact_grid)
+        super().__init__(budget, counters, contact_grid)
         self.audit = audit
         self.stages = {}
         self.reason = "uncaptured"

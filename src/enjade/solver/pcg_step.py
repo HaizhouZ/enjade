@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.common.state import BindingOwner
+from enjade.solver._schedule.policy import packing_work
 from enjade.solver.data import PcgWorkspaceData
 
 if TYPE_CHECKING:
@@ -63,13 +64,17 @@ def _mesh_launch(data, nodes, concurrent_batches):
     if min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident) < base:
         raise ValueError("Insufficient shared memory for cooperative PCGAlgo")
     limit = min(_MAX_CACHE, min(PARTITION_THREADS // 3, nodes) * nodes, data.support_bound)
-    # Packing must accommodate even the largest possible partition
-    # (including after balancing). Keep the grid when the support bound
-    # exceeds the original aggregate residency budget.
+    # Rigid contacts reserve a dense arena even when very few pairs touch.
+    # Size admission by fixed work. The SpMV reads any uncached suffix
+    # directly, in the same order, including after partition balancing.
+    # Keep the wider grid for individual solves and once the unpacked
+    # batch can fill the device. Packing trades row parallelism for fewer
+    # grid barriers, and can reduce the per-partition cache.
+    work = packing_work(data, blocks, concurrent_batches, sms)
     packed = 0
     if (blocks in PACKED_COUNTS and scalar_bytes == 4 and data.body_dofs in (6, 12)
             and blocks * PARTITION_THREADS <= device.max_threads_per_block
-            and data.support_bound <= blocks * target):
+            and work <= blocks * target):
         budget = device.shared_memory_per_block_optin // blocks - PACKED_WORDS * scalar_bytes
         slots = budget // entry // 32 * 32
         if slots >= target:
@@ -118,7 +123,6 @@ class PCGAlgo(BindingOwner):
             self.blocks, self.cache_blocks, packed = _mesh_launch(data, nodes, concurrent_batches)
             if not pcg_radius:
                 self._packed_cache = packed
-            self._prepare_mesh()
             residual = data.residual
             self.soft_result = data.soft_result
 
@@ -128,6 +132,8 @@ class PCGAlgo(BindingOwner):
             work=gpu.empty((2, 5, self.blocks), dtype=data.rhs.dtype),
             residual=residual,
         )
+        if not data.is_mpm:
+            self._prepare_mesh()
         self.multihop = None
         if pcg_radius:
             from enjade.solver.multihop_step import Multihop
@@ -138,7 +144,11 @@ class PCGAlgo(BindingOwner):
     def _prepare_mesh(self):
         data = self.assembly
         data.bounds = gpu.empty(self.blocks + 1, dtype=gpu.int32)
-        data.partition_prefix = gpu.empty(data.soft + data.bodies + 1, dtype=gpu.int32)
+        # Assembly publishes the balanced bounds before PCG writes exchange.
+        # Each partition unit owns at least three scalar DOFs, so the prefix
+        # including its end marker fits even for a single unit.
+        units = data.soft + data.bodies
+        data.partition_prefix = self.workspace.exchange.view(gpu.int32)[:units + 1]
         data.unit_start = gpu.empty(3 * self.nodes, dtype=gpu.int32)
         data.unit_size = gpu.empty_like(data.unit_start)
         data.cache_control = gpu.full(1, self.cache_blocks, dtype=gpu.int32)

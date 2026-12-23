@@ -927,6 +927,18 @@ def _suspend_capture_gc():
                 gc.enable()
 
 
+# Child streams record conditional bodies only. Each capture owns its idle
+# streams, so sibling bodies can reuse them without joining world execution.
+_capture_streams: ContextVar[list[Stream] | None] = ContextVar("capture_streams", default=None)
+
+
+def conditional_stream() -> Stream | None:
+    """Defer child stream selection to capture when pooling is enabled."""
+    if os.environ.get("ENJADE_POOL_CAPTURE_STREAMS") == "1":
+        return None
+    return Stream()
+
+
 class Graph:
     """CUDA graph retaining its capture stream and resources."""
 
@@ -947,6 +959,7 @@ class Graph:
     def capture(self):
         caller = current_stream()
         self.stream.wait_stream(caller)
+        token = _capture_streams.set([])
         try:
             with _suspend_capture_gc(), stream(self.stream):
                 _graph_check(self._library.vertex_graph_begin(self._graph, self.stream.cuda_stream))
@@ -958,6 +971,7 @@ class Graph:
                 else:
                     _graph_check(self._library.vertex_graph_end(self._graph, 1))
         finally:
+            _capture_streams.reset(token)
             caller.wait_stream(self.stream)
 
     def replay(self):
@@ -978,6 +992,10 @@ _MAX_SWITCH_BRANCHES = 10
 def _capture_conditional(kind, capture_stream, prepare):
     library = _graph_library()
     parent = current_stream().cuda_stream
+    idle = None
+    if capture_stream is None:
+        idle = _capture_streams.get()
+        capture_stream = idle.pop() if idle else Stream(current_stream().device)
     child = capture_stream.cuda_stream
     handle = ctypes.c_uint64()
     _graph_check(library.vertex_conditional_handle(parent, ctypes.byref(handle)))
@@ -995,6 +1013,8 @@ def _capture_conditional(kind, capture_stream, prepare):
         error = library.vertex_conditional_end(parent, child, nodes[0], int(success))
         if success:
             _graph_check(error)
+            if idle is not None:
+                idle.append(capture_stream)
 
 
 @contextmanager
@@ -1013,7 +1033,7 @@ def graph_switch(branch, prepare, calls):
         library = _graph_library()
         for i, call in enumerate(calls):
             if i:
-                _graph_check(library.vertex_conditional_next(branch.cuda_stream, nodes[i]))
+                _graph_check(library.vertex_conditional_next(current_stream().cuda_stream, nodes[i]))
             call()
 
 
@@ -1044,7 +1064,7 @@ def by_contact_count(status, bind, maximum, *, rows_per_block=128, other=None, g
         sizes.append(2 * sizes[-1])
     sizes.append(maximum)
     calls = tuple(map(bind, sizes))
-    branch = Stream()
+    branch = conditional_stream()
 
     def prepare(handle):
         from enjade.aot.dispatch import programs

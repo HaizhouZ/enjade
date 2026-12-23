@@ -11,18 +11,24 @@ from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
 from enjade.common.fields import Field, ShapeField
 from enjade.common.math import dot, nextafter
 from enjade.common.views import leading_slice, local_arrays, view
-from enjade.contact.dat_joint import binary_bound, eliminate_pair
+from enjade.contact.dat_joint import binary_bound, eliminate_pair, joint_tile_slot
 from enjade.contact.geometry import pair_fraction
 from enjade.contact.views import block_any
 
 BLOCK_THREADS = 1024
 
 @cute.jit
+def _joint_index(world, column, row):
+    return world, row >> 5, joint_tile_slot(column, row)
+
+
+@cute.jit
 def _store_row(Bound: cute.Tensor, Budget: cute.Tensor, Local: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, candidates_I: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, raw, bound, soft_ids, soft_values, w, extra):
     lane = cute.arch.thread_idx()[0] % 32
     push = cutlass.Float32(integration_scalars[w, cutlass.Int32(candidates_I[w, Field.dat_bound_push])])
     bound = max(0.0, cute.math.add(bound, -push, rounding=cute.math.RoundingMode.DOWN))
-    own = max(raw, 0) if lane < cute.size(Local, mode=[1]) else 0.0
+    columns = cute.size(Local, mode=[2]) // 32
+    own = max(raw, 0) if lane < columns else 0.0
     joint_closing = cute.arch.warp_reduction_sum(own + max(extra, 0.0))
     closing = cutlass.Float32(joint_closing)
     for h in cutlass.range_constexpr(2):
@@ -32,19 +38,19 @@ def _store_row(Bound: cute.Tensor, Budget: cute.Tensor, Local: cute.Tensor, Raw:
         if lane == 0:
             row = cute.arch.atomic_add(Rows.iterator + w * cute.get(Rows.stride, mode=[0]), 1)
         row = cute.arch.shuffle_sync(row, 0)
-        if row < cute.size(Local, mode=[2]):
+        if row < cute.size(Bound, mode=[1]):
             theta = joint_closing / closing
-            coefficient = max(raw, 0) - theta * max(-raw, 0) if lane < cute.size(Local, mode=[1]) else 0.0
+            coefficient = max(raw, 0) - theta * max(-raw, 0) if lane < columns else 0.0
             scale = max(cute.arch.warp_reduction_max(max(abs(coefficient), abs(extra))), 1e-30)
             factor = cutlass.Float32(theta / scale)
             normalized = cutlass.Float32(coefficient / scale)
             budget = cutlass.Float32(factor * bound)
-            if lane < cute.size(Local, mode=[1]):
-                Raw[w, lane, row] = raw
-                Local[w, lane, row] = normalized
-            if lane + 32 < cute.size(Local, mode=[1]):
-                Raw[w, lane + 32, row] = extra
-                Local[w, lane + 32, row] = extra / scale
+            if lane < columns:
+                Raw[_joint_index(w, lane, row)] = raw
+                Local[_joint_index(w, lane, row)] = normalized
+            if lane + 32 < columns:
+                Raw[_joint_index(w, lane + 32, row)] = extra
+                Local[_joint_index(w, lane + 32, row)] = extra / scale
             if lane == 0:
                 Bound[w, row] = bound
                 Scale[w, row, 0] = factor
@@ -87,6 +93,11 @@ def _publish(JointPrevious: cute.Tensor, Path: cute.Tensor, columns: cute.Tensor
              integration_status: cute.Tensor, rigid_anchor: cute.Tensor):
     block, w = cute.arch.block_idx()[0:2]
     at = block * 128 + cute.arch.thread_idx()[0]
+    publish_coordinate(JointPrevious, Path, columns, integration_status, rigid_anchor, w, at)
+
+
+@cute.jit
+def publish_coordinate(JointPrevious, Path, columns, integration_status, rigid_anchor, w, at):
     body, a = at // 12, at % 12
     if body < cute.size(Path, mode=[1]) and cutlass.Int32(integration_status[w, 2]) == 0:
         column = columns[body]
@@ -266,7 +277,7 @@ def _rows(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, Joint
 
 
 @cute.kernel
-def _primitive(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, JointPrevious: cute.Tensor, Local: cute.Tensor, Path: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, Work: cute.Tensor, candidates_I: cute.Tensor, integration_integers: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, plane_table: cute.Tensor, rigid_anchor: cute.Tensor, running0: cute.Tensor, running1: cute.Tensor):
+def _primitive(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, JointPrevious: cute.Tensor, Local: cute.Tensor, Path: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, Work: cute.Tensor, candidates_I: cute.Tensor, integration_integers: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, plane_table: cute.Tensor, rigid_anchor: cute.Tensor, running0: cute.Tensor, running1: cute.Tensor, candidates_Coefficients, columns):
     block, w = cute.arch.block_idx()[0:2]
     tid = cute.arch.thread_idx()[0]
     lane = tid % 32
@@ -353,11 +364,37 @@ def _primitive(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, 
             soft = cute.make_rmem_tensor(cute.make_layout((2,)), cutlass.Float32)
             for i in cutlass.range_constexpr(2):
                 ids[i], soft[i] = -1, 0.0
+            # Rigid-only rows have no soft ids. Use them for the stable
+            # (kind, source) order of the terminal simplex.
+            ids[0], ids[1] = 0, entry
             bound = integration_scalars[
                 w, integers[Field.dat_gamma]
             ] * max(gap - allowance, 0.0)
             _store_row(Bound, Budget, Local, Raw, Rows, Scale, Soft, SoftId, candidates_I, integration_scalars, integration_status, raw, bound, ids, soft, w, extra)
 
+    if cutlass.const_expr(columns is not None):
+        # A rigid pair duplicates both supports in the EE record. One row
+        # suffices because each body has one maximal-path motion fraction.
+        I = leading_slice(candidates_I, w)
+        for pair in cutlass.range(block * 4 + tid // 32, I[Field.candidate_count],
+                                  cute.arch.grid_dim()[0] * 4):
+            base = I[Field.dat_candidates] + 5 * pair
+            a = I[I[Field.vertex_body] + I[base + 1]]
+            b = I[I[Field.vertex_body] + I[base + 3]]
+            raw = cutlass.Float32(0)
+            if lane == columns[a]:
+                raw -= candidates_Coefficients[w, pair, 4]
+            if lane == columns[b]:
+                raw -= candidates_Coefficients[w, pair, 6]
+            bound = integration_scalars[w, I[Field.dat_gamma]] * candidates_Coefficients[w, pair, 0]
+            ids, = local_arrays(1, (2,), cutlass.Int32)
+            soft, = local_arrays(1, (2,), cutlass.Float32)
+            for i in cutlass.range_constexpr(2):
+                ids[i], soft[i] = -1, 0.0
+            ids[0], ids[1] = I[base + 1] + 1, I[base + 3]
+            _store_row(Bound, Budget, Local, Raw, Rows, Scale, Soft, SoftId,
+                       candidates_I, integration_scalars, integration_status, raw,
+                       bound, ids, soft, w, cutlass.Float32(0))
 
 
 @cute.kernel
@@ -511,7 +548,7 @@ def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Sof
                 if classify:
                     if lane < Rows[w]:
                         for j in cutlass.range(nq):
-                            c = cutlass.Float32(Local[w, j, lane])
+                            c = cutlass.Float32(Local[_joint_index(w, j, lane)])
                             if c > 0:
                                 if positives == 1:
                                     neg, b = pos, a
@@ -545,8 +582,8 @@ def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Sof
                     if cutlass.const_expr(cache is not None):
                         build = initial
                     if build:
-                        if lane < 256:
-                            heads[lane] = -1
+                        for i in cutlass.range(lane, 256, cute.arch.block_dim()[0]):
+                            heads[i] = -1
                         cute.arch.sync_threads()
                         if paired or shared:
                             key = pos * nq + neg if paired else shared_key
@@ -574,8 +611,8 @@ def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Sof
                                 if match == neg * nq + pos or match == shared_key:
                                     if cutlass.const_expr(cache is not None):
                                         fixed = fixed and Soft[w, other, 0] == 0 and Soft[w, other, 1] == 0
-                                    c = cutlass.Float64(Local[w, neg, other])
-                                    d = -cutlass.Float64(Local[w, pos, other])
+                                    c = cutlass.Float64(Local[_joint_index(w, neg, other)])
+                                    d = -cutlass.Float64(Local[_joint_index(w, pos, other)])
                                     limit = min(limit, eliminate_pair(
                                         cutlass.Float64(a), cutlass.Float64(b), cutlass.Float64(rhs),
                                         c, d, cutlass.Float64(Budget[w, other]), True))
@@ -614,7 +651,7 @@ def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Sof
                         residual = cute.math.fma(a, caps[pos], -budget, rounding=up)
                     else:
                         for j in cutlass.range(nq):
-                            residual = cute.math.fma(Local[w, j, lane], caps[j], residual, rounding=up)
+                            residual = cute.math.fma(Local[_joint_index(w, j, lane)], caps[j], residual, rounding=up)
                     if not (residual <= 0):
                         cute.arch.atomic_or(reject.iterator, cutlass.Int32(1))
                 cute.arch.sync_threads()
@@ -629,14 +666,14 @@ def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Sof
                     slack = cutlass.Float32(Budget[w, row])
                     demand = cutlass.Float32(0)
                     for j in cutlass.range(nq):
-                        c = cutlass.Float32(Local[w, j, row])
+                        c = cutlass.Float32(Local[_joint_index(w, j, row)])
                         slack = cute.math.fma(-c, frozen[j], slack, rounding=cute.math.RoundingMode.DOWN)
                         remaining = cute.math.add(1.0, -frozen[j], rounding=cute.math.RoundingMode.UP)
                         demand = cute.math.fma(max(c, 0.0), remaining, demand, rounding=cute.math.RoundingMode.UP)
                     if demand > 0 and slack < demand:
                         step = cute.math.div(max(slack, 0.0), demand, rounding=cute.math.RoundingMode.DOWN)
                         for j in cutlass.range(nq):
-                            if Local[w, j, row] > 0:
+                            if Local[_joint_index(w, j, row)] > 0:
                                 room = cute.math.add(1.0, -frozen[j], rounding=cute.math.RoundingMode.DOWN)
                                 limit = cute.math.fma(step, room, frozen[j], rounding=cute.math.RoundingMode.DOWN)
                                 cute.arch.atomic_fmin(caps.iterator + j, limit)
@@ -713,7 +750,7 @@ def _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Sof
                                 budget = cutlass.Float32(Bound[w, r])
                                 down = cute.math.RoundingMode.DOWN
                                 for j in cutlass.range(nq):
-                                    c = cutlass.Float32(Raw[w, j, r])
+                                    c = cutlass.Float32(Raw[_joint_index(w, j, r)])
                                     z = cutlass.Float32(JointPrevious[w, j])
                                     # Equal shares cancel. Transfer only the difference
                                     # in accepted motion between the closing parties.
@@ -747,7 +784,7 @@ def _commit(Bound, Budget, JointNext, JointPrevious, Raw, Rows, Scale, Soft, Sof
                 upper = cutlass.Float32(-cutlass.Float32(Bound[w, r]))
                 closing, used = cutlass.Float32(0), cutlass.Float32(0)
                 for j in cutlass.range(nq):
-                    coefficient = Raw[w, j, r]
+                    coefficient = Raw[_joint_index(w, j, r)]
                     fraction_j = JointNext[w, j]
                     positive = max(0.0, coefficient)
                     closing += positive
@@ -809,7 +846,7 @@ def _commit(Bound, Budget, JointNext, JointPrevious, Raw, Rows, Scale, Soft, Sof
                         coefficient = cutlass.Float32(0)
                         term_value = cutlass.Float32(0)
                         if j < nq:
-                            coefficient = cutlass.Float32(Raw[w, j, r])
+                            coefficient = cutlass.Float32(Raw[_joint_index(w, j, r)])
                             term_value = JointNext[w, j]
                         else:
                             h = j - nq
@@ -927,9 +964,10 @@ def rows(
     _rows(Bound, Budget, JointNext, JointPrevious, Local, Path, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Coefficients, candidates_Geometry, candidates_I, integration_displacement, integration_positions, integration_scalars, integration_status, iteration_Caps, plane_table, rigid_points, running0, running1, soft0, soft1).launch(grid=[128, cute.size(Local, mode=[0]), 1], block=[128, 1, 1], stream=stream)
 
 
-@variants(())
+@variants((False,), (True,))
 @cute.jit
 def primitive(
+    pairs: cutlass.Constexpr,
     Bound: cute.Tensor,
     Budget: cute.Tensor,
     JointNext: cute.Tensor,
@@ -950,10 +988,12 @@ def primitive(
     rigid_anchor: cute.Tensor,
     running0: cute.Tensor,
     running1: cute.Tensor,
+    candidates_Coefficients: cute.Tensor,
+    columns: cute.Tensor,
     primitive_count: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _primitive(Bound, Budget, JointNext, JointPrevious, Local, Path, Raw, Rows, Scale, Soft, SoftId, Work, candidates_I, integration_integers, integration_scalars, integration_status, plane_table, rigid_anchor, running0, running1).launch(grid=[cute.ceil_div(2 * primitive_count * cute.size(plane_table, mode=[1]), 4), cute.size(Local, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+    _primitive(Bound, Budget, JointNext, JointPrevious, Local, Path, Raw, Rows, Scale, Soft, SoftId, Work, candidates_I, integration_integers, integration_scalars, integration_status, plane_table, rigid_anchor, running0, running1, candidates_Coefficients if pairs else None, columns if pairs else None).launch(grid=[max(8 if pairs else 1, cute.ceil_div(2 * primitive_count * cute.size(plane_table, mode=[1]), 4)), cute.size(Local, mode=[0]), 1], block=[128, 1, 1], stream=stream)
 
 
 @variants(())
@@ -1097,7 +1137,7 @@ def _restore_bound_rows(inverse, basis_rows, active, rows, nq):
 def _row_coefficient(Local: cute.Tensor, row, column, rows, nq, w):
     result = cutlass.Float32(0.0)
     if row < rows:
-        result = cutlass.Float32(Local[w, column, row])
+        result = cutlass.Float32(Local[_joint_index(w, column, row)])
     elif row < rows + nq:
         result = cutlass.Float32(row - rows == column)
     else:
@@ -1164,8 +1204,8 @@ def _solve_joint_block(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInvers
                 row = index
                 acc = -budget[row]
                 for j in cutlass.range(nq):
-                    acc = cute.math.add(acc, cutlass.Float32(Local[w, j, row]), rounding=cute.math.RoundingMode.UP)
-                    if cutlass.Float32(Local[w, j, row]) > 0:
+                    acc = cute.math.add(acc, cutlass.Float32(Local[_joint_index(w, j, row)]), rounding=cute.math.RoundingMode.UP)
+                    if cutlass.Float32(Local[_joint_index(w, j, row)]) > 0:
                         mask = cutlass.Uint32(mask | (cutlass.Uint32(1) << j))
                 reduction[lane] = max(reduction[lane], acc)
         mask = cute.arch.warp_redux_sync(mask, "or")
@@ -1310,7 +1350,7 @@ def _solve_joint_block(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInvers
                         magnitude = abs(slack)
                         if constraint < rows:
                             for j in cutlass.range(nq):
-                                coefficient = cutlass.Float32(Local[w, j, constraint])
+                                coefficient = cutlass.Float32(Local[_joint_index(w, j, constraint)])
                                 slack = cute.math.fma(-coefficient, updated[j], slack)
                                 magnitude += abs(coefficient * updated[j])
                                 row_norm += abs(coefficient)
@@ -1320,7 +1360,7 @@ def _solve_joint_block(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInvers
                                 high = cutlass.Float32(budget[constraint])
                                 correction = cutlass.Float32(0)
                                 for j in cutlass.range(nq):
-                                    coefficient = -cutlass.Float32(Local[w, j, constraint])
+                                    coefficient = -cutlass.Float32(Local[_joint_index(w, j, constraint)])
                                     product = cute.math.mul(coefficient, updated[j])
                                     product_error = cute.math.fma(
                                         coefficient, updated[j], -product
@@ -1581,6 +1621,7 @@ def primal_propagate(
 
 @cute.kernel
 def _resident(
+    width: cutlass.Constexpr,
     Bound: cute.Tensor,
     Budget: cute.Tensor,
     JointNext: cute.Tensor,
@@ -1627,15 +1668,22 @@ def _resident(
             src = accepted_soft if phase == 0 else factors
             dst = factors if phase == 0 else accepted_soft
             _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, old, new, src, dst, nq, jobs, False, (records, limits, keys, heads), step + phase == 0)
-            _grid_sync()
-            _commit(Bound, Budget, JointNext, JointPrevious, Raw, Rows, Scale, Soft, SoftId, Work, candidates_I, integration_factors, integration_scalars, integration_status, iteration_Caps, old, new, src, dst, nq, jobs + 1, BLOCK_THREADS)
-            _grid_sync()
+            if cutlass.const_expr(width == BLOCK_THREADS):
+                _grid_sync()
+            else:
+                cute.arch.sync_threads()
+            _commit(Bound, Budget, JointNext, JointPrevious, Raw, Rows, Scale, Soft, SoftId, Work, candidates_I, integration_factors, integration_scalars, integration_status, iteration_Caps, old, new, src, dst, nq, jobs + 1, width)
+            if cutlass.const_expr(width == BLOCK_THREADS):
+                _grid_sync()
+            else:
+                cute.arch.sync_threads()
         step += 2
 
 
-@variants(())
+@variants((128,), (256,), (512,), (1024,))
 @cute.jit
 def resident(
+    width: cutlass.Constexpr,
     Bound: cute.Tensor,
     Budget: cute.Tensor,
     JointNext: cute.Tensor,
@@ -1664,8 +1712,8 @@ def resident(
     passes: cutlass.Int32,
     stream: cuda.CUstream,
 ):
-    _resident(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, integration_factors, iteration_Caps, passes).launch(
-        grid=[jobs + 1, 1, 1], block=[BLOCK_THREADS, 1, 1], cooperative=True,
+    _resident(width, Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, integration_factors, iteration_Caps, passes).launch(
+        grid=[jobs + 1, 1, 1], block=[width, 1, 1], cooperative=width == BLOCK_THREADS,
         min_blocks_per_mp=1, stream=stream)
 
 
@@ -1678,7 +1726,7 @@ def aot_arguments(function, choices):
         maximal_path: (4, 1, 1, 3, 3),
         publish: (2, 4, 1, 2, 3),
         rows: (2, 2, 2, 2, 3, 4, 3, 1, 3, 3, 3, 2, 3, 3, 2, 3, 3, 2, 2, 2, 3, 3, 1, 1, 2, 2),
-        primitive: (2, 2, 2, 2, 3, 4, 3, 1, 3, 3, 3, 2, 2, 2, 2, 2, 3, 3, 1, 1),
+        primitive: (2, 2, 2, 2, 3, 4, 3, 1, 3, 3, 3, 2, 2, 2, 2, 2, 3, 3, 1, 1, 3, 1),
         coverage: (4, 3, 2, 3, 3, 3),
         resident: (2, 2, 2, 2, 3, 3, 1, 3, 3, 3, 2, 2, 1, 3, 2, 2, 2, 1, 1, 2, 2, 2, 2),
         propagate: (2, 2, 2, 2, 3, 3, 1, 3, 3, 3, 2, 2, 1, 3, 2, 2, 2, 1, 1, 2, 2),

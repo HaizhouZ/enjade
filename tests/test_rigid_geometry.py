@@ -240,12 +240,10 @@ def test_initial_penetration_filters_and_units():
     Simulation(model)
 
 
-def test_initial_penetration_g1():
+def _filtered_g1(cfg):
     fixture = Path(__file__).resolve().parents[1] / "experiments/contact/fixtures/throughput/g1.npz"
     model = Model.load(fixture)
     model.contact.self_contact = True
-    cfg = SimulationCfg(dt=1/240, sweeps=5)
-    cfg.solver.inner = 10
     with pytest.raises(ValueError, match="penetration in 4") as caught:
         Simulation(model, cfg=cfg)
     pairs = []
@@ -257,9 +255,30 @@ def test_initial_penetration_g1():
             assert any(a in row and b in row and depth in row for row in str(caught.value).split(";"))
             pairs.append((model.body_id(a), model.body_id(b)))
     model.data.excluded_body_pairs = np.array(pairs, dtype=np.int32)
+    return model
+
+
+@pytest.mark.parametrize("affine", [False, True])
+def test_initial_penetration_g1(affine):
+    cfg = SimulationCfg(dt=1/50 if affine else 1/240, sweeps=5,
+                        solver=SolverSettings(inner=10, affine_bodies=affine))
+    model = _filtered_g1(cfg)
     sim = Simulation(model, cfg=cfg)
-    result = sim.capture_run(joint_io="position").launch(24).result()
-    assert result["error"] == 0 and result["completed"] == 24
+    # The affine drop exercises close capsule pairs after the first impact.
+    frames = 100 if affine else 24
+    reference = sim.capture_run(joint_io="position", record=frames)
+    result = reference.launch(frames).result()
+    assert result["error"] == 0 and result["completed"] == frames
+    if affine:
+        batched = Simulation(model, cfg=cfg, num_envs=2)
+        run = batched.capture_run(joint_io="position", record=frames)
+        assert run.launch(frames).result()["error"] == 0
+        for record in run.records:
+            for field in ("poses", "positions"):
+                np.testing.assert_array_equal(
+                    getattr(record, field).numpy(), getattr(reference.records[0], field).numpy()
+                )
+        assert all(w["cache"][0] > 0 for w in batched.execution_report())
 
 
 def test_dat_rejection_does_not_add_pcg_error():
@@ -278,15 +297,250 @@ def test_dat_rejection_does_not_add_pcg_error():
         assert status[0, 2].item() == expected
 
 
-def test_runtime_penetration_only_rejects_affected_world():
-    sim = Simulation(_round_pair(.25), num_envs=2, cfg=SimulationCfg(dt=1/240, sweeps=5))
+@pytest.mark.parametrize("affine", [False, True])
+def test_runtime_penetration_only_rejects_affected_world(affine):
+    cfg = SimulationCfg(dt=1/240, sweeps=5, solver=SolverSettings(affine_bodies=affine))
+    sim = Simulation(_round_pair(.25), num_envs=2, cfg=cfg)
     run = sim.capture_run()
     with pytest.raises(ValueError, match="penetration"):
         sim.replace_world(1, _round_pair(.1), None, None)
     # Inject an overlap after initialization, so this exercises the device
     # path and the real assembly guard independently of input validation.
-    sim.worlds[1].body_pose[1, 0].fill_(.1)
+    if affine:
+        # Keep both centers fixed. Stretching the sphere along x alone
+        # must invalidate the separation inferred from its rest radius.
+        sim.worlds[1].body_pose[0, 3].fill_(3.1)
+    else:
+        sim.worlds[1].body_pose[1, 0].fill_(.1)
     first, second = run.launch(1).result()["worlds"]
     assert first["completed"] == 1 and first["error"] == 0
     assert second["completed"] == 0 and second["failed_frame"] == 1
     assert second["error"] == 32
+
+
+@pytest.mark.parametrize("worlds", [1, 2])
+def test_affine_proxy_covers_stretched_sphere(worlds):
+    # A stationary center does not bound the motion of the sphere surface.
+    # Its deformed radius is .375, so the capsule at .4 overlaps at t=0.
+    cfg = SimulationCfg(dt=1/240, sweeps=5, gravity=(0., 0., 0.),
+                        solver=SolverSettings(affine_bodies=True))
+    sim = Simulation(_round_pair(.4), num_envs=worlds, cfg=cfg)
+    run = sim.capture_run()
+    sim.worlds[0].body_pose[0, 3].fill_(6.)
+    result = run.launch(1).result()
+    affected = result if worlds == 1 else result["worlds"][0]
+    assert affected["error"] == 32 and affected["failed_frame"] == 1
+    if worlds == 2:
+        assert result["worlds"][1]["completed"] == 1
+
+
+@pytest.mark.parametrize("worlds", [2, 8])
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_affine_joint_round_pair_impact_and_reset(hybrid, worlds):
+    from enjade.common.fields import Field
+
+    # The linked pair moves toward a separate capsule, then rebounds.
+    bodies = [box(center=(x, 0., .5)) for x in (-.11, -.05, .05)]
+    for i, body in enumerate(bodies):
+        body.collision_faces = np.empty(0, np.int32)
+        body.primitives = (Primitive.capsule(.02, .03) if i == 2 else Primitive.sphere(.02),)
+        body.velocity[0] = -1.5 if i == 2 else 1.5
+    joint = JointModel(0, 1, parent_position=(.03, 0., 0.), child_position=(-.03, 0., 0.))
+    model = Model.mesh([], bodies=bodies).with_joints([joint])
+    model.contact.capacity = 256
+    cfg = SimulationCfg(
+        dt=1/240, sweeps=5, gravity=(0., 0., 0.),
+        solver=SolverSettings(inner=10, affine_bodies=True, joint_dat=True,
+                              hybrid_dat_coordinates="unit" if hybrid else None),
+    )
+    sim = Simulation(model, num_envs=worlds, cfg=cfg)
+    assert sim._solvers[0].dat.schedule.flat_pairs == (worlds == 8)
+    run = sim.capture_run(record=16)
+    seen = []
+    for frame in range(16):
+        if frame == 8:
+            run.reset([0])
+        assert run.launch(1).result()["error"] == 0
+        # The packed joint header is independent of the integration
+        # counter and must also be refreshed on an empty queue.
+        for solver in sim._solvers[:2]:
+            packed = solver.dat.candidates.I[0, Field.candidate_count:Field.candidate_count+1]
+            assert packed.numpy()[0] == solver.integration.status.numpy()[0, 0]
+        snap = sim.worlds[1].contact_snapshot(forces_only=True)
+        seen.append(bool(np.any(snap["lam"])))
+    assert not seen[0] and any(seen)
+    q = run.records[1].poses.numpy().astype(float)
+    np.testing.assert_array_equal(run.records[0].poses[:9].numpy(), q[:9])
+    # Check the full deformed shapes along the impact axis in double precision.
+    A = q[:, :, 3:].reshape(len(q), 3, 3, 3).swapaxes(-1, -2)
+    radius = .02 * np.linalg.norm(A[:, :, 0], axis=-1)
+    gap = q[:, 2, 0] - q[:, 1, 0] - radius[:, 1] - radius[:, 2] - .03*abs(A[:, 2, 0, 2])
+    assert gap.min() >= -8e-7
+    error = q[:, 0, :3] - q[:, 1, :3] + .03*(A[:, 0, :, 0] + A[:, 1, :, 0])
+    assert np.abs(error).max() <= 1e-4 / np.sqrt(3) + 8e-7
+
+
+@pytest.mark.parametrize("worlds", [2, 8])
+@pytest.mark.parametrize("hz, frames", [(50, 128), (240, 100)])
+def test_joint_dat_g1_self_contact(hz, frames, worlds, monkeypatch):
+    from enjade.contact import dat_rows
+
+    settings = SolverSettings(affine_bodies=True, joint_dat=True, inner=10,
+                              hybrid_dat_coordinates="unit", record_dat_stats=True)
+    cfg = SimulationCfg(dt=1/hz, sweeps=5, solver=settings)
+    model = _filtered_g1(cfg)
+    # The single world uses the full-width propagation kernel. Keep the
+    # original subset-first LP as an independent reference as well.
+    admission = dat_rows.bind_admission
+
+    bound = False
+
+    def reference(*args, ordered_rigid, **kwargs):
+        nonlocal bound
+        bound = ordered_rigid
+        return admission(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dat_rows, "bind_admission", reference)
+        single = Simulation(model, cfg=cfg, cache_capacity=4096)
+        ref = single.capture_run(joint_io="position", record=frames)
+    assert bound
+    batch = Simulation(model, cfg=cfg, num_envs=worlds, cache_capacity=4096)
+    assert batch._solvers[0].dat.schedule.flat_pairs == (worlds == 8)
+    run = batch.capture_run(joint_io="position", record=frames)
+    for replay in (ref, run):
+        result = replay.launch(frames).result()
+        assert result["completed"] == frames and result["error"] == 0, result
+    for record in run.records:
+        np.testing.assert_array_equal(record.poses.numpy(), ref.records[0].poses.numpy())
+        np.testing.assert_array_equal(record.positions.numpy(), ref.records[0].positions.numpy())
+    assert all(w["cache"][0] > 0 for w in batch.execution_report())
+    report = batch.dat_report(0)
+    assert report["final_dual"][0] == 0
+    assert report["primitive_pair_rows"] and report["final_motion"] == "body_fraction"
+    assert report["final_columns"] == report["joint_columns"] == len(model.bodies)
+    q = ref.records[0].poses.numpy().astype(float)
+    A = q[:, :, 3:].reshape(len(q), -1, 3, 3).swapaxes(-1, -2)
+    assert np.max(abs(np.linalg.det(A) - 1.)) < .01
+    for joint in model.joints:
+        p, c = joint.parent, joint.child
+        left = q[:, p, :3] + A[:, p] @ joint.parent_position
+        right = q[:, c, :3] + A[:, c] @ joint.child_position
+        assert np.max(abs(left - right)) <= 1e-4 / np.sqrt(3) + 8e-7
+
+
+def test_compact_affine_transitions_match_split(monkeypatch):
+    from enjade.model.data import TransitionPhase
+    from enjade.solver import dual_state_step
+
+    cfg = SimulationCfg(dt=1/50, sweeps=5, solver=SolverSettings(
+        inner=10, affine_bodies=True, joint_dat=True, hybrid_dat_coordinates="unit",
+    ))
+    model = _filtered_g1(cfg)
+    results = []
+    for enabled in (True, False):
+        if not enabled:
+            monkeypatch.setattr(dual_state_step, "_compact_affine", lambda model, threads: False)
+        sim = Simulation(model, cfg=cfg, cache_capacity=4096)
+        solver = sim._solvers[0]
+        assert solver._fused_anchor is enabled
+        for phase in (TransitionPhase.TRIAL, TransitionPhase.ANCHOR_BIND, TransitionPhase.ANCHOR_ACCEPT):
+            assert len(solver.transitions[phase]) == (1 if enabled else 2)
+        run = sim.capture_run(record=100)
+        assert run.launch(100).result()["error"] == 0
+        results.append((run.records[0].poses.numpy().copy(), run.records[0].positions.numpy().copy()))
+    for fused, split in zip(*results, strict=True):
+        np.testing.assert_array_equal(fused, split)
+
+
+@pytest.mark.parametrize("passes", [7, 8])
+def test_plain_joint_dat_schedule_matches_split(monkeypatch, passes):
+    """Plain Jacobi shares the resident scheduler only for paired passes."""
+    from enjade.model.joint_dat import JointBlockStep
+
+    cfg = SimulationCfg(dt=1/50, sweeps=5, solver=SolverSettings(
+        inner=10, affine_bodies=True, joint_dat=True, dat_max_passes=passes,
+        hybrid_dat_coordinates=None,
+    ))
+    model = _filtered_g1(cfg)
+    calls = []
+    resident = JointBlockStep.bind_resident
+
+    def observe(step, jobs):
+        calls.append(step.rounds)
+        resident(step, jobs)
+
+    def replay():
+        sim = Simulation(model, cfg=cfg, num_envs=2, cache_capacity=4096)
+        run = sim.capture_run(record=32)
+        status = run.launch(32).result()
+        assert status["completed"] == 32 and status["error"] == 0, status
+        return [(r.positions.numpy().copy(), r.poses.numpy().copy()) for r in run.records]
+
+    monkeypatch.setattr(JointBlockStep, "bind_resident", observe)
+    result = replay()
+    assert calls == ([passes, passes] if passes % 2 == 0 else [])
+    monkeypatch.setattr(JointBlockStep, "bind_resident",
+                        lambda step, jobs: step.initialize_propagation(step.rounds))
+    for observed, expected in zip(result, replay(), strict=True):
+        for actual, reference in zip(observed, expected, strict=True):
+            np.testing.assert_array_equal(actual, reference)
+
+
+@pytest.mark.parametrize("planes_only", [True, False])
+def test_rigid_schedule_separates_sweeps_from_search(planes_only):
+    from enjade.solver._schedule.policy import RigidSchedule
+
+    plan = RigidSchedule.select(eligible=True, dynamic=not planes_only, faces=4,
+                                capacity=6, proxy_tree=not planes_only, predict=False)
+    assert plan.flat_pairs == (not planes_only)
+    assert plan.parallel and plan.inline(4, False)
+    assert not plan.inline(5, False) and not plan.inline(4, True)
+
+
+@pytest.mark.parametrize("change", [
+    dict(eligible=False), dict(capacity=779), dict(proxy_tree=False),
+    dict(predict=True), dict(faces=41, capacity=820),
+])
+def test_rigid_schedule_falls_back_as_a_unit(change):
+    from enjade.solver._schedule.policy import RigidSchedule
+
+    inputs = dict(eligible=True, dynamic=True, faces=40, capacity=780,
+                  proxy_tree=True, predict=False)
+    assert RigidSchedule.select(**inputs).flat_pairs
+    plan = RigidSchedule.select(**(inputs | change))
+    assert not plan.flat_pairs and not plan.parallel and not plan.inline(4, False)
+
+
+def test_plane_joint_schedule_matches_single_world():
+    bodies = [box(center=(x, 0., .2)) for x in (0., .06)]
+    for body in bodies:
+        body.collision_faces = np.empty(0, np.int32)
+        body.primitives = (Primitive.sphere(.02),)
+    joint = JointModel(0, 1, parent_position=(.03, 0., 0.), child_position=(-.03, 0., 0.))
+    model = Model.mesh([], bodies=bodies).with_joints([joint])
+    model.contact.self_contact = False
+    cfg = SimulationCfg(dt=1/120, sweeps=5, solver=SolverSettings(
+        inner=10, affine_bodies=True, joint_dat=True, hybrid_dat_coordinates="unit"))
+    ref = Simulation(model, cfg=cfg)
+    batch = Simulation(model, num_envs=8, cfg=cfg)
+    assert not ref._solvers[0].dat.schedule.parallel
+    for solver in batch._solvers:
+        assert solver.dat.schedule.parallel and not solver.dat.schedule.flat_pairs
+    a, b = (sim.capture_run(record=40) for sim in (ref, batch))
+    for run in (a, b):
+        assert run.launch(40).result()["error"] == 0
+    for record in b.records:
+        np.testing.assert_array_equal(record.poses.numpy(), a.records[0].poses.numpy())
+
+
+def test_rigid_budget_preserves_plane_early_exit():
+    from enjade.solver._schedule.policy import MeshBudget
+
+    fixed = SolverSettings(affine_bodies=True, joint_dat=True)
+    adaptive = SolverSettings(affine_bodies=True, joint_dat=True, inner_rtol=1e-4)
+    assert not MeshBudget(128, 1536, 7).batch_rigid(fixed, dynamic=False)
+    budget = MeshBudget(128, 1536, 8)
+    assert budget.batch_rigid(fixed, dynamic=False)
+    assert not budget.batch_rigid(adaptive, dynamic=False)
+    assert budget.batch_rigid(adaptive, dynamic=True)

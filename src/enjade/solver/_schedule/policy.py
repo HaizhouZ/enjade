@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
-"""Launch budgets for mesh work. These limits never truncate a queue."""
+"""Cold-path launch policies. Scheduling limits never truncate a queue."""
 
 from dataclasses import dataclass
+from enum import Enum, auto
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +37,13 @@ class MeshBudget:
         # Two 128-thread blocks per SM cover the independent response rows.
         # contact_grid already accounts for concurrency and mesh incidence.
         return min(contact_grid, 2 * self.sms)
+
+    def batch_rigid(self, options, *, dynamic):
+        # Plane-only adaptive solves retain the original assembly order.
+        # Cached pairs already support both fixed and adaptive assembly.
+        adaptive = options.outer_speed is not None or options.inner_rtol is not None
+        return (self.concurrent >= _MIN_CONCURRENT and options.joint_dat
+                and options.affine_bodies and (dynamic or not adaptive))
 
     def filter_grid(self, default):
         # Empirical floor for stacked meshes, where one vertex can
@@ -73,3 +81,48 @@ class MeshBudget:
         # One warp probes up to 32 cells per stripe. Two warps cover
         # even a 4x4x4 window in one probe round for inexpensive rows.
         return max(64, 1 << (leaves - 1).bit_length()), warps if dense else min(warps, 2)
+
+
+# These are launch cost crossovers, independent of model identity.
+_MIN_CONCURRENT = 8
+_MAX_INLINE_SWEEPS = 4
+_MAX_PROXY_FACES = 40
+
+
+class RigidSchedule(Enum):
+    """Separate shared solver scheduling from contact queue ownership."""
+
+    GENERAL = auto()
+    PLANES = auto()
+    FLAT_PAIRS = auto()
+
+    @property
+    def flat_pairs(self):
+        return self is RigidSchedule.FLAT_PAIRS
+
+    @property
+    def parallel(self):
+        return self is not RigidSchedule.GENERAL
+
+    @classmethod
+    def select(cls, *, eligible, dynamic, faces, capacity, proxy_tree, predict):
+        if not eligible:
+            return cls.GENERAL
+        if not dynamic:
+            return cls.PLANES
+        # Flat storage must cover even the all-overlap case. Mixed VT/EE
+        # producers and predicted searches retain their native traversal.
+        flat = (proxy_tree and not predict and 1 < faces <= _MAX_PROXY_FACES
+                and faces * (faces - 1) // 2 <= capacity)
+        return cls.FLAT_PAIRS if flat else cls.GENERAL
+
+    def inline(self, count, adaptive):
+        return self.parallel and not adaptive and count <= _MAX_INLINE_SWEEPS
+
+
+def packing_work(data, blocks, concurrent, sms):
+    """Choose the PCG admission estimate without changing allocated support."""
+    if (data.soft == 0 and data.bodies and blocks <= concurrent
+            and concurrent * blocks <= sms):
+        return data.static_work
+    return data.support_bound

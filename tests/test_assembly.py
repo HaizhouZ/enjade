@@ -484,6 +484,24 @@ def test_contact_reference_compaction_across_warp_boundary():
             np.testing.assert_array_equal(actual[start:start+lengths[i]], expected)
 
 
+def test_full_capacity_sparse_arena_keeps_live_rows_together():
+    model = cloth(32, ground=False)
+    model.contact.capacity = 65536
+    sim = Simulation(model, cfg=SimulationCfg(sweeps=3))
+    data = sim._solvers[0].assembly.data
+    assert data.capacity == data.row_pool == 1024 * 1024
+    sim.enable_graph()
+    for _ in range(2):
+        sim.step()
+        rows = data.rows.numpy()
+        table = rows[:-1].reshape(-1, 4)
+        starts, ends, sizes = table[:, 0], table[:, 1], table[:, 2]
+        assert np.all(starts < ends)
+        assert np.all(ends <= starts + sizes)
+        assert np.max(starts + sizes) <= rows[-1] < data.capacity // 4
+        assert not data.diagnostic.numpy().any()
+
+
 def test_sparse_row_growth_and_partition():
     # Skew the first 300 rows across multiple scan strips.
     n, blocks = 18000, 288

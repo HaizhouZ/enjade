@@ -20,7 +20,7 @@ def bind_local_jacobi(j, model):
     j.local_desc = gpu.tensor(np.asarray(desc, dtype=np.int32).reshape(-1))
     j.local_frames = gpu.tensor(np.asarray(frames, dtype=np.float64))
     kernel = programs().solver._hybrid_dat.local_jacobi.append_scalar
-    sizes = tuple(map(cutlass.Int32, (j.Raw.shape[1], len(desc), j.Raw.shape[-1])))
+    sizes = tuple(map(cutlass.Int32, (j.row_shape[1], len(desc), j.row_shape[-1])))
     desc_view, frames_view, columns = (
         t.view(-1).as_cute(0) for t in (j.local_desc, j.local_frames, j._body_columns)
     )
@@ -35,7 +35,7 @@ def bind_local_jacobi(j, model):
             *map(flat, (j.Bound, j.Soft, j.SoftId, j.Rows, j.integration.status)), *sizes,
         )
 
-    launches = tuple(map(bind_world, range(j.Local.shape[0])))
+    launches = tuple(map(bind_world, range(j.row_shape[0])))
 
     def solve():
         for append in launches:
@@ -104,22 +104,12 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
 
 def _bind_intermediate(solver, model, mode):
     from copy import copy
-    from enjade.common import runtime as gpu
 
     local = solver.joint_acceptance = copy(solver.joint_acceptance)
-    width = local.Local.shape[1]
+    width = local.row_shape[1]
     if width > (31 if mode == "primal_simplex_jacobi" else 64):
         raise ValueError("Joint block exceeds the local solver capacity")
-    # Each grid owns one world. Paired rounds preserve ping-pong parity.
-    props = gpu.device_properties()
-    resident = (
-        mode == "maximal_jacobi" and local.Local.shape[0] == 1
-        and local.rounds > 0 and local.rounds % 2 == 0
-        and props.max_threads_per_block >= 1024 and props.multi_processor_count > 1
-    )
-    local.initialize_propagation(local.rounds, defer_binding=resident, primal=mode == "primal_simplex_jacobi")
-    if resident:
-        local.bind_resident(min(8, props.multi_processor_count - 1))
+    local.schedule_propagation(local.rounds, primal=mode == "primal_simplex_jacobi")
     bind_local_jacobi(local, model)
     return width
 
@@ -129,22 +119,24 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
     from copy import copy
     from enjade.common import runtime as gpu
     import cutlass
-    from enjade.contact.dat_joint import bind_program, pack_rigid_rows
+    from enjade.contact.dat_joint import bind_program, pack_ordered_rows
     from enjade.contact.dat_rows import bind_admission
     from .bounded_admission import direct_passes
 
     j = solver.joint_acceptance
-    worlds, n, capacity = j.Local.shape
+    worlds, n, capacity = j.row_shape
     if worlds != 1 or j.soft_count:
         raise ValueError("Analytic hybrid requires one rigid world")
-    if (not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
+    # Full-shape support rows bound a common motion fraction per body.
+    # Preserve this parameterization in the coupled final Joint DAT LP.
+    if (not j.round_pairs and not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
             and all(b.mode == "dynamic" for b in model.bodies)
             and all(edge.parent >= 0 for edge in model.joints)):
         from .analytic import bind_spatial
         report = bind_spatial(solver, model, record_stats, motion_bounds=motion_bounds)
         width = _bind_intermediate(solver, model, joint_solver)
         return lambda: dict(report(), hybrid_joint_solver=joint_solver, joint_columns=width)
-    if motion_bounds:
+    if motion_bounds and not j.round_pairs:
         raise ValueError("Primitive motion bounds require floating bodies on a horizontal ground plane")
     append, = bind_local_jacobi(j, model)
     bind_kernel = bind_program
@@ -158,10 +150,12 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
     source[:n].fill_(1.)
     source[padded + 9:padded + 9 + n].fill_(1.)
     unit = j.JointPrevious.view(-1) if n == padded else gpu.zeros(padded)
-    pack = bind_kernel(pack_rigid_rows, j.Local, j.Budget, j.Rows, owners, values, rhs,
-                       cutlass.Int32(n), cutlass.Int32(capacity), blocks=(capacity + 127) // 128)
+    pack = bind_kernel(
+        pack_ordered_rows, j.Local, j.Budget, j.Rows, owners, values, rhs,
+        cutlass.Int32(n), j.SoftId, blocks=(capacity + 127) // 128,
+    )
     device, solve = bind_admission(owners, values, rhs, j.Rows, source, unit,
-                                   j.integration.status, 8e-7, bind_kernel)
+                                   j.integration.status, 8e-7, bind_kernel, ordered_rigid=True)
     final = copy(solver)
     final.joint_acceptance = copy(j)
 
@@ -180,6 +174,9 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
         result = dict(hybrid_joint_solver=joint_solver, joint_columns=width,
                       intermediate_block_jacobi_sweeps=j.rounds, lp_coordinates="unit",
                       final_columns=n)
+        if j.round_pairs:
+            result["primitive_pair_rows"] = True
+            result["final_motion"] = "body_fraction"
         if record_stats:
             result.update(final_rows=int(j.Rows.numpy()[0]), final_dual=device.stats.numpy().tolist(),
                           final_direct_passes=direct_passes(device))

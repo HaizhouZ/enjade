@@ -134,7 +134,7 @@ class InitializationAlgo:
     """One preparation transaction; immutable results shared, live state never shared."""
 
     inputs: dict[tuple, list[tuple[gpu.Tensor, int]]]
-    input_templates: dict[int, tuple[gpu.Tensor, gpu.Tensor, np.ndarray, ContactSites | None]]
+    input_templates: dict[int, tuple[gpu.Tensor, gpu.Tensor, np.ndarray, ContactSites | None, gpu.Tensor]]
     trees: dict[int, tuple[gpu.Tensor, list[gpu.Tensor]]]
     query_plans: dict[tuple[tuple[int, ...], int], gpu.Tensor]
     wide_trees: dict[tuple[tuple[int, ...], int], gpu.Tensor]

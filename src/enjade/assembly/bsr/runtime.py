@@ -2729,6 +2729,11 @@ def counts(integers: cute.Tensor, status: cute.Tensor, contact_ends: cute.Tensor
 
 @cute.kernel
 def _retire(contact_sources: cute.Tensor, status: cute.Tensor, control: cute.Tensor, order_rank: cute.Tensor, previous: cute.Tensor, seen: cute.Tensor, free: cute.Tensor, free_count: cute.Tensor, ids: cute.Tensor):
+    _retire_rows(contact_sources, status, control, order_rank, previous, seen, free, free_count, ids)
+
+
+@cute.jit
+def _retire_rows(contact_sources: cute.Tensor, status: cute.Tensor, control: cute.Tensor, order_rank: cute.Tensor, previous: cute.Tensor, seen: cute.Tensor, free: cute.Tensor, free_count: cute.Tensor, ids: cute.Tensor):
     block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
     for row in range(

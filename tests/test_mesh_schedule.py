@@ -851,8 +851,16 @@ def test_replacement_preserves_other_rigid_world(affine):
 def test_replacement_releases_unused_material_plans():
     sim = make()
     kept = sim.runtime_batches[0].local_data.plan
+    rest = sim.worlds[0].rest
+    assert sim.worlds[1].rest.data_ptr() == rest.data_ptr()
+    assert sim.worlds[0].contact_history.keys.data_ptr() != sim.worlds[1].contact_history.keys.data_ptr()
+    original = rest.numpy().copy()
     for n in (4, 5, 6):
         sim.replace_world(1, cloth(n), None, None)
+        assert sim.worlds[0].rest is rest
+        assert sim.worlds[1].rest.shape == (n * n, 3)
+        assert sim.worlds[1].rest.data_ptr() != rest.data_ptr()
+        np.testing.assert_array_equal(rest.numpy(), original)
         assert sim.runtime_batches[0].local_data.plan is kept
         assert len(sim.preparation.compact_plans) == 2
 

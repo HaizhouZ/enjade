@@ -103,5 +103,4 @@ class IntegrationData(DualStateData[StateTensor], Generic[StateTensor], lifetime
     status: StateTensor = field(init=False)
     force: StateTensor = field(init=False)
     gravity: StateTensor = field(init=False)
-    keys: StateTensor = field(init=False)
     settings: StateTensor = field(init=False)

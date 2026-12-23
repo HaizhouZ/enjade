@@ -142,8 +142,18 @@ def dual_state(mode: cutlass.Constexpr, tile: cutlass.Constexpr, diagnostic: cut
     _dual_state(mode, tile, diagnostic, integration_aligned, integration_anchor, integration_displacement, integration_factors, integration_integers, integration_positions, integration_scalars, integration_status, integration_target, integration_trial, integration_velocity, plane_table).launch(grid=[cute.ceil_div(cute.size(integration_positions, mode=[1]), tile), cute.size(integration_positions, mode=[0]), 1], block=[tile, 1, 1], stream=stream)
 
 
+@cute.jit
+def _transition_body(world, body, mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, body_transition_assembly_displacement: cute.Tensor, body_transition_data_anchor: cute.Tensor, body_transition_data_basis: cute.Tensor | None, body_transition_data_committed: cute.Tensor, body_transition_data_factor: cute.Tensor, body_transition_data_force: cute.Tensor, body_transition_data_inertia: cute.Tensor, body_transition_data_mode: cute.Tensor, body_transition_data_motion: cute.Tensor, body_transition_data_parameters: cute.Tensor | None, body_transition_data_params: cute.Tensor | None, body_transition_data_prior: cute.Tensor, body_transition_data_rdot: cute.Tensor | None, body_transition_data_target: cute.Tensor, body_transition_data_trial: cute.Tensor, body_transition_data_velocity: cute.Tensor, diagnostic: cute.Tensor, integration_gravity: cute.Tensor, integration_integers: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor):
+    if cutlass.const_expr(body_dofs == 12):
+        assert body_transition_data_parameters is not None and body_transition_data_basis is not None
+        _update_affine(mode, world, body, body_transition_data_committed, body_transition_data_prior, body_transition_data_anchor, body_transition_data_trial, body_transition_data_target, body_transition_data_velocity, body_transition_data_inertia, body_transition_data_force, body_transition_data_parameters, body_transition_data_mode, body_transition_data_basis, body_transition_data_factor, body_transition_data_motion, integration_integers, integration_scalars, integration_status, integration_gravity, body_transition_assembly_displacement, diagnostic)
+    else:
+        assert body_transition_data_params is not None and body_transition_data_rdot is not None
+        _update_point(mode, body, world, body_transition_data_committed, body_transition_data_prior, body_transition_data_anchor, body_transition_data_trial, body_transition_data_target, body_transition_data_inertia, body_transition_data_velocity, body_transition_data_force, body_transition_data_params, body_transition_data_rdot, body_transition_data_mode, body_transition_data_factor, body_transition_data_motion, integration_integers, integration_scalars, integration_status, integration_gravity, body_transition_assembly_displacement, diagnostic)
+
+
 @cute.kernel
-def _dual_transition(mode: cutlass.Constexpr, body_transition_assembly_displacement: cute.Tensor, body_transition_data_anchor: cute.Tensor, body_transition_data_committed: cute.Tensor, body_transition_data_curve: cute.Tensor, body_transition_data_factor: cute.Tensor, body_transition_data_force: cute.Tensor, body_transition_data_inertia: cute.Tensor, body_transition_data_mode: cute.Tensor, body_transition_data_motion: cute.Tensor, body_transition_data_params: cute.Tensor, body_transition_data_points: cute.Tensor, body_transition_data_prior: cute.Tensor, body_transition_data_rdot: cute.Tensor, body_transition_data_target: cute.Tensor, body_transition_data_trial: cute.Tensor, body_transition_data_velocity: cute.Tensor, diagnostic: cute.Tensor, integration_aligned: cute.Tensor, integration_anchor: cute.Tensor, integration_displacement: cute.Tensor, integration_factors: cute.Tensor, integration_gravity: cute.Tensor, integration_integers: cute.Tensor, integration_positions: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, integration_target: cute.Tensor, integration_trial: cute.Tensor, integration_velocity: cute.Tensor, plane_table: cute.Tensor, threads: cutlass.Int32):
+def _dual_transition(mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, body_transition_assembly_displacement: cute.Tensor, body_transition_data_anchor: cute.Tensor, body_transition_data_basis: cute.Tensor | None, body_transition_data_committed: cute.Tensor, body_transition_data_factor: cute.Tensor, body_transition_data_force: cute.Tensor, body_transition_data_inertia: cute.Tensor, body_transition_data_mode: cute.Tensor, body_transition_data_motion: cute.Tensor, body_transition_data_parameters: cute.Tensor | None, body_transition_data_params: cute.Tensor | None, body_transition_data_prior: cute.Tensor, body_transition_data_rdot: cute.Tensor | None, body_transition_data_target: cute.Tensor, body_transition_data_trial: cute.Tensor, body_transition_data_velocity: cute.Tensor, diagnostic: cute.Tensor, integration_aligned: cute.Tensor, integration_anchor: cute.Tensor, integration_displacement: cute.Tensor, integration_factors: cute.Tensor, integration_gravity: cute.Tensor, integration_integers: cute.Tensor, integration_positions: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, integration_target: cute.Tensor, integration_trial: cute.Tensor, integration_velocity: cute.Tensor, plane_table: cute.Tensor, body_transition_data_curve: cute.Tensor, body_transition_data_points: cute.Tensor, threads: cutlass.Int32):
     world = cute.arch.block_idx()[0]
     soft_threads = cute.ceil_div(cute.size(integration_positions, mode=[1]), 32) * 32
     for lane in range(cute.arch.thread_idx()[0], threads, cute.arch.block_dim()[0]):
@@ -153,7 +163,7 @@ def _dual_transition(mode: cutlass.Constexpr, body_transition_assembly_displacem
         else:
             body = lane - soft_threads
             if body < cute.size(body_transition_data_trial, mode=[1]):
-                _update_point(mode, body, world, body_transition_data_committed, body_transition_data_prior, body_transition_data_anchor, body_transition_data_trial, body_transition_data_target, body_transition_data_inertia, body_transition_data_velocity, body_transition_data_force, body_transition_data_params, body_transition_data_rdot, body_transition_data_mode, body_transition_data_factor, body_transition_data_motion, integration_integers, integration_scalars, integration_status, integration_gravity, body_transition_assembly_displacement, diagnostic)
+                _transition_body(world, body, mode, body_dofs, body_transition_assembly_displacement, body_transition_data_anchor, body_transition_data_basis, body_transition_data_committed, body_transition_data_factor, body_transition_data_force, body_transition_data_inertia, body_transition_data_mode, body_transition_data_motion, body_transition_data_parameters, body_transition_data_params, body_transition_data_prior, body_transition_data_rdot, body_transition_data_target, body_transition_data_trial, body_transition_data_velocity, diagnostic, integration_gravity, integration_integers, integration_scalars, integration_status)
     cute.arch.sync_threads()
     if mode != TransitionPhase.COMMIT.value:
         phase = SurfacePhase.TRIAL if mode == TransitionPhase.TRIAL.value else (SurfacePhase.CURVE if mode == TransitionPhase.ANCHOR_BIND.value else SurfacePhase.ANCHOR)
@@ -161,16 +171,16 @@ def _dual_transition(mode: cutlass.Constexpr, body_transition_assembly_displacem
         output = integration_trial if phase == SurfacePhase.TRIAL else integration_anchor
         for point in range(cute.arch.thread_idx()[0], threads, cute.arch.block_dim()[0]):
             if point < cute.size(body_transition_data_points, mode=[0]):
-                _surface_point(phase, 6, point, world, body_transition_data_points, pose,
+                _surface_point(phase, body_dofs, point, world, body_transition_data_points, pose,
                                body_transition_data_motion, body_transition_data_curve,
                                integration_integers, integration_positions, integration_displacement,
                                integration_aligned, integration_scalars, output)
 
 
-@variants(*[(1,), (2,), (3,), (4,)])
+@variants((1, 6), (2, 6), (3, 6), (4, 6), (1, 12), (2, 12), (3, 12))
 @cute.jit
-def dual_transition(mode: cutlass.Constexpr, body_transition_assembly_displacement: cute.Tensor, body_transition_data_anchor: cute.Tensor, body_transition_data_committed: cute.Tensor, body_transition_data_curve: cute.Tensor, body_transition_data_factor: cute.Tensor, body_transition_data_force: cute.Tensor, body_transition_data_inertia: cute.Tensor, body_transition_data_mode: cute.Tensor, body_transition_data_motion: cute.Tensor, body_transition_data_params: cute.Tensor, body_transition_data_points: cute.Tensor, body_transition_data_prior: cute.Tensor, body_transition_data_rdot: cute.Tensor, body_transition_data_target: cute.Tensor, body_transition_data_trial: cute.Tensor, body_transition_data_velocity: cute.Tensor, diagnostic: cute.Tensor, integration_aligned: cute.Tensor, integration_anchor: cute.Tensor, integration_displacement: cute.Tensor, integration_factors: cute.Tensor, integration_gravity: cute.Tensor, integration_integers: cute.Tensor, integration_positions: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, integration_target: cute.Tensor, integration_trial: cute.Tensor, integration_velocity: cute.Tensor, plane_table: cute.Tensor, threads: cutlass.Int32, stream: cuda.CUstream):
-    _dual_transition(mode, body_transition_assembly_displacement, body_transition_data_anchor, body_transition_data_committed, body_transition_data_curve, body_transition_data_factor, body_transition_data_force, body_transition_data_inertia, body_transition_data_mode, body_transition_data_motion, body_transition_data_params, body_transition_data_points, body_transition_data_prior, body_transition_data_rdot, body_transition_data_target, body_transition_data_trial, body_transition_data_velocity, diagnostic, integration_aligned, integration_anchor, integration_displacement, integration_factors, integration_gravity, integration_integers, integration_positions, integration_scalars, integration_status, integration_target, integration_trial, integration_velocity, plane_table, threads).launch(grid=[cute.size(integration_positions, mode=[0]), 1, 1], block=[threads, 1, 1], stream=stream)
+def dual_transition(mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, body_transition_assembly_displacement: cute.Tensor, body_transition_data_anchor: cute.Tensor, body_transition_data_basis: cute.Tensor | None, body_transition_data_committed: cute.Tensor, body_transition_data_factor: cute.Tensor, body_transition_data_force: cute.Tensor, body_transition_data_inertia: cute.Tensor, body_transition_data_mode: cute.Tensor, body_transition_data_motion: cute.Tensor, body_transition_data_parameters: cute.Tensor | None, body_transition_data_params: cute.Tensor | None, body_transition_data_prior: cute.Tensor, body_transition_data_rdot: cute.Tensor | None, body_transition_data_target: cute.Tensor, body_transition_data_trial: cute.Tensor, body_transition_data_velocity: cute.Tensor, diagnostic: cute.Tensor, integration_aligned: cute.Tensor, integration_anchor: cute.Tensor, integration_displacement: cute.Tensor, integration_factors: cute.Tensor, integration_gravity: cute.Tensor, integration_integers: cute.Tensor, integration_positions: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, integration_target: cute.Tensor, integration_trial: cute.Tensor, integration_velocity: cute.Tensor, plane_table: cute.Tensor, body_transition_data_curve: cute.Tensor, body_transition_data_points: cute.Tensor, threads: cutlass.Int32, stream: cuda.CUstream):
+    _dual_transition(mode, body_dofs, body_transition_assembly_displacement, body_transition_data_anchor, body_transition_data_basis, body_transition_data_committed, body_transition_data_factor, body_transition_data_force, body_transition_data_inertia, body_transition_data_mode, body_transition_data_motion, body_transition_data_parameters, body_transition_data_params, body_transition_data_prior, body_transition_data_rdot, body_transition_data_target, body_transition_data_trial, body_transition_data_velocity, diagnostic, integration_aligned, integration_anchor, integration_displacement, integration_factors, integration_gravity, integration_integers, integration_positions, integration_scalars, integration_status, integration_target, integration_trial, integration_velocity, plane_table, body_transition_data_curve, body_transition_data_points, threads).launch(grid=[cute.size(integration_positions, mode=[0]), 1, 1], block=[threads, 1, 1], stream=stream)
 
 
 @cute.kernel
@@ -181,12 +191,7 @@ def _parallel_transition(mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, 
         lane = cute.arch.thread_idx()[0]
         body = block * 128 + lane
         if body < cute.size(body_transition_data_mode, mode=[0]):
-            if cutlass.const_expr(body_dofs == 12):
-                assert body_transition_data_parameters is not None and body_transition_data_basis is not None
-                _update_affine(mode, world, body, body_transition_data_committed, body_transition_data_prior, body_transition_data_anchor, body_transition_data_trial, body_transition_data_target, body_transition_data_velocity, body_transition_data_inertia, body_transition_data_force, body_transition_data_parameters, body_transition_data_mode, body_transition_data_basis, body_transition_data_factor, body_transition_data_motion, integration_integers, integration_scalars, integration_status, integration_gravity, body_transition_assembly_displacement, diagnostic)
-            else:
-                assert body_transition_data_params is not None and body_transition_data_rdot is not None
-                _update_point(mode, body, world, body_transition_data_committed, body_transition_data_prior, body_transition_data_anchor, body_transition_data_trial, body_transition_data_target, body_transition_data_inertia, body_transition_data_velocity, body_transition_data_force, body_transition_data_params, body_transition_data_rdot, body_transition_data_mode, body_transition_data_factor, body_transition_data_motion, integration_integers, integration_scalars, integration_status, integration_gravity, body_transition_assembly_displacement, diagnostic)
+            _transition_body(world, body, mode, body_dofs, body_transition_assembly_displacement, body_transition_data_anchor, body_transition_data_basis, body_transition_data_committed, body_transition_data_factor, body_transition_data_force, body_transition_data_inertia, body_transition_data_mode, body_transition_data_motion, body_transition_data_parameters, body_transition_data_params, body_transition_data_prior, body_transition_data_rdot, body_transition_data_target, body_transition_data_trial, body_transition_data_velocity, diagnostic, integration_gravity, integration_integers, integration_scalars, integration_status)
     else:
         lane = cute.arch.thread_idx()[0]
         vertex = (block - jobs) * 128 + lane
@@ -198,6 +203,60 @@ def _parallel_transition(mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, 
 @cute.jit
 def parallel_transition(mode: cutlass.Constexpr, body_dofs: cutlass.Constexpr, body_transition_assembly_displacement: cute.Tensor, body_transition_data_anchor: cute.Tensor, body_transition_data_basis: cute.Tensor | None, body_transition_data_committed: cute.Tensor, body_transition_data_factor: cute.Tensor, body_transition_data_force: cute.Tensor, body_transition_data_inertia: cute.Tensor, body_transition_data_mode: cute.Tensor, body_transition_data_motion: cute.Tensor, body_transition_data_parameters: cute.Tensor | None, body_transition_data_params: cute.Tensor | None, body_transition_data_prior: cute.Tensor, body_transition_data_rdot: cute.Tensor | None, body_transition_data_target: cute.Tensor, body_transition_data_trial: cute.Tensor, body_transition_data_velocity: cute.Tensor, diagnostic: cute.Tensor, integration_aligned: cute.Tensor, integration_anchor: cute.Tensor, integration_displacement: cute.Tensor, integration_factors: cute.Tensor, integration_gravity: cute.Tensor, integration_integers: cute.Tensor, integration_positions: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, integration_target: cute.Tensor, integration_trial: cute.Tensor, integration_velocity: cute.Tensor, plane_table: cute.Tensor, stream: cuda.CUstream):
     _parallel_transition(mode, body_dofs, body_transition_assembly_displacement, body_transition_data_anchor, body_transition_data_basis, body_transition_data_committed, body_transition_data_factor, body_transition_data_force, body_transition_data_inertia, body_transition_data_mode, body_transition_data_motion, body_transition_data_parameters, body_transition_data_params, body_transition_data_prior, body_transition_data_rdot, body_transition_data_target, body_transition_data_trial, body_transition_data_velocity, diagnostic, integration_aligned, integration_anchor, integration_displacement, integration_factors, integration_gravity, integration_integers, integration_positions, integration_scalars, integration_status, integration_target, integration_trial, integration_velocity, plane_table).launch(grid=[cute.ceil_div(cute.size(body_transition_data_trial, mode=[1]), 128) + cute.ceil_div(cute.size(integration_positions, mode=[1]), 128), cute.size(integration_positions, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+
+
+@cute.kernel
+def _joint_anchor(
+    publish: cutlass.Constexpr, rows: cute.Tensor,
+    body_transition_data_trial: cute.Tensor, body_transition_data_factor: cute.Tensor,
+    fractions: cute.Tensor, path: cute.Tensor, columns: cute.Tensor,
+    body_transition_data_anchor: cute.Tensor, body_transition_data_points: cute.Tensor,
+    body_transition_data_motion: cute.Tensor, body_transition_data_curve: cute.Tensor,
+    diagnostic: cute.Tensor, integration_aligned: cute.Tensor, integration_anchor: cute.Tensor,
+    integration_displacement: cute.Tensor, integration_factors: cute.Tensor,
+    integration_integers: cute.Tensor, integration_positions: cute.Tensor,
+    integration_scalars: cute.Tensor, integration_status: cute.Tensor,
+    integration_target: cute.Tensor, integration_trial: cute.Tensor,
+    integration_velocity: cute.Tensor, plane_table: cute.Tensor,
+):
+    from enjade.model.joint_block import publish_coordinate
+
+    # One block owns all body coordinates and surface points of this world.
+    w = cute.arch.block_idx()[0]
+    lane = cute.arch.thread_idx()[0]
+    for at in cutlass.range(lane, 12 * cute.size(path, mode=[1]), 128):
+        if cutlass.const_expr(publish):
+            publish_coordinate(fractions, path, columns, integration_status,
+                               body_transition_data_anchor, w, at)
+        else:
+            # The maximal path and the affine sweep share a single delta.
+            body, k = at // 12, at % 12
+            delta = body_transition_data_trial[w, body, k] - body_transition_data_anchor[w, body, k]
+            body_transition_data_motion[w, body, k] = delta
+            column = columns[body]
+            if column >= 0:
+                path[w, body, column, k] = delta
+            if k == 0:
+                body_transition_data_factor[w, body] = 1.0
+            if at == 0:
+                rows[w] = 0
+    cute.arch.sync_threads()
+    # Pure rigid models have no soft prefix, so point p owns vertex p.
+    for p in cutlass.range(lane, cute.size(body_transition_data_points, mode=[0]), 128):
+        phase = SurfacePhase.ANCHOR if publish else SurfacePhase.CURVE
+        _surface_point(phase, 12, p, w, body_transition_data_points,
+                       body_transition_data_anchor, body_transition_data_motion,
+                       body_transition_data_curve, integration_integers, integration_positions,
+                       integration_displacement, integration_aligned, integration_scalars,
+                       integration_anchor)
+        update_point(TransitionPhase.ANCHOR_BIND.value, p, w, diagnostic, integration_aligned,
+                     integration_anchor, integration_displacement, integration_factors,
+                     integration_integers, integration_positions, integration_scalars,
+                     integration_status, integration_target, integration_trial,
+                     integration_velocity, plane_table)
+
+
+joint_anchor = batched_kernel(_joint_anchor, "path", (False,), (True,), tile=None)
 
 
 @cute.kernel
@@ -389,7 +448,7 @@ analytic_refresh = batched_kernel(_analytic_refresh, "integration_integers", (Fa
 
 
 def aot_exports():
-    return kernel_exports("solver_dual_state", dual_state, dual_transition, parallel_transition, outer_finish, analytic_refresh)
+    return kernel_exports("solver_dual_state", dual_state, dual_transition, parallel_transition, joint_anchor, outer_finish, analytic_refresh)
 
 
 def aot_arguments(function, choices):
@@ -397,6 +456,7 @@ def aot_arguments(function, choices):
     from typing import get_args
 
     layouts = {'diagnostic': (2, 'i'), 'integration_aligned': (3, 'f'), 'integration_anchor': (3, 'f'), 'integration_displacement': (3, 'f'), 'integration_factors': (2, 'f'), 'integration_integers': (2, 'i'), 'integration_positions': (3, 'f'), 'integration_scalars': (2, 'f'), 'integration_status': (2, 'i'), 'integration_target': (3, 'f'), 'integration_trial': (3, 'f'), 'integration_velocity': (3, 'f'), 'plane_table': (3, 'f'), 'body_transition_assembly_displacement': (3, 'f'), 'body_transition_data_anchor': (3, 'f'), 'body_transition_data_committed': (3, 'f'), 'body_transition_data_curve': (3, 'f'), 'body_transition_data_factor': (2, 'f'), 'body_transition_data_force': (3, 'f'), 'body_transition_data_inertia': (3, 'f'), 'body_transition_data_mode': (1, 'i'), 'body_transition_data_motion': (3, 'f'), 'body_transition_data_params': (3, 'f'), 'body_transition_data_points': (3, 'f'), 'body_transition_data_prior': (3, 'f'), 'body_transition_data_rdot': (4, 'f'), 'body_transition_data_target': (3, 'f'), 'body_transition_data_trial': (3, 'f'), 'body_transition_data_velocity': (3, 'f'), 'integration_gravity': (2, 'f'), 'body_transition_data_basis': (4, 'f'), 'body_transition_data_parameters': (3, 'f'), 'arg_complete_cursor': (2, 'i'), 'arg_complete_degrees': (2, 'i'), 'arg_complete_local_error': (1, 'i'), 'arg_complete_plane_active': (3, 'i'), 'arg_complete_plane_counts': (1, 'i'), 'arg_complete_plane_depth': (3, 'f'), 'arg_complete_plane_previous_normals': (3, 'f'), 'arg_complete_plane_recovered': (4, 'f'), 'arg_complete_plane_state': (4, 'f'), 'arg_complete_plane_table': (3, 'f'), 'arg_contact_history_control': (2, 'i'), 'arg_contact_history_data': (3, 'f'), 'arg_contact_history_ids': (3, 'i'), 'arg_contact_history_previous': (2, 'i'), 'arg_contact_history_rows': (2, 'i'), 'arg_contact_history_state': (3, 'f'), 'arg_contact_history_weights': (3, 'f'), 'arg_contact_inputs': (3, 'f'), 'arg_integration_displacement': (3, 'f'), 'arg_integration_factors': (2, 'f'), 'arg_integration_integers': (2, 'i'), 'arg_integration_positions': (3, 'f'), 'arg_integration_scalars': (2, 'f'), 'arg_integration_settings': (2, 'f'), 'arg_integration_status': (2, 'i'), 'arg_body_pose': (3, 'f'), 'arg_body_prior': (3, 'f')}
+    layouts.update(rows=(1, "i"), fractions=(2, "f"), path=(4, "f"), columns=(1, "i"))
     if function is analytic_refresh:
         from enjade.contact.views import contact_layout
         layouts["active"] = (1, "i")

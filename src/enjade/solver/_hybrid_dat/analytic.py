@@ -226,7 +226,7 @@ def _bind_folded(owners, values, rhs, count, source, x, status, tol, bind, ties)
     bank = _simplex_bank(points, rows)
     reduced, solve = bind_admission(owners, compact, rhs, count, cost, candidate, error, tol, bind, bank=bank)
     cold, fallback = bind_admission(owners, values, rhs, count, source, x, status, tol, bind, bank=bank)
-    retry = gpu.Stream()
+    retry = gpu.conditional_stream()
     failed = bind(state_gate, error[2:], cutlass.Int32(32), blocks=1, threads=1, conditional=True)
 
     def enqueue():

@@ -96,7 +96,6 @@ class RuntimeBatch(StateRecord, lifetime=Lifetime.SOLVER):
         self.integration.target = w.target.view(1, n, 3)
         self.integration.gravity = w.gravity.view(1, 3)
         self.integration.status = w.count.view(1, 3)
-        self.integration.keys = w.keys.view(1, w.cap, 2)
         self.integration.settings = w.settings.view(1, *w.settings.shape)
 
 
@@ -143,12 +142,12 @@ class World(
     collision_padding: float
     settings: gpu.Tensor
     count: gpu.Tensor
-    keys: gpu.Tensor
     degrees: gpu.Tensor
     cursor: gpu.Tensor
     trees: list[tuple]
     tree_specs: list[tuple]
     analytic_refresh: bool = False
+    rigid_batch: bool = False
     contact_grid: int | None = None
     contact_cache: PageCache | None = None
     contact_schedule: MeshSearch | None = None
@@ -249,7 +248,7 @@ class World(
         floats = concatenate(floats)
         if model.contact.self_contact and model.analytic_collision:
             self._validate_initial_overlaps(ints, floats)
-        return ints, floats, header, contact_sites
+        return ints, floats, header, contact_sites, gpu.tensor(model.rest)
 
     def _validate_initial_overlaps(self, integers, scalars):
         """Run once per shared input template, before capturing any solver work."""
@@ -526,7 +525,9 @@ class World(
         if self.input_key not in templates:
             templates[self.input_key] = self.prepare_inputs()
             self.preparation.statistics["inputs"] += 1
-        template_i, template_f, header, self.contact_sites = templates[self.input_key]
+        # Rest geometry is read-only. Packed inputs contain live counters and
+        # material overrides, so each world still needs private copies.
+        template_i, template_f, header, self.contact_sites, self.rest = templates[self.input_key]
         ints, floats = template_i.clone(), template_f.clone()
         self.header = header.copy()
         self.ni, self.nf = (len(ints), len(floats))
@@ -543,7 +544,6 @@ class World(
         )
         if self.gravity is gravity:
             self.gravity = self.gravity.clone()
-        self.rest = gpu.tensor(model.rest)
         self.planes = gpu.tensor(
             model.planes if len(model.planes) else np.zeros((1, 4), np.float32)
         )
@@ -553,7 +553,6 @@ class World(
         self.settings = tensor(settings, dtype=gpu.float32)
         self._surface = None
         self.count = gpu.zeros(3, dtype=gpu.int32, device="cuda")
-        self.keys = gpu.full((self.cap, 2), -1, dtype=gpu.int32, device="cuda")
         self.degrees = gpu.zeros(self.n + 1, dtype=gpu.int32, device="cuda")
         self.cursor = gpu.zeros(self.n, dtype=gpu.int32, device="cuda")
         self.trees = []

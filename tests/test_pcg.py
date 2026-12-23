@@ -268,6 +268,8 @@ def test_mesh_work_plan_keeps_units_intact():
                 data.residual = gpu.empty((n // 3, 3, 1))
                 data.soft_result = gpu.empty((soft, 3))
                 pcg = PCGAlgo(data, concurrent_batches=2)
+                assert data.partition_prefix.shape == (soft + bodies + 1,)
+                assert data.partition_prefix.data_ptr() == pcg.workspace.exchange.data_ptr()
                 bounds = data.bounds.numpy()
                 assert len(bounds) == pcg.blocks + 1
                 assert bounds[0] == 0 and bounds[-1] == n

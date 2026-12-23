@@ -113,8 +113,8 @@ def _round_rigid(world, options):
     model = world.model
     return (
         model.analytic_collision and not model.soft_vertex_count
-        and model.mpm is None and not options.joint_dat and not options.affine_bodies
-        and not options.hybrid_dat_coordinates and not options.comparison.global_ccd
+        and model.mpm is None and not options.comparison.global_ccd
+        and (not options.hybrid_dat_coordinates or options.joint_dat)
         and not options.refinement and not options.pdas and not options.point_dat
         and not options.linesearch and not model.contact.reference_area
         and all(not b.convex_parts and not len(b.collision_surface) for b in model.bodies)
@@ -151,7 +151,12 @@ class Execution(BindingOwner):
                 continue
             options = self.settings[w]
             w.contact_grid = w.contact_schedule = w.contact_cache = None
-            w.analytic_refresh = _round_rigid(w, options)
+            rigid = _round_rigid(w, options)
+            # Plane-only Joint DAT can share scheduling but must retain
+            # its original matrix and recovery path.
+            dynamic = rigid and w.has_mesh_contact_pairs()
+            w.rigid_batch = rigid and budget.batch_rigid(options, dynamic=dynamic)
+            w.analytic_refresh = rigid and (not options.joint_dat or dynamic)
             mesh = _mesh_schedule(w, options)
             if mesh or options.inner_rtol or options.outer_speed:
                 self.stats[w] = _counter_views(self.counters[index])
@@ -159,10 +164,10 @@ class Execution(BindingOwner):
                 self.pending.add(w)
                 w.contact_grid = budget.contact_grid(w)
                 w.contact_schedule = MeshSearch(options.audit_contact_queues, budget, self.stats[w], w.contact_grid)
-            elif self.width > 1 and w.analytic_refresh and w.model.contact.self_contact and w.has_mesh_contact_pairs():
+            elif self.width > 1 and dynamic:
                 self.stats[w] = _counter_views(self.counters[index])
-                w.contact_cache = PageCache(budget, self.stats[w])
                 w.contact_grid = budget.contact_grid(w)
+                w.contact_cache = PageCache(budget, self.stats[w], w.contact_grid)
 
     def bind(self, owner, w):
         options = self.settings[w]

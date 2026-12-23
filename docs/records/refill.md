@@ -2,6 +2,14 @@
 
 Call `sim.capture_run()` once before advancing. The controller specifies the dependency between worlds.
 
+For large batches, set `ENJADE_POOL_CAPTURE_STREAMS=1` before constructing the simulation
+to reuse CUDA streams while recording conditional graph bodies. Each graph capture
+borrows one stream per active nesting level. Sibling branches can reuse a stream
+after the previous body closes. World execution streams and clocks remain independent.
+The default allocates dedicated capture streams. Compare replay throughput on the
+target workload before enabling pooling, since the memory savings can come with
+a small throughput cost.
+
 For an autonomous interval, upload known control targets before capture and call `run.launch(frames)` once. Multiple launches can also be queued without reading the clocks. The GPU latches the first failure and stops the affected clock. Call `run.result()` when the host needs the completed frame count or must choose the next command. It waits for the launch stream and reads all clocks together. Only the recorded prefix through each clock's completed frame is valid.
 
 Use `sim.step()` for synchronous callers that require an immediate exception. It reads one status batch per frame. Its `advance_seconds` includes that transfer. Optional warnings, viewer updates and explicit reports can request additional data.

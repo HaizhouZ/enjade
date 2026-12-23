@@ -12,7 +12,7 @@ from enjade.aot.declarations import batched_kernel, kernel_launcher, kernel_expo
 from enjade.common.device import warp_increment
 from enjade.common.math import dot
 from enjade.common.views import leading_slice, local_arrays
-from enjade.contact.geometry import mesh_ids, pair_geometry, projected_gap, local_pair_radius, search_bound, shape_pair_eligible, swept_shape_bounds, vertex_shape
+from enjade.contact.geometry import mesh_ids, pair_geometry, projected_gap, local_pair_radius, search_bound, shape_pair_eligible, swept_shape_bounds, vertex_extent, vertex_shape
 from enjade.contact.views import block_any
 from enjade.contact.bvh import SegmentBounds, diagonal_bounds, leaf_vertex, update_leaf_dop, body_box_bound
 from enjade.contact.views import MotionBoundsData, ShapeStateData
@@ -77,14 +77,14 @@ def _separated(kind, values, axis, scale, radius, slack):
 
 
 @cute.jit
-def _segment_separated(delta, a, b, margin, slack):
+def _segment_separated(delta, a, b, margin, slack, start=SegmentBounds.start):
     # Use the existing EE projection test on the two capsule axes. The
     # witness proposes an axis only. Both complete segments must separate.
     p, q, r, s, left, right, axis = local_arrays(7)
     scale = cutlass.Float32(1)
     for k in cutlass.range_constexpr(3):
-        p[k], q[k] = delta[a, SegmentBounds.start + k], delta[a, SegmentBounds.end + k]
-        r[k], s[k] = delta[b, SegmentBounds.start + k], delta[b, SegmentBounds.end + k]
+        p[k], q[k] = delta[a, start + k], delta[a, start + 3 + k]
+        r[k], s[k] = delta[b, start + k], delta[b, start + 3 + k]
         scale = max(scale, abs(p[k]), abs(q[k]), abs(r[k]), abs(s[k]))
     segment_witness(p, q, r, s, left, right)
     for k in cutlass.range_constexpr(3):
@@ -92,7 +92,7 @@ def _segment_separated(delta, a, b, margin, slack):
     values, = local_arrays(1, (4,))
     values[0], values[1] = dot(p, axis), dot(q, axis)
     values[2], values[3] = dot(r, axis), dot(s, axis)
-    return _separated(1, values, axis, scale, delta[a, SegmentBounds.radius] + delta[b, SegmentBounds.radius] + margin, slack)
+    return _separated(1, values, axis, scale, delta[a, start + 6] + delta[b, start + 6] + margin, slack)
 
 
 @cute.jit
@@ -438,7 +438,7 @@ def _group_scatter(tile: cutlass.Constexpr, arg_integration_integers: cute.Tenso
 group_scatter = batched_kernel(_group_scatter, "arg_pages_control", (128,), jobs="jobs", guard=True)
 
 @cute.kernel
-def _group_filter(tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_integration_integers: cute.Tensor, arg_pages_point_motion: cute.Tensor, arg_integration_settings: cute.Tensor, arg_pages_Canonical: cute.Tensor, arg_pages_Pages: cute.Tensor, arg_pages_Queue: cute.Tensor, arg_pages_Raw: cute.Tensor, arg_pages_Sizes: cute.Tensor, arg_pages_State: cute.Tensor, arg_pages_control: cute.Tensor, arg_pages_search_motion: cute.Tensor, jobs: cutlass.Int32, triangles: cutlass.Int32, predict: cutlass.Int32):
+def _group_filter(tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_integration_integers: cute.Tensor, arg_pages_point_motion: cute.Tensor, arg_integration_settings: cute.Tensor, arg_pages_Canonical: cute.Tensor, arg_pages_Pages: cute.Tensor, arg_pages_Queue: cute.Tensor, arg_pages_Raw: cute.Tensor, arg_pages_Sizes: cute.Tensor, arg_pages_State: cute.Tensor, arg_pages_control: cute.Tensor, arg_pages_search_motion: cute.Tensor, jobs: cutlass.Int32, triangles: cutlass.Int32, predict: cutlass.Int32, segments: cutlass.Int32):
     _cap = cute.size(arg_pages_Raw, mode=[1])
     points = arg_pages_point_motion
     bx = cute.arch.block_idx()[0]
@@ -483,7 +483,14 @@ def _group_filter(tile: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_inte
                 high = max(max(0.0, c), d)
                 radius = (margin + a + max(b, high) if kind == 0
                           else margin + max(max(0.0, a), b) + high)
-            if predict != 0 or not _separated(kind, values, axis, scale, radius, 0.0):
+            keep = predict != 0 or not _separated(kind, values, axis, scale, radius, 0.0)
+            if cutlass.const_expr(analytic):
+                # Cached pages include slack. Test both live swept segments
+                # before paying for the affine distance solve.
+                if keep and predict == 0 and segments != 0:
+                    margin = max(arg_integration_settings[w, 0], arg_integration_settings[w, 1])
+                    keep = not _segment_separated(leading_slice(points, w), ids[0], ids[1], margin, 0.0, 4)
+            if keep:
                 index = warp_increment(counter, kind)
                 target = (index if kind == 0 else _cap - 1 - index)
                 arg_pages_Queue[w, target, 0] = left
@@ -600,6 +607,33 @@ def publish_incremental(*args):
         grid=(1, 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
+@cute.jit
+def _affine_sweep(state, world, body, shape):
+    # The capsule axis already follows A. Bound the transformed ball by
+    # sqrt(||A^T A||_inf) * radius and the displacement of every material
+    # point by ||delta A||_F * its maximum distance from the body origin.
+    stretch2 = cutlass.Float32(0)
+    motion2 = cutlass.Float32(0)
+    for i in cutlass.range_constexpr(3):
+        row = cutlass.Float32(0)
+        for j in cutlass.range_constexpr(3):
+            entry = cutlass.Float32(0)
+            for k in cutlass.range_constexpr(3):
+                entry += state.pose[world, body, 3 + 3*i + k] * state.pose[world, body, 3 + 3*j + k]
+            row += abs(entry)
+            delta = state.motion[world, body, 3 + 3*i + j]
+            motion2 += delta * delta
+        stretch2 = max(stretch2, row)
+    return cute.math.sqrt(stretch2), state.radii[shape] * cute.math.sqrt(motion2)
+
+
+@cute.jit
+def _proxy_motion(I, vertex, length, stretch):
+    # local_pair_radius adds the rest extent. Include any expansion of
+    # the offset from the proxy to the shape under the affine map.
+    return length + max(0.0, stretch - 1.0) * vertex_extent(I, vertex)
+
+
 @cute.kernel
 def _segment_coverage(
     arg_body_anchor: cute.Tensor, arg_body_motion: cute.Tensor,
@@ -615,10 +649,11 @@ def _segment_coverage(
     arg_data_query_sizes: cute.Tensor,
     arg_data_rebuild_stats: cute.Tensor, arg_data_State: cute.Tensor,
     arg_body_factor: cute.Tensor, arg_body_curve: cute.Tensor,
-    arg_candidates_ActiveCount: cute.Tensor, arg_plane_data_table: cute.Tensor,
+    arg_candidates_I: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_plane_data_table: cute.Tensor,
     arg_integration_factors: cute.Tensor, arg_iteration_Caps: cute.Tensor,
     arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor,
-    arg_data_Sizes: cute.Tensor, plane_count: cutlass.Int32, slack: cutlass.Float32, force: cutlass.Int32,
+    arg_data_query_rows: cute.Tensor, arg_data_Queue: cute.Tensor,
+    arg_data_Sizes: cute.Tensor, triangles: cutlass.Int32, plane_count: cutlass.Int32, slack: cutlass.Float32, force: cutlass.Int32,
     handle: cutlass.Int64,
 ):
     """Check packed proxy coverage and publish the normal page-cache decision."""
@@ -644,6 +679,9 @@ def _segment_coverage(
             arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous,
             arg_search_data_Sizes=arg_data_Sizes,
         )
+    # Joint DAT reads its own packed header, separate from integration.
+    if triangles > 0 and tid == 0:
+        arg_candidates_I[world, Field.candidate_count] = 0
     # block_any below also synchronizes the DAT initialization.
     settings_changed = arg_data_control[world, 2] == 0
     if tid < 14:
@@ -684,20 +722,26 @@ def _segment_coverage(
             linear[k], angular[k] = arg_body_motion[world, body, k], arg_body_motion[world, body, k+3]
             scale = max(scale, abs(origin[k]), abs(arg_body_anchor[world, body, k]))
         _shape_segment(state, world, shape, origin, center, axis, p, q)
-        # Bound shape_direction for any projection, including the
-        # second-order remainder and independently capped bodies.
-        theta = cute.math.sqrt(dot(angular, angular))
-        rotation = state.radii[shape] * theta * (1 + 0.5 * theta)
-        length = cute.math.sqrt(dot(linear, linear)) + rotation
-        pad = 256 * 2**-23 * (scale + state.radii[shape] + length)
-        radius = state.data[shape, 12] + F[I[Field.collision_thickness] + v]
+        affine = cute.size(arg_body_anchor, mode=[2]) == 12
+        theta = cutlass.Float32(0)
+        stretch = cutlass.Float32(1)
+        sweep_bound = cutlass.Float32(0)
+        if affine:
+            stretch, sweep_bound = _affine_sweep(state, world, body, shape)
+        else:
+            theta = cute.math.sqrt(dot(angular, angular))
+            sweep_bound = state.radii[shape] * theta * (1 + 0.5 * theta)
+        length = cute.math.sqrt(dot(linear, linear)) + sweep_bound
+        pad = 256 * 2**-23 * (scale + state.radii[shape] * max(1.0, stretch) + length)
+        radius = state.data[shape, 12] * stretch + F[I[Field.collision_thickness] + v]
         gamma = F[I[Field.dat_gamma]]
-        # Only the closing side moves outward under translation. Rotation
-        # about k cannot move a point along k. Keep the quadratic remainder.
         lo, hi = local_arrays(2)
         for k in cutlass.range_constexpr(3):
-            u, v_angle = angular[(k+1)%3], angular[(k+2)%3]
-            sweep = state.radii[shape] * (cute.math.sqrt(u*u + v_angle*v_angle) + 0.5 * theta * theta)
+            sweep = sweep_bound
+            if not affine:
+                # Rotation about k cannot move a point along k.
+                u, v_angle = angular[(k+1)%3], angular[(k+2)%3]
+                sweep = state.radii[shape] * (cute.math.sqrt(u*u + v_angle*v_angle) + 0.5 * theta * theta)
             extent = radius + (sweep + pad) / gamma
             lo[k] = min(p[k], q[k]) - extent + min(0.0, linear[k]) / gamma
             hi[k] = max(p[k], q[k]) + extent + max(0.0, linear[k]) / gamma
@@ -716,6 +760,8 @@ def _segment_coverage(
             dq[k] = max(0.0, abs(q[k] - cached[v, SegmentBounds.end + k]) - slack + extra)
         if not (max(dot(dp, dp), dot(dq, dq)) <= spare * spare):
             vertex_changed = 1
+        if affine:
+            length = _proxy_motion(I, v, length, stretch)
         if vertex_changed != 0:
             arg_data_cache_motion[world, v] = length
             cached[v, SegmentBounds.radius] = radius
@@ -727,6 +773,9 @@ def _segment_coverage(
         arg_data_vertex_dirty[world, v] = vertex_changed
         for k in cutlass.range_constexpr(3):
             arg_data_point_motion[world, v, k] = Q[v, k]
+            arg_data_point_motion[world, v, 4 + k] = p[k]
+            arg_data_point_motion[world, v, 7 + k] = q[k]
+        arg_data_point_motion[world, v, 10] = radius
         arg_data_point_motion[world, v, 3] = length
         changed |= vertex_changed != 0
     any_changed = cutlass.Int32(block_any(changed))
@@ -747,9 +796,69 @@ def _segment_coverage(
         force, prepared, arg_data_query_sizes,
         arg_data_rebuild_stats, arg_data_State, arg_data_Sizes,
         page_limit, handle, True)
+    if triangles > 0:
+        cute.arch.sync_threads()
+        _round_queue(
+            arg_integration_integers, arg_integration_settings,
+            arg_data_search_delta, arg_data_point_motion,
+            arg_data_control, arg_data_State, arg_data_query_rows,
+            arg_data_Queue, arg_data_Sizes, triangles, slack,
+        )
 
 
 segment_coverage = batched_kernel(_segment_coverage, "arg_integration_integers", tile=None, threads=128)
+
+
+@cute.jit
+def _round_queue(
+    arg_integration_integers: cute.Tensor, arg_integration_settings: cute.Tensor,
+    arg_data_search_delta: cute.Tensor, arg_data_point_motion: cute.Tensor,
+    arg_data_control: cute.Tensor, arg_data_State: cute.Tensor,
+    arg_data_query_rows: cute.Tensor, arg_data_Queue: cute.Tensor,
+    arg_data_Sizes: cute.Tensor, triangles: cutlass.Int32, slack: cutlass.Float32,
+):
+    """One CTA owns the entire swept pair list for a small primitive world."""
+    w = cute.arch.block_idx()[0]
+    tid = cute.arch.thread_idx()[0]
+    I = leading_slice(arg_integration_integers, w)
+    faces = I[Field.surface_tri_indices]
+    margin = max(arg_integration_settings[w, 0], arg_integration_settings[w, 1])
+    state = leading_slice(arg_data_State, w)
+    cached = leading_slice(arg_data_search_delta, w)
+    pairs = leading_slice(arg_data_query_rows, w)
+    # Rebuild from the same saved sweeps and slack used by the BVH.
+    # Ownership accepts only a < b. The host bounds n*(n-1)/2 by both
+    # queue capacities. No overflow truncation or sorting is needed.
+    if arg_data_control[w, 0] != 0:
+        if tid == 0:
+            state[2] = 0
+        cute.arch.sync_threads()
+        for slot in cutlass.range(tid, triangles * triangles, 128):
+            i, j = slot // triangles, slot % triangles
+            a, b = I[faces + 3*i], I[faces + 3*j]
+            if shape_pair_eligible(0, a, j, I):
+                overlap = cutlass.Boolean(True)
+                for k in cutlass.range_constexpr(3):
+                    if (cached[a, 4+k] > cached[b, 7+k] + margin + 2*slack
+                            or cached[b, 4+k] > cached[a, 7+k] + margin + 2*slack):
+                        overlap = False
+                if overlap:
+                    ids, = local_arrays(1, (4,), cutlass.Int32)
+                    ownership, = local_arrays(1, (2,), cutlass.Int32)
+                    mesh_ids(I, 0, a, j, ids)
+                    if mesh_eligible(I, 0, ids, ownership):
+                        if not _segment_separated(cached, a, b, margin, slack):
+                            pos = warp_increment(state, 2)
+                            pairs[pos, 0], pairs[pos, 1] = a, j
+        cute.arch.sync_threads()
+    points = leading_slice(arg_data_point_motion, w)
+    sizes = leading_slice(arg_data_Sizes, w)
+    for slot in cutlass.range(tid, state[2], 128):
+        a, j = pairs[slot, 0], pairs[slot, 1]
+        b = I[faces + 3*j]
+        if not _segment_separated(points, a, b, margin, 0.0, 4):
+            pos = warp_increment(sizes, 0)
+            arg_data_Queue[w, pos, 0], arg_data_Queue[w, pos, 1] = a, j
 
 
 @cute.kernel
@@ -787,11 +896,21 @@ def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analyti
             cached = leading_slice(arg_data_search_delta, world)
             shape_bounds = cute.make_rmem_tensor(cute.make_layout((2, 3)), cutlass.Float32)
             shape = cutlass.Int32(-1)
-            if analytic:
+            if cutlass.const_expr(analytic):
                 ii = leading_slice(arg_integration_integers, world)
+                shape_motion = cutlass.Float32(0)
+                stretch = cutlass.Float32(1)
                 ff = leading_slice(arg_integration_scalars, world)
                 shape = vertex_shape(ii, v)
                 if shape >= 0:
+                    if cute.size(arg_body_anchor, mode=[2]) == 12:
+                        state = ShapeStateData.from_packed(ii, ff, arg_body_anchor, motion=arg_body_motion)
+                        body = state.shapes[shape, 1]
+                        stretch, sweep = _affine_sweep(state, world, body, shape)
+                        translation, = local_arrays(1)
+                        for k in cutlass.range_constexpr(3):
+                            translation[k] = arg_body_motion[world, body, k]
+                        shape_motion = cute.math.sqrt(dot(translation, translation)) + sweep
                     swept_shape_bounds(ii, ff, arg_body_anchor, arg_body_motion, world, shape, shape_bounds)
                     for k in cutlass.range_constexpr(3):
                         if shape_bounds[0, k] < cached[v, 4 + k] - slack or shape_bounds[1, k] > cached[v, 7 + k] + slack:
@@ -810,6 +929,9 @@ def _dat_guard_tiles(tile: cutlass.Constexpr, curved: cutlass.Constexpr, analyti
                     vertex_changed = 1
                 if vertex_changed != 0:
                     cached[v, 3] = curvature
+            if cutlass.const_expr(analytic):
+                if shape >= 0 and cute.size(arg_body_anchor, mode=[2]) == 12:
+                    length = _proxy_motion(ii, v, max(length, shape_motion), stretch)
             arg_data_search_motion[world, v] = length
             arg_data_vertex_dirty[world, v] = cutlass.Int32(vertex_changed)
             if cutlass.Int32(vertex_changed) != 0:

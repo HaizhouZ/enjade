@@ -91,7 +91,8 @@ class ContactRecoveryAlgo:
 
         calls = []
         if contact.mesh_contacts:
-            schedule = contact.search_pages.world.contact_schedule
+            world = contact.search_pages.world
+            schedule = world.contact_schedule or world.contact_cache
             limit = schedule.response_grid if schedule else max(8, 128 // state.status.shape[0])
             recovery_jobs = min((history.rows.shape[1] + 127) // 128, limit)
             calls.append(gpu.BoundLaunch.from_arguments(native.mesh(dofs, analytic), mesh_args))
@@ -173,7 +174,7 @@ class ContactAlgo:
         self.compliance = gpu.zeros((self.search_pages.worlds, w.cap), device="cuda")
         self.tangent_compliance = gpu.zeros((self.search_pages.worlds, w.cap, 2), device="cuda")
 
-    def bind(self, retire, fb_kernels=None):
+    def bind(self, retire, fb_kernels=None, *, rigid_schedule):
         w, worlds = self.search_pages.world, self.search_pages.worlds
         from enjade.contact import contact_area, mpm_response
 
@@ -217,9 +218,10 @@ class ContactAlgo:
         else:
             self.area_weight = gpu.ones((1, 1))
         self.trial_pose = self.body.trial if w.model.bodies else self.body.anchor
-        # Mesh worlds share a device budget. Other solvers still launch one
-        # batch across the world dimension and split their original grid.
-        limit = w.contact_schedule.response_grid if w.contact_schedule else max(1, 128 // worlds)
+        # Cached rigid and mesh worlds share the device budget. Grid-stride
+        # loops still cover every row, including queues larger than the grid.
+        schedule = w.contact_schedule or w.contact_cache
+        limit = schedule.response_grid if schedule else max(1, 128 // worlds)
         history_jobs = max(1, min((w.cap + 127) // 128, limit))
         vertex_jobs = (w.n + 127) // 128
         if grid:
@@ -254,6 +256,13 @@ class ContactAlgo:
             self.publication_calls = [(), ()]
             return
 
+        if rigid_schedule.flat_pairs and fb_kernels is None:
+            self.geometry_calls = [
+                (bind("round_history", first), bind("response_geometry", limit, first))
+                for first in (0, 1)
+            ]
+            self.publication_calls = [(bind("round_publish", first),) for first in (0, 1)]
+            return
         self.geometry_calls = [
             (clear, gpu.by_contact_count(self.history.control, lambda jobs, first=first: bind("persistent_geometry", jobs, first), history_jobs, grid=grid),
              bind("response_geometry", limit, first))

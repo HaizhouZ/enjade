@@ -74,3 +74,31 @@ def test_joint_block_live():
         # Atomic candidate publication need not preserve row order. Compare actual states.
         np.testing.assert_allclose(owner.integration.anchor.numpy(), q, atol=2e-6, rtol=0)
         np.testing.assert_allclose(owner.rigid_data.anchor.numpy(), pose, atol=2e-6, rtol=0)
+
+
+def test_joint_row_tiles():
+    """Check every column across warp boundaries and a partial final tile."""
+    import cutlass
+
+    from enjade.common import runtime as gpu
+    from enjade.contact.dat_joint import bind_program, pack_rigid_rows
+
+    for columns, rows in [(2, 1), (9, 31), (9, 32), (9, 33), (64, 131)]:
+        index = np.arange(rows)
+        col = index % columns
+        local = np.zeros(((rows + 31) // 32, columns, 32), dtype=np.float32)
+        local[index // 32, col, index % 32] = index + 1
+        owners = gpu.empty(2 * rows, dtype="int32")
+        values = gpu.empty(14 * rows, dtype="float64")
+        pack = bind_program(
+            pack_rigid_rows, gpu.tensor(local), gpu.zeros(rows),
+            gpu.tensor(np.array([rows], dtype=np.int32)), owners, values,
+            gpu.empty(rows, dtype="float64"), cutlass.Int32(columns),
+            blocks=(rows + 127) // 128,
+        )
+        pack()
+        start = owners.numpy()[::2]
+        np.testing.assert_array_equal(start, np.maximum(0, col - 6))
+        result = values.numpy().reshape(14, rows)
+        np.testing.assert_array_equal(result[col - start, index], index + 1)
+        assert np.count_nonzero(result) == rows

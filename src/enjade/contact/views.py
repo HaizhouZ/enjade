@@ -47,7 +47,7 @@ _FIELDS = {
     """,
     (3, "i"): """
         Owners QueryPlan Tree data_Queue data_Raw data_guard_partial data_query_rows history_ids
-        history_keys integration_keys links pages_Canonical pages_Mask pages_Pages pages_Queue pages_Raw
+        history_keys links pages_Canonical pages_Mask pages_Pages pages_Queue pages_Raw
         plane_active plane_data_active search_data_Queue search_pages_Queue
     """,
     (4, "f"): """

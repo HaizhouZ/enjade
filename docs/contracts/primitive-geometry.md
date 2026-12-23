@@ -95,6 +95,14 @@ Triangle-face normals and capsule-axis/edge cross products provide feasible
 witness seeds and candidate supporting planes. They are accepted only through
 the same distance certificate; no feature is assumed active. The best valid
 support lower bound is retained during the local geometry solve.
+For two round primitives, first estimate normals from shifted capsule axes
+for up to 16 steps. A sphere has zero axis length. The witness points and
+support planes use the full affine matrices. Accept this early result only
+when the support lower bound exceeds the zero-distance tolerance and the
+upper and lower bounds differ by at most one quarter of that tolerance.
+Otherwise use the full projected solve with its original iteration budget
+and final axis refinement. No pair result is reused across calls.
+
 The witness distance and support-plane lower bound certify termination to
 64 FP32 eps times the pair's geometric scale; exhaustion is invalid geometry,
 not a rigid fallback. Overlap/roundoff-zero distance uses the existing
@@ -104,3 +112,35 @@ The existing finite direct-distance calculation remains unchanged for 6D bodies.
 Unsupported affine pair kinds fail explicitly. The affine extension covers
 spheres and capsules; affine cylinder pair distances are not silently evaluated
 with rigid formulas.
+
+
+## Affine Joint DAT with sphere and capsule self-contact
+
+Pure rigid sphere and capsule models can enable self-contact with
+`affine_bodies=True` and `joint_dat=True`. Joint filters and explicit
+body exclusions still apply. Initial intersections are rejected before
+capture. Analytic Joint DAT still rejects mixed mesh surfaces, soft
+vertices, convex parts and non-round primitives.
+
+The search uses the trial minus anchor affine increment. For each
+admitted pair it supplies the support gap g and signed lower bounds
+dA and dB on normal displacement over the two full shapes. Each rigid
+pair has two duplicate endpoints per shape in the existing contact
+record. One inequality covers all four endpoint combinations.
+
+    -dA * xA - dB * xB <= max(0, dat_gamma * g - dat_bound_push)
+
+Here xA and xB are the accepted motion fractions, and g includes the
+search's numerical allowance. A static body has no motion column.
+The joint solver processes these inequalities with the ground and
+joint limits during every intermediate sweep. Hybrid DAT uses the same
+body fractions in the coupled terminal LP whenever dynamic primitive
+pairs are enabled. Independent scaling of seven affine modes would
+invalidate this bound. The spatial plane-only path remains available
+when the model has no dynamic pairs.
+
+Rigid rows have zero soft coefficients, so their unused soft indices
+hold stable source keys for the scalar LP. Sort by joint and lane,
+plane entry or ordered proxy ids before simplex tie breaking. Only
+candidate pages are reused across steps. Distances, normals and motion
+bounds are evaluated at the current anchor.

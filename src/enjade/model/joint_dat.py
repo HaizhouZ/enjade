@@ -88,7 +88,7 @@ class JointBlockStep:
 
     def _call_primitive(self):
         kernels = programs().model.joint_block
-        kernels.primitive(
+        kernels.primitive(self.round_pairs)(
             *self._row_arguments(),
             self.candidates.I.as_cute(1),
             self.integration.integers.as_cute(1),
@@ -98,6 +98,8 @@ class JointBlockStep:
             self.rigid.anchor.as_cute(2),
             self.running0.as_cute(0),
             self.running1.as_cute(0),
+            self.candidates.Coefficients.as_cute(2),
+            self._body_columns.as_cute(0),
             self.PrimitiveCount,
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
@@ -160,7 +162,7 @@ class JointBlockStep:
         """Bind the alternating buffers for both propagation rounds."""
         kernels = programs().model.joint_block
         if primal:
-            worlds = self.Local.shape[0]
+            worlds = self.row_shape[0]
             self.basis = gpu.zeros((worlds, nq), dtype="int32")
             self.basis_budget = gpu.zeros((worlds, nq))
             self.basis_inverse = gpu.zeros((worlds, nq, nq))
@@ -184,8 +186,19 @@ class JointBlockStep:
             iterations.append((propagate, finish))
         return tuple(iterations)
 
+    def schedule_propagation(self, passes, *, primal=False):
+        # The resident grid owns one world and alternates buffers in pairs.
+        props = gpu.device_properties()
+        resident = (
+            not primal and self.row_shape[0] == 1 and passes > 0 and passes % 2 == 0
+            and props.max_threads_per_block >= 1024 and props.multi_processor_count > 1
+        )
+        self.initialize_propagation(passes, defer_binding=resident, primal=primal)
+        if resident:
+            self.bind_resident(min(8, props.multi_processor_count - 1))
+
     def initialize_propagation(self, passes, *, defer_binding=False, primal=False):
-        worlds, nq, rows = self.Local.shape
+        worlds, nq, rows = self.row_shape
         self.JointPrevious = gpu.zeros((worlds, nq))
         self.JointNext = gpu.zeros((worlds, nq))
         self.running0 = gpu.zeros((worlds,), dtype="int32")
@@ -198,7 +211,7 @@ class JointBlockStep:
         self.jobs = min(128, max(1, gpu.device_properties().multi_processor_count // worlds),
                         max(1, (rows + 1023) // 1024))
         self.iterations = self.bind_iterations(nq, self.iteration.Caps, primal=primal)
-        self.streams = [gpu.Stream() for _ in range(2, self.rounds, 2)]
+        self.streams = [gpu.conditional_stream() for _ in range(2, self.rounds, 2)]
 
         self.dispatch = lambda: self._sweep(self.iterations)
         if self.soft_count and self.jobs > 1 and not primal:
@@ -209,21 +222,31 @@ class JointBlockStep:
                 self.candidates.ActiveCount, bind, self.jobs, rows_per_block=1024)
 
     def bind_resident(self, jobs):
-        width = self.Local.shape[1]
+        width = self.row_shape[1]
         # Size the first wave by point count. Folded meshes can need more
         # workers for active pairs even when very few joint rows are present.
         minimum = min(jobs, (self.soft_count + 1023) // 1024)
 
-        def bind(waves):
+        def bind(waves, threads=1024):
             args = self._propagate_arguments(
                 self.running0, self.running1, self.soft0, self.soft1, width, min(jobs, minimum * waves))
             return gpu.BoundLaunch(
-                programs().model.joint_block.resident, *args,
+                programs().model.joint_block.resident(threads), *args,
                 self.integration.factors.as_cute(1), self.iteration.Caps.as_cute(1), self.rounds)
 
         # A work list of length zero needs only the propagation block.
         if minimum == 0:
-            self.dispatch = bind(0)
+            # One lane per live constraint up to 1024. Never bind an
+            # unreachable width when even the logical capacity is smaller.
+            rows = self.row_shape[2]
+            maximum = min(8, 1 << ((rows - 1) // 128).bit_length())
+            if not self.has_coverage and not self.round_pairs:
+                # The fixed plane/joint table already bounds the launch.
+                # Avoid a per-sweep SWITCH on the plane-only path.
+                self.dispatch = bind(0, 128 * maximum)
+            else:
+                self.dispatch = gpu.by_contact_count(
+                    self.Rows, lambda blocks: bind(0, 128 * blocks), maximum, rows_per_block=128)
             return
         self.dispatch = gpu.by_contact_count(
             self.candidates.ActiveCount, bind, (jobs + minimum - 1) // minimum,
@@ -264,7 +287,7 @@ class JointBlockStep:
         plane_table: gpu.Tensor | None = None,
         mesh_contacts=False,
         passes=1,
-        *, final_rows=0,
+        *, final_rows=0, defer_binding=False,
     ):
         if model is None:
             return
@@ -274,8 +297,7 @@ class JointBlockStep:
             raise ValueError("Joint block requires frames, candidates, iteration and plane data")
         analytic = model.analytic_collision
         if analytic and (
-            mesh_contacts
-            or model.soft_vertex_count
+            model.soft_vertex_count
             or any(
                 body.convex_parts
                 or any(
@@ -287,8 +309,8 @@ class JointBlockStep:
             )
         ):
             raise ValueError(
-                "Joint block primitive DAT requires sphere/capsule plane contacts; "
-                "dynamic surface contacts are not yet supported"
+                "Joint block primitive DAT requires sphere/capsule contacts; "
+                "mixed mesh surfaces are not supported"
             )
         if model.data.dat_group is not None:
             raise ValueError("Joint block DAT does not support dependent MPM surfaces")
@@ -322,8 +344,14 @@ class JointBlockStep:
         worlds, n = integration.positions.shape[:2]
         nq = sum(body.mode != "static" for body in model.bodies)
         self.PrimitiveCount = sum(len(body.primitives) for body in model.bodies)
+        self.has_coverage = not analytic
+        self.round_pairs = analytic and mesh_contacts
         if analytic:
             rows = 2 * self.PrimitiveCount * len(model.planes)
+            if self.round_pairs:
+                # Each unordered primitive pair owns at most one candidate.
+                pair_limit = self.PrimitiveCount * (self.PrimitiveCount - 1) // 2
+                rows += min(pair_limit, candidates.Coefficients.shape[1])
         else:
             if search_data is None:
                 raise ValueError("Joint block mesh contacts require search data")
@@ -332,7 +360,11 @@ class JointBlockStep:
         self.Path = gpu.zeros((worlds, count, nq, 12))
         # Local Jacobi and final simplex materialize rows in disjoint phases.
         # Each phase writes all live rows before reading them.
-        local_slots = worlds * rows * (2 * nq + 8)
+        # Store each warp of rows together across all columns. Keep the
+        # logical row limit exact, including a partial last tile.
+        self.row_shape = (worlds, nq, rows)
+        tiles = (rows + 31) // 32
+        local_slots = worlds * (tiles * 32 * 2 * nq + rows * 8)
         # Each final row has 14 double coefficients (28 float slots).
         if final_rows:
             self.row_storage = gpu.empty(max(local_slots, 28 * final_rows), sparse=True)
@@ -346,12 +378,14 @@ class JointBlockStep:
             start, offset = offset, offset + size
             return self.row_storage[start:offset].view(worlds, *shape)
 
-        self.Local, self.Raw = take(nq, rows), take(nq, rows)
+        self.Local, self.Raw = take(tiles, nq * 32), take(tiles, nq * 32)
         self.Bound, self.Budget = take(rows), take(rows)
         self.SoftId = take(rows, 2).view("int32")
         self.Soft, self.Scale = take(rows, 2), take(rows, 2)
         self.Rows = gpu.zeros((worlds,), dtype="int32")
         self.Work = gpu.zeros((worlds, 4), dtype="int32")
-        self.initialize_propagation(passes, defer_binding=bool(final_rows))
-        self.has_coverage = not analytic
+        if final_rows or defer_binding:
+            self.initialize_propagation(passes, defer_binding=True)
+        else:
+            self.schedule_propagation(passes)
         self.bind_maximal_path(model)

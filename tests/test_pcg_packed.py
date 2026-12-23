@@ -60,3 +60,70 @@ def test_packing_depends_on_support_not_batch():
     data.support_bound = n*n
     assert _mesh_launch(data, n, 1)[2] == 0
     assert _mesh_launch(data, n, 128)[2] == 0
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_rigid_contact_packing_matches_grid(adaptive):
+    """Exercise full, empty and partial partitions with a dense contact reserve."""
+    from enjade.solver.data import AssemblyData
+    from enjade.solver.pcg_step import PCGAlgo, _mesh_launch
+
+    bodies, n = 30, 120
+    data = AssemblyData(soft=0, solver_soft=0, bodies=bodies, body_dofs=12,
+                        geometry_n=64, static_work=1408, support_bound=n*n)
+    # Symmetric positive-definite dense matrix with one BSR row per 3 DOFs.
+    # Even the shortest nonempty partitions can exhaust the cache.
+    rows = np.zeros((n, 4), dtype=np.int32)
+    rows[:, 0] = np.arange(n) * n
+    rows[:, 1] = rows[:, 0] + n
+    rows[:, 2] = n
+    data.rows = gpu.tensor(rows.ravel())
+    src, dst = np.indices((n, n), dtype=np.int32)
+    meta = np.stack((dst, 36 * (src != dst)), axis=-1).astype(np.int32)
+    data.metadata = gpu.tensor(meta.reshape(-1, 2))
+    eye = np.eye(3, dtype=np.float32)
+    data.coefficients = gpu.tensor(np.stack((eye, -.002 * eye)).ravel())
+    identity = np.eye(12, dtype=np.float32)
+    data.inverse = gpu.tensor(np.tile(identity, (bodies, 1)))
+    data.body_basis = gpu.tensor(np.tile(identity, (1, bodies, 1, 1)))
+    data.body_direction = gpu.empty((1, bodies, 12))
+    rng = np.random.default_rng(832)
+    data.rhs = gpu.tensor(rng.standard_normal(3*n).astype(np.float32))
+    data.residual = gpu.empty((n, 3, 1))
+    data.solution = gpu.empty_like(data.residual)
+    data.soft_result = gpu.empty((64, 3))
+    data.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32)
+    sms = gpu.device_properties(data.residual.device).multi_processor_count
+    batches = max(3, sms // 4)
+    pcg = PCGAlgo(data, inner=10, concurrent_batches=batches)
+    assert _mesh_launch(data, n, 1)[2] == 0
+    assert _mesh_launch(data, n, sms)[2] == 0
+    data.support_bound = data.static_work
+    reference = _mesh_launch(data, n, batches)[2]
+    data.support_bound = n*n
+    if batches * pcg.blocks > sms or not reference:
+        pytest.skip("This device uses the cooperative grid")
+    assert pcg._packed_cache >= reference
+    counters = gpu.zeros(3, dtype=gpu.int32)
+    if adaptive:
+        pcg.configure_exit(1e-4, counters)
+    initial = gpu.tensor(rng.standard_normal((n, 3, 1)).astype(np.float32))
+    packed = pcg._packed_cache
+
+    def solve(cache):
+        pcg._packed_cache = cache
+        pcg._submit_solve = None
+        pcg.history.copy_(initial)
+        counters.zero_()
+        pcg.solve()
+        assert not data.diagnostic.numpy().any()
+        return [x.numpy().copy() for x in (data.solution, data.residual, data.body_direction,
+                                           pcg.history, counters)]
+
+    cuts = {2: [[0, 72, 360], [0, 288, 360]],
+            3: [[0, 120, 240, 360], [0, 12, 72, 360], [0, 288, 288, 360], [0, 72, 360, 360]]}
+    for bounds in cuts[pcg.blocks]:
+        data.bounds.copy_(np.array(bounds, np.int32))
+        for x, y in zip(solve(packed), solve(0), strict=True):
+            assert np.isfinite(x).all()
+            np.testing.assert_array_equal(x, y)

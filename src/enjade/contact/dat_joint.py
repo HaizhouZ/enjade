@@ -958,22 +958,47 @@ def bind_program(fn, *args, conditional=False, blocks=None, threads=128, coopera
     return launch
 
 
+@cute.jit
+def joint_tile_slot(column, row):
+    # A warp reading consecutive rows of a column still reads consecutive floats.
+    return column * 32 + (row & 31)
+
+
 @cute.kernel
 def pack_rigid_rows(local: cute.Tensor, budget: cute.Tensor, count: cute.Tensor,
                     owners: cute.Tensor, values: cute.Tensor, rhs: cute.Tensor,
-                    n: cutlass.Int32, stride: cutlass.Int32):
+                    n: cutlass.Int32):
     # Primitive-plane rows have one moving owner, joint rows at most two.
     row = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
     if row < count[0]:
-        rhs[row] = cutlass.Float64(budget[row])
-        for k in cutlass.range_constexpr(14):
-            values[k * count[0] + row] = cutlass.Float64(0)
-        owners[2 * row], owners[2 * row + 1] = 0, 0
-        slot = cutlass.Int32(0)
-        for j in cutlass.range(n):
-            v = local[j * stride + row]
-            if v != 0:
-                base = max(0, j - 6)
-                owners[2 * row + slot] = base
-                values[(7 * slot + j - base) * count[0] + row] = cutlass.Float64(v)
-                slot += 1
+        _pack_rigid_row(local, budget, count, owners, values, rhs, n, row, row)
+
+
+@cute.kernel
+def pack_ordered_rows(local, budget, count, owners, values, rhs, n, keys):
+    # Simplex pivot ties depend on row order. Rank only the live rows by
+    # their unique joint/lane, plane/shape or proxy pair identity.
+    src = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if src < count[0]:
+        kind, key = keys[2*src], keys[2*src + 1]
+        row = cutlass.Int32(0)
+        for i in cutlass.range(count[0]):
+            other = keys[2*i]
+            row += cutlass.Int32(other < kind or (other == kind and keys[2*i + 1] < key))
+        _pack_rigid_row(local, budget, count, owners, values, rhs, n, src, row)
+
+
+@cute.jit
+def _pack_rigid_row(local, budget, count, owners, values, rhs, n, src, row):
+    rhs[row] = cutlass.Float64(budget[src])
+    for k in cutlass.range_constexpr(14):
+        values[k * count[0] + row] = cutlass.Float64(0)
+    owners[2 * row], owners[2 * row + 1] = 0, 0
+    slot = cutlass.Int32(0)
+    for j in cutlass.range(n):
+        v = local[(src >> 5) * (n * 32) + joint_tile_slot(j, src)]
+        if v != 0:
+            base = max(0, j - 6)
+            owners[2 * row + slot] = base
+            values[(7 * slot + j - base) * count[0] + row] = cutlass.Float64(v)
+            slot += 1

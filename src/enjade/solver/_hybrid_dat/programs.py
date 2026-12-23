@@ -38,7 +38,8 @@ def inventory():
     yield Launch(joint.tighten_final, tuple("iiddff"), 128)
     yield Launch(joint.restore_ratios, tuple("fdiI"), 128)
     yield Launch(joint.accept_spatial_motion, tuple("fdffdfIIifffi"), 128)
-    yield Launch(joint.pack_rigid_rows, tuple("ffiiddII"), 128)
+    yield Launch(joint.pack_rigid_rows, tuple("ffiiddI"), 128)
+    yield Launch(joint.pack_ordered_rows, tuple("ffiiddIi"), 128)
     yield Launch(analytic.pack_spatial, tuple("ffddiiddiddIIIdiIi"), 128)
     yield Launch(analytic.fold_modes, tuple("iddifII"), 128)
     yield Launch(analytic.check_modes, tuple("iddiffIIiD"), 128)
@@ -58,6 +59,8 @@ def inventory():
             cache = lp.BasisCache(*"iiiiidddiiiidi")
         common = (q, *_COMMON)
         if path == "full":
+            yield Launch(rows.initialize_batch, tuple("iiI"), 128)
+            yield Launch(lp.price_rigid, (q, _WORK, lp.Compact("i", "i"), *"fiud"))
             yield Launch(rows.dat_dispatch_entry, (q, *"ffii", 256, *"IDH"))
             yield Launch(rows.dat_prepare_batch, (*common, "L", cache, _PRICING, "I", "i"))
         if path == "direct":

@@ -160,7 +160,6 @@ class _Segments:
         self.zero(x.force, x.displacement, x.status, w.cursor, w.degrees,
                   solver.assembly.data.diagnostic, solver.pcg.history)
         self.ones(x.factors)
-        self.write(x.keys, first=-1)
         self.zero(w.integers[Field.candidate_count:Field.contact_count + 1],
                   w.integers[Field.dat_vertex_count:Field.dat_vertex_count + 1])
         start = solver.initial_motion

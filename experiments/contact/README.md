@@ -71,6 +71,27 @@ done
 
 检查 `status.json` 的每个环境和 `trajectory.npz`，再对照 `timing.json`。调度使用的线程块数见 `execution.json` 的 `grid`。这组短窗口主要测量候选搜索开销。含真实接触和选择性重置的回归见 `tests/test_collision_search.py`。
 
+### G1 ABD + Joint DAT 自碰撞长测
+
+复用上面生成的 `$out/filtered.npz`，保持关节增益和初态。使用同一台机器和同一份 AOT，在新目录运行下列三组。默认关闭自碰撞时使用七分量终轮。开启自碰撞后，关节、地面和刚体对共用每个动态刚体一个运动比例的终轮 LP。`scalar` 组关闭自碰撞且使用相同的终轮参数化。中间各轮都使用 Joint DAT。通过 `dat.json` 核对求解状态和列数。
+
+```bash
+for hz in 50 240; do
+    for mode in off scalar on; do
+        input=experiments/contact/fixtures/throughput/g1.npz
+        extra=()
+        if [ "$mode" = on ]; then input="$out/filtered.npz"; fi
+        if [ "$mode" = scalar ]; then extra=(--g1-scalar-final); fi
+        python -su experiments/contact/maximal_scalar/shared_scenes.py g1 \
+            --production-impact "$input" --impact-no-linesearch --outer 5 --inner 10 \
+            --worlds 256 --joint-io --check-replicas --g1-steps 1000 --g1-hz "$hz" \
+            "${extra[@]}" --output "$out/abd-$mode-$hz"
+    done
+done
+```
+
+这些参数只适用于 ABD 的 `same` 窗口。标准 `./benchmark` 仍使用原来的时间步、帧数和早停设置。
+
 ### G1 向量化重置
 
 G1 向量化重置测试沿用上述固定模型和求解预算，单独运行，默认基准不变。用已设置好本地预编译库的环境执行。

@@ -16,8 +16,8 @@ def _control(counter, count, repeat, following=0):
 class OuterSchedule:
     def __init__(self):
         self.counter = gpu.empty(1, dtype=gpu.int32)
-        self.loop_stream = gpu.Stream()
-        self.branch_stream = gpu.Stream()
+        self.loop_stream = gpu.conditional_stream()
+        self.branch_stream = gpu.conditional_stream()
         self.exit_test = None
 
     def run(self, solver, sweeps):
@@ -31,7 +31,9 @@ class OuterSchedule:
         # its terminal direction inside the loop, before multiplier recovery.
         terminal = solver.final_accept is not None and not adaptive
         count = sweeps - int(terminal)
-        if capture and count > 2 and solver.refinement is None:
+        # Inline short, fixed sweeps to avoid a nested device loop per world.
+        inline = solver.dat.schedule.inline(count, adaptive)
+        if capture and count > 2 and solver.refinement is None and not inline:
             self._capture(solver, count, self.exit_test if adaptive else None)
         else:
             for outer in range(count):

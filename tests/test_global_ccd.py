@@ -210,7 +210,6 @@ def test_separating_plane():
     motion = gpu.zeros((1, n, 12))
     displacement = gpu.zeros((1, n, 3))
     factors = gpu.ones((1, n))
-    keys = gpu.zeros((1, count, 2), dtype="int32")
     settings = gpu.zeros((1, 2))
     settings[:, 1] = 1e3
     geometry = gpu.zeros((1, count, 10))
@@ -238,7 +237,6 @@ def test_separating_plane():
             integers.as_cute(),
             displacement.as_cute(),
             factors.as_cute(),
-            keys.as_cute(),
             positions.as_cute(),
             scalars.as_cute(),
             settings.as_cute(),
@@ -248,8 +246,9 @@ def test_separating_plane():
             queue.as_cute(),
             sizes.as_cute(),
             search_motion.as_cute(),
-            0,
-            1,
+            0,  # predict
+            0,  # compact
+            1,  # one warp scans the single queued pair
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
     assert not status.numpy()[:, 2].any(), status.numpy()

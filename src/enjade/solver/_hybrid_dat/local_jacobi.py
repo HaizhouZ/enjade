@@ -4,7 +4,7 @@ import cutlass
 from cutlass import cute
 from cutlass.runtime import make_fake_stream
 from enjade.aot.declarations import variants
-from enjade.contact.dat_joint import jacobi_joint_bound
+from enjade.contact.dat_joint import jacobi_joint_bound, joint_tile_slot
 
 
 @cute.kernel
@@ -53,10 +53,12 @@ def _scalar_joint_rows(
                 budget[row] = cutlass.Float32(bound) / norm
                 for col in cutlass.range(columns):
                     value = gc if col == cc else (gp if col == pc else cutlass.Float64(0.0))
-                    raw[col, row] = cutlass.Float32(value)
-                    local[col, row] = cutlass.Float32(value) / norm
+                    raw[row >> 5, joint_tile_slot(col, row)] = cutlass.Float32(value)
+                    local[row >> 5, joint_tile_slot(col, row)] = cutlass.Float32(value) / norm
                 soft[2 * row], soft[2 * row + 1] = cutlass.Float32(0.0), cutlass.Float32(0.0)
-                ids[2 * row], ids[2 * row + 1] = 0, 0
+                # These coefficients are rigid-only. Keep a stable key for
+                # the terminal LP independent of the atomic reservation.
+                ids[2 * row], ids[2 * row + 1] = -1, 32 * joint + lane
                 bounds[row] = cutlass.Float32(bound)
 
 

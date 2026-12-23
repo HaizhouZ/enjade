@@ -187,13 +187,16 @@ class AssemblyAlgo:
         self.data.row_arena = gpu.empty((arena_size,), dtype=gpu.int8, device="cuda")
         native.arena(self.data.arena.as_cute(0), False, geometry_n * reserve, self.data.contact_pool, stream)
         native.arena(self.data.row_arena.as_cute(0), True, 0, self.data.row_pool, stream)
+        # Dense row strides touch pages across the entire managed arena even
+        # for a sparse pattern. Let prefix grow rows together from offset zero;
+        # the full pool remains available for a tight repack on overflow.
         native.intervals(
             self.data.rows.as_cute(0),
             self.data.contact_ends.as_cute(1),
             self.data.reserve.as_cute(0),
             self.local.contact_offsets.as_cute(1),
             reserve,
-            int(capacity == nodes * nodes),
+            int(capacity == nodes * nodes and not sparse_arena),
             stream,
         )
         coefficient_count = 6 * capacity + ((9 * (self.data.tasks + nodes * (nodes - soft)) + 1) & ~1)

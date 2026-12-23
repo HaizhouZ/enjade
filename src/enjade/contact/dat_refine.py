@@ -573,6 +573,10 @@ def _emit_primitive(world, left, right, compact, settings, *, arg_body_anchor: c
     elif keep:
         row = cute.arch.atomic_add(element_ptr(count, 0), cutlass.Int32(1))
         if row < cute.size(arg_candidates_Geometry, mode=[1]):
+            # The compact rigid queue clears the packed count at coverage.
+            # Publish only valid rows. Readers run after the entire scan.
+            if compact == 2:
+                cute.arch.atomic_max(element_ptr(arg_candidates_I, world, Field.candidate_count), row + 1)
             for k in cutlass.range_constexpr(3):
                 arg_candidates_Geometry[world, row, k] = normal[k]
                 arg_candidates_Geometry[world, row, 3 + k] = support[0, k]
@@ -864,7 +868,7 @@ def _prepare(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body
 prepare = batched_kernel(_prepare, "arg_iteration_Next", (False,), (True,), tile=None, threads=None)
 
 @cute.kernel
-def _scan_geometry(kind: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_keys: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_Queue: cute.Tensor, arg_search_data_Sizes: cute.Tensor, arg_search_data_search_motion: cute.Tensor, predict: cutlass.Int32, compact: cutlass.Int32, jobs: cutlass.Int32):
+def _scan_geometry(kind: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_Queue: cute.Tensor, arg_search_data_Sizes: cute.Tensor, arg_search_data_search_motion: cute.Tensor, predict: cutlass.Int32, compact: cutlass.Int32, jobs: cutlass.Int32):
     block, world, _ = cute.arch.block_idx()
     queue = leading_slice(arg_search_data_Queue, world)
     start = block * 32 + cute.arch.thread_idx()[0]
@@ -879,7 +883,7 @@ def _scan_geometry(kind: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_bod
 def scan_geometry(*args):
     a = scan_geometry.arguments(*args)
     _scan_geometry(*args[:-1]).launch(
-        grid=[min(cute.ceil_div(cute.size(a.arg_integration_keys, mode=[1]), 32), a.jobs), cute.size(a.arg_integration_keys, mode=[0]), 1], block=[32, 1, 1], stream=a.stream)
+        grid=[a.jobs, cute.size(a.arg_integration_status, mode=[0]), 1], block=[32, 1, 1], stream=a.stream)
 
 def aot_exports():
     return kernel_exports("contact_dat_refine", publish, header, initialize_dat, initialize_refinement, index, prefix, bounds, gather, empty_refresh, planes, prepare, scan_geometry)

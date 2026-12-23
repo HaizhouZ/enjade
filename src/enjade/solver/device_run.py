@@ -44,7 +44,7 @@ class _FrameLoop(StateRecord, lifetime=Lifetime.CAPTURE):
     call_finish: Callable[..., object]
     call_latch: Callable[..., object]
     records: list[RunRecordingAlgo]
-    stream: gpu.Stream
+    stream: gpu.Stream | None
 
     def __init__(self, *, state, request, capacity, batches, advance, controller):
         self.state = state
@@ -65,7 +65,7 @@ class _FrameLoop(StateRecord, lifetime=Lifetime.CAPTURE):
                         "Device recording requires independent PCGAlgo worlds"
                     )
                 self.records.append(RunRecordingAlgo(batch, self))
-        self.stream = gpu.Stream()
+        self.stream = gpu.conditional_stream()
 
     def _begin(self, handle):
         self.call_begin(

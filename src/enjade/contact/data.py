@@ -229,6 +229,9 @@ class ContactHistoryData(StateRecord, Generic[TensorValue], lifetime=Lifetime.WO
         def integers(*shape):
             return gpu.zeros(shape, dtype="int32")
 
+        # Publication consumes the birth queue before BSR counts and sorting
+        # overwrite this scratch. Each phase writes its entire live prefix.
+        order_work = gpu.empty(8 * capacity, dtype="int32", sparse=capacity >= 1 << 18)
         return cls(
             keys=integers(2, capacity), ids=integers(4, capacity),
             weights=gpu.zeros((4, capacity), dtype="float32"),
@@ -236,10 +239,9 @@ class ContactHistoryData(StateRecord, Generic[TensorValue], lifetime=Lifetime.WO
             state=gpu.zeros((capacity, 8), dtype="float32"),
             seen=integers(capacity), free=integers(capacity), free_count=integers(),
             previous=integers(capacity), control=integers(4), rows=integers(capacity),
-            births=integers(capacity), order_rank=integers(4 * capacity),
+            births=order_work[:capacity], order_rank=integers(4 * capacity),
             corner_masks=integers(capacity), numeric_counts=integers(vertices + 1),
-            # Sorting writes every temporary entry before its merge pass.
-            order_work=gpu.empty(8 * capacity, dtype="int32", sparse=capacity >= 1 << 18),
+            order_work=order_work,
             order_offsets=integers(2 * vertices),
             response_heads=integers(4 * capacity + 2),
             response_geometry=gpu.zeros((capacity, outputs), dtype="float32"),
