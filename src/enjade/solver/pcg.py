@@ -139,50 +139,68 @@ def ratio(numerator, denominator, valid, scalar: cutlass.Constexpr):
 @cute.jit
 def row_action(state, vector, output, prescaled: cutlass.Constexpr):
     first, count = state.first, state.count
-    scale = 1 if cutlass.const_expr(prescaled) else 3
-    output[0] = 0.0
+    scalar = state.cached.element_type
+    # Only the wide cooperative path benefits from an explicit accumulator
+    # and four live column offsets. Compact variants update their output
+    # register directly to keep the live register set small.
+    if cutlass.const_expr(prescaled):
+        acc = scalar(0)
+    else:
+        output[0] = 0.0
     if state.active:
+        row_mod = state.row % 3
+        row_off = row_mod * 3
         j = cutlass.Int32(state.begin)
         # Issue independent cached loads in groups without changing the sum order.
         stop = min(state.cache_size, state.end)
         while j + 4 <= stop:
+            if cutlass.const_expr(prescaled):
+                cols = (state.columns[j], state.columns[j + 1],
+                        state.columns[j + 2], state.columns[j + 3])
             for b in cutlass.range_constexpr(4):
                 for axis in cutlass.range_constexpr(3):
-                    output[0] += (
-                        state.cached[j + b, (state.row % 3) * 3 + axis]
-                        * vector[scale * state.columns[j + b] + axis]
-                    )
+                    if cutlass.const_expr(prescaled):
+                        acc += state.cached[j + b, row_off + axis] * vector[cols[b] + axis]
+                    else:
+                        output[0] += state.cached[j + b, row_off + axis] * vector[3 * state.columns[j + b] + axis]
             j += 4
         while j < state.end:
             if j < state.cache_size:
                 for axis in cutlass.range_constexpr(3):
-                    output[0] += (
-                        state.cached[j, (state.row % 3) * 3 + axis]
-                        * vector[scale * state.columns[j] + axis]
-                    )
+                    if cutlass.const_expr(prescaled):
+                        acc += state.cached[j, row_off + axis] * vector[state.columns[j] + axis]
+                    else:
+                        output[0] += state.cached[j, row_off + axis] * vector[3 * state.columns[j] + axis]
             else:
                 address = state.base + j - state.begin
                 column, reference = (
                     state.metadata[address, 0],
                     state.metadata[address, 1],
                 )
+                col3 = 3 * column
                 for axis in cutlass.range_constexpr(3):
-                    value = state.cached.element_type(0)
-                    if cutlass.const_expr(state.cached.element_type == cutlass.Float64):
+                    value = scalar(0)
+                    if cutlass.const_expr(scalar == cutlass.Float64):
                         if reference < 0:
-                            k = (axis * 3 + state.row % 3 if reference & 1 else (state.row % 3) * 3 + axis)
+                            k = (axis * 3 + row_mod if reference & 1 else row_off + axis)
                             value = coefficient(state.coefficients, reference, k, cutlass.Float64)
                         else:
-                            value = cutlass.Float64(packed_read(state.coefficients, reference, state.row % 3, axis))
+                            value = cutlass.Float64(packed_read(state.coefficients, reference, row_mod, axis))
                     else:
-                        value = packed_read(state.coefficients, reference, state.row % 3, axis)
-                    output[0] += value * vector[3 * column + axis]
+                        value = packed_read(state.coefficients, reference, row_mod, axis)
+                    if cutlass.const_expr(prescaled):
+                        acc += value * vector[col3 + axis]
+                    else:
+                        output[0] += value * vector[col3 + axis]
             j += 1
         if count == 3:
             for axis in cutlass.range_constexpr(3):
-                output[0] += (
-                    state.inverse[axis + 3] * vector[state.origin + first + axis]
-                )
+                if cutlass.const_expr(prescaled):
+                    acc += state.inverse[axis + 3] * vector[state.origin + first + axis]
+                else:
+                    output[0] += state.inverse[axis + 3] * vector[state.origin + first + axis]
+    if cutlass.const_expr(prescaled):
+        output[0] = acc
 
 @cute.jit
 def row_precondition(state, residuals, result):
@@ -357,21 +375,21 @@ def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor
                         cutlass.Int32(assembly_rows[4 * vertex + 1])
                         - cutlass.Int32(assembly_rows[4 * vertex])
                     )
-                    # Soft rows always start at column zero. Avoid a dependent
-                    # global load for every vertex in a surface partition.
-                    if vertex < solver_soft:
-                        if (
-                            assembly_inverse[3 * vertex, 0] == 0
-                            and assembly_inverse[3 * vertex + 1, 1] == 0
-                            and assembly_inverse[3 * vertex + 2, 2] == 0
-                        ):
-                            count = cutlass.Int32(0)
-                    elif cutlass.const_expr(prescaled):
+                    # Wide solves also skip fixed rigid rows. Use one uniform
+                    # diagonal lookup for partitions crossing the soft/body boundary.
+                    if cutlass.const_expr(prescaled):
                         diag_col = 3 * vertex - cutlass.Int32(assembly_unit_start[3 * vertex])
                         if (
                             assembly_inverse[3 * vertex, diag_col] == 0
                             and assembly_inverse[3 * vertex + 1, diag_col + 1] == 0
                             and assembly_inverse[3 * vertex + 2, diag_col + 2] == 0
+                        ):
+                            count = cutlass.Int32(0)
+                    elif vertex < solver_soft:
+                        if (
+                            assembly_inverse[3 * vertex, 0] == 0
+                            and assembly_inverse[3 * vertex + 1, 1] == 0
+                            and assembly_inverse[3 * vertex + 2, 2] == 0
                         ):
                             count = cutlass.Int32(0)
                 total = cutlass.Int32(count)
