@@ -1555,9 +1555,9 @@ def tet_boundary_keep(
     error: cute.Tensor,
     stream: cuda.CUstream,
 ):
-    if cute.size(reps, mode=[0]) > 0:
+    if cute.size(inverse, mode=[0]) > 0:
         _tet_boundary_keep(reps, inverse, counts, keep, error).launch(
-            grid=[cute.ceil_div(cute.size(reps, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
+            grid=[cute.ceil_div(cute.size(inverse, mode=[0]), 128), 1, 1], block=[128, 1, 1], stream=stream,
         )
 
 

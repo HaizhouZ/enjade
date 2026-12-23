@@ -371,7 +371,7 @@ def tet_boundary(tets):
     faces = gpu.empty((4 * len(tets), 3), dtype=gpu.int32)
     keys = gpu.empty(faces.shape, dtype=gpu.uint32)
     metadata = gpu.zeros(1, dtype=gpu.int32)
-    flags = gpu.empty(len(faces), dtype=gpu.int32)
+    flags = gpu.zeros(len(faces), dtype=gpu.int32)
     error = gpu.zeros(1, dtype=gpu.int32)
     programs().model.preparation.tet_boundary_faces(
         tets.as_cute(1), faces.as_cute(1), keys.as_cute(1), cuda.CUstream(gpu.current_stream().cuda_stream),
@@ -383,9 +383,8 @@ def tet_boundary(tets):
     kernels.tet_boundary_count(
         inverse.as_cute(0), counts.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
     )
-    representatives = reps[:count]
     kernels.tet_boundary_keep(
-        representatives.as_cute(0), inverse.as_cute(0), counts.as_cute(0), flags.as_cute(0), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
+        reps.as_cute(0), inverse.as_cute(0), counts.as_cute(0), flags.as_cute(0), error.as_cute(0), cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     if int(error.numpy()[0]):
         raise ValueError("Nonmanifold tetrahedral boundary")

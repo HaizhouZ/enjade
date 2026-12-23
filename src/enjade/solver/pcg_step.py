@@ -23,7 +23,7 @@ PARTITION_THREADS = 288
 LOCAL_WORDS = 448
 PACKED_WORDS = LOCAL_WORDS + 16 + PARTITION_THREADS
 PACKED_COUNTS = (2, 3)
-_MAX_CACHE = 2048
+_MAX_CACHE = 2432
 
 
 def _mesh_launch(data, nodes, concurrent_batches):
@@ -34,14 +34,19 @@ def _mesh_launch(data, nodes, concurrent_batches):
     if not resident_limit:
         raise ValueError("PCGAlgo partition exceeds the compiled cooperative residency")
     scalar_bytes = data.rhs.element_size()
+    # Dynamic smem starts with 512 scalars, and _pcg also allocates ~350 scalars + 97 ints
+    # of static smem; reserve 2 * base total so cooperative launch always fits the target wave.
     base = 512 * scalar_bytes
+    static_reserve = 512 * scalar_bytes
     entry = 9 * scalar_bytes + 4
 
     def cache_size(resident, limit):
         shared = min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident)
-        while limit and base + entry * limit > shared:
-            limit //= 2
-        return limit
+        avail = shared - base - static_reserve
+        if avail <= 0:
+            return 0
+        slots = (avail // entry) // 32 * 32
+        return min(limit, slots)
 
     # Size the grid at maximum residency, then recover cache space for smaller grids.
     target = max(1, cache_size(resident_limit, _MAX_CACHE))
@@ -60,9 +65,16 @@ def _mesh_launch(data, nodes, concurrent_batches):
     resident = (blocks + sms - 1) // sms
     if concurrent_batches > 1:
         resident = max(resident, min(2, resident_limit))
-    if min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident) < base:
+    if min(device.shared_memory_per_block_optin, device.shared_memory_per_sm // resident) < base + static_reserve:
         raise ValueError("Insufficient shared memory for cooperative PCGAlgo")
     limit = min(_MAX_CACHE, min(PARTITION_THREADS // 3, nodes) * nodes, data.support_bound)
+    per_block = cache_size(resident, limit)
+    # If static BSR blocks spill past the per-block shared cache, fill unused SMs
+    # in the same residency wave (resident * sms) so cache hit rate improves at zero
+    # occupancy cost.
+    if per_block > 0 and data.static_work > blocks * per_block:
+        needed = (data.static_work + per_block - 1) // per_block
+        blocks = max(blocks, min(resident * sms, units, needed))
     # Packing must accommodate even the largest possible partition
     # (including after balancing). Keep the grid when the support bound
     # exceeds the original aggregate residency budget.
@@ -74,7 +86,7 @@ def _mesh_launch(data, nodes, concurrent_batches):
         slots = budget // entry // 32 * 32
         if slots >= target:
             packed = min(limit, slots)
-    return blocks, cache_size(resident, limit), packed
+    return blocks, per_block, packed
 
 
 class PCGAlgo(BindingOwner):

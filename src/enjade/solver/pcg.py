@@ -139,49 +139,53 @@ def ratio(numerator, denominator, valid, scalar: cutlass.Constexpr):
 @cute.jit
 def row_action(state, vector, output):
     first, count = state.first, state.count
-    output[0] = 0.0
+    scalar = state.cached.element_type
+    acc = scalar(0)
     if state.active:
+        row_mod = state.row % 3
+        row_off = row_mod * 3
         j = cutlass.Int32(state.begin)
         # Issue independent cached loads in groups without changing the sum order.
         stop = min(state.cache_size, state.end)
         while j + 4 <= stop:
+            c0 = state.columns[j]
+            c1 = state.columns[j + 1]
+            c2 = state.columns[j + 2]
+            c3 = state.columns[j + 3]
+            cols = (c0, c1, c2, c3)
             for b in cutlass.range_constexpr(4):
+                cb = cols[b]
                 for axis in cutlass.range_constexpr(3):
-                    output[0] += (
-                        state.cached[j + b, (state.row % 3) * 3 + axis]
-                        * vector[3 * state.columns[j + b] + axis]
-                    )
+                    acc += state.cached[j + b, row_off + axis] * vector[cb + axis]
             j += 4
         while j < state.end:
             if j < state.cache_size:
+                c = state.columns[j]
                 for axis in cutlass.range_constexpr(3):
-                    output[0] += (
-                        state.cached[j, (state.row % 3) * 3 + axis]
-                        * vector[3 * state.columns[j] + axis]
-                    )
+                    acc += state.cached[j, row_off + axis] * vector[c + axis]
             else:
                 address = state.base + j - state.begin
                 column, reference = (
                     state.metadata[address, 0],
                     state.metadata[address, 1],
                 )
+                col3 = 3 * column
                 for axis in cutlass.range_constexpr(3):
-                    value = state.cached.element_type(0)
-                    if cutlass.const_expr(state.cached.element_type == cutlass.Float64):
+                    value = scalar(0)
+                    if cutlass.const_expr(scalar == cutlass.Float64):
                         if reference < 0:
-                            k = (axis * 3 + state.row % 3 if reference & 1 else (state.row % 3) * 3 + axis)
+                            k = (axis * 3 + row_mod if reference & 1 else row_off + axis)
                             value = coefficient(state.coefficients, reference, k, cutlass.Float64)
                         else:
-                            value = cutlass.Float64(packed_read(state.coefficients, reference, state.row % 3, axis))
+                            value = cutlass.Float64(packed_read(state.coefficients, reference, row_mod, axis))
                     else:
-                        value = packed_read(state.coefficients, reference, state.row % 3, axis)
-                    output[0] += value * vector[3 * column + axis]
+                        value = packed_read(state.coefficients, reference, row_mod, axis)
+                    acc += value * vector[col3 + axis]
             j += 1
         if count == 3:
             for axis in cutlass.range_constexpr(3):
-                output[0] += (
-                    state.inverse[axis + 3] * vector[state.origin + first + axis]
-                )
+                acc += state.inverse[axis + 3] * vector[state.origin + first + axis]
+    output[0] = acc
 
 @cute.jit
 def row_precondition(state, residuals, result):
@@ -353,16 +357,16 @@ def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor
                         cutlass.Int32(assembly_rows[4 * vertex + 1])
                         - cutlass.Int32(assembly_rows[4 * vertex])
                     )
-                    # Prescribed soft vertices have a zero inverse block. Omit
-                    # their output rows from both the cache and every SpMV.
-                    # Keep the assembled rows intact for other consumers.
-                    if vertex < solver_soft:
-                        if (
-                            assembly_inverse[3 * vertex, 0] == 0
-                            and assembly_inverse[3 * vertex + 1, 1] == 0
-                            and assembly_inverse[3 * vertex + 2, 2] == 0
-                        ):
-                            count = cutlass.Int32(0)
+                    # Prescribed soft vertices and static/kinematic rigid bodies have a
+                    # zero inverse block. Omit their output rows from both the cache and
+                    # every SpMV while keeping assembled rows intact for other consumers.
+                    diag_col = 3 * vertex - cutlass.Int32(assembly_unit_start[3 * vertex])
+                    if (
+                        assembly_inverse[3 * vertex, diag_col] == 0
+                        and assembly_inverse[3 * vertex + 1, diag_col + 1] == 0
+                        and assembly_inverse[3 * vertex + 2, diag_col + 2] == 0
+                    ):
+                        count = cutlass.Int32(0)
                 total = cutlass.Int32(count)
                 for level in cutlass.range_constexpr(5):
                     other = cute.arch.shuffle_sync_up(total, 1 << level, mask_and_clamp=0)
@@ -416,7 +420,7 @@ def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor
                     reference = cutlass.Int32(assembly_metadata[
                         address + j - cache_first, 1
                     ])
-                    row_state.columns[j] = cutlass.Int32(assembly_metadata[
+                    row_state.columns[j] = 3 * cutlass.Int32(assembly_metadata[
                         address + j - cache_first, 0
                     ])
                 reference = cute.arch.shuffle_sync(reference, 0, mask_and_clamp=0x1c1f)
