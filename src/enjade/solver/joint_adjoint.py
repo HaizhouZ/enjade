@@ -1,4 +1,4 @@
-"""PD drive pullback for sampled affine robot trajectories."""
+"""PD drive pullback for sampled rigid and affine robot trajectories."""
 
 import numpy as np
 import torch
@@ -50,6 +50,12 @@ class SampledDriveAdjoint:
     """One recorded trajectory. Freeze gravity compensation and effort feedback."""
 
     def __init__(self, adj, joints, poses):
+        if getattr(adj, "rigid6", False):
+            poses = np.asarray(poses, dtype=float)
+            if poses.ndim != 3 or poses.shape[-1] != 7:
+                raise ValueError("6D joint drives expect recorded poses [T,B,7]")
+            columns = np.stack([_rotation(q).T for q in poses[:, :, 3:].reshape(-1, 4)])
+            poses = np.concatenate((poses[:, :, :3], columns.reshape(*poses.shape[:2], 9)), axis=2)
         J = drive_jacobian(joints, poses)
         if J.shape[-1] != 12 * adj.bodies or len(J) < 2:
             raise ValueError("Supply the initial pose and every subsequent pose")

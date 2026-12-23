@@ -261,6 +261,28 @@ def run_case(case, out, pcg_radius=0, *, fixed_inner=None, joint_io=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--elephant", choices=("6d", "abd", "both"), help="Optimize tendon-driven writing")
+    control = parser.add_mutually_exclusive_group()
+    control.add_argument("--feedback", action="store_true",
+                         help="Compensate recorded cable commands and track the target with tip PID")
+    control.add_argument("--feedforward-only", action="store_true",
+                         help="Apply the same cable compensation without tip feedback")
+    parser.add_argument("--trunk-dt", type=float, choices=(0.01, 0.02, 0.04, 0.08),
+                        help="Trunk simulation and control time step in seconds (default 0.01)")
+    parser.add_argument("--tip-axis", choices=("x","y","z"), help="World direction of tip force (default y)")
+    gains = parser.add_mutually_exclusive_group()
+    gains.add_argument("--tip-gains", type=float, nargs=3, metavar=("KP","KD","KI"), help="Large-error endpoint of the task-space PID gain schedule")
+    gains.add_argument("--fit-tip-gains", type=int, metavar="N", help="Fit task-space gains on the first N letters before feedback replay")
+    gains.add_argument("--tip-matrix", type=Path, help="Load a configuration-dependent task-space controller from gains.json")
+    parser.add_argument("--fit-tip-matrix", type=int, metavar="N", help="Fit configuration-dependent gains on N letters")
+    parser.add_argument("--tip-pulse", type=float, default=0., help="Apply a 150 ms lateral force in newtons during each letter")
+    parser.add_argument("--paper-reference", action="store_true", help="Reproduce original window stops without rate regularization")
+    parser.add_argument("--trunk-paper", action="store_true", help="5-step elastic tracking from rest")
+    parser.add_argument("--fixed-root", action="store_true", help="Only cable controls during each stroke")
+    parser.add_argument("--walking", action="store_true", help="Continuous wall writing and sidesteps")
+    parser.add_argument("--letters", default="SIGGRAPH")
+    parser.add_argument("--updates", type=int, default=22)
+    parser.add_argument("--elephant-replay", type=Path, help="Verify a saved elephant run and probe its gradient")
     parser.add_argument("--franka-replay", type=Path,
                         help="Replay saved --franka-adjoint commands and check finger perturbations")
     parser.add_argument("--franka-adjoint", action="store_true",
@@ -278,7 +300,61 @@ def main():
     args = parser.parse_args()
     if args.fixed_inner is not None and (args.fixed_inner < 1 or args.compare):
         parser.error("--fixed-inner requires a positive budget and cannot use the standard suite comparison")
-    data = inventory()
+    if (args.feedback or args.feedforward_only or args.tip_pulse) and not (args.trunk_paper and args.elephant_replay):
+        parser.error("Feedback and tip force require --trunk-paper and --elephant-replay")
+    if args.fit_tip_matrix is not None and (args.fit_tip_gains is not None or args.tip_matrix):
+        parser.error("Use --fit-tip-matrix with optional --tip-gains initialization")
+    fit_count = args.fit_tip_matrix if args.fit_tip_matrix is not None else args.fit_tip_gains
+    if (args.tip_gains is not None or fit_count is not None or args.tip_matrix) and not args.feedback:
+        parser.error("Tip gains require --feedback")
+    if args.tip_gains is not None and not np.isfinite(args.tip_gains).all():
+        parser.error("Expected finite tip gains")
+    if fit_count is not None and not (0 < fit_count <= len(args.letters) and args.tip_pulse and args.updates > 0):
+        parser.error("Select a positive training prefix, updates and a nonzero --tip-pulse")
+    if args.tip_axis and not args.tip_pulse:
+        parser.error("--tip-axis requires --tip-pulse")
+    if not np.isfinite(args.tip_pulse):
+        parser.error("Expected a finite tip force")
+    if args.trunk_dt is not None and not args.trunk_paper:
+        parser.error("--trunk-dt requires --trunk-paper")
+    if args.paper_reference and not args.trunk_paper:
+        parser.error("--paper-reference requires --trunk-paper")
+    if args.trunk_paper and (args.fixed_root or args.walking or args.elephant or args.franka_adjoint
+                             or args.franka_replay or args.sandwich_long or args.sandwich_adjoint
+                             or args.cloth_only or args.fixed_inner or args.pcg_radius or args.compare or args.joint_io):
+        parser.error("Use the paper tracking settings alone")
+    if args.fixed_root and (not args.elephant or args.walking):
+        parser.error("--fixed-root requires --elephant without --walking")
+    if args.walking and not args.elephant:
+        parser.error("--walking requires --elephant")
+    if args.elephant_replay and not (args.elephant or args.trunk_paper):
+        parser.error("--elephant-replay requires --elephant or --trunk-paper")
+    if args.trunk_paper:
+        if not args.letters or set(args.letters) - set("SIGGRAPH") or args.updates < 0:
+            parser.error("Expected letters from SIGGRAPH and nonnegative iterations")
+        data = dict(
+            experiment="trunk-paper", dt=args.trunk_dt or 0.01, letters=args.letters, reference=args.paper_reference,
+            feedback=args.feedback, feedforward_only=args.feedforward_only, tip_pulse=args.tip_pulse,
+            tip_axis=args.tip_axis or "y", tip_gains=args.tip_gains, fit_tip_gains=args.fit_tip_gains,
+            fit_tip_matrix=args.fit_tip_matrix, tip_matrix=str(args.tip_matrix) if args.tip_matrix else None,
+            updates=None if args.elephant_replay and not fit_count else min(20, args.updates),
+            replay=str(args.elephant_replay) if args.elephant_replay else None,
+        )
+    elif args.elephant:
+        from elephant import PATHS, measure
+
+        if (args.franka_adjoint or args.franka_replay or args.sandwich_adjoint or args.sandwich_long
+                or args.compare or args.fixed_inner or args.pcg_radius or args.joint_io or args.cloth_only):
+            parser.error("Use the fixed elephant settings for this experiment")
+        if args.updates < 0 or not args.letters or set(args.letters) - PATHS.keys():
+            parser.error("Choose letters from SIGGRAPH and a nonnegative number of updates")
+        data = dict(
+            experiment="fixed-root" if args.fixed_root else "walking" if args.walking else "elephant", mode=args.elephant, letters=args.letters,
+            updates=args.updates if not args.elephant_replay else None,
+            replay=str(args.elephant_replay) if args.elephant_replay else None,
+        )
+    else:
+        data = inventory()
     if args.fixed_inner is not None:
         data["cases"] = [case for case in data["cases"] if not case["early"]]
         data["fixed_inner"] = args.fixed_inner
@@ -308,6 +384,24 @@ def main():
             compare=str(args.compare.resolve()) if args.compare else None,
         ),
     )
+    if args.trunk_paper:
+        from trunk_paper import measure
+        measure(args.output, args.letters, min(args.updates, 20), args.elephant_replay,
+                reference=args.paper_reference, feedback=args.feedback, tip_pulse=args.tip_pulse,
+                feedforward_only=args.feedforward_only, dt=data["dt"],
+                tip_axis=data["tip_axis"], tip_gains=args.tip_gains,
+                fit_tip_gains=fit_count or 0, fit_matrix=args.fit_tip_matrix is not None, matrix_path=args.tip_matrix)
+        return
+    if args.elephant:
+        if args.fixed_root:
+            from fixed_root import measure_fixed
+            measure_fixed(args.output, args.elephant, args.letters, args.updates, args.elephant_replay)
+        elif args.walking:
+            from walking import walk
+            walk(args.output, args.elephant, args.letters, args.updates, args.elephant_replay)
+        else:
+            measure(args.output, args.elephant, args.letters, args.updates, args.elephant_replay)
+        return
     if args.franka_adjoint or args.franka_replay:
         if args.franka_adjoint and args.franka_replay:
             parser.error("Choose one Franka experiment")

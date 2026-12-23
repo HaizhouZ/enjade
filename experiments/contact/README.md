@@ -288,3 +288,122 @@ the original model settings.
 指垫标记的距离须保持在 18 mm 内。两者均按实际前向损失接受更新。输出 grip.npz
 及 optimized.npz 包含采样目标和轨迹。中心差分仅用于核对。独立回放检查各自的轨迹、
 直接组合的指令及夹爪小扰动。单场景局部改善不能作为泛化验证。
+
+### 四索象鼻写字
+
+按 [Zeng、Shi 等人的论文图 12](https://arxiv.org/pdf/2603.16478#page=15) 在 EnJade 中独立搭建。
+使用上文的 CUDA 环境、adjoint 可选依赖和 SciPy，在仓库根目录运行。每次选择新输出目录。
+
+```sh
+python experiments/contact/throughput.py --elephant both --letters SIGGRAPH --updates 22 --output results/trunk
+python experiments/contact/throughput.py --elephant both --elephant-replay results/trunk --output results/trunk-check
+```
+
+可分别指定 `--elephant 6d` 或 `--elephant abd`。两者使用相同的固定三角网格墙和 168 个四面体组成的象鼻。
+重力为零，摩擦系数为 0.035。基座沿法向推进 5.8 mm。四条索按路径长度和指令收短量计算单向张力，
+两对拮抗索的差动控制从零开始。鼻尖的两个切向坐标仅用于损失和记录，不施加轨迹约束。
+每字从同一初态跑 252 步，240 Hz，前 60 步定位，后 192 步跟踪等弧长采样的单笔字形。
+重复的 G 复用同一组控制。逐字平移排版不计入物理模拟。
+
+前向保留 VT/EE 和 5×10 预算，逐步保存最后装配的系统，反向固定 5 步 PCG。
+索长、受力方向、拖曳项显式求导，接触使用冻结近似。梯度平滑后投影到控制范围，
+回溯只接受误差下降且书写段始终有接触载荷的试步。
+检查关闭伴随记录时基线及最终轨迹逐元素一致，检查最终轨迹的墙面穿透和单元翻转。
+回放还沿初始负梯度以 0.05 mm RMS 扰动做中心差分，目标为各帧二维毫米误差平方和的一半。
+该检查给出局部梯度偏差，不能由最终笔迹推断局部梯度精度。
+
+每字 NPZ 中 `q` 和 `baseline` 为含初态的米制位置，`commands` 为四索收短量（米），
+`target` 和 `loss` 为毫米制目标与历次 RMSE。`grad` 为各次反传的原始四索梯度，
+`loads` 为法向载荷，`normal` 和 `forces` 分别为法向力向量与含摩擦的合反力，单位 N。
+
+### 连续书写与换步
+
+参考[作者主页的演示](https://ziqiu-zeng.github.io/homepage/figures/difffba26.gif)和[更新版论文图 17、18](https://arxiv.org/pdf/2603.16478#page=22)，添加 `--walking` 以单条轨迹在同一面固定墙上书写。可复现 6D 优化并在 ABD 下回放同一组指令。
+
+```sh
+python experiments/contact/throughput.py --elephant 6d --walking --updates 4 --output results/walk
+python experiments/contact/throughput.py --elephant abd --walking --elephant-replay results/walk/6d/walk.npz --output results/walk-check
+```
+
+用 160 mm 长的四面体象鼻跟踪约 96 mm 高的字形。按目标预设根部位移和姿态，抬落与换步也由根部驱动。
+鼻尖自由，整段仿真不重置。仅优化四索收短量，采用 5 步 PCG 对全部 6753 步反传，书写区间以外不加跟踪损失。
+`walk.npz` 中 `q[1:,63]` 是世界坐标下的鼻尖位置（米），`ranges` 是与之对齐的左闭右开书写区间，
+`base` 为鼻根九个顶点的预设位置。展示中的象身、步态、耳朵与尾巴使用程序动画，不参与动力学。
+
+### 固定鼻根的两种实验
+
+`--elephant 6d --fixed-root` 沿用上述静态摩擦墙，固定每个字的鼻根位姿，采用双向弹簧近似拉索。它从字形估计拉索初值，只有误差下降且始终有正载荷的试步才会被接受。
+
+`--trunk-paper` 单独测试平面目标跟踪，见 [Zeng 等论文第 6.5.2 节](https://arxiv.org/pdf/2603.16478#page=21)。字形只进入损失。从四根索的静长开始，默认按上一窗口的平均收放速度外推四索指令。每字固定鼻根的 33 个顶点，抬落和侧移发生在字间。无重力、无接触面、无自碰撞，笔迹取三维鼻尖在目标平面上的投影。该实验不用于摩擦或接触验收。
+
+```sh
+python experiments/contact/throughput.py --trunk-paper --updates 20 --output results/paper
+python experiments/contact/throughput.py --trunk-paper --paper-reference --updates 20 --output results/reference
+python experiments/contact/throughput.py --trunk-paper --updates 0 --output results/rest
+python experiments/contact/throughput.py --trunk-paper --elephant-replay results/paper/paper.npz --output results/replay
+```
+
+长度 2.617 m，709 个点、1972 个四面体，密度 1000 kg/m³，杨氏模量 100 kPa，泊松比 0.2。网格和字形独立构建。每根索有 10 段、20 个锚点。采用 EnJade 弹性步后再做六次耦合长度投影的分步方法，基于静态弹性刚度加 12 倍质量矩阵构造投影度量，柔度正则 1e-10。每步保留 93% 的旧速度，未单独添加抗扭项。没有复现原文的 PD 与 Fischer–Burmeister 耦合求解。鼻尖为末端截面中心节点。时间步长 0.01 s，前向 10×10，投影显式反传，弹性部分按最后装配矩阵做 5 次 PCG。
+
+每个窗口最多 5 步，最多 20 次梯度更新，学习率从 3 起，拒绝后减半。默认最小化窗口内三维距离平方的均值，加上 0.02 倍各步四索指令变化量平方和的均值。变化量包含从上一窗口末帧到本窗口首帧的跳变。整窗三维跟踪 RMSE 小于 0.15 mm 时提前结束。此阈值用于早停，达到更新上限时仍可能超出。输出为仿真原始轨迹，未滤波。
+
+使用 `--paper-reference` 复现上一版。窗口初值重复上一窗口最后一条指令，仅最小化三维距离平方的均值，均值小于 1e-4 m² 或末帧误差小于 12 mm 时提前结束。两种模式均按论文表 6 的逐字步数分配 1884 个书写步。总计 5220 步，所以转换段取 3336 步，正文标出的 3340 步与总数相差 4 步。每次转换包括回中、垂鼻、侧移、抬鼻和对准起笔。
+
+`paper.npz` 记录每步结束的米制 `q`、目标 `target`、四索相对静长变化 `commands`、左闭右开的书写区间 `ranges` 和窗口记录 `trace`。记录的列依次为窗口起始下标、步数、初始三维跟踪均方误差、接受后的三维跟踪均方误差（均不含正则项）及试步数。回放按保存的指令重算整段轨迹，逐元素比较位置。基线设 `--updates 0`，不使用字形推算控制。运行环境和上文相同。
+
+### 四索前馈与闭环回放
+
+先用上面的默认优化生成 `results/paper/paper.npz`。以这一次无扰动仿真为基准，独立比较相同前馈补偿下开关反馈的表现。每次指定新的输出目录。
+
+```bash
+python experiments/contact/throughput.py --trunk-paper --elephant-replay results/paper/paper.npz --feedforward-only --output results/ff
+python experiments/contact/throughput.py --trunk-paper --elephant-replay results/paper/paper.npz --feedback --output results/closed
+python experiments/contact/throughput.py --trunk-paper --elephant-replay results/paper/paper.npz --feedforward-only --tip-pulse 10 --output results/ff-push
+python experiments/contact/throughput.py --trunk-paper --elephant-replay results/paper/paper.npz --feedback --tip-pulse 10 --output results/closed-push
+```
+
+两种模式均先计算未补偿的三维残差（目标减去已记录的鼻尖位置）。书写时使用完整残差，起落笔两侧各 20 帧平滑过渡，移身阶段为零。前馈用当帧及前四帧的残差加权，再用静止构型的正则化索长雅可比伪逆映射成四索增量。五个系数为 `[1, -1.20, 0.19, 0.16, 0.065]`，针对本模型的 100 Hz 响应，在 SIGG 上拟合后取近似值。改变时间步长、材料或投影模型后宜重新验证。
+
+`--feedback` 额外开启闭环。每步仿真前读取上一帧实测位置、速度，在鼻根坐标系计算参考减实测的误差。前两步仅用前馈。之后对位置误差、速度误差乘时间步长分别施加 0.55 和 0.32 的增益，积分逐步保留 98% 并累加 0.06 倍映射后的位置误差。积分分量限幅 35 mm，前馈增量和反馈增量分别限幅 45 mm，最终每根索相对静长的变化限制在 −0.30 至 0.55 m。默认回放不求导。使用下文的 --fit-tip-gains 可对反馈控制器求导。
+
+`--tip-pulse` 在每个字写至四分之一时沿世界 y 方向施力 150 ms（可用 --tip-axis 改轴），总力以牛顿指定，均分到末端 33 个点。控制器不知道外力及其时序。比较扰动时，对照各自同模式无扰动的轨迹。输出 `commands` 为实际施加的指令，`pulse` 为逐步外力，`feedback`、`compensated`、`feedforward_taps` 记录控制模式。只给回放路径且不施力时，脚本仍检查原样回放与记录逐点相同。
+
+### 改变鼻子仿真步长
+
+`--trunk-dt` 以秒指定步长，可取 0.01（默认）、0.02、0.04、0.08。控制器每个仿真步更新一次，反向 PCG 仍用 5 步，优化窗口仍为最多 5 个仿真步，每窗最多更新 20 次。每个步长都从静长重新优化。以下示例用 20 ms。
+
+```bash
+python experiments/contact/throughput.py --trunk-paper --trunk-dt 0.02 --updates 20 --output results/opt20
+python experiments/contact/throughput.py --trunk-paper --trunk-dt 0.02 --elephant-replay results/opt20/paper.npz --feedback --output results/closed20
+python experiments/contact/throughput.py --trunk-paper --trunk-dt 0.02 --elephant-replay results/opt20/paper.npz --feedback --tip-pulse 10 --output results/push20
+```
+
+在原始目标曲线上按阶段重采样并包含首尾点。按累计时间舍入阶段边界，每个边界最多偏离半步。速度保留率为 `0.93 ** (dt / 0.01)`，起落笔参考过渡约 0.2 s，松索时间 0.55 s。外力末步按覆盖比例取平均，保持指定冲量。前馈系数和离散 PID 增益仍用 10 ms 标定值，实际时间覆盖范围随步长改变。回放必须与记录的步长一致，旧记录默认 10 ms。大步长可能使换字期间的鼻尖响应滞后或导致严重网格形变，应单独检查，不能仅凭写字帧误差验收。
+
+在 SIGGRAPH 整段实测中，20 ms 时闭环回放的 2610 帧均未翻转，笔迹连线对原曲线 RMSE 为 0.204 mm。40 ms 时第一次抬鼻结束后鼻尖仍低于中心约 1.19 m，起笔对准期间有指令达到限幅。80 ms 是失效对照，闭环无扰动的 652 帧中有 18 帧出现非正四面体体积，均在书写区间之外。脚本保留该数据用于诊断。
+
+### 对任务空间反馈增益求导
+
+从上面 20 ms 的原始四索优化结果开始。以下命令只用 SIGG 的侧推片段拟合增益，再从头回放全部八个字。第二条命令在竖直方向检验这组增益。对照实验省略增益参数，保留 `--feedback` 与相同的推力设置。
+
+```bash
+python experiments/contact/throughput.py --trunk-paper --trunk-dt 0.02 --elephant-replay results/opt20/paper.npz --feedback --tip-pulse 10 --fit-tip-gains 4 --updates 12 --output results/learn20
+python experiments/contact/throughput.py --trunk-paper --trunk-dt 0.02 --elephant-replay results/opt20/paper.npz --feedback --tip-axis z --tip-pulse 10 --tip-gains 1.0103432305393618 0.5544693468270607 0.09514494916019449 --output results/test20
+```
+
+`--tip-gains` 按 P、D、I 顺序给出大误差下的增益。三维位置误差 e 在鼻根坐标系计算，权重为 `w = ||e||² / (||e||² + (0.0004 m)²)`。实际增益等于原始增益加上 w 倍两组增益的差。三轴共享一组参数，仍使用静止构型下的正则化伪逆映射到四索。控制器只读取测量和参考，不读取推力。未传增益参数时沿用固定 PID。
+
+`--fit-tip-gains N` 固定前馈，取前 N 个字各自施力前三步至施力开始后约 380 ms 的片段，限制在本字内。起始位置和速度来自原始优化轨迹，片段起点积分归零。损失为三维跟踪误差平方和加上 0.65 倍误差二阶差分平方和，按总帧数归一化。每步对 PID 局部计算图反传，把位置、速度和积分的梯度传回上一步，每 7 步截断，弹性伴随固定做 5 步 PCG。梯度近似，试步仅在前向损失下降时接受。中心差分只用于检查初始方向。完整评估重新从初始状态开始，闭环状态跨窗连续。输出 gains.json 包含片段范围、中心差分、梯度、接受后的参数和损失，paper.npz 记录实际指令、推力轴、增益与过渡尺度。
+
+### 构型相关的任务空间反馈
+
+`--fit-tip-matrix N` 训练共享同一组基函数的 P、D、I 矩阵。N 表示参与拟合的前 N 个字。可用 `--tip-gains` 给出上一版标量控制器的大误差增益作为初始值和换字时的回退值。省略时使用固定 PID。示例沿用上述 20 ms 的原始优化结果，先用 SIGG 的侧推片段学习，再对全部字施加竖直推力。
+
+```bash
+python experiments/contact/throughput.py --trunk-paper --trunk-dt 0.02 --elephant-replay results/opt20/paper.npz --feedback --tip-pulse 10 --fit-tip-matrix 4 --updates 14 --tip-gains 1.0103432305393618 0.5544693468270607 0.09514494916019449 --output results/matrix
+python experiments/contact/throughput.py --trunk-paper --trunk-dt 0.02 --elephant-replay results/opt20/paper.npz --feedback --tip-pulse 10 --tip-axis z --tip-matrix results/matrix/gains.json --output results/matrix-z
+```
+
+每步观测上一步鼻尖与第 15 个轴向位置的截面中心（从鼻根 0 计到鼻尖 20），两点连线在鼻根坐标系中归一化。令 a 是鼻根轴向单位向量，b 是该连线方向在横截面内的投影，保留投影长度。每个矩阵采用五个基矩阵的线性组合，依次为 `aaᵀ`、`I−aaᵀ`、`abᵀ`、`baᵀ`、`bbᵀ`。绕根轴旋转时矩阵随之旋转。后三项体现构型变化，前两项允许轴向和横向增益不同。小误差和大误差各有 3×5 个系数，共训练 30 个参数，按前述误差权重插值。输出仍通过同一静态伪逆映射到四索。仅在书写时使用完整矩阵，起落笔前后各约 200 ms 平滑切换，移身阶段使用原标量控制器。
+
+训练时位置伴随传回两个观测点，速度伴随只传回鼻尖。矩阵模式每 4 步截断一次反传，PCG 固定 5 步。梯度为近似值，更新需通过前向损失下降检查。该模式的 gains.json 中 fd 是沿初始单位梯度方向的中心差分，cosine 为空。matrix 数组的三个维度依次表示误差端点、P/D/I 和五个基矩阵，fallback 记录回退增益。将 matrix 最后一个维度的后 3 项置零可测量保留轴向与横向增益、关闭构型变化的效果。旧版标量参数和回放命令仍可使用。

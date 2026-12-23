@@ -78,6 +78,25 @@ def pack_contacts(
 
 
 @triton.jit
+def pack_witnesses(
+    rows, control, data, stride, ids, owners, weights, start, capacity, BLOCK: tl.constexpr
+):
+    """Give each analytic corner its own body-local material point."""
+    point = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row, corner = point // 4, point % 4
+    active = point < 4 * capacity
+    slot = tl.load(rows + row, active & (row < tl.load(control + 1)), -1)
+    owner = tl.load(data + corner * stride + slot, slot >= 0, 0.0).to(tl.int32) - 1
+    valid = owner >= 0
+    tl.store(ids + row * 20 + corner, start + point, valid)
+    tl.store(owners + point, tl.where(valid, owner, 0), active)
+    tl.store(weights + 4 * point, 1.0, active)
+    for k in tl.static_range(3):
+        local = tl.load(data + (4 + 3 * corner + k) * stride + slot, valid, 0.0)
+        tl.store(weights + 4 * point + 1 + k, local, active)
+
+
+@triton.jit
 def contact_vjp(rows, control, packets, state, point_adj, reaction, previous, BLOCK: tl.constexpr):
     """Apply -J^T K J to prescribed motion and +J^T K_t J to old positions."""
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)

@@ -63,3 +63,12 @@ def test_pd_pullback_with_sampled_velocity():
     drive = j.kp * u[1:] + j.kd * (u[1:] - u[:-1]) / adj.dt
     (drive * g).sum().backward()
     torch.testing.assert_close(pd.targets(g), u.grad)
+
+
+def test_rigid_pose_drive_conversion():
+    adj = SimpleNamespace(bodies=2, device="cpu", soft=0, dt=0.01, rigid6=True)
+    poses = np.tile([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], (2, 2, 1))
+    poses[1, 0, 3:] = [0.8, 0.6, 0.0, 0.0]
+    pd = SampledDriveAdjoint(adj, [JointModel(0, 1, "prismatic")], poses)
+    # Translation of the child projects onto the parent's world Z axis.
+    torch.testing.assert_close(pd.rows[1, 0, 12:15], torch.tensor([0.0, -0.96, 0.28]))

@@ -2,7 +2,7 @@
 
 Install the optional `adjoint` dependencies in a CUDA PyTorch environment with
 Triton. The existing EnJade PCG kernel uses its native AOT library. Triton
-compiles two packing kernels and one contact pullback on first use. Import the
+compiles the packing kernels and contact pullback on first use. Import the
 module only when requesting gradients.
 
 ## One step
@@ -23,8 +23,12 @@ plate_gradient = grad.target[plate_indices, 2].sum()
 
 Supply loss gradients explicitly. The optional second argument to `vjp` is the
 output velocity gradient. Inputs and outputs use storage order, in rows of
-three floats. Soft vertices come first, followed by four rows per affine body
-(translation, then the three columns of its linear map). The API returns
+three floats. Soft vertices come first, followed by four rows per body
+(translation, then the three columns of its linear map). For a 6D rigid body
+these columns are the committed rotation R, with velocity columns Rdot.
+The angular seed is the sum of R[:,j] × g[:,j] over columns. The 6D solve
+returns translation and a world rotation increment, lifted back to column
+increments via δθ × R[:,j]. The API returns
 gradients for prior position, prior velocity, applied force and prescribed
 target. For a body only the translation row of force corresponds to a force
 input. Targets are for separate prescribed mesh colliders. The operator does
@@ -82,20 +86,23 @@ the eliminated prescribed columns. The computation freezes witnesses,
 contact response, multiplier updates, damping history, line search, and DAT
 branches. It treats the final acceptance as identity. It omits explicit
 material and joint history derivatives, plane history, and parameter gradients.
-It supports mesh FEM and mesh ABD, excluding MPM, analytic primitives and
-six-coordinate bodies. Short PCG solves are approximate and need not be
+This path supports mesh FEM, 6D rigid bodies and 12D affine bodies.
+Analytic contacts reuse per-corner body-local witnesses from contact history.
+The live analytic VJP synchronizes for the contact count. Use reserved
+snapshots on hot paths. Regression coverage includes dynamic sphere pairs,
+rigid rotation and cloth against a moving box. MPM remains unsupported. Short PCG solves are approximate and need not be
 linear in the seed. Check the actual objective against finite differences,
 especially near slip, contact changes, or truncated motion.
 
 See [the sandwich protocol](../experiments/contact/README.md#sandwich-adjoint)
 for the gradient and timing check.
 
-## Sampled affine joint drives
+## Sampled joint drives
 
-For a trajectory of scalar revolute or prismatic joints between affine bodies,
+For a trajectory of scalar revolute or prismatic joints between rigid or affine bodies,
 use `enjade.solver.joint_adjoint.SampledDriveAdjoint`. Pass the live adjoint,
 model joints and recorded physical body poses including the initial pose,
-with shape (T+1, B, 12). Each step uses the drive row evaluated at the
+with shape (T+1, B, 12) for ABD or (T+1, B, 7) for 6D (xyz, wxyz). Each step uses the drive row evaluated at the
 committed pose. Supply all frames in reverse order, adding objective seeds
 before each call.
 
