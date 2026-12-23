@@ -261,6 +261,14 @@ def run_case(case, out, pcg_radius=0, *, fixed_inner=None, joint_io=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--franka-replay", type=Path,
+                        help="Replay saved --franka-adjoint commands and check finger perturbations")
+    parser.add_argument("--franka-adjoint", action="store_true",
+                        help="Check PD joint gradients and optimize the first Franka lift")
+    parser.add_argument("--sandwich-long", action="store_true",
+                        help="Long-horizon plate sensitivities and trajectory optimization with 5-step PCG")
+    parser.add_argument("--sandwich-adjoint", action="store_true",
+                        help="Check press1 and press4 control gradients on fixture world zero")
     parser.add_argument("--joint-io", action="store_true", help="Enable hybrid joint buffers on articulated cases")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--cloth-only", action="store_true")
@@ -300,6 +308,32 @@ def main():
             compare=str(args.compare.resolve()) if args.compare else None,
         ),
     )
+    if args.franka_adjoint or args.franka_replay:
+        if args.franka_adjoint and args.franka_replay:
+            parser.error("Choose one Franka experiment")
+        if (args.sandwich_adjoint or args.sandwich_long or args.compare or args.fixed_inner
+                or args.pcg_radius or args.joint_io or args.cloth_only):
+            parser.error("Use the fixed Franka settings for the adjoint check")
+        from franka_adjoint import measure, replay_check
+
+        if args.franka_replay:
+            replay_check(args.output, fold, args.franka_replay)
+        else:
+            measure(args.output, fold)
+        return
+    if args.sandwich_adjoint or args.sandwich_long:
+        if args.sandwich_adjoint and args.sandwich_long:
+            parser.error("Choose one sandwich experiment")
+        if args.sandwich_long:
+            from sandwich_long import measure
+        else:
+            from sandwich_adjoint import measure
+
+        if args.compare or args.fixed_inner or args.pcg_radius or args.joint_io:
+            parser.error("Use the fixed sandwich settings for the adjoint check")
+        for name in ("press1", "press4"):
+            measure(name, args.output / name, cloth_scene, Targets, FIXTURES)
+        return
     with (args.output / "summary.csv").open("w", newline="") as f:
         writer = None
         for case in data["cases"]:

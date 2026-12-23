@@ -225,3 +225,66 @@ Native FB first grasp uses `run_franka_gpu.py --tilted-fold --first-grasp-only
 Resample the controller in physical time, retain 5×10 and carry joint multipliers
 in full. Scale joint penalties by (reference_dt / dt)². Omitting the flag keeps
 the original model settings.
+
+### Sandwich adjoint
+
+在安装可选依赖 CUDA PyTorch 与 Triton 的环境中运行。此选项只测夹压，沿用
+`press1` 和 `press4` 的第 0 个环境、40 帧输入、完整 VT/EE、15×20 前向和 300 Hz。
+单层只测一个环境，结果不能与 64 环境吞吐量直接比较。
+
+```sh
+.run-env/bin/python -su experiments/contact/throughput.py --sandwich-adjoint --output results/adjoint-new
+```
+
+对比原生轨迹和插入反向后的逐帧位置。末帧对上板施加竖直和水平平移，使用
+±1、3、10 μm 中心差分核对同方向布料平均位置的导数。四帧检查对最后四帧同时
+加相同偏移，求末帧均值。前向时间为预热后 32 帧墙钟均值。反向和预分配记录
+分别给出 CUDA Graph 事件与普通调用计时。首次编译和图捕获不计入。记录分配
+及同步单列。每组的 `run.json` 和 `gradients.json` 保存配置、输入哈希、计时和
+差分结果，根目录 `manifest.json` 保存预编译库的清单哈希。
+
+### Sandwich long horizon
+
+```sh
+.run-env/bin/python -su experiments/contact/throughput.py --sandwich-long --output results/sandwich-long-new
+```
+
+沿用上述夹压设置，保留 40 帧静止输入，再延长 560 帧。下板不动。每帧保存最后一次
+装配和接触信息，反向从零开始做 5 步 PCG。静止夹持与上板水平往返 4 mm 两种场景，
+分别对末帧布料自由顶点平均 X、Z 坐标求导。CSV 以反向时间排列，第 1 行数据对应
+末帧命令和该帧之前的状态。state_gain 为自由顶点状态 (q, dt v) 的梯度范数除以
+末帧种子范数。plate_x/y/z 是对上板整板平移的梯度。directions.json 比较运动场景中
+早期 X 脉冲、末段 X 斜坡对末帧均值的反向导数和两档中心差分。
+
+轨迹优化从静止开始，上板 XY 平移使用两端固定且端点速度为零的 14 段三次 Hermite
+曲线。最小化后 560 帧布料平均 XY 位移到目标曲线的平均平方距离的一半。反向贯穿
+全部 600 帧，在控制点空间按基函数 Gram 矩阵预调节方向。用原生前向确认下降，
+最多更新 16 次，跟踪 RMSE 小于 0.025 mm 时提前结束。optimization.npz 保存目标、
+接受的控制点、夹板与布料轨迹。control.json 和 replay.json 分别记录静止和优化后
+开关记录功能的逐帧位置一致性检查。结果只适用于这两个场景和所测目标。
+
+### Franka 首抓的关节梯度
+
+使用上面的原生倾斜首抓及 SciPy、CUDA PyTorch 和 Triton。运行两个命令分别优化
+和独立回放，输出目录须为新目录。
+
+```sh
+.run-env/bin/python -su experiments/contact/throughput.py --franka-adjoint --output results/grasp-new
+.run-env/bin/python -su experiments/contact/throughput.py --franka-replay results/grasp-new --output results/grasp-check
+```
+
+420 帧、120 Hz、5×10 原生前向，反向每帧复用最后一次装配并从零做 5 步 PCG。
+先保存反馈控制器发出的目标序列，再开环优化。重力补偿和手指预载仍在前向运行。
+对 7 个转动关节和 2 个滑动关节的采样目标求近似梯度，含目标速度差分、关节阻尼历史
+和预载斜坡内部的导数。冻结反馈规划器、重力补偿、摩擦状态切换、约束乘子和 DAT。
+每个候选从完整重建的初态出发，检查未改指令前的顶点位置。这里还
+逐位检查原生首抓和带记录的开环回放，以及优化后开关记录的全部顶点轨迹。
+
+两个独立任务共用首抓的九点布角区域。grip.json 记录手指闭合量更新，第 96–144 帧
+平滑施加两个偏移直至第 420 帧。只接受布角在手掌坐标系相对第 180 帧的均方根滑移
+降低且峰值高度超过 180 mm 的试算。optimization.json 记录机械臂轨迹更新，固定手指，
+以标称腕部雅可比的伪逆构造三条关节轨迹基，按最大梯度分量做坐标下降和回溯。目标为
+第 197–396 帧布角在原轨迹上的正弦平方偏移，峰值 X 加 10 mm、Z 加 20 mm。布角到
+指垫标记的距离须保持在 18 mm 内。两者均按实际前向损失接受更新。输出 grip.npz
+及 optimized.npz 包含采样目标和轨迹。中心差分仅用于核对。独立回放检查各自的轨迹、
+直接组合的指令及夹爪小扰动。单场景局部改善不能作为泛化验证。
