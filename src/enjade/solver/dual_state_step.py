@@ -476,7 +476,10 @@ class DualStateSolve(BindingOwner):
         self.refinement = Refinement(self) if refinement else None
         self.assembly_plan = AssemblyPlan.bind(self, hybrid_dat=hybrid_dat, joint_dat=joint_dat)
 
-    def _state_args(self):
+    def _state_args(self) -> tuple[
+        Argument, Argument, Argument, Argument, Argument, Argument, Argument,
+        Argument, Argument, Argument, Argument, Argument, Argument,
+    ]:
         return (
             self.diagnostic.as_cute(1),
             self.integration.aligned.as_cute(2),
@@ -567,7 +570,7 @@ class DualStateSolve(BindingOwner):
                 integration.velocity.as_cute(2),
                 plane_table.as_cute(2),
             )
-            surface = ()
+            surface: tuple[()] | tuple[Argument, Argument, int] = ()
             if inline:
                 assert bodies.data.points is not None
                 surface = (bodies.data.curve.as_cute(2), bodies.data.points.as_cute(2), threads)
