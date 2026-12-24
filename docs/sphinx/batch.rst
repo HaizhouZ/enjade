@@ -205,7 +205,12 @@ Borrowing contact buffers
 -------------------------
 
 The default world.contact_snapshot() returns a sorted, independent NumPy
-snapshot. The CUDA option returns unsorted, live EnJade tensors with DLPack
+snapshot. For each row, ``position`` is the committed positive-side witness and
+``slip`` is the tangential component of the relative displacement of the same
+material points over the last step. Both are in model length units and omitted
+with ``forces_only=True``. Analytic contact IDs are routing indices and cannot
+be used as contact point positions.
+The CUDA option returns unsorted, live EnJade tensors with DLPack
 and CuTe descriptors. Bind after a completed run and order streams before
 replaying the solver. Treat all views as read-only and reacquire after rebuild.
 

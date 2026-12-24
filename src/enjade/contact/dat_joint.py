@@ -244,7 +244,9 @@ def joint_rows(anchor, trial, all_modes, joint, frames, status, values, bounds):
                     a = sign * motion(ca, ct, cm, cdir, axis, col - 7, point)
                 else:
                     a = -sign * motion(pa, pt, pm, pdir, axis, col, point)
-                # An affine joint row along the full trial segment lies between its endpoint errors.
+                # LOCKED: seven-mode LP endpoint envelope. Preserve both endpoint
+                # errors. Do not tighten, tune, or reopen this policy in solver
+                # investigations without explicit approval. See joint-block-dat.md.
                 limit = max(abs(residual), _joint_tolerance(point))
                 if not slide:
                     trial_error = attachment(ct, cdir, axis, point) - attachment(pt, pdir, axis, point)
@@ -975,30 +977,48 @@ def pack_rigid_rows(local: cute.Tensor, budget: cute.Tensor, count: cute.Tensor,
 
 
 @cute.kernel
-def pack_ordered_rows(local, budget, count, owners, values, rhs, n, keys):
-    # Simplex pivot ties depend on row order. Rank only the live rows by
-    # their unique joint/lane, plane/shape or proxy pair identity.
-    src = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-    if src < count[0]:
-        kind, key = keys[2*src], keys[2*src + 1]
-        row = cutlass.Int32(0)
-        for i in cutlass.range(count[0]):
-            other = keys[2*i]
-            row += cutlass.Int32(other < kind or (other == kind and keys[2*i + 1] < key))
-        _pack_rigid_row(local, budget, count, owners, values, rhs, n, src, row)
+def pack_scalar_rows(local, budget, count, owners, values, rhs, n, keys):
+    """Convert dense ordered rows or signed endpoint pairs to the unit LP."""
+    start = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    for src in cutlass.range(start, count[0], 128 * cute.arch.grid_dim()[0]):
+        if n > 0:
+            # Preserve simplex pivot ties for rigid rows by ranking live keys.
+            kind, key = keys[2*src], keys[2*src + 1]
+            row = cutlass.Int32(0)
+            for i in cutlass.range(count[0]):
+                other = keys[2*i]
+                row += cutlass.Int32(other < kind or (other == kind and keys[2*i + 1] < key))
+            _pack_rigid_row(local, budget, count, owners, values, rhs, n, src, row)
+        else:
+            a, b = local[2 * src], local[2 * src + 1]
+            magnitude = cutlass.Float64(max(1e-30, max(abs(a), abs(b))))
+            _write_scalar_row(count, owners, values, rhs, src, cutlass.Float64(budget[src]) / magnitude,
+                              keys[2 * src], keys[2 * src + 1],
+                              cutlass.Float64(a) / magnitude, cutlass.Float64(b) / magnitude)
 
 
 @cute.jit
 def _pack_rigid_row(local, budget, count, owners, values, rhs, n, src, row):
-    rhs[row] = cutlass.Float64(budget[src])
-    for k in cutlass.range_constexpr(14):
-        values[k * count[0] + row] = cutlass.Float64(0)
-    owners[2 * row], owners[2 * row + 1] = 0, 0
-    slot = cutlass.Int32(0)
+    left, right = cutlass.Int32(0), cutlass.Int32(0)
+    a, b = cutlass.Float64(0), cutlass.Float64(0)
     for j in cutlass.range(n):
         v = local[(src >> 5) * (n * 32) + joint_tile_slot(j, src)]
         if v != 0:
-            base = max(0, j - 6)
-            owners[2 * row + slot] = base
-            values[(7 * slot + j - base) * count[0] + row] = cutlass.Float64(v)
-            slot += 1
+            if a == 0:
+                left, a = j, cutlass.Float64(v)
+            else:
+                right, b = j, cutlass.Float64(v)
+    _write_scalar_row(count, owners, values, rhs, row, cutlass.Float64(budget[src]), left, right, a, b)
+
+
+@cute.jit
+def _write_scalar_row(count, owners, values, rhs, row, bound, left, right, a, b):
+    """Each scalar owner occupies one entry in its seven-wide spatial span."""
+    rhs[row] = bound
+    for h in cutlass.range_constexpr(2):
+        column = left if h == 0 else right
+        value = a if h == 0 else b
+        base = max(0, column - 6)
+        owners[2 * row + h] = base
+        for k in cutlass.range_constexpr(7):
+            values[(7 * h + k) * count[0] + row] = value if k == column - base else cutlass.Float64(0)

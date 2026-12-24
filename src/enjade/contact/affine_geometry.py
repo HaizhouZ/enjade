@@ -35,8 +35,8 @@ def update_support(centers, matrices, radius, half, mesh, b_id, normal, best, be
 
 @cute.jit
 def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
-                      best_normal, best_lower, tolerance):
-    from enjade.contact.geometry import segment_witness
+                      best_normal, best_lower, tolerance, mesh_count=None):
+    from enjade.contact.geometry import segment_witness, segment_triangle, closest_triangle
 
     # Split each affine ball support into a spherical part and a correction.
     # The latter shifts the segment used for the next normal estimate.
@@ -53,8 +53,23 @@ def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
                 center = centers[side, i] + offsets[side, i]
                 span = half[side] * matrices[side, i, 2]
                 start[side, i], end[side, i] = center - span, center + span
-        segment_witness(leading_slice(start, 0), leading_slice(end, 0),
-                        leading_slice(start, 1), leading_slice(end, 1), left, right)
+        a, b = leading_slice(start, 0), leading_slice(end, 0)
+        if cutlass.const_expr(mesh_count is None):
+            segment_witness(a, b, leading_slice(start, 1), leading_slice(end, 1), left, right)
+        else:
+            # Use the original simplex for both the witness and support test.
+            # Near contact the axis difference retains precision lost when
+            # subtracting two almost coincident surface witnesses.
+            p, q, r = leading_slice(mesh, 0), leading_slice(mesh, 1), leading_slice(mesh, 2)
+            if mesh_count == 3:
+                if half[0] > 0:
+                    segment_triangle(a, b, p, q, r, left, right)
+                else:
+                    for k in cutlass.range_constexpr(3):
+                        left[k] = a[k]
+                    closest_triangle(p, q, r, a, right)
+            else:
+                segment_witness(a, b, p, q, left, right)
         for i in cutlass.range_constexpr(3):
             delta[i] = left[i] - right[i]
         length = cute.math.sqrt(dot(delta, delta))
@@ -82,6 +97,8 @@ def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
                 offsets[side, i] = shift - signed * normal[i]
                 endpoints[side, i] = centers[side, i] + axial * matrices[side, i, 2] + shift
         for i in cutlass.range_constexpr(3):
+            if cutlass.const_expr(mesh_count is not None):
+                endpoints[1, i] = right[i]
             delta[i] = endpoints[0, i] - endpoints[1, i]
         upper = cute.math.sqrt(dot(delta, delta))
         done = upper <= tolerance or (best_lower >= 0 and upper - best_lower <= tolerance)
@@ -91,7 +108,7 @@ def _axis_certificate(centers, matrices, radius, half, mesh, b_id, endpoints,
 
 @cute.jit
 def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
-                  feature=None, canonical=None):
+                  feature=None, canonical=None, mesh_support=True):
     from enjade.contact.geometry import closest_triangle, segment_witness, segment_triangle, mesh_simplex, canonical_edge_weights, canonical_mesh_feature
 
     Shapes, Data, Pose, Q = state.shapes, state.data, state.pose, state.positions
@@ -230,7 +247,10 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                 centers, matrices, radius, half, mesh, b_id, endpoints,
                 best_normal, best_lower, 0.25 * tolerance,
             )
-            if certified and trial_lower > tolerance:
+            # A small witness distance alone does not imply overlap. Keep a
+            # strictly positive support certificate above the local FP32
+            # rounding scale, even when the gap is below the iteration tolerance.
+            if certified and trial_lower > 0.25 * tolerance:
                 upper, best_lower, done = trial_upper, trial_lower, cutlass.Boolean(True)
         while iteration < 256 and not done:
             for i in cutlass.range_constexpr(3):
@@ -291,8 +311,14 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None,
                 centers, matrices, radius, half, mesh, b_id, endpoints,
                 best_normal, best_lower, tolerance,
             )
+        if cutlass.const_expr(mesh_support):
+            if not done and b_id < 0:
+                upper, best_lower, done = _axis_certificate(
+                    centers, matrices, radius, half, mesh, b_id, endpoints,
+                    best_normal, best_lower, tolerance, mesh_count,
+                )
         if done:
-            separated = upper > tolerance
+            separated = upper > tolerance or (b_id >= 0 and best_lower > 0.25 * tolerance)
             Result[w, row, 0] = (upper if separated else 0.0)
             Status[w, row, 0], Status[w, row, 1] = (1 if separated else 2), 1
             for k in cutlass.range_constexpr(3):

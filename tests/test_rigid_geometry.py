@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
-from solver_helpers import box, make_scene
+from solver_helpers import box, make_scene, probe_library
 
 from enjade.model.body_model import rotation
 from enjade.model.data import BodyPhase
@@ -11,6 +11,82 @@ from enjade.model.joints import JointModel
 from enjade.model.primitive import Primitive
 from enjade.model.scene import Model, cloth
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
+
+
+@pytest.mark.parametrize("affine", [False, True])
+def test_box_mesh_witnesses(affine):
+    import cuda.bindings.driver as cuda
+    from enjade.common import runtime as gpu
+
+    rotation_body = Rotation.from_rotvec([.3, -.4, .1])
+    frame = rotation_body.as_matrix()
+    position = np.array([.1, -.23, .02])
+    if affine:
+        frame = frame @ np.array([[1.2, .3, 0], [0, .9, .1], [0, 0, .8]])
+        pose = np.r_[position, frame.T.ravel()]
+    else:
+        pose = np.r_[position, np.roll(rotation_body.as_quat(), 1)]
+    offset = np.array([.02, .01, -.005])
+    local = Rotation.from_rotvec([.2, .4, -.3]).as_matrix()
+    axes = frame @ local
+    center = position + frame @ offset
+    extents = np.array([.04, .025, .015])
+    rng = np.random.default_rng(12)
+    # Each triangle lies beyond one of the six faces. Include triangles
+    # extending beyond the other faces to exercise edge and corner witnesses.
+    triangles = rng.uniform(-2, 2, (96, 3, 3))
+    for i, tri in enumerate(triangles):
+        tri[:, i % 3] = (1 if i % 2 else -1) * rng.uniform(1.02, 3, 3)
+    # A micron-scale face gap must still yield a separating plane over the
+    # entire box, including the corners far from the closest mesh vertex.
+    triangles[:2] = [
+        [[.65, .47, 1.0004], [.7, .42, 1.4], [.4, .65, 1.6]],
+        [[-.7, -1.0002, .6], [-.4, -1.2, .45], [-.6, -1.5, .8]],
+    ]
+    # A skew triangle edge passes within microns of a box edge. Subtracting
+    # rounded witnesses can yield a positive distance but a negative support
+    # gap when the resulting normal is projected across the whole box.
+    normal = np.linalg.solve(axes.T, [1., 1., 0.])
+    normal /= np.linalg.norm(normal)
+    for i, angle in enumerate(np.geomspace(1e-4, 1., 24), start=2):
+        point = axes @ (extents * [1., 1., .2]) + normal * 6e-6
+        tangent = axes @ [angle, -angle, 1.] * .005
+        tri = np.array([point - tangent, point + tangent, point + normal * .007])
+        triangles[i] = np.linalg.solve(axes, tri.T).T / extents
+    # Contained face, edge crossing two faces, and face slicing four box edges.
+    penetrating = np.array([
+        [[0, 0, 0], [.5, 0, 0], [0, .5, 0]],
+        [[-2, 0, 0], [2, 0, 0], [2, .5, 0]],
+        [[-5, -5, 0], [5, -5, 0], [0, 5, 0]],
+    ])
+    points = np.concatenate([triangles, penetrating]) * extents @ axes.T + center
+    n = len(points)
+    args = [
+        gpu.tensor(np.tile(pose, (n, 1, 1)).astype(np.float32)),
+        gpu.tensor(np.array([[1, 0, 0, 0]], np.int32)),
+        gpu.tensor(np.r_[offset, local.ravel(), extents][None].astype(np.float32)),
+        gpu.tensor(points.astype(np.float32)),
+        gpu.tensor(np.array([[0, 1, 2]], np.int32)),
+        gpu.zeros((n, 1, 7)), gpu.zeros((n, 1, 2), dtype=gpu.int32), gpu.zeros((n, 1, 3)),
+    ]
+    probe_library()["box_mesh"](
+        *(v.as_cute() for v in args), cuda.CUstream(gpu.current_stream().cuda_stream)
+    )
+    result, status, normals = (v.numpy()[:, 0] for v in args[-3:])
+    assert np.all(status[:len(triangles), 0] == 1)
+    assert np.all(status[len(triangles):, 0] == 2)
+    for tri, row, normal in zip(points[:len(triangles)], result, normals):
+        gap, left, right = row[0], row[1:4], row[4:]
+        assert gap > 0
+        np.testing.assert_allclose(np.linalg.norm(normal), 1, atol=2e-6)
+        np.testing.assert_allclose(left - right, normal * gap, atol=1e-7)
+        assert np.all(np.abs(np.linalg.solve(axes, left - center)) <= extents + 1e-7)
+        bary = np.linalg.lstsq(np.vstack([tri.T, np.ones(3)]), np.r_[right, 1], rcond=None)[0]
+        assert min(bary) >= -1e-5
+        np.testing.assert_allclose(bary @ tri, right, atol=1e-7)
+        # A supporting plane on each object certifies global minimality.
+        lower = center @ normal - extents @ abs(axes.T @ normal) - max(tri @ normal)
+        assert abs(lower - gap) <= 8e-7
 
 
 def scene_model(*, mixed=False):
@@ -209,6 +285,62 @@ def test_rigid_cache_only_keeps_live_geometry():
     sim.step()
 
 
+@pytest.mark.parametrize("affine", [False, True])
+@pytest.mark.parametrize("plane", [False, True])
+def test_contact_witness_and_tangential_work(affine, plane):
+    """Recover both ends of a sliding contact independently from the poses."""
+    bodies = [box(center=(0, 0, .0202 if plane else .5))]
+    if not plane:
+        bodies.append(box(center=(.0402, 0, .5)))
+    for i, body in enumerate(bodies):
+        body.primitives = (Primitive.sphere(.02),)
+        body.collision_faces = np.empty(0, np.int32)
+        body.quaternion = np.array([.8, 0., 0., .6], np.float32)
+        body.velocity[:] = (0, .5, -.1) if plane else ((.1, .5, 0) if i == 0 else (-.1, 0, 0))
+    model = Model.mesh([], bodies=bodies, planes=[(0, 0, 1, 0)] if plane else [])
+    model.contact.friction = .5
+    model.contact.plane_friction = .5
+    cfg = SimulationCfg(dt=1/240, sweeps=5, gravity=(0., 0., 0.),
+                        solver=SolverSettings(affine_bodies=affine))
+    sim = Simulation(model, cfg=cfg)
+    world = sim.worlds[0]
+    previous = world.body_pose.numpy().astype(float)
+    assert sim.capture_run().launch(1).result()["error"] == 0
+    current = world.body_pose.numpy().astype(float)
+    snap = world.contact_snapshot()
+    assert len(snap["lam"]) == 1
+    n = snap["normals"][0]
+    force = snap["lam"][0]
+    fn = force @ n
+    assert fn > 0
+    assert np.linalg.norm(force - fn * n) <= .5 * fn + 1e-6
+    if plane:
+        local = world.plane_history.state.numpy()[0, snap["ids"][0, 0], 4:7][None]
+        owners = [0]
+    else:
+        history = world.contact_history
+        slot = int(history.rows[0].item())
+        data = history.data.numpy()[:, slot]
+        owners = data[16:18].astype(int) - 1
+        local = data[20:26].reshape(2, 3)
+        assert sorted(owners) == [0, 1]
+
+    def points(poses):
+        return np.array([
+            p[:3] + (p[3:].reshape(3, 3).T if affine else rotation(p[3:])) @ x
+            for p, x in zip(poses[owners], local, strict=True)
+        ])
+
+    old, new = points(previous), points(current)
+    if not plane:
+        np.testing.assert_allclose(data[:3], old[0] - old[1], atol=1e-7)
+    delta = snap["weights"][0, :len(local)] @ (new - old)
+    slip = delta - n * (n @ delta)
+    np.testing.assert_allclose(snap["position"][0], new[0], atol=1e-7)
+    np.testing.assert_allclose(snap["slip"][0], slip, atol=1e-7)
+    assert force @ slip < 0
+
+
 def _round_pair(distance):
     bodies = [box(center=(x, 0, 0.5)) for x in (0, distance)]
     for body, name, shape in zip(
@@ -219,6 +351,18 @@ def _round_pair(distance):
         body.primitives = (shape,)
         body.collision_faces = np.empty(0, np.int32)
     return Model.mesh([], bodies=bodies)
+
+
+@pytest.mark.parametrize("unit", ["m", "cm"])
+def test_affine_round_pair_small_positive_gap(unit):
+    # The positive support gap is smaller than the distance solver tolerance.
+    # The first step must keep the separating normal for DAT.
+    model = _round_pair(.125 + 6e-7).to_length_unit(unit)
+    cfg = SimulationCfg(dt=1/240, sweeps=5, gravity=(0., 0., 0.),
+                        solver=SolverSettings(affine_bodies=True))
+    sim = Simulation(model, cfg=cfg)
+    result = sim.capture_run().launch(1).result()
+    assert result["completed"] == 1 and result["error"] == 0
 
 
 def test_initial_penetration_filters_and_units():
@@ -279,6 +423,56 @@ def test_initial_penetration_g1(affine):
                     getattr(record, field).numpy(), getattr(reference.records[0], field).numpy()
                 )
         assert all(w["cache"][0] > 0 for w in batched.execution_report())
+
+
+def test_self_contact_reprices_before_reporting_no_blocker():
+    """The full and compact final LPs must both survive the frame 397 pivot."""
+    cfg = SimulationCfg(dt=1/240, sweeps=5, solver=SolverSettings(
+        inner=10, affine_bodies=True, joint_dat=True,
+        hybrid_dat_coordinates="unit", record_dat_stats=True))
+    model = _filtered_g1(cfg)
+    reference = None
+    for worlds in (1, 8):
+        sim = Simulation(model, cfg=cfg, num_envs=worlds, cache_capacity=4096)
+        assert sim._solvers[0].linesearch is not None
+        run = sim.capture_run(joint_io="position", record=420)
+        status = run.launch(420).result()
+        assert status["completed"] == 420 and status["error"] == 0, status
+        assert sim.dat_report(0)["final_dual"][0] == 0
+        for record in run.records:
+            poses = record.poses.numpy()
+            assert np.isfinite(poses).all()
+            if reference is None:
+                reference = poses.copy()
+            np.testing.assert_array_equal(poses, reference)
+
+
+def test_g1_self_contact_prior_frames():
+    """Validate both analytic witnesses against the preceding committed G1 pose."""
+    cfg = SimulationCfg(dt=.02, sweeps=5, solver=SolverSettings(
+        inner=10, affine_bodies=True, joint_dat=True, hybrid_dat_coordinates="unit"))
+    sim = Simulation(_filtered_g1(cfg), cfg=cfg, cache_capacity=4096)
+    run = sim.capture_run(joint_io="position")
+    world = sim.worlds[0]
+    history = world.contact_history
+    seen = 0
+    for _ in range(128):
+        prev = world.body_pose.numpy().astype(float)
+        assert run.launch(1).result()["error"] == 0
+        slots = history.rows[:int(history.control[1].item())].numpy()
+        slots = slots[slots >= 0]
+        if not len(slots):
+            continue
+        rows = history.data.numpy()[:, slots].T
+        owners = rows[:, 16:18].astype(int) - 1
+        assert (owners >= 0).all()
+        poses = prev[owners]
+        local = rows[:, 20:26].reshape(-1, 2, 3)
+        points = poses[:, :, :3] + np.einsum(
+            "nbi,nbij->nbj", local, poses[:, :, 3:].reshape(-1, 2, 3, 3))
+        np.testing.assert_allclose(rows[:, :3], points[:, 0] - points[:, 1], atol=5e-7, rtol=0)
+        seen += len(rows)
+    assert seen > 0
 
 
 def test_dat_rejection_does_not_add_pcg_error():
@@ -382,10 +576,11 @@ def test_affine_joint_round_pair_impact_and_reset(hybrid, worlds):
 
 @pytest.mark.parametrize("worlds", [2, 8])
 @pytest.mark.parametrize("hz, frames", [(50, 128), (240, 100)])
-def test_joint_dat_g1_self_contact(hz, frames, worlds, monkeypatch):
+@pytest.mark.parametrize("linesearch", [False, True])
+def test_joint_dat_g1_self_contact(hz, frames, worlds, linesearch, monkeypatch):
     from enjade.contact import dat_rows
 
-    settings = SolverSettings(affine_bodies=True, joint_dat=True, inner=10,
+    settings = SolverSettings(affine_bodies=True, joint_dat=True, inner=10, linesearch=linesearch,
                               hybrid_dat_coordinates="unit", record_dat_stats=True)
     cfg = SimulationCfg(dt=1/hz, sweeps=5, solver=settings)
     model = _filtered_g1(cfg)
@@ -406,6 +601,7 @@ def test_joint_dat_g1_self_contact(hz, frames, worlds, monkeypatch):
         ref = single.capture_run(joint_io="position", record=frames)
     assert bound
     batch = Simulation(model, cfg=cfg, num_envs=worlds, cache_capacity=4096)
+    assert (batch._solvers[0].linesearch is not None) == linesearch
     assert batch._solvers[0].dat.schedule.flat_pairs == (worlds == 8)
     run = batch.capture_run(joint_io="position", record=frames)
     for replay in (ref, run):

@@ -381,6 +381,7 @@ def load_urdf(
                 length_scale=length_scale,
                 kd=s.kd,
                 name=name,
+                initial_angle=s.q if s.kind == JointKind.REVOLUTE else None,
             )
         )
     return RobotModel(

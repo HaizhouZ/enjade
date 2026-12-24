@@ -1049,6 +1049,11 @@ def concurrent_worlds():
         _concurrent.reset(token)
 
 
+def is_concurrent_capture() -> bool:
+    """Whether independent worlds are being captured for concurrent replay."""
+    return _concurrent.get() and is_current_stream_capturing()
+
+
 def by_contact_count(status, bind, maximum, *, rows_per_block=128, other=None, grid=None):
     """Bind the mesh grid for grid-stride work or dispatch by live row count."""
     if grid:
@@ -1076,7 +1081,7 @@ def by_contact_count(status, bind, maximum, *, rows_per_block=128, other=None, g
 
     def launch():
         # A lone stream cannot hide a graph branch when no other world can use the freed SMs.
-        if not _concurrent.get() or not is_current_stream_capturing():
+        if not is_concurrent_capture():
             return calls[-1]()
         graph_switch(branch, prepare, calls)
 

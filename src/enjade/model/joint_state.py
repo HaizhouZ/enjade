@@ -125,12 +125,36 @@ class JointAlgo:
             self._call_state(JointPhase.INITIALIZE, diagnostic)
             if diagnostic.numpy().any():
                 raise ValueError("Singular affine joint frame")
+        self._restore_initial_turns(model_worlds)
         for wi, w in enumerate(model_worlds):
             w.joint_control = self.data.control[wi]
             w.joint_state = self.data.values[wi]
             w.joint_multiplier = self.data.multiplier[wi]
             w.joint_error = self.data.error[wi]
             w.joints_attached = True
+
+    def _restore_initial_turns(self, worlds):
+        # Both pose kernels return atan2 in [-pi, pi]. Choose the equivalent
+        # angle nearest the URDF coordinate before capturing the reset state.
+        # Old snapshots without a reference retain their principal angle.
+        references = [
+            (wi, ji, j.initial_angle)
+            for wi, world in enumerate(worlds)
+            for ji, j in enumerate(world.model.joints)
+            if j.initial_angle is not None and j.initial_angle != 0
+        ]
+        if not references:
+            return
+        values = self.data.values.numpy()
+        changed = False
+        for wi, ji, reference in references:
+            angle = float(values[wi, ji, 0])
+            turns = round((reference - angle) / (2 * np.pi))
+            if turns:
+                values[wi, ji, :2] = angle + turns * (2 * np.pi)
+                changed = True
+        if changed:
+            self.data.values.copy_(values)
 
     def initialize(self, raw_frames):
         metadata = gpu.zeros(1, dtype=gpu.int32)

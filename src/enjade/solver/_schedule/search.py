@@ -23,7 +23,9 @@ def _metadata(t, layout):
         offset = layout[key]
         return layout[offset : offset + count]
 
-    prescribed = (part(Field.particle_flags, nv) & 2) != 0
+    flags = part(Field.particle_flags, nv)
+    prescribed = (flags & 2) != 0
+    groups = flags >> 2
     masked = (
         part(Field.collision_vertex_mask, nv) != 0
         if layout[Field.collision_vertex_mask]
@@ -58,6 +60,8 @@ def _metadata(t, layout):
 
     def items(v):
         f = masked[v].all(1).astype("i") + 2 * prescribed[v].all(1)
+        group = groups[v[:, 0]]
+        f |= np.where((groups[v] == group[:, None]).all(1), group << 2, 0)
         return np.column_stack((np.pad(v, ((0, 0), (0, 3 - v.shape[1]))), f))
 
     m = items(ids)

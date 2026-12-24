@@ -6,6 +6,26 @@ import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
 from enjade.contact.contact_area import _normal_compliance
+from enjade.contact.geometry import pair_distance
+from enjade.contact.views import ShapeStateData
+
+
+@cute.kernel
+def _box_probe(pose: cute.Tensor, shapes: cute.Tensor, data: cute.Tensor,
+               points: cute.Tensor, faces: cute.Tensor, result: cute.Tensor,
+               status: cute.Tensor, normal: cute.Tensor):
+    w = cute.arch.block_idx()[0]
+    if cute.arch.thread_idx()[0] == 0:
+        state = ShapeStateData(pose, shapes, data, points, faces)
+        pair_distance(state, result, status, w, 0, 0, -1, normal)
+
+
+@cute.jit
+def box_probe(pose: cute.Tensor, shapes: cute.Tensor, data: cute.Tensor,
+              points: cute.Tensor, faces: cute.Tensor, result: cute.Tensor,
+              status: cute.Tensor, normal: cute.Tensor, stream: cuda.CUstream):
+    _box_probe(pose, shapes, data, points, faces, result, status, normal).launch(
+        grid=[cute.size(pose, mode=[0]), 1, 1], block=[32, 1, 1], stream=stream)
 
 
 @cute.kernel
@@ -81,6 +101,11 @@ if __name__ == "__main__":
     dest = Path(sys.argv[1])
     dest.mkdir(parents=True, exist_ok=True)
     i, f = cutlass.Int32, cutlass.Float32
+    geometry = [tensor(t, n) for t, n in (
+        (f, 3), (i, 2), (f, 2), (f, 3), (i, 2), (f, 3), (i, 3), (f, 3)
+    )]
+    cute.compile(box_probe, *geometry, cute.runtime.make_fake_stream(),
+                 options=f"--gpu-arch {sys.argv[2]} --opt-level 2").export_to_c(str(dest), "box_mesh")
     args = [tensor(t, n) for t, n in ((i, 2), (f, 2), (f, 3), (f, 4), (f, 3), (i, 2), (f, 2), (f, 2))]
     for dofs in (0, 6, 12):
         cute.compile(_launch_probe, dofs, *args, cute.runtime.make_fake_stream(),

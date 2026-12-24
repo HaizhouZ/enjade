@@ -17,6 +17,10 @@ struct Node {
 struct Item {
   int a, b, c, flags;
 };
+__host__ __device__ inline bool eligible_flags(int x, int y) {
+  const int group = x >> 2;
+  return (x & y & 1) && !(x & y & 2) && (!group || group != (y >> 2));
+}
 struct Query {
   int id, own;
 };
@@ -82,7 +86,7 @@ extern "C" int vertex_schedule_prepare(const Node* nodes, const Item* items, con
       i = hit ? i + 1 : b.skip;
       if (!hit || b.prim < 0) continue;
       auto y = items[b.prim];
-      if (!(y.flags & 1) || (x.flags & y.flags & 2) || x.a == y.a || x.a == y.b) continue;
+      if (!eligible_flags(x.flags, y.flags) || x.a == y.a || x.a == y.b) continue;
       if (ee ? (x.b == y.a || x.b == y.b) : (x.a == y.c)) continue;
       if (np >= capacity) return -1;
       pairs[np++] = {a.id, a.own, b.prim, b.node};

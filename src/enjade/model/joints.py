@@ -46,6 +46,8 @@ class JointModel:
     effort: float = 0.0
     collide_connected: bool = False
     name: str = "joint"
+    # Select the initial turn of a revolute joint independently of its drive.
+    initial_angle: float | None = None
 
     def __post_init__(self):
         if int(self.parent) != self.parent or int(self.child) != self.child:
@@ -67,6 +69,10 @@ class JointModel:
         self.validate()
 
     def validate(self, bodies=None):
+        if self.initial_angle is not None and (
+            self.kind != JointKind.REVOLUTE or not np.isfinite(self.initial_angle)
+        ):
+            raise ValueError("An initial angle requires a finite revolute coordinate")
         if (
             self.kind not in KINDS
             or self.parent < -1

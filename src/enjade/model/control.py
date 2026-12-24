@@ -189,7 +189,7 @@ def _joint_transform(target, joint_frames, w, joint, parent, child, kind, angle,
     )
     for k in cutlass.range_constexpr(4):
         parent_q[k] = cutlass.Float32(k == 0)
-        if parent >= 0:
+        if parent >= 0 and cute.size(target, mode=[2]) == 7:
             parent_q[k] = target[w, parent, 3 + k]
         temporary[k] = cutlass.Float32(
             (joint_frames)[w, joint, 0, 3 + k]
@@ -213,8 +213,28 @@ def _joint_transform(target, joint_frames, w, joint, parent, child, kind, angle,
     )
     for k in cutlass.range_constexpr(4):
         child_q[k] /= norm
-        target[w, child, 3 + k] = cutlass.Float32(child_q[k])
     quaternion_matrix(child_q, child_r)
+    if cute.size(target, mode=[2]) == 12:
+        # The joint frames above are parent-local for ABD. Compose with
+        # the full parent map, preserving shear and stretch along the chain.
+        if parent >= 0:
+            pose_matrix(target, w, parent, parent_r)
+            for j in cutlass.range_constexpr(3):
+                for k in cutlass.range_constexpr(3):
+                    temporary[k] = frame_r[k, j]
+                    inverse[k] = child_r[k, j]
+                for k in cutlass.range_constexpr(3):
+                    frame_r[k, j] = 0.0
+                    child_r[k, j] = 0.0
+                    for a in cutlass.range_constexpr(3):
+                        frame_r[k, j] += parent_r[k, a] * temporary[a]
+                        child_r[k, j] += parent_r[k, a] * inverse[a]
+        for j in cutlass.range_constexpr(3):
+            for k in cutlass.range_constexpr(3):
+                target[w, child, 3 + 3 * j + k] = child_r[k, j]
+    else:
+        for k in cutlass.range_constexpr(4):
+            target[w, child, 3 + k] = cutlass.Float32(child_q[k])
     for k in cutlass.range_constexpr(3):
         value = cutlass.Float32(0)
         if parent >= 0:

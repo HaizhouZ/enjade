@@ -281,7 +281,7 @@ class DeviceRunAlgo(BindingOwner):
                for owner in sim._solvers):
             raise ValueError("Live budget edits require the standard mesh solver")
         options = replace(sim._bound_options, inner=inner)
-        settings = {w: world_settings(w.model, options) for w in sim.worlds}
+        settings = {w: world_settings(w, options) for w in sim.worlds}
         pcgs = [owner.pcg for owner in sim._solvers]
         with sim._edit_bindings(sim._execution, *pcgs):
             sim.sweeps = outer

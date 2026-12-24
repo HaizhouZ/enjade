@@ -114,6 +114,7 @@ class RigidBodySystemAlgo:
         for index, world in enumerate(self.world_models):
             world.body_dofs = self.body_dofs
             world.body_pose = self.data.committed[index]
+            world.body_prior = self.data.prior[index]
             world._bind_body_target(self.data.target[index])
             world.body_trial = self.data.trial[index]
             world.body_anchor = self.data.anchor[index]

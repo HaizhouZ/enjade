@@ -1719,7 +1719,7 @@ def _write_solution(q, x, j, loss, error):
 
 @cute.kernel
 def simplex(q, w, c, x: cute.Tensor, mapping: cute.Tensor, masks: cute.Tensor,
-            backing: cute.Tensor, direct: cutlass.Constexpr, compact: cutlass.Constexpr):
+            backing: cute.Tensor, compact: cutlass.Constexpr):
     # Each 160-byte packet holds scale, count, 14 coefficients and 14 local IDs.
     packets = w.packets.iterator
     packet_scale = cute.make_tensor(packets, cute.make_layout((2, Groups), stride=(Groups * 20, 20)))
@@ -1935,9 +1935,9 @@ def simplex(q, w, c, x: cute.Tensor, mapping: cute.Tensor, masks: cute.Tensor,
                                 control[1] += 1
                     cute.arch.sync_threads()
                     if smallest[1] == INT_MAX:
-                        # The direct solver reconstructs the basic solution once
-                        # before reporting that no blocking row exists.
-                        if direct and not repriced:
+                        # Reconstruct and reprice once on every path. Accumulated
+                        # loss can select a spurious entering row with no blocker.
+                        if not repriced:
                             for a in cutlass.range(t, active_count, Width):
                                 row_id = basis[a]
                                 bound = cutlass.Float64(0)
@@ -2975,13 +2975,13 @@ def dat_solve_prepared(q, w, mapping, x, c, masks, backing, coefficient_words,
 
 @cute.jit
 def price_rigid(q, w, c, x, mapping, masks, backing, stream):
-    simplex(q, w, c, x, mapping, masks, backing, False, True).launch(
+    simplex(q, w, c, x, mapping, masks, backing, True).launch(
         grid=[1, 1, 1], block=[Width, 1, 1], stream=stream)
 
 
 @cute.jit
 def price_grid(q, w, c, x, mapping, masks, backing, cache, blocks: cutlass.Int32, stream):
-    simplex(q, w, c, x, mapping, masks, backing, cache is None, False).launch(
+    simplex(q, w, c, x, mapping, masks, backing, False).launch(
         grid=[blocks, 1, 1], block=[Width, 1, 1], cooperative=True, stream=stream)
 
 

@@ -14,7 +14,7 @@ dependencies = ["numpy>=1.23.5", "nvidia-cutlass-dsl==4.6.1", "cuda-bindings>=13
 [project.optional-dependencies]
 build-kernels = ["nvidia-cutlass-dsl==4.6.1"]
 profiling = ["nvidia-nvtx>=12"]
-viewer = ["viser>=1.0,<2", "scipy>=1.10"]
+viewer = ["viser>=1.1,<2", "scipy>=1.10"]
 diagnostics = ["scipy>=1.10"]
 test = ["scipy>=1.10", "pytest>=8"]
 dev = ["build>=1", "ruff>=0.9"]

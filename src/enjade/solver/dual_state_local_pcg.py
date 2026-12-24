@@ -241,15 +241,19 @@ def _joint_anchor(
             if at == 0:
                 rows[w] = 0
     cute.arch.sync_threads()
-    # Pure rigid models have no soft prefix, so point p owns vertex p.
-    for p in cutlass.range(lane, cute.size(body_transition_data_points, mode=[0]), 128):
-        phase = SurfacePhase.ANCHOR if publish else SurfacePhase.CURVE
-        _surface_point(phase, 12, p, w, body_transition_data_points,
-                       body_transition_data_anchor, body_transition_data_motion,
-                       body_transition_data_curve, integration_integers, integration_positions,
-                       integration_displacement, integration_aligned, integration_scalars,
-                       integration_anchor)
-        update_point(TransitionPhase.ANCHOR_BIND.value, p, w, diagnostic, integration_aligned,
+    # Soft vertices precede rigid surface slots. Each lane writes its own
+    # anchor after the body coordinate update, including on partial tiles.
+    vertices = cute.size(integration_positions, mode=[1])
+    soft = vertices - cute.size(body_transition_data_points, mode=[0])
+    for v in cutlass.range(lane, vertices, 128):
+        if v >= soft:
+            phase = SurfacePhase.ANCHOR if publish else SurfacePhase.CURVE
+            _surface_point(phase, 12, v - soft, w, body_transition_data_points,
+                           body_transition_data_anchor, body_transition_data_motion,
+                           body_transition_data_curve, integration_integers, integration_positions,
+                           integration_displacement, integration_aligned, integration_scalars,
+                           integration_anchor)
+        update_point(TransitionPhase.ANCHOR_BIND.value, v, w, diagnostic, integration_aligned,
                      integration_anchor, integration_displacement, integration_factors,
                      integration_integers, integration_positions, integration_scalars,
                      integration_status, integration_target, integration_trial,

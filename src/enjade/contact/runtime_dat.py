@@ -346,7 +346,8 @@ class SearchPagesAlgo(_SearchKernels):
             blocks = min(blocks, (w.cap + 31) // 32)
             return tuple(
                 detection._bind(
-                    "scan_geometry", (kind, w.model.analytic_collision), detection.predict,
+                    "scan_geometry", (kind, w.model.analytic_collision, kind == 0 and w.model.has_analytic_mesh_pairs),
+                    detection.predict,
                     2 if detection.schedule.flat_pairs else int(w.contact_cache is not None), blocks, refresh=True
                 )
                 for kind in scan_kinds

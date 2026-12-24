@@ -8,9 +8,15 @@ simulation.
 >>> from enjade import SimulationCfg
 >>> cfg = SimulationCfg(dt=1/120, sweeps=5)
 >>> cfg.solver.inner = 10
->>> cfg.solver.linesearch = True
+>>> cfg.solver.linesearch
+True
 >>> cfg.solver.inner
 10
+
+Trial line search defaults to on. Use ``cfg.solver.linesearch = False``
+to disable it. Unsupported configurations such as MPM, reference-area
+soft contact and some 6D rigid models issue a warning and run without it.
+Check ``sim.effective_pcg_options`` for the settings applied to each world.
 
 For mesh contacts, the default ``"endpoint"`` search accepts the largest
 candidate step that passes the Armijo test. To compare the work along each

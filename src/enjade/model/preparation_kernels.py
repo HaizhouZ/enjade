@@ -18,7 +18,7 @@ def _components(TriIndices: cute.Tensor, Parent: cute.Tensor):
     for _lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
         triangle = _block * 128 + _lane
         if triangle < cute.size(TriIndices, mode=[0]):
-            for corner in cutlass.range_constexpr(1, 3):
+            for corner in cutlass.range(1, cute.size(TriIndices, mode=[1])):
                 a = cutlass.Int32(TriIndices[triangle, 0])
                 b = cutlass.Int32(TriIndices[triangle, corner]
                 )
@@ -176,6 +176,26 @@ def _incidence_offsets(
         vertex = cutlass.Int32(Rows[index])
         if vertex >= 0:
             cute.arch.atomic_add(Offsets.iterator + (vertex + 1) * cute.get(Offsets.stride, mode=[0]), cutlass.Int32(1))
+
+
+@cute.kernel
+def _tag_components(parent, flags):
+    vertex = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if vertex < cute.size(parent, mode=[0]):
+        root = cutlass.Int32(vertex)
+        while parent[root] != root:
+            root = parent[root]
+        # Runtime only. Leave the free and prescribed flags unchanged.
+        flags[vertex] = (flags[vertex] & 3) | ((root + 1) << 2)
+
+
+@variants(())
+@cute.jit
+def tag_components(parent: cute.Tensor, flags: cute.Tensor, stream: cuda.CUstream):
+    _tag_components(parent, flags).launch(
+        grid=[cute.ceil_div(cute.size(parent, mode=[0]), 128), 1, 1],
+        block=[128, 1, 1], stream=stream,
+    )
 
 
 @cute.kernel
@@ -1698,6 +1718,7 @@ def grid(
 # One entry per operation; choices remain on the function's variants declaration.
 _AOT_ENTRIES = (
     (components, (("int32", 2), ("int32", 1))),
+    (tag_components, (("int32", 1), ("int32", 1))),
     (contact_area_initial, (("float32", 1), ("int32", 1), ("int32", 1), ("int32", 1), ("int32", 1), ("float32", 1), ("int32", 1), ("int32", 1), cutlass.Int32, cutlass.Float32)),
     (plate_bending_kernel, (("int32", 2), ("float32", 1), ("int32", 2), ("float32", 1), ("float32", 2), ("int32", 1), ("int32", 1), cutlass.Float32, cutlass.Float32)),
     (scale, (("float32", 1), cutlass.Float32)),

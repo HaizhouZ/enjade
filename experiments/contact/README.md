@@ -26,7 +26,7 @@
 
 `--build` 在已配置的 `build/cmake` 上先增量编译。默认输出在 `results/benchmark-时间-随机后缀`。总表 `summary.csv` 含总环境帧率、计时口径、轨迹和诊断摘要。对照时 `change_pct` 以指定目录为基准，`matches` 检查所有轨迹数组和求解记录。发现差异后会保留结果，列出变化项并以非零状态退出。默认列出全部吞吐下降项，按降幅排序。`--max-regression 3` 会在任意一项吞吐下降超过 3% 时返回非零状态。阈值由调用者指定，单次超限应同卡复测。原始 17 项的历史对照在 `mesh/summary.csv`。`--suite mesh --compare` 也接受原 `throughput.py` 生成的完整目录。比较时保持同一张卡和相近的外部负载。
 
-G1 使用[固定自由跌落模型](fixtures/throughput/g1.npz)。每步 20 毫秒，FB、Hybrid DAT、解析运动界限，5×10 双早停，关闭线搜索。CUDA 事件计时包含记录，不含场景构建、图捕获和主机校验。逐环境检查初态及 100 帧的顶点位置、刚体姿态和迭代计数与单环境一致，只存第一份轨迹。末轮 DAT 记录取第一个环境。
+G1 使用[固定自由跌落模型](fixtures/throughput/g1.npz)。每步 20 毫秒，FB、Hybrid DAT、解析运动界限，5×10 双早停，默认开启线搜索。使用 `./benchmark --suite g1 --no-g1-linesearch` 可复现关闭线搜索的对照。CUDA 事件计时包含记录，不含场景构建、图捕获和主机校验。逐环境检查初态及 100 帧的顶点位置、刚体姿态和迭代计数与单环境一致，只存第一份轨迹。末轮 DAT 记录取第一个环境。
 
 | G1 窗口 | 环境数 | 计时区间 |
 | --- | ---: | --- |
@@ -221,7 +221,7 @@ Production impact throughput uses shared_scenes.py with --production-impact MODE
 
 For G1, add `--inner-rtol 1e-4 --outer-speed .01` to enable RF-PCG and Newton
 early exits. Without these flags both budgets stay fixed. Compare identical
-models and settings, including `--impact-no-linesearch` for the drop benchmark.
+models and settings. Use `--impact-no-linesearch` only to reproduce the disabled control.
 Check every world in `status.json` before using timings. `execution.json` reports
 per-world calls, updates and early exits. RF-PCG counts exclude the history seed.
 
@@ -246,3 +246,47 @@ Native FB first grasp uses `run_franka_gpu.py --tilted-fold --first-grasp-only
 Resample the controller in physical time, retain 5×10 and carry joint multipliers
 in full. Scale joint penalties by (reference_dt / dt)². Omitting the flag keeps
 the original model settings.
+
+### Wuji 混合几何高接触回放
+
+下面的命令使用 UniLab 已准备好的手和四面体球，按关节名称驱动，保留模型中的增益。
+490 步依次包含下压、屈指、抬手和松开。计时和接触统计分开执行。
+
+```sh
+python experiments/contact/maximal_scalar/shared_scenes.py wuji \
+  --production-impact ../UniLab/cache/enjade/wuji.npz --worlds 8 \
+  --outer 8 --inner 5 --wuji-squeeze-mm 28 --wuji-hybrid --wuji-audit \
+  --output results/wuji-mixed-28
+```
+
+共享边回归使用同一个启用球面自碰撞的四面体模型。将上面命令中的
+`--wuji-squeeze-mm 28` 替换为
+`--wuji-squeeze-mm 30 --wuji-distal-only --wuji-cache-capacity 65536 --check-replicas`。
+相邻三角面可能同时报告同一条边。各环境必须在全部 490 帧内逐元素得到相同的
+顶点位置和刚体位姿，否则命令失败。该检查仅保存首个环境的轨迹，保留所有环境的统计。
+用两个独立输出目录复跑，比较两份 `trajectory.npz` 中的 `q` 和 `pose` 数组。
+
+先将上面的 `--wuji-squeeze-mm 28` 换成 `--wuji-hold`，使用单独的输出目录做静置检查。
+全部关节保持初始目标，球自由运动。490 步内任一环境质心水平位移超过 0.1 mm 会报错。
+同时检查 `wuji_trace.csv` 中的 `hand_ball` 全程为零。
+要单独检查掌心接触引起的运动，在 `--wuji-squeeze-mm 30` 后添加
+`--wuji-lift-only`，保持所有手指的关节目标不变，只驱动垂直滑台。
+用 `--wuji-squeeze-mm 27` 作短行程对照，检查实际是否接触。
+计时轨迹和重置审计是两次运行，应在各自的轨迹内分析速度和接触时序。
+
+使用新的输出目录分别测试 26、28 和 30 毫米。省略 `--wuji-hybrid`
+和 `--wuji-audit` 可测试普通 Joint DAT。`commands.npz` 保存原始控制目标，
+`wuji.json` 逐环境报告离地高度、停滞和体积统计。四面体翻转只记录。
+`contact_rows.csv` 来自计时后重置回放的第一个环境，逐帧统计载荷非零的手球接触数和终轮 LP 行数。
+该压力测试不评估策略抓取成功率。
+额外使用 `--wuji-distal-only` 可以保持近端关节初始角，仅弯曲远端关节。
+该工况与全指屈曲分别记录，避免仅以关节 LP 行数推断手球载荷。
+远端屈指的高接触回放建议新旧版本同时设置 `--wuji-cache-capacity 65536`。
+默认 32768 行搜索缓存可能溢出（错误码 5）。实际容量写入 `run.json`，
+出现溢出的回放不能用来计算全程吞吐。
+
+`--wuji-audit` 还会在计时外输出 `wuji_trace.csv`，每行来自同一次重置回放的同一帧。
+区分搜索缓存、DAT 候选、受力接触和终轮 LP 行。球体自身的候选按顶点与三角形、
+边与边分别规范化后检查重复。位移和球体尺寸使用毫米，球心为软顶点坐标均值。
+`search_max_mm` 是该帧结束时保留的搜索运动量，不能当作整帧实际位移。
+压力脚本可能把球挤出手掌，需结合球心轨迹判断工况是否有效。

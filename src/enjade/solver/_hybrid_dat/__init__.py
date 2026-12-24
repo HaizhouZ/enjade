@@ -11,7 +11,7 @@ def model_metadata(model):
                 joints=[j.to_dict() for j in model.joints])
 
 
-def bind_local_jacobi(j, model):
+def bind_local_jacobi(j, model, *, terminal=False):
     import cutlass
     from enjade.aot.dispatch import programs
     from enjade.common import runtime as gpu
@@ -20,7 +20,8 @@ def bind_local_jacobi(j, model):
     j.local_desc = gpu.tensor(np.asarray(desc, dtype=np.int32).reshape(-1))
     j.local_frames = gpu.tensor(np.asarray(frames, dtype=np.float64))
     kernel = programs().solver._hybrid_dat.local_jacobi.append_scalar
-    sizes = tuple(map(cutlass.Int32, (j.row_shape[1], len(desc), j.row_shape[-1])))
+    endpoints = (2 if terminal else 1) if j.mixed else 0
+    sizes = tuple(map(cutlass.Int32, (j.row_shape[1], len(desc), j.row_shape[-1], endpoints)))
     desc_view, frames_view, columns = (
         t.view(-1).as_cute(0) for t in (j.local_desc, j.local_frames, j._body_columns)
     )
@@ -48,10 +49,14 @@ def bind_local_jacobi(j, model):
 
 def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt=False, joint_solver="maximal_jacobi", scalar_final=False, cloth_final_lp="scalar", motion_bounds=False):
     if model.analytic_collision:
+        if solver.joint_acceptance is None:
+            raise ValueError("Analytic Hybrid DAT requires Joint DAT")
+        if solver.joint_acceptance.mixed and cloth_final_lp != "scalar":
+            raise ValueError("Mixed Hybrid DAT requires scalar point fractions")
         if joint_solver == "primal_simplex_jacobi":
             raise ValueError("Primal joint baseline requires mesh contacts")
         if coordinates != "unit" or final_ubt or jacobi_sweeps:
-            raise ValueError("Analytic rigid Hybrid DAT supports unit weights and dat_max_passes")
+            raise ValueError("Analytic Hybrid DAT supports unit weights and dat_max_passes")
         return _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, motion_bounds)
     if motion_bounds:
         raise ValueError("Primitive motion bounds require analytic collisions")
@@ -119,17 +124,17 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
     from copy import copy
     from enjade.common import runtime as gpu
     import cutlass
-    from enjade.contact.dat_joint import bind_program, pack_ordered_rows
+    from enjade.contact.dat_joint import bind_program, pack_scalar_rows
     from enjade.contact.dat_rows import bind_admission
     from .bounded_admission import direct_passes
 
     j = solver.joint_acceptance
     worlds, n, capacity = j.row_shape
-    if worlds != 1 or j.soft_count:
-        raise ValueError("Analytic hybrid requires one rigid world")
+    if worlds != 1:
+        raise ValueError("Analytic Hybrid DAT requires one world per solver")
     # Full-shape support rows bound a common motion fraction per body.
     # Preserve this parameterization in the coupled final Joint DAT LP.
-    if (not j.round_pairs and not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
+    if (not j.mixed and not j.round_pairs and not scalar_final and len(model.planes) == 1 and np.array_equal(model.planes[0], [0, 0, 1, 0])
             and all(b.mode == "dynamic" for b in model.bodies)
             and all(edge.parent >= 0 for edge in model.joints)):
         from .analytic import bind_spatial
@@ -138,31 +143,38 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
         return lambda: dict(report(), hybrid_joint_solver=joint_solver, joint_columns=width)
     if motion_bounds and not j.round_pairs:
         raise ValueError("Primitive motion bounds require floating bodies on a horizontal ground plane")
-    append, = bind_local_jacobi(j, model)
-    bind_kernel = bind_program
-    owners = gpu.empty(2 * capacity, dtype="int32")
-    values = gpu.empty(14 * capacity, dtype="float64")
-    rhs = gpu.empty(capacity, dtype="float64")
+    append, = bind_local_jacobi(j, model, terminal=True)
+    ns = j.soft_count
+    sparse = j.mixed and capacity >= 1 << 18
+    owners = gpu.empty(2 * capacity, dtype="int32", sparse=sparse)
+    values = gpu.empty(14 * capacity, dtype="float64", sparse=sparse)
+    rhs = gpu.empty(capacity, dtype="float64", sparse=sparse)
     # Each LP row references two seven-wide spans. Pad short vectors with
     # zero upper bounds and zero objective weights, never extra motion.
-    padded = max(7, n)
+    padded = max(7, n + ns)
     source = gpu.zeros(2 * padded + 9)
-    source[:n].fill_(1.)
-    source[padded + 9:padded + 9 + n].fill_(1.)
+    source[:n + ns].fill_(1.)
+    source[padded + 9:padded + 9 + n + ns].fill_(1.)
     unit = j.JointPrevious.view(-1) if n == padded else gpu.zeros(padded)
-    pack = bind_kernel(
-        pack_ordered_rows, j.Local, j.Budget, j.Rows, owners, values, rhs,
-        cutlass.Int32(n), j.SoftId, blocks=(capacity + 127) // 128,
-    )
+    blocks = (capacity + 127) // 128
+    # Zero dense columns selects signed endpoints already in LP order.
+    pack = bind_program(pack_scalar_rows, j.Soft if j.mixed else j.Local,
+                        j.Bound if j.mixed else j.Budget, j.Rows, owners, values, rhs,
+                        cutlass.Int32(0 if j.mixed else n), j.SoftId, blocks=min(128, blocks))
     device, solve = bind_admission(owners, values, rhs, j.Rows, source, unit,
-                                   j.integration.status, 8e-7, bind_kernel, ordered_rigid=True)
+                                   j.integration.status, 8e-7, bind_program, ordered_rigid=not j.mixed)
     final = copy(solver)
     final.joint_acceptance = copy(j)
+    final.joint_acceptance.terminal = True
 
     def coupled():
         append()
         pack()
+        if ns:
+            source[n:n + ns].copy_(j.iteration.Caps[0, :ns])
         solve()
+        if ns:
+            j.integration.factors[0, :ns].copy_(unit[n:n + ns])
         if n < unit.numel():
             j.JointPrevious.view(-1).copy_(unit[:n])
 
@@ -173,7 +185,9 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
     def report():
         result = dict(hybrid_joint_solver=joint_solver, joint_columns=width,
                       intermediate_block_jacobi_sweeps=j.rounds, lp_coordinates="unit",
-                      final_columns=n)
+                      final_columns=n + ns)
+        if j.mixed:
+            result["final_motion"] = "body_and_point_fraction" if ns else "body_fraction"
         if j.round_pairs:
             result["primitive_pair_rows"] = True
             result["final_motion"] = "body_fraction"

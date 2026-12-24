@@ -1,6 +1,14 @@
 # Trial Line Search Production Interface
 
-Enabled via `Simulation(..., cfg=SimulationCfg(solver=SolverSettings(linesearch=True)))` (off by default). Unified `TrialLineSearch` runs after PCG and before publishing trial or contact history, scaling the PCG displacement once after selection without modifying force laws, DAT, RF history, or iteration budgets.
+Trial line search is on by default. Set `SolverSettings(linesearch=False)` to disable it. For unsupported configurations (MPM, soft reference-area contact and unsupported 6D rigid scenes), binding warns and disables search for that world. Inspect `sim.effective_pcg_options` for the resolved settings. Direct cloth training requires an explicit opt-out.
+
+Unified `TrialLineSearch` runs after PCG and before publishing trial or contact history, scaling the PCG displacement once after selection without modifying force laws, DAT, RF history, or iteration budgets.
+
+The trial evaluation and final reduction use a fixed CUDA Graph topology.
+Concurrent endpoint replay computes the valid logical tile range on the
+device. Grid size limits worker concurrency only and never truncates contact
+rows. Rebuild the native line-search module and manifest together with the
+Python binding when upgrading.
 
 ## Current Endpoint-Work Line Search
 

@@ -116,7 +116,7 @@ def _round_rigid(world, options):
         and model.mpm is None and not options.comparison.global_ccd
         and (not options.hybrid_dat_coordinates or options.joint_dat)
         and not options.refinement and not options.pdas and not options.point_dat
-        and not options.linesearch and not model.contact.reference_area
+        and not model.contact.reference_area
         and all(not b.convex_parts and not len(b.collision_surface) for b in model.bodies)
         and all(
             p.kind in (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE)
@@ -134,7 +134,7 @@ class Execution(BindingOwner):
         from .search import MeshSearch, PageCache
 
         self.worlds = tuple(simulation.worlds)
-        self.settings = {w: world_settings(w.model, common) for w in self.worlds}
+        self.settings = {w: world_settings(w, common) for w in self.worlds}
         self.pending = set()
         self.counters = (previous.counters if previous is not None else
                          gpu.zeros((len(self.worlds), _COUNTERS.itemsize), dtype=gpu.int8))

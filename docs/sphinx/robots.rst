@@ -27,6 +27,12 @@ a square sheet near it.
    cfg.solver.inner = 10
    sim = Simulation(scene, cfg=cfg, num_envs=2)
 
+For revolute and continuous joints, ``URDFCfg.joint_positions`` selects the
+initial turn in radians, including angles outside [-π, π]. The drive target
+is independent. Saved models retain this reference in ``JointModel.initial_angle``.
+Older models without it use the principal angle. Rebuild them from the URDF
+with the original joint positions if the turn matters.
+
 Drive joints by name
 --------------------
 

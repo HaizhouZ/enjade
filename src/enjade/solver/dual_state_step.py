@@ -104,20 +104,9 @@ class TrialLineSearchAlgo:
             and mesh_contacts
             and not self.affine
         )
-        if model.soft_vertex_count:
-            if model.contact.reference_area or self.assembly.is_mpm:
-                raise ValueError(
-                    "Trial line search does not support reference-area or dependent grid contact"
-                )
-        elif pure_rigid_mesh:
-            if model.contact.reference_area or any(
-                b.mode != BodyMode.DYNAMIC for b in model.bodies
-            ):
-                raise ValueError(
-                    "Rigid mesh line search requires dynamic bodies and no reference-area contact"
-                )
-        elif not self.affine:
-            self._validate_rigid(model, mesh_contacts)
+        reason = self.unsupported_reason(model, self.affine, mesh_contacts)
+        if reason:
+            raise ValueError(reason)
         self.dtype = (
             "float32"
             if self.affine or pure_rigid_mesh or not model.soft_vertex_count
@@ -160,10 +149,12 @@ class TrialLineSearchAlgo:
             if self.affine
             else nodes
         )
-        from ._schedule.policy import MeshBudget
+        from ._schedule.policy import MeshBudget, TRIAL_CONTACT_TILES
 
-        contact_blocks = 128
-        blocks = (vector_tasks + 127) // 128 + (planes * n + 31) // 32 + contact_blocks
+        contact_blocks = TRIAL_CONTACT_TILES
+        vectors = (vector_tasks + 127) // 128
+        plane_blocks = (planes * n + 31) // 32
+        blocks = vectors + plane_blocks + contact_blocks
         # Share the device with concurrent worlds. Splitting trades repeated
         # row loads for more parallel evaluation of independent trial lengths.
         budget = MeshBudget.device(gpu.device_properties(self.direction.device), concurrent_batches)
@@ -204,24 +195,50 @@ class TrialLineSearchAlgo:
             self.quadrature.as_cute(1) if integral else None,
         )
 
-        def bind(work):
-            evaluate = gpu.BoundLaunch(*terms, work.as_cute(1), self.dt)
+        def bind(adaptive):
+            workers = budget.trial_grid(vectors, plane_blocks, n, adaptive, split)
+            evaluate = gpu.BoundLaunch(*terms, self.work.as_cute(1), self.dt, int(adaptive), workers)
             finish = gpu.BoundLaunch(
                 native.finish(mixed, dofs, pure_rigid_mesh, integral),
                 self.assembly.displacement.as_cute(2) if mixed else None,
-                self.direction.as_cute(1), self.stats.as_cute(1), work.as_cute(1),
-                self.assembly.solver_soft,
+                self.direction.as_cute(1), self.stats.as_cute(1), self.work.as_cute(1),
+                self.integration.status.as_cute(1), self.assembly.solver_soft, int(adaptive),
             )
+
             def search():
                 evaluate()
                 finish()
+
             return search
 
-        # Preserve the original quadrature reduction order.
-        self.call_finish = bind(self.work) if integral else gpu.by_contact_count(self.integration.status,
-            lambda jobs: bind(self.work[:blocks - contact_blocks + jobs]), contact_blocks, rows_per_block=16)
+        # Only concurrent endpoint graphs used the live row count. Keep full
+        # logical reductions for eager, serial and quadrature evaluations.
+        full = bind(False)
+        if integral or concurrent_batches == 1:
+            self.call_finish = full
+        else:
+            adaptive = bind(True)
 
-    def _validate_rigid(self, model, mesh_contacts):
+            def run():
+                (adaptive if gpu.is_concurrent_capture() else full)()
+
+            self.call_finish = run
+
+    @staticmethod
+    def unsupported_reason(model, affine, mesh_contacts) -> str | None:
+        """Share binding limits between default selection and kernel validation."""
+        if model.mpm is not None:
+            return "Trial line search does not support dependent grid contact"
+        if model.soft_vertex_count:
+            if model.contact.reference_area:
+                return "Trial line search does not support reference-area contact"
+            return None
+        if affine:
+            return None
+        if model.bodies and not model.joints and mesh_contacts:
+            if model.contact.reference_area or any(b.mode != BodyMode.DYNAMIC for b in model.bodies):
+                return "Rigid mesh line search requires dynamic bodies and no reference-area contact"
+            return None
         count = len(model.bodies)
         if (
             not 2 <= count <= 32
@@ -247,9 +264,11 @@ class TrialLineSearchAlgo:
                 for s in b.primitives
             )
         ):
-            raise ValueError(
-                "Rigid line search requires floating bodies with revolute joints, at most 32 bodies/64 analytic plane routes, and no soft, mesh or self contact"
+            return (
+                "Rigid line search requires floating bodies with revolute joints, at most "
+                "32 bodies/64 analytic plane routes, and no soft, mesh or self contact"
             )
+        return None
 
     def _rigid(self):
         self.quadrature = gpu.tensor(GAUSS, dtype="float32")
@@ -385,8 +404,8 @@ class VertexCompleteAlgo:
 
 
 def _compact_affine(model, threads):
-    """Limit single-block affine updates to compact, rigid-only proxy sets."""
-    return model.analytic_collision and not model.soft_vertex_count and threads <= 256
+    """Limit single-block affine updates to two 128-thread tiles."""
+    return model.analytic_collision and threads <= 256
 
 
 class DualStateSolve(BindingOwner):
@@ -526,7 +545,7 @@ class DualStateSolve(BindingOwner):
             moving = any(b.mode != "static" for b in w.model.bodies)
             if not w.model.soft_vertex_count or w.model.mpm is not None or (moving and not joint_dat):
                 raise ValueError("Point DAT requires mesh points with independent motion or articulated affine bodies")
-            if w.model.analytic_collision or w.model.data.dat_group is not None:
+            if (w.model.analytic_collision and not joint_dat) or w.model.data.dat_group is not None:
                 raise ValueError("Point DAT requires ungrouped mesh points")
             # Point projection and the final spatial LP both apply the plane cap.
             self.point_publish = (gpu.BoundLaunch(
@@ -895,11 +914,11 @@ class DualStateSolve(BindingOwner):
             return self._ccd_accept(reset)
         if self.joint_acceptance is not None:
             joint = self.joint_acceptance
-            fused = joint.round_pairs and self._fused_anchor
+            fused = (joint.round_pairs or joint.mixed) and self._fused_anchor
             if fused:
                 self._joint_anchor(joint, False)
             else:
-                bind = self.transitions if joint.round_pairs else self.states
+                bind = self.transitions if joint.round_pairs or joint.mixed else self.states
                 for stage in bind[TransitionPhase.ANCHOR_BIND]:
                     stage()
                 joint.call_path()

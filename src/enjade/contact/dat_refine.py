@@ -19,8 +19,8 @@ from enjade.common.fields import ShapeField as S
 from enjade.common.views import leading_slice
 from enjade.contact.geometry import (
     pair_geometry,
-    interior_separation,
-    edge_separation,
+    segment_projection,
+    triangle_projection,
     separating_edge_normal,
     closest_triangle,
     edge_st,
@@ -259,40 +259,18 @@ def _prepare_geometry(w, pair, curve, integers, displacement, scalars, status, p
     if not unrestricted:
         if repair:
             p0, p1, p2, p3, origin = _reference_points(I, F, ids, True)
-            nearest, sep, bary, u, v, offset = local_arrays(6)
+            nearest, sep, bary, u, v = local_arrays(5)
             st, = local_arrays(1, (2,))
             if kind == 0:
                 closest_triangle(p1, p2, p3, p0, nearest, cutlass.Float32, bary)
                 sep.store(-nearest.load())
-                use_a, use_b, use_c = bary[0] > 0, bary[1] > 0, bary[2] > 0
-                if use_a and use_b and use_c:
-                    for k in cutlass.range_constexpr(3):
-                        u[k], v[k], offset[k] = p2[k] - p1[k], p3[k] - p1[k], -p1[k]
-                    interior_separation(u, v, offset, sep)
-                elif (use_a and use_b) or (use_a and use_c) or (use_b and use_c):
-                    for k in cutlass.range_constexpr(3):
-                        start = p1[k] if use_a else p2[k]
-                        u[k], offset[k] = (p3[k] if use_c else p2[k]) - start, -start
-                    edge_separation(u, offset, sep)
+                triangle_projection(p0, p1, p2, p3, bary, sep)
             else:
                 scale = F[I[Field.length_scale]]
                 edge_st(p0, p1, p2, p3, st, 1e-24 * scale * scale, cutlass.Float32)
                 nearest.store(p2.load() + (p3.load() - p2.load()) * st[1])
                 sep.store(p1.load() * st[0] - nearest.load())
-                if st[0] > 0 and st[0] < 1 and st[1] > 0 and st[1] < 1:
-                    for k in cutlass.range_constexpr(3):
-                        u[k], v[k], offset[k] = p1[k], p3[k] - p2[k], -p2[k]
-                    interior_separation(u, v, offset, sep)
-                elif st[0] > 0 and st[0] < 1:
-                    for k in cutlass.range_constexpr(3):
-                        u[k] = p1[k]
-                        offset[k] = -(p2[k] if st[1] == 0 else p3[k])
-                    edge_separation(u, offset, sep)
-                elif st[1] > 0 and st[1] < 1:
-                    for k in cutlass.range_constexpr(3):
-                        u[k] = p3[k] - p2[k]
-                        offset[k] = (p0[k] if st[0] == 0 else p1[k]) - p2[k]
-                    edge_separation(u, offset, sep)
+                segment_projection(p0, p1, p2, p3, st, sep)
             length = norm(sep)
             valid_length = cutlass.Boolean(length >= 1e-14 * F[I[Field.length_scale]])
             for k in cutlass.range_constexpr(3):
@@ -384,7 +362,7 @@ def _reference(I, F, kind, ids, geometry, centered: cutlass.Constexpr):
 
 
 @cute.jit
-def _emit_pair(world, kind, left, right, analytic, predict: cutlass.Int32, compact, *, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_search_motion: cute.Tensor):
+def _emit_pair(world, kind, left, right, analytic, mesh_support, predict: cutlass.Int32, compact, *, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_search_motion: cute.Tensor):
     """Queue filtering already checked rest distance; only current geometry lives here."""
     I = leading_slice(arg_candidates_I, world)
     F = leading_slice(arg_integration_scalars, world)
@@ -396,7 +374,7 @@ def _emit_pair(world, kind, left, right, analytic, predict: cutlass.Int32, compa
         sb = vertex_shape(I, I[I[Field.surface_tri_indices] + 3 * right])
         shape = sa >= 0 or sb >= 0
     if analytic and shape:
-        _emit_primitive(world, left, right, compact, arg_integration_settings, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_Active=arg_candidates_Active, arg_candidates_ActiveCount=arg_candidates_ActiveCount, arg_candidates_Coefficients=arg_candidates_Coefficients, arg_candidates_Geometry=arg_candidates_Geometry, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_status=arg_integration_status, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous)
+        _emit_primitive(world, left, right, compact, arg_integration_settings, mesh_support, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_Active=arg_candidates_Active, arg_candidates_ActiveCount=arg_candidates_ActiveCount, arg_candidates_Coefficients=arg_candidates_Coefficients, arg_candidates_Geometry=arg_candidates_Geometry, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_status=arg_integration_status, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous)
     else:
         cap = cute.size(arg_candidates_Geometry, mode=[1])
         ids, = local_arrays(1, (4,), cutlass.Int32)
@@ -525,7 +503,7 @@ def _primitive_coefficients(world, a, b, normal, ids, owners, c, gaps, valid, ki
 
 
 @cute.jit
-def _emit_primitive(world, left, right, compact, settings, *, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor):
+def _emit_primitive(world, left, right, compact, settings, mesh_support, *, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor):
     I = leading_slice(arg_candidates_I, world)
     count = leading_slice(arg_integration_status, world)
     pair, = local_arrays(1, (2,), cutlass.Int32)
@@ -539,7 +517,7 @@ def _emit_primitive(world, left, right, compact, settings, *, arg_body_anchor: c
         world,
         pair[0],
         pair[1],
-        ContactGeometryData(None, weights, normal, points, distance, status, None), source_integers=arg_candidates_I, source_scalars=arg_integration_scalars, source_positions=arg_integration_positions, source_pose=arg_body_anchor)
+        ContactGeometryData(None, weights, normal, points, distance, status, None), mesh_support=mesh_support, source_integers=arg_candidates_I, source_scalars=arg_integration_scalars, source_positions=arg_integration_positions, source_pose=arg_body_anchor)
     ids, owners = local_arrays(2, (4,), cutlass.Int32)
     c, gaps = local_arrays(2, (4,))
     support = cute.make_rmem_tensor(cute.make_layout((2, 3)), cutlass.Float32)
@@ -868,16 +846,16 @@ def _prepare(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body
 prepare = batched_kernel(_prepare, "arg_iteration_Next", (False,), (True,), tile=None, threads=None)
 
 @cute.kernel
-def _scan_geometry(kind: cutlass.Constexpr, analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_Queue: cute.Tensor, arg_search_data_Sizes: cute.Tensor, arg_search_data_search_motion: cute.Tensor, predict: cutlass.Int32, compact: cutlass.Int32, jobs: cutlass.Int32):
+def _scan_geometry(kind: cutlass.Constexpr, analytic: cutlass.Constexpr, mesh_support: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_Active: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_Coefficients: cute.Tensor, arg_candidates_Geometry: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_search_data_Queue: cute.Tensor, arg_search_data_Sizes: cute.Tensor, arg_search_data_search_motion: cute.Tensor, predict: cutlass.Int32, compact: cutlass.Int32, jobs: cutlass.Int32):
     block, world, _ = cute.arch.block_idx()
     queue = leading_slice(arg_search_data_Queue, world)
     start = block * 32 + cute.arch.thread_idx()[0]
     for slot in cutlass.range(start, arg_search_data_Sizes[world, kind], cute.arch.grid_dim()[0] * 32):
         source = slot if kind == 0 else cute.size(queue, mode=[0]) - 1 - slot
-        _emit_pair(world, kind, queue[source, 0], queue[source, 1], analytic, predict, compact, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_Active=arg_candidates_Active, arg_candidates_ActiveCount=arg_candidates_ActiveCount, arg_candidates_Coefficients=arg_candidates_Coefficients, arg_candidates_Geometry=arg_candidates_Geometry, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous, arg_search_data_search_motion=arg_search_data_search_motion)
+        _emit_pair(world, kind, queue[source, 0], queue[source, 1], analytic, mesh_support, predict, compact, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_Active=arg_candidates_Active, arg_candidates_ActiveCount=arg_candidates_ActiveCount, arg_candidates_Coefficients=arg_candidates_Coefficients, arg_candidates_Geometry=arg_candidates_Geometry, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_positions=arg_integration_positions, arg_integration_scalars=arg_integration_scalars, arg_integration_settings=arg_integration_settings, arg_integration_status=arg_integration_status, arg_iteration_Next=arg_iteration_Next, arg_iteration_Previous=arg_iteration_Previous, arg_search_data_search_motion=arg_search_data_search_motion)
 
 
-@variants((0, False), (1, False), (0, True), (1, True))
+@variants((0, False, False), (1, False, False), (0, True, False), (1, True, False), (0, True, True))
 @kernel_launcher(_scan_geometry)
 @cute.jit
 def scan_geometry(*args):

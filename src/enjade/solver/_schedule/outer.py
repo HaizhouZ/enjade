@@ -63,7 +63,10 @@ class OuterSchedule:
         counter = self.counter if exit_test is None else exit_test.count
         start = partial(_control, counter, count - int(solve_first))
         with gpu.conditional(gpu.ConditionalMode.WHILE, self.loop_stream, start) as repeat:
-            capture_solve = solver.assembly_plan.capture_solve
+            # The fused branch recovers mesh multipliers immediately after PCG.
+            # Line search must scale the direction before any recovery, so keep
+            # the conditional assembly but finish the solve outside its branches.
+            capture_solve = solver.assembly_plan.capture_solve if solver.linesearch is None else None
             if capture_solve is not None:
                 capture_solve(solver)
             else:

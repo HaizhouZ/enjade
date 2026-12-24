@@ -33,6 +33,21 @@ The canonical Franka cloth material configuration lives in `configs/franka/cloth
 .venv/bin/python -m pytest tests/test_material_api.py
 ```
 
+### Internal soft contact
+
+By default, `ContactSettings(soft_self_contact=True)` permits surface
+self-contact within each deformable mesh. For tetrahedral solids, only
+boundary vertices, edges and faces participate. Vertex–triangle and
+edge–edge pairs sharing a vertex are excluded. Set `soft_self_contact=False` for a solid
+that should not collide with itself. EnJade identifies connected components
+from triangle and tetrahedron connectivity when preparing the model.
+Different components can still collide with each other and with rigid bodies.
+Plane contact and particle motion flags are independent. Keep the global
+`self_contact` switch enabled for mesh and body contacts.
+
+The setting is stored with the model. Older files without the field use
+the default. Rebuild the simulation after changing contact topology.
+
 ### Fixed-Parameter Mesh Refinement
 
 In `examples/franka_fold.py`, `--grid 41` / `--grid 75` changes only mesh resolution while keeping `configs/franka/fold-cloth.json` material parameters, 37 cm geometry, contact radius, control, `dt`, and iteration budget unchanged. Mass is lumped by reference area, membrane energy is integrated over reference triangle areas, and bending weights scale by reference edge length and adjacent areas.

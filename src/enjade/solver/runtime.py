@@ -391,7 +391,7 @@ class Simulation(BindingOwner):
     @property
     def effective_pcg_options(self):
         """Effective settings in runtime_batches order, including MPM overrides."""
-        return tuple(replace(world_settings(w.model, self.pcg_options)) for w in self.worlds)
+        return tuple(replace(world_settings(w, self.pcg_options)) for w in self.worlds)
 
     _validate_solver_configuration = staticmethod(validate_solver_configuration)
 

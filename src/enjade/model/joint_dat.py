@@ -86,6 +86,17 @@ class JointBlockStep:
             cuda.CUstream(gpu.current_stream().cuda_stream),
         )
 
+    def _call_mixed(self):
+        programs().model.joint_block.mixed_rows(
+            *self._bounds_arguments(), self.Local.as_cute(2), *self._constraint_arguments(),
+            self.candidates.Coefficients.as_cute(2), self.candidates.I.as_cute(1),
+            self.integration.scalars.as_cute(1), self.integration.status.as_cute(1),
+            self.iteration.Caps.as_cute(1), self._body_columns.as_cute(0),
+            self.running0.as_cute(0), self.running1.as_cute(0),
+            self.soft0.as_cute(1), self.soft1.as_cute(1), int(self.terminal),
+            cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
+
     def _call_primitive(self):
         kernels = programs().model.joint_block
         kernels.primitive(self.round_pairs)(
@@ -109,7 +120,7 @@ class JointBlockStep:
         assert self.search_data is not None
         kernels = programs().model.joint_block
         kernels.coverage(
-            self.Path.as_cute(3),
+            self.Path.as_cute(3), self._body_columns.as_cute(0),
             self.integration.displacement.as_cute(2),
             self.integration.integers.as_cute(1),
             self.rigid.curve.as_cute(2),
@@ -156,6 +167,8 @@ class JointBlockStep:
 
     @property
     def rows_kernel(self):
+        if self.mixed:
+            return self._call_mixed
         return self._call_rows if self.has_coverage else self._call_primitive
 
     def bind_iterations(self, nq, caps, *, primal=False, point_jobs=None):
@@ -179,10 +192,10 @@ class JointBlockStep:
                     self.basis_inverse.as_cute(2), *arguments[:-1], True, self.jobs, 0,
                 ).with_handle
             else:
-                propagate = gpu.BoundLaunch(kernels.propagate, *arguments, 0).with_handle
+                propagate = gpu.BoundLaunch(kernels.propagate(self.mixed), *arguments, 0).with_handle
             finish_arguments = self._finish_arguments(
                 running, next_running, accepted_soft, factors, nq, self.jobs, caps)
-            finish = gpu.BoundLaunch(kernels.finish, *finish_arguments)
+            finish = gpu.BoundLaunch(kernels.finish(self.mixed), *finish_arguments)
             iterations.append((propagate, finish))
         return tuple(iterations)
 
@@ -231,7 +244,7 @@ class JointBlockStep:
             args = self._propagate_arguments(
                 self.running0, self.running1, self.soft0, self.soft1, width, min(jobs, minimum * waves))
             return gpu.BoundLaunch(
-                programs().model.joint_block.resident(threads), *args,
+                programs().model.joint_block.resident(threads, self.mixed), *args,
                 self.integration.factors.as_cute(1), self.iteration.Caps.as_cute(1), self.rounds)
 
         # A work list of length zero needs only the propagation block.
@@ -296,7 +309,7 @@ class JointBlockStep:
         if joint_frames is None or candidates is None or iteration is None or plane_table is None:
             raise ValueError("Joint block requires frames, candidates, iteration and plane data")
         analytic = model.analytic_collision
-        if analytic and (
+        self.mixed = analytic and bool(
             model.soft_vertex_count
             or any(
                 body.convex_parts
@@ -307,11 +320,8 @@ class JointBlockStep:
                 or len(body.collision_surface)
                 for body in model.bodies
             )
-        ):
-            raise ValueError(
-                "Joint block primitive DAT requires sphere/capsule contacts; "
-                "mixed mesh surfaces are not supported"
-            )
+        )
+        self.terminal = False
         if model.data.dat_group is not None:
             raise ValueError("Joint block DAT does not support dependent MPM surfaces")
         bodies = rigid
@@ -344,9 +354,12 @@ class JointBlockStep:
         worlds, n = integration.positions.shape[:2]
         nq = sum(body.mode != "static" for body in model.bodies)
         self.PrimitiveCount = sum(len(body.primitives) for body in model.bodies)
-        self.has_coverage = not analytic
-        self.round_pairs = analytic and mesh_contacts
-        if analytic:
+        self.has_coverage = not analytic or self.mixed
+        self.round_pairs = analytic and not self.mixed and mesh_contacts
+        if self.mixed:
+            # One plane cap per body and at most four endpoint rows per pair.
+            rows = count + (4 * candidates.Coefficients.shape[1] if mesh_contacts else 0)
+        elif analytic:
             rows = 2 * self.PrimitiveCount * len(model.planes)
             if self.round_pairs:
                 # Each unordered primitive pair owns at most one candidate.
@@ -364,9 +377,10 @@ class JointBlockStep:
         # logical row limit exact, including a partial last tile.
         self.row_shape = (worlds, nq, rows)
         tiles = (rows + 31) // 32
-        local_slots = worlds * (tiles * 32 * 2 * nq + rows * 8)
+        slots = 2 if self.mixed else nq
+        local_slots = worlds * (tiles * 32 * 2 * slots + rows * 8)
         # Each final row has 14 double coefficients (28 float slots).
-        if final_rows:
+        if final_rows or (self.mixed and local_slots >= 1 << 18):
             self.row_storage = gpu.empty(max(local_slots, 28 * final_rows), sparse=True)
         else:
             self.row_storage = gpu.zeros(local_slots)
@@ -378,7 +392,7 @@ class JointBlockStep:
             start, offset = offset, offset + size
             return self.row_storage[start:offset].view(worlds, *shape)
 
-        self.Local, self.Raw = take(tiles, nq * 32), take(tiles, nq * 32)
+        self.Local, self.Raw = take(tiles, slots * 32), take(tiles, slots * 32)
         self.Bound, self.Budget = take(rows), take(rows)
         self.SoftId = take(rows, 2).view("int32")
         self.Soft, self.Scale = take(rows, 2), take(rows, 2)

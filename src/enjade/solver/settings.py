@@ -70,7 +70,7 @@ class SolverSettings(_SettingsBinding):
     #: Include joint constraints in displacement truncation.
     joint_dat: bool = False
     #: Enable trial step length selection.
-    linesearch: bool = False
+    linesearch: bool = True
     #: Maximum number of local DAT passes.
     dat_max_passes: int = 8
     #: Represent each rigid body with twelve affine coordinates.
@@ -131,7 +131,7 @@ class SolverSettings(_SettingsBinding):
         if coordinates not in ("unit", "mm"):
             raise ValueError("Mesh Hybrid DAT requires unit or mm coordinates")
         return cls(inner=inner, affine_bodies=True, joint_dat=True, point_dat=True,
-                   linesearch=True, dat_max_passes=passes, hybrid_dat_coordinates=coordinates,
+                   dat_max_passes=passes, hybrid_dat_coordinates=coordinates,
                    **options)
 
     def __post_init__(self):
@@ -225,14 +225,26 @@ def effective_settings(worlds, requested):
     return requested
 
 
-def world_settings(model, common):
+def world_settings(world, common):
+    model = world.model
     coordinates = common.hybrid_dat_coordinates
     if coordinates == "auto":
         coordinates = _auto_coordinates(model, common)
     forwarding = common.residual_forwarding and model.mpm is None
-    if coordinates == common.hybrid_dat_coordinates and forwarding == common.residual_forwarding:
+    search = common.linesearch
+    if search:
+        from .dual_state_step import TrialLineSearchAlgo
+
+        mesh = (not common.affine_bodies and model.mpm is None and not model.soft_vertex_count
+                and not model.joints and world.has_mesh_contact_pairs())
+        reason = TrialLineSearchAlgo.unsupported_reason(model, common.affine_bodies, mesh)
+        if reason:
+            warnings.warn(f"{reason}. Disabling line search for this world.", RuntimeWarning, stacklevel=3)
+            search = False
+    if (coordinates == common.hybrid_dat_coordinates and forwarding == common.residual_forwarding
+            and search == common.linesearch):
         return common
-    return replace(common, hybrid_dat_coordinates=coordinates, residual_forwarding=forwarding)
+    return replace(common, hybrid_dat_coordinates=coordinates, residual_forwarding=forwarding, linesearch=search)
 
 
 def validate_contact_binding(contact, options):

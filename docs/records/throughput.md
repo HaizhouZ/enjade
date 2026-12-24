@@ -128,6 +128,13 @@ plane-only path retains its original matrix, contact recovery and LP.
 Adaptive plane-only batches retain the general assembly order. PCG
 packing still checks thread limits, memory and SM demand separately.
 
+Trial line search keeps the same rigid scheduling and contact cache.
+The conditional empty-contact branch can still skip assembly work.
+When line search is active, only assembly runs inside that branch.
+The common solve then scales the PCG direction before mesh and plane
+multiplier recovery. Without line search, the branch may fuse the
+solve and mesh recovery and skip recovery on empty contact lists.
+
 With at least eight concurrent worlds, the cached Joint DAT path can use
 a flat list for two to forty sphere or capsule proxies. Each world must
 own one vertex-triangle tree of proxy faces and have room for all
@@ -206,6 +213,18 @@ Column generation, reference updates and numerical contact assembly each launch 
 Each evaluated mesh slot publishes a four-bit mask of soft corners with nonzero weight and a nonzero contact response or curvature. The reference pass selects these corners from the ordered source list in 32-entry tiles. Its output preserves order across tile boundaries and supplies the count even when the last contribution disappears. This replaces the atomic numeric queue and the second sort. Rebuild the contact and assembly kernels together with the matching Python bindings.
 
 Each numerical contact row keeps its diagonal block in warp-local shared memory until the plane contribution is complete. Rows with no numerical contributions start with the material diagonal. The warp then reuses the contact tile for material forces. Up to 32 incident elements load in parallel and the three component owners sum them in incidence order.
+
+The line-search launch grid is fixed when the solver is bound. Concurrent
+endpoint replay assigns one contact worker per 32 geometry vertices, rounded
+up and bounded by the per-world share and 128 logical tiles. Vector and
+plane work keep their own launch slots. Workers traverse logical jobs with
+a grid stride. The live row count determines only how many contact tiles
+are valid, with one tile through 16 rows, then powers of two up to 128.
+Each tile keeps the existing row assignment and reduction order. Both
+evaluation and the final reduction read the same live count, so rows left
+over from a longer previous step are ignored. No contact-count graph
+switch or host readback is needed for line search. Eager, serial and
+quadrature evaluations keep the full logical layout.
 
 For endpoint line search on a soft mesh, the launch budget can split the nine step lengths into three groups of three. Each group reads the same contact row and writes disjoint scores. Vector blocks still supply the initial slope. The grouping preserves the original reduction order for each step length. It applies when the per-world share can cover three copies of the 128-block mesh contact grid. Worlds with a smaller share, mixed systems and integral line search keep the single evaluation of each row for all step lengths. Rebuild solver_soft_linesearch with its Python binding when changing this specialization.
 

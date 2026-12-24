@@ -265,15 +265,17 @@ if(EXISTS "${VERTEX_LIBUIPC_SOURCE}/src/backends/cuda/utils/distance/ccd.h")
     "${VERTEX_LIBUIPC_DEPS}/cppitertools" /usr/include/eigen3 "$ENV{CONDA_PREFIX}/include")
 endif()
 
-# The independent compliance oracle is never linked into the installed runtime.
+# Unit probes are never linked into the installed runtime.
 if(NOT SKBUILD)
   set(probe_dir "${CODEGEN_DIR}/unit_probes")
   set(probe_objects "${probe_dir}/probe_0.o" "${probe_dir}/probe_6.o" "${probe_dir}/probe_12.o" "${probe_dir}/row_arena.o")
+  list(APPEND probe_objects "${probe_dir}/box_mesh.o")
   add_custom_command(OUTPUT ${probe_objects}
     COMMAND "${CMAKE_COMMAND}" -E env --modify "PYTHONPATH=path_list_prepend:${CMAKE_SOURCE_DIR}/src"
       ${VERTEX_PYTHON_ENV} "CUTE_DSL_ENABLE_TVM_FFI=0" "${Python_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/release/build_probe.py" "${probe_dir}" "${VERTEX_CUDA_ARCH}"
     DEPENDS release/build_probe.py "${SOURCE_ROOT}/assembly/bsr/runtime.py" "${SOURCE_ROOT}/contact/contact_area.py"
+      "${SOURCE_ROOT}/contact/geometry.py" "${SOURCE_ROOT}/contact/affine_geometry.py"
     JOB_POOL vertex_build VERBATIM)
   add_library(unit_probes MODULE ${probe_objects})
   set_target_properties(unit_probes PROPERTIES LINKER_LANGUAGE CXX PREFIX ""

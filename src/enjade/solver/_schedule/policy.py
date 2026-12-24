@@ -5,6 +5,9 @@ from dataclasses import dataclass
 from enum import Enum, auto
 
 
+TRIAL_CONTACT_TILES = 128
+
+
 @dataclass(frozen=True, slots=True)
 class MeshBudget:
     sms: int
@@ -31,6 +34,14 @@ class MeshBudget:
 
     def contact_grid(self, world):
         return min(self.share, self.topology_blocks(world))
+
+    def trial_grid(self, vectors, planes, vertices, adaptive, split):
+        """Budget contact workers at the same granularity as plane work."""
+        groups = 3 if split else 1
+        workers = TRIAL_CONTACT_TILES
+        if adaptive:
+            workers = min(workers, self.share, max(1, (vertices + 31) // 32))
+        return vectors + groups * (planes + workers)
 
     def response_grid(self, contact_grid):
         """Bound grid-stride contact rows by topology, fair share and latency hiding."""

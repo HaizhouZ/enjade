@@ -105,7 +105,7 @@ WorldTensor = TypeVar("WorldTensor", gpu.Tensor, cute.Tensor)
 class World(
     StateRecord, Generic[WorldTensor], lifetime=Lifetime.WORLD,
     conditional=(
-        "body_anchor body_force body_pose body_rotation_rate body_target body_trial "
+        "body_anchor body_force body_pose body_prior body_rotation_rate body_target body_trial "
         "body_velocity contact_slot_area_weight initial_control joint_control joint_error joint_multiplier "
         "joint_state"
     ),
@@ -159,6 +159,7 @@ class World(
     body_attached: bool
     joints_attached: bool
     body_pose: gpu.Tensor
+    body_prior: gpu.Tensor
     body_target: WorldTensor
     body_trial: gpu.Tensor
     body_anchor: gpu.Tensor
@@ -288,13 +289,33 @@ class World(
             + ". Separate the shapes or set model.data.excluded_body_pairs for intentional overlaps."
         )
 
+    def _contact_flags(self):
+        model = self.model
+        flags = tensor(model.data.particle_flags, gpu.int32)
+        soft = model.soft_vertex_count
+        if model.contact.soft_self_contact or not model.contact.self_contact or not soft:
+            return flags
+        from enjade.model.mesh import arange
+
+        # Label the material connectivity, including interior tet vertices.
+        # Neither collision proxies nor the serialized particle flags change.
+        parent = arange(soft)
+        kernels = programs().model.preparation
+        stream = gpu.current_stream().native_handle
+        for cells in (model.data.tri_indices, model.data.tet_indices):
+            if len(cells):
+                kernels.components(tensor(cells, gpu.int32).as_cute(1), parent.as_cute(0), stream)
+        tagged = flags.clone()
+        kernels.tag_components(parent.as_cute(0), tagged.as_cute(0), stream)
+        return tagged
+
     def _pack_topology(self, header, integers, tri, edge, tri_offsets, tri_inc, component, mask, vertices):
         model = self.model
         data = model.data
         n = self.n
         widths = np.asarray([body.soft_contact_width for body in model.bodies], dtype=np.float32)
         return _pack_fields(header, integers, len(header), gpu.int32, (
-            (Field.particle_flags, data.particle_flags),
+            (Field.particle_flags, self._contact_flags()),
             (Field.tri_indices, data.tri_indices),
             (Field.tet_indices, data.tet_indices),
             (Field.edge_indices, data.edge_indices),
@@ -704,6 +725,18 @@ class World(
             result["rotation_rate"] = self.body_rotation_rate.numpy()
         return result
 
+    @staticmethod
+    def _witness_points(poses, owners, local):
+        """Evaluate stored local material points without rigidifying affine poses."""
+        selected = poses[owners]
+        if poses.shape[1] == 12:
+            axes = selected[:, 3:].reshape(-1, 3, 3).transpose(0, 2, 1)
+        else:
+            from enjade.model.body_model import rotation
+
+            axes = np.stack([rotation(p[3:]) for p in selected])
+        return selected[:, :3] + np.einsum("nij,nj->ni", axes, local)
+
     @ordered
     def contact_snapshot(self: World[gpu.Tensor], *, forces_only=False, device="cpu"):
         """Sorted NumPy snapshot on CPU, or borrowed native slot views on CUDA.
@@ -712,6 +745,8 @@ class World(
         with nonnegative slot IDs for mesh contacts, plane_active for planes.
         State stores unscaled force xyz, stiffness and (mesh only) normal xyz.
         Views change on replay and must be rebound after a rebuild.
+        Full CPU snapshots include the committed positive-side position and
+        the relative tangential displacement over the last step in model units.
         """
         if device == "cuda":
             views: dict[str, gpu.Tensor] = {}
@@ -746,6 +781,7 @@ class World(
                 ("normals", 3, np.float32),
                 ("params", 7, np.float32),
                 ("slip", 3, np.float32),
+                ("position", 3, np.float32),
                 ("lam", 3, np.float32),
             )
         }
@@ -779,24 +815,20 @@ class World(
                     params[:, 4] = settings[4]
                     params[:, 5] = data[:, 15]
                     params[:, 6] = settings[5]
-                    start = self.header[Field.old_q]
-                    prior = self.scalars[start : start + self.n * 3].numpy().reshape(self.n, 3)
-                    depth = data[:, 15].copy()
-                    for corner in range(4):
-                        ids = contact_ids[:, corner]
-                        valid = ids >= 0
-                        for k in range(3):
-                            depth[valid] -= (
-                                out["normals"][valid, k]
-                                * out["weights"][valid, corner]
-                                * prior[ids[valid], k]
+                    # The solver stores the prior weighted separation at the
+                    # frozen witnesses. Analytic IDs alone only route the loads.
+                    points = self.position_data.numpy()[contact_ids.clip(min=0)]
+                    if data.shape[1] >= 32:
+                        owners = data[:, 16:20].astype(np.int32) - 1
+                        mask = owners >= 0
+                        if mask.any():
+                            points[mask] = self._witness_points(
+                                self.body_pose.numpy(), owners[mask], data[:, 20:32].reshape(-1, 4, 3)[mask]
                             )
-                    analytic = (
-                        out["keys"][:, 0] >= self.integers[self.header[Field.contact_features] + 2].item()
-                    )
-                    depth[analytic] = data[analytic, 15] - np.einsum(
-                        "ij,ij->i", out["normals"][analytic], data[analytic, :3]
-                    )
+                    weights = np.where(contact_ids >= 0, out["weights"], 0)
+                    out["position"] = np.einsum("ij,ijk->ik", weights.clip(min=0), points)
+                    out["slip"] = np.einsum("ij,ijk->ik", weights, points) - data[:, :3]
+                    depth = data[:, 15] - np.einsum("ij,ij->i", out["normals"], data[:, :3])
                     params[:, 3] = np.maximum(depth, 0)
                 if self.model.contact.reference_area > 0:
                     area = self.contact_slot_area_weight.numpy()[slots]
@@ -816,7 +848,21 @@ class World(
                 weights = np.zeros((total, 4), np.float32)
                 weights[:, 0] = 1.0
                 params = np.zeros((total, 7), np.float32)
+                position = np.empty((total, 3), np.float32)
+                slip = np.empty_like(position)
                 if not forces_only:
+                    position[:] = self.position_data.numpy()[vertices]
+                    start = self.header[Field.old_q]
+                    previous = self.scalars[start:start + 3 * self.n].numpy().reshape(-1, 3)[vertices]
+                    if state.shape[2] == 8:
+                        mask = state[planes, vertices, 7] > 0
+                        if mask.any():
+                            start = self.header[Field.vertex_body]
+                            owners = self.integers[start:start + self.n].numpy()[vertices[mask]]
+                            local = state[planes[mask], vertices[mask], 4:7]
+                            position[mask] = self._witness_points(self.body_pose.numpy(), owners, local)
+                            previous[mask] = self._witness_points(self.body_prior.numpy(), owners, local)
+                    slip[:] = position - previous
                     depth = self.plane_history.depth.numpy()
                     params[:, 0] = table[planes, 13]
                     params[:, 1] = table[planes, 8]
@@ -834,7 +880,8 @@ class World(
                     weights=weights,
                     normals=table[planes, :3],
                     params=params,
-                    slip=np.zeros((total, 3), np.float32),
+                    slip=slip,
+                    position=position,
                     lam=state[planes, vertices, :3],
                     stiffness=state[planes, vertices, 3],
                 )
@@ -851,7 +898,10 @@ class World(
                 # Export logical identities, not the scheduling-dependent slot order.
                 # This also fixes the accumulation order of diagnostic force totals.
         if forces_only:
-            del out["params"], out["slip"]
+            del out["params"], out["slip"], out["position"]
+        else:
+            normals = out["normals"]
+            out["slip"] -= normals * (out["slip"] * normals).sum(axis=1, keepdims=True)
         order = np.lexsort(out["keys"].T[::-1])
         return {key: value[order] for key, value in out.items()}
 

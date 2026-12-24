@@ -9,6 +9,11 @@ from enjade.solver.runtime import SolverComparison
 
 
 class SolverBudgetTests(unittest.TestCase):
+    def test_line_search_default(self):
+        self.assertTrue(SimulationCfg().solver.linesearch)
+        self.assertFalse(SolverSettings(linesearch=False).linesearch)
+        self.assertFalse(SolverSettings.mesh_hybrid(linesearch=False).linesearch)
+
     def test_mesh_preset(self):
         settings = SolverSettings.mesh_hybrid()
         self.assertEqual((settings.inner, settings.dat_max_passes), (10, 8))
@@ -94,7 +99,10 @@ class SolverBudgetTests(unittest.TestCase):
             sim = Simulation.__new__(Simulation)
             sim.time, sim.pcg_options, sim._capture = 0, None, None
             sim.worlds = [
-                SimpleNamespace(model=SimpleNamespace(mpm=object() if flag else None, soft_vertex_count=0)) for flag in mpm_flags
+                SimpleNamespace(model=SimpleNamespace(
+                    mpm=object() if flag else None, soft_vertex_count=1, analytic_collision=True,
+                    contact=SimpleNamespace(reference_area=False),
+                )) for flag in mpm_flags
             ]
             sim.runtime_batches = []
 
@@ -118,7 +126,10 @@ class SolverBudgetTests(unittest.TestCase):
                 sim.solver_options = SolverSettings()
             self.assertTrue(caught)
             self.assertEqual(sim.pcg_options.residual_forwarding, requested)
-            self.assertEqual(tuple(o.residual_forwarding for o in sim.effective_pcg_options), expected)
+            with self.assertWarnsRegex(RuntimeWarning, "dependent grid"):
+                resolved = sim.effective_pcg_options
+            self.assertEqual(tuple(o.residual_forwarding for o in resolved), expected)
+            self.assertEqual(tuple(o.linesearch for o in resolved), expected)
 
 
 def model(form, mpm=None):

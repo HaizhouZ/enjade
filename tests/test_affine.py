@@ -240,6 +240,41 @@ def test_joint_drive_variants(body_dofs, sampled, compensate):
     )
 
 
+@pytest.mark.parametrize("affine", [False, True])
+def test_kinematic_chain_pose_layout(affine):
+    """Forward kinematics must preserve the root frame and write full child poses."""
+    from enjade.model.trajectory import KinematicControlAlgo, KinematicJointTrajectory
+
+    c, s = np.cos(.4), np.sin(.4)
+    turn = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    root = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    target = np.zeros((1, 3, 12 if affine else 7), np.float32)
+    if affine:
+        root[2, 0] = .03
+        target[0, :, 3:] = root.T.ravel()
+    else:
+        target[0, :, 3:] = np.array([1, 0, 0, 1]) / np.sqrt(2)
+    frames = np.zeros((1, 2, 2, 7), np.float32)
+    frames[..., 3] = 1
+    frames[0, :, 0, 0] = .1
+    buf = gpu.tensor(target)
+    status = gpu.zeros((1, 3), dtype=gpu.int32)
+    drive = KinematicControlAlgo(
+        KinematicJointTrajectory(np.array([[0., 0.], [.4, .02]], np.float32)), status,
+        gpu.tensor([[0, 1, 1], [1, 2, 2]], dtype=gpu.int32), gpu.tensor(frames),
+        gpu.zeros((1, 2, 5)), buf, .005, gpu.zeros((2,), dtype=gpu.int32),
+    )
+    drive.call()
+    assert not status.numpy().any()
+    poses = buf.numpy()[0]
+    np.testing.assert_array_equal(poses[0], target[0, 0])
+    for row in poses[1:]:
+        matrix = row[3:].reshape(3, 3).T if affine else rotation(row[3:])
+        np.testing.assert_allclose(matrix, root @ turn, atol=5e-7)
+    np.testing.assert_allclose(poses[1, :3], .1 * root[:, 0], atol=1e-7)
+    np.testing.assert_allclose(poses[2, :3], .1 * root[:, 0] + root @ turn @ [.1, 0, .02], atol=1e-7)
+
+
 def test_affine_control():
     rng = np.random.default_rng(65)
     count = 32

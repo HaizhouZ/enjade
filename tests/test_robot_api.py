@@ -26,6 +26,7 @@ from enjade import (
     SceneCfg,
     Simulation,
     SimulationCfg,
+    SolverSettings,
     TriangleMeshCfg,
     URDFCfg,
 )
@@ -35,6 +36,29 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RobotTests(unittest.TestCase):
+    def test_initial_turns_survive_save_step_and_reset(self):
+        path = ROOT / "experiments/robot/fixtures/arm.urdf"
+        for angle in (3.2508, -2 * np.pi - 0.3):
+            scene = SceneCfg(robot=URDFCfg(path=path, joint_positions={"shoulder": angle}))
+            model = scene.to_model()
+            # The zero drive target must not determine the initial angle.
+            self.assertEqual(model.joints[0].target, 0)
+            with tempfile.TemporaryDirectory() as d:
+                saved = Path(d) / "turns.npz"
+                model.save(saved)
+                model = Model.load(saved)
+            for affine in (False, True):
+                cfg = SimulationCfg(solver=SolverSettings(affine_bodies=affine))
+                sim = Simulation(model, cfg=cfg, num_envs=2)
+                run = sim.capture_run(joint_io="position")
+                initial = run.joint_io.qpos.numpy()
+                np.testing.assert_allclose(initial[:, 0], angle, atol=1e-6)
+                np.testing.assert_array_equal(run.joint_io.qvel.numpy(), 0)
+                self.assertEqual(run.launch(2).result()["error"], 0)
+                np.testing.assert_allclose(run.joint_io.qpos.numpy()[:, 0], angle, atol=0.01)
+                run.reset()
+                np.testing.assert_array_equal(run.joint_io.qpos.numpy(), initial)
+
     def test_link_frames_and_native_views(self):
         scene = SceneCfg(robot=URDFCfg(path=ROOT / "experiments/robot/fixtures/arm.urdf"))
         model = scene.to_model()

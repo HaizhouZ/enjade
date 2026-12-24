@@ -794,15 +794,19 @@ class Viewer:
         self._next_contact_publish = now + 0.1
         index = self.selected_world
         world = self.sim.worlds[index]
-        contacts = world.contact_snapshot(forces_only=True)
+        analytic = world.model.analytic_collision
+        contacts = world.contact_snapshot(forces_only=not analytic)
         ids = contacts["ids"]
         # Positive weights locate the point on the side receiving the force.
         weights = np.where(ids >= 0, np.maximum(contacts["weights"], 0), 0)
-        vertices = world.positions() / self.units_per_meter if positions is None else positions
         total = weights.sum(axis=1)
         valid = total > 0
-        points = np.einsum("ij,ijk->ik", weights[valid], vertices[ids[valid].clip(min=0)])
-        points /= total[valid, None]
+        if analytic:
+            points = contacts["position"][valid] / self.units_per_meter
+        else:
+            vertices = world.positions() / self.units_per_meter if positions is None else positions
+            points = np.einsum("ij,ijk->ik", weights[valid], vertices[ids[valid].clip(min=0)])
+            points /= total[valid, None]
         points += self.offsets[index]
         if self.contact_points.visible:
             self.contact_points.points = points
