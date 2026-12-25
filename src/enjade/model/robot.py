@@ -113,8 +113,18 @@ def load_mjcf(
     spec = mujoco.MjSpec.from_file(str(Path(path).resolve()))
     model = spec.compile()
     bodies = list(spec.worldbody.bodies)
-    if len(bodies) != 1:
-        raise ValueError("MJCF robot requires one world root body")
+    if not bodies:
+        raise ValueError("MJCF robot requires a world root body")
+
+    def has_joint(body):
+        return bool(body.joints) or any(has_joint(child) for child in body.bodies)
+
+    roots = [body for body in bodies if has_joint(body)]
+    if len(roots) != 1:
+        raise ValueError(
+            f"MJCF direct loader requires one articulated root; found {[body.name for body in roots]}"
+        )
+    bodies = roots
 
     def quat_to_rpy_matrix(quat):
         w, x, y, z = np.asarray(quat, dtype=float)
