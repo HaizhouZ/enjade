@@ -7,6 +7,7 @@ from __future__ import annotations
 
 
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from pathlib import Path
 
 import numpy as np
@@ -89,6 +90,111 @@ def link_inertia(inertia, transform: np.ndarray):
     return mass, Ti[:3, 3], Ti[:3, :3] @ inertia_matrix @ Ti[:3, :3].T
 
 
+def load_mjcf(
+    path,
+    *,
+    fixed_base=True,
+    position=(0, 0, 0),
+    quaternion=(1, 0, 0, 0),
+    joint_positions=None,
+    stiffness=1e5,
+    analytic=False,
+    self_collision=True,
+):
+    """Load an MJCF articulation directly through ``MjSpec``.
+
+    This is not an MJCF-to-URDF conversion: MuJoCo expands the scene, the
+    parser builds the small in-memory root consumed by the native robot builder,
+    and collision geoms map directly to EnJade ``Primitive`` objects (including
+    capsules). No intermediate URDF or generated mesh is written.
+    """
+    import mujoco
+
+    spec = mujoco.MjSpec.from_file(str(Path(path).resolve()))
+    model = spec.compile()
+    bodies = list(spec.worldbody.bodies)
+    if len(bodies) != 1:
+        raise ValueError("MJCF robot requires one world root body")
+
+    def quat_to_rpy_matrix(quat):
+        w, x, y, z = np.asarray(quat, dtype=float)
+        norm = np.linalg.norm([w, x, y, z])
+        w, x, y, z = np.asarray([w, x, y, z]) / norm
+        return np.array([
+            [1-2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y)],
+            [2*(x*y+w*z), 1-2*(x*x+z*z), 2*(y*z-w*x)],
+            [2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)],
+        ])
+
+    def transform(pos, quat):
+        out = np.eye(4)
+        out[:3, :3] = quat_to_rpy_matrix(quat)
+        out[:3, 3] = np.asarray(pos, dtype=float)
+        return out
+
+    link_map = {}
+    if bodies and bodies[0].joints and getattr(bodies[0].parent, "name", "world") == "world":
+        link_map["world"] = SimpleNamespace(
+            name="world",
+            inertial=None,
+            collisions=[],
+        )
+
+    def build_link(body):
+        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body.name)
+        inertial = SimpleNamespace(
+            mass=float(model.body_mass[bid]),
+            origin=transform(model.body_ipos[bid], model.body_iquat[bid]),
+            inertia=np.diag(model.body_inertia[bid]),
+        )
+        collisions = []
+        for geom in body.geoms:
+            if int(model.geom_contype[geom.id]) == 0 and int(model.geom_conaffinity[geom.id]) == 0:
+                continue
+            kind = geom.type.name
+            origin = transform(geom.pos, geom.quat)
+            if kind == "mjGEOM_BOX":
+                geo = SimpleNamespace(box=SimpleNamespace(size=2*np.asarray(geom.size)), sphere=None, cylinder=None, capsule=None, mesh=None)
+            elif kind == "mjGEOM_SPHERE":
+                geo = SimpleNamespace(box=None, sphere=SimpleNamespace(radius=float(geom.size[0])), cylinder=None, capsule=None, mesh=None)
+            elif kind == "mjGEOM_CYLINDER":
+                geo = SimpleNamespace(box=None, sphere=None, cylinder=SimpleNamespace(radius=float(geom.size[0]), length=2*float(geom.size[1])), capsule=None, mesh=None)
+            elif kind == "mjGEOM_CAPSULE":
+                geo = SimpleNamespace(box=None, sphere=None, cylinder=None, capsule=SimpleNamespace(radius=float(geom.size[0]), length=2*float(geom.size[1])), mesh=None)
+            elif kind == "mjGEOM_MESH":
+                mesh = spec.mesh(geom.meshname)
+                geo = SimpleNamespace(box=None, sphere=None, cylinder=None, capsule=None, mesh=SimpleNamespace(filename=str(Path(spec.meshdir or '.') / mesh.file), scale=np.ones(3)))
+            else:
+                raise NotImplementedError(f"MJCF geom {kind} is not supported by EnJade MJCF parser")
+            collisions.append(SimpleNamespace(geometry=geo, origin=origin))
+        link = SimpleNamespace(name=body.name, inertial=inertial, collisions=collisions)
+        link_map[body.name] = link
+        for child in body.bodies: build_link(child)
+    build_link(bodies[0])
+    joints=[]
+    def build_joints(body):
+        if body.parent is not None and getattr(body.parent, "name", "world") != "world" and not body.joints:
+            joints.append(
+                SimpleNamespace(
+                    name=f"{body.parent.name}_to_{body.name}_fixed",
+                    type="fixed", parent=body.parent.name, child=body.name,
+                    axis=np.array([1.0, 0.0, 0.0]),
+                    origin=transform(body.pos, body.quat), limit=None,
+                    dynamics=SimpleNamespace(damping=0.0, friction=0.0), mimic=None,
+                )
+            )
+        for joint in body.joints:
+            kind = {"mjJNT_HINGE":"revolute", "mjJNT_SLIDE":"prismatic", "mjJNT_FREE":"floating", "mjJNT_BALL":"ball"}.get(joint.type.name)
+            if kind is None: raise ValueError(f"unsupported MJCF joint {joint.type.name}")
+            if kind in ("floating", "ball"): raise NotImplementedError("MJCF free/ball joints are not supported by EnJade load_mjcf")
+            child=body.name; parent=body.parent.name if body.parent is not None else "world"
+            joints.append(SimpleNamespace(name=joint.name, type=kind, parent=parent, child=child, axis=joint.axis, origin=transform(body.pos, body.quat), limit=None, dynamics=SimpleNamespace(damping=float(np.asarray(joint.damping).reshape(-1)[0]), friction=0.0), mimic=None))
+        for child in body.bodies: build_joints(child)
+    build_joints(bodies[0])
+    root = SimpleNamespace(links=list(link_map.values()), joints=joints, transmission=(), name=Path(path).stem)
+    return load_urdf(path, fixed_base=fixed_base, position=position, quaternion=quaternion, joint_positions=joint_positions, stiffness=stiffness, analytic=analytic, self_collision=self_collision, _root=root)
+
+
 def load_urdf(
     path,
     *,
@@ -101,21 +207,26 @@ def load_urdf(
     length_scale=0.1,
     analytic=False,
     self_collision=True,
+    _root=None,
 ):
     """Load collision geometry/inertia and passive joints, with explicit live drives."""
     try:
         import trimesh
-        from yourdfpy import URDF
     except ModuleNotFoundError as exc:
-        if exc.name not in ("trimesh", "yourdfpy"):
-            raise
-        raise ImportError("Install EnJade with the [robot] extra to load URDF files.") from exc
+        raise ImportError("Install EnJade with the [robot] extra to load robot geometry.") from exc
+    if _root is None:
+        try:
+            from yourdfpy import URDF
+        except ModuleNotFoundError as exc:
+            raise ImportError("Install EnJade with the [robot] extra to load URDF files.") from exc
 
     from enjade.model.primitive import Primitive
 
     path = Path(path).resolve()
-    root = URDF.load(str(path), build_scene_graph=False, load_meshes=False).robot
-    if root.transmission or any(joint.mimic is not None for joint in root.joints):
+    root = _root if _root is not None else URDF.load(str(path), build_scene_graph=False, load_meshes=False).robot
+    if getattr(root, "transmission", ()) or any(
+        getattr(joint, "mimic", None) is not None for joint in root.joints
+    ):
         raise ValueError("URDF mimic/transmission coupling is not implemented")
 
     def quat(R):
@@ -170,7 +281,10 @@ def load_urdf(
             or joint.child not in links
             or joint.child in incoming
         ):
-            raise ValueError("URDF must be a tree of known links")
+            raise ValueError(
+                f"URDF must be a tree of known links: parent={joint.parent!r} "
+                f"child={joint.child!r} known={sorted(links)!r} incoming={sorted(incoming)!r}"
+            )
         specs[name] = joint
         children[joint.parent].append(name)
         incoming.add(joint.child)
@@ -178,7 +292,7 @@ def load_urdf(
         raise ValueError("Unknown initial joint names")
     bases = set(links) - set(incoming)
     if len(bases) != 1:
-        raise ValueError("URDF needs one connected root")
+        raise ValueError(f"URDF needs one connected root: bases={sorted(bases)} links={sorted(links)} incoming={sorted(incoming)}")
     base = bases.pop()
     Tbase = np.eye(4)
     Tbase[:3, :3] = rotation(quaternion)
@@ -229,7 +343,7 @@ def load_urdf(
                     g is None
                     or sum(
                         shape is not None
-                        for shape in (g.box, g.sphere, g.cylinder, g.mesh)
+                        for shape in (g.box, g.sphere, g.cylinder, g.capsule, g.mesh)
                     )
                     != 1
                 ):
@@ -259,6 +373,15 @@ def load_urdf(
                             mesh = trimesh.creation.cylinder(
                                 radius=radius, height=height, sections=16
                             )
+                elif getattr(g, "capsule", None) is not None:
+                    radius = positive(float(g.capsule.radius))
+                    length = positive(float(g.capsule.length))
+                    if not analytic:
+                        mesh = trimesh.creation.capsule(
+                            radius=radius, height=length, count=[16, 16]
+                        )
+                    else:
+                        primitive = Primitive.capsule(radius, length * 0.5)
                 elif g.mesh is not None:
                     filename = g.mesh.filename
                     if filename.startswith("package://"):
