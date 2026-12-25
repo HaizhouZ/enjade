@@ -1,13 +1,14 @@
-"""Cycles rendering of accepted Franka/cup/MPM states; no synthesized motion."""
+"""Render accepted Franka, FEM bag and MPM sand trajectories in Cycles."""
 
 import argparse
 import json
-from pathlib import Path
 import time
-import numpy as np
+from pathlib import Path
+
 import bpy
+import numpy as np
+from bag_studio import area, create_optix_scene, cylinder, material, mesh_object
 from mathutils import Vector
-from render_bag_studio import create_optix_scene, material, mesh_object, area
 
 
 def grain_surface(vertices, faces, materials, unit_vertices, unit_faces):
@@ -63,7 +64,8 @@ def main():
     ap.add_argument("--samples", type=int, default=32)
     a = ap.parse_args()
     data = np.load(a.directory / "trajectory.npz")
-    sand_bag = "bag" in data
+    if "bag" not in data:
+        ap.error("Expected a Franka sand bag trajectory")
     geo = np.load(a.directory / "geometry.npz")
     out = a.directory / "studio"
     out.mkdir(exist_ok=True)
@@ -85,88 +87,64 @@ def main():
     dark = material(
         "Robot graphite", (0.022, 0.033, 0.039), roughness=0.29, metallic=0.25
     )
-    glass = material(
-        "Cup glass", (0.91, 0.97, 0.98), roughness=0.025, transmission=1, ior=1.47
-    )
     floor = material("Work surface", (0.10, 0.13, 0.14), roughness=0.40)
-    water = material(
-        "Water with visualization tint",
-        (0.49, 0.84, 0.94),
-        roughness=0.04,
-        transmission=1,
-        ior=1.333,
-    )
-    absorb = water.node_tree.nodes.new("ShaderNodeVolumeAbsorption")
-    absorb.inputs["Color"].default_value = (0.08, 0.5, 0.65, 1)
-    absorb.inputs["Density"].default_value = 7
-    water.node_tree.links.new(
-        absorb.outputs[0], water.node_tree.nodes["Material Output"].inputs["Volume"]
-    )
-    film = None
     bag_object = None
     grain_object = None
-    grain_materials = []
-    grain_vertices = grain_faces = None
-    if sand_bag:
-        water = material("Dry sand", (0.53, 0.32, 0.115), roughness=0.88)
-        nodes, links = water.node_tree.nodes, water.node_tree.links
-        noise = nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 65
-        noise.inputs["Detail"].default_value = 2
-        ramp = nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].color = (0.065, 0.038, 0.012, 1)
-        ramp.color_ramp.elements[1].color = (0.12, 0.075, 0.028, 1)
-        grains = nodes.new("ShaderNodeTexVoronoi")
-        grains.inputs["Scale"].default_value = 85
-        links.new(grains.outputs["Color"], ramp.inputs[0])
-        links.new(ramp.outputs["Color"], nodes["Principled BSDF"].inputs["Base Color"])
-        bump = nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = 0.6
-        bump.inputs["Distance"].default_value = 0.0006
-        links.new(noise.outputs["Fac"], bump.inputs["Height"])
-        links.new(bump.outputs[0], nodes["Principled BSDF"].inputs["Normal"])
-        grain_materials = [
-            material(f"Sand mineral {i}", c, roughness=0.8)
-            for i, c in enumerate(
-                [
-                    (0.10, 0.063, 0.025),
-                    (0.15, 0.098, 0.037),
-                    (0.22, 0.16, 0.075),
-                    (0.07, 0.043, 0.018),
-                ]
-            )
-        ]
-        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=1)
-        unit = bpy.context.object
-        grain_vertices = np.array([v.co[:] for v in unit.data.vertices])
-        grain_faces = np.array(
-            [f.vertices[:] for f in unit.data.polygons], dtype=np.int32
+    sand = material("Dry sand", (0.53, 0.32, 0.115), roughness=0.88)
+    nodes, links = sand.node_tree.nodes, sand.node_tree.links
+    noise = nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = 65
+    noise.inputs["Detail"].default_value = 2
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (0.065, 0.038, 0.012, 1)
+    ramp.color_ramp.elements[1].color = (0.12, 0.075, 0.028, 1)
+    grains = nodes.new("ShaderNodeTexVoronoi")
+    grains.inputs["Scale"].default_value = 85
+    links.new(grains.outputs["Color"], ramp.inputs[0])
+    links.new(ramp.outputs["Color"], nodes["Principled BSDF"].inputs["Base Color"])
+    bump = nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = 0.6
+    bump.inputs["Distance"].default_value = 0.0006
+    links.new(noise.outputs["Fac"], bump.inputs["Height"])
+    links.new(bump.outputs[0], nodes["Principled BSDF"].inputs["Normal"])
+    grain_materials = [
+        material(f"Sand mineral {i}", c, roughness=0.8)
+        for i, c in enumerate(
+            [
+                (0.10, 0.063, 0.025),
+                (0.15, 0.098, 0.037),
+                (0.22, 0.16, 0.075),
+                (0.07, 0.043, 0.018),
+            ]
         )
-        unit_mesh = unit.data
-        bpy.data.objects.remove(unit, do_unlink=True)
-        bpy.data.meshes.remove(unit_mesh)
-        film = material(
-            "Thin plastic film",
-            (0.85, 0.95, 0.91),
-            roughness=0.13,
-            transmission=0,
-            metallic=0.0,
-        )
-        nodes, links = film.node_tree.nodes, film.node_tree.links
-        transparent = nodes.new("ShaderNodeBsdfTransparent")
-        fresnel = nodes.new("ShaderNodeFresnel")
-        fresnel.inputs["IOR"].default_value = 1.47
-        mix = nodes.new("ShaderNodeMixShader")
-        links.new(fresnel.outputs[0], mix.inputs[0])
-        links.new(transparent.outputs[0], mix.inputs[1])
-        links.new(nodes["Principled BSDF"].outputs[0], mix.inputs[2])
-        links.new(mix.outputs[0], nodes["Material Output"].inputs["Surface"])
-        # Visual shelf posts, below the physical shelf outside the bag trajectory.
-        from render_bag_studio import cylinder
-
-        for x in (0.42, 0.66):
-            for y in (0.17, 0.43):
-                cylinder("Shelf leg", (x, y, 0.055), (x, y, 0.22), 0.012, dark)
+    ]
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1, radius=1)
+    unit = bpy.context.object
+    grain_vertices = np.array([v.co[:] for v in unit.data.vertices])
+    grain_faces = np.array([f.vertices[:] for f in unit.data.polygons], dtype=np.int32)
+    unit_mesh = unit.data
+    bpy.data.objects.remove(unit, do_unlink=True)
+    bpy.data.meshes.remove(unit_mesh)
+    film = material(
+        "Thin plastic film",
+        (0.85, 0.95, 0.91),
+        roughness=0.13,
+        transmission=0,
+        metallic=0.0,
+    )
+    nodes, links = film.node_tree.nodes, film.node_tree.links
+    transparent = nodes.new("ShaderNodeBsdfTransparent")
+    fresnel = nodes.new("ShaderNodeFresnel")
+    fresnel.inputs["IOR"].default_value = 1.47
+    mix = nodes.new("ShaderNodeMixShader")
+    links.new(fresnel.outputs[0], mix.inputs[0])
+    links.new(transparent.outputs[0], mix.inputs[1])
+    links.new(nodes["Principled BSDF"].outputs[0], mix.inputs[2])
+    links.new(mix.outputs[0], nodes["Material Output"].inputs["Surface"])
+    # Visual shelf posts, below the physical shelf outside the bag trajectory.
+    for x in (0.42, 0.66):
+        for y in (0.17, 0.43):
+            cylinder("Shelf leg", (x, y, 0.055), (x, y, 0.22), 0.012, dark)
     objects = []
     has_visuals = (a.directory / "visuals.npz").exists()
     if has_visuals:
@@ -193,21 +171,10 @@ def main():
     for i in range(data["body_pose"].shape[1]):
         if has_visuals and i < 10:
             continue
-        mat = (
-            glass
-            if i in (10, 11) and not sand_bag
-            else floor
-            if i >= 10
-            else dark
-            if i in (0, 2, 4, 6, 8, 9)
-            else white
-        )
+        mat = floor if i >= 10 else dark if i in (0, 2, 4, 6, 8, 9) else white
         obj = mesh_object(f"Body {i}", geo[f"vertices_{i}"], geo[f"faces_{i}"], mat)
         obj.rotation_mode = "QUATERNION"
-        if i in (10, 11) and not sand_bag:
-            rim = obj.modifiers.new("Sharp glass rim", "EDGE_SPLIT")
-            rim.split_angle = 0.5
-        if i >= 10 and sand_bag or i == 12:
+        if i >= 10:
             for face in obj.data.polygons:
                 face.use_smooth = False
         objects.append((obj, i))
@@ -224,9 +191,9 @@ def main():
         .to_euler()
     )
     camera.data.type = "ORTHO"
-    camera.data.ortho_scale = 1.35 if sand_bag else 1.23
+    camera.data.ortho_scale = 1.35
     scene.camera = camera
-    fluid = None
+    sand_object = None
     start = time.monotonic()
     frames = [a.frame] if a.frame is not None else range(0, len(data["q"]), a.stride)
     for frame in frames:
@@ -234,34 +201,32 @@ def main():
             pose = data["body_pose"][frame, body_id]
             obj.location = pose[:3]
             obj.rotation_quaternion = pose[3:]
-        if sand_bag:
-            if bag_object is not None:
-                old_mesh = bag_object.data
-                bpy.data.objects.remove(bag_object, do_unlink=True)
-                bpy.data.meshes.remove(old_mesh)
-            bag_object = mesh_object(
-                "Simulated plastic bag", data["bag"][frame], data["bag_triangles"], film
-            )
-        if fluid is not None:
-            mesh = fluid.data
-            bpy.data.objects.remove(fluid, do_unlink=True)
-            bpy.data.meshes.remove(mesh)
-        surface = np.load(a.directory / "surfaces" / f"liquid-{frame:04d}.npz")
-        fluid = mesh_object(
-            "Actual MPM liquid", surface["vertices"], surface["faces"], water
+        if bag_object is not None:
+            old_mesh = bag_object.data
+            bpy.data.objects.remove(bag_object, do_unlink=True)
+            bpy.data.meshes.remove(old_mesh)
+        bag_object = mesh_object(
+            "Simulated plastic bag", data["bag"][frame], data["bag_triangles"], film
         )
-        if sand_bag:
-            if grain_object is not None:
-                old_mesh = grain_object.data
-                bpy.data.objects.remove(grain_object, do_unlink=True)
-                bpy.data.meshes.remove(old_mesh)
-            grain_object = grain_surface(
-                surface["vertices"],
-                surface["faces"],
-                grain_materials,
-                grain_vertices,
-                grain_faces,
-            )
+        if sand_object is not None:
+            mesh = sand_object.data
+            bpy.data.objects.remove(sand_object, do_unlink=True)
+            bpy.data.meshes.remove(mesh)
+        surface = np.load(a.directory / "surfaces" / f"sand-{frame:04d}.npz")
+        sand_object = mesh_object(
+            "Reconstructed MPM sand", surface["vertices"], surface["faces"], sand
+        )
+        if grain_object is not None:
+            old_mesh = grain_object.data
+            bpy.data.objects.remove(grain_object, do_unlink=True)
+            bpy.data.meshes.remove(old_mesh)
+        grain_object = grain_surface(
+            surface["vertices"],
+            surface["faces"],
+            grain_materials,
+            grain_vertices,
+            grain_faces,
+        )
         prefix = "frame"
         if a.detail:
             focus = Vector(data["q"][frame].mean(axis=0).tolist()) + Vector(
@@ -279,13 +244,13 @@ def main():
         print("Rendered", frame, "elapsed", time.monotonic() - start, flush=True)
     (out / ("detail-render.json" if a.detail else "render.json")).write_text(
         json.dumps(
-            dict(
-                renderer="Cycles OptiX",
-                samples=a.samples,
-                width=a.width,
-                stride=a.stride,
-                physics_changed=False,
-            ),
+            {
+                "renderer": "Cycles OptiX",
+                "samples": a.samples,
+                "width": a.width,
+                "stride": a.stride,
+                "physics_changed": False,
+            },
             indent=2,
         )
     )

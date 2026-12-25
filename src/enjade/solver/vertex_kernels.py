@@ -159,6 +159,7 @@ def _complete_plane(layout, prediction, position, vertex, world, live_planes, po
                 for k in cutlass.range_constexpr(3):
                     old[k] = (cutlass.Float32(table[world, plane, 4 + k]) if prediction != 0 else cutlass.Float32(table[world, plane, k]))
                     refresh_normal[k] = cutlass.Float32(table[world, plane, k])
+                mu = cutlass.Float32(table[world, plane, 8])
                 stiff = warmstart_force(
                     st,
                     old,
@@ -166,7 +167,7 @@ def _complete_plane(layout, prediction, position, vertex, world, live_planes, po
                     cutlass.Int32(active[plane, vertex, world]) != 0,
                     prediction == 1,
                     (
-                        cutlass.Float32(table[world, plane, 8]),
+                        mu,
                         cutlass.Float32(table[world, plane, 10]),
                         cutlass.Float32(table[world, plane, 12]),
                         cutlass.Float32(table[world, plane, 13]),

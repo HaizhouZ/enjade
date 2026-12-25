@@ -1,9 +1,13 @@
 # PCG assembly and solve
 
-The dynamics step assembles the current symmetric system in block sparse row
-(BSR) form. The precompiled CuTe kernels consume the assembled operator,
-right-hand side, and block-Jacobi inverse. See the [step lifecycle](dual-state-local-pcg.md)
-for the trial and anchor inputs. There is no legacy matrix-free PCG or VBD fallback.
+All trial directions go through `PCGAlgo.solve()`. The batch owns the
+workspace, the iteration budget and the bound operator. See the
+[step lifecycle](dual-state-local-pcg.md) for trial and anchor inputs.
+
+## Assembled mesh systems
+
+The precompiled CuTe kernels in `solver/pcg.py` consume the assembled
+block sparse row (BSR) operator, right-hand side and block-Jacobi inverse.
 
 1. Prepare material incidence and static block support from the model.
 2. Publish current contact support from the live contact slots. Reuse reserved
@@ -26,9 +30,24 @@ for the trial and anchor inputs. There is no legacy matrix-free PCG or VBD fallb
    recovery are downstream of this solve.
 
 The triangle shell and tetrahedral mesh terms use the same BSR assembly
-interface. [MPM coupling](mpm-fem-contact.md) contributes through its grid
-assembly interface. The batch owns its mutable solver state and graph workspace
-(one world per contiguous BSR batch, preserving serial/concurrent execution).
+interface. Each contiguous BSR batch owns its mutable solver state.
+
+## Matrix-free systems
+
+[MPM coupling](mpm-fem-contact.md) binds the operator to the same solve
+entry point. The iteration in `solver/pcg.cuh` uses kernel boundaries for
+global synchronization so active rows can exceed cooperative residency.
+The operator applies grid inertia, hexahedral tangents, contact terms and
+material links. Mixed systems add full BSR rows for contact, FEM and
+rigid bodies. Their products contribute to the same search direction
+and scalar reduction.
+
+Each frame compacts the grid before the independent FEM and rigid rows.
+Row identities can change, so this backend starts from zero and uses a
+fixed iteration budget with block Jacobi. It allocates four vectors and
+a reduction buffer. Mesh partitions, shared-memory cache controls and
+residual history are absent. After the solve the embedding lifts compact
+displacements to geometric vertices before DAT acceptance.
 
 ## Residual Forwarding (RF)
 

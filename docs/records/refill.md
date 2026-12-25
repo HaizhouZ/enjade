@@ -14,6 +14,27 @@ For an autonomous interval, upload known control targets before capture and call
 
 Use `sim.step()` for synchronous callers that require an immediate exception. It reads one status batch per frame. Its `advance_seconds` includes that transfer. Optional warnings, viewer updates and explicit reports can request additional data.
 
+On CUDA illegal address (700) or launch failure (719), restart the worker.
+The first reporting call can be a later asynchronous copy. A guarded
+operation records the first error on its shared stream order and sets
+`sim.failed`. Reusing a world, replaying the owned graph or resetting it
+then raises before further submission. A failed solver status still follows
+the reset protocol below. The guard is local to the simulation and handles
+sharing that order. It cannot recover a CUDA context, intercept a native
+process crash or invalidate unrelated users of the same device.
+
+The graph keeps the storage reached through EnJade tensor copies, tensor
+addresses and bound CuTe arguments during capture. These references end
+with the graph, including when a caller keeps an invalidated graph alive.
+Code passing prepacked raw C addresses must also keep their backing
+allocations alive. A canceled capture discards its temporary references.
+
+A saved step, device window or rod graph checks its live owner before CUDA submission. Replacing a world, recapturing a window or cutting a rod can replace its graph. Always fetch the current handle after these operations. A detached step graph can be reattached to its original simulation while the solver generation, material revisions and controls still match. Use `sim.step()` and `run.launch()` for clock and status handling.
+
+Contact owns its world group. The search data uses a non-owning back-reference to the world, and each page builder retains its own trees for the full lifetime of its launch table. Anchor and terminal builders have distinct tree scratch. Keep the solver alive when using its internal launch bindings. On a rebind, reacquire them from the new owner. The [lifetime test](../../tests/test_runtime_ownership.py) checks that a warmed tetrahedral solver and its replacement release their graph, world, status and BSR active storage when the last external references go away, with automatic cycle collection disabled for the measurement.
+
+A rod and its contact simulation share one stream order. Loads, stepping, status checks, reset and cut migration follow the previous writer across CUDA streams. A standalone rod tracks its own stream. A coupled ST-FLIP instance requires rebinding if a strand cut replaces the solid simulation. Old bindings reject stepping, status reads and reset before writing to the new strand.
+
 * With multiple concurrent worlds, no controller or a controller implementing bind_world(simulation, index, clock) gives each world its own GPU clock. Each loop runs to the end of its requested window or its first failure. Streams join once per window.
 * With a single world, serial execution, or a controller implementing only bind(simulation, clock), the run uses one clock. The controller can depend on every world at that frame. A controller implementing both interfaces is bound by world.
 

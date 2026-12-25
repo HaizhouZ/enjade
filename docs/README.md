@@ -7,12 +7,18 @@ guides for EnJade. Sphinx user documentation lives in [sphinx/index.rst](sphinx/
 
 - [Build & AOT Kernels](build.md) — native CUDA/CuTe AOT build, wheel packaging, and artifact verification
 - [Material & Model Usage](material-usage.md) — cloth, tetrahedral FEM, and ABD rigid materials
+- [SolidSystem](material-usage.md#one-solid-system) — FEM, bonded sheets, Cosserat rods and solid MPM
 - [Robot Modeling & URDF](robot-usage.md) — programmatic bodies/joints and Franka cloth example
-- [MPM Lite Usage](mpm-lite-usage.md) — sand/liquid MPM models and FEM coupling
+- [MPM Lite Usage](mpm-lite-usage.md) — solid MPM models and FEM coupling
 - [Release Status](release.md) and [Release Checklist](release-checklist.md)
 - [Known Issues](sphinx/known_issues.rst)
 
 ## Operational Guides (`records/`)
+
+- [Solid simulation acceptance status](records/solid-status.md)
+- [Solid contact, fracture and scale measurements](records/solid-1224.md)
+- [GPU rods, paper, FEM, MPM and ST-FLIP verification](records/materials-1224.md)
+- [ST-FLIP hydrostatics, coupling, resolution and film comparisons](records/stflip-balance.md)
 
 - [Contact Vibration Handoff & Production Defaults](records/contact-vibration-handoff.md)
 - [Mesh Scheduler, Hybrid DAT & Global CCD Throughput](records/throughput.md)
@@ -48,6 +54,8 @@ guides for EnJade. Sphinx user documentation lives in [sphinx/index.rst](sphinx/
 - [Residual Forwarding](math/residual-forwarding-experiment.md)
 - [Solver Cost Model](math/solver-cost-model.md)
 - [Membrane Tangent](math/membrane-tangent.md)
+- [Paired FEM Shell Interfaces](math/shell-cohesion.md)
 - [Affine Body Dynamics](math/affine-body-dynamics.md)
 - [Robot Articulation](math/robot-articulation.md)
-- [MPM Lite](math/mpm-lite.md), [MPM Sand](math/mpm-sand.md), [MPM Liquid](math/mpm-liquid.md), [MPM-FEM Contact](math/mpm-fem-contact.md)
+- [Cosserat rod](math/cosserat.md)
+- [MPM Lite](math/mpm-lite.md), [MPM Sand](math/mpm-sand.md), [MPM-FEM Contact](math/mpm-fem-contact.md)

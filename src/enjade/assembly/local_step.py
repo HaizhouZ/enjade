@@ -160,10 +160,12 @@ class CompactLocalAlgo:
         self.call_prior = None
         if ne0 or ne1:
             native = programs().assembly.local
+            data = self.data
+
             def prior():
-                integers, scalars = self.data.integration.integers, self.data.integration.scalars
-                error, prior0, prior1 = self.data.error, self.data.prior0, self.data.prior1
-                edge_angles, scales = self.data.plan.edge_angles, self.data.plan.scales
+                integers, scalars = data.integration.integers, data.integration.scalars
+                error, prior0, prior1 = data.error, data.prior0, data.prior1
+                edge_angles, scales = data.plan.edge_angles, data.plan.scales
                 native.prior(
                     integers.as_cute(1),
                 scalars.as_cute(1),

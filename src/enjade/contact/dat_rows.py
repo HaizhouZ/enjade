@@ -4,7 +4,8 @@ from __future__ import annotations
 import cutlass
 from cutlass import cute
 
-from enjade.contact.views import block_any, shared_arrays, grid_stride, column
+from enjade.contact.views import block_any, shared_arrays, grid_stride
+from enjade.contact.dat_joint import column
 from enjade.common.views import local_arrays
 from enjade.contact.dat_joint import scan_endpoint_segments, endpoint_threads, tighten_final, _float_up, binary_bound, eliminate_pair
 from enjade.contact.dat_simplex import full_prepare, Groups, Width, label_root, merge_labels, _first_lane, _before_lane
@@ -265,7 +266,7 @@ def live_pairs(count: cute.Tensor, rows: cute.Tensor, pattern: cute.Tensor,
         for side in cutlass.range_constexpr(2):
             value = cutlass.Int32(-1)
             if pattern[i] & (cutlass.Uint32(127) << (7 * side)):
-                value = bases[2 * i + side]
+                value = column(bases, i, 7 * side)
             pair_keys[2 * p + side] = value
 
 
@@ -281,8 +282,14 @@ def live_pack(live: cute.Tensor, count: cute.Tensor, rows: cute.Tensor,
     if m <= maximum:
         for i in cutlass.range(t, m, step):
             j = rows[i]
-            out_bases[2 * i] = bases[2 * j]
-            out_bases[2 * i + 1] = bases[2 * j + 1]
+            for side in cutlass.range_constexpr(2):
+                base = cutlass.Int32(bases[2 * j + side])
+                if base < -1:
+                    offset = 2 * maximum + 14 * i + 7 * side
+                    for h in cutlass.range_constexpr(7):
+                        out_bases[offset + h] = bases[-1 - base + h]
+                    base = -1 - offset
+                out_bases[2 * i + side] = base
             out_rhs[i] = rhs[j]
             packed = pattern[j]
             subset_mask[i] = packed
@@ -1069,7 +1076,7 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
         selected, missing, step, error, gate_stats = (alloc(k) for k in (1, 1, 1, 1, 3))
         gate_stats.zero_()
         keep, ids = scratch(cap, "uint8"), scratch(cap)
-        subset_owners = scratch(2 * small)
+        subset_owners = scratch((16 if owners.numel() > 2 * capacity else 2) * small)
         subset_values, subset_rhs = scratch(lp.TERMS * small, "float64"), scratch(small, "float64")
         pattern, subset_mask = scratch(cap, "uint32"), scratch(small, "uint32")
         seed, epoch, wide = scratch(n + 10), scratch(nv), scratch(15 * nv)

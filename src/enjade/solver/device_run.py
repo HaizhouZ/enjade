@@ -18,7 +18,7 @@ from enjade.common.state import (
 )
 
 from .episode import EpisodeReset, selection
-from .lifecycle import CaptureKey
+from .lifecycle import CaptureKey, OwnedGraph, ordered
 from .settings import iteration_count, world_settings
 
 if TYPE_CHECKING:
@@ -120,10 +120,21 @@ class JointBuffers:
         self.initial = self.planes.clone()
 
 
+class _RunGraph(OwnedGraph):
+    def _acquire(self, run):
+        run._check_current()
+        run.simulation._access.acquire()
+        run._clocks_aligned = None
+
+
 class DeviceRunAlgo(BindingOwner):
     simulation: Simulation
     key: CaptureKey
     graph: gpu.Graph
+
+    @property
+    def _access(self):
+        return self.simulation._access
 
     @property
     def previous_stream(self):
@@ -212,7 +223,7 @@ class DeviceRunAlgo(BindingOwner):
             simulation._capture = self
 
     def _capture_frames(self):
-        graph = gpu.Graph()
+        graph = _RunGraph(self)
         io = self.joint_io
         bound_joints = []
         try:
@@ -238,6 +249,7 @@ class DeviceRunAlgo(BindingOwner):
 
     def _check_current(self):
         self._check_owner()
+        self._access.check()
         if not self.key.current(self.simulation):
             raise RuntimeError("Device graph invalidated; reset and capture again")
 
@@ -312,14 +324,15 @@ class DeviceRunAlgo(BindingOwner):
         return self._episode_reset
 
     @property
+    @ordered
     def reset_mask(self) -> gpu.Tensor:
         """Writable CUDA boolean vector for reset(mask=...). Supports DLPack."""
         self._check_current()
         if not self.independent and self.simulation.num_envs > 1:
             raise ValueError("A shared clock requires resetting all worlds together")
-        self.simulation._access.acquire()
         return self._reset_plan().done
 
+    @ordered
     def reset(self, env_ids=None, *, mask=None):
         """Restart selected episodes without discarding the captured solver.
 
@@ -328,7 +341,6 @@ class DeviceRunAlgo(BindingOwner):
         """
         self._check_current()
         sim = self.simulation
-        sim._access.acquire()
         selected = selection(sim, env_ids, mask)
         if not isinstance(selected, gpu.Tensor) and not selected.any():
             return self
@@ -365,8 +377,8 @@ class DeviceRunAlgo(BindingOwner):
             raise ValueError("Expected one nonnegative int32 step count per world")
         return self._enqueue(tuple(map(int, steps)))
 
+    @ordered
     def _enqueue(self, steps):
-        self.simulation._access.acquire()
         if self._initial_pending:
             self._initial_graph.replay()
             self._initial_pending = False
@@ -378,15 +390,18 @@ class DeviceRunAlgo(BindingOwner):
             for index, count in enumerate(steps):
                 self.request[index:index + 1].fill_(count)
         self.graph.replay()
-        self._clocks_aligned = None
         return self
 
     def result(self):
         """Return each world's clock and first error. Time is the common prefix."""
         # A settings edit can forbid the next launch without erasing the last one.
         self._check_owner()
-        self.simulation._access.wait()
-        states = self.state.numpy()
+        try:
+            self._access.wait()
+            states = self.state.numpy()
+        except gpu.CudaExecutionError as error:
+            self._access.record_failure("DeviceRunAlgo.result", error)
+            raise
         completed = int(states[:, 1].min())
         error = int(np.bitwise_or.reduce(states[:, 2]))
         sim = self.simulation

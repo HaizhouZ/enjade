@@ -41,6 +41,12 @@ set(CMAKE_JOB_POOL_COMPILE vertex_build)
 set(CMAKE_JOB_POOL_LINK vertex_build)
 set(VERTEX_NATIVE_DIR "${CMAKE_SOURCE_DIR}/build/native" CACHE PATH "Native artifact output")
 set(SOURCE_ROOT "${CMAKE_SOURCE_DIR}/src/enjade")
+foreach(solver IN ITEMS cohesion rod stflip mpm_grid)
+  add_library(${solver} MODULE "${SOURCE_ROOT}/solver/${solver}.cu")
+  set_target_properties(${solver} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}")
+  install(FILES "$<TARGET_FILE:${solver}>" DESTINATION enjade/solver RENAME _${solver}.so)
+endforeach()
+
 set(CODEGEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${VERTEX_PYTHON_ENV} "${Python_EXECUTABLE}" -c
   "from cutlass.runtime import find_runtime_libraries; print(';'.join(find_runtime_libraries(enable_tvm_ffi=False)))"
@@ -51,7 +57,7 @@ set(VERTEX_CUTE_MODULES
   contact.contact_area contact.mpm_response model.mpm_solver assembly.bsr.runtime solver.soft_linesearch
   contact.dat_search contact.dat_refine solver.vertex_kernels model.body
   solver.dual_state_local_pcg contact.recovery model.preparation_kernels model.joint
-  model.joint_block assembly.bsr.affine model.mpm_lite
+  model.joint_block assembly.bsr.affine
   common.storage_kernels solver.refinement_kernels assembly.preparation model.control model.affine
   contact.preparation_kernels solver.pcg solver.galerkin common.preparation solver.run
   model.preparation assembly.local contact.bvh contact.point_dat contact.global_ccd contact.wrench
@@ -181,6 +187,7 @@ add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/manifest.json"
   JOB_POOL vertex_build VERBATIM)
 add_custom_target(cute_kernels ALL
   DEPENDS "${VERTEX_NATIVE_DIR}/artifacts/manifest.json")
+add_dependencies(cute_kernels mpm_grid cohesion)
 
 # A separate inventory permits incremental development against the current
 # artifact set without regenerating the ordinary simulation manifest.
@@ -199,6 +206,7 @@ target_link_libraries(vertex_galerkin PRIVATE CUDA::cublas CUDA::cusolver CUDA::
 set_target_properties(vertex_galerkin PROPERTIES PREFIX "" OUTPUT_NAME galerkin
   LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/pcg_artifacts")
 add_library(vertex_runtime MODULE "${SOURCE_ROOT}/common/runtime.cc"
+  "${SOURCE_ROOT}/contact/remap.cu"
   "${SOURCE_ROOT}/solver/reset.cu"
   "${SOURCE_ROOT}/solver/multihop.cu"
   "${SOURCE_ROOT}/solver/_schedule/schedule.cu")

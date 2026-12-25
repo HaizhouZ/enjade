@@ -4,9 +4,20 @@ from typing import NamedTuple
 import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
-from enjade.contact.views import shared_arrays, grid_stride, column
+from enjade.contact.views import shared_arrays, grid_stride
 from enjade.common.math import nextafter
 from enjade.common.views import local_arrays, view
+
+
+@cute.jit
+def column(bases: cute.Tensor, i, k):
+    # Ordinary endpoints own contiguous blocks. An indirect endpoint
+    # stores the bitwise complement of its seven-column table offset.
+    base = cutlass.Int32(bases[2 * i + k // 7])
+    col = base + k % 7
+    if base < -1:
+        col = bases[(-1 - base) + k % 7]
+    return col
 
 
 @cute.jit
@@ -944,7 +955,7 @@ def bind_program(fn, *args, conditional=False, blocks=None, threads=128, coopera
     if blocks is not None and (threads, cooperative) != (spec.threads, spec.cooperative):
         raise ValueError(f"Unexpected launch configuration for {name}")
     program = getattr(programs().solver._hybrid_dat.programs, name)
-    inputs = tuple(x.view(-1).as_cute(0) if isinstance(x, gpu.Tensor) else x
+    inputs = tuple(x.cute_flat if isinstance(x, gpu.Tensor) else x
                    for x in flatten(args) if x is not None and type(x) not in (bool, int))
     grid = () if blocks is None else (cutlass.Int32(blocks),)
     if len(inputs) + int(conditional) != sum(isinstance(x, str) for x in flatten(spec.arguments)):

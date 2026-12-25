@@ -3,11 +3,12 @@
 import argparse
 import json
 from pathlib import Path
-import numpy as np
+
 import bpy
+import numpy as np
+from bag_studio import area, create_optix_scene, curve, cylinder, material, mesh_object
 from mathutils import Vector
 from PIL import Image, ImageDraw, ImageFont
-from render_bag_studio import create_optix_scene, material, mesh_object, area, curve
 
 
 def main():
@@ -138,8 +139,6 @@ def main():
                 polygon.use_smooth = False
             part.rotation_mode = "QUATERNION"
             objects.append((part, i))
-        from render_bag_studio import cylinder
-
         for xleg in (0.09, 0.51):
             for yleg in (0.46, 0.70):
                 cylinder(
@@ -186,12 +185,12 @@ def main():
         print("Rendered", frame, flush=True)
     (out / "render.json").write_text(
         json.dumps(
-            dict(
-                frames=list(frames),
-                physical_surface="Accepted FEM shell, unchanged positions",
-                sand_surface="Not rendered: sealed opaque sack; no liquid isosurface or surface grain decoration",
-                material="Woven exterior print and bump are render-only",
-            ),
+            {
+                "frames": list(frames),
+                "physical_surface": "Accepted FEM shell, unchanged positions",
+                "sand_surface": "Not rendered: sealed opaque sack; no liquid isosurface or surface grain decoration",
+                "material": "Woven exterior print and bump are render-only",
+            },
             indent=2,
         )
     )

@@ -7,7 +7,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from enjade.aot.dispatch import programs
+from enjade.aot.dispatch import cuda_entry, programs
 from enjade.aot.library import load_runtime
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
@@ -75,11 +75,13 @@ def selection(sim, env_ids, mask):
 
 @lru_cache(maxsize=1)
 def _kernel():
-    fn = load_runtime()[0].vertex_reset_episodes
     ptr, integer = ctypes.c_void_p, ctypes.c_int
-    fn.argtypes = (ptr, integer, ptr, integer, ptr)
-    fn.restype = integer
-    return fn
+    return cuda_entry(load_runtime()[0].vertex_reset_episodes, ptr, integer, ptr, integer, ptr)
+
+
+def _apply(table, mask):
+    _kernel()(table.data_ptr(), len(table), mask.data_ptr(),
+              mask.element_size(), gpu.current_stream().cuda_stream)
 
 
 class _Segments:
@@ -118,7 +120,7 @@ class _Segments:
     def ones(self, buf):
         self.write(buf, first=0x3f800000)  # float32 1
 
-    def contacts(self, w, solver):
+    def contacts(self, w, solver, *, snapshot=False):
         h, p = w.contact_history, solver.plane.data
         cap = w.cap
         self.zero(h.control, h.seen, h.state, h.previous, h.numeric_counts, h.corner_masks,
@@ -131,9 +133,17 @@ class _Segments:
         self.write(h.free, first=cap - 1, increment=-1)
         self.write(h.response_heads[3 * cap:4 * cap], increment=1)
         self.zero(h.response_heads[4 * cap:])
+        if snapshot:
+            # A replay can reuse live contact slots. Preserve their payload,
+            # including the geometry referenced by response_heads.
+            self.zero(h.keys, h.weights, h.data, h.response_geometry)
+            return
         for col in (8, 9):
             self.write(h.response_geometry[:, col], first=-1)
 
+        self.invalidate_caches(solver)
+
+    def invalidate_caches(self, solver):
         # Keep the arena reservations. Empty every incident range, then epoch
         # one rebuilds the active sparsity pattern from the next contact set.
         starts = solver.local.data.contact_offsets[0]
@@ -149,6 +159,8 @@ class _Segments:
                       pages.node_dirty, pages.vertex_dirty, pages.query_sizes)
 
     def motion(self, w, batch, solver, io=None):
+        for dst, initial in solver.plastic_reset:
+            self.write(dst, initial)
         position, velocity = w.initial
         x = batch.integration
         for dest in (x.positions, x.trial, x.anchor, x.target):
@@ -158,7 +170,9 @@ class _Segments:
             self.write(w.scalars[start:start + position.numel()], position)
         self.write(x.velocity, velocity)
         self.zero(x.force, x.displacement, x.status, w.cursor, w.degrees,
-                  solver.assembly.data.diagnostic, solver.pcg.history)
+                  solver.assembly.data.diagnostic)
+        if solver.pcg.history is not None:
+            self.zero(solver.pcg.history)
         self.ones(x.factors)
         self.zero(w.integers[Field.candidate_count:Field.contact_count + 1],
                   w.integers[Field.dat_vertex_count:Field.dat_vertex_count + 1])
@@ -184,12 +198,8 @@ class _Segments:
             self.zero(joint.multiplier, joint.error, joint.response)
         mpm = w.model.mpm
         if mpm is not None:
-            self.write(mpm.x, mpm.initial_x)
-            self.write(mpm.v, mpm.initial_v)
-            self.write(mpm.F, mpm.initial_F)
-            self.write(mpm.G, mpm.initial_G)
-            if mpm.is_plastic:
-                self.write(mpm.plastic_volume, mpm.initial_plastic_volume)
+            for dst, src in mpm.reset_pairs():
+                self.write(dst, src)
             self.zero(mpm.centers, mpm.status)
 
     def recording(self, w, start, record, io=None):
@@ -203,6 +213,35 @@ class _Segments:
             self.write(record.joint_states[0], start.joint)
         self.zero(record.joint_errors[0], record.body_loads[0], record.body_forces[0],
                   record.body_contacts[0], record.reactions[0], record.plane_load[0])
+
+
+class StepCheckpoint:
+    """Snapshot a coupled world between fixed-point trials, without host transfers."""
+
+    def __init__(self, sim, *extra):
+        solver = sim._solvers[0]
+        plan = _Segments()
+        plan.motion(sim.world, sim.runtime_batches[0], solver)
+        plan.contacts(sim.world, solver, snapshot=True)
+        plan.zero(sim._execution.counters[0], *(x for x in extra if x is not None))
+        self.count = len(plan.rows)
+        # Restore live state and invalidate overwritten search pages in one launch.
+        plan.invalidate_caches(solver)
+        rows = np.asarray(plan.rows, np.int64)
+        live = rows[:self.count]
+        words = live[:, 2]
+        self.data = gpu.empty(int(words.sum()), dtype="int32")
+        live[:, 1] = self.data.data_ptr() + 4 * (np.cumsum(words) - words)
+        self.table = gpu.tensor(rows)
+        self.mask = gpu.ones(1, dtype="int32")
+        self.save_kernel = cuda_entry(load_runtime()[0].vertex_save_segments,
+                                      ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+
+    def save(self):
+        self.save_kernel(self.table.data_ptr(), self.count, gpu.current_stream().cuda_stream)
+
+    def restore(self):
+        _apply(self.table, self.mask)
 
 
 class EpisodeReset:
@@ -223,17 +262,13 @@ class EpisodeReset:
         self.table = gpu.tensor(np.asarray(plan.rows, dtype=np.int64))
         self._host_mask = gpu.empty(sim.num_envs, dtype="uint8")
         self.done = gpu.zeros(sim.num_envs, dtype="bool")
-        self.kernel = _kernel()
 
     def launch(self, selected):
         if isinstance(selected, gpu.Tensor):
             mask = selected
         else:
             mask = self._host_mask.copy_(selected)
-        code = self.kernel(self.table.data_ptr(), len(self.table), mask.data_ptr(),
-                           mask.element_size(), gpu.current_stream().cuda_stream)
-        if code:
-            raise RuntimeError(f"CUDA episode reset failed ({code})")
+        _apply(self.table, mask)
         return mask
 
 
@@ -359,16 +394,10 @@ class ArticulationReset:
         self._projection.replay()
         self.commit()
 
-    def _apply(self, table, mask):
-        code = _kernel()(table.data_ptr(), len(table), mask.data_ptr(),
-                         mask.element_size(), gpu.current_stream().cuda_stream)
-        if code:
-            raise RuntimeError(f"CUDA articulation reset failed ({code})")
-
     def restore_defaults(self, mask):
-        self._apply(self.defaults, mask)
+        _apply(self.defaults, mask)
 
     def commit(self):
         """Submit the staged state on the current stream using the full boolean mask."""
         self.run.reset(mask=self.mask)
-        self._apply(self.table, self.mask)
+        _apply(self.table, self.mask)

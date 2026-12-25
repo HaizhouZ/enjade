@@ -26,7 +26,11 @@ class MeshBudget:
 
     @staticmethod
     def topology_blocks(world):
-        entries = world.n + sum((3 if kind == 0 else 2) * levels[0] for kind, _, levels in world.tree_specs)
+        # Model.add_mpm masks out the whole grid prefix. Growing the grid
+        # reserve adds solver rows, never vertices to the VT/EE frontier.
+        m = world.model.mpm
+        vertices = world.n - (m.nodes if m is not None else 0)
+        entries = vertices + sum((3 if kind == 0 else 2) * levels[0] for kind, _, levels in world.tree_specs)
         return max(1, (entries + 127) // 128)
 
     def contact_grid(self, world):
@@ -37,6 +41,81 @@ class MeshBudget:
         # Two 128-thread blocks per SM cover the independent response rows.
         # contact_grid already accounts for concurrency and mesh incidence.
         return min(contact_grid, 2 * self.sms)
+
+    def warp_grid(self, rows):
+        """One warp per row, with a grid-stride loop over excess work."""
+        return min(self.share, max(1, (rows + 3) // 4))
+
+    def local_rows(self, grid, samples, independent, columns, shared_bytes):
+        """Plan a four-endpoint contact queue and two Jacobi vectors.
+
+        Queue length remains device-owned. Only small topologies that fit
+        one 256-thread block can relax in shared memory. The device share
+        limits parallel workers, never the size of the shared allocation.
+        """
+        work = 4 * samples + independent
+        blocks = self.response_grid(min(grid, max(1, (work + 127) // 128)))
+        return blocks, work <= 256 and 2 * columns * 4 <= shared_bytes
+
+    @staticmethod
+    def grid_storage(m, bodies, columns, contacts, planes):
+        """BSR capacity, adjacency bit shape and packed words per MPM grid row."""
+        size = m.nodes
+        tail = m.fem_count + 2 * bodies
+        if not tail:
+            return (14 * size if planes else 1), (1, 1), 0
+        nodes = size + tail
+        # A cell couples a 3x3x3 neighbourhood. A VT/EE row has at most
+        # four samples, each lifting to at most four independent nodes.
+        # Count both directions since the lower half stores transpose refs.
+        per_contact = 16 if not m.particle_contacts else (10 if bodies else 7)
+        capacity = min(
+            nodes * nodes,
+            27 * size + m.fem_count + columns
+            + (2 * bodies) ** 2 + per_contact**2 * contacts,
+        )
+        words = (nodes + 31) // 32
+        if not m.particle_contacts:
+            return capacity, (nodes, words), 0
+        # Grid rows see a 27-neighbour stencil plus all non-grid columns.
+        # Bound both halves of the symmetric BSR.
+        grid_words = (27 + tail + 31) // 32
+        capacity = min(capacity, (27 + tail) * size + tail * nodes)
+        return capacity, (1, size * grid_words + tail * words), grid_words
+
+    @staticmethod
+    def requires_local_grid_contact(model):
+        """Mesh topologies that require independent grid contact inequalities."""
+        m = model.mpm
+        return (
+            m is not None and model.soft_vertex_count > 0
+            and model.contact.self_contact and not model.analytic_collision
+            and any(len(rows) for rows in model.collision_surfaces())
+        )
+
+    @staticmethod
+    def needs_grid_preclip(model):
+        """Velocity-field separation and analytic contact precede mesh DAT."""
+        m = model.mpm
+        return m is not None and (
+            m.fields > 1 or (m.settings.local_dat and bool(len(model.planes) or model.bodies))
+        )
+
+    @classmethod
+    def standalone_grid_limits(cls, model):
+        # SectionMotion indexes the full world. Compact grid rows omit the
+        # sample prefix, so section worlds bind preclip in MeshSpatial itself.
+        return cls.needs_grid_preclip(model) and getattr(model, "rod_sections", None) is None
+
+    @staticmethod
+    def bin_transfer(m):
+        """Amortize the sort and cell scan only for dense particle grids."""
+        cfg = m.settings
+        if cfg.sorted_transfer is not None:
+            return cfg.sorted_transfer
+        particles = len(m.x)
+        cells = m.fields * (cfg.nodes - 1) ** 3
+        return particles >= 4 * m.nodes and cells <= 4 * particles
 
     def batch_rigid(self, options, *, dynamic):
         # Plane-only adaptive solves retain the original assembly order.

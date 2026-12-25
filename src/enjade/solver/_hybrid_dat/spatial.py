@@ -7,6 +7,19 @@ from enjade.common import runtime as gpu
 from .rows import joint_tables
 
 
+def allocate_rows(rows, *, local, storage=None):
+    """LP inputs in admission order. Expanded grid rows also store 14 node IDs."""
+    width = 16 if local else 2
+    if width * rows >= 1 << 31:
+        raise ValueError("Hybrid DAT exceeds encoded row capacity")
+    sparse = rows >= 1 << 20
+    cols = gpu.empty(width * rows, dtype=gpu.int32, sparse=sparse)
+    values = (storage[:28 * rows].view("float64") if storage is not None
+              else gpu.empty(14 * rows, dtype="float64", sparse=sparse))
+    bounds = gpu.empty(rows, dtype="float64", sparse=sparse)
+    return cols, values, bounds, gpu.zeros(1, dtype=gpu.int32)
+
+
 def final_row_capacity(model, capacity):
     rigid_vertices = model.data.vertex_body.shape[0] - model.soft_vertex_count
     joint_rows = sum(42 if joint.kind == "prismatic" else 12 for joint in model.joints)
@@ -47,7 +60,7 @@ class MeshSpatial:
         dat, g = solver.dat, solver.integration
         ns, nb = model.soft_vertex_count, len(model.bodies)
         nv = g.displacement.shape[1]
-        if g.displacement.shape[0] != 1 or model.data.dat_group is not None:
+        if g.displacement.shape[0] != 1 or (model.data.dat_group is not None and model.mpm is None):
             raise ValueError("Mesh Hybrid DAT requires a single world and independent points")
         if j is None:
             if model.joints or any(b.mode != "static" for b in model.bodies):
@@ -65,8 +78,8 @@ class MeshSpatial:
         def array(data, dtype):
             return hold(gpu.tensor(np.asarray(data, dtype)))
 
-        def empty(shape, dtype, *, sparse=False):
-            return hold(gpu.empty(shape, dtype=dtype, sparse=sparse))
+        def empty(shape, dtype):
+            return hold(gpu.empty(shape, dtype=dtype))
 
         c = dat.candidates
         world = solver.contact.world_group[0]
@@ -109,6 +122,11 @@ class MeshSpatial:
                 kernels.membership_tetrahedra(tets.as_cute(1), scalar_cloth.as_cute(0), stream)
             if nv > model.soft_vertex_count:
                 scalar_cloth[model.soft_vertex_count:].fill_(0)
+        if model.mpm is not None:
+            group = model.mpm.fem_offset
+            if not np.array_equal(model.data.dat_group.numpy()[group:], np.arange(group, ns)):
+                raise ValueError("MPM Hybrid DAT requires independent FEM vertices")
+            scalar_cloth[:group].fill_(1)
         desc, frames, joint_cols = joint_tables(meta)
         desc, frames = array(desc, 'i'), array(frames, 'd')
         nj = len(joint_cols)
@@ -120,20 +138,21 @@ class MeshSpatial:
         caps = empty((n,), "float64")
         unit = empty((n,), "float32")
         words = (capacity+7)//8
-        prefix = empty((words + 1,), "int32")
         # Scatter has consumed Raw before final selection. The next search
         # reconstructs it from Canonical and the new query results.
         ids = dat.search_data.Raw.view(4 * capacity)
         self.live_count = c.I[0,Field.candidate_count:Field.candidate_count+1]
         plane = dat.iteration.Caps
-        self.selected_count = prefix[-1:]
         mask_offset = int(header[Field.collision_vertex_mask])
         rows = faces.shape[0] + nj + ids.shape[0]
-        cols = empty((2 * rows,), "int32", sparse=rows >= 1 << 20)
-        vals = (j.row_storage[:28 * rows].view("float64") if j is not None
-                else empty((14 * rows,), "float64", sparse=rows >= 1 << 20))
-        bounds = empty((rows,), "float64", sparse=rows >= 1 << 20)
-        count = empty((1,), "int32")
+        local = model.mpm is not None
+        self.local_grid = None
+        self.preclip = None
+        lp = allocate_rows(rows, local=local, storage=j.row_storage if j is not None else None)
+        self.buffers.extend(lp)
+        cols, vals, bounds, count = lp
+        prefix = None if local else empty((words + 1,), "int32")
+        self.selected_count = count if local else prefix[-1:]
         tolerance = 8e-7*float(np.float32(model.units_per_meter))
         import cutlass
         from enjade.contact import dat_joint as dat_kernels
@@ -148,11 +167,16 @@ class MeshSpatial:
             cutlass.Float64(gamma), f32(float(tolerance)), f32(model.contact.dat_bound_push * model.units_per_meter), cutlass.Boolean(bool(mask_offset)), scalar_cloth)
         cache = empty((max(1, 12 * (nv - ns)),), "float64")
         chords = vals if vals.numel() >= 3 * nv else empty((3 * nv,), "float64")
-        masks = empty((words,), "uint32")
-        totals = empty((512,), "int32")
         upper, flip = empty((n,), "float64"), empty((n,), "int32")
         chord_threads = ((ns + nb + 31) // 32) * 32 + 12 * (nv - ns)
         self.stages = []
+        self.rod = None
+        if getattr(model, "rod_sections", None) is not None:
+            from ..rod import SectionMotion
+            if ratio_probe != 3 or cloth_final_lp != "scalar":
+                raise ValueError("Cosserat sections require scalar unit DAT")
+            self.rod = SectionMotion(model.rod_sections, g, plane, count, cols, vals, packed, unit)
+            self.stages.append(self.rod.caps)
         if nb:
             self.stages.append(bind(dat_kernels.decompose_velocity, a, t, i32(nb), modes, status, blocks=(nb + 3) // 4))
         self.stages.append(bind(dat_kernels.prepare_point_modes, src, plane, fixed, i32(nb), i32(nv-ns),
@@ -160,14 +184,27 @@ class MeshSpatial:
         if nj:
             self.stages.append(bind(dat_kernels.joint_rows, a, t, modes, desc, frames, status, jv, jh,
                                     blocks=desc.shape[0]))
-        self.stages += [
-            bind(dat_kernels.spatial_select_prepared, src, chords, self.live_count, i32(capacity),
-                 masks, prefix, totals, ids),
-            bind(dat_kernels.spatial_pack_cached_velocity, src, count, cols, vals, bounds, cache),
-            bind(dat_kernels.prepare_objective,
+        if local:
+            from ..mpm_grid import GridLimits, LocalGridDAT
+
+            if world.mesh_budget.needs_grid_preclip(model):
+                self.preclip = GridLimits(solver, model, spatial=True).preclip
+
+            self.local_grid = LocalGridDAT(solver, model, lp, unit, cloth=scalar_cloth)
+            self.stages.append(self.local_grid.rows)
+        else:
+            masks = empty((words,), "uint32")
+            totals = empty((512,), "int32")
+            self.stages.extend((
+                bind(dat_kernels.spatial_select_prepared, src, chords, self.live_count, i32(capacity),
+                     masks, prefix, totals, ids),
+                bind(dat_kernels.spatial_pack_cached_velocity, src, count, cols, vals, bounds, cache),
+            ))
+        self.stages.append(bind(dat_kernels.prepare_objective,
                  a, t, cache, ranges, delta, caps, i32(ns), i32(nb), upper, flip, packed,
-                 count, cols, vals, bounds, i32(ratio_probe), scalar_cloth),
-        ]
+                 count, cols, vals, bounds, i32(ratio_probe), scalar_cloth))
+        if self.rod is not None:
+            self.stages.append(self.rod.merge)
         if final_ubt:
             tightened = empty((n,), "float32")
             tighten = bind(dat_kernels.tighten_final, count, cols, vals, bounds, packed, tightened, blocks=32)
@@ -176,10 +213,14 @@ class MeshSpatial:
                 tighten()
                 packed[:n].copy_(tightened)
             self.stages.append(apply_ubt)
-        self.admission, solve_lp = bind_admission(cols, vals, bounds, count, packed, unit, status, tolerance, bind)
+        self.admission, solve_lp = bind_admission(*lp, packed, unit, status, tolerance, bind)
         self.stages.extend([solve_lp, bind(dat_kernels.restore_ratios, unit, upper, flip, i32(n), blocks=(n+127)//128),
                             bind(dat_kernels.accept_spatial_motion, unit, caps, a, t, modes, delta, i32(ns),
                                  i32(nb), status, delta, g.factors, a, scalar_cloth, blocks=(max(3*ns, 12*nb)+127)//128)])
+        if self.rod is not None:
+            self.stages.insert(-1, self.rod.scatter)
+        if self.local_grid is not None:
+            self.stages.append(self.local_grid.lift)
         if j is not None:
             j.bind_maximal_path(model)
             j._call_rows = lambda: None
@@ -212,8 +253,21 @@ def bind_final_dual(solver, model, metadata, bind, *, ratio_probe=0, final_ubt=F
     header = final.dat._bind("header", (), final.dat.search_data.capacity, refresh=True)
     final.dat.search = {False: (*spatial_search, header)}
     dual = MeshSpatial(final, model, metadata, bind, ratio_probe=ratio_probe, final_ubt=final_ubt, cloth_final_lp=cloth_final_lp)
+    # Use the same motion preparation for intermediate and terminal searches.
+    # Grid projection must precede the swept box expansion on both paths.
+    project = (dual.rod.project,) if dual.rod is not None else ()
+    preclip = (dual.preclip,) if dual.preclip is not None else ()
+    cover = (dual.local_grid.cover,) if dual.local_grid is not None else ()
+    final.dat.initializers = (*preclip, *final.dat.initializers, *cover)
     if final.joint_acceptance is None:
         dual.final_dat = final.dat  # Bound search kernels hold weak references.
+        solver.before_outer = (*solver.before_outer, *project)
+        if dual.rod is not None or dual.local_grid is not None:
+            solver.local_grid_accept = (
+                *final.dat.initializers, *solver.dat.search[False], header,
+                dual.solve if dual.rod is not None else dual.local_grid.intermediate,
+                *solver.point_publish,
+            )
         stages = (*solver.before_outer, *final.dat.initializers, *spatial_search, header,
                   dual.solve, *solver.point_publish)
 
@@ -223,5 +277,10 @@ def bind_final_dual(solver, model, metadata, bind, *, ratio_probe=0, final_ubt=F
 
         solver.final_accept = accept_points
     else:
+        if dual.rod is not None:
+            # Always use the coupled spatial LP for these sections, including
+            # the intermediate sweeps of a moving articulated scene.
+            final.dat.initializers = (*project, *final.dat.initializers)
+            solver.section_accept = final.accept
         solver.final_accept = final.accept
     return dual

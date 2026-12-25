@@ -419,7 +419,7 @@ def test_mesh_budget_tracks_device_and_query_pressure():
     # through the four compiled specializations, even without a shared table.
     budget = MeshBudget(128, 1536, 1)
     assert [budget.frontier(20000, q, None)[1] for q in (768, 1536, 3072, 6144)] == [8, 4, 2, 1]
-    world = SimpleNamespace(n=191 * 128, tree_specs=[])
+    world = SimpleNamespace(n=191 * 128, tree_specs=[], model=SimpleNamespace(mpm=None))
     assert budget.page_grids(world) is None
     many = MeshBudget(128, 1536, 8)
     assert many.share == budget.share // 8
@@ -439,8 +439,8 @@ def test_response_grid_tracks_topology_and_device_share():
 
     from enjade.solver._schedule.policy import MeshBudget
 
-    small = SimpleNamespace(n=17, tree_specs=[])
-    large = SimpleNamespace(n=300000, tree_specs=[])
+    small = SimpleNamespace(n=17, tree_specs=[], model=SimpleNamespace(mpm=None))
+    large = SimpleNamespace(n=300000, tree_specs=[], model=SimpleNamespace(mpm=None))
     for sms in (24, 128, 188):
         for concurrent in (1, 2, 8, 64, 4096):
             budget = MeshBudget(sms, 1536, concurrent)
@@ -791,11 +791,11 @@ def test_mixed_auto_keeps_world_indices_on_recapture():
 
 def test_failed_mpm_replacement_preserves_embedding(monkeypatch):
     from enjade import Model
-    from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+    from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
     from enjade.solver._schedule.execution import Execution
 
     settings = MPMSettings(nodes=8, spacing=0.1, gravity=(0, 0, 0), sweeps=2, boundary=1)
-    particles = MPMAlgo([[0.35, 0.35, 0.35]], [0.001], material=MPMLiquid(), settings=settings)
+    particles = MPMAlgo([[0.35, 0.35, 0.35]], [0.001], material=MPMClay(density=1000), settings=settings)
     model = Model.mesh([], mpm=particles)
     cfg = SimulationCfg(dt=settings.dt, gravity=settings.gravity, sweeps=settings.sweeps,
                         solver=SolverSettings(residual_forwarding=False))

@@ -313,6 +313,9 @@ class InitializationAlgo:
     def compact_plan(self, batch):
         from enjade.assembly.plan import CompactMaterialPlanAlgo
 
+        # Plastic rest metrics and angles are private episode state.
+        if batch.worlds[0].model.plasticity is not None:
+            return CompactMaterialPlanAlgo(batch).data
         key = self._compact_key(batch)
         if key not in self.compact_plans:
             self.compact_plans[key] = CompactMaterialPlanAlgo(batch).data

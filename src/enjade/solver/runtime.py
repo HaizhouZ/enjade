@@ -60,8 +60,7 @@ class Simulation(BindingOwner):
     time: float
     #: Viser server enabled through SimulationCfg, or None.
     viewer: Viewer | None
-    #: Whether a failed step requires reset.
-    failed: bool
+    _failed: bool
     _capture: gpu.Graph | DeviceRunAlgo | None = None
     pcg_options: SolverSettings | None
     runtime_batches: list[RuntimeBatch]
@@ -74,6 +73,15 @@ class Simulation(BindingOwner):
     _solvers: list[DualStateSolve]
     _execution: Execution
     _confinement: ConfinementMonitor | None
+
+    @property
+    def failed(self) -> bool:
+        """A rejected frame needs reset. A CUDA execution fault needs a fresh worker."""
+        return self._failed or self._access.failure is not None
+
+    @failed.setter
+    def failed(self, failed: bool):
+        self._failed = failed
 
     @property
     def _bound_options(self) -> SolverSettings:
@@ -344,7 +352,7 @@ class Simulation(BindingOwner):
                 object.__setattr__(self.requested_pcg_options, name, getattr(requested, name))
 
     @contextmanager
-    def _solver_update(self, index=None, *, reset=False):
+    def _solver_update(self, index=None, *, reset=False, migrate=None, recapture=False):
         """Keep existing world handles and graph bindings usable on a failed build."""
         if self.pcg_options is None:
             # Initial construction has no published generation to restore.
@@ -366,6 +374,11 @@ class Simulation(BindingOwner):
                 self._rebuild_solver()
             else:
                 self._rebuild_solver(index)
+                # A failed edit must leave the previous graph and bindings usable.
+                if migrate is not None:
+                    migrate(self.worlds[index])
+                if recapture:
+                    self.enable_graph()
 
     @contextmanager
     def _edit_bindings(self, *owners: ManagedState[Bindings]):
@@ -407,6 +420,7 @@ class Simulation(BindingOwner):
         return self._assembled_revisions != self._material_revisions()
 
     def _check_ready(self):
+        self._access.check()
         if self.failed:
             raise RuntimeError("Simulation invalid after failed step; reset required")
         if self._materials_changed():
@@ -586,7 +600,7 @@ class Simulation(BindingOwner):
             self._advance()
         self.graph = graph
 
-    def replace_world(self, index, model, positions, velocities):
+    def replace_world(self, index, model, positions, velocities, *, _migrate=None, _recapture=False):
         """Replace one world and invalidate the capture on success.
 
         Pass None for both arrays to use the model's initial state. Independent
@@ -598,7 +612,10 @@ class Simulation(BindingOwner):
         models[index] = model
         if index < 0:
             index += len(models)
-        self._validate_solver_configuration(models, self.pcg_options)
+        # A resolved auto mode belongs to the current topology. Validate
+        # the request first, then resolve and validate the new bindings.
+        requested = getattr(self, "requested_pcg_options", self._bound_options)
+        self._validate_solver_configuration(models, requested)
         mpm = model.mpm
         if mpm is not None:
             if any(
@@ -613,7 +630,7 @@ class Simulation(BindingOwner):
             self.device_run._settle(require_aligned=True)
         if self.failed:
             raise RuntimeError("Cannot replace a world after a failed step; reset required")
-        with self._solver_update(index):
+        with self._solver_update(index, migrate=_migrate, recapture=_recapture and self.graph is not None):
             self.worlds[index] = World(
                 model, positions, velocities, self.dt, self.gravity, preparation=self.preparation,
             )

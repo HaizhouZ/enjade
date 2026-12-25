@@ -21,7 +21,9 @@ from enjade.model.mesh import MeshGeometryAlgo, MeshGeometryData
 
 
 if TYPE_CHECKING:
+    from enjade.model.materials import Plasticity
     from enjade.model.particles import MPMAlgo
+    from enjade.model.surface_pairs import SurfacePairs
 
 
 def array(x, width, dtype: DTypeLike = np.float32):
@@ -108,13 +110,18 @@ class ContactSettings:
     #: Assembly includes line search. Recovery controls the final projection.
     freeze_friction_limit: Literal["assembly", "recovery", "both", "neither"] = "assembly"
 
+    @property
+    def effective_plane_radius(self):
+        """Surface offset used by both plane force assembly and topology changes."""
+        return self.radius if self.plane_radius < 0 else self.plane_radius
+
     def widths(self):
-        plane = self.radius if self.plane_radius < 0 else self.plane_radius
+        plane = self.effective_plane_radius
         return min(self.soft_contact_width, self.radius), min(self.soft_contact_width, plane)
 
     def packed(self, padding=0.0, units_per_meter=1.0):
         """Device settings. Preserve explicit surface margins when adding thickness."""
-        plane = self.radius if self.plane_radius < 0 else self.plane_radius
+        plane = self.effective_plane_radius
         margin = self.margin
         if margin is None:
             margin = max(self.radius, 0.001 * units_per_meter - padding)
@@ -131,7 +138,7 @@ class ContactSettings:
             self.gamma,
             self.stiffness,
             self.rest_exclusion,
-            self.radius if self.plane_radius < 0 else self.plane_radius,
+            plane,
             plane_margin + padding,
             self.friction if self.plane_friction < 0 else self.plane_friction,
             self.damping if self.plane_damping < 0 else self.plane_damping,
@@ -276,6 +283,12 @@ class Model:
     max_collision_thickness: float
     #: Optional particle state owned by this scene.
     mpm: MPMAlgo | None
+    plasticity: Plasticity | None
+    initial_plastic_strain: np.ndarray | Tensor | None
+    #: Unopened FEM coordinates in material order. Allocated only on a mesh split.
+    fem_reference: np.ndarray | None
+    #: Optional material traces on paired shell faces, independent of packed offsets.
+    surface_pairs: SurfacePairs | None
 
     @staticmethod
     def concatenate_data(parts: list[ModelData], offsets: list[int] | None = None):
@@ -341,6 +354,10 @@ class Model:
         self.valid_edge_count = 0
         self.max_collision_thickness = 0.0
         self.mpm = None
+        self.plasticity = None
+        self.initial_plastic_strain = None
+        self.fem_reference = None
+        self.surface_pairs = None
 
     def plate_bending(self, modulus, damping=0.0):
         from enjade.common import runtime as gpu
@@ -409,6 +426,23 @@ class Model:
     def soft_vertex_count(self):
         """Number of vertices excluding rigid surfaces."""
         return len(self.rest) - sum(b.slot_count for b in self.bodies)
+
+    def material_slice(self, material):
+        """Current public contact vertices. Excludes the MPM grid and rigid tail.
+
+        Rod rows describe surface rings and MPM rows describe collision samples.
+        Recompute after topology changes.
+        """
+        first = self.mpm.fem_offset if self.mpm is not None else 0
+        section = getattr(self, "rod_sections", None)
+        rings = section[0] * section[1] if section is not None else 0
+        if material == "mpm" and self.mpm is not None:
+            return slice(self.mpm.nodes, first)
+        if material == "rod" and rings:
+            return slice(first, first + rings)
+        if material == "fem":
+            return slice(first + rings, self.soft_vertex_count)
+        raise ValueError(f"No contact vertices for material {material!r}")
 
     @property
     def surface_triangles(self):
@@ -653,13 +687,47 @@ class Model:
             )
         return concatenate([native, proxy_faces]), select_rows(edges, flags)
 
+    def _without_mpm(self):
+        """Unpack the material and rigid tail using the inverse of add_mpm."""
+        from enjade.common import runtime as gpu
+        from enjade.model.mesh import offset_indices, tensor
+
+        # Slice before cloning so the old grid and samples are never copied.
+        old = self.mpm
+        start = old.fem_offset
+        model = copy.copy(self)
+        model.mpm = None
+        model.rest = self.rest[start:]
+        data = model.data = copy.copy(self.data)
+        for name in (
+            "particle_mass",
+            "particle_flags",
+            "collision_thickness",
+            "vertex_body",
+            "collision_vertex_mask",
+            "dat_group",
+        ):
+            setattr(data, name, getattr(data, name)[start:])
+        if not old.particle_contacts:
+            for name in ("surface_tri_indices", "surface_edge_indices"):
+                rows = gpu.host_array(getattr(data, name))
+                setattr(data, name, tensor(rows[rows[:, -1] >= start], "int32"))
+        for name in (
+            "tri_indices",
+            "tet_indices",
+            "edge_indices",
+            "surface_tri_indices",
+            "surface_edge_indices",
+        ):
+            setattr(data, name, offset_indices(getattr(data, name), -start))
+        data.dat_group = offset_indices(data.dat_group.view(-1, 1), -start).view(-1)
+        return model.clone()
+
     def add_mpm(self, mpm, surface_vertices=None, surface_triangles=None):
         """Add MPM grid and contact surface to this model's own geometry."""
         from enjade.common import runtime as gpu
         from enjade.model.particles import (
             MPMEmbeddingAlgo,
-            MPMLiquid,
-            MPMSand,
             refine_surface,
         )
         from enjade.model.mesh import (
@@ -675,13 +743,16 @@ class Model:
             raise ValueError("MPM must be added once before simulation starts")
         if self.length_unit != "m":
             raise ValueError("MPM requires metre-unit model coordinates")
-        if len(self.data.tet_indices):
-            raise ValueError("MPM coupling with tetrahedral FEM is not supported")
         particle_contacts = surface_vertices is None and surface_triangles is None
         if particle_contacts:
-            if not isinstance(mpm.material, (MPMLiquid, MPMSand)):
+            if not mpm.is_plastic:
                 raise ValueError(
                     "Elastic MPM requires a closed material collision surface"
+                )
+            if mpm.settings.continuous_embedding is False:
+                raise ValueError(
+                    "MPM particle contacts require continuous_embedding=True or None "
+                    "to preserve the point force moment arm"
                 )
             vertices = mpm.x.clone()
             triangles = gpu.empty((0, 3), dtype=gpu.int32)
@@ -696,16 +767,11 @@ class Model:
                 vertices, triangles, mpm.settings.spacing, mpm.settings.nodes
             )
         fem_count = self.soft_vertex_count
-        properties = gpu.device_properties(mpm.x.device)
-        blocks = properties.multi_processor_count * min(
-            3, properties.max_threads_per_sm // 288
-        )
-        available = 94 * blocks - fem_count - 2 * len(self.bodies) - 2
-        if available < 1:
-            raise ValueError(
-                "Independent FEM and rigid DOFs exceed cooperative PCGAlgo capacity"
-            )
-        nodes = min(mpm.settings.nodes**3, 64 * len(mpm.x), available)
+        nodes = min(mpm.fields * mpm.settings.nodes**3, 64 * len(mpm.x))
+        if mpm.settings.active_node_capacity is not None:
+            # Grid compaction reports status 512 on overflow. Never drop
+            # occupied nodes silently, even with a user-supplied bound.
+            nodes = min(nodes, mpm.settings.active_node_capacity)
         surface = len(vertices)
         offset = nodes + surface
         edges = (
@@ -731,6 +797,13 @@ class Model:
             [gpu.zeros((nodes, 3)), vertices, tensor(self.rest, gpu.float32)]
         )
         self.data.collision_thickness = concatenate([gpu.zeros(offset), self.data.collision_thickness])
+        if particle_contacts and mpm.settings.particle_radius_ratio:
+            # DAT and force response see the same physical particle extent.
+            # The grid itself remains excluded from collision geometry.
+            programs().model.mpm_solver.particle_radii(
+                mpm.volume.as_cute(0), self.data.collision_thickness[nodes:offset].as_cute(0),
+                mpm.settings.particle_radius_ratio, gpu.current_stream().native_handle,
+            )
         self.data.particle_mass = concatenate(
             [
                 broadcast(mpm.parameters[3:4], offset).view(offset),
@@ -784,7 +857,6 @@ class Model:
         mpm.fem_offset = offset
         mpm.fem_count = fem_count
         mpm.embedding_state = MPMEmbeddingAlgo(surface, mpm.settings, mpm.status)
-        mpm.cache = gpu.empty(((mpm.settings.nodes - 1) ** 3, 90))
         mpm.surface_initial = gpu.empty((surface, 3))
         self.mpm = mpm
         self.validate()
@@ -912,6 +984,8 @@ class Model:
         from enjade.model.mesh import scale_planes
 
         result.rest = scale_array(result.rest, scale)
+        if result.fem_reference is not None:
+            result.fem_reference *= scale
         result.data.collision_thickness = scale_array(result.data.collision_thickness, scale)
         result.planes = scale_planes(result.planes, scale)
         for body in result.bodies:
@@ -967,6 +1041,10 @@ class Model:
         )
 
         n = len(self.rest)
+        if self.fem_reference is not None:
+            count = self.mpm.fem_count if self.mpm is not None else self.soft_vertex_count
+            if self.fem_reference.shape != (count, 3) or not np.isfinite(self.fem_reference).all():
+                raise ValueError("Expected finite material positions for each FEM vertex")
         if not n and not self.bodies:
             raise ValueError("Expected at least one vertex or body")
         self.validate_contact(self.contact)
@@ -1113,12 +1191,16 @@ class Model:
             path,
             allow_pickle=True,
             rest=host_array(self.rest),
+            **({"fem_reference": self.fem_reference} if self.fem_reference is not None else {}),
             planes=host_array(self.planes),
+            **({"initial_plastic_strain": host_array(self.initial_plastic_strain)}
+               if self.initial_plastic_strain is not None else {}),
             metadata=np.array(
                 json.dumps(
                     dict(
                         name=self.name,
                         contact=asdict(self.contact),
+                        plasticity=asdict(self.plasticity) if self.plasticity else None,
                         body_aliases=self._body_aliases, link_frames=self.link_frames,
                         object_ranges=self._object_ranges,
                         length_unit=self.length_unit,
@@ -1204,11 +1286,18 @@ class Model:
                 if "joints" in meta
                 else [],
             )
+            if "fem_reference" in data:
+                model.fem_reference = data["fem_reference"].copy()
+            if "initial_plastic_strain" in data:
+                model.initial_plastic_strain = data["initial_plastic_strain"].copy()
         # Legacy rigid snapshots stored a tessellation even when every
         # contact used a primitive. The old route allocator took the first
         # plane_samples slots of each such body, in primitive order.
         if any(b.analytic_only and len(b.points) for b in model.bodies):
             model._compact_legacy_surfaces()
+        if meta.get("plasticity"):
+            from enjade.model.materials import Plasticity
+            model.plasticity = Plasticity(**meta["plasticity"])
         model._body_aliases = meta.get("body_aliases", {})
         model.link_frames = {k: tuple(v) for k, v in meta.get("link_frames", {}).items()}
         model._object_ranges = meta.get("object_ranges", {})
@@ -1233,6 +1322,7 @@ class Model:
         mpm=None,
         mpm_surface_vertices=None,
         mpm_surface_triangles=None,
+        plasticity: Plasticity | None = None,
         joints=None,
         collision_thickness=None,
         omit_nonmanifold_hinges=False,
@@ -1305,6 +1395,7 @@ class Model:
         MeshGeometryAlgo(data).prepare(q, omit_nonmanifold_hinges=omit_nonmanifold_hinges)
         data.edge_bending_properties = broadcast(bending, len(data.edge_indices))
         model = cls(q, data, array(planes, 4), contact or ContactSettings(), name)
+        model.plasticity = plasticity
         if bodies:
             model = model.with_bodies(bodies, joints=joints)
         elif joints is not None:

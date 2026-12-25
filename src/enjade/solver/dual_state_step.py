@@ -399,6 +399,8 @@ class DualStateSolve(BindingOwner):
     pcg: PCGAlgo
     assembly: AssemblyAlgo | MPMAssemblyAlgo
     _mpm: MPMAssemblyAlgo | None = None
+    grid_limits: Callable[[], None] | None = None
+    local_grid_accept: tuple[Callable[[], None], ...] = ()
     local: CompactLocalAlgo
     plane: PlaneStoreAlgo
     contact: ContactAlgo
@@ -416,6 +418,9 @@ class DualStateSolve(BindingOwner):
     before_outer: tuple[Callable[[], object], ...]
     dual_calls: tuple[Callable[[], object], ...]
     finalizers: tuple[Callable[[], object], ...]
+    section_accept: Callable[[bool], object] | None = None
+    plastic_step: Callable[[], object] | None = None
+    plastic_reset: tuple[tuple[gpu.Tensor, gpu.Tensor], ...] = ()
 
     def validate_bindings(self) -> None:
         if self.pcg.assembly is not self.assembly.data or self.contact.integration is not self.integration:
@@ -438,6 +443,7 @@ class DualStateSolve(BindingOwner):
         dat_max_passes,
         point_dat=False,
         hybrid_dat=False,
+        mixed_grid_dat=False,
         refinement=False,
         fb_kernels=None,
     ):
@@ -467,6 +473,8 @@ class DualStateSolve(BindingOwner):
         world = contact.search_pages.world
         spatial_points = hybrid_dat and not joint_dat
         self._bind_transitions(world, point_dat or spatial_points, joint_dat)
+        # Rigid meshes already own a complete curved coverage buffer.
+        spatial_points |= mixed_grid_dat and not world.model.bodies
         self._bind_contact(world, dat_max_passes, joint_dat, point_dat, spatial_points, fb_kernels)
         self._bind_finish(world, fb_kernels)
         self._bind_dat_constraints(world, dat_max_passes, joint_dat, point_dat, hybrid_dat)
@@ -524,9 +532,9 @@ class DualStateSolve(BindingOwner):
         self.point_publish: tuple[gpu.BoundLaunch, ...] = ()
         if project_points:
             moving = any(b.mode != "static" for b in w.model.bodies)
-            if not w.model.soft_vertex_count or w.model.mpm is not None or (moving and not joint_dat):
+            if not w.model.soft_vertex_count or (moving and not joint_dat):
                 raise ValueError("Point DAT requires mesh points with independent motion or articulated affine bodies")
-            if w.model.analytic_collision or w.model.data.dat_group is not None:
+            if w.model.analytic_collision or (w.model.data.dat_group is not None and w.model.mpm is None):
                 raise ValueError("Point DAT requires ungrouped mesh points")
             # Point projection and the final spatial LP both apply the plane cap.
             self.point_publish = (gpu.BoundLaunch(
@@ -824,7 +832,8 @@ class DualStateSolve(BindingOwner):
         if self._mpm is not None:
             for stage in self._mpm.transfer_in:
                 stage()
-        self.pcg.history.zero_()
+        if self.pcg.history is not None:
+            self.pcg.history.zero_()
         self.integration.anchor.copy_(self.integration.positions)
         if self.body_transition is not None:
             self.assembly.data.diagnostic.zero_()
@@ -865,6 +874,8 @@ class DualStateSolve(BindingOwner):
         if self._mpm is not None:
             for stage in self._mpm.transfer_out:
                 stage()
+        if self.plastic_step is not None:
+            self.plastic_step()
 
     def _publish_motion(self, reset, transitions):
         if self.point_calls and not reset:
@@ -893,6 +904,8 @@ class DualStateSolve(BindingOwner):
         # Resolve this method on the receiving instance, never on the source.
         if self._ccd_accept is not None:
             return self._ccd_accept(reset)
+        if self.section_accept is not None and not reset:
+            return self.section_accept(False)
         if self.joint_acceptance is not None:
             joint = self.joint_acceptance
             fused = joint.round_pairs and self._fused_anchor
@@ -929,7 +942,14 @@ class DualStateSolve(BindingOwner):
         )
         for stage in before:
             stage()
-        self.dat.advance(reset)
+        if self.local_grid_accept and not reset:
+            for stage in self.local_grid_accept:
+                stage()
+            return
+        if self.grid_limits is None:
+            self.dat.advance(reset)
+        else:
+            self.grid_limits.advance(self.dat,reset)
         self._publish_motion(reset, self.transitions)
         if self.refinement is not None:
             self.refinement.restart_trial()

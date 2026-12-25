@@ -111,7 +111,7 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
         else:
             self.initializers = (bind("initialize_dat"),)
             if self.plane_count:
-                self.initializers += (bind("planes", (analytic,), self.plane_count, bodies),)
+                self.initializers += (bind("planes", (analytic,), self.plane_count, bodies, 0),)
         self.scalar_initializers = self.initializers
         if point_dat and search is not None:
             self.initializers += (gpu.BoundLaunch(programs().contact.point_dat.coverage,
@@ -216,11 +216,14 @@ class DATRefinementAlgo(DATRefinementData[gpu.Tensor], lifetime=Lifetime.SOLVER,
 
         return refine
 
-    def advance(self, reset):
+    def search_chord(self, reset):
         for stage in self.initializers:
             stage()
         for stage in self.search[reset]:
             stage()
+
+    def advance(self, reset):
+        self.search_chord(reset)
         if self.search_data.world.contact_cache is None:
             self._finish_search()
 
@@ -241,7 +244,10 @@ class _SearchKernels:
         n = len(getattr(dat_search, name).aot_choices[0])
         if kernels is None:
             kernels = self.kernels
-        return _bind_fields(self, dat_search, kernels, name, args[:n], args[n:], refresh)
+        # Pages and trees own their launch tables. A coverage descriptor
+        # is a temporary argument source and is retained by its launches.
+        owner = self if isinstance(self, SearchCoverageAlgo) else proxy(self)
+        return _bind_fields(owner, dat_search, kernels, name, args[:n], args[n:], refresh)
 
 
 class SearchPagesAlgo(_SearchKernels):
@@ -306,6 +312,8 @@ class SearchPagesAlgo(_SearchKernels):
             tree_calls[False].extend(incremental)
             trees.append((tree, forced))
             node_offset += nodes
+        # The anchor and terminal builders have separate refit scratch.
+        self._trees = tuple(tree for tree, _ in trees)
         return tree_calls, trees
 
     def bind(self, detection, *, terminal=False):

@@ -838,15 +838,27 @@ def empty_refresh(*args):
         grid=[cute.ceil_div(a.local_n + 1, 128), cute.size(a.arg_integration_integers, mode=[0]), 1], block=[128, 1, 1], stream=a.stream)
 
 @cute.kernel
-def _planes(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Caps: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_plane_data_table: cute.Tensor, plane_count: cutlass.Int32, bodies: cutlass.Int32):
+def _planes(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_iteration_Caps: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_plane_data_table: cute.Tensor, plane_count: cutlass.Int32, bodies: cutlass.Int32, first: cutlass.Int32):
     block = cute.arch.block_idx()[0]
     w = cute.arch.block_idx()[1]
-    v = block * 128 + cute.arch.thread_idx()[0]
+    v = first + block * 128 + cute.arch.thread_idx()[0]
     if v < cute.size(arg_iteration_Next, mode=[1]):
         _plane_accept_point(w, v, analytic, plane_count, bodies, arg_body_anchor=arg_body_anchor, arg_body_curve=arg_body_curve, arg_body_motion=arg_body_motion, arg_candidates_I=arg_candidates_I, arg_integration_displacement=arg_integration_displacement, arg_integration_factors=arg_integration_factors, arg_integration_scalars=arg_integration_scalars, arg_iteration_Caps=arg_iteration_Caps, arg_iteration_Next=arg_iteration_Next, arg_plane_data_table=arg_plane_data_table)
 
 
-planes = batched_kernel(_planes, "arg_iteration_Next", (False,), (True,))
+@variants((False,), (True,))
+@kernel_launcher(_planes)
+@cute.jit
+def planes(*args):
+    a = planes.arguments(*args)
+    # Embedded samples have already been bounded through their grid stencils
+    # in the mixed spatial solver. The ordinary solver passes first=0.
+    remaining = cute.size(a.arg_integration_factors, mode=[1]) - a.first
+    if remaining > 0:
+        _planes(*args[:-1]).launch(
+            grid=[cute.ceil_div(remaining, 128), cute.size(a.arg_iteration_Next, mode=[0]), 1],
+            block=[128, 1, 1], stream=a.stream)
+
 
 @cute.kernel
 def _prepare(analytic: cutlass.Constexpr, arg_body_anchor: cute.Tensor, arg_body_curve: cute.Tensor, arg_body_factor: cute.Tensor, arg_body_motion: cute.Tensor, arg_candidates_ActiveCount: cute.Tensor, arg_candidates_I: cute.Tensor, arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_iteration_Caps: cute.Tensor, arg_iteration_Next: cute.Tensor, arg_iteration_Previous: cute.Tensor, arg_plane_data_table: cute.Tensor, arg_search_data_Sizes: cute.Tensor, threads: cutlass.Int32, empty_mesh: cutlass.Boolean, plane_count: cutlass.Int32, bodies: cutlass.Int32):

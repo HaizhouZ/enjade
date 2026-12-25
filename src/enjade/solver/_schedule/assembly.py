@@ -75,7 +75,8 @@ def _prepare(solver, contacts, parallel_body, overlap, *, reset_diagnostic=True)
     geometry, index = contacts
     initialize = (solver.pcg.initialize,)
     if not reset_diagnostic:
-        initialize = () if solver.pcg.residual_forwarding else (solver.pcg.history.zero_,)
+        pcg = solver.pcg
+        initialize = () if pcg.residual_forwarding or pcg.history is None else (pcg.history.zero_,)
     if parallel_body is not None:
         affine = (solver.joint.prepare, parallel_body.call_bulk)
         geometry = initialize + _parallel(affine, geometry)

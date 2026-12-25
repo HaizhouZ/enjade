@@ -2,6 +2,18 @@
 
 ## 生产入口
 
+- `examples/solid_materials.py <新目录> <场景...>` 导出绳索、纸盒、FEM 和 MPM 固体的逐步状态。场景参数见[材料指南](../../docs/material-usage.md#paper-interfaces-and-fracture)。
+- `tests/test_solid_events.py` 验证混合材料切割、断裂、开口和重新接触。历史测量见[固体对照记录](../../docs/records/solid-1224.md)。
+- `tests/test_cosserat.py` 检查独立截面旋转、单轴解析解、刚体不变性、塑性历史和 Hybrid DAT 落地。见[杆模型说明](../../docs/math/cosserat.md)。
+
+- `tests/test_mpm_grid.py` 和 `tests/test_mpm_stable.py` 检查固体网格装配、翻转恢复及局部截断。见[对照记录](../../docs/records/mpm-stable.md)。
+
+- `examples/stflip_compare.py <新目录>` 对照 ST-FLIP 和禁用时空抖动的 FLIP，复用水坝、喷流与 Franka 杯子输入。薄壁与反力检查见 `tests/test_stflip.py`，复现步骤和已知限制见[大步长实验记录](../../docs/records/stflip.md)。
+- `examples/stflip_rest.py <新目录> <模式> ...` 复用倒水场景检查延长静置与静水对照，记录粒子速度、液面与质心。
+- `examples/stflip_suite.py <新目录>` 静水、晃动、波速、冲击、气相、浮力、柔性容器、切割、纤维和混合材料对照。使用相同输入的旧求解器作为对照，保留逐阶段能量、压力、原始粒子和 AOT 指纹。
+
+- `examples/fiber_plasticity.py` 和 `--elastic` 对照检查绳索、纸盒及参考构型。相关单测见 `tests/test_fiber_plasticity.py` 和 `tests/test_mpm_coupling.py`，设置与限制见[实验记录](../../docs/records/solid-fracture.md)。
+
 - `examples/folded_cloth_drag.py` 使用同一张八层折叠布比较 Hybrid DAT 与全局 CCD。固定材料、驱动和 5×10 预算，使用 `--hz 30|60|120`，输出到新目录。
 
 - `tests/test_solver_budgets.py` 验证生产预设、预算和 MPM 配置。

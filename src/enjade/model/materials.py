@@ -68,6 +68,47 @@ class AffineMaterial:
 
 
 @dataclass(frozen=True, kw_only=True)
+class Plasticity:
+    """Yield thresholds in principal log strain and radians, rate in 1/s."""
+
+    yield_strain: float | None = None
+    yield_angle: float | None = None
+    rate: float = 50.0
+    yield_stress: float | None = None
+    hardening: float = 0.0
+    fiber_yield: tuple[float, float] | None = None
+    crease_softening: float = 0.0  # exponential decay per plastic radian
+
+    def __post_init__(self):
+        if (not np.isfinite(self.crease_softening) or self.crease_softening < 0
+                or (self.crease_softening and self.yield_angle is None)):
+            raise ValueError("Crease softening needs a bend threshold and nonnegative decay")
+        if self.fiber_yield is not None:
+            pair = np.asarray(self.fiber_yield, dtype=float)
+            if (pair.shape != (2,) or not np.isfinite(pair).all() or (pair < 0).any()
+                    or self.yield_strain is not None or self.yield_stress is not None):
+                raise ValueError("Specify only two nonnegative material-axis yield strains")
+            object.__setattr__(self, "fiber_yield", tuple(map(float, pair)))
+        if not np.isfinite(self.hardening) or self.hardening < 0:
+            raise ValueError("Hardening must be finite and nonnegative")
+        if self.yield_stress is not None:
+            if not np.isfinite(self.yield_stress) or self.yield_stress <= 0:
+                raise ValueError("J2 yield stress must be positive and finite")
+            if self.yield_strain is not None or self.yield_angle is not None:
+                raise ValueError("Use a separate J2 solid or shell strain law")
+            return
+        if self.hardening:
+            raise ValueError("Hardening requires J2 yield stress")
+        if self.yield_strain is None and self.yield_angle is None and self.fiber_yield is None:
+            raise ValueError("Specify a yield strain or bend angle")
+        for threshold in (self.yield_strain, self.yield_angle):
+            if threshold is not None and not (np.isfinite(threshold) and threshold >= 0):
+                raise ValueError("Yield thresholds must be finite and nonnegative")
+        if not (np.isfinite(self.rate) and self.rate > 0):
+            raise ValueError("Plastic flow rate must be finite and positive")
+
+
+@dataclass(frozen=True, kw_only=True)
 class ShellMaterial:
     """Isotropic shell in SI, using MotoSim's physical parameter names.
 
@@ -159,6 +200,7 @@ class ShellMaterial:
         planes=(),
         contact=None,
         name="cloth",
+        plasticity=None,
         omit_nonmanifold_hinges=False,
     ):
         """Build a native metre-unit Model from stress-free 3D geometry."""
@@ -194,6 +236,7 @@ class ShellMaterial:
             planes=planes,
             contact=copy.deepcopy(contact),
             name=name,
+            plasticity=plasticity,
             omit_nonmanifold_hinges=omit_nonmanifold_hinges,
         )
         result.plate_bending(bending, self.bending_damping_time)

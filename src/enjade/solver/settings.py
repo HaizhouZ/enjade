@@ -82,7 +82,7 @@ class SolverSettings(_SettingsBinding):
     #: Predict sliding from the previous outer iteration's unprojected friction.
     pdas: bool = False
     pd_cloth: bool = False
-    #: Automatic Hybrid DAT for cloth, explicit unit or mm objectives, or None for local DAT.
+    #: Automatic Hybrid DAT for cloth and solid grids, explicit unit or mm, or None for local DAT.
     hybrid_dat_coordinates: Literal["auto", "unit", "mm"] | None = "auto"
     #: Share one final LP fraction across XYZ per cloth vertex, or truncate each axis independently.
     cloth_final_lp: Literal["scalar", "component"] = "scalar"
@@ -201,8 +201,15 @@ class SimulationCfg:
 
 
 def _auto_coordinates(model, options):
-    if (options.comparison.global_ccd or options.refinement or model.mpm is not None
-            or not model.soft_vertex_count or model.analytic_collision or model.joints
+    if options.comparison.global_ccd or options.refinement:
+        return None
+    if model.mpm is not None:
+        from ._schedule.policy import MeshBudget
+
+        if options.joint_dat or options.affine_bodies:
+            return None
+        return "unit" if MeshBudget.requires_local_grid_contact(model) else None
+    if (not model.soft_vertex_count or model.analytic_collision or model.joints
             or not model.contact.self_contact or not len(model.data.tri_indices)
             or model.data.dat_group is not None or any(b.mode != "static" for b in model.bodies)):
         return None
@@ -247,6 +254,36 @@ def validate_solver_configuration(models, options):
     models = tuple(models)
     for model in models:
         validate_contact_binding(model.contact, options)
+        if model.mpm is not None:
+            from ._schedule.policy import MeshBudget
+
+            # The topology determines the required route independently of
+            # user switches. A disabled route must never change eligibility.
+            if MeshBudget.requires_local_grid_contact(model) and (
+                not model.mpm.settings.local_dat
+                or world_settings(model, options).hybrid_dat_coordinates != "unit"
+            ):
+                raise ValueError(
+                    "MPM mesh contact requires local grid DAT "
+                    "(Stable Neo-Hookean, local_dat=True and hybrid_dat_coordinates='auto' or 'unit')"
+                )
+            if options.inner_rtol or options.pcg_radius:
+                raise ValueError("Matrix-free MPM requires fixed-budget block Jacobi PCG")
+            if options.point_dat:
+                raise ValueError("Independent Point DAT is incompatible with MPM embeddings")
+            if options.hybrid_dat_coordinates in ("unit", "mm") and (
+                options.hybrid_dat_coordinates != "unit" or ((len(model.planes) or model.bodies) and not model.mpm.settings.local_dat)
+            ):
+                raise ValueError("MPM Hybrid DAT requires a solid unit coordinates and local grid support for planes and bodies")
+        if getattr(model, "plasticity", None) is not None:
+            if model.plasticity.fiber_yield is not None and len(model.data.tet_indices):
+                raise ValueError("Directional yield requires a shell")
+            if model.plasticity.yield_stress is not None and not len(model.data.tet_indices):
+                raise ValueError("J2 plasticity requires tetrahedral elements")
+            if not len(model.data.tri_indices):
+                raise ValueError("Plasticity requires shell or tetrahedral elements")
+            if options.pd_cloth or options.coarse_modes:
+                raise ValueError("Plastic reference updates require native FEM without a fixed coarse basis")
     if options.refinement:
         for model in models:
             if (model.mpm is not None or model.analytic_collision or model.joints or options.joint_dat

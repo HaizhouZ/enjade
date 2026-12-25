@@ -87,6 +87,7 @@ def _check_dat_prepare(worlds):
         state.plane_data.table.as_cute(),
         state.plane_count,
         bodies,
+        0,
         cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     publish = partial(

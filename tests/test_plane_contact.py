@@ -5,7 +5,7 @@ from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
 from enjade.model.data import TransitionPhase
-from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
 from enjade.model.scene import ContactSettings, Model
 from enjade.solver.runtime import Simulation, SimulationCfg
 
@@ -139,7 +139,7 @@ def test_plane_blocks():
 
 def run(form, plane):
     settings = MPMSettings(nodes=8, spacing=0.1, boundary=1, dt=1 / 240, gravity=(0, 0, 0), sweeps=8)
-    mpm = MPMAlgo([[0.35, 0.35, 0.301]], [0.001], [[0, 0, -0.5]], material=MPMLiquid(), settings=settings)
+    mpm = MPMAlgo([[0.35, 0.35, 0.301]], [0.001], [[0, 0, -0.5]], material=MPMClay(density=1000), settings=settings)
     model = Model.mesh(
         [],
         planes=[(0, 0, 1, 0.3)] if plane else [],
@@ -219,21 +219,36 @@ def _check_plane_dat(worlds, bodies, planes, rigid_disabled=False, thickness=0.0
     body_anchor = gpu.zeros((worlds, bodies, 7))
     body_motion = gpu.zeros((worlds, bodies, 6))
     factors_data = gpu.ones((worlds, n))
-    programs().contact.dat_refine.planes(False)(
-        body_anchor.as_cute(2),
-        curve_data.as_cute(2),
-        body_motion.as_cute(2),
-        integers.as_cute(1),
-        displacement.as_cute(2),
-        factors_data.as_cute(1),
-        scalars.as_cute(1),
-        caps.as_cute(1),
-        next_.as_cute(1),
-        plane_data.as_cute(2),
-        planes,
-        bodies,
-        cuda.CUstream(gpu.current_stream().cuda_stream),
-    )
+    def generate(first):
+        programs().contact.dat_refine.planes(False)(
+            body_anchor.as_cute(2),
+            curve_data.as_cute(2),
+            body_motion.as_cute(2),
+            integers.as_cute(1),
+            displacement.as_cute(2),
+            factors_data.as_cute(1),
+            scalars.as_cute(1),
+            caps.as_cute(1),
+            next_.as_cute(1),
+            plane_data.as_cute(2),
+            planes,
+            bodies,
+            first,
+            cuda.CUstream(gpu.current_stream().cuda_stream),
+        )
+
+    # Mixed grid acceptance owns the prefix. Only the independent FEM
+    # tail and rigid vertices should write caps in this launch.
+    for first in (n, soft_n, 3, 0):
+        caps.fill_(1.0)
+        next_.fill_(1.0)
+        generate(first)
+        tail = expected.copy()
+        tail[:, :first] = 1
+        if first == n:
+            tail[:, n:] = 1
+        np.testing.assert_allclose(caps.numpy(), tail, atol=2e-7, rtol=3e-6)
+        np.testing.assert_array_equal(caps.numpy(), next_.numpy())
     actual = caps.numpy()
     np.testing.assert_allclose(actual, expected, atol=2e-7, rtol=3e-6)
     np.testing.assert_array_equal(actual, next_.numpy())

@@ -1,0 +1,596 @@
+"""Regression checks of the standalone MAC solve and real Hybrid DAT response."""
+
+import itertools
+
+import numpy as np
+import pytest
+from solver_helpers import box
+
+from enjade import ShellMaterial, Simulation, SimulationCfg, SolverSettings
+from enjade.model.joints import JointModel
+from enjade.solver.stflip import STFLIP, STFLIPSettings
+
+
+def settings(dt, **kwargs):
+    return STFLIPSettings(
+        (0.28, 0.28, 0.32), dt, 0.008, 0.004, 0.001, gravity=(0, 0, 0), **kwargs
+    )
+
+
+def water():
+    return np.indices((6, 6, 6)).reshape(3, -1).T * 0.004 + [0.13, 0.13, 0.144]
+
+
+@pytest.mark.parametrize("strength", [0.0, 1.0])
+def test_sample_clock_and_export(strength):
+    p = water()
+    v = np.tile([1.0, 0, 0], (len(p), 1))
+    f = STFLIP(p, v, settings(0.008, jitter=strength))
+    for k in range(8):
+        f.step()
+        f.check()
+        lag = f.lag.numpy()
+        assert np.max(np.abs(lag)) <= 0.004001
+        assert (np.std(lag) > 1.0e-4) == bool(strength)
+        expected = p + (k + 1) * 0.008 * v
+        np.testing.assert_allclose(
+            f.x.numpy() + lag[:, None] * v, expected, atol=5.0e-6
+        )
+        np.testing.assert_allclose(f.render.numpy(), expected, atol=5.0e-6)
+    f.reset()
+    assert not np.any(f.lag.numpy())
+    np.testing.assert_array_equal(f.x.numpy(), p.astype("f"))
+
+
+def test_pressure_projection():
+    p = water()
+    f = STFLIP(p, (p.mean(0) - p) * 10, settings(0.004))
+    f.step()
+    data = f.check()
+    initial, final = data.view("f")[7:9]
+    assert data[0] > 0 and initial > 0 and final < initial * 1e-5
+
+
+def plate(pinned=False, height=0.12):
+    q = np.array(
+        [
+            [0.04, 0.04, height],
+            [0.24, 0.04, height],
+            [0.04, 0.24, height],
+            [0.24, 0.24, height],
+        ]
+    )
+    return ShellMaterial().create_model(
+        q, [[0, 1, 2], [2, 1, 3]], pinned_vertices=range(4) if pinned else ()
+    )
+
+
+def solid(model, dt, options=None):
+    return Simulation(
+        model,
+        cfg=SimulationCfg(
+            dt=dt,
+            gravity=(0, 0, 0),
+            sweeps=5,
+            solver=options or SolverSettings(hybrid_dat_coordinates="unit", inner=5),
+        ),
+    )
+
+
+@pytest.mark.parametrize("speed", [4.0, 12.0])
+@pytest.mark.parametrize("dt", [0.004, 0.008])
+def test_subgrid_plate(speed, dt):
+    p = water()
+    f = STFLIP(
+        p,
+        np.tile([0, 0, -speed], (len(p), 1)),
+        settings(dt),
+        simulation=solid(plate(True), dt),
+    )
+    for _ in range(5):
+        f.step()
+        f.check()
+        for field in (f.x, f.render):
+            assert field.numpy()[:, 2].min() >= 0.120999
+    np.testing.assert_array_equal(f.now.numpy()[:, 2], np.full(4, 0.12, "f"))
+
+
+def test_free_plate_impulse():
+    p = water()
+    model = plate()
+    sim = solid(model, 0.008)
+    assert sim.effective_pcg_options[0].hybrid_dat_coordinates == "unit"
+    v = np.tile([0, 0, -4.0], (len(p), 1))
+    f = STFLIP(p, v, settings(0.008), simulation=sim)
+    f.step()
+    f.check()
+    j = f.impulse.numpy()
+    assert j[:, 2].sum() < -0.01
+    np.testing.assert_allclose(
+        model.data.particle_mass.numpy()[:, None] * f.world.velocity.numpy(),
+        j,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        j.sum(0) + 0.004**3 * 1000 * (f.v.numpy() - v).sum(0), 0, atol=1.0e-5
+    )
+    f.step()
+    f.check()
+    assert f.now.numpy()[:, 2].max() < 0.12
+
+
+def test_articulated_impulse():
+    b = [box(mode="static", center=(0.07, 0.14, 0.12)), box(center=(0.14, 0.14, 0.12))]
+    j = JointModel(
+        0,
+        1,
+        parent_position=(0.035, 0, 0),
+        child_position=(-0.035, 0, 0),
+        kind="prismatic",
+    )
+    model = plate(height=0.04).with_bodies(b, joints=[j])
+    model.planes = np.array([[0.0, 0.0, 1.0, 0.0]], np.float32)
+    sim = solid(model, 0.004, SolverSettings.mesh_hybrid(inner=5))
+    p = np.indices((4, 4, 4)).reshape(3, -1).T * 0.004 + [0.134, 0.134, 0.144]
+    f = STFLIP(p, np.tile([0, 0, -2.0], (len(p), 1)), settings(0.004), simulation=sim)
+    f.step()
+    f.check()
+    assert f.world.body_velocity.numpy()[1, 2] < -0.01
+    np.testing.assert_allclose(
+        f.world.body_velocity.numpy()[1, :3] * b[1].mass,
+        f.impulse.numpy()[-8:].sum(0),
+        atol=1e-6,
+    )
+    f.step()
+    f.check()
+    assert f.world.body_pose.numpy()[1, 2] < 0.11999
+    np.testing.assert_allclose(f.world.body_pose.numpy()[0, :3], b[0].translation)
+
+
+@pytest.mark.parametrize("dt", [0.004, 0.008])
+def test_shallow_layer_on_off_grid_floor(dt):
+    # A depth of 12 mm on a triangle floor that cuts through the MAC cells.
+    # A collapsed monolayer still passes a particle-count-only test.
+    # Span the tank completely so a spreading sheet cannot fall off an open edge.
+    q = np.array([[x, y, 0.1215] for x in [-0.01, 0.07] for y in [-0.01, 0.07]])
+    model = ShellMaterial().create_model(
+        q, [[0, 1, 2], [2, 1, 3]], pinned_vertices=range(4)
+    )
+    x = (np.indices((20, 20, 4)).reshape(3, -1).T + 0.5) * 0.003 + [0, 0, 0.1215]
+    cfg = STFLIPSettings(
+        (0.06, 0.06, 0.32), dt, 0.006, 0.003, 0.0011, flip=0.85, shifts=1
+    )
+    f = STFLIP(x, np.zeros_like(x), cfg, simulation=solid(model, dt))
+    for _ in range(round(0.2 / dt)):
+        f.step()
+        f.check()
+    q = f.x.numpy()
+    assert q[:, 2].min() >= 0.12259
+    assert np.ptp(q[:, 2]) == pytest.approx(0.009, abs=1.0e-5)
+    f.reset()
+    np.testing.assert_array_equal(f.x.numpy(), x.astype("f"))
+    f.step()
+    assert f.check()[3] == 1
+
+
+def test_shear_and_air():
+    p = water()
+    v = p * 0
+    v[:, 0] = np.sign(p[:, 1] - 0.14)
+
+    def solve(**options):
+        f = STFLIP(p, v, settings(0.004, **options))
+        f.step()
+        f.check()
+        return f
+
+    ref = solve()
+    visc = solve(viscosity=10.0)
+    assert visc.v.numpy()[:, 0].std() < 0.9 * ref.v.numpy()[:, 0].std()
+    gas = solve(air_density=1.2, pressure_iterations=160)
+    initial, final = gas.check().view("f")[7:]
+    assert final < 1.0e-6 * initial
+    dry = gas.storage[0].numpy().reshape(-1, 3, 9)[:, :, 0] == 0
+    assert np.max(abs(gas.air.numpy()[dry])) > 0.01
+    gas.step()
+    gas.check()
+    gas.reset()
+    assert not gas.air.numpy().any()
+
+
+@pytest.mark.parametrize("r", [0.016, 0.024, 0.032])
+def test_laplace_pressure(r):
+    x = (np.indices((24,) * 3).reshape(3, -1).T + 0.5) * 0.004 - 0.048
+    p = x[np.linalg.norm(x, axis=1) < r] + [0.14, 0.14, 0.16]
+    f = STFLIP(p, p * 0, settings(0.004, surface_tension=0.072))
+    f.step()
+    f.check()
+    pressure = f.storage[1].numpy()[:, 1] * 1000 * 0.008 / 0.004
+    assert pressure.max() == pytest.approx(2 * 0.072 / r, rel=0.16)
+    assert abs(f.v.numpy()).max() < 0.005
+
+
+@pytest.mark.parametrize(
+    "angle,velocity,expected", [(45, 0, 45), (135, 0, 135), (90, 1, 110), (90, -1, 70)]
+)
+def test_contact_angle(angle, velocity, expected):
+    p = water() - [0, 0, 0.142]
+    v = np.tile([velocity, 0, 0], (len(p), 1))
+    f = STFLIP(
+        p,
+        v,
+        settings(
+            0.004,
+            surface_tension=0.072,
+            contact_angle=angle,
+            hysteresis=20 if velocity else 0,
+        ),
+    )
+    f.step()
+    f.check()
+    n = f.normal.numpy().reshape(-1, 37, 37, 3)[1]
+    # Only deposited liquid faces carry the prescribed slip speed. Dry
+    # samples in the smoothed normal field remain in the pinned regime.
+    wet = f.storage[0].numpy().reshape(-1, 37, 37, 3, 9)[1, :, :, 0, 0] > 1e-9
+    contact = (n[:, :, 0] > 0.5) & wet
+    assert contact.any()
+    np.testing.assert_allclose(n[contact, 2], np.cos(np.deg2rad(expected)), atol=1e-6)
+
+
+def test_strong_coupling_single_clock():
+    p = water()
+    v = np.tile([0, 0, -4.0], (len(p), 1))
+    f = STFLIP(
+        p, v, settings(0.008, coupling_iterations=8), simulation=solid(plate(), 0.008)
+    )
+    f.step()
+    assert f.check()[3] == 1
+    assert f.now.numpy()[:, 2].mean() < 0.118
+    assert np.linalg.norm(f.residual.numpy()) < 0.002 * np.linalg.norm(
+        f.impulse.numpy()
+    )
+    momentum = (
+        f.world.velocity.numpy() * f.world.model.data.particle_mass.numpy()[:, None]
+    ).sum(0)
+    np.testing.assert_allclose(momentum, f.impulse.numpy().sum(0), atol=2e-6)
+    old = f.x.numpy()
+    f.step()
+    assert f.check()[3] == 2
+    f.reset()
+    f.step()
+    assert f.check()[3] == 1
+    np.testing.assert_allclose(f.x.numpy(), old, atol=2e-6)
+
+
+def test_wall_cut(monkeypatch):
+    p = water()
+    v = np.tile([0, 0, -1.0], (len(p), 1))
+    f = STFLIP(
+        p,
+        v,
+        settings(0.004, dynamic_topology=True, coupling_iterations=2),
+        simulation=solid(plate(True), 0.004),
+    )
+    f.step()
+    old = f.x.numpy()
+    world, graph, handle = f.world, f.simulation.graph, f.handle
+
+    def reject_rebind(candidate):
+        assert candidate.world is not world
+        raise RuntimeError("fluid migration failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(STFLIP, "_restore_flow", reject_rebind)
+        with pytest.raises(RuntimeError, match="fluid migration failed"):
+            f.cut([0.14, 0.1, 0], [1, 0, 0], gap=0.04)
+    assert f.handle is handle and f.simulation.graph is graph
+    assert f.simulation.world is world
+    f.check()
+    assert f.cut([0.14, 0.1, 0], [1, 0, 0], gap=0.04)
+    np.testing.assert_array_equal(f.x.numpy(), old)
+    assert f.args.nt > 2
+    for _ in range(12):
+        f.step()
+    assert f.check()[3] == 13
+    assert f.x.numpy()[:, 2].min() < 0.11
+    f.reset()
+    np.testing.assert_array_equal(f.x.numpy(), old)
+    f.step()
+    f.check()
+
+
+@pytest.mark.parametrize("dt", [0.004, 0.008])
+def test_swept_rotating_plate(dt):
+    # Rotate the plate about its Y axis. Right edge rises through the particles.
+    p = water() + [0.055, 0, 0]
+    f = STFLIP(p, p * 0, settings(dt), simulation=solid(plate(True), dt))
+    angle = 1.05
+    c, s = np.cos(angle), np.sin(angle)
+    R = np.array([[c, 0, -s], [0, 1, 0], [s, 0, c]])
+    mid = np.array([0.14, 0.14, 0.12])
+    f.world.set_targets((f.now.numpy() - mid) @ R.T + mid)
+    f.step()
+    f.check()
+    np.testing.assert_allclose(f.now.numpy()[1, 2], 0.12 + 0.1 * s, atol=1e-5)
+    for field in [f.x, f.render]:
+        assert ((field.numpy() - mid) @ R[:, 2]).min() >= 0.000998
+
+
+def test_strong_replay_does_not_accumulate_plastic_flow():
+    from enjade import Plasticity
+
+    p = water() + [0, 0, 0.1]
+    q = np.array([[0.04, 0.04, 0.08], [0.24, 0.04, 0.08], [0.04, 0.24, 0.08]])
+
+    def run(iterations):
+        model = ShellMaterial().create_model(
+            q,
+            [[0, 1, 2]],
+            pinned_vertices=range(3),
+            plasticity=Plasticity(yield_strain=0.01, rate=40),
+        )
+        f = STFLIP(
+            p,
+            p * 0,
+            settings(0.004, coupling_iterations=iterations, dynamic_topology=True),
+            simulation=solid(model, 0.004),
+        )
+        f.world.set_targets(q * [1.1, 1, 1])
+        f.step()
+        assert f.check()[3] == 1
+        pose = f.world.reference_snapshot()["tri_poses"]
+        assert f.fracture(0.04)
+        f.step()
+        assert f.check()[3] == 2
+        return pose
+
+    np.testing.assert_allclose(run(4), run(1), rtol=1e-6)
+
+
+@pytest.mark.parametrize("dt", [0.004, 0.008])
+def test_light_plate_fixed_point(dt):
+    p = water()
+    v = np.tile([0, 0, -0.032 / dt], (len(p), 1))
+
+    def impact(k):
+        model = ShellMaterial(density=200).create_model(
+            plate().rest, [[0, 1, 2], [2, 1, 3]]
+        )
+        f = STFLIP(
+            p,
+            v,
+            settings(dt, coupling_iterations=k, relaxation=0.2),
+            simulation=solid(model, dt),
+        )
+        f.step()
+        assert f.check()[3] == 1
+        assert f.now.numpy()[:, 2].mean() < 0.116
+        return np.linalg.norm(f.residual.numpy()) / np.linalg.norm(f.impulse.numpy())
+
+    loose = impact(4)
+    tight = impact(16)
+    assert tight < 0.002 and tight < 0.1 * loose
+
+
+@pytest.mark.parametrize("dt", [0.002, 0.004, 0.008])
+def test_balanced_flat_film_and_diagnostics(dt):
+    x = (np.indices((16, 12, 2)).reshape(3, -1).T + 0.5) * 0.003
+    f = STFLIP(
+        x,
+        0 * x,
+        STFLIPSettings(
+            (0.048, 0.036, 0.048),
+            dt,
+            0.006,
+            0.003,
+            0.001,
+            surface_tension=0.072,
+            viscosity=0.001,
+            diagnostics=True,
+            shifts=1,
+        ),
+    )
+    for _ in range(round(0.32 / dt)):
+        f.step()
+    f.check()
+    np.testing.assert_allclose(f.x.numpy(), x, atol=2e-6)
+    energy = f.energy()
+    assert len(energy) == 9
+    assert energy["projection"][0] < 1.0e-10
+    assert energy["shifting"][1] == pytest.approx(
+        9.81 * 0.003 * 1000 * 0.003**3 * len(x), rel=2.0e-5
+    )
+    assert energy["shifting"][0] < 1.0e-10
+
+
+def test_tangential_slip_and_manufactured_viscous_mode():
+    # Cosine shear with Neumann ends. Compare the discrete Helmholtz
+    # solve to its exact eigenmode amplification, before pressure.
+    dx = 0.006
+    n = 16
+    dt = 0.004
+    mu = 1.0
+    x = (np.indices((16, 2 * n, 10)).reshape(3, -1).T + 0.5) * 0.003
+    v = x * 0
+    v[:, 0] = np.cos(np.pi * x[:, 1] / (n * dx))
+
+    def solve(slip):
+        f = STFLIP(
+            x,
+            v,
+            STFLIPSettings(
+                (8 * dx, n * dx, 8 * dx),
+                dt,
+                dx,
+                0.003,
+                0.001,
+                gravity=(0, 0, 0),
+                viscosity=mu,
+                wall_slip=slip,
+                diagnostics=True,
+            ),
+        )
+        f.step()
+        f.check()
+        e = f.energy()
+        return e["diffusion"][0] / e["gravity_wall"][0]
+
+    free = solve(None)
+    amplification = 1 / (1 + mu * 0.001 * dt / dx**2 * 4 * np.sin(np.pi / (2 * n)) ** 2)
+    assert free == pytest.approx(amplification**2, abs=3e-4)
+    assert solve(0) < solve(dx) < free < 1
+
+
+def test_sparse_reentry_matches_dense_with_warm_start():
+    p = water()
+    v = p * 0 + [0.6, 0, 0]
+    results = []
+    for sparse in [False, True]:
+        f = STFLIP(
+            p, v, settings(0.004, sparse=sparse, jitter=0, viscosity=0.001, shifts=1)
+        )
+        for _ in range(20):
+            f.step()
+        f.check()
+        results.append(f.x.numpy())
+        f.reset()
+        f.step()
+        f.check()
+        np.testing.assert_allclose(f.x.numpy(), p + 0.004 * v, atol=1.0e-6)
+    np.testing.assert_allclose(*results, atol=1.0e-5)
+
+
+def test_isolated_oblique_impulse_and_torque():
+    x = water() + [0.02, 0.01, 0]
+    v = x * 0 + [0.4, 0, -4]
+    f = STFLIP(
+        x, v, settings(0.008, conservative=True), simulation=solid(plate(), 0.008)
+    )
+    f.step()
+    f.check()
+    m = 0.004**3 * 1000
+    p, u, j, q = f.x.numpy(), f.v.numpy(), f.impulse.numpy(), f.now.numpy()
+    assert j[:, 2].sum() < -0.01
+    np.testing.assert_allclose(m * (u - v).sum(0) + j.sum(0), 0, atol=1e-6)
+    np.testing.assert_allclose(
+        m * (np.cross(p, u) - np.cross(x, v)).sum(0) + np.cross(q, j).sum(0),
+        0,
+        atol=1e-6,
+    )
+
+
+def test_adaptive_replay_and_unchanged_solid_clock():
+    x = water()
+    f = STFLIP(
+        x,
+        x * 0,
+        settings(0.004, coupling_iterations=6, coupling_tolerance=1.0e-3),
+        simulation=solid(plate(), 0.004),
+    )
+    for i in range(3):
+        f.step()
+        assert f.check()[3] == i + 1
+        assert f.last_iterations == 1 and f.last_relative_residual == 0
+
+
+def test_disabled_optimizations_and_cold_pcg():
+    x = water()
+    v = (x.mean(0) - x) * 2
+    results = []
+    for sparse in (True, False):
+        cfg = settings(
+            0.004,
+            balanced=False,
+            sparse=sparse,
+            cache_bins=False,
+            sort_particles=False,
+            warm_start=False,
+            pressure_tolerance=0,
+            shifts=1,
+        )
+        f = STFLIP(x, v, cfg)
+        for _ in range(3):
+            f.step()
+        f.check()
+        results.append(f.x.numpy())
+    np.testing.assert_allclose(*results, atol=1.0e-6)
+
+
+def test_resolved_drop_merger_keeps_mass():
+    x = water()
+    x = np.vstack((x - [0.02, 0, 0], x + [0.02, 0, 0]))
+    v = x * 0
+    v[:, 0] = np.sign(0.14 - x[:, 0]) * 0.5
+    f = STFLIP(x, v, settings(0.004, surface_tension=0.072))
+    _, vol = f.droplets()
+    assert len(vol) == 2
+    for _ in range(6):
+        f.step()
+    f.check()
+    _, merged = f.droplets()
+    assert len(merged) == 1 and merged.sum() == pytest.approx(vol.sum())
+
+
+def test_static_mesh_bin_cache_and_stencil_clipping():
+    x = water() - [0, 0, 0.022]
+    for cache in [False, True]:
+        f = STFLIP(
+            x,
+            0 * x,
+            settings(0.004, cache_bins=cache),
+            simulation=solid(plate(True), 0.004),
+        )
+        for _ in range(2):
+            f.step()
+        assert f.check()[1] > 0
+        mass = f.storage[1].numpy()[:, 0].reshape(-1, f.args.ny, f.args.nx)
+        z = (np.arange(len(mass)) - 0.5) * 0.008
+        assert not mass[z < 0.12].any()
+        if not cache:
+            reference = mass
+        else:
+            np.testing.assert_allclose(mass, reference, atol=2.0e-6)
+
+
+def test_immersed_rod_fem_and_plastic_skin(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
+    from stflip_suite import setup
+
+    f, _, _ = setup("mixed", 250, 0.006, False, False)
+    m = f.world.model.mpm
+    ids = [m.nodes, m.fem_offset, m.fem_offset + f.rod.n * f.rod.k, f.args.nv]
+    loads = np.zeros(3)
+    for _ in range(12):
+        f.step()
+        f.check()
+        j = f.impulse.numpy()
+        loads += [np.linalg.norm(j[a:b]) for a, b in itertools.pairwise(ids)]
+    assert np.all(loads > 0)
+    assert len(np.unique(f.material_ids.numpy())) > f.material_ids.shape[1]
+    assert f.rod.frames == 12
+    f.reset()
+    f.step()
+    assert f.check()[3] == f.rod.frames == 1
+
+
+def test_replaced_rod_invalidates_coupling_before_writes():
+    from enjade import CosseratMaterial
+    from enjade.solver.rod import CudaRod
+
+    pos = np.linspace([0.04, 0.04, 0.12], [0.20, 0.04, 0.12], 11)
+    rod = CudaRod(CosseratMaterial().create_rod(pos), 0.002, contact=True)
+    points = water()
+    flow = STFLIP(points, np.zeros_like(points), settings(0.002), rod=rod)
+    flow.step()
+    flow.check()
+    rod.cut(4, gap=0.002)
+    rod.step()
+    before = rod.nodes.numpy()
+    frames = rod.frames
+    for operation in (flow.step, flow.check, flow.reset):
+        with pytest.raises(RuntimeError, match="Rebind ST-FLIP"):
+            operation()
+        assert rod.frames == frames
+        np.testing.assert_array_equal(rod.nodes.numpy(), before)

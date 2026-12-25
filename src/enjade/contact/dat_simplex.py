@@ -10,7 +10,8 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 from enjade.solver.pcg import _grid_sync
 from enjade.aot.backend import set_conditional
-from enjade.contact.views import block_any, shared_arrays, grid_stride, column as endpoint_column
+from enjade.contact.views import block_any, shared_arrays, grid_stride
+from enjade.contact.dat_joint import column as endpoint_column
 from enjade.common.views import view, local_arrays
 
 N = 768

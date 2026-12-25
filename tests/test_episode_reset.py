@@ -143,11 +143,11 @@ def test_shared_clock_cannot_restart_a_subset():
 
 
 def test_particle_reset():
-    from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+    from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
 
     cfg = MPMSettings(nodes=8, spacing=0.1, gravity=(0, 0, 0), sweeps=2, boundary=1)
     part = MPMAlgo([[0.35, 0.35, 0.35]], [0.001], velocities=[[0.2, 0, 0]],
-                   material=MPMLiquid(), settings=cfg)
+                   material=MPMClay(density=1000), settings=cfg)
     sim = Simulation(Model.mesh([], mpm=part), num_envs=2, cfg=SimulationCfg(
         dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps, solver=SolverSettings(residual_forwarding=False)))
     run = sim.capture_run()

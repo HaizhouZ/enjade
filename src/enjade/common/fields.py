@@ -15,6 +15,7 @@ class Field:
     edge_indices = 10
     tri_offsets = 11
     tri_inc = 12
+    # 13..17 reserved for ABI compatibility.
     contact_offsets = 18
     contact_inc = 19
     dat_candidates = 20

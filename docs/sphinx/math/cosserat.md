@@ -1,0 +1,2 @@
+```{include} ../../math/cosserat.md
+```

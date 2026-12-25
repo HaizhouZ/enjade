@@ -1,26 +1,18 @@
-"""Kinematically controlled Franka pours MPM liquid between hollow rigid cups (SI)."""
+"""Kinematically controlled Franka pouring scene for ST-FLIP between hollow rigid cups (SI)."""
 
-# ruff: noqa: E402
-import argparse
-from dataclasses import asdict
-import json
-from pathlib import Path
 import sys
-import time
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples")]
+import franka_cloth as fixture
 import numpy as np
 import trimesh
 from scipy.spatial.transform import Rotation
-import franka_cloth as fixture
+
 from enjade.model.body_model import BodyModel, rotation
 from enjade.model.joints import JointModel
 from enjade.model.robot import load_urdf
-from enjade.model.scene import ContactSettings
-from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
-from mpm_scene import make_mpm_scene, save_scene_inputs
-from enjade.model.trajectory import KinematicJointTrajectory
 
 
 def quat(matrix):
@@ -109,7 +101,27 @@ def plan(t):
     return center, Rotation.from_rotvec([0, angle, 0]).as_matrix()
 
 
-def make_scene(frames=260, steps_per_frame=4, motion="kinematic"):
+def contained(q, pose, bodyid, com, r, h, th):
+    local = (q - pose[bodyid, :3]) @ rotation(pose[bodyid, 3:]) + com
+    return (
+        (np.linalg.norm(local[:, :2], axis=1) < r - th + 0.001)
+        & (local[:, 2] > -h / 2 + th - 0.001)
+        & (local[:, 2] < h / 2 + 0.001)
+    )
+
+
+def make_scene(
+    frames=260,
+    steps_per_frame=4,
+    motion="kinematic",
+    *,
+    refine=1,
+    inner=5,
+    friction=None,
+):
+    # Friction now applies only to solid contacts, including dynamic grasp contacts.
+    if friction is None:
+        friction = 0.3 if motion == "dynamic" else 0.1
     # Load declared controls from the retained successful scene; never replay its state.
     path = ROOT / "examples/assets/panda/franka_pour_targets.npy"
     refs = np.load(path, allow_pickle=False)[: frames + 1].copy()
@@ -169,176 +181,35 @@ def make_scene(frames=260, steps_per_frame=4, motion="kinematic"):
         indexing="ij",
     )
     p = np.c_[x.ravel(), y.ravel(), z.ravel()]
-    p = p[np.linalg.norm(p[:, :2], axis=1) < 0.023] + plan(0)[0]
-    sim = MPMAlgo(
-        p,
-        dp**3,
-        material=MPMLiquid(bulk_modulus=5e4, density=1000),
-        settings=MPMSettings(
-            nodes=25,
-            spacing=0.025,
-            dt=1 / (60 * steps_per_frame),
-            sweeps=20,
-            boundary=1,
-        ),
-    )
-    bridge = make_mpm_scene(sim,
-        bodies=bodies,
-        joints=joints,
-        inner=5,
-        contact=ContactSettings(
-            radius=0.0005,
-            margin=0.003,
-            stiffness=1e4,
-            beta=1e5,
-            friction=0.3,
-            damping=0,
-            capacity=32768,
-        ),
-    )
-    meta = dict(
-        case="franka_liquid_pour",
-        motion=motion,
-        settings=asdict(sim.settings),
-        material=asdict(sim.material),
-        particles=len(p),
-        initial_liquid_ml=len(p) * dp**3 * 1e6,
-        inner=5,
-        steps_per_frame=steps_per_frame,
-        reference_input=str(path),
-        source_body=10,
-        receiver_body=11,
-        source_com=source_com.tolist(),
-        receiver_com=receiver_com.tolist(),
-        source_dimensions=[0.028, 0.10, 0.003],
-        receiver_dimensions=[0.065, 0.12, 0.004],
-        grasp="Initially established fixed hand/cup constraint; no pickup/frictional grasp acquisition",
-        rf=False,
-    )
-    return sim, bridge, bodies, np.array(refs), meta
-
-
-def main():
-    parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--frames", type=int, default=260)
-    parser.add_argument("--steps-per-frame", type=int, default=4)
-    parser.add_argument(
-        "--motion", choices=["kinematic", "dynamic"], default="kinematic"
-    )
-    args = parser.parse_args()
-    if args.steps_per_frame < 1:
-        parser.error("steps-per-frame must be positive")
-    args.output.mkdir(parents=True, exist_ok=False)
-    sim, bridge, bodies, refs, meta = make_scene(
-        args.frames, args.steps_per_frame, args.motion
-    )
-    save_scene_inputs(args.output, meta, bodies)
-    print("Built", meta, flush=True)
-    before = bridge.world.body_pose.numpy()
-    run = None
-    if args.motion == "kinematic":
-        run = bridge.simulation.capture_run(
-            controller=KinematicJointTrajectory(
-                refs, steps_per_key=args.steps_per_frame
-            )
-        )
-    else:
-        bridge.simulation.enable_graph()
-    after = bridge.world.body_pose.numpy()
-    assert np.max(abs(before - after)) < 1e-7, "Graph capture changed body state"
-    print("Graph captured", flush=True)
-    rows, positions, poses = [], [], []
-    error = None
-    start = time.monotonic()
-    for frame in range(args.frames + 1):
-        try:
-            if frame:
-                if run is not None:
-                    run.launch(args.steps_per_frame)
-                    status = run.result()
-                    if status["error"]:
-                        raise RuntimeError(f"Device MPM run failed: {status}")
-                else:
-                    pose = bridge.world.body_pose.numpy()
-                    efforts = (
-                        fixture.gravity_efforts(bridge.world.model, pose)
-                        if args.motion == "dynamic"
-                        else np.zeros(9)
-                    )
-                    for sub in range(args.steps_per_frame):
-                        ref = refs[frame - 1] + (sub + 1) / args.steps_per_frame * (
-                            refs[frame] - refs[frame - 1]
-                        )
-                        for j in range(9):
-                            bridge.world.set_joint_control(
-                                j,
-                                target=float(ref[j]),
-                                velocity=float(
-                                    (refs[frame, j] - refs[frame - 1, j]) * 60
-                                ),
-                                effort=float(efforts[j]),
-                            )
-                        bridge.simulation.step()
-            state = sim.snapshot()
-            pose = bridge.world.body_pose.numpy()
-            snap = bridge.world.joint_snapshot()
-            q = state["x"]
-
-            def contained(bodyid, com, r, h, th):
-                local = (q - pose[bodyid, :3]) @ rotation(pose[bodyid, 3:]) + com
-                return (
-                    (np.linalg.norm(local[:, :2], axis=1) < r - th + 0.001)
-                    & (local[:, 2] > -h / 2 + th - 0.001)
-                    & (local[:, 2] < h / 2 + 0.001)
-                )
-
-            source = contained(
-                10, np.array(meta["source_com"]), *meta["source_dimensions"]
-            )
-            received = contained(
-                11, np.array(meta["receiver_com"]), *meta["receiver_dimensions"]
-            )
-            J = np.linalg.det(state["F"])
-            row = dict(
-                frame=frame,
-                time_s=state["time"],
-                source_particles=int(source.sum()),
-                received_particles=int(received.sum()),
-                outside_cups=int((~(source | received)).sum()),
-                volume_ratio=float(J.mean()),
-                min_J=float(J.min()),
-                max_J=float(J.max()),
-                min_z=float(q[:, 2].min()),
-                joint_anchor_error=float(np.max(abs(snap["anchor_residual"]))),
-            )
-            rows.append(row)
-            positions.append(q)
-            poses.append(pose)
-            if frame % 10 == 0:
-                print(row, flush=True)
-        except (RuntimeError, ValueError) as exc:
-            error = str(exc)
-            print("Failure", error, flush=True)
-            break
-    np.savez_compressed(
-        args.output / "trajectory.npz",
-        q=np.array(positions),
-        body_pose=np.array(poses),
-        dt=1 / 60,
-        references=refs,
-    )
-    report = dict(
-        error=error,
-        completed_frames=len(rows) - 1,
-        wall_seconds=time.monotonic() - start,
-        rows=rows,
-    )
-    (args.output / "report.json").write_text(json.dumps(report, indent=2))
-    print({k: v for k, v in report.items() if k != "rows"}, flush=True)
-    if error:
-        raise SystemExit(1)
-
-
-if __name__ == "__main__":
-    main()
+    p = p[np.linalg.norm(p[:, :2], axis=1) < 0.023]
+    if refine > 1:
+        # Stratified subdivision preserves the exact initial water mass.
+        # Fit the outer children to the inscribed radius of the 32-gon.
+        dp /= refine
+        offsets = (np.indices((refine,) * 3).reshape(3, -1).T - (refine - 1) / 2) * dp
+        p = (p[:, None, :] + offsets).reshape(-1, 3)
+        r = np.linalg.norm(p[:, :2], axis=1, keepdims=True)
+        limit = 0.025 * np.cos(np.pi / 32) - 0.00055 - 0.2 * dp
+        p[:, :2] *= np.minimum(1.0, limit / np.maximum(r, 1e-12))
+    p += plan(0)[0]
+    meta = {
+        "case": "franka_liquid_pour",
+        "motion": motion,
+        "friction": friction,
+        "particles": len(p),
+        "particle_spacing": dp,
+        "receiver_neighbor_radius_m": 1.65 * dp,
+        "initial_liquid_ml": len(p) * dp**3 * 1e6,
+        "inner": inner,
+        "steps_per_frame": steps_per_frame,
+        "reference_input": str(path),
+        "source_body": 10,
+        "receiver_body": 11,
+        "source_com": source_com.tolist(),
+        "receiver_com": receiver_com.tolist(),
+        "source_dimensions": [0.028, 0.10, 0.003],
+        "receiver_dimensions": [0.065, 0.12, 0.004],
+        "grasp": "Initially established fixed hand/cup constraint; no pickup/frictional grasp acquisition",
+        "rf": False,
+    }
+    return p.astype(np.float32), joints, bodies, refs, meta

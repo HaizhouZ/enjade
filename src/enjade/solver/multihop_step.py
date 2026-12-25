@@ -55,4 +55,4 @@ class Multihop:
             gpu.current_stream().cuda_stream,
         )
         if code:
-            raise RuntimeError(f"Multihop setup failed with CUDA error {code}")
+            gpu.raise_cuda_error("Multihop setup", code)

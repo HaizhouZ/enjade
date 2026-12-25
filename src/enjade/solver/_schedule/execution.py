@@ -51,7 +51,7 @@ def runtime():
 def submit(fn, *args):
     code = fn(*args, gpu.current_stream().cuda_stream)
     if code:
-        raise RuntimeError(f"{fn.__name__} failed with CUDA error {code}")
+        gpu.raise_cuda_error(fn.__name__, code)
 
 
 # CUDA kernels write directly into their own aligned fields. Use the same
@@ -139,17 +139,21 @@ class Execution(BindingOwner):
         self.counters = (previous.counters if previous is not None else
                          gpu.zeros((len(self.worlds), _COUNTERS.itemsize), dtype=gpu.int8))
         self.stats = {}
+        self.mpm = {}
         self.dt = simulation.dt
         self.width = len(self.worlds) if simulation.batch_execution == "concurrent" else 1
         budget = MeshBudget.device(gpu.device_properties(), self.width)
         for index, w in enumerate(self.worlds):
             if previous is not None and w in previous.settings:
+                if w in previous.mpm:
+                    self.mpm[w] = previous.mpm[w]
                 if w in previous.stats:
                     self.stats[w] = previous.stats[w]
                 if w.contact_schedule and w in previous.pending:
                     self.pending.add(w)
                 continue
             options = self.settings[w]
+            w.mesh_budget = budget
             w.contact_grid = w.contact_schedule = w.contact_cache = None
             rigid = _round_rigid(w, options)
             # Plane-only Joint DAT can share scheduling but must retain
@@ -160,17 +164,33 @@ class Execution(BindingOwner):
             mesh = _mesh_schedule(w, options)
             if mesh or options.inner_rtol or options.outer_speed:
                 self.stats[w] = _counter_views(self.counters[index])
+            # A launch budget is independent of eligibility for the mesh
+            # search cache. MPM keeps its own swept embedding coverage.
+            if mesh or w.model.mpm is not None or (self.width > 1 and dynamic):
+                w.contact_grid = budget.contact_grid(w)
             if mesh:
                 self.pending.add(w)
-                w.contact_grid = budget.contact_grid(w)
                 w.contact_schedule = MeshSearch(options.audit_contact_queues, budget, self.stats[w], w.contact_grid)
             elif self.width > 1 and dynamic:
                 self.stats[w] = _counter_views(self.counters[index])
-                w.contact_grid = budget.contact_grid(w)
                 w.contact_cache = PageCache(budget, self.stats[w], w.contact_grid)
 
     def bind(self, owner, w):
         options = self.settings[w]
+        if owner._mpm is not None:
+            # Record the actual bound kernels, including replacements. Reports
+            # must not recalculate a policy from mutable material settings.
+            budget = w.mesh_budget
+            record = dict(share=budget.share, concurrent=budget.concurrent,
+                          response_grid=w.response_grid,
+                          continuous_embedding=owner._mpm.continuous_embedding,
+                          dat_coordinates=options.hybrid_dat_coordinates)
+            grid = owner._mpm.solid_grid
+            record.update(support_grid=grid.args.support_grid, product_grid=grid.args.product_grid,
+                          sorted_transfer=grid.sorted_transfer)
+            if owner.grid_limits is not None and owner.grid_limits.spatial:
+                record.update(owner.grid_limits.row_schedule)
+            self.mpm[w] = record
         if w.contact_schedule:
             w.contact_schedule.validate(global_ccd=options.comparison.global_ccd)
         if options.inner_rtol:
@@ -200,6 +220,8 @@ class Execution(BindingOwner):
         for index, w in enumerate(self.worlds):
             options = self.settings[w]
             info = dict(grid=w.contact_grid)
+            if w in self.mpm:
+                info["mpm"] = self.mpm[w].copy()
             if w.contact_schedule:
                 assert snapshot is not None
                 info.update(w.contact_schedule.report(snapshot[index]))

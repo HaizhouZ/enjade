@@ -9,7 +9,7 @@ from enjade.assembly.plan import MaterialPlanAlgo, MaterialTopologyData
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
 from enjade.model.materials import ShellMaterial
-from enjade.model.particles import MPMAlgo, MPMLiquid, MPMSettings
+from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
 from enjade.model.scene import Model, cloth
 from enjade.solver.runtime import Simulation, SimulationCfg, SolverSettings
 
@@ -278,7 +278,7 @@ def test_material_pair_addresses():
 def _check_bulk_diagonal(with_fem):
     cfg = MPMSettings(nodes=8, spacing=0.1, gravity=(0, 0, 0), sweeps=2, boundary=1)
     mpm = MPMAlgo(
-        [[0.35, 0.35, 0.35], [0.38, 0.35, 0.35]], [0.001, 0.001], material=MPMLiquid(), settings=cfg
+        [[0.35, 0.35, 0.35], [0.38, 0.35, 0.35]], [0.001, 0.001], material=MPMClay(density=1000), settings=cfg
     )
     if with_fem:
         shell = ShellMaterial(young=1000, poisson=0.3, thickness=0.001, density=1000)
@@ -290,13 +290,21 @@ def _check_bulk_diagonal(with_fem):
         model = Model.mesh([], mpm=mpm)
     sim = Simulation(model, cfg=SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps))
     sim.step()
-    assembly = sim.solvers[0].assembly
+    assembly = sim._solvers[0].assembly
     data = assembly.data
     active = int(assembly.grid.layout.numpy()[1])
     rows, metadata = data.rows.numpy(), data.metadata.numpy()
     coeff, diag = data.coefficients.numpy(), data.bulk_diagonal.numpy()[0]
-    expected = []
-    for row in range(active):
+    # At rest each incident cell contributes V*(3*mu + K)/(16*h^2)
+    # per axis and deposits rho*V/8 of mass. Grid tangents are matrix-free.
+    grid = int(assembly.grid.layout.numpy()[0])
+    ids = assembly.grid.grid_ids.numpy()[:grid]
+    mass = mpm.grid_mass.numpy()[ids].astype(float)
+    mu, lam = mpm.parameters.numpy()[:2]
+    expected = np.repeat(mass * (cfg.dt**-2 + (4 * mu + lam) /
+                         (2 * cfg.spacing**2 * mpm.material.density)), 3).tolist()
+    np.testing.assert_allclose(diag[:3 * grid], expected, rtol=2e-5, atol=1e-5)
+    for row in range(grid, active):
         matches = [i for i in range(rows[4 * row], rows[4 * row + 1]) if metadata[i, 0] == row]
         assert len(matches) == 1
         ref = int(metadata[matches[0], 1])
@@ -307,7 +315,6 @@ def _check_bulk_diagonal(with_fem):
     np.testing.assert_allclose(actual[movable], np.asarray(expected)[movable], rtol=2e-5, atol=1e-5)
     assert active > 0 and np.all(np.isfinite(actual))
     if with_fem:
-        grid = int(assembly.grid.layout.numpy()[0])
         assert active == grid + 3 and np.all(actual[3 * grid : 3 * grid + 3] == 0)
         assert np.all(actual[3 * (grid + 1) : 3 * active] > 0)
 

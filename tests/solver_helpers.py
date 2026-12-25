@@ -162,3 +162,32 @@ def joint_scene(worlds=1, mode=True, passes=8):
     cache_capacity=8192,
         )
     return sim, joint
+
+
+def assert_affine_transfer(before, after):
+    """Check the symmetric rate and all three spin components for every point."""
+
+    def moments(m):
+        x = m.x.numpy().astype(float)
+        g = m.G.numpy().reshape(-1, 3, 3).astype(float)
+        phase = (x / m.settings.spacing - 0.5) % 1.0
+        # Direct sum over the two possible centers and their two corners per axis.
+        D = np.zeros_like(x)
+        for center, weight in ((0, 1 - phase), (1, phase)):
+            for corner in (-0.5, 0.5):
+                D += 0.5 * weight * (center + corner - phase) ** 2
+        B = g * D[:, None, :]
+        return x, g, g + g.swapaxes(1, 2), B - B.swapaxes(1, 2)
+
+    x, g, rate, spin = moments(before)
+    y, h, new_rate, new_spin = moments(after)
+    same = np.all(x == y, axis=1)
+    np.testing.assert_array_equal(g[same], h[same])
+    np.testing.assert_array_equal(
+        np.diagonal(g, axis1=1, axis2=2), np.diagonal(h, axis1=1, axis2=2)
+    )
+    # Allow rounding of the two independently stored float32 entries.
+    bound = np.finfo(np.float32).eps * (abs(h) + abs(h.swapaxes(1, 2)))
+    assert np.all(abs(new_rate - rate) <= bound)
+    assert np.all(abs(new_spin - spin) <= bound)
+    np.testing.assert_array_equal(after.initial_G.numpy(), after.G.numpy())

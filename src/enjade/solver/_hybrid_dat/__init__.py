@@ -22,12 +22,12 @@ def bind_local_jacobi(j, model):
     kernel = programs().solver._hybrid_dat.local_jacobi.append_scalar
     sizes = tuple(map(cutlass.Int32, (j.row_shape[1], len(desc), j.row_shape[-1])))
     desc_view, frames_view, columns = (
-        t.view(-1).as_cute(0) for t in (j.local_desc, j.local_frames, j._body_columns)
+        t.cute_flat for t in (j.local_desc, j.local_frames, j._body_columns)
     )
 
     def bind_world(w):
         def flat(t):
-            return t[w:w + 1].view(-1).as_cute(0)
+            return t[w:w + 1].cute_flat
 
         return gpu.BoundLaunch(
             kernel, flat(j.rigid.anchor), flat(j.rigid.trial), desc_view, j.Local[w].as_cute(1),
@@ -80,18 +80,24 @@ def bind(solver, model, coordinates, record_stats, *, jacobi_sweeps=0, final_ubt
     width = _bind_intermediate(solver, model, joint_solver) if j is not None else 0
     method = "maximal joint Jacobi with pair UBT" if joint_solver == "maximal_jacobi" else "joint primal simplex"
 
+    dat = solver.dat
+
     def report():
         result = dict(cloth_final_lp=cloth_final_lp, joint_columns=width,
                       hybrid_joint_solver=joint_solver, dat_solver=f"{method} + point DAT, final spatial dual",
                       final_simplex_backend="cute",
                       intermediate_inequality_elimination=joint_solver == "maximal_jacobi", lp_coordinates=coordinates,
                       lp_objective="displacement", final_dual_scheduler=True,
-                      hybrid_dat_backend="cute", intermediate_block_jacobi_sweeps=j.rounds if j is not None else solver.dat.refinement_rounds + 1,
+                      hybrid_dat_backend="cute", intermediate_block_jacobi_sweeps=j.rounds if j is not None else dat.refinement_rounds + 1,
                       local_upper_bound_pass=joint_solver != "primal_simplex_jacobi",
                       explicit_final_upper_bound_pass=final_ubt)
         if j is None:
             result.update(dat_solver="point DAT, final spatial dual", hybrid_joint_solver=None,
                           intermediate_inequality_elimination=False, local_upper_bound_pass=False)
+        if dual.rod is not None:
+            result.update(section_projection=True, grid_preclip=dual.preclip is not None)
+        if model.mpm is not None:
+            result["dat_solver"] = "local grid DAT, final spatial dual"
         if record_stats:
             result["final_direct_passes"] = direct_passes(dual.admission)
             result["final_dual"] = dual.admission.stats.numpy().tolist()

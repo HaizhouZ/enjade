@@ -1,4 +1,7 @@
 """All unit tests must run against the prebuilt native library."""
+
+from pathlib import Path
+
 import pytest
 
 
@@ -15,3 +18,12 @@ def precompiled_only():
         patch.setattr(BaseDSL, "compile_and_cache", reject_jit)
         patch.setattr(BaseDSL, "compile_and_jit", reject_jit)
         yield
+
+
+@pytest.fixture
+def mpm_scenes(monkeypatch):
+    pytest.importorskip("trimesh")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
+    import mpm_scenes
+
+    return mpm_scenes

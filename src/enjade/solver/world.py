@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from enjade.model.rigid_data import RigidBodyStateData
     from enjade.model.scene import Model
 
+    from ._schedule.policy import MeshBudget
     from ._schedule.search import MeshSearch, PageCache
     from .runtime import Simulation
 
@@ -107,7 +108,7 @@ class World(
     conditional=(
         "body_anchor body_force body_pose body_rotation_rate body_target body_trial "
         "body_velocity contact_slot_area_weight initial_control joint_control joint_error joint_multiplier "
-        "joint_state"
+        "joint_state plastic_strain"
     ),
 ):
     _access: StreamOrder
@@ -129,6 +130,7 @@ class World(
     header: np.ndarray
     integers: WorldTensor
     scalars: WorldTensor
+    plastic_strain: gpu.Tensor
     position_data: WorldTensor
     displacement: WorldTensor
     factors: gpu.Tensor
@@ -148,6 +150,7 @@ class World(
     tree_specs: list[tuple]
     analytic_refresh: bool = False
     rigid_batch: bool = False
+    mesh_budget: MeshBudget | None = None
     contact_grid: int | None = None
     contact_cache: PageCache | None = None
     contact_schedule: MeshSearch | None = None
@@ -171,6 +174,15 @@ class World(
     joint_multiplier: gpu.Tensor
     joint_error: gpu.Tensor
     contact_dofs: int | None
+
+    @property
+    def response_grid(self):
+        schedule = self.contact_schedule or self.contact_cache
+        if schedule is not None:
+            return schedule.response_grid
+        if self.contact_grid is not None:
+            return self.mesh_budget.response_grid(self.contact_grid)
+        return None
 
     def contact_topology(self: World[gpu.Tensor], triangles, edges):
         n = self.n
@@ -481,6 +493,10 @@ class World(
                 [j.target, j.target_velocity, j.effort, j.kp, j.kd] for j in model.joints
             ], dtype=gpu.float32)
             self.joint_control = self.initial_control.clone()
+        if model.plasticity is not None:
+            self.plastic_strain = gpu.zeros(max(1, len(model.data.tet_indices)))
+            if model.initial_plastic_strain is not None:
+                self.plastic_strain.copy_(gpu.tensor(model.initial_plastic_strain, dtype=gpu.float32))
         self.n = len(model.rest)
         model.collision_geometry = model.collision_surfaces()
         self.contact_dofs = None
@@ -774,7 +790,7 @@ class World(
                     settings = self.settings.numpy()
                     params = out["params"]
                     params[:, 0] = settings[7]
-                    params[:, 1] = settings[2]
+                    params[:, 1] = data[:, 12]
                     params[:, 2] = settings[3]
                     params[:, 4] = settings[4]
                     params[:, 5] = data[:, 15]
@@ -861,6 +877,46 @@ class World(
         data = self.position_data
         return (data if name is None else data[self.model.vertex_slice(name)]).numpy()
 
+    def _reference_views(self: World[gpu.Tensor], model=None):
+        """Live material history, ordered by element within each field."""
+        from math import prod
+
+        result = {}
+        data = self.model.data
+        if self.model.plasticity is not None and self.model.plasticity.yield_stress is not None:
+            result["equivalent_plastic_strain"] = self.plastic_strain
+        for name in ("tri_poses", "tet_poses", "edge_rest_angle", "edge_bending_properties"):
+            field = getattr(Field, name)
+            shape = getattr(data, name).shape
+            start = int(self.header[field])
+            view = self.scalars[start:start + prod(shape)].view(shape)
+            if model is not None:
+                # Independent FEM elements follow the rod tube in packed worlds.
+                count = len(getattr(model.data, name))
+                if count > len(view):
+                    raise ValueError(f"Missing FEM history for {name}")
+                view = view[len(view) - count:]
+            result[name] = view
+        return result
+
+    @ordered
+    def reference_snapshot(self: World[gpu.Tensor], *, model=None) -> dict[str, np.ndarray]:
+        """Export current inverse rest matrices and signed hinge angles in model order."""
+        return {name: view.numpy() for name, view in self._reference_views(model).items()}
+
+    @ordered
+    def _carry_reference(self: World[gpu.Tensor], model):
+        """Bind the unchanged FEM tail as both live and reset history on a new model.
+
+        A rod tube or an MPM prefix may change size. The independent elements
+        stay at the end in the same order. Never retain old solver allocations.
+        """
+        for name, view in self._reference_views(model).items():
+            if name == "equivalent_plastic_strain":
+                model.initial_plastic_strain = view.clone()
+            elif len(view):
+                setattr(model.data, name, view.clone())
+
     @ordered
     def joint_position(self, name: str) -> float:
         """Read the accepted scalar coordinate of a revolute or prismatic joint."""
@@ -883,30 +939,63 @@ class World(
         data = self.velocity
         return (data if name is None else data[self.model.vertex_slice(name)]).numpy()
 
-    def _vertex_array(self: World[gpu.Tensor], values, error):
+    def _vertex_array(self: World[gpu.Tensor], values, error, count=None):
         values = tensor(values, gpu.float32)
-        if values.shape != (self.n, 3):
+        if values.shape != (self.n if count is None else count, 3):
             raise ValueError(error)
         validate_array(values)
         return values
 
-    @ordered
-    def set_kinematics(self: World[gpu.Tensor], positions, velocities):
-        """Set public-ID state before stepping; internal device arrays use storage IDs."""
-        q = self._vertex_array(positions, "Invalid kinematics")
-        v = self._vertex_array(velocities, "Invalid kinematics")
-        self.position_data.copy_(q)
-        self.velocity.copy_(v)
+    def _command_span(self, material):
+        if material is None:
+            return slice(0, self.n)
+        if material != "fem":
+            raise ValueError("Only independent FEM vertices accept material-local commands")
+        span = self.model.material_slice(material)
+        if span.start == span.stop:
+            raise ValueError("No independent FEM vertices")
+        return span
 
     @ordered
-    def set_forces(self: World[gpu.Tensor], forces):
-        """Replace external forces with an array of shape (n, 3)."""
-        self.force.copy_(self._vertex_array(forces, "Invalid external force"))
+    def set_kinematics(self: World[gpu.Tensor], positions, velocities, *, material=None):
+        """Set public-ID state or independent FEM state before stepping."""
+        span = self._command_span(material)
+        n = span.stop - span.start
+        q = self._vertex_array(positions, "Invalid kinematics", n)
+        v = self._vertex_array(velocities, "Invalid kinematics", n)
+        self.position_data[span].copy_(q)
+        self.velocity[span].copy_(v)
 
     @ordered
-    def set_targets(self: World[gpu.Tensor], positions):
-        """Replace all vertex targets with an array of shape (n, 3)."""
-        self.target.copy_(self._vertex_array(positions, "Invalid targets"))
+    def set_forces(self: World[gpu.Tensor], forces, *, material=None):
+        """Replace external forces, optionally on the independent FEM block only."""
+        span = self._command_span(material)
+        self.force[span].copy_(self._vertex_array(forces, "Invalid external force", span.stop - span.start))
+
+    @ordered
+    def _advance_fem(self, owner, rod, saved, assemble):
+        """Apply an explicit FEM load for one solve and return accepted history."""
+        span = self._command_span("fem")
+        x, force = self.position_data[span], self.force[span]
+        saved.copy_(force)
+        try:
+            trial = assemble(x, force, None)
+            owner.step()
+            if rod is not None:
+                rod.check()
+        except gpu.CudaExecutionError as error:
+            self._access.record_failure("FEM load assembly", error)
+            raise
+        finally:
+            if not self._access.failure:
+                force.copy_(saved)
+        return assemble(x, None, trial)
+
+    @ordered
+    def set_targets(self: World[gpu.Tensor], positions, *, material=None):
+        """Replace vertex targets, optionally on the independent FEM block only."""
+        span = self._command_span(material)
+        self.target[span].copy_(self._vertex_array(positions, "Invalid targets", span.stop - span.start))
 
     def _surface_settings(self):
         """FB geometry uses a zero mesh offset and shares every other coefficient."""

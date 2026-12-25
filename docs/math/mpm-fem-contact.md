@@ -1,15 +1,15 @@
 # Grid elasticity and contact coupling
 
 Each occupied cell contributes one hexahedral quadrature point.
-Let $u_i$ denote nodal displacement, $g_i$ the center shape gradient
-and $S_c$ the [reconstructed stretch](mpm-lite.md). The cell deformation
-and grid objective are
+Let $u_i$ denote nodal displacement and $g_i$ the center shape gradient.
+Using the [Stable Neo-Hookean moments](mpm-lite.md), the grid objective
+for elastic histories $F_p$ is
 
 $$
 \begin{aligned}
-L_c &= I+\sum_i u_i g_i^\top,\qquad F_c=L_c S_c,\\
+L_c &= I+\sum_i u_i g_i^\top,\\
 E(u)&=\sum_i\frac{m_i}{2h^2}\|u_i-hv_i^*\|^2+
-\sum_c V_c\psi(F_c).
+\sum_{c,p} w_{cp} V_p\psi(L_c F_p).
 \end{aligned}
 $$
 
@@ -18,7 +18,28 @@ and body coordinates join this system with their own inertia and forces.
 
 ## Eliminate dependent samples
 
-Choose the nearest grid plane to each collision sample. Ties prefer the
+For particle samples and skins with continuous embedding, order the fractional cell coordinates as
+$a\ge b\ge c$ and use the corresponding axis permutation $i,j,k$.
+From the low cell corner $o$ the four nodes and weights are
+
+$$
+(o,\ o+e_i,\ o+e_i+e_j,\ o+e_i+e_j+e_k),\qquad
+B_s=(1-a,\ a-b,\ b-c,\ c).
+$$
+
+The weights sum to one and reproduce the sample's three coordinates.
+Swapping tied axes changes only a zero-weight node. Neighboring cells
+induce the same triangulation on the common face. This Freudenthal
+interpolant is continuous and applies only to the sampling map.
+Hold it fixed within each step and use $y_s^0+B_s u$ for motion.
+
+Because $\sum_i B_{si} x_i=y_s^0$, distributing $f_s$ gives
+$\sum_i x_i\times(B_{si} f_s)=y_s^0\times f_s$. This exact moment arm
+is required for particle advection. Projecting the sample onto a grid
+face would discard its normal offset in this identity.
+
+For the default closed-skin embedding, choose the nearest
+grid plane to each collision sample. Ties prefer the
 first axis in $x,y,z$ order. The two remaining coordinates select a face.
 For face fractions $a,b$, the four corner weights are
 
@@ -35,50 +56,31 @@ A sample has no independent inertia. For a contact force $f_s$,
 virtual work gives $\delta u^\top B^\top f_s=(B\delta u)^\top f_s$.
 For independent coordinates $q_f$, set $T=\operatorname{diag}(B,I_f)$.
 Contact contributes $T^\top f$ and $T^\top H T$, including the cross
-blocks between grid and independent coordinates. The shared motion
-fraction in DAT preserves the embedding by linearity.
+blocks between grid and independent coordinates. A common fraction couples distant nodes and is disallowed for supported mixed mesh contacts.
 
-## Project the constitutive tangent
+## Local Hybrid DAT
 
-Write $A=F^{-\top}$ and $a=\mu-\lambda\log J$ for the elastic model.
-The first derivative and its exact derivative are
+In unit-coordinate Hybrid DAT for solid mesh scenes, assign one
+$\alpha_i\in[0,1]$ per grid node. For each VT or EE endpoint inequality
+substitute $\Delta y_s=\sum_i B_{si}\alpha_i\Delta u_i$. A node shared
+by both endpoints has coefficient
+$(B_{ri}-B_{li})n^\top\Delta u_i$ in the closing direction. An
+independent FEM endpoint retains its own modes. Merge repeated
+columns before summing positive coefficients to screen a row.
+An embedded pair can involve eight distinct grid nodes.
 
-$$
-\begin{aligned}
-P&=\mu F-aA,\\
-H_{ij,kl}&=\mu\delta_{ik}\delta_{jl}
-+\lambda A_{ij}A_{kl}+a A_{il}A_{kj}.
-\end{aligned}
-$$
+A short chord may hide cancellation. For each coordinate, sum positive
+and negative weighted displacements separately and expand the swept
+search envelope to contain both extrema. Intermediate passes start
+with zero fractions. For a row $c^\top\alpha\le b$, each closing
+node receives the bound
+$(b-\sum_{c_j<0}c_j\alpha_j^{old})/\sum_{c_j>0}c_j$.
+Use the minimum over rows and one. For nonnegative gaps the iterates
+increase monotonically and opening motion can only loosen the bound.
+The terminal spatial LP uses the expanded columns. After either pass
+recompute sample motion from accepted nodal motion. Samples never
+receive an independent truncation.
 
-For $F=U\operatorname{diag}(\sigma_i)V^\top$, the three diagonal modes
-$U_i V_i^\top$ couple through
-
-$$
-D_{ij}=\mu\delta_{ij}+\frac{\lambda}{\sigma_i\sigma_j}
-+\frac{a\delta_{ij}}{\sigma_i^2}.
-$$
-
-The symmetric and antisymmetric pairs
-$(U_i V_j^\top\pm U_j V_i^\top)/\sqrt2$ have eigenvalues
-$\mu\pm a/(\sigma_i\sigma_j)$. Clamp these six values and the three
-eigenvalues of $D$ at zero. Use the resulting positive semidefinite
-tangent with nodal gradients $S_c^\top g_i$. The stress still uses $P$.
-
-## Preserve the cell domain
-
-For a proposed increment $\Delta L_c$, take
-$A_c=L_c^{-1}\Delta L_c$. The cell bound limits the fraction to
-
-$$
-\alpha=\min\left(1,\frac{0.9}{\max_c\|A_c\|_F}\right)
-$$
-
-with a full step for zero change. Along the resulting segment,
-$\|t\alpha A_c\|_2\le0.9$ for $0\le t\le1$. Thus $I+t\alpha A_c$
-stays nonsingular, preserving the sign of the determinant. Particle
-determinants and domain bounds are checked separately.
-
-**Implementation.** See `model/mpm_lite.py` (`_embedding`),
-`model/mpm_solver.py` (`constitutive_psd` and `_hex_step_bound`)
-and `model/mpm_step.py`. Numerical checks are in `tests/test_mpm.py`.
+**Implementation.** See `model/mpm_solver.py` for embedding, `solver/mpm_grid.cu`
+for the grid operator and `model/mpm_step.py` for coupling. Numerical
+checks are in `tests/test_mpm_stable.py` and `tests/test_mpm_coupling.py`.

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import wraps
 from typing import TYPE_CHECKING
+from weakref import ref
 
 from enjade.common import runtime as gpu
 
@@ -21,8 +22,24 @@ class StreamOrder:
 
     def __init__(self):
         self.stream = gpu.current_stream()
+        self.failure: str | None = None
+
+    def record_failure(self, operation: str, error: gpu.CudaExecutionError):
+        # Keep only text. An exception traceback would retain the graph and
+        # all affected worlds. A later API call can report an earlier fault.
+        if self.failure is None:
+            self.failure = f"{error} during {operation}"
+            error.add_note(
+                f"{operation} stopped. The reporting API may follow the failing "
+                "kernel. Restart the CUDA worker before submitting more work."
+            )
+
+    def check(self):
+        if self.failure is not None:
+            raise RuntimeError(f"{self.failure}. Restart the CUDA worker")
 
     def wait(self):
+        self.check()
         current = gpu.current_stream()
         if current is not self.stream:
             current.wait_stream(self.stream)
@@ -37,8 +54,12 @@ def ordered(method):
     """Enter a public host operation on a simulation or one of its worlds."""
     @wraps(method)
     def invoke(self, *args, **kwargs):
-        self._access.acquire()
-        return method(self, *args, **kwargs)
+        try:
+            self._access.acquire()
+            return method(self, *args, **kwargs)
+        except gpu.CudaExecutionError as error:
+            self._access.record_failure(method.__qualname__, error)
+            raise
 
     return invoke
 
@@ -64,9 +85,39 @@ class CaptureKey:
                 and self.revisions == sim._material_revisions())
 
 
-class StepGraph(gpu.Graph):
+class OwnedGraph(gpu.Graph):
+    """A saved CUDA graph must never launch after its owner replaced storage."""
+
+    def __init__(self, owner):
+        super().__init__()
+        self._owner = ref(owner)
+
+    def replay(self):
+        # Retain the owner through submission, even when replay is called
+        # directly on a saved handle. Native graph arguments are raw pointers.
+        owner = self._owner()
+        if owner is None or owner.graph is not self:
+            raise RuntimeError("CUDA graph invalidated by a change of owner or bindings")
+        try:
+            self._acquire(owner)
+            super().replay()
+        except gpu.CudaExecutionError as error:
+            owner._access.record_failure(type(self).__name__ + ".replay", error)
+            raise
+
+    def _acquire(self, owner):
+        raise NotImplementedError
+
+
+class StepGraph(OwnedGraph):
     """Keep the identity on the graph even when a caller temporarily detaches it."""
 
     def __init__(self, sim: Simulation):
-        super().__init__()
+        super().__init__(sim)
         self.key = CaptureKey.record(sim)
+
+    def _acquire(self, sim):
+        if not self.key.current(sim):
+            raise RuntimeError("Step graph invalidated. Call enable_graph() again")
+        sim._check_ready()
+        sim._access.acquire()

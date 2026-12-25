@@ -1,4 +1,4 @@
-"""Sole local solver: current-contact BSR assembly and RF/PCG."""
+"""Cooperative BSR PCG kernels. Matrix-free iteration lives in pcg.cuh."""
 
 from __future__ import annotations
 

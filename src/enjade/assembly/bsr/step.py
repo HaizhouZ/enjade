@@ -93,11 +93,19 @@ class AssemblyAlgo:
         self.data.nt = len(local.plan.elements)
         self.material = plan = world.preparation.material_plan(local, world)
         self.data.tasks = len(plan.pairs)
+        mpm = world.model.mpm
+        mixed_fem = mpm is not None and mpm.fem_count > 0
         if body is None:
             from enjade.model.rigid_data import RigidBodyStateData
 
             self.body = RigidBodyStateData()
             self.body.trial = gpu.empty((1, 0, 7), dtype="float32", device="cuda")
+            if mixed_fem:
+                self.body.mode = gpu.zeros((0,), dtype="int32")
+                self.body.mass_matrix = gpu.zeros((0, 10, 1), dtype="float32")
+                self.body.inverse = gpu.zeros((0, 6, 6, 1), dtype="float32")
+                self.body.ranges = gpu.zeros((1,), dtype="int32")
+                self.body.partial = gpu.zeros((1, 0, 27), dtype="float32")
         else:
             self.body = body
         if joints is None:
@@ -105,7 +113,9 @@ class AssemblyAlgo:
 
             rows = int(body is not None and self.data.body_dofs == 6)
             joints = JointData.empty_topology(self.data.bodies, rows, plan.rows)
-            if body is not None:
+            # The mixed numeric kernel has the same joint inputs even
+            # when the FEM tail contains no rigid rows.
+            if body is not None or mixed_fem:
                 joints.cross = gpu.zeros((1, rows, self.data.body_dofs, self.data.body_dofs))
                 joints.partial = gpu.zeros((1, rows, self.data.body_dofs * (self.data.body_dofs + 3) // 2))
         self.joints = joints
@@ -119,23 +129,57 @@ class AssemblyAlgo:
         self.data.residual = gpu.zeros((nodes, 3, 1), device="cuda")
         self.data.displacement = gpu.zeros_like(self.data.residual)
         self.data.diagnostic = gpu.zeros((1, 3), dtype=gpu.int32, device="cuda")
+        self.data.factors = gpu.empty((self.data.nt, 32), device="cuda")
+        self.data.forces = gpu.empty((12, self.data.nt), device="cuda")
         if world.model.mpm is None:
             self.data.solution = self.data.displacement
             self._initialize_matrix(world, nodes)
 
-    def _initialize_matrix(self, world, nodes):
-        local = self.local
-        soft, nt, cap, geometry_n = self.data.soft, self.data.nt, local.cap, local.n
-        body_parts = self.data.body_dofs // 3
-        n = nodes * 3
-        plan = self.material
+    def _initialize_contacts(self, *, dense=False):
+        """Contact incidence uses geometric vertices even with compact solve rows."""
+        geometry_n, cap = self.local.n, self.local.cap
         self.data.contact_pool = 1 << ((8 * cap).bit_length() - 1)
         reserve = self.data.contact_pool // (2 * geometry_n) if geometry_n else 0
         reserve = 1 << (reserve.bit_length() - 1) if reserve >= 8 else 0
+        self.data.contact_sources = gpu.empty((1, 8 * cap), dtype=gpu.int32, sparse=cap >= 1 << 18)
+        self.data.reserve = gpu.empty((4 * geometry_n,), dtype=gpu.int32, device="cuda")
+        self.data.contact_ends = gpu.empty((1, geometry_n), dtype=gpu.int32, device="cuda")
+        self.data.arena = gpu.empty((2 * self.data.contact_pool // 8,), dtype=gpu.int8, device="cuda")
+        native = programs().assembly.bsr.runtime
+        stream = gpu.current_stream().native_handle
+        native.arena(self.data.arena.as_cute(0), False, geometry_n * reserve, self.data.contact_pool, stream)
+        native.intervals(
+            self.data.rows.as_cute(0),
+            self.data.contact_ends.as_cute(1),
+            self.data.reserve.as_cute(0),
+            self.local.contact_offsets.as_cute(1),
+            reserve,
+            int(dense),
+            stream,
+        )
+
+    def _allocate_bsr(self, nodes, capacity, coefficients, *, sparse=False):
+        if coefficients > (1 << 29):
+            raise ValueError("BSR coefficient addresses exceed the encoded reference range")
+        data = self.data
+        data.capacity = capacity
+        data.rows = gpu.empty(4 * nodes + 1, dtype=gpu.int32)
+        data.metadata = gpu.empty((capacity, 2), dtype=gpu.int32, sparse=sparse)
+        data.coefficients = gpu.empty(coefficients, sparse=sparse)
+        data.inverse = gpu.empty((3 * nodes, data.body_dofs))
+        data.rhs = gpu.empty(3 * nodes)
+        # Compliance uses the geometric layout before any grid compaction.
+        data.bulk_diagonal = gpu.empty((1, data.displacement.numel()))
+
+    def _initialize_matrix(self, world, nodes):
+        local = self.local
+        soft, cap, geometry_n = self.data.soft, local.cap, local.n
+        body_parts = self.data.body_dofs // 3
+        plan = self.material
         # A mesh contact touches at most four corners. Each soft corner
         # contributes a single 3-vector, regardless of the rigid launch ABI.
         # Keep the full generalized bound for mixed and rigid scenes.
-        contact_nodes = 4 * (body_parts if self.data.bodies or self.data.is_mpm else 1)
+        contact_nodes = 4 * (body_parts if self.data.bodies else 1)
         capacity = min(
             nodes * nodes,
             len(plan.columns) + contact_nodes**2 * cap + (body_parts * self.data.bodies) ** 2,
@@ -154,15 +198,12 @@ class AssemblyAlgo:
         # For rows with 2-32 warp tiles, append one occupancy mask.
         self.data.bits = gpu.empty((nodes, words + int(32 < words <= 1024)), dtype=gpu.uint32, device="cuda")
         self.data.degrees = gpu.empty((nodes,), dtype=gpu.int32, device="cuda")
-        self.data.rows = gpu.empty((4 * nodes + 1,), dtype=gpu.int32, device="cuda")
         # The arena reserves worst-case fill. Back only touched pages for
         # large matrices, without reducing the addressable row capacity.
         sparse_arena = capacity >= 1 << 20
-        self.data.metadata = gpu.empty((capacity, 2), dtype=gpu.int32, sparse=sparse_arena)
+        coefficient_count = 6 * capacity + ((9 * (self.data.tasks + nodes * (nodes - soft)) + 1) & ~1)
+        self._allocate_bsr(nodes, capacity, coefficient_count, sparse=sparse_arena)
         self.data.active = gpu.empty((soft + 1,), dtype=gpu.int32, device="cuda")
-        self.data.contact_sources = gpu.empty((1, 8 * cap), dtype=gpu.int32, sparse=cap >= 1 << 18)
-        self.data.reserve = gpu.empty((4 * geometry_n,), dtype=gpu.int32, device="cuda")
-        self.data.contact_ends = gpu.empty((1, geometry_n), dtype=gpu.int32, device="cuda")
         native = programs().assembly.bsr.runtime
         stream = gpu.current_stream().native_handle
         bits = self.data.bits.as_cute(1)
@@ -182,34 +223,14 @@ class AssemblyAlgo:
         self.pattern = self.data.bits[soft:].clone()
         native.support_degrees(bits, self.data.degrees.as_cute(0), stream)
         self.data.row_pool = capacity if capacity == nodes * nodes else 1 << (capacity.bit_length() - 1)
-        self.data.arena = gpu.empty((2 * self.data.contact_pool // 8,), dtype=gpu.int8, device="cuda")
         unit = min(8, self.data.row_pool)
         arena_size = 2 if capacity == nodes * nodes else 2 * self.data.row_pool // unit
         self.data.row_arena = gpu.empty((arena_size,), dtype=gpu.int8, device="cuda")
-        native.arena(self.data.arena.as_cute(0), False, geometry_n * reserve, self.data.contact_pool, stream)
         native.arena(self.data.row_arena.as_cute(0), True, 0, self.data.row_pool, stream)
         # Dense row strides touch pages across the entire managed arena even
         # for a sparse pattern. Let prefix grow rows together from offset zero;
         # the full pool remains available for a tight repack on overflow.
-        native.intervals(
-            self.data.rows.as_cute(0),
-            self.data.contact_ends.as_cute(1),
-            self.data.reserve.as_cute(0),
-            self.local.contact_offsets.as_cute(1),
-            reserve,
-            int(capacity == nodes * nodes and not sparse_arena),
-            stream,
-        )
-        coefficient_count = 6 * capacity + ((9 * (self.data.tasks + nodes * (nodes - soft)) + 1) & ~1)
-        if coefficient_count > (1 << 29):
-            raise ValueError("BSR coefficient addresses exceed the encoded reference range")
-        self.data.coefficients = gpu.empty((coefficient_count,), sparse=sparse_arena)
-        self.data.inverse = gpu.empty((n, self.data.body_dofs), device="cuda")
-        self.data.bulk_diagonal = gpu.empty((1, n), device="cuda")
-        self.data.rhs = gpu.empty((n,), device="cuda")
-        self.data.factors = gpu.empty((nt, 32), device="cuda")
-        self.data.forces = gpu.empty((12, nt), device="cuda")
-        self.data.capacity = capacity
+        self._initialize_contacts(dense=capacity == nodes * nodes and not sparse_arena)
         self.data.static_work = min(
             capacity,
             len(plan.columns)
@@ -286,11 +307,10 @@ class AssemblyAlgo:
             self.local.births.as_cute(1),
             bits,
         )
-        schedule = self.world.contact_schedule
         self.call_emit = gpu.by_contact_count(
             self.integration.status,
             lambda jobs: gpu.BoundLaunch(*emit_args, jobs),
-            schedule.response_grid if schedule else 128,
+            self.world.response_grid or 128,
             grid=self.world.contact_grid,
         )
         self.call_order = gpu.BoundLaunch(
@@ -320,6 +340,21 @@ class AssemblyAlgo:
             self.call_emit,
             self.call_order,
         )
+        if self.data.nt:
+            self.call_factors = gpu.BoundLaunch(
+                native.factors,
+                self.data.factors.as_cute(1),
+                self.data.forces.as_cute(1),
+                self.local.plan.elements.as_cute(1),
+                self.integration.aligned.as_cute(2),
+                self.local.prior0.as_cute(2),
+                self.local.prior1.as_cute(2),
+                self.integration.integers.as_cute(1),
+                self.integration.scalars.as_cute(1),
+                self.local.plan.tri_count,
+                # Compact assembly consumes element-major factors for shells too.
+                self.tetrahedral or self.data.is_mpm,
+            )
         if not indices_only:
             self._bind_numeric(native, history, plane, cursor, bits, body_parts)
             self.dynamic_pattern = dynamic_pattern
@@ -376,20 +411,6 @@ class AssemblyAlgo:
             self.local.births.as_cute(1),
             self.local.contact_offsets.as_cute(1),
         )
-        if self.data.nt:
-            self.call_factors = gpu.BoundLaunch(
-                native.factors,
-                self.data.factors.as_cute(1),
-                self.data.forces.as_cute(1),
-                self.local.plan.elements.as_cute(1),
-                self.integration.aligned.as_cute(2),
-                self.local.prior0.as_cute(2),
-                self.local.prior1.as_cute(2),
-                self.integration.integers.as_cute(1),
-                self.integration.scalars.as_cute(1),
-                self.local.plan.tri_count,
-                self.tetrahedral,
-            )
         if self.data.tasks:
             self.call_material = gpu.BoundLaunch(
                 native.material(self.tetrahedral),
@@ -500,7 +521,7 @@ class AssemblyAlgo:
             )
         self._body_calls[analytic]()
 
-    def _body_arguments(self, analytic):
+    def _body_inputs(self):
         data = self.data
         integration = self.integration
         history = self.contact_history
@@ -531,16 +552,28 @@ class AssemblyAlgo:
             rigid.inverse.as_cute(3),
             rigid.mass_matrix.as_cute(2) if data.body_dofs == 6 else None,
             rigid.partial.as_cute(2) if data.body_dofs == 6 else None,
-            rigid.basis.as_cute(3) if data.body_dofs == 12 else None,
-            rigid.points.as_cute(2) if data.body_dofs == 12 else None,
-            rigid.trial.as_cute(2) if data.body_dofs == 6 else None,
-            rigid.diagonal.as_cute(5) if data.body_dofs == 12 else None,
-            rigid.rhs.as_cute(2) if data.body_dofs == 12 else None,
+        )
+
+    def _joint_inputs(self):
+        return (
             self.joints.offsets.as_cute(0),
             self.joints.entries.as_cute(0),
             self.joints.ids.as_cute(1),
             self.joints.partial.as_cute(2),
             self.joints.cross.as_cute(3),
+        )
+
+    def _body_arguments(self, analytic):
+        rigid = self.body
+        data = self.data
+        return (
+            *self._body_inputs(),
+            rigid.basis.as_cute(3) if data.body_dofs == 12 else None,
+            rigid.points.as_cute(2) if data.body_dofs == 12 else None,
+            rigid.trial.as_cute(2) if data.body_dofs == 6 else None,
+            rigid.diagonal.as_cute(5) if data.body_dofs == 12 else None,
+            rigid.rhs.as_cute(2) if data.body_dofs == 12 else None,
+            *self._joint_inputs(),
             analytic,
         )
 

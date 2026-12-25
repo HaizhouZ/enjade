@@ -17,6 +17,13 @@ cmake --build build/cmake --parallel 3
 
 CMake schedules three jobs and pins code generators to individual logical CPUs. The default output directories are `build/native/artifacts` and `build/native/pcg_artifacts`. CMake links the Hybrid DAT kernels ahead of time. Checkout builds also produce `build/native/unit_probes.so` for pytest. To rebuild the cloth FB libraries under `build/native/hybrid_dat`, run `cmake --build build/cmake --target cloth_fb_kernels -j1`.
 
+The CUDA modules `cohesion`, `rod`, `stflip` and `mpm_grid` share the
+native output directory. If you configure CMake with
+`-DVERTEX_NATIVE_DIR=/absolute/path`, export the same `VERTEX_NATIVE_DIR`
+when running Python to load the modules and AOT artifacts together.
+Without an override, a checkout uses `build/native` and a wheel uses the
+libraries installed under `enjade/solver`.
+
 ## Packaging with a separate toolchain
 
 If the packaging interpreter differs from the build interpreter, install the build requirements from pyproject.toml in the packaging environment. Set the Python 3.13 executable explicitly.

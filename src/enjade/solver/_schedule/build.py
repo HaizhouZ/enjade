@@ -4,6 +4,7 @@ from __future__ import annotations
 import weakref
 from typing import TYPE_CHECKING
 
+from enjade.aot.dispatch import programs
 from enjade.assembly.bsr.step import AssemblyAlgo
 from enjade.assembly.local_step import CompactLocalAlgo, PlaneStoreAlgo
 from enjade.common import runtime as gpu
@@ -79,6 +80,7 @@ def _bind_system(batch, body, joint, options, width):
     )
     pcg = PCGAlgo(
         assembly.data, options.inner, pcg_radius=options.pcg_radius,
+        matrix_free=assembly.solid_grid if assembly.data.is_mpm else None,
         pcg_neighbors=options.pcg_neighbors, concurrent_batches=width,
         residual_forwarding=options.residual_forwarding,
     )
@@ -97,8 +99,7 @@ def _bind_solver(batch, local, plane, contact, *, options, width, fb_kernels):
     world = batch.worlds[0]
     body, joint = _bind_bodies(batch, options)
     assembly, pcg = _bind_system(batch, body, joint, options, width)
-    if not assembly.data.is_mpm:
-        assembly.bind(dynamic_pattern=contact.mesh_contacts)
+    assembly.bind(assembly.data.is_mpm, dynamic_pattern=contact.mesh_contacts)
     pages = contact.search_pages
     pages.query_plans = [
         world.preparation.query_plan(batch, i, pages)
@@ -108,13 +109,57 @@ def _bind_solver(batch, local, plane, contact, *, options, width, fb_kernels):
         world.preparation.wide_tree(batch, i, world.trees[i][0].view(batch.size, nodes, 4))
         for i, (_, nodes, _) in enumerate(world.tree_specs)
     ]
+    limited = world.mesh_budget.standalone_grid_limits(world.model)
+    mixed = bool(limited and world.mesh_budget.requires_local_grid_contact(world.model))
+    if mixed and (not contact.mesh_contacts or options.hybrid_dat_coordinates != "unit"):
+        raise RuntimeError("Missing required local grid DAT binding")
     owner = DualStateSolve(
         batch.integration, pcg, assembly, joint, local, plane, contact, body,
         dat_max_passes=options.dat_max_passes,
         joint_dat=options.joint_dat, point_dat=options.point_dat, refinement=options.refinement,
-        hybrid_dat=options.hybrid_dat_coordinates is not None, fb_kernels=fb_kernels,
+        hybrid_dat=options.hybrid_dat_coordinates is not None and not limited,
+        mixed_grid_dat=mixed, fb_kernels=fb_kernels,
     )
+    if limited:
+        from enjade.solver.mpm_grid import GridLimits
+        owner.grid_limits = GridLimits(owner, world.model, spatial=mixed)
+        if not contact.mesh_contacts and not world.model.bodies and not world.model.mpm.fem_count:
+            # The lifted plane inequalities have already bounded each
+            # contribution. Avoid sending every particle to one atomicMin.
+            # ANCHOR_ACCEPT still independently verifies every endpoint.
+            dat = owner.dat
+            dat.initializers = (dat._bind("initialize_dat"),)
+            publish = (dat._bind("header", (), dat.search_data.capacity, refresh=True),
+                       dat._bind("publish", refresh=True))
+            dat.search = {False: publish, True: publish}
     owner.initial_motion = InitialMotion.bind(batch)
+    law = world.model.plasticity
+    if law is not None:
+        from math import prod
+
+        from enjade.common.fields import Field
+
+        plan = batch.local_data.plan
+        state = batch.integration
+        # Assembly reads packed shell elements and unpacked tet poses.
+        buffers = [plan.elements, plan.edge_angles, world.plastic_strain]
+        for field, values in ((Field.tri_poses, world.model.data.tri_poses),
+                              (Field.edge_rest_angle, world.model.data.edge_rest_angle),
+                              (Field.edge_bending_properties, world.model.data.edge_bending_properties),
+                              (Field.tet_poses, world.model.data.tet_poses)):
+            start = int(world.header[field])
+            buffers.append(world.scalars[start:start + prod(values.shape)])
+        owner.plastic_reset = tuple((b, b.clone()) for b in buffers if b.numel())
+        owner.plastic_step = gpu.BoundLaunch(
+            programs().assembly.local.plastic, state.integers.as_cute(1),
+            state.scalars.as_cute(1), state.positions.as_cute(2),
+            plan.elements.as_cute(1), plan.edge_angles.as_cute(1), plan.scales.as_cute(0),
+            state.status.as_cute(1), world.plastic_strain.as_cute(0),
+            (law.yield_stress or 0.0) / world.model.units_per_meter, law.hardening / world.model.units_per_meter,
+            -1.0 if law.yield_strain is None else law.yield_strain,
+            -1.0 if law.yield_angle is None else law.yield_angle,
+            *(law.fiber_yield or (-1.0, -1.0)), law.crease_softening, law.rate,
+        )
     if options.linesearch:
         owner.linesearch = TrialLineSearchAlgo(
             world.model, assembly.data, pcg.soft_result, contact.mesh_contacts,
@@ -131,6 +176,13 @@ def _bind_solver(batch, local, plane, contact, *, options, width, fb_kernels):
 
 def _bind_dat(owner, model, options):
     comparison = options.comparison
+    if owner.grid_limits is not None:
+        if owner.grid_limits.spatial:
+            from enjade.solver.mpm_grid import bind_mixed_dat
+
+            return bind_mixed_dat(owner, model, options.record_dat_stats)
+        return lambda: dict(dat_solver="local grid projection with scalar DAT verification",
+                            lp_coordinates=None, final_rows=0)
     if options.hybrid_dat_coordinates:
         from enjade.solver._hybrid_dat import bind
 

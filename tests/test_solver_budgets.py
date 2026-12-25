@@ -122,7 +122,9 @@ class SolverBudgetTests(unittest.TestCase):
 
 
 def model(form, mpm=None):
-    return SimpleNamespace(contact=SimpleNamespace(normal_form=form), mpm=mpm, length_unit="m")
+    return SimpleNamespace(
+        contact=SimpleNamespace(normal_form=form), mpm=mpm, soft_vertex_count=0, length_unit="m"
+    )
 
 
 def simulation(models, options):
