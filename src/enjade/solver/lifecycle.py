@@ -112,12 +112,13 @@ class OwnedGraph(gpu.Graph):
 class StepGraph(OwnedGraph):
     """Keep the identity on the graph even when a caller temporarily detaches it."""
 
-    def __init__(self, sim: Simulation):
+    def __init__(self, sim: Simulation, *, sections=False):
         super().__init__(sim)
+        self.sections = sections
         self.key = CaptureKey.record(sim)
 
     def _acquire(self, sim):
         if not self.key.current(sim):
-            raise RuntimeError("Step graph invalidated. Call enable_graph() again")
-        sim._check_ready()
+            raise RuntimeError("Step graph invalidated: bindings changed. Call enable_graph() again")
+        sim._check_ready(sections=self.sections)
         sim._access.acquire()

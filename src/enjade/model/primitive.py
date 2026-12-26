@@ -19,6 +19,14 @@ class PrimitiveKind(str, Enum):
     CYLINDER = "cylinder"
 
 
+# Analytic distance capabilities by contact representation. Plane support is separate.
+DAT_PRIMITIVES = {
+    "particles": ("sphere", "capsule", "cylinder"),
+    "triangles": ("sphere", "capsule"),
+    "joint": ("sphere", "capsule"),
+}
+
+
 SHAPE_KINDS = {
     PrimitiveKind.SPHERE: 0,
     PrimitiveKind.BOX: 1,
@@ -97,12 +105,14 @@ class Primitive:
     def cylinder(cls, radius, half_length, *, translation=None, rotation=None):
         return cls(PrimitiveKind.CYLINDER, [radius, half_length], translation, rotation)
 
-    def plane_samples(self):
-        if self.kind == PrimitiveKind.SPHERE:
-            return 1
-        if self.kind == PrimitiveKind.CAPSULE:
-            return 2
-        return 4
+    def plane_samples(self) -> int:
+        match self.kind:
+            case PrimitiveKind.SPHERE:
+                return 1
+            case PrimitiveKind.CAPSULE:
+                return 2
+            case PrimitiveKind.BOX | PrimitiveKind.CYLINDER:
+                return 4
 
     def support(self, direction):
         """Return a maximizing point, with deterministic ties, in body coordinates."""
@@ -212,8 +222,8 @@ class ConvexPolyhedron:
         if scale <= 0 or np.linalg.matrix_rank((v - v.mean(0)) / scale) != 3:
             raise ValueError("Convex collision requires a three-dimensional solid")
         x = (v - v.mean(0)) / scale
-        directed = {}
-        used = set()
+        directed: dict[tuple[int, int], int] = {}
+        used: set[int] = set()
         for face in self.faces:
             if (
                 len(face) < 3

@@ -1,8 +1,8 @@
 # Discrete Cosserat rod
 
-Install the `rod` extra for host geometry and diagnostics. CudaRod runs
-the rod solve in a CUDA graph and uses native CUDA Hybrid DAT for contact.
-Keep using RodMaterial when a triangular shell with deformable sections is required.
+Install the `rod` extra for host geometry and diagnostics. `CudaRod` captures
+the precompiled CuTe DSL section kernels and Hybrid DAT contact in a CUDA
+graph. Use `RodMaterial` for a triangular shell with deformable sections.
 
 ## Section variables
 
@@ -45,10 +45,29 @@ idealized perfect plasticity with independent limits. Shear remains elastic.
 
 ## GPU integration and section contact
 
-CudaRod solves the same six-variable normal equations by parallel cyclic
-reduction, with zero off-diagonal blocks between strands. Short systems
-use one thread block. The GPU integrator limits angular updates to 0.5 rad
-per iteration. The host copy is refreshed by download().
+Each scene assembles rod elasticity, contact and other FEM elements in one
+PCG system. For a circular section with $k$ markers, let $r_j$ be a marker
+offset in world space. Two triples store each physical section increment.
+The contact product uses the rigid velocity map and its transpose,
+
+$$
+(Ju)_j=\delta c+\delta\theta\times r_j,\qquad
+J^T f=\left(\sum_j f_j,\sum_j r_j\times f_j\right).
+$$
+
+PCG applies the section tangent plus $J^T H_{contact} J$ without expanding
+segment stiffness into marker pairs. The map is the identity on other
+materials, so off-diagonal contact terms act in both directions. Remove
+the marker inertia from the mesh product and load before adding physical
+section inertia. Plastic rest measures change only after acceptance.
+
+Parallel cyclic reduction (PCR) solves the block tridiagonal section
+system inside [resident PCG](../contracts/pcg.md#compact-grids-and-section-coordinates).
+For up to 128 sections, later preconditioner applications in the same
+Newton sweep reuse the first factorization. Longer chains alternate two
+banks of factors. A standalone free rod uses the same PCR levels directly
+at each nonlinear update and limits angular updates to 0.5 rad.
+Call `download()` to refresh host state.
 
 Before the collision search, project each trial section onto a translation
 and a proper rotation. For marker offset $r_j$ of section $i$, its proposed
@@ -64,7 +83,7 @@ coefficient of $\alpha_i$ is $\sum_j w_{ij} n^T d_{ij}$. The most
 restrictive ground cap applies to the whole section. Intermediate and
 terminal passes use this grouping for vertex–triangle and edge–edge rows.
 The six mechanical variables define one candidate direction per section.
-The LP has one fraction per section. Material and contact remain split.
+The LP has one fraction per section and limits the joint PCG direction.
 Linear interpolation of a large rotation can shrink a ring when
 $0<\alpha_i<1$. Monitor fit_error even with section grouping.
 

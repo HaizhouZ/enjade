@@ -21,12 +21,11 @@ from enjade.model.body_model import BodyModel
 from enjade.model.scene import ContactSettings
 
 
-def make_scene(*, dynamic=False, sweeps=20, inner=5, normal_form="fb", sorted_transfer=None):
+def make_scene(*, dynamic=False, sweeps=20, inner=5, normal_form="fb"):
     h = 0.05
     x = (np.indices((4, 4, 4)).reshape(3, -1).T + 0.5) * 0.025 + [0.25, 0.25, 0.3]
     settings = MPMSettings(
         nodes=13,
-        sorted_transfer=sorted_transfer,
         spacing=h,
         dt=1 / 240,
         sweeps=sweeps,

@@ -110,15 +110,15 @@ def predict_face(bases: cute.Tensor, matrix: cute.Tensor, rhs: cute.Tensor,
                  lookahead: cute.Tensor, pattern: cute.Tensor, scale: cute.Tensor,
                  endpoint: cute.Tensor, inverse_scale: cute.Tensor, sigma: cute.Tensor,
                  dual: cute.Tensor, n: cutlass.Int32, sweeps: cutlass.Constexpr,
-                 stream):
-    start_vars(upper, x, lookahead, degree, grad, n).launch(grid=[32, 1, 1], block=[128, 1, 1], stream=stream)
+                 workers: cutlass.Int32, stream):
+    start_vars(upper, x, lookahead, degree, grad, n).launch(grid=[min(workers, 32), 1, 1], block=[128, 1, 1], stream=stream)
     setup_rows(bases, matrix, rhs, count, upper, degree, pattern, scale, endpoint,
-               inverse_scale, sigma, dual).launch(grid=[192, 1, 1], block=[128, 1, 1], stream=stream)
+               inverse_scale, sigma, dual).launch(grid=[min(workers, 192), 1, 1], block=[128, 1, 1], stream=stream)
     for _ in cutlass.range_constexpr(sweeps):
         dual_sweep(bases, matrix, rhs, count, inverse_scale, sigma, dual, lookahead,
-                   grad).launch(grid=[192, 1, 1], block=[128, 1, 1], stream=stream)
+                   grad).launch(grid=[min(workers, 192), 1, 1], block=[128, 1, 1], stream=stream)
         primal_sweep(upper, cost, degree, grad, x, lookahead, n).launch(
-            grid=[32, 1, 1], block=[128, 1, 1], stream=stream)
+            grid=[min(workers, 32), 1, 1], block=[128, 1, 1], stream=stream)
 
 
 @cute.kernel
@@ -804,16 +804,16 @@ def dat_screen_and_certify_batch(live: cute.Tensor, bases: cute.Tensor, matrix: 
                                  state: cute.Tensor,
                                  n: cutlass.Int32, limit: cutlass.Int32,
                                  tolerance: cutlass.Float64,
-                                 has_corner: cutlass.Constexpr, stream):
-    reset(n, parents, counts, leaders, has_corner).launch(grid=[32, 1, 1], block=[128, 1, 1], stream=stream)
+                                 has_corner: cutlass.Constexpr, workers: cutlass.Int32, stream):
+    reset(n, parents, counts, leaders, has_corner).launch(grid=[min(workers, 32), 1, 1], block=[128, 1, 1], stream=stream)
     tighten_final(live, bases, matrix, rhs, source, working, leaders, has_corner).launch(
-        grid=[128, 1, 1], block=[128, 1, 1], stream=stream)
+        grid=[min(workers, 128), 1, 1], block=[128, 1, 1], stream=stream)
     if cutlass.const_expr(has_corner):
         compose_selected(live, bases, matrix, rhs, source, cost, leaders, corner, state, n).launch(
             grid=[1, 1, 1], block=[n, 1, 1], stream=stream)
     positive_edges(live, bases, matrix, rhs, working, parents, corner, tolerance,
-                   state, has_corner).launch(grid=[128, 1, 1], block=[128, 1, 1], stream=stream)
-    count_roots(n, parents, counts).launch(grid=[32, 1, 1], block=[128, 1, 1], stream=stream)
+                   state, has_corner).launch(grid=[min(workers, 128), 1, 1], block=[128, 1, 1], stream=stream)
+    count_roots(n, parents, counts).launch(grid=[min(workers, 32), 1, 1], block=[128, 1, 1], stream=stream)
     check_width(n, counts, limit, state, corner, x, has_corner).launch(
         grid=[1, 1, 1], block=[128, 1, 1], stream=stream)
 
@@ -827,9 +827,9 @@ def dat_dispatch_entry(q, cost, output, status, state, threads: cutlass.Constexp
 
 @cute.jit
 def dat_prepare_batch(q, w, mapping, x, c, masks, backing, coefficient_words,
-                      cache, pricing, maximum, decision, stream):
+                      cache, pricing, maximum, decision, workers: cutlass.Int32, stream):
     initialize_batch(w.header, mapping, q.points + 9).launch(
-        grid=[32, 1, 1], block=[128, 1, 1], stream=stream)
+        grid=[min(workers, 32), 1, 1], block=[128, 1, 1], stream=stream)
     full_prepare(q, w, mapping, x, c, masks, backing, coefficient_words, cache, pricing).launch(
         grid=[Groups, 1, 1], block=[Width, 1, 1], cooperative=True, stream=stream)
     header = cute.make_tensor(cute.recast_ptr(backing.iterator, dtype=cutlass.Int32),
@@ -864,14 +864,14 @@ def compact_flags(keep, rows, totals, capacity, scatter: cutlass.Constexpr):
 
 @cute.kernel
 def clear_selection(best, missing, seed, n, pack: cutlass.Constexpr):
-    t = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    t, step = grid_stride()
     if cutlass.const_expr(pack):
-        for j in cutlass.range(t, n + 10, 4096):
+        for j in cutlass.range(t, n + 10, step):
             seed[j] = 0
     else:
         if t == 0:
             missing[0] = 0
-        for j in cutlass.range(t, n, 4096):
+        for j in cutlass.range(t, n, step):
             best[j] = cutlass.Uint64(0)
 
 
@@ -879,26 +879,26 @@ def clear_selection(best, missing, seed, n, pack: cutlass.Constexpr):
 def live_select(bases, matrix, rhs, x, upper, precise, live, round_, status, keep, pattern,
                 scale, endpoint, dual, pred_x, best, keys, missing, rows, count, pair_keys,
                 out_bases, out_matrix, out_rhs, subset_mask, seed, totals, n: cutlass.Int32,
-                maximum, component_limit, tolerance, width: cutlass.Constexpr, stream):
+                maximum, component_limit, tolerance, width: cutlass.Constexpr, workers: cutlass.Int32, stream):
     block = [128, 1, 1]
-    clear_selection(best, missing, seed, n, False).launch(grid=[32, 1, 1], block=block, stream=stream)
+    clear_selection(best, missing, seed, n, False).launch(grid=[min(workers, 32), 1, 1], block=block, stream=stream)
     live_price(bases, matrix, rhs, x, upper, precise, live, round_, status, keep, pattern,
                scale, endpoint, dual, pred_x, best, keys, missing, tolerance).launch(
-        grid=[192, 1, 1], block=block, stream=stream)
+        grid=[min(workers, 192), 1, 1], block=block, stream=stream)
     live_nominate(live, bases, pattern, best, keys, keep).launch(
-        grid=[192, 1, 1], block=block, stream=stream)
+        grid=[min(workers, 192), 1, 1], block=block, stream=stream)
     capacity = cute.size(keep)
-    compact_flags(keep, rows, totals, capacity, False).launch(grid=[128, 1, 1], block=block, stream=stream)
-    scan_endpoint_segments(totals, 512, count).launch(
+    compact_flags(keep, rows, totals, capacity, False).launch(grid=[min(workers, 128), 1, 1], block=block, stream=stream)
+    scan_endpoint_segments(totals, 4 * min(workers, 128), count).launch(
         grid=[1, 1, 1], block=[endpoint_threads, 1, 1], stream=stream)
-    compact_flags(keep, rows, totals, capacity, True).launch(grid=[128, 1, 1], block=block, stream=stream)
-    live_pairs(count, rows, pattern, bases, pair_keys).launch(grid=[32, 1, 1], block=block, stream=stream)
+    compact_flags(keep, rows, totals, capacity, True).launch(grid=[min(workers, 128), 1, 1], block=block, stream=stream)
+    live_pairs(count, rows, pattern, bases, pair_keys).launch(grid=[min(workers, 32), 1, 1], block=block, stream=stream)
     restrict_components(rows, count, keep, pair_keys, component_limit, n, width, best).launch(
         grid=[1, 1, 1], block=block, stream=stream)
-    clear_selection(best, missing, seed, n, True).launch(grid=[32, 1, 1], block=block, stream=stream)
+    clear_selection(best, missing, seed, n, True).launch(grid=[min(workers, 32), 1, 1], block=block, stream=stream)
     live_pack(live, count, rows, bases, matrix, rhs, pattern, endpoint, scale, upper,
               out_bases, out_matrix, out_rhs, subset_mask, seed, n, maximum).launch(
-        grid=[64, 1, 1], block=block, stream=stream)
+        grid=[min(workers, 64), 1, 1], block=block, stream=stream)
 
 
 @cute.jit
@@ -931,7 +931,7 @@ def _simplex_bank(points, capacity):
     return gpu.empty(lp.workspace_words(points + 9, bound), dtype="float64", sparse=bound >= 1 << 18)
 
 
-def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, bind, *, bank=None, ordered_rigid=False):
+def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, bind, *, budget=None, bank=None, ordered_rigid=False):
     """Bind full, restricted and direct solves to the same device-side admission graph."""
     import numpy as np
 
@@ -941,6 +941,11 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
 
     i32, i64 = cutlass.Int32, cutlass.Int64
     n, capacity = unit.numel(), rhs.numel()
+    if budget is None:
+        from enjade.solver._schedule.policy import MeshBudget
+
+        budget = MeshBudget.device(gpu.device_properties(), 1)
+    workers = i32(budget.workers(max(n + 10, capacity)))
     nv, cap, small = n + 9, min(100000, capacity), 2 * n
     tol = cutlass.Float64(tolerance)
     buffers = []
@@ -1016,7 +1021,7 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
         components, pricing_pass = bind_core(q, basis, flags, counters)
         finish = bind(full_prepare, q, *common, size, basis, pricing,
                       blocks=Groups, threads=Width, cooperative=True)
-        publish = bind(lp.certify_and_publish, q, work, x, unit, flags, counters, tol)
+        publish = bind(lp.certify_and_publish, q, work, x, unit, flags, counters, tol, workers)
 
         def solve():
             components()
@@ -1054,8 +1059,8 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
         temporary = gpu.zeros(3, dtype="int32")
         screen = bind(dat_screen_and_certify_batch, live, owners, values, rhs, source,
                       source[nv:], packed, alloc(n), alloc(n), alloc(n, "uint64"), fp(n),
-                      unit, state, i32(n), i32(256), tol, 0 < n <= 1024)
-        prepare = bind(dat_prepare_batch, full, *common, i64(values.numel()), lp.COLD_BASIS, pricing, i32(256), state)
+                      unit, state, i32(n), i32(256), tol, 0 < n <= 1024, workers)
+        prepare = bind(dat_prepare_batch, full, *common, i64(values.numel()), lp.COLD_BASIS, pricing, i32(256), state, workers)
 
         # input_gate admits the iterative working set only up to cap rows.
         # Beyond that prefix its scratch can borrow coefficient storage. The
@@ -1097,11 +1102,11 @@ def bind_admission(owners, values, rhs, live, source, unit, status, tolerance, b
         dual, degree, grad, prediction, lookahead = (scratch(k, "float32") for k in (cap, n, n, n, n))
         scale, endpoint = scratch(cap, "float64"), scratch(cap, "float64")
         predict = bind(predict_face, owners, values, rhs, live, packed, packed[nv:], degree, grad,
-                       prediction, lookahead, pattern, scale, endpoint, inverse, sigma, dual, i32(n), 16)
+                       prediction, lookahead, pattern, scale, endpoint, inverse, sigma, dual, i32(n), 16, workers)
         select = bind(live_select, owners, values, rhs, unit, packed, precise, live, step, error,
                       keep, pattern, scale, endpoint, dual, prediction, scratch(n, "uint64"), keys,
                       missing, ids, selected, pairs, subset_owners, subset_values, subset_rhs, subset_mask,
-                      seed, scratch(512), i32(n), i32(small), i32(64), tol, component_width(n))
+                      seed, scratch(512), i32(n), i32(small), i32(64), tol, component_width(n), workers)
         admit, repeat, fallback = (
             bind(live_gate, live, i32(cap), error, step, missing, temporary[2:], selected,
                  i32(small), gate_stats, op, conditional=True)

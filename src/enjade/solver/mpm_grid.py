@@ -1,66 +1,19 @@
 """CUDA graph bindings for the solid MPM factored grid operator."""
 
-import ctypes as ct
-from functools import lru_cache, partial
+from types import SimpleNamespace
 
-from enjade.aot.dispatch import native_fields, native_pointers, solver_library
+from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
+from enjade.common.state import BindingOwner
 from enjade.common.fields import Field
 
 
-class _Args(ct.Structure):
-    _fields_ = native_fields(
-        (ct.c_int, "n cap total flags mass inertia grid_only sparse"),
-        (ct.c_float, "h dt"),
-        (
-            ct.c_void_p,
-            "ids map layout ints status diagnostic rows meta coeff scalars param",
-        ),
-        (
-            ct.c_void_p,
-            "centers pos grid_v loaded inv rhs bulk solution",
-        ),
-        (ct.c_void_p, "cells tangent r p ap z sum control slots mapped inputs weights"),
-        (
-            ct.c_int,
-            "surface contact_cap stride embedded owners planes plane_pitch",
-        ),
-        (ct.c_int, "words"),
-        (ct.c_void_p, "bits active fem_rows fem_cols degrees"),
-        (ct.c_int, "packed entries"),
-        (ct.c_void_p, "scan"),
-        (ct.c_int, "bonds"),
-        (ct.c_void_p, "ends law axis live_bonds"),
-        (ct.c_int, "support_grid product_grid contact_grid response_grid"),
-    )
-
-
-@lru_cache
-def _library():
-    ptr, i, f = ct.c_void_p, ct.c_int, ct.c_float
-    lib = solver_library(
-        "mpm_grid",
-        mpm_grid=(ct.POINTER(_Args), i, i, ptr),
-        mpm_local=(ct.POINTER(_Local), i, i, ptr),
-        mpm_transfer=(ct.POINTER(_Transfer), i, i, ptr),
-        mpm_limits=(ct.POINTER(_Limits), i, ptr),
-        mpm_cut=(ct.POINTER(_Blade), i, ptr),
-        mpm_stable_return_v3=[i] + [ptr] * 5 + [f, f, ptr] + [f] * 5 + [i, ptr],
-    )
-    if lib.mpm_grid_args_size() != ct.sizeof(_Args):
-        raise RuntimeError("Rebuild the MPM grid module for this solver ABI")
-    if lib.mpm_local_size() != ct.sizeof(_Local):
-        raise RuntimeError("Rebuild the MPM grid module for local DAT")
-    return lib
-
-
-class SolidGrid:
+class SolidGrid(BindingOwner):
     def __init__(self, assembly, grid_only):
         m, g, d, w = assembly.mpm, assembly.grid, assembly.data, assembly.world
         cfg = m.settings
         self.grid_only = grid_only
-        self.sorted_transfer = False
-        self.launch = _library().mpm_grid
+        self.sorted_transfer = w.mesh_budget.bin_transfer(m)
         total = len(d.solution)
         self.cells = gpu.empty((m.nodes, 9), dtype=gpu.int32)
         self.tangent = gpu.empty((m.nodes, 18))
@@ -83,45 +36,53 @@ class SolidGrid:
             self.adjacent = gpu.empty(len(m.x) + 1 + 2 * count, dtype=gpu.int32)
             self.roots = gpu.empty(m.fields, dtype=gpu.int32)
             self.update_ligament(m.ligament, len(m.x))
-        self.args = _Args(
-            cfg.nodes,
-            m.nodes,
-            total,
-            Field.particle_flags,
-            Field.particle_mass,
-            Field.inertia,
-            grid_only,
-            not grid_only or assembly.call_plane_blocks is not None,
-            cfg.spacing,
-            cfg.dt,
-            *native_pointers(
+        self.args = a = SimpleNamespace(
+            cap=m.nodes, embedded=m.surface, grid_only=int(grid_only),
+            surface=m.surface if grid_only and not m.particle_contacts else 0,
+            sparse=int(not grid_only or plane is not None), contact_cap=inputs.shape[1],
+            stride=inputs.strides[1], bonds=len(self.bonds[0]) if self.bonds else 0,
+            dt=cfg.dt, support_grid=w.mesh_budget.warp_grid(total),
+        )
+        blocks = w.mesh_budget.workers(m.nodes)
+        kernels = programs().solver.mpm_assembly.assemble
+        # Absent operands use descriptors from existing arrays of the same
+        # type. Only stages with live operands are submitted.
+        fields = (
+            cfg.nodes, a.cap, total, a.grid_only, a.sparse, cfg.spacing, a.dt,
+            *(t.cute_flat for t in (
                 g.grid_ids, g.grid_map, g.layout, w.integers, m.status, d.diagnostic,
                 d.rows, d.metadata, d.coefficients, w.scalars, m.parameters, m.centers,
                 w.position_data, m.grid_v, m.loaded, d.inverse, d.rhs, d.bulk_diagonal,
-                d.solution, self.cells, self.tangent,
-            ),
-            None, None, None, None, None,  # Bound by PCGAlgo after assembly
-            *native_pointers(history.control, history.rows, g.mapped, inputs, m.embedding_state.weights),
-            m.surface if grid_only and not m.particle_contacts else 0,
-            inputs.shape[1],
-            inputs.strides[1],
-            m.surface,
-            Field.vertex_body,
+                self.cells, self.tangent, history.control, history.rows, g.mapped,
+                inputs, m.embedding_state.weights,
+            )),
+            a.surface, a.contact_cap, a.stride, a.embedded,
             0 if plane is None else plane.active.shape[0],
-            0 if plane is None else plane.active.strides[0],
-            (total + 31) // 32,
-            *native_pointers(g.bits, None if plane is None else plane.active,
-                             assembly.material.rows, assembly.material.columns, g.degrees),
-            assembly.grid_words,
-            len(d.metadata),
-            assembly.row_scan.result.data_ptr(),
-            len(self.bonds[0]) if self.bonds else 0,
-            *(native_pointers(*self.bonds) or (None,) * 4),
-            w.mesh_budget.warp_grid(total),
-            w.mesh_budget.warp_grid(total + (m.nodes + 31) // 32),
-            w.contact_grid,
-            w.response_grid,
+            0 if plane is None else plane.active.strides[0], (total + 31) // 32,
+            *(t.cute_flat for t in (g.bits, g.layout if plane is None else plane.active,
+                                    assembly.material.rows, assembly.material.columns, g.degrees)),
+            assembly.grid_words, len(d.metadata), assembly.row_scan.result.cute_flat,
+            *(t.cute_flat for t in (self.bonds or (g.layout, d.rhs, d.rhs, g.layout))),
         )
+
+        def bind(stage, workers=blocks):
+            return gpu.BoundLaunch(kernels(stage), workers, *fields)
+
+        self.begin = bind(0)
+        self._inertia = bind(1)
+        self._tangent = bind(2)
+        if a.bonds:
+            self._ligament = bind(3, w.mesh_budget.workers(min(total, a.bonds)))
+        self._publish = bind(4)
+        if a.surface:
+            self._surface = bind(5, w.response_grid)
+        if a.sparse:
+            self._clear = bind(6, a.support_grid)
+        self.load = bind(7)
+        self._reset = bind(8, a.support_grid)
+        self._mark = bind(9, w.contact_grid)
+        self._count = bind(10, a.support_grid)
+        self.columns = bind(11, a.support_grid)
 
     def update_ligament(self, links, particles):
         """Refresh a shrinking link set at fixed graph addresses between steps."""
@@ -149,76 +110,64 @@ class SolidGrid:
         self.roots.copy_(roots)
         live.fill_(count)
 
-    def bind_pcg(self, workspace, inner):
-        self.args.r = workspace.residual.data_ptr()
-        self.args.p = workspace.direction.data_ptr()
-        self.args.ap = workspace.product.data_ptr()
-        self.args.z = workspace.preconditioned.data_ptr()
-        self.args.sum = workspace.sums.data_ptr()
-        return partial(self._run, 3, inner)
-
-    def _run(self, stage, inner=0):
-        self.launch(
-            ct.byref(self.args), stage, inner, gpu.current_stream().cuda_stream
-        )
-
-    def begin(self):
-        self._run(0)
+    def validate_bindings(self):
+        if not callable(self.begin) or not callable(self._tangent):
+            raise RuntimeError("Missing grid topology or tangent assembly")
 
     def prepare(self):
-        self._run(1)
-
-    def columns(self):
-        self._run(8)
+        self._inertia()
+        self._tangent()
+        if self.args.bonds:
+            self._ligament()
+        self._publish()
 
     def support(self):
-        self._run(6)
+        self._reset()
+        self._mark()
+        self._count()
 
     def contacts(self):
-        self._run(2)
-
-    def load(self):
-        self._run(5)
+        if self.args.surface:
+            self._surface()
+        if self.args.sparse:
+            self._clear()
 
 
 class StableReturn:
     """Commit signed elastic history before any frictional return mapping."""
 
-    def __init__(self, m):
-        from enjade.model.particles import MPMClay, MPMSnow
+    def __init__(self, m, blocks):
+        from enjade.model.particles import MPMClay, MPMSnow, MPMSand
 
-        material = m.material
-        self.limits = (0.0, 0.0)
-        if isinstance(material, MPMSnow):
-            self.limits = (material.compression, material.tension)
-        elif isinstance(material, MPMClay):
-            self.limits = (-material.yield_strain, 0.0)
-        self.history = (
-            m.accumulated.data_ptr(),
-            getattr(material, "pressure_slope", 0),
-            getattr(material, "work_hardening", 0),
-            getattr(material, "tensile_limit", None) or 0,
-            getattr(material, "dilatancy", 0),
-            getattr(material, "compression_limit", None) or 0,
-        )
-        self.call = _library().mpm_stable_return_v3
         self.skip = gpu.zeros(len(m.F), dtype=gpu.int32, device="cuda")
-        self.args = (
-            len(m.F),
-            *native_pointers(m.F, m.parameters, getattr(m, "plastic_volume", None), m.status, self.skip),
+        self.regions = []
+        for span, law, params in blocks:
+            plastic = m.plastic_volume[span] if isinstance(law, (MPMSand, MPMSnow, MPMClay)) else None
+            limit = -law.yield_strain if isinstance(law, MPMClay) else getattr(law, "compression", 0)
+            self.regions.append((
+                span.stop - span.start,
+                *(t.cute_flat for t in (m.F[span], params, params if plastic is None else plastic,
+                                          m.status, self.skip[span], m.accumulated[span])),
+                int(plastic is not None), limit, getattr(law, "tension", 0),
+                getattr(law, "pressure_slope", 0), getattr(law, "work_hardening", 0),
+                getattr(law, "tensile_limit", None) or 0, getattr(law, "dilatancy", 0),
+                getattr(law, "compression_limit", None) or 0,
+            ))
+        self.bind(m.budget)
+
+    def bind(self, budget):
+        kernel = programs().solver.mpm_constitutive.stable_return
+        self.calls = tuple(
+            tuple(gpu.BoundLaunch(kernel(prepare), budget.workers(n), *args) for n, *args in self.regions)
+            for prepare in (False, True)
         )
 
     def prepare(self):
         self(True)
 
     def __call__(self, prepare=False):
-        self.call(
-            *self.args,
-            *self.limits,
-            *self.history,
-            prepare,
-            gpu.current_stream().cuda_stream,
-        )
+        for call in self.calls[prepare]:
+            call()
 
 
 def _motion_groups(model):
@@ -255,31 +204,6 @@ def _motion_groups(model):
     return group_of, offsets, [i for ids in members for i in ids]
 
 
-class _MixedMotion(ct.Structure):
-    _fields_ = native_fields(
-        (ct.c_int, "soft vertices groups"),
-        (ct.c_void_p, "owners caps body_factor packed group_of offsets members ranges"),
-        (ct.c_void_p, "group_cap positions anchor motion"),
-    )
-
-
-class _Local(ct.Structure):
-    _fields_ = native_fields(
-        (ct.c_int, "first last n capacity stride"),
-        (ct.c_float, "gamma"),
-        (
-            ct.c_void_p,
-            "mapped weights coverage delta pairs live normal coeff cloth status",
-        ),
-        (ct.c_void_p, "ids count cols values bounds unit next factor"),
-        (_MixedMotion, "mix"),
-        (ct.c_uint64, "branch"),
-        (ct.c_void_p, "radius"),
-        (ct.c_float, "slack"),
-        (ct.c_int, "workers patch"),
-    )
-
-
 class LocalGridDAT:
     """Use one acceptance variable per grid node in every Hybrid DAT sweep."""
 
@@ -298,108 +222,130 @@ class LocalGridDAT:
             g.displacement, pairs, live, c.Geometry, c.Coefficients, cloth, g.status,
             ids, count, cols, vals, bounds, unit, gpu.empty_like(unit), g.factors,
         )
-        self.args = _Local(
-            m.nodes,
-            m.fem_offset,
-            model.soft_vertex_count,
-            c.Geometry.shape[1],
-            c.Geometry.shape[2],
-            model.contact.dat_gamma,
-            *native_pointers(*self.buffers),
-        )
+        import cutlass
+
+        zero_i, zero_f = m.status[:0], m.mass[:0]
         self.radius = gpu.empty(m.surface)
-        self.args.radius = self.radius.data_ptr()
-        self.args.slack = float(dat.search_data.slack)
         self.passes = dat.refinement_rounds + 1
-        if packed is not None:
-            # The LP has no columns for dependent particle/skin samples.
-            # DAT indexes body caps after all geometric vertices.
-            world = solver.contact.world_group[0]
+        world = solver.assembly.world
+        budget = world.mesh_budget
+        mixed = packed is not None
+        group_count = 0
+        soft, vertices = 0, 0
+        n = model.soft_vertex_count
+        if mixed:
+            # Dependent samples have no LP columns. Body caps follow all
+            # geometric vertices in DAT, while the LP groups connected bodies.
             base = int(world.header[Field.vertex_body])
             group_count = len(groups[1]) - 1
-            self.motion_buffers = (
-                g.integers[0, base:],
-                dat.iteration.Caps,
-                dat.body.factor,
-                packed,
+            soft, vertices, n = model.soft_vertex_count, world.n, unit.numel()
+            motion = (
+                g.integers[0, base:], dat.iteration.Caps, dat.body.factor, packed,
                 *(gpu.tensor(data, dtype="int32") for data in groups),
-                dat.body.ranges if group_count else count,
-                gpu.empty(max(1, group_count)),
-                g.positions,
-                dat.body.anchor,
-                dat.body.motion if dat.body.motion.shape[-1] == 6 else None,
+                dat.body.ranges if group_count else count, gpu.empty(max(1, group_count)),
+                g.positions, dat.body.anchor,
+                dat.body.motion if dat.body.motion.shape[-1] == 6 else zero_f,
             )
-            self.args.n = unit.numel()
-            self.args.mix = _MixedMotion(
-                model.soft_vertex_count,
-                world.n,
-                group_count,
-                *native_pointers(*self.motion_buffers),
-            )
-        self.call = _library().mpm_local
-        w = solver.assembly.world
-        independent = self.args.n - (m.nodes if packed is not None else m.fem_offset)
-        self.args.workers, self.args.patch = w.mesh_budget.local_rows(
-            w.contact_grid,
-            m.surface,
-            independent,
-            self.args.n,
+        else:
+            motion = (zero_i, zero_f, zero_f, zero_f, *(zero_i,) * 4, *(zero_f,) * 4)
+        independent = n - (m.nodes if mixed else m.fem_offset)
+        self.workers, self.patch = budget.local_rows(
+            world.contact_grid, m.surface, independent, n,
             gpu.device_properties(m.x.device).shared_memory_per_block,
         )
-        self.branch = (
-            gpu.conditional_stream()
-            if packed is not None and not self.args.patch
-            else None
+        kernels = programs().solver.mpm_local
+        header = (
+            m.nodes, m.fem_offset, n, c.Geometry.shape[1], c.Geometry.shape[2], model.contact.dat_gamma,
+            *((zero_i if t is None else t).cute_flat for t in self.buffers[:15]),
         )
+        footer = (
+            g.factors.cute_flat, soft, vertices, group_count,
+            *((zero_f if t is None else t).cute_flat for t in motion),
+            self.radius.cute_flat, float(dat.search_data.slack), self.passes,
+        )
+        x, y = unit.cute_flat, self.buffers[16].cute_flat
 
-    def _run(self, stage, branch=0):
-        self.args.branch = branch
-        self.call(
-            ct.byref(self.args),
-            stage,
-            self.passes,
-            gpu.current_stream().cuda_stream,
-        )
+        def bind(stage, blocks, flag=False, swap=False):
+            return gpu.BoundLaunch(
+                kernels.local(stage), blocks, *header, *((y, x) if swap else (x, y)), *footer, int(flag),
+            )
+
+        self._count = count
+        self._cover = bind(0, budget.workers(m.surface))
+        self._lift = bind(10, budget.workers(m.surface))
+        self._groups = ()
+        if group_count:
+            self._groups = tuple(bind(1, budget.warp_grid(group_count), terminal) for terminal in (False, True))
+        blocks = budget.workers(n)
+        if mixed:
+            self._cost = bind(2, blocks)
+            self._final_accept = bind(9, blocks)
+        self._small = self.workers == 1
+        self._select = tuple(bind(3 if self._small else 4, self.workers, terminal) for terminal in (False, True))
+        if not self._small:
+            self._pack = tuple(bind(5, self.workers, terminal) for terminal in (False, True))
+        self.branch = None
+        if self.patch:
+            self._relax_patch = bind(6 if self._small else 7, 1)
+        else:
+            if mixed:
+                self.branch = gpu.conditional_stream()
+                self._has_rows = gpu.BoundLaunch(kernels.has_rows, count.cute_flat, cutlass.Uint64(0))
+            self._zero = bind(11, blocks)
+            self._passes = tuple(
+                (bind(11, blocks, True, not swap), bind(8, self.workers, False, swap))
+                for swap in (False, True)
+            )
+            self._accept = tuple(bind(9, blocks, gated, self.passes % 2) for gated in (False, True))
 
     def cover(self):
-        self._run(0)
+        self._cover()
+
+    def _build_rows(self, terminal, gated=False):
+        if self._groups:
+            self._groups[terminal]()
+        if terminal and hasattr(self, "_cost"):
+            self._cost()
+        if not self._small:
+            self._count.zero_()
+        self._select[terminal]()
+        if not self._small and not gated:
+            self._pack[terminal]()
+
+    def _relax(self):
+        self._zero()
+        for step in range(self.passes):
+            reset, relax = self._passes[step % 2]
+            reset()
+            relax()
 
     def intermediate(self):
-        if self.branch is not None and gpu.is_current_stream_capturing():
-            with gpu.conditional(
-                gpu.ConditionalMode.IF, self.branch, lambda h: self._run(4, h)
-            ):
-                self._run(5)
-            self._run(6)
+        gated = self.branch is not None and gpu.is_current_stream_capturing()
+        if self._small and self.patch:
+            if self._groups:
+                self._groups[0]()
         else:
-            self._run(1)
+            self._build_rows(False, gated)
+        if self.patch:
+            self._relax_patch()
+        else:
+            if gated:
+                with gpu.conditional(gpu.ConditionalMode.IF, self.branch, self._has_rows.with_handle):
+                    if not self._small:
+                        self._pack[0]()
+                    self._relax()
+            else:
+                self._relax()
+            self._accept[gated]()
+        self._lift()
 
     def rows(self):
-        self._run(2)
+        self._build_rows(True)
 
     def lift(self):
-        self._run(3)
-
-
-class _Transfer(ct.Structure):
-    _fields_ = native_fields(
-        (
-            ct.c_int,
-            "n count surface cap fields boundary flags mass particle fem bodies",
-        ),
-        (ct.c_float, "h dt hardening gx gy gz"),
-        (ct.c_void_p, "x v F G mass_array vol jp centers grid_mass target grid_v pos"),
-        (ct.c_void_p, "world_target velocity initial ids map layout ints status"),
-        (
-            ct.c_void_p,
-            "solver_status embedding mapped labels skin scalars weights loaded",
-        ),
-        (ct.c_void_p, "mask prefix scan head owner next degree reach extent impact"),
-        (ct.c_float, "radius"),
-        (ct.c_void_p, "bins starts order slot"),
-        (ct.c_float, "contact_young"),
-        (ct.c_void_p, "delta penetrations valence correction adjacent"),
-    )
+        if hasattr(self, "_final_accept"):
+            self._final_accept()
+        self._lift()
 
 
 class SparseTransfer:
@@ -414,7 +360,6 @@ class SparseTransfer:
         m.centers.zero_()
         self.mask = gpu.empty(count, dtype=gpu.uint32)
         self.scan = ScanAlgo(gpu.zeros(count + 1, dtype=gpu.int32))
-        self.call = _library().mpm_transfer
         self.contact = (None,) * 7
         if m.particle_contacts and m.fields > 1 and cfg.particle_radius_ratio:
             self.contact = tuple(
@@ -423,7 +368,6 @@ class SparseTransfer:
             ) + (gpu.empty(len(m.x)), gpu.empty_like(m.v))
         self.bins = None
         self.indices = ()
-        a.solid_grid.sorted_transfer = w.mesh_budget.bin_transfer(m)
         if a.solid_grid.sorted_transfer:
             self.bins = ScanAlgo(
                 gpu.empty(m.fields * (cfg.nodes - 1) ** 3 + 1, dtype=gpu.int32)
@@ -442,81 +386,79 @@ class SparseTransfer:
                 gpu.empty(m.nodes, dtype=gpu.int32),
                 gpu.empty((m.nodes, 3)),
             )
-        self.args = _Transfer(
-            cfg.nodes,
-            len(m.x),
-            m.surface,
-            m.nodes,
-            m.fields,
-            cfg.boundary,
-            Field.particle_flags,
-            Field.particle_mass,
-            m.particle_contacts,
-            m.fem_count,
-            a.data.bodies,
-            cfg.spacing,
-            cfg.dt,
-            getattr(m.material, "hardening", 0),
-            *cfg.gravity,
-            *native_pointers(
-                m.x, m.v, m.F, m.G, m.mass, m.volume, getattr(m, "plastic_volume", None),
+        # A zero-length descriptor records the absence of an optional field.
+        zero_i, zero_f = m.status[:0], m.mass[:0]
+        skin = m.labels if m.particle_contacts else m.skin_labels
+        fields = (
+            cfg.nodes, len(m.x), m.surface, m.nodes, cfg.boundary, int(m.particle_contacts),
+            m.fem_count, a.data.bodies, cfg.spacing, cfg.dt,
+            getattr(m.material, "hardening", 0.0), *cfg.gravity,
+            *(t.cute_flat for t in (
+                m.x, m.v, m.F, m.G, m.mass, m.volume, getattr(m, "plastic_volume", zero_f),
                 m.centers, m.grid_mass, m.target, m.grid_v, w.position_data, w.target,
                 w.velocity, m.surface_initial, g.grid_ids, g.grid_map, g.layout, w.integers,
-                m.status, a.integration.status, m.embedding_state.ids, g.mapped, m.labels,
-                m.labels if m.particle_contacts else m.skin_labels, w.scalars,
-                m.embedding_state.weights, m.loaded, self.mask, self.scan.values,
-                self.scan.result, *self.contact,
-            ),
+                m.status, a.integration.status, m.embedding_state.ids, g.mapped,
+                m.labels if m.labels is not None else zero_i, skin if skin is not None else zero_i,
+                w.scalars, m.embedding_state.weights, m.loaded, self.mask, self.scan.values,
+                self.scan.result, *(self.contact if self.contact[0] is not None else (zero_i,) * 5 + (zero_f,) * 2),
+            )),
             cfg.particle_radius_ratio,
-            *(native_pointers(*self.indices) or (None,) * 4),
-            m.material.young if self.recovery else 0.0,
-            *(native_pointers(*self.recovery) or (None,) * 4),
-            *native_pointers(a.solid_grid.adjacent),
+            *(t.cute_flat for t in (self.indices or (zero_i,) * 4)),
+            m.material.young if self.recovery else 0.0, m.material.poisson,
+            *(t.cute_flat for t in (self.recovery or (zero_f, zero_i, zero_i, zero_f))),
+            (zero_i if a.solid_grid.adjacent is None else a.solid_grid.adjacent).cute_flat,
+            (zero_f if m.coefficients is None else m.coefficients).cute_flat,
         )
+        budget = w.mesh_budget
+        kernels = programs().solver.mpm_transfer.transfer
 
-    def stage(self, i):
-        self.call(
-            ct.byref(self.args),
-            i,
-            ct.sizeof(self.args),
-            gpu.current_stream().cuda_stream,
-        )
+        def bind(stage, jobs=len(m.x), lanes=1):
+            return gpu.BoundLaunch(kernels(stage), budget.workers(jobs, lanes), *fields)
+
+        self._clear = bind(0, m.nodes)
+        if self.contact[0] is not None:
+            self._index, self._degree, self._impact = bind(1), bind(2), bind(3)
+        self._scatter = bind(4 if self.bins else 5)
+        self._words, self._compact = bind(6, count), bind(7, count)
+        if self.bins:
+            self._order, self._gather_centers = bind(8), bind(9, m.nodes, 32)
+        self._nodes = bind(10, m.nodes)
+        surface = max(m.nodes, m.surface)
+        self._surface, self.finish = bind(11, surface), bind(12, surface)
+        self.gather = bind(13)
+        if self.recovery:
+            self._recover, self._apply = bind(14), bind(15, m.nodes)
 
     def begin(self):
-        self.stage(0)
+        self._clear()
+        self.mask.zero_()
+        if self.contact[0] is not None:
+            self.contact[0].fill_(-1)
+            self.contact[1].fill_(-1)
+            self.contact[4].zero_()
+            self._index()
+            self._degree()
+            self._impact()
+        if self.bins:
+            self.bins.values.zero_()
+        self._scatter()
+        self._words()
         if self.bins:
             self.bins()
         self.scan()
-        self.stage(1)
+        self._compact()
+        if self.bins:
+            self._order()
+            self._gather_centers()
+        self._nodes()
+        if self.recovery:
+            self.recovery[2].zero_()
+        self._surface()
 
-    def finish(self):
-        self.stage(2)
-
-    def gather(self):
-        self.stage(3)
-
-
-class _Limits(ct.Structure):
-    _fields_ = native_fields(
-        (
-            ct.c_int,
-            "cap surface planes stride n fields capacity normal_stride live pairs",
-        ),
-        (ct.c_int, "thick"),
-        (ct.c_float, "h gamma"),
-        (
-            ct.c_void_p,
-            "mapped labels ints head owner next reach extent w alpha plane scalars",
-        ),
-        (ct.c_void_p, "normal coeff q delta status map material particles"),
-        (ct.c_int, "count"),
-        (ct.c_void_p, "ids layout parent state"),
-        (ct.c_int, "flags"),
-        (ct.c_void_p, "mass residual velocity"),
-        (ct.c_float, "dt gx gy gz"),
-        (ct.c_void_p, "adjacent roots control"),
-        (ct.c_int, "workers"),
-    )
+    def recover(self):
+        self.recovery[3].zero_()
+        self._recover()
+        self._apply()
 
 
 class GridLimits:
@@ -529,35 +471,14 @@ class GridLimits:
         g = solver.integration
         cfg = m.settings
         self.mesh = solver.contact.mesh_contacts and bool(model.bodies or m.fem_count)
-        self.call = _library().mpm_limits
         labels = m.labels if m.particle_contacts else None
-        bins = (
-            (None,) * 5
-            if labels is None
-            else tuple(
+        zero_i, zero_f = m.status[:0], m.mass[:0]
+        self.bins = None
+        if labels is not None:
+            self.bins = tuple(
                 gpu.empty(n, dtype=gpu.int32)
                 for n in (cfg.nodes**3, cfg.nodes**3, m.surface, 1)
-            )
-            + (gpu.empty(m.surface),)
-        )
-        self.buffers = (
-            solver.assembly.grid.mapped,
-            labels,
-            c.I,
-            *bins,
-            m.embedding_state.weights,
-            gpu.empty(m.nodes),
-            solver.plane_table,
-            g.scalars,
-            c.Geometry,
-            c.Coefficients,
-            g.positions,
-            g.displacement,
-            g.status,
-            solver.assembly.grid.grid_map,
-            m.labels,
-            m.x,
-        )
+            ) + (gpu.empty(m.surface),)
         # A remote FEM mesh must not change the free translation mode.
         # With mesh history or active DAT rows, the device skips the
         # correction, preserving the external contact reaction.
@@ -566,70 +487,103 @@ class GridLimits:
             and not solver.plane_count
             and (self.mesh or not (model.bodies or m.fem_count))
         )
-        self.parent = gpu.empty(m.fields + 1, dtype=gpu.int32) if isolated else None
-        self.residual = gpu.empty(m.fields * 10) if isolated else None
-        world = solver.assembly.world
-        self.args = _Limits(
-            m.nodes,
-            m.surface,
-            solver.plane_count,
-            solver.plane_table.strides[1],
-            cfg.nodes,
-            m.fields,
-            c.Geometry.shape[1] if self.mesh else 0,
-            c.Geometry.shape[2],
-            Field.candidate_count,
-            Field.dat_candidates,
-            Field.collision_thickness,
-            cfg.spacing,
-            model.contact.dat_gamma,
-            *native_pointers(*self.buffers),
-            len(m.x) if not m.particle_contacts else 0,
-            *native_pointers(solver.assembly.grid.grid_ids, solver.assembly.grid.layout,
-                             self.parent, g.integers),
-            Field.particle_flags,
-            *native_pointers(m.mass, self.residual, m.v),
-            cfg.dt,
-            *cfg.gravity,
-            *native_pointers(solver.assembly.solid_grid.adjacent, solver.assembly.solid_grid.roots,
-                             solver.assembly.contact_history.control if self.mesh else None),
-            world.response_grid,
-        )
+        parent = gpu.empty(m.fields + 1, dtype=gpu.int32) if isolated else zero_i
+        residual = gpu.empty(m.fields * 10) if isolated else zero_f
+        grid, solid, world = solver.assembly.grid, solver.assembly.solid_grid, solver.assembly.world
+        self.gamma = model.contact.dat_gamma
+        self.planes = solver.plane_count
         self.recovery = getattr(solver.assembly, "overlap_transfer", None)
         self.prepass = None
         self.spatial = spatial
-        if spatial:
-            self.args.capacity = 0
-            return
-        if (
-            self.mesh
-            and dat.refinement_rounds
-            and dat.search_data.world.contact_cache is None
-        ):
+        if not spatial and self.mesh and dat.refinement_rounds and dat.search_data.world.contact_cache is None:
             self.prepass = dat._bind("initialize_refinement", (), 0)
             self.branch = gpu.conditional_stream()
-            self.planes = _Limits.from_buffer_copy(self.args)
-            self.planes.capacity = 0
-
-    def project(self, args):
-        self.call(
-            ct.byref(args), ct.sizeof(args), gpu.current_stream().cuda_stream
+        count = len(m.x) if not m.particle_contacts else 0
+        capacity = c.Geometry.shape[1] if self.mesh and not spatial else 0
+        fields = (
+            c.Geometry.shape[2], cfg.spacing, self.gamma,
+            *(t.cute_flat for t in (
+                grid.mapped, zero_i if labels is None else labels, c.I,
+                *(self.bins or (zero_i, zero_i, zero_i, zero_i, zero_f)),
+                m.embedding_state.weights, gpu.empty(m.nodes, dtype=gpu.uint32),
+                solver.plane_table, g.scalars, c.Geometry, c.Coefficients,
+                g.positions, g.displacement, g.status, grid.grid_map,
+                zero_i if m.labels is None else m.labels, m.x,
+            )),
+            count,
+            *(t.cute_flat for t in (grid.grid_ids, grid.layout, parent, g.integers, m.mass, residual, m.v)),
+            cfg.dt, *cfg.gravity,
+            *(t.cute_flat for t in (
+                zero_i if solid.adjacent is None else solid.adjacent,
+                zero_i if solid.roots is None else solid.roots,
+                solver.assembly.contact_history.control if self.mesh else zero_i,
+            )),
         )
+        kernels = programs().solver.mpm_limits.limits
+        workers = world.mesh_budget.workers
+
+        def bind(stage, blocks, mesh_rows=capacity):
+            return gpu.BoundLaunch(
+                kernels(stage), blocks, m.nodes, m.surface, self.planes, solver.plane_table.strides[1],
+                cfg.nodes, m.fields, mesh_rows, *fields,
+            )
+
+        p, b = workers(m.surface), workers(m.nodes)
+        self._reset = bind(0, b)
+        if self.planes:
+            self._plane = bind(1, p)
+            if count:
+                self._interior = bind(2, workers(count))
+        if capacity:
+            self._mesh = bind(3, world.response_grid)
+        if self.bins:
+            self._index, self._pair = bind(4, p), bind(5, p)
+        self._apply = bind(6, max(b, workers(m.fields)))
+        self._relift = bind(7, max(p, b)) if isolated else bind(8, p)
+        self._islands = ()
+        if isolated:
+            self._islands = (bind(9, 1), bind(10, max(p, b)))
+        self._preapply, self._prelift = self._apply, self._relift
+        if self.prepass is not None and isolated:
+            self._preapply = bind(6, max(b, workers(m.fields)), 0)
+            self._prelift = bind(7, max(p, b), 0)
+
+    def project(self, preclip=False):
+        self._reset()
+        if self.planes:
+            self._plane()
+            if hasattr(self, "_interior"):
+                self._interior()
+        if hasattr(self, "_mesh") and not preclip:
+            self._mesh()
+        if self.bins:
+            self.bins[0].fill_(-1)
+            self.bins[1].fill_(-1)
+            self.bins[3].zero_()
+            self._index()
+            self._pair()
+        if preclip:
+            self._preapply()
+            self._prelift()
+        else:
+            self._apply()
+            self._relift()
+        for stage in self._islands:
+            stage()
 
     def preclip(self):
         if self.recovery is not None:
-            self.recovery.stage(4)
-        args = self.planes if self.prepass is not None else self.args
-        if args.planes or args.labels:
-            self.project(args)
+            self.recovery.recover()
+        if self.planes or self.bins:
+            self.project(self.prepass is not None)
 
     def advance(self, dat, reset):
         if self.prepass is None:
             if self.mesh:
                 dat.advance(reset)
             if self.recovery is not None:
-                self.recovery.stage(4)
-            self.project(self.args)
+                self.recovery.recover()
+            self.project()
             dat.advance(reset)
             return
         # Clip analytic planes before the first VT/EE query. If no pair
@@ -639,7 +593,7 @@ class GridLimits:
         dat.search_chord(reset)
 
         def limit_and_verify():
-            self.project(self.args)
+            self.project()
             dat.search_chord(reset)
             dat._refine()
 
@@ -656,14 +610,6 @@ class GridLimits:
             stage()
 
 
-class _Blade(ct.Structure):
-    _fields_ = native_fields(
-        (ct.c_int, "count fields"),
-        (ct.c_double * 6, "plane"),
-        (ct.c_void_p, "x labels side lookup report"),
-    )
-
-
 def cut_fields(m, p, normal):
     """Classify on device without publishing labels into a captured world."""
     # A single event allocation keeps the tentative labels alive through
@@ -674,18 +620,17 @@ def cut_fields(m, p, normal):
     side = scratch[n : 2 * n]
     lookup = scratch[2 * n : -1]
     report = scratch[-1:]
-    args = _Blade(
-        len(m.x),
-        m.fields,
-        (ct.c_double * 6)(*p, *normal),
-        m.x.data_ptr(),
-        labels.data_ptr(),
-        side.data_ptr(),
-        lookup.data_ptr(),
-        report.data_ptr(),
+    import cutlass
+
+    lookup.zero_()
+    fields = (
+        *(t.cute_flat for t in (m.x, labels, side, lookup, report)),
+        *map(cutlass.Float64, (*p, *normal)),
     )
-    call = _library().mpm_cut
-    call(ct.byref(args), ct.sizeof(args), gpu.current_stream().cuda_stream)
+    blocks = m.budget.workers(n)
+    kernel = programs().solver.mpm_transfer.cut
+    for stage, workers in enumerate((blocks, 1, blocks)):
+        gpu.BoundLaunch(kernel(stage), workers, *fields)()
     return int(report.item()), side, labels
 
 
@@ -695,7 +640,7 @@ def bind_mixed_dat(solver, model, record_stats):
     from enjade.contact.dat_rows import bind_admission
     from enjade.model.data import TransitionPhase
     from enjade.solver._hybrid_dat.bounded_admission import Admission, direct_passes
-    from enjade.solver._hybrid_dat.spatial import allocate_rows
+    from enjade.solver._hybrid_dat.spatial import allocate_rows, terminal_search
 
     m = model.mpm
     dat = solver.dat
@@ -708,13 +653,15 @@ def bind_mixed_dat(solver, model, record_stats):
     unit = gpu.empty(n)
     grid = LocalGridDAT(solver, model, lp, unit, packed=packed, groups=groups)
     solver.grid_limits.row_schedule = {
-        "row_grid": grid.args.workers,
-        "shared_relaxation": bool(grid.args.patch),
+        "row_grid": grid.workers,
+        "shared_relaxation": bool(grid.patch),
     }
     admission, solve_lp = bind_admission(
-        *lp, packed, unit, g.status, 8e-7 * model.units_per_meter, bind_program
+        *lp, packed, unit, g.status, 8e-7 * model.units_per_meter, bind_program,
+        budget=solver.contact.world_group[0].mesh_budget,
     )
-    header = dat._bind("header", (), dat.search_data.capacity, refresh=True)
+    grid.final_dat = terminal_search(dat)
+    terminal = grid.final_dat.search[False]
     publish = solver.transitions[TransitionPhase.ANCHOR_ACCEPT]
     # The grid preclip bounds every closing contribution independently.
     # A second scalar plane reduction over embedded samples targets an
@@ -730,7 +677,7 @@ def bind_mixed_dat(solver, model, record_stats):
     solver.local_grid_accept = (
         *prepare,
         *dat.search[False],
-        header,
+        terminal[-1],
         grid.intermediate,
         *publish,
     )
@@ -739,8 +686,7 @@ def bind_mixed_dat(solver, model, record_stats):
     stages = (
         *solver.before_outer,
         *prepare,
-        *dat.search[True],
-        header,
+        *terminal,
         grid.rows,
         solve_lp,
         grid.lift,

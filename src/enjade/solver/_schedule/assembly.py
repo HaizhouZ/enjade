@@ -24,6 +24,7 @@ def _parallel(left: Stages, right: Stages) -> Stages:
 
 def _contacts(solver, first, overlap):
     contact = solver.contact
+    publish: Stages
     if solver.dat.empty_refresh is not None and not contact.mesh_contacts:
         geometry, publish = (solver.dat.empty_refresh,), ()
     else:
@@ -45,10 +46,20 @@ def _responses(contact, first):
 
 
 def _matrix(assembly, parallel_body, responses, *, stable=False):
+    if assembly.data.is_mpm:
+        # Grid support and numeric rows consume the response corner masks.
+        # Complete the response before scanning the compact contact graph.
+        grid = assembly.solid_grid
+        rows = ((grid.contacts,) if grid.grid_only else
+                (grid.support, assembly.row_scan, assembly.call_columns,
+                 assembly.call_numeric, assembly.call_grid_contact))
+        planes = (assembly.call_plane_blocks,) if assembly.call_plane_blocks is not None else ()
+        return responses + rows + planes
     # Prefix uses contact counts. References need the response corner masks.
     prefix = () if stable else (assembly.call_prefix,)
     references = (assembly.call_columns, assembly.call_references) if assembly.dynamic_pattern and not stable else ()
-    stages = ()
+    pending: Stages
+    stages: Stages = ()
     if responses:
         stages = _parallel(prefix, responses)
         prefix = ()
@@ -62,7 +73,8 @@ def _matrix(assembly, parallel_body, responses, *, stable=False):
     stages += _parallel(pending, material)
 
     # Soft and rigid kernels own disjoint rows. Publish after both writers.
-    soft = rigid = ()
+    soft: Stages = ()
+    rigid: Stages = ()
     if assembly.data.soft:
         soft = (partial(assembly.call_contact, assembly.analytic_collision, assembly.initial_dt),)
     if assembly.data.bodies:
@@ -73,7 +85,7 @@ def _matrix(assembly, parallel_body, responses, *, stable=False):
 def _prepare(solver, contacts, parallel_body, overlap, *, reset_diagnostic=True):
     """Separate refresh work from loads that must run on every refinement."""
     geometry, index = contacts
-    initialize = (solver.pcg.initialize,)
+    initialize: Stages = (solver.pcg.initialize,)
     if not reset_diagnostic:
         pcg = solver.pcg
         initialize = () if pcg.residual_forwarding or pcg.history is None else (pcg.history.zero_,)
@@ -102,14 +114,15 @@ def _numeric(solver, serial_body, parallel_body, overlap, *, stable=False):
     if overlap and serial_body is None:
         return tuple(_matrix(assembly, parallel_body, (response,)) for response in responses)
 
-    before = after = ()
+    before: Stages = ()
+    after: Stages = ()
     if serial_body is not None:
         if solver.refinement is None:
             before = (serial_body.call_bulk,)
             if solver._mpm is not None:
                 before += (solver._mpm.compact_body_bulk,)
         after = (serial_body.initialize,)
-    after += (assembly,) if assembly.data.is_mpm else _matrix(assembly, parallel_body, (), stable=stable)
+    after += _matrix(assembly, parallel_body, (), stable=stable)
     return tuple(before + (response,) + after for response in responses)
 
 
@@ -120,10 +133,10 @@ class AssemblyPlan:
     parallel_prepare: bool
     overlap_bulk: bool
     first_differs: bool
-    capture_solve: Callable | None = None
+    capture_branches: tuple[gpu.Stream | None, Callable[[int], None], Stages] | None = None
 
     @classmethod
-    def bind(cls, solver, *, hybrid_dat, joint_dat):
+    def bind(cls, solver, *, hybrid_dat, joint_dat) -> "AssemblyPlan":
         body, contact, data = solver.body_transition, solver.contact, solver.assembly.data
         parallel = bool(
             hybrid_dat and joint_dat and solver.refinement is None
@@ -131,7 +144,7 @@ class AssemblyPlan:
             and body.body_dofs == 12 and len(body.data.chunks) and not data.is_mpm
             and (contact.search_pages.world.contact_schedule is not None or solver.dat.schedule.parallel)
         )
-        overlap = bool(contact.mesh_contacts and data.soft and not data.is_mpm)
+        overlap = bool(contact.mesh_contacts and data.soft and solver.assembly.world.mesh_budget.overlap_bulk)
         serial_body, parallel_body = (None, body) if parallel else (body, None)
         regular = _contacts(solver, 0, overlap)
         initial = _contacts(solver, 1, overlap)
@@ -174,20 +187,9 @@ class AssemblyPlan:
                 else:
                     calls[1 + first]()
 
-            def capture_solve(owner):
-                # Keep recovery under the same decision as assembly. Stable
-                # empty rows need no mesh force writeback after PCG.
-                def solve(index):
-                    calls[index]()
-                    owner.solve_direction()
-                    if index:
-                        _run(owner.contact_recovery.mesh_calls)
-
-                gpu.graph_switch(stream, choose.with_handle, tuple(partial(solve, i) for i in range(3)))
-
             return cls(refresh=((partial(dispatch, 0),), (partial(dispatch, 1),)),
                        numeric=((), ()), parallel_prepare=parallel, overlap_bulk=overlap,
-                       first_differs=False, capture_solve=capture_solve)
+                       first_differs=False, capture_branches=(stream, choose.with_handle, calls))
         return cls(
             refresh=(refresh, first_refresh),
             numeric=(loads + numeric, first_loads + first_numeric),

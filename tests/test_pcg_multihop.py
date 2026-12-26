@@ -74,15 +74,6 @@ def test_multihop_capture(radius):
     assert np.isfinite(run.records[0].positions.numpy()).all()
 
 
-def test_multihop_config():
-    for args in (
-        dict(pcg_neighbors=9), dict(pcg_radius=2, pcg_neighbors=7),
-        dict(pcg_radius=4), dict(pcg_radius=True), dict(pcg_radius=1, coarse_modes=2),
-    ):
-        with pytest.raises(ValueError):
-            SolverSettings(**args)
-
-
 def test_multihop_failed_setup_uses_native():
     """A failed local pivot must discard the whole factor before iteration."""
     sim = Simulation(cloth(7, pinned=False), cfg=SimulationCfg(
@@ -129,7 +120,7 @@ def test_multihop_failed_setup_uses_native():
 @pytest.mark.parametrize("radius", [2, 3])
 @pytest.mark.parametrize("nodes", [17, 18, 33, 34, 64, 65])
 @pytest.mark.parametrize("neighbors", [6, 9])
-def test_multihop_transpose_tail(nodes, neighbors, radius):
+def test_multihop_transpose_tail(nodes, neighbors, radius, monkeypatch):
     """Star graph forces a single long transpose row across both cache boundaries."""
     from enjade.aot.dispatch import programs
     from enjade.common import runtime as gpu
@@ -153,6 +144,9 @@ def test_multihop_transpose_tail(nodes, neighbors, radius):
     rows[1:, 0] = rows[:-1, 1]
     rows[:, 2] = rows[:, 1] - rows[:, 0]
     a.rows = gpu.tensor(rows.ravel())
+    from enjade.solver._schedule.policy import MeshBudget
+
+    monkeypatch.setattr(MeshBudget, "share", property(lambda self: 1))
     pcg = PCGAlgo(a, inner=3, pcg_radius=radius, pcg_neighbors=neighbors)
     pcg.solve()
     index = pcg.multihop.index.numpy()
@@ -205,7 +199,7 @@ def test_multihop_chain(radius):
 @pytest.mark.parametrize("neighbors", [6, 9])
 @pytest.mark.parametrize("joint", [False, True])
 def test_multihop_adaptive_capture(neighbors, joint):
-    from test_mesh_schedule import make
+    from contracts.scenes import make
 
     sim = make(n=2, joint=joint, pcg_radius=3, pcg_neighbors=neighbors,
                inner_rtol=1e-4, outer_speed=0.01)

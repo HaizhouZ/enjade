@@ -1,11 +1,17 @@
 """Mixed-mode cohesive interfaces between conforming FEM shell layers."""
+from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
+from typing_extensions import disjoint_base
 
 from enjade.common import runtime as gpu
 from enjade.model.surface_pairs import SurfacePairs
+
+if TYPE_CHECKING:
+    from enjade.solver.world import World
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -37,11 +43,7 @@ class CohesiveLaw:
         return np.where(peak >= end, 1.0, np.clip(softening, 0.0, 1.0))
 
     def transfer(self, peak, weights):
-        """Interpolate damage in material space, then invert the bilinear law.
-
-        Linear peak interpolation would overestimate damage on the softening
-        branch. Keep peak itself in the undamaged and fully detached regions.
-        """
+        """Transfer damage in material coordinates, preserving fully detached faces."""
         start, end = self.thresholds
         trial = np.einsum("tij,tj->ti", weights, peak)
         old = self.damage(peak)
@@ -53,6 +55,7 @@ class CohesiveLaw:
         return np.where((damage <= 0) | (weights.max(-1) == 1), trial, result)
 
 
+@disjoint_base
 class BondedSheets:
     """Conforming shell plies with irreversible interfacial debonding.
 
@@ -61,6 +64,9 @@ class BondedSheets:
     Interface tractions are explicit at the last accepted state. Resolve
     sqrt(areal density / interface stiffness) in time.
     """
+
+    bound: World[gpu.Tensor] | None
+    _peak: gpu.Tensor | np.ndarray
 
     def __init__(
         self, material, vertices, faces, *, direction=None, gap, law, **kwargs
@@ -147,7 +153,31 @@ class BondedSheets:
             raise ValueError("Invalid cohesive triangle")
         return e, cross / length[:, None], length
 
+    @classmethod
+    def from_model(cls, model, count, law):
+        """Restore an interface defined on the current mesh, including split faces."""
+        self = cls.__new__(cls)
+        self.model, self.layers, self.law = model, count, law
+        self.bound = None
+        self._layout = model.surface_pairs
+        cells = gpu.host_array(model.data.tri_indices)
+        self._pairs = cells[self._layout.faces]
+        span = model.material_slice("fem")
+        self._size = span.stop - span.start
+        self.n, self.tri = self._size // count, cells[:len(cells) // count]
+        reference = model.fem_reference
+        if reference is None:
+            reference = gpu.host_array(model.rest[span], np.float64)
+        self._reference = reference[self._pairs - span.start].astype(float)
+        if self._layout.shape is not None:
+            self._reference = self._layout.shape @ self._reference
+        self._set_geometry(self._reference)
+        self.peak = np.zeros((len(self._pairs), 3))
+        return self
+
     def _initialize(self, count, law):
+        if type(law) is not CohesiveLaw:
+            raise TypeError("Expected CohesiveLaw")
         self.law = law
         self.layers = count
         self.n = len(self.model.rest) // count
@@ -167,6 +197,31 @@ class BondedSheets:
             raise ValueError(
                 "Order layers along the face normal with sufficient separation"
             )
+
+    @property
+    def peak(self):
+        """Read accepted damage history on demand, once per published frame."""
+        if isinstance(self._peak, gpu.Tensor):
+            assert self.bound is not None
+            self.bound._access.acquire()
+            self._peak = self._peak.numpy()
+        if self.bound is not None and self.bound.bonds is self:
+            assert isinstance(self._peak, np.ndarray)
+            self._peak.flags.writeable = False
+        return self._peak
+
+    @peak.setter
+    def peak(self, values):
+        if self.bound is not None and self.bound.bonds is self:
+            values = np.asarray(values, dtype=np.float64)
+            if (values.shape != self._device.peak.shape or not np.isfinite(values).all()
+                    or np.any(values < 0)):
+                raise ValueError("Invalid peak separation history")
+            self.bound._access.acquire()
+            self._device.peak.copy_(np.ascontiguousarray(values))
+            self._peak = self._device.peak
+        else:
+            self._peak = values
 
     def _set_geometry(self, reference):
         a, b = reference.transpose(1, 0, 2, 3)
@@ -202,70 +257,35 @@ class BondedSheets:
             self._set_geometry(reference)
             self._reference = reference
             self._layout = layout
-            self.peak = peak
+            self._peak = peak
         self._pairs = pairs
 
-    def _state(self, positions, history=None):
-        q = np.asarray(positions, float)
-        if q.shape != (self._size, 3):
-            raise ValueError("Expected one position per material vertex")
-        if not np.isfinite(q).all():
-            raise ValueError("Nonfinite cohesive positions")
-        # Two detached faces may rotate independently until their mean
-        # triangle collapses. They no longer have a shared material frame.
-        if history is None:
-            history = self.peak
-        active = np.any(self.law.damage(history) < 1, axis=1)
-        vertices = q[self._pairs[active]]
-        if self._layout.shape is not None:
-            vertices = self._layout.shape[active] @ vertices
-        a, b = vertices.transpose(1, 0, 2, 3)
-        edges, n, L = self._geometry(0.5 * (a + b))
-        r = (
-            b
-            - a
-            - self._tangent[active] @ edges
-            - self._height[active, :, None] * n[:, None]
-        )
-        opening = np.einsum("tij,tj->ti", r, n)
-        effective = r - np.minimum(opening, 0)[:, :, None] * n[:, None]
-        peak = history.copy()
-        peak[active] = np.maximum(history[active], np.linalg.norm(effective, axis=-1))
-        return r, edges, n, L, active, peak
-
     def response(self, positions):
-        r, edges, n, L, active, peak = self._state(positions)
-        intact = 1 - self.law.damage(peak[active])
-        scale = self.law.stiffness * self.area[active, None] / 3
-        traction = (scale * intact)[:, :, None] * r
-        # Differentiate both the convected tangential offset and the moving
-        # unit normal. Splitting this gradient over the two plies preserves
-        # virtual work, including the torque from a sheared connector.
-        grad = -np.einsum("ti,tij->tj", self._height[active], traction)
-        g = (grad - n * (n * grad).sum(1)[:, None]) / L[:, None]
-        u, v = -(self._tangent[active].transpose(0, 2, 1) @ traction).transpose(1, 0, 2)
-        u += np.cross(edges[:, 1], g)
-        v += np.cross(g, edges[:, 0])
-        bend = -0.5 * np.stack([-u - v, u, v], axis=1)
-        force = np.zeros((self._size, 3))
-        values = np.stack((traction + bend, -traction + bend), axis=1)
-        if self._layout.shape is not None:
-            values = self._layout.shape[active].swapaxes(-1, -2) @ values
-        np.add.at(force, self._pairs[active], values)
-        return force, peak
+        """Query trial forces and damage on CUDA without committing the step."""
+        from enjade.solver.cohesion import Interface
+
+        x = gpu.tensor(positions, dtype="float64")
+        load = gpu.zeros_like(x)
+        device = Interface(self)
+        device.evaluate(self.law, x, load)
+        return load.numpy(), device.peak.numpy()
 
     def _bind(self, system):
         from enjade.model.fem_cut import mesh_region
         from enjade.solver.runtime import Simulation
+        from enjade.solver.world import World
 
-        rod = None if isinstance(system, Simulation) else system
-        sim = rod.simulation if rod is not None else system
-        if sim is None or len(sim.worlds) != 1 or sim.device_run is not None:
-            raise ValueError("Bind one host-stepped world with the bonded shell")
-        w = sim.worlds[0]
+        if isinstance(system, World):
+            w, rod = system, system.rod
+        else:
+            rod = None if isinstance(system, Simulation) else system
+            sim = rod.simulation if rod is not None else system
+            if sim is None or sim.device_run is not None:
+                raise ValueError("Bind a host-stepped world with the bonded shell")
+            w = rod.world if rod is not None else sim.world
         w._access.acquire()
         if self.bound is not w:
-            region = mesh_region(w, rod)
+            region = mesh_region(w)
             span = w._command_span("fem")
             cells = region.cells - region.first
             ref = region.model.fem_reference
@@ -274,8 +294,10 @@ class BondedSheets:
             self._remap(region.model.surface_pairs, cells, ref)
             self._size = span.stop - span.start
             self._previous = gpu.empty((self._size, 3))
-            self._device = None
+            from enjade.solver.cohesion import Interface
+
             self.bound = w
+            self._device = Interface(self)
         return w, rod
 
     def _stage_topology(self, owner):
@@ -292,48 +314,21 @@ class BondedSheets:
         """
         self._bind(sim)
 
-    def step(self, sim, external=0.0, *, backend=None):
-        """Advance one step with explicit forces on the independent FEM span.
+    def step(self, sim, external=0.0):
+        """Advance a separately constructed solid with external interface loads."""
+        from enjade.solver._schedule.materials import advance
 
-        The built-in law uses CUDA. Pass backend="cpu" for the NumPy
-        reference. Custom laws use the reference implementation.
-        """
-        w, rod = self._bind(sim)
-        if backend is None:
-            backend = "cuda" if type(self.law) is CohesiveLaw else "cpu"
-        if backend == "cuda":
-            if type(self.law) is not CohesiveLaw:
-                raise ValueError("Custom interface laws require the CPU evaluator")
-            from enjade.solver.cohesion import Interface
-
-            if self._device is None:
-                self._device = Interface(self)
-            device = self._device
-
-            def assemble(x, load, trial):
-                if load is not None:
-                    device.peak.copy_(self.peak)
-                device.evaluate(self.law, x, load, external)
-                if load is None:
-                    return device.peak.numpy()
-        elif backend == "cpu":
-            def assemble(x, load, trial):
-                if load is None:
-                    return self._state(x.numpy(), trial)[-1]
-                force, trial = self.response(x.numpy())
-                total = load.numpy() + force + np.broadcast_to(external, force.shape)
-                if not np.isfinite(total).all():
-                    raise ValueError("Nonfinite cohesive load")
-                load.copy_(total)
-                return trial
-        else:
-            raise ValueError("Expected cuda or cpu interface backend")
-        self.peak = w._advance_fem(sim, rod, self._previous, assemble)
+        _, rod = self._bind(sim)
+        owner = rod.simulation if rod is not None else sim
+        if owner.bonds is self:
+            raise RuntimeError("Use Simulation.set_forces and Simulation.step for a bound interface")
+        advance(owner, rod=rod, bonds=self, external=external)
 
     def reset(self, sim):
+        from enjade.solver._schedule.materials import reset
+
         _, rod = self._bind(sim)
-        if rod is not None:
-            rod.reset()
-        else:
-            sim.reset([0])
-        self.peak.fill(0.0)
+        owner = rod.simulation if rod is not None else sim
+        if owner.bonds is self:
+            return owner.reset()
+        reset(owner, rod=rod, bonds=self)

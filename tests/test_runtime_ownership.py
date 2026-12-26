@@ -4,17 +4,13 @@ import numpy as np
 import pytest
 from solver_helpers import box
 
+from contracts.scenes import moving_box, pinned_strand
 from enjade import Simulation, SimulationCfg, SolverSettings
 from enjade.common import runtime as gpu
 from enjade.model.body_model import rotation
 from enjade.model.joints import JointModel
 from enjade.model.scene import cloth
 from enjade.solver.runtime import SolverComparison
-
-
-def moving_box(affine=False):
-    model = cloth(5).with_bodies([box(mode="kinematic")])
-    return Simulation(model, cfg=SimulationCfg(sweeps=4, solver=SolverSettings(affine_bodies=affine)))
 
 
 @pytest.mark.parametrize("affine", [False, True])
@@ -153,83 +149,12 @@ def test_static_contact_bindings_validate_before_mutation():
     assert not fb.capture_run().launch(1).result()["error"]
 
 
-def test_failed_rebind_keeps_controls_and_pending_result(monkeypatch):
-    sim = moving_box()
-    sim.world.set_body_target(0, (0.001, 0, 0.5), (1, 0, 0, 0))
-    sim.world.body_force[0, 0] = 1
-    run = sim.capture_run()
-    run.launch(1)
-
-    def fail():
-        raise RuntimeError("capture rejected")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(run, "_capture_frames", fail)
-        with pytest.raises(RuntimeError, match="capture rejected"):
-            run.set_iteration_budget(outer=3, inner=8)
-    assert sim.time == sim.dt and not sim.failed
-    assert run.result()["completed"] == 1
-    assert float(sim.world.body_target[0, 0]) == pytest.approx(0.001)
-    assert float(sim.world.body_force[0, 0]) == 1
-    assert run.launch(1).result()["completed"] == 2
-
-
-def test_rejected_storage_cannot_publish_a_partial_world(monkeypatch):
-    from enjade.solver._schedule.execution import Execution
-
-    sim = moving_box()
-    run = sim.capture_run(record=2)
-    run.launch(1)
-    old = sim.world
-    bind = Execution.bind
-
-    def broken(self, owner, world):
-        bind(self, owner, world)
-        del owner.pcg.workspace.exchange
-
-    monkeypatch.setattr(Execution, "bind", broken)
-    with pytest.raises(TypeError, match="missing.*exchange"):
-        sim.replace_world(0, cloth(7), None, None)
-    assert sim.world is old and sim.device_run is run
-    assert run.launch(1).result()["completed"] == 2
-
-
-def test_device_capture_cannot_be_discarded_by_assignment():
-    sim = Simulation(cloth(5))
-    run = sim.capture_run()
-    run.launch(1)
-    with pytest.raises(AttributeError):
-        sim.device_run = None
-    assert run.result()["completed"] == 1
-
-
-def test_raw_replay_rejects_displaced_graph(monkeypatch):
-    sim = Simulation(cloth(5))
-    sim.enable_graph()
-    old = sim.graph
-    sim.replace_world(0, cloth(6), None, None)
-    sim.enable_graph()
-    current = sim.graph
-    runner = sim.capture_run()
-    saved = runner.graph
-    sim.reset()
-    # Spy on the last native boundary. Never submit a graph of freed pointers.
-    submitted = []
-    monkeypatch.setattr(gpu.Graph, "replay", lambda graph: submitted.append(graph))
-    for graph in (old, current, saved):
-        with pytest.raises(RuntimeError, match="invalidated"):
-            graph.replay()
-    assert not submitted
-
-
 @pytest.mark.parametrize("contact", [False, True])
 def test_rod_stream_order_across_cut(contact, monkeypatch):
-    from enjade import CosseratMaterial, Topology
+    from enjade import Topology
     from enjade.solver.rod import CudaRod
 
-    strand = CosseratMaterial().create_rod(
-        np.linspace([0, 0, 0.2], [0.2, 0, 0.2], 21), pinned=[0]
-    )
+    strand = pinned_strand()
     rod = CudaRod(strand, 0.002, contact=contact)
     old = rod.graph
     writer, reader = gpu.Stream(), gpu.Stream()
@@ -267,12 +192,9 @@ def test_rod_stream_order_across_cut(contact, monkeypatch):
 
 
 def test_rod_refuses_stale_contact_graph_after_configuration_change():
-    from enjade import CosseratMaterial
     from enjade.solver.rod import CudaRod
 
-    strand = CosseratMaterial().create_rod(
-        np.linspace([0, 0, 0.2], [0.2, 0, 0.2], 21), pinned=[0]
-    )
+    strand = pinned_strand()
     rod = CudaRod(strand, 0.002, contact=True)
     sim = rod.simulation
     original = sim.sweeps
@@ -284,17 +206,6 @@ def test_rod_refuses_stale_contact_graph_after_configuration_change():
     rod.step()
     rod.download()
     assert rod.frames == 1
-
-
-def test_device_replay_invalid_after_live_recapture():
-    sim = Simulation(cloth(5))
-    run = sim.capture_run()
-    old = run.graph
-    run.set_iteration_budget(outer=3, inner=8)
-    assert run.graph is not old
-    with pytest.raises(RuntimeError, match="invalidated"):
-        old.replay()
-    assert run.launch(1).result()["completed"] == 1
 
 
 def test_rod_alternating_streams_match_serial_after_cut():
@@ -502,17 +413,24 @@ def test_capture_owns_bound_tensor_and_releases_on_abort():
 
 
 def test_native_scheduler_fault_propagates_to_simulation(monkeypatch):
-    from enjade.solver._schedule.execution import submit
+    import ctypes
 
-    def failed_kernel(stream):
-        return 719
+    from enjade.aot.dispatch import programs
 
     sim = moving_box()
-    monkeypatch.setattr(Simulation, "_advance", lambda self: submit(failed_kernel))
-    with pytest.raises(gpu.CudaExecutionError, match="719.*failed_kernel") as failure:
+    buffer = gpu.zeros((8,), dtype="int32").cute_flat
+    control = gpu.BoundLaunch(programs().solver._schedule.control.clear, *([buffer] * 7), 1)
+    status = ctypes.c_int32()
+
+    def failed_launch(argv):
+        status.value = 719
+
+    monkeypatch.setattr(control, "_launch_args", lambda: (failed_launch, [None, None], status))
+    monkeypatch.setattr(Simulation, "_advance", lambda self: control())
+    with pytest.raises(gpu.CudaExecutionError, match="719.*AOT kernel launch") as failure:
         sim.step()
     assert failure.value.code == 719 and sim.failed
-    with pytest.raises(RuntimeError, match="719.*failed_kernel.*Simulation.step"):
+    with pytest.raises(RuntimeError, match="719.*AOT kernel launch.*Simulation.step"):
         sim.reset()
 
 

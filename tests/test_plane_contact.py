@@ -107,7 +107,7 @@ def _check_plane_blocks(form):
     rhs = gpu.zeros(3 * nodes)
     diagnostic = gpu.zeros((1, 1), dtype="int32")
     args = [a.as_cute() for a in (*inputs, coefficients, inverse, rhs, diagnostic)]
-    programs().model.mpm_solver.plane_blocks(*args, count, cuda.CUstream(gpu.current_stream().cuda_stream))
+    programs().model.mpm_solver.plane_blocks(*args, count, 1, cuda.CUstream(gpu.current_stream().cuda_stream))
     np.testing.assert_array_equal(diagnostic.numpy(), 0)
 
     frame = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0.0]])

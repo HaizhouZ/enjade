@@ -8,7 +8,7 @@ from cutlass.utils import SmemAllocator
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
-from enjade.solver.pcg import _grid_sync
+from enjade.common.grid_sync import _grid_sync
 from enjade.aot.backend import set_conditional
 from enjade.contact.views import block_any, shared_arrays, grid_stride
 from enjade.contact.dat_joint import column as endpoint_column
@@ -2987,8 +2987,8 @@ def price_grid(q, w, c, x, mapping, masks, backing, cache, blocks: cutlass.Int32
 
 
 @cute.jit
-def certify_and_publish(q, w, x, soft, status, stats, tolerance, stream):
+def certify_and_publish(q, w, x, soft, status, stats, tolerance, workers, stream):
     block = [Width, 1, 1]
-    certify(q, w, x, status, tolerance).launch(grid=[32, 1, 1], block=block, stream=stream)
+    certify(q, w, x, status, tolerance).launch(grid=[min(32, workers), 1, 1], block=block, stream=stream)
     publish(q, w, x, soft, status, stats).launch(
-        grid=[cute.ceil_div(q.points + 9, Width), 1, 1], block=block, stream=stream)
+        grid=[min(workers, cute.ceil_div(q.points + 9, Width)), 1, 1], block=block, stream=stream)

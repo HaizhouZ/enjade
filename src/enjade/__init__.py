@@ -19,6 +19,9 @@ if TYPE_CHECKING:
         ClothGridCfg as ClothGridCfg,
         PlaneCfg as PlaneCfg,
         SceneCfg as SceneCfg,
+        RodCfg as RodCfg,
+        MPMCfg as MPMCfg,
+        STFLIPCfg as STFLIPCfg,
         TriangleMeshCfg as TriangleMeshCfg,
         URDFCfg as URDFCfg,
     )
@@ -36,6 +39,7 @@ if TYPE_CHECKING:
         tetrahedron as tetrahedron,
     )
     from .model.topology import Topology as Topology
+    from .solver.stflip import STFLIPSettings as STFLIPSettings
     from .solver.rod import CudaRod as CudaRod
     from .solver.runtime import (
         Simulation as Simulation,
@@ -43,10 +47,9 @@ if TYPE_CHECKING:
         SolverSettings as SolverSettings,
         World as World,
     )
-    from .solver.solids import SolidSystem as SolidSystem
 
 _modules = {
-    "SolidSystem": ".solver.solids",
+    "STFLIPSettings": ".solver.stflip",
     "CudaRod": ".solver.rod",
     **dict.fromkeys(
         ("MPMAlgo", "MPMSettings", "MPMMaterial", "MPMSand", "MPMSnow", "MPMClay"),
@@ -66,7 +69,7 @@ _modules = {
             "ClothCfg",
             "ClothGridCfg",
             "PlaneCfg",
-            "SceneCfg",
+            "SceneCfg", "RodCfg", "MPMCfg", "STFLIPCfg",
             "TriangleMeshCfg",
             "URDFCfg",
         ),

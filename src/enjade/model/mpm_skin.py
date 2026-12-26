@@ -176,6 +176,32 @@ def _coarsen_skin(points, triangles, labels, radius, edited, loaded):
     return points[ids], inverse.reshape(live.shape), labels[ids], ids
 
 
+def material_neighbors(m, points, width=16):
+    """Bind each skin point to its own velocity field. -1 ends a short row."""
+    from scipy.spatial import cKDTree
+
+    x = m.x.numpy()
+    width = min(width, len(x))
+    if m.skin_labels is None:
+        if m.fragment_count > 1:
+            raise ValueError("Missing MPM skin ownership")
+        ids = cKDTree(x).query(points, k=width)[1]
+        return np.asarray(ids, np.int32).reshape(len(points), width)
+
+    fields = m.labels.numpy()
+    skin = m.skin_labels.numpy()
+    ids = np.full((len(points), width), -1, np.int32)
+    for field in np.unique(skin):
+        particles = np.flatnonzero(fields == field)
+        if not len(particles):
+            raise ValueError("MPM skin field has no material particles")
+        rows = np.flatnonzero(skin == field)
+        k = min(width, len(particles))
+        local = cKDTree(x[particles]).query(points[rows], k=k)[1]
+        ids[rows, :k] = particles[local].reshape(len(rows), k)
+    return ids
+
+
 def skin_mesh(model):
     """Read the particle-owned prefix of a mixed surface in local indices."""
     m = model.mpm

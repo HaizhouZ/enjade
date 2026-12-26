@@ -81,6 +81,7 @@ The terminal spatial LP uses the expanded columns. After either pass
 recompute sample motion from accepted nodal motion. Samples never
 receive an independent truncation.
 
-**Implementation.** See `model/mpm_solver.py` for embedding, `solver/mpm_grid.cu`
-for the grid operator and `model/mpm_step.py` for coupling. Numerical
+**Implementation.** See `model/mpm_solver.py` for embedding, `solver/mpm_assembly.py`
+for assembly, `solver/grid_product.py` for the matrix-free product and
+`model/mpm_step.py` for coupling. Numerical
 checks are in `tests/test_mpm_stable.py` and `tests/test_mpm_coupling.py`.

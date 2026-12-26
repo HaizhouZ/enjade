@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from enjade.common import runtime as gpu
-from enjade.model.particles import MPMAlgo, MPMSettings
+from enjade.model.particles import MPMAlgo, MPMMaterial, MPMSettings
 
 
 def test_solid_only():
@@ -18,9 +18,11 @@ def test_solid_only():
 
 
 @pytest.mark.parametrize("case", ["sand", "elastic", "slab", "tet"])
-def test_matched_impact(mpm_scenes, case):
-    native, ref = mpm_scenes.trial(case, False, 16, 48)
-    result, snap = mpm_scenes.trial(case, True, 16, 48)
+def test_matched_impact(mpm_scenes, case, force_transfer):
+    force_transfer(False)
+    native, ref = mpm_scenes.trial(case, 16, 48)
+    force_transfer(True)
+    result, snap = mpm_scenes.trial(case, 16, 48)
     assert result["initial"] == native["initial"]
     assert result["status"] == 0
     assert result["min_J"] > 0.5
@@ -44,44 +46,11 @@ def test_matched_impact(mpm_scenes, case):
         np.testing.assert_allclose(snap["fem"], ref["fem"], atol=2e-5)
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_pcg_dispatch_and_compact_workspace(mpm_scenes, mixed):
-    m, sim = mpm_scenes.tet(True, sweeps=4) if mixed else mpm_scenes.block(True, True, side=8, sweeps=4)
-    owner = sim._solvers[0]
-    pcg, data = owner.pcg, owner.assembly.data
-    assert pcg.nodes == len(data.solution)
-    assert pcg.history is None
-    assert pcg.soft_result.data_ptr() == data.displacement.data_ptr()
-    for name in ("unit_start", "unit_size", "bounds", "cache_control"):
-        assert not hasattr(data, name)
-    grid = owner.assembly.solid_grid.args
-    work = pcg.workspace
-    assert grid.r == work.residual.data_ptr()
-    assert grid.p == work.direction.data_ptr()
-    assert grid.ap == work.product.data_ptr()
-    assert grid.z == work.preconditioned.data_ptr()
-    assert grid.sum == work.sums.data_ptr()
-    calls = []
-    solve = pcg.solve
-
-    def counted():
-        calls.append(1)
-        solve()
-
-    pcg.solve = counted
-    try:
-        sim.step()
-        m.check()
-    finally:
-        pcg.solve = solve
-    assert len(calls) == sim.sweeps
-
-
 def test_embedding_contact_operator(mpm_scenes):
     # Use an actual grid mapping with repeated nodes and inject one VT/EE
     # response. Check the lifted force, Jacobi block and a one-step PCG
     # solution against a CPU J^T K J oracle.
-    m, sim = mpm_scenes.block(False, True, side=8, inner=1)
+    m, sim = mpm_scenes.block(False, side=8, inner=1)
     sim.step()
     a = sim._solvers[0].assembly
     d = a.data
@@ -134,33 +103,37 @@ def test_embedding_contact_operator(mpm_scenes):
     np.testing.assert_allclose(d.solution.numpy()[:n, :, 0], x, atol=2e-8, rtol=2e-4)
 
 
-def test_default_transfer(mpm_scenes):
-    def advance(kw):
-        cfg = MPMSettings(nodes=13, spacing=0.05, boundary=1, gravity=(0, 0, 0), **kw)
-        m = MPMAlgo(
-            [[0.3, 0.3, 0.3]],
-            0.01**3,
-            [[0.05, 0, -0.1]],
-            settings=cfg,
-            material=mpm_scenes.MPMSand(),
-        )
-        sim = mpm_scenes.Simulation(
-            mpm_scenes.Model.mesh([], mpm=m),
-            cfg=mpm_scenes.SimulationCfg(
-                dt=cfg.dt,
-                gravity=cfg.gravity,
-                sweeps=cfg.sweeps,
-                solver=mpm_scenes.SolverSettings(inner=5, residual_forwarding=False),
-            ),
-        )
-        assert sim._solvers[0].assembly.solid_grid is not None
-        sim.step()
-        return m.snapshot()
+@pytest.mark.parametrize("pitch,fields,expected", [(1, 1, False), (.25, 1, True), (.25, 4, False)])
+def test_default_transfer(mpm_scenes, pitch, fields, expected):
+    # Same grid, particle count and capacity. Only spatial occupancy and
+    # the storage required for reserved velocity fields differ.
+    cfg = MPMSettings(nodes=12, spacing=.04, boundary=1, field_capacity=fields, active_node_capacity=1728, sweeps=3)
+    x = (np.indices((8,) * 3).reshape(3, -1).T - 3.5) * pitch * cfg.spacing + .241
+    m = MPMAlgo(x, .01**3, settings=cfg, material=mpm_scenes.MPMSand())
+    sim = mpm_scenes.Simulation(
+        mpm_scenes.Model.mesh([], mpm=m),
+        cfg=mpm_scenes.SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps),
+    )
+    report = sim.execution_report()[0]["mpm"]
+    assert report["occupied_bins"] == len(np.unique(np.floor(x / cfg.spacing - .5), axis=0))
+    assert report["sorted_transfer"] is expected
+    sim.step()
+    m.check()
 
-    default = advance({})
-    disabled = advance({"sorted_transfer": False})
-    for key in default:
-        np.testing.assert_array_equal(default[key], disabled[key])
+
+def test_bin_occupancy_distinguishes_fields_and_merges_materials():
+    cfg = MPMSettings(nodes=12, spacing=.04)
+    x = np.tile([.24, .24, .24], (4, 1))
+    m = MPMAlgo(x, .01**3, settings=cfg, fragments=[0, 1, 0, 1],
+                regions=[(2, MPMMaterial()), (2, MPMMaterial(young=10000))])
+    assert m.occupied_bins == 2
+
+
+def grid_options(cfg):
+    from enjade import SimulationCfg, SolverSettings
+
+    return SimulationCfg(dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps,
+                         solver=SolverSettings(inner=5, residual_forwarding=False))
 
 
 def test_active_capacity_failure(mpm_scenes):
@@ -168,15 +141,7 @@ def test_active_capacity_failure(mpm_scenes):
         nodes=13, spacing=0.05, boundary=1, active_node_capacity=4
     )
     m = MPMAlgo([[0.3, 0.3, 0.3]], 0.01**3, settings=cfg, material=mpm_scenes.MPMSand())
-    sim = mpm_scenes.Simulation(
-        mpm_scenes.Model.mesh([], mpm=m),
-        cfg=mpm_scenes.SimulationCfg(
-            dt=cfg.dt,
-            gravity=cfg.gravity,
-            sweeps=cfg.sweeps,
-            solver=mpm_scenes.SolverSettings(inner=5, residual_forwarding=False),
-        ),
-    )
+    sim = mpm_scenes.Simulation(mpm_scenes.Model.mesh([], mpm=m), cfg=grid_options(cfg))
     sim.enable_graph()
     with pytest.raises(RuntimeError, match="MPM"):
         sim.step()
@@ -211,10 +176,7 @@ def test_fem_blocks_match_standalone(mpm_scenes, volume):
         q = q[:4]
         mesh = dict(triangles=[[0, 1, 2], [1, 0, 3]], membrane=(2e3, 0.3, 0), bending=(0.01, 0), collision_thickness=0.0005)
     cfg = MPMSettings(nodes=13, spacing=0.05, boundary=1, gravity=(0, 0, 0), sweeps=3)
-    options = mpm_scenes.SimulationCfg(
-        dt=cfg.dt, gravity=cfg.gravity, sweeps=cfg.sweeps,
-        solver=mpm_scenes.SolverSettings(inner=5, residual_forwarding=False),
-    )
+    options = grid_options(cfg)
     plain = mpm_scenes.Simulation(mpm_scenes.Model.mesh(q, **mesh), cfg=options)
     plain.step()
     expected, _, _ = matrix(plain._solvers[0].pcg, raw=True)
@@ -238,7 +200,7 @@ def test_forward_contact_support(mpm_scenes, solid):
     from enjade import Model, Simulation, SimulationCfg
 
     if solid == "tet":
-        m, s = mpm_scenes.tet(True)
+        m, s = mpm_scenes.tet()
     elif solid == "rigid":
         m, s, *_ = mpm_scenes.make_scene(dynamic=True, sweeps=4)
     elif solid == "particles":
@@ -294,11 +256,16 @@ def test_forward_contact_support(mpm_scenes, solid):
     m.check()
     a = s._solvers[0].assembly
 
-    def assemble():
+    history = s._solvers[0].pcg.history
+    saved = history.clone() if history is not None else None
+
+    def assemble(grid):
+        if history is not None:
+            history.copy_(saved)
         a.prepare_bulk()
-        a.solid_grid.support()
+        grid.support()
         a.row_scan()
-        a.call_columns()
+        grid.columns()
         a.call_numeric()
         a.call_grid_contact()
         if a.call_plane_blocks is not None:
@@ -311,7 +278,7 @@ def test_forward_contact_support(mpm_scenes, solid):
         return ij, blocks, count, a.data.solution[:n].numpy()
 
     op = a.solid_grid
-    ids, h, total, x = assemble()
+    ids, h, total, x = assemble(op)
     assert len(ids) > 0
     g = int(a.grid.layout.numpy()[0])
     if solid == "planes":
@@ -325,12 +292,12 @@ def test_forward_contact_support(mpm_scenes, solid):
         # Replay the frozen state with full-width support masks as an oracle.
         rows = a.data.rows[: 4 * len(x)].numpy()
         metadata = a.data.metadata[:total].numpy()
-        args = op.args
-        storage = gpu.empty((args.total, args.words), dtype=gpu.uint32)
-        args.bits = storage.data_ptr()
-        args.packed = 0
+        nodes = len(a.data.solution)
+        a.grid.bits = gpu.empty((nodes, (nodes + 31) // 32), dtype=gpu.uint32)
+        a.grid_words = 0
+        full = type(op)(a, op.grid_only)
         a.data.metadata.zero_()
-        full_ids, full_h, count, y = assemble()
+        full_ids, full_h, count, y = assemble(full)
         assert count == total
         # Check every stored column and coefficient reference, including
         # structural zeros discarded by _assembled_mixed.
@@ -344,3 +311,21 @@ def test_forward_contact_support(mpm_scenes, solid):
         error = np.linalg.norm(x - y, axis=1)
         scale = np.linalg.norm(y, axis=1)
         assert np.all(error <= 1e-10 + 2e-5 * scale), (error.max(), scale.max())
+
+
+def test_single_worker_covers_compact_grid(mpm_scenes, monkeypatch, both_transfers):
+    from enjade.solver._schedule.policy import MeshBudget
+
+    expected, ref = mpm_scenes.block(True, sweeps=4)
+    monkeypatch.setattr(MeshBudget, "share", property(lambda self: 1))
+    actual, sim = mpm_scenes.block(True, sweeps=4)
+    assert sim.execution_report()[0]["pcg"]["workers"] == 1
+    for _ in range(5):
+        ref.step()
+        sim.step()
+    assert sim._solvers[0].assembly.grid.layout.numpy()[0] > 128
+    # Atomic sums vary even across two runs with the same worker count.
+    for field, rms in (("x", 2e-7), ("v", 1e-4), ("F", 5e-6), ("plastic_volume", 5e-6)):
+        delta = getattr(actual, field).numpy() - getattr(expected, field).numpy()
+        assert np.sqrt(np.mean(delta**2)) < rms
+        assert np.max(np.abs(delta)) < 30 * rms

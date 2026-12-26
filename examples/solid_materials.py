@@ -45,7 +45,7 @@ def rope(path):
     x = np.linspace([-0.18, 0, 0.20], [0.18, 0, 0.20], 37)
     mat = CosseratMaterial(radius=0.0045, young=1.2e6, shear=4.5e5)
     rod = mat.create_rod(x, pinned=[])
-    system = CudaRod(rod, dt, iterations=8, contact=True, ground=True)
+    system = CudaRod(rod, dt, sweeps=8, contact=True, ground=True)
     frames = {"q": [], "R": [], "split": [], "peak": [], "force": []}
     fail = -1
     limit = 0.085
@@ -299,7 +299,7 @@ def rods(path, name):
         s = CudaRod(r, dt, mesh=shell)
     else:
         r = CosseratRod(np.linspace([0, 0, 0.035], [0.2, 0, 0.035], 11))
-        s = CudaRod(r, dt, ground=True, iterations=8)
+        s = CudaRod(r, dt, ground=True, sweeps=8)
     frames = {"q": [], "R": [], "theta": [], "floor": []}
     for t in range({"twist": 48, "cross": 25, "plate": 30, "drop": 60}[name] + 1):
         if t:

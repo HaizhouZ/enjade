@@ -94,19 +94,19 @@ after several edits without advancing time.
 ## Numerical scope
 
 Initial plies must have matching connectivity and compatible winding.
-The built-in law evaluates the explicit traction on CUDA. Each patch
-writes its six vertex contributions separately in FP64. A stable ordering
+The CuTe DSL kernels in `solver/cohesive.py` evaluate the explicit
+traction and gather forces in separate passes. Each patch writes its
+six vertex contributions separately in FP64. A stable ordering
 of these contributions by vertex gives a fixed reduction order. The result
 is added to the external command before conversion to the solver's FP32
 force array. The original command is restored after the step. The accepted
 peak separation is computed on CUDA and copied to the host for inspection
 and remeshing. This does not ensure that the iterative solver, contacts or
-the complete trajectory are deterministic. Custom laws use NumPy.
+the complete trajectory are deterministic.
 
 Resolve the time scale $\sqrt{\rho_A/K}$ for areal
 density $\rho_A$ and check time refinement with the actual shell, loading
-and contact settings. A captured individual CUDA solve is supported.
-A captured sequence with no host updates omits the traction updates.
+and contact settings. Captured scene steps include traction and damage updates.
 The layer owns its history. A mesh export alone cannot resume it.
 Near-degenerate traces and vanishing midpoint normals on active faces
 remain limitations. See [validation](../records/solid-status.md#分层壳与混合切割).

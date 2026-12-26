@@ -175,7 +175,7 @@ class MeshSpatial:
             from ..rod import SectionMotion
             if ratio_probe != 3 or cloth_final_lp != "scalar":
                 raise ValueError("Cosserat sections require scalar unit DAT")
-            self.rod = SectionMotion(model.rod_sections, g, plane, count, cols, vals, packed, unit)
+            self.rod = SectionMotion(world.mesh_budget, model.rod_sections, g, plane, count, cols, vals, packed, unit)
             self.stages.append(self.rod.caps)
         if nb:
             self.stages.append(bind(dat_kernels.decompose_velocity, a, t, i32(nb), modes, status, blocks=(nb + 3) // 4))
@@ -202,19 +202,19 @@ class MeshSpatial:
             ))
         self.stages.append(bind(dat_kernels.prepare_objective,
                  a, t, cache, ranges, delta, caps, i32(ns), i32(nb), upper, flip, packed,
-                 count, cols, vals, bounds, i32(ratio_probe), scalar_cloth))
+                 count, cols, vals, bounds, i32(ratio_probe), scalar_cloth, i32(world.mesh_budget.share)))
         if self.rod is not None:
             self.stages.append(self.rod.merge)
         if final_ubt:
             tightened = empty((n,), "float32")
-            tighten = bind(dat_kernels.tighten_final, count, cols, vals, bounds, packed, tightened, blocks=32)
+            tighten = bind(dat_kernels.tighten_final, count, cols, vals, bounds, packed, tightened, blocks=min(32, world.mesh_budget.share))
             def apply_ubt():
                 tightened.copy_(packed[:n])
                 tighten()
                 packed[:n].copy_(tightened)
             self.stages.append(apply_ubt)
-        self.admission, solve_lp = bind_admission(*lp, packed, unit, status, tolerance, bind)
-        self.stages.extend([solve_lp, bind(dat_kernels.restore_ratios, unit, upper, flip, i32(n), blocks=(n+127)//128),
+        self.admission, solve_lp = bind_admission(*lp, packed, unit, status, tolerance, bind, budget=world.mesh_budget)
+        self.stages.extend([solve_lp, bind(dat_kernels.restore_ratios, unit, upper, flip, i32(n), blocks=world.mesh_budget.workers(n)),
                             bind(dat_kernels.accept_spatial_motion, unit, caps, a, t, modes, delta, i32(ns),
                                  i32(nb), status, delta, g.factors, a, scalar_cloth, blocks=(max(3*ns, 12*nb)+127)//128)])
         if self.rod is not None:
@@ -233,25 +233,30 @@ class MeshSpatial:
             launch()
 
 
+def terminal_search(dat):
+    """Keep terminal refits separate from incremental VT/EE bounds."""
+    from copy import copy
+
+    if dat.search_builder is None:
+        raise ValueError("Mesh Hybrid DAT requires mesh contact search trees")
+    final = copy(dat)
+    final.search_builder = copy(dat.search_builder)
+    final.initializers = dat.scalar_initializers
+    spatial = final.search_builder.bind(final, terminal=True)[True]
+    header = final._bind("header", (), final.search_data.capacity, refresh=True)
+    final.search = {False: (*spatial, header)}
+    return final
+
+
 def bind_final_dual(solver, model, metadata, bind, *, ratio_probe=0, final_ubt=False, cloth_final_lp="scalar"):
     """Share the live state and attach the component LP only to final acceptance."""
     from copy import copy
 
-    if solver.dat.search_builder is None:
-        raise ValueError("Mesh Hybrid DAT requires mesh contact search trees")
-
     final = copy(solver)
-    final.dat = copy(solver.dat)
-    # Binding the terminal search replaces the builder's launch tables.
-    # Keep the anchor refit paired with the incremental VT/EE Dop buffers.
-    # The spatial pass still shares the page arena and always refits its trees.
-    final.dat.search_builder = copy(solver.dat.search_builder)
+    final.dat = terminal_search(solver.dat)
     final.joint_acceptance = copy(solver.joint_acceptance)
     final.point_calls = ()
-    final.dat.initializers = solver.dat.scalar_initializers
-    spatial_search = final.dat.search_builder.bind(final.dat, terminal=True)[True]
-    header = final.dat._bind("header", (), final.dat.search_data.capacity, refresh=True)
-    final.dat.search = {False: (*spatial_search, header)}
+    *spatial_search, header = final.dat.search[False]
     dual = MeshSpatial(final, model, metadata, bind, ratio_probe=ratio_probe, final_ubt=final_ubt, cloth_final_lp=cloth_final_lp)
     # Use the same motion preparation for intermediate and terminal searches.
     # Grid projection must precede the swept box expansion on both paths.

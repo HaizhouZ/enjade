@@ -355,6 +355,19 @@ def mesh_eligible(integers, kind, ids, ownership):
     pair_ownership(integers, ids, ownership)
     a, b, c, d = ids[0], ids[1], ids[2], ids[3]
     valid = ownership[0] == 0 and a != c and a != d
+    # All vertices of one rigid section share an endpoint. Do not
+    # constrain a cap against itself or an edge attached to that cap.
+    width = integers[Field.section_width]
+    if width > 0:
+        start, end = integers[Field.section_start], integers[Field.section_end]
+        if a >= start and a < end and c >= start and c < end:
+            ra, rc = (a - start) // width, (c - start) // width
+            rb, rd = (b - start) // width, (d - start) // width
+            if kind == 0:
+                valid = valid and not (ra == rb and ra == rc and ra == rd)
+            else:
+                valid = valid and not ((ra == rb and (ra == rc or ra == rd))
+                                       or (rc == rd and (rc == ra or rc == rb)))
     if kind == 0:
         valid = valid and a != b
     else:

@@ -105,7 +105,7 @@ def _assemble(old, rod, change):
     if change.material == "fem":
         mesh = change.replacement
     elif rod is not None:
-        mesh = rod._options["mesh"]
+        mesh = old.model.fem_source if old is not None else None
         if mesh is not None and old.model.plasticity is not None:
             mesh = mesh.clone()
             old._carry_reference(mesh)
@@ -115,7 +115,7 @@ def _assemble(old, rod, change):
     return mesh, particles, splits
 
 
-def _bind_rod(rod, old, change, mesh, particles):
+def _prepare_rod(rod, old, change, mesh, particles):
     from enjade.solver.rod import CudaRod
 
     options = dict(rod._options, mesh=mesh, mpm_skin=particles)
@@ -123,12 +123,10 @@ def _bind_rod(rod, old, change, mesh, particles):
     strands, forces, torques = (
         change.replacement if edited else (rod.rods, rod.forces, rod.torques)
     )
-    candidate = CudaRod(
-        strands, rod.dt, _tube_source=None if edited else old, **options
-    )
-    candidate.set_load(forces=forces, torques=torques, gravity=rod.gravity)
-    candidate._set_frame(rod.frames)
-    return candidate
+    if isinstance(rod, CudaRod):
+        options["_defer"] = True
+    candidate = type(rod)(strands, rod.dt, _tube_source=None if edited else old, **options)
+    return candidate, forces, torques
 
 
 def _pack_world(old, change, mesh, particles):
@@ -164,6 +162,7 @@ def commit(
     change: TopologyChange | FieldUpdate,
     *,
     rod=None,
+    strand=0,
     dependent=None,
     recapture=True,
 ):
@@ -177,29 +176,67 @@ def commit(
 
     old = sim.worlds[index] if sim is not None else None
     mesh, particles, splits = _assemble(old, rod, change)
-    candidate = sim if rod is None else _bind_rod(rod, old, change, mesh, particles)
-    staged = None
+    managed = old is not None and old.model.assets is not None
+    staged = []
+    candidate = None
+    if rod is not None:
+        candidate, forces, torques = _prepare_rod(rod, old, change, mesh, particles)
 
     def migrate(current):
-        nonlocal staged
-        restore_edit(old, current, change, splits)
-        if dependent is not None:
-            staged = dependent._stage_topology(candidate)
+        if candidate is not None:
+            if sim is not None:
+                if managed:
+                    from enjade.solver._schedule.materials import bind_rod
+                    bind_rod(sim, index, candidate)
+                else:
+                    candidate._bind(sim)
+            candidate.set_load(forces=forces, torques=torques, gravity=rod.gravity)
+            (candidate if managed else candidate.state).frames = rod.frames
+            candidate._check_bindings()
+        if current is not None:
+            current.frames = old.frames
+            restore_edit(old, current, change, splits)
+            if old.bonds is not None:
+                current.bonds = old.bonds._stage_topology(current)
+                staged.append(("bonds", old.bonds, current.bonds))
+            if old.flow is not None:
+                from enjade.solver._schedule.materials import bind_checkpoint
 
-    if rod is None:
-        # The Simulation binding transaction covers migration and recapture.
-        sim.replace_world(
-            index,
-            *_pack_world(old, change, mesh, particles),
-            _migrate=migrate,
-            _recapture=recapture,
-        )
+                current.flow = old.flow._stage_topology(current)
+                bind_checkpoint(sim, index, current.flow)
+                staged.append(("flow", old.flow, current.flow))
+        if dependent is not None:
+            staged.append((None, dependent, dependent._stage_topology(candidate or sim)))
+
+    if sim is None:
+        # A free strand has no contact world or solver storage.
+        migrate(None)
     else:
-        if old is not None:
-            migrate(candidate.simulation.world)
-        candidate._check_bindings()
-        candidate.graph._owner = ref(rod)
+        packed = ((candidate._model, None, None) if candidate is not None
+                  else _pack_world(old, change, mesh, particles))
+        model = packed[0]
+        if old is not None and managed:
+            model.assets = old.model.assets
+            model.sample_ranges = old.model.sample_ranges
+            model.bonded, model.fluid = old.model.bonded, old.model.fluid
+            if candidate is not None:
+                model.strands = candidate.rods
+                names = list(old.model.strand_names)
+                if change.material == "rod":
+                    names.insert(strand, names[strand])
+                model.strand_names = tuple(names)
+        sim.replace_world(index, *packed, _migrate=migrate, _recapture=recapture)
+
+    if candidate is not None:
+        if sim is None:
+            candidate.graph._owner = ref(rod)
         vars(rod).update(vars(candidate))
-    if staged is not None:
-        vars(dependent).update(vars(staged))
+        if sim is not None:
+            sim.worlds[index].rod = rod if managed else rod.state
+    for field, dependent, replacement in staged:
+        if candidate is not None and getattr(replacement, "rod", None) is candidate:
+            replacement.rod = rod
+        vars(dependent).update(vars(replacement))
+        if field is not None:
+            setattr(sim.worlds[index], field, dependent)
     return change.result

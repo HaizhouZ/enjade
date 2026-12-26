@@ -134,10 +134,7 @@ def test_mixed_bundle_section_grid(reserve):
     assert closest < -0.001
 
 
-def _closed_skin_system(monkeypatch, bundle):
-    from pathlib import Path
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
+def _closed_skin_system(bundle):
     from stflip_suite import mixture
 
     system = mixture(0.002)
@@ -159,10 +156,10 @@ def _closed_skin_system(monkeypatch, bundle):
 
 
 @pytest.mark.parametrize("bundle", [False, True])
-def test_mixed_bundle_closed_skin(monkeypatch, bundle):
+def test_mixed_bundle_closed_skin(bundle):
     import trimesh
 
-    system, world = _closed_skin_system(monkeypatch, bundle)
+    system, world = _closed_skin_system(bundle)
     system.step()
     top = Topology(system)
     graph = system.graph
@@ -240,10 +237,7 @@ def test_mixed_bundle_failure(mode):
     assert r.fit_error < 1e-5
 
 
-def test_mixed_bundle_rejects_disabled_grid(monkeypatch):
-    from pathlib import Path
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
+def test_mixed_bundle_rejects_disabled_grid():
     from stflip_suite import mixture
 
     with pytest.raises(ValueError, match="requires local grid DAT"):
@@ -251,8 +245,8 @@ def test_mixed_bundle_rejects_disabled_grid(monkeypatch):
 
 
 @pytest.mark.parametrize("edit", ["rod", "fem", "standalone"])
-def test_mixed_bundle_refine_untouched_skin(monkeypatch, edit):
-    system, world = _closed_skin_system(monkeypatch, edit != "standalone")
+def test_mixed_bundle_refine_untouched_skin(edit):
+    system, world = _closed_skin_system(edit != "standalone")
     top = Topology(system)
     assert top.cut([0.113, 0, 0], [1, 0, 0], gap=0.002, material="mpm")
     w = world()
@@ -298,8 +292,8 @@ def test_mixed_bundle_refine_untouched_skin(monkeypatch, edit):
 
 
 @pytest.mark.parametrize("bundle", [True, False])
-def test_mixed_bundle_skin_force_on_lip(monkeypatch, bundle):
-    system, world = _closed_skin_system(monkeypatch, bundle)
+def test_mixed_bundle_skin_force_on_lip(bundle):
+    system, world = _closed_skin_system(bundle)
     w = world()
     m = w.model.mpm
     q = m.embedding_state.positions.numpy()

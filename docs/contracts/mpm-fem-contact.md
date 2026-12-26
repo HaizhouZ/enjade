@@ -34,8 +34,17 @@ The matrix-free solver applies the hexahedral tangent directly. Its
 mixed operator uses a warp per contact or FEM row and a lane per
 material cell. Soft block inversion and prescribed-DOF masking happen
 at PCG initialization. Rigid bodies keep their complete 6 by 6 inverse.
-This path uses ordinary kernel launches and skips cooperative BSR
-partition construction.
+The [resident PCG kernel](pcg.md) traverses the compact rows directly.
+It uses grid barriers for each dependency between products, residual
+updates and directions. No BSR partition construction is required.
+
+For mixed rods, PCR and block Jacobi own disjoint rows. MeshBudget
+reserves PCR workers and assigns the remaining blocks to Jacobi when
+the two applications can overlap. With one block or a saturated batch,
+all workers update the residual together before applying PCR. Both
+schedules use the same cooperative kernel during capture and eager
+execution. The resident MAC pressure solve uses the current boundary
+motion and publishes impulses before the next coupled update.
 
 For stable sparse transfer, build the structural graph from the same
 live slots and sample map as numeric assembly. Include each material

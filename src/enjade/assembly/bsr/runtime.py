@@ -5,14 +5,13 @@ from __future__ import annotations
 from typing import Optional
 
 
-
 from dataclasses import dataclass
 import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import kernel_exports, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, linear_kernel, variants
 from enjade.contact.response import plane_width, plane_predictor, projected_force
 from enjade.common.fields import Field
 from enjade.common.math import (
@@ -26,7 +25,6 @@ from enjade.common.math import (
 )
 from enjade.common.math import cofactor as matrix_cofactor
 from enjade.common.views import local_arrays
-
 
 
 @cute.jit
@@ -580,6 +578,12 @@ def surface_factors(storage):
 
 
 @cute.jit
+def _tet_component(f, element, corner, offset: cutlass.Constexpr, axis: cutlass.Constexpr):
+    return (-(f[element, offset + axis] + f[element, offset + 3 + axis] + f[element, offset + 6 + axis])
+            if corner == 0 else f[element, offset + 3 * max(0, corner - 1) + axis])
+
+
+@cute.jit
 def factor_add(storage, element, a, b, h, membranes, tetrahedral=False):
     f = storage if cutlass.const_expr(tetrahedral) else surface_factors(storage)
     if element < membranes:
@@ -642,18 +646,10 @@ def factor_add(storage, element, a, b, h, membranes, tetrahedral=False):
             if a == b:
                 tet_diagonal = cutlass.Float32(0.0)
                 for column in cutlass.range_constexpr(3):
-                    left[column] = (-(
-                            f[element, 9 + column]
-                            + f[element, 12 + column]
-                            + f[element, 15 + column]
-                        ) if a == 0 else f[element, 9 + 3 * max(0, a - 1) + column])
+                    left[column] = _tet_component(f, element, a, 9, column)
                     tet_diagonal += left[column] * left[column]
                 for axis in cutlass.range_constexpr(3):
-                    left_cofactor[axis] = (-(
-                            f[element, 18 + axis]
-                            + f[element, 21 + axis]
-                            + f[element, 24 + axis]
-                        ) if a == 0 else f[element, 18 + 3 * max(0, a - 1) + axis])
+                    left_cofactor[axis] = _tet_component(f, element, a, 18, axis)
                 diag_term = f27 * tet_diagonal
                 for i in cutlass.range_constexpr(3):
                     lci = f28 * left_cofactor[i]
@@ -682,28 +678,12 @@ def factor_add(storage, element, a, b, h, membranes, tetrahedral=False):
                 right_cofactor = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
                 tet_diagonal = cutlass.Float32(0.0)
                 for column in cutlass.range_constexpr(3):
-                    left[column] = (-(
-                            f[element, 9 + column]
-                            + f[element, 12 + column]
-                            + f[element, 15 + column]
-                        ) if a == 0 else f[element, 9 + 3 * max(0, a - 1) + column])
-                    right[column] = (-(
-                            f[element, 9 + column]
-                            + f[element, 12 + column]
-                            + f[element, 15 + column]
-                        ) if b == 0 else f[element, 9 + 3 * max(0, b - 1) + column])
+                    left[column] = _tet_component(f, element, a, 9, column)
+                    right[column] = _tet_component(f, element, b, 9, column)
                     tet_diagonal += left[column] * right[column]
                 for axis in cutlass.range_constexpr(3):
-                    left_cofactor[axis] = (-(
-                            f[element, 18 + axis]
-                            + f[element, 21 + axis]
-                            + f[element, 24 + axis]
-                        ) if a == 0 else f[element, 18 + 3 * max(0, a - 1) + axis])
-                    right_cofactor[axis] = (-(
-                            f[element, 18 + axis]
-                            + f[element, 21 + axis]
-                            + f[element, 24 + axis]
-                        ) if b == 0 else f[element, 18 + 3 * max(0, b - 1) + axis])
+                    left_cofactor[axis] = _tet_component(f, element, a, 18, axis)
+                    right_cofactor[axis] = _tet_component(f, element, b, 18, axis)
                 diag_term = f27 * tet_diagonal
                 for i in cutlass.range_constexpr(3):
                     lci = f28 * left_cofactor[i]
@@ -775,22 +755,14 @@ def factor_add_diag(f, element, a, d, membranes, tetrahedral=False):
             left = cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32)
             tet_diagonal = cutlass.Float32(0.0)
             for column in cutlass.range_constexpr(3):
-                val = (-(
-                        f[element, 9 + column]
-                        + f[element, 12 + column]
-                        + f[element, 15 + column]
-                    ) if a == 0 else f[element, 9 + 3 * max(0, a - 1) + column])
+                val = _tet_component(f, element, a, 9, column)
                 left[column] = val
                 tet_diagonal += val * val
             diag_term = f[element, 27] * tet_diagonal
             f28 = f[element, 28]
             f29 = f[element, 29]
             for axis in cutlass.range_constexpr(3):
-                lc = (-(
-                        f[element, 18 + axis]
-                        + f[element, 21 + axis]
-                        + f[element, 24 + axis]
-                    ) if a == 0 else f[element, 18 + 3 * max(0, a - 1) + axis])
+                lc = _tet_component(f, element, a, 18, axis)
                 d[axis] += diag_term + f28 * lc * lc
             if f29 > 0:
                 for i in cutlass.range_constexpr(3):
@@ -817,7 +789,6 @@ class ContactLeverData:
             weight=cute.make_rmem_tensor(cute.make_ordered_layout((1,), order=(0,)), cutlass.Float32),
             lever=cute.make_rmem_tensor(cute.make_ordered_layout((3,), order=(0,)), cutlass.Float32),
         )
-
 
 
 @dataclass(frozen=True)
@@ -913,10 +884,6 @@ def collect_lever(integers, positions, body_points, history_data, trial, lever_d
                         lever_data.lever[k] += (
                             point[k] - cutlass.Float32(trial[0, body, k])
                         ) * weight
-
-
-
-
 
 
 @cute.jit
@@ -1284,7 +1251,6 @@ def balance_partitions(partition_prefix, bounds, degrees, integers, body_parts, 
             for part in range(thread + 1, blocks, 1024):
                 unit = candidate[part]
                 bounds[part] = 3 * (min(unit, soft) + body_parts * max(unit - soft, 0))
-
 
 
 @cute.jit
@@ -1669,9 +1635,6 @@ def joint_affine_cross(rows: cute.Tensor, metadata: cute.Tensor, coefficients: c
             cute.arch.sync_threads()
 
 
-
-
-
 @cute.jit
 def prescribed_vertex(integers, scalars, vertex):
     flags = cutlass.Int32(integers[0, Field.particle_flags])
@@ -1693,7 +1656,7 @@ def warp_tile(warp, dtype: cutlass.Constexpr, rows: cutlass.Constexpr):
 
 
 @cute.kernel
-def _contact(diagnostic: cute.Tensor, active_rows: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, forces: cute.Tensor, reserve: cute.Tensor, rhs: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, numeric_counts: cute.Tensor, history_data: cute.Tensor, contact_inputs: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, births: cute.Tensor, body_basis: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], body_dofs: cutlass.Constexpr, analytic: cutlass.Boolean, initial_dt: cutlass.Float32):
+def _contact(body_dofs: cutlass.Constexpr, diagnostic: cute.Tensor, active_rows: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, forces: cute.Tensor, reserve: cute.Tensor, rhs: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, numeric_counts: cute.Tensor, history_data: cute.Tensor, contact_inputs: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, births: cute.Tensor, body_basis: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], analytic: cutlass.Boolean, initial_dt: cutlass.Float32):
     warp = cute.arch.thread_idx()[0] // 32
     task = cute.arch.block_idx()[0] * CONTACT_WARPS + warp
     thread = cute.arch.thread_idx()[0] % 32
@@ -1769,15 +1732,17 @@ def _contact(diagnostic: cute.Tensor, active_rows: cute.Tensor, inverse: cute.Te
 
 
 @variants((6,), (12,))
+@kernel_launcher(_contact)
 @cute.jit
-def contact(body_dofs: cutlass.Constexpr, diagnostic: cute.Tensor, active_rows: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, forces: cute.Tensor, reserve: cute.Tensor, rhs: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, numeric_counts: cute.Tensor, history_data: cute.Tensor, contact_inputs: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, births: cute.Tensor, body_basis: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], analytic: cutlass.Boolean, initial_dt: cutlass.Float32, stream: cuda.CUstream):
-    count = cute.size(active_rows, mode=[0]) - 1
+def contact(*args):
+    a = contact.arguments(*args)
+    count = cute.size(a.active_rows, mode=[0]) - 1
     if count > 0:
-        _contact(diagnostic, active_rows, inverse, rows, metadata, coefficients, forces, reserve, rhs, integers, scalars, positions, numeric_counts, history_data, contact_inputs, material_offsets, incidence, births, body_basis, body_points, body_trial, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, body_dofs, analytic, initial_dt).launch(grid=(cute.ceil_div(count, CONTACT_WARPS), 1, 1), block=(32 * CONTACT_WARPS, 1, 1), smem=3072 * CONTACT_WARPS, stream=stream)
+        _contact(*args[:-1]).launch(grid=(cute.ceil_div(count, CONTACT_WARPS), 1, 1), block=(32 * CONTACT_WARPS, 1, 1), smem=3072 * CONTACT_WARPS, stream=a.stream)
 
 
 @cute.kernel
-def _body(diagnostic: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, contact_ends: cute.Tensor, contact_sources: cute.Tensor, rhs: cute.Tensor, residual: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, history_data: cute.Tensor, history_ids: cute.Tensor, history_weights: cute.Tensor, contact_inputs: cute.Tensor, contact_offsets: cute.Tensor, body_mode: cute.Tensor, body_ranges: cute.Tensor, body_inverse: cute.Tensor, mass_matrix: Optional[cute.Tensor], body_partial: Optional[cute.Tensor], body_basis: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_diagonal: Optional[cute.Tensor], body_rhs: Optional[cute.Tensor], joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, joint_partial: cute.Tensor, joint_cross: cute.Tensor, body_dofs: cutlass.Constexpr, analytic: cutlass.Boolean):
+def _body(body_dofs: cutlass.Constexpr, diagnostic: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, contact_ends: cute.Tensor, contact_sources: cute.Tensor, rhs: cute.Tensor, residual: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, history_data: cute.Tensor, history_ids: cute.Tensor, history_weights: cute.Tensor, contact_inputs: cute.Tensor, contact_offsets: cute.Tensor, body_mode: cute.Tensor, body_ranges: cute.Tensor, body_inverse: cute.Tensor, mass_matrix: Optional[cute.Tensor], body_partial: Optional[cute.Tensor], body_basis: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_diagonal: Optional[cute.Tensor], body_rhs: Optional[cute.Tensor], joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, joint_partial: cute.Tensor, joint_cross: cute.Tensor, analytic: cutlass.Boolean):
     threads = 256 if body_dofs == 12 else 128
     body = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
@@ -1885,13 +1850,15 @@ def _body(diagnostic: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, meta
 
 
 @variants((6,), (12,))
+@kernel_launcher(_body)
 @cute.jit
-def body(body_dofs: cutlass.Constexpr, diagnostic: cute.Tensor, inverse: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, contact_ends: cute.Tensor, contact_sources: cute.Tensor, rhs: cute.Tensor, residual: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, history_data: cute.Tensor, history_ids: cute.Tensor, history_weights: cute.Tensor, contact_inputs: cute.Tensor, contact_offsets: cute.Tensor, body_mode: cute.Tensor, body_ranges: cute.Tensor, body_inverse: cute.Tensor, mass_matrix: Optional[cute.Tensor], body_partial: Optional[cute.Tensor], body_basis: Optional[cute.Tensor], body_points: Optional[cute.Tensor], body_trial: Optional[cute.Tensor], body_diagonal: Optional[cute.Tensor], body_rhs: Optional[cute.Tensor], joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, joint_partial: cute.Tensor, joint_cross: cute.Tensor, analytic: cutlass.Boolean, stream: cuda.CUstream):
-    count = cute.size(body_mode, mode=[0])
-    threads = 256 if cutlass.const_expr(body_dofs == 12) else 128
+def body(*args):
+    a = body.arguments(*args)
+    count = cute.size(a.body_mode, mode=[0])
+    threads = 256 if cutlass.const_expr(a.body_dofs == 12) else 128
     shared = cute.ceil_div(count * 4, 16) * 16 + 4096
     if count > 0:
-        _body(diagnostic, inverse, rows, metadata, coefficients, contact_ends, contact_sources, rhs, residual, integers, positions, history_data, history_ids, history_weights, contact_inputs, contact_offsets, body_mode, body_ranges, body_inverse, mass_matrix, body_partial, body_basis, body_points, body_trial, body_diagonal, body_rhs, joint_offsets, joint_entries, joint_ids, joint_partial, joint_cross, body_dofs, analytic).launch(grid=(count, 1, 1), block=(threads, 1, 1), smem=shared, stream=stream)
+        _body(*args[:-1]).launch(grid=(count, 1, 1), block=(threads, 1, 1), smem=shared, stream=a.stream)
 
 
 @cute.jit
@@ -1963,12 +1930,7 @@ def _publish(inverse: cute.Tensor, diagnostic: cute.Tensor, residual: cute.Tenso
             clear_prescribed_block(owner, at, integers, scalars, metadata, coefficients)
 
 
-@variants(())
-@cute.jit
-def publish(inverse: cute.Tensor, diagnostic: cute.Tensor, residual: cute.Tensor, rhs: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, stream: cuda.CUstream):
-    count = 8 * cute.size(residual, mode=[0])
-    if count > 0:
-        _publish(inverse, diagnostic, residual, rhs, integers, scalars, rows, metadata, coefficients).launch(grid=(cute.ceil_div(count, 128), 1, 1), block=(128, 1, 1), stream=stream)
+publish = linear_kernel(_publish, lambda a: 8 * cute.size(a.residual, mode=[0]))
 
 
 @cute.jit
@@ -1982,7 +1944,7 @@ def material_pair_sum(factors, contributions, sources, task, h, tri_count,
 
 
 @cute.kernel
-def _material(diagnostic: cute.Tensor, tiles: cute.Tensor, factors_out: cute.Tensor, contact_ends: cute.Tensor, active: cute.Tensor, coefficients: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, forces: cute.Tensor, contributions: cute.Tensor, sources: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, contact_offsets: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], tri_count: cutlass.Int32, tetrahedral: cutlass.Constexpr, initial_dt: cutlass.Float32):
+def _material(tetrahedral: cutlass.Constexpr, diagnostic: cute.Tensor, tiles: cute.Tensor, factors_out: cute.Tensor, contact_ends: cute.Tensor, active: cute.Tensor, coefficients: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, forces: cute.Tensor, contributions: cute.Tensor, sources: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, contact_offsets: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], tri_count: cutlass.Int32, initial_dt: cutlass.Float32):
     _block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
     h = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
@@ -2030,16 +1992,18 @@ def _material(diagnostic: cute.Tensor, tiles: cute.Tensor, factors_out: cute.Ten
 
 
 @variants((False,), (True,))
+@kernel_launcher(_material)
 @cute.jit
-def material(tetrahedral: cutlass.Constexpr, diagnostic: cute.Tensor, tiles: cute.Tensor, factors_out: cute.Tensor, contact_ends: cute.Tensor, active: cute.Tensor, coefficients: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, forces: cute.Tensor, contributions: cute.Tensor, sources: cute.Tensor, material_offsets: cute.Tensor, incidence: cute.Tensor, contact_offsets: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_depth: cute.Tensor, plane_tangent: Optional[cute.Tensor], plane_compliance: Optional[cute.Tensor], tri_count: cutlass.Int32, initial_dt: cutlass.Float32, stream: cuda.CUstream):
-    count = cute.size(tiles, mode=[1])
+def material(*args):
+    a = material.arguments(*args)
+    count = cute.size(a.tiles, mode=[1])
     if count > 0:
-        tasks_per_block = 32 if cutlass.const_expr(tetrahedral) else 128
-        _material(diagnostic, tiles, factors_out, contact_ends, active, coefficients, inverse, rhs, forces, contributions, sources, material_offsets, incidence, contact_offsets, integers, scalars, positions, plane_table, plane_active, plane_state, plane_depth, plane_tangent, plane_compliance, tri_count, tetrahedral, initial_dt).launch(grid=(cute.ceil_div(count, tasks_per_block), 1, 1), block=(128, 1, 1), stream=stream)
+        tasks_per_block = 32 if cutlass.const_expr(a.tetrahedral) else 128
+        _material(*args[:-1]).launch(grid=(cute.ceil_div(count, tasks_per_block), 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
 @cute.kernel
-def _soft_bulk(integers: cute.Tensor, scalars: cute.Tensor, offsets: cute.Tensor, incidence: cute.Tensor, factors: cute.Tensor, diagnostic: cute.Tensor, bulk_diagonal: cute.Tensor, tri_count: cutlass.Int32, tetrahedral: cutlass.Constexpr):
+def _soft_bulk(tetrahedral: cutlass.Constexpr, integers: cute.Tensor, scalars: cute.Tensor, offsets: cute.Tensor, incidence: cute.Tensor, factors: cute.Tensor, diagnostic: cute.Tensor, bulk_diagonal: cute.Tensor, tri_count: cutlass.Int32):
     block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
     # Surface contact compliance is sensitive to FP32 accumulation order.
@@ -2096,14 +2060,15 @@ def _soft_bulk(integers: cute.Tensor, scalars: cute.Tensor, offsets: cute.Tensor
             bulk_diagonal[0, 3 * vertex + axis] = value
 
 
-
 @variants((False,), (True,))
+@kernel_launcher(_soft_bulk)
 @cute.jit
-def soft_bulk(tetrahedral: cutlass.Constexpr, integers: cute.Tensor, scalars: cute.Tensor, offsets: cute.Tensor, incidence: cute.Tensor, factors: cute.Tensor, diagnostic: cute.Tensor, bulk_diagonal: cute.Tensor, tri_count: cutlass.Int32, stream: cuda.CUstream):
-    count = cute.size(offsets, mode=[0]) - 1
+def soft_bulk(*args):
+    a = soft_bulk.arguments(*args)
+    count = cute.size(a.offsets, mode=[0]) - 1
     if count > 0:
-        vertices = 16 if cutlass.const_expr(tetrahedral) else 128
-        _soft_bulk(integers, scalars, offsets, incidence, factors, diagnostic, bulk_diagonal, tri_count, tetrahedral).launch(grid=(cute.ceil_div(count, vertices), 1, 1), block=(128, 1, 1), stream=stream)
+        vertices = 16 if cutlass.const_expr(a.tetrahedral) else 128
+        _soft_bulk(*args[:-1]).launch(grid=(cute.ceil_div(count, vertices), 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
 @cute.kernel
@@ -2179,17 +2144,11 @@ def element_factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cut
             tetrahedron_factors(factors_out, forces, elements, aligned, integers, scalars, element, dt, factor_row=row)
 
 
-
-@variants(())
-@cute.jit
-def factors(factors_out: cute.Tensor, forces: cute.Tensor, elements: cute.Tensor, aligned: cute.Tensor, prior0: cute.Tensor, prior1: cute.Tensor, integers: cute.Tensor, scalars: cute.Tensor, tri_count: cutlass.Int32, tetrahedral: cutlass.Boolean, stream: cuda.CUstream):
-    count = cute.size(elements, mode=[0])
-    if count > 0:
-        _factors(factors_out, forces, elements, aligned, prior0, prior1, integers, scalars, tri_count, tetrahedral).launch(grid=(cute.ceil_div(count, 128), 1, 1), block=(128, 1, 1), stream=stream)
+factors = linear_kernel(_factors, "elements")
 
 
 @cute.kernel
-def _order(status: cute.Tensor, integers: cute.Tensor, control: cute.Tensor, contact_ids: cute.Tensor, order_rank: cute.Tensor, keys: cute.Tensor, order_work: cute.Tensor, order_offsets: cute.Tensor, contact_ends: cute.Tensor, reserve: cute.Tensor, contact_sources: cute.Tensor, cursor: cute.Tensor, contact_offsets: cute.Tensor, births: cute.Tensor, material_rows: Optional[cute.Tensor], material_columns: Optional[cute.Tensor], support_bits: Optional[cute.Tensor], degrees: Optional[cute.Tensor], indices_only: cutlass.Constexpr, body_parts: cutlass.Constexpr):
+def _order(indices_only: cutlass.Constexpr, body_parts: cutlass.Constexpr, status: cute.Tensor, integers: cute.Tensor, control: cute.Tensor, contact_ids: cute.Tensor, order_rank: cute.Tensor, keys: cute.Tensor, order_work: cute.Tensor, order_offsets: cute.Tensor, contact_ends: cute.Tensor, reserve: cute.Tensor, contact_sources: cute.Tensor, cursor: cute.Tensor, contact_offsets: cute.Tensor, births: cute.Tensor, material_rows: Optional[cute.Tensor], material_columns: Optional[cute.Tensor], support_bits: Optional[cute.Tensor], degrees: Optional[cute.Tensor]):
     warp = cute.arch.thread_idx()[0] // 32
     row = cute.arch.block_idx()[0] * (cute.arch.block_dim()[0] // 32) + warp
     thread = cute.arch.thread_idx()[0] % 32
@@ -2370,18 +2329,20 @@ def _order(status: cute.Tensor, integers: cute.Tensor, control: cute.Tensor, con
 
 
 @variants((False, 2), (False, 4), (True, 2))
+@kernel_launcher(_order)
 @cute.jit
-def order(indices_only: cutlass.Constexpr, body_parts: cutlass.Constexpr, status: cute.Tensor, integers: cute.Tensor, control: cute.Tensor, contact_ids: cute.Tensor, order_rank: cute.Tensor, keys: cute.Tensor, order_work: cute.Tensor, order_offsets: cute.Tensor, contact_ends: cute.Tensor, reserve: cute.Tensor, contact_sources: cute.Tensor, cursor: cute.Tensor, contact_offsets: cute.Tensor, births: cute.Tensor, material_rows: Optional[cute.Tensor], material_columns: Optional[cute.Tensor], support_bits: Optional[cute.Tensor], degrees: Optional[cute.Tensor], stream: cuda.CUstream):
+def order(*args):
+    a = order.arguments(*args)
     nodes = 0
-    if cutlass.const_expr(not indices_only):
-        assert support_bits is not None
-        nodes = cute.size(support_bits, mode=[0])
-    count = max(cute.size(cursor, mode=[1]), nodes)
+    if cutlass.const_expr(not a.indices_only):
+        assert a.support_bits is not None
+        nodes = cute.size(a.support_bits, mode=[0])
+    count = max(cute.size(a.cursor, mode=[1]), nodes)
     shared = cute.ceil_div(max(1, cute.ceil_div(nodes, 32)) * 4, 16) * 16
     # Keep one row per warp inside the portable 48 KiB shared budget.
     warps = max(1, min(4, (48 * 1024) // shared))
     if count > 0:
-        _order(status, integers, control, contact_ids, order_rank, keys, order_work, order_offsets, contact_ends, reserve, contact_sources, cursor, contact_offsets, births, material_rows, material_columns, support_bits, degrees, indices_only, body_parts).launch(grid=(cute.ceil_div(count, warps), 1, 1), block=(32 * warps, 1, 1), smem=warps * shared, stream=stream)
+        _order(*args[:-1]).launch(grid=(cute.ceil_div(count, warps), 1, 1), block=(32 * warps, 1, 1), smem=warps * shared, stream=a.stream)
 
 
 @cute.kernel
@@ -2534,17 +2495,11 @@ def _columns(rows: cute.Tensor, metadata: cute.Tensor, bits: cute.Tensor, diagno
                             metadata[target, 1] = task * 9 << 2
 
 
-
-@variants(())
-@cute.jit
-def columns(rows: cute.Tensor, metadata: cute.Tensor, bits: cute.Tensor, diagnostic: cute.Tensor, control: cute.Tensor, integers: cute.Tensor, pairs: cute.Tensor, pair_rows: cute.Tensor, body_parts: cutlass.Int32, tasks: cutlass.Int32, stream: cuda.CUstream):
-    nodes = cute.size(bits, mode=[0])
-    if nodes > 0:
-        _columns(rows, metadata, bits, diagnostic, control, integers, pairs, pair_rows, body_parts, tasks).launch(grid=(cute.ceil_div(nodes, 4), 1, 1), block=(128, 1, 1), stream=stream)
+columns = linear_kernel(_columns, "bits", tile=4)
 
 
 @cute.kernel
-def _prefix(rows: cute.Tensor, degrees: cute.Tensor, row_arena: cute.Tensor, active: cute.Tensor, bounds: cute.Tensor, partition_prefix: cute.Tensor, diagnostic: cute.Tensor, status: cute.Tensor, integers: cute.Tensor, control: cute.Tensor, body_parts: cutlass.Constexpr, row_pool: cutlass.Int32):
+def _prefix(body_parts: cutlass.Constexpr, rows: cute.Tensor, degrees: cute.Tensor, row_arena: cute.Tensor, active: cute.Tensor, bounds: cute.Tensor, partition_prefix: cute.Tensor, diagnostic: cute.Tensor, status: cute.Tensor, integers: cute.Tensor, control: cute.Tensor, row_pool: cutlass.Int32):
     thread = cute.arch.thread_idx()[0]
     if thread == 0:
         active[0] = 0
@@ -2623,12 +2578,13 @@ def _prefix(rows: cute.Tensor, degrees: cute.Tensor, row_arena: cute.Tensor, act
             balance_partitions(partition_prefix, bounds, degrees, integers, body_parts, thread)
 
 
-
 @variants((2,), (4,))
+@kernel_launcher(_prefix)
 @cute.jit
-def prefix(body_parts: cutlass.Constexpr, rows: cute.Tensor, degrees: cute.Tensor, row_arena: cute.Tensor, active: cute.Tensor, bounds: cute.Tensor, partition_prefix: cute.Tensor, diagnostic: cute.Tensor, status: cute.Tensor, integers: cute.Tensor, control: cute.Tensor, row_pool: cutlass.Int32, stream: cuda.CUstream):
-    shared = cute.ceil_div(cute.size(bounds, mode=[0]) * 4, 16) * 16 + 384
-    _prefix(rows, degrees, row_arena, active, bounds, partition_prefix, diagnostic, status, integers, control, body_parts, row_pool).launch(grid=(1, 1, 1), block=(1024, 1, 1), smem=shared, stream=stream)
+def prefix(*args):
+    a = prefix.arguments(*args)
+    shared = cute.ceil_div(cute.size(a.bounds, mode=[0]) * 4, 16) * 16 + 384
+    _prefix(*args[:-1]).launch(grid=(1, 1, 1), block=(1024, 1, 1), smem=shared, stream=a.stream)
 
 
 @cute.kernel
@@ -2694,17 +2650,11 @@ def _references(contact_ends: cute.Tensor, metadata: cute.Tensor, coefficients: 
                         metadata[at, 1] = cutlass.Int32(metadata[destination, 1]) | 1
 
 
-
-@variants(())
-@cute.jit
-def references(contact_ends: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, control: cute.Tensor, numeric_counts: cute.Tensor, contact_sources: cute.Tensor, corner_masks: cute.Tensor, reserve: cute.Tensor, rows: cute.Tensor, diagnostic: cute.Tensor, integers: cute.Tensor, cursor: cute.Tensor, births: cute.Tensor, contact_offsets: cute.Tensor, stream: cuda.CUstream):
-    nodes = (cute.size(rows, mode=[0]) - 1) // 4
-    if nodes > 0:
-        _references(contact_ends, metadata, coefficients, control, numeric_counts, contact_sources, corner_masks, reserve, rows, diagnostic, integers, cursor, births, contact_offsets).launch(grid=(cute.ceil_div(nodes, 4), 1, 1), block=(128, 1, 1), stream=stream)
+references = linear_kernel(_references, lambda a: (cute.size(a.rows, mode=[0]) - 1) // 4, tile=4)
 
 
 @cute.kernel
-def _support_bits(bits: cute.Tensor, pairs: cute.Tensor, pair_rows: cute.Tensor, material_rows: cute.Tensor, material_columns: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, body_parts: cutlass.Constexpr):
+def _support_bits(body_parts: cutlass.Constexpr, bits: cute.Tensor, pairs: cute.Tensor, pair_rows: cute.Tensor, material_rows: cute.Tensor, material_columns: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor):
     from enjade.assembly.preparation import _row_start
     soft = cute.size(material_rows, mode=[0]) - 1
     nodes = cute.size(bits, mode=[0])
@@ -2740,13 +2690,14 @@ def _support_bits(bits: cute.Tensor, pairs: cute.Tensor, pair_rows: cute.Tensor,
                 )
 
 
-
 @variants((2,), (4,))
+@kernel_launcher(_support_bits)
 @cute.jit
-def support_bits(body_parts: cutlass.Constexpr, bits: cute.Tensor, pairs: cute.Tensor, pair_rows: cute.Tensor, material_rows: cute.Tensor, material_columns: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, stream: cuda.CUstream):
-    nodes = cute.size(bits, mode=[0])
+def support_bits(*args):
+    a = support_bits.arguments(*args)
+    nodes = cute.size(a.bits, mode=[0])
     if nodes > 0:
-        _support_bits(bits, pairs, pair_rows, material_rows, material_columns, joint_offsets, joint_entries, joint_ids, body_parts).launch(grid=(cute.ceil_div(nodes, 128), 1, 1), block=(128, 1, 1), stream=stream)
+        _support_bits(*args[:-1]).launch(grid=(cute.ceil_div(nodes, 128), 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
 @cute.kernel
@@ -2762,16 +2713,11 @@ def _support_degrees(bits: cute.Tensor, degrees: cute.Tensor):
         degrees[row] = ~count
 
 
-@variants(())
-@cute.jit
-def support_degrees(bits: cute.Tensor, degrees: cute.Tensor, stream: cuda.CUstream):
-    nodes = cute.size(bits, mode=[0])
-    if nodes > 0:
-        _support_degrees(bits, degrees).launch(grid=(cute.ceil_div(nodes, 128), 1, 1), block=(128, 1, 1), stream=stream)
+support_degrees = linear_kernel(_support_degrees, "bits")
 
 
 @cute.kernel
-def _reset(control: cute.Tensor, order_offsets: cute.Tensor, contact_ends: cute.Tensor, contact_offsets: cute.Tensor, integers: cute.Tensor, cursor: cute.Tensor, bits: Optional[cute.Tensor], pattern: Optional[cute.Tensor], indices_only: cutlass.Constexpr, body_parts: cutlass.Constexpr):
+def _reset(indices_only: cutlass.Constexpr, body_parts: cutlass.Constexpr, control: cute.Tensor, order_offsets: cute.Tensor, contact_ends: cute.Tensor, contact_offsets: cute.Tensor, integers: cute.Tensor, cursor: cute.Tensor, bits: Optional[cute.Tensor], pattern: Optional[cute.Tensor]):
     block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
     if (
@@ -2797,14 +2743,16 @@ def _reset(control: cute.Tensor, order_offsets: cute.Tensor, contact_ends: cute.
 
 
 @variants((False, 2), (False, 4), (True, 2))
+@kernel_launcher(_reset)
 @cute.jit
-def reset(indices_only: cutlass.Constexpr, body_parts: cutlass.Constexpr, control: cute.Tensor, order_offsets: cute.Tensor, contact_ends: cute.Tensor, contact_offsets: cute.Tensor, integers: cute.Tensor, cursor: cute.Tensor, bits: Optional[cute.Tensor], pattern: Optional[cute.Tensor], stream: cuda.CUstream):
-    count = cute.size(cursor, mode=[1])
-    if cutlass.const_expr(not indices_only):
-        assert bits is not None and pattern is not None
-        count = max(count, cute.size(pattern, mode=[0]) * cute.size(bits, mode=[1]))
+def reset(*args):
+    a = reset.arguments(*args)
+    count = cute.size(a.cursor, mode=[1])
+    if cutlass.const_expr(not a.indices_only):
+        assert a.bits is not None and a.pattern is not None
+        count = max(count, cute.size(a.pattern, mode=[0]) * cute.size(a.bits, mode=[1]))
     if count > 0:
-        _reset(control, order_offsets, contact_ends, contact_offsets, integers, cursor, bits, pattern, indices_only, body_parts).launch(grid=(cute.ceil_div(count, 128), 1, 1), block=(128, 1, 1), stream=stream)
+        _reset(*args[:-1]).launch(grid=(cute.ceil_div(count, 128), 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
 @cute.kernel
@@ -2929,11 +2877,12 @@ def _counts(integers: cute.Tensor, status: cute.Tensor, contact_ends: cute.Tenso
                     )
 
 
-
 @variants(())
+@kernel_launcher(_counts)
 @cute.jit
-def counts(integers: cute.Tensor, status: cute.Tensor, contact_ends: cute.Tensor, reserve: cute.Tensor, arena: cute.Tensor, control: cute.Tensor, ids: cute.Tensor, order_work: cute.Tensor, plane_counts: cute.Tensor, cursor: cute.Tensor, vertex_degrees: cute.Tensor, contact_offsets: cute.Tensor, stream: cuda.CUstream):
-    _counts(integers, status, contact_ends, reserve, arena, control, ids, order_work, plane_counts, cursor, vertex_degrees, contact_offsets).launch(grid=(1, 1, 1), block=(1024, 1, 1), stream=stream)
+def counts(*args):
+    a = counts.arguments(*args)
+    _counts(*args[:-1]).launch(grid=(1, 1, 1), block=(1024, 1, 1), stream=a.stream)
 
 
 @cute.kernel
@@ -2977,12 +2926,7 @@ def _retire_rows(contact_sources: cute.Tensor, status: cute.Tensor, control: cut
             cute.arch.atomic_or(control.iterator + (0) * cutlass.Int32(cute.get(control.stride, mode=[0])) + (3) * 1, cutlass.Int32(1))
 
 
-@variants(())
-@cute.jit
-def retire(contact_sources: cute.Tensor, status: cute.Tensor, control: cute.Tensor, order_rank: cute.Tensor, previous: cute.Tensor, seen: cute.Tensor, free: cute.Tensor, free_count: cute.Tensor, ids: cute.Tensor, stream: cuda.CUstream):
-    rows = cute.size(previous, mode=[1])
-    if rows > 0:
-        _retire(contact_sources, status, control, order_rank, previous, seen, free, free_count, ids).launch(grid=(cute.ceil_div(rows, 128), 1, 1), block=(128, 1, 1), stream=stream)
+retire = linear_kernel(_retire, lambda a: cute.size(a.previous, mode=[1]))
 
 
 @cute.kernel
@@ -3038,13 +2982,7 @@ def _arena(tree: cute.Tensor, row_arena: cutlass.Boolean, occupied: cutlass.Int3
             tree[node] = cutlass.Int8(value)
 
 
-@variants(())
-@cute.jit
-def arena(tree: cute.Tensor, row_arena: cutlass.Boolean, occupied: cutlass.Int32,
-          pool: cutlass.Int32, stream: cuda.CUstream):
-    n = cute.size(tree, mode=[0])
-    if n > 0:
-        _arena(tree, row_arena, occupied, pool).launch(grid=(cute.ceil_div(n, 128), 1, 1), block=(128, 1, 1), stream=stream)
+arena = linear_kernel(_arena, "tree")
 
 
 @cute.kernel
@@ -3079,7 +3017,6 @@ def intervals(rows: cute.Tensor, contact_ends: cute.Tensor, reservations: cute.T
     if count > 0:
         _intervals(rows, contact_ends, reservations, contact_offsets, reserve, dense).launch(
             grid=(cute.ceil_div(count, 128), 1, 1), block=(128, 1, 1), stream=stream)
-
 
 
 from cutlass.runtime import make_fake_stream

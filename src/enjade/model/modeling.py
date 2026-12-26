@@ -1,9 +1,11 @@
 """Declarative scene configuration in SI units."""
 
+from __future__ import annotations
+
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
 from os import PathLike
-from typing import Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -113,6 +115,54 @@ class ClothCfg:
         return model
 
 
+if TYPE_CHECKING:
+    from .cosserat import CosseratMaterial, CosseratRod
+    from .particles import MPMAlgo, MPMMaterial, MPMSettings
+    from .cohesion import BondedSheets
+    from enjade.solver.stflip import STFLIPSettings
+
+
+@dataclass(kw_only=True)
+class RodCfg:
+    centerline: ArrayLike
+    material: CosseratMaterial | None = None
+    pinned: tuple[int, ...] = ()
+    frames: ArrayLike | None = None
+
+    def build(self):
+        from .cosserat import CosseratRod
+
+        return CosseratRod(self.centerline, material=self.material, pinned=self.pinned, frames=self.frames)
+
+
+@dataclass(kw_only=True)
+class MPMCfg:
+    positions: ArrayLike
+    rest_volumes: ArrayLike
+    velocities: ArrayLike | None = None
+    material: MPMMaterial | None = None
+    settings: MPMSettings | None = None
+    fragments: ArrayLike | None = None
+    surface: TriangleMeshCfg | None = None
+
+    def build(self, cfg):
+        from .particles import MPMAlgo, MPMSettings
+
+        settings = self.settings or MPMSettings(
+            dt=cfg.dt, sweeps=cfg.sweeps,
+            gravity=(0, 0, -9.81) if cfg.gravity is None else tuple(cfg.gravity),
+        )
+        return MPMAlgo(self.positions, self.rest_volumes, self.velocities,
+                       material=self.material, settings=settings, fragments=self.fragments)
+
+
+@dataclass(kw_only=True)
+class STFLIPCfg:
+    positions: ArrayLike
+    settings: STFLIPSettings
+    velocities: ArrayLike | None = None
+
+
 @dataclass(kw_only=True)
 class SceneCfg:
     """Configure one scene for Simulation, including named cloth and planes."""
@@ -123,32 +173,89 @@ class SceneCfg:
     planes: Mapping[str, PlaneCfg] = field(default_factory=dict)
     #: Cloth assets keyed by name for state and control lookups.
     cloth: Mapping[str, ClothCfg] = field(default_factory=dict)
+    fem: Model | BondedSheets | None = None
+    rods: Mapping[str, RodCfg | CosseratRod] = field(default_factory=dict)
+    mpm: Mapping[str, MPMCfg | MPMAlgo] = field(default_factory=dict)
+    fluids: Mapping[str, STFLIPCfg] = field(default_factory=dict)
+    obstacles: tuple = ()
+    joints: tuple = ()
     #: Contact settings shared by the entire scene.
     contact: ContactSettings = field(default_factory=ContactSettings)
     name: str = "world"
 
-    def to_model(self) -> Model:
-        """Compile an independent model for serialization or low-level geometry work."""
+    @property
+    def _has_materials(self):
+        return bool(self.rods or self.mpm or self.fluids or self.fem is not None or self.obstacles or self.joints)
+
+    def to_model(self, cfg=None) -> Model:
+        """Compile shared inputs. Each World binds its own live material state."""
+        names = [*self.cloth, *self.planes, *self.rods, *self.mpm, *self.fluids]
+        if self.fem is not None:
+            names.append("fem")
+        if any(not isinstance(n, str) or not n.strip() for n in names):
+            raise ValueError("Scene names must be nonempty strings")
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate scene names are not allowed")
+        if not self._has_materials:
+            return self._mesh_model()
+        from enjade.solver.settings import SimulationCfg
+
+        fluid = next(iter(self.fluids.values()), None)
+        if fluid is not None and len(self.fluids) > 1:
+            flows = list(self.fluids.values())
+            if any(f.settings != fluid.settings for f in flows):
+                raise ValueError("Fluid objects must share ST-FLIP settings")
+            positions = [gpu.host_array(f.positions) for f in flows]
+            velocities = [gpu.host_array(f.velocities) if f.velocities is not None else np.zeros_like(x)
+                          for f, x in zip(flows, positions, strict=True)]
+            for x, v in zip(positions, velocities, strict=True):
+                if x.ndim != 2 or not len(x) or x.shape[1] != 3 or x.shape != v.shape:
+                    raise ValueError("Expected matching nonempty fluid positions and velocities")
+            fluid = STFLIPCfg(settings=fluid.settings, positions=np.concatenate(positions),
+                              velocities=np.concatenate(velocities))
+        explicit = cfg is not None
+        if cfg is None:
+            cfg = (SimulationCfg() if fluid is None else
+                   SimulationCfg(dt=fluid.settings.dt, gravity=fluid.settings.gravity))
+        settings = next((s.settings for s in self.mpm.values() if s.settings is not None), None)
+        if settings is not None and explicit and (cfg.dt != settings.dt or (
+                cfg.gravity is not None and not np.allclose(cfg.gravity, settings.gravity, rtol=0, atol=1e-9))):
+            raise ValueError("Simulation and MPM must use the same dt and gravity")
+        mesh, bonds, rods, particles = self._materials(cfg, settings)
+        if rods:
+            from enjade.solver.rod import RodState
+
+            settings = particles[0].settings if particles else cfg
+            mesh = RodState(
+                rods, settings.dt, contact=True, mesh=mesh, mesh_gravity=settings.gravity,
+                mpm_skin=particles, obstacles=self.obstacles, joints=self.joints,
+                _compile=True, _planes=self._plane_rows(), _contact=self.contact,
+            )._model
+            mesh.strands = rods
+            mesh.strand_names = tuple(self.rods)
+        if mesh is None:
+            mesh = Model.mesh([], fluid=fluid, name=self.name)
+        mesh.fluid = fluid
+        mesh.sample_ranges = {}
+        for group in (self.fluids, self.mpm):
+            start = 0
+            for key, obj in group.items():
+                samples = obj.positions if isinstance(obj, (MPMCfg, STFLIPCfg)) else obj.x
+                stop = start + len(samples)
+                mesh.sample_ranges[key] = (start, stop)
+                start = stop
+        mesh.bonded = bonds
+        mesh.assets = {name: kind for kind, group in (
+            ("fem", self.cloth), ("rod", self.rods), ("mpm", self.mpm), ("fluid", self.fluids)
+        ) for name in group}
+        if self.fem is not None:
+            mesh.assets["fem"] = "fem"
+        return mesh
+
+    def _mesh_model(self):
         if not self.cloth and self.robot is None:
             raise ValueError("Configure at least one cloth or robot")
-        for name in (*self.cloth, *self.planes):
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError("Cloth and plane names must be nonempty strings")
-        overlap = self.cloth.keys() & self.planes.keys()
-        if overlap:
-            raise ValueError(f"Duplicate scene names: {sorted(overlap)}")
-
-        plane_rows = []
-        for name, plane in self.planes.items():
-            normal = np.asarray(plane.normal, dtype=np.float32)
-            if (normal.shape != (3,) or not np.isfinite(normal).all()
-                    or not np.isfinite(plane.offset)):
-                raise ValueError(f"{name}: expected a finite offset and a nonzero normal")
-            length = np.linalg.norm(normal)
-            if not np.isfinite(length) or length <= 0:
-                raise ValueError(f"{name}: plane normal must have nonzero finite length")
-            plane_rows.append(np.r_[normal, plane.offset])
-        scene_planes = planes(np.asarray(plane_rows, dtype=np.float32).reshape(-1, 4))
+        scene_planes = planes(self._plane_rows())
         contact = deepcopy(self.contact)
         robot = None
         if self.robot is not None:
@@ -182,3 +289,124 @@ class SceneCfg:
         }
         result.validate()
         return robot.to_model(result) if robot is not None else result
+
+    def _plane_rows(self):
+        plane_rows = []
+        for name, plane in self.planes.items():
+            normal = np.asarray(plane.normal, dtype=np.float32)
+            if (normal.shape != (3,) or not np.isfinite(normal).all()
+                    or not np.isfinite(plane.offset)):
+                raise ValueError(f"{name}: expected a finite offset and a nonzero normal")
+            length = np.linalg.norm(normal)
+            if not np.isfinite(length) or length <= 0:
+                raise ValueError(f"{name}: plane normal must have nonzero finite length")
+            plane_rows.append(np.r_[normal, plane.offset])
+        return np.asarray(plane_rows, dtype=np.float32).reshape(-1, 4)
+
+    def _shared_mpm(self, cfg, settings):
+        from .particles import MPMAlgo, MPMMaterial, MPMSettings
+
+        specs = list(self.mpm.values())
+        settings = settings or MPMSettings(dt=cfg.dt, sweeps=cfg.sweeps,
+                                         gravity=cfg.gravity if cfg.gravity is not None else (0, 0, -9.81))
+        positions, velocities, volumes, labels, regions = [], [], [], [], []
+        points, faces, offset = [], [], 0
+        for obj in specs:
+            if obj.settings is not None and obj.settings != settings:
+                raise ValueError("MPM objects must share grid and integration settings")
+            segments = None
+            if isinstance(obj, MPMAlgo):
+                segments = obj.regions
+                if obj.attached:
+                    raise ValueError("Cannot merge a live MPM state")
+                obj = MPMCfg(positions=obj.x.numpy(), velocities=obj.v.numpy(),
+                             rest_volumes=obj.volume.numpy(), material=obj.material,
+                             fragments=None if obj.labels is None else obj.labels.numpy())
+            x = gpu.host_array(obj.positions)
+            if x.ndim != 2 or x.shape[1] != 3 or not len(x):
+                raise ValueError("Expected nonempty MPM positions")
+            n = len(x)
+            positions.append(x)
+            v = np.zeros_like(x) if obj.velocities is None else gpu.host_array(obj.velocities)
+            if v.shape != x.shape:
+                raise ValueError("Expected one velocity per particle")
+            velocities.append(v)
+            volumes.append(np.broadcast_to(gpu.host_array(obj.rest_volumes), (n,)))
+            ids = np.zeros(n, np.int32) if obj.fragments is None else gpu.host_array(obj.fragments)
+            if ids.shape != (n,) or ids.dtype.kind not in "iu" or ids.min() < 0:
+                raise ValueError("Expected one nonnegative integer field per particle")
+            labels.append(ids)
+            for count, law in segments or [(n, obj.material or MPMMaterial())]:
+                if regions and regions[-1][1] == law:
+                    count += regions.pop()[0]
+                regions.append((count, law))
+            if obj.surface is not None:
+                points.append(gpu.host_array(obj.surface.vertices))
+                tri = gpu.host_array(obj.surface.faces)
+                if (tri.ndim != 2 or tri.shape[1] != 3 or not len(tri) or tri.dtype.kind not in "iu"
+                        or tri.min() < 0 or tri.max() >= len(obj.surface.vertices)):
+                    raise ValueError("Invalid MPM surface indices")
+                faces.append(tri + offset)
+                offset += len(obj.surface.vertices)
+        if (points or self.fluids) and len(points) != len(specs):
+            raise ValueError("Provide a closed surface for every MPM object")
+        particles = MPMAlgo(np.concatenate(positions), np.concatenate(volumes),
+                            np.concatenate(velocities), settings=settings, regions=regions,
+                            material=regions[0][1], fragments=np.concatenate(labels))
+        if points:
+            return particles, np.concatenate(points), np.concatenate(faces)
+        return particles, None, None
+
+    def _materials(self, cfg, grid_settings):
+        """Build independent scene inputs before attaching any particle buffers."""
+        from .cohesion import BondedSheets
+
+        if self.fem is not None and (self.cloth or self.robot):
+            raise ValueError("Use fem or the cloth/robot scene builder")
+        if self.joints and not self.obstacles:
+            raise ValueError("Provide obstacles for the joints")
+        if self.robot and (self.rods or self.obstacles):
+            raise ValueError("Use explicit obstacles and joints with rods")
+        bonds = self.fem if isinstance(self.fem, BondedSheets) else None
+        if bonds is not None and self.fluids:
+            settings = next(iter(self.fluids.values())).settings
+            if not settings.dynamic_topology:
+                raise ValueError("Bonded interfaces require dynamic_topology")
+        mesh = bonds.model if bonds is not None else self.fem
+        if mesh is not None:
+            if mesh.mpm is not None or mesh.length_unit != "m":
+                raise ValueError("Supply an SI FEM model without MPM")
+            if mesh.surface_pairs is not None and bonds is None:
+                raise ValueError("Pass BondedSheets directly to retain the interface law")
+            if self.planes and len(mesh.planes):
+                raise ValueError("Use scene planes or FEM planes")
+            mesh = mesh.clone()
+        if self.cloth or self.robot:
+            mesh = self._mesh_model()
+        elif self.planes and mesh is not None:
+            mesh.planes = planes(self._plane_rows())
+        rods = tuple(r.build() if isinstance(r, RodCfg) else r for r in self.rods.values())
+        spec = next(iter(self.mpm.values()), None)
+        particles = None
+        if len(self.mpm) > 1:
+            particles = self._shared_mpm(cfg, grid_settings)
+        elif spec is not None:
+            surface = spec.surface if isinstance(spec, MPMCfg) else None
+            if self.fluids and surface is None:
+                raise ValueError("ST-FLIP requires a closed MPM surface")
+            m = spec.build(cfg) if isinstance(spec, MPMCfg) else spec
+            particles = (m, None, None) if surface is None else (m, surface.vertices, surface.faces)
+        if not rods:
+            if mesh is None and (particles or self.obstacles):
+                m, points, faces = particles or (None, None, None)
+                mesh = Model.mesh([], bodies=self.obstacles, joints=self.joints or None,
+                                  contact=deepcopy(self.contact), planes=self._plane_rows(),
+                                  mpm=m, mpm_surface_vertices=points, mpm_surface_triangles=faces)
+            elif mesh is not None:
+                if self.obstacles:
+                    mesh = mesh.with_bodies(self.obstacles, joints=self.joints)
+                if particles:
+                    mesh.add_mpm(*particles)
+            elif self.planes:
+                raise ValueError("ST-FLIP requires triangulated walls or domain boundaries")
+        return mesh, bonds, rods, particles

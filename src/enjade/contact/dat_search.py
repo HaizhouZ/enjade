@@ -13,7 +13,7 @@ from enjade.common.math import dot
 from enjade.common.views import leading_slice, local_arrays
 from enjade.contact.geometry import mesh_ids, pair_geometry, projected_gap, local_pair_radius, search_bound, shape_pair_eligible, swept_shape_bounds, vertex_extent, vertex_shape
 from enjade.contact.views import block_any
-from enjade.contact.bvh import SegmentBounds, diagonal_bounds, leaf_vertex, update_leaf_dop, body_box_bound
+from enjade.contact.bvh import outside_root, SegmentBounds, diagonal_bounds, leaf_vertex, update_leaf_dop, body_box_bound
 from enjade.contact.views import MotionBoundsData, ShapeStateData
 from enjade.contact.geometry import _shape_segment, segment_witness
 from enjade.contact.views import mesh_eligible, search_layout
@@ -994,7 +994,7 @@ wide_parents = batched_kernel(_wide_parents, "arg_Levels", guard=True)
 
 
 @cute.kernel
-def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_QueryPlan: cute.Tensor, arg_Wide: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, jobs: cutlass.Int32, node_offset: cutlass.Int32, slack: cutlass.Float32, predict: cutlass.Int32):
+def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: cutlass.Constexpr, body_box: cutlass.Constexpr, arg_Bounds: cute.Tensor, arg_Dop: cute.Tensor, arg_QueryPlan: cute.Tensor, arg_Wide: cute.Tensor, arg_data_control: cute.Tensor, arg_data_node_dirty: cute.Tensor, arg_data_query_rows: cute.Tensor, arg_data_query_sizes: cute.Tensor, arg_data_search_delta: cute.Tensor, arg_data_vertex_dirty: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_settings: cute.Tensor, arg_integration_status: cute.Tensor, jobs: cutlass.Int32, node_offset: cutlass.Int32, slack: cutlass.Float32, predict: cutlass.Int32, frontier: cutlass.Int32):
     _cache_cap = cute.size(arg_data_query_rows, mode=[1])
     bx, world, _ = cute.arch.block_idx()
     tid = cute.arch.thread_idx()[0]
@@ -1026,7 +1026,17 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
             else:
                 low = cutlass.Float32(arg_Bounds[world, own, 0, lane])
                 high = cutlass.Float32(arg_Bounds[world, own, 1, lane])
-        if lane < 6:
+        # A sample can be buried inside its material yet cross a moving
+        # obstacle. Cull only when the current refit certifies separation.
+        active = cutlass.Boolean(True)
+        if cutlass.const_expr(kind == 0):
+            if frontier != 0:
+                outside = cutlass.Boolean(False)
+                if lane < 3:
+                    outside = outside_root(low, high, arg_Bounds[world, 0, 0, lane],
+                                           arg_Bounds[world, 0, 1, lane], padding)
+                active = (cute.arch.vote_ballot_sync(outside, mask) & mask) == 0
+        if active and lane < 6:
             extent, = local_arrays(1, (2,), cutlass.Float32)
             if kind == 0:
                 diagonal_bounds(motion, Q, F, left, lane, predict, extent, body_box)
@@ -1042,7 +1052,7 @@ def _group_query(kind: cutlass.Constexpr, curved: cutlass.Constexpr, analytic: c
             bounds[k, 0] = cute.arch.shuffle_sync(low, k, mask=mask, mask_and_clamp=0x181f)
             bounds[k, 1] = cute.arch.shuffle_sync(high, k, mask=mask, mask_and_clamp=0x181f)
         top = cutlass.Int32(0)
-        node = cutlass.Int32(0)
+        node = cutlass.Int32(0) if active else cutlass.Int32(-1)
         while node >= 0:
             child = cutlass.Int32(arg_Wide[world, node, 0, lane])
             hit = cutlass.Boolean(child >= 0)

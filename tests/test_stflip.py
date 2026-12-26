@@ -4,21 +4,11 @@ import itertools
 
 import numpy as np
 import pytest
-from solver_helpers import box
 
-from enjade import ShellMaterial, Simulation, SimulationCfg, SolverSettings
-from enjade.model.joints import JointModel
+from contracts.scenes import fluid_settings as settings, plate, solid, water
+from enjade import ShellMaterial, SolverSettings
+from contracts.scenes import slider
 from enjade.solver.stflip import STFLIP, STFLIPSettings
-
-
-def settings(dt, **kwargs):
-    return STFLIPSettings(
-        (0.28, 0.28, 0.32), dt, 0.008, 0.004, 0.001, gravity=(0, 0, 0), **kwargs
-    )
-
-
-def water():
-    return np.indices((6, 6, 6)).reshape(3, -1).T * 0.004 + [0.13, 0.13, 0.144]
 
 
 @pytest.mark.parametrize("strength", [0.0, 1.0])
@@ -42,39 +32,15 @@ def test_sample_clock_and_export(strength):
     np.testing.assert_array_equal(f.x.numpy(), p.astype("f"))
 
 
-def test_pressure_projection():
+@pytest.mark.parametrize("warm, polynomial", list(itertools.product((False, True), repeat=2)))
+def test_pressure_projection(warm, polynomial):
     p = water()
-    f = STFLIP(p, (p.mean(0) - p) * 10, settings(0.004))
+    f = STFLIP(p, (p.mean(0) - p) * 10,
+               settings(0.004, warm_start=warm, polynomial_pcg=polynomial))
     f.step()
     data = f.check()
     initial, final = data.view("f")[7:9]
     assert data[0] > 0 and initial > 0 and final < initial * 1e-5
-
-
-def plate(pinned=False, height=0.12):
-    q = np.array(
-        [
-            [0.04, 0.04, height],
-            [0.24, 0.04, height],
-            [0.04, 0.24, height],
-            [0.24, 0.24, height],
-        ]
-    )
-    return ShellMaterial().create_model(
-        q, [[0, 1, 2], [2, 1, 3]], pinned_vertices=range(4) if pinned else ()
-    )
-
-
-def solid(model, dt, options=None):
-    return Simulation(
-        model,
-        cfg=SimulationCfg(
-            dt=dt,
-            gravity=(0, 0, 0),
-            sweeps=5,
-            solver=options or SolverSettings(hybrid_dat_coordinates="unit", inner=5),
-        ),
-    )
 
 
 @pytest.mark.parametrize("speed", [4.0, 12.0])
@@ -120,14 +86,7 @@ def test_free_plate_impulse():
 
 
 def test_articulated_impulse():
-    b = [box(mode="static", center=(0.07, 0.14, 0.12)), box(center=(0.14, 0.14, 0.12))]
-    j = JointModel(
-        0,
-        1,
-        parent_position=(0.035, 0, 0),
-        child_position=(-0.035, 0, 0),
-        kind="prismatic",
-    )
+    b, j = slider()
     model = plate(height=0.04).with_bodies(b, joints=[j])
     model.planes = np.array([[0.0, 0.0, 1.0, 0.0]], np.float32)
     sim = solid(model, 0.004, SolverSettings.mesh_hybrid(inner=5))
@@ -460,25 +419,6 @@ def test_sparse_reentry_matches_dense_with_warm_start():
     np.testing.assert_allclose(*results, atol=1.0e-5)
 
 
-def test_isolated_oblique_impulse_and_torque():
-    x = water() + [0.02, 0.01, 0]
-    v = x * 0 + [0.4, 0, -4]
-    f = STFLIP(
-        x, v, settings(0.008, conservative=True), simulation=solid(plate(), 0.008)
-    )
-    f.step()
-    f.check()
-    m = 0.004**3 * 1000
-    p, u, j, q = f.x.numpy(), f.v.numpy(), f.impulse.numpy(), f.now.numpy()
-    assert j[:, 2].sum() < -0.01
-    np.testing.assert_allclose(m * (u - v).sum(0) + j.sum(0), 0, atol=1e-6)
-    np.testing.assert_allclose(
-        m * (np.cross(p, u) - np.cross(x, v)).sum(0) + np.cross(q, j).sum(0),
-        0,
-        atol=1e-6,
-    )
-
-
 def test_adaptive_replay_and_unchanged_solid_clock():
     x = water()
     f = STFLIP(
@@ -552,10 +492,7 @@ def test_static_mesh_bin_cache_and_stencil_clipping():
             np.testing.assert_allclose(mass, reference, atol=2.0e-6)
 
 
-def test_immersed_rod_fem_and_plastic_skin(monkeypatch):
-    from pathlib import Path
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
+def test_immersed_rod_fem_and_plastic_skin():
     from stflip_suite import setup
 
     f, _, _ = setup("mixed", 250, 0.006, False, False)
@@ -575,12 +512,16 @@ def test_immersed_rod_fem_and_plastic_skin(monkeypatch):
     assert f.check()[3] == f.rod.frames == 1
 
 
-def test_replaced_rod_invalidates_coupling_before_writes():
-    from enjade import CosseratMaterial
-    from enjade.solver.rod import CudaRod
+@pytest.fixture
+def contact_rod():
+    from enjade import CosseratMaterial, CudaRod
 
-    pos = np.linspace([0.04, 0.04, 0.12], [0.20, 0.04, 0.12], 11)
-    rod = CudaRod(CosseratMaterial().create_rod(pos), 0.002, contact=True)
+    pos = np.linspace([.04, .04, .12], [.20, .04, .12], 11)
+    return CudaRod(CosseratMaterial().create_rod(pos), .002, contact=True)
+
+
+def test_replaced_rod_invalidates_coupling_before_writes(contact_rod):
+    rod = contact_rod
     points = water()
     flow = STFLIP(points, np.zeros_like(points), settings(0.002), rod=rod)
     flow.step()
@@ -594,3 +535,119 @@ def test_replaced_rod_invalidates_coupling_before_writes():
             operation()
         assert rod.frames == frames
         np.testing.assert_array_equal(rod.nodes.numpy(), before)
+
+
+def test_stale_rod_rejected_before_binding_and_replay(contact_rod):
+    rod = contact_rod
+    points = water()
+    rod.simulation.sweeps += 1
+    with pytest.raises(RuntimeError, match="bindings changed"):
+        STFLIP(points, points * 0, settings(0.002), rod=rod)
+    rod.simulation.sweeps -= 1
+    flow = STFLIP(points, points * 0, settings(0.002), rod=rod)
+    flow.step()
+    with pytest.raises(RuntimeError, match="through CudaRod"):
+        rod.simulation.step()
+    rod.step()
+    with pytest.raises(RuntimeError, match="advanced independently"):
+        flow.step()
+    flow.reset()
+    flow.step()
+    before = rod.nodes.numpy(), flow.x.numpy()
+    rod.simulation.sweeps += 1
+    for operation in (flow.step, flow.reset):
+        with pytest.raises(RuntimeError, match="bindings changed"):
+            operation()
+        assert rod.frames == 1
+        np.testing.assert_array_equal(rod.nodes.numpy(), before[0])
+        np.testing.assert_array_equal(flow.x.numpy(), before[1])
+
+
+def test_cut_skin_impulse_stays_on_loaded_fragment():
+    from enjade import Topology
+
+    from stflip_suite import mixture
+
+    rod = mixture(0.002)
+    editor = Topology(rod)
+    for axis, value in enumerate((0.107, 0.071)):
+        normal = np.eye(3)[axis]
+        assert editor.cut(normal * value, normal, gap=0.002, material="mpm")
+    points = water()
+    flow = STFLIP(points, points * 0, settings(0.002), rod=rod)
+    m = flow.world.model.mpm
+    labels = m.labels.numpy()
+    assert np.bincount(labels).min() < 16
+    skin = m.skin_labels.numpy()
+    impulse = np.zeros(flow.impulse.shape, np.float32)
+    for field in np.unique(skin):
+        sample = m.nodes + np.flatnonzero(skin == field)[0]
+        impulse[sample, 2] = 1e-6
+        flow.impulse.copy_(impulse)
+        before = m.v.numpy()
+        flow._feedback(flow.impulse)
+        dv = m.v.numpy() - before
+        np.testing.assert_array_equal(dv[labels != field], 0)
+        np.testing.assert_allclose(m.mass.numpy() @ dv, impulse[sample], atol=1e-11)
+        impulse[sample] = 0
+
+
+def test_radius_grazes_plate_edge_without_center_crossing():
+    # Both endpoints clear the edge. The swept sphere touches it halfway.
+    for gap in (0.0005, 0.0015):
+        initial = np.array([[0.04 - gap, 0.147, 0.1216]])
+        f = STFLIP(initial, [[0, 0, -0.8]], settings(0.004, jitter=0, flip=1, balanced=False),
+                   simulation=solid(plate(True), 0.004))
+        f.step()
+        f.check()
+        x = f.x.numpy()[0]
+        if gap < f.settings.radius:
+            assert x[0] < initial[0, 0] and x[2] > 0.12
+            assert np.hypot(x[0] - 0.04, x[2] - 0.12) >= f.settings.radius - 1e-7
+            impulse = f.impulse.numpy()[:, 0].sum()
+            assert impulse > 0
+            assert impulse == pytest.approx(-f.v.numpy()[0, 0] * 1000 * 0.004**3, abs=1e-9)
+        else:
+            assert x[0] == pytest.approx(initial[0, 0]) and x[2] < 0.12
+
+
+@pytest.mark.parametrize("bins", [0, 64])
+def test_wall_cells_match_swept_boxes(monkeypatch, bins):
+    from types import SimpleNamespace
+
+    from enjade.common import runtime as gpu
+    from enjade.solver._schedule.policy import MeshBudget
+    from enjade.solver._schedule.search import cell_queries
+
+    # Force collisions in a 64-slot bucket and include a long moving face.
+    q = np.array([[.045, .045, .045], [.049, .045, .045], [.045, .049, .045]], np.float32)
+    prev = np.tile(q, (71, 1))
+    now = prev.copy()
+    now[-1] += [.044, .02, .03]
+    tri = np.arange(len(q) * 71, dtype=np.int32).reshape(-1, 3)
+    sim = solid(plate(True), 0.004)
+    world = sim.world
+    shape = (13, 11, 12)
+    h, margin = .008, .005
+    head = gpu.full(int(np.prod(shape)), -1, dtype="int32")
+    links = gpu.empty((10000, 2), dtype="int32")
+    counts = gpu.zeros(3, dtype="int32")
+    monkeypatch.setattr(MeshBudget, "cell_frontier", lambda *args: (bins, 1))
+    mesh = SimpleNamespace(preparation=world.preparation, rest=gpu.tensor(prev))
+    for run in cell_queries(mesh, world.mesh_budget, gpu.tensor(tri), gpu.tensor(prev), gpu.tensor(now),
+                            None, head, links, counts, shape, h, margin):
+        run()
+    expected = set()
+    for i, face in enumerate(tri):
+        both = np.vstack([prev[face], now[face]])
+        lo = np.maximum(0, np.floor((both.min(0) - margin) / h).astype(int) + 1)
+        hi = np.minimum(shape, np.floor((both.max(0) + margin) / h).astype(int) + 2)
+        for x, y, z in itertools.product(*(range(a, b) for a, b in zip(lo, hi, strict=True))):
+            expected.add((x + shape[0] * (y + shape[1] * z), i))
+    assert counts.numpy().tolist() == [0, len(expected), 0]
+    pairs = links.numpy()
+    for cell, k in enumerate(head.numpy()):
+        while k >= 0:
+            i, k = pairs[k]
+            expected.remove((cell, i))
+    assert not expected

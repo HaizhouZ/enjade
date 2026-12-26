@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 from enum import Enum, auto
+from math import ceil, prod
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,15 +37,81 @@ class MeshBudget:
     def contact_grid(self, world):
         return min(self.share, self.topology_blocks(world))
 
-    def response_grid(self, contact_grid):
-        """Bound grid-stride contact rows by topology, fair share and latency hiding."""
+    def response_grid(self, contact_grid: int) -> int:
+        """Bound grid-stride contact rows by topology, fair share and latency hiding.
+
+        pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
+        pre: contact_grid > 0
+        post: 1 <= _ <= min(contact_grid, 2 * self.sms) and _ in (contact_grid, 2 * self.sms)
+        """
         # Two 128-thread blocks per SM cover the independent response rows.
         # contact_grid already accounts for concurrency and mesh incidence.
         return min(contact_grid, 2 * self.sms)
 
+    def workers(self, items: int, lanes: int = 1, *, threads: int = 128) -> int:
+        """Grid-stride blocks. The share limits occupancy, never coverage.
+
+        pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
+        pre: items >= 0 and lanes > 0 and threads > 0
+        post: 1 <= _ <= self.share
+        """
+        return min(self.share, max(1, (items * lanes + threads - 1) // threads))
+
     def warp_grid(self, rows):
-        """One warp per row, with a grid-stride loop over excess work."""
-        return min(self.share, max(1, (rows + 3) // 4))
+        return self.workers(rows, 32)
+
+    def resident_workers(self, demand: int) -> int:
+        """Share a cooperative wave across worlds without truncating the queue.
+
+        pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
+        pre: demand > 0
+        post: 1 <= _ <= min(demand, self.share)
+        """
+        # At batch saturation the ordinary 128-thread share already scales
+        # with world count. Dividing the cooperative wave again starves long rows.
+        width = min(self.concurrent, _MIN_CONCURRENT)
+        return min(demand, self.share, (self.sms + width - 1) // width)
+
+    def parallel_jacobi(self, pcr_workers: int) -> int:
+        """Reserve the PCR wave first. Zero keeps the fused residual update.
+
+        pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
+        pre: pcr_workers >= 0
+        post: _ >= 0 and (_ == 0 or _ + pcr_workers == self.share)
+        post: self.overlap_bulk or _ == 0
+        """
+        if not self.overlap_bulk:
+            return 0
+        return max(0, self.share - pcr_workers)
+
+    def joint_workers(self, rows: int) -> int:
+        """pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
+        pre: rows >= 0
+        post: 1 <= _ <= min(128, self.share)
+        """
+        return min(128, max(1, self.sms // self.concurrent), max(1, (rows + 1023) // 1024))
+
+    def joint_resident(self, passes: int, primal: bool, max_threads: int) -> int:
+        """pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
+        pre: passes >= 0
+        post: 0 <= _ <= min(8, self.sms - 1)
+        post: _ == 0 or (not primal and passes > 0 and passes % 2 == 0 and self.concurrent == 1)
+        """
+        # One world, one reserved SM, alternating buffers in pairs.
+        if primal or self.concurrent != 1 or passes <= 0 or passes % 2 or max_threads < 1024:
+            return 0
+        return min(8, self.sms - 1)
+
+    def fluid_grids(self, cells: int, particles: int, air: bool) -> tuple[int, int]:
+        """pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
+        pre: cells > 0 and particles >= 0
+        post: 1 <= _[1] <= _[0] <= self.share
+        """
+        # The MAC grid and pressure iterations visit different work queues.
+        # With air enabled every cell can contribute a pressure unknown.
+        grid = min(1024, self.workers(cells))
+        pressure = min(256, grid if air else min(grid, self.workers(particles)))
+        return grid, self.resident_workers(pressure)
 
     def local_rows(self, grid, samples, independent, columns, shared_bytes):
         """Plan a four-endpoint contact queue and two Jacobi vectors.
@@ -108,14 +175,43 @@ class MeshBudget:
         return cls.needs_grid_preclip(model) and getattr(model, "rod_sections", None) is None
 
     @staticmethod
+    def section_storage(sections, longest, coupled):
+        # The cached PCR application stores two banks of 128 six-vectors
+        # in a CTA. Longer systems alternate between two full factor arrays.
+        cache = coupled and sections <= 128
+        return (1 + (longest - 1).bit_length() if cache else 2), cache
+
+    @staticmethod
+    def fluid_storage(settings, particles, faces):
+        """MAC cells, swept triangle links, packed tile queue and particle order.
+
+        Even a moving face visits each cell at most once per binning pass.
+        Keep the requested ceiling and the native overflow diagnostic.
+        """
+        grid = tuple(ceil(length / settings.spacing - 1e-7) + 2 for length in settings.box)
+        cells = prod(grid)
+        links = max(1, min(settings.link_capacity, faces * cells))
+        tiles = 0
+        if settings.sparse and not settings.air_density:
+            tiles = 1 + 2 * prod((n + d - 1) // d for n, d in zip(grid, (8, 4, 4)))
+        order = particles + 1024 if settings.sort_particles and particles >= 8192 else 0
+        if max(cells + max(cells, particles), links, tiles, order, faces) >= 2**31:
+            raise ValueError("ST-FLIP storage exceeds native int32 indexing")
+        return grid, cells, links, tiles, order
+
+    @staticmethod
     def bin_transfer(m):
         """Amortize the sort and cell scan only for dense particle grids."""
         cfg = m.settings
-        if cfg.sorted_transfer is not None:
-            return cfg.sorted_transfer
         particles = len(m.x)
         cells = m.fields * (cfg.nodes - 1) ** 3
-        return particles >= 4 * m.nodes and cells <= 4 * particles
+        return particles >= 4 * m.occupied_bins and cells <= 4 * particles
+
+    @property
+    def overlap_bulk(self):
+        # At batch saturation, fork across worlds instead of nesting a
+        # fork/join around every contact index and material update.
+        return self.concurrent < _MIN_CONCURRENT
 
     def batch_rigid(self, options, *, dynamic):
         # Plane-only adaptive solves retain the original assembly order.
@@ -129,28 +225,45 @@ class MeshBudget:
         # generate many pairs. The filter kernel caps its grid at 512.
         return max(default, min(512, 3 * self.sms // self.concurrent))
 
+    def direct_search(self, world):
+        # When a full batch fits one block per SM, the guard and page
+        # selection cost more launches than a direct BVH pass saves.
+        return (self.concurrent >= _MIN_CONCURRENT
+                and self.topology_blocks(world) * _MIN_CONCURRENT <= self.sms)
+
     def page_grids(self, world):
         # Scale the work estimate before imposing the device limit. When
         # both tiers fill the available share, capture only one launch.
         demand = self.topology_blocks(world)
         low = min(self.share, (demand + 1) // 2)
         high = min(self.share, demand)
-        if self.concurrent == 1 or low == high:
+        if self.concurrent == 1 or low == high or self.direct_search(world):
             return None
         return low, high
+
+    @staticmethod
+    def particle_frontier(mpm):
+        # An embedded skin already excludes interior samples.
+        return mpm is not None and mpm.particle_contacts
 
     def supports_grid(self, queries, capacity):
         # The 128-thread search CTA carries four independent query warps.
         return 4 * self.sms <= queries <= capacity
 
-    def frontier(self, leaves, queries, pairs):
+    def cell_frontier(self, faces, shape):
+        # One warp per 4x4x4 tile. Use the sparse search crossover since
+        # every tile is queried, including those far from all walls.
+        tiles = prod((n + 3) // 4 for n in shape)
+        return self.frontier(faces, tiles, None, cells=True)[0], self.warp_grid(tiles)
+
+    def frontier(self, leaves, queries, pairs, *, cells=False):
         """Return the number of bins and query warps. Zero bins uses Morton groups."""
         # A compact frontier fits one 32-leaf Morton group per SM. Dense
         # rows (more than a page per query) favor bins unless all their
         # work fits with the maximum query parallelism.
         if queries <= 0:
             raise ValueError("A grid frontier requires at least one query")
-        dense = pairs is None or pairs > 16 * queries
+        dense = not cells and (pairs is None or pairs > 16 * queries)
         spare = (self.share * 4) // queries
         warps = 1 << min(3, max(0, spare.bit_length() - 1))
         if not dense and leaves <= 32 * self.sms:

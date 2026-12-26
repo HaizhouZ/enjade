@@ -1,6 +1,6 @@
 # MPM Lite Usage & Status
 
-MPM material models and particle transfers live under `model/`. The solver applies grid tangents directly and assembles sparse blocks for coupled FEM, rigid bodies and contact. Build matching AOT kernels before running (see [Developer Builds](build.md)).
+MPM material definitions live under `model/`. The CuTe particle transfers live in `solver/mpm_transfer.py`. The solver applies grid tangents directly and assembles sparse blocks for coupled FEM, rigid bodies and contact. Build matching AOT kernels before running (see [Developer Builds](build.md)).
 
 Solids use Stable Neo-Hookean elasticity. Inverted trial
 cells have finite stress. Particle history repair runs before transfer
@@ -19,14 +19,35 @@ The tensile cap alone does not create a crack. Both laws require Stable Neo-Hook
 either particle contacts or a closed contact surface. A repaired step skips
 plastic flow. Import the material classes directly from `enjade`.
 
-All MPM materials use sparse transfer and a matrix-free CUDA operator on
-occupied hexahedra. Use a fixed PCG budget with block Jacobi. Leave
-`inner_rtol` and `pcg_radius` at zero. Build the
-`cute_kernels` target to refresh both the CuTe kernels and `mpm_grid.so`.
+Named MPM objects in one environment share a grid. Set each object's
+constitutive law through `MPMCfg.material`. Particle masses and plastic
+returns use the local law. For a cell receiving different materials,
+the transfer weights the elastic moments of B, J and J² by μ, 2μ + λ and
+μ + λ respectively before summing. The grid solve retains one tangent
+per active cell. Objects sharing a velocity field exchange momentum
+through interpolation, including across named object boundaries.
+Separate fields are reserved for explicit fragment labels and fractures.
+See [shared domains](material-usage.md#sharing-a-domain).
 
-Dense particle blocks use spatial bins when the particle count reaches four times the
-grid node budget and the bin array fits within four entries per particle.
-Use `sorted_transfer=False` for direct atomic scatter. Storage still includes
+All MPM materials use sparse transfer and a matrix-free CUDA operator on
+occupied hexahedra. The block Jacobi solver supports `inner_rtol` and
+residual forwarding. With forwarding enabled and `inner > 1`, one operator
+product is reserved for the previous direction. History resets each frame
+before grid compaction. Adaptive exit masks subsequent work on device,
+including during graph replay. Leave `pcg_radius` at zero. Build the
+`cute_kernels` target to refresh the CuTe kernels and their manifest.
+
+MeshBudget chooses the particle transfer when binding a world. The GPU
+counts distinct stencil origins per velocity field during initial particle
+validation. Multiple materials in the same field share a bin. Binning is
+used when there are at least four particles per occupied bin on average
+and the full bin table needs at most four entries per particle. Smaller
+or sparse workloads use direct atomic scatter. Both preserve particle IDs.
+The decision stays fixed during graph replay. Remove `sorted_transfer`
+from existing settings. Inspect `occupied_bins` and `sorted_transfer`
+in `sim.execution_report()[i]["mpm"]` to see the initial count and choice.
+
+Storage still includes
 fixed-size grid arrays. In mixed scenes the sparse path builds contact
 rows from active VT/EE responses and plane samples. Particle samples use
 a local 27-bit grid neighbourhood plus independent FEM and rigid columns.
@@ -44,6 +65,23 @@ acceptance. Scalar coordinates (`None`) and grouped truncation
 (`local_dat=False`) are rejected when the mesh needs independent nodal
 motion. This check also applies when updating settings or replacing a world.
 An isolated particle cloud or a plane alone does not require mesh DAT.
+
+Eligible embedded surfaces use the same initial, incremental and final
+contact searches as FEM. Enable `audit_contact_queues` to check the
+scheduled candidates. Grid truncation still acts on the supporting nodes.
+
+In particle mode the mesh search skips the masked grid prefix. Each VT
+query compares the sample's swept interval with the current BVH root before
+descent. Cached searches invalidate skipped rows so a moving obstacle can
+reach an interior point on a later step. Spatial hash searches use the
+overlap of swept boxes with the active bins and spill groups. Plane and
+cross-field contact retain their independent limits.
+
+**Conservative filtering.** Interior particles remain eligible for contact
+with immersed obstacles and newly exposed faces after a cut. The search
+keeps uncertain candidates for further testing. A large swept box can
+therefore reduce the performance benefit. The number of rejected particles
+depends on motion and geometry, even at a fixed particle count.
 
 Each contact uses the embedded sample's four grid weights. Intermediate
 passes and the final spatial LP truncate grid nodes, independent FEM points

@@ -103,7 +103,7 @@ def test_graph_owners_check_before_native_capture(monkeypatch, path):
 
     monkeypatch.setattr(gpu, "acquire_gpu_process_lock", claim)
     monkeypatch.setattr(gpu, "_graph_library", unexpected)
-    monkeypatch.setattr(stflip, "_lib", unexpected)
+    monkeypatch.setattr(stflip, "programs", unexpected)
     with pytest.raises(Busy):
         if path == "graph":
             gpu.Graph()

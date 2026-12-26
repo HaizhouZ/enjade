@@ -1,39 +1,10 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Event-time collision feature maps for accepted world replacements."""
 
-import ctypes as ct
 import numpy as np
 
-from enjade.aot.dispatch import cuda_entry, native_fields, native_pointers
-from enjade.aot.library import load_runtime
+from enjade.aot.dispatch import programs
 from enjade.common import prepare, runtime as gpu
-
-
-class _ContactSlots(ct.Structure):
-    _fields_ = native_fields(
-        (ct.c_void_p, "keys ids weights data state previous control corner_masks area"),
-    )
-
-    @classmethod
-    def bind(cls, world):
-        history = world.contact_history
-        area = (
-            world.contact_slot_area_weight
-            if world.model.contact.reference_area > 0
-            else None
-        )
-        return cls(
-            *(getattr(history, name).data_ptr() for name, _ in cls._fields_[:-1]),
-            area.data_ptr() if area is not None else None,
-        )
-
-
-class _ContactRemap(ct.Structure):
-    _fields_ = native_fields(
-        (_ContactSlots, "src dst"),
-        (ct.c_void_p, "rows free_count moved features prefix"),
-        (ct.c_int, "cap capacity width start stop shift shape"),
-    )
 
 
 def _matching_rows(old, new, offset):
@@ -90,14 +61,13 @@ def restore_contacts(old, new, *, source=None, moved=None):
     if src is None or dst is None:
         return
     mapping = mask = None
-    start = stop = shape = 0
+    start = stop = 0
     if moved is not None or source is not None:
         count = int(src.control[1].item())
         if count == 0:
             return
     if source is not None:
         mapping, shift = _feature_map(old, new, source)
-        shape = len(mapping)
     else:
         m = old.model.mpm
         start, stop = m.nodes, m.fem_offset
@@ -106,42 +76,39 @@ def restore_contacts(old, new, *, source=None, moved=None):
             raise ValueError("Field replacement changed the collision layout")
         if moved is not None:
             mask = gpu.tensor(moved, dtype=gpu.int32)
-    args = _ContactRemap(
-        _ContactSlots.bind(old),
-        _ContactSlots.bind(new),
-        *native_pointers(dst.rows, dst.free_count, mask, mapping, None),
-        old.cap,
-        new.cap,
-        src.data.shape[0],
-        start,
-        stop,
-        shift,
-        shape,
-    )
-    call = cuda_entry(load_runtime()[0].vertex_remap_contacts,
-                      ct.POINTER(_ContactRemap), ct.c_int, ct.c_int, ct.c_int, ct.c_void_p)
     grid = new.response_grid
     if grid is None:
         budget = new.mesh_budget
         grid = budget.response_grid(budget.contact_grid(new))
 
-    def launch(mark):
-        call(
-            ct.byref(args),
-            ct.sizeof(args),
-            grid,
-            mark,
-            gpu.current_stream().cuda_stream,
-        )
-
-    if moved is not None or source is not None:
+    kernels = programs().contact.remap
+    stream = gpu.current_stream().native_handle
+    features = mapping.cute_flat if mapping is not None else None
+    prefix = None
+    if mask is not None or features is not None:
         prefix = gpu.empty(count, dtype=gpu.int32)
-        args.prefix = prefix.data_ptr()
-        launch(True)
+        kernels.mark(features is not None)(
+            src.keys.cute_flat, src.ids.cute_flat, src.data.cute_flat,
+            src.previous.cute_flat, src.control.cute_flat, mask.cute_flat if mask is not None else None,
+            features, prefix.cute_flat, old.cap, start, stop, shift, grid, stream,
+        )
         prepare.scan(prefix, inplace=True)
         if count > new.cap and int(prefix[count - 1].item()) > new.cap:
             raise ValueError("Surviving contacts exceed new capacity")
-    launch(False)
+
+    copy_area = new.model.contact.reference_area > 0
+
+    def slots(world, h):
+        area = world.contact_slot_area_weight if copy_area else h.weights
+        return (h.keys.cute_flat, h.ids.cute_flat, h.weights.cute_flat, h.data.cute_flat,
+                h.state.cute_flat, h.previous.cute_flat, h.control.cute_flat,
+                h.corner_masks.cute_flat, area.cute_flat)
+
+    kernels.restore(features is not None, prefix is not None)(
+        *slots(old, src), *slots(new, dst), dst.rows.cute_flat, dst.free_count.cute_flat,
+        features, prefix.cute_flat if prefix is not None else None, old.cap, new.cap,
+        src.data.shape[0], shift, int(copy_area), grid, stream,
+    )
 
 
 def _remap_bodies(old, new):

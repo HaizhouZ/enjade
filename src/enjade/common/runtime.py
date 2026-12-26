@@ -921,10 +921,6 @@ def memory_info():
     return _cuda(cudart.cudaMemGetInfo)
 
 
-def profiler(start):
-    _cuda(cudart.cudaProfilerStart if start else cudart.cudaProfilerStop)
-
-
 def is_current_stream_capturing():
     status = _cuda(cudart.cudaStreamIsCapturing, current_stream().cuda_stream)
     return int(status) != int(cudart.cudaStreamCaptureStatus.cudaStreamCaptureStatusNone)
@@ -934,7 +930,7 @@ def is_current_stream_capturing():
 def _graph_library():
     from enjade.aot.library import load_runtime
 
-    lib = load_runtime()[0]
+    lib = load_runtime()
     lib.vertex_graph_create.restype = ctypes.c_void_p
     lib.vertex_graph_destroy.argtypes = [ctypes.c_void_p]
     lib.vertex_graph_begin.argtypes = [ctypes.c_void_p, ctypes.c_int64]

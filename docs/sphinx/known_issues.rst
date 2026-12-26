@@ -1,6 +1,17 @@
 Known Issues
 ============
 
+ST-FLIP Partitioned Coupling Limitation
+--------------------------------------
+
+Fluid particles do not constrain the solid Hybrid DAT step directly.
+With the default ``coupling_iterations=1``, the solid moves first and
+fluid reaction impulses update its velocity after that motion is accepted.
+In a sealed chamber this can allow excessive wall displacement within one
+step. Increasing ``coupling_iterations`` lets trial reactions influence
+the solid prediction within the step. Even with multiple iterations,
+tight gaps and simultaneous contacts can leave residual penetration.
+
 Concurrent Multi-Process CUDA Graph Fault on NVIDIA R580 Drivers
 ----------------------------------------------------------------
 

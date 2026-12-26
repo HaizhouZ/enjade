@@ -75,65 +75,60 @@ def runtime_parameters(function):
     return parameters
 
 
-def write_manifest(directory, architecture, modules):
-    """Describe linked native modules; this step never invokes the compiler."""
-    from enjade.aot.bindings import write
-    from enjade.aot.declarations import Entry
-    from enjade.aot.install import ARTIFACT_ABI
-
-    operations, kernels = {}, {}
-    for module_name in sorted(set(modules)):
-        library = directory / (module_name.replace(".", "_") + ".so")
-        contents = library.read_bytes()
-        metadata = dict(file=library.name, bytes=len(contents),
-                        sha256=hashlib.sha256(contents).hexdigest())
-        for function, choices, symbol in native_exports(module_name):
-            operation = module_name + "." + function.__name__
-            entry = Entry(choices, function.aot_policy, operation, function)
-            if operation not in operations:
-                operations[operation] = dict(entry.signature, variants=[])
-            operations[operation]["variants"].append(choices)
-            parameters = runtime_parameters(function)
-            arguments = [parameter["name"] for parameter in parameters]
-            if symbol in kernels:
-                raise ValueError(f"Native symbol exported by multiple modules: {symbol}")
-            kernels[symbol] = dict(metadata, entry=symbol, operation=operation,
-                                   choices=choices, arguments=arguments,
-                                   runtime_arguments=len(arguments), runtime_parameters=parameters)
-    # A partition build remains useful, but cannot masquerade as a full wheel.
+def _modules():
     root = Path(__file__).resolve().parents[1]
-    required_modules = sorted(
+    return sorted(
         ".".join(path.relative_to(root).with_suffix("").parts)
         for path in root.rglob("*.py")
         if any(line.startswith("def aot_exports(") for line in path.read_text().splitlines())
     )
+
+
+def _inventory(modules, directory=None):
+    """Use the same exported symbols and ABI for source types and linked kernels."""
+    from enjade.aot.declarations import compile_signature
+
+    operations, kernels = {}, {}
+    for module_name in sorted(set(modules)):
+        metadata = {}
+        if directory is not None:
+            library = directory / (module_name.replace(".", "_") + ".so")
+            contents = library.read_bytes()
+            metadata = dict(file=library.name, bytes=len(contents),
+                            sha256=hashlib.sha256(contents).hexdigest())
+        for function, choices, symbol in native_exports(module_name):
+            operation = module_name + "." + function.__name__
+            if operation not in operations:
+                params = compile_signature(function).parameters
+                defaults = {name: p.default for name, p in params.items()
+                            if p.default is not inspect.Parameter.empty}
+                operations[operation] = dict(parameters=list(params), defaults=defaults, variants=[])
+            operations[operation]["variants"].append(choices)
+            parameters = runtime_parameters(function)
+            if symbol in kernels:
+                raise ValueError(f"Native symbol exported by multiple modules: {symbol}")
+            kernels[symbol] = dict(metadata, entry=symbol, operation=operation, choices=choices,
+                                   arguments=[p["name"] for p in parameters],
+                                   runtime_arguments=len(parameters), runtime_parameters=parameters)
+    return dict(operations=operations, kernels=kernels)
+
+
+def write_manifest(directory, architecture, modules):
+    from enjade.aot.bindings import write
+    from enjade.aot.install import ARTIFACT_ABI
+
     manifest = dict(abi_version=ARTIFACT_ABI, architecture=architecture,
-                    modules=sorted(set(modules)), required_modules=required_modules,
-                    operations=operations, kernels=kernels, runtime_libraries=[])
+                    modules=sorted(set(modules)), required_modules=_modules(),
+                    **_inventory(modules, directory))
     write(manifest, directory)
     write_changed(directory / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
 
 def write_declarations(directory, modules=None):
-    """Refresh editor types from declarations without compiling or loading AOT."""
+    """Refresh editor types without compiling or loading AOT."""
     from enjade.aot.bindings import stub
-    from enjade.aot.declarations import entries
 
-    operations, kernels = {}, {}
-    for entry in entries(modules):
-        operation = entry.operation
-        if operation not in operations:
-            operations[operation] = dict(entry.signature, variants=[])
-        operations[operation]["variants"].append(entry.choices)
-        metadata = dict(operation=operation, choices=entry.choices,
-                        entry=entry.name, arguments=[], runtime_arguments=0)
-        if hasattr(import_module(entry.factory.__module__), "aot_exports"):
-            parameters = runtime_parameters(entry.factory)
-            metadata.update(runtime_parameters=parameters,
-                            arguments=[parameter["name"] for parameter in parameters],
-                            runtime_arguments=len(parameters))
-        kernels[entry.name] = metadata
-    declaration = stub(dict(operations=operations, kernels=kernels))
+    declaration = stub(_inventory(_modules() if modules is None else modules))
     write_changed(directory / "enjade" / "aot" / "_program_types.pyi",
                   "# Source declarations only; not proof of a compiled AOT build.\n" + declaration)
 

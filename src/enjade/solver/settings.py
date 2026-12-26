@@ -1,7 +1,6 @@
 """Simulation and solver settings, defaults and model compatibility checks."""
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import Literal
@@ -201,6 +200,8 @@ class SimulationCfg:
 
 
 def _auto_coordinates(model, options):
+    if getattr(model, "strands", None):
+        return "unit"
     if options.comparison.global_ccd or options.refinement:
         return None
     if model.mpm is not None:
@@ -224,11 +225,6 @@ def effective_settings(worlds, requested):
         modes = {_auto_coordinates(w.model, requested) for w in worlds}
         if len(modes) == 1:
             requested = replace(requested, hybrid_dat_coordinates=modes.pop())
-    if requested.residual_forwarding and any(w.model.mpm is not None for w in worlds):
-        warnings.warn("MPM disables residual forwarding. See effective_pcg_options for per-batch settings.",
-                      RuntimeWarning, stacklevel=4)
-        if all(w.model.mpm is not None for w in worlds):
-            requested = replace(requested, residual_forwarding=False)
     return requested
 
 
@@ -236,14 +232,13 @@ def world_settings(model, common):
     coordinates = common.hybrid_dat_coordinates
     if coordinates == "auto":
         coordinates = _auto_coordinates(model, common)
-    forwarding = common.residual_forwarding and model.mpm is None
-    if coordinates == common.hybrid_dat_coordinates and forwarding == common.residual_forwarding:
+    if coordinates == common.hybrid_dat_coordinates:
         return common
-    return replace(common, hybrid_dat_coordinates=coordinates, residual_forwarding=forwarding)
+    return replace(common, hybrid_dat_coordinates=coordinates)
 
 
-def validate_contact_binding(contact, options):
-    if options.cloth_only_fb_offset:
+def validate_contact_binding(contact, cloth_only_fb_offset: bool):
+    if cloth_only_fb_offset:
         if contact.normal_form == "minmap":
             raise ValueError("Cloth-only FB offset requires FB contact")
         if abs(contact.radius - 0.0005) >= 1e-10:
@@ -253,9 +248,24 @@ def validate_contact_binding(contact, options):
 def validate_solver_configuration(models, options):
     models = tuple(models)
     for model in models:
-        validate_contact_binding(model.contact, options)
+        validate_contact_binding(model.contact, options.cloth_only_fb_offset)
+        if getattr(model, "rod_sections", None) and (options.pcg_radius or options.coarse_modes):
+            raise ValueError("Rod sections use chain preconditioning")
         if model.mpm is not None:
             from ._schedule.policy import MeshBudget
+
+            if model.contact.self_contact and model.analytic_collision:
+                from enjade.model.primitive import DAT_PRIMITIVES
+
+                surface = "particles" if model.mpm.particle_contacts else "triangles"
+                allowed = DAT_PRIMITIVES[surface]
+                for body in model.bodies:
+                    invalid = next((p.kind.value for p in body.primitives if p.kind not in allowed), None)
+                    if body.convex_parts or invalid:
+                        raise ValueError(
+                            f"Unsupported MPM contact geometry: {surface} against {invalid or 'convex'}. "
+                            "Use a triangulated rigid collision surface."
+                        )
 
             # The topology determines the required route independently of
             # user switches. A disabled route must never change eligibility.
@@ -267,8 +277,8 @@ def validate_solver_configuration(models, options):
                     "MPM mesh contact requires local grid DAT "
                     "(Stable Neo-Hookean, local_dat=True and hybrid_dat_coordinates='auto' or 'unit')"
                 )
-            if options.inner_rtol or options.pcg_radius:
-                raise ValueError("Matrix-free MPM requires fixed-budget block Jacobi PCG")
+            if options.pcg_radius:
+                raise ValueError("Matrix-free MPM requires block Jacobi PCG")
             if options.point_dat:
                 raise ValueError("Independent Point DAT is incompatible with MPM embeddings")
             if options.hybrid_dat_coordinates in ("unit", "mm") and (

@@ -7,7 +7,7 @@ from cutlass import cute
 from cutlass.utils import SmemAllocator
 
 from enjade.aot.backend import set_conditional
-from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants
 from enjade.common.fields import Field, ShapeField
 from enjade.common.math import dot, nextafter
 from enjade.common.views import leading_slice, local_arrays, view
@@ -63,7 +63,6 @@ def _store_row(Bound: cute.Tensor, Budget: cute.Tensor, Local: cute.Tensor, Raw:
             cute.arch.atomic_or(integration_status.iterator + w * cute.get(integration_status.stride, mode=[0]) + 2 * cute.get(integration_status.stride, mode=[1]), cutlass.Int32(1))
 
 
-
 @cute.jit
 def _point_motion(Path: cute.Tensor, w, body, column, local, normal):
     result = cutlass.Float32(0.0)
@@ -75,7 +74,6 @@ def _point_motion(Path: cute.Tensor, w, body, column, local, normal):
     return result
 
 
-
 @cute.jit
 def _initialize_rows(JointNext: cute.Tensor, JointPrevious: cute.Tensor, Work: cute.Tensor, running0: cute.Tensor, running1: cute.Tensor, w, index):
     if index < cute.size(JointPrevious, mode=[1]):
@@ -85,7 +83,6 @@ def _initialize_rows(JointNext: cute.Tensor, JointPrevious: cute.Tensor, Work: c
         Work[w, index] = 0
     if index == 0:
         running0[w], running1[w] = 1, 0
-
 
 
 @cute.kernel
@@ -107,7 +104,6 @@ def publish_coordinate(JointPrevious, Path, columns, integration_status, rigid_a
                 cutlass.Float32(JointPrevious[w, column]),
                 cutlass.Float32(rigid_anchor[w, body, a]),
             )
-
 
 
 @cute.kernel
@@ -273,7 +269,6 @@ def _rows(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, Joint
                         ]) * max(gap - allowance, 0.0)
                     _store_row(Bound, Budget, Local, Raw, Rows, Scale, Soft, SoftId, candidates_I, integration_scalars, integration_status, raw, bound, ids, soft, w, cutlass.Float32(0))
                 selected &= selected - cutlass.Uint32(1)
-
 
 
 @cute.kernel
@@ -485,7 +480,7 @@ def _set_propagation_active(handle, running, integration_status, block, w):
 
 
 @cute.kernel
-def _propagate(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, JointPrevious: cute.Tensor, Local: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, Work: cute.Tensor, candidates_Active: cute.Tensor, candidates_ActiveCount: cute.Tensor, candidates_Coefficients: cute.Tensor, candidates_I: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, running: cute.Tensor, next_running: cute.Tensor, accepted_soft: cute.Tensor, factors: cute.Tensor, nq: cutlass.Int32, jobs: cutlass.Int32, handle: cutlass.Int64 = cutlass.Int64(0)):
+def _propagate(Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, JointPrevious: cute.Tensor, Local: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, Work: cute.Tensor, candidates_Active: cute.Tensor, candidates_ActiveCount: cute.Tensor, candidates_Coefficients: cute.Tensor, candidates_I: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, running: cute.Tensor, next_running: cute.Tensor, accepted_soft: cute.Tensor, factors: cute.Tensor, nq: cutlass.Int32, jobs: cutlass.Int32, handle: cutlass.Int64):
     block, w = cute.arch.block_idx()[0:2]
     _set_propagation_active(handle, running, integration_status, block, w)
     _offer(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, False)
@@ -916,7 +911,6 @@ def _commit(Bound, Budget, JointNext, JointPrevious, Raw, Rows, Scale, Soft, Sof
                     cute.arch.atomic_or(integration_status.iterator + w * cute.get(integration_status.stride, mode=[0]) + 2 * cute.get(integration_status.stride, mode=[1]), cutlass.Int32(32))
 
 
-
 @variants(())
 @cute.jit
 def publish(
@@ -931,37 +925,11 @@ def publish(
 
 
 @variants(())
+@kernel_launcher(_rows)
 @cute.jit
-def rows(
-    Bound: cute.Tensor,
-    Budget: cute.Tensor,
-    JointNext: cute.Tensor,
-    JointPrevious: cute.Tensor,
-    Local: cute.Tensor,
-    Path: cute.Tensor,
-    Raw: cute.Tensor,
-    Rows: cute.Tensor,
-    Scale: cute.Tensor,
-    Soft: cute.Tensor,
-    SoftId: cute.Tensor,
-    Work: cute.Tensor,
-    candidates_Coefficients: cute.Tensor,
-    candidates_Geometry: cute.Tensor,
-    candidates_I: cute.Tensor,
-    integration_displacement: cute.Tensor,
-    integration_positions: cute.Tensor,
-    integration_scalars: cute.Tensor,
-    integration_status: cute.Tensor,
-    iteration_Caps: cute.Tensor,
-    plane_table: cute.Tensor,
-    rigid_points: cute.Tensor,
-    running0: cute.Tensor,
-    running1: cute.Tensor,
-    soft0: cute.Tensor,
-    soft1: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    _rows(Bound, Budget, JointNext, JointPrevious, Local, Path, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Coefficients, candidates_Geometry, candidates_I, integration_displacement, integration_positions, integration_scalars, integration_status, iteration_Caps, plane_table, rigid_points, running0, running1, soft0, soft1).launch(grid=[128, cute.size(Local, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+def rows(*args):
+    a = rows.arguments(*args)
+    _rows(*args[:-1]).launch(grid=[128, cute.size(a.Local, mode=[0]), 1], block=[128, 1, 1], stream=a.stream)
 
 
 @variants((False,), (True,))
@@ -1011,64 +979,19 @@ def coverage(
 
 
 @variants(())
+@kernel_launcher(_propagate)
 @cute.jit
-def propagate(
-    Bound: cute.Tensor,
-    Budget: cute.Tensor,
-    JointNext: cute.Tensor,
-    JointPrevious: cute.Tensor,
-    Local: cute.Tensor,
-    Raw: cute.Tensor,
-    Rows: cute.Tensor,
-    Scale: cute.Tensor,
-    Soft: cute.Tensor,
-    SoftId: cute.Tensor,
-    Work: cute.Tensor,
-    candidates_Active: cute.Tensor,
-    candidates_ActiveCount: cute.Tensor,
-    candidates_Coefficients: cute.Tensor,
-    candidates_I: cute.Tensor,
-    integration_scalars: cute.Tensor,
-    integration_status: cute.Tensor,
-    running: cute.Tensor,
-    next_running: cute.Tensor,
-    accepted_soft: cute.Tensor,
-    factors: cute.Tensor,
-    nq: cutlass.Int32,
-    jobs: cutlass.Int32,
-    handle: cutlass.Int64,
-    stream: cuda.CUstream,
-):
-    _propagate(Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, handle).launch(grid=[1 + (jobs if cute.size(accepted_soft, mode=[1]) > 0 else 0), cute.size(Local, mode=[0]), 1], block=[1024, 1, 1], stream=stream)
+def propagate(*args):
+    a = propagate.arguments(*args)
+    _propagate(*args[:-1]).launch(grid=[1 + (a.jobs if cute.size(a.accepted_soft, mode=[1]) > 0 else 0), cute.size(a.Local, mode=[0]), 1], block=[1024, 1, 1], stream=a.stream)
 
 
 @variants(())
+@kernel_launcher(_finish)
 @cute.jit
-def finish(
-    Bound: cute.Tensor,
-    Budget: cute.Tensor,
-    JointNext: cute.Tensor,
-    JointPrevious: cute.Tensor,
-    Raw: cute.Tensor,
-    Rows: cute.Tensor,
-    Scale: cute.Tensor,
-    Soft: cute.Tensor,
-    SoftId: cute.Tensor,
-    Work: cute.Tensor,
-    candidates_I: cute.Tensor,
-    integration_factors: cute.Tensor,
-    integration_scalars: cute.Tensor,
-    integration_status: cute.Tensor,
-    iteration_Caps: cute.Tensor,
-    running: cute.Tensor,
-    next_running: cute.Tensor,
-    accepted_soft: cute.Tensor,
-    factors: cute.Tensor,
-    nq: cutlass.Int32,
-    jobs: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _finish(Bound, Budget, JointNext, JointPrevious, Raw, Rows, Scale, Soft, SoftId, Work, candidates_I, integration_factors, integration_scalars, integration_status, iteration_Caps, running, next_running, accepted_soft, factors, nq, jobs).launch(grid=[jobs, cute.size(Raw, mode=[0]), 1], block=[128, 1, 1], stream=stream)
+def finish(*args):
+    a = finish.arguments(*args)
+    _finish(*args[:-1]).launch(grid=[a.jobs, cute.size(a.Raw, mode=[0]), 1], block=[128, 1, 1], stream=a.stream)
 
 @cute.jit
 def _warp_ratio(step, speed, candidate, lane):
@@ -1088,7 +1011,6 @@ def _warp_ratio(step, speed, candidate, lane):
             rate = other_rate
             index = other_index
     return ratio, rate, index
-
 
 
 @cute.jit
@@ -1120,7 +1042,6 @@ def _select_ratio(
     cute.arch.sync_threads()
 
 
-
 @cute.jit
 def _restore_bound_rows(inverse, basis_rows, active, rows, nq):
     row, j = cute.arch.thread_idx()[0] // 32, cute.arch.thread_idx()[0] % 32
@@ -1130,7 +1051,6 @@ def _restore_bound_rows(inverse, basis_rows, active, rows, nq):
             sign = 1.0 if active[row] < rows + nq else -1.0
             inverse[coordinate, j] = sign * cutlass.Float32(row == j)
             basis_rows[row, j] = sign * cutlass.Float32(coordinate == j)
-
 
 
 @cute.jit
@@ -1143,7 +1063,6 @@ def _row_coefficient(Local: cute.Tensor, row, column, rows, nq, w):
     else:
         result = -cutlass.Float32(row - rows - nq == column)
     return result
-
 
 
 @cute.jit
@@ -1522,9 +1441,8 @@ def _solve_joint_block(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInvers
     cute.arch.sync_threads()
 
 
-
 @cute.kernel
-def _primal_propagate(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInverse: cute.Tensor, Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, JointPrevious: cute.Tensor, Local: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, Work: cute.Tensor, candidates_Active: cute.Tensor, candidates_ActiveCount: cute.Tensor, candidates_Coefficients: cute.Tensor, candidates_I: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, running: cute.Tensor, next_running: cute.Tensor, accepted_soft: cute.Tensor, factors: cute.Tensor, nq: cutlass.Int32, save_basis: cutlass.Boolean, jobs: cutlass.Int32, handle: cutlass.Int64 = cutlass.Int64(0)):
+def _primal_propagate(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInverse: cute.Tensor, Bound: cute.Tensor, Budget: cute.Tensor, JointNext: cute.Tensor, JointPrevious: cute.Tensor, Local: cute.Tensor, Raw: cute.Tensor, Rows: cute.Tensor, Scale: cute.Tensor, Soft: cute.Tensor, SoftId: cute.Tensor, Work: cute.Tensor, candidates_Active: cute.Tensor, candidates_ActiveCount: cute.Tensor, candidates_Coefficients: cute.Tensor, candidates_I: cute.Tensor, integration_scalars: cute.Tensor, integration_status: cute.Tensor, running: cute.Tensor, next_running: cute.Tensor, accepted_soft: cute.Tensor, factors: cute.Tensor, nq: cutlass.Int32, save_basis: cutlass.Boolean, jobs: cutlass.Int32, handle: cutlass.Int64):
     block, w = cute.arch.block_idx()[0:2]
     _set_propagation_active(handle, running, integration_status, block, w)
     enabled = cutlass.Int32(running[w]) != 0 and integration_status[w, 2] == 0
@@ -1584,39 +1502,11 @@ def _primal_propagate(Basis: cute.Tensor, BasisBudget: cute.Tensor, BasisInverse
 
 
 @variants(())
+@kernel_launcher(_primal_propagate)
 @cute.jit
-def primal_propagate(
-    Basis: cute.Tensor,
-    BasisBudget: cute.Tensor,
-    BasisInverse: cute.Tensor,
-    Bound: cute.Tensor,
-    Budget: cute.Tensor,
-    JointNext: cute.Tensor,
-    JointPrevious: cute.Tensor,
-    Local: cute.Tensor,
-    Raw: cute.Tensor,
-    Rows: cute.Tensor,
-    Scale: cute.Tensor,
-    Soft: cute.Tensor,
-    SoftId: cute.Tensor,
-    Work: cute.Tensor,
-    candidates_Active: cute.Tensor,
-    candidates_ActiveCount: cute.Tensor,
-    candidates_Coefficients: cute.Tensor,
-    candidates_I: cute.Tensor,
-    integration_scalars: cute.Tensor,
-    integration_status: cute.Tensor,
-    running: cute.Tensor,
-    next_running: cute.Tensor,
-    accepted_soft: cute.Tensor,
-    factors: cute.Tensor,
-    nq: cutlass.Int32,
-    save_basis: cutlass.Boolean,
-    jobs: cutlass.Int32,
-    handle: cutlass.Int64,
-    stream: cuda.CUstream,
-):
-    _primal_propagate(Basis, BasisBudget, BasisInverse, Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, save_basis, jobs, handle).launch(grid=[jobs + 1, cute.size(Local, mode=[0]), 1], block=[1024, 1, 1], stream=stream)
+def primal_propagate(*args):
+    a = primal_propagate.arguments(*args)
+    _primal_propagate(*args[:-1]).launch(grid=[a.jobs + 1, cute.size(a.Local, mode=[0]), 1], block=[1024, 1, 1], stream=a.stream)
 
 
 @cute.kernel
@@ -1649,7 +1539,7 @@ def _resident(
     iteration_Caps: cute.Tensor,
     passes: cutlass.Int32,
 ):
-    from enjade.solver.pcg import _grid_sync
+    from enjade.common.grid_sync import _grid_sync
 
     # Single-world cooperative grid. The original offer and commit arithmetic
     # is retained, including the alternating conservative point caps.
@@ -1681,40 +1571,13 @@ def _resident(
 
 
 @variants((128,), (256,), (512,), (1024,))
+@kernel_launcher(_resident)
 @cute.jit
-def resident(
-    width: cutlass.Constexpr,
-    Bound: cute.Tensor,
-    Budget: cute.Tensor,
-    JointNext: cute.Tensor,
-    JointPrevious: cute.Tensor,
-    Local: cute.Tensor,
-    Raw: cute.Tensor,
-    Rows: cute.Tensor,
-    Scale: cute.Tensor,
-    Soft: cute.Tensor,
-    SoftId: cute.Tensor,
-    Work: cute.Tensor,
-    candidates_Active: cute.Tensor,
-    candidates_ActiveCount: cute.Tensor,
-    candidates_Coefficients: cute.Tensor,
-    candidates_I: cute.Tensor,
-    integration_scalars: cute.Tensor,
-    integration_status: cute.Tensor,
-    running: cute.Tensor,
-    next_running: cute.Tensor,
-    accepted_soft: cute.Tensor,
-    factors: cute.Tensor,
-    nq: cutlass.Int32,
-    jobs: cutlass.Int32,
-    integration_factors: cute.Tensor,
-    iteration_Caps: cute.Tensor,
-    passes: cutlass.Int32,
-    stream: cuda.CUstream,
-):
-    _resident(width, Bound, Budget, JointNext, JointPrevious, Local, Raw, Rows, Scale, Soft, SoftId, Work, candidates_Active, candidates_ActiveCount, candidates_Coefficients, candidates_I, integration_scalars, integration_status, running, next_running, accepted_soft, factors, nq, jobs, integration_factors, iteration_Caps, passes).launch(
-        grid=[jobs + 1, 1, 1], block=[width, 1, 1], cooperative=width == BLOCK_THREADS,
-        min_blocks_per_mp=1, stream=stream)
+def resident(*args):
+    a = resident.arguments(*args)
+    _resident(*args[:-1]).launch(
+        grid=[a.jobs + 1, 1, 1], block=[a.width, 1, 1], cooperative=a.width == BLOCK_THREADS,
+        min_blocks_per_mp=1, stream=a.stream)
 
 
 def aot_exports():

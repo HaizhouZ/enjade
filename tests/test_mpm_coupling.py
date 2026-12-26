@@ -1,6 +1,7 @@
 """Independent geometry and end-to-end checks of particle contact."""
 
 import numpy as np
+from contracts.scenes import impact_tet
 import pytest
 
 from enjade import (
@@ -36,6 +37,7 @@ def test_interpolation_is_affine_and_continuous():
         status.as_cute(0),
         8,
         0.1,
+        1,
         gpu.current_stream().native_handle,
     )
     assert status.item() == 0
@@ -55,13 +57,12 @@ def coupled(model, m):
 
 
 def _simulation(model, m):
-    with pytest.warns(RuntimeWarning, match="residual forwarding"):
-        sim = Simulation(
-            model,
-            cfg=SimulationCfg(
-                dt=m.settings.dt, gravity=m.settings.gravity, sweeps=m.settings.sweeps
-            ),
-        )
+    sim = Simulation(
+        model,
+        cfg=SimulationCfg(
+            dt=m.settings.dt, gravity=m.settings.gravity, sweeps=m.settings.sweeps
+        ),
+    )
     sim.enable_graph()
     return sim
 
@@ -69,10 +70,7 @@ def _simulation(model, m):
 @pytest.mark.parametrize("solid", [False, True])
 @pytest.mark.parametrize("speed", [1.0, 10.0, 25.0])
 def test_thin_wall_no_tunneling(solid, speed):
-    q = np.array(
-        [[0.12, 0.12, 0.2], [0.48, 0.12, 0.2], [0.3, 0.48, 0.2], [0.3, 0.3, 0.12]],
-        np.float32,
-    )
+    q = impact_tet()
     c = ContactSettings(margin=0.003, friction=0.0)
     if solid:
         model = Model.mesh(
@@ -107,10 +105,7 @@ def test_thin_wall_no_tunneling(solid, speed):
 
 
 def test_moving_tet_reacts_and_yields():
-    q = np.array(
-        [[0.12, 0.12, 0.2], [0.48, 0.12, 0.2], [0.3, 0.48, 0.2], [0.3, 0.3, 0.12]],
-        np.float32,
-    )
+    q = impact_tet()
     model = Model.mesh(
         q,
         tets=[[0, 2, 1, 3]],
@@ -145,10 +140,9 @@ def test_sparse_default_grid_and_uniform_translation():
     v = np.broadcast_to([0.1, -0.2, 0.03], q.shape).copy()
     m = MPMAlgo(q, 0.013**3, v, material=MPMClay(density=1000), settings=settings)
     model = Model.mesh([], mpm=m)
-    with pytest.warns(RuntimeWarning, match="residual forwarding"):
-        sim = Simulation(
-            model, cfg=SimulationCfg(dt=settings.dt, gravity=settings.gravity)
-        )
+    sim = Simulation(
+        model, cfg=SimulationCfg(dt=settings.dt, gravity=settings.gravity)
+    )
     matrix = sim._solvers[0].assembly.data
     assert matrix.metadata.shape[0] < m.nodes**2 // 20
     for _ in range(3):
@@ -160,8 +154,7 @@ def test_sparse_default_grid_and_uniform_translation():
 def test_compaction_keeps_free_angular_rows(mpm_scenes):
     # The angular diagonal moves left of solver_soft as soon as the grid
     # compacts. With no torque its translation cross-block can be zero.
-    with pytest.warns(RuntimeWarning, match="residual forwarding"):
-        m, sim, _, _ = mpm_scenes.make_scene(dynamic=True)
+    m, sim, _, _ = mpm_scenes.make_scene(dynamic=True)
     sim.enable_graph()
     w = sim.worlds[0]
     for _ in range(64):
@@ -171,16 +164,10 @@ def test_compaction_keeps_free_angular_rows(mpm_scenes):
     assert -0.05 < w.body_velocity.numpy()[0, 2] < -0.03
 
 
-@pytest.mark.parametrize("sorted_transfer", [False, True])
-def test_particle_contact_preserves_force_arm(sorted_transfer):
+@pytest.mark.usefixtures("both_transfers")
+def test_particle_contact_preserves_force_arm():
     """Dependent point forces must act at the sample, including off grid planes."""
-    cfg = MPMSettings(
-        nodes=17,
-        spacing=0.04,
-        dt=0.002,
-        gravity=(0, 0, 0),
-        sorted_transfer=sorted_transfer,
-    )
+    cfg = MPMSettings(nodes=17, spacing=.04, dt=.002, gravity=(0, 0, 0))
     rng = np.random.default_rng(156)
     x = rng.uniform(0.25, 0.38, size=(32, 3))
     x[:3] = [[0.26, 0.26, 0.26], [0.32, 0.28, 0.32], [0.275, 0.33, 0.362]]
@@ -200,15 +187,14 @@ def test_particle_contact_preserves_force_arm(sorted_transfer):
         np.testing.assert_allclose(w.sum(1), 1, atol=2e-7)
 
 
-@pytest.mark.parametrize("sorted_transfer", [False, True])
-def test_free_affine_spin_in_separate_fields(sorted_transfer):
+@pytest.mark.usefixtures("both_transfers")
+def test_free_affine_spin_in_separate_fields():
     """A spinning material has a nonzero APIC gradient even on the first step."""
     cfg = MPMSettings(
         nodes=23,
         spacing=0.02,
         dt=0.002,
         gravity=(0, 0, 0),
-        sorted_transfer=sorted_transfer,
         field_capacity=2,
         active_node_capacity=2048,
     )
@@ -248,17 +234,11 @@ def angular_terms(x, v, G, mass, spacing):
     return orbital, (mass[:, None] * spin).sum(-2)
 
 
-@pytest.mark.parametrize("sorted_transfer", [False, True])
-def test_reported_angular_momentum_matches_grid(sorted_transfer):
+@pytest.mark.usefixtures("both_transfers")
+def test_reported_angular_momentum_matches_grid():
     """Compare the audit's affine contribution with actual P2G nodal momenta."""
 
-    cfg = MPMSettings(
-        nodes=17,
-        spacing=0.04,
-        dt=0.002,
-        gravity=(0, 0, 0),
-        sorted_transfer=sorted_transfer,
-    )
+    cfg = MPMSettings(nodes=17, spacing=.04, dt=.002, gravity=(0, 0, 0))
     rng = np.random.default_rng(389)
     x = rng.uniform(0.24, 0.4, (32, 3))
     volume = rng.uniform(0.5, 1.5, len(x)) * 0.01**3
@@ -284,9 +264,9 @@ def test_reported_angular_momentum_matches_grid(sorted_transfer):
     observed = np.cross(nodes - center, momentum).sum(0)
     np.testing.assert_allclose(observed, orbital + affine, rtol=1e-5, atol=1e-10)
 
-@pytest.mark.parametrize("sorted_transfer", [False, True])
+@pytest.mark.usefixtures("both_transfers")
 @pytest.mark.parametrize("reserve", [1, 2])
-def test_cut_preserves_affine_grid_momentum_and_strain_rate(sorted_transfer, reserve):
+def test_cut_preserves_affine_grid_momentum_and_strain_rate(reserve):
     """Sample the actual compact P2G with two unequal sides and nonuniform G."""
     from enjade import Topology
 
@@ -295,7 +275,6 @@ def test_cut_preserves_affine_grid_momentum_and_strain_rate(sorted_transfer, res
         spacing=0.04,
         dt=0.002,
         gravity=(0, 0, 0),
-        sorted_transfer=sorted_transfer,
         field_capacity=reserve,
     )
     rng = np.random.default_rng(311)
@@ -342,3 +321,23 @@ def test_cut_preserves_affine_grid_momentum_and_strain_rate(sorted_transfer, res
     new.check()
     sim.reset([0])
     np.testing.assert_array_equal(new.G.numpy().reshape(-1, 3, 3), after)
+
+
+def test_particle_frontier_preserves_impact(mpm_scenes, monkeypatch):
+    from enjade.solver._schedule.policy import MeshBudget
+
+    def run():
+        # The near patch strikes the tetrahedron while the second patch
+        # remains outside the root box. Compare both sides of the impact.
+        m, sim = mpm_scenes.local_scene(True, n=8, speed=4)
+        sim.enable_graph()
+        for _ in range(4):
+            sim.step()
+        m.check()
+        return m.x.numpy(), m.v.numpy(), sim.world.positions()[m.fem_offset:]
+
+    actual = run()
+    monkeypatch.setattr(MeshBudget, "particle_frontier", staticmethod(lambda m: False))
+    reference = run()
+    for a, b in zip(actual, reference, strict=True):
+        np.testing.assert_allclose(a, b, atol=1e-4, rtol=1e-4)

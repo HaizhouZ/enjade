@@ -161,7 +161,8 @@ def _bind_analytic(solver, model, joint_solver, scalar_final, record_stats, moti
         cutlass.Int32(n), j.SoftId, blocks=(capacity + 127) // 128,
     )
     device, solve = bind_admission(owners, values, rhs, j.Rows, source, unit,
-                                   j.integration.status, 8e-7, bind_kernel, ordered_rigid=True)
+                                   j.integration.status, 8e-7, bind_kernel, budget=solver.contact.world_group[0].mesh_budget,
+                                   ordered_rigid=True)
     final = copy(solver)
     final.joint_acceptance = copy(j)
 

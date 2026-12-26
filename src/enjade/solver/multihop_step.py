@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
-"""Experimental graph-capturable factor setup for the resident mesh solver."""
-import ctypes as ct
+"""Graph-capturable factor setup for the resident mesh solver."""
+import cutlass
 
-from enjade.aot.library import load_runtime
+from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 
 
@@ -14,7 +14,11 @@ PAIRED_LAYOUT = (6, 7)  # body width, forward factor width including the diagona
 
 
 class Multihop:
-    def __init__(self, pcg, radius, neighbors=6):
+    def __init__(self, pcg, radius, neighbors=6, budget=None):
+        if budget is None:
+            from ._schedule.policy import MeshBudget
+
+            budget = MeshBudget.device(gpu.device_properties(), 1)
         a = pcg.assembly
         n = pcg.nodes
         if a.is_mpm or a.rhs.dtype != "float32" or a.body_dofs not in (6, 12):
@@ -24,19 +28,32 @@ class Multihop:
         if neighbors not in (6, 9):
             raise ValueError("Multihop requires six or nine neighbors")
         self.width = neighbors + 1
-        # Layout matches Row, Mat and the input matrix in multihop.cu.
+        # A status word followed by count, transpose count and columns per row.
         self.index = gpu.empty(1 + n * (66 + self.width), dtype=gpu.int32)
         # Factor blocks including the diagonal, followed by (residual, action, history image) per DOF.
         self.values = gpu.empty(n * (9 * self.width + 9))
-        # Query the native table and score storage once, before graph capture.
-        runtime = load_runtime()[0]
-        size = runtime.vertex_multihop_workspace_words
-        size.argtypes = [ct.c_int] * 3
-        size.restype = ct.c_size_t
-        self.workspace = gpu.empty(size(n, radius, neighbors), dtype=gpu.int32)
-        self.setup = runtime.vertex_multihop_build
-        self.setup.argtypes = [ct.c_int] * 5 + [ct.c_void_p] * 9
-        self.shape = n, a.solver_soft, a.body_dofs, radius, neighbors
+        # Share 128-slot hash rows between setup phases. Compact rows
+        # encode 15-bit IDs alongside the rounded edge priority.
+        compact = neighbors == 6 and radius == 3 and n <= 32768
+        self.workspace = gpu.empty(n * (267 + (32 if compact else 128)), dtype=gpu.int32)
+        keys = self.workspace[:128 * n]
+        refs = self.workspace[128 * n:256 * n]
+        diag = self.workspace[256 * n:267 * n].view("float32")
+        extra = self.workspace[267 * n:]
+        matrix = tuple(t.cute_flat for t in (keys, refs, diag, extra))
+        shape = cutlass.Int32(n), cutlass.Int32(budget.warp_grid(n))
+        kernels = programs().solver.multihop
+        options = self.width, compact, radius == 3
+        index, values = self.index.cute_flat, self.values.cute_flat
+        soft, stride, depth = map(cutlass.Int32, (a.solver_soft, a.body_dofs, radius))
+        self.unpack = gpu.BoundLaunch.from_arguments(kernels.unpack(*options), lambda: (
+            a.rows.cute_flat, a.metadata.cute_flat, a.coefficients.cute_flat,
+            a.inverse.cute_flat, a.diagnostic.cute_flat, index, *matrix, soft, stride, *shape,
+        ))
+        self.factor = gpu.BoundLaunch.from_arguments(kernels.factor(*options), lambda: (
+            *matrix, a.coefficients.cute_flat, index, values, depth, *shape,
+        ))
+        self.sort_reverse = gpu.BoundLaunch(kernels.sort_reverse, index, cutlass.Int32(self.width), *shape)
         self.assembly = a
 
     def cache_slots(self, blocks, sms):
@@ -47,12 +64,7 @@ class Multihop:
         return 0
 
     def build(self):
-        a = self.assembly
-        code = self.setup(
-            *self.shape, a.rows.data_ptr(), a.metadata.data_ptr(),
-            a.coefficients.data_ptr(), a.inverse.data_ptr(), a.diagnostic.data_ptr(),
-            self.index.data_ptr(), self.values.data_ptr(), self.workspace.data_ptr(),
-            gpu.current_stream().cuda_stream,
-        )
-        if code:
-            gpu.raise_cuda_error("Multihop setup", code)
+        self.index[:1].zero_()
+        self.unpack()
+        self.factor()
+        self.sort_reverse()

@@ -114,17 +114,12 @@ class _FEMRegion:
         )
 
 
-def mesh_region(world, rod=None):
+def mesh_region(world):
     packed = world.model
     first = packed.material_slice("fem").start
-    if rod is not None:
-        model = rod._options["mesh"]
-        if model is None:
-            raise ValueError("No FEM component in this bundle")
-    else:
-        if getattr(packed, "rod_sections", None) is not None:
-            raise ValueError("Edit a rod bundle through Topology(rod)")
-        model = packed
+    model = packed if packed.rod_sections is None else packed.fem_source
+    if model is None:
+        raise ValueError("No FEM component in this bundle")
     d = model.data
     if (
         not model.bodies
@@ -136,7 +131,7 @@ def mesh_region(world, rod=None):
     if solid and (host_array(d.tri_materials).any() or host_array(d.edge_bending_properties).any()):
         raise ValueError("Mixed shell and tet cuts require separate material meshes")
     cells = host_array(d.tet_indices if solid else d.tri_indices)
-    if rod is not None:
+    if model is not packed:
         cells = cells + first
     if not len(cells) or len(np.unique(cells)) != packed.soft_vertex_count - first:
         raise ValueError("Every node must belong to a material element")
@@ -321,6 +316,7 @@ def plan_cut(
     end=None,
     gap=None,
     snap=None,
+    name=None,
     _prepared=None,
     _component=None,
 ):
@@ -334,6 +330,12 @@ def plan_cut(
     if not radius > 0:
         raise ValueError("Invalid cut radius")
     q = world.positions()
+    ranges = region.model._object_ranges
+    if name is not None:
+        start, end_id = ranges[name]
+        selected = np.zeros(len(q), bool)
+        selected[region.first + start:region.first + end_id] = True
+        _component = selected if _component is None else selected & _component
     if snap is None:
         snap = model.contact.self_contact
     clearance = (2 * width + model.contact.radius) if snap else 0.0
@@ -345,6 +347,16 @@ def plan_cut(
     if result is None:
         return None
     mapping, new_cells, basis, lip = result
+    # New edge samples belong to the same named mesh as both endpoints.
+    # Keep contiguous slices even after successive cuts.
+    if ranges:
+        stops = [stop for _, stop in ranges.values()]
+        ids = np.searchsorted(stops, mapping.ends[:, 0] - region.first, side="right")
+        order = ids.argsort(kind="stable")
+        offsets = np.r_[0, np.bincount(ids, minlength=len(ranges)).cumsum()].tolist()
+        mapping = Split(mapping.parents, mapping.side, mapping.ends[order], mapping.fraction[order])
+        new_cells = np.argsort(order)[new_cells]
+        lip = lip[order]
     # A duplicated mesh vertex starts in exact contact with the opposite
     # lip at zero opening. No separating normal exists for the initial
     # VT/EE search. Reject before publishing a world that cannot advance.
@@ -449,6 +461,8 @@ def plan_cut(
         collision_thickness=thickness,
         **args,
     )
+    if ranges:
+        rebuilt._object_ranges = {key: (offsets[i], offsets[i + 1]) for i, key in enumerate(ranges)}
     if gap:
         check_mesh_opening(
             model,

@@ -8,7 +8,7 @@ from enjade.model.particles import MPMAlgo, MPMSand, MPMSettings
 
 
 def test_inverted_cell_stress_and_psd(mpm_scenes):
-    m, s = mpm_scenes.block(False, False, side=8)
+    m, s = mpm_scenes.block(False, side=8)
     a = s._solvers[0].assembly
     # Mix two histories so that sum(V J^2) cannot be replaced with mean(J)^2.
     history = m.F.numpy().reshape(-1, 3, 3)
@@ -73,10 +73,10 @@ def test_inverted_cell_stress_and_psd(mpm_scenes):
     assert not m.status.item()
 
 
-@pytest.mark.parametrize("sorted_transfer", [False, True])
+@pytest.mark.usefixtures("both_transfers")
 @pytest.mark.parametrize("sand", [False, True])
-def test_recovered_trajectory(mpm_scenes, sand, sorted_transfer):
-    frames = mpm_scenes.inverted(sand, sorted_transfer)
+def test_recovered_trajectory(mpm_scenes, sand):
+    frames = mpm_scenes.inverted(sand)
     assert min(f["min_J"] for f in frames) > 0.5
     assert max(f["max_J"] for f in frames) < 2
     if sand:
@@ -141,9 +141,7 @@ def test_two_patches(mpm_scenes, n):
     np.testing.assert_allclose([f["free_vz"] for f in new], -10.0, atol=2e-5)
 
 
-@pytest.mark.parametrize("edge", [0, 1])
-@pytest.mark.parametrize("mixed", [False, True])
-def test_cancelling_chord(mpm_scenes, edge, mixed):
+def local_projection(mpm_scenes, mixed):
     m, s = mpm_scenes.local_scene(True, obstacle="tet" if mixed else None)
     solver = s._solvers[0]
     for stage in solver.assembly.transfer_in:
@@ -153,24 +151,15 @@ def test_cancelling_chord(mpm_scenes, edge, mixed):
         for stage in solver.local_grid_accept
         if getattr(stage, "__name__", None) == "intermediate"
     )
-    (
-        mapped,
-        weights,
-        coverage,
-        delta,
-        pairs,
-        live,
-        normal,
-        coeff,
-        _,
-        _,
-        _,
-        count,
-        cols,
-        vals,
-        bounds,
-        *_,
-    ) = op.buffers
+    return m, s, op
+
+
+@pytest.mark.parametrize("edge", [0, 1])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_cancelling_chord(mpm_scenes, edge, mixed):
+    m, s, op = local_projection(mpm_scenes, mixed)
+    mapped, weights, coverage, delta, pairs, live, normal, coeff = op.buffers[:8]
+    count, cols, vals, bounds = op.buffers[11:15]
     a, b = mapped.numpy()[0, :2]
     w = weights.numpy()[0]
     dx = np.zeros(delta.shape, np.float32)
@@ -221,30 +210,30 @@ def test_cancelling_chord(mpm_scenes, edge, mixed):
     assert count.item() == 0
 
 
-@pytest.mark.parametrize("sorted_transfer", [False, True])
-def test_closed_surface_local_impact(mpm_scenes, sorted_transfer):
-    frames = mpm_scenes.local_trial(True, 1, elastic=True, sorted_transfer=sorted_transfer)
+@pytest.mark.usefixtures("both_transfers")
+def test_closed_surface_local_impact(mpm_scenes):
+    frames = mpm_scenes.local_trial(True, 1, elastic=True)
     assert min(f["surface"] for f in frames) > 0
     assert min(f["gap"] for f in frames) > 0
     assert frames[0]["rows"] > 0 and frames[0]["dz"] < 0
     np.testing.assert_allclose([f["free_vz"] for f in frames], -10.0, atol=2e-5)
 
 
-@pytest.mark.parametrize("removed", ["matrix_free", "sparse_transfer", "stable_neo_hookean"])
+@pytest.mark.parametrize("removed", ["matrix_free", "sparse_transfer", "sorted_transfer", "stable_neo_hookean"])
 def test_removed_mpm_routes(removed):
     with pytest.raises(TypeError, match=removed):
         MPMSettings(**{removed: False})
 
 
 @pytest.mark.parametrize("snow", [False, True])
-@pytest.mark.parametrize("sorted_transfer", [False, True])
-def test_cohesive_return_and_recovery(snow, sorted_transfer):
+@pytest.mark.usefixtures("both_transfers")
+def test_cohesive_return_and_recovery(snow):
     from enjade import Model, Simulation, SimulationCfg
     from enjade.model.particles import MPMClay, MPMSnow
 
     material = MPMSnow() if snow else MPMClay()
     cfg = MPMSettings(
-        nodes=12, spacing=0.05, sorted_transfer=sorted_transfer, gravity=(0, 0, 0), sweeps=3
+        nodes=12, spacing=0.05, gravity=(0, 0, 0), sweeps=3
     )
     x = np.indices((3, 3, 3)).reshape(3, -1).T * 0.015 + 0.25
     m = MPMAlgo(x, 0.015**3, settings=cfg, material=material)
@@ -361,15 +350,7 @@ def test_mixed_rotating_face(mpm_scenes, steps, speed, spatial):
 def test_grid_sweep_diagonals(mpm_scenes, mixed):
     # With equal positive x and y displacement the full chord has zero
     # projection on (1,-1,0), yet a single accepted node can move along it.
-    m, s = mpm_scenes.local_scene(True, obstacle="tet" if mixed else None)
-    solver = s._solvers[0]
-    for stage in solver.assembly.transfer_in:
-        stage()
-    op = next(
-        stage.__self__
-        for stage in solver.local_grid_accept
-        if getattr(stage, "__name__", None) == "intermediate"
-    )
+    m, s, op = local_projection(mpm_scenes, mixed)
     mapped, weights, coverage, delta = op.buffers[:4]
     w = weights.numpy()[0]
     ids = mapped.numpy()[0, :4]
@@ -497,6 +478,10 @@ def test_mesh_budget_rebind_after_cut(mpm_scenes, spatial):
     live = previous.contact_snapshot(forces_only=True)
     assert len(live["keys"]) > 128 and np.linalg.norm(live["lam"]) > 0
     peer = sim._solvers[1]
+    # Capture selects a route and stepping updates cache counters. Compare
+    # the live peer immediately before and after the topology transaction.
+    before = sim.execution_report()
+    assert sum(before[1]["cache"]) == 2
     assert Topology(sim).cut([0.5, 0, 0], [1, 0, 0], index=0, material="mpm", gap=0)
     after = sim.execution_report()
     assert sim._solvers[1] is peer and after[1] == before[1]
@@ -537,7 +522,7 @@ def test_mesh_budget_rebind_after_cut(mpm_scenes, spatial):
         nodes = w.model.mpm.nodes
         # Each rigid body contributes two rows in the mixed operator.
         demand = nodes + 2 + (nodes + 31) // 32
-        assert report["mpm"]["product_grid"] == w.mesh_budget.warp_grid(demand)
+        assert report["mpm"]["product_grid"] == w.mesh_budget.resident_workers(w.mesh_budget.warp_grid(demand))
     sim.step()
     for w in sim.worlds:
         w.model.mpm.check()
@@ -563,16 +548,31 @@ def test_grid_dat_rejects_solver_downgrade(mpm_scenes):
     sim.world.model.mpm.check()
 
 
-def test_grid_dat_replacement_resolves_requested_mode(mpm_scenes):
-    from enjade import Model
+@pytest.mark.parametrize("auto", [False, True])
+def test_grid_dat_replacement(mpm_scenes, auto):
+    from enjade import Model, Simulation, SimulationCfg, SolverSettings
 
-    m, sim = mpm_scenes.local_scene(True, obstacle="tet", spatial="auto")
-    sim.enable_graph()
-    isolated = MPMAlgo(m.x.numpy(), 0.01**3, settings=m.settings, material=MPMSand())
+    m, source = mpm_scenes.local_scene(True, obstacle="tet", spatial="auto")
+    isolated = MPMAlgo(m.x.numpy(), .01**3, settings=m.settings, material=MPMSand())
     free = Model.mesh([], mpm=isolated)
-    _, source = mpm_scenes.local_scene(True, obstacle="tet", spatial="auto")
-    mesh = source.world.model
-    del source
+    if not auto:
+        settings = SolverSettings(hybrid_dat_coordinates=None, residual_forwarding=False)
+        cfg = SimulationCfg(dt=m.settings.dt, gravity=m.settings.gravity, sweeps=m.settings.sweeps, solver=settings)
+        sim = Simulation(free, cfg=cfg)
+        sim.enable_graph()
+        graph = sim.graph
+        with pytest.raises(ValueError, match="requires local grid DAT"):
+            sim.replace_world(0, source.world.model, None, None)
+        assert sim.graph is graph and sim.world.model.mpm is isolated
+        sim.step()
+        isolated.check()
+        return
+
+    sim = source
+    sim.enable_graph()
+    _, replacement_scene = mpm_scenes.local_scene(True, obstacle="tet", spatial="auto")
+    mesh = replacement_scene.world.model
+    del replacement_scene
     for replacement, mode in ((free, None), (mesh, "unit")):
         sim.replace_world(0, replacement, None, None)
         assert sim.requested_pcg_options.hybrid_dat_coordinates == "auto"
@@ -583,32 +583,6 @@ def test_grid_dat_replacement_resolves_requested_mode(mpm_scenes):
         sim.enable_graph()
         sim.step()
         sim.world.model.mpm.check()
-
-
-def test_grid_dat_replacement_rejects_scalar_and_keeps_graph(mpm_scenes):
-    from enjade import Model, Simulation, SimulationCfg, SolverSettings
-
-    m, source = mpm_scenes.local_scene(True, obstacle="tet", spatial="auto")
-    mesh = source.world.model
-    isolated = MPMAlgo(m.x.numpy(), 0.01**3, settings=m.settings, material=MPMSand())
-    sim = Simulation(
-        Model.mesh([], mpm=isolated),
-        cfg=SimulationCfg(
-            dt=m.settings.dt,
-            gravity=m.settings.gravity,
-            sweeps=m.settings.sweeps,
-            solver=SolverSettings(
-                hybrid_dat_coordinates=None, residual_forwarding=False
-            ),
-        ),
-    )
-    sim.enable_graph()
-    graph = sim.graph
-    with pytest.raises(ValueError, match="requires local grid DAT"):
-        sim.replace_world(0, mesh, None, None)
-    assert sim.graph is graph and sim.world.model.mpm is isolated
-    sim.step()
-    isolated.check()
 
 
 def test_particle_sampling_rejects_off_plane_force_arm():

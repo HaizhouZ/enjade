@@ -4,7 +4,6 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from enjade.model import fem_cut, mpm_cut
 from enjade.model.topology_change import commit
 from enjade.solver.lifecycle import ordered
 
@@ -16,88 +15,83 @@ class TopologyEvent:
     before: int
     after: int
     material: str = "fem"
+    env_id: int = 0
 
 
 class Topology:
     """Edit a Simulation or CudaRod between steps, recording committed edits.
 
-    A rod blade cuts the first intersection along its stroke, breaking
-    ties by distance to the center. Each call edits one strand. The index selects the simulation world or the rod strand.
+    env_id addresses a world, strand selects a rod within that world.
+    The legacy index selects a strand for rod edits and a world otherwise.
     """
 
     def __init__(self, system, *, _dependent=None):
         from enjade.solver.runtime import Simulation
-        from enjade.solver.solids import SolidSystem
 
         self._dependent = _dependent
-        if isinstance(system, SolidSystem):
-            self._dependent = system.bonds
-            system = system.owner
-        self.system = system
-        self.rod = not isinstance(system, Simulation)
-        if self.rod:
+        if isinstance(system, Simulation):
+            self.sim, self.rod = system, None
+        else:
             from enjade.solver.rod import CudaRod
 
             if not isinstance(system, CudaRod):
-                raise TypeError("Expected a Simulation, CudaRod or SolidSystem")
-        self.events = []
+                raise TypeError("Expected a Simulation or CudaRod")
+            self.sim, self.rod = system.simulation, system
+        self.events = self.sim._topology_events if self.sim is not None else []
 
-    def _route(self, index, material):
-        if not self.rod:
-            if material not in (None, "mpm", "fem"):
-                raise ValueError("Select an existing mpm or fem component")
-            m = self.system.worlds[index].model.mpm
-            if material == "mpm" and m is None:
-                raise ValueError("Select an existing mpm or fem component")
-            return material or ("mpm" if m is not None and not m.fem_count else "fem")
-        if self.system.simulation is not None and self.system.simulation.device_run is not None:
-            raise RuntimeError("Finish the captured run before changing topology")
-        if material in (None, "rod"):
-            if not 0 <= index < len(self.system.rods):
+    def counts(self, index=0):
+        """Return current topology sizes for an environment."""
+        if self.sim is None:
+            if index != 0:
                 raise IndexError(index)
-            return "rod"
-        if index != 0:
-            raise IndexError("A rod bundle has one coupled world at index 0")
-        key = {"mpm": "mpm_skin", "fem": "mesh"}.get(material)
-        if key is None or self.system._options[key] is None:
-            raise ValueError("Select an existing rod, fem or mpm component")
-        return material
-
-    def _count(self, index, material):
-        if material == "rod":
-            return len(self.system.rods)
-        sim = self.system.simulation if self.rod else self.system
-        model = sim.worlds[index].model
-        m = model.mpm
-        if material == "mpm":
-            if m is None:
-                raise ValueError("No MPM component")
-            return m.fragment_count
-        span = model.material_slice("fem")
-        return span.stop - span.start
+            return {"rod": len(self.rod.rods)}
+        return self.sim.worlds[index].topology
 
     @property
     def _access(self):
-        return self.system._access
+        return (self.sim or self.rod)._access
 
     @ordered
-    def _apply(self, op, index, material, *args, recapture=True, **kwargs):
-        rod = self.system if self.rod else None
-        sim = rod.simulation if self.rod else self.system
+    def _apply(self, op, index, material, *args, env_id=None, strand=None, recapture=True, **kwargs):
+        sim = self.sim
+        if material is None:
+            counts = self.counts(0 if env_id is None else env_id)
+            material = "rod" if "rod" in counts else "fem" if "fem" in counts else "mpm"
+        if strand is not None and material != "rod":
+            raise ValueError("strand requires a rod edit")
+        if env_id is None:
+            env_id = 0 if material == "rod" else index
+        if not isinstance(env_id, (int, np.integer)) or not 0 <= env_id < (sim.num_envs if sim else 1):
+            raise IndexError(env_id)
+        if self.rod is not None and env_id != 0:
+            raise IndexError(env_id)
+        world = sim.worlds[env_id] if sim is not None else None
+        rod = self.rod or (world.rod if world is not None else None)
+        index = (strand if strand is not None else index) if material == "rod" else env_id
+        counts = self.counts(env_id)
+        if material not in ("mpm", "fem", "rod") or material not in counts:
+            raise ValueError("Select an existing rod, mpm or fem component")
         if sim is not None:
-            # A strand split builds a separate owner. Captures on the old
-            # simulation stay intact and detect the owner change on use.
-            if sim.device_run is not None and material != "rod":
+            if world.flow is not None:
+                if not world.flow.settings.dynamic_topology:
+                    raise RuntimeError("Enable dynamic_topology when binding the wall")
+                world.flow.check()
+            if sim.device_run is not None:
                 raise RuntimeError("Finish the captured run before changing topology")
             if sim.failed:
                 raise RuntimeError("Reset a failed simulation before cutting")
-            if not self.rod and getattr(sim.worlds[index].model, "rod_sections", None) is not None:
+            if self.rod is None and world.model.rod_sections is not None and not world.model.strands:
                 raise ValueError("Edit a rod bundle through Topology(rod)")
-        if self.rod and not recapture:
+        if material == "rod":
+            if index is not None and not 0 <= index < len(rod.rods):
+                raise IndexError(index)
+            if op == "fracture" and args[0] is None:
+                raise ValueError("A rod requires a tensile strain threshold")
+        if rod and not recapture:
             raise ValueError("CUDA rod edits require graph recapture")
-        if self.rod:
+        if rod:
             rod.download()
-        before = self._count(index, material)
+        before = counts[material]
         if material == "rod":
             plan = {
                 "cut": rod._plan_blade,
@@ -105,30 +99,24 @@ class Topology:
                 "fracture": rod._plan_fracture,
             }[op]
             change = plan(*args, strand=index, **kwargs)
-        elif material == "mpm":
-            plan = {"cut": mpm_cut.plan_cut, "fracture": mpm_cut.plan_fracture}[op]
-            change = plan(sim.worlds[index], *args, **kwargs)
+            if op == "fracture":
+                index, change = change
         else:
-            world = sim.worlds[index]
-            plan = {
-                "cut": fem_cut.plan_cut,
-                "fracture": fem_cut.plan_fracture,
-                "tear": fem_cut.plan_tear,
-            }[op]
-            change = plan(world, fem_cut.mesh_region(world, rod), *args, **kwargs)
+            change = world._plan_topology(op, material, *args, **kwargs)
         if change is None:
             return None
         if change.material != material:
             raise ValueError("Topology change targets a different material")
         result = commit(
             sim,
-            0 if self.rod else index,
+            env_id,
             change,
+            strand=index,
             rod=rod,
             dependent=self._dependent,
             recapture=recapture,
         )
-        self.events.append(TopologyEvent(op, index, before, self._count(index, material), material))
+        self.events.append(TopologyEvent(op, index, before, self.counts(env_id)[material], material, env_id))
         return result
 
     def cut(self, point, normal, *, index=0, radius=np.inf, end=None, material=None, **kwargs):
@@ -136,7 +124,7 @@ class Topology:
         return self._apply(
             "cut",
             index,
-            self._route(index, material),
+            material,
             point,
             normal,
             radius=radius,
@@ -146,13 +134,10 @@ class Topology:
 
     def fracture(self, critical_strain=None, *, index=0, material=None, **kwargs):
         """Select the most overloaded feasible crack in the accepted state."""
-        material = self._route(index, material)
-        if material == "rod" and critical_strain is None:
-            raise ValueError("A rod requires a tensile strain threshold")
         return self._apply("fracture", index, material, critical_strain, **kwargs)
 
     def tear(self, critical_strain=None, *, index=0, material="fem", **kwargs):
         """Advance a shell crack by fiber strain or fracture energy."""
         if material != "fem":
             raise ValueError("Tear requires an FEM shell. Use fracture for rods or MPM.")
-        return self._apply("tear", index, self._route(index, material), critical_strain, **kwargs)
+        return self._apply("tear", index, material, critical_strain, **kwargs)

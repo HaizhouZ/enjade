@@ -1,35 +1,20 @@
-"""Cooperative BSR PCG kernels. Matrix-free iteration lives in pcg.cuh."""
+"""Cooperative BSR PCG kernels. Compact grid and section iteration lives in resident.py."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
-import os
-import cuda.bindings.driver as cuda
-from cutlass.runtime import make_fake_stream
 
 import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import kernel_exports, kernel_launcher, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants
+from enjade.common.grid_sync import _grid_sync
 from enjade.common.views import local_arrays, view
 from enjade.common.math import packed_read
 from enjade.solver.pcg_step import LOCAL_WORDS, PACKED_COUNTS, PACKED_WORDS, PARTITION_THREADS
 from enjade.solver.multihop_step import FULL_FACTOR_SLOTS, PAIRED_FACTOR_SLOTS, PAIRED_LAYOUT
-
-
-_sync_bc = Path(__file__).with_name("grid_sync.bc")
-if not _sync_bc.is_file():
-    _sync_bc = Path(__file__).resolve().parents[3] / "build/cmake/generated/grid_sync.bc"
-
-
-@cute.extern(name="vertex_grid_sync", overloaded=False, source=cute.BitCode(
-    os.environ.get("VERTEX_GRID_SYNC_BC", str(_sync_bc))
-))
-def _grid_sync() -> None:
-    ...
 
 
 # ruff: noqa: E741
@@ -44,7 +29,6 @@ class ReductionData:
     block: cutlass.Int32
     blocks: cutlass.Int32
     thread: cutlass.Int32
-
 
 
 @dataclass(frozen=True)
@@ -63,9 +47,6 @@ class MatrixRowData:
     origin: cutlass.Int32
     count: cutlass.Int32
     inverse: cute.Tensor
-
-
-
 
 
 @cute.jit
@@ -704,109 +685,61 @@ def _pcg(precondition_width: cutlass.Constexpr, tiles: cutlass.Constexpr, factor
                 assembly_body_direction[0, body, component] = value
 
 
-@variants((6,), (12,), (9,))
-@kernel_launcher(_pcg, omit=("tiles", "factor_slots", "factor_width", "hop_index", "hop_values", "record", "tolerance2"))
-@cute.jit
-def pcg(*args):
-    a = pcg.arguments(*args)
-    scalar_bytes = a.assembly_rhs.element_type.width // 8
-    _pcg(args[0], 0, 0, 0, *args[1:-1], None, None, None, cutlass.Float32(0)).launch(
-        grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
-        smem=512 * scalar_bytes + (9 * scalar_bytes + 4) * a.cache_blocks, cooperative=True, stream=a.stream,
-    )
-
-
-@variants((6,), (12,))
-@kernel_launcher(_pcg, omit=("tiles", "factor_slots", "factor_width", "hop_index", "hop_values"))
-@cute.jit
-def adaptive(*args):
-    a = adaptive.arguments(*args)
-    scalar_bytes = a.assembly_rhs.element_type.width // 8
-    _pcg(args[0], 0, 0, 0, *args[1:-3], None, None, *args[-3:-1]).launch(
-        grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
-        smem=512 * scalar_bytes + (9 * scalar_bytes + 4) * a.cache_blocks, cooperative=True, stream=a.stream,
-    )
-
-
-@variants(*_FACTOR_VARIANTS)
-@kernel_launcher(_pcg, omit=("tiles", "record", "tolerance2"))
-@cute.jit
-def multihop(*args):
-    a = multihop.arguments(*args)
-    paired = cutlass.const_expr(a.factor_slots == PAIRED_FACTOR_SLOTS)
-    _pcg(args[0], 0, *args[1:-1], None, cutlass.Float32(0)).launch(
-        grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
-        smem=2048 + 40 * a.cache_blocks, cooperative=True,
-        min_blocks_per_mp=2 if paired else 0,
-        preferred_smem_carveout=100 if paired else None, stream=a.stream,
-    )
-
-
-@variants(*_FACTOR_VARIANTS)
-@kernel_launcher(_pcg, omit=("tiles",))
-@cute.jit
-def adaptive_hop(*args):
-    a = adaptive_hop.arguments(*args)
-    paired = cutlass.const_expr(a.factor_slots == PAIRED_FACTOR_SLOTS)
-    _pcg(args[0], 0, *args[1:-1]).launch(
-        grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
-        smem=2048 + 40 * a.cache_blocks, cooperative=True,
-        min_blocks_per_mp=2 if paired else 0,
-        preferred_smem_carveout=100 if paired else None, stream=a.stream,
-    )
-
-
-# Streaming adaptive solves need a third block per SM on large meshes.
-# Bound register use and reserve shared memory for the dynamic BSR cache.
-# CuTe cannot infer the carveout from its runtime size. Smaller grids keep
-# their higher-register kernels.
-@variants((6,), (12,))
-@kernel_launcher(_pcg, omit=("tiles", "factor_slots", "factor_width", "hop_index", "hop_values"))
-@cute.jit
-def adaptive_large(*args):
-    a = adaptive_large.arguments(*args)
-    _pcg(args[0], 0, 0, 0, *args[1:-3], None, None, *args[-3:-1]).launch(
-        grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
-        smem=2048 + 40 * a.cache_blocks, cooperative=True,
-        min_blocks_per_mp=3, preferred_smem_carveout=100, stream=a.stream,
-    )
-
-
-@variants(*((dofs, 0, width) for dofs in (6, 12) for width in (7, 10)))
-@kernel_launcher(_pcg, omit=("tiles",))
-@cute.jit
-def adaptive_hop_large(*args):
-    a = adaptive_hop_large.arguments(*args)
-    _pcg(args[0], 0, *args[1:-1]).launch(
-        grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
-        smem=2048 + 40 * a.cache_blocks, cooperative=True,
-        min_blocks_per_mp=3, preferred_smem_carveout=100, stream=a.stream,
-    )
-
-
 _PACKED_VARIANTS = tuple((width, tiles) for width in (6, 12) for tiles in PACKED_COUNTS)
 
 
-@variants(*_PACKED_VARIANTS)
-@kernel_launcher(_pcg, omit=("factor_slots", "factor_width", "hop_index", "hop_values", "record", "tolerance2"))
-@cute.jit
-def packed(*args):
-    a = packed.arguments(*args)
-    _pcg(args[0], args[1], 0, 0, *args[2:-1], None, None, None, cutlass.Float32(0)).launch(
-        grid=(1, 1, 1), block=(PARTITION_THREADS * a.tiles, 1, 1),
-        smem=a.tiles * (PACKED_WORDS * 4 + 40 * a.cache_blocks), min_blocks_per_mp=1, stream=a.stream,
-    )
+def _launcher(name, choices, *, adaptive=False, hop=False, packed=False, large=False):
+    omit = () if packed else ("tiles",)
+    if not hop:
+        omit += ("factor_slots", "factor_width", "hop_index", "hop_values")
+    if not adaptive:
+        omit += ("record", "tolerance2")
+
+    @variants(*choices)
+    @kernel_launcher(_pcg, omit=omit)
+    @cute.jit
+    def launch(*args):
+        a = launch.arguments(*args)
+        tiles = a.tiles if cutlass.const_expr(packed) else 0
+        slots = a.factor_slots if cutlass.const_expr(hop) else 0
+        width = a.factor_width if cutlass.const_expr(hop) else 0
+        # The common positional range runs from assembly_bounds through cache_blocks.
+        core = args[launch.arguments._fields.index("assembly_bounds"):launch.arguments._fields.index("cache_blocks") + 1]
+        index = a.hop_index if cutlass.const_expr(hop) else None
+        values = a.hop_values if cutlass.const_expr(hop) else None
+        record = a.record if cutlass.const_expr(adaptive) else None
+        tolerance = a.tolerance2 if cutlass.const_expr(adaptive) else cutlass.Float32(0)
+        kernel = _pcg(a.precondition_width, tiles, slots, width, *core, index, values, record, tolerance)
+        if cutlass.const_expr(packed):
+            kernel.launch(
+                grid=(1, 1, 1), block=(PARTITION_THREADS * tiles, 1, 1),
+                smem=tiles * (PACKED_WORDS * 4 + 40 * a.cache_blocks), min_blocks_per_mp=1, stream=a.stream,
+            )
+        else:
+            # Reserve a third resident block for large adaptive solves, two for paired factors.
+            blocks = 3 if large else 2 if slots == PAIRED_FACTOR_SLOTS else 0
+            scalar_bytes = a.assembly_rhs.element_type.width // 8
+            kernel.launch(
+                grid=(cute.size(a.assembly_bounds, mode=[0]) - 1, 1, 1), block=(288, 1, 1),
+                smem=512 * scalar_bytes + (9 * scalar_bytes + 4) * a.cache_blocks, cooperative=True,
+                min_blocks_per_mp=blocks, preferred_smem_carveout=100 if blocks else None, stream=a.stream,
+            )
+
+    launch.__name__ = name
+    return launch
 
 
-@variants(*_PACKED_VARIANTS)
-@kernel_launcher(_pcg, omit=("factor_slots", "factor_width", "hop_index", "hop_values"))
-@cute.jit
-def adaptive_packed(*args):
-    a = adaptive_packed.arguments(*args)
-    _pcg(args[0], args[1], 0, 0, *args[2:-3], None, None, *args[-3:-1]).launch(
-        grid=(1, 1, 1), block=(PARTITION_THREADS * a.tiles, 1, 1),
-        smem=a.tiles * (PACKED_WORDS * 4 + 40 * a.cache_blocks), min_blocks_per_mp=1, stream=a.stream,
-    )
+pcg = _launcher("pcg", ((6,), (12,), (9,)))
+adaptive = _launcher("adaptive", ((6,), (12,)), adaptive=True)
+multihop = _launcher("multihop", _FACTOR_VARIANTS, hop=True)
+adaptive_hop = _launcher("adaptive_hop", _FACTOR_VARIANTS, adaptive=True, hop=True)
+adaptive_large = _launcher("adaptive_large", ((6,), (12,)), adaptive=True, large=True)
+adaptive_hop_large = _launcher(
+    "adaptive_hop_large", ((dofs, 0, width) for dofs in (6, 12) for width in (7, 10)),
+    adaptive=True, hop=True, large=True,
+)
+packed = _launcher("packed", _PACKED_VARIANTS, packed=True)
+adaptive_packed = _launcher("adaptive_packed", _PACKED_VARIANTS, adaptive=True, packed=True)
 
 
 def aot_exports():
@@ -814,23 +747,9 @@ def aot_exports():
 
 
 def aot_arguments(function, choices):
-    import inspect
-    from typing import get_args
-    if function is packed:
-        return (*choices, *aot_arguments(pcg, choices[:1])[1:])
-    if function is adaptive_packed:
-        return (*choices, *aot_arguments(adaptive, choices[:1])[1:])
-    if function is multihop:
-        args = aot_arguments(pcg, choices[:1])
-        index = cute.runtime.make_fake_tensor(cutlass.Int32, (cute.sym_int32(),), (1,))
-        values = cute.runtime.make_fake_tensor(cutlass.Float32, (cute.sym_int32(),), (1,))
-        return (*choices, *args[1:-1], index, values, args[-1])
-    if function in (adaptive, adaptive_hop, adaptive_large, adaptive_hop_large):
-        args = aot_arguments(multihop if function in (adaptive_hop, adaptive_hop_large) else pcg, choices)
-        counts = cute.runtime.make_fake_tensor(cutlass.Int32, (cute.sym_int32(),), (1,))
-        return (*args[:-1], counts, cutlass.Float32(0), args[-1])
-    integer_fields = {'assembly_metadata', 'assembly_diagnostic', 'assembly_unit_start', 'assembly_cache_control', 'assembly_unit_size', 'assembly_bounds', 'assembly_rows'}
+    integer_fields = {'hop_index', 'record', 'assembly_metadata', 'assembly_diagnostic', 'assembly_unit_start', 'assembly_cache_control', 'assembly_unit_size', 'assembly_bounds', 'assembly_rows'}
     ranks = {
+        "hop_index": 1, "hop_values": 1, "record": 1,
         "assembly_bounds": 1,
         "assembly_rhs": 1,
         "history_data": 3,
@@ -850,29 +769,9 @@ def aot_arguments(function, choices):
         "assembly_body_basis": 4,
         "assembly_body_direction": 3,
     }
-    values = list(choices)
-    for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[1:]:
-        annotation = parameter.annotation
-        members = get_args(annotation)
-        if type(None) in members:
-            if choices[0] != 12:
-                values.append(None)
-                continue
-            annotation, = (member for member in members if member is not type(None))
-        if annotation is cute.Tensor:
-            rank = ranks[name]
-            scalar = cutlass.Float64 if choices == (9,) and name not in {"assembly_coefficients", "soft_result"} else cutlass.Float32
-            values.append(cute.runtime.make_fake_tensor(
-                cutlass.Int32 if name in integer_fields else scalar,
-                tuple(cute.sym_int32() for _ in range(rank)),
-                (*[cute.sym_int64() for _ in range(rank - 1)], 1),
-            ))
-        elif annotation in (cutlass.Int32, cutlass.Int64):
-            values.append(annotation(0))
-        elif annotation is cutlass.Boolean:
-            values.append(cutlass.Boolean(False))
-        elif annotation is cuda.CUstream:
-            values.append(make_fake_stream())
-        else:
-            raise TypeError(f"Unknown PCG native argument {name}")
-    return tuple(values)
+
+    def layout(name):
+        double = choices == (9,) and name not in {"assembly_coefficients", "soft_result"}
+        return ranks[name], "i" if name in integer_fields else "d" if double else "f"
+
+    return tensor_arguments(function, choices, layout, enabled=lambda name: not name.startswith("assembly_body_") or choices[0] == 12)

@@ -76,8 +76,8 @@ class Viewer:
             raise ValueError("Viser port must be in the range 1..65535")
         if simulation.device_run is not None:
             raise ValueError("Reset the device run before starting the viewer")
-        if any(w.n == 0 or not len(w.model.surface_triangles) for w in simulation.worlds):
-            raise ValueError("Viewer requires a triangle mesh in every world")
+        if any(not (w.flow or w.mpm or len(w.model.surface_triangles)) for w in simulation.worlds):
+            raise ValueError("Viewer requires triangles or particles in every world")
         if iteration_controls and not asynchronous:
             raise ValueError("Live solver settings require an asynchronous viewer")
         if not np.isfinite(cloth_drag_force_limit) or cloth_drag_force_limit <= 0:
@@ -145,20 +145,39 @@ class Viewer:
         self.force_gain: float = 2.0
         self.drag_target: np.ndarray = np.zeros(3)
         positions = [w.positions() / self.units_per_meter for w in simulation.worlds]
-        span = max(float(np.ptp(q, axis=0).max()) for q in positions)
+        visible = []
+        for w, q in zip(simulation.worlds, positions, strict=True):
+            xyz = [q[w.mpm.nodes:] if w.mpm is not None else q]
+            if w.flow is not None and w.n:
+                xyz.append(w.flow.render.numpy() / self.units_per_meter)
+            visible.append(np.concatenate(xyz))
+        span = max(float(np.ptp(q, axis=0).max()) for q in visible)
         spacing = max(0.1, 1.25 * span)
         columns = int(np.ceil(np.sqrt(len(positions))))
         self.offsets = [
             spacing * np.array([i % columns, i // columns, 0.0])
             for i in range(len(positions))
         ]
-        bounds = np.concatenate([q + offset for q, offset in zip(positions, self.offsets)])
+        bounds = np.concatenate([q + offset for q, offset in zip(visible, self.offsets)])
         center = (bounds.min(0) + bounds.max(0)) / 2
         distance = max(0.2, float(np.ptp(bounds, axis=0).max()))
         self.meshes: list[viser.MeshHandle] = []
         self._cloth_meshes: list[viser.MeshHandle | None] = []
         self._cloth_geometry = []
+        self._particle_views = []
+        self._models = [w.model for w in simulation.worlds]
         for i, w in enumerate(simulation.worlds):
+            clouds = {}
+            for kind, particles, color in (("flow", w.flow, (60, 145, 242)), ("mpm", w.mpm, (204, 153, 99))):
+                if particles is None:
+                    continue
+                points = particles.render if kind == "flow" else particles.x
+                h = particles.settings.particle_spacing if kind == "flow" else particles.settings.spacing
+                clouds[kind] = self.server.scene.add_point_cloud(
+                    f"/{kind}{i}", points.numpy() / self.units_per_meter, color,
+                    point_size=h / self.units_per_meter, position=self.offsets[i],
+                )
+            self._particle_views.append(clouds)
             faces = gpu.host_array(w.model.surface_triangles, np.int32)
             soft_count = w.model.soft_vertex_count
             cloth_mesh = None
@@ -201,7 +220,8 @@ class Viewer:
                 np.full(world.n, -1, dtype=np.int32) if body_ids is None
                 else gpu.host_array(body_ids, np.int32)
             )
-            self._bind_pointer_drag(mesh, i)
+            if world.n and len(world.model.surface_triangles):
+                self._bind_pointer_drag(mesh, i)
         self._visuals = [[] for _ in simulation.worlds]
         for i, handles in enumerate(self._visuals):
             for k, (body, vertices, faces, color) in enumerate(visual_meshes):
@@ -428,7 +448,9 @@ class Viewer:
         mode = self.mesh_mode.value
         for i, mesh in enumerate(self.meshes):
             shown = self.show_all.value or i == self.selected_world
-            mesh.visible = shown and mode in ("Collision", "Both")
+            for cloud in self._particle_views[i].values():
+                cloud.visible = shown
+            mesh.visible = shown and bool(self.sim.worlds[i].n) and mode in ("Collision", "Both")
             mesh.opacity = 0.32 if mode == "Both" else 1.0
             mesh.wireframe = self.wireframe_input.value
             cloth = self._cloth_meshes[i]
@@ -536,7 +558,7 @@ class Viewer:
             enabled = world.model.bodies[self.selected_body].mode == "dynamic"
         elif enabled:
             flags = world.model.data.particle_flags
-            enabled = bool(int(flags[self.selected_vertex]) & 1)
+            enabled = self.selected_vertex < len(flags) and bool(int(flags[self.selected_vertex]) & 1)
         self.drag = enabled
         self._cloth_drag_weights = None
         if enabled:
@@ -794,6 +816,8 @@ class Viewer:
         self._next_contact_publish = now + 0.1
         index = self.selected_world
         world = self.sim.worlds[index]
+        if not world.n:
+            return
         contacts = world.contact_snapshot(forces_only=True)
         ids = contacts["ids"]
         # Positive weights locate the point on the side receiving the force.
@@ -830,6 +854,22 @@ class Viewer:
         for index, (mesh, cloth, world) in enumerate(zip(
             self.meshes, self._cloth_meshes, self.sim.worlds, strict=True
         )):
+            if self._models[index] is not world.model:
+                faces = gpu.host_array(world.model.surface_triangles, np.int32)
+                if cloth is not None:
+                    soft = (faces < world.model.soft_vertex_count).all(axis=1)
+                    cloth.faces = faces[soft]
+                    self._cloth_geometry[index] = None
+                    faces = faces[~soft]
+                mesh.faces = faces
+                self._models[index] = world.model
+                ids = world.model.data.vertex_body
+                self._vertex_bodies[index] = (gpu.host_array(ids, np.int32) if ids is not None
+                                              else np.full(world.n, -1, np.int32))
+            for kind, cloud in self._particle_views[index].items():
+                if cloud.visible:
+                    points = world.flow.render if kind == "flow" else world.mpm.x
+                    cloud.points = points.numpy() / self.units_per_meter
             if mesh.visible or (cloth is not None and cloth.visible):
                 positions = world.positions() / self.units_per_meter
                 if index == self.selected_world:

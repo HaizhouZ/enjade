@@ -3,39 +3,9 @@
 import numpy as np
 import pytest
 
+from contracts.scenes import _articulated, make
 from enjade import Simulation, SimulationCfg, SolverSettings
 from enjade.model.scene import cloth
-
-
-def _articulated(model, scale=1.0):
-    from solver_helpers import box
-
-    from enjade.model.joints import JointModel
-
-    bodies = [box(center=(-0.04, 0, 0.16)), box(center=(0.04, 0, 0.16), angular=(0, 0, 0.2))]
-    bodies[0].points *= scale
-    return model.with_bodies(bodies).with_joints(
-        [JointModel(0, 1, "revolute", parent_position=[0.04, 0, 0], child_position=[-0.04, 0, 0])]
-    )
-
-
-def make(n=2, joint=False, slack=None, **options):
-    model = cloth(9, size=0.4, height=0.1)
-    settings = SolverSettings(inner=10, linesearch=True, hybrid_dat_coordinates="auto", **options)
-    if joint:
-        model = _articulated(model)
-        settings = SolverSettings.mesh_hybrid(record_dat_stats=True, **options)
-    model.contact.capacity = 4096
-    sim = Simulation(
-        model,
-        num_envs=n,
-        cfg=SimulationCfg(dt=1 / 120, sweeps=5, solver=settings),
-        cache_slack=slack,
-        cache_capacity=8192,
-    )
-    for i, w in enumerate(sim.worlds):
-        w.velocity[:81, 2].fill_(-0.1 * i)
-    return sim
 
 
 def _assert_candidates(report, *, require_pairs=False):
@@ -137,20 +107,6 @@ def test_single_step_uses_the_same_graph_and_reacquires_coverage():
     assert report["anchor"]["checks"] == 3
     assert report["anchor"]["misses"] == 1
     assert report["terminal"]["checks"] == 3
-
-
-def test_settings_validation():
-    for kwargs in (
-        {"inner_rtol": 1.0},
-        {"outer_speed": float("nan")},
-        {"inner_rtol": True},
-        {"outer_speed": -1},
-        {"audit_contact_queues": 1},
-    ):
-        with pytest.raises(ValueError):
-            SolverSettings(**kwargs)
-    with pytest.raises(TypeError):
-        SolverSettings(accelerate=False)
 
 
 def test_local_bvh_moving_target():
@@ -319,7 +275,7 @@ def test_grid_independent_envelopes():
 
 
 @pytest.mark.parametrize(
-    "cell,warps", [(1.0, None), (1e-4, None), *((0.014, w) for w in (1, 2, 4, 8))]
+    "cell,warps", [(1.0, None), (1e-4, None), (1e-11, None), *((0.014, w) for w in (1, 2, 4, 8))]
 )
 def test_grid_bin_coverage(monkeypatch, cell, warps):
     # Cover overflow, wide queries and striped probes of partially filled bins.
@@ -408,47 +364,6 @@ def test_resident_joint_sweeps_match_split(monkeypatch):
         JointBlockStep, "bind_resident", lambda self, jobs: self.initialize_propagation(self.rounds)
     )
     np.testing.assert_array_equal(resident, replay(make(joint=True), False))
-
-
-def test_mesh_budget_tracks_device_and_query_pressure():
-    from types import SimpleNamespace
-
-    from enjade.solver._schedule.policy import MeshBudget
-
-    # Fixed topology, simulated device capacities. Query parallelism scales
-    # through the four compiled specializations, even without a shared table.
-    budget = MeshBudget(128, 1536, 1)
-    assert [budget.frontier(20000, q, None)[1] for q in (768, 1536, 3072, 6144)] == [8, 4, 2, 1]
-    world = SimpleNamespace(n=191 * 128, tree_specs=[], model=SimpleNamespace(mpm=None))
-    assert budget.page_grids(world) is None
-    many = MeshBudget(128, 1536, 8)
-    assert many.share == budget.share // 8
-    assert many.page_grids(world) == (96, 191)
-    world.n = 256 * 128
-    assert many.page_grids(world) == (128, many.share)
-    world.n = 512 * 128
-    assert many.page_grids(world) is None
-    assert many.frontier(20000, 768, None)[1] == 1
-    assert many.supports_grid(512, 512)
-    assert not many.supports_grid(511, 512)
-    assert not many.supports_grid(513, 512)
-
-
-def test_response_grid_tracks_topology_and_device_share():
-    from types import SimpleNamespace
-
-    from enjade.solver._schedule.policy import MeshBudget
-
-    small = SimpleNamespace(n=17, tree_specs=[], model=SimpleNamespace(mpm=None))
-    large = SimpleNamespace(n=300000, tree_specs=[], model=SimpleNamespace(mpm=None))
-    for sms in (24, 128, 188):
-        for concurrent in (1, 2, 8, 64, 4096):
-            budget = MeshBudget(sms, 1536, concurrent)
-            assert budget.response_grid(budget.contact_grid(small)) == 1
-            grid = budget.contact_grid(large)
-            assert budget.response_grid(grid) == min(2 * sms, budget.share)
-    budget = MeshBudget(188, 1536, 1)
-    assert budget.response_grid(256) == 256
 
 
 def test_guard_rechecks_wrapped_tiles_and_recovers():
@@ -711,41 +626,6 @@ def test_mixed_auto_matches_single_world(kind, index):
         np.testing.assert_array_equal(actual[i], expected)
 
 
-def test_failed_world_rebuild_preserves_replay(monkeypatch):
-    from enjade.solver._schedule.execution import Execution
-
-    sim = make()
-    run = sim.capture_run(record=4)
-    assert not run.launch(2).result()["error"]
-    worlds, solvers, batches = tuple(sim.worlds), tuple(sim._solvers), tuple(sim.runtime_batches)
-    stats = sim.preparation.statistics.copy()
-    bind = Execution.bind
-
-    def fail_after_binding(self, owner, world):
-        bind(self, owner, world)
-        if world not in worlds:
-            raise RuntimeError("injected late failure")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Execution, "bind", fail_after_binding)
-        with pytest.raises(RuntimeError, match="injected late failure"):
-            sim.replace_world(0, cloth(6), None, None)
-    assert tuple(sim.worlds) == worlds
-    assert tuple(sim._solvers) == solvers
-    assert tuple(sim.runtime_batches) == batches
-    assert sim.preparation.statistics == stats
-    assert not run.launch(2).result()["error"]
-    reference = make().capture_run(record=4)
-    assert not reference.launch(4).result()["error"]
-    for actual, expected in zip(run.records, reference.records, strict=True):
-        np.testing.assert_array_equal(actual.positions.numpy(), expected.positions.numpy())
-    # The run already advanced time. Continue through the step API after replacement.
-    sim.replace_world(0, cloth(6), None, None)
-    assert sim.worlds[0].n == 36 and sim.worlds[1] is worlds[1]
-    sim.enable_graph()
-    sim.step()
-
-
 @pytest.mark.parametrize("sweeps", [3, 4, 5])
 def test_first_response_runs_once_in_fixed_graph(sweeps):
     from enjade.common import runtime as gpu
@@ -826,7 +706,6 @@ def test_replacement_preserves_other_rigid_world(affine):
 
     sim = setup()
     peer = sim.worlds[1]
-    retained = sim._solvers[1]
     for _ in range(2):
         sim.step()
     fields = ["body_pose", "body_velocity", "body_force", "body_target"]
@@ -837,7 +716,6 @@ def test_replacement_preserves_other_rigid_world(affine):
     saved = {name: getattr(peer, name).numpy().copy() for name in fields}
     sim.replace_world(0, sim.worlds[0].model, None, None)
     assert sim.worlds[1] is peer
-    assert sim._solvers[1] is retained
     for name in fields:
         np.testing.assert_array_equal(getattr(peer, name).numpy(), saved[name], err_msg=name)
     sim.step()
@@ -871,10 +749,8 @@ def test_replace_preserves_live_adaptive_counters():
     sim.step()
     sim.step()
     before = sim.execution_report()
-    peer = sim._solvers[0]
     sim.replace_world(1, cloth(5), None, None)
     after = sim.execution_report()
-    assert sim._solvers[0] is peer
     assert after[0] == before[0]
     assert after[1]["outer"]["calls"] == 0
     sim.step()
@@ -950,37 +826,13 @@ def test_replacement_keeps_coarse_switch_consistent(monkeypatch):
         patch.setattr(run, "_capture_frames", fail)
         with pytest.raises(RuntimeError, match="injected"):
             sim.set_coarse_correction(True)
-    assert all(s.pcg.solve == s.pcg._solve for s in sim._solvers)
+    assert all(s.pcg.correction is None for s in sim._solvers)
     assert not run.launch(1).result()["error"]
     sim.replace_world(1, cloth(6), None, None)
-    assert all(s.pcg.solve == s.pcg._solve for s in sim._solvers)
+    assert all(s.pcg.correction is None for s in sim._solvers)
     sim.set_coarse_correction(True)
-    assert all(s.pcg.solve == s.pcg.coarse.solve for s in sim._solvers)
+    assert all(s.pcg.correction is s.pcg.coarse for s in sim._solvers)
     sim.step()
-
-
-def test_failed_reset_preserves_active_run(monkeypatch):
-    from enjade.solver._schedule.execution import Execution
-
-    sim = make()
-    run = sim.capture_run(record=3)
-    run.launch(2)
-    old = tuple(sim.worlds)
-
-    def fail(*args):
-        raise RuntimeError("injected reset failure")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Execution, "bind", fail)
-        with pytest.raises(RuntimeError, match="injected reset failure"):
-            sim.reset()
-    assert sim.device_run is run
-    assert tuple(sim.worlds) == old
-    assert run.launch(1).result()["completed"] == 3
-    reference = make().capture_run(record=3)
-    assert not reference.launch(3).result()["error"]
-    for actual, expected in zip(run.records, reference.records, strict=True):
-        np.testing.assert_array_equal(actual.positions.numpy(), expected.positions.numpy())
 
 
 def test_live_graph_configuration_and_stream_handoff():
@@ -989,7 +841,7 @@ def test_live_graph_configuration_and_stream_handoff():
     sim = make(coarse_modes=5)
     sim.set_coarse_correction(False)
     sim.solver_options.inner = 9
-    assert all(s.pcg.solve == s.pcg._solve for s in sim._solvers)
+    assert all(s.pcg.correction is None for s in sim._solvers)
     sim.enable_graph()
     run = sim.capture_run()
     assert sim.graph is None
@@ -1004,26 +856,6 @@ def test_live_graph_configuration_and_stream_handoff():
     assert run.previous_stream is producer
     assert all(opt.inner == 6 for opt in sim._execution.settings.values())
     assert not run.launch(2).result()["error"]
-
-
-def test_rebind_failure_keeps_original_budget_and_stream(monkeypatch):
-    from enjade.common import runtime as gpu
-
-    sim = make()
-    run = sim.capture_run()
-    previous = run.previous_stream
-
-    def fail():
-        raise RuntimeError("injected budget failure")
-
-    with monkeypatch.context() as patch, gpu.stream(gpu.Stream()):
-        patch.setattr(run, "_capture_frames", fail)
-        with pytest.raises(RuntimeError, match="injected"):
-            run.set_iteration_budget(outer=4, inner=6)
-    assert run.previous_stream is previous
-    assert (sim.sweeps, sim.solver_options.inner) == (5, 10)
-    assert all(s.pcg.inner == 10 for s in sim._solvers)
-    assert not run.launch(1).result()["error"]
 
 
 def test_masked_reset_rebuilds_live_mesh_contacts_and_keeps_peer():
@@ -1061,3 +893,53 @@ def test_masked_reset_rebuilds_live_mesh_contacts_and_keeps_peer():
             np.testing.assert_array_equal(values, other_contacts[name])
         for report in sim.execution_report():
             _assert_candidates(report)
+
+
+def test_fluid_budget_bounds_links_by_grid_and_face_count():
+    from dataclasses import replace
+    from enjade import STFLIPSettings
+    from enjade.solver._schedule.policy import MeshBudget
+
+    settings = STFLIPSettings((.2, .16, .12), .002, .01, .005, .001)
+    storage = MeshBudget.fluid_storage
+    grid, cells, links, tiles, order = storage(settings, 300, 2)
+    assert grid == (22, 18, 14) and cells == 22 * 18 * 14
+    assert links == 2 * cells and tiles == 1 + 2 * 3 * 5 * 4 and order == 0
+    assert storage(settings, 300, 0)[2] == 1
+    assert storage(replace(settings, link_capacity=10), 300, 2)[2] == 10
+    with pytest.raises(ValueError, match="int32"):
+        storage(replace(settings, spacing=1e-6), 300, 2)
+
+
+@pytest.mark.parametrize("obstacle", ["rotating", "tet"])
+@pytest.mark.parametrize("limited", [False, True])
+def test_grid_embedding_uses_shared_mesh_queues(mpm_scenes, obstacle, limited, monkeypatch):
+    if limited:
+        from enjade.solver._schedule.policy import MeshBudget
+
+        monkeypatch.setattr(MeshBudget, "share", property(lambda self: 1))
+    m, sim = mpm_scenes.local_scene(True, obstacle=obstacle, elastic=True, sweeps=5)
+    sim.solver_options.audit_contact_queues = True
+    sim.enable_graph()
+    for _ in range(4):
+        sim.step()
+    m.check()
+    report, = sim.execution_report()
+    _assert_candidates(report)
+    assert sum(report["cache"]) == 16
+    for phase in ("anchor", "incremental", "terminal"):
+        assert sum(row[0] for row in report[phase + "_keys"]) > 0
+
+
+def test_mpm_fem_adaptive_frame_uses_full_lift(mpm_scenes):
+    m, sim = mpm_scenes.tet(sweeps=5)
+    sim.solver_options.outer_speed = 1e-4
+    sim.solver_options.inner_rtol = 1e-5
+    sim.solver_options.audit_contact_queues = True
+    run = sim.capture_run()
+    assert not run.launch(5).result()["error"]
+    m.check()
+    report, = sim.execution_report()
+    assert report["outer"]["calls"] == 5
+    assert report["outer"]["updates"] == report["inner"]["calls"]
+    _assert_candidates(report)

@@ -1,14 +1,11 @@
 """In-place resets for fixed-topology environments. No solver or graph rebuild."""
 from __future__ import annotations
 
-import ctypes
 from dataclasses import dataclass
-from functools import lru_cache
 
 import numpy as np
 
-from enjade.aot.dispatch import cuda_entry, programs
-from enjade.aot.library import load_runtime
+from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
 
@@ -73,19 +70,15 @@ def selection(sim, env_ids, mask):
     return selected
 
 
-@lru_cache(maxsize=1)
-def _kernel():
-    ptr, integer = ctypes.c_void_p, ctypes.c_int
-    return cuda_entry(load_runtime()[0].vertex_reset_episodes, ptr, integer, ptr, integer, ptr)
-
-
-def _apply(table, mask):
-    _kernel()(table.data_ptr(), len(table), mask.data_ptr(),
-              mask.element_size(), gpu.current_stream().cuda_stream)
+def _apply(table, mask, workers):
+    byte = mask.element_size() == 1
+    kernel = programs().solver.segments.segments(False, byte)
+    kernel(table.cute_flat, mask.view("uint8").cute_flat if byte else mask.cute_flat,
+           len(table), min(len(table), workers), gpu.current_stream().native_handle)
 
 
 class _Segments:
-    """Build the reset.cu table once per binding. All counts are in 32-bit words."""
+    """Build the segment table once per binding. All counts are in 32-bit words."""
 
     def __init__(self):
         self.rows: list[tuple[int, ...]] = []
@@ -196,6 +189,12 @@ class _Segments:
                 for field in range(3):
                     self.write(io.planes[field, self.world], io.initial[field, self.world])
             self.zero(joint.multiplier, joint.error, joint.response)
+        if w.rod is not None:
+            self.write(w.rod.nodes, w.rod.initial)
+            self.write(w.rod.rest, w.rod.original)
+            self.zero(w.rod.status)
+        if w.bonds is not None:
+            self.zero(w.bonds._device.peak, w.bonds._device.error)
         mpm = w.model.mpm
         if mpm is not None:
             for dst, src in mpm.reset_pairs():
@@ -205,6 +204,10 @@ class _Segments:
     def recording(self, w, start, record, io=None):
         # Only the prefix through the device clock is valid. Row zero starts
         # the new episode, subsequent launches overwrite the old suffix.
+        for dst, src in record.origins.values():
+            self.write(dst, src)
+        if start is None:
+            return
         self.write(record.positions[0], w.initial[0])
         if start.pose is not None:
             self.write(record.poses[0], start.pose)
@@ -218,12 +221,13 @@ class _Segments:
 class StepCheckpoint:
     """Snapshot a coupled world between fixed-point trials, without host transfers."""
 
-    def __init__(self, sim, *extra):
-        solver = sim._solvers[0]
+    def __init__(self, sim, *extra, index=0):
+        self.workers = sim.worlds[index].mesh_budget.share
+        solver = sim._solvers[index]
         plan = _Segments()
-        plan.motion(sim.world, sim.runtime_batches[0], solver)
-        plan.contacts(sim.world, solver, snapshot=True)
-        plan.zero(sim._execution.counters[0], *(x for x in extra if x is not None))
+        plan.motion(sim.worlds[index], sim.runtime_batches[index], solver)
+        plan.contacts(sim.worlds[index], solver, snapshot=True)
+        plan.zero(sim._execution.counters[index], *(x for x in extra if x is not None))
         self.count = len(plan.rows)
         # Restore live state and invalidate overwritten search pages in one launch.
         plan.invalidate_caches(solver)
@@ -234,14 +238,16 @@ class StepCheckpoint:
         live[:, 1] = self.data.data_ptr() + 4 * (np.cumsum(words) - words)
         self.table = gpu.tensor(rows)
         self.mask = gpu.ones(1, dtype="int32")
-        self.save_kernel = cuda_entry(load_runtime()[0].vertex_save_segments,
-                                      ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+        self.save_kernel = gpu.BoundLaunch(
+            programs().solver.segments.segments(True, False), self.table.cute_flat,
+            self.mask.cute_flat, self.count, min(self.count, self.workers),
+        )
 
     def save(self):
-        self.save_kernel(self.table.data_ptr(), self.count, gpu.current_stream().cuda_stream)
+        self.save_kernel()
 
     def restore(self):
-        _apply(self.table, self.mask)
+        _apply(self.table, self.mask, self.workers)
 
 
 class EpisodeReset:
@@ -249,16 +255,23 @@ class EpisodeReset:
 
     def __init__(self, sim, run):
         plan = _Segments()
-        for i, (w, batch, solver) in enumerate(zip(sim.worlds, sim.runtime_batches, sim._solvers, strict=True)):
+        self.workers = sim.worlds[0].mesh_budget.blocks
+        for i, w in enumerate(sim.worlds):
             plan.world = i
-            plan.motion(w, batch, solver, run.joint_io if run is not None else None)
-            plan.contacts(w, solver)
-            plan.zero(sim._execution.counters[i])
+            if w.has_solid:
+                solver = sim._solvers[i]
+                plan.motion(w, sim.runtime_batches[i], solver, run.joint_io if run is not None else None)
+                plan.contacts(w, solver)
+                plan.zero(sim._execution.counters[i])
+            else:
+                plan.zero(w.count)
+            if w.flow is not None:
+                w.flow._reset_plan(plan)
             if run is not None:
                 if run.independent or i == 0:
                     plan.zero(run.state[i])
                 if run.records:
-                    plan.recording(w, solver.initial_motion, run.records[i], run.joint_io)
+                    plan.recording(w, solver.initial_motion if w.has_solid else None, run.records[i], run.joint_io)
         self.table = gpu.tensor(np.asarray(plan.rows, dtype=np.int64))
         self._host_mask = gpu.empty(sim.num_envs, dtype="uint8")
         self.done = gpu.zeros(sim.num_envs, dtype="bool")
@@ -268,7 +281,7 @@ class EpisodeReset:
             mask = selected
         else:
             mask = self._host_mask.copy_(selected)
-        _apply(self.table, mask)
+        _apply(self.table, mask, self.workers)
         return mask
 
 
@@ -285,6 +298,7 @@ class ArticulationReset:
         if run.joint_io is None or run.records or run.controller is not None:
             raise ValueError("Articulation reset requires joint_io without recording or controllers")
         first = sim.worlds[0]
+        self.workers = first.mesh_budget.blocks
         if any(w.body_dofs != 6 or w.model.mpm is not None or w.n != first.n or
                w.model.body_names != first.model.body_names or
                w.model.soft_vertex_count != first.model.soft_vertex_count for w in sim.worlds):
@@ -395,9 +409,9 @@ class ArticulationReset:
         self.commit()
 
     def restore_defaults(self, mask):
-        _apply(self.defaults, mask)
+        _apply(self.defaults, mask, self.workers)
 
     def commit(self):
         """Submit the staged state on the current stream using the full boolean mask."""
         self.run.reset(mask=self.mask)
-        _apply(self.table, self.mask)
+        _apply(self.table, self.mask, self.workers)

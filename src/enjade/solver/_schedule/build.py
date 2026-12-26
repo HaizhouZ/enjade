@@ -1,7 +1,6 @@
 """Build per-world state before binding kernels to the shared topology."""
 from __future__ import annotations
 
-import weakref
 from typing import TYPE_CHECKING
 
 from enjade.aot.dispatch import programs
@@ -59,7 +58,7 @@ def _bind_bodies(batch, options):
     return body, joint
 
 
-def _bind_system(batch, body, joint, options, width):
+def _bind_system(batch, body, joint, options) -> tuple[AssemblyAlgo, PCGAlgo]:
     world = batch.worlds[0]
     local = batch.local_data
     if options.pd_cloth:
@@ -80,8 +79,8 @@ def _bind_system(batch, body, joint, options, width):
     )
     pcg = PCGAlgo(
         assembly.data, options.inner, pcg_radius=options.pcg_radius,
-        matrix_free=assembly.solid_grid if assembly.data.is_mpm else None,
-        pcg_neighbors=options.pcg_neighbors, concurrent_batches=width,
+        sections=world.model.rod_sections,
+        pcg_neighbors=options.pcg_neighbors, budget=world.mesh_budget,
         residual_forwarding=options.residual_forwarding,
     )
     if options.coarse_modes:
@@ -95,10 +94,10 @@ def _bind_system(batch, body, joint, options, width):
     return assembly, pcg
 
 
-def _bind_solver(batch, local, plane, contact, *, options, width, fb_kernels):
+def _bind_solver(batch, local, plane, contact, *, options, fb_kernels) -> DualStateSolve:
     world = batch.worlds[0]
     body, joint = _bind_bodies(batch, options)
-    assembly, pcg = _bind_system(batch, body, joint, options, width)
+    assembly, pcg = _bind_system(batch, body, joint, options)
     assembly.bind(assembly.data.is_mpm, dynamic_pattern=contact.mesh_contacts)
     pages = contact.search_pages
     pages.query_plans = [
@@ -169,7 +168,7 @@ def _bind_solver(batch, local, plane, contact, *, options, width, fb_kernels):
             contact_tangent_compliance=contact.tangent_compliance,
             contact_area_weight=contact.area_weight,
             integral=options.linesearch_method == "integral",
-            concurrent_batches=width,
+            budget=world.mesh_budget,
         )
     return owner
 
@@ -274,18 +273,24 @@ def rebuild_solver(sim: Simulation, index=None):
         fb_kernels = cloth_fb_kernels()
     for i in indices:
         world = worlds[i]
-        world._owner = weakref.ref(sim)
+        world._using_ccd = sim._using_ccd
+        world._cloth_fb = options.cloth_only_fb_offset
         world._access = sim._access
         world.count = sim._status[i]
+        if not world.has_solid:
+            continue
         settings = execution.settings[world]
         batch, local, plane, contact = _prepare_batch(sim, world)
         owner = _bind_solver(batch, local, plane, contact, options=settings,
-                             width=execution.width, fb_kernels=fb_kernels)
+                             fb_kernels=fb_kernels)
         if sim._coarse_enabled:
-            owner.pcg.solve = owner.pcg.coarse.solve
+            owner.pcg.correction = owner.pcg.coarse
         owner.bind_acceptance(_bind_dat(owner, world.model, settings),
                               use_ccd=sim._using_ccd, record_stats=settings.record_dat_stats)
         execution.bind(owner, world)
+        if world.model.rod_sections is None:
+            from .materials import bind_resident
+            bind_resident(owner)
         _validate_batch(batch, owner)
         if index is None:
             batches.append(batch)
@@ -293,11 +298,11 @@ def rebuild_solver(sim: Simulation, index=None):
         else:
             batches[i], solvers[i] = batch, owner
 
-    execution.validate_bindings()
+    execution.bind_frames(sim, (solvers[i] if w.has_solid else None for i, w in enumerate(worlds)))
     sim.preparation.finish(batches)
     # MPM particles outlive their solver. Publish surface views together only
     # after all batches have succeeded, so a rejected build keeps the old views.
-    particle_assemblies = [a for i in indices if (a := solvers[i]._mpm) is not None]
+    particle_assemblies = [a for i in indices if worlds[i].has_solid and (a := solvers[i]._mpm) is not None]
     embeddings = [a.mpm.embedding_state for a in particle_assemblies]
     with binding_change(sim, *embeddings):
         for state, assembly in zip(embeddings, particle_assemblies, strict=True):
@@ -305,13 +310,20 @@ def rebuild_solver(sim: Simulation, index=None):
             validate_layout(state, Lifetime.WORLD)
         # Peers retain the assembled material version even after input edits.
         sim._assembled_revisions = tuple(
-            version for batch in batches for version in batch.local_data.material_revisions
+            w.material_revision if not w.has_solid else batches[i].local_data.material_revisions[0]
+            for i, w in enumerate(worlds)
         )
         sim._generation = object()
         sim._episode_reset = None
         sim._capture = None
         sim._execution = execution
         sim.runtime_batches, sim._solvers = batches, solvers
+        if index is None:
+            from .materials import bind_world
+
+            for i, w in enumerate(worlds):
+                if w.model.assets is not None or w.model.fluid is not None:
+                    bind_world(sim, i)
     _retain_rigid_geometry(sim.rigid_geometry_cache, batches)
     if index is not None:
         sim._status[index].zero_()

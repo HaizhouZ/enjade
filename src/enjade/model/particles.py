@@ -6,14 +6,18 @@ from dataclasses import InitVar, dataclass
 from functools import partial
 from math import isfinite
 from typing import TYPE_CHECKING, Callable
+
 import cuda.bindings.driver as cuda
 from cutlass import cute
-from enjade.common.state import Lifetime, StateRecord
+from typing_extensions import disjoint_base
+
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
+from enjade.common.state import Lifetime, StateRecord
 
 if TYPE_CHECKING:
     from enjade.model.mpm_ligament import Ligament
+    from enjade.solver._schedule.policy import MeshBudget
     from enjade.solver.mpm_grid import StableReturn
 
 
@@ -103,7 +107,6 @@ class MPMSettings:
     local_dat: bool = True
     #: None reproduces affine motion for particle contacts and keeps face mapping for skins.
     continuous_embedding: bool | None = None
-    sorted_transfer: bool | None = None
     separate_fragments: bool = True
     #: Reserve independent grids for zero-opening particle cuts without recapture.
     field_capacity: int = 1
@@ -125,8 +128,6 @@ class MPMSettings:
             raise ValueError("Expected boolean MPM transfer options")
         if self.continuous_embedding is not None and type(self.continuous_embedding) is not bool:
             raise ValueError("Expected a boolean or automatic embedding mode")
-        if self.sorted_transfer is not None and type(self.sorted_transfer) is not bool:
-            raise ValueError("Expected a boolean or automatic transfer mode")
         if type(self.field_capacity) is not int or self.field_capacity < 1:
             raise ValueError("Expected positive field_capacity")
         if self.active_node_capacity is not None and (
@@ -229,6 +230,7 @@ class MPMEmbeddingAlgo(StateRecord, lifetime=Lifetime.WORLD):
         self.status = status
 
 
+@disjoint_base
 class MPMAlgo(
     StateRecord,
     lifetime=Lifetime.WORLD,
@@ -241,6 +243,8 @@ class MPMAlgo(
     """
 
     material: MPMMaterial
+    regions: tuple
+    coefficients: gpu.Tensor | None
     settings: MPMSettings
     fields: int
     fragment_count: int
@@ -265,6 +269,8 @@ class MPMAlgo(
     is_plastic: bool
     determinant: gpu.Tensor
     relax: StableReturn
+    budget: MeshBudget
+    occupied_bins: int
     report: Callable
     embedding_state: MPMEmbeddingAlgo
     particle_contacts: bool
@@ -292,6 +298,7 @@ class MPMAlgo(
         material=None,
         settings=None,
         fragments=None,
+        regions=None,
     ):
         if positions is None:
             return
@@ -317,8 +324,28 @@ class MPMAlgo(
         n = len(x)
         nn = cfg.nodes
         nc = nn - 1
-        sand = isinstance(self.material, MPMSand)
-        self.is_plastic = sand or isinstance(self.material, (MPMSnow, MPMClay))
+        self.regions = tuple(regions or [(n, self.material)])
+        if (sum(size for size, _ in self.regions) != n or
+                any(size <= 0 or not isinstance(law, MPMMaterial) for size, law in self.regions)):
+            raise ValueError("Material regions must partition the particles")
+        self.is_plastic = any(isinstance(law, (MPMSand, MPMSnow, MPMClay)) for _, law in self.regions)
+        self.coefficients = None
+        if len(self.regions) > 1:
+            import numpy as np
+
+            # Scale the three independent stable-NH moments before reducing
+            # to a cell. The shared tangent then needs no material lookup.
+            def factors(law):
+                mu = law.young / (2 * (1 + law.poisson))
+                bulk = mu / (1 - 2 * law.poisson)
+                return np.array([mu, bulk + mu, bulk, 1.])
+            base = factors(self.material)
+            rows = []
+            for size, law in self.regions:
+                row = factors(law) / base
+                row[3] = getattr(law, "hardening", 0)
+                rows.append(np.broadcast_to(row, (size, 4)))
+            self.coefficients = gpu.tensor(np.vstack(rows), dtype="float32")
         self.fragment_count = 1
         self.fields, self.labels, self.skin_labels = 1, None, None
         if fragments is not None or cfg.field_capacity > 1:
@@ -345,37 +372,54 @@ class MPMAlgo(
         self.v = v.clone() if v is velocities else v
         self.volume = vol.clone() if vol is rest_volumes else vol
         self.determinant = gpu.empty(n)
+        from enjade.solver._schedule.policy import MeshBudget
+
+        self.budget = MeshBudget.device(gpu.device_properties(), 1)
         kernels = programs().model.mpm_solver
 
-        def update_particles(report, plastic):
+        def update_particles(report, plastic, span, law, params, status, labels):
             return kernels.update_particles(plastic)(
-                self.x.as_cute(1),
-                self.v.as_cute(1),
-                self.F.as_cute(1),
-                self.G.as_cute(1),
-                self.volume.as_cute(0),
-                self.mass.as_cute(0),
-                self.parameters.as_cute(0),
-                self.material.young,
-                self.material.poisson,
-                self.material.density,
-                self.material.friction_angle if sand else 0.0,
-                self.status.as_cute(0),
-                self.plastic_volume.as_cute(0) if plastic else None,
-                self.determinant.as_cute(0),
+                self.x[span].as_cute(1),
+                self.v[span].as_cute(1),
+                self.F[span].as_cute(1),
+                self.G[span].as_cute(1),
+                self.volume[span].as_cute(0),
+                self.mass[span].as_cute(0),
+                params.as_cute(0),
+                law.young,
+                law.poisson,
+                law.density,
+                law.friction_angle if isinstance(law, MPMSand) else 0.0,
+                status.as_cute(0), labels.as_cute(0),
+                self.plastic_volume[span].as_cute(0) if plastic else None,
+                self.determinant[span].as_cute(0),
                 report,
                 cfg.nodes,
-                cfg.spacing,
+                cfg.spacing, self.budget.workers(len(self.x[span])),
                 cuda.CUstream(gpu.current_stream().cuda_stream),
             )
 
         from enjade.solver.mpm_grid import StableReturn
 
-        self.relax = StableReturn(self)
-        update_particles(False, False)
-        if int(self.status.numpy()[0]):
+        # Share one bitmap between regions and reuse the validation readback.
+        validation = gpu.zeros(2 + (self.fields * nc**3 + 31) // 32, dtype=gpu.int32)
+        zero_field = gpu.zeros(1, dtype=gpu.int32) if self.labels is None else None
+        blocks = []
+        start = 0
+        for size, law in self.regions:
+            span = slice(start, start + size)
+            params = self.parameters if not start else gpu.empty(4, dtype="float32")
+            field_ids = self.labels[span] if self.labels is not None else zero_field
+            update_particles(False, False, span, law, params, validation, field_ids)
+            blocks.append((span, law, params))
+            start += size
+        self.relax = StableReturn(self, blocks)
+        error, occupied = validation[:2].numpy()
+        self.occupied_bins = int(occupied)
+        if error:
             raise ValueError("Invalid MPM particle position, velocity or rest volume")
-        self.report = partial(update_particles, True, self.is_plastic)
+        self.report = partial(update_particles, True, self.is_plastic, slice(None), self.material,
+                              self.parameters, self.status, self.labels if self.labels is not None else zero_field)
         for key in self._reset_fields():
             setattr(self, "initial_" + key, getattr(self, key).clone())
         self.material_reference = self.initial_x
@@ -413,7 +457,7 @@ class MPMAlgo(
         if preserve and self.labels is not None:
             fragments = self.labels.numpy()
         other = MPMAlgo(x, self.volume, v, material=self.material,
-                        settings=self.settings, fragments=fragments)
+                        settings=self.settings, fragments=fragments, regions=self.regions)
         other.skin_labels = self.skin_labels
         other.material_reference = self.material_reference
         if preserve:

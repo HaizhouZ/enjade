@@ -2,8 +2,7 @@
 import cutlass
 from cutlass import cute
 import cuda.bindings.driver as cuda
-from cutlass.runtime import make_fake_stream
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import descriptor_arguments, kernel_exports, linear_kernel, variants
 from enjade.common.math import cofactor
 from enjade.common.views import local_arrays
 
@@ -20,17 +19,7 @@ def _surface_keys(triangles: cute.Tensor, keys: cute.Tensor):
         keys[index, 1] = cutlass.Uint32(max(a, b))
 
 
-
-@variants(())
-@cute.jit
-def surface_keys(
-    triangles: cute.Tensor,
-    keys: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    count = 3 * cute.size(triangles, mode=[0])
-    if count > 0:
-        _surface_keys(triangles, keys).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
+surface_keys = linear_kernel(_surface_keys, lambda a: 3 * cute.size(a.triangles, mode=[0]))
 
 
 @cute.kernel
@@ -72,7 +61,6 @@ def _surface_inspect(positions: cute.Tensor, metadata: cute.Tensor, representati
                     cute.arch.atomic_or(metadata_ptr + metadata_stride, cutlass.Int32(1))
             else:
                 cute.arch.atomic_or(metadata_ptr + 2 * metadata_stride, cutlass.Int32(4))
-
 
 
 @variants(())
@@ -331,7 +319,7 @@ def validate_shell(dtype: cutlass.Constexpr, triangles: cute.Tensor, tets: cute.
 
 # Native ABI descriptions are shared by inventory and compilation.
 _AOT_ENTRIES = (
-    (validate_shell, (('int32', 2), ('int32', 2), ('int32', 1), ('choice', 1), ('int32', 1), cutlass.Int32, cutlass.Int32)),
+    (validate_shell, (('int32', 2), ('int32', 2), ('int32', 1), ('variant', 1), ('int32', 1), cutlass.Int32, cutlass.Int32)),
     (surface_keys, (('int32', 2), ('uint32', 2))),
     (surface_inspect, (('float32', 2), ('int32', 1), ('int32', 1), ('uint32', 2), cutlass.Float32)),
     (surface_split, (('float32', 2), ('float32', 2), ('int32', 1), ('uint32', 2), ('int32', 2), ('int32', 2), ('int32', 1))),
@@ -340,24 +328,8 @@ _AOT_ENTRIES = (
 
 
 def aot_exports():
-    for function, _ in _AOT_ENTRIES:
-        for choices in function.aot_choices:
-            suffix = "_" + "_".join(map(str, choices)) if choices else ""
-            yield function, choices, "model_mesh_preparation_" + function.__name__ + suffix
+    return kernel_exports("model_mesh_preparation", *(function for function, _ in _AOT_ENTRIES))
 
 
 def aot_arguments(function, choices):
-    dtypes = {"int32": cutlass.Int32, "uint32": cutlass.Uint32, "int64": cutlass.Int64, "float32": cutlass.Float32, "float64": cutlass.Float64}
-    descriptors_by_function = dict(_AOT_ENTRIES)
-    arguments = []
-    for descriptor in descriptors_by_function[function]:
-        if isinstance(descriptor, tuple):
-            dtype, rank = descriptor
-            if dtype == "choice":
-                dtype = choices[0]
-            shape = tuple(cute.sym_int32() for _ in range(rank))
-            stride = tuple(cute.sym_int64() for _ in range(rank - 1)) + (1,)
-            arguments.append(cute.runtime.make_fake_tensor(dtypes[dtype], shape, stride))
-        else:
-            arguments.append(descriptor(0))
-    return (*choices, *arguments, make_fake_stream())
+    return descriptor_arguments(choices, dict(_AOT_ENTRIES)[function])

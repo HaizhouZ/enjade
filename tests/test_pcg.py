@@ -3,6 +3,7 @@ from dataclasses import replace
 import numpy as np
 from solver_helpers import box, matrix, reference
 
+from enjade.solver._schedule.policy import MeshBudget
 from enjade.common.fields import Field
 from enjade.model.primitive import Primitive
 from enjade.model.scene import cloth
@@ -267,7 +268,7 @@ def test_mesh_work_plan_keeps_units_intact():
                 data.rhs = gpu.empty(n)
                 data.residual = gpu.empty((n // 3, 3, 1))
                 data.soft_result = gpu.empty((soft, 3))
-                pcg = PCGAlgo(data, concurrent_batches=2)
+                pcg = PCGAlgo(data, budget=MeshBudget.device(gpu.device_properties(), 2))
                 assert data.partition_prefix.shape == (soft + bodies + 1,)
                 assert data.partition_prefix.data_ptr() == pcg.workspace.exchange.data_ptr()
                 bounds = data.bounds.numpy()

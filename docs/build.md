@@ -15,14 +15,24 @@ cmake -S . -B build/cmake -G Ninja \
 cmake --build build/cmake --parallel 3
 ```
 
+CMake checks host types before kernel discovery. Every default build runs
+[host contracts](contracts/architecture.md#host-interfaces) before native compilation,
+including builds with no source changes. Invalid typed bindings, multiple PCG
+dispatch sites, resource ownership violations and unconfirmed CrossHair
+postconditions stop the build. Install the pinned tools from
+`requirements-kernel.txt` when updating a build environment. Prebuilt wheels
+need neither tool at runtime.
+
 CMake schedules three jobs and pins code generators to individual logical CPUs. The default output directories are `build/native/artifacts` and `build/native/pcg_artifacts`. CMake links the Hybrid DAT kernels ahead of time. Checkout builds also produce `build/native/unit_probes.so` for pytest. To rebuild the cloth FB libraries under `build/native/hybrid_dat`, run `cmake --build build/cmake --target cloth_fb_kernels -j1`.
 
-The CUDA modules `cohesion`, `rod`, `stflip` and `mpm_grid` share the
-native output directory. If you configure CMake with
+The CuTe DSL build includes MPM, ST-FLIP, Cosserat rods, cohesive shell interfaces,
+contact scheduling, history remapping, environment reset and
+multihop factor setup in the main AOT manifest. If you configure CMake with
 `-DVERTEX_NATIVE_DIR=/absolute/path`, export the same `VERTEX_NATIVE_DIR`
-when running Python to load the modules and AOT artifacts together.
-Without an override, a checkout uses `build/native` and a wheel uses the
-libraries installed under `enjade/solver`.
+when running Python to load the matching AOT artifacts.
+Without an override, a checkout uses `build/native`. Wheels install the
+CuTe kernel manifest under `enjade/aot/artifacts` and the support libraries
+under `enjade/aot/pcg_artifacts`.
 
 ## Packaging with a separate toolchain
 
@@ -45,7 +55,14 @@ repo="$PWD"
 (cd /tmp && env -u PYTHONPATH -u VERTEX_NATIVE_DIR -u VERTEX_KERNEL_LIBRARY python -m pytest -c /dev/null "$repo/release/test_installed.py")
 ```
 
-This checks package isolation, single and multiple worlds, and reset/replay. Run the unit suite from the checkout with `python -m pytest`. The suite rejects runtime CuTe compilation. Physical validation uses the [contact fixtures](../experiments/contact/README.md) separately.
+This checks package isolation, single and multiple worlds, and reset/replay. Run the unit suite from the checkout with `python -m pytest`. The suite rejects runtime CuTe compilation.
+The global CCD comparison cases in the scheduler and runtime ownership suites
+also require the optional libuipc checkout and headers described in
+[the configuration guide](sphinx/configuration.rst). Configure their locations
+with `VERTEX_LIBUIPC_SOURCE` and `VERTEX_LIBUIPC_DEPS` and run
+`cmake --build build/cmake --target enjade_libuipc_accd` before those tests.
+The standard wheel excludes this external comparison library.
+GPU performance measurements require [explicit opt-in](contracts/architecture.md#local-gpu-acceptance) with `--perf`. Physical validation uses the [contact fixtures](../experiments/contact/README.md) separately.
 
 ## Kernel authors
 

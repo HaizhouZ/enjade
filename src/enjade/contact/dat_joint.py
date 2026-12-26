@@ -871,44 +871,45 @@ def tighten_final(rows: cute.Tensor, bases: cute.Tensor, matrix: cute.Tensor,
 def displacement_bounds(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, ratio_probe, scalar_cloth):
     # One warp per body. Reuse the point modes from endpoint selection and
     # accumulate in vertex order to preserve the original FP64 objective.
-    thread = grid_stride()[0]
-    n = 3 * ns + 7 * nb
-    slot = thread - cute.ceil_div(3 * ns, 32) * 32
-    body, mode = slot // 32, slot % 32
-    if thread < 3 * ns or (slot >= 0 and body < nb and mode < 7):
-        j = thread
-        extent, price = cutlass.Float64(0.0), cutlass.Float64(1.0)
-        if thread < 3 * ns:
-            extent = abs(cutlass.Float64(delta[j]))
-            if scalar_cloth[j // 3] and j % 3 == 0:
-                extent += abs(cutlass.Float64(delta[j + 1])) + abs(cutlass.Float64(delta[j + 2]))
-        else:
-            j = 3 * ns + 7 * body + mode
-            total = cutlass.Float64(0.0)
-            for v in cutlass.range(ranges[body], ranges[body + 1]):
-                squared = cutlass.Float64(0.0)
-                for k in cutlass.range_constexpr(3):
-                    chord = cutlass.Float64(t[12 * body + k]) - a[12 * body + k]
-                    value = chord if mode == k else cutlass.Float64(0.0)
-                    for m in cutlass.range_constexpr(4):
-                        part = cache[12 * v + 4 * k + m]
-                        chord += part
-                        if mode == 3 + m:
-                            value = part
-                    squared += value * value
-                    total += (cutlass.Int32(chord > 0.0) - cutlass.Int32(chord < 0.0)) * value
-                extent = max(extent, cute.math.sqrt(squared))
-            price = cutlass.Float64(0.0)
-            if extent != 0.0:
-                price = total / ((ranges[body + 1] - ranges[body]) * extent)
-        if ratio_probe == 3:
-            signed_price = price * (1000.0 * extent * cap[j])
-            upper[j], packed[j], flip[j] = 1.0, 1.0, cutlass.Int32(signed_price < 0.0)
-            packed[n + 9 + j] = cutlass.Float32(abs(signed_price))
-        else:
-            extent_cap = 1000.0 * extent * cap[j]
-            upper[j] = extent_cap
-            packed[j], flip[j], packed[n + 9 + j] = cutlass.Float32(extent_cap), cutlass.Int32(price < 0.0), cutlass.Float32(abs(price))
+    start, step = grid_stride()
+    for thread in cutlass.range(start, (cute.ceil_div(3 * ns, 32) + nb) * 32, step):
+        n = 3 * ns + 7 * nb
+        slot = thread - cute.ceil_div(3 * ns, 32) * 32
+        body, mode = slot // 32, slot % 32
+        if thread < 3 * ns or (slot >= 0 and body < nb and mode < 7):
+            j = thread
+            extent, price = cutlass.Float64(0.0), cutlass.Float64(1.0)
+            if thread < 3 * ns:
+                extent = abs(cutlass.Float64(delta[j]))
+                if scalar_cloth[j // 3] and j % 3 == 0:
+                    extent += abs(cutlass.Float64(delta[j + 1])) + abs(cutlass.Float64(delta[j + 2]))
+            else:
+                j = 3 * ns + 7 * body + mode
+                total = cutlass.Float64(0.0)
+                for v in cutlass.range(ranges[body], ranges[body + 1]):
+                    squared = cutlass.Float64(0.0)
+                    for k in cutlass.range_constexpr(3):
+                        chord = cutlass.Float64(t[12 * body + k]) - a[12 * body + k]
+                        value = chord if mode == k else cutlass.Float64(0.0)
+                        for m in cutlass.range_constexpr(4):
+                            part = cache[12 * v + 4 * k + m]
+                            chord += part
+                            if mode == 3 + m:
+                                value = part
+                        squared += value * value
+                        total += (cutlass.Int32(chord > 0.0) - cutlass.Int32(chord < 0.0)) * value
+                    extent = max(extent, cute.math.sqrt(squared))
+                price = cutlass.Float64(0.0)
+                if extent != 0.0:
+                    price = total / ((ranges[body + 1] - ranges[body]) * extent)
+            if ratio_probe == 3:
+                signed_price = price * (1000.0 * extent * cap[j])
+                upper[j], packed[j], flip[j] = 1.0, 1.0, cutlass.Int32(signed_price < 0.0)
+                packed[n + 9 + j] = cutlass.Float32(abs(signed_price))
+            else:
+                extent_cap = 1000.0 * extent * cap[j]
+                upper[j] = extent_cap
+                packed[j], flip[j], packed[n + 9 + j] = cutlass.Float32(extent_cap), cutlass.Int32(price < 0.0), cutlass.Float32(abs(price))
 
 
 @cute.kernel
@@ -929,18 +930,18 @@ def displacement_rows(count, owner, a, b, upper, flip):
 
 @cute.kernel
 def restore_ratios(x, upper, flip, n):
-    j = grid_stride()[0]
-    if j < n:
+    start, step = grid_stride()
+    for j in cutlass.range(start, n, step):
         y = cutlass.Float64(cutlass.Float32(upper[j])) - x[j] if flip[j] else cutlass.Float64(x[j])
         x[j] = cutlass.Float32(min(1.0, max(0.0, y / upper[j])) if upper[j] > 0.0 else cutlass.Float64(0.0))
 
 
 @cute.jit
-def prepare_objective(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, count, owner, values, rhs, selection, scalar_cloth, stream):
+def prepare_objective(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, count, owner, values, rhs, selection, scalar_cloth, workers, stream):
     threads = (cute.ceil_div(3 * ns, 32) + nb) * 32
     displacement_bounds(a, t, cache, ranges, delta, cap, ns, nb, upper, flip, packed, selection, scalar_cloth).launch(
-        grid=[cute.ceil_div(threads, 128), 1, 1], block=[128, 1, 1], stream=stream)
-    displacement_rows(count, owner, values, rhs, upper, flip).launch(grid=[128, 1, 1], block=[128, 1, 1], stream=stream)
+        grid=[min(workers, cute.ceil_div(threads, 128)), 1, 1], block=[128, 1, 1], stream=stream)
+    displacement_rows(count, owner, values, rhs, upper, flip).launch(grid=[min(workers, 128), 1, 1], block=[128, 1, 1], stream=stream)
 
 
 def bind_program(fn, *args, conditional=False, blocks=None, threads=128, cooperative=False):

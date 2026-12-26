@@ -7,11 +7,11 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from enjade.aot import library
+from enjade.aot.dispatch import artifact_directory
 from enjade.aot.install import ARTIFACT_ABI, install
 from enjade.aot.library import Library
 
-ROOT = Path(__file__).resolve().parents[1]
-NATIVE = ROOT / "build/native"
+NATIVE = artifact_directory().parent
 
 
 class BuildContract(unittest.TestCase):
@@ -77,9 +77,10 @@ class BuildContract(unittest.TestCase):
             stale.write_bytes(b"old variant")
             install(NATIVE, destination)
             self.assertFalse(stale.exists())
-            for entry in self.manifest["runtime_libraries"]:
+            support = NATIVE / "pcg_artifacts"
+            for entry in json.loads((support / "manifest.json").read_text())["kernels"].values():
                 self.assertEqual(
-                    hashlib.sha256((destination / "artifacts" / entry["file"]).read_bytes()).hexdigest(),
+                    hashlib.sha256((destination / "pcg_artifacts" / entry["file"]).read_bytes()).hexdigest(),
                     entry["sha256"],
                 )
 
@@ -98,7 +99,7 @@ def test_runtime_selection():
             patch.object(library.ctypes, "CDLL", side_effect=lambda path, mode: path),
         ):
             library.load_runtime.cache_clear()
-            assert library.load_runtime() == [str(binary.resolve())]
+            assert library.load_runtime() == str(binary.resolve())
             directory.assert_called_once_with("pcg_artifacts")
             binary.write_bytes(b"corrupt CUDA support")
             library.load_runtime.cache_clear()

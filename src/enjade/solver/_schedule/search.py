@@ -1,18 +1,16 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Per-world search bindings. Only immutable topology and conservative candidate lists are shared."""
 
-import ctypes as ct
 from collections import defaultdict
 
 import numpy as np
 
+from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.common.fields import Field
 
-from .execution import runtime, submit
+from .execution import runtime
 from .policy import MeshBudget
-
-P = ct.c_void_p
 
 
 def _metadata(t, layout):
@@ -77,77 +75,40 @@ def _metadata(t, layout):
     return tuple(np.ascontiguousarray(a, np.int32) for a in (flat, m, Q))
 
 
-class PageTable(ct.Structure):
-    _fields_ = [("pointers", P * 13), ("shape", ct.c_int * 6)]
+class PageTable:
+    """Both forced passes start a fresh page generation."""
 
     def __init__(self, t):
         d = t.data
-        fields = (
-            d.control,
-            d.node_dirty,
-            d.Free,
-            d.Pages,
-            d.State,
-            d.Heads,
-            d.Lengths,
-            d.Changed,
-            d.Mask,
-            d.Counts,
-            t.integration.status,
-        )
-        if (
-            any(not v.is_contiguous() or v.element_size() != 4 for v in fields)
-            or d.Pages.shape[-1] != 3
-            or d.Mask.shape[-1] != 32
-            or d.Mask.data_ptr() % 16
-        ):
+        fields = (d.control, d.node_dirty, d.Free, d.Pages, d.State, d.Heads,
+                  d.Lengths, d.Changed, d.Mask, d.Counts, t.integration.status)
+        if (any(not v.is_contiguous() or v.element_size() != 4 for v in fields)
+                or d.Pages.shape[-1] != 3 or d.Mask.shape[-1] != 32 or d.Mask.data_ptr() % 16):
             raise ValueError("Invalid mesh page layout")
-        header = d.world.header
-        base = t.integration.integers.data_ptr()
-        tri = base + 4 * int(header[Field.surface_tri_indices])
-        edge = base + 4 * int(header[Field.surface_edge_indices])
-        super().__init__(
-            (P * 13)(*(field.data_ptr() for field in fields), tri, edge),
-            (ct.c_int * 6)(
-                d.Pages.shape[1],
-                d.Counts.shape[1],
-                d.triangles,
-                d.node_dirty.numel(),
-                t.integration.positions.shape[1],
-                d.capacity,
-            ),
+        ctrl, dirty, free, pages, state, heads, lengths, changed, mask, counts, status = (
+            tensor.cute_flat for tensor in fields
+        )
+        kernels = programs().solver._schedule.control
+        budget = d.world.mesh_budget
+        self.clear = gpu.BoundLaunch(
+            kernels.clear, ctrl, dirty, free, pages, state, mask, status,
+            min(256, budget.workers(8 * d.Counts.shape[1])),
+        )
+        self.allocate = gpu.BoundLaunch(
+            kernels.allocate, ctrl, pages, state, heads, lengths, changed, mask, counts,
+            status, t.integration.integers.cute_flat, d.triangles, t.integration.positions.shape[1],
+            d.capacity, budget.workers(d.Counts.shape[1]),
         )
 
 
-class _QueryArgs(ct.Structure):
-    """Native local_bvh::Cache layout shared by both broad-phase routes."""
-
-    _fields_ = [("pointers", P * 12), ("dims", ct.c_int * 6), ("slack", ct.c_float)]
-
-    def __init__(self, tree, plan, buffers, nl, width=0, groups=0):
-        if not all(t.is_contiguous() for t in buffers if t is not None):
-            raise ValueError("Broad-phase search requires contiguous storage")
-        header = tree.data.world.header
-        nb = int(header[Field.body_count])
-        base = tree.integration.integers.data_ptr()
-        owners = base + 4 * int(header[Field.vertex_body]) if nb else None
-        off = int(header[Field.body_collision_filter])
-        excluded = base + 4 * off if nb and off else None
-        super().__init__(
-            (P * 12)(*(t.data_ptr() if t is not None else None for t in buffers), owners, excluded),
-            (ct.c_int * 6)(nl, len(plan), tree.data.capacity, width, groups, nb),
-            tree.data.slack,
-        )
-
-
-class LocalRows(_QueryArgs):
+class LocalRows:
     """Per-world broad-phase storage shared across consecutive forced passes."""
 
     def __init__(self, tree, env, items, plan, previous, stats, *, incremental=False):
         nl, nq = tree.Dop.shape[1], plan.shape[0]
         # Keep validation work linear for large meshes. Coarser target groups
         # can invalidate extra rows but cannot suppress a rebuild.
-        groups = min(64, (nl + 127) // 128)
+        groups = min(tree.data.world.mesh_budget.share, 64, (nl + 127) // 128)
         # Incremental edges accumulate swept bounds across outer iterations.
         # An overflowing row is still fully emitted, but cannot be reused.
         limit = 64 if incremental and tree.kind == 1 else 32
@@ -164,40 +125,62 @@ class LocalRows(_QueryArgs):
         self.stats = stats
         # CUDA Graph captures raw pointers. Keep both topology tensors alive.
         self.items, self.plan = items, plan
-        buffers = (env, tree.Wide, tree.Leaf, plan, items, *self.storage, self.stats)
-        super().__init__(tree, plan, buffers, nl, width, groups)
+        self.tree, self.scene = tree, env
+        self.groups, self.width = groups, width
+
+    def launch(self, spatial, vertices=None, nodes=None):
+        tree, d = self.tree, self.tree.data
+        ee = bool(tree.kind)
+        incremental = vertices is not None
+        kernels = programs().solver._schedule.local
+        stream = gpu.current_stream().native_handle
+        previous, changes, cache, candidates = self.storage
+        nl = tree.Dop.shape[1]
+        kernels.changed(tree.Bounds.cute_flat, tree.Leaf.cute_flat, previous.cute_flat,
+                        changes.cute_flat, nl, self.groups, d.slack, stream)
+        kernels.local(ee, bool(spatial and not ee), incremental)(
+            *self.scene, self.plan.cute_flat, self.items.cute_flat, tree.integration.integers.cute_flat,
+            nl, vertices, nodes, tree.Wide.cute_flat, changes.cute_flat, cache.cute_flat,
+            candidates.cute_flat, self.stats.cute_flat, self.width, int(tree.frontier),
+            d.world.mesh_budget.workers(len(self.plan), 8), stream,
+        )
 
 
-class GridRows(_QueryArgs):
+class GridRows:
     """Share immutable topology across worlds and scratch across serial passes only."""
 
-    def __init__(self, tree, env, items, plan, order, bins, cell, warps, work):
+    def __init__(self, tree, scene, items, plan, order, bins, cell, warps, work):
+        self.tree, self.scene = tree, scene
         self.kind = tree.kind
         self.items, self.plan, self.order, self.work = items, plan, order, work
         self.bins, self.cell, self.warps = bins, cell, warps
-        buffers = (env, None, None, plan, items, None, None, None, None, None)
-        super().__init__(tree, plan, buffers, len(order))
-        self.kernel = runtime().vertex_schedule_grid
 
     def launch(self, spatial, vertices=None, nodes=None):
-        submit(
-            self.kernel,
-            ct.byref(self),
-            self.order.data_ptr(),
-            self.work.data_ptr(),
-            self.bins,
-            self.cell,
-            self.warps,
-            self.kind,
-            spatial,
-            vertices,
-            nodes,
+        if not len(self.plan):
+            return
+        kernels = programs().solver._schedule.grid
+        stream = gpu.current_stream().native_handle
+        tree, work, nl = self.tree, self.work, len(self.order)
+        budget = tree.data.world.mesh_budget
+        ee = bool(self.kind)
+        changed = None if ee else nodes
+        grouped = self.bins == 0
+        if not grouped or changed is not None:
+            work[:self.bins + 2].zero_()
+        kernels.build(grouped, changed is not None)(
+            tree.Bounds.cute_flat, tree.data.control.cute_flat, self.order.cute_flat,
+            work.cute_flat, self.bins, self.cell, changed, budget.workers(nl), stream,
+        )
+        kernels.search(ee, bool(spatial and not ee), nodes is not None, self.warps, grouped)(
+            *self.scene, self.plan.cute_flat, self.items.cute_flat, tree.integration.integers.cute_flat,
+            nl, vertices, nodes, work.cute_flat, self.bins, self.cell,
+            budget.warp_grid(len(self.plan) * self.warps), stream,
         )
 
 
 def _grid_words(leaves, bins):
     slot_words = 32 if leaves <= 65536 else 64
-    # grid.cuh stores a count in the padded header and 32 (group, mask)
+    # grid.py stores a count in the padded header and 32 (group, mask)
     # pairs after the leaves for incremental vertex-triangle searches.
     changed_words = 2 * 32
     return (1 + slot_words) * bins + 4 + 16 * ((leaves + 31) // 32) + 8 * leaves + changed_words
@@ -239,7 +222,6 @@ class ForcedSearch:
         trees, calls = zip(*passes, strict=True)
         self.trees, self.spatial = trees, spatial
         self.d, self.g = d, g = trees[0].data, trees[0].integration
-        self.lib = runtime()
         self.table = None
         self.local = None
         self.grid = None
@@ -267,9 +249,8 @@ class ForcedSearch:
         if d.search_delta.strides[-2:] != (4, 1) or d.search_delta.shape[-1] != 4:
             raise ValueError("Mesh search requires four packed motion components per vertex")
         common = (g.positions, d.search_delta, g.settings, d.control, d.query_sizes, d.query_rows, g.status)
-        pointers = [[a.data_ptr() for a in (t.Bounds, t.Dop, *common)] for t in trees]
-        packed = gpu.tensor(pointers, dtype=gpu.int64)
-        self.env = tuple(packed[i] for i in range(len(trees)))
+        self.scene = [(*(a.cute_flat for a in (t.Bounds, t.Dop, *common)), d.capacity, d.slack)
+                      for t in trees]
 
     def bind_table(self, tables, limits, pad, count):
         # Uncached traversal never needs a guard stream or rejection counters.
@@ -285,7 +266,7 @@ class ForcedSearch:
 
     def collect(self, cached):
         for tree, refit, query, select, env in zip(
-            self.trees, self.refits, self.queries, self.filters, self.env, strict=True
+            self.trees, self.refits, self.queries, self.filters, self.scene, strict=True
         ):
             if self.grid:
                 tree.refit_leaves()
@@ -293,37 +274,25 @@ class ForcedSearch:
                 refit()
             if cached:
                 pairs = self.table[tree.kind]
-                submit(
-                    self.lib.vertex_schedule_query,
-                    env.data_ptr(),
-                    pairs.data_ptr(),
-                    pairs.shape[0],
-                    self.d.capacity,
-                    self.d.slack,
-                    tree.kind,
-                    self.spatial,
-                )
+                if len(pairs):
+                    ee = bool(tree.kind)
+                    programs().solver._schedule.bounds.pairs(ee, bool(self.spatial and not ee))(
+                        *env, pairs.cute_flat, self.d.world.mesh_budget.workers(len(pairs)),
+                        gpu.current_stream().native_handle,
+                    )
             elif self.grid:
                 self.grid[tree.kind].launch(self.spatial)
             elif self.local is not None:
-                submit(
-                    self.lib.vertex_schedule_local, ct.byref(self.local[tree.kind]), tree.kind, self.spatial
-                )
+                self.local[tree.kind].launch(self.spatial)
             else:
                 query()
             select()
 
     def decide(self, handle):
-        submit(
-            self.lib.vertex_schedule_guard_tiles,
-            self.env[0].data_ptr(),
-            self.limits.data_ptr(),
-            self.d.world.n,
-            self.count.data_ptr(),
-            self.pad,
-            self.d.slack,
-            self.spatial,
-            handle,
+        programs().solver._schedule.bounds.guard(bool(self.spatial))(
+            self.g.positions.cute_flat, self.d.search_delta.cute_flat, self.g.settings.cute_flat,
+            self.d.control.cute_flat, self.limits.cute_flat, self.d.world.n, self.count.cute_flat,
+            self.pad, self.d.slack, handle, gpu.current_stream().native_handle,
         )
 
     def __call__(self):
@@ -331,16 +300,16 @@ class ForcedSearch:
             self.d.Sizes.zero_()
             self.d.node_dirty.zero_()
         else:
-            submit(self.lib.vertex_schedule_pages, ct.byref(self.pages), 0)
+            self.pages.clear()
         if self.table is None or not gpu.is_current_stream_capturing():
             self.traverse()
         else:
             gpu.graph_switch(self.branch, self.decide, (self.inspect_table, self.traverse))
         if not self.spatial:
-            submit(self.lib.vertex_schedule_pages, ct.byref(self.pages), 1)
+            self.pages.allocate()
 
 
-def _pair_audit(queue, sizes, capacity, counts):
+def _pair_audit(budget, queue, sizes, capacity, counts):
     """Bind one independent comparison buffer per queue, retained through graph capture."""
     slots = gpu.empty(2 << (2 * capacity - 1).bit_length(), dtype=gpu.int64)
     # The native audit accepts [VT, EE]. Incremental queries supply one
@@ -350,14 +319,11 @@ def _pair_audit(queue, sizes, capacity, counts):
     def visit(index):
         if lanes is not sizes:
             lanes[:1].copy_(sizes)
-        submit(
-            runtime().vertex_schedule_visit_pairs,
-            queue.data_ptr(),
-            lanes.data_ptr(),
-            capacity,
-            slots.data_ptr(),
-            counts.data_ptr(),
-            index,
+        if index == 0:
+            slots.zero_()
+        programs().solver._schedule.control.visit(
+            queue.cute_flat, lanes.cute_flat, capacity, slots.cute_flat, counts.cute_flat,
+            index, min(64, budget.workers(capacity)), gpu.current_stream().native_handle,
         )
 
     return visit
@@ -461,7 +427,7 @@ class MeshSearch(PageCache):
     @staticmethod
     def _compare(job, native, fast, counts):
         d = job.d
-        visit = _pair_audit(d.Queue, d.Sizes, d.capacity, counts)
+        visit = _pair_audit(d.world.mesh_budget, d.Queue, d.Sizes, d.capacity, counts)
 
         def compare():
             # Refits reset the query counts. Repeat from identical positions,
@@ -483,7 +449,7 @@ class MeshSearch(PageCache):
         if self.audit:
             self.incremental_audit.add(kind)
             check = _pair_audit(
-                data.query_rows, data.query_sizes, data.capacity, self.counters["incremental_keys"][kind]
+                self.budget, data.query_rows, data.query_sizes, data.capacity, self.counters["incremental_keys"][kind]
             )
 
         def launch():
@@ -494,18 +460,9 @@ class MeshSearch(PageCache):
                 native()
                 check(0)
                 data.query_sizes.zero_()
-            vertices = data.vertex_dirty.data_ptr()
-            nodes = data.node_dirty.data_ptr() + 4 * tree.node_offset
-            if job.grid:
-                job.grid[kind].launch(False, vertices, nodes)
-            else:
-                submit(
-                    job.lib.vertex_schedule_incremental,
-                    ct.byref(self.incremental_rows[kind]),
-                    kind,
-                    vertices,
-                    nodes,
-                )
+            rows = job.grid if job.grid else self.incremental_rows
+            rows[kind].launch(False, data.vertex_dirty.cute_flat,
+                              data.node_dirty.view(-1)[tree.node_offset:].cute_flat)
             if self.audit:
                 check(1)
 
@@ -550,6 +507,7 @@ def prepare_tables(schedules):
             tuple(t.kind for t in trees) != (0, 1)
             or any(t.Dop.shape[1] < 2 for t in trees)
             or anchor.d.slack == 0
+            or schedule.budget.direct_search(anchor.d.world)
         ):
             schedule.reason = "traversal"
             continue
@@ -626,7 +584,7 @@ def _candidate_tables(schedule, topology, layout, limits, pad):
     for tree, (nodes, items, q) in zip(stage.trees, topology, strict=True):
         capacity = min(remaining // pair_bytes, len(q) * tree.Dop.shape[1], np.iinfo(np.int32).max)
         storage = np.empty((capacity, 4), np.int32)
-        n = stage.lib.vertex_schedule_prepare(
+        n = runtime().vertex_schedule_prepare(
             nodes.ctypes.data,
             items.ctypes.data,
             q.ctypes.data,
@@ -683,12 +641,12 @@ def _bind_group(group):
             )
             for k, (nodes, items, q) in enumerate(topology)
         ]
-        # Match grid.cuh. Only leaf indices are narrowed, never counts or node IDs.
+        # Match grid.py. Only leaf indices are narrowed, never counts or node IDs.
         words = max(_grid_words(len(order), bins) for _, _, order, bins, _, _ in plans)
         for schedule in group:
             work = gpu.empty(words, dtype=gpu.int32)
             for job in schedule.stages.values():
-                job.grid = [GridRows(t, job.env[t.kind], *plans[t.kind], work) for t in job.trees]
+                job.grid = [GridRows(t, job.scene[t.kind], *plans[t.kind], work) for t in job.trees]
         return "live-grid" if tables is None else "guarded-grid"
 
     if not all(0 < len(q) <= stage.d.capacity for _, _, q in topology):
@@ -700,7 +658,7 @@ def _bind_group(group):
             stats = schedule.counters[name + "_local"]
             job.local = [
                 LocalRows(
-                    t, job.env[t.kind], *local[t.kind], shared[t.kind] if shared else None, stats[t.kind]
+                    t, job.scene[t.kind], *local[t.kind], shared[t.kind] if shared else None, stats[t.kind]
                 )
                 for t in job.trees
             ]
@@ -711,7 +669,7 @@ def _bind_group(group):
         schedule.incremental_rows = [
             LocalRows(
                 t,
-                anchor.env[t.kind],
+                anchor.scene[t.kind],
                 *local[t.kind],
                 None,
                 schedule.counters["incremental_local"][t.kind],
@@ -720,3 +678,32 @@ def _bind_group(group):
             for t in anchor.trees
         ]
     return "guarded"
+
+
+def cell_queries(world, budget, tri, prev, now, control, head, links, counters, shape, spacing, margin):
+    """Build the shared Morton/hash frontier and publish per-cell face lists."""
+    kernels = programs().solver._schedule.grid
+    tree, levels = world.preparation.tree(world.rest, tri, 0)
+    n = len(tri)
+    bins, queries = budget.cell_frontier(n, shape)
+    bounds = gpu.empty((n, 6))
+    order = gpu.empty((n, 2), dtype=gpu.int32)
+    work = gpu.empty(_grid_words(n, bins), dtype=gpu.int32)
+    if control is None:
+        control = gpu.ones(1, dtype=gpu.int32)
+    workers = budget.workers(n)
+    yield gpu.BoundLaunch(
+        kernels.swept, prev.cute_flat, now.cute_flat, tri.cute_flat, tree.cute_flat,
+        levels[0].cute_flat, control.cute_flat, bounds.cute_flat, order.cute_flat,
+        *shape, spacing, margin, workers,
+    )
+    if bins:
+        yield work[:bins + 2].zero_
+    yield gpu.BoundLaunch(
+        kernels.build(not bins, False), bounds.cute_flat, control.cute_flat, order.cute_flat,
+        work.cute_flat, bins, 4.0, None, workers,
+    )
+    yield gpu.BoundLaunch(
+        kernels.cells, work.cute_flat, control.cute_flat, head.cute_flat, links.cute_flat,
+        counters.cute_flat, *shape, n, bins, queries,
+    )

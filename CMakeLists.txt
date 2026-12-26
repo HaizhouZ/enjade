@@ -41,12 +41,19 @@ set(CMAKE_JOB_POOL_COMPILE vertex_build)
 set(CMAKE_JOB_POOL_LINK vertex_build)
 set(VERTEX_NATIVE_DIR "${CMAKE_SOURCE_DIR}/build/native" CACHE PATH "Native artifact output")
 set(SOURCE_ROOT "${CMAKE_SOURCE_DIR}/src/enjade")
-foreach(solver IN ITEMS cohesion rod stflip mpm_grid)
-  add_library(${solver} MODULE "${SOURCE_ROOT}/solver/${solver}.cu")
-  set_target_properties(${solver} PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}")
-  install(FILES "$<TARGET_FILE:${solver}>" DESTINATION enjade/solver RENAME _${solver}.so)
-endforeach()
-
+# Fail before kernel discovery, including on incremental builds after a host edit.
+file(GLOB_RECURSE HOST_SOURCES CONFIGURE_DEPENDS
+  "${SOURCE_ROOT}/*.py" "${CMAKE_SOURCE_DIR}/tests/typing/*.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  ${HOST_SOURCES} "${CMAKE_SOURCE_DIR}/tests/typing/mypy.ini" "${CMAKE_SOURCE_DIR}/tests/contact_matrix.py")
+set(HOST_TYPES "${Python_EXECUTABLE}" tests/contact_matrix.py --types)
+execute_process(COMMAND ${HOST_TYPES} WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+add_custom_target(host_contracts ALL
+  COMMAND ${HOST_TYPES}
+  COMMAND "${Python_EXECUTABLE}" tests/architecture/test_architecture.py --check
+  COMMAND "${CMAKE_COMMAND}" "-DPython_EXECUTABLE=${Python_EXECUTABLE}" -P tests/typing/budget.cmake
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  COMMENT "Checking host protocols, ownership and MeshBudget contracts" VERBATIM)
 set(CODEGEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${VERTEX_PYTHON_ENV} "${Python_EXECUTABLE}" -c
   "from cutlass.runtime import find_runtime_libraries; print(';'.join(find_runtime_libraries(enable_tvm_ffi=False)))"
@@ -59,8 +66,14 @@ set(VERTEX_CUTE_MODULES
   solver.dual_state_local_pcg contact.recovery model.preparation_kernels model.joint
   model.joint_block assembly.bsr.affine
   common.storage_kernels solver.refinement_kernels assembly.preparation model.control model.affine
-  contact.preparation_kernels solver.pcg solver.galerkin common.preparation solver.run
+  contact.preparation_kernels solver.pcg solver.pressure solver.galerkin common.preparation solver.run
   model.preparation assembly.local contact.bvh contact.point_dat contact.global_ccd contact.wrench
+  solver.resident solver.rod_direct
+  solver.segments contact.remap_kernels
+  solver._schedule.control solver.mpm_constitutive solver.stflip_coupling solver.cohesive
+  solver.multihop solver.mpm_assembly solver.rod_kernels
+  solver._schedule.bounds solver._schedule.local
+  solver._schedule.grid solver.mpm_limits solver.mpm_local solver.mpm_transfer solver.stflip_transport
 )
 set(HYBRID_DAT_MODULES local_jacobi search programs)
 set(HYBRID_DAT_TARGETS)
@@ -97,14 +110,14 @@ get_filename_component(VERTEX_CUDA_BIN "${CMAKE_CUDA_COMPILER}" DIRECTORY)
 get_filename_component(VERTEX_CUDA_ROOT "${VERTEX_CUDA_BIN}" DIRECTORY)
 set(VERTEX_GRID_SYNC_BC "${CODEGEN_DIR}/grid_sync.bc")
 # PCG and cooperative simplex link this bitcode during AOT generation.
-install(FILES "${VERTEX_GRID_SYNC_BC}" DESTINATION enjade/solver)
+install(FILES "${VERTEX_GRID_SYNC_BC}" DESTINATION enjade/common)
 add_custom_command(OUTPUT "${VERTEX_GRID_SYNC_BC}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CODEGEN_DIR}"
   COMMAND "${VERTEX_CLANGXX}" "--gcc-toolchain=${VERTEX_GCC_ROOT}" -x cuda --cuda-device-only
     "--cuda-gpu-arch=${VERTEX_CUDA_ARCH}" "--cuda-path=${VERTEX_CUDA_ROOT}"
     -I "${CUDAToolkit_INCLUDE_DIRS}" -I "${VERTEX_CUDA_CCCL_INCLUDE}" -nocudalib -emit-llvm -O3 -Wno-unknown-cuda-version -c
     "${SOURCE_ROOT}/common/grid_sync.cu" -o "${VERTEX_GRID_SYNC_BC}"
-  DEPENDS "${SOURCE_ROOT}/common/grid_sync.cu" JOB_POOL vertex_build VERBATIM)
+  DEPENDS host_contracts "${SOURCE_ROOT}/common/grid_sync.cu" JOB_POOL vertex_build VERBATIM)
 
 # One native export invocation per owning module. The module supplies the
 # native symbols; CMake owns object dependencies and the final shared library.
@@ -121,9 +134,6 @@ function(vertex_cute_module module)
   if(EXISTS "${source_directory}/__init__.py")
     set(package_initializer "${source_directory}/__init__.py")
   endif()
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${SOURCE_ROOT}/${source}.py" "${SOURCE_ROOT}/aot/build.py"
-    "${SOURCE_ROOT}/aot/declarations.py")
   string(JSON variant_count LENGTH "${VERTEX_CUTE_INVENTORY}" "${module}")
   if(variant_count EQUAL 0)
     message(FATAL_ERROR "No native symbols declared by ${module}")
@@ -142,7 +152,9 @@ function(vertex_cute_module module)
     list(APPEND headers "${directory}/${symbol}.h")
   endforeach()
   set(module_generated_deps)
-  if(module STREQUAL "solver.pcg" OR module STREQUAL "solver._hybrid_dat.programs" OR module STREQUAL "model.joint_block")
+  set(cooperative_modules solver.pcg solver.pressure solver.resident solver.rod_direct
+                          solver._hybrid_dat.programs model.joint_block)
+  if(module IN_LIST cooperative_modules)
     list(APPEND module_generated_deps "${VERTEX_GRID_SYNC_BC}")
   endif()
   add_custom_command(OUTPUT "${directory}/codegen.stamp" ${objects} BYPRODUCTS ${headers}
@@ -161,6 +173,7 @@ function(vertex_cute_module module)
     COMMENT "CuTe native AOT: ${module}" JOB_POOL vertex_build VERBATIM)
   set_source_files_properties(${objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
   add_library(${target} MODULE ${objects})
+  add_dependencies(${target} host_contracts)
   set_target_properties(${target} PROPERTIES LINKER_LANGUAGE CXX PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/artifacts")
   target_link_libraries(${target} PRIVATE ${CUTE_RUNTIME_LIBRARIES} CUDA::cuda_driver)
@@ -187,7 +200,6 @@ add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/artifacts/manifest.json"
   JOB_POOL vertex_build VERBATIM)
 add_custom_target(cute_kernels ALL
   DEPENDS "${VERTEX_NATIVE_DIR}/artifacts/manifest.json")
-add_dependencies(cute_kernels mpm_grid cohesion)
 
 # A separate inventory permits incremental development against the current
 # artifact set without regenerating the ordinary simulation manifest.
@@ -206,13 +218,12 @@ target_link_libraries(vertex_galerkin PRIVATE CUDA::cublas CUDA::cusolver CUDA::
 set_target_properties(vertex_galerkin PROPERTIES PREFIX "" OUTPUT_NAME galerkin
   LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/pcg_artifacts")
 add_library(vertex_runtime MODULE "${SOURCE_ROOT}/common/runtime.cc"
-  "${SOURCE_ROOT}/contact/remap.cu"
-  "${SOURCE_ROOT}/solver/reset.cu"
-  "${SOURCE_ROOT}/solver/multihop.cu"
-  "${SOURCE_ROOT}/solver/_schedule/schedule.cu")
+  "${SOURCE_ROOT}/solver/_schedule/prepare.cc")
 target_link_libraries(vertex_runtime PRIVATE CUDA::cudart_static ${CMAKE_DL_LIBS})
 set_target_properties(vertex_runtime PROPERTIES PREFIX "" OUTPUT_NAME runtime
   LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/pcg_artifacts")
+add_dependencies(vertex_runtime host_contracts)
+add_dependencies(vertex_galerkin host_contracts)
 add_custom_command(OUTPUT "${VERTEX_NATIVE_DIR}/pcg_artifacts/manifest.json"
   COMMAND "${CMAKE_COMMAND}" -E env ${VERTEX_PYTHON_ENV} "${Python_EXECUTABLE}" "${SOURCE_ROOT}/aot/build_runtime.py"
     "${VERTEX_NATIVE_DIR}/pcg_artifacts" "${VERTEX_CUDA_ARCH}"
@@ -235,6 +246,7 @@ foreach(lib IN ITEMS any recovery)
   list(APPEND fb_objects ${objects})
   set_source_files_properties(${objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
   add_library(cloth_fb_${lib} MODULE ${objects})
+  add_dependencies(cloth_fb_${lib} host_contracts)
   set_target_properties(cloth_fb_${lib} PROPERTIES LINKER_LANGUAGE CXX PREFIX "" OUTPUT_NAME "${lib}"
     LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}/hybrid_dat")
   target_link_libraries(cloth_fb_${lib} PRIVATE ${CUTE_RUNTIME_LIBRARIES} CUDA::cuda_driver)
@@ -284,6 +296,7 @@ if(NOT SKBUILD)
     DEPENDS release/build_probe.py "${SOURCE_ROOT}/assembly/bsr/runtime.py" "${SOURCE_ROOT}/contact/contact_area.py"
     JOB_POOL vertex_build VERBATIM)
   add_library(unit_probes MODULE ${probe_objects})
+  add_dependencies(unit_probes host_contracts)
   set_target_properties(unit_probes PROPERTIES LINKER_LANGUAGE CXX PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${VERTEX_NATIVE_DIR}")
 endif()

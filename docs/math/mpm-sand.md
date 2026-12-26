@@ -38,7 +38,7 @@ on either rotation return and stays unchanged in the regular compression branch.
 the product $J_p\det F_e$ through relaxation. The grid solve uses an
 elastic tangent before the particle return.
 
-**Implementation.** See `solver/mpm_grid.cu` (`stable_return`) and
+**Implementation.** See `solver/mpm_constitutive.py` (`stable_return`) and
 `model/particles.py` (`MPMSand`). The yield cone follows
 [Klar et al., Drucker–Prager Elastoplasticity for Sand Animation](https://www.math.ucdavis.edu/~jteran/papers/KGPSJT16.pdf).
 EnJade uses a Neo-Hookean predictor and the relaxation above.

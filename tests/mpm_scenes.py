@@ -3,6 +3,7 @@
 import hashlib
 
 import numpy as np
+from contracts.scenes import impact_tet
 import trimesh
 
 from enjade.model.body_model import BodyModel
@@ -30,7 +31,7 @@ def make_scene(**options):
     return slab(**options)
 
 
-def block(sand, sorted_transfer, side=16, sweeps=8, inner=5):
+def block(sand, side=16, sweeps=8, inner=5):
     h = 0.02
     dx = h / 2
     width = dx * side
@@ -45,7 +46,6 @@ def block(sand, sorted_transfer, side=16, sweeps=8, inner=5):
         boundary=2,
         sweeps=sweeps,
         active_node_capacity=(side // 2 + 8) ** 3,
-        sorted_transfer=sorted_transfer,
     )
     material = MPMSand() if sand else MPMMaterial()
     m = MPMAlgo(x, dx**3, v, settings=cfg, material=material)
@@ -70,18 +70,14 @@ def block(sand, sorted_transfer, side=16, sweeps=8, inner=5):
     return m, sim
 
 
-def tet(sorted_transfer, sweeps=3):
-    q = np.array(
-        [[0.12, 0.12, 0.2], [0.48, 0.12, 0.2], [0.3, 0.48, 0.2], [0.3, 0.3, 0.12]],
-        np.float32,
-    )
+def tet(sweeps=3):
+    q = impact_tet()
     cfg = MPMSettings(
         nodes=13,
         spacing=0.05,
         boundary=1,
         sweeps=sweeps,
         gravity=(0, 0, 0),
-        sorted_transfer=sorted_transfer,
     )
     m = MPMAlgo(
         [[0.3, 0.24, 0.219]], [0.01**3], [[0, 0, -10]], settings=cfg, material=MPMSand()
@@ -106,14 +102,14 @@ def tet(sorted_transfer, sweeps=3):
     return m, sim
 
 
-def trial(name, sorted_transfer, side, steps):
+def trial(name, side, steps):
     if name == "tet":
         steps = min(steps, 16)
-        m, sim = tet(sorted_transfer)
+        m, sim = tet()
     elif name == "slab":
-        m, sim, _, _ = make_scene(dynamic=True, sorted_transfer=sorted_transfer)
+        m, sim, _, _ = make_scene(dynamic=True)
     else:
-        m, sim = block(name == "sand", sorted_transfer, side)
+        m, sim = block(name == "sand", side)
     w = sim.worlds[0]
     initial = {
         "x": m.x.numpy(),
@@ -186,7 +182,6 @@ def trial(name, sorted_transfer, side, steps):
 def local_scene(
     local,
     sweeps=3,
-    sorted_transfer=True,
     speed=10.0,
     n=1,
     cap=1024,
@@ -197,17 +192,13 @@ def local_scene(
     fields=1,
     incline=False,
 ):
-    q = np.array(
-        [[0.12, 0.12, 0.2], [0.48, 0.12, 0.2], [0.3, 0.48, 0.2], [0.3, 0.3, 0.12]],
-        np.float32,
-    )
+    q = impact_tet()
     cfg = MPMSettings(
         nodes=25,
         spacing=0.04,
         boundary=1,
         gravity=(0.0, 0.0, 0.0),
         sweeps=sweeps,
-        sorted_transfer=sorted_transfer,
         local_dat=local,
         active_node_capacity=cap,
         field_capacity=fields,
@@ -291,8 +282,8 @@ def gap(m, sim):
     return float(interior), float(surface), float(p[:, 2].mean() - 0.18)
 
 
-def local_trial(local, n, elastic=False, sorted_transfer=True):
-    m, s = local_scene(local, n=n, cap=2048, elastic=elastic, sorted_transfer=sorted_transfer)
+def local_trial(local, n, elastic=False):
+    m, s = local_scene(local, n=n, cap=2048, elastic=elastic)
     s.enable_graph()
     frames = []
     for _ in range(3):
@@ -310,8 +301,8 @@ def local_trial(local, n, elastic=False, sorted_transfer=True):
     return frames
 
 
-def inverted(sand, sorted_transfer):
-    m, s = block(sand, sorted_transfer, side=8)
+def inverted(sand):
+    m, s = block(sand, side=8)
     m.F.copy_(
         np.tile(np.diag([1, 0.9, -0.4]).astype(np.float32).reshape(1, 9), (len(m.x), 1))
     )

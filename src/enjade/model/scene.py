@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from io import BytesIO
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar
 from numpy.typing import DTypeLike
@@ -427,6 +428,33 @@ class Model:
         """Number of vertices excluding rigid surfaces."""
         return len(self.rest) - sum(b.slot_count for b in self.bodies)
 
+    assets = None
+    fluid = bonded = sample_ranges = None
+    strands = ()
+    strand_names: tuple[str, ...] = ()
+    rod_sections = None
+    strand_sizes: tuple[int, ...] = ()
+    fem_source = None
+
+    @property
+    def topology(self):
+        """Current counts by component, without reading device arrays.
+
+        FEM indexes independent vertices, rods index strands, MPM indexes
+        fragments. Body, joint and plane indices follow model order.
+        """
+        fem = self.material_slice("fem")
+        counts = {
+            "fem": fem.stop - fem.start,
+            "rod": len(self.strand_sizes),
+            "mpm": self.mpm.fragment_count if self.mpm is not None else 0,
+            "fluid": len(self.fluid.positions) if self.fluid is not None else 0,
+            "body": len(self.bodies),
+            "joint": len(self.joints),
+            "plane": len(self.planes),
+        }
+        return {key: count for key, count in counts.items() if count}
+
     def material_slice(self, material):
         """Current public contact vertices. Excludes the MPM grid and rigid tail.
 
@@ -434,7 +462,7 @@ class Model:
         Recompute after topology changes.
         """
         first = self.mpm.fem_offset if self.mpm is not None else 0
-        section = getattr(self, "rod_sections", None)
+        section = self.rod_sections
         rings = section[0] * section[1] if section is not None else 0
         if material == "mpm" and self.mpm is not None:
             return slice(self.mpm.nodes, first)
@@ -501,10 +529,6 @@ class Model:
     @property
     def contact_capacity(self):
         return self.contact.capacity or contact_capacity(self.contact_dofs, 1024, 8)
-
-    @property
-    def search_capacity(self):
-        return contact_capacity(self.contact_dofs, 32768, 32)
 
     def pack_shapes(self):
         from enjade.model.primitive import SHAPE_KINDS
@@ -726,10 +750,7 @@ class Model:
     def add_mpm(self, mpm, surface_vertices=None, surface_triangles=None):
         """Add MPM grid and contact surface to this model's own geometry."""
         from enjade.common import runtime as gpu
-        from enjade.model.particles import (
-            MPMEmbeddingAlgo,
-            refine_surface,
-        )
+        from enjade.model.particles import refine_surface
         from enjade.model.mesh import (
             arange,
             broadcast,
@@ -766,12 +787,7 @@ class Model:
             vertices, triangles = refine_surface(
                 vertices, triangles, mpm.settings.spacing, mpm.settings.nodes
             )
-        fem_count = self.soft_vertex_count
-        nodes = min(mpm.fields * mpm.settings.nodes**3, 64 * len(mpm.x))
-        if mpm.settings.active_node_capacity is not None:
-            # Grid compaction reports status 512 on overflow. Never drop
-            # occupied nodes silently, even with a user-supplied bound.
-            nodes = min(nodes, mpm.settings.active_node_capacity)
+        nodes = self._grid_nodes(mpm)
         surface = len(vertices)
         offset = nodes + surface
         edges = (
@@ -802,7 +818,7 @@ class Model:
             # The grid itself remains excluded from collision geometry.
             programs().model.mpm_solver.particle_radii(
                 mpm.volume.as_cute(0), self.data.collision_thickness[nodes:offset].as_cute(0),
-                mpm.settings.particle_radius_ratio, gpu.current_stream().native_handle,
+                mpm.settings.particle_radius_ratio, mpm.budget.workers(len(mpm.x)), gpu.current_stream().native_handle,
             )
         self.data.particle_mass = concatenate(
             [
@@ -851,6 +867,20 @@ class Model:
             ]
         )
         self.collision_geometry = None
+        self._bind_mpm(mpm, particle_contacts, surface)
+        self.validate()
+        mpm.attached = True
+        return self
+
+    def _bind_mpm(self, mpm, particle_contacts, surface):
+        from enjade.common import runtime as gpu
+        from .particles import MPMEmbeddingAlgo
+
+        nodes = self._grid_nodes(mpm)
+        offset = nodes + surface
+        if surface <= 0 or offset > self.soft_vertex_count or (particle_contacts and surface != len(mpm.x)):
+            raise ValueError("Invalid MPM grid and contact layout")
+        fem_count = self.soft_vertex_count - offset
         mpm.particle_contacts = particle_contacts
         mpm.surface = surface
         mpm.nodes = nodes
@@ -859,9 +889,12 @@ class Model:
         mpm.embedding_state = MPMEmbeddingAlgo(surface, mpm.settings, mpm.status)
         mpm.surface_initial = gpu.empty((surface, 3))
         self.mpm = mpm
-        self.validate()
-        mpm.attached = True
-        return self
+
+    @staticmethod
+    def _grid_nodes(mpm):
+        limit = min(mpm.fields * mpm.settings.nodes**3, 64 * len(mpm.x))
+        capacity = mpm.settings.active_node_capacity
+        return min(limit, capacity) if capacity is not None else limit
 
     @staticmethod
     def _named_id(items, name, kind):
@@ -897,6 +930,29 @@ class Model:
         if name in self._body_aliases:
             return self._body_aliases[name]
         return self._named_id(self.bodies, name, "body")
+
+    def sample_slice(self, name):
+        """Slice the current domain array for both live reads and recording."""
+        if name is None:
+            return slice(None)
+        kind = self.assets.get(name) if self.assets else None
+        if kind == "rod":
+            # Splitting inserts adjacent children with the same asset name.
+            first = self.strand_names.index(name)
+            start = sum(self.strand_sizes[:first])
+            stop = start + sum(size for size, label in zip(self.strand_sizes, self.strand_names, strict=True)
+                               if label == name)
+            return slice(start, stop)
+        if kind == "fem":
+            span = self.material_slice("fem")
+            if name not in self._object_ranges:
+                return span
+            local = self.vertex_slice(name)
+            return slice(span.start + local.start, span.start + local.stop)
+        if kind in ("mpm", "fluid"):
+            span = (self.sample_ranges or {}).get(name)
+            return slice(*span) if span else slice(None)
+        return self.vertex_slice(name)
 
     def vertex_slice(self, name: str) -> slice:
         """Return the vertex range of a named cloth object."""
@@ -1020,8 +1076,9 @@ class Model:
         memo = {}
         if self.collision_geometry is not None:
             memo[id(self.collision_geometry)] = None
-        if self.mpm is not None:
-            memo[id(self.mpm)] = self.mpm
+        for spec in (self.mpm, self.fluid, self.bonded):
+            if spec is not None:
+                memo[id(spec)] = spec
         return copy.deepcopy(self, memo)
 
     def validate_contact(self, contact: ContactSettings):
@@ -1046,6 +1103,8 @@ class Model:
             if self.fem_reference.shape != (count, 3) or not np.isfinite(self.fem_reference).all():
                 raise ValueError("Expected finite material positions for each FEM vertex")
         if not n and not self.bodies:
+            if self.fluid is not None:
+                return
             raise ValueError("Expected at least one vertex or body")
         self.validate_contact(self.contact)
         _ = self.units_per_meter
@@ -1185,11 +1244,130 @@ class Model:
         self.valid_edge_count = len(data.edge_indices) - missing_edges
         self.max_collision_thickness = maximum_thickness
 
+    def _material_inputs(self, arrays):
+        """Store model inputs only. No Python objects or device addresses."""
+        info = dict(assets=self.assets, samples=self.sample_ranges)
+        if self.fluid is not None:
+            info["fluid"] = asdict(self.fluid.settings)
+            arrays["flow_x"] = host_array(self.fluid.positions)
+            if self.fluid.velocities is not None:
+                arrays["flow_v"] = host_array(self.fluid.velocities)
+        if self.strands:
+            info["rod"] = [asdict(r.material) for r in self.strands]
+            info["strand_names"] = self.strand_names
+            info["sides"] = self.rod_sections[1]
+            for i, rod in enumerate(self.strands):
+                for field in ("x", "R", "pinned", "length", "mass", "inertia", "rest", "v", "omega"):
+                    arrays[f"rod_{i}_{field}"] = getattr(rod, field)
+            if self.fem_source is not None:
+                buf = BytesIO()
+                self.fem_source.save(buf)
+                arrays["fem_source"] = np.frombuffer(buf.getvalue(), np.uint8)
+        if self.surface_pairs is not None:
+            arrays["pairs"] = self.surface_pairs.faces
+            if self.surface_pairs.shape is not None:
+                arrays["pair_shape"] = self.surface_pairs.shape
+        if self.bonded is not None:
+            info["bonds"] = asdict(self.bonded.law)
+            info["layers"] = self.bonded.layers
+        m = self.mpm
+        if m is not None:
+            info["mpm"] = dict(regions=[(n, type(law).__name__, asdict(law)) for n, law in m.regions],
+                               settings=asdict(m.settings), surface=m.surface,
+                               particles=m.particle_contacts, fragments=m.fragment_count)
+            for key in ("volume", "material_reference", "labels", "skin_labels"):
+                if getattr(m, key) is not None:
+                    arrays["mpm_" + key] = host_array(getattr(m, key))
+            for key, (_, initial) in zip(m._reset_fields(), m.reset_pairs(), strict=True):
+                arrays["mpm_" + key] = host_array(initial)
+            if m.ligament is not None:
+                for key in ("edges", "law", "roots"):
+                    arrays["links_" + key] = getattr(m.ligament, key)
+        return info
+
+    def _load_materials(self, info, data):
+        self.assets = info.get("assets")
+        self.sample_ranges = info.get("samples")
+        if self.assets is not None or "mpm" in info:
+            from .mesh import tensor
+
+            for name, value in vars(self.data).items():
+                if isinstance(value, np.ndarray):
+                    setattr(self.data, name, tensor(value, value.dtype.name))
+            self.rest = tensor(self.rest, "float32")
+        if "fluid" in info:
+            from .modeling import STFLIPCfg
+            from enjade.solver.stflip import STFLIPSettings
+
+            self.fluid = STFLIPCfg(positions=data["flow_x"], velocities=data.get("flow_v"),
+                                   settings=STFLIPSettings(**info["fluid"]))
+        if "mpm" in info:
+            from .particles import MPMAlgo, MPMClay, MPMMaterial, MPMSand, MPMSettings, MPMSnow
+
+            spec = info["mpm"]
+            laws = {cls.__name__: cls for cls in (MPMMaterial, MPMClay, MPMSand, MPMSnow)}
+            regions = [(n, laws[kind](**fields)) for n, kind, fields in spec["regions"]]
+            m = MPMAlgo(data["mpm_x"], data["mpm_volume"], data["mpm_v"],
+                        material=regions[0][1], regions=regions,
+                        settings=MPMSettings(**spec["settings"]), fragments=data.get("mpm_labels"))
+            for key, (live, initial) in zip(m._reset_fields(), m.reset_pairs(), strict=True):
+                initial.copy_(data["mpm_" + key])
+                live.copy_(initial)
+            m.material_reference = tensor(data["mpm_material_reference"], "float32")
+            if "mpm_skin_labels" in data:
+                m.skin_labels = tensor(data["mpm_skin_labels"], "int32")
+            if "links_edges" in data:
+                from .mpm_ligament import Ligament
+
+                m.ligament = Ligament(data["links_edges"], data["links_law"], data["links_roots"])
+            m.fragment_count = spec["fragments"]
+            self._bind_mpm(m, spec["particles"], spec["surface"])
+            m.attached = True
+        if "rod" in info:
+            from .cosserat import CosseratMaterial, CosseratRod
+
+            laws = info["rod"]
+            self.strand_names = tuple(info["strand_names"])
+            strands = []
+            for i in range(len(self.strand_names)):
+                material = CosseratMaterial(**(laws[i] if isinstance(laws, list) else laws))
+                prefix = f"rod_{i}_"
+                rod = CosseratRod(data[prefix+"x"], frames=data[prefix+"R"], material=material,
+                                  pinned=np.flatnonzero(data[prefix+"pinned"]))
+                for field in ("length", "mass", "inertia", "rest", "v", "omega"):
+                    values = data[prefix+field]
+                    if values.shape != getattr(rod, field).shape:
+                        raise ValueError("Invalid section data")
+                    setattr(rod, field, values)
+                rod._initial = rod.x.copy(), rod.R.copy(), rod.rest.copy()
+                strands.append(rod)
+            self.strands = tuple(strands)
+            self.strand_sizes = tuple(len(r.x) for r in strands)
+            offset = self.mpm.fem_offset if self.mpm else 0
+            radii = np.repeat([.98 * r.material.radius for r in strands], self.strand_sizes)
+            self.rod_sections = sum(self.strand_sizes), info["sides"], radii, offset
+            if "fem_source" in data:
+                self.fem_source = Model.load(BytesIO(data["fem_source"].tobytes()))
+            tail = len(self.fem_source.rest) if self.fem_source is not None else 0
+            if offset + sum(self.strand_sizes) * info["sides"] + tail != self.soft_vertex_count:
+                raise ValueError("Invalid rod topology")
+        if "pairs" in data:
+            from .surface_pairs import SurfacePairs
+
+            self.surface_pairs = SurfacePairs(data["pairs"], data.get("pair_shape"))
+        if "bonds" in info:
+            from .cohesion import BondedSheets, CohesiveLaw
+
+            self.bonded = BondedSheets.from_model(self.fem_source or self, info["layers"],
+                                                  CohesiveLaw(**info["bonds"]))
+
     def save(self, path):
         """Save mesh data, names and model configuration to an NPZ file."""
+        arrays = {}
+        materials = self._material_inputs(arrays)
         np.savez_compressed(
             path,
-            allow_pickle=True,
+            **arrays,
             rest=host_array(self.rest),
             **({"fem_reference": self.fem_reference} if self.fem_reference is not None else {}),
             planes=host_array(self.planes),
@@ -1198,7 +1376,7 @@ class Model:
             metadata=np.array(
                 json.dumps(
                     dict(
-                        name=self.name,
+                        name=self.name, materials=materials,
                         contact=asdict(self.contact),
                         plasticity=asdict(self.plasticity) if self.plasticity else None,
                         body_aliases=self._body_aliases, link_frames=self.link_frames,
@@ -1290,6 +1468,8 @@ class Model:
                 model.fem_reference = data["fem_reference"].copy()
             if "initial_plastic_strain" in data:
                 model.initial_plastic_strain = data["initial_plastic_strain"].copy()
+            if "materials" in meta:
+                model._load_materials(meta["materials"], data)
         # Legacy rigid snapshots stored a tessellation even when every
         # contact used a primitive. The old route allocator took the first
         # plane_samples slots of each such body, in primitive order.
@@ -1326,6 +1506,7 @@ class Model:
         joints=None,
         collision_thickness=None,
         omit_nonmanifold_hinges=False,
+        *, fluid=None,
     ):
         q = array(positions, 3)
         tri, tet = array(triangles, 3, np.int32), array(tets, 4, np.int32)
@@ -1396,6 +1577,7 @@ class Model:
         data.edge_bending_properties = broadcast(bending, len(data.edge_indices))
         model = cls(q, data, array(planes, 4), contact or ContactSettings(), name)
         model.plasticity = plasticity
+        model.fluid = fluid
         if bodies:
             model = model.with_bodies(bodies, joints=joints)
         elif joints is not None:

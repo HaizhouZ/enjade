@@ -6,18 +6,25 @@ from scipy.spatial.transform import Rotation
 
 from enjade import (
     BondedSheets,
-    CohesiveLaw,
-    CosseratMaterial,
     FiberMaterial,
     ShellMaterial,
     Simulation,
     SimulationCfg,
     Topology,
 )
-from enjade.model.particles import MPMAlgo, MPMSettings, MPMClay
 from enjade.solver.rod import CudaRod
 
-LAW = CohesiveLaw(stiffness=1.0e5, strength=200.0, toughness=0.75)
+from contracts.scenes import INTERFACE_LAW as LAW, clay_cfg, sheets as pair, strand
+
+
+def interface_energy(layer, x):
+    vertices = x[layer._pairs]
+    if layer._layout.shape is not None:
+        vertices = layer._layout.shape @ vertices
+    a, b = vertices.transpose(1, 0, 2, 3)
+    edges, normal, _ = layer._geometry(.5 * (a + b))
+    r = b - a - layer._tangent @ edges - layer._height[:, :, None] * normal[:, None]
+    return LAW.stiffness * np.sum(layer.area[:, None, None] * r * r) / 6
 
 
 def test_nested_sheets_objective_force_and_virtual_work():
@@ -48,29 +55,11 @@ def test_nested_sheets_objective_force_and_virtual_work():
     np.testing.assert_allclose(g, f @ R.T, atol=1.0e-13)
     np.testing.assert_allclose(y, peak, atol=1.0e-14)
 
-    def energy(x):
-        r = layer._state(x)[0]
-        return LAW.stiffness * np.sum(layer.area[:, None, None] * r * r) / 6
-
     d = rng.normal(size=x.shape)
     eps = 1.0e-8
-    work = (energy(x + eps * d) - energy(x - eps * d)) / (2 * eps)
+    work = (interface_energy(layer, x + eps * d) - interface_energy(layer, x - eps * d)) / (2 * eps)
     assert work == pytest.approx(-np.sum(f * d), rel=2.0e-7)
     assert not layer.peak.any()
-
-
-def pair(material=ShellMaterial(thickness=0.0003)):
-    q = np.array(
-        [[0.2, 0.20, 0.22], [0.28, 0.2, 0.22], [0.2, 0.28, 0.22], [0.28, 0.28, 0.22]]
-    )
-    return BondedSheets(
-        material,
-        q,
-        [[0, 1, 2], [1, 3, 2]],
-        gap=0.003,
-        law=LAW,
-        **({"direction": [1, 0, 0]} if isinstance(material, FiberMaterial) else {}),
-    )
 
 
 def test_ordinary_shell_external_force_and_damage_commit():
@@ -119,15 +108,8 @@ def test_layered_shell_edge_tear_keeps_face_history():
 
 def test_layered_shell_rebind_with_rod_and_grid():
     layer = pair()
-    rod = CosseratMaterial().create_rod(
-        np.linspace([0.16, 0.31, 0.4], [0.36, 0.31, 0.4], 13)
-    )
-    cfg = MPMSettings(
-        nodes=17, spacing=0.04, dt=0.00025, gravity=(0, 0, 0)
-    )
-    x = (np.indices((4, 2, 2)).reshape(3, -1).T - [1.5, 0.5, 0.5]) * 0.009 + 0.31
-    m = MPMAlgo(x, 0.008**3, material=MPMClay(), settings=cfg)
-    r = CudaRod(rod, cfg.dt, mesh=layer.model, mpm_skin=(m, None, None))
+    m = clay_cfg((0, 0, 0), dt=.00025, sweeps=10).build(None)
+    r = CudaRod(strand(), m.settings.dt, mesh=layer.model, mpm_skin=(m, None, None))
     editor = Topology(r)
     w = r.simulation.world
     q = w.positions()
@@ -245,17 +227,13 @@ def test_remeshed_interface_virtual_work():
     f, peak = layer.response(x)
     assert peak.max() < LAW.strength / LAW.stiffness
 
-    def energy(x):
-        r = layer._state(x)[0]
-        return LAW.stiffness * np.sum(layer.area[:, None, None] * r * r) / 6
-
     eps = 1e-8
-    work = (energy(x + eps * d) - energy(x - eps * d)) / (2 * eps)
+    work = (interface_energy(layer, x + eps * d) - interface_energy(layer, x - eps * d)) / (2 * eps)
     assert work == pytest.approx(-np.sum(f * d), rel=2e-6)
 
 
 @pytest.mark.parametrize("cut", [False, True])
-def test_cuda_assembly_matches_reference_and_repeats(cut):
+def test_cuda_assembly_matches_double_query_and_repeats(cut):
     from enjade.solver.cohesion import Interface
 
     layer = pair()
@@ -289,8 +267,7 @@ def test_cuda_assembly_matches_reference_and_repeats(cut):
         np.testing.assert_array_equal(values[0], values[-1])
 
 
-@pytest.mark.parametrize("backend", ["cuda", "cpu"])
-def test_rejected_interface_step_restores_load_and_history(monkeypatch, backend):
+def test_rejected_interface_step_restores_load_and_history(monkeypatch):
     layer = pair()
     sim = Simulation(layer.model, cfg=SimulationCfg(gravity=(0, 0, 0), dt=0.000125))
     w = sim.world
@@ -306,22 +283,23 @@ def test_rejected_interface_step_restores_load_and_history(monkeypatch, backend)
 
     monkeypatch.setattr(sim, "step", reject)
     with pytest.raises(RuntimeError, match="rejected trial"):
-        layer.step(sim, backend=backend)
+        layer.step(sim)
     np.testing.assert_array_equal(w.force.numpy(), initial)
     assert not layer.peak.any()
 
 
-def test_cuda_reference_step_agreement():
+def test_cuda_captured_step_agreement():
     systems = []
-    for backend in ("cuda", "cpu"):
+    for capture in (True, False):
         layer = pair()
         sim = Simulation(layer.model, cfg=SimulationCfg(gravity=(0, 0, 0), dt=0.000125))
-        sim.enable_graph()
+        if capture:
+            sim.enable_graph()
         v = np.zeros((8, 3))
         v[4:, 2] = 6
         sim.world.set_kinematics(sim.world.positions(), v)
         for _ in range(5):
-            layer.step(sim, external=[0.002, 0.001, 0], backend=backend)
+            layer.step(sim, external=[0.002, 0.001, 0])
         systems.append((sim.world.positions(), sim.world.velocities(), layer.peak))
     for x, y in zip(*systems):
         np.testing.assert_allclose(x, y, rtol=1.0e-5, atol=1.0e-6)

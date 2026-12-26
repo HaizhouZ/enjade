@@ -2,15 +2,14 @@
 
 import ctypes
 import numpy as np
-import json
 import weakref
 from copy import copy
 from functools import lru_cache
 
 import cuda.bindings.driver as cuda
 
-from enjade.aot.dispatch import artifact_directory, programs
-from enjade.aot.install import artifact_path
+from enjade.aot.dispatch import programs
+from enjade.aot.library import load_support
 from enjade.common import runtime as gpu
 from enjade.common.prepare import scan
 from enjade.model.mesh import equal, tensor
@@ -40,9 +39,7 @@ def prepare_pd(local, world):
 
 @lru_cache(maxsize=1)
 def _library():
-    directory = artifact_directory("pcg_artifacts")
-    entry = json.loads((directory / "manifest.json").read_text())["kernels"]["galerkin"]
-    lib = ctypes.CDLL(str(artifact_path(directory, entry)))
+    lib = load_support("galerkin")
     ptr, integer = ctypes.c_void_p, ctypes.c_int
     lib.vertex_galerkin_create.argtypes = [integer, ptr]
     lib.vertex_galerkin_create.restype = ptr
@@ -79,7 +76,7 @@ def _pd_stiffness(plan, n):
 
 class ClothGalerkin:
     def __init__(self, pcg, world, modes, local, pd_cloth):
-        self.pcg = pcg
+        self.assembly = pcg.assembly
         system = pcg.assembly
         self.dofs = system.rhs.numel()
         self.dimension = 3 * modes
@@ -161,7 +158,7 @@ class ClothGalerkin:
         )
 
     def _basis(self, flags, triangles, modes, mass, plan):
-        n = self.pcg.assembly.soft
+        n = self.assembly.soft
         offsets = gpu.zeros(n + 1, dtype=gpu.int32)
         stream = cuda.CUstream(gpu.current_stream().cuda_stream)
         kernels = programs().solver.galerkin
@@ -208,7 +205,7 @@ class ClothGalerkin:
             self.handle,
             int(gpu.current_stream().cuda_stream),
             self.dofs // 3,
-            self.pcg.assembly.soft,
+            self.assembly.soft,
             self.dimension // 3,
             *self.solve_arguments,
         )
@@ -217,7 +214,7 @@ class ClothGalerkin:
 
     def preserve_rigid_load(self):
         """Keep a load added to the rigid rows during the inner solve."""
-        system = self.pcg.assembly
+        system = self.assembly
         status = self.lib.vertex_galerkin_restore_rigid(
             self.handle, int(gpu.current_stream().cuda_stream), self.dofs // 3,
             system.soft, self.dimension, self.image.data_ptr(), self.weights.data_ptr(),
@@ -225,8 +222,3 @@ class ClothGalerkin:
         )
         if status:
             raise RuntimeError(f"GPU Galerkin rigid load recovery failed ({status})")
-
-    def solve(self):
-        self.prepare()
-        self.pcg._solve()
-        self.publish()

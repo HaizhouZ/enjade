@@ -116,6 +116,6 @@ takes the accepted sample position and its finite-difference velocity
 instead. The deformation update still uses the center gradient.
 [Sand](mpm-sand.md) then relaxes the elastic state.
 
-**Implementation.** See `solver/mpm_grid.cu` for transfer kernels and
+**Implementation.** See `solver/mpm_transfer.py` for transfer kernels and
 `model/mpm_step.py` for the order of `transfer_in` and `transfer_out`.
 Background: [MPM Lite, equations 1–17](https://arxiv.org/html/2602.07853v1).

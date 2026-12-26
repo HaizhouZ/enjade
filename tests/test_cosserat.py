@@ -1,4 +1,4 @@
-"""Independent checks of rod strain, section response and split contact."""
+"""Independent checks of rod strain, section response and coupled contact."""
 
 import numpy as np
 import pytest
@@ -141,6 +141,20 @@ def test_mixed_precision_matches_double():
     assert r.energy() == 0
 
 
+def test_contact_mesh_transmits_torque_and_commits_plastic_twist():
+    r = CosseratMaterial(yield_twist=0.7).create_rod(line()[:5], pinned=[0])
+    system = CudaRod(r, 0.002, contact=True)
+    torque = np.zeros_like(r.x)
+    torque[-1, 2] = r.stiffness[5] * 1.8
+    system.set_load(gravity=0, torques=torque)
+    for _ in range(8):
+        system.step()
+    system.download()
+    assert np.all(r.rest[:, 5] > 0)
+    np.testing.assert_allclose(r.strain()[:, 5], 0.7, atol=1e-6)
+    np.testing.assert_allclose(r.x, line()[:5], atol=1e-6)
+
+
 def test_gpu_section_ground():
     r = CosseratRod(np.linspace([0, 0, 0.035], [0.2, 0, 0.035], 11))
     c = CudaRod(r, 0.004, ground=True)
@@ -149,7 +163,9 @@ def test_gpu_section_ground():
         c.download()
         assert c.fit_error < 1.0e-6
         assert c.vertices[:, 2].min() >= 0.000079
-    assert np.max(r.x[:, 2]) < 0.0041
+    contact = c.world.model.contact
+    np.testing.assert_allclose(r.x[:, 2], r.material.radius + contact.effective_plane_radius,
+                               rtol=0, atol=contact.soft_contact_width)
     c.reset()
     c.download()
     np.testing.assert_allclose(r.x[:, 2], 0.035)
@@ -171,17 +187,9 @@ def test_rod_mesh_contact():
 
 
 def test_rod_articulated_contact():
-    from solver_helpers import box
+    from contracts.scenes import slider
 
-    from enjade.model.joints import JointModel
-    b = [box(mode="static", center=(0.07, 0.14, 0.12)), box(center=(0.14, 0.14, 0.12))]
-    j = JointModel(
-        0,
-        1,
-        parent_position=(0.035, 0, 0),
-        child_position=(-0.035, 0, 0),
-        kind="prismatic",
-    )
+    b, j = slider()
     r = CosseratRod(np.linspace([0.14, 0.09, 0.16], [0.14, 0.19, 0.16], 9))
     c = CudaRod(r, 0.004, obstacles=b, joints=[j], ground=True)
     for _ in range(21):
@@ -320,3 +328,77 @@ def test_opening_reversing_clamped_segment_does_not_mutate_parent():
         r.cut(0, 0.1, gap=0.005)
     np.testing.assert_array_equal(r.x, x)
     assert r.energy() == 0
+
+
+def test_rejected_load_does_not_reappear_after_cut():
+    rod = CudaRod(CosseratMaterial().create_rod(line()), 0.002)
+    rod.set_load(gravity=0)
+    with pytest.raises(ValueError, match="Nonfinite"):
+        rod.set_load(forces=0.001, torques=np.nan)
+    rod.cut(4)
+    np.testing.assert_array_equal(rod.load.numpy(), 0)
+
+
+def test_heterogeneous_sections_match_independent_elements():
+    laws = (CosseratMaterial(), CosseratMaterial(radius=.002, young=5e6, shear=1.8e6,
+                                               density=1250, yield_twist=.5))
+
+    def solve(materials):
+        rods = [law.create_rod(line(), pinned=[0]) for law in materials]
+        system = CudaRod(rods, .004)
+        torques = np.zeros((system.n, 3))
+        torques[10::11, 2] = 8e-5
+        system.set_load(gravity=0, torques=torques)
+        for _ in range(6):
+            system.step()
+        system.download()
+        return rods
+
+    bundle = solve(laws)
+    for law, strand in zip(laws, bundle, strict=True):
+        single, = solve([law])
+        np.testing.assert_allclose(strand.R, single.R, atol=1e-10)
+        np.testing.assert_allclose(strand.rest, single.rest, atol=1e-10)
+    assert np.max(np.abs(bundle[1].rest[:, 5])) > 0
+
+
+@pytest.mark.parametrize("n,contact", [(41, True), (129, False), (129, True)])
+def test_first_twist_step_matches_implicit_chain(n, contact):
+    length = 1.28 if n > 128 else .2
+    r = CosseratRod(np.linspace([0, 0, 0], [0, 0, length], n), pinned=[0])
+    c = CudaRod(r, .004, contact=contact, mixed_precision=False, **({"inner": 5} if contact else {}))
+    torque = np.zeros_like(r.x)
+    torque[-1, 2] = r.stiffness[5] * (.25 if n > 128 else 2.5)
+    c.set_load(gravity=0, torques=torque)
+    c.step()
+    c.download()
+    d = np.diff(np.eye(n), axis=0)
+    a = d.T @ np.diag(r.stiffness[5] / r.length) @ d + np.diag(r.inertia[:, 2] / .004**2)
+    expected = np.linalg.solve(a[1:, 1:], torque[1:, 2])
+    twist = np.arctan2(r.R[1:, 1, 0], r.R[1:, 0, 0])
+    assert np.linalg.norm(twist - expected) < 1e-5 * np.linalg.norm(expected)
+
+
+def test_end_cap_does_not_collide_with_own_rim():
+    r = CosseratRod(line(), pinned=[0])
+    c = CudaRod(r, .004, contact=True, sides=12)
+    torque = np.zeros_like(r.x)
+    torque[-1, 2] = r.stiffness[5] * 2.5
+    c.set_load(gravity=0, torques=torque)
+    for _ in range(48):
+        c.step()
+    c.download()
+    assert np.arctan2(r.R[-1, 1, 0], r.R[-1, 0, 0]) == pytest.approx(.5, abs=1e-5)
+
+
+def test_section_solver_budgets():
+    r = CosseratRod(line())
+    with pytest.raises(ValueError, match="Standalone PCR"):
+        CudaRod(r, .004, inner=2)
+    with pytest.raises(ValueError, match="one outer"):
+        CudaRod(r, .004, contact=True, iterations=3, sweeps=4)
+    c = CudaRod(r, .004, contact=True, iterations=3, inner=7, mixed_precision=True)
+    assert c.simulation.sweeps == 3 and c.simulation._solvers[0].pcg.inner == 7
+    assert c.chain.mixed and c.work.numpy().dtype == np.float32
+    c.step()
+    c.download()

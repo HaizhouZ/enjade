@@ -55,9 +55,10 @@ def _law(m, x, edges, volume):
         raise ValueError("A material connection requires distinct endpoints")
     # Match 1/2 E strain^2 for homogeneous uniaxial extension in the
     # continuum angular average (mean cos^4 = 1/5, unordered pairs).
+    young = np.repeat([law.young for _, law in m.regions], [n for n, _ in m.regions])
     k = (
         (15 / (2 * np.pi))
-        * m.material.young
+        * (2 / (1 / young[i] + 1 / young[j]))
         * volume[i]
         * volume[j]
         / (horizon**3 * rest**2)

@@ -538,6 +538,11 @@ class SearchTreeAlgo(_SearchKernels):
         if w.contact_cache is not None and self.kind == 0:
             # Each analytic proxy contributes one query and one degenerate triangle.
             query_count = data.triangles
+        m = w.model.mpm
+        if self.kind == 0 and m is not None and w.contact_cache is None:
+            # The immutable plan packs all unmasked samples ahead of grid nodes.
+            query_count -= m.nodes
+        self.frontier = self.kind == 0 and w.mesh_budget.particle_frontier(m)
         queries = ()
         if query_count:
             query = self._bind_search(
@@ -549,6 +554,8 @@ class SearchTreeAlgo(_SearchKernels):
                 self.node_offset,
                 data.slack,
                 self.predict,
+                # An audited cached traversal compares against the full BVH.
+                int(self.frontier and (schedule is None or not schedule.audit)),
                 kernels=geometry,
             )
             queries = (query,)

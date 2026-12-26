@@ -4,9 +4,8 @@ from typing import Optional
 import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
-from cutlass.runtime import make_fake_stream
 import cuda.bindings.driver as cuda
-from enjade.aot.declarations import kernel_exports, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants
 from enjade.common.fields import Field
 from enjade.common.fields import ShapeField as S
 from enjade.common.math import dot, nextafter
@@ -37,7 +36,6 @@ def _predict_axis(world, vertex, axis, *, arg_integration_displacement: cute.Ten
         )
     F[world, cutlass.Int32(I[world, Field.inertia]) + vertex * 3 + axis] = value
     arg_integration_displacement[world, vertex, axis] = value - position
-
 
 
 @cute.jit
@@ -189,7 +187,6 @@ def _complete_plane(layout, prediction, position, vertex, world, live_planes, po
                     arg_plane_state[plane, vertex, k, world] = cutlass.Float32(st[k])
 
 
-
 @cute.jit
 def _update_block(with_bodies: cutlass.Constexpr, mode: cutlass.Constexpr, world, job, *, arg_body_data_committed: Optional[cute.Tensor], arg_body_data_prior: Optional[cute.Tensor], arg_body_data_anchor: Optional[cute.Tensor], arg_body_data_trial: Optional[cute.Tensor], arg_body_data_target: Optional[cute.Tensor], arg_body_data_inertia: Optional[cute.Tensor], arg_body_data_velocity: Optional[cute.Tensor], arg_body_data_force: Optional[cute.Tensor], arg_body_data_params: Optional[cute.Tensor], arg_body_data_rdot: Optional[cute.Tensor], arg_body_data_mode: Optional[cute.Tensor], arg_body_data_factor: Optional[cute.Tensor], arg_body_data_motion: Optional[cute.Tensor], arg_body_data_parameters: Optional[cute.Tensor], arg_body_data_basis: Optional[cute.Tensor], arg_body_assembly_displacement: Optional[cute.Tensor], arg_body_assembly_diagnostic: Optional[cute.Tensor], arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_gravity: cute.Tensor):
     if cutlass.const_expr(with_bodies != 0):
@@ -229,8 +226,6 @@ def _health(tile: cutlass.Constexpr, arg_integration_positions: cute.Tensor, arg
                     cutlass.Float32(arg_integration_velocity[world, vertex, axis])
                 ) < cutlass.Float32(float("inf")):
                     cute.arch.atomic_or(arg_integration_status.iterator + (world) * cute.get(arg_integration_status.stride, mode=[0]) + (2) * cute.get(arg_integration_status.stride, mode=[1]), cutlass.Int32(2))
-
-
 
 
 @variants((256,))
@@ -364,55 +359,14 @@ def _vertex_complete(prediction: cutlass.Constexpr, tile: cutlass.Constexpr, ana
                 cute.arch.atomic_add(arg_plane_counts.iterator + (world) * cute.get(arg_plane_counts.stride, mode=[0]), cutlass.Int32(plane_sum[0]))
 
 
-
 @variants((True, 128, False, 0), (True, 128, False, 1), (True, 128, False, 12), (True, 128, True, 0), (True, 128, True, 1), (True, 128, True, 12), (False, 128, False, 0), (False, 128, False, 1), (False, 128, False, 12), (False, 128, True, 0), (False, 128, True, 1), (False, 128, True, 12))
+@kernel_launcher(_vertex_complete)
 @cute.jit
-def vertex_complete(
-    prediction: cutlass.Constexpr,
-    tile: cutlass.Constexpr,
-    analytic: cutlass.Constexpr,
-    with_bodies: cutlass.Constexpr,
-    arg_body_assembly_diagnostic: Optional[cute.Tensor],
-    arg_body_assembly_displacement: Optional[cute.Tensor],
-    arg_body_data_anchor: Optional[cute.Tensor],
-    arg_body_data_basis: Optional[cute.Tensor],
-    arg_body_data_committed: Optional[cute.Tensor],
-    arg_body_data_factor: Optional[cute.Tensor],
-    arg_body_data_force: Optional[cute.Tensor],
-    arg_body_data_inertia: Optional[cute.Tensor],
-    arg_body_data_mode: Optional[cute.Tensor],
-    arg_body_data_motion: Optional[cute.Tensor],
-    arg_body_data_parameters: Optional[cute.Tensor],
-    arg_body_data_params: Optional[cute.Tensor],
-    arg_body_data_prior: Optional[cute.Tensor],
-    arg_body_data_rdot: Optional[cute.Tensor],
-    arg_body_data_target: Optional[cute.Tensor],
-    arg_body_data_trial: Optional[cute.Tensor],
-    arg_body_data_velocity: Optional[cute.Tensor],
-    arg_cursor: cute.Tensor,
-    arg_degrees: cute.Tensor,
-    arg_integration_aligned: cute.Tensor,
-    arg_integration_anchor: cute.Tensor,
-    arg_integration_displacement: cute.Tensor,
-    arg_integration_factors: cute.Tensor,
-    arg_integration_gravity: cute.Tensor,
-    arg_integration_integers: cute.Tensor,
-    arg_integration_positions: cute.Tensor,
-    arg_integration_scalars: cute.Tensor,
-    arg_integration_status: cute.Tensor,
-    arg_local_error: cute.Tensor,
-    arg_plane_active: cute.Tensor,
-    arg_plane_counts: cute.Tensor,
-    arg_plane_depth: cute.Tensor,
-    arg_plane_previous_normals: cute.Tensor,
-    arg_plane_recovered: cute.Tensor,
-    arg_plane_state: cute.Tensor,
-    arg_plane_table: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cutlass.const_expr(with_bodies != 0):
-        assert arg_body_data_trial is not None
-    _vertex_complete(prediction, tile, analytic, with_bodies, arg_body_assembly_diagnostic, arg_body_assembly_displacement, arg_body_data_anchor, arg_body_data_basis, arg_body_data_committed, arg_body_data_factor, arg_body_data_force, arg_body_data_inertia, arg_body_data_mode, arg_body_data_motion, arg_body_data_parameters, arg_body_data_params, arg_body_data_prior, arg_body_data_rdot, arg_body_data_target, arg_body_data_trial, arg_body_data_velocity, arg_cursor, arg_degrees, arg_integration_aligned, arg_integration_anchor, arg_integration_displacement, arg_integration_factors, arg_integration_gravity, arg_integration_integers, arg_integration_positions, arg_integration_scalars, arg_integration_status, arg_local_error, arg_plane_active, arg_plane_counts, arg_plane_depth, arg_plane_previous_normals, arg_plane_recovered, arg_plane_state, arg_plane_table).launch(grid=[cute.ceil_div(cute.size(arg_integration_positions, mode=[1]), tile) + (cute.ceil_div(cute.size(arg_body_data_trial, mode=[1]), 128) if cutlass.const_expr(with_bodies != 0 and not prediction) else 0), cute.size(arg_integration_positions, mode=[0]), 1], block=[tile, 1, 1], stream=stream)
+def vertex_complete(*args):
+    a = vertex_complete.arguments(*args)
+    if cutlass.const_expr(a.with_bodies != 0):
+        assert a.arg_body_data_trial is not None
+    _vertex_complete(*args[:-1]).launch(grid=[cute.ceil_div(cute.size(a.arg_integration_positions, mode=[1]), a.tile) + (cute.ceil_div(cute.size(a.arg_body_data_trial, mode=[1]), 128) if cutlass.const_expr(a.with_bodies != 0 and not a.prediction) else 0), cute.size(a.arg_integration_positions, mode=[0]), 1], block=[a.tile, 1, 1], stream=a.stream)
 
 @cute.kernel
 def _predict_planes(tile: cutlass.Constexpr, with_bodies: cutlass.Constexpr, arg_body_assembly_diagnostic: Optional[cute.Tensor], arg_body_assembly_displacement: Optional[cute.Tensor], arg_body_data_anchor: Optional[cute.Tensor], arg_body_data_basis: Optional[cute.Tensor], arg_body_data_committed: Optional[cute.Tensor], arg_body_data_factor: Optional[cute.Tensor], arg_body_data_force: Optional[cute.Tensor], arg_body_data_inertia: Optional[cute.Tensor], arg_body_data_mode: Optional[cute.Tensor], arg_body_data_motion: Optional[cute.Tensor], arg_body_data_parameters: Optional[cute.Tensor], arg_body_data_params: Optional[cute.Tensor], arg_body_data_prior: Optional[cute.Tensor], arg_body_data_rdot: Optional[cute.Tensor], arg_body_data_target: Optional[cute.Tensor], arg_body_data_trial: Optional[cute.Tensor], arg_body_data_velocity: Optional[cute.Tensor], arg_integration_displacement: cute.Tensor, arg_integration_factors: cute.Tensor, arg_integration_force: cute.Tensor, arg_integration_gravity: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_positions: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_target: cute.Tensor, arg_integration_velocity: cute.Tensor, arg_plane_counts: cute.Tensor, arg_plane_table: cute.Tensor, swept: cutlass.Boolean):
@@ -478,8 +432,6 @@ def _predict_planes(tile: cutlass.Constexpr, with_bodies: cutlass.Constexpr, arg
                             cute.arch.atomic_add(Counts.iterator + (world) * cute.get(Counts.stride, mode=[0]), 1)
 
 
-
-
 @variants((256, 0), (256, 1), (256, 12))
 @cute.jit
 def predict_planes(
@@ -527,25 +479,14 @@ def aot_exports():
 
 
 def aot_arguments(function, choices):
-    import inspect
-    from typing import get_args
     layouts = {'arg_integration_positions': (3, 'f'), 'arg_integration_velocity': (3, 'f'), 'arg_integration_status': (2, 'i'), 'arg_integration_integers': (2, 'i'), 'arg_integration_scalars': (2, 'f'), 'arg_integration_target': (3, 'f'), 'arg_integration_force': (3, 'f'), 'arg_integration_gravity': (2, 'f'), 'arg_integration_displacement': (3, 'f'), 'arg_integration_factors': (2, 'f'), 'arg_integration_aligned': (3, 'f'), 'arg_integration_anchor': (3, 'f'), 'arg_plane_table': (3, 'f'), 'arg_plane_active': (3, 'i'), 'arg_plane_state': (4, 'f'), 'arg_plane_depth': (3, 'f'), 'arg_plane_recovered': (4, 'f'), 'arg_plane_previous_normals': (3, 'f'), 'arg_plane_counts': (1, 'i'), 'arg_local_error': (1, 'i'), 'arg_degrees': (2, 'i'), 'arg_cursor': (2, 'i'), 'arg_body_assembly_displacement': (3, 'f'), 'arg_body_assembly_diagnostic': (2, 'i'), 'arg_body_data_committed': (3, 'f'), 'arg_body_data_prior': (3, 'f'), 'arg_body_data_anchor': (3, 'f'), 'arg_body_data_trial': (3, 'f'), 'arg_body_data_target': (3, 'f'), 'arg_body_data_inertia': (3, 'f'), 'arg_body_data_velocity': (3, 'f'), 'arg_body_data_force': (3, 'f'), 'arg_body_data_params': (3, 'f'), 'arg_body_data_rdot': (4, 'f'), 'arg_body_data_mode': (1, 'i'), 'arg_body_data_factor': (2, 'f'), 'arg_body_data_motion': (3, 'f'), 'arg_body_data_parameters': (3, 'f'), 'arg_body_data_basis': (4, 'f')}
     mode = choices[3] if function is vertex_complete else choices[1] if function is predict_planes else 0
-    values = list(choices)
-    for name, parameter in list(inspect.signature(function, eval_str=True).parameters.items())[len(choices):]:
-        annotation = parameter.annotation
-        members = get_args(annotation)
-        if type(None) in members:
-            needed = mode != 0 and (mode == 12 if name in ("arg_body_data_parameters", "arg_body_data_basis") else mode == 1 if name in ("arg_body_data_params", "arg_body_data_rdot") else True)
-            if not needed:
-                values.append(None)
-                continue
-            annotation, = (member for member in members if member is not type(None))
-        if annotation is cute.Tensor:
-            rank, kind = layouts[name]
-            values.append(cute.runtime.make_fake_tensor(cutlass.Int32 if kind == "i" else cutlass.Float32, tuple(cute.sym_int32() for _ in range(rank)), (*[cute.sym_int64() for _ in range(rank - 1)], 1)))
-        elif annotation is cuda.CUstream:
-            values.append(make_fake_stream())
-        else:
-            values.append(annotation(0))
-    return tuple(values)
+
+    def enabled(name):
+        if name in ("arg_body_data_parameters", "arg_body_data_basis"):
+            return mode == 12
+        if name in ("arg_body_data_params", "arg_body_data_rdot"):
+            return mode == 1
+        return mode != 0
+
+    return tensor_arguments(function, choices, layouts.__getitem__, enabled)

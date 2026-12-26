@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.11,<0.12", "nvidia-cutlass-dsl==4.6.1", "numpy>=1.23.5", "cuda-bindings>=13,<14"]
+requires = ["typing-extensions>=4.16", "mypy==2.5.0", "crosshair-tool==0.0.118", "import-linter==2.18", "scikit-build-core>=0.11,<0.12", "nvidia-cutlass-dsl==4.6.1", "numpy>=1.23.5", "cuda-bindings>=13,<14"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -9,7 +9,7 @@ description = "Precompiled GPU BSR+PCG simulator with dual-state DAT"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.23.5", "nvidia-cutlass-dsl==4.6.1", "cuda-bindings>=13,<14"]
+dependencies = ["typing-extensions>=4.16", "numpy>=1.23.5", "nvidia-cutlass-dsl==4.6.1", "cuda-bindings>=13,<14"]
 
 [project.optional-dependencies]
 build-kernels = ["nvidia-cutlass-dsl==4.6.1"]
@@ -18,8 +18,8 @@ viewer = ["viser>=1.0,<2", "scipy>=1.10"]
 diagnostics = ["scipy>=1.10"]
 rod = ["scipy>=1.10"]
 topology = ["scipy>=1.10"]
-test = ["scipy>=1.10", "pytest>=8"]
-dev = ["build>=1", "ruff>=0.9"]
+test = ["import-linter==2.18", "scipy>=1.10", "pytest>=8", "hypothesis>=6.100,<7"]
+dev = ["build>=1", "ruff>=0.9", "crosshair-tool==0.0.118", "import-linter==2.18"]
 docs = ["sphinx>=8,<9", "myst-parser>=4,<5"]
 robot = ["trimesh>=4", "yourdfpy>=0.0.60,<0.1"]
 render = ["Pillow>=10"]
@@ -30,7 +30,7 @@ ninja.version = ">=1.11"
 build-dir = "build/cmake"
 wheel.packages = ["src/enjade"]
 wheel.py-api = "py3"
-wheel.exclude = ["**/__pycache__/**"]
+wheel.exclude = ["**/__pycache__/**", "**/*.cu", "**/*.cuh", "**/*.cc", "**/*.h"]
 wheel.license-files = ["LICENSE", "THIRD_PARTY.md", "licenses/*.txt"]
 sdist.exclude = ["results", "build", "dist", "outputs", "data", ".venv", "**/__pycache__/**", "**/artifacts/**", "**/pcg_artifacts/**"]
 
@@ -43,4 +43,15 @@ extraPaths = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "tests", "scripts"]
+pythonpath = ["src", "tests", "scripts", "examples"]
+
+[tool.importlinter]
+root_package = "enjade"
+exclude_type_checking_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Simulation inputs and contact cannot import private solver kernels"
+type = "forbidden"
+source_modules = ["enjade.model", "enjade.contact", "enjade.assembly", "enjade.common", "enjade.solver.rod", "enjade.solver.stflip"]
+forbidden_modules = ["enjade.solver.pcg", "enjade.solver.pcg_step", "enjade.solver.resident", "enjade.solver.rod_pcg", "enjade.solver.pressure", "enjade.solver.pcg_vectors"]
+allow_indirect_imports = true

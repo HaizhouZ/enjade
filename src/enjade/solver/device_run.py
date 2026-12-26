@@ -27,15 +27,15 @@ if TYPE_CHECKING:
     from enjade.model.joint_state import JointData
 
     from .data import IntegrationData
+    from .rod import CudaRod
     from .runtime import Simulation
-    from .world import RuntimeBatch
 
 
 class _FrameLoop(StateRecord, lifetime=Lifetime.CAPTURE):
     """One device clock, error latch, controller and set of recorded worlds."""
 
     advance: Callable[[], object]
-    batches: tuple[RuntimeBatch, ...]
+    statuses: tuple[gpu.Tensor, ...]
     state: gpu.Tensor
     request: gpu.Tensor
     controller: tuple[Callable[[], object], ...]
@@ -46,11 +46,11 @@ class _FrameLoop(StateRecord, lifetime=Lifetime.CAPTURE):
     records: list[RunRecordingAlgo]
     stream: gpu.Stream | None
 
-    def __init__(self, *, state, request, capacity, batches, advance, controller):
+    def __init__(self, *, state, request, capacity, batches, worlds, advance, controller):
         self.state = state
         self.request = request
         self.capacity = capacity
-        self.batches = batches
+        self.statuses = tuple(w.count.view(1, 3) for w in worlds)
         self.advance = advance
         self.controller = controller
         kernels = programs().solver.run
@@ -59,12 +59,13 @@ class _FrameLoop(StateRecord, lifetime=Lifetime.CAPTURE):
         self.call_latch = kernels.latch
         self.records = []
         if self.capacity:
-            for batch in self.batches:
-                if batch.size != 1:
+            for i, world in enumerate(worlds):
+                batch = batches[i] if batches else None
+                if batch is not None and batch.size != 1:
                     raise ValueError(
                         "Device recording requires independent PCGAlgo worlds"
                     )
-                self.records.append(RunRecordingAlgo(batch, self))
+                self.records.append(RunRecordingAlgo(world, batch, self))
         self.stream = gpu.conditional_stream()
 
     def _begin(self, handle):
@@ -82,14 +83,12 @@ class _FrameLoop(StateRecord, lifetime=Lifetime.CAPTURE):
             )
 
     def _frame(self):
-        for batch in self.batches:
-            status = batch.integration.status
+        for status in self.statuses:
             status[:, 2:].zero_()
         for control in self.controller:
             control()
         self.advance()
-        for batch in self.batches:
-            status = batch.integration.status
+        for status in self.statuses:
             self.call_latch(
                 self.state.cute_pointer, status.cute_pointer, *status.shape,
                 self.state.strides[0], *status.strides, gpu.current_stream().native_handle,
@@ -173,19 +172,18 @@ class DeviceRunAlgo(BindingOwner):
         self.controller = controller
         # A bind-only controller consumes one common clock. Never separate
         # worlds behind a cross-world dependency or an explicit serial request.
-        self.independent = (len(self.batches) > 1 and simulation.batch_execution == "concurrent"
+        self.independent = (simulation.num_envs > 1 and simulation.batch_execution == "concurrent"
                             and (controller is None or callable(bind_world)))
-        count = len(self.batches) if self.independent else 1
+        count = simulation.num_envs if self.independent else 1
         self.state = gpu.zeros((count, 4), dtype=gpu.int32)
         self.request = gpu.ones(count, dtype=gpu.int32)
         self.loops, self.records = [], []
         for index in range(count):
             clock = self.state[index]
             if self.independent:
-                batches = (self.batches[index],)
+                batches = self.batches[index:index+1]
 
-                def advance(owner=simulation._solvers[index]):
-                    owner.advance(simulation.sweeps)
+                advance = simulation._execution.frames[index]
 
             else:
                 batches = self.batches
@@ -193,7 +191,7 @@ class DeviceRunAlgo(BindingOwner):
             if controller is None:
                 controls = ()
             elif callable(bind_world):
-                indices = (index,) if self.independent else range(len(self.batches))
+                indices = (index,) if self.independent else range(simulation.num_envs)
                 if self.joint_io is None:
                     controls = tuple(call for i in indices for call in bind_world(simulation, i, clock))
                 else:
@@ -205,6 +203,7 @@ class DeviceRunAlgo(BindingOwner):
             loop = _FrameLoop(
                 state=clock, request=self.request[index:index + 1], capacity=record,
                 batches=batches, advance=advance, controller=controls,
+                worlds=(simulation.worlds[index],) if self.independent else simulation.worlds,
             )
             validate_layout(loop, Lifetime.CAPTURE)
             for recording in loop.records:
@@ -275,10 +274,12 @@ class DeviceRunAlgo(BindingOwner):
             raise ValueError("Live global CCD switching requires fixed budgets and no mesh queue audit")
         if sim._bound_options.refinement:
             raise ValueError("Live truncation requires a healthy, non-refinement solver")
-        with sim._edit_bindings(*sim._solvers):
+        with sim._edit_bindings(*sim._solvers, *sim.worlds):
             sim._using_ccd = enabled
             for owner in sim._solvers:
                 owner.select_ccd(enabled)
+            for world in sim.worlds:
+                world._using_ccd = enabled
 
     def set_iteration_budget(self, *, outer: int, inner: int):
         """Change solver budgets between launches while retaining simulation state."""
@@ -289,19 +290,18 @@ class DeviceRunAlgo(BindingOwner):
         old_inner = sim._bound_options.inner
         if (outer, inner) == (sim.sweeps, old_inner):
             return
-        if any(owner.refinement is not None or owner.assembly.data.is_mpm
-               for owner in sim._solvers):
-            raise ValueError("Live budget edits require the standard mesh solver")
+        if any(owner.refinement is not None for owner in sim._solvers):
+            raise ValueError("Live budget edits require a non-refinement solver")
         options = replace(sim._bound_options, inner=inner)
         settings = {w: world_settings(w.model, options) for w in sim.worlds}
         pcgs = [owner.pcg for owner in sim._solvers]
-        with sim._edit_bindings(sim._execution, *pcgs):
+        grids = [o._mpm.solid_grid for o in sim._solvers if o._mpm is not None]
+        with sim._edit_bindings(sim._execution, *pcgs, *grids):
             sim.sweeps = outer
             sim.pcg_options = options
             sim._execution.settings = settings
-            for pcg in pcgs:
-                pcg.inner = inner
-                pcg._submit_solve = None
+            for owner in sim._solvers:
+                owner.pcg.set_inner(inner)
         object.__setattr__(sim.solver_options, "inner", inner)
 
     def bind_contact_wrench(self, assignment):
@@ -399,17 +399,14 @@ class DeviceRunAlgo(BindingOwner):
         try:
             self._access.wait()
             states = self.state.numpy()
-        except gpu.CudaExecutionError as error:
-            self._access.record_failure("DeviceRunAlgo.result", error)
+        except gpu.CudaExecutionError as exc:
+            self._access.record_failure("DeviceRunAlgo.result", exc)
             raise
         completed = int(states[:, 1].min())
         error = int(np.bitwise_or.reduce(states[:, 2]))
         sim = self.simulation
-        sim.time = completed * sim.dt
+        sim._set_frame(completed, states[:, 1] if self.independent else None)
         sim.failed = bool(error)
-        for i, world in enumerate(sim.worlds):
-            if world.model.mpm is not None:
-                world.model.mpm.steps = int(states[i, 1]) if self.independent else completed
         self._clocks_aligned = not self.independent or bool(np.all(states[:, 1] == completed))
         if not error and sim._warning_interval and self._clocks_aligned:
             sim._check_confinement(completed)
@@ -421,9 +418,9 @@ class DeviceRunAlgo(BindingOwner):
 
 
 class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
-    integration: IntegrationData[gpu.Tensor]
-    history: ContactHistoryData[gpu.Tensor]
-    plane: PlaneStateData[gpu.Tensor]
+    integration: IntegrationData[gpu.Tensor] | None
+    history: ContactHistoryData[gpu.Tensor] | None
+    plane: PlaneStateData[gpu.Tensor] | None
     pose: gpu.Tensor | None
     joint: JointData | None
     run_state: gpu.Tensor
@@ -440,18 +437,49 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
     reactions: gpu.Tensor
     plane_load: gpu.Tensor
 
-    def __init__(self, batch, run):
-        self.integration = batch.integration
-        self.history = batch.contact_history
-        self.plane = batch.plane_data
+    samples: dict
+    sources: dict
+    origins: dict
+    record_sample: Callable[..., object]
+    rod: CudaRod | None
+
+    def __init__(self, world, batch, run):
+        self.integration = batch.integration if batch else None
+        self.history = batch.contact_history if batch else None
+        self.plane = batch.plane_data if batch else None
         self.run_state = run.state
-        self.pose = batch.rigid_data.committed if batch.rigid_data is not None else None
-        self.joint = batch.joint_data
-        world = batch.worlds[0]
+        self.pose = batch.rigid_data.committed if batch and batch.rigid_data is not None else None
+        self.joint = batch.joint_data if batch else None
         bodies = len(world.model.bodies)
         joints = len(world.model.joints)
         frames = run.capacity + 1
-        self.positions = gpu.empty((frames, world.n, 3))
+        self.samples, self.sources, self.origins = {}, {}, {}
+        self.rod = world.rod
+        if batch is not None:
+            self.positions = gpu.empty((frames, world.n, 3))
+        assets = world.model.assets or dict.fromkeys(world.model.shell_names, "fem")
+        for name, kind in assets.items():
+            span = world.model.sample_slice(name)
+            if kind == "fem":
+                self.samples[name] = self.positions[:, span]
+                continue
+            if kind not in self.sources:
+                if kind == "rod":
+                    source = world.rod.nodes
+                    origin = gpu.empty((len(source), 3))
+                    world.rod.record(world.rod.initial, origin)
+                elif kind == "mpm":
+                    source, origin = world.mpm.x, world.mpm.initial_x
+                else:
+                    flow = world.flow
+                    source = flow.x
+                    origin = flow.initial[0] if flow.initial_flow is None else flow.initial_flow[0]
+                target = gpu.empty((frames, len(source), 3))
+                self.sources[kind] = source, target
+                self.origins[kind] = target[0], origin
+                if batch is None:
+                    self.positions = target
+            self.samples[name] = self.sources[kind][1][:, span]
         self.poses = gpu.empty(
             (frames, bodies, world.body_pose.shape[-1] if bodies else 7)
         )
@@ -466,10 +494,22 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
         kernels = programs().solver.run
         self.call_record = kernels.record(bool(bodies), bool(joints))
         self.call_summary = kernels.summary
+        self.record_sample = kernels.record(False, False)
 
     def _record(self, initial):
         stream = gpu.current_stream().native_handle
         joint = self.joint
+        for kind, (src, dst) in self.sources.items():
+            if kind == "rod":
+                assert self.rod is not None
+                self.rod.record(src, dst, self.run_state, initial)
+            else:
+                motion = (src.view(1, len(src), 3), dst, self.poses, self.poses,
+                          self.controls, self.controls, self.joint_states, self.joint_states,
+                          self.joint_errors, self.joint_errors, self.run_state)
+                self.record_sample(*(t.as_cute() for t in motion), initial, stream)
+        if self.integration is None:
+            return
         motion = (
             self.integration.positions, self.positions,
             self.pose if self.pose is not None else self.poses, self.poses,
@@ -479,6 +519,7 @@ class RunRecordingAlgo(StateRecord, lifetime=Lifetime.CAPTURE):
             self.run_state,
         )
         self.call_record(*(t.as_cute() for t in motion), initial, stream)
+        assert self.history is not None and self.plane is not None
         summary = (
             self.integration.integers, self.history.ids, self.history.weights,
             self.history.state, self.history.rows, self.history.control,

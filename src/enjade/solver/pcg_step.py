@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from weakref import proxy
+
+from typing_extensions import disjoint_base
 
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
 from enjade.common.state import BindingOwner
-from enjade.solver._schedule.policy import packing_work
+from enjade.solver._schedule.policy import MeshBudget, packing_work
 from enjade.solver.data import MatrixFreeWorkspace, PcgWorkspaceData
 
 if TYPE_CHECKING:
@@ -99,15 +102,112 @@ def _mesh_launch(data, nodes, concurrent_batches):
     return blocks, per_block, packed
 
 
+@dataclass(frozen=True, slots=True)
+class ResidentOperands:
+    """Bound kernel arguments. No material, assembly or scheduler handles."""
+
+    chain: tuple = (None,) * 4
+    sections: tuple = (0,) * 4
+    precision: int = 0
+    fields: tuple = (None,) * 14
+    settings: tuple = (0,) * 8
+    dt: float = 0.0
+    grid_only: bool = False
+
+
+@disjoint_base
 class PCGAlgo(BindingOwner):
-    coarse: ClothGalerkin
+    jacobi_workers = 0
+    split = 0
+
+    def _bind_operator(self, budget=None, sections=None):
+        """Compact rows may exceed one cooperative wave. Every pass is grid-stride."""
+        import numpy as np
+
+        d = self.assembly
+        sums = gpu.empty(2 * self.inner + 1, dtype=d.rhs.dtype)
+        if not hasattr(self, "workspace"):
+            self.history = None
+            self.soft_result = d.displacement.view(-1, 3) if d.is_mpm else d.soft_result
+            vectors = gpu.empty((3, len(d.solution), 3))
+            self.workspace = MatrixFreeWorkspace(
+                residual=gpu.empty_like(d.solution) if d.is_mpm else d.residual,
+                direction=vectors[0], product=vectors[1], preconditioned=vectors[2],
+                sums=sums,
+            )
+            workers = budget.workers(self.nodes)
+            if d.is_mpm:
+                self.mesh_layout = d.mpm_grid.layout
+                grid_nodes = len(d.mpm_grid.grid_ids)
+                if grid_nodes != self.nodes:
+                    workers = budget.warp_grid(self.nodes + (grid_nodes + 31) // 32)
+            else:
+                self.mesh_layout = gpu.tensor(np.array([0, d.soft, self.nodes], np.int32))
+            if sections is not None:
+                pcr = budget.warp_grid(sections[0])
+                workers = max(workers, pcr + int(bool(self.jacobi_workers)))
+                if self.jacobi_workers and pcr < budget.resident_workers(workers):
+                    self.split = pcr
+            self.blocks = budget.resident_workers(workers)
+        else:
+            self.workspace = replace(self.workspace, sums=sums)
+        self.stats = gpu.empty(2 * self.inner + 6)
+        if self.forwarding and self.history is None:
+            self.history = gpu.zeros_like(d.solution)
+            self.history_image = gpu.empty_like(self.history)
+        self._submit_solve = None
+
+    @property
+    def forwarding(self):
+        return self.residual_forwarding and self.inner > 1
+
+    def bind_resident(self, operands: ResidentOperands) -> None:
+        self._operands = operands
+        self._submit_solve = self._resident_launch(self.inner)
+
+    def _resident_launch(self, inner):
+        import cutlass
+
+        d, w = self.assembly, self.workspace
+        assert isinstance(w, MatrixFreeWorkspace)
+        op = self._operands
+        kernel = programs().solver.resident.resident(d.is_mpm, op.grid_only, d.body_dofs, op.precision)
+        forward = self.residual_forwarding and inner > 1
+        layout = self.mesh_layout
+        # Inactive operands are never dereferenced by the corresponding specialization.
+        f, i = d.solution, layout
+        counters, tolerance = self._exit or (i, cutlass.Float32(0))
+        affine = d.body_dofs == 12
+        tensors = (
+            layout, d.diagnostic, d.rows, d.metadata, d.coefficients, d.inverse, d.rhs,
+            d.solution, w.residual, w.direction, w.product, w.preconditioned, w.sums,
+            self.stats, self.history if forward else f, self.history_image if forward else f,
+            counters, None if d.is_mpm else self.soft_result, d.body_basis if affine else None,
+            d.body_direction if affine else None, *op.chain, *op.fields,
+        )
+        return gpu.BoundLaunch(
+            kernel, *(t.cute_flat if t is not None else None for t in tensors),
+            *map(cutlass.Int32, (*op.sections, self.split, *op.settings)), cutlass.Float32(op.dt),
+            cutlass.Int32(inner), cutlass.Int32(forward), cutlass.Int32(self._exit is not None),
+            tolerance, cutlass.Int32(self.blocks),
+        )
+
+    def set_inner(self, inner):
+        if inner == self.inner:
+            return
+        self.inner = inner
+        self._submit_solve = None
+        if isinstance(self.workspace, MatrixFreeWorkspace):
+            self._bind_operator()
+            self._submit_solve = self._resident_launch(inner)
+
+    coarse: ClothGalerkin | None = None
     assembly: AssemblyData[gpu.Tensor]
-    _override: Callable[[], None] | None = None
+    correction: ClothGalerkin | None = None
     _submit_solve: Callable[[], None] | None = None
     history: gpu.Tensor | None
     soft_result: gpu.Tensor
     workspace: PcgWorkspaceData[gpu.Tensor] | MatrixFreeWorkspace[gpu.Tensor]
-    geometry_n: int
     nodes: int
     cache_blocks: int
     inner: int
@@ -118,47 +218,47 @@ class PCGAlgo(BindingOwner):
         if self.inner < 1 or not callable(self.solve):
             raise RuntimeError("Invalid PCG binding")
         if isinstance(self.workspace, MatrixFreeWorkspace):
-            if self._submit_solve is None or len(self.workspace.sums) != 2 * self.inner + 1:
+            if len(self.workspace.sums) != 2 * self.inner + 1:
                 raise RuntimeError("Invalid matrix-free PCG binding")
         elif any(not hasattr(self.assembly, name) for name in
                  ("bounds", "unit_start", "unit_size", "cache_control")):
             raise RuntimeError("Missing mesh PCG partition")
 
     def __init__(
-        self, assembly, inner=0, *, residual_forwarding=True, concurrent_batches=1,
-        pcg_radius=0, pcg_neighbors=6, matrix_free=None,
+        self, assembly, inner=0, *, residual_forwarding=True, budget=None,
+        pcg_radius=0, pcg_neighbors=6, sections=None,
     ):
         data = self.assembly = assembly
         self.inner = int(inner)
         self._exit = None
         self._packed_cache = 0
         self.residual_forwarding = bool(residual_forwarding)
-        self.geometry_n = data.geometry_n
         self.nodes = data.solver_soft + (data.body_dofs // 3) * data.bodies
         if not self.nodes:
             raise ValueError("PCGAlgo requires at least one solver node")
         self.multihop = None
-        self._width = data.body_dofs
-        if data.is_mpm != (matrix_free is not None):
-            raise ValueError("PCG operator does not match the assembled system")
-        if matrix_free is not None:
-            if pcg_radius or residual_forwarding or self._width != 6:
-                raise ValueError("Matrix-free PCG requires fixed-budget block Jacobi without forwarding")
-            # Compaction changes the row numbering between frames. There is
-            # no residual history in this basis and no resident BSR partition.
-            self.history = None
-            self.soft_result = data.displacement.view(-1, 3)
-            self.workspace = MatrixFreeWorkspace(
-                residual=gpu.empty_like(data.solution),
-                direction=gpu.empty_like(data.solution),
-                product=gpu.empty_like(data.solution),
-                preconditioned=gpu.empty_like(data.solution),
-                sums=gpu.empty(2 * self.inner + 1, dtype=data.rhs.dtype),
-            )
-            self._submit_solve = matrix_free.bind_pcg(self.workspace, self.inner)
+        if budget is None:
+            budget = MeshBudget.device(gpu.device_properties(data.residual.device), 1)
+        self.preconditioners: tuple[str, ...] = ("multihop" if pcg_radius else "block_jacobi",)
+        if sections is not None:
+            n, k = sections[:2]
+            if self.nodes > n * k:
+                self.jacobi_workers = budget.parallel_jacobi(budget.warp_grid(n))
+                self.preconditioners = ("block_jacobi", "pcr")
+            else:
+                self.preconditioners = ("pcr",)
+        if data.is_mpm or sections is not None:
+            if pcg_radius or (data.is_mpm and self.assembly.body_dofs != 6):
+                raise ValueError("Unsupported compact PCG configuration")
+            if not data.is_mpm:
+                # A single partition skips BSR balancing. Section products
+                # consume rows directly without cooperative PCG caches.
+                data.bounds = gpu.zeros(2, dtype=gpu.int32)
+                data.partition_prefix = data.bounds
+            self._bind_operator(budget, sections)
             return
 
-        self.blocks, self.cache_blocks, packed = _mesh_launch(data, self.nodes, concurrent_batches)
+        self.blocks, self.cache_blocks, packed = _mesh_launch(data, self.nodes, budget.concurrent)
         if not pcg_radius:
             self._packed_cache = packed
         self.soft_result = data.soft_result
@@ -172,19 +272,21 @@ class PCGAlgo(BindingOwner):
         if pcg_radius:
             from enjade.solver.multihop_step import Multihop
 
-            self.multihop = Multihop(self, pcg_radius, pcg_neighbors)
+            self.multihop = Multihop(self, pcg_radius, pcg_neighbors, budget)
 
-    @property
-    def solve(self) -> Callable[[], None]:
-        # Resolve the default method on access. Storing it on the owner
-        # itself keeps the full matrix alive until cyclic collection.
-        return self._solve if self._override is None else self._override
-
-    @solve.setter
-    def solve(self, method):
-        self._override = None if method == self._solve else method
+    def solve(self):
+        # Galerkin changes the RHS once per sweep. Per-iteration applications
+        # stay inside the selected device kernel, including the PCR branch.
+        if self.correction is not None:
+            self.correction.prepare()
+        if self.multihop is not None:
+            self.multihop.build()
+        self._solve()
+        if self.correction is not None:
+            self.correction.publish()
 
     def _prepare_mesh(self):
+        assert isinstance(self.workspace, PcgWorkspaceData)
         data = self.assembly
         data.bounds = gpu.empty(self.blocks + 1, dtype=gpu.int32)
         # Assembly publishes the balanced bounds before PCG writes exchange.
@@ -207,12 +309,14 @@ class PCGAlgo(BindingOwner):
     def configure_exit(self, rtol, counters):
         import cutlass
 
-        if self.history is None:
-            raise ValueError("Matrix-free PCG requires a fixed budget")
         self._exit = counters, cutlass.Float32(rtol * rtol)
         self._submit_solve = None
 
     def _solve(self):
+        if isinstance(self.workspace, MatrixFreeWorkspace):
+            assert self._submit_solve is not None
+            self._submit_solve()
+            return
         if self._submit_solve is None:
             kernels = programs().solver.pcg
             sms = gpu.device_properties(self.workspace.residual.device).multi_processor_count
@@ -222,23 +326,22 @@ class PCGAlgo(BindingOwner):
                 slots = self.multihop.cache_slots(self.blocks, sms)
                 hop = (kernels.multihop if self._exit is None else
                        kernels.adaptive_hop_large if large else kernels.adaptive_hop)
-                kernel = hop(self._width, slots, self.multihop.width)
+                kernel = hop(self.assembly.body_dofs, slots, self.multihop.width)
             elif self._packed_cache:
                 packed = kernels.adaptive_packed if self._exit is not None else kernels.packed
-                kernel = packed(self._width, self.blocks)
+                kernel = packed(self.assembly.body_dofs, self.blocks)
             else:
                 solve = (kernels.pcg if self._exit is None else
                          kernels.adaptive_large if large else kernels.adaptive)
-                kernel = solve(self._width)
+                kernel = solve(self.assembly.body_dofs)
             owner = proxy(self)
             self._submit_solve = gpu.BoundLaunch.from_arguments(kernel, lambda: owner._solve_arguments())
-        if self.multihop is not None:
-            self.multihop.build()
         self._submit_solve()
 
     def _solve_arguments(self):
-        basis = self.assembly.body_basis if self._width == 12 else None
-        direction = self.assembly.body_direction if self._width == 12 else None
+        assert isinstance(self.workspace, PcgWorkspaceData) and self.history is not None
+        basis = self.assembly.body_basis if self.assembly.body_dofs == 12 else None
+        direction = self.assembly.body_direction if self.assembly.body_dofs == 12 else None
         args: tuple = (
             self.assembly.bounds.as_cute(0),
             self.assembly.rhs.as_cute(0),

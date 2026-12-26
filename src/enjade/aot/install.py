@@ -12,8 +12,6 @@ else:
 
 ARTIFACT_ABI = 5
 
-RUNTIME_LIBRARIES = ()
-
 
 def artifact_path(directory, entry):
     """Resolve and verify one manifest-owned native file for install or loading."""
@@ -61,11 +59,6 @@ def install(source, target):
         raise RuntimeError(
             "Incomplete or duplicate CuTe variants; run the full build"
         )
-    runtime = compiled["runtime_libraries"]
-    if {e["file"] for e in runtime} != set(RUNTIME_LIBRARIES) or len(runtime) != len(
-        RUNTIME_LIBRARIES
-    ):
-        raise RuntimeError("Incomplete CuTe runtime libraries")
     try:
         bindings = compiled["bindings"]
     except KeyError:
@@ -77,7 +70,7 @@ def install(source, target):
     with type_stub.open() as declarations:
         if declarations.readline() != expected_stub:
             raise RuntimeError("Native type declarations are stale; run the full build")
-    artifact_entries = [*compiled["kernels"].values(), *runtime, bindings]
+    artifact_entries = [*compiled["kernels"].values(), bindings]
     native_entries = manifests["pcg_artifacts"]["kernels"].values()
     files = {}
     for kind, entries in (("artifacts", artifact_entries), ("pcg_artifacts", native_entries)):

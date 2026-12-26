@@ -2,9 +2,8 @@
 """Native assembly preparation kernels."""
 import cutlass
 from cutlass import cute
-from cutlass.runtime import make_fake_stream
 import cuda.bindings.driver as cuda
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import descriptor_arguments, kernel_exports, linear_kernel, variants
 from enjade.common.math import cross, determinant, dot, sym_index
 from enjade.common.views import local_arrays, view
 from enjade.common.fields import Field
@@ -54,7 +53,6 @@ def _plane_table(plane_input: cute.Tensor, settings: cute.Tensor, scalars: cute.
                 counts[world] = 0
 
 
-
 @cute.kernel
 def _plane_count(status: cute.Tensor, counts: cute.Tensor):
     assert status is not None
@@ -93,7 +91,6 @@ def prior_membrane_metric(I, F, e, w, metric):
     metric[0] = dot(p0, p0)
     metric[1] = dot(p0, p1)
     metric[2] = dot(p1, p1)
-
 
 
 @cute.jit
@@ -140,14 +137,12 @@ def prior_bending_angle(I, F, e, w, theta, valid, accepted=None):
         theta[0] = cute.math.atan2(sn, cs)
 
 
-
 @cute.jit
 def checked_float(error, value):
     encoded = cutlass.Float32(value)
     if not cute.math.isfinite(encoded):
         cute.arch.atomic_max(error.iterator, cutlass.Int32(1))
     return encoded
-
 
 
 @cute.kernel
@@ -428,44 +423,25 @@ def _plastic(integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor
                 plastic_metric(3, integers, scalars, positions, elements, row, original, strain, fraction, alpha, yield_stress, hardening, along, across)
 
 
-@variants(())
-@cute.jit
-def plastic(integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor,
-            elements: cute.Tensor, angles: cute.Tensor, scales: cute.Tensor,
-            status: cute.Tensor, alpha: cute.Tensor, yield_stress: cutlass.Float32, hardening: cutlass.Float32,
-             strain: cutlass.Float32, angle: cutlass.Float32,
-             along: cutlass.Float32, across: cutlass.Float32, decay: cutlass.Float32,
-            rate: cutlass.Float32, stream: cuda.CUstream):
-    count = cute.size(elements, mode=[0])
-    if count > 0:
-        _plastic(integers, scalars, positions, elements, angles, scales, status,
-                 alpha, yield_stress, hardening, strain, angle, along, across, decay, rate).launch(grid=(cute.ceil_div(count, 128), 1, 1),
-                                             block=(128, 1, 1), stream=stream)
+plastic = linear_kernel(_plastic, "elements")
+
+
+_LAYOUTS = {
+    plane_table: ((cutlass.Float32, 3), (cutlass.Float32, 2), (cutlass.Float32, 2),
+                  (cutlass.Float32, 3), (cutlass.Float32, 3), (cutlass.Int32, 1), cutlass.Int32),
+    plane_count: ((cutlass.Int32, 2), (cutlass.Int32, 1)),
+    prior: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Int32, 1),
+            (cutlass.Float32, 3), (cutlass.Float32, 3), (cutlass.Float32, 2),
+            (cutlass.Float32, 1)),
+    plastic: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 3),
+              (cutlass.Uint32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1),
+              (cutlass.Int32, 2), (cutlass.Float32, 1), *(cutlass.Float32,) * 8),
+}
 
 
 def aot_exports():
-    for function in (plane_table, plane_count, prior, plastic):
-        yield function, (), "assembly_local_" + function.__name__
+    return kernel_exports("assembly_local", *_LAYOUTS)
 
 
 def aot_arguments(function, choices):
-    layouts = {
-        plastic: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 3),
-                  (cutlass.Uint32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1),
-                  (cutlass.Int32, 2), (cutlass.Float32, 1)),
-        plane_table: ((cutlass.Float32, 3), (cutlass.Float32, 2), (cutlass.Float32, 2),
-                      (cutlass.Float32, 3), (cutlass.Float32, 3), (cutlass.Int32, 1)),
-        plane_count: ((cutlass.Int32, 2), (cutlass.Int32, 1)),
-        prior: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Int32, 1),
-                (cutlass.Float32, 3), (cutlass.Float32, 3), (cutlass.Float32, 2),
-                (cutlass.Float32, 1)),
-    }
-    tensors = tuple(cute.runtime.make_fake_tensor(
-        dtype, tuple(cute.sym_int32() for _ in range(rank)),
-        (*[cute.sym_int64() for _ in range(rank - 1)], 1),
-    ) for dtype, rank in layouts[function])
-    if function is plastic:
-        return (*tensors, *(cutlass.Float32(0) for _ in range(8)), make_fake_stream())
-    if function is plane_table:
-        return (*tensors, cutlass.Int32(0), make_fake_stream())
-    return (*tensors, make_fake_stream())
+    return descriptor_arguments(choices, _LAYOUTS[function])

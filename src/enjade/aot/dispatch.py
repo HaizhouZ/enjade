@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -24,45 +23,6 @@ def _native_build():
 def artifact_directory(kind="artifacts"):
     build = _native_build()
     return build / kind if build is not None else Path(__file__).with_name(kind)
-
-
-def native_fields(*groups):
-    """Expand consecutive same-type fields in native declaration order."""
-    return [(name, dtype) for dtype, names in groups for name in names.split()]
-
-
-def native_pointers(*buffers):
-    """Borrow tensor addresses in ABI order. Callers retain the underlying buffers."""
-    return tuple(None if buf is None else buf.data_ptr() for buf in buffers)
-
-
-def _cuda_status(code, function, args):
-    if code:
-        from enjade.common.runtime import raise_cuda_error
-
-        raise_cuda_error(function.__name__, code)
-    return code
-
-
-def cuda_entry(function, *arguments):
-    """Bind an entry returning cudaError_t. Size queries and destructors are separate."""
-    function.argtypes = arguments
-    function.restype = ctypes.c_int
-    function.errcheck = _cuda_status
-    return function
-
-
-def solver_library(name, **entries):
-    """Load one CMake solver module from the same build as the AOT artifacts."""
-    build = _native_build()
-    if build is None:
-        path = Path(__file__).resolve().parents[1] / "solver" / f"_{name}.so"
-    else:
-        path = build / f"{name}.so"
-    lib = ctypes.CDLL(str(path))
-    for symbol, arguments in entries.items():
-        cuda_entry(getattr(lib, symbol), *arguments)
-    return lib
 
 
 @lru_cache(maxsize=1)

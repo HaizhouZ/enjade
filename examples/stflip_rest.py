@@ -1,12 +1,12 @@
 """Measure long-time drift on the Franka pour and in its fixed receiver."""
 
 import argparse
-import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
+from stflip_suite import aot_hashes
 from stflip_compare import pour
 
 from enjade.model.trajectory import KinematicJointTrajectory
@@ -50,18 +50,13 @@ def run(dest, hz, mode, seconds, pcg, slip=None):
     f = STFLIP(p, np.zeros_like(p), cfg, simulation=sim, controller=controller)
     np.save(dest / "controls.npy", keys)
     np.save(dest / "initial.npy", p)
-    root = Path(__file__).resolve().parents[1] / "build/native"
-    aot = {
-        str(z.relative_to(root)): hashlib.sha256(z.read_bytes()).hexdigest()
-        for z in [root / "stflip.so", *root.glob("*/manifest.json")]
-    }
     meta.update(
         settings=asdict(cfg),
         mode=mode,
         frames=steps,
         particles=len(p),
         initial_liquid_ml=len(p) * 0.027,
-        aot=aot,
+        aot=aot_hashes(),
     )
     (dest / "run.json").write_text(json.dumps(meta, indent=2))
     rows = []

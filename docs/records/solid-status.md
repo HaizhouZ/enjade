@@ -35,7 +35,7 @@ solid151，mimserver GPU 3。[使用说明](../material-usage.md#one-solid-syste
 
 ## 界面力 CUDA 与逐步载荷
 
-solid149，mimserver GPU 3。[逐步记录与复跑差异](../../results/solid-1224/forces/carton-steps.json)和[前一版 CPU 复测](../../results/solid-1224/forces/ref/carton-steps.json)分别保存。下表只使用 solid149 的同版本数据。复用三层盒不可逆脱胶、绳索和黏土的同一工况，保持求解预算和材料参数。内置双线性界面用 FP64 计算面角力，按固定顺序汇入顶点，写回单精度力。切割重建时重新绑定。CPU 仍负责拓扑迁移、可写历史和同步。可用 `layer.step(system, backend="cpu")` 对照。自定义损伤律继续用 NumPy。
+solid149，mimserver GPU 3。[逐步记录与复跑差异](../../results/solid-1224/forces/carton-steps.json)和[前一版 CPU 复测](../../results/solid-1224/forces/ref/carton-steps.json)分别保存。下表只使用 solid149 的同版本数据。复用三层盒不可逆脱胶、绳索和黏土的同一工况，保持求解预算和材料参数。内置双线性界面用 FP64 计算面角力，按固定顺序汇入顶点，写回单精度力。切割重建时重新绑定。该版本由 CPU 负责拓扑迁移、可写历史和同步。下表中的 CPU 界面力后端仅用于当时的对照实验，当前版本已移除该后端和 Python 损伤回调。
 
 0.5 ms，依次跑 CPU/CUDA、CUDA/CPU、CPU/CUDA 各一组。每次 480 步，包含初次分配和重绑定，计时从调用 `layer.step` 到返回，含同步、绳索和混合求解。夹具设置、切割事件本身和逐步读取接触在计时外。三轮各自步时中位数再取中位数，5.836 → 4.931 ms，减少 15.5%。全部步时均值 5.752 → 4.838 ms。该结果只覆盖此混合场景。远端[189 项相关回归](../../results/solid-1224/forces/solid149-qa.log)和[12 项界面显存检查](../../results/solid-1224/forces/solid149-san.log)通过。
 
@@ -338,7 +338,7 @@ compute-sanitizer --tool memcheck --report-api-errors all --error-exitcode 99 "$
 
 改动后左块每条接触的力、法向、刚度与权重均逐项相等。瞬间不跳动并不意味着后续轨迹完全相同。整套线性系统仍有有限次 PCG 迭代，两边网格也不同。时间包含 CPU 端的特征匹配，事件重建开销仍高。
 
-[共享迁移代码](../../src/enjade/contact/remap.py)和 [CUDA 实现](../../src/enjade/contact/remap.cu)只复制有效接触，使用 MeshBudget 的响应宽度。FEM 按拓扑匹配唯一、未移动的原始几何特征。MPM 重建时按求解网格前缀变化量直接平移接触编号。开口后按移动掩码筛除需要重新检测的行。Cosserat 绳束重建时保留未切绳索和独立材料的匹配接触。切到的绳索重建表面并重新搜索。见[状态传递约定](../contracts/mpm-fem-contact.md#contact-state-across-a-topology-event)。
+[共享迁移代码](../../src/enjade/contact/remap.py)和 [CuTe 实现](../../src/enjade/contact/remap_kernels.py)只复制有效接触，使用 MeshBudget 的响应宽度。FEM 按拓扑匹配唯一、未移动的原始几何特征。MPM 重建时按求解网格前缀变化量直接平移接触编号。开口后按移动掩码筛除需要重新检测的行。Cosserat 绳束重建时保留未切绳索和独立材料的匹配接触。切到的绳索重建表面并重新搜索。见[状态传递约定](../contracts/mpm-fem-contact.md#contact-state-across-a-topology-event)。
 
 [原 MPM 回归失败](../../results/solid-1224/remote/history73-before.log)中，扩容后 144 条接触全部丢失。新测试核对所有 144 条接触及原始几何编号、空闲槽和另一个世界的绑定。[原绳束测试](../../results/solid-1224/remote/rod77-before.log)中，未切绳索丢失 8 条支撑接触，新版保留 8 条。[非均匀质量测试](../../tests/test_fracture.py)同时切两个不同质量和速度的四面体，第三个未被切到。逐块检查质量、一阶矩、线动量与角动量。
 

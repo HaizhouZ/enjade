@@ -4,7 +4,7 @@ from typing import Optional
 import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
-from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, tensor_arguments, variants, worker_kernel
 from enjade.common.fields import Field
 
 from enjade.assembly.bsr.runtime import (
@@ -15,87 +15,85 @@ from enjade.common.math import determinant as determinant3, nextafter, sym_index
 
 
 @cute.kernel
-def _embedding(continuous: cutlass.Constexpr, samples: cute.Tensor, ids: cute.Tensor, weights: cute.Tensor, status: cute.Tensor, mpm_nodes: cutlass.Int32, mpm_spacing: cutlass.Float32):
-    _block = cute.arch.block_idx()[0]
-    for _lane in range(cute.arch.thread_idx()[0], 128, cute.arch.block_dim()[0]):
-        sample = _block * 128 + _lane
-        if sample < cute.size(samples, mode=[0]):
-            base = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Int32)
-            frac = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
-            axis = cutlass.Int32(0)
-            distance = cutlass.Float32(1)
-            valid = cutlass.Boolean(True)
-            for k in cutlass.range_constexpr(3):
-                base[k] = cutlass.Int32(
-                    cute.math.floor(
-                        samples[sample, k] / mpm_spacing
-                    )
-                )
-                frac[k] = (
+def _embedding(continuous: cutlass.Constexpr, samples: cute.Tensor, ids: cute.Tensor, weights: cute.Tensor, status: cute.Tensor, mpm_nodes: cutlass.Int32, mpm_spacing: cutlass.Float32, workers: cutlass.Int32):
+    first = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    for sample in range(first, cute.size(samples, mode=[0]), cute.arch.grid_dim()[0] * 128):
+        base = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Int32)
+        frac = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
+        axis = cutlass.Int32(0)
+        distance = cutlass.Float32(1)
+        valid = cutlass.Boolean(True)
+        for k in cutlass.range_constexpr(3):
+            base[k] = cutlass.Int32(
+                cute.math.floor(
                     samples[sample, k] / mpm_spacing
-                    - base[k]
                 )
-                gap = min(frac[k], 1 - frac[k])
-                if gap < distance:
-                    axis = k
-                    distance = gap
-                valid = (
-                    valid
-                    & (base[k] >= 0)
-                    & (base[k] + 1 < mpm_nodes)
-                )
-            if not valid:
-                cute.arch.atomic_or(status.iterator, cutlass.Int32(32))
-            if cutlass.const_expr(continuous):
-                # Freudenthal interpolation uses four nodes as before. Sorting
-                # only the fractional coordinates keeps the interpolant C0 on
-                # both simplex and cell boundaries, including equal fractions.
-                strides = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Int32)
-                strides[0], strides[1], strides[2] = mpm_nodes * mpm_nodes, mpm_nodes, 1
-                for i in cutlass.range_constexpr(3):
-                    a = i % 2
-                    b = a + 1
-                    if frac[a] < frac[b]:
-                        frac[a], frac[b] = frac[b], frac[a]
-                        strides[a], strides[b] = strides[b], strides[a]
-                node = (base[0] * mpm_nodes + base[1]) * mpm_nodes + base[2]
-                previous = cutlass.Float32(1)
-                for corner in cutlass.range_constexpr(4):
-                    current = cutlass.Float32(0)
-                    if cutlass.const_expr(corner < 3):
-                        current = frac[corner]
-                    ids[sample, corner] = node if valid else 0
-                    weights[sample, corner] = previous - current if valid else 0.0
-                    previous = current
-                    if cutlass.const_expr(corner < 3):
-                        node += strides[corner]
-            else:
-                for corner in cutlass.range_constexpr(4):
-                    node = cutlass.Int32(0)
-                    weight = cutlass.Float32(1)
-                    tangent = cutlass.Int32(0)
-                    for k in cutlass.range_constexpr(3):
-                        bit = cutlass.Int32(0)
-                        if k == axis:
-                            bit = cutlass.Int32(frac[k] > 0.5)
-                        else:
-                            bit = corner // 2 if tangent == 0 else corner % 2
-                            weight *= (1 - frac[k] if bit == 0 else frac[k])
-                            tangent += 1
-                        node = node * mpm_nodes + base[k] + bit
-                    ids[sample, corner] = (node if valid else 0)
-                    weights[sample, corner] = weight if valid else 0.0
+            )
+            frac[k] = (
+                samples[sample, k] / mpm_spacing
+                - base[k]
+            )
+            gap = min(frac[k], 1 - frac[k])
+            if gap < distance:
+                axis = k
+                distance = gap
+            valid = (
+                valid
+                & (base[k] >= 0)
+                & (base[k] + 1 < mpm_nodes)
+            )
+        if not valid:
+            cute.arch.atomic_or(status.iterator, cutlass.Int32(32))
+        if cutlass.const_expr(continuous):
+            # Freudenthal interpolation uses four nodes as before. Sorting
+            # only the fractional coordinates keeps the interpolant C0 on
+            # both simplex and cell boundaries, including equal fractions.
+            strides = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Int32)
+            strides[0], strides[1], strides[2] = mpm_nodes * mpm_nodes, mpm_nodes, 1
+            for i in cutlass.range_constexpr(3):
+                a = i % 2
+                b = a + 1
+                if frac[a] < frac[b]:
+                    frac[a], frac[b] = frac[b], frac[a]
+                    strides[a], strides[b] = strides[b], strides[a]
+            node = (base[0] * mpm_nodes + base[1]) * mpm_nodes + base[2]
+            previous = cutlass.Float32(1)
+            for corner in cutlass.range_constexpr(4):
+                current = cutlass.Float32(0)
+                if cutlass.const_expr(corner < 3):
+                    current = frac[corner]
+                ids[sample, corner] = node if valid else 0
+                weights[sample, corner] = previous - current if valid else 0.0
+                previous = current
+                if cutlass.const_expr(corner < 3):
+                    node += strides[corner]
+        else:
+            for corner in cutlass.range_constexpr(4):
+                node = cutlass.Int32(0)
+                weight = cutlass.Float32(1)
+                tangent = cutlass.Int32(0)
+                for k in cutlass.range_constexpr(3):
+                    bit = cutlass.Int32(0)
+                    if k == axis:
+                        bit = cutlass.Int32(frac[k] > 0.5)
+                    else:
+                        bit = corner // 2 if tangent == 0 else corner % 2
+                        weight *= (1 - frac[k] if bit == 0 else frac[k])
+                        tangent += 1
+                    node = node * mpm_nodes + base[k] + bit
+                ids[sample, corner] = (node if valid else 0)
+                weights[sample, corner] = weight if valid else 0.0
 
 
 @cute.kernel
-def _update_particles(plastic: cutlass.Constexpr, x: cute.Tensor, v: cute.Tensor, F: cute.Tensor, G: cute.Tensor, volume: cute.Tensor, mass: cute.Tensor, parameters: cute.Tensor, young: cutlass.Float64, poisson: cutlass.Float64, density: cutlass.Float64, angle: cutlass.Float64, status: cute.Tensor, plastic_volume: Optional[cute.Tensor], determinant: cute.Tensor, report: cutlass.Boolean, mpm_nodes: cutlass.Int32, mpm_spacing: cutlass.Float64):
+def _update_particles(plastic: cutlass.Constexpr, x: cute.Tensor, v: cute.Tensor, F: cute.Tensor, G: cute.Tensor, volume: cute.Tensor, mass: cute.Tensor, parameters: cute.Tensor, young: cutlass.Float64, poisson: cutlass.Float64, density: cutlass.Float64, angle: cutlass.Float64, status: cute.Tensor, labels: cute.Tensor, plastic_volume: Optional[cute.Tensor], determinant: cute.Tensor, report: cutlass.Boolean, mpm_nodes: cutlass.Int32, mpm_spacing: cutlass.Float64, workers: cutlass.Int32):
     n = cute.size(x, mode=[0])
     h = mpm_spacing
     nn = mpm_nodes
     block = cute.arch.block_idx()[0]
-    index = block * 128 + cute.arch.thread_idx()[0]
-    if index < n:
+    for index in range(block * 128 + cute.arch.thread_idx()[0], n, cute.arch.grid_dim()[0] * 128):
         valid = cutlass.Boolean(True)
+        cell = cutlass.Int32(0)
         f = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
         for k in cutlass.range_constexpr(3):
             coordinate = cutlass.Float32(x[index, k])
@@ -108,6 +106,8 @@ def _update_particles(plastic: cutlass.Constexpr, x: cute.Tensor, v: cute.Tensor
                 valid = (
                     valid and coordinate >= cutlass.Float32(cutlass.Float64(0.5) * h) and coordinate <= upper
                 )
+                if valid:
+                    cell = cell * (nn - 1) + cutlass.Int32(coordinate / cutlass.Float32(h) - 0.5)
             for j in cutlass.range_constexpr(3):
                 if report:
                     f[k, j] = cutlass.Float32(F[index, 3 * k + j])
@@ -128,6 +128,15 @@ def _update_particles(plastic: cutlass.Constexpr, x: cute.Tensor, v: cute.Tensor
                 parameters[3] = cutlass.Float32(density * h * h * h / 8)
                 sine = cute.math.sin(angle * cutlass.Float64(3.141592653589793 / 180))
                 parameters[2] = cutlass.Float32(cute.math.sqrt(cutlass.Float64(2 / 3)) * 2 * sine / (3 - sine))
+            # Count distinct transfer bins across all material spans in
+            # the validation pass. The bitmap is discarded before stepping.
+            if valid:
+                field = labels[min(index, cute.size(labels, mode=[0]) - 1)]
+                cell += field * (nn - 1) * (nn - 1) * (nn - 1)
+                bit = cutlass.Int32(1) << (cell % 32)
+                old = cute.arch.atomic_or(status.iterator + 2 + cell // 32, bit)
+                if (old & bit) == 0:
+                    cute.arch.atomic_add(status.iterator + 1, cutlass.Int32(1))
             particle_volume = cutlass.Float32(volume[index])
             valid = valid and cute.math.isfinite(particle_volume) and particle_volume > 0
             mass[index] = particle_volume * cutlass.Float32(density)
@@ -141,7 +150,7 @@ def _update_particles(plastic: cutlass.Constexpr, x: cute.Tensor, v: cute.Tensor
 def embedding(*args):
     a = embedding.arguments(*args)
     if cute.size(a.samples, mode=[0]) > 0:
-        _embedding(*args[:-1]).launch(grid=(cute.ceil_div(cute.size(a.samples, mode=[0]), 128), 1, 1), block=(128, 1, 1), stream=a.stream)
+        _embedding(*args[:-1]).launch(grid=(a.workers, 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
 @variants((False,), (True,))
@@ -150,24 +159,17 @@ def embedding(*args):
 def update_particles(*args):
     a = update_particles.arguments(*args)
     if cute.size(a.x, mode=[0]) > 0:
-        _update_particles(*args[:-1]).launch(grid=(cute.ceil_div(cute.size(a.x, mode=[0]), 128), 1, 1), block=(128, 1, 1), stream=a.stream)
+        _update_particles(*args[:-1]).launch(grid=(a.workers, 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
 @cute.kernel
-def _particle_radii(volume: cute.Tensor, radius: cute.Tensor, ratio: cutlass.Float32):
+def _particle_radii(volume: cute.Tensor, radius: cute.Tensor, ratio: cutlass.Float32, workers: cutlass.Int32):
     p = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
-    if p < cute.size(volume, mode=[0]):
+    for p in range(p, cute.size(volume, mode=[0]), cute.arch.grid_dim()[0] * 128):
         radius[p] = ratio * cute.math.pow(cutlass.Float32(volume[p]), 1.0 / 3.0)
 
 
-@variants(())
-@kernel_launcher(_particle_radii)
-@cute.jit
-def particle_radii(*args):
-    a = particle_radii.arguments(*args)
-    count = cute.size(a.volume, mode=[0])
-    _particle_radii(*args[:-1]).launch(
-        grid=(cute.ceil_div(count, 128), 1, 1), block=(128, 1, 1), stream=a.stream)
+particle_radii = worker_kernel(_particle_radii, 128)
 
 
 @cute.jit
@@ -196,11 +198,10 @@ def grid_status(*args):
 
 
 @cute.kernel
-def _grid_lift(displacement: cute.Tensor, layout: cute.Tensor, solution: cute.Tensor, grid_ids: cute.Tensor, mapped: cute.Tensor, weights: cute.Tensor, world_displacement: cute.Tensor):
+def _grid_lift(displacement: cute.Tensor, layout: cute.Tensor, solution: cute.Tensor, grid_ids: cute.Tensor, mapped: cute.Tensor, weights: cute.Tensor, world_displacement: cute.Tensor, workers: cutlass.Int32):
     count = cute.size(displacement, mode=[0])
     block = cute.arch.block_idx()[0]
-    index = block * 128 + cute.arch.thread_idx()[0]
-    if index < count:
+    for index in range(block * 128 + cute.arch.thread_idx()[0], count, cute.arch.grid_dim()[0] * 128):
         for k in cutlass.range_constexpr(3):
             value = cutlass.Float32(0)
             if index < cutlass.Int32(layout[0]):
@@ -236,11 +237,11 @@ def grid_lift(*args):
     a = grid_lift.arguments(*args)
     count = cute.size(a.displacement, mode=[0])
     if count > 0:
-        _grid_lift(*args[:-1]).launch(grid=(cute.ceil_div(count, 128), 1, 1), block=(128, 1, 1), stream=a.stream)
+        _grid_lift(*args[:-1]).launch(grid=(a.workers, 1, 1), block=(128, 1, 1), stream=a.stream)
 
 
 @cute.kernel
-def _contact(trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor, history_rows: cute.Tensor, contact_inputs: cute.Tensor, coefficients: cute.Tensor, diagnostic: cute.Tensor, inverse: cute.Tensor, metadata: cute.Tensor, rhs: cute.Tensor, rows: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, mapped: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, ids: cute.Tensor, weights: cute.Tensor, status: cute.Tensor, analytic: cutlass.Boolean, solver_soft: cutlass.Int32):
+def _contact(trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor, history_rows: cute.Tensor, contact_inputs: cute.Tensor, coefficients: cute.Tensor, diagnostic: cute.Tensor, inverse: cute.Tensor, metadata: cute.Tensor, rhs: cute.Tensor, rows: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, mapped: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, ids: cute.Tensor, weights: cute.Tensor, status: cute.Tensor, analytic: cutlass.Boolean, solver_soft: cutlass.Int32, workers: cutlass.Int32):
     smem = SmemAllocator()
     block = cute.arch.block_idx()[0]
     thread = cute.arch.thread_idx()[0]
@@ -259,7 +260,7 @@ def _contact(trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor
                 control[0, 1],
                 cute.size(contact_inputs, mode=[1]),
             ),
-             128,
+            cute.arch.grid_dim()[0],
         ):
             slot = cutlass.Int32(history_rows[0, item])
             if slot >= 0:
@@ -436,7 +437,7 @@ def _contact(trial: cute.Tensor, control: cute.Tensor, history_data: cute.Tensor
 @cute.jit
 def contact(*args):
     a = contact.arguments(*args)
-    _contact(*args[:-1]).launch(grid=(128, 1, 1), block=(32, 1, 1), smem=1024, stream=a.stream)
+    _contact(*args[:-1]).launch(grid=(a.workers, 1, 1), block=(32, 1, 1), smem=1024, stream=a.stream)
 
 
 @cute.jit
@@ -532,15 +533,20 @@ def _numeric(
     body_mode: cute.Tensor, body_ranges: cute.Tensor, body_inverse: cute.Tensor, mass_matrix: cute.Tensor, body_partial: cute.Tensor,
     trial: cute.Tensor, joint_offsets: cute.Tensor, joint_entries: cute.Tensor, joint_ids: cute.Tensor, joint_partial: cute.Tensor, joint_cross: cute.Tensor,
     factors: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, pairs: cute.Tensor, contributions: cute.Tensor, sources: cute.Tensor,
-    ids: cute.Tensor, status: cute.Tensor, analytic: cutlass.Boolean, solver_soft: cutlass.Int32, tri_count: cutlass.Int32,
-):
-    block = cute.arch.block_idx()[0]
-    thread = cute.arch.thread_idx()[0]
-    peers = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32), cute.make_layout(cute.size(body_mode, mode=[0])))
-    for row in range(block, cutlass.Int32(layout[2]), cute.arch.grid_dim()[0]):
-        for at in range(thread, cute.size(body_mode, mode=[0]),  64):
+    ids: cute.Tensor, status: cute.Tensor, analytic: cutlass.Boolean, solver_soft: cutlass.Int32, tri_count: cutlass.Int32, workers: cutlass.Int32):
+    # All rows read the same rigid peer mask. Publish it once per CTA.
+    tid = cute.arch.thread_idx()[0]
+    bodies = cute.size(body_mode, mode=[0])
+    peers = cute.make_tensor(cute.arch.get_dyn_smem(cutlass.Int32), cute.make_layout(bodies))
+    if bodies > 0:
+        for at in range(tid, bodies, 128):
             peers[at] = peers.element_type(1)
         cute.arch.sync_threads()
+    # Each contact contributes up to 16 lifted endpoints. Longer rows
+    # traverse the remaining columns in the same half warp.
+    thread = tid % 16
+    first = 8 * cute.arch.block_idx()[0] + tid // 16
+    for row in range(first, cutlass.Int32(layout[2]), 8 * cute.arch.grid_dim()[0]):
         if cutlass.Int32(status[0]) != 0 and row == 0 and thread == 0:
             cute.arch.atomic_or(diagnostic.iterator, cutlass.Int32(1))
         if (
@@ -552,7 +558,7 @@ def _numeric(
             for at in range(
                 cutlass.Int32(rows[4 * row]) + thread,
                 cutlass.Int32(rows[4 * row + 1]),
-                 64,
+                16,
             ):
                 column = cutlass.Int32(metadata[at, 0])
                 if column >= row:
@@ -569,7 +575,6 @@ def _numeric(
                     inverse[3 * row + thread, b] = body_inverse[
                         body, 3 * part + thread, b, 0
                     ]
-        cute.arch.sync_threads()
 
 
 @variants(())
@@ -578,17 +583,14 @@ def _numeric(
 def numeric(*args):
     a = numeric.arguments(*args)
     shared = cute.ceil_div(cute.size(a.body_mode, mode=[0]) * 4, 16) * 16
-    _numeric(*args[:-1]).launch(grid=(768, 1, 1), block=(64, 1, 1), smem=shared, stream=a.stream)
-
-
+    _numeric(*args[:-1]).launch(grid=(a.workers, 1, 1), block=(128, 1, 1), smem=shared, stream=a.stream)
 
 
 @cute.kernel
-def _bulk_diagonal(forces: cute.Tensor, factors: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, scalars: cute.Tensor, incidence: cute.Tensor, material_offsets: cute.Tensor, ids: cute.Tensor, diagonal: cute.Tensor, diagnostic: cute.Tensor, mpm_dt: cutlass.Float32, tri_count: cutlass.Int32):
+def _bulk_diagonal(forces: cute.Tensor, factors: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, scalars: cute.Tensor, incidence: cute.Tensor, material_offsets: cute.Tensor, ids: cute.Tensor, diagonal: cute.Tensor, diagnostic: cute.Tensor, mpm_dt: cutlass.Float32, tri_count: cutlass.Int32, workers: cutlass.Int32):
     # The grid prefix is matrix-free. Only FEM rows need these factors.
     lane = cute.arch.block_idx()[0] * cute.arch.block_dim()[0] + cute.arch.thread_idx()[0]
-    row = cutlass.Int32(layout[0]) + lane
-    if row < cutlass.Int32(layout[1]):
+    for row in range(cutlass.Int32(layout[0]) + lane, cutlass.Int32(layout[1]), cute.arch.grid_dim()[0] * 64):
         vertex = geometry_row(layout, grid_ids, ids, row)
         h = cute.make_rmem_tensor(cute.make_ordered_layout((3, 3), order=(1, 0)), cutlass.Float32)
         force = cute.make_rmem_tensor(cute.make_layout((3,)), cutlass.Float32)
@@ -612,8 +614,7 @@ def _bulk_diagonal(forces: cute.Tensor, factors: cute.Tensor, inverse: cute.Tens
 @cute.jit
 def bulk_diagonal(*args):
     a = bulk_diagonal.arguments(*args)
-    count = cute.size(a.inverse, mode=[0]) // 3 - cute.size(a.grid_ids, mode=[0])
-    _bulk_diagonal(*args[:-1]).launch(grid=(cute.ceil_div(count, 64), 1, 1),
+    _bulk_diagonal(*args[:-1]).launch(grid=(a.workers, 1, 1),
                                       block=(64, 1, 1), stream=a.stream)
 
 @cute.kernel
@@ -632,13 +633,13 @@ def compact_body_bulk(*args):
 
 
 @cute.kernel
-def _plane_blocks(integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_tangent: cute.Tensor, plane_compliance: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, mapped: cute.Tensor, weights: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, diagnostic: cute.Tensor, soft: cutlass.Int32):
+def _plane_blocks(integers: cute.Tensor, scalars: cute.Tensor, positions: cute.Tensor, plane_table: cute.Tensor, plane_active: cute.Tensor, plane_state: cute.Tensor, plane_tangent: cute.Tensor, plane_compliance: cute.Tensor, grid_ids: cute.Tensor, layout: cute.Tensor, mapped: cute.Tensor, weights: cute.Tensor, rows: cute.Tensor, metadata: cute.Tensor, coefficients: cute.Tensor, inverse: cute.Tensor, rhs: cute.Tensor, diagnostic: cute.Tensor, soft: cutlass.Int32, workers: cutlass.Int32):
     # Rigid plane terms are already in the rigid partials. Embedded vertices
     # contribute through the four compact grid nodes of their material cell.
     first = cute.size(grid_ids, mode=[0])
     index = cute.arch.block_idx()[0]*cute.arch.block_dim()[0] + cute.arch.thread_idx()[0]
-    vertex, axis = first + index // 3, index % 3
-    if vertex < soft:
+    for index in range(index, 3 * (soft - first), cute.arch.grid_dim()[0] * 128):
+        vertex, axis = first + index // 3, index % 3
         live = cutlass.Boolean(False)
         for plane in cutlass.range(cute.size(plane_table, mode=[1])):
             live = live or plane_active[plane, vertex, 0] != 0
@@ -688,7 +689,7 @@ def _plane_blocks(integers: cute.Tensor, scalars: cute.Tensor, positions: cute.T
 @cute.jit
 def plane_blocks(*args):
     a = plane_blocks.arguments(*args)
-    _plane_blocks(*args[:-1]).launch(grid=[cute.ceil_div(3*(a.soft-cute.size(a.grid_ids,mode=[0])), 128),1,1],
+    _plane_blocks(*args[:-1]).launch(grid=[a.workers,1,1],
                                      block=[128,1,1], stream=a.stream)
 
 
@@ -705,7 +706,7 @@ def aot_exports():
 _LAYOUT = {
     name: (rank, kind)
     for rank, kind, fields in (
-        (1, "i", "body_mode body_ranges grid_ids incidence contributions sources joint_entries joint_offsets layout material_offsets mpm_status rows status"),
+        (1, "i", "body_mode body_ranges grid_ids incidence contributions sources joint_entries joint_offsets layout material_offsets mpm_status rows status labels"),
         (2, "i", "contact_ends contact_offsets contact_sources control diagnostic history_rows ids integers joint_ids mapped metadata world_status"),
         (3, "i", "history_ids plane_active"),
         (2, "i", "pairs"),

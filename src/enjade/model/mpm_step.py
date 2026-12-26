@@ -58,7 +58,9 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         )
         self.data.mpm_grid = self.grid
         self.data.mpm_weights = m.embedding_state.weights
+        budget = m.budget = world.mesh_budget
         kernels = programs().model.mpm_solver
+        self.numeric_workers = 0 if grid_only else budget.workers(nodes, 16)
         if not grid_only:
             self.call_numeric = gpu.BoundLaunch(
                 kernels.numeric,
@@ -74,6 +76,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
                 self.mpm.embedding_state.ids.as_cute(1),
                 self.mpm.status.as_cute(0),
                 self.analytic_collision, self.data.soft, self.local.plan.tri_count,
+                self.numeric_workers,
             )
             history, contact_inputs = self.contact_history, self.contact_inputs
             assert history is not None and contact_inputs is not None
@@ -98,7 +101,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
                 self.mpm.embedding_state.ids.as_cute(1),
                 self.mpm.embedding_state.weights.as_cute(1),
                 self.mpm.status.as_cute(0),
-                self.analytic_collision, self.data.soft,
+                self.analytic_collision, self.data.soft, world.contact_grid,
             )
         self.call_plane_blocks = None
         if self.plane is not None and self.plane.table.shape[1]:
@@ -112,7 +115,8 @@ class MPMAssemblyAlgo(AssemblyAlgo):
                 self.grid.grid_ids.as_cute(0), self.grid.layout.as_cute(0), self.grid.mapped.as_cute(1),
                 self.mpm.embedding_state.weights.as_cute(1), self.data.rows.as_cute(0),
                 self.data.metadata.as_cute(1), self.data.coefficients.as_cute(0), self.data.inverse.as_cute(1),
-                self.data.rhs.as_cute(0), self.data.diagnostic.as_cute(1), self.data.soft)
+                self.data.rhs.as_cute(0), self.data.diagnostic.as_cute(1), self.data.soft,
+                budget.workers(self.data.soft - size, 3))
 
         grid_status = gpu.BoundLaunch(kernels.grid_status, m.status.as_cute(0), self.integration.status.as_cute(1))
         self.finish_solve = gpu.BoundLaunch(
@@ -120,7 +124,7 @@ class MPMAssemblyAlgo(AssemblyAlgo):
             self.data.displacement.as_cute(2), self.grid.layout.as_cute(0),
             self.data.solution.as_cute(2), self.grid.grid_ids.as_cute(0),
             self.grid.mapped.as_cute(1), m.embedding_state.weights.as_cute(1),
-            world.displacement.as_cute(1),
+            world.displacement.as_cute(1), budget.workers(len(self.data.displacement)),
         )
         # A particle receives its accepted velocity from this same four-node
         # map. Reproduce all three coordinates to avoid a spurious moment arm.
@@ -133,7 +137,9 @@ class MPMAssemblyAlgo(AssemblyAlgo):
             state = m.embedding_state
             positions, ids, weights, status = state.positions, state.ids, state.weights, state.status
             kernels.embedding(continuous)(
-                positions.as_cute(1), ids.as_cute(1), weights.as_cute(1), status.as_cute(0), cfg.nodes, cfg.spacing, cuda.CUstream(gpu.current_stream().cuda_stream))
+                positions.as_cute(1), ids.as_cute(1), weights.as_cute(1), status.as_cute(0),
+                cfg.nodes, cfg.spacing, budget.workers(len(positions)),
+                cuda.CUstream(gpu.current_stream().cuda_stream))
         from enjade.solver.mpm_grid import SolidGrid, SparseTransfer
 
         if not m.particle_contacts and m.fields > 1 and (
@@ -154,8 +160,9 @@ class MPMAssemblyAlgo(AssemblyAlgo):
                 m.embedding_state.ids.as_cute(1),
                 self.data.bulk_diagonal.as_cute(1),
                 self.data.diagnostic.as_cute(1), cfg.dt,
-                self.local.plan.tri_count,
+                self.local.plan.tri_count, budget.workers(m.fem_count, threads=64),
             )
+        m.relax.bind(world.mesh_budget)
         transfer = SparseTransfer(self)
         self.overlap_transfer = transfer if transfer.recovery else None
         self.transfer_in = (m.relax.prepare, embedding, transfer.begin, self.solid_grid.begin)
@@ -171,15 +178,3 @@ class MPMAssemblyAlgo(AssemblyAlgo):
         programs().model.mpm_solver.compact_body_bulk(
             self.data.bulk_diagonal.as_cute(1), self.grid.layout.as_cute(0),
             self.data.soft, self.data.bodies, cuda.CUstream(gpu.current_stream().cuda_stream))
-
-    def __call__(self):
-        if self.solid_grid.grid_only:
-            self.solid_grid.contacts()
-        else:
-            self.solid_grid.support()
-            self.row_scan()
-            self.call_columns()
-            self.call_numeric()
-            self.call_grid_contact()
-        if self.call_plane_blocks is not None:
-            self.call_plane_blocks()

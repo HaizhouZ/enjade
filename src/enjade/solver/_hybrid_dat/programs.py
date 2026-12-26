@@ -34,7 +34,7 @@ def inventory():
     yield Launch(joint.joint_rows, tuple("ffdididd"), 128)
     yield Launch(joint.spatial_select_prepared, (_SOURCE, *"diIuiii"))
     yield Launch(joint.spatial_pack_cached_velocity, (_SOURCE, *"iiddd"))
-    yield Launch(joint.prepare_objective, tuple("ffdifdIIdifiiddIi"))
+    yield Launch(joint.prepare_objective, tuple("ffdifdIIdifiiddIiI"))
     yield Launch(joint.tighten_final, tuple("iiddff"), 128)
     yield Launch(joint.restore_ratios, tuple("fdiI"), 128)
     yield Launch(joint.accept_spatial_motion, tuple("fdffdfIIifffi"), 128)
@@ -44,13 +44,13 @@ def inventory():
     yield Launch(analytic.fold_modes, tuple("iddifII"), 128)
     yield Launch(analytic.check_modes, tuple("iddiffIIiD"), 128)
     yield Launch(rows.state_gate, tuple("iIH"), 1)
-    yield Launch(rows.predict_face, (*"iddiffffffuddfffI", 16))
+    yield Launch(rows.predict_face, (*"iddiffffffuddfffI", 16, "I"))
     for op in range(3):
         yield Launch(rows.live_gate, (*"iIiiiiiIi", op, "H"))
     for width in rows.COMPONENT_WIDTHS:
-        yield Launch(rows.live_select, (*"iddffdi iibuddfflliii iidd uiiIIID".replace(" ", ""), width))
+        yield Launch(rows.live_select, (*"iddffdi iibuddfflliii iidd uiiIIID".replace(" ", ""), width, "I"))
     for corner in (False, True):
-        yield Launch(rows.dat_screen_and_certify_batch, (*"iiddfffiilffiIID", corner))
+        yield Launch(rows.dat_screen_and_certify_batch, (*"iiddfffiilffiIID", corner, "I"))
     for path in ("full", "subset", "direct"):
         subset = path == "subset"
         q = lp.Input(*"iddfiId", "u" if subset else None)
@@ -62,7 +62,7 @@ def inventory():
             yield Launch(rows.initialize_batch, tuple("iiI"), 128)
             yield Launch(lp.price_rigid, (q, _WORK, lp.Compact("i", "i"), *"fiud"))
             yield Launch(rows.dat_dispatch_entry, (q, *"ffii", 256, *"IDH"))
-            yield Launch(rows.dat_prepare_batch, (*common, "L", cache, _PRICING, "I", "i"))
+            yield Launch(rows.dat_prepare_batch, (*common, "L", cache, _PRICING, "I", "i", "I"))
         if path == "direct":
             yield Launch(lp.direct_prepare, (q, _WORK, *"ifui"), lp.Width, True)
             yield Launch(lp.direct_finish, (q, _WORK, *"ifufiiDiiH"), lp.Width, True)
@@ -72,7 +72,7 @@ def inventory():
         yield Launch(lp.dat_solve_prepared, (*common, "L", cache, _PRICING, *"fiiD"))
         yield Launch(lp.price_grid, (q, _WORK, lp.Compact("i", "i"), *"fiud", cache, "I"))
         if path != "direct":
-            yield Launch(lp.certify_and_publish, (q, _WORK, *"ffiiD"))
+            yield Launch(lp.certify_and_publish, (q, _WORK, *"ffiiDI"))
 
 
 def flatten(args):

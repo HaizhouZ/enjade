@@ -7,7 +7,8 @@ import numpy as np
 import cuda.bindings.driver as cuda
 from enjade.aot.dispatch import programs
 from enjade.common import runtime as gpu
-from enjade.model.primitive import PrimitiveKind
+from enjade.model.primitive import DAT_PRIMITIVES
+from enjade.solver._schedule.policy import MeshBudget
 
 if TYPE_CHECKING:
     from enjade.contact.data import ContactCandidatesData, DATIterationData, SearchData
@@ -187,15 +188,12 @@ class JointBlockStep:
         return tuple(iterations)
 
     def schedule_propagation(self, passes, *, primal=False):
-        # The resident grid owns one world and alternates buffers in pairs.
         props = gpu.device_properties()
-        resident = (
-            not primal and self.row_shape[0] == 1 and passes > 0 and passes % 2 == 0
-            and props.max_threads_per_block >= 1024 and props.multi_processor_count > 1
-        )
-        self.initialize_propagation(passes, defer_binding=resident, primal=primal)
-        if resident:
-            self.bind_resident(min(8, props.multi_processor_count - 1))
+        budget = MeshBudget.device(props, self.row_shape[0])
+        jobs = budget.joint_resident(passes, primal, props.max_threads_per_block)
+        self.initialize_propagation(passes, defer_binding=bool(jobs), primal=primal)
+        if jobs:
+            self.bind_resident(jobs)
 
     def initialize_propagation(self, passes, *, defer_binding=False, primal=False):
         worlds, nq, rows = self.row_shape
@@ -208,8 +206,7 @@ class JointBlockStep:
         self.rounds = passes
         if defer_binding:
             return
-        self.jobs = min(128, max(1, gpu.device_properties().multi_processor_count // worlds),
-                        max(1, (rows + 1023) // 1024))
+        self.jobs = MeshBudget.device(gpu.device_properties(), worlds).joint_workers(rows)
         self.iterations = self.bind_iterations(nq, self.iteration.Caps, primal=primal)
         self.streams = [gpu.conditional_stream() for _ in range(2, self.rounds, 2)]
 
@@ -300,10 +297,7 @@ class JointBlockStep:
             model.soft_vertex_count
             or any(
                 body.convex_parts
-                or any(
-                    shape.kind not in (PrimitiveKind.SPHERE, PrimitiveKind.CAPSULE)
-                    for shape in body.primitives
-                )
+                or any(shape.kind not in DAT_PRIMITIVES["joint"] for shape in body.primitives)
                 or len(body.collision_surface)
                 for body in model.bodies
             )

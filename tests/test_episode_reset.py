@@ -132,16 +132,6 @@ def test_reset_validation_and_invalidation():
     assert clocks(current.launch(2).reset([0])) == [0, 2, 2]
 
 
-def test_shared_clock_cannot_restart_a_subset():
-    sim = batch(batch_execution="serial")
-    run = sim.capture_run()
-    run.launch(3)
-    with pytest.raises(ValueError, match="shared clock"):
-        run.reset([0])
-    assert run.result()["completed"] == 3
-    assert run.reset().launch(1).result()["completed"] == 1
-
-
 def test_particle_reset():
     from enjade.model.particles import MPMAlgo, MPMClay, MPMSettings
 

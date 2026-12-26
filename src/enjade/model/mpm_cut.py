@@ -331,7 +331,7 @@ def plan_fracture(
         raise ValueError("Fracture length applies to tetrahedra")
     alpha = (
         m.accumulated.numpy()
-        if plastic_limit is not None and isinstance(m.material, MPMClay)
+        if plastic_limit is not None and any(isinstance(law, MPMClay) for _, law in m.regions)
         else None
     )
     score, directions = fracture_score(

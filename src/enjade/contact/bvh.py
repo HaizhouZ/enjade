@@ -11,6 +11,14 @@ from enjade.common.fields import Field
 from enjade.contact.geometry import vertex_shape
 
 
+@cute.jit
+def outside_root(lo, hi, lower, upper, padding):
+    """Conservative axis rejection for ordinary and cached swept VT queries."""
+    scale = max(1.0, max(max(abs(lo), abs(hi)), max(abs(lower), abs(upper))))
+    pad = padding + 4e-6 * scale
+    return lo > upper + pad or hi < lower - pad
+
+
 class SegmentBounds:
     """Extra columns following the analytic swept box in search_delta."""
     start = 10

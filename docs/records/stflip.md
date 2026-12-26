@@ -53,10 +53,10 @@ PYTHONPATH=src:examples python examples/stflip_compare.py results/st-only-new --
 
 ## 历史复现命令
 
-已有 EnJade 原生库的工作树可通过 CMake 的 `stflip` 目标构建扩展。以下为本次使用的独立编译和测试命令，显卡架构按本机选择。每次使用新结果目录。
+ST-FLIP 已纳入统一 CuTe AOT 构建。每次使用新结果目录。
 
 ```sh
-nvcc -arch=sm_120 -O3 -Xcompiler -fPIC --shared -o build/native/stflip.so src/enjade/solver/stflip.cu
+cmake --build build/cmake --parallel 3
 export PYTHONPATH=src:examples
 python -m pytest -q tests/test_stflip.py tests/test_water_impact.py tests/test_mpm_coupling.py
 python examples/stflip_compare.py results/st09-trial --engines st flip

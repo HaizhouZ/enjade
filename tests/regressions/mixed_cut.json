@@ -1,0 +1,5 @@
+[
+  ["step"], ["change", 0, "fem", true], ["recapture"], ["step"],
+  ["rejected_joint", 1], ["change", 1, "rod", true], ["change", 0, "mpm", true], ["step"],
+  ["reset", 1], ["change", 1, "rod", true], ["budget", 4, 7], ["step"]
+]

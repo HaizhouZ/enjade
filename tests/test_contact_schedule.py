@@ -22,6 +22,7 @@ def _check_contact_schedule(bodies, mesh):
         return call
 
     assembly = AssemblyAlgo.__new__(AssemblyAlgo)
+    assembly.world = SimpleNamespace(mesh_budget=SimpleNamespace(overlap_bulk=True))
     assembly.dynamic_pattern = mesh
     assembly.analytic_collision = True
     assembly.initial_dt = 0.02
@@ -229,24 +230,3 @@ def test_contact_retirement():
         _check_contact_retirement(form)
         _check_contact_retirement(form, True)
         _check_contact_retirement(form, True, 0.0005)
-
-
-class Solver:
-    def __init__(self):
-        self.calls = []
-
-    def advance(self, sweeps):
-        self.calls.append(sweeps)
-
-
-def test_step_dat_schedule():
-    simulation = Simulation.__new__(Simulation)
-    simulation.batch_execution = "serial"
-    simulation.runtime_batches = [object(), object()]
-    simulation._solvers = [Solver(), Solver()]
-    simulation.sweeps = 3
-    simulation._advance()
-    expected = [3]
-    assert all(solver.calls == expected for solver in simulation._solvers)
-    simulation._advance()
-    assert all(solver.calls == expected * 2 for solver in simulation._solvers)

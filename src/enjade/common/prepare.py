@@ -243,6 +243,7 @@ class InitializationAlgo:
             dt,
             capacity,
             model.length_unit,
+            None if not model.rod_sections else model.rod_sections[:2] + model.rod_sections[3:],
             tuple(contact.packed()),
             contact.margin, contact.soft_contact_width,
             tuple(b.soft_contact_width for b in model.bodies),

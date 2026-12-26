@@ -1,5 +1,5 @@
 // CUDA graph support, exported directly through the C ABI.
-#include <cuda_runtime_api.h>
+#include "capture.h"
 #include <cstdint>
 #include <new>
 
@@ -48,31 +48,11 @@ int vertex_graph_launch(void *opaque, int64_t handle) {
   auto *g = static_cast<Graph *>(opaque);
   return int(g && g->executable ? cudaGraphLaunch(g->executable, stream(handle)) : cudaErrorInvalidValue);
 }
-// A second fork immediately following a join must inherit every dependency.
-// An empty node records that join without scheduling a device kernel.
 int vertex_capture_tail(int64_t handle, cudaGraphNode_t *tail) {
-  cudaStreamCaptureStatus status;
-  cudaGraph_t graph;
-  const cudaGraphNode_t *deps = nullptr;
-  size_t count = 0;
-  auto error = cudaStreamGetCaptureInfo(stream(handle), &status, nullptr, &graph,
-                                        &deps, nullptr, &count);
-  if (error != cudaSuccess) return int(error);
-  *tail = nullptr;
-  if (status != cudaStreamCaptureStatusActive || !count) return 0;
-  if (count == 1) {
-    *tail = deps[0];
-    return 0;
-  }
-  error = cudaGraphAddEmptyNode(tail, graph, deps, count);
-  if (error != cudaSuccess) return int(error);
-  return int(cudaStreamUpdateCaptureDependencies(stream(handle), tail, nullptr, 1,
-                                                 cudaStreamSetCaptureDependencies));
+  return enjade::capture_tail(stream(handle), tail);
 }
-
 int vertex_capture_depend(int64_t handle, cudaGraphNode_t dependency, int join) {
-  unsigned flags = join ? cudaStreamAddCaptureDependencies : cudaStreamSetCaptureDependencies;
-  return int(cudaStreamUpdateCaptureDependencies(stream(handle), &dependency, nullptr, 1, flags));
+  return enjade::capture_depend(stream(handle), dependency, join);
 }
 
 int vertex_conditional_handle(int64_t parent, uint64_t *out) {

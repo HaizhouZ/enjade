@@ -1,13 +1,13 @@
 """Compare the original SI water fixtures at common physical step and sample times."""
 
 import argparse
-import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
+from stflip_suite import aot_hashes
 import water_impact as impact
 
 from enjade import ContactSettings, Model, Simulation, SimulationCfg, SolverSettings
@@ -85,11 +85,6 @@ def run(out, case, engine, hz, args):
     meta["frames"] *= hz // meta["fps"]
     meta["fps"] = hz
     dp = meta["dp"]
-    root = Path(__file__).resolve().parents[1] / "build/native"
-    hashes = {
-        str(f.relative_to(root)): hashlib.sha256(f.read_bytes()).hexdigest()
-        for f in root.glob("*/manifest.json")
-    }
     cfg = STFLIPSettings(
         tuple(meta["box"]),
         dt,
@@ -109,8 +104,7 @@ def run(out, case, engine, hz, args):
     )
     m = STFLIP(p, v, cfg, simulation=sim, controller=controller)
     meta["settings"] = asdict(cfg)
-    hashes["stflip.so"] = hashlib.sha256((root / "stflip.so").read_bytes()).hexdigest()
-    meta.update(step_hz=hz, engine=engine, particles=len(p), aot=hashes)
+    meta.update(step_hz=hz, engine=engine, particles=len(p), aot=aot_hashes())
     (out / "run.json").write_text(json.dumps(meta, indent=2))
     np.savez(out / "initial.npz", x=p, v=v, volume=dp**3)
     frames, velocities, poses, times, stats = [], [], [], [], []

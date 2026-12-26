@@ -61,7 +61,7 @@ def test_cut_publication_rolls_back(monkeypatch, failure):
     sim = Simulation(solid(), cfg=CFG)
     sim.enable_graph()
     before, graph = sim.world, sim.graph
-    editor = Topology(sim)
+    editor = sim.topology
 
     def fail(*args, **kwargs):
         assert sim.world is not before
@@ -86,7 +86,7 @@ def test_tet_cut_preserves_history(tmp_path):
     w.set_targets(Q * [1.2, 1, 1])
     sim.step()
     history = w.reference_snapshot()
-    result = Topology(sim).cut([0.031, 0, 0], [1, 1, 0])
+    result = sim.topology.cut([0.031, 0, 0], [1, 1, 0])
     assert len(result.parents) == 6
     w = sim.worlds[0]
     np.testing.assert_allclose(w.model.data.particle_mass.numpy().sum(), 0.004)
@@ -127,8 +127,8 @@ def test_separated_strands(paper):
     sim = Simulation(m, cfg=CFG)
     sim.enable_graph()
     sim.step()
-    assert Topology(sim).cut([0, 0, 3], [0, 0, 1]) is None
-    mapping = Topology(sim).cut([0.052, 0, 0], [1, 0, 0])
+    assert sim.topology.cut([0, 0, 3], [0, 0, 1]) is None
+    mapping = sim.topology.cut([0.052, 0, 0], [1, 0, 0])
     assert sim.graph is not None
     w = sim.worlds[0]
     tri = w.model.data.tri_indices.numpy()
@@ -151,10 +151,10 @@ def test_separated_strands(paper):
 
 def test_tensile_fracture():
     sim = Simulation(solid(), cfg=CFG)
-    assert Topology(sim).fracture(0.05) is None
+    assert sim.topology.fracture(0.05) is None
     w = sim.worlds[0]
     w.set_kinematics(Q * [1.2, 1, 1], np.zeros_like(Q))
-    assert Topology(sim).fracture(0.05) is not None
+    assert sim.topology.fracture(0.05) is not None
     assert len(sim.worlds[0].model.data.tet_indices) == 4
 
 
@@ -193,14 +193,12 @@ def test_particle_cut(kind):
             "mpm_surface_triangles": box.faces,
         }
     model = Model.mesh([], mpm=m, **kwargs)
-    with pytest.warns(RuntimeWarning, match="residual forwarding"):
-        sim = Simulation(model, cfg=CFG)
+    sim = Simulation(model, cfg=CFG)
     sim.enable_graph()
     sim.step()
     center = [0.397, 0.371, 0.4] if kind == "notch" else [0.397, 0, 0]
     blade = {"radius": 0.029, "gap": 0.009} if kind == "notch" else {}
-    with pytest.warns(RuntimeWarning, match="residual forwarding"):
-        r = Topology(sim).cut(center, [1, 0, 0], **blade)
+    r = sim.topology.cut(center, [1, 0, 0], **blade)
     world = sim.worlds[0]
     new = world.model.mpm
     from solver_helpers import assert_affine_transfer
@@ -232,7 +230,7 @@ def test_partial_tear_leaves_a_connected_sheet():
     m = FiberMaterial().box([0.15, 0.15, 0.12], divisions=16)
     sim = Simulation(m, cfg=CFG)
     sim.enable_graph()
-    mapping = Topology(sim).cut([0.075, 0, 0.12], [1, 0, 0], radius=0.04)
+    mapping = sim.topology.cut([0.075, 0, 0.12], [1, 0, 0], radius=0.04)
     w = sim.worlds[0]
     assert len(w.positions()) > len(m.rest)
     tri = w.model.data.tri_indices.numpy()
@@ -260,8 +258,7 @@ def test_cut_tet_alongside_clay():
     )
     model = Model.mesh(q, tets=[[0, 2, 1, 3]], plasticity=Plasticity(yield_stress=500))
     model.add_mpm(m)
-    with pytest.warns(RuntimeWarning, match="residual forwarding"):
-        sim = Simulation(model, cfg=CFG)
+    sim = Simulation(model, cfg=CFG)
     sim.enable_graph()
     sim.step()
     w = sim.world
@@ -274,8 +271,7 @@ def test_cut_tet_alongside_clay():
         k: getattr(w, k).numpy()[m.nodes : m.fem_offset]
         for k in ("position_data", "velocity", "target", "force")
     }
-    with pytest.warns(RuntimeWarning, match="residual forwarding"):
-        Topology(sim).cut([0.34, 0.25, 0.2], [1, 0, 0])
+    sim.topology.cut([0.34, 0.25, 0.2], [1, 0, 0])
     new = sim.worlds[0].model.mpm
     assert new.fem_count > 4
     for key, expected in original.items():
@@ -317,9 +313,9 @@ def test_unloaded_j2_residual_and_recut():
     sim, plastic = shear(Plasticity(yield_stress=1000, hardening=3000))
     assert abs(elastic) < 1.0e-6 and plastic > 0.02
     mass = sim.worlds[0].model.data.particle_mass.numpy().sum()
-    assert Topology(sim).cut([0.035, 0, 0], [1, 0, 0])
+    assert sim.topology.cut([0.035, 0, 0], [1, 0, 0])
     sim.step()
-    assert Topology(sim).cut([0.07, 0, 0], [1, 0, 0])
+    assert sim.topology.cut([0.07, 0, 0], [1, 0, 0])
     sim.step()
     w = sim.worlds[0]
     assert w.model.data.particle_mass.numpy().sum() == pytest.approx(mass)
@@ -349,7 +345,7 @@ def test_cut_keeps_loaded_uncut_features():
     old = sim.world
     before = old.contact_snapshot(forces_only=True)
     assert len(before["keys"]) and np.linalg.norm(before["lam"]) > 0
-    mapping = Topology(sim).cut([0.15, 0, 0], [1, 0, 0], gap=0.002)
+    mapping = sim.topology.cut([0.15, 0, 0], [1, 0, 0], gap=0.002)
     assert mapping and old.n < sim.world.n
     after = sim.world.contact_snapshot(forces_only=True)
     source = np.r_[mapping.ends[:, 0], np.arange(8, old.n)]
@@ -391,7 +387,7 @@ def test_cut_conserves_momentum_per_component():
     )
     sim = Simulation(model, cfg=CFG)
     sim.world.set_kinematics(q, vel)
-    result = Topology(sim).cut([0, 0, 0], [1, 0, 0], gap=0.006)
+    result = sim.topology.cut([0, 0, 0], [1, 0, 0], gap=0.006)
     after = sim.world
     m = after.model.data.particle_mass.numpy()
     x, v = after.positions(), after.velocities()
@@ -435,7 +431,7 @@ def test_failure_is_local_but_tool_can_cut_both(paper):
         return sim
 
     sim = strained()
-    top = Topology(sim)
+    top = sim.topology
     event = top.tear((0.1, 0.1), radius=np.inf) if paper else top.fracture(0.1)
     assert event is not None
     assert np.sum(event.parents == 1) == 1
@@ -466,7 +462,7 @@ def test_one_sided_clamp_keeps_pose_and_target(paper):
     target = q + [0, 0, 0.0003]
     sim.world.set_targets(target)
     prior = sim.world.target.numpy()
-    event = Topology(sim).cut([0.04, 0, 0], [1, 0, 0], gap=0.004)
+    event = sim.topology.cut([0.04, 0, 0], [1, 0, 0], gap=0.004)
     w = sim.world
     pin = w.model.data.particle_flags.numpy() == 0
     np.testing.assert_array_equal(w.positions()[pin], q[event.ends[pin, 0]])
@@ -487,7 +483,7 @@ def test_cut_between_opposing_clamps():
     )
     sim = Simulation(mesh, cfg=CFG)
     sim.enable_graph()
-    event = Topology(sim).cut([0.04, 0, 0], [1, 0, 0], gap=0.003)
+    event = sim.topology.cut([0.04, 0, 0], [1, 0, 0], gap=0.003)
     pin = sim.world.model.data.particle_flags.numpy() == 0
     new = sim.world.positions()
     np.testing.assert_array_equal(new[pin], q[[0, 3]].astype("f4"))
@@ -495,44 +491,32 @@ def test_cut_between_opposing_clamps():
     sim.step()
 
 
-@pytest.mark.parametrize("rigid", [True, False])
-def test_opening_cannot_pass_through_another_surface(rigid):
+@pytest.mark.parametrize("obstacle", ["rigid", "tet", "pinned section", "reverses"])
+def test_rejected_opening_preserves_world(obstacle):
     from solver_helpers import box
 
-    if rigid:
-        mesh = Model.mesh(
-            Q, tets=[[0, 1, 2, 3]], bodies=[box("static", center=(0.14, 0.01, 0.01))]
-        )
-    else:
-        neighbor = Q * 0.25 + [0.13, 0.002, 0.002]
+    point, normal, gap, radius = [.04, 0, 0], [1, 0, 0], .23, np.inf
+    error = "opening intersects"
+    if obstacle == "rigid":
+        mesh = Model.mesh(Q, tets=[[0, 1, 2, 3]], bodies=[box("static", center=(.14, .01, .01))])
+    elif obstacle == "tet":
+        neighbor = Q * .25 + [.13, .002, .002]
         mesh = Model.mesh(np.vstack((Q, neighbor)), tets=np.arange(8).reshape(2, 4))
+    else:
+        error = obstacle
+        pins, gap = [0, 1], .003
+        if obstacle == "reverses":
+            pins, normal, gap, radius = [1, 2], [1, 1, 0], .2, .3
+        mesh = Model.mesh(Q, tets=[[0, 1, 2, 3]], pinned=pins)
     sim = Simulation(mesh, cfg=CFG)
     sim.enable_graph()
-    old, graph = sim.world, sim.graph
-    q = old.positions()
-    top = Topology(sim)
-    # The right fragment finishes entirely past the obstacle.
-    with pytest.raises(ValueError, match="opening intersects"):
-        top.cut([0.04, 0, 0], [1, 0, 0], gap=0.23)
-    assert not top.events and sim.world is old and sim.graph is graph
+    old, graph, q = sim.world, sim.graph, sim.world.positions()
+    with pytest.raises(ValueError, match=error):
+        sim.topology.cut(point, normal, gap=gap, radius=radius)
+    assert not sim.topology.events and sim.world is old and sim.graph is graph
     np.testing.assert_array_equal(sim.world.positions(), q)
-    assert top.cut([0.04, 0, 0], [1, 0, 0], gap=0.005)
-    sim.step()
-
-
-@pytest.mark.parametrize("failure", ["pinned section", "reverses"])
-def test_incompatible_grips_reject_before_publish(failure):
-    pins = [0, 1] if failure == "pinned section" else [1, 2]
-    sim = Simulation(Model.mesh(Q, tets=[[0, 1, 2, 3]], pinned=pins), cfg=CFG)
-    sim.enable_graph()
-    top = Topology(sim)
-    old, graph = sim.world, sim.graph
-    with pytest.raises(ValueError, match=failure):
-        if failure == "pinned section":
-            top.cut([0.04, 0, 0], [1, 0, 0], gap=0.003)
-        else:
-            top.cut([0.04, 0, 0], [1, 1, 0], gap=0.2, radius=0.3)
-    assert not top.events and sim.world is old and sim.graph is graph
+    if obstacle in ("rigid", "tet"):
+        assert sim.topology.cut(point, normal, gap=.005)
     sim.step()
 
 
@@ -565,7 +549,7 @@ def test_folded_sheet_opening_preserves_return_flap(reverse):
     mesh = FiberMaterial(thickness=0.0002).create_model(q, tri, direction=[0, 1, 0])
     sim = Simulation(mesh, cfg=CFG)
     sim.enable_graph()
-    top = Topology(sim)
+    top = sim.topology
     old, graph = sim.world, sim.graph
     x = old.positions()
     normal = np.array([0.6, 0, 0.8]) * (-1 if reverse else 1)
@@ -600,7 +584,7 @@ def test_automatic_failure_requires_feasible_gap(paper, second_loaded):
     if second_loaded:
         x[len(block) : len(q), 0] *= 1.18
     sim.world.set_kinematics(x, np.zeros_like(x))
-    top = Topology(sim)
+    top = sim.topology
     old, graph = sim.world, sim.graph
     gap = 0.018
     hit = (
@@ -698,7 +682,7 @@ def test_cut_transfers_point_loads_by_virtual_work(paper, through_vertex):
     force[1] = [-0.015, 0.03, 0]
     sim.world.set_forces(force)
     point = [0, 0, 0] if through_vertex else [0.04, 0, 0]
-    mapping = Topology(sim).cut(point, [1, -0.5, 0], gap=0)
+    mapping = sim.topology.cut(point, [1, -0.5, 0], gap=0)
     assert mapping is not None
     load = sim.world.force.numpy()
     x = sim.world.positions()
@@ -743,7 +727,7 @@ def test_recut_keeps_sheet_metric_under_plastic_stretch():
     for point, normal in (([0.043, 0, 0], [1, 0, 0]), ([0, 0.053, 0], [0, 1, 0])):
         x = sim.world.positions()[sim.world.model.data.tri_indices.numpy()]
         elastic = (x[:, 1:] - x[:, :1]).transpose(0, 2, 1) @ reference
-        mapping = Topology(sim).cut(point, normal, gap=0)
+        mapping = sim.topology.cut(point, normal, gap=0)
         assert mapping is not None
         q = mapping.interpolate(q)
         data = sim.world.model.data
@@ -785,7 +769,7 @@ def test_cut_new_hinges_use_parent_plate_rigidity(scored):
         contact=ContactSettings(self_contact=False),
     )
     sim = Simulation(model, cfg=CFG)
-    mapping = Topology(sim).cut([0.04, 0, 0], [1, 0, 0], gap=0)
+    mapping = sim.topology.cut([0.04, 0, 0], [1, 0, 0], gap=0)
     assert mapping is not None
     data = sim.world.model.data
     tri = data.tri_indices.numpy()
@@ -831,7 +815,7 @@ def test_recut_keeps_tet_mass_on_material_volume(tmp_path):
             sim = Simulation(Model.load(snapshot), cfg=CFG)
             np.testing.assert_allclose(sim.world.positions(), x, atol=1e-7)
         old = sim.world.reference_snapshot()["equivalent_plastic_strain"]
-        mapping = Topology(sim).cut([location] * 3, np.eye(3)[axis], gap=0)
+        mapping = sim.topology.cut([location] * 3, np.eye(3)[axis], gap=0)
         assert mapping is not None
         q = mapping.interpolate(q)
         x = mapping.interpolate(x)
@@ -871,7 +855,7 @@ def test_opened_skin_preserves_spin_and_child_velocity():
         cfg=SimulationCfg(dt=m.settings.dt, gravity=m.settings.gravity),
     )
     x, u = m.x.numpy().astype(float), m.v.numpy().astype(float)
-    event = Topology(sim).cut([0.385, 0, 0], [1, 0, 0], gap=0.008)
+    event = sim.topology.cut([0.385, 0, 0], [1, 0, 0], gap=0.008)
     new = sim.world.model.mpm
     y, w = new.x.numpy().astype(float), new.v.numpy().astype(float)
     for side in (-1, 1):

@@ -31,6 +31,21 @@ CASES = [
 ]
 
 
+def aot_hashes():
+    from enjade.aot.dispatch import artifact_directory, runtime_library
+
+    root = runtime_library().directory
+    files = [
+        root / "manifest.json",
+        artifact_directory("pcg_artifacts") / "manifest.json",
+        root / "solver__schedule_grid.so",
+        root / "solver_stflip_transport.so",
+        root / "solver_pressure.so",
+        root / "solver_stflip_coupling.so",
+    ]
+    return {f"{path.parent.name}/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+
+
 def shell(size, origin, n, closed=False):
     points = {}
     faces = []
@@ -232,7 +247,6 @@ def setup(case, hz, dx, refine, legacy):
             warm_start=False,
             cache_bins=False,
             sort_particles=False,
-            fused_pressure=False,
             polynomial_pcg=False,
             pressure_tolerance=0,
             coupling_tolerance=0,
@@ -464,18 +478,7 @@ if __name__ == "__main__":
     if a.fixed_ppc:
         a.resolution = "ppc"
     a.dest.mkdir(parents=True)
-    root = Path(__file__).resolve().parents[1] / "build/native"
-    files = [root / "stflip.so", root / "rod.so", *root.glob("*/manifest.json")]
-    (a.dest / "aot.json").write_text(
-        json.dumps(
-            {
-                str(f.relative_to(root)): hashlib.sha256(f.read_bytes()).hexdigest()
-                for f in files
-                if f.exists()
-            },
-            indent=2,
-        )
-    )
+    (a.dest / "aot.json").write_text(json.dumps(aot_hashes(), indent=2))
     for case in a.cases:
         for hz in a.hz:
             for mm in a.mm or ([6, 4, 3, 2] if a.resolution else [6]):

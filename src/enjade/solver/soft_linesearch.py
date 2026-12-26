@@ -9,7 +9,7 @@ import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import kernel_exports, variants
+from enjade.aot.declarations import kernel_exports, kernel_launcher, variants
 from enjade.common.fields import Field
 from enjade.common.math import dot, sym_index
 from enjade.common.views import local_arrays, view
@@ -18,7 +18,6 @@ from enjade.contact.geometry import transform_point
 from enjade.model.affine import joint_work_correction, orthogonality_correction
 
 
-import cuda.bindings.driver as cuda
 from cutlass.cute.runtime import make_fake_stream
 
 
@@ -1084,23 +1083,29 @@ def _rigid_linesearch(arg_assembly_displacement: cute.Tensor, arg_assembly_rhs: 
       ) for integral in (False, True)),
     (False, 6, False, False, False, True),
 )
+@kernel_launcher(_terms)
 @cute.jit
-def terms(mixed: cutlass.Constexpr, body_dofs: cutlass.Constexpr, has_joints: cutlass.Constexpr, pure_rigid: cutlass.Constexpr, integral: cutlass.Constexpr, split: cutlass.Constexpr, arg_assembly_displacement: cute.Tensor | None, arg_assembly_residual: cute.Tensor, arg_assembly_rhs: cute.Tensor, arg_body_direction: cute.Tensor | None, arg_body_parameters: cute.Tensor | None, arg_body_plane_tangent: cute.Tensor | None, arg_body_points: cute.Tensor | None, arg_body_prior: cute.Tensor | None, arg_body_trial: cute.Tensor | None, arg_contact_area_weight: cute.Tensor, arg_contact_compliance: cute.Tensor, arg_contact_tangent_compliance: cute.Tensor, arg_direction: cute.Tensor, arg_history_data: cute.Tensor, arg_history_rows: cute.Tensor, arg_history_state: cute.Tensor, arg_inputs: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_integration_status: cute.Tensor, arg_integration_trial: cute.Tensor, arg_joint_data_control: cute.Tensor | None, arg_joint_data_frames: cute.Tensor | None, arg_joint_data_ids: cute.Tensor | None, arg_joint_data_params: cute.Tensor | None, arg_joint_data_response: cute.Tensor | None, arg_plane_active: cute.Tensor, arg_plane_compliance: cute.Tensor, arg_plane_depth: cute.Tensor, arg_plane_state: cute.Tensor, arg_plane_table: cute.Tensor, arg_plane_tangent_compliance: cute.Tensor, arg_quadrature: cute.Tensor | None, arg_work: cute.Tensor, dt: cutlass.Float32, stream: cuda.CUstream):
-    blocks = cute.size(arg_work, mode=[0])
-    if cutlass.const_expr(split):
-        vectors = cute.ceil_div(cute.size(arg_integration_trial, mode=[1]), 128)
+def terms(*args):
+    a = terms.arguments(*args)
+    blocks = cute.size(a.arg_work, mode=[0])
+    if cutlass.const_expr(a.split):
+        vectors = cute.ceil_div(cute.size(a.arg_integration_trial, mode=[1]), 128)
         blocks = vectors + 3 * (blocks - vectors)
-    _terms(mixed, body_dofs, has_joints, pure_rigid, integral, split, arg_assembly_displacement, arg_assembly_residual, arg_assembly_rhs, arg_body_direction, arg_body_parameters, arg_body_plane_tangent, arg_body_points, arg_body_prior, arg_body_trial, arg_contact_area_weight, arg_contact_compliance, arg_contact_tangent_compliance, arg_direction, arg_history_data, arg_history_rows, arg_history_state, arg_inputs, arg_integration_integers, arg_integration_scalars, arg_integration_status, arg_integration_trial, arg_joint_data_control, arg_joint_data_frames, arg_joint_data_ids, arg_joint_data_params, arg_joint_data_response, arg_plane_active, arg_plane_compliance, arg_plane_depth, arg_plane_state, arg_plane_table, arg_plane_tangent_compliance, arg_quadrature, arg_work, dt).launch(grid=[blocks, 1, 1], block=[128, 1, 1], stream=stream)
+    _terms(*args[:-1]).launch(grid=[blocks, 1, 1], block=[128, 1, 1], stream=a.stream)
 
 @variants(*(case + (integral,) for case in [(False,6,False),(True,6,False),(True,6,True),(True,12,False)] for integral in (False, True)))
+@kernel_launcher(_finish)
 @cute.jit
-def finish(mixed: cutlass.Constexpr, body_dofs: cutlass.Constexpr, pure_rigid: cutlass.Constexpr, integral: cutlass.Constexpr, arg_assembly_displacement: cute.Tensor | None, arg_direction: cute.Tensor, arg_stats: cute.Tensor, arg_work: cute.Tensor, solver_soft: cutlass.Int32, stream: cuda.CUstream):
-    _finish(mixed, body_dofs, pure_rigid, integral, arg_assembly_displacement, arg_direction, arg_stats, arg_work, solver_soft).launch(grid=[1, 1, 1], block=[320, 1, 1], stream=stream)
+def finish(*args):
+    a = finish.arguments(*args)
+    _finish(*args[:-1]).launch(grid=[1, 1, 1], block=[320, 1, 1], stream=a.stream)
 
 @variants(*[()])
+@kernel_launcher(_rigid_linesearch)
 @cute.jit
-def rigid_linesearch(arg_assembly_displacement: cute.Tensor, arg_assembly_rhs: cute.Tensor, arg_body_inertia: cute.Tensor, arg_body_params: cute.Tensor, arg_body_prior: cute.Tensor, arg_body_trial: cute.Tensor, arg_integration_integers: cute.Tensor, arg_integration_scalars: cute.Tensor, arg_joint_data_control: cute.Tensor, arg_joint_data_frames: cute.Tensor, arg_joint_data_ids: cute.Tensor, arg_joint_data_params: cute.Tensor, arg_joint_data_response: cute.Tensor, arg_plane_active: cute.Tensor, arg_plane_compliance: cute.Tensor, arg_plane_depth: cute.Tensor, arg_plane_state: cute.Tensor, arg_plane_table: cute.Tensor, arg_plane_tangent_compliance: cute.Tensor, arg_quadrature: cute.Tensor, arg_stats: cute.Tensor, stream: cuda.CUstream):
-    _rigid_linesearch(arg_assembly_displacement, arg_assembly_rhs, arg_body_inertia, arg_body_params, arg_body_prior, arg_body_trial, arg_integration_integers, arg_integration_scalars, arg_joint_data_control, arg_joint_data_frames, arg_joint_data_ids, arg_joint_data_params, arg_joint_data_response, arg_plane_active, arg_plane_compliance, arg_plane_depth, arg_plane_state, arg_plane_table, arg_plane_tangent_compliance, arg_quadrature, arg_stats).launch(grid=[cute.size(arg_body_trial, mode=[0]), 1, 1], block=[256, 1, 1], stream=stream)
+def rigid_linesearch(*args):
+    a = rigid_linesearch.arguments(*args)
+    _rigid_linesearch(*args[:-1]).launch(grid=[cute.size(a.arg_body_trial, mode=[0]), 1, 1], block=[256, 1, 1], stream=a.stream)
 
 
 def aot_exports():

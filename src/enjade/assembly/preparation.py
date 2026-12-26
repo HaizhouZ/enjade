@@ -1,10 +1,9 @@
 """Device preparation of compact material and BSR input data."""
 import cutlass
 from cutlass import cute
-from cutlass.runtime import make_fake_stream
 from cutlass.utils import SmemAllocator
 import cuda.bindings.driver as cuda
-from enjade.aot.declarations import variants
+from enjade.aot.declarations import descriptor_arguments, kernel_exports, linear_kernel, variants
 from enjade.common.fields import Field
 from enjade.common.math import ilogbf, ldexp, signed_floor
 from enjade.common.preparation import unique_start
@@ -460,60 +459,10 @@ def scales(
     _scales(integers, scalars, scales_data, tri_count, edge_count).launch(grid=(16, 1, 1), block=(128, 1, 1), stream=stream)
 
 
-@variants(())
-@cute.jit
-def triangle_elements(
-    integers: cute.Tensor,
-    scalars: cute.Tensor,
-    scales_data: cute.Tensor,
-    edge_angles: cute.Tensor,
-    material_error: cute.Tensor,
-    elements: cute.Tensor,
-    tri_count: cutlass.Int32,
-    stream: cuda.CUstream):
-    if tri_count > 0:
-        _triangle_elements(integers, scalars, scales_data, edge_angles, material_error, elements, tri_count).launch(grid=(cute.ceil_div(tri_count, 128), 1, 1), block=(128, 1, 1), stream=stream)
-
-
-@variants(())
-@cute.jit
-def edge_inputs(
-    integers: cute.Tensor,
-    scalars: cute.Tensor,
-    scales_data: cute.Tensor,
-    edge_angles: cute.Tensor,
-    material_error: cute.Tensor,
-    edge_flags: cute.Tensor,
-    stream: cuda.CUstream):
-    if cute.size(edge_flags, mode=[0]) > 0:
-        _edge_inputs(integers, scalars, scales_data, edge_angles, material_error, edge_flags).launch(grid=(cute.ceil_div(cute.size(edge_flags, mode=[0]), 128), 1, 1), block=(128, 1, 1), stream=stream)
-
-
-@variants(())
-@cute.jit
-def edge_elements(
-    integers: cute.Tensor,
-    scalars: cute.Tensor,
-    scales_data: cute.Tensor,
-    elements: cute.Tensor,
-    edge_flags: cute.Tensor,
-    tri_count: cutlass.Int32,
-    stream: cuda.CUstream):
-    if cute.size(edge_flags, mode=[0]) > 0:
-        _edge_elements(integers, scalars, scales_data, elements, edge_flags, tri_count).launch(grid=(cute.ceil_div(cute.size(edge_flags, mode=[0]), 128), 1, 1), block=(128, 1, 1), stream=stream)
-
-
-@variants(())
-@cute.jit
-def tetrahedron_elements(
-    integers: cute.Tensor,
-    elements: cute.Tensor,
-    tri_count: cutlass.Int32,
-    valid_edge_count: cutlass.Int32,
-    tetrahedra_count: cutlass.Int32,
-    stream: cuda.CUstream):
-    if tetrahedra_count > 0:
-        _tetrahedron_elements(integers, elements, tri_count, valid_edge_count, tetrahedra_count).launch(grid=(cute.ceil_div(tetrahedra_count, 128), 1, 1), block=(128, 1, 1), stream=stream)
+triangle_elements = linear_kernel(_triangle_elements, lambda a: a.tri_count)
+edge_inputs = linear_kernel(_edge_inputs, "edge_flags")
+edge_elements = linear_kernel(_edge_elements, "edge_flags")
+tetrahedron_elements = linear_kernel(_tetrahedron_elements, lambda a: a.tetrahedra_count)
 
 
 @variants(())
@@ -528,35 +477,8 @@ def topology_keys(
         _topology_keys(keys, rows, elements, tri_count).launch(grid=(cute.ceil_div(max(cute.size(keys, mode=[0]), cute.size(rows, mode=[0])), 128), 1, 1), block=(128, 1, 1), stream=stream)
 
 
-@variants(())
-@cute.jit
-def pair_source_flags(
-    keys: cute.Tensor,
-    order: cute.Tensor,
-    flags: cute.Tensor,
-    rows: cute.Tensor,
-    stream: cuda.CUstream):
-    if cute.size(keys, mode=[0]) > 0:
-        _pair_source_flags(keys, order, flags, rows).launch(grid=(cute.ceil_div(cute.size(keys, mode=[0]), 128), 1, 1), block=(128, 1, 1), stream=stream)
-
-
-@variants(())
-@cute.jit
-def pair_source_publish(
-    keys: cute.Tensor,
-    order: cute.Tensor,
-    flags: cute.Tensor,
-    rows: cute.Tensor,
-    elements: cute.Tensor,
-    source_storage: cute.Tensor,
-    offsets: cute.Tensor,
-    contributions: cute.Tensor,
-    pairs: cute.Tensor,
-    columns: cute.Tensor,
-    tri_count: cutlass.Int32,
-    stream: cuda.CUstream):
-    if cute.size(keys, mode=[0]) > 0:
-        _pair_source_publish(keys, order, flags, rows, elements, source_storage, offsets, contributions, pairs, columns, tri_count).launch(grid=(cute.ceil_div(cute.size(keys, mode=[0]), 128), 1, 1), block=(128, 1, 1), stream=stream)
+pair_source_flags = linear_kernel(_pair_source_flags, "keys")
+pair_source_publish = linear_kernel(_pair_source_publish, "keys")
 
 
 @variants(())
@@ -626,33 +548,24 @@ def row_tiles(pairs: cute.Tensor, ends: cute.Tensor, tiles: cute.Tensor, stream:
     )
 
 
+_LAYOUTS = {
+    scales: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), cutlass.Int32, cutlass.Int32,),
+    triangle_elements: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Float32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), cutlass.Int32,),
+    edge_inputs: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Float32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1),),
+    edge_elements: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), cutlass.Int32,),
+    tetrahedron_elements: ((cutlass.Int32, 2), (cutlass.Uint32, 2), cutlass.Int32, cutlass.Int32, cutlass.Int32,),
+    topology_keys: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), cutlass.Int32,),
+    pair_source_flags: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),
+    pair_source_publish: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), cutlass.Int32,),
+    capacity: ((cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),
+    tile_counts: ((cutlass.Int32, 2), (cutlass.Int32, 1)),
+    row_tiles: ((cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2)),
+}
+
+
 def aot_exports():
-    for function in (scales, triangle_elements, edge_inputs, edge_elements, tetrahedron_elements, topology_keys, pair_source_flags, pair_source_publish, capacity, tile_counts, row_tiles):
-        yield function, (), "assembly_preparation_" + function.__name__
+    return kernel_exports("assembly_preparation", *_LAYOUTS)
 
 
 def aot_arguments(function, choices):
-    layouts = {
-        tile_counts: ((cutlass.Int32, 2), (cutlass.Int32, 1)),
-        row_tiles: ((cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2)),
-        scales: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), cutlass.Int32, cutlass.Int32,),
-        triangle_elements: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Float32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), cutlass.Int32,),
-        edge_inputs: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Float32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1),),
-        edge_elements: ((cutlass.Int32, 2), (cutlass.Float32, 2), (cutlass.Float32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), cutlass.Int32,),
-        tetrahedron_elements: ((cutlass.Int32, 2), (cutlass.Uint32, 2), cutlass.Int32, cutlass.Int32, cutlass.Int32,),
-        topology_keys: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), cutlass.Int32,),
-        pair_source_flags: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),
-        pair_source_publish: ((cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), (cutlass.Uint32, 2), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1), cutlass.Int32,),
-        capacity: ((cutlass.Int32, 1), (cutlass.Int32, 2), (cutlass.Int32, 1),),
-    }
-    values = []
-    for descriptor in layouts[function]:
-        if isinstance(descriptor, tuple):
-            dtype, rank = descriptor
-            values.append(cute.runtime.make_fake_tensor(
-                dtype, tuple(cute.sym_int32() for _ in range(rank)),
-                (*[cute.sym_int64() for _ in range(rank - 1)], 1),
-            ))
-        else:
-            values.append(descriptor(0))
-    return (*choices, *values, make_fake_stream())
+    return descriptor_arguments(choices, _LAYOUTS[function])

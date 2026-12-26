@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import ctypes as ct
-from functools import lru_cache
+from collections.abc import Callable, Iterable
+from functools import lru_cache, partial
+from typing import TYPE_CHECKING
 
 import numpy as np
+from typing_extensions import disjoint_base
 
+from enjade.aot.dispatch import programs
 from enjade.aot.library import load_runtime
 from enjade.common import runtime as gpu
 from enjade.common.state import BindingOwner
@@ -15,43 +19,18 @@ from enjade.common.state import BindingOwner
 from ..settings import world_settings
 from .policy import MeshBudget
 
+if TYPE_CHECKING:
+    from ..dual_state_step import DualStateSolve
+
 
 @lru_cache(maxsize=1)
 def runtime():
-    lib = load_runtime()[0]
-    ptr, i32, f32, handle = ct.c_void_p, ct.c_int, ct.c_float, ct.c_ulonglong
+    lib = load_runtime()
+    ptr, i32, f32 = ct.c_void_p, ct.c_int, ct.c_float
     lib.vertex_schedule_prepare.argtypes = [ptr] * 4 + [i32] * 4 + [f32, ptr, i32]
     lib.vertex_schedule_cell.argtypes = [ptr, i32, i32, ptr, i32]
     lib.vertex_schedule_cell.restype = f32
-    lib.vertex_schedule_grid.argtypes = [ptr, ptr, ptr, i32, f32, i32, i32, i32, ptr, ptr, ptr]
-    lib.vertex_schedule_pages.argtypes = [ptr, i32, ptr]
-    lib.vertex_schedule_guard_tiles.argtypes = [ptr, ptr, i32, ptr, f32, f32, i32, handle, ptr]
-    lib.vertex_schedule_local.argtypes = [ptr, i32, i32, ptr]
-    lib.vertex_schedule_incremental.argtypes = [ptr, i32, ptr, ptr, ptr]
-    lib.vertex_schedule_query.argtypes = [ptr, ptr, i32, i32, f32, i32, i32, ptr]
-    lib.vertex_schedule_visit_pairs.argtypes = [ptr, ptr, i32, ptr, ptr, i32, ptr]
-    lib.vertex_schedule_exit_test.argtypes = [
-        ptr,
-        i32,
-        ptr,
-        i32,
-        f32,
-        ptr,
-        ptr,
-        ptr,
-        i32,
-        f32,
-        handle,
-        handle,
-        ptr,
-    ]
     return lib
-
-
-def submit(fn, *args):
-    code = fn(*args, gpu.current_stream().cuda_stream)
-    if code:
-        gpu.raise_cuda_error(fn.__name__, code)
 
 
 # CUDA kernels write directly into their own aligned fields. Use the same
@@ -90,11 +69,13 @@ def _mesh_schedule(world, options):
     model = world.model
     hybrid = options.hybrid_dat_coordinates is not None
     ccd = options.comparison.global_ccd
-    eligible = not options.refinement and model.mpm is None
+    eligible = not options.refinement
     mesh = (eligible and (hybrid or ccd) and not model.analytic_collision
             and world.has_mesh_contact_pairs())
     if options.audit_contact_queues and not mesh:
         raise ValueError("Queue audits require mesh Hybrid DAT or global CCD")
+    if model.mpm is not None and not options.outer_speed:
+        return mesh
     if options.inner_rtol or options.outer_speed:
         analytic = (eligible and options.hybrid_dat_coordinates == "unit" and options.joint_dat
                     and model.analytic_collision and not model.soft_vertex_count)
@@ -125,8 +106,11 @@ def _round_rigid(world, options):
     )
 
 
+@disjoint_base
 class Execution(BindingOwner):
     def validate_bindings(self) -> None:
+        if len(self.frames) != len(self.worlds) or not all(map(callable, self.frames)):
+            raise RuntimeError("Missing world frame schedule")
         if tuple(self.settings) != self.worlds or len(self.counters) != len(self.worlds):
             raise RuntimeError("Execution settings and counters must follow world order")
 
@@ -135,6 +119,7 @@ class Execution(BindingOwner):
 
         self.worlds = tuple(simulation.worlds)
         self.settings = {w: world_settings(w.model, common) for w in self.worlds}
+        self.frames: tuple[Callable[[], None], ...] = ()
         self.pending = set()
         self.counters = (previous.counters if previous is not None else
                          gpu.zeros((len(self.worlds), _COUNTERS.itemsize), dtype=gpu.int8))
@@ -155,6 +140,8 @@ class Execution(BindingOwner):
             options = self.settings[w]
             w.mesh_budget = budget
             w.contact_grid = w.contact_schedule = w.contact_cache = None
+            if not w.has_solid:
+                continue
             rigid = _round_rigid(w, options)
             # Plane-only Joint DAT can share scheduling but must retain
             # its original matrix and recovery path.
@@ -164,8 +151,7 @@ class Execution(BindingOwner):
             mesh = _mesh_schedule(w, options)
             if mesh or options.inner_rtol or options.outer_speed:
                 self.stats[w] = _counter_views(self.counters[index])
-            # A launch budget is independent of eligibility for the mesh
-            # search cache. MPM keeps its own swept embedding coverage.
+            # Grid embedding coverage is published before the shared swept query.
             if mesh or w.model.mpm is not None or (self.width > 1 and dynamic):
                 w.contact_grid = budget.contact_grid(w)
             if mesh:
@@ -182,12 +168,12 @@ class Execution(BindingOwner):
             # must not recalculate a policy from mutable material settings.
             budget = w.mesh_budget
             record = dict(share=budget.share, concurrent=budget.concurrent,
-                          response_grid=w.response_grid,
+                          response_grid=w.response_grid, numeric_grid=owner._mpm.numeric_workers,
                           continuous_embedding=owner._mpm.continuous_embedding,
                           dat_coordinates=options.hybrid_dat_coordinates)
             grid = owner._mpm.solid_grid
-            record.update(support_grid=grid.args.support_grid, product_grid=grid.args.product_grid,
-                          sorted_transfer=grid.sorted_transfer)
+            record.update(support_grid=grid.args.support_grid, product_grid=owner.pcg.blocks,
+                          occupied_bins=owner._mpm.mpm.occupied_bins, sorted_transfer=grid.sorted_transfer)
             if owner.grid_limits is not None and owner.grid_limits.spatial:
                 record.update(owner.grid_limits.row_schedule)
             self.mpm[w] = record
@@ -205,7 +191,17 @@ class Execution(BindingOwner):
                         max((float(s.radius_from_body_origin()) for s in body.primitives), default=0.0))
                     for body in w.model.bodies
                 )
-            owner.iterations.exit_test = OuterExit(record, options.outer_speed * self.dt, radius)
+            owner.iterations.exit_test = OuterExit(w.mesh_budget, record, options.outer_speed * self.dt, radius)
+
+    def bind_frames(self, simulation, solvers: Iterable[DualStateSolve | None]) -> None:
+        from weakref import proxy
+
+        from .materials import advance_frame
+
+        sim = proxy(simulation)
+        self.frames = tuple(partial(advance_frame, sim, w, solver)
+                            for w, solver in zip(self.worlds, solvers, strict=True))
+        self.validate_bindings()
 
     def prepare(self):
         if self.pending:
@@ -214,12 +210,42 @@ class Execution(BindingOwner):
             prepare_tables([w.contact_schedule for w in self.worlds if w in self.pending])
             self.pending.clear()
 
-    def report(self):
+    def report(self, solvers):
         reports = []
         snapshot = self.counters.numpy().view(_COUNTERS).reshape(-1) if self.stats else None
         for index, w in enumerate(self.worlds):
             options = self.settings[w]
-            info = dict(grid=w.contact_grid)
+            info = dict(grid=w.contact_grid, share=w.mesh_budget.share, concurrent=self.width)
+            if w.has_solid:
+                solver = solvers[index]
+                pcg = solver.pcg
+                info["pcg"] = dict(workers=pcg.blocks, resident=True,
+                                   inner=pcg.inner, residual_forwarding=pcg.residual_forwarding,
+                                   matrix_free=solver.assembly.data.is_mpm,
+                                   preconditioners=pcg.preconditioners,
+                                   parallel_preconditioning=bool(pcg.split),
+                                   coarse=pcg.correction is not None)
+                span = w.model.material_slice("fem")
+                if span.stop > span.start:
+                    info["fem"] = dict(vertices=span.stop - span.start,
+                                       overlap=solver.assembly_plan.overlap_bulk)
+                if w.model.bodies:
+                    info["rigid"] = dict(bodies=len(w.model.bodies), dofs=solver.assembly.data.body_dofs)
+                if w.bonds is not None:
+                    interface = w.bonds._device
+                    info["fem"].update(interfaces=len(interface.pairs), patch_workers=interface.patch_workers,
+                                       gather_workers=interface.gather_workers)
+            if w.flow is not None:
+                info["fluid"] = dict(particles=len(w.flow.x), links=w.flow.args.cap,
+                                     grid_workers=w.flow.args.grid_workers,
+                                     pressure_workers=w.flow.args.pressure_workers, resident=True,
+                                     preconditioners=("polynomial" if w.flow.args.poly_pcg else "jacobi",),
+                                     parallel_preconditioning=False,
+                                     concurrent=self.width, share=w.mesh_budget.share)
+            if w.rod is not None:
+                info["rod"] = dict(strands=len(w.rod.rods), sections=w.rod.n,
+                                   workers=w.rod.chain.workers, assembly_workers=w.rod.chain.assembly_workers,
+                                   cached=bool(w.rod.chain.cached))
             if w in self.mpm:
                 info["mpm"] = self.mpm[w].copy()
             if w.contact_schedule:
@@ -229,7 +255,7 @@ class Execution(BindingOwner):
                 assert snapshot is not None
                 info["cache"] = snapshot[index]["cache"][0, :2].tolist()
             for key, enabled in (("inner", options.inner_rtol), ("outer", options.outer_speed)):
-                if enabled:
+                if enabled and w.has_solid:
                     assert snapshot is not None
                     calls, updates, early = snapshot[index][key].tolist()
                     info[key] = dict(calls=calls, updates=updates, early=early)
@@ -238,26 +264,21 @@ class Execution(BindingOwner):
 
 
 class OuterExit:
-    def __init__(self, stats, eps, radius):
+    def __init__(self, budget, stats, eps, radius):
         self.stats, self.eps, self.radius = stats, eps, radius
         self.count = gpu.zeros(2, dtype=gpu.int32)
-        self.maxima = gpu.empty(256, dtype=gpu.float32)
-        self.check = runtime().vertex_schedule_exit_test
+        self.maxima = gpu.empty(min(256, budget.share), dtype=gpu.float32)
 
     def decide(self, pcg, budget, repeat, middle):
         a = pcg.assembly
-        submit(
-            self.check,
-            pcg.soft_result.data_ptr(),
-            3 * a.solver_soft,
-            a.body_direction.data_ptr() if a.bodies else None,
-            a.bodies,
-            self.radius,
-            self.maxima.data_ptr(),
-            self.count.data_ptr(),
-            self.stats.data_ptr(),
-            budget,
-            self.eps,
-            repeat,
-            middle,
-        )
+        kernels = programs().solver._schedule.control
+        stream = gpu.current_stream().native_handle
+        # Grid lift includes embedded samples between the grid prefix and FEM.
+        values, n = pcg.soft_result.cute_flat, 3 * a.soft
+        if n > 1024:
+            blocks = min(len(self.maxima), (n + 255) // 256)
+            kernels.maxima(values, n, self.maxima.cute_flat, blocks, stream)
+            values, n = self.maxima.cute_flat, blocks
+        kernels.decide(values, n, a.body_direction.cute_flat if a.bodies else values, a.bodies,
+                       self.radius, self.count.cute_flat, self.stats.cute_flat, budget,
+                       self.eps, repeat, middle, stream)

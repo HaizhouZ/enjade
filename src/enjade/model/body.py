@@ -10,7 +10,7 @@ import cutlass
 from cutlass import cute
 from cutlass.utils import SmemAllocator
 
-from enjade.aot.declarations import kernel_exports, tensor_arguments, variants
+from enjade.aot.declarations import kernel_exports, tensor_arguments, kernel_launcher, variants
 from enjade.common.fields import Field
 from enjade.common.math import dot, sym_index
 from enjade.common.views import leading_slice, local_arrays
@@ -357,35 +357,12 @@ def _body_chunks(analytic: cutlass.Constexpr, body_dofs: cutlass.Constexpr, ids:
 
 
 @variants((False, 6), (True, 6), (False, 12), (True, 12))
+@kernel_launcher(_body_chunks)
 @cute.jit
-def body_chunks(
-    analytic: cutlass.Constexpr,
-    body_dofs: cutlass.Constexpr,
-    ids: cute.Tensor,
-    weights: cute.Tensor,
-    contact_data: cute.Tensor,
-    inputs: cute.Tensor,
-    sources: cute.Tensor,
-    integers: cute.Tensor,
-    positions: cute.Tensor,
-    trial: cute.Tensor,
-    points: cute.Tensor,
-    scalars: cute.Tensor,
-    plane_tangent: cute.Tensor,
-    prior: cute.Tensor,
-    plane_table: cute.Tensor,
-    plane_active: cute.Tensor,
-    plane_state: cute.Tensor,
-    plane_depth: cute.Tensor,
-    plane_compliance: cute.Tensor,
-    plane_tangent_compliance: cute.Tensor,
-    chunks: cute.Tensor,
-    ends: cute.Tensor,
-    partial: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(chunks, mode=[0]) > 0 and cute.size(trial, mode=[0]) > 0:
-        _body_chunks(analytic, body_dofs, ids, weights, contact_data, inputs, sources, integers, positions, trial, points, scalars, plane_tangent, prior, plane_table, plane_active, plane_state, plane_depth, plane_compliance, plane_tangent_compliance, chunks, ends, partial).launch(grid=[cute.size(chunks, mode=[0]), cute.size(trial, mode=[0]), 1], block=[32, 1, 1], min_blocks_per_mp=16, stream=stream)
+def body_chunks(*args):
+    a = body_chunks.arguments(*args)
+    if cute.size(a.chunks, mode=[0]) > 0 and cute.size(a.trial, mode=[0]) > 0:
+        _body_chunks(*args[:-1]).launch(grid=[cute.size(a.chunks, mode=[0]), cute.size(a.trial, mode=[0]), 1], block=[32, 1, 1], min_blocks_per_mp=16, stream=a.stream)
 
 @cute.jit
 def _advance_rotation(pose: cute.Tensor, theta, w, body):
@@ -498,32 +475,12 @@ def _body_state(mode: cutlass.Constexpr, committed: cute.Tensor, prior: cute.Ten
             _update_point(mode, body, world, committed, prior, anchor, trial, target, inertia, velocity, force, params, rdot, mode_tensor, factor, motion, integers, scalars, status, gravity, displacement, diagnostic)
 
 @variants((0,), (1,), (2,), (3,), (4,))
+@kernel_launcher(_body_state)
 @cute.jit
-def body_state(
-    mode: cutlass.Constexpr,
-    committed: cute.Tensor,
-    prior: cute.Tensor,
-    anchor: cute.Tensor,
-    trial: cute.Tensor,
-    target: cute.Tensor,
-    inertia: cute.Tensor,
-    velocity: cute.Tensor,
-    force: cute.Tensor,
-    params: cute.Tensor,
-    rdot: cute.Tensor,
-    mode_tensor: cute.Tensor,
-    factor: cute.Tensor,
-    motion: cute.Tensor,
-    integers: cute.Tensor,
-    scalars: cute.Tensor,
-    status: cute.Tensor,
-    gravity: cute.Tensor,
-    displacement: cute.Tensor,
-    diagnostic: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(trial, mode=[0]) > 0 and cute.size(trial, mode=[1]) > 0:
-        _body_state(mode, committed, prior, anchor, trial, target, inertia, velocity, force, params, rdot, mode_tensor, factor, motion, integers, scalars, status, gravity, displacement, diagnostic).launch(grid=[cute.ceil_div(cute.size(trial, mode=[0]) * cute.size(trial, mode=[1]), 32), 1, 1], block=[32, 1, 1], stream=stream)
+def body_state(*args):
+    a = body_state.arguments(*args)
+    if cute.size(a.trial, mode=[0]) > 0 and cute.size(a.trial, mode=[1]) > 0:
+        _body_state(*args[:-1]).launch(grid=[cute.ceil_div(cute.size(a.trial, mode=[0]) * cute.size(a.trial, mode=[1]), 32), 1, 1], block=[32, 1, 1], stream=a.stream)
 
 @cute.jit
 def _surface_point(phase: cutlass.Constexpr, body_dofs: cutlass.Constexpr, p, w, points_tensor: cute.Tensor, pose: cute.Tensor, motion_tensor: cute.Tensor, curve_tensor: cute.Tensor, integers: cute.Tensor, positions: cute.Tensor, displacement: cute.Tensor, aligned: cute.Tensor, scalars: cute.Tensor, output: cute.Tensor):
@@ -608,24 +565,12 @@ def _body_points(phase: cutlass.Constexpr, body_dofs: cutlass.Constexpr, points_
         _surface_point(phase, body_dofs, point, world, points_tensor, pose, motion_tensor, curve_tensor, integers, positions, displacement, aligned, scalars, output)
 
 @variants((0, 6), (1, 6), (2, 6), (0, 12), (1, 12), (2, 12))
+@kernel_launcher(_body_points)
 @cute.jit
-def body_points(
-    phase: cutlass.Constexpr,
-    body_dofs: cutlass.Constexpr,
-    points_tensor: cute.Tensor,
-    pose: cute.Tensor,
-    motion_tensor: cute.Tensor,
-    curve_tensor: cute.Tensor,
-    integers: cute.Tensor,
-    positions: cute.Tensor,
-    displacement: cute.Tensor,
-    aligned: cute.Tensor,
-    scalars: cute.Tensor,
-    output: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(points_tensor, mode=[0]) > 0 and cute.size(points_tensor, mode=[2]) > 0:
-        _body_points(phase, body_dofs, points_tensor, pose, motion_tensor, curve_tensor, integers, positions, displacement, aligned, scalars, output).launch(grid=[cute.ceil_div(cute.size(points_tensor, mode=[0]) * cute.size(points_tensor, mode=[2]), 128), 1, 1], block=[128, 1, 1], stream=stream)
+def body_points(*args):
+    a = body_points.arguments(*args)
+    if cute.size(a.points_tensor, mode=[0]) > 0 and cute.size(a.points_tensor, mode=[2]) > 0:
+        _body_points(*args[:-1]).launch(grid=[cute.ceil_div(cute.size(a.points_tensor, mode=[0]) * cute.size(a.points_tensor, mode=[2]), 128), 1, 1], block=[128, 1, 1], stream=a.stream)
 
 @cute.kernel
 def _body_bulk(has_joints: cutlass.Constexpr, mode: cute.Tensor, scalars: cute.Tensor, integers: cute.Tensor, trial: cute.Tensor, params: cute.Tensor, mass_matrix: cute.Tensor, inertia: cute.Tensor, joint_offsets: Optional[cute.Tensor], joint_partial: Optional[cute.Tensor], joint_entries: Optional[cute.Tensor], diagnostic: cute.Tensor, bulk_diagonal: cute.Tensor, displacement: cute.Tensor):
@@ -655,26 +600,12 @@ def _body_bulk(has_joints: cutlass.Constexpr, mode: cute.Tensor, scalars: cute.T
 
 
 @variants((False,), (True,))
+@kernel_launcher(_body_bulk)
 @cute.jit
-def body_bulk(
-    has_joints: cutlass.Constexpr,
-    mode: cute.Tensor,
-    scalars: cute.Tensor,
-    integers: cute.Tensor,
-    trial: cute.Tensor,
-    params: cute.Tensor,
-    mass_matrix: cute.Tensor,
-    inertia: cute.Tensor,
-    joint_offsets: Optional[cute.Tensor],
-    joint_partial: Optional[cute.Tensor],
-    joint_entries: Optional[cute.Tensor],
-    diagnostic: cute.Tensor,
-    bulk_diagonal: cute.Tensor,
-    displacement: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(mode, mode=[0]) > 0 and cute.size(trial, mode=[0]) > 0:
-        _body_bulk(has_joints, mode, scalars, integers, trial, params, mass_matrix, inertia, joint_offsets, joint_partial, joint_entries, diagnostic, bulk_diagonal, displacement).launch(grid=[cute.ceil_div(cute.size(mode, mode=[0]), 32), cute.size(trial, mode=[0]), 1], block=[32, 1, 1], stream=stream)
+def body_bulk(*args):
+    a = body_bulk.arguments(*args)
+    if cute.size(a.mode, mode=[0]) > 0 and cute.size(a.trial, mode=[0]) > 0:
+        _body_bulk(*args[:-1]).launch(grid=[cute.ceil_div(cute.size(a.mode, mode=[0]), 32), cute.size(a.trial, mode=[0]), 1], block=[32, 1, 1], stream=a.stream)
 
 @cute.kernel
 def _body_reduce(has_joints: cutlass.Constexpr, scalars: cute.Tensor, integers: cute.Tensor, trial: cute.Tensor, params: cute.Tensor, mass_matrix: cute.Tensor, inertia: cute.Tensor, ranges: cute.Tensor, partial: cute.Tensor, joint_offsets: Optional[cute.Tensor], joint_partial: Optional[cute.Tensor], joint_entries: Optional[cute.Tensor], displacement: cute.Tensor, mode: cute.Tensor, diagnostic: cute.Tensor, inverse: cute.Tensor, residual: cute.Tensor):
@@ -730,29 +661,12 @@ def _body_reduce(has_joints: cutlass.Constexpr, scalars: cute.Tensor, integers: 
 
 
 @variants((False,), (True,))
+@kernel_launcher(_body_reduce)
 @cute.jit
-def body_reduce(
-    has_joints: cutlass.Constexpr,
-    scalars: cute.Tensor,
-    integers: cute.Tensor,
-    trial: cute.Tensor,
-    params: cute.Tensor,
-    mass_matrix: cute.Tensor,
-    inertia: cute.Tensor,
-    ranges: cute.Tensor,
-    partial: cute.Tensor,
-    joint_offsets: Optional[cute.Tensor],
-    joint_partial: Optional[cute.Tensor],
-    joint_entries: Optional[cute.Tensor],
-    displacement: cute.Tensor,
-    mode: cute.Tensor,
-    diagnostic: cute.Tensor,
-    inverse: cute.Tensor,
-    residual: cute.Tensor,
-    stream: cuda.CUstream,
-):
-    if cute.size(mode, mode=[0]) > 0 and cute.size(trial, mode=[0]) > 0:
-        _body_reduce(has_joints, scalars, integers, trial, params, mass_matrix, inertia, ranges, partial, joint_offsets, joint_partial, joint_entries, displacement, mode, diagnostic, inverse, residual).launch(grid=[cute.size(mode, mode=[0]), cute.size(trial, mode=[0]), 1], block=[64, 1, 1], stream=stream)
+def body_reduce(*args):
+    a = body_reduce.arguments(*args)
+    if cute.size(a.mode, mode=[0]) > 0 and cute.size(a.trial, mode=[0]) > 0:
+        _body_reduce(*args[:-1]).launch(grid=[cute.size(a.mode, mode=[0]), cute.size(a.trial, mode=[0]), 1], block=[64, 1, 1], stream=a.stream)
 
 @cute.kernel
 def _initialize_6d(Pose: cute.Tensor, Angular: cute.Tensor, rdot: cute.Tensor,
