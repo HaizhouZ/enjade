@@ -136,14 +136,18 @@ def contacts():
     assert "model.collision_surfaces" in calls(policy)
     joint = source("model/joint_dat", "JointBlockStep.__init__")
     tests = [n.test for n in nodes(joint, ast.If) if any(isinstance(s, ast.Raise) for s in n.body)]
-    restrictions = {ast.unparse(n.left): n.comparators[0] for test in tests for n in nodes(test, ast.Compare)
+    mixed, = (n.value for n in nodes(joint, ast.Assign) if ast.unparse(n.targets[0]) == "self.mixed")
+    assert ast.unparse(mixed).startswith("analytic and ")
+    route = source("model/joint_dat", "JointBlockStep.rows_kernel")
+    assert ast.unparse(branch(route, "self.mixed")) == "return self._call_mixed"
+    restrictions = {ast.unparse(n.left): n.comparators[0] for test in [*tests, mixed] for n in nodes(test, ast.Compare)
                     if isinstance(n.ops[0], ast.NotIn)}
     assert ast.unparse(restrictions["shape.kind"]) == "DAT_PRIMITIVES['joint']"
     modes, joints = (ast.literal_eval(restrictions[k]) for k in ("b.mode", "j.kind"))
     assert set(modes) == {"static", "dynamic"} and set(joints) == {"revolute", "prismatic"}, (modes, joints)
     assert any("not any((b.mode == 'dynamic' for b in model.bodies))" in ast.unparse(n) for n in tests)
-    assert any({"model.soft_vertex_count", "body.convex_parts", "body.collision_surface"} <=
-               {ast.unparse(a) for a in nodes(n, ast.Attribute)} for n in tests)
+    assert {"model.soft_vertex_count", "body.convex_parts", "body.collision_surface"} <= {
+        ast.unparse(a) for a in nodes(mixed, ast.Attribute)}
     flow = source("solver/stflip", "_FlowKernels._bind_solid")
     rejects(flow, "model.analytic_collision")
     rejects(flow, "m.particle_contacts or (not self._bound and s.coupling_iterations != 1)")
@@ -154,14 +158,15 @@ def contacts():
     rejects(source("model/modeling", "SceneCfg._shared_mpm"), "(points or self.fluids) and len(points) != len(specs)")
     point = source("solver/dual_state_step", "DualStateSolve._bind_transitions")
     rejects(point, "not w.model.soft_vertex_count or (moving and (not joint_dat))")
-    rejects(point, "w.model.analytic_collision or (w.model.data.dat_group is not None and w.model.mpm is None)")
+    rejects(point, "(w.model.analytic_collision and not joint_dat) or (w.model.data.dat_group is not None and w.model.mpm is None)")
 
     shapes = ("mesh", "convex", "sphere", "capsule", "box", "cylinder")
     motions = ("dynamic", "kinematic", "static")
     for a, b, m, n, j in product(shapes, shapes, motions, motions, ("fixed", "ball", "revolute", "prismatic")):
-        ok = (a == b == "mesh" or {a, b} <= set(table["joint"])) and j in joints
+        ok = j in joints
         ok &= {m, n} <= set(modes) and "dynamic" in (m, n)
-        yield "joint", a, m, b, n, j, "eligible" if ok else "rejected"
+        route = "mesh" if a == b == "mesh" else "primitive" if {a, b} <= set(table["joint"]) else "mixed"
+        yield "joint", a, m, b, n, j, route if ok else "rejected"
 
     endpoints = ("shell", "tet", "rod", "skin", "particles", "fluid", "plane",
                  *(f"{g}-{m}" for g, m in product(shapes, motions)))
@@ -202,11 +207,9 @@ def profile(left, right, table):
         return "grid-mixed" if shapes or "plane" in kinds else "grid"
     if analytic:
         if "dynamic" in modes:
-            if kinds.intersection(soft) or shapes - set(table["joint"]):
-                return "reject:Joint block primitive DAT requires sphere/capsule"
             if "kinematic" in modes:
                 return "reject:kinematic body outside joint DAT"
-            return "analytic"
+            return "mixed" if kinds.intersection(soft) or shapes - set(table["joint"]) else "analytic"
         if "kinematic" not in modes:
             return "reject:Point DAT requires ungrouped mesh points"
     if "kinematic" in modes:

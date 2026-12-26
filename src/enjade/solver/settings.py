@@ -5,6 +5,8 @@ from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import Literal
 
+import warnings
+
 import numpy as np
 
 
@@ -69,7 +71,7 @@ class SolverSettings(_SettingsBinding):
     #: Include joint constraints in displacement truncation.
     joint_dat: bool = False
     #: Enable trial step length selection.
-    linesearch: bool = False
+    linesearch: bool = True
     #: Maximum number of local DAT passes.
     dat_max_passes: int = 8
     #: Represent each rigid body with twelve affine coordinates.
@@ -130,7 +132,7 @@ class SolverSettings(_SettingsBinding):
         if coordinates not in ("unit", "mm"):
             raise ValueError("Mesh Hybrid DAT requires unit or mm coordinates")
         return cls(inner=inner, affine_bodies=True, joint_dat=True, point_dat=True,
-                   linesearch=True, dat_max_passes=passes, hybrid_dat_coordinates=coordinates,
+                   dat_max_passes=passes, hybrid_dat_coordinates=coordinates,
                    **options)
 
     def __post_init__(self):
@@ -228,13 +230,27 @@ def effective_settings(worlds, requested):
     return requested
 
 
-def world_settings(model, common):
+def world_settings(world, common):
+    model = world.model
     coordinates = common.hybrid_dat_coordinates
     if coordinates == "auto":
         coordinates = _auto_coordinates(model, common)
-    if coordinates == common.hybrid_dat_coordinates:
+    search = common.linesearch
+    if not world.has_solid or model.mpm is not None or getattr(model, "rod_sections", None):
+        search = False
+    elif search:
+        from .dual_state_step import TrialLineSearchAlgo
+
+        mesh = (not common.affine_bodies and not model.soft_vertex_count
+                and not model.joints and world.has_mesh_contact_pairs())
+        reason = TrialLineSearchAlgo.unsupported_reason(model, common.affine_bodies, mesh)
+        if reason:
+            warnings.warn(f"{reason}. Disabling line search for this world.", RuntimeWarning, stacklevel=3)
+            search = False
+    if (coordinates == common.hybrid_dat_coordinates
+            and search == common.linesearch):
         return common
-    return replace(common, hybrid_dat_coordinates=coordinates)
+    return replace(common, hybrid_dat_coordinates=coordinates, linesearch=search)
 
 
 def validate_contact_binding(contact, cloth_only_fb_offset: bool):
@@ -269,9 +285,11 @@ def validate_solver_configuration(models, options):
 
             # The topology determines the required route independently of
             # user switches. A disabled route must never change eligibility.
+            coordinates = options.hybrid_dat_coordinates
+            if coordinates == "auto":
+                coordinates = _auto_coordinates(model, options)
             if MeshBudget.requires_local_grid_contact(model) and (
-                not model.mpm.settings.local_dat
-                or world_settings(model, options).hybrid_dat_coordinates != "unit"
+                not model.mpm.settings.local_dat or coordinates != "unit"
             ):
                 raise ValueError(
                     "MPM mesh contact requires local grid DAT "

@@ -41,3 +41,9 @@ def test_failed_updates_are_atomic(replace):
         sim.replace_world(1, cloth(5), None, None)
         assert all(o.residual_forwarding for o in sim.effective_pcg_options)
         sim.step()
+
+
+def test_line_search_default():
+    assert SimulationCfg().solver.linesearch
+    assert not SolverSettings(linesearch=False).linesearch
+    assert not SolverSettings.mesh_hybrid(linesearch=False).linesearch

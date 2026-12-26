@@ -293,7 +293,7 @@ class DeviceRunAlgo(BindingOwner):
         if any(owner.refinement is not None for owner in sim._solvers):
             raise ValueError("Live budget edits require a non-refinement solver")
         options = replace(sim._bound_options, inner=inner)
-        settings = {w: world_settings(w.model, options) for w in sim.worlds}
+        settings = {w: world_settings(w, options) for w in sim.worlds}
         pcgs = [owner.pcg for owner in sim._solvers]
         grids = [o._mpm.solid_grid for o in sim._solvers if o._mpm is not None]
         with sim._edit_bindings(sim._execution, *pcgs, *grids):

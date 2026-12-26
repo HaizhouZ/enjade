@@ -39,7 +39,7 @@ def inventory():
     yield Launch(joint.restore_ratios, tuple("fdiI"), 128)
     yield Launch(joint.accept_spatial_motion, tuple("fdffdfIIifffi"), 128)
     yield Launch(joint.pack_rigid_rows, tuple("ffiiddI"), 128)
-    yield Launch(joint.pack_ordered_rows, tuple("ffiiddIi"), 128)
+    yield Launch(joint.pack_scalar_rows, tuple("ffiiddIi"), 128)
     yield Launch(analytic.pack_spatial, tuple("ffddiiddiddIIIdiIi"), 128)
     yield Launch(analytic.fold_modes, tuple("iddifII"), 128)
     yield Launch(analytic.check_modes, tuple("iddiffIIiD"), 128)

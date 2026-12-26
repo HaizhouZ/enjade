@@ -249,6 +249,7 @@ class InitializationAlgo:
             tuple(b.soft_contact_width for b in model.bodies),
             contact.capacity,
             contact.self_contact,
+            contact.soft_self_contact,
             contact.rigid_dat,
             contact.plane_radius,
             contact.plane_margin,

@@ -110,6 +110,9 @@ class ContactSettings:
     #: Stages that use the incoming normal load for the Coulomb radius.
     #: Assembly includes line search. Recovery controls the final projection.
     freeze_friction_limit: Literal["assembly", "recovery", "both", "neither"] = "assembly"
+    #: Allow contact within each connected deformable mesh. Distinct meshes
+    #: still collide when the global self_contact switch is on.
+    soft_self_contact: bool = True
 
     @property
     def effective_plane_radius(self):
@@ -147,6 +150,8 @@ class ContactSettings:
         ]
 
     def validate(self):
+        if not isinstance(self.soft_self_contact, (bool, np.bool_)):
+            raise ValueError("Contact soft_self_contact must be boolean")
         if self.freeze_friction_limit not in ("assembly", "recovery", "both", "neither"):
             raise ValueError("freeze_friction_limit must be assembly, recovery, both or neither")
         if self.normal_form not in CONTACT_FORMS:
@@ -483,6 +488,13 @@ class Model:
         """Edge indices used for contact detection."""
         surface = self.data.surface_edge_indices
         return self.data.edge_indices if surface is None else surface
+
+    @property
+    def has_analytic_mesh_pairs(self):
+        """Select simplex support only for models with an actual mesh endpoint."""
+        return self.analytic_collision and (
+            self.soft_vertex_count > 0 or any(len(b.collision_surface) for b in self.bodies)
+        )
 
     @property
     def analytic_collision(self):

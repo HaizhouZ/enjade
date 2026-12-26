@@ -6,6 +6,9 @@ from enum import Enum, auto
 from math import ceil, prod
 
 
+TRIAL_CONTACT_TILES = 128
+
+
 @dataclass(frozen=True, slots=True)
 class MeshBudget:
     sms: int
@@ -36,6 +39,19 @@ class MeshBudget:
 
     def contact_grid(self, world):
         return min(self.share, self.topology_blocks(world))
+
+    def trial_grid(self, vectors: int, planes: int, vertices: int, adaptive: bool, split: bool) -> int:
+        """Budget contact workers at the same granularity as plane work.
+
+        pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
+        pre: vectors >= 0 and planes >= 0 and vertices >= 0
+        post: vectors + (3 if split else 1) * (planes + 1) <= _ <= vectors + (3 if split else 1) * (planes + TRIAL_CONTACT_TILES)
+        """
+        groups = 3 if split else 1
+        workers = TRIAL_CONTACT_TILES
+        if adaptive:
+            workers = min(workers, self.share, max(1, (vertices + 31) // 32))
+        return vectors + groups * (planes + workers)
 
     def response_grid(self, contact_grid: int) -> int:
         """Bound grid-stride contact rows by topology, fair share and latency hiding.
@@ -91,16 +107,17 @@ class MeshBudget:
         """
         return min(128, max(1, self.sms // self.concurrent), max(1, (rows + 1023) // 1024))
 
-    def joint_resident(self, passes: int, primal: bool, max_threads: int) -> int:
+    def joint_resident(self, passes: int, primal: bool, max_threads: int, worlds: int) -> int:
         """pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0
-        pre: passes >= 0
-        post: 0 <= _ <= min(8, self.sms - 1)
-        post: _ == 0 or (not primal and passes > 0 and passes % 2 == 0 and self.concurrent == 1)
+        pre: passes >= 0 and worlds > 0
+        post: 0 <= _ <= 8
+        post: _ == 0 or _ + 1 <= self.sms // self.concurrent
+        post: _ == 0 or (not primal and passes > 0 and passes % 2 == 0 and worlds == 1)
         """
-        # One world, one reserved SM, alternating buffers in pairs.
-        if primal or self.concurrent != 1 or passes <= 0 or passes % 2 or max_threads < 1024:
+        # Each cooperative grid handles one world and reserves one block for propagation.
+        if primal or worlds != 1 or passes <= 0 or passes % 2 or max_threads < 1024:
             return 0
-        return min(8, self.sms - 1)
+        return min(8, max(0, self.sms // self.concurrent - 1))
 
     def fluid_grids(self, cells: int, particles: int, air: bool) -> tuple[int, int]:
         """pre: self.sms > 0 and self.threads_per_sm >= 128 and self.concurrent > 0

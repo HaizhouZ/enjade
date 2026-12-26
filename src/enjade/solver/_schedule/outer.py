@@ -85,7 +85,8 @@ class OuterSchedule:
         counter = self.counter if exit_test is None else exit_test.count
         start = partial(_control, counter, count - int(solve_first))
         with gpu.conditional(gpu.ConditionalMode.WHILE, self.loop_stream, start) as repeat:
-            branches = solver.assembly_plan.capture_branches
+            # Recover mesh multipliers only after line search scales the direction.
+            branches = solver.assembly_plan.capture_branches if solver.linesearch is None else None
             if branches is None:
                 if not refresh_ahead:
                     solver.refresh_outer(0)

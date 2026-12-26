@@ -12,6 +12,15 @@ step. Increasing ``coupling_iterations`` lets trial reactions influence
 the solid prediction within the step. Even with multiple iterations,
 tight gaps and simultaneous contacts can leave residual penetration.
 
+G1 high-iteration precision
+---------------------------
+
+The 240 Hz G1 free drop at five outer iterations and 80 PCG iterations
+can produce a large rebound followed by DAT status 32. With line search
+enabled, both the reference build and the optimized build stopped at
+frame 1509 in this test. Treat this as a known precision limitation.
+The seven-mode LP endpoint policy is locked in the Joint DAT contract.
+
 Concurrent Multi-Process CUDA Graph Fault on NVIDIA R580 Drivers
 ----------------------------------------------------------------
 

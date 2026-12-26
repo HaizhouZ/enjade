@@ -267,7 +267,7 @@ def _geometry_support(world, kind, left, right, support, *, source_integers: cut
 
 
 @cute.jit
-def _primitive_distance(w, a, b, result_geometry, feature=None, *, source_integers: cute.Tensor, source_scalars: cute.Tensor, source_positions: cute.Tensor, source_pose: cute.Tensor):
+def _primitive_distance(w, a, b, result_geometry, feature=None, *, mesh_support=True, source_integers: cute.Tensor, source_scalars: cute.Tensor, source_positions: cute.Tensor, source_pose: cute.Tensor):
     from enjade.common.views import leading_slice, local_arrays
     from enjade.contact.geometry import mesh_weights, pair_distance
     from enjade.model.body_math import pose_matrix, inverse_frame
@@ -291,18 +291,20 @@ def _primitive_distance(w, a, b, result_geometry, feature=None, *, source_intege
     normals = cute.make_rmem_tensor(cute.make_layout((1, 1, 3)), cutlass.Float32)
     if cutlass.const_expr(key is not None and feature is None):
         _geometry_support(w, 2, a, b, key, source_integers=source_integers)
-    pair_distance(
-        shape_state,
-        result,
-        flags,
-        0,
-        0,
-        a,
-        b,
-        normals,
-        feature,
-        None if key is None else (source_integers, w, key, ids, weights),
-    )
+    if cutlass.const_expr(key is not None and mesh_support):
+        # Adjacent carriers can reduce to one feature. Re-evaluate its witness
+        # from canonical vertices so the hash insertion winner cannot select
+        # the normal or the material point. Dimension only falls: face, edge, vertex.
+        refine = cutlass.Boolean(True)
+        while refine:
+            carrier = cutlass.Int32(key[1])
+            pair_distance(shape_state, result, flags, 0, 0, a, b, normals, ids,
+                          (source_integers, w, key, ids, weights), mesh_support)
+            refine = b < 0 and flags[0, 0, 0] == 1 and key[1] < carrier
+    else:
+        pair_distance(shape_state, result, flags, 0, 0, a, b, normals, feature,
+                      None if key is None else (source_integers, w, key, ids, weights),
+                      mesh_support)
     status[0] = flags[0, 0, 0]
     distance[0] = result[0, 0, 0]
     for k in cutlass.range_constexpr(3):

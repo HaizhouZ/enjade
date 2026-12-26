@@ -12,7 +12,7 @@ from enjade.common.fields import ShapeField as S
 from enjade.common.math import cross, dot
 from enjade.common.views import leading_slice, local_arrays
 from enjade.contact.views import ShapeStateData
-from enjade.model.body_math import pose_matrix
+from enjade.model.body_math import inverse_frame, pose_matrix
 
 
 @cute.jit
@@ -399,9 +399,47 @@ def shape_axis(state, w, shape, origin, center, axis):
 
 
 @cute.jit
-def segment_witness(p0, p1, q0, q1, left, right, centered=False):
+def segment_projection(p0, p1, q0, q1, st, separation):
+    """Refine the signed separation on the active line or skew edge pair."""
+    if st[0] > 0 and st[0] < 1:
+        u = _delta(p1, p0)
+        if st[1] > 0 and st[1] < 1:
+            interior_separation(u, _delta(q1, q0), _delta(p0, q0), separation)
+        else:
+            offset, = local_arrays(1)
+            for k in cutlass.range_constexpr(3):
+                offset[k] = p0[k] - (q0[k] if st[1] == 0 else q1[k])
+            edge_separation(u, offset, separation)
+    elif st[1] > 0 and st[1] < 1:
+        offset, = local_arrays(1)
+        for k in cutlass.range_constexpr(3):
+            offset[k] = (p0[k] if st[0] == 0 else p1[k]) - q0[k]
+        edge_separation(_delta(q1, q0), offset, separation)
+
+
+@cute.jit
+def triangle_projection(point, a, b, c, bary, separation):
+    """Use the active face or edge instead of subtracting rounded witnesses."""
+    use_a, use_b, use_c = bary[0] > 0, bary[1] > 0, bary[2] > 0
+    if use_a and use_b and use_c:
+        interior_separation(_delta(b, a), _delta(c, a), _delta(point, a), separation)
+    elif (use_a and use_b) or (use_a and use_c) or (use_b and use_c):
+        u, offset = local_arrays(2)
+        for k in cutlass.range_constexpr(3):
+            start = a[k] if use_a else b[k]
+            u[k] = (c[k] if use_c else b[k]) - start
+            offset[k] = point[k] - start
+        edge_separation(u, offset, separation)
+
+
+@cute.jit
+def segment_witness(p0, p1, q0, q1, left, right, centered=False, separation=None):
     st, = local_arrays(1, (2,), cutlass.Float32)
-    edge_st(p0, p1, q0, q1, st, epsilon=0)
+    if cutlass.const_expr(separation is None):
+        edge_st(p0, p1, q0, q1, st, epsilon=0)
+    else:
+        # The cross product form remains well conditioned for skew edges.
+        edge_st(p0, p1, q0, q1, st)
     if centered:
         u, v, delta = _delta(p1, p0), _delta(q1, q0), _delta(q0, p0)
         aa, ab, bb = dot(u, u), dot(u, v), dot(v, v)
@@ -419,31 +457,47 @@ def segment_witness(p0, p1, q0, q1, left, right, centered=False):
     for k in cutlass.range_constexpr(3):
         left[k] = p0[k] + st[0] * (p1[k] - p0[k])
         right[k] = q0[k] + st[1] * (q1[k] - q0[k])
+    if cutlass.const_expr(separation is not None):
+        assert separation is not None
+        separation.store(left.load() - right.load())
+        segment_projection(p0, p1, q0, q1, st, separation)
 
 
 @cute.jit
-def segment_triangle(p0, p1, a, b, c, left, right):
+def segment_triangle(p0, p1, a, b, c, left, right, separation=None):
     best = cutlass.Float32(3.402823466e38)
     x, y, bary = local_arrays(3, (3,), cutlass.Float32)
     edge0, edge1 = local_arrays(2, (3,), cutlass.Float32)
+    delta, = local_arrays(1)
     for feature in cutlass.range(5):
         if feature < 2:
             for k in cutlass.range_constexpr(3):
                 x[k] = p0[k] if feature == 0 else p1[k]
             closest_triangle(a, b, c, x, y, bary=bary)
+            if cutlass.const_expr(separation is not None):
+                delta.store(x.load() - y.load())
+                triangle_projection(x, a, b, c, bary, delta)
         else:
             edge = feature - 2
             for k in cutlass.range_constexpr(3):
                 edge0[k] = a[k] if edge == 0 else b[k] if edge == 1 else c[k]
                 edge1[k] = b[k] if edge == 0 else c[k] if edge == 1 else a[k]
-            segment_witness(p0, p1, edge0, edge1, x, y)
+            if cutlass.const_expr(separation is not None):
+                segment_witness(p0, p1, edge0, edge1, x, y, separation=delta)
+            else:
+                segment_witness(p0, p1, edge0, edge1, x, y)
         square = cutlass.Float32(0)
         for k in cutlass.range_constexpr(3):
-            square += (x[k] - y[k]) * (x[k] - y[k])
+            if cutlass.const_expr(separation is not None):
+                square += delta[k] * delta[k]
+            else:
+                square += (x[k] - y[k]) * (x[k] - y[k])
         if square < best:
             best = square
             for k in cutlass.range_constexpr(3):
                 left[k], right[k] = x[k], y[k]
+                if cutlass.const_expr(separation is not None):
+                    separation[k] = delta[k]
     # The remaining closest feature is a segment crossing the face interior.
     u, v, d, r, crossed = local_arrays(5, (3,), cutlass.Float32)
     for k in cutlass.range_constexpr(3):
@@ -459,6 +513,8 @@ def segment_triangle(p0, p1, a, b, c, left, right):
             for k in cutlass.range_constexpr(3):
                 left[k] = p0[k] + along * d[k]
                 right[k] = left[k]
+                if cutlass.const_expr(separation is not None):
+                    separation[k] = 0.
 
 
 @cute.jit
@@ -532,7 +588,132 @@ def _shape_segment(state, w, shape, origin, center, axis, start, end):
 
 
 @cute.jit
-def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None, feature=None, canonical=None):
+def _closest_box_edges(axes, extent, mesh, count, best, left, right, separation, repair: cutlass.Constexpr):
+    p, q, x, y, delta = local_arrays(5)
+    a, b, c = leading_slice(mesh, 0), leading_slice(mesh, 1), leading_slice(mesh, 2)
+    for edge in cutlass.range(12):
+        for k in cutlass.range_constexpr(3):
+            p[k], q[k] = 0.0, 0.0
+            for j in cutlass.range_constexpr(3):
+                d = axes[k, j] * extent[j]
+                sign = (edge & 1) if (edge // 4 + 1) % 3 == j else (edge & 2)
+                side = d if sign != 0 else -d
+                p[k] += -d if edge // 4 == j else side
+                q[k] += d if edge // 4 == j else side
+        if count == 3:
+            segment_triangle(p, q, a, b, c, x, y, separation=delta if cutlass.const_expr(repair) else None)
+        else:
+            segment_witness(p, q, a, b, x, y, separation=delta if cutlass.const_expr(repair) else None)
+        if cutlass.const_expr(not repair):
+            delta.store(x.load() - y.load())
+        square = dot(delta, delta)
+        if square < best:
+            best = square
+            for k in cutlass.range_constexpr(3):
+                left[k], right[k] = cutlass.Float32(x[k]), cutlass.Float32(y[k])
+                separation[k] = cutlass.Float32(delta[k])
+    return best
+
+
+@cute.jit
+def _box_mesh_distance(state, Result, Status, w, row, shape, target, Normals, feature, canonical, mesh_support):
+    """Closest witnesses on a transformed solid box and a mesh simplex."""
+    data, pose = state.data, state.pose
+    body = state.shapes[shape, 1]
+    center, extent, left, right, x, y, separation = local_arrays(7)
+    frame = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
+    axes = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
+    dual = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
+    mesh = cute.make_rmem_tensor(cute.make_layout((3, 3)), cutlass.Float32)
+    pose_matrix(pose, w, body, frame)
+    for i in cutlass.range_constexpr(3):
+        center[i] = pose[w, body, i]
+        extent[i] = data[shape, 12 + i]
+        left[i], right[i], separation[i] = 0.0, 0.0, 0.0
+        for j in cutlass.range_constexpr(3):
+            center[i] += frame[i, j] * data[shape, j]
+            axes[i, j] = 0.0
+            for k in cutlass.range_constexpr(3):
+                axes[i, j] += frame[i, k] * data[shape, 3 + 3*k + j]
+    valid, = local_arrays(1, (1,), cutlass.Int32)
+    inverse_frame(axes, dual, valid)
+    count = mesh_simplex(state, w, target, feature, center, mesh)
+    a, b, c = leading_slice(mesh, 0), leading_slice(mesh, 1), leading_slice(mesh, 2)
+    best = cutlass.Float32(3.402823466e38)
+    overlap = cutlass.Boolean(False)
+    # Rows of the inverse are face normals even under affine shear. Clip
+    # simplex edges against the solid and project vertices onto face interiors.
+    for h in cutlass.range(count):
+        lo, hi = cutlass.Float32(0), cutlass.Float32(1)
+        for k in cutlass.range_constexpr(3):
+            x[k] = a[k] if h == 0 else b[k] if h == 1 else c[k]
+            y[k] = b[k] if h == 0 else c[k] if h == 1 and count == 3 else a[k]
+        for j in cutlass.range_constexpr(3):
+            normal = leading_slice(dual, j)
+            start, end = dot(normal, x), dot(normal, y)
+            if start != end:
+                t0 = (-extent[j] - start) / (end - start)
+                t1 = (extent[j] - start) / (end - start)
+                lo, hi = max(lo, min(t0, t1)), min(hi, max(t0, t1))
+            elif abs(start) > extent[j]:
+                hi = -1.0
+            excess = abs(start) - extent[j]
+            if excess > 0:
+                factor = excess / dot(normal, normal)
+                square = excess * factor
+                v, = local_arrays(1)
+                for k in cutlass.range_constexpr(3):
+                    v[k] = x[k] - (factor if start > 0 else -factor) * normal[k]
+                u, z = (j + 1) % 3, (j + 2) % 3
+                if (square < best
+                        and abs(dot(leading_slice(dual, u), v)) <= extent[u]
+                        and abs(dot(leading_slice(dual, z), v)) <= extent[z]):
+                    best = square
+                    for k in cutlass.range_constexpr(3):
+                        left[k], right[k] = v[k], x[k]
+                        # Subtracting rounded witnesses at micron gaps tilts
+                        # the normal enough to invalidate the support plane.
+                        separation[k] = (-factor if start > 0 else factor) * normal[k]
+        overlap = overlap or lo <= hi
+    # All remaining closest pairs touch a box edge. This also detects a
+    # large triangle slicing the box with all three triangle edges outside.
+    best = _closest_box_edges(axes, extent, mesh, count, best, left, right, separation, False)
+    if cutlass.const_expr(mesh_support):
+        if not overlap and best > 0:
+            # The projection along the unnormalized witness vector must equal
+            # its squared length for a closest pair. Only refine an uncertified
+            # edge result. Keep the original DAT acceptance test downstream.
+            lower = -max(dot(separation, a), max(dot(separation, b), dot(separation, c)))
+            for j in cutlass.range_constexpr(3):
+                axis_dot = cutlass.Float32(0)
+                for k in cutlass.range_constexpr(3):
+                    axis_dot += axes[k, j] * separation[k]
+                lower -= abs(axis_dot) * extent[j]
+            scale = max(extent[0], max(extent[1], extent[2]))
+            if best - lower > 32 * 2**-23 * scale * cute.math.sqrt(best):
+                best = _closest_box_edges(axes, extent, mesh, count, cutlass.Float32(3.402823466e38),
+                                          left, right, separation, True)
+    if valid[0] != 0 and best < 3.402823466e38:
+        separate = not overlap and best > 0
+        distance = cute.math.sqrt(best)
+        Status[w, row, 0], Status[w, row, 1] = (1 if separate else 2), 1
+        Result[w, row, 0] = distance if separate else 0.0
+        for k in cutlass.range_constexpr(3):
+            Result[w, row, 1+k] = center[k] + left[k]
+            Result[w, row, 4+k] = center[k] + right[k]
+            if cutlass.const_expr(Normals is not None):
+                assert Normals is not None
+                Normals[w, row, k] = separation[k] / distance if separate else 0.0
+        if cutlass.const_expr(canonical is not None):
+            ids, weights = canonical[3], canonical[4]
+            weights[0], weights[1], weights[2], weights[3] = 1.0, -1.0, 0.0, 0.0
+            mesh_weights(state.positions, w, ids, weights, right, center)
+            canonical_mesh_feature(canonical)
+            canonical_edge_weights(state.positions, w, ids, weights, center, right)
+
+
+@cute.jit
+def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None, feature=None, canonical=None, mesh_support=True):
     Status[w, row, 0], Status[w, row, 1] = 3, 0
     for k in cutlass.range_constexpr(7):
         Result[w, row, k] = 0.0
@@ -540,9 +721,11 @@ def pair_distance(state, Result, Status, w, row, a_id, b_id, Normals=None, featu
         assert Normals is not None
         for k in cutlass.range_constexpr(3):
             Normals[w, row, k] = 0.0
-    if state.pose.shape[2] == 12:
+    if a_id >= 0 and b_id < 0 and state.shapes[a_id, 0] == 1:
+        _box_mesh_distance(state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical, mesh_support)
+    elif state.pose.shape[2] == 12:
         from enjade.contact.affine_geometry import pair_distance as affine_distance
-        affine_distance(state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical)
+        affine_distance(state, Result, Status, w, row, a_id, b_id, Normals, feature, canonical, mesh_support)
     else:
         Shapes, Data, Triangles = (state.shapes, state.data, state.triangles)
         Q, Pose = state.positions, state.pose

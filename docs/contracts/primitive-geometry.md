@@ -144,3 +144,14 @@ hold stable source keys for the scalar LP. Sort by joint and lane,
 plane entry or ordered proxy ids before simplex tie breaking. Only
 candidate pages are reused across steps. Distances, normals and motion
 bounds are evaluated at the current anchor.
+
+### Shared mesh witnesses
+
+When an analytic shape contacts a mesh, adjacent triangles may report the
+same edge or vertex. For response history, recompute the witness, normal
+and material weights using the vertices of the reduced feature in canonical
+order before inserting the contact. Otherwise the first triangle to claim
+a hash slot can change the forces even when the keys agree. Each reduction
+lowers the dimension, so a face needs at most two additional evaluations.
+This rule applies to both new and retained contacts. Candidate distance
+queries without a history key still use their original carrier.

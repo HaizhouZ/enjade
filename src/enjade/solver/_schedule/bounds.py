@@ -56,10 +56,11 @@ def query_bounds(s, left, own, ee: c.Constexpr, box: c.Constexpr):
 @cute.jit
 def eligible(items, x, y, integers, ee: c.Constexpr):
     a, b = 4 * x, 4 * y
-    flags = items[a + 3] & items[b + 3]
+    left, right = items[a + 3], items[b + 3]
+    group = left >> 2
     xa, xb = items[a], items[a + 1]
     ya, yb = items[b], items[b + 1]
-    ok = (flags & 3) == 1 and xa != ya and xa != yb
+    ok = (left & right & 3) == 1 and (group == 0 or group != (right >> 2)) and xa != ya and xa != yb
     if c.const_expr(ee):
         ok = ok and xb != ya and xb != yb
     else:

@@ -226,7 +226,7 @@ def test_separating_plane():
         sizes.zero_()
         sizes[:, kind] = 1
         queue[:, 0, :] = np.array([[left, right]], np.int32)
-        scan(kind, False)(
+        scan(kind, False, False)(
             anchor.as_cute(),
             curve.as_cute(),
             motion.as_cute(),
