@@ -4,19 +4,20 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .model.materials import ShellMaterial
-    from .model.modeling import ClothCfg, ClothGridCfg, PlaneCfg, SceneCfg, TriangleMeshCfg, URDFCfg
+    from .model.materials import ShellMaterial, SolidMaterial
+    from .model.modeling import ClothCfg, ClothGridCfg, PlaneCfg, SceneCfg, SolidCfg, TriangleMeshCfg, URDFCfg
     from .model.scene import ContactSettings, Model, tetrahedron
     from .solver.runtime import Simulation, SimulationCfg, SolverSettings, World
 
-__all__ = ["ContactSettings", "Model", "ShellMaterial",
+__all__ = ["ContactSettings", "Model", "ShellMaterial", "SolidMaterial",
            "Simulation", "SimulationCfg", "SolverSettings", "World", "tetrahedron",
-           "ClothCfg", "ClothGridCfg", "PlaneCfg", "SceneCfg", "TriangleMeshCfg", "URDFCfg"]
+           "ClothCfg", "ClothGridCfg", "PlaneCfg", "SceneCfg", "SolidCfg", "TriangleMeshCfg", "URDFCfg"]
 
 _modules = {
     "World": ".solver.runtime",
     "ShellMaterial": ".model.materials",
-    **dict.fromkeys(("ClothCfg", "ClothGridCfg", "PlaneCfg", "SceneCfg", "TriangleMeshCfg", "URDFCfg"), ".model.modeling"),
+    "SolidMaterial": ".model.materials",
+    **dict.fromkeys(("ClothCfg", "ClothGridCfg", "PlaneCfg", "SceneCfg", "SolidCfg", "TriangleMeshCfg", "URDFCfg"), ".model.modeling"),
     "Simulation": ".solver.runtime",
     "SimulationCfg": ".solver.runtime",
     "SolverSettings": ".solver.runtime",

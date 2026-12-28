@@ -349,11 +349,13 @@ def load_urdf(
                 inertials.append(link_inertia(inertia, Tlink))
             for collision in node.collisions:
                 g = collision.geometry
+                # Only the MJCF geometry record defines a capsule field.
+                capsule = getattr(g, "capsule", None)
                 if (
                     g is None
                     or sum(
                         shape is not None
-                        for shape in (g.box, g.sphere, g.cylinder, g.capsule, g.mesh)
+                        for shape in (g.box, g.sphere, g.cylinder, capsule, g.mesh)
                     )
                     != 1
                 ):
@@ -383,9 +385,9 @@ def load_urdf(
                             mesh = trimesh.creation.cylinder(
                                 radius=radius, height=height, sections=16
                             )
-                elif getattr(g, "capsule", None) is not None:
-                    radius = positive(float(g.capsule.radius))
-                    length = positive(float(g.capsule.length))
+                elif capsule is not None:
+                    radius = positive(float(capsule.radius))
+                    length = positive(float(capsule.length))
                     if not analytic:
                         mesh = trimesh.creation.capsule(
                             radius=radius, height=length, count=[16, 16]

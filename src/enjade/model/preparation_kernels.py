@@ -7,7 +7,7 @@ import cuda.bindings.driver as cuda
 
 from enjade.aot.declarations import kernel_exports, variants
 from enjade.common.device import key_lower_bound
-from enjade.common.math import nextafter
+from enjade.common.math import determinant, nextafter
 from enjade.common.views import local_arrays
 from enjade.model.body_math import quaternion_matrix
 
@@ -577,6 +577,32 @@ def _rigid_edges(
 
 
 @cute.kernel
+def _solid_mass(
+    Q: cute.Tensor,
+    Tet: cute.Tensor,
+    Offsets: cute.Tensor,
+    Entries: cute.Tensor,
+    Mass: cute.Tensor,
+    density: cutlass.Float32,
+):
+    vertex = cute.arch.block_idx()[0] * 128 + cute.arch.thread_idx()[0]
+    if vertex < cute.size(Mass, mode=[0]):
+        # Each incident tet contributes rho * det(Dm) / (6 * 4).
+        value = cutlass.Float64(0)
+        edges = cute.make_rmem_tensor((3, 3), cutlass.Float64)
+        entry = cutlass.Int32(Offsets[vertex])
+        while entry < cutlass.Int32(Offsets[vertex + 1]):
+            cell = cutlass.Int32(Entries[entry]) // 4
+            for i in cutlass.range_constexpr(3):
+                origin = cutlass.Float64(Q[Tet[cell, 0], i])
+                for j in cutlass.range_constexpr(3):
+                    edges[i, j] = cutlass.Float64(Q[Tet[cell, j + 1], i]) - origin
+            value += determinant(edges)
+            entry += 1
+        Mass[vertex] = cutlass.Float32(value * cutlass.Float64(density) / 24.0)
+
+
+@cute.kernel
 def _shell_mass(
     Q: cute.Tensor,
     Tri: cute.Tensor,
@@ -807,6 +833,22 @@ def rigid_edges(
     count = cute.size(Edges, mode=[0])
     if count > 0:
         _rigid_edges(Keys, Reps, Edges, offset).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
+
+
+@variants(())
+@cute.jit
+def solid_mass(
+    Q: cute.Tensor,
+    Tet: cute.Tensor,
+    Offsets: cute.Tensor,
+    Entries: cute.Tensor,
+    Mass: cute.Tensor,
+    density: cutlass.Float32,
+    stream: cuda.CUstream,
+):
+    count = cute.size(Mass, mode=[0])
+    if count > 0:
+        _solid_mass(Q, Tet, Offsets, Entries, Mass, density).launch(grid=[cute.ceil_div(count, 128), 1, 1], block=[128, 1, 1], stream=stream)
 
 
 @variants(())
@@ -1737,6 +1779,7 @@ _AOT_ENTRIES = (
     (validate_integer, (("variant", 1), ("int32", 1), cutlass.Int64, cutlass.Int64, cutlass.Int32)),
     (validate_indices, (("int32", 2), ("int32", 1), cutlass.Int32, cutlass.Int32)),
     (rigid_edges, (("uint32", 2), ("int32", 1), ("int32", 2), cutlass.Int32)),
+    (solid_mass, (("float32", 2), ("int32", 2), ("int32", 1), ("int32", 1), ("float32", 1), cutlass.Float32)),
     (shell_mass, (("float32", 2), ("int32", 2), ("int32", 1), ("int32", 1), ("float32", 1), cutlass.Float32)),
     (equal, (("variant", 1), ("variant", 1), ("int32", 1))),
     (contact_flags, (("int32", 2), ("int32", 1), ("int32", 1))),

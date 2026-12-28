@@ -9,7 +9,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from enjade.common import runtime as gpu
-from enjade.model.materials import ShellMaterial
+from enjade.model.materials import ShellMaterial, SolidMaterial
 from enjade.model.mesh import concatenate, planes, tensor, translate
 from enjade.model.scene import ContactSettings, Model
 
@@ -114,8 +114,26 @@ class ClothCfg:
 
 
 @dataclass(kw_only=True)
+class SolidCfg:
+    """Rest vertices in metres and zero-based tetrahedra in positive orientation."""
+
+    vertices: ArrayLike | gpu.Tensor
+    tets: ArrayLike | gpu.Tensor
+    material: SolidMaterial = field(default_factory=SolidMaterial)
+
+    def __post_init__(self):
+        self.vertices = (self.vertices.clone() if isinstance(self.vertices, gpu.Tensor)
+                         else np.array(self.vertices, copy=True))
+        self.tets = (self.tets.clone() if isinstance(self.tets, gpu.Tensor)
+                     else np.array(self.tets, copy=True))
+
+    def _make_model(self, name):
+        return self.material.create_model(self.vertices, self.tets, name=name)
+
+
+@dataclass(kw_only=True)
 class SceneCfg:
-    """Configure one scene for Simulation, including named cloth and planes."""
+    """Configure one scene for Simulation, including named shells, solids and planes."""
 
     #: Optional articulated robot. Each scene supports one URDF.
     robot: URDFCfg | None = None
@@ -123,18 +141,22 @@ class SceneCfg:
     planes: Mapping[str, PlaneCfg] = field(default_factory=dict)
     #: Cloth assets keyed by name for state and control lookups.
     cloth: Mapping[str, ClothCfg] = field(default_factory=dict)
+    solids: Mapping[str, SolidCfg] = field(default_factory=dict)
     #: Contact settings shared by the entire scene.
     contact: ContactSettings = field(default_factory=ContactSettings)
     name: str = "world"
 
     def to_model(self) -> Model:
         """Compile an independent model for serialization or low-level geometry work."""
-        if not self.cloth and self.robot is None:
-            raise ValueError("Configure at least one cloth or robot")
-        for name in (*self.cloth, *self.planes):
+        if self.cloth.keys() & self.solids.keys():
+            raise ValueError("Cloth and solid names must be distinct")
+        objects = {**self.cloth, **self.solids}
+        if not objects and self.robot is None:
+            raise ValueError("Configure at least one cloth, solid or robot")
+        for name in (*objects, *self.planes):
             if not isinstance(name, str) or not name.strip():
-                raise ValueError("Cloth and plane names must be nonempty strings")
-        overlap = self.cloth.keys() & self.planes.keys()
+                raise ValueError("Object and plane names must be nonempty strings")
+        overlap = objects.keys() & self.planes.keys()
         if overlap:
             raise ValueError(f"Duplicate scene names: {sorted(overlap)}")
 
@@ -157,13 +179,13 @@ class SceneCfg:
             options = {f.name: getattr(self.robot, f.name) for f in fields(self.robot)
                        if f.name != "path"}
             robot = load_urdf(self.robot.path, **options)
-        if not self.cloth:
+        if not objects:
             result = robot.to_model()
             result.planes, result.contact, result.name = scene_planes, contact, self.name
             result.validate()
             return result
 
-        models = [cfg._make_model(name) for name, cfg in self.cloth.items()]
+        models = [cfg._make_model(name) for name, cfg in objects.items()]
         offsets = np.cumsum([0, *(len(model.rest) for model in models)])
         if len(models) == 1:
             result = models[0]
@@ -178,7 +200,7 @@ class SceneCfg:
             )
         result._object_ranges = {
             name: (int(start), int(stop))
-            for name, start, stop in zip(self.cloth, offsets[:-1], offsets[1:], strict=True)
+            for name, start, stop in zip(objects, offsets[:-1], offsets[1:], strict=True)
         }
         result.validate()
         return robot.to_model(result) if robot is not None else result

@@ -825,7 +825,7 @@ class Model:
 
     @property
     def shell_names(self) -> tuple[str, ...]:
-        """Names of shell objects that can be read individually."""
+        """Names of individually addressable shell and solid meshes."""
         return tuple(self._object_ranges)
 
     def joint_id(self, name: str) -> int:
@@ -839,7 +839,7 @@ class Model:
         return self._named_id(self.bodies, name, "body")
 
     def vertex_slice(self, name: str) -> slice:
-        """Return the vertex range of a named cloth object."""
+        """Return the vertex range of a named shell or solid."""
         return slice(*self._object_ranges[name])
 
     def with_bodies(self, bodies, *, joints=None):

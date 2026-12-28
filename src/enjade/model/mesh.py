@@ -272,17 +272,29 @@ def rigid_edges(triangles, offset):
     return result
 
 
-def shell_mass(q, faces, density):
-    q, faces = tensor(q, "float32"), tensor(faces, gpu.int32)
-    validate_array(faces, lower=0, upper=len(q) - 1)
-    offsets, entries = incidence(faces, len(q))
+def _lumped_mass(q, elements, density, kernel):
+    """Accumulate incident element masses in stable vertex order on device."""
+    validate_array(elements, lower=0, upper=len(q) - 1)
+    offsets, entries = incidence(elements, len(q))
     mass = gpu.empty(len(q))
-    programs().model.preparation.shell_mass(
-        q.as_cute(1), faces.as_cute(1), offsets.as_cute(0), entries.as_cute(0), mass.as_cute(0), float(density),
-        cuda.CUstream(gpu.current_stream().cuda_stream),
+    kernel(
+        q.as_cute(1), elements.as_cute(1), offsets.as_cute(0), entries.as_cute(0),
+        mass.as_cute(0), float(density), cuda.CUstream(gpu.current_stream().cuda_stream),
     )
     validate_array(mass, lower=1e-45)
     return mass
+
+
+def shell_mass(q, faces, density):
+    return _lumped_mass(tensor(q, "float32"), tensor(faces, gpu.int32), density,
+                       programs().model.preparation.shell_mass)
+
+
+def solid_mass(q, tets, density):
+    preparation = programs().model.preparation
+    if not hasattr(preparation, "solid_mass"):
+        raise RuntimeError("Rebuild EnJade native artifacts for tetrahedral density support")
+    return _lumped_mass(q, tets, density, preparation.solid_mass)
 
 
 def gather(value, order):
