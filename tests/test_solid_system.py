@@ -19,6 +19,7 @@ from enjade import (
     SceneCfg,
     Simulation,
     SimulationCfg,
+    SolidCfg,
     SolverSettings,
 )
 from enjade.model.opening import OpeningConflict
@@ -453,10 +454,17 @@ def test_pcr_and_jacobi_share_residual_step(monkeypatch, sections, forward):
         np.testing.assert_allclose(parallel.velocities(name), serial.velocities(name), atol=2e-5)
 
 
-def test_named_shell_survives_grid_prefix():
-    model = SceneCfg(cloth=fluid_scene("cloth").cloth).to_model()
-    expected = model.rest.numpy()
-    model.add_mpm(particles())
+@pytest.mark.parametrize("solid", [False, True])
+def test_named_fem_survives_grid_prefix(solid):
+    if solid:
+        expected = .1 + .04 * np.vstack((np.zeros(3), np.eye(3)))
+        wall = SolidCfg(vertices=expected, tets=[[0, 1, 2, 3]])
+        model = SceneCfg(solids={"wall": wall}, mpm={"clay": particles()}).to_model()
+        expected = expected.astype(np.float32)
+    else:
+        model = SceneCfg(cloth=fluid_scene("cloth").cloth).to_model()
+        expected = model.rest.numpy()
+        model.add_mpm(particles())
     sim = Simulation(model, cfg=SimulationCfg(dt=.001))
     np.testing.assert_array_equal(sim.world.positions("wall"), expected)
     run = sim.capture_run(record=1)

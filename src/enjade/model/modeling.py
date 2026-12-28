@@ -11,7 +11,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from enjade.common import runtime as gpu
-from enjade.model.materials import ShellMaterial
+from enjade.model.materials import ShellMaterial, SolidMaterial
 from enjade.model.mesh import concatenate, planes, tensor, translate
 from enjade.model.scene import ContactSettings, Model
 
@@ -164,8 +164,26 @@ class STFLIPCfg:
 
 
 @dataclass(kw_only=True)
+class SolidCfg:
+    """Rest vertices in metres and zero-based tetrahedra in positive orientation."""
+
+    vertices: ArrayLike | gpu.Tensor
+    tets: ArrayLike | gpu.Tensor
+    material: SolidMaterial = field(default_factory=SolidMaterial)
+
+    def __post_init__(self):
+        self.vertices = (self.vertices.clone() if isinstance(self.vertices, gpu.Tensor)
+                         else np.array(self.vertices, copy=True))
+        self.tets = (self.tets.clone() if isinstance(self.tets, gpu.Tensor)
+                     else np.array(self.tets, copy=True))
+
+    def _make_model(self, name):
+        return self.material.create_model(self.vertices, self.tets, name=name)
+
+
+@dataclass(kw_only=True)
 class SceneCfg:
-    """Configure one scene for Simulation, including named cloth and planes."""
+    """Configure one scene for Simulation, including named shells, solids and planes."""
 
     #: Optional articulated robot. Each scene supports one URDF.
     robot: URDFCfg | None = None
@@ -173,6 +191,7 @@ class SceneCfg:
     planes: Mapping[str, PlaneCfg] = field(default_factory=dict)
     #: Cloth assets keyed by name for state and control lookups.
     cloth: Mapping[str, ClothCfg] = field(default_factory=dict)
+    solids: Mapping[str, SolidCfg] = field(default_factory=dict)
     fem: Model | BondedSheets | None = None
     rods: Mapping[str, RodCfg | CosseratRod] = field(default_factory=dict)
     mpm: Mapping[str, MPMCfg | MPMAlgo] = field(default_factory=dict)
@@ -189,7 +208,7 @@ class SceneCfg:
 
     def to_model(self, cfg=None) -> Model:
         """Compile shared inputs. Each World binds its own live material state."""
-        names = [*self.cloth, *self.planes, *self.rods, *self.mpm, *self.fluids]
+        names = [*self.cloth, *self.solids, *self.planes, *self.rods, *self.mpm, *self.fluids]
         if self.fem is not None:
             names.append("fem")
         if any(not isinstance(n, str) or not n.strip() for n in names):
@@ -246,15 +265,17 @@ class SceneCfg:
                 start = stop
         mesh.bonded = bonds
         mesh.assets = {name: kind for kind, group in (
-            ("fem", self.cloth), ("rod", self.rods), ("mpm", self.mpm), ("fluid", self.fluids)
+            ("fem", self.cloth), ("fem", self.solids), ("rod", self.rods),
+            ("mpm", self.mpm), ("fluid", self.fluids)
         ) for name in group}
         if self.fem is not None:
             mesh.assets["fem"] = "fem"
         return mesh
 
     def _mesh_model(self):
-        if not self.cloth and self.robot is None:
-            raise ValueError("Configure at least one cloth or robot")
+        objects = {**self.cloth, **self.solids}
+        if not objects and self.robot is None:
+            raise ValueError("Configure at least one cloth, solid or robot")
         scene_planes = planes(self._plane_rows())
         contact = deepcopy(self.contact)
         robot = None
@@ -264,13 +285,13 @@ class SceneCfg:
             options = {f.name: getattr(self.robot, f.name) for f in fields(self.robot)
                        if f.name != "path"}
             robot = load_urdf(self.robot.path, **options)
-        if not self.cloth:
+        if not objects:
             result = robot.to_model()
             result.planes, result.contact, result.name = scene_planes, contact, self.name
             result.validate()
             return result
 
-        models = [cfg._make_model(name) for name, cfg in self.cloth.items()]
+        models = [cfg._make_model(name) for name, cfg in objects.items()]
         offsets = np.cumsum([0, *(len(model.rest) for model in models)])
         if len(models) == 1:
             result = models[0]
@@ -285,7 +306,7 @@ class SceneCfg:
             )
         result._object_ranges = {
             name: (int(start), int(stop))
-            for name, start, stop in zip(self.cloth, offsets[:-1], offsets[1:], strict=True)
+            for name, start, stop in zip(objects, offsets[:-1], offsets[1:], strict=True)
         }
         result.validate()
         return robot.to_model(result) if robot is not None else result
@@ -382,8 +403,8 @@ class SceneCfg:
         """Build independent scene inputs before attaching any particle buffers."""
         from .cohesion import BondedSheets
 
-        if self.fem is not None and (self.cloth or self.robot):
-            raise ValueError("Use fem or the cloth/robot scene builder")
+        if self.fem is not None and (self.cloth or self.solids or self.robot):
+            raise ValueError("Use fem or the cloth/solid/robot scene builder")
         if self.joints and not self.obstacles:
             raise ValueError("Provide obstacles for the joints")
         if self.robot and (self.rods or self.obstacles):
@@ -402,7 +423,7 @@ class SceneCfg:
             if self.planes and len(mesh.planes):
                 raise ValueError("Use scene planes or FEM planes")
             mesh = mesh.clone()
-        if self.cloth or self.robot:
+        if self.cloth or self.solids or self.robot:
             mesh = self._mesh_model()
         elif self.planes and mesh is not None:
             mesh.planes = planes(self._plane_rows())

@@ -13,12 +13,14 @@ if TYPE_CHECKING:
     from .model.materials import (
         Plasticity as Plasticity,
         ShellMaterial as ShellMaterial,
+        SolidMaterial as SolidMaterial,
     )
     from .model.modeling import (
         ClothCfg as ClothCfg,
         ClothGridCfg as ClothGridCfg,
         PlaneCfg as PlaneCfg,
         SceneCfg as SceneCfg,
+        SolidCfg as SolidCfg,
         RodCfg as RodCfg,
         MPMCfg as MPMCfg,
         STFLIPCfg as STFLIPCfg,
@@ -58,7 +60,7 @@ _modules = {
     "Topology": ".model.topology",
     **dict.fromkeys(("BondedSheets", "CohesiveLaw"), ".model.cohesion"),
     **dict.fromkeys(("ContactSettings", "Model", "tetrahedron"), ".model.scene"),
-    **dict.fromkeys(("ShellMaterial", "Plasticity"), ".model.materials"),
+    **dict.fromkeys(("ShellMaterial", "SolidMaterial", "Plasticity"), ".model.materials"),
     **dict.fromkeys(("RodMaterial", "FibericFEM"), ".model.fiberic_fem"),
     **dict.fromkeys(("CosseratRod", "CosseratMaterial"), ".model.cosserat"),
     **dict.fromkeys(
@@ -69,7 +71,7 @@ _modules = {
             "ClothCfg",
             "ClothGridCfg",
             "PlaneCfg",
-            "SceneCfg", "RodCfg", "MPMCfg", "STFLIPCfg",
+            "SceneCfg", "SolidCfg", "RodCfg", "MPMCfg", "STFLIPCfg",
             "TriangleMeshCfg",
             "URDFCfg",
         ),

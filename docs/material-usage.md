@@ -1,4 +1,4 @@
-# Cloth, shell, rod and ABD materials
+# Cloth, shell, solid, rod and ABD materials
 
 ## Creating a material scene
 
@@ -697,6 +697,23 @@ The canonical Franka cloth material configuration lives in `configs/franka/cloth
 .venv/bin/python examples/franka_cloth.py --material configs/franka/cloth.json --output results/franka-cloth
 .venv/bin/python -m pytest tests/test_material_api.py
 ```
+
+### Tetrahedral solids
+
+Use `SolidMaterial` for a homogeneous solid with density in kg/m³, Young's modulus in Pa and rest vertices in metres. Supply positively oriented tetrahedra with zero-based indices. The native preparation kernel assigns one quarter of each cell's rest mass to each incident vertex. Pinning a vertex keeps its mass. Every vertex must belong to at least one cell.
+
+```python
+from enjade import SceneCfg, SolidCfg, SolidMaterial
+
+solid = SolidCfg(
+    vertices=[[0, 0, 0], [0.06, 0, 0], [0, 0.06, 0], [0, 0, 0.06]],
+    tets=[[0, 1, 2, 3]],
+    material=SolidMaterial(density=500, young=1e4, poisson=0.3),
+)
+model = SceneCfg(solids={"object": solid}).to_model()
+```
+
+This tetrahedron weighs 18 g. Use `material.create_model(vertices, tets)` for a single mesh or `Model.mesh(..., mass=...)` for explicit nodal masses. Rebuild the native artifacts after updating an existing installation.
 
 ### Internal soft contact
 

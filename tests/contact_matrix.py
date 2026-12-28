@@ -54,7 +54,7 @@ def inventory():
         ("body_model", "BodyMode", "dynamic kinematic static"),
         ("primitive", "PrimitiveKind", "sphere capsule box cylinder"),
         ("joints", "JointKind", "fixed ball revolute prismatic"),
-        ("modeling", "SceneCfg", "robot planes cloth fem rods mpm fluids obstacles joints contact name"),
+        ("modeling", "SceneCfg", "robot planes cloth solids fem rods mpm fluids obstacles joints contact name"),
     ):
         fields = [n.target.id if isinstance(n, ast.AnnAssign) else ast.literal_eval(n.value)
                   for n in source("model/" + module, cls).body if isinstance(n, (ast.Assign, ast.AnnAssign))]
@@ -430,7 +430,7 @@ def storage():
 
 def materials():
     scene = source("model/modeling", "SceneCfg._materials")
-    for predicate in ("self.fem is not None and (self.cloth or self.robot)", "self.joints and not self.obstacles",
+    for predicate in ("self.fem is not None and (self.cloth or self.solids or self.robot)", "self.joints and not self.obstacles",
                       "self.robot and (self.rods or self.obstacles)"):
         rejects(scene, predicate)
     rejects(branch(scene, "bonds is not None and self.fluids"), "not settings.dynamic_topology")
