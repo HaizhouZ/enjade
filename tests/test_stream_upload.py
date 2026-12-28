@@ -10,7 +10,6 @@ def test_nonblocking_upload_then_immediate_consumer(monkeypatch):
     rt = gpu.cudart
     handle = gpu._cuda(rt.cudaStreamCreateWithFlags, rt.cudaStreamNonBlocking)
     try:
-        stream = gpu.Stream(handle=handle)
         calls = []
         submit = rt.cudaMemcpyAsync
 
@@ -20,7 +19,8 @@ def test_nonblocking_upload_then_immediate_consumer(monkeypatch):
             return submit(dst, src, size, kind, owner)
 
         monkeypatch.setattr(rt, "cudaMemcpyAsync", capture)
-        with gpu.stream(stream):
+        with gpu.stream(int(handle)):
+            assert not gpu.current_stream().owned
             root = gpu.empty(3, dtype=gpu.int32)
             queue = gpu.full((7, 3), -1, dtype=gpu.int32)
             for leaves in (2124, 4932, 7626):

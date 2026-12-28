@@ -134,9 +134,7 @@ class Audit(ast.NodeVisitor):
     def visit_Call(self, node):
         op = self.name(node.func)
         owner = self.module.removeprefix("enjade.") + "." + self.function
-        borrowed = (owner == "solver.contact_wrench.ContactWrench.refresh" and op == RUNTIME + ".Stream"
-                    and any(k.arg == "handle" and self.name(k.value) == "stream" for k in node.keywords))
-        if op in OWNERS and not borrowed and owner not in OWNERS[op]:
+        if op in OWNERS and owner not in OWNERS[op]:
             self.error(node, f"{op} outside resource owner {owner}")
         if op == POLICY + ".MeshBudget" and self.module != POLICY:
             self.error(node, "use the World budget or MeshBudget.device")

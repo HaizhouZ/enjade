@@ -13,6 +13,7 @@ guides for EnJade. Sphinx user documentation lives in [sphinx/index.rst](sphinx/
 - [MPM Lite Usage](mpm-lite-usage.md) — solid MPM models and FEM coupling
 - [Release Status](release.md) and [Release Checklist](release-checklist.md)
 - [Known Issues](sphinx/known_issues.rst)
+- [Experimental mesh adjoint](mesh-adjoint.md) for FEM and ABD
 
 ## Operational Guides (`records/`)
 

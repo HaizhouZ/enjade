@@ -905,7 +905,10 @@ class BoundLaunch:
 
 
 @contextmanager
-def stream(value):
+def stream(value: Stream | int):
+    """Use an EnJade stream or borrow a caller-owned CUDA stream handle."""
+    if not isinstance(value, Stream):
+        value = Stream(handle=int(value))
     token = _active.set(value)
     try:
         yield
